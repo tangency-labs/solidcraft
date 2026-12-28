@@ -102,13 +102,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("point_center")
         .contract(&POINT_CENTER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("of: ref (circular edge, sketch circle or arc, sphere or torus face); name?"),
+        .params("of: ref (circular edge, sketch circle or arc, sphere or torus face, or a flat face whose outer edge is one circle); name?"),
     CommandSpec::new("construct.point.edge_plane", "Point At Edge And Plane", crate::checked!("construct.point.edge_plane", point_edge_plane)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_edge_plane")
         .contract(&POINT_EDGE_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("edge: edge or line ref; plane: plane or planar face ref; name?"),
+        .params("edge: edge or line ref; plane: plane or planar face ref; other_side?: bool (the other of two crossings, as of a round edge); name?"),
     CommandSpec::new("construct.point.along_path", "Point Along Path", crate::checked!("construct.point.along_path", point_along)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_along_path")
@@ -126,7 +126,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_midplane")
         .contract(&PLANE_MIDPLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: plane or planar face refs (halfway between; bisecting when they meet at an angle); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("a, b: plane or planar face refs (halfway between; bisecting when they meet at an angle); other_bisector?: bool (planes that meet: halve the larger angle between them, not the smaller; default false); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.two_edges", "Plane Through Two Edges", crate::checked!("construct.plane.two_edges", plane_edges)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_two_edges")
@@ -150,7 +150,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_tangent")
         .contract(&PLANE_TANGENT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("face: ref (any face: a cylinder, cone, sphere or torus, or another curved face such as a loft's, a sweep's or a patch's); at?: [x,y,z] where it touches (the point of the face nearest it; default: the face pick); reference?: plane or planar face ref (on a cylinder, cone, sphere or torus only: the plane touches where the face turns towards it: parallel to it, on the side of `at`); angle?: expr (with reference, default 0 deg: turned that far about the face's axis; not on a sphere); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("face: ref (any face: a cylinder, cone, sphere or torus, or another curved face such as a loft's, a sweep's or a patch's); at?: [x,y,z] where it touches (the point of the face nearest it; default: the face pick; with `point`, only kept as the face pick); reference?: plane or planar face ref (on a cylinder, cone, sphere or torus only: the plane touches where the face turns towards it: parallel to it, on the side of `at`); angle?: expr (with reference, default 0 deg: turned that far about the face's axis; not on a sphere); point?: point ref (a construction point, sketch point or vertex, found again on each change: the plane touches where it is, on the face or a face joined smoothly to it, so it follows the point round a smooth side; a point off those faces is refused; not with reference); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.along_path", "Plane Along Path", crate::checked!("construct.plane.along_path", plane_along)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_along_path")
@@ -273,13 +273,51 @@ pub(crate) enum GeoFormError {
 /// What [`geo`] says when a sketch reference has neither `point` nor `curve`.
 pub(crate) const SKETCH_PART: &str = "a sketch reference needs `point` or `curve`";
 
+/// Refuse a saved reference whose point (or any other real number) a design file cannot hold: more
+/// than [`solidcraft_doc::format::MAX_REAL`] either way. A reference finds its face or edge by its
+/// name wherever the point is, so such a reference was taken, saved into the feature, and the
+/// design then did not open again. Whole numbers (ids, paths) are not real numbers and are left.
+fn refuse_point_beyond_the_file(g: &GeoRef) -> std::result::Result<(), String> {
+    fn walk(v: &Value, at: &mut String) -> std::result::Result<(), String> {
+        match v {
+            Value::Number(n) => match n.as_f64().filter(|x| n.is_f64() && !(x.is_finite() && x.abs() <= solidcraft_doc::format::MAX_REAL)) {
+                Some(x) => Err(format!(
+                    "`{}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                    at.trim_start_matches('.'),
+                    solidcraft_doc::format::MAX_REAL
+                )),
+                None => Ok(()),
+            },
+            Value::Array(a) => a.iter().enumerate().try_for_each(|(i, x)| {
+                let n = at.len();
+                at.push_str(&format!("[{i}]"));
+                let r = walk(x, at);
+                at.truncate(n);
+                r
+            }),
+            Value::Object(o) => o.iter().try_for_each(|(k, x)| {
+                let n = at.len();
+                at.push('.');
+                at.push_str(k);
+                let r = walk(x, at);
+                at.truncate(n);
+                r
+            }),
+            _ => Ok(()),
+        }
+    }
+    walk(&serde_json::to_value(g).map_err(|e| e.to_string())?, &mut String::new())
+}
+
 /// The form [`geo`] reads `v` as. The first that fits wins, in this order: `type` (read whole), a
 /// point at `face`, `edge` or `vertex`, `sketch` (whatever else it has), a point at `point`,
 /// `plane` (whatever it holds), `axis` and `construct_point` as text, and a bare string.
 pub(crate) fn geo_form(v: &Value) -> std::result::Result<GeoForm<'_>, GeoFormError> {
     let p3 = |k: &str| v.get(k).and_then(vec3);
     Ok(if v.get("type").is_some() {
-        GeoForm::Saved(serde_json::from_value::<GeoRef>(v.clone()).map_err(|e| GeoFormError::Saved(e.to_string()))?)
+        let saved = serde_json::from_value::<GeoRef>(v.clone()).map_err(|e| GeoFormError::Saved(e.to_string()))?;
+        refuse_point_beyond_the_file(&saved).map_err(GeoFormError::Saved)?;
+        GeoForm::Saved(saved)
     } else if let Some(at) = p3("face") {
         GeoForm::Face(at)
     } else if let Some(at) = p3("edge") {
@@ -425,10 +463,15 @@ fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {
 
 /// `chain` of an along-path command: whether an edge path takes its tangent chain (#26900).
 fn chain_param(p: &Value, cmd: &str) -> Result<bool> {
-    match p.get("chain") {
+    flag_param(p, "chain", cmd)
+}
+
+/// The yes or no parameter `key`, off when it is left out.
+fn flag_param(p: &Value, key: &str, cmd: &str) -> Result<bool> {
+    match p.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(bad(cmd, "`chain` must be true or false")),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
     }
 }
 
@@ -557,11 +600,37 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
         "construct.point.two_edges" => PointDef::TwoEdges { a: pick("a")?, b: pick("b")? },
         "construct.point.three_planes" => PointDef::ThreePlanes { a: pick("a")?, b: pick("b")?, c: pick("c")? },
         "construct.point.center" => PointDef::Center { of: pick("of")? },
-        "construct.point.edge_plane" => PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")? },
+        "construct.point.edge_plane" => {
+            PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")?, other_side: flag_param(p, "other_side", cmd)? }
+        }
         "construct.point.along_path" => PointDef::AlongPath { path: pick("path")?, t: t_param(s, p, cmd)?, chain: chain_param(p, cmd)? },
         "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
         _ => return Ok(None),
     }))
+}
+
+/// Whether the picks of `construct.point.edge_plane` in `p`, given in the world, cross at two
+/// points, so that `other_side` chooses between them (#33741). `component` is the point's own: the
+/// picks go into its frame, as they do when the point is made, so a plane by name is its plane.
+pub fn point_has_other_side(s: &Session, p: &Value, component: u64) -> bool {
+    crossing_twice(s, p, component).unwrap_or(false)
+}
+
+fn crossing_twice(s: &Session, p: &Value, component: u64) -> Option<bool> {
+    use solidcraft_doc::construct::has_other_side;
+    let world = s.world_state().ok()?;
+    let def = picked_point_in(s, "construct.point.edge_plane", p, &world).ok()??;
+    let doc = s.placed_document();
+    if component == 0 {
+        return Some(has_other_side(&doc, &world, 0, &def));
+    }
+    let frame = if component == s.active_component { s.active_component_frame() } else { doc.component_transform(component) };
+    let mut kind = FeatureKind::ConstructionPoint { def };
+    kind.transform_geometry(&solidcraft_doc::mat_inverse(&frame)?);
+    let FeatureKind::ConstructionPoint { def } = &kind else { return None };
+    let model = s.model.state();
+    let seen = solidcraft_doc::state_in_frame_at(&doc, &model, component, frame).ok()?;
+    Some(has_other_side(&doc, &seen, component, def))
 }
 
 /// A point made of picks as its command and saved references, each under the parameter of the
@@ -574,7 +643,7 @@ pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static 
         PointDef::TwoEdges { a, b } => ("construct.point.two_edges", vec![("a", a), ("b", b)]),
         PointDef::ThreePlanes { a, b, c } => ("construct.point.three_planes", vec![("a", a), ("b", b), ("c", c)]),
         PointDef::Center { of } => ("construct.point.center", vec![("of", of)]),
-        PointDef::EdgeAndPlane { edge, plane } => ("construct.point.edge_plane", vec![("edge", edge), ("plane", plane)]),
+        PointDef::EdgeAndPlane { edge, plane, .. } => ("construct.point.edge_plane", vec![("edge", edge), ("plane", plane)]),
         PointDef::Average { points } => ("construct.point.average", points.iter().map(|p| ("points", p)).collect()),
         PointDef::AlongPath { .. } => return None,
     })
@@ -583,7 +652,8 @@ pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static 
 fn plane_mid(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.midplane";
     let (a, b) = (pick_ref(s, p.get("a"), cmd, "a")?, pick_ref(s, p.get("b"), cmd, "b")?);
-    plane(s, p, PlaneRef::Midplane { a: Box::new(a), b: Box::new(b), old_frame: false })
+    let other_bisector = flag_param(p, "other_bisector", cmd)?;
+    plane(s, p, PlaneRef::Midplane { a: Box::new(a), b: Box::new(b), old_frame: false, other_bisector })
 }
 
 fn plane_edges(s: &mut Session, p: &Value) -> Result<Value> {
@@ -689,7 +759,18 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
-    plane(s, p, PlaneRef::Tangent { face: Box::new(face), at, reference, angle })
+    // A point, found again on each evaluation, places the plane where it is (#26900).
+    let point = match p.get("point").filter(|v| !v.is_null()) {
+        Some(_) if reference.is_some() => {
+            return Err(bad(
+                cmd,
+                "`point` (At point) places the plane where it touches and `reference` (Reference plane) turns it: give one or the other",
+            ));
+        }
+        Some(_) => Some(Box::new(pick_ref(s, p.get("point"), cmd, "point")?)),
+        None => None,
+    };
+    plane(s, p, PlaneRef::Tangent { face: Box::new(face), at, reference, angle, point })
 }
 
 fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {

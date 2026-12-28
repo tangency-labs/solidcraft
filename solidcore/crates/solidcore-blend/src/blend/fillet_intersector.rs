@@ -214,16 +214,17 @@ type MidSections = std::collections::HashMap<[u64; 8], TsectPnt>;
 /// Stations are never edited once placed (the rounds and the span equalisation only insert),
 /// so the key names the span, and the section the solver found from them.
 fn mid_key(a: &TsectPnt, b: &TsectPnt) -> [u64; 8] {
+    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
     let (pa, pb) = (a.crv_pos(), b.crv_pos());
     [
-        a.curve_parameter.to_bits(),
-        pa.x.to_bits(),
-        pa.y.to_bits(),
-        pa.z.to_bits(),
-        b.curve_parameter.to_bits(),
-        pb.x.to_bits(),
-        pb.y.to_bits(),
-        pb.z.to_bits(),
+        bits(a.curve_parameter),
+        bits(pa.x),
+        bits(pa.y),
+        bits(pa.z),
+        bits(b.curve_parameter),
+        bits(pb.x),
+        bits(pb.y),
+        bits(pb.z),
     ]
 }
 
@@ -552,6 +553,32 @@ pub trait FilletSolverOps {
     /// The solver's failure.
     fn offset_radii_can_change(&self) -> Result<bool>;
 
+    /// Whether this solver evaluates a variable-radius law (`VariableRadiusFs`).
+    /// Returns `false` for constant-radius, constant-distance, and surface-surface solvers so
+    /// variable-radius extension pinch guards provably skip non-variable solvers.
+    fn has_variable_radius_law(&self) -> bool {
+        false
+    }
+
+    /// The solver's offset radius at `point`, when its offsets vary along the trace.
+    ///
+    /// # Errors
+    ///
+    /// The solver's failure.
+    fn offset_radius_at(&mut self, _point: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
+
+    /// Minimum radius allowed on a curved-support extension at `point`, if capped above
+    /// tolerance.
+    ///
+    /// # Errors
+    ///
+    /// The solver's failure.
+    fn extension_radius_floor(&mut self, _point: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
+
     /// `GetRadiusCornerParameters(rParams)` (virtual, the fork's 6eecf04): the parameters
     /// on the filleted edge where the radius has a corner, ascending. None by default.
     ///
@@ -560,6 +587,13 @@ pub trait FilletSolverOps {
     /// The solver's failure.
     fn radius_corner_parameters(&mut self) -> Result<Vec<f64>> {
         Ok(Vec::new())
+    }
+
+    /// Not upstream: whether the trace's ends are cut back to what the round needs of them
+    /// ([`within_reach`], [`uncrowded`]): the solver's law was read off its edge
+    /// (`FilletLaw::measured`).
+    fn cuts_ends_back(&mut self) -> bool {
+        false
     }
 
     /// `IsAtRadiusCorner(crTsectPnt)` (virtual, the fork's 6eecf04): whether the point lies
@@ -1063,6 +1097,88 @@ fn geom_rail(pseudo: &FilletBrep, geom: FilletGeomId, rail: usize) -> Result<Edg
 
 // ---- helpers --------------------------------------------------------------------------------
 
+/// The stations `pnts` of a trace without those far past the ends of both faces: from each end,
+/// up to the first station that is still needed. A station is needed where either contact lies
+/// over its face's own surface, and past the last such one as far as half the distance between
+/// that one's two contacts.
+///
+/// The run-on carries the round over the ends of its faces. A trace runs on by half the edge's
+/// length and by the round's reach, over continued faces and a continued law that bend away from
+/// anything drawn, and a skin that cannot be held to its balls out there refused the round though
+/// all of it that was kept is good. A face whose own domain is not known keeps every station.
+fn within_reach<S: FilletSolverOps>(solver: &S, k: &Kernel, pnts: Vec<TsectPnt>) -> Vec<TsectPnt> {
+    let contacts = |p: &TsectPnt| -> Option<([Point3; 2], bool)> {
+        let mut over = false;
+        let mut at = [Point3::UNDEF; 2];
+        for ((rail, s), slot) in SRFS.into_iter().enumerate().zip(at.iter_mut()) {
+            let base = solver.rail_base_surface(rail)?;
+            let (uv, own) = (p.uv_pos(s), base.natural_uv_domain_if_built());
+            let (lo, hi) = (own.min(), own.max());
+            if !(lo.x < hi.x && lo.y < hi.y) {
+                return None;
+            }
+            over |= lo.x <= uv.x && uv.x <= hi.x && lo.y <= uv.y && uv.y <= hi.y;
+            *slot = base.evaluate_point(k, uv).ok()?;
+        }
+        Some((at, over))
+    };
+    let Some(seen) = pnts.iter().map(contacts).collect::<Option<Vec<_>>>() else {
+        return pnts;
+    };
+    let (Some(first), Some(last)) = (
+        seen.iter().position(|(_, over)| *over),
+        seen.iter().rposition(|(_, over)| *over),
+    ) else {
+        return pnts;
+    };
+    // how far past the station `i` is kept
+    let past = |i: usize| seen.get(i).map_or(0.0, |([a, b], _)| 0.5 * a.distance(*b));
+    let t = |i: usize| pnts.get(i).map_or(0.0, |p| p.curve_parameter);
+    let (lo, hi) = (t(first) - past(first), t(last) + past(last));
+    let from = pnts
+        .iter()
+        .rposition(|p| p.curve_parameter <= lo)
+        .unwrap_or(0);
+    let to = pnts
+        .iter()
+        .position(|p| p.curve_parameter >= hi)
+        .unwrap_or(pnts.len());
+    pnts.into_iter()
+        .take(to.saturating_add(1))
+        .skip(from)
+        .collect()
+}
+
+/// The share of a trace's length within which [`uncrowded`] keeps one station at each end.
+const CROWDED_END: f64 = 0.005;
+
+/// The stations `pnts` of a trace without those crowded at its ends: of the stations within
+/// [`CROWDED_END`] of the trace's length of an end only the one furthest in is kept.
+///
+/// Out on its run-on, past the edge's end, a trace stops where the continued faces and law take no
+/// round further. It comes up to that place in ever shorter steps, down to about 1e-8, and the
+/// skin then runs through sections one on the other: the solve between two of them and the skin
+/// itself fail by the chance of a rounding. The run-on only carries the round over its faces' ends,
+/// so the last half a hundredth of it is not missed. No span is made longer, so each is still
+/// within the tolerance it was accepted at.
+fn uncrowded(pnts: Vec<TsectPnt>) -> Vec<TsectPnt> {
+    let (Some(start), Some(end)) = (
+        pnts.first().map(|p| p.curve_parameter),
+        pnts.last().map(|p| p.curve_parameter),
+    ) else {
+        return pnts;
+    };
+    let near = CROWDED_END * (end - start);
+    let from = pnts.iter().rposition(|p| p.curve_parameter - start < near);
+    let to = pnts.iter().position(|p| end - p.curve_parameter < near);
+    match (from, to) {
+        (Some(from), Some(to)) if to > from + 1 => {
+            pnts.into_iter().take(to + 1).skip(from).collect()
+        }
+        _ => pnts,
+    }
+}
+
 /// A status upstream ignores: `Unported` still propagates.
 fn keep_unported<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
@@ -1114,6 +1230,15 @@ fn demote_singularity(p: &mut TsectPnt) {
     if p.point_type == IntersectionPointType::Singularity {
         p.point_type = IntersectionPointType::Crossing;
     }
+}
+
+/// Whether `surface` (peeling any offset wrapper) is planar (analytic plane or flat B-spline).
+fn is_planar_support(k: &Kernel, mut surface: &Surface, tol_3d: f64) -> bool {
+    while let SurfaceKind::OffsetSurface(offset) = surface.kind() {
+        surface = offset.base_surface();
+    }
+    matches!(surface.kind(), SurfaceKind::Plane(_))
+        || surface.is_planar(k, tol_3d).is_ok_and(|p| p.is_planar)
 }
 
 /// `sm_FlushCrv`: the piecewise cubic, C0 B-spline of `cntrl_poly` over the unique
@@ -1838,6 +1963,47 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             return Ok(out);
         }
 
+        // On an extension of a variable-radius trace where at least one support face is
+        // curved, stop once the extrapolated radius pinches to zero (below tolerance
+        // after having been above it, or non-positive): offsetting a curved surface past
+        // `r = 0` switches the offset onto the opposite side and flips the rails across
+        // the intersection edge, blowing up skinning. Two planar faces form a straight
+        // double cone through `r = 0` and keep their existing continuation.
+        let check_curved_pinch = si.on_extension()
+            && solver.has_variable_radius_law()
+            && solver.offset_radii_can_change()?
+            && !(is_planar_support(k, si.surface(SrfIndex::First), si.this_approx_tol_3d)
+                && is_planar_support(k, si.surface(SrfIndex::Second), si.this_approx_tol_3d));
+        let tsect_radius = if check_curved_pinch {
+            solver.offset_radius_at(tsect)?
+        } else {
+            None
+        };
+        let tsect_floor = if check_curved_pinch {
+            solver
+                .extension_radius_floor(tsect)?
+                .unwrap_or(si.this_approx_tol_3d)
+                .max(si.this_approx_tol_3d)
+        } else {
+            si.this_approx_tol_3d
+        };
+        if let Some(r) = tsect_radius {
+            if !r.is_finite() || r <= 0.0 {
+                out.terminal_contact = true;
+                return Ok(out);
+            }
+            if r < tsect_floor {
+                if let Some(&before) = si.curve_points().iter().rev().nth(1) {
+                    if let Some(prev_r) = solver.offset_radius_at(si.point(before)?)? {
+                        if prev_r >= tsect_floor {
+                            out.terminal_contact = true;
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+
         // `dStepSize` is passed to StepSolve by reference: a clipped step comes back
         // rescaled and every later use below sees the new value.
         let mut step_size = step_size;
@@ -1882,6 +2048,45 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // quit when NR iteration can't find a next step value
         if !step.found_answer {
             return Ok(out);
+        }
+
+        // On an extension of a variable-radius trace with a curved support face, never
+        // step past the pinch floor or allow a varying law to double back onto an earlier
+        // part of the edge curve: stop cleanly with `terminal_contact` rather than
+        // `boundary_hit` so the trace does not pile up microscopic steps against the floor.
+        if check_curved_pinch {
+            if let Some(next_r) = solver.offset_radius_at(next_tsp)? {
+                let reversed = if let (Some(cur_r), Some(&next_t), Some(&cur_t), Some(&before)) = (
+                    tsect_radius,
+                    next_tsp.user_doubles.first(),
+                    tsect.user_doubles.first(),
+                    si.curve_points().iter().rev().nth(1),
+                ) {
+                    let prev_pt = si.point(before)?.clone();
+                    let t_rev = prev_pt
+                        .user_doubles
+                        .first()
+                        .is_some_and(|&prev_t| (next_t - cur_t) * (cur_t - prev_t) < 0.0);
+                    t_rev
+                        && solver
+                            .offset_radius_at(&prev_pt)?
+                            .is_some_and(|prev_r| (next_r - cur_r) * (cur_r - prev_r) < 0.0)
+                } else {
+                    false
+                };
+                let next_floor = solver
+                    .extension_radius_floor(next_tsp)?
+                    .unwrap_or(tsect_floor)
+                    .max(si.this_approx_tol_3d);
+                let pinched = reversed
+                    || !next_r.is_finite()
+                    || next_r <= 0.0
+                    || (next_r < next_floor && tsect_radius.is_some_and(|r| r >= next_floor));
+                if pinched {
+                    out.terminal_contact = true;
+                    return Ok(out);
+                }
+            }
         }
 
         // compute rNextTSP point values -
@@ -2242,6 +2447,12 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                     }
                 }
             }
+        }
+
+        // (not upstream) nor does what runs on far past the faces, or the stations crowded at
+        // either end, carry anything
+        if solver.cuts_ends_back() {
+            pnts = uncrowded(within_reach(solver, k, pnts));
         }
 
         // 4. Build array of knots
@@ -3656,6 +3867,34 @@ mod tests {
                 [1.0, 0.0, 1.0],
             ]),
         )
+    }
+
+    /// Of the stations within a half of a hundredth of an end one is kept, the furthest in: over
+    /// 0 to 10 those before 0.05 and after 9.95. A trace with none crowded keeps its ends, and one
+    /// that is all in the crowds is left as it is.
+    #[test]
+    fn stations_crowded_at_a_traces_ends_are_cut_to_the_one_furthest_in() {
+        let kept = |ts: &[f64]| {
+            let pnts = ts
+                .iter()
+                .map(|&t| {
+                    let mut p = TsectPnt::new();
+                    p.curve_parameter = t;
+                    p
+                })
+                .collect();
+            uncrowded(pnts)
+                .iter()
+                .map(|p| p.curve_parameter)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept(&[0.0, 1e-8, 4e-6, 0.04, 0.06, 5.0, 9.94, 9.96, 9.9999, 10.0]),
+            [0.04, 0.06, 5.0, 9.94, 9.96]
+        );
+        assert_eq!(kept(&[0.0, 5.0, 10.0]), [0.0, 5.0, 10.0]);
+        assert_eq!(kept(&[0.0, 0.01, 10.0]), [0.0, 0.01, 10.0]);
+        assert!(kept(&[]).is_empty());
     }
 
     /// A caller's solver built by `from_parts` has no surface generator: asking it for

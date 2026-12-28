@@ -95,6 +95,28 @@ fn extrude_to_a_cylinder_follows_it() {
     assert!((b["volume_mm3"].as_f64().unwrap_or(0.0) - want).abs() < want * 2e-3, "{} vs {want}", b["volume_mm3"]);
 }
 
+/// A post extruded up to a spline sheet that is lower than the post (#15508, #32917; Werner1303's
+/// test from #28034, credited): the sheet, one cubic Bézier with poles (−10, 10) (10, 25) (30, 0)
+/// (50, 20) extruded over z 5…15, is continued past its top edge, straight up as the extrusion
+/// runs, and the post (x 15…25, z 10…20, from y = −10) ends on it. Its x is linear in t
+/// (x = −10 + 60 t), so the volume is exact: 10 ∫ (y + 10) dx over x 15…25 = 166625/72 mm³.
+#[test]
+fn extrude_to_a_spline_sheet_shorter_than_the_profile_follows_it_continued() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[-10, 10], [10, 25], [30, 0], [50, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "start_offset": 5, "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 10], "p1": [25, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [20, 13.125, 10], "body_name": "Post"}));
+    let b = body(&mut s, "Post");
+    let want = 166625.0 / 72.0;
+    assert!(b["closed"].as_bool().unwrap_or(false), "{b}");
+    assert!((b["volume_mm3"].as_f64().unwrap_or(0.0) - want).abs() < want * 1e-9, "{} vs {want}", b["volume_mm3"]);
+}
+
 /// A round post extruded up to a sphere (r 15 at z 40): it stops on the sphere's underside.
 #[test]
 fn extrude_to_a_sphere_follows_it() {
@@ -463,8 +485,8 @@ fn revolve_to_a_plane_does_not_depend_on_where_its_origin_sits_in_it() {
     }
 }
 
-/// A plane a few tens of micrometres from the profile builds its sliver; nearer than the kernel
-/// resolves, the refusal says the plane is too close, not "out of reach".
+/// A plane a few tens of micrometres from the profile builds its sliver. Finer feature
+/// resolution can also build nearer slivers; any refusal there must say "too close".
 #[test]
 fn revolve_to_a_plane_a_few_micrometres_away_builds_or_says_too_close() {
     for offset in [1e-5_f64, 2e-5, 5e-5, 1e-3] {
@@ -472,7 +494,7 @@ fn revolve_to_a_plane_a_few_micrometres_away_builds_or_says_too_close() {
         run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": offset, "name": "P"}));
         revolve_stop_profile(&mut s);
         let reply = s.execute("solid.revolve", &revolve_stop_params(json!("P")));
-        if offset >= 5e-5 {
+        if reply.is_ok() || offset >= 5e-5 {
             reply.expect("a reachable plane builds");
             let volume = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
             let want = revolve_to_offset_plane_volume(offset, 5.0, 8.0);
@@ -774,6 +796,49 @@ fn hostile_revolve_stops_are_refused() {
         assert!(matches!(&error, EngineError::BadParams { cmd, msg } if cmd == "solid.revolve" && msg.starts_with(text)), "{to}: {error:?}");
         assert_eq!(s.doc.to_json(), loaded, "{to} changed the design: {error}");
         assert_eq!(loaded, before, "{to}: reloaded design drifted");
+    }
+}
+
+/// A surface revolve's angle that is no number or expression is refused naming it, as Revolve's is,
+/// not read as left out, which built a full turn. A curved face picked for a revolve (or a sweep)
+/// says it cannot be revolved (or swept), not that it cannot be extruded.
+#[test]
+fn a_surface_revolve_refuses_an_angle_it_cannot_read_and_a_curved_face_names_the_command() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 10]], "ids": ["c1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for (key, value, want) in [
+        ("angle", json!(true), "`angle` must be a number or an expression"),
+        ("angle", json!([1]), "`angle` must be a number or an expression"),
+        ("angle", json!(1e12), "`angle` must be a number between -1e9 and 1e9"),
+        ("angle2", json!(true), "`angle2` must be a number or an expression"),
+    ] {
+        let mut p = json!({"sketch": "P", "curves": ["c1"], "axis": "y"});
+        p[key] = value.clone();
+        let e = s.execute("surface.revolve", &p).unwrap_err().to_string();
+        assert!(e.contains(want), "{key} {value}: {e}");
+    }
+    assert_eq!(s.doc.features.len(), features, "a refused surface revolve left a feature");
+    // An angle left out or null is a full turn, as before: 2 pi 30 10 of wall.
+    run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["c1"], "axis": "y", "angle": null, "angle2": null}));
+    let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap_or(0.0);
+    assert!((area - 2.0 * PI * 30.0 * 10.0).abs() < 1e-6, "{area}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 20, "body_name": "Cyl"}));
+    for (command, extra, want) in [
+        ("solid.revolve", json!({"axis": {"origin": [30, 0, 0], "dir": [0, 1, 0]}}), "only planar faces can be revolved"),
+        ("solid.sweep", json!({"path": ["p"]}), "only planar faces can be swept"),
+        ("solid.extrude", json!({"distance": 5}), "only planar faces can be extruded"),
+    ] {
+        let mut p = json!({"face": [10, 0, 10]});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains(want), "{command}: {e}");
     }
 }
 
@@ -3776,4 +3841,43 @@ fn a_pattern_copies_a_new_one_body_feature_as_one_body_each() {
         check(&s);
         check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
     }
+}
+
+/// #34092: a barrel turned from an arc of radius 50 through (20, 0), its centre 30 past the axis,
+/// whose side is now read as the lemon of a torus (ring radius -30, tube radius 50), and a block
+/// beyond it, 40 to 50 along X. A Ø6 post extruded along X From Object on the barrel's widest
+/// point, (20, 0, 0), To Next starts at the level the side meets the profile's middle, x = 20, as
+/// it did when the side had no analytic surface, and runs on to the block: 20 long, π·3²·20 =
+/// 565.487 mm³, what main builds. It is not refused as a From Object on a curved face.
+#[test]
+fn extrude_to_next_from_a_turned_barrels_side_starts_at_its_level() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    run(&mut s, "solid.box", json!({"corner": [40, -10, -10], "length": 10, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Pin"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Pin", "from": [20, 0, 0], "to_next": true, "operation": "new", "body_name": "Post"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let post = body(&mut s, "Post");
+    let volume = post["volume_mm3"].as_f64().unwrap();
+    let want = PI * 9.0 * 20.0;
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume}, want {want}: {post}");
+    let (lo, hi) = (post["bbox"]["min"][0].as_f64().unwrap(), post["bbox"]["max"][0].as_f64().unwrap());
+    assert!((lo - 20.0).abs() < 1e-3 && (hi - 40.0).abs() < 1e-3, "{lo}..{hi}: {post}");
+    // A distance extrude From Object there starts at the same level, as on main, with no warning
+    // that a curved face's start was kept at its level: the side was not analytic then.
+    run(&mut s, "solid.extrude", json!({"sketch": "Pin", "from": [20, 0, 0], "distance": 5, "operation": "new", "body_name": "Stub"}));
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(!warning.contains("From Object starts"), "{warning}");
+    let stub = body(&mut s, "Stub");
+    let (volume, want) = (stub["volume_mm3"].as_f64().unwrap(), PI * 9.0 * 5.0);
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume}, want {want}: {stub}");
+    let (lo, hi) = (stub["bbox"]["min"][0].as_f64().unwrap(), stub["bbox"]["max"][0].as_f64().unwrap());
+    assert!((lo - 20.0).abs() < 1e-3 && (hi - 25.0).abs() < 1e-3, "{lo}..{hi}: {stub}");
 }

@@ -746,6 +746,52 @@ fn extrude_to_next_follows_the_body_it_ends_on() {
     }
 }
 
+/// Extrude To Next stops on a vase, a spline revolved about its axis. Its wall is the quadratic
+/// with control points (10, 0), (14, 10) and (10, 20): at height `z = 20 t` its radius is
+/// `r = 10 + 8 t (1 - t)`, so the vase holds `20 pi (100 + 80/3 + 32/15)`. A circle of radius 4 at
+/// height 10 runs from x = -20 to the wall at `x = -sqrt(r^2 - y^2)`: `20 - sqrt(r^2 - y^2)`
+/// integrated over the circle is 414.682135.
+#[test]
+fn extrude_to_next_stops_on_a_revolved_spline() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"VaseProfile"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,20],[0,0],[10,0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points":[[10,0],[14,10],[10,20]],"degree":2}));
+    run(&mut s, "sketch.line", json!({"points":[[10,20],[0,20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"VaseProfile","axis":"y","angle":"360 deg","operation":"new","body_name":"Vase"}));
+    let vase = 20.0 * PI * (100.0 + 80.0 / 3.0 + 32.0 / 15.0);
+    assert!((volume_of(&s, "Vase") - vase).abs() < 1e-6 * vase, "{} vs {vase}", volume_of(&s, "Vase"));
+
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[-20,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"SideSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,10],"radius":4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"SideSketch","to_next":true,"direction":"positive","operation":"new","body_name":"Boss"}));
+    let boss = 414.682_134_6;
+    assert!((volume_of(&s, "Boss") - boss).abs() < 1e-6 * boss, "{} vs {boss}", volume_of(&s, "Boss"));
+}
+
+/// A narrow rectangle over the top of a ball runs down onto it (#40855): the ball lies under all of
+/// it, so the extrude holds the distance from the sketch to the ball over the rectangle, 6.551 +
+/// 15.093 - sqrt(15.093^2 - x^2 - y^2) integrated over it, 229.694696.
+#[test]
+fn extrude_to_next_stops_on_a_ball_under_the_whole_profile() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center":[0,0,-15.093],"radius":15.093,"operation":"new","body_name":"Ball"}));
+    let (from, to) = ([-3.427_f64, 0.286], [8.757, 3.228]);
+    let along = [to[0] - from[0], to[1] - from[1]];
+    let half = 1.24 / (along[0] * along[0] + along[1] * along[1]).sqrt();
+    let corner = |p: [f64; 2], side: f64| [p[0] - side * half * along[1], p[1] + side * half * along[0]];
+    let corners = [corner(from, -1.0), corner(to, -1.0), corner(to, 1.0), corner(from, 1.0), corner(from, -1.0)];
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,6.551],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Rib"}));
+    run(&mut s, "sketch.line", json!({"points":corners}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Rib","to_next":true,"direction":"negative","operation":"new","body_name":"Wall"}));
+    let wall = 229.694_696_5;
+    assert!((volume_of(&s, "Wall") - wall).abs() < 1e-6 * wall, "{} against {wall}", volume_of(&s, "Wall"));
+}
+
 /// A boss from the top of the body its sketch lies on runs up to the first lid over it: the body
 /// it starts on, one behind the sketch and a lid beyond the first stop nothing. Base 20 x 20 x 10
 /// (4000), the boss 4 x 4 from z = 10 to the near lid's underside at z = 30: 4 x 4 x 20 = 320.
@@ -798,6 +844,45 @@ fn extrude_to_next_ends_each_region_on_its_own_cone() {
     assert_eq!(st.bodies.len(), 1);
     let want = (3500.0 + 608.0 / 3.0 + 8116.0 / 3.0) * PI;
     assert!((volume_of(&s, "Steps") - want).abs() < 1e-6 * want, "{} {want}", volume_of(&s, "Steps"));
+}
+
+/// A horizontal boss extruded To Next stops on a ring-torus fillet blend perpendicular to the
+/// torus axis, including at an exact 90-degree tangent crest on a shelled wall, while a boss
+/// shifted above the crest is refused.
+#[test]
+fn extrude_to_next_stops_on_a_filleted_wall_at_a_tangent_crest() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    // Vertical cylinder R = 20, H = 20 with its top edge rounded at R = 6 (ring torus major 14,
+    // minor 6, centred at z = 14): volume = 6920 pi + 252 pi^2.
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Base","distance":20,"operation":"new","body_name":"Drum"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[20,0,20]],"radius":6}));
+    let drum_vol = 6920.0 * PI + 252.0 * PI * PI;
+    assert!((volume_of(&s, "Drum") - drum_vol).abs() < 1e-4 * drum_vol, "{}", volume_of(&s, "Drum"));
+    // Shell from the bottom face (3 mm wall) so To Next must stop on the outer wall + R6 torus
+    // fillet without entering the hollow interior.
+    run(&mut s, "solid.shell", json!({"faces":[[0,0,0]],"thickness":3,"target":"Drum"}));
+    let shelled_vol = volume_of(&s, "Drum");
+    // Shifted up by 2 mm (top at z = 22 > 20), the boss runs past the crest and is refused as
+    // missing the target body. Tested before joining `Boss` so `HighBoss` starts in free space.
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[-30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"HighBoss"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,16],"radius":6}));
+    run(&mut s, "sketch.finish", json!({}));
+    let err = s.execute("solid.extrude", &json!({"sketch":"HighBoss","to_next":true,"operation":"join","targets":["Drum"]})).unwrap_err().to_string();
+    assert!(err.contains("meets no body"), "{err}");
+    // Boss of radius 6 centred at (y = 0, z = 14), extruded +X from x = -30 To Next: grazes the
+    // torus crest at (-14, 0, 20) where the outward normal is +Z (exact 90 degrees to +X).
+    // Added volume = integral over y^2 + (z - 14)^2 <= 36 of 30 - sqrt(r(z)^2 - y^2) = 1208.407224.
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[-30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"Boss"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,14],"radius":6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Boss","to_next":true,"operation":"join","targets":["Drum"]}));
+    let added = volume_of(&s, "Drum") - shelled_vol;
+    assert!((added - 1_208.407_224_228).abs() < 1e-4 * 1_208.407_224_228, "{added}");
+    assert_eq!(s.model.state().bodies.len(), 1);
 }
 
 /// Refs #6750: replay the reported command workflow with hand-checkable dimensions.

@@ -1,6 +1,7 @@
 //! Select Other: press and hold, the viewport menu's entry, click cycling and dialog inputs; and
 //! which of overlapping sketch curves a click picks.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
@@ -705,7 +706,7 @@ fn a_drag_under_a_lit_navigation_mode_moves_the_view_and_opens_nothing() {
 #[test]
 fn a_preset_chord_held_still_does_not_open_the_list() {
     let (mut h, at) = two_lines();
-    h.app.preferences.nav = "maya".into();
+    h.app.preferences.navigation.nav = "maya".into();
     let (x, y) = (at[0].as_f64().unwrap_or_default(), at[1].as_f64().unwrap_or_default());
     h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x, "y1": y, "steps": 1, "hold": 40, "alt": true}));
     h.settle();
@@ -779,6 +780,98 @@ fn a_small_body_on_a_large_one_is_not_picked_through() {
         };
         assert!(point.x > 0.9, "at {distance} mm away the pick is behind the near face: {first:?}");
     }
+}
+
+/// What a click and `view.pick` take at the pixel of a world point.
+fn picked_at(h: &mut Harness, world: [f64; 3]) -> (Option<crate::viewport::Hit>, serde_json::Value) {
+    let at = h.at(&json!({ "world": world })).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let first = crate::viewport::pick(&h.app, &proj, egui::pos2(at[0] as f32, at[1] as f32)).into_iter().next();
+    let told = h.call("ui.pick", json!({"pixels": [[at[0], at[1]]], "frame": "window"}));
+    assert_eq!(told["ok"], true, "{told}");
+    (first, told["result"]["hits"][0].clone())
+}
+
+/// A long stud behind a thin panel (#37946). The slack is a share of the stud's length, 66 mm
+/// here, and the panel is 28.5 mm thick: the stud's edges and corners were picked through it.
+#[test]
+fn a_long_body_is_not_picked_through_a_thin_flat_panel() {
+    for fov in [0.0, 0.6] {
+        let mut h = Harness::new();
+        h.app.set_origin_shown(false);
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":28.5,"width":1200,"height":5600,"body_name":"Panel"})).unwrap();
+        h.app.run("solid.box", json!({"corner":[-145,600,45],"length":145,"width":45,"height":5510,"body_name":"Long stud"})).unwrap();
+        h.app.run("solid.box", json!({"corner":[-145,300,45],"length":145,"width":45,"height":1000,"body_name":"Short stud"})).unwrap();
+        h.app.cam.fov = fov;
+        h.app.cam.yaw = -std::f64::consts::FRAC_PI_2;
+        h.app.cam.pitch = 0.0;
+        h.app.cam.target = Vec3::new(0.0, 600.0, 2800.0);
+        h.app.cam.distance = 9000.0;
+        h.settle();
+        // The long stud's edge halfway up, its corner, and the short stud's edge.
+        for world in [[0.0, 600.0, 2800.0], [0.0, 600.0, 45.0], [0.0, 300.0, 600.0]] {
+            let (first, told) = picked_at(&mut h, world);
+            let near_edge = world[2] == 45.0;
+            match first {
+                Some(crate::viewport::Hit::Face { body, point, .. }) => assert!(body == "Panel" && (point.x - 28.5).abs() < 1e-6, "{body} {point:?}"),
+                // The corner is close to the panel's own bottom edge on screen.
+                Some(crate::viewport::Hit::Edge { body, .. }) if near_edge => assert_eq!(body, "Panel"),
+                other => panic!("fov {fov}, {world:?}: {other:?}"),
+            }
+            assert_eq!(told["body"], "Panel", "{told}");
+            for part in ["edge", "vertex"] {
+                // Only the panel's own front edge may be named, never one behind it.
+                let x = told[part]["point"][0].as_f64();
+                assert!(x.is_none_or(|x| (x - 28.5).abs() < 1e-6), "fov {fov}, {world:?}: {told}");
+            }
+        }
+    }
+}
+
+/// An edge of the face under the pointer is picked from inside the face, also where the face is
+/// seen so steeply that its far edge lies deeper than the point under the pointer.
+#[test]
+fn the_far_edge_of_a_steeply_seen_face_is_picked_from_inside_the_face() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"corner":[-50,-50,-10],"length":100,"width":100,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.cam.fov = 0.0;
+    h.app.cam.yaw = -std::f64::consts::FRAC_PI_2;
+    h.app.cam.target = Vec3::new(-50.0, 0.0, 0.0);
+    h.app.cam.distance = 60.0;
+    for pitch in [0.3, 0.6, 1.2] {
+        h.app.cam.pitch = pitch;
+        h.settle();
+        let at = h.at(&json!({"world": [-50, 0, 0]})).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        // Three points below the edge on screen: on the top face, in front of the edge.
+        let hits = crate::viewport::pick(&h.app, &proj, egui::pos2(at[0] as f32, at[1] as f32 + 3.0));
+        assert!(
+            matches!(hits.first(), Some(crate::viewport::Hit::Edge { mid, .. }) if (mid.x + 50.0).abs() < 1e-6 && mid.z.abs() < 1e-6),
+            "pitch {pitch}: {:?}",
+            hits.first()
+        );
+    }
+}
+
+/// The cut face of a section hides what is behind it as a flat face does.
+#[test]
+fn a_long_body_is_not_picked_through_a_thin_cut_part() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"corner":[0,0,0],"length":60,"width":1200,"height":5600,"body_name":"Panel"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[-145,600,45],"length":145,"width":45,"height":5510,"body_name":"Long stud"})).unwrap();
+    h.call("engine.execute", json!({"command": "inspect.section", "params": {"plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}}}));
+    h.app.cam.fov = 0.0;
+    h.app.cam.yaw = -std::f64::consts::FRAC_PI_2;
+    h.app.cam.pitch = 0.0;
+    h.app.cam.target = Vec3::new(0.0, 600.0, 2800.0);
+    h.app.cam.distance = 9000.0;
+    h.settle();
+    let (first, told) = picked_at(&mut h, [0.0, 600.0, 2800.0]);
+    assert!(!matches!(&first, Some(crate::viewport::Hit::Edge { .. } | crate::viewport::Hit::Vertex { .. })), "{first:?}");
+    assert_eq!(told["section_cap"], true, "{told}");
+    assert!(told["edge"].is_null() && told["vertex"].is_null(), "{told}");
 }
 
 #[test]
@@ -1514,6 +1607,38 @@ fn a_face_beside_the_pointer_is_not_listed() {
 }
 
 #[test]
+fn grouped_section_rows_keep_rim_numbers_and_point_coordinates() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    for (name, z) in [("Lower", 0), ("Upper", 15)] {
+        h.app.run("component.create", json!({"name":name})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":10,"height":10,"base":[0,0,z]})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.start("inspect.section");
+    h.frames(3);
+    h.step(&json!({"hold":{"world":[6,-7.95,25]}})).unwrap();
+    let popup = h.app.viewport.select_other.popup.as_ref().unwrap();
+    let (display, grouped) = super::build_display_rows(&popup.rows, None, &popup.collapsed);
+    assert!(grouped);
+    let mut labels = Vec::new();
+    for row in display {
+        let super::DisplayRow::Item { row_idx, label, .. } = row else { continue };
+        match popup.rows[row_idx].sel {
+            Sel::Edge { index, .. } => assert_eq!(label, format!("Axis · Edge {}", index + 1)),
+            Sel::Vertex { point, .. } => assert!(label.ends_with(&crate::snap_wake::label(point)), "{label}"),
+            _ => continue,
+        }
+        labels.push(label);
+    }
+    for kind in ["Axis", "Center", "Point on edge"] {
+        assert!(labels.iter().any(|label| label.starts_with(kind)), "{labels:?}");
+    }
+}
+
+#[test]
 fn multi_component_assembly_nests_by_occurrence_tree_and_filters_cleanly() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
@@ -2173,4 +2298,108 @@ fn lost_frame_chip_events_cannot_reserve_or_apply_a_filter() {
             assert!(crate::selection_mode::picks(&h.app).whole(), "the next contact can choose a filter");
         }
     }
+}
+
+/// A pen hold driven through the platform's pen events, as the web app sends them: pressed at
+/// `from`, held still past the hold, moved to `to` and lifted there. Returns whether a selection
+/// box showed and whether the pen wheel was open before the lift.
+fn pen_hold_then_move(h: &mut Harness, from: egui::Pos2, to: egui::Pos2) -> (bool, bool) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let pen = |phase, pos, buttons| {
+        let mut frame = PointerFrame::default();
+        frame.push(PointerEvent { buttons, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, phase, pos, 0.0) });
+        frame
+    };
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with_input(vec![egui::Event::PointerMoved(from), button(from, true)], pen(Phase::Down, from, 1));
+    for _ in 0..45 {
+        h.frame_with_input(vec![], PointerFrame::default());
+    }
+    let (mut boxed, mut wheel) = (false, false);
+    for k in 1..=8 {
+        let at = from + (to - from) * (k as f32 / 8.0);
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen(Phase::Move, at, 1));
+        boxed |= h.app.viewport.boxsel.is_some();
+        wheel |= crate::pen_wheel::is_open(&h.app);
+    }
+    h.frame_with_input(vec![button(to, false), egui::Event::PointerGone], pen(Phase::Up, to, 0));
+    h.frames(2);
+    (boxed, wheel)
+}
+
+/// With a job for the pen's Hold, a tip held still and moved on does the job (here Right-click,
+/// which opens the pen wheel where the tip was held) instead of drawing a selection box.
+#[test]
+fn a_pen_hold_job_takes_a_held_then_moved_tip_instead_of_the_box() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let (from, _) = around_both_lines(&mut h);
+    // Short of a wedge, so the wheel stays open for a tap after the lift.
+    let to = from + egui::vec2(20.0, 0.0);
+    let (boxed, wheel) = pen_hold_then_move(&mut h, from, to);
+    assert!(!boxed, "no selection box");
+    assert!(wheel, "the pen wheel opened while the tip was down");
+    assert!(crate::pen_wheel::is_open(&h.app), "let go near the centre, the wheel waits for a tap");
+    assert_eq!(h.app.viewport.context_menu, Some(from), "it opened where the tip was held");
+    assert!(!crate::select_other::is_open(&h.app));
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+}
+
+/// The Hold job leaves a tip held still and lifted still alone: that is Select Other's.
+#[test]
+fn a_pen_hold_job_keeps_hold_still_and_lift_as_select_other() {
+    let (mut h, at_a, _) = two_lines_apart();
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let at = pos(&at_a);
+    let (boxed, wheel) = pen_hold_then_move(&mut h, at, at);
+    assert!(!boxed && !wheel);
+    assert!(crate::select_other::is_open(&h.app), "the still lift opened Select Other");
+}
+
+/// Without a Hold job the tip held still and moved on still draws its selection box.
+#[test]
+fn without_a_pen_hold_job_a_held_then_moved_tip_box_selects() {
+    let (mut h, _, _) = two_lines_apart();
+    let (from, to) = around_both_lines(&mut h);
+    let (boxed, wheel) = pen_hold_then_move(&mut h, from, to);
+    assert!(boxed && !wheel);
+    assert_eq!(sorted(curves(&h)), ["l1", "l2"]);
+}
+
+/// With the pen wheel off, the Hold's Right-click still opens the view's menu, though the tip has
+/// moved on since the press.
+#[test]
+fn a_pen_hold_right_click_opens_the_menu_with_the_pen_wheel_off() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.pen_wheel = false;
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let (from, _) = around_both_lines(&mut h);
+    let (boxed, wheel) = pen_hold_then_move(&mut h, from, from + egui::vec2(60.0, 0.0));
+    assert!(!boxed && !wheel);
+    assert!(h.app.viewport.context_menu.is_some(), "the menu opened under the tip");
+    assert!(!h.ctx.input(|i| i.pointer.secondary_down()));
+}
+
+/// A tip that moves on and lifts in the same frame never hands the hold over: the right button is
+/// not left down with no lift to come.
+#[test]
+fn a_pen_hold_that_moves_and_lifts_in_one_frame_leaves_no_button_down() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let (from, to) = around_both_lines(&mut h);
+    let mut down = PointerFrame::default();
+    down.push(PointerEvent { buttons: 1, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Down, from, 0.0) });
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with_input(vec![egui::Event::PointerMoved(from), button(from, true)], down);
+    for _ in 0..45 {
+        h.frame_with_input(vec![], PointerFrame::default());
+    }
+    let mut lift = PointerFrame::default();
+    lift.push(PointerEvent { buttons: 1, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Move, to, 0.0) });
+    lift.push(PointerEvent { buttons: 0, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Up, to, 0.0) });
+    h.frame_with_input(vec![egui::Event::PointerMoved(to), button(to, false), egui::Event::PointerGone], lift);
+    h.frames(3);
+    assert!(!h.ctx.input(|i| i.pointer.secondary_down()), "no right button left down");
+    assert!(!crate::pen_wheel::is_open(&h.app));
 }

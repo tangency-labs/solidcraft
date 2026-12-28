@@ -231,7 +231,7 @@ fn a_pick_saved_span_by_span_keeps_its_exact_meaning() {
     if let Some(f) = s.doc_mut().feature_mut(id)
         && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
     {
-        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new() };
+        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new(), holes: Vec::new() };
     }
     s.refresh();
     assert_eq!(last_error(&s), None, "as saved, the spans still name the region");
@@ -268,7 +268,7 @@ fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
         if let Some(f) = s.doc_mut().feature_mut(id)
             && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
         {
-            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
         }
         s.refresh();
     };
@@ -532,6 +532,62 @@ fn a_profiles_list_can_mix_curve_and_point_picks() {
     assert!((volumes(&t).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&t));
 }
 
+/// `profiles` as timeline.inspect shows it, copied without its `type` (`{"loops": [...], "sides":
+/// [...]}`), goes back through timeline.edit as the stored form does; so do new loops of curve
+/// ids, or of curves with their sides, in that form. Anything else is still refused, naming the
+/// stored form.
+#[test]
+fn timeline_edit_takes_the_stored_curve_pick_without_its_type() {
+    let total = |s: &Session| volumes(s).iter().sum::<f64>();
+    let mut s = two_squares();
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}], "distance": 5, "name": "Pad"}));
+    let picked = extrude_kind(&s);
+    assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
+    let stored = run(&mut s, "timeline.inspect", json!({"feature": "Pad"}))["definition"]["profiles"].clone();
+    assert_eq!(stored["type"], "curves", "{stored}");
+    let mut copied = stored.clone();
+    copied.as_object_mut().unwrap().remove("type");
+
+    // The value read, sent back as it is: the same pick and the same body.
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"profiles": copied}}));
+    assert_eq!(extrude_kind(&s), picked);
+    assert_eq!(last_error(&s), None);
+    assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
+
+    // New loops in that form: both squares.
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"profiles": {"loops": [["a1", "a2", "a3", "a4"], ["b1", "b2", "b3", "b4"]]}}}));
+    assert!(matches!(extrude_kind(&s), ProfileSel::Curves { loops, .. } if loops.len() == 2), "{:?}", extrude_kind(&s));
+    assert!((total(&s) - 1000.0).abs() < 1e-3, "{:?}", volumes(&s));
+
+    // Loops of curves with their sides: the second square alone (drawn anticlockwise, so it lies
+    // left of each of its lines).
+    let sided: Vec<Value> = ["b1", "b2", "b3", "b4"].iter().map(|c| json!({"curve": c, "side": "left"})).collect();
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"profiles": {"loops": [sided]}}}));
+    assert!(matches!(extrude_kind(&s), ProfileSel::SidedCurves { .. }), "{:?}", extrude_kind(&s));
+    assert_eq!(last_error(&s), None);
+    assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
+
+    // The stored form with its `type` still passes.
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"profiles": stored}}));
+    assert_eq!(extrude_kind(&s), picked);
+    assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
+
+    // An object of another shape is refused as before, and the message gives the stored form.
+    for profiles in [
+        json!({"loops": [["a1", "a2", "a3", "a4"]], "curves": ["a1"]}),
+        json!({"loops": ["a1", "a2"]}),
+        json!({}),
+        json!({"loops": [[{}]]}),
+        json!({"loops": [[{"curve": "a1"}]]}),
+        json!({"loops": [["a1", "a2", "a3", "a4"]], "sides": 5}),
+    ] {
+        let e = s.execute("timeline.edit", &json!({"feature": "Pad", "set": {"profiles": profiles}})).unwrap_err().to_string();
+        assert!(e.contains(r#"curve-id picks such as `[{"curves": ["c1"]}]`"#), "{profiles}: {e}");
+        assert!(e.contains(r#"`{"type": "curves", "loops": [["c1"]]}`"#), "{profiles}: {e}");
+    }
+    assert_eq!(extrude_kind(&s), picked);
+}
+
 /// An index may sit beside a point pick too; the points of the list can come first.
 #[test]
 fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
@@ -541,7 +597,7 @@ fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
     let mut s = two_squares();
     let first = solidcraft_doc::profile_selection_indices(
         s.model.state().sketch(s.doc.features.last().map(|f| f.id).unwrap_or(0)).unwrap(),
-        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new() },
+        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new(), holes: Vec::new() },
     )
     .unwrap()[0];
     run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [first, {"point": [25, 5]}], "distance": 5}));
@@ -654,7 +710,8 @@ const TWIN_PICKS: [[f64; 2]; 4] = [[-1.26, 19.7], [1.26, 19.7], [-0.5, 16.5], [0
 
 /// Mirror twins picked by a mixed list (an index beside points) are still the regions under
 /// those picks after a parameter change renumbers the regions: the points are kept as a list of
-/// points keeps them (#22390), not turned into region numbers that name other regions.
+/// points keeps them (#22390, by the sides of their curves since #35324), not turned into region
+/// numbers that name other regions.
 #[test]
 fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
     let mixed = |r: &str| {
@@ -681,8 +738,9 @@ fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
     assert_eq!(last_error(&s), None);
     let ProfileSel::Mixed { picks } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
     assert_eq!(picks.len(), 5);
-    // Each point is kept as it is alone in a list; the ellipse's region is saved by its boundary.
-    assert!(matches!(&picks[1..4], [ProfileSel::Points { .. }, ProfileSel::Points { .. }, ProfileSel::Points { .. }]), "{picks:?}");
+    // Each point is kept as it is alone in a list, by the sides of the curves its twin region lies
+    // on (#35324); the ellipse's region is saved by its boundary.
+    assert!(matches!(&picks[1..4], [ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }]), "{picks:?}");
     assert!(matches!(&picks[4], ProfileSel::WholeBoundaries { .. }), "{picks:?}");
     assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved picks reopen");
     assert!((total(&s) - total(&by_points("3.04 mm", &TWIN_PICKS))).abs() < 1e-3);

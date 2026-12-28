@@ -22,7 +22,8 @@
 //! Not upstream (tangency-labs/solidcore#3676): a capped skin's walls that lie on one line
 //! (between two sections' segments on that line) are deleted before the stitch, which glues the
 //! caps' edges there (`drop_walls_on_a_line`); [`points_on_a_line`], its test, is public for
-//! the sheet loft's check of a strip with no area.
+//! the sheet loft's check of a strip with no area. A skin without caps never makes such a wall
+//! (tangency-labs/solidcraft#32998).
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
@@ -210,8 +211,9 @@ impl PrimitiveCreation {
     /// # Errors
     ///
     /// Those of [`PrimitiveCreation::create_skin_primitive`]; for a [`SkinEnd::Square`] end,
-    /// `InvalidInput` for profiles that are not closed planar loops and for an end with no
-    /// side to leave to ([`crate::sweep::skin_ends::end_tangents_of`]). `starts` says where each
+    /// `InvalidInput` for an end section or its neighbour that does not span a unique plane
+    /// (non-planar curves or straight lines) and for an end with no side to leave to
+    /// ([`crate::sweep::skin_ends::end_tangents_of`]). `starts` says where each
     /// closed profile starts ([`SkinStarts`]; with `starts.matched` each is kept as given,
     /// [`PrimitiveCreation::create_skin_from_faces_traced`]).
     #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace
@@ -521,6 +523,8 @@ fn skin_with_scratch(
         degree,
         ends,
         starts,
+        // (the caps are built on the end curves of every wall, one on a line included)
+        !cap_ends,
         side_faces,
         trace.as_deref_mut(),
     )?;
@@ -692,7 +696,7 @@ fn drop_walls_on_a_line(
 /// Whether every control point of a B-spline surface with positive weights lies within `d` of the
 /// line through its first point and the point farthest from it (of a net within `d` of one point,
 /// that point), each distance with its rounding ([`ROUNDING`]) added. Any other surface: no.
-fn net_on_a_line(surface: &Surface, d: f64) -> bool {
+pub(crate) fn net_on_a_line(surface: &Surface, d: f64) -> bool {
     let SurfaceKind::BSpline(spline) = surface.kind() else {
         return false;
     };

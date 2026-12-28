@@ -235,7 +235,8 @@ corner of the base (the base runs on past it, like the leg of an L), the rest of
 stays, and the rule's **bend relief** (`relief_width` and `relief_depth`; Relief Width and
 Relief Depth in Sheet Metal Rules) is cut into it beside the bend's end: a slot the relief
 width wide, from the relief depth before the bend line to the relief width past the flange's
-far edge in the flat pattern. The bend and the flange are then free of the base, folded and
+far edge in the flat pattern. Where the corner isn't square the flange's side leans, and the
+slot follows it. The bend and the flange are then free of the base, folded and
 flat. Where the base runs on past the bend's end by less than the relief width, no slot is
 cut: the base is cut back to the bend's tangent line there instead, so that none of it lies
 against the bend's end. A relief that can't be
@@ -262,6 +263,10 @@ zero or more.
 {"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
  "start_extension":"4 mm","end_extension":"4 mm"}}
 ```
+
+A flange, a path flange or a hem can be long or steep enough to come down through another wall
+of the sheet once it is folded. It is built as asked, and the feature's warning says where the
+two meet: make it shorter, turn it away, or cut the wall back there.
 
 Where a cut-out has taken part of an edge away (a corner cut off the plate, a notch in the
 middle of an edge), an edge flange picked on that edge runs along the stretch the cut-outs
@@ -361,11 +366,12 @@ thing). Consecutive segments that match in angle, height and side make one bend;
 a bend each, with its own setback, leg and side, so the base's outline steps where their angles
 differ and the flange's far edge steps where their heights differ. A segment's `flip` replaces the
 feature's `flip` outright: `false` is the default direction and `true` the other one, whatever the
-feature's `flip` is, so it is not a turn relative to the feature. No bend relief is cut where two
-segments meet, and
+feature's `flip` is, so it is not a turn relative to the feature. No relief is cut where two segments meet unless the segment before
+the junction asks for one (`relief`, below), and
 where the two stretches bend to opposite sides the blank is cut along their junction, from the inner
 bend line out to the nearer stretch's far edge, in the flat pattern and the DXF: a blank still joined
-there cannot fold one stretch up and the next down, while same-side stretches stay one piece.
+there cannot fold one stretch up and the next down, while same-side stretches stay one piece unless
+that segment asks for a `tear`, which is the junction's own cut.
 Stretches at different angles have different setbacks, so their bend lines are offset: the cut starts
 at the inner of the two, so it covers the strip between the bend lines, over which the folded part
 separates. Its outer end is the nearer far edge: past that only the longer stretch's material
@@ -395,7 +401,38 @@ edge the design already split), removing a stretch keeps the edge whole (the gap
 the stretches beside it, never from the removed row, so a boundary the user did not touch does not
 move, or the whole edge when it was the only one), and editing a feature keeps every
 edge's fractions, angle, height and side, an explicit `flip: false` included. The dialog refuses
-`then` on a split edge by name, rather than dropping the chain.
+`then` on a split edge by name, rather than dropping the chain. Each segment row also has a
+**Relief** choice (`None`, `Notch`, `Straight`, `Rectangular`, `Obround`, `Tear`) with its own
+**Relief width** and **Relief depth**, which the build cuts at the junction after that stretch;
+**Split Edge** moves a relief to the last part, and removing a row moves its relief to the row that
+takes its end, a row asking for none included, so no stale relief is left behind; the last stretch,
+which has no junction after it, keeps none.
+
+A segment's `relief` asks for a bend relief at the junction after it,
+`{"shape":"straight","width":"3 mm","depth":"1 mm"}`, where `width` and `depth` are lengths and take
+the rule's `relief_width` and `relief_depth` (`Thickness` and `Thickness × 0.5`) when left out. The
+shape is `straight`, `rectangular`, `obround`, `tear` or `notch`; `round` is refused, because a
+round hole closes on itself and leaves material joining the two stretches out to the far edge, so
+the part still cannot fold (use `obround` with a depth of half its width). The relief belongs to
+the segment whose `to` is the junction, so the last segment of an edge takes none, and a junction
+the merge closes takes none either. The build cuts the notch out of the parent panel (the base,
+or, when the stretches sit on a flange's edge, that flange's panel) and of both stretches' panels:
+`width` across the junction, centred on it, from `depth` before the deeper of the two bend lines out
+to the nearer far edge. The two stretches are then parted there and joined only through the parent
+panel, `depth` back from the bend line, so each bend forms with a free end at the notch's side. A
+depth that would run past the parent panel into its bend zone refuses, because the notch could not
+be cut that deep.
+Half of the width comes out of each stretch's own length, so it must fit the narrower one.
+`straight` and `rectangular` cut the same footprint, a rectangle in the junction's frame; `obround`
+closes the notch's inner end with a half round of half its width (so its depth must be at least
+half its width, and the rule's defaults give exactly a half round on the inner bend line); `tear`
+cuts nothing and is the junction's own zero-width cut, started `depth` deeper into the parent panel
+and cut whatever the two stretches' sides are; `notch` is no relief, the default. A relief that cannot be cut refuses the feature, naming the
+segment (`edges[i].segments[j].relief ...`): nothing is clamped, because an unrelieved junction is
+the part FR-13 exists to remove. The flat pattern and the DXF carry the notch on `OUTLINE` (an
+`obround` as one `ARC`), the junction's zero-width cut is dropped where a notch parts it, and both
+bends of that junction come out shorter by half the notch width in the bend table; no layer,
+entity or bend-table column is added.
 
 ```json
 {"command":"sheet.flange","params":{"type":"edge","edges":[{"point":[100,0,2],"segments":[
@@ -544,20 +581,22 @@ modeled cylinder, and the sharp edges that are not picked are cut open. A modele
 bend or a roll as in Convert, its inside radius measured in the body's own thickness. Round walls
 that a STEP file writes in pieces (a hole as two half-cylinders) are one circle each. The sheet
 is still the rule's: the rule's thickness, taken into the material from the surface side, and
-the rule's bend radius, whatever the body's, and the feature's warning says where they differ.
+the rule's bend radius, whatever the body's (but see `keep_radii` below), and the feature's
+warning says where they differ.
 To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a rule of the
 body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
 without changing the design.
 
-A rule has one bend radius, so Recognize cannot keep bends of different radii. Take a part 1.5 mm
-thick with three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of
-R1.5 (of two radii that as many bends have, the smaller), all four bends of the sheet and of its
-flat pattern are R1.5, and the warning says where the body differs. `sheet.recognize` has no
-option for a radius per bend. `sheet.measure_body` lists the radius of each modeled bend in
-`bend_radii_mm`, so a script can check for a mix before it relies on the flat pattern. It takes no
-`skip`, so the list can include bends on faces that `sheet.recognize` leaves out with `skip`, which
-`new_rule` does not count.
+A rule has one bend radius, so by default every bend takes it. Take a part 1.5 mm thick with
+three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of R1.5 (of two
+radii that as many bends have, the smaller), all four bends of the sheet and of its flat pattern
+are R1.5, and the warning says where the body differs. With `keep_radii` (Keep Modeled Radii in
+the dialog), each modeled bend keeps its own inside radius instead: the fourth bend stays R2.6 and
+unfolds by R2.6, with the rule's K-factor. A sharp edge picked as a bend has no radius to keep and
+takes the rule's. `sheet.measure_body` lists the radius of each modeled bend in `bend_radii_mm`,
+so a script can check for a mix. It takes no `skip`, so the list can include bends on faces that
+`sheet.recognize` leaves out with `skip`, which `new_rule` does not count.
 
 ```json
 {"command":"solid.box","params":{"length":100,"width":60,"height":30,"body_name":"Tray"}}
@@ -615,8 +654,9 @@ drawing is the same part, only its units are different; the bend table's CSV sta
 ```
 
 `"bend_lines"` (default `true`) and `"markings"` (default `true`) keep or leave out the bend
-centre lines and the letters' contours with the bend notes — for a cutter that would cut or etch
-them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
+centre lines and the letters' contours with the notes of bends and formed beads — for a cutter that
+would cut or etch them. The notes beside hardware holes don't follow `"markings"`: they are written
+only when `"hardware_notes": true` asks for them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
 or the Sheet Metal ribbon. The choices apply to that export only.
 
 | Layer | Colour | Line | Holds |
@@ -626,7 +666,7 @@ or the Sheet Metal ribbon. The choices apply to that export only.
 | `TEXT` | 2 yellow | continuous | the letters that text cut through the sheet, with their counters; only with `"text": "cut"`, the default |
 | `ETCH` | 6 magenta | continuous | letters as single contours, to be marked and not cut: `"text": "etch"`, and always text machined to a depth |
 | `BEND_UP`, `BEND_DOWN` | 1 red, 5 blue | `DASHED` | the bend centre lines, by direction |
-| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line, only with `"bend_notes": true` |
+| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line and formed bead, only with `"bend_notes": true` and not with `"markings": false` |
 | `POCKET_…` | 3 green | continuous | pockets, a layer for each depth (see below) |
 | `PERFORATION` | 3 green | continuous | the holes of a perforation field |
 | `HARDWARE` | 8 grey | continuous | the note beside each press-in hardware hole, `M3 nut` or `M4 stud 10 mm`, as high as `note_height`; only with `"hardware_notes": true`, and not with `"layers": "single"` |
