@@ -304,7 +304,7 @@ fn along<'a>(b: &Body, joints: impl Iterator<Item = &'a Joint>, wall: f64) -> cr
 }
 
 /// A point of a closed face that joins one of the faces `open` smoothly, where its wall in `made`
-/// runs out thin towards the opening: the wall's surface there turns into the opened face's own.
+/// runs out thin toward the opening: the wall's surface there turns into the opened face's own.
 ///
 /// # Errors
 /// The kernel's, asked about a face or a point.
@@ -322,7 +322,7 @@ pub(crate) fn thin_beside(b: &Body, made: &Body, open: &[usize], out: f64, inn: 
 
 /// What a Shell says of a wall that runs out thin at `p` ([`thin_beside`]).
 pub fn thin_wall_notice(p: Vec3) -> String {
-    format!("the wall beside the round at [{:.3}, {:.3}, {:.3}] runs out thin towards the opening; direction Inside keeps it whole", p.x, p.y, p.z)
+    format!("the wall beside the round at [{:.3}, {:.3}, {:.3}] runs out thin toward the opening; direction Inside keeps it whole", p.x, p.y, p.z)
 }
 
 /// The box round the faces `open` of `b` and where they are in `clear`, pushed out of the way: what

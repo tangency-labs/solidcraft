@@ -322,7 +322,7 @@ fn is_solid(s: &Session, points: &[[f64; 3]]) -> Vec<bool> {
 }
 
 /// #42230: the top of a block opened beside its rounded edge. The round keeps its wall, which was
-/// missing over more than half of it; where it still runs out thin towards the opening the Shell
+/// missing over more than half of it; where it still runs out thin toward the opening the Shell
 /// says so, and where it is whole it says nothing.
 #[test]
 fn a_round_beside_an_opened_face_keeps_its_wall_or_says_where_it_is_thin() {
@@ -338,7 +338,7 @@ fn a_round_beside_an_opened_face_keeps_its_wall_or_says_where_it_is_thin() {
             .collect();
         assert!(is_solid(&s, &wall).iter().all(|solid| *solid), "{direction}, radius {radius}");
         let said: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
-        assert_eq!(said.iter().any(|w| w.contains("runs out thin towards the opening")), thin, "{direction}, radius {radius}: {said:?}");
+        assert_eq!(said.iter().any(|w| w.contains("runs out thin toward the opening")), thin, "{direction}, radius {radius}: {said:?}");
     }
 }
 
