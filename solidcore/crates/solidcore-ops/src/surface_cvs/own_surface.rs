@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 
 use solidcore::eval::own_surface::{
-    own_surface, parameter_line as line_of, past_line, Held, LoopUse, NoLine,
+    own_surface, parameter_line as line_of, past_line, Held, LoopUse, NoLine, ParameterLine,
 };
 use solidcore::eval::Curve2 as KernelCurve2;
 use solidcore_convert::{curve2, record_curve2, record_surface, surface};
@@ -268,9 +268,25 @@ fn uses_of(body: &Brep, face: &Face) -> Result<Vec<Use>> {
 ///
 /// # Errors
 /// [`Error::Argument`] for a face the body has not, loops that name no edge of it or both ways at
-/// once; [`Error::Record`] for a net the kernel cannot read or cut; [`Error::Cancelled`] while the
-/// call's token is cancelled.
+/// once; [`Error::Record`] for a net the kernel cannot read or cut; [`Error::Cancelled`] when the
+/// call's token is cancelled, also while the line is made.
 pub fn parameter_line(
+    body: &Brep,
+    face: usize,
+    along: Direction,
+    value: f64,
+) -> Result<std::result::Result<LineOnFace, LineRefusal>> {
+    line_made_by(line_of, body, face, along, value)
+}
+
+/// What the kernel's [`line_of`] gives.
+type LineMade =
+    std::result::Result<std::result::Result<ParameterLine, NoLine>, solidcore::eval::pcurve::Error>;
+
+/// [`parameter_line`], the kernel's line made by `make`, which is [`line_of`]. A test hands over one
+/// that is cancelled on the way.
+fn line_made_by(
+    make: impl FnOnce(&solidcore::eval::Surface, &[LoopUse<'_>], Held, f64) -> LineMade,
     body: &Brep,
     face: usize,
     along: Direction,
@@ -285,24 +301,26 @@ pub fn parameter_line(
     let on = surface(&face.surface).map_err(|_| Error::Argument)?;
     // The split keeps what of the line lies in the face.
     let uses = uses_of(body, face)?;
-    Ok(
-        match line_of(&on, &loop_uses(&uses), held(along)?, value).map_err(unmade)? {
-            Ok(line) => Ok(LineOnFace {
-                curve: Curve::Nurbs {
-                    degree: line.degree,
-                    points: line.points,
-                    knots: line.knots,
-                },
-                uv: if turned {
-                    line.uv.map(|[u, v]| [v, u])
-                } else {
-                    line.uv
-                },
-            }),
-            Err(NoLine::NotSpline) => Err(LineRefusal::NotSpline),
-            Err(NoLine::Outside(ends)) => Err(LineRefusal::Outside(ends)),
-        },
-    )
+    let made = make(&on, &loop_uses(&uses), held(along)?, value);
+    // the kernel's line runs outside the session, which would ask this after it: no line, and no
+    // refusal, of a call that was stopped
+    not_cancelled()?;
+    Ok(match made.map_err(unmade)? {
+        Ok(line) => Ok(LineOnFace {
+            curve: Curve::Nurbs {
+                degree: line.degree,
+                points: line.points,
+                knots: line.knots,
+            },
+            uv: if turned {
+                line.uv.map(|[u, v]| [v, u])
+            } else {
+                line.uv
+            },
+        }),
+        Err(NoLine::NotSpline) => Err(LineRefusal::NotSpline),
+        Err(NoLine::Outside(ends)) => Err(LineRefusal::Outside(ends)),
+    })
 }
 
 /// Which of the faces `pieces` of `split`, the pieces a face was split into along `line`
@@ -324,4 +342,66 @@ pub fn past_parameter_line(
             Ok(past_line(&loop_uses(&uses_of(split, piece)?), line.uv))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cancel::{within, CancelToken};
+    use solidcore::eval::pcurve::Error as KernelError;
+    use solidcore_record::brep::Curve;
+
+    /// A call stopped while the kernel makes the line gives neither the line nor the kernel's
+    /// refusal or failure, only that it was stopped. The same calls, not stopped, give each.
+    #[test]
+    fn a_parameter_line_stopped_while_it_is_made_is_a_cancel() {
+        let section = |y: f64, z: [f64; 4]| Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points: [0.0, 3.0, 6.0, 9.0]
+                .into_iter()
+                .zip(z)
+                .map(|(x, z)| [x, y, z])
+                .collect(),
+        };
+        let (a, b) = (
+            section(0.0, [0.0, 2.0, -1.0, 0.0]),
+            section(8.0, [1.0, 0.0, 2.0, 1.0]),
+        );
+        let sheet = crate::surface::ruled(&a, &b, false).unwrap();
+        let [low, high] = sheet.faces[0].domain[0];
+        let (inside, end) = (low + 0.25 * (high - low), high);
+        let line = |stop: Option<&CancelToken>, value: f64, fails: bool| {
+            line_made_by(
+                |surface, uses, held, value| {
+                    let made = line_of(surface, uses, held, value);
+                    if let Some(token) = stop {
+                        token.cancel();
+                    }
+                    if fails {
+                        Err(KernelError::Failed("no line".into()))
+                    } else {
+                        made
+                    }
+                },
+                &sheet,
+                0,
+                Direction::U,
+                value,
+            )
+        };
+        assert!(matches!(line(None, inside, false), Ok(Ok(_))));
+        assert!(matches!(
+            line(None, end, false),
+            Ok(Err(LineRefusal::Outside(_)))
+        ));
+        assert!(matches!(line(None, inside, true), Err(Error::Record(_))));
+        for (value, fails) in [(inside, false), (end, false), (inside, true)] {
+            let token = CancelToken::new();
+            let stopped = within(&token, || line(Some(&token), value, fails));
+            assert!(
+                matches!(stopped, Err(Error::Cancelled)),
+                "{value} {fails}: {stopped:?}"
+            );
+        }
+    }
 }

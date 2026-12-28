@@ -2184,8 +2184,8 @@ fn a_trimmed_half_turn_gets_a_rational_net_of_its_own() {
 }
 
 /// #36722: a solid's spline wall split level at z = 15 gets two nets of four sides, and Match Surface
-/// still refuses the solid. The help and the schema of Split Face say that, and name Edit Face and
-/// Rebuild Surface alone as taking a piece.
+/// still refuses the solid. The help and the schema of Split Face, Trim and Extend say that, and name
+/// Edit Face and Rebuild Surface alone as taking a piece.
 #[test]
 fn match_surface_refuses_the_solid_a_split_wall_is_on_and_the_help_says_so() {
     let mut s = Session::default();
@@ -2206,13 +2206,19 @@ fn match_surface_refuses_the_solid_a_split_wall_is_on_and_the_help_says_so() {
     assert!(e.contains("match rebuilds a surface body"), "{e}");
 
     let specs = crate::cmd::command_specs();
-    let help = specs.iter().find(|c| c.id == "solid.split_face").map_or("", |c| c.params);
-    let schema = crate::schema::input_schema_for::<crate::schema::split::SplitFaceParams>();
-    // the schema's words run over the lines of the comment they come from
-    let schema = serde_json::to_string(&schema).unwrap().replace("\\n", " ").replace('`', "");
-    for words in [help, schema.as_str()] {
-        assert!(words.contains("whole surface body: it refuses a solid"), "{words}");
-        assert!(!words.contains("surface.rebuild and surface.match take"), "{words}");
+    let schemas = [
+        ("solid.split_face", crate::schema::input_schema_for::<crate::schema::split::SplitFaceParams>()),
+        ("surface.trim", crate::schema::input_schema_for::<crate::schema::surface::SurfaceTrimParams>()),
+        ("surface.extend", crate::schema::input_schema_for::<crate::schema::surface::SurfaceExtendParams>()),
+    ];
+    for (id, schema) in schemas {
+        let help = specs.iter().find(|c| c.id == id).map_or("", |c| c.params);
+        // the schema's words run over the lines of the comment they come from
+        let schema = serde_json::to_string(&schema).unwrap().replace("\\n", " ").replace('`', "");
+        for words in [help, schema.as_str()] {
+            assert!(words.contains("whole surface body: it refuses a solid, and of a sheet it leaves only the matched face"), "{id}: {words}");
+            assert!(!words.contains("surface.rebuild and surface.match take"), "{id}: {words}");
+        }
     }
 }
 
@@ -2516,6 +2522,36 @@ fn an_edit_that_names_no_shrinking_keeps_it() {
     let (trimmed, points) = net_of(&mut s, "Wall", 0);
     assert!(trimmed);
     is_the_wall_at(&points, &[0.0, 20.0]);
+}
+
+/// The same for Trim, Extend and Split Face, however the command's id is written: an id is found in
+/// any case, so what the edit keeps can't depend on it.
+#[test]
+fn an_edit_keeps_the_shrinking_however_the_command_is_written() {
+    let level = |z: i32| json!({"origin": [0, 0, z], "normal": [0, 0, 1]});
+    let cases = [
+        ("surface.trim", ["Surface.Trim", "SURFACE.TRIM"], json!({"body": "Wall", "plane": level(15), "keep": [0, 0, 0]})),
+        ("surface.extend", ["Surface.Extend", "SURFACE.EXTEND"], json!({"body": "Wall", "edges": [[15, 0, 20]], "up_to": level(25)})),
+        ("solid.split_face", ["Solid.Split_Face", "SOLID.SPLIT_FACE"], json!({"body": "Wall", "faces": [[0, 0, 0]], "plane": level(15)})),
+    ];
+    for (id, written, params) in cases {
+        let mut s = Session::default();
+        wall(&mut s, "Wall", 0);
+        let mut first = params.clone();
+        first["shrink_surface"] = json!(true);
+        run(&mut s, id, first);
+        let feature = s.doc.features.last().map(|f| f.id);
+        let mut redefine = |command: &str, params: &Value| {
+            run(&mut s, "timeline.redefine", json!({"feature": feature, "command": command, "params": params}));
+            net_of(&mut s, "Wall", 0).0
+        };
+        for command in [id].into_iter().chain(written) {
+            assert!(!redefine(command, &params), "{command}: the face lost its own surface");
+        }
+        let mut whole = params.clone();
+        whole["shrink_surface"] = json!(false);
+        assert!(redefine(written[1], &whole), "{}: false gives the whole surface back", written[1]);
+    }
 }
 
 /// `trimmed-spline-walls-0.72.0.sc` was saved by the 0.72.0 release CLI: four of [`wall`]'s sheets,

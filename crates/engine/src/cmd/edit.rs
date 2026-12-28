@@ -6545,11 +6545,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("extend_target").or_insert_with(|| json!(true));
     }
     // The Trim, Extend and Split Face windows have no box for giving the cut face a surface of its
-    // own (#36722): an edit that names none keeps it.
+    // own (#36722): an edit that names none keeps it, however the command's id is written.
     let shrinks = match &old.kind {
-        FeatureKind::SurfaceTrim { shrink_surface, .. } => *shrink_surface && cid == "surface.trim",
-        FeatureKind::SurfaceExtend { shrink_surface, .. } => *shrink_surface && cid == "surface.extend",
-        FeatureKind::SplitFace { shrink_surface, .. } => *shrink_surface && cid == "solid.split_face",
+        FeatureKind::SurfaceTrim { shrink_surface, .. } => *shrink_surface && spec.id == "surface.trim",
+        FeatureKind::SurfaceExtend { shrink_surface, .. } => *shrink_surface && spec.id == "surface.extend",
+        FeatureKind::SplitFace { shrink_surface, .. } => *shrink_surface && spec.id == "solid.split_face",
         _ => false,
     };
     if shrinks && let Some(parameters) = params.as_object_mut() {
