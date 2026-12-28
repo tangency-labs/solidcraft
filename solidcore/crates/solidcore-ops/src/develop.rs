@@ -1070,7 +1070,8 @@ pub fn fold_sew(pieces: &[(Development, Region2)], at: f64, tolerance: f64) -> R
 /// Flat curves that run on end to end, wrapped round a cylinder or a cone ([`wrap_curves`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wrapped {
-    /// Each curve and its interval, in the order given, run the way it was drawn.
+    /// Each curve and its interval, in the order given, run the way it was drawn; those with no
+    /// length are left out. Where one ends the next starts, at one point.
     pub curves: Vec<(solidcore_record::brep::Curve, [f64; 2])>,
     /// At most how far a curve lies from the exact image of the flat one, mm.
     pub bound: f64,
@@ -1078,28 +1079,50 @@ pub struct Wrapped {
     pub u: [f64; 2],
 }
 
-/// The flat `curves` (their z is 0), which run on end to end, laid on the cylinder or cone `surface` as
-/// `place` says, at their true size: each within `target` mm of its exact image, a line or a circle
-/// where that is one.
+/// Why flat curves are not wrapped ([`wrap_curves`]).
+#[derive(Debug)]
+pub struct WrapRefusal {
+    /// The curve refused, by its place among those given; `None` for the place on the surface, or
+    /// the surface itself.
+    pub curve: Option<usize>,
+    /// The refusal.
+    pub why: Box<Error>,
+}
+
+/// The flat `curves` (their z is 0), which run on end to end, and where they are `closed` from the
+/// last to the first, laid on the cylinder or cone `surface` as `place` says, at their true size:
+/// each within `target` mm of its exact image, a line or a circle where that is one.
 ///
 /// # Errors
-/// [`Error::Argument`] without a curve; [`Error::Develop`] with the kernel's refusal
-/// ([`kwrap::FlatAnchor::new`], [`kwrap::fold_curve`]); [`Error::Record`] for a curve or surface the
+/// [`WrapRefusal`]: [`Error::Argument`] without a curve; [`Error::Develop`] with the kernel's refusal
+/// ([`kwrap::FlatAnchor::new`], [`kwrap::fold_chain`]); [`Error::Record`] for a curve or surface the
 /// conversion refuses.
 pub fn wrap_curves(
     surface: &Surface,
     place: &cad_geom::flat_place::FlatPlace,
     curves: &[(solidcore_record::brep::Curve, [f64; 2])],
+    closed: bool,
     target: f64,
-) -> Result<Wrapped> {
+) -> std::result::Result<Wrapped, WrapRefusal> {
+    let at = |curve: Option<usize>| {
+        move |why: Error| WrapRefusal {
+            curve,
+            why: Box::new(why),
+        }
+    };
     if curves.is_empty() {
-        return Err(Error::Argument);
+        return Err(at(None)(Error::Argument));
     }
-    let surface = solidcore_convert::surface(surface).map_err(invalid)?;
+    let surface = solidcore_convert::surface(surface).map_err(|e| at(None)(invalid(e)))?;
     let flat = curves
         .iter()
-        .map(|(c, span)| Ok((solidcore_convert::curve(c).map_err(invalid)?, *span)))
-        .collect::<Result<Vec<_>>>()?;
+        .enumerate()
+        .map(|(i, (c, span))| {
+            let curve = solidcore_convert::curve(c).map_err(|e| at(Some(i))(invalid(e)))?;
+            Ok((curve, *span))
+        })
+        .collect::<std::result::Result<Vec<_>, WrapRefusal>>()?;
+    let mut refused = None;
     let (on, normal) = place.outward;
     let made = run("develop::wrap_curves", |k| {
         let anchor = kwrap::FlatAnchor::new(
@@ -1113,13 +1136,15 @@ pub fn wrap_curves(
             place.angle,
             place.flip,
         )?;
-        let folded = flat
-            .iter()
-            .map(|(c, span)| kwrap::fold_curve(k, &anchor, c, *span, target))
-            .collect::<solidcore::Result<Vec<_>>>()?;
-        Ok(Some(folded))
-    })?
-    .ok_or(Error::Exception)?;
+        let folded = kwrap::fold_chain(k, &anchor, &flat, closed, target);
+        folded.map(Some).map_err(|e| {
+            refused = Some(e.curve);
+            *e.why
+        })
+    });
+    let made = made
+        .and_then(|made| made.ok_or(Error::Exception))
+        .map_err(at(refused))?;
     let mut wrapped = Wrapped {
         curves: Vec::new(),
         bound: 0.0,
@@ -1129,7 +1154,8 @@ pub fn wrap_curves(
         let ([lo, hi], [a, b]) = (wrapped.u, folded.u);
         wrapped.u = [lo.min(a), hi.max(b)];
         wrapped.bound = wrapped.bound.max(folded.bound);
-        let curve = solidcore_convert::record_curve(folded.curve).map_err(invalid)?;
+        let curve =
+            solidcore_convert::record_curve(folded.curve).map_err(|e| at(None)(invalid(e)))?;
         wrapped.curves.push((curve, folded.span));
     }
     Ok(wrapped)

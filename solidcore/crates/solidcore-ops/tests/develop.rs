@@ -902,7 +902,7 @@ fn curves_lie_flat_each_as_its_class_gives() {
 fn wrapped_on_20(
     curves: &[(Curve, [f64; 2])],
     normal: f64,
-) -> solidcore_ops::Result<solidcore_ops::develop::Wrapped> {
+) -> Result<solidcore_ops::develop::Wrapped, solidcore_ops::develop::WrapRefusal> {
     let place = cad_geom::flat_place::FlatPlace {
         at: [20.0, 0.0, 5.0],
         outward: ([20.0, 0.0, 5.0], [normal, 0.0, 0.0]),
@@ -918,7 +918,7 @@ fn wrapped_on_20(
         },
         radius: 20.0,
     };
-    wrap_curves(&surface, &place, curves, 1e-6)
+    wrap_curves(&surface, &place, curves, false, 1e-6)
 }
 
 fn flat_line(a: [f64; 2], b: [f64; 2]) -> (Curve, [f64; 2]) {
@@ -993,16 +993,20 @@ fn a_wrap_reads_from_the_faces_side_and_refuses_by_name() {
         let want = [20.0 * u.cos(), 20.0 * u.sin(), 8.0];
         assert!(apart(at_share(curve, *span, 1.0), want) < 1e-9);
     }
-    assert!(matches!(wrapped_on_20(&[], 1.0), Err(Error::Argument)));
+    let none = wrapped_on_20(&[], 1.0).unwrap_err();
+    assert!(none.curve.is_none() && matches!(*none.why, Error::Argument));
     let raised = Curve::Line {
         start: [0.0, 0.0, 0.0],
         end: [1.0, 0.0, 2.0],
     };
+    let [good] = line;
+    let e = wrapped_on_20(&[good, (raised, [0.0, 1.0])], 1.0).unwrap_err();
+    assert_eq!(e.curve, Some(1));
     assert!(matches!(
-        wrapped_on_20(&[(raised, [0.0, 1.0])], 1.0),
-        Err(Error::Develop(DevelopRefusal {
+        *e.why,
+        Error::Develop(DevelopRefusal {
             face: None,
             why: DevelopFailure::OffFlat { .. }
-        }))
+        })
     ));
 }

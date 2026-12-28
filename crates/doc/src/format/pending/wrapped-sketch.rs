@@ -3,5 +3,6 @@
 //! wrapped at their true size round the cylindrical or conical face through `at` of `body`, laid as
 //! `place` says (`anchor`, `from`, `angle` in degrees, `flip`), and which curves each 3D curve came
 //! from (`made`). Older designs have no such link, so nothing in them is rewritten. The last release
-//! opens a design that has one with a warning about the newer format, keeps the sketch's link as raw
-//! data it cannot read, and saves it back as it was (`crates/doc/src/newer_file.rs`).
+//! opens a design that has one with a warning about the newer format, but does not read the sketch that
+//! holds the link: that whole sketch is left out, features built on it fail there, and saving gives it back
+//! unchanged (`crates/doc/src/newer_file.rs`).

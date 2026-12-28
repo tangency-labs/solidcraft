@@ -511,12 +511,15 @@ impl Sketch {
     /// The ids the wires of link `id` keep when it is read again as `now`, one for each wire to
     /// come: in order, or for a wrapped sketch by the sketch curves each wire comes from, so an
     /// outline taken away leaves the others their ids. An outline drawn since then is named after the
-    /// curve it starts from, so it is the same wire whatever is drawn after it. None: a new wire.
+    /// curve it starts from, so it is the same wire whatever is drawn after it, until the sketch
+    /// is stored with its new ids; deleting that first curve before then renames it. Where no curve at
+    /// all is the same (a text whose words changed), the wires keep their ids in order. None: a new wire.
     pub fn kept_wire_ids(&self, id: &str, now: &LinkSource, count: usize) -> Vec<Option<String>> {
         let mut old: Vec<Option<String>> = self.link_wires(id).iter().map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
         if let (Some(LinkSource::WrappedOnFace { made: was, .. }), LinkSource::WrappedOnFace { made, .. }) = (self.link(id).map(|l| &l.source), now)
             && was.len() == old.len()
             && made.len() == count
+            && made.iter().flatten().any(|c| was.iter().flatten().any(|then| then == c))
         {
             let mut kept = vec![None; count];
             // The wires with the same curves first, then those that share some.

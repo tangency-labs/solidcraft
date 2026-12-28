@@ -3928,6 +3928,8 @@ pub(crate) struct CurveChain {
     /// The curves it is made of; the first is the one it started from, whose way it runs.
     pub ids: Vec<String>,
     pub segs: Vec<Seg2>,
+    /// The curve each of `segs` is of, by its place in `ids`.
+    pub of: Vec<usize>,
     /// Whether it ends where it starts.
     pub closed: bool,
 }
@@ -3952,6 +3954,7 @@ pub(crate) fn named_curve_chains(ss: &SolvedSketch, ids: &[String], most: usize)
     let mut chains = Vec::new();
     while let Some((id, mut chain)) = pieces.pop_front() {
         let mut made_of = vec![id];
+        let mut of = vec![0; chain.len()];
         let mut closed = false;
         while let (Some(head), Some(tail)) = (chain.first().map(Seg2::start), chain.last().map(Seg2::end)) {
             if near(head, tail) {
@@ -3966,7 +3969,13 @@ pub(crate) fn named_curve_chains(ss: &SolvedSketch, ids: &[String], most: usize)
             };
             let Some((id, p)) = pieces.remove(i) else { break };
             let Some((s, e)) = ends(&p) else { continue };
+            let its = std::iter::repeat_n(made_of.len(), p.len());
             made_of.push(id);
+            if near(s, tail) || near(e, tail) {
+                of.extend(its);
+            } else {
+                of = its.chain(of).collect();
+            }
             if near(s, tail) {
                 chain.extend(p);
             } else if near(e, tail) {
@@ -3977,7 +3986,7 @@ pub(crate) fn named_curve_chains(ss: &SolvedSketch, ids: &[String], most: usize)
                 chain = reversed(p).into_iter().chain(chain).collect();
             }
         }
-        chains.push(CurveChain { ids: made_of, segs: chain, closed });
+        chains.push(CurveChain { ids: made_of, segs: chain, of, closed });
     }
     Ok(chains)
 }

@@ -27,7 +27,7 @@ pub struct WrapParams {
     /// The flat sketch to wrap, by id or name: an earlier one than the active sketch.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     pub source: Option<SketchRef>,
-    /// The ids of its curves to wrap. Default: every curve that is not construction, text included,
+    /// The ids of its curves to wrap; one listed twice is wrapped once. Default: every curve that is not construction, text included,
     /// and those drawn later.
     #[serde(default)]
     pub curves: Option<Vec<String>>,
@@ -81,7 +81,8 @@ pub struct WrapResult {
     /// The curves of the sketch that were not wrapped: construction and 3D curves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
-    /// What to know of the curves: an outline that reaches a whole turn or more lies on itself.
+    /// What to know of the curves: that they reach a whole turn or more, and can lie over each other.
+    /// The sketch says it again whenever it is rebuilt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds

@@ -27,12 +27,24 @@ pub enum FlatEdge {
 /// ([`Developables::wrap_curves`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wrapped {
-    /// Each curve and its interval, in the order given, run the way it was drawn.
+    /// Each curve and its interval, in the order given, run the way it was drawn; those with no
+    /// length are left out. Where one ends the next starts, at one point.
     pub curves: Vec<(Curve, [f64; 2])>,
     /// At most how far a curve lies from the exact image of the flat one, mm.
     pub bound: f64,
     /// The least and greatest angle round the axis, in radians and never taken modulo a turn.
     pub u: [f64; 2],
+}
+
+/// Why flat curves are not wrapped ([`Developables::wrap_curves`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrapRefused {
+    /// The curve refused, by its place among those given; `None` for the surface, or the place on it
+    /// ([`DevelopRefused::Apex`]: at a cone's apex or past it; [`DevelopRefused::NoDirection`]: on
+    /// the axis).
+    pub curve: Option<usize>,
+    /// The refusal.
+    pub why: DevelopRefused,
 }
 
 /// Why a kernel does not lay a surface's parameters flat ([`Developables`]).
@@ -54,6 +66,8 @@ pub enum DevelopRefused {
     /// A flat curve that runs behind a cone's apex, seen from where the flat is laid: each point there
     /// has two places on the cone.
     BehindApex,
+    /// A point on a surface's axis, about which no direction leads to it.
+    NoDirection,
     /// The build has no kernel to answer (the stub build, `docs/design/kernel-layer.md` §3).
     NoKernel,
 }
@@ -96,16 +110,24 @@ pub trait Developables: Backend {
     /// within the kernel's budget are proved to follow within `target`.
     fn flatten_curves(&self, surface: &Surface, depth: f64, curves: &[Curve2], target: f64) -> Result<Vec<FlatEdge>, DevelopRefused>;
 
-    /// The flat `curves` (their z is 0), which run on end to end, laid on the cylinder or cone
+    /// The flat `curves` (their z is 0), which run on end to end, and where they are `closed` from
+    /// the last to the first, laid on the cylinder or cone
     /// `surface` as `place` says, at their true size: each within `target` mm of its exact image, a
     /// line or a circle where that is one.
     ///
     /// # Errors
     ///
-    /// [`DevelopRefused::Apex`] for a curve that comes within `target` of a cone's apex,
-    /// [`DevelopRefused::BehindApex`], [`DevelopRefused::NotCertified`], and as
+    /// [`WrapRefused`]: [`DevelopRefused::Apex`] for a curve that comes within `target` of a cone's
+    /// apex, [`DevelopRefused::BehindApex`], [`DevelopRefused::NotCertified`], and as
     /// [`Developables::chart_point`] for a surface or a curve the kernel does not read.
-    fn wrap_curves(&self, surface: &Surface, place: &FlatPlace, curves: &[(Curve, [f64; 2])], target: f64) -> Result<Wrapped, DevelopRefused>;
+    fn wrap_curves(
+        &self,
+        surface: &Surface,
+        place: &FlatPlace,
+        curves: &[(Curve, [f64; 2])],
+        closed: bool,
+        target: f64,
+    ) -> Result<Wrapped, WrapRefused>;
 
     /// The pieces of `curve` from parameter `span[0]` to `span[1]` over which it is smooth, in
     /// order, each with bounds on its first four derivatives. `None` for a curve whose pieces

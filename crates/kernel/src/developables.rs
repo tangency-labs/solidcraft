@@ -11,7 +11,7 @@ use solidcraft_kernel_api::record::brep::{Curve, Curve2, Surface};
 use solidcraft_kernel_api::record::{Seg2, Vec2, Vec3};
 
 pub use cad_geom::flat_place::FlatPlace;
-pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge, Wrapped};
+pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge, WrapRefused, Wrapped};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{Never, unanswered};
@@ -84,20 +84,21 @@ pub fn flatten_curves(surface: &Surface, depth: f64, curves: &[Curve2], target: 
     }
 }
 
-/// The flat `curves` (their z is 0), which run on end to end, laid on the cylinder or cone `surface`
+/// The flat `curves` (their z is 0), which run on end to end, and where they are `closed` from the
+/// last to the first, laid on the cylinder or cone `surface`
 /// as `place` says, at their true size: each within `target` mm of its exact image, a line or a
 /// circle where that is one.
 ///
 /// # Errors
-/// [`DevelopRefused::Apex`] for a curve that comes within `target` of a cone's apex,
+/// [`WrapRefused`]: [`DevelopRefused::Apex`] for a curve that comes within `target` of a cone's apex,
 /// [`DevelopRefused::BehindApex`], [`DevelopRefused::NotCertified`], and as [`chart_point`] for a
 /// surface or a curve the kernel does not read.
-pub fn wrap_curves(surface: &Surface, place: &FlatPlace, curves: &[(Curve, [f64; 2])], target: f64) -> Result<Wrapped, DevelopRefused> {
+pub fn wrap_curves(surface: &Surface, place: &FlatPlace, curves: &[(Curve, [f64; 2])], closed: bool, target: f64) -> Result<Wrapped, WrapRefused> {
     match which(OpKind::Developables) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.wrap_curves(surface, place, curves, target),
+        Which::Solidcore => Solidcore.wrap_curves(surface, place, curves, closed, target),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => Err(DevelopRefused::NoKernel),
+        Which::Stub => Err(WrapRefused { curve: None, why: DevelopRefused::NoKernel }),
     }
 }
 

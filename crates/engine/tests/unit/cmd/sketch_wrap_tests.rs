@@ -186,6 +186,8 @@ fn what_cannot_be_wrapped_is_refused_and_changes_nothing() {
         (json!({"source": "Flat", "face": [10, 0, 20], "curves": ["nope"]}), "sketch curve nope"),
         (json!({"source": "Flat", "face": [10, 0, 20], "curves": []}), "curves"),
         (json!({"source": "Flat", "face": [10, 0, 20], "angle": 1e300}), "angle"),
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 0, 20]}), "the anchor is on the face's axis"),
+        (json!({"source": "Flat", "face": [105, 0, 10], "anchor": [100.1, 0, 60]}), "the anchor is at the cone's tip or past it"),
         (json!({"source": "Flat", "face": [10, 0, 20], "link": "nope"}), "no link `nope`"),
         (json!({"source": "Flat"}), "face"),
     ] {
@@ -213,6 +215,9 @@ fn a_wrap_follows_its_face_and_comes_back() {
     let ends = pieces(&s, &w);
     assert!(ends.iter().flatten().any(|e| near(*e, on_bar(12.0, 12.0, 10.0))), "{ends:?}");
     assert!((length(&along(&s, &w, 200)) - 44.0).abs() < 1e-2);
+    // The sketch stored while the bar is wide: its place is still the one the command wrote.
+    run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
+    run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"radius": "10"}}));
     let back = along(&s, &w, 20);
     assert_eq!(back.len(), first.len());
@@ -310,19 +315,115 @@ fn a_wrap_is_saved_with_its_place() {
     assert!(along(&again, &w, 10).iter().zip(&points).all(|(a, b)| a.dist(*b) < 1e-9));
 }
 
-/// An outline as wide as the face is round has two of its sides on each other: it is wrapped, and
-/// the reply says so.
-#[test]
-fn an_outline_a_whole_turn_wide_is_said_to_lie_on_itself() {
+/// What the last rebuild says of the sketch `Marks`.
+fn said(s: &Session) -> String {
+    let id = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+    s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone()).unwrap_or_default()
+}
+
+/// What the command says when what `draw` draws is wrapped round the bar, and what it reaches.
+fn notes_of(draw: impl FnOnce(&mut Session)) -> (String, f64) {
     let mut s = crate::session();
     bar(&mut s);
-    let round = std::f64::consts::TAU * 10.0;
-    flat(&mut s, |s| {
-        run(s, "sketch.line", json!({"points": [[0, 0], [round, 0], [round, 5], [0, 5]], "closed": true}));
-    });
+    flat(&mut s, draw);
     let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
-    assert!((r["turns"].as_f64().unwrap() - 1.0).abs() < 1e-6, "{r}");
-    assert!(r["notes"][0].as_str().unwrap().contains("lies on itself"), "{r}");
+    (r["notes"].to_string(), r["turns"].as_f64().unwrap())
+}
+
+/// Curves that together reach a whole turn or more can lie over each other, and the reply says so:
+/// an outline a turn wide, two outlines, and a text. One open line that winds on never does, and
+/// nothing is said of it, nor of curves that stay under a turn.
+#[test]
+fn curves_that_reach_a_whole_turn_are_said_to() {
+    let round = std::f64::consts::TAU * 10.0;
+    let outline = |s: &mut Session, x: f64, wide: f64| {
+        run(s, "sketch.line", json!({"points": [[x, 0], [x + wide, 0], [x + wide, 5], [x, 5]], "closed": true}));
+    };
+    let (note, turns) = notes_of(|s| outline(s, 0.0, round));
+    assert!((turns - 1.0).abs() < 1e-6 && note.contains("reach 1.00 turns"), "{note}");
+    let (note, _) = notes_of(|s| {
+        outline(s, 0.0, 5.0);
+        outline(s, 70.0, 5.0);
+    });
+    assert!(note.contains("can lie over each other"), "{note}");
+    let (note, turns) = notes_of(|s| {
+        run(s, "sketch.text", json!({"text": "ROUND AND ROUND", "at": [0, 0], "height": 10}));
+    });
+    assert!(turns > 1.0 && note.contains("can lie over each other"), "{turns}: {note}");
+    let (note, _) = notes_of(|s| {
+        outline(s, 0.0, 5.0);
+        outline(s, 20.0, 5.0);
+    });
+    assert_eq!(note, "null");
+    let (note, turns) = notes_of(|s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [3.0 * round, 15]]}));
+    });
+    assert!((turns - 3.0).abs() < 1e-6 && note == "null", "{note}");
+}
+
+/// A closed strip that winds up the bar, 3 turns rising 10 a turn and 2 high, never meets itself: it
+/// is said to reach 3 turns, not to lie on itself.
+#[test]
+fn a_strip_that_winds_up_is_not_said_to_overlap() {
+    let long = 3.0 * std::f64::consts::TAU * 10.0;
+    let (note, turns) = notes_of(|s| {
+        run(s, "sketch.line", json!({"points": [[0, -15], [long, 15], [long, 17], [0, -13]], "closed": true}));
+    });
+    assert!((turns - 3.0).abs() < 1e-6, "{turns}");
+    assert!(note.contains("3.00 turns") && note.contains("can lie") && !note.contains("lies on itself"), "{note}");
+}
+
+/// The bar made thinner after the wrap: the sketch says that its curves now reach past a turn, and
+/// stops when it is thick again.
+#[test]
+fn a_rebuild_says_when_the_curves_come_to_reach_a_turn() {
+    let mut s = crate::session();
+    bar(&mut s);
+    flat(&mut s, |s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [5, 0], [5, 5], [0, 5]], "closed": true}));
+        run(s, "sketch.line", json!({"points": [[45, 0], [50, 0], [50, 5], [45, 5]], "closed": true}));
+    });
+    run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(!said(&s).contains("turns round the face"), "{}", said(&s));
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"radius": "6"}}));
+    assert!(said(&s).contains("turns round the face"), "{}", said(&s));
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"radius": "10"}}));
+    assert!(!said(&s).contains("turns round the face"), "{}", said(&s));
+}
+
+/// A curve listed twice is wrapped once, and a refusal names the curve that failed, not the first of
+/// its outline.
+#[test]
+fn a_curve_is_taken_once_and_named_when_it_fails() {
+    let mut s = crate::session();
+    bar(&mut s);
+    run(&mut s, "solid.cone", json!({"radius": 10, "height": 20, "base": [100, 0, 0], "body_name": "Tip"}));
+    flat(&mut s, |s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [4, 0], [4, 5], [0, 100]]}));
+    });
+    let ids: Vec<String> = sketch(&s, "Flat").curves.iter().map(|c| c.id.clone()).collect();
+    let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20], "curves": [ids[0], ids[0]]}));
+    assert_eq!(wires(&r).len(), 1, "{r}");
+    assert_eq!(pieces(&s, &wires(&r)[0]).len(), 1, "{r}");
+    let e = s.execute("sketch.wrap_to_face", &json!({"source": "Flat", "face": [105, 0, 10]})).unwrap_err().to_string();
+    assert!(e.contains(&format!("curve `{}`", ids[2])), "{e}");
+}
+
+/// Where a text's words change, every curve of it is a new one: the 3D curves keep their ids in order.
+#[test]
+fn a_changed_text_keeps_ids_in_order() {
+    let mut s = crate::session();
+    bar(&mut s);
+    let mut text = Value::Null;
+    flat(&mut s, |s| text = run(s, "sketch.text", json!({"text": "LI", "at": [0, 0], "height": 5})));
+    let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Flat"}));
+    run(&mut s, "sketch.edit_text", json!({"link": text["link"], "text": "TI"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let now: Vec<String> = sketch(&s, "Marks").wires.iter().map(|w| w.id.clone()).collect();
+    assert_eq!(now, wires(&r));
 }
 
 /// Text wraps with its letters' outlines, each a 3D curve that closes.
@@ -338,26 +439,46 @@ fn text_wraps_as_closed_outlines() {
     assert_eq!(w.len(), 3, "an L, and an O with its counter: {r}");
     for id in &w {
         let ends = pieces(&s, id);
-        assert!(near(ends[0][0], ends[ends.len() - 1][1]), "{id}");
+        // Each piece starts where the one before ends, at one point.
+        for (k, end) in ends.iter().enumerate() {
+            let next = ends[(k + 1) % ends.len()];
+            assert!(end[1].dist(next[0]) < 1e-12, "{id}, piece {k}");
+        }
     }
 }
 
-/// The wrapped outline splits its face: a 12 x 10 mm rectangle cuts out 120 mm² of the bar's side.
-#[test]
-fn a_wrapped_rectangle_splits_its_face() {
+/// The areas of the bar's faces when a 12 x 10 mm rectangle wrapped with its corner at `anchor` has
+/// split its side at `pick`.
+fn split_areas(anchor: Value, pick: Value) -> Vec<f64> {
     let mut s = crate::session();
     bar(&mut s);
     flat(&mut s, |s| {
         run(s, "sketch.line", json!({"points": [[0, 0], [12, 0], [12, 10], [0, 10]], "closed": true}));
     });
-    run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
+    run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": anchor}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.split_face", json!({"faces": [[-10, 0, 20]], "body": "B", "sketch": "Marks"}));
+    run(&mut s, "solid.split_face", json!({"faces": [pick], "body": "B", "sketch": "Marks"}));
     let faces = run(&mut s, "model.faces", json!({"body": "B"}));
-    let areas: Vec<f64> = faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+    faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect()
+}
+
+/// The wrapped outline splits its face: a 12 x 10 mm rectangle, clear of the seam of the bar's side,
+/// cuts out 120 mm².
+#[test]
+fn a_wrapped_rectangle_splits_its_face() {
+    let areas = split_areas(json!([-10, 0, 20]), json!([0, 10, 20]));
     let side = std::f64::consts::TAU * 10.0 * 40.0;
     assert_eq!(areas.len(), 4, "the side, its patch and the two ends: {areas:?}");
     for want in [120.0, side - 120.0] {
         assert!(areas.iter().any(|a| (a - want).abs() < 2e-3 * want), "{areas:?} without {want}");
     }
+}
+
+/// Over the seam, at 0.613 rad round the bar, the patch comes out as two faces: 120 mm² together.
+#[test]
+fn a_rectangle_over_the_seam_is_split_there_too() {
+    let areas = split_areas(json!([10, 0, 20]), json!([-10, 0, 20]));
+    assert_eq!(areas.len(), 5, "the side, the patch in two and the two ends: {areas:?}");
+    let patch: f64 = areas.iter().filter(|a| **a < 100.0).sum();
+    assert!((patch - 120.0).abs() < 2e-3 * 120.0, "{areas:?}");
 }

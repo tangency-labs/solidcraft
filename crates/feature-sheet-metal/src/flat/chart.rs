@@ -260,7 +260,7 @@ fn refusal(e: DevelopRefused) -> PanelRefusal {
         DevelopRefused::Apex | DevelopRefused::BehindApex => PanelRefusal::ConeApex,
         DevelopRefused::NotCertified => PanelRefusal::ConeSpiral,
         DevelopRefused::NotFinite => PanelRefusal::NotFinite,
-        DevelopRefused::Unreadable | DevelopRefused::NoKernel => PanelRefusal::ChartRefused,
+        DevelopRefused::Unreadable | DevelopRefused::NoDirection | DevelopRefused::NoKernel => PanelRefusal::ChartRefused,
     }
 }
 

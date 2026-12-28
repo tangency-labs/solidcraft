@@ -60,6 +60,14 @@
 //!   double knot the shared point is left out of the B-spline: it is the point
 //!   `(h₁ b₂ + h₀ b₃)/(h₀ + h₁)` of the line of its neighbours, no further off than they are.
 //!
+//! **Curves that run on end to end** ([`fold_chain`]) share their joints. Each is folded within a third
+//! of the target, so the two folds of a joint are at most two thirds apart, and what the drawn ends
+//! were apart. One point serves both: the end of an arc where one of them is an arc (an arc has no
+//! end to move), else the earlier curve's. A line's end is moved there; of a B-spline the end point and
+//! the one beside it are moved alike, which keeps its direction. The weights of the moved points are
+//! never below 0 and add to at most 1, so no point moves further than the farther moved end, and
+//! the bound grows by that. Two arcs in a row are left as they are, within the bounds of both.
+//!
 //! The surface's frame is orthonormal within 1e-12 (`Chart::of` checks), so every length the maths
 //! above keeps is kept within `FRAME`, by which the bounds are widened.
 //!
@@ -79,6 +87,8 @@
 //! | [`FlatAnchor`]    | (none)   |
 //! | [`FoldedCurve`]   | (none)   |
 //! | [`fold_curve`]    | (none)   |
+//! | [`fold_chain`]    | (none)   |
+//! | [`ChainRefusal`]  | (none)   |
 //!
 //! Deviations: no upstream counterpart. No recursion: a step is halved on an explicit stack, at most
 //! `MAX_LEVEL` times and `MAX_PIECES` pieces a curve.
@@ -612,6 +622,142 @@ pub fn fold_curve(
         follow.piece(piece)?;
     }
     follow.spline()
+}
+
+/// Why a chain isn't folded.
+#[derive(Debug)]
+pub struct ChainRefusal {
+    /// The curve refused, by its place in the chain.
+    pub curve: usize,
+    /// Its refusal ([`fold_curve`]).
+    pub why: Box<SolidError>,
+}
+
+/// The flat `curves`, each from its first parameter to its second, folded onto the surface of
+/// `anchor` as [`fold_curve`] folds one, with one point at each joint (module docs): between a curve
+/// and the next, and where the chain is `closed` between the last and the first. Each lies within
+/// `target` of its fold, or that and what the drawn ends were apart. A curve with no length is left out,
+/// and its neighbours meet over it; no curve comes back where none has a length.
+///
+/// # Errors
+/// [`ChainRefusal`]: the first curve that [`fold_curve`] refuses.
+pub fn fold_chain(
+    k: &Kernel,
+    anchor: &FlatAnchor,
+    curves: &[(Curve, [f64; 2])],
+    closed: bool,
+    target: f64,
+) -> std::result::Result<Vec<FoldedCurve>, ChainRefusal> {
+    let mut made = Vec::new();
+    for (i, (curve, span)) in curves.iter().enumerate() {
+        if no_length(curve, *span) {
+            continue;
+        }
+        let folded = fold_curve(k, anchor, curve, *span, target / 3.0);
+        made.push(folded.map_err(|why| ChainRefusal {
+            curve: i,
+            why: Box::new(why),
+        })?);
+    }
+    let mut moved = vec![0.0; made.len()];
+    for next in 1..made.len() {
+        meet(&mut made, &mut moved, [next - 1, next]);
+    }
+    if closed {
+        if let Some(last) = made.len().checked_sub(1) {
+            meet(&mut made, &mut moved, [last, 0]);
+        }
+    }
+    for (folded, by) in made.iter_mut().zip(moved) {
+        folded.bound = (folded.bound + by) * (1.0 + ROUNDING);
+    }
+    Ok(made)
+}
+
+/// Whether the part of a flat curve is one point: its pieces have no rate.
+fn no_length(curve: &Curve, span: [f64; 2]) -> bool {
+    hermite::smooth_pieces(curve, span)
+        .is_some_and(|pieces| pieces.iter().map(reach).sum::<f64>() <= 0.0)
+}
+
+/// Give the end of the curve `a` and the start of the curve `b` one point (module docs). `moved` keeps
+/// how far the farther moved end of each curve went.
+fn meet(made: &mut [FoldedCurve], moved: &mut [f64], [a, b]: [usize; 2]) {
+    let ends = made.get(a).zip(made.get(b));
+    let Some((before, after)) = ends else {
+        return;
+    };
+    let (arc, next_arc) = (before.is_arc(), after.is_arc());
+    let point = if next_arc && !arc {
+        after.end(false)
+    } else {
+        before.end(true)
+    };
+    let Some(point) = point else {
+        return;
+    };
+    for (i, last) in [(a, true), (b, false)] {
+        if let Some((folded, moved)) = made.get_mut(i).zip(moved.get_mut(i)) {
+            *moved = moved.max(folded.move_end(last, point));
+        }
+    }
+}
+
+impl FoldedCurve {
+    fn is_arc(&self) -> bool {
+        matches!(self.curve, Curve::Circle { .. })
+    }
+
+    /// The curve's last point, or its first.
+    fn end(&self, last: bool) -> Option<Vec3> {
+        match &self.curve {
+            Curve::Line { start, end } => Some(Vec3::from_array(if last { *end } else { *start })),
+            Curve::Spline { points, .. } => {
+                let end = if last { points.last() } else { points.first() };
+                end.map(|p| Vec3::from_array(*p))
+            }
+            Curve::Circle { frame, radius } => {
+                let [a, b] = self.span;
+                let (s, c) = det::sin_cos(if last { b } else { a });
+                let [o, x, y] = [frame.origin, frame.x_axis, frame.y_axis].map(Vec3::from_array);
+                Some(o + x * (radius * c) + y * (radius * s))
+            }
+            _ => None,
+        }
+    }
+
+    /// Move the curve's last point, or its first, to `to`, and say how far. An arc stays.
+    fn move_end(&mut self, last: bool, to: Vec3) -> f64 {
+        if self.is_arc() {
+            return 0.0;
+        }
+        let Some(by) = self.end(last).map(|end| to - end) else {
+            return 0.0;
+        };
+        match &mut self.curve {
+            Curve::Line { start, end } => {
+                *(if last { end } else { start }) = to.to_array();
+            }
+            Curve::Spline { points, .. } => {
+                let mut pair = if last {
+                    let mut back = points.iter_mut().rev();
+                    [back.next(), back.next()]
+                } else {
+                    let mut front = points.iter_mut();
+                    [front.next(), front.next()]
+                };
+                let [end, beside] = &mut pair;
+                if let Some(end) = end {
+                    **end = to.to_array();
+                }
+                if let Some(beside) = beside {
+                    **beside = (Vec3::from_array(**beside) + by).to_array();
+                }
+            }
+            _ => {}
+        }
+        by.length()
+    }
 }
 
 /// At most how long a smooth piece is.

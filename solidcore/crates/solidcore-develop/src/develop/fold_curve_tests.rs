@@ -783,3 +783,77 @@ fn bad_input_is_refused() {
         DevelopFailure::AtApex
     );
 }
+
+/// A chain's joints are one point exactly, a level and an upright line's among them, and each curve
+/// stays within its bound of the exact fold after its ends moved.
+#[test]
+fn a_chains_curves_share_their_ends() {
+    let corners = [
+        [0.0, 0.0],
+        [12.0, 1e-7],
+        [12.0 + 1e-7, 10.0],
+        [3.0, 14.0],
+        [0.0, 0.0],
+    ];
+    let curves: Vec<_> = corners
+        .windows(2)
+        .map(|w| (line(w[0], w[1]), [0.0, 1.0]))
+        .collect();
+    let anchor = on_cylinder();
+    let made = fold_chain(&Kernel::default(), &anchor, &curves, true, TARGET).unwrap();
+    assert_eq!(made.len(), 4);
+    assert!(matches!(made[0].curve, Curve::Circle { .. }));
+    assert!(matches!(made[1].curve, Curve::Line { .. }));
+    let truth = round_cylinder(20.0);
+    for (i, one) in made.iter().enumerate() {
+        let next = &made[(i + 1) % 4];
+        assert_eq!(one.end(true), next.end(false), "joint {i}");
+        assert!(one.bound <= TARGET, "{}", one.bound);
+        let (flat, reader) = (Reader::new(&curves[i].0, [0.0, 1.0]), made_reader(one));
+        for j in 0..=200 {
+            let s = f64::from(j) / 200.0;
+            let off = (reader.point(s) - truth(flat.point(s))).length();
+            assert!(off <= one.bound, "{i} at {s}: {off:e} past {:e}", one.bound);
+        }
+    }
+    // Open, the last curve and the first are left alone.
+    let open = fold_chain(&Kernel::default(), &anchor, &curves[..3], false, TARGET).unwrap();
+    assert_eq!(open.len(), 3);
+    // One curve closes on itself.
+    let around = [(circle([0.0, 0.0], 5.0), [0.0, TAU])];
+    let made = fold_chain(&Kernel::default(), &anchor, &around, true, TARGET).unwrap();
+    assert_eq!(made[0].end(true), made[0].end(false));
+}
+
+/// A curve with no length is left out and the chain runs on over it; a refusal names its curve.
+#[test]
+fn a_chain_skips_a_point_and_names_a_refused_curve() {
+    let whole = [0.0, 1.0];
+    let still = Curve::Spline {
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        points: vec![[5.0, 5.0, 0.0]; 4],
+    };
+    let curves = [
+        (line([0.0, 0.0], [5.0, 5.0]), whole),
+        (still.clone(), whole),
+        (line([5.0, 5.0], [9.0, 2.0]), whole),
+    ];
+    let k = Kernel::default();
+    let anchor = on_cylinder();
+    let made = fold_chain(&k, &anchor, &curves, false, TARGET).unwrap();
+    assert_eq!(made.len(), 2);
+    assert_eq!(made[0].end(true), made[1].end(false));
+    let none = fold_chain(&k, &anchor, &[(still, whole)], true, TARGET).unwrap();
+    assert!(none.is_empty());
+    let raised = Curve::Line {
+        start: [9.0, 2.0, 0.0],
+        end: [9.0, 3.0, 1.0],
+    };
+    let [a, b, c] = curves;
+    let e = fold_chain(&k, &anchor, &[a, b, c, (raised, whole)], false, TARGET).unwrap_err();
+    assert_eq!(e.curve, 3);
+    assert_eq!(
+        e.why.develop_failure(),
+        Some(&DevelopFailure::OffFlat { off: 1.0 })
+    );
+}

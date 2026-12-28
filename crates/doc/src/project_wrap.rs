@@ -9,7 +9,7 @@
 use super::round_face;
 use crate::eval::{CurveChain, ModelState, SolvedSketch};
 use crate::kernel::FaceSurface;
-use crate::kernel::developables::{DevelopRefused, FlatPlace, Wrapped, wrap_curves};
+use crate::kernel::developables::{DevelopRefused, FlatPlace, WrapRefused, Wrapped, wrap_curves};
 use crate::kernel::query::Query;
 use crate::{DocError, Result};
 use cad_values::{Plane, Vec3};
@@ -19,7 +19,7 @@ use solidcraft_sketch::{CurveKind, LinkSource, WireCurve};
 /// Most sketch curves one wrap takes: a long text's outlines.
 const MAX_WRAPPED_CURVES: usize = 5000;
 
-/// The part of a turn two ends may be apart and still count as met (radians).
+/// How far short of a whole turn still counts as one (radians).
 const MET: f64 = 1e-6;
 
 /// A sketch wrapped round a face, as its link resolves it.
@@ -38,7 +38,7 @@ pub struct FaceWrap {
     pub bound: f64,
     /// The curves of the sketch that were not wrapped: construction and 3D curves.
     pub left_out: Vec<String>,
-    /// What to say of the curves: outlines that lie over themselves.
+    /// What to say of the curves: that they reach a whole turn or more, and can lie over each other.
     pub notes: Vec<String>,
     face: usize,
 }
@@ -92,20 +92,26 @@ pub fn wrap_on_face(st: &ModelState, src: &LinkSource) -> Result<FaceWrap> {
     let mut wrap = FaceWrap { source: src.clone(), wires: Vec::new(), exact: Vec::new(), turns: 0.0, bound: 0.0, left_out, notes: Vec::new(), face };
     let mut made = Vec::new();
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut over = 0;
-    for CurveChain { ids, segs, closed } in crate::eval::named_curve_chains(ss, &ids, MAX_WRAPPED_CURVES)? {
-        let which = || ids.first().cloned().unwrap_or_default();
+    // One open curve can wind any number of turns, as a helix does, and never meet itself.
+    let mut can_overlap = false;
+    for CurveChain { ids, segs, of, closed } in crate::eval::named_curve_chains(ss, &ids, MAX_WRAPPED_CURVES)? {
+        // The sketch curve the piece `i` of the chain is of.
+        let which = |i: usize| of.get(i).and_then(|k| ids.get(*k)).cloned().unwrap_or_default();
         let pieces = segs
             .iter()
-            .map(|seg| crate::kernel::sketch_record_curve(&Plane::XY, seg))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| DocError::Invalid(format!("curve `{}` has no exact form to wrap", which())))?;
+            .enumerate()
+            .map(|(i, seg)| {
+                let piece = crate::kernel::sketch_record_curve(&Plane::XY, seg);
+                piece.ok_or_else(|| DocError::Invalid(format!("curve `{}` has no exact form to wrap", which(i))))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let Wrapped { curves, bound, u: [a, b] } =
-            wrap_curves(surface, &flat, &pieces, accept).map_err(|why| DocError::Invalid(refusal(why, &which())))?;
-        // An outline drawn a turn wide has two sides on each other; wider, it lies over itself.
-        if closed && b - a > std::f64::consts::TAU - MET {
-            over += 1;
+            wrap_curves(surface, &flat, &pieces, closed, accept).map_err(|e| DocError::Invalid(refusal(e, which)))?;
+        // Drawn with no length, so there is nothing to wrap.
+        if curves.is_empty() {
+            continue;
         }
+        can_overlap |= closed || !made.is_empty();
         (lo, hi) = (lo.min(a), hi.max(b));
         wrap.bound = wrap.bound.max(bound);
         let mut points: Vec<Vec3> = Vec::new();
@@ -123,9 +129,8 @@ pub fn wrap_on_face(st: &ModelState, src: &LinkSource) -> Result<FaceWrap> {
         return Err(DocError::Invalid(format!("sketch {sketch} has no curves to wrap")));
     }
     wrap.turns = (hi - lo) / std::f64::consts::TAU;
-    if over > 0 {
-        let outlines = if over == 1 { "an outline reaches".to_string() } else { format!("{over} outlines reach") };
-        wrap.notes.push(format!("{outlines} a whole turn or more round the face, and lies on itself"));
+    if can_overlap && hi - lo > std::f64::consts::TAU - MET {
+        wrap.notes.push(format!("the curves reach {:.2} turns round the face: from a whole turn on they can lie over each other", wrap.turns));
     }
     if let LinkSource::WrappedOnFace { body, at, made: kept, .. } = &mut wrap.source {
         body.clone_from(&target.name);
@@ -153,6 +158,9 @@ fn wrapped_ids(ss: &SolvedSketch, listed: &[String]) -> Result<(Vec<String>, Vec
     } else {
         (listed.to_vec(), Vec::new())
     };
+    // A curve listed twice is wrapped once.
+    let mut seen = std::collections::BTreeSet::new();
+    let ids: Vec<String> = ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
     for id in &ids {
         if sk.wire_index(id).is_some() {
             return Err(DocError::Invalid(format!("`{id}` is a 3D curve: only the sketch's flat curves wrap")));
@@ -167,16 +175,32 @@ fn wrapped_ids(ss: &SolvedSketch, listed: &[String]) -> Result<(Vec<String>, Vec
     Ok((ids, left_out))
 }
 
-/// What the kernel's refusal of the curves from `curve` on means for the sketch.
-fn refusal(why: DevelopRefused, curve: &str) -> String {
-    match why {
+/// What the kernel's refusal means for the sketch; `which` names the sketch curve a piece is of.
+fn refusal(e: WrapRefused, which: impl Fn(usize) -> String) -> String {
+    let Some(curve) = e.curve.map(which) else {
+        return match e.why {
+            DevelopRefused::Apex => "the anchor is at the cone's tip or past it: pick a point on the face".into(),
+            DevelopRefused::NoDirection => "the anchor is on the face's axis: pick a point on the face".into(),
+            DevelopRefused::NoKernel => "this build has no kernel to wrap curves with".into(),
+            DevelopRefused::NotFinite => "the sketch can't be laid there: a number of its place is out of range".into(),
+            DevelopRefused::Radius
+            | DevelopRefused::HalfAngle
+            | DevelopRefused::BehindApex
+            | DevelopRefused::NotCertified
+            | DevelopRefused::Unreadable => "the face's cylinder or cone can't be read".into(),
+        };
+    };
+    match e.why {
         DevelopRefused::Apex => format!("curve `{curve}` reaches the cone's tip: move the sketch away from it"),
         DevelopRefused::BehindApex => {
             format!("curve `{curve}` runs behind the cone's tip, seen from the anchor: move the anchor or the sketch, or draw it smaller")
         }
         DevelopRefused::NotCertified => format!("curve `{curve}` can't be followed closely enough round this face"),
-        DevelopRefused::Radius | DevelopRefused::HalfAngle => "the face's cylinder or cone has no size".into(),
-        DevelopRefused::NotFinite | DevelopRefused::Unreadable => format!("curve `{curve}` can't be wrapped round this face"),
-        DevelopRefused::NoKernel => "this build has no kernel to wrap curves with".into(),
+        DevelopRefused::NotFinite
+        | DevelopRefused::Unreadable
+        | DevelopRefused::Radius
+        | DevelopRefused::HalfAngle
+        | DevelopRefused::NoDirection
+        | DevelopRefused::NoKernel => format!("curve `{curve}` can't be wrapped round this face"),
     }
 }
