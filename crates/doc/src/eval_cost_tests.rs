@@ -8609,7 +8609,7 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
 
 /// With "Certify geometry" off, a fillet of a rim and of the foot of a post that touches it, refused
 /// at the foot, is run again certified, and that run builds it (#41317): the post's side stands a
-/// millionth of a millimetre past the disc's. So the blend runs twice, and a refusal of the foot must
+/// millionth of a millimetre past the disc's. So the blend runs twice at least, and a refusal of the foot must
 /// not end the work after the first. By hand, with the post exactly on the edge, 4335.8776 mm³: the
 /// disc with its rim rounded 4102.4337, the post over it 217.3913 and the foot's round 16.0526. The
 /// millionth is worth less than 1e-4, the build's own tolerance (2.8e-4) the rest of the 1e-3 allowed.
@@ -8650,7 +8650,8 @@ fn a_foot_refused_after_the_rim_it_touches_is_built_by_the_certified_run() {
         assert!(built.error.is_none(), "{:?}", built.error);
         let volume: f64 = built.state.bodies.iter().map(|b| b.measure().unwrap().volume).sum();
         assert!((volume - 4335.8776).abs() < 1e-3, "{volume}");
-        assert_eq!(work.blends, 2, "the fast run and the certified one: {work:?}");
+        // (a first run refused within half a second also asks each pick alone, for the message)
+        assert!(work.blends >= 2, "the fast run and the certified one: {work:?}");
     });
 }
 
