@@ -1207,9 +1207,10 @@ impl Curve {
         if !(connected_over(self, a, b)? && connected_over(other, c, d)?) {
             return Ok(None);
         }
-        if !(weights_leave_room(self) && weights_leave_room(other))
-            || !(reads_stored_knots(self)? && reads_stored_knots(other)?)
-        {
+        if !(weights_leave_room(self) && weights_leave_room(other)) {
+            return Ok(None);
+        }
+        if !(reads_stored_knots(self)? && reads_stored_knots(other)?) {
             return Ok(None);
         }
         let Some(own) = self.tangent_cone_within(a, b, Some(k))? else {
