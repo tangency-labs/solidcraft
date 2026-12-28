@@ -87,11 +87,12 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions) 
         Node { key: "drawing:browser:source", row: Row { icon: "ws_design", label: &label, name: true, ..Row::default() }, ..Node::default() };
     if branch(app, rows, source, false).0 {
         let name = app.session.doc.name.clone();
+        let shown = crate::i18n::tr_design_name(&name);
         let node = row(
             rows,
             Node {
                 key: "drawing:browser:source-design",
-                row: Row { depth: 1, icon: "ws_design", label: &name, name: true, ..Row::default() },
+                row: Row { depth: 1, icon: "ws_design", label: &name, name: true, shown: Some(&shown), ..Row::default() },
                 ..Node::default()
             },
         );

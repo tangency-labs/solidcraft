@@ -5529,10 +5529,7 @@ fn offset_piece(sk: &Sketch, c: usize, forward: bool, d: f64) -> Option<Piece> {
             let (cc, pa, pb) = (sk.point(ci)?, sk.point(a)?, sk.point(b)?);
             let r = cc.dist(pa);
             // Walking counter-clockwise, left is toward the centre.
-            let nr = if forward { r - d } else { r + d };
-            if nr <= 1e-9 {
-                return None;
-            }
+            let nr = cad_geom::sketch::arc_copy_radius(r, forward, d)?;
             let at = |q: Vec2| cc + (q - cc).normalized().unwrap_or(Vec2::X) * nr;
             let (s, e) = if forward { (at(pa), at(pb)) } else { (at(pb), at(pa)) };
             Some(Piece::Arc(ci, cc, nr, s, e, forward))
@@ -5752,15 +5749,74 @@ fn offset_runs(d: f64, symmetric: bool, distance2: Option<f64>) -> Vec<f64> {
 /// A walked chain and its sources, piece for piece.
 type Walk = (Vec<(usize, bool)>, Vec<(String, bool)>);
 
+/// The walked chain without the arcs its offset at `d` uses up (#11251), and the sources beside
+/// them. A fillet whose radius is no larger than the distance has no copy; the copies of the two
+/// curves it joins cross before either gets to it, so they meet there in a corner. An arc stays,
+/// and the offset is refused as before, where a curve beside it has no copy either, where the
+/// two copies don't cross between their own ends, and where too little of the chain would be left.
+fn without_used_up_arcs(sk: &Sketch, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> (Walk, Vec<String>) {
+    let whole = || ((order.to_vec(), sources.to_vec()), Vec::new());
+    let n = order.len();
+    if n != sources.len() {
+        return whole();
+    }
+    let pieces: Vec<Option<Piece>> = order.iter().map(|(c, f)| offset_piece(sk, *c, *f, d)).collect();
+    let ends = |p: &Piece| match p {
+        Piece::Line(a, b) => Some((*a, *b)),
+        Piece::Arc(_, _, _, s, e, _) => Some((*s, *e)),
+        Piece::Free(_) => None,
+    };
+    // How far along a copy a point lies: 0 where it starts, 1 where it ends.
+    let along = |p: &Piece, at: Vec2| match p {
+        Piece::Line(a, b) => cad_geom::sketch::along_segment(*a, *b, at),
+        Piece::Arc(_, c, _, s, e, ccw) => cad_geom::sketch::along_arc(*c, (*s, *e), *ccw, at),
+        Piece::Free(_) => None,
+    };
+    // For an arc without a copy, the pieces before and after it and how far along each they cross.
+    let used_up = |k: usize| -> Option<[(usize, f64); 2]> {
+        let arc = order.get(k).and_then(|(c, _)| sk.curves.get(*c)).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }));
+        if !arc || pieces.get(k)?.is_some() || (!closed && (k == 0 || k + 1 == n)) {
+            return None;
+        }
+        let (i, j) = ((k + n - 1) % n, (k + 1) % n);
+        if i == j {
+            return None;
+        }
+        let (x, y) = (pieces.get(i)?.as_ref()?, pieces.get(j)?.as_ref()?);
+        let (end, start) = (ends(x)?.1, ends(y)?.0);
+        // A distance of just the radius: the two copies end where the round had its centre.
+        if end.dist(start) < TOL * 10.0 {
+            return Some([(i, 1.0), (j, 0.0)]);
+        }
+        let guess = (end + start) * 0.5;
+        let at = intersections(&piece_shape(x), &piece_shape(y)).into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)))?;
+        let (last, first) = (along(x, at)?, along(y, at)?);
+        ((0.0..=1.0).contains(&last) && (0.0..=1.0).contains(&first)).then_some([(i, last), (j, first)])
+    };
+    let gone: Vec<Option<[(usize, f64); 2]>> = (0..n).map(used_up).collect();
+    // A piece cut at both ends has to have something left between the cuts.
+    let cut = |k: usize, side: usize| gone.iter().flatten().filter_map(|g| g.get(side)).find(|(i, _)| *i == k).map(|(_, t)| *t);
+    let eaten = (0..n).any(|k| matches!((cut(k, 1), cut(k, 0)), (Some(first), Some(last)) if first >= last));
+    let kept: Walk = order.iter().zip(sources).zip(&gone).filter(|(_, gone)| gone.is_none()).map(|((o, s), _)| (*o, s.clone())).unzip();
+    // A closed outline keeps three pieces, an open chain two.
+    if eaten || kept.0.len() < if closed { 3 } else { 2 } {
+        return whole();
+    }
+    let beside = gone.iter().flatten().flatten().filter_map(|(i, _)| sources.get(*i).map(|s| s.0.clone())).collect();
+    (kept, beside)
+}
+
 /// The walked chain without the straight pieces its offset at `d` has no room for (#32535). A
 /// line whose two neighbours' copies meet before its own copy starts is overrun: a short line
 /// across a corner, offset inward by more than it reaches. Its neighbours then meet at their own
 /// crossing and the line has no copy, as a corner is trimmed back to the crossing. A line is
 /// only left out when both neighbours keep a copy of their own and those copies cross, so an
 /// outline too small for the distance as a whole keeps all its pieces and is refused as before.
-/// One line goes at a time, and what is left is looked at again.
+/// One line goes at a time, and what is left is looked at again. The arcs the distance uses up go
+/// before any line ([`without_used_up_arcs`]), and a line beside one stays: the offset's refresh
+/// looks for one curve where it left something out.
 fn without_overrun_lines(sk: &Sketch, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> Walk {
-    let (mut order, mut sources) = (order.to_vec(), sources.to_vec());
+    let ((mut order, mut sources), beside) = without_used_up_arcs(sk, order, sources, closed, d);
     if order.len() != sources.len() {
         return (order, sources);
     }
@@ -5797,6 +5853,7 @@ fn without_overrun_lines(sk: &Sketch, order: &[(usize, bool)], sources: &[(Strin
         let gone = (0..n).find(|k| {
             let (Some(i), Some(j)) = (before(*k), after(*k)) else { return false };
             overrun(*k)
+                && sources.get(*k).is_some_and(|(id, _)| !beside.contains(id))
                 && !overrun(i)
                 && !overrun(j)
                 && i != j
@@ -5833,8 +5890,17 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         }
         return Ok(Side { distance: d, curves: created.curves, constraints: cons, association: Some(created.association), param: None });
     }
-    // The lines the offset has no room for go first: the offset is of what is left (#32535).
-    let (order, sources) = &without_overrun_lines(sk, order, sources, closed, d);
+    // The arcs and lines the offset has no room for go first: the offset is of what is left
+    // (#11251, #32535).
+    let (kept, kept_sources) = &without_overrun_lines(sk, order, sources, closed, d);
+    let is_arc = |curve: usize| sk.curves.get(curve).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }));
+    let left_out: Vec<String> = order
+        .iter()
+        .zip(sources)
+        .filter(|((curve, _), _)| is_arc(*curve) && !kept.iter().any(|(k, _)| k == curve))
+        .map(|(_, (id, _))| id.clone())
+        .collect();
+    let (order, sources) = (kept, kept_sources);
     let pieces: Vec<Piece> =
         order.iter().map(|(c, f)| offset_piece(sk, *c, *f, d)).collect::<Option<_>>().ok_or_else(|| bad(cmd, "the offset collapses an arc"))?;
     let n = pieces.len();
@@ -5976,6 +6042,7 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
             closed,
             free_ends: false,
             topology: None,
+            left_out,
         });
         sk.refresh_offsets()?;
     }
@@ -6293,6 +6360,7 @@ fn offset_group(
                 closed: true,
                 free_ends: false,
                 topology: None,
+                left_out: Vec::new(),
             });
             sides.push(Side { distance: r - nr, curves: outputs, constraints: Vec::new(), association: None, param: None });
         }
@@ -6387,8 +6455,8 @@ fn offset_group(
     for dd in runs {
         sides.push(offset_side(sk, cmd, &order, &sources, closed, convex, dd)?);
     }
-    // Every curve of the walk is spoken for, a short line the offset left out too (#32535): the
-    // offset keeps only the lines it copied as its sources, and a left-out line that was picked
+    // Every curve of the walk is spoken for, a short line or an arc the offset left out too (#32535, #11251): the
+    // offset keeps only the curves it copied as its sources, and a left-out one that was picked
     // would otherwise count as a pick nothing offset.
     let mut strays = strays;
     strays.extend(sources.into_iter().map(|(id, _)| id).filter(|id| ids.contains(id)));
