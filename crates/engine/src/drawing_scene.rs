@@ -2163,6 +2163,8 @@ struct Lettering {
     /// The second unit its dimensions' lengths show (#22084).
     alternate_unit: Option<solidcraft_doc::display_units::AlternateUnit>,
     number: solidcraft_doc::display_units::NumberFormat,
+    /// The decimal mark of its tolerances and frames ([`Drawing::decimal_marker`]).
+    marker: solidcraft_doc::display_units::DecimalMarker,
     language: String,
     font: String,
     text_direction: crate::drawing_dimension_paper::TextDirection,
@@ -2179,6 +2181,7 @@ impl Lettering {
             length_format: d.length_format,
             alternate_unit: d.alternate_unit.clone(),
             number: d.dimension_number_format(units),
+            marker: d.decimal_marker(),
             language: d.language.clone(),
             font: d.font.clone(),
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
@@ -5575,6 +5578,8 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
             if !last.pending
                 && !pending
                 && (inputs.welds.is_empty() || last.lettering == lettering)
+                // A frame writes its tolerance in the drawing's units, with its decimal mark.
+                && (inputs.frames.is_empty() || (last.lettering.units == lettering.units && last.lettering.marker == lettering.marker))
                 && last.inputs == inputs
                 && last.cells == cells
                 // The block's text whole: a label's words or a date's hint can change with no cell's value.

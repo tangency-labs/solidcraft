@@ -757,8 +757,15 @@ impl Drawing {
         number
     }
 
+    /// Number presentation for a dimension's tolerance or limits: the drawing's decimal mark
+    /// ([`Drawing::decimal_marker`]) and every zero up to its decimals.
+    pub fn tolerance_number_format(&self) -> NumberFormat {
+        NumberFormat { marker: self.decimal_marker(), ..NumberFormat::default() }
+    }
+
     /// The decimal mark the drawing's own numbers print with (a title block's mass and sheet metal
-    /// fields, its scale, a parts list's quantities, a view label's turn and scale, a callout's sizes):
+    /// fields, its scale, a parts list's quantities, a view label's turn and scale, a callout's sizes,
+    /// the tolerance of a dimension or a frame):
     /// its drafting profile's, as its dimensions' values (#4897), so one whose profile writes a comma
     /// writes it everywhere. A drawing saved before that wrote these with a point under any profile, and
     /// still does ([`Drawing::prints_as_saved`]).

@@ -6254,6 +6254,36 @@ fn tolerance_respects_drawing_units_angles_overrides_and_refusals() {
     }
 }
 
+/// A new drawing with a comma profile writes a dimension's tolerance and both its limits with a comma, and one
+/// that prints as it was saved with the point it had. Setting the profile again gives it the comma too.
+#[test]
+fn a_drawings_decimal_mark_reaches_tolerances_and_limits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 62.5, "width": 30, "height": 10, "body_name": "Plate"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let mut add_with =
+        |tolerance: Value| run(&mut s, ADD, json!({"view": v, "kind": {"overall": {"body": "Plate"}}, "tolerance": tolerance}))["dimension"].clone();
+    let dimensions = [
+        add_with(json!({"plus": 0.05, "minus": 0.05})),
+        add_with(json!({"plus": 0.1, "minus": 0.05})),
+        add_with(json!({"upper": 62.6, "lower": 62.45})),
+    ];
+    let said = |s: &mut Session| dimensions.each_ref().map(|id| run(s, INSPECT, json!({"dimension": id}))["text"].as_str().unwrap().to_string());
+    assert_eq!(said(&mut s), ["62.50 ±0.05", "62.50 +0.10/−0.05", "62.60/62.45"]);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    let comma = ["62,50 ±0,05", "62,50 +0,10/−0,05", "62,60/62,45"];
+    assert_eq!(said(&mut s), comma);
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(said(&mut s), ["62,50 ±0.05", "62,50 +0.10/−0.05", "62.60/62.45"], "as it was saved");
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(said(&mut s), comma);
+}
+
 /// First cylindrical face index of `body` in `s`, for picking cylinder axes cleanly in tests.
 fn cylinder_face_index(s: &Session, body: &str) -> usize {
     let state = s.model.state();

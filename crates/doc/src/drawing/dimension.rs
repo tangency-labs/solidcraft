@@ -3290,7 +3290,8 @@ impl<'a> Lookup<'a> {
         };
         let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, rules));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (mut text, tolerance, mut warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        let (mut text, tolerance, mut warnings) =
+            resolve_display(d, measured, label, number.as_deref(), units, format, drawing.tolerance_number_format());
         // The second unit goes on a length the text shows: never an angle or a text that hides
         // the number. With a tolerance it shows the limits it allows, after or under the whole text.
         let mut tolerance = tolerance;
@@ -5057,7 +5058,7 @@ pub fn in_role(role: DimensionRole, text: String) -> String {
 }
 
 /// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings
-/// from `measured` and `label` in `units`.
+/// from `measured` and `label` in `units`; a tolerance's own numbers are in `tolerance_number`.
 fn resolve_display(
     d: &Dimension,
     measured: Option<Measured>,
@@ -5065,6 +5066,7 @@ fn resolve_display(
     number: Option<&str>,
     units: &str,
     format: LengthFormat,
+    tolerance_number: NumberFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
     let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
@@ -5093,7 +5095,7 @@ fn resolve_display(
             let tol_decimals = tolerance_places(d.decimals, [*plus, *minus], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
-                number: NumberFormat::default(),
+                number: tolerance_number,
                 decimals: d.decimals,
                 tolerance_decimals: tol_decimals,
                 repeat: Repeat::Times,
@@ -5159,7 +5161,7 @@ fn resolve_display(
             let tol_decimals = tolerance_places(d.decimals, [*upper, *lower], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
-                number: NumberFormat::default(),
+                number: tolerance_number,
                 decimals: d.decimals,
                 tolerance_decimals: tol_decimals,
                 repeat: Repeat::Times,

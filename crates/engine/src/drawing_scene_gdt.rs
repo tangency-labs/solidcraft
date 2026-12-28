@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use solidcraft_doc::display_units::unit_scale;
+use solidcraft_doc::display_units::{DecimalMarker, unit_scale};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::{Controls, DatumFeature, FeatureFrame};
@@ -59,11 +59,14 @@ pub fn frame_items(frame: &gdt::Frame) -> gdt::Result<gdt::Layout> {
 }
 
 /// [`frame_items`] with its numbers in `units`, a drawing's length unit: a tolerance and a projected
-/// height are kept in millimetres, and a sheet writes them in the units its dimensions read in. The
-/// sheet and the tool's preview of a frame on it both draw it so.
-pub fn frame_items_in(frame: &gdt::Frame, units: &str) -> gdt::Result<gdt::Layout> {
+/// height are kept in millimetres, and a sheet writes them in the units its dimensions read in, with
+/// its drawing's decimal `marker` ([`Drawing::decimal_marker`]). The sheet and the tool's preview of a
+/// frame on it both draw it so.
+pub fn frame_items_in(frame: &gdt::Frame, units: &str, marker: DecimalMarker) -> gdt::Result<gdt::Layout> {
     let (per_mm, _) = unit_scale(units);
-    frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, |value| tolerance_text(value * per_mm))
+    frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, |value| {
+        tolerance_text(value * per_mm).map(|(text, read)| (marker.written(&text).into_owned(), read))
+    })
 }
 
 fn shifted(items: Vec<Item>, by: Vec2) -> Vec<Item> {
@@ -122,12 +125,13 @@ fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
     }
 }
 
-/// Frame `f` laid out in `standard` with its numbers in `units`, and its box's lower-left corner on a
-/// view centred at `at`: where [`lay_frame`] draws it and [`text_boxes`] reads its box.
-fn placed_frame(f: &FeatureFrame, standard: gdt::Standard, units: &str, at: Vec2) -> std::result::Result<(gdt::Layout, Vec2), String> {
+/// Frame `f` of `drawing` laid out as the drawing writes it, and its box's lower-left corner on a view
+/// centred at `at`: where [`lay_frame`] draws it and [`text_boxes`] reads its box.
+fn placed_frame(s: &Session, drawing: &Drawing, f: &FeatureFrame, at: Vec2) -> std::result::Result<(gdt::Layout, Vec2), String> {
+    let standard = drawing.gdt_standard_in_use();
     // The drawing's rules, an axis's included, before the frame's own.
     f.check(standard)?;
-    let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
+    let layout = frame_items_in(&f.frame(standard), s.doc.drawing_units(drawing), drawing.decimal_marker()).map_err(|e| e.0.to_owned())?;
     Ok((layout, Vec2::new(f.at[0], f.at[1]) + at))
 }
 
@@ -146,10 +150,9 @@ fn placed_datum(d: &DatumFeature, standard: gdt::Standard, at: Vec2) -> std::res
 /// that breaks at text breaks centre marks and lines at. Their leaders are left out.
 pub(super) fn text_boxes(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> Vec<(ObjectKind, [Vec2; 4])> {
     let standard = drawing.gdt_standard_in_use();
-    let units = s.doc.drawing_units(drawing);
     let at = |view: u64| frames.get(&view).map(|(_, at)| *at);
     let feature_frames =
-        drawing.feature_frames.iter().filter_map(|f| Some((ObjectKind::FeatureFrame, placed_frame(f, standard, units, at(f.view)?).ok()?)));
+        drawing.feature_frames.iter().filter_map(|f| Some((ObjectKind::FeatureFrame, placed_frame(s, drawing, f, at(f.view)?).ok()?)));
     let datums = drawing.datum_features.iter().filter_map(|d| Some((ObjectKind::DatumFeature, placed_datum(d, standard, at(d.view)?).ok()?)));
     let half = |layout: &gdt::Layout| layout.size_mm * 0.5;
     feature_frames.chain(datums).map(|(kind, (layout, corner))| (kind, text_box(corner + half(&layout), Vec2::X, half(&layout)))).collect()
@@ -178,7 +181,7 @@ impl Laid {
 
 /// Frame `f` laid out on its view, whose centre is at `at`, or why it can't be drawn.
 fn lay_frame(s: &Session, drawing: &Drawing, f: &FeatureFrame, view: &ViewFrame, at: Vec2) -> std::result::Result<Laid, String> {
-    let (layout, corner) = placed_frame(f, drawing.gdt_standard_in_use(), s.doc.drawing_units(drawing), at)?;
+    let (layout, corner) = placed_frame(s, drawing, f, at)?;
     let mut laid = Laid::boxed(shifted(layout.items, corner), corner, corner + layout.size_mm);
     if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - at, None).map(|p| p + at) {
         let start = nearest_side(corner, corner + layout.size_mm, end);

@@ -830,6 +830,61 @@ fn a_profile_formats_half_way_dimensions_on_their_decimal_digits() {
     assert_eq!(label(LabelKind::Angle, 22.5_f64.to_radians(), 2), "22,50°");
 }
 
+/// The linear dimension of [`measured`] at 62.5 mm in a drawing with the built-in profile `profile`, new or
+/// one that prints as it was saved, with `tolerance` and a text of its own: what it says, and the tolerance
+/// as the sheet stacks it.
+fn read_in_profile(
+    profile: &str,
+    prints_as_saved: bool,
+    tolerance: DimensionTolerance,
+    own_text: Option<&str>,
+) -> (String, Option<ResolvedTolerance>) {
+    let (mut d, [linear, ..]) = measured();
+    d.drafting_profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == profile);
+    assert!(d.drafting_profile.is_some(), "no built-in profile {profile}");
+    d.prints_as_saved = prints_as_saved;
+    let mut record = d.dimension(linear).unwrap().clone();
+    (record.tolerance, record.override_text) = (Some(tolerance), own_text.map(String::from));
+    let number = profiled_label(LabelKind::Length, 62.5, "mm", record.decimals, d.length_format, d.dimension_number_format("mm"));
+    let value = Measured { value: 62.5, foreshortened: false };
+    let shown = resolve_display(&record, Some(value), Some(LabelKind::Length), Some(&number), "mm", d.length_format, d.tolerance_number_format());
+    (shown.0.unwrap(), shown.1)
+}
+
+/// A new drawing writes a tolerance and both limits with the decimal mark of its profile, as the value
+/// beside them. Words a user typed stay as they typed them.
+#[test]
+fn a_new_drawings_tolerances_have_its_profiles_decimal_mark() {
+    let read = |tolerance, own_text| read_in_profile("iso_129_1", false, tolerance, own_text);
+    let same = || DimensionTolerance::PlusMinus { plus: 0.05, minus: 0.05 };
+    assert_eq!(read(same(), None), ("62,50 ±0,05".into(), Some(ResolvedTolerance::Inline("±0,05".into()))));
+    let stacked = ResolvedTolerance::Stacked { before: "62,50".into(), upper: "+0,10".into(), lower: "−0,05".into(), after: String::new() };
+    assert_eq!(read(DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.05 }, None), ("62,50 +0,10/−0,05".into(), Some(stacked)));
+    let limits = ResolvedTolerance::Limits { before: String::new(), upper: "62,60".into(), lower: "62,45".into(), after: String::new() };
+    assert_eq!(read(DimensionTolerance::Limits { upper: 62.6, lower: 62.45 }, None), ("62,60/62,45".into(), Some(limits)));
+    assert_eq!(read(same(), Some("1.5 mm lip, {value}")).0, "1.5 mm lip, 62,50 ±0,05");
+    assert_eq!(read(same(), Some("62.50 REF")), ("62.50 REF".into(), None));
+}
+
+/// A drawing that prints as it was saved keeps the point its tolerances and limits had, beside a value that
+/// had the profile's comma already. A profile with a point writes them as it did: one that drops a value's
+/// trailing zeros keeps a tolerance's.
+#[test]
+fn a_saved_drawings_tolerances_keep_their_point() {
+    let unequal = || DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.05 };
+    let limits = || DimensionTolerance::Limits { upper: 62.6, lower: 62.4 };
+    let same = || DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.1 };
+    let read = |profile, saved, tolerance| read_in_profile(profile, saved, tolerance, None).0;
+    assert_eq!(read("iso_129_1", true, unequal()), "62,50 +0.10/−0.05");
+    assert_eq!(read("iso_129_1", true, limits()), "62.60/62.40");
+    for saved in [false, true] {
+        assert_eq!(read("iso_decimal_point", saved, unequal()), "62.50 +0.10/−0.05");
+        assert_eq!(read("asme_y14_5", saved, unequal()), "62.5 +0.10/−0.05");
+        assert_eq!(read("asme_y14_5", saved, same()), "62.5 ±0.10");
+        assert_eq!(read("asme_y14_5", saved, limits()), "62.60/62.40");
+    }
+}
+
 /// Fractional inches change a length only where the unit is the inch. The decimal format, and
 /// every other unit and an angle under the fractional one, read exactly as `reading_label` does.
 #[test]
@@ -2141,7 +2196,7 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
 
         let shown = profiled_label(LabelKind::Length, value, units, d.decimals, format, point);
         let measured = Measured { value, foreshortened: false };
-        let (text, ..) = resolve_display(&d, Some(measured), Some(LabelKind::Length), Some(&shown), units, format);
+        let (text, ..) = resolve_display(&d, Some(measured), Some(LabelKind::Length), Some(&shown), units, format, point);
         let text = text.unwrap();
         // What the paper allows, the lower limit first.
         let (low, high) = if limits {

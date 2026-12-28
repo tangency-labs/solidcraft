@@ -486,6 +486,49 @@ fn a_bosss_rim_and_a_blind_holes_rim_are_their_axes() {
     }
 }
 
+/// A frame on the sheet writes its tolerance with the drawing's decimal mark, as the dimensions beside it do,
+/// and the open sheet draws it again when the mark or the units change. A drawing that prints as it was saved
+/// keeps the point. The record keeps the number it was given.
+#[test]
+fn a_frames_tolerance_has_the_drawings_decimal_mark() {
+    use solidcraft_geom::paper::{Item, ObjectKind, Scene};
+    let (mut s, view, top, _) = fixture();
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let frame = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
+    run(&mut s, FRAME_ADD, frame);
+    let frame_of =
+        |scene: &Scene| -> Vec<Item> { scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn").items.clone() };
+    // On the sheet as built, and on the open sheet once nothing on it waits.
+    let drawn = |s: &mut Session| -> Vec<Item> {
+        let d = s.drawing("test").unwrap().clone();
+        let sheet = d.sheets[0].id;
+        let mut open = crate::drawing_scene::extract(s, sheet).unwrap();
+        while crate::drawing_scene::step(s) || open.waiting_for_fonts {
+            open = crate::drawing_scene::extract(s, sheet).unwrap();
+        }
+        let open = frame_of(&crate::drawing_scene::extract(s, sheet).unwrap().scene);
+        assert_eq!(open, frame_of(&crate::drawing_scene::build(s, &d, sheet).unwrap().scene), "the open sheet is the built one");
+        open
+    };
+    let point = drawn(&mut s);
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    assert_eq!(drawn(&mut s), point, "a point, as before");
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    let comma = drawn(&mut s);
+    // A comma is the point with a tail: one stroke more.
+    assert_eq!(comma.len(), point.len() + 1);
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(drawn(&mut s), point, "a drawing that prints as it was saved");
+    assert_eq!(s.drawing("test").unwrap().feature_frames[0].zone.value_mm, 0.05);
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    assert_ne!(drawn(&mut s), point, "0.002 in");
+}
+
 /// A frame on a hole's axis whose hole is cut open stays, needing attention, and its leader goes:
 /// it points at nothing it controls. Its rim is still there, whole.
 #[test]
@@ -509,7 +552,8 @@ fn a_frame_on_an_axis_whose_hole_is_cut_open_keeps_its_box_without_a_leader() {
         let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
         let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn");
         let f = d.feature_frame(id).unwrap();
-        let layout = crate::drawing_scene::gdt::frame_items_in(&f.frame(d.gdt_standard_in_use()), s.doc.drawing_units(&d)).unwrap();
+        let layout =
+            crate::drawing_scene::gdt::frame_items_in(&f.frame(d.gdt_standard_in_use()), s.doc.drawing_units(&d), d.decimal_marker()).unwrap();
         assert!(group.items.len() >= layout.items.len(), "the frame's box is drawn whole");
         let leader = &group.items[layout.items.len()..];
         let arrow = leader.iter().any(|i| matches!(i, Item::Fill { .. })) && leader.iter().any(|i| matches!(i, Item::Stroke { .. }));

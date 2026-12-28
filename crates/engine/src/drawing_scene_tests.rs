@@ -262,6 +262,7 @@ fn labels(record: &Sheet) -> Set {
             length_format: Default::default(),
             alternate_unit: None,
             number: Default::default(),
+            marker: solidcraft_doc::display_units::DecimalMarker::Point,
             language: String::new(),
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
