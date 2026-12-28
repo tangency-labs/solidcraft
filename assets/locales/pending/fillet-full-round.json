@@ -4,8 +4,8 @@
     "ui.fillet_full_round_tip": "Pick three flat faces on one solid. Start with a side, then pick the end to round and the parallel side. The sides set the radius."
   },
   "ar": {
-    "ui.fillet_full_round": "تدوير كامل",
-    "ui.fillet_full_round_tip": "اختر ثلاثة أوجه مستوية على جسم صلب واحد. ابدأ بجانب، ثم اختر الطرف المراد تدويره ثم الجانب الموازي. يحدد الجانبان نصف القطر."
+    "ui.fillet_full_round": "تقويس كامل",
+    "ui.fillet_full_round_tip": "اختر ثلاثة أوجه مستوية على جسم صلب واحد. ابدأ بجانب، ثم اختر الطرف المراد تقويسه ثم الجانب الموازي. يحدد الجانبان نصف القطر."
   },
   "de": {
     "ui.fillet_full_round": "Vollverrundung",

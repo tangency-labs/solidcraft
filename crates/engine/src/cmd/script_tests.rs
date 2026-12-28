@@ -467,6 +467,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     run(&mut s, "weld.create", weld);
     run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
     run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
+    run(&mut s, "material.contact", json!({"material": "Steel", "static_friction": 0.8, "dynamic_friction": 0.6}));
     run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
     let mut camera = solidcraft_viewport::Camera::default();
     camera.set_view(solidcraft_viewport::StandardView::Right);
@@ -505,6 +506,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "named selections",
         "spur gear settings (gear.edit)",
         "collision shapes",
+        "material contact properties (material.contact)",
         "edge display of bodies (body.edge_lines, body.triangle_edges)",
         "construction plane sizes",
         "the design's Front and Top",
@@ -537,6 +539,7 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
     for (command, params, what) in [
         ("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"}), "identification colours"),
         ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
+        ("body.mass", json!({"body": "Block", "mass": 0.25}), "masses given to bodies"),
         ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
         ("joint.dynamics", json!({"joint": "Pivot", "index": 1, "damping": 0.5}), "joint dynamics"),
         ("parameters.name_joint_value", json!({"joint": "Pivot", "name": "lift"}), "names of joint values"),

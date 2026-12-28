@@ -1409,6 +1409,52 @@ mod tests {
         );
     }
 
+    /// #36333: a vertex 7e-6 off its faces and edges, `(x, y)` from the origin, gets a tolerance
+    /// whose half covers that gap and the rounding of reading it off another copy of the body, not
+    /// just the gap as the update read it; the update then finds nothing more to grow, and a tolerance
+    /// that covers the gap without that room (as an imprint sets it near the origin) is given it.
+    #[test]
+    fn a_raised_vertex_tolerance_has_room_for_the_gaps_rounding() {
+        for (x, y) in [(0.0, 0.0), (1000.0, 250.0), (-5000.0, 3000.0)] {
+            let mut k = Kernel::default();
+            let corner = crate::math::Point3::new(x, y, 0.0);
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, corner, 20.0, 20.0, 10.0)
+                    .unwrap();
+            let v = b
+                .vertices()
+                .ids()
+                .find(|&v| b.vertex(v).unwrap().point.distance(corner) == 0.0)
+                .unwrap();
+            b.vertex_mut(v).unwrap().point = corner + Vec3::new(-7e-6, 0.0, 0.0);
+            // the gap as it is at these coordinates
+            let gap = corner.x - b.vertex(v).unwrap().point.x;
+            // (the largest coordinate; a reading takes half the 32 roundings counted, the other
+            // copy of the body the rest)
+            let largest = f64::max(20.0, f64::max((x + 20.0).abs(), x.abs()));
+            let read_again = gap + crate::nurbs::math::gamma(16) * largest;
+            for tolerance in [1e-5, 2.0 * gap] {
+                b.vertex_mut(v).unwrap().tolerance = tolerance;
+                assert!(
+                    validate_and_update_tolerances(&mut k, &mut b, false, None, 2)
+                        .unwrap()
+                        .violated_or_updated
+                );
+                let raised = b.vertex(v).unwrap().tolerance;
+                assert!(raised / 2.0 >= read_again, "{x}: {raised} for {gap}");
+                // (no more than twice that room, the coordinate rounded up to a power of two)
+                let most = gap + 2.0 * crate::nurbs::math::gamma(33) * largest;
+                assert!(raised / 2.0 <= most, "{x}: {raised} for {gap}");
+                assert!(
+                    !validate_and_update_tolerances(&mut k, &mut b, false, None, 2)
+                        .unwrap()
+                        .violated_or_updated
+                );
+                assert_eq!(raised.to_bits(), b.vertex(v).unwrap().tolerance.to_bits());
+            }
+        }
+    }
+
     /// A `SmBrep::AssertValid` check (`assert_valid`) whose list holds the failed report
     /// of `SmBrep` test `index` (list 0) with owner type `owner`.
     fn check(assert_valid: bool, index: u64, owner: Option<&'static str>) -> BrepCheck {

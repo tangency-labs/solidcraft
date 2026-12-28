@@ -246,8 +246,8 @@ impl Document {
         })
     }
 
-    /// Rule 1: a circular chain through a joint value.
-    fn joint_value_cycle(&self) -> Option<String> {
+    /// Rule 1 of [`Document::joint_value_problem`]: a circular chain through a joint value.
+    pub fn joint_value_cycle(&self) -> Option<String> {
         let all = self.all_param_exprs();
         let named = self.joint_value_params();
         let mut names: Vec<String> = all.iter().map(|(n, _, _)| n.clone()).collect();

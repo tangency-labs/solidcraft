@@ -756,6 +756,12 @@ fn sliders(n: usize) -> Session {
     s
 }
 
+/// Puts part `Pn` of [`sliders`] on its slider `Sn` again, with an expression for its value.
+fn slide_by(s: &mut Session, n: usize, expression: &str) {
+    run(s, "joint.delete", json!({"joint": format!("S{n}")}));
+    slider(s, &format!("S{n}"), "Base", &format!("P{n}"), json!([expression]));
+}
+
 /// A value that comes back to itself through joints without a name is a circle too: S1 reads S2's
 /// value, and links carry S1 on to S2, directly or by way of S3.
 #[test]
@@ -763,7 +769,7 @@ fn joint_value_circle_through_an_unnamed_joint_is_refused() {
     for by_way_of_a_third in [false, true] {
         let mut s = sliders(3);
         run(&mut s, "parameters.name_joint_value", json!({"joint": "S2", "name": "q"}));
-        run(&mut s, "joint.edit", json!({"joint": "S1", "values": ["q + 1 mm"]}));
+        slide_by(&mut s, 1, "q + 1 mm");
         let last = if by_way_of_a_third {
             run(&mut s, "joint.motion_link", json!({"a": "S1", "b": "S3", "ratio": 1}));
             "S3"
@@ -780,7 +786,7 @@ fn joint_value_circle_through_an_unnamed_joint_is_refused() {
     run(&mut s, "joint.motion_link", json!({"a": "S1", "b": "S3", "ratio": 1}));
     run(&mut s, "joint.motion_link", json!({"a": "S3", "b": "S2", "ratio": 1}));
     run(&mut s, "parameters.name_joint_value", json!({"joint": "S2", "name": "q"}));
-    run(&mut s, "joint.edit", json!({"joint": "S4", "values": ["q + 1 mm"]}));
+    slide_by(&mut s, 4, "q + 1 mm");
     run(&mut s, "joint.drive", json!({"joint": "S1", "value": 5}));
     assert!((joint_value_of(&mut s, "S4") - 6.0).abs() < 1e-6);
 }
@@ -795,7 +801,7 @@ fn joint_value_that_never_settles_is_refused_and_does_not_creep() {
     s.doc_mut().assembly.joints[0].exprs.values = vec![Some("own + 1 mm".into())];
     let before = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
     let e = failure(&mut s, "joint.drive", json!({"joint": "S2", "value": 5}));
-    assert!(e.contains("do not settle") && e.contains("`S1`"), "{e}");
+    assert!(e.contains("circular") && e.contains("`own`") && e.contains("`S1`"), "{e}");
     assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), before, "the design is as it was");
     // Known to be so now, other edits are made and S1 stays.
     run(&mut s, "joint.drive", json!({"joint": "S2", "value": 5}));
@@ -808,9 +814,9 @@ fn joint_value_that_never_settles_is_refused_and_does_not_creep() {
 fn joint_value_small_change_reaches_the_expression_that_multiplies_it() {
     let mut s = sliders(3);
     run(&mut s, "parameters.name_joint_value", json!({"joint": "S1", "name": "p"}));
-    run(&mut s, "joint.edit", json!({"joint": "S2", "values": ["p * 0.000001"]}));
+    slide_by(&mut s, 2, "p * 0.000001");
     run(&mut s, "parameters.name_joint_value", json!({"joint": "S2", "name": "q"}));
-    run(&mut s, "joint.edit", json!({"joint": "S3", "values": ["q * 1000000"]}));
+    slide_by(&mut s, 3, "q * 1000000");
     let id = |n: &str| s.doc.assembly.joints.iter().find(|j| j.name == n).map_or(0, |j| j.id);
     let (first, third) = (id("S1"), id("S3"));
     let st = s.model.state();
@@ -856,4 +862,27 @@ fn joint_value_failed_release_restores_the_uncaptured_joints() {
     assert_ne!(s.pending_joint_bases, bases, "the frame moved a joint");
     failure(&mut s, "joint.drive", json!({"joint": "Crank", "value": 10, "continuous": true, "quiet": true}));
     assert_eq!(s.pending_joint_bases, bases);
+}
+
+/// #38737: a reach leaves a value that an expression sets where it is, and names the expression. A
+/// slider at a plain number moves, and names none.
+#[test]
+fn a_reach_that_an_expression_stops_names_it() {
+    let mut s = cubes();
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"occurrence": "A", "point": [10, 5, 5], "z": [1, 0, 0], "x": [0, 1, 0]},
+            "b": {"occurrence": "B", "point": [20, 5, 5], "z": [1, 0, 0], "x": [0, 1, 0]}, "flip": true, "name": "Slide", "values": ["gap"]}),
+    );
+    let at = b_corner(&s);
+    let ask = json!({"occurrence": "B", "at": [at.x, at.y, at.z], "point": [at.x + 15.0, at.y, at.z]});
+    let r = run(&mut s, "joint.reach", ask.clone());
+    assert_eq!((&r["moved"], &r["reached"]), (&json!(false), &json!(false)), "{r}");
+    assert_eq!(r["stopped_by_expression"], json!([{"joint": "Slide", "value": "distance", "expression": "gap"}]), "{r}");
+    assert!(near(b_corner(&s), at));
+    // Driven, it drops the expression, and the same reach gets there.
+    run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 5}));
+    let r = run(&mut s, "joint.reach", ask);
+    assert_eq!((&r["reached"], r.get("stopped_by_expression")), (&json!(true), None), "{r}");
 }

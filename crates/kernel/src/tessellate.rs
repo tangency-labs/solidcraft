@@ -43,3 +43,19 @@ pub fn triangulate_union(regions: &[Vec<Vec<[f64; 2]>>]) -> Result<PlanarFill, T
         Which::Stub => Err(TessRefused(NO_KERNEL.into())),
     }
 }
+
+/// Thin a display mesh within the requested relative tolerances.
+pub fn thin_mesh_to_fit(
+    mesh: &solidcraft_kernel_api::Mesh,
+    max_triangles: usize,
+    fractions: &[f64],
+    planar: &dyn Fn(u32) -> Option<bool>,
+    accept: &dyn Fn(&solidcraft_kernel_api::Mesh) -> bool,
+) -> Option<solidcraft_kernel_api::Mesh> {
+    match which(OpKind::Tessellate) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.thin_mesh_to_fit(mesh, max_triangles, fractions, planar, accept),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}

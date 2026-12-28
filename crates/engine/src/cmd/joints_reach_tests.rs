@@ -1668,7 +1668,7 @@ fn joint_value_copies_added_at_the_release_look_like_their_source() {
         if by_command {
             run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3, "continuous": true, "quiet": true}));
         } else {
-            s.end_joint_value_hold().unwrap();
+            s.hold_joint_values("", &Value::Null).unwrap();
         }
         assert_eq!(pegs(&s).len(), 3, "{:?}", pegs(&s));
         for name in pegs(&s) {
@@ -1721,7 +1721,7 @@ fn joint_value_pattern_pieces_keep_their_names_at_the_release() {
         if by_command {
             run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 60, "continuous": true, "quiet": true}));
         } else {
-            s.end_joint_value_hold().unwrap();
+            s.hold_joint_values("", &Value::Null).unwrap();
         }
         assert_eq!(lifted(&mut s), [(120, 160, 40), (200, 280, 60)], "together (release by a command: {by_command})");
     }
