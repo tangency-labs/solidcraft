@@ -124,6 +124,15 @@ fn blend_past_bend_raised(
         if plans.is_empty() {
             return Ok(Ok(None));
         }
+        // Where the contact line also leaves the wall at the edge's other end, over a rim beside
+        // the end face there, the blend builds, where it does, only once the refused blend is run
+        // again with the seams its contact crosses split. Before that no raised part helps, and
+        // making them takes far longer than the refusal (#42155).
+        if super::seam_split() != super::SeamSplit::Armed
+            && plans.iter().any(|p| p.leaves_at_the_other_end)
+        {
+            return Ok(Ok(None));
+        }
         let mut mids = Vec::with_capacity(picked.len());
         for &e in &picked {
             match edge_point(k, b, e)? {
@@ -182,17 +191,8 @@ fn blend_past_bend_raised(
         }
         Ok(Ok(at))
     })??;
-    // The faces beside a raised one are extended with it, and can run into something that stands on
-    // it (the slope beside a boss on the part's top): the raised part then lacks some of the part,
-    // and the blend on it would too.
-    if crate::boolean::boolean(body.copy()?, raised.copy()?, BooleanOp::Subtract)?.is_some() {
-        return Err(Error::Unsupported(NOT_FOUND));
-    }
-    // what the raised part holds past the part, cut away again at the end
-    let Some(past) = crate::boolean::boolean(raised.copy()?, body.copy()?, BooleanOp::Subtract)?
-    else {
-        return Err(Error::Unsupported(NOT_FOUND));
-    };
+    // the raised part as it is before the blend, for the checks after it
+    let before = raised.copy()?;
     // the caller's judge is asked of the body it keeps ([`done`] below), not of the raised part
     let inner = BlendOptions {
         judge: None,
@@ -219,6 +219,18 @@ fn blend_past_bend_raised(
         }
         Ok(Ok::<_, Error>(()))
     })??;
+    // Asked once the blend builds, as most raised parts that cannot be blended are refused above in
+    // a fraction of the time these cuts take (#42155).
+    // The faces beside a raised one are extended with it, and can run into something that stands on
+    // it (the slope beside a boss on the part's top): the raised part then lacks some of the part,
+    // and the blend on it would too.
+    if crate::boolean::boolean(body.copy()?, before.copy()?, BooleanOp::Subtract)?.is_some() {
+        return Err(Error::Unsupported(NOT_FOUND));
+    }
+    // what the raised part holds past the part, cut away again at the end
+    let Some(past) = crate::boolean::boolean(before, body.copy()?, BooleanOp::Subtract)? else {
+        return Err(Error::Unsupported(NOT_FOUND));
+    };
     let Some(out) = crate::boolean::boolean(raised, past, BooleanOp::Subtract)? else {
         return Err(Error::Unsupported(NOT_FOUND));
     };
@@ -241,4 +253,92 @@ fn blend_past_bend_raised(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+#[cfg(test)]
+mod tests {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    use super::super::{with_seam_split, SeamSplit, SplitEnds};
+    use super::*;
+
+    /// A block 22 high whose top slopes down to `start` over the end `y = 0`, and whose wall
+    /// `x = 0` turns 2.2 past the slope's end onto a round of radius 6; and the slope's edge on
+    /// that wall.
+    #[allow(clippy::disallowed_methods)] // the test's own part, not ops geometry
+    fn sloped(start: f64) -> (Body, usize) {
+        let extrude = |plane: &Plane, outer: Loop2, from: f64, to: f64| {
+            let holes = Vec::new();
+            crate::prism::extrude_planar_regions(plane, &[Region2 { outer, holes }], from, to)
+                .unwrap()
+        };
+        let polygon = |points: &[[f64; 2]]| {
+            let points: Vec<_> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+            Loop2::polygon(&points)
+        };
+        let end = (22.0 - start) / 0.6;
+        let (bend, back) = (end + 2.2, end + 20.0);
+        let mut plan = polygon(&[
+            [0.0, bend],
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, back],
+            [6.0, back],
+            [6.0, bend + 6.0],
+        ]);
+        plan.segs.pop();
+        plan.segs.push(Seg2::Arc {
+            center: Vec2::new(6.0, bend),
+            radius: 6.0,
+            start: std::f64::consts::FRAC_PI_2,
+            sweep: std::f64::consts::FRAC_PI_2,
+        });
+        let block = extrude(&Plane::XY, plan, 0.0, 22.0);
+        let over = polygon(&[[-1.0, start - 0.6], [end + 5.0, 25.0], [-1.0, 25.0]]);
+        let over = extrude(&Plane::YZ, over, -1.0, 21.0);
+        let part = crate::boolean::boolean(block, over, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (_, order) = part.to_record().unwrap();
+        let middle = [0.0, end / 2.0, (start + 22.0) / 2.0];
+        let edge = (0..order.edges.len())
+            .find(|&i| {
+                let at = part.edge_middle(&order, i).unwrap();
+                (0..3).all(|k| (at[k] - middle[k]).abs() < 1e-6)
+            })
+            .unwrap();
+        (part, edge)
+    }
+
+    /// A round of radius 2 on the slope's edge, whose contact line crosses the wall's bend past
+    /// the edge's end. Where the slope starts 1.7 over the bottom, the line also leaves the wall
+    /// over the bottom at that end, and the end face is raised only once the refused round runs
+    /// again with its seams split (#42155); where it starts 6 over it, at once.
+    #[test]
+    fn a_round_that_starts_low_raises_its_end_face_only_with_the_seams_split() {
+        crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+            .unwrap();
+        for (start, state, raised) in [
+            (6.0, SeamSplit::Watching(false), true),
+            (1.7, SeamSplit::Watching(false), false),
+            (1.7, SeamSplit::Armed, true),
+        ] {
+            let (part, edge) = sloped(start);
+            let (_, order) = part.to_record().unwrap();
+            let asked = Asked {
+                order: Some(&order),
+                edges: &[edge],
+                each: &[2.0],
+                edge_turns: &[],
+                split: SplitEnds::No,
+            };
+            let run = || blend_past_bend(&part, asked, Blend::Round, BlendOptions::default());
+            let made = with_seam_split(state, run).0;
+            assert_eq!(
+                made.as_ref().is_ok_and(Option::is_none),
+                !raised,
+                "{start} {state:?}: {made:?}"
+            );
+        }
+    }
 }

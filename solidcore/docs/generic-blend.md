@@ -725,7 +725,11 @@ the contact line and the smooth edge are straight: more than the section at the 
 past the face, and less than what brings the blended edge's own end up to the smooth edge. The
 executives' rail recovery does not succeed at every height between the two, so a few are tried; the
 blend within the part is the same at each that builds. A height at which a face beside the end face,
-extended, runs into something standing on it would take from the part, and is passed over. It is
+extended, runs into something standing on it would take from the part, and is passed over; that is
+asked only of a height whose blend builds, since most that fail are refused in less time than the
+cuts that tell. Where the contact line also leaves the wall over a sharp rim beside the end face at
+the edge's other end, no height is tried until the round is run again with its seams split, the
+only way such a blend is known to build. It is
 planned for constant convex rounds, and for chamfers that go on round a curved edge, where the edge
 is straight between planes and ends alone at a vertex of three edges on a plane; the face past the
 smooth edge may be of any kind. A chamfer of a straight edge alone is one flat cut instead, and is

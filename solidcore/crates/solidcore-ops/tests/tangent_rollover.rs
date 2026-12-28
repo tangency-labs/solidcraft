@@ -10922,6 +10922,58 @@ mod bend_past_the_end {
         }
     }
 
+    /// A slope that starts low over the part's bottom: the round's contact line leaves the wall
+    /// over the bottom at that end, and crosses the wall's bend past the other. The round is the
+    /// one of the taller part, whose edge runs on past the bend, cut off at the top.
+    #[test]
+    fn a_round_that_starts_low_goes_on_over_the_bend_past_its_end() {
+        const SLOPE: f64 = 0.6;
+        const START: f64 = 1.7;
+        const HIGH: f64 = 22.0;
+        const ROUND: f64 = 1.9;
+        fixes();
+        let end = (HIGH - START) / SLOPE;
+        let made = |top: f64| {
+            let (bend, turn) = (end + 2.2, 6.0);
+            let mut outline = polygon(&[
+                [0.0, bend],
+                [0.0, 0.0],
+                [20.0, 0.0],
+                [20.0, 80.0],
+                [turn, 80.0],
+                [turn, bend + turn],
+            ]);
+            outline.segs.pop();
+            outline.segs.push(Seg2::Arc {
+                center: Vec2::new(turn, bend),
+                radius: turn,
+                start: PI / 2.0,
+                sweep: PI / 2.0,
+            });
+            let (front, over) = (-10.0, 90.0);
+            let above = polygon(&[
+                [front, START + SLOPE * front],
+                [(over - START) / SLOPE, over],
+                [front, over],
+            ]);
+            let above = prism(&Plane::YZ, above, -1.0, 21.0);
+            let block = prism(&Plane::XY, outline, 0.0, top);
+            let b = boolean(block, above, BooleanOp::Subtract).unwrap().unwrap();
+            let e = edge_at(&b, [0.0, end / 2.0, START + SLOPE * end / 2.0]);
+            (b, e)
+        };
+        let (b, e) = made(HIGH);
+        let volume = blended(&b, e, Blend::Round, ROUND);
+        let (tall, e) = made(HIGH + 8.0);
+        let edges = chain(&tall, e);
+        let sizes = vec![ROUND; edges.len()];
+        blend(&tall, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+        let above = make_box([-1.0, -1.0, HIGH], [30.0, 90.0, 20.0]).unwrap();
+        let cut = boolean(tall, above, BooleanOp::Subtract).unwrap().unwrap();
+        let cut = cut.volume(1e-9).unwrap();
+        assert!((volume - cut).abs() < 1e-4, "{volume}, not {cut}");
+    }
+
     /// A boss on the top, `gap` past the slope's end: the raised slope would run into it where the
     /// top is raised by more than `gap`. The blend takes off what it does without the boss, or is
     /// refused; it takes nothing of the boss.

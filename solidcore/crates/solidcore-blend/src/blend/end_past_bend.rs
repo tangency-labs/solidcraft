@@ -57,6 +57,10 @@ pub struct EndPastBend {
     /// The rises along its outward normal that bring the blend's section at the smooth edge before
     /// it and leave the blended edge ending on the wall: more than the first, less than the second.
     pub between: [f64; 2],
+    /// Whether, at the blended edge's other end, the contact line on the bent wall leaves that wall
+    /// over a sharp rim beside the end face there, not over the end face's own edge: a deep blend
+    /// whose edge starts low over the part's bottom.
+    pub leaves_at_the_other_end: bool,
 }
 
 impl EndPastBend {
@@ -124,10 +128,26 @@ pub fn plan(
                 continue;
             };
             let [i0, i1] = w.into;
+            let other = End::of(k, b, edges, &w, 1 - at, out * -1.0, tolerance)?;
             for (&wall, into) in w.faces.iter().zip([[i0, i1], [i1, i0]]) {
                 let Some(room) = end.room(k, b, wall, into, reach, tangency_tol_rad, tolerance)?
                 else {
                     continue;
+                };
+                let room = Room {
+                    leaves: match &other {
+                        Some(o) => o.leaves_before(
+                            k,
+                            b,
+                            wall,
+                            into[0],
+                            reach,
+                            tangency_tol_rad,
+                            tolerance,
+                        )?,
+                        None => false,
+                    },
+                    ..room
                 };
                 match rooms.iter_mut().find(|(f, _)| *f == end.face) {
                     Some((_, held)) => *held = held.shared(room),
@@ -142,6 +162,7 @@ pub fn plan(
             room.wide_enough(tolerance).then_some(EndPastBend {
                 end_face,
                 between: [room.least, room.most],
+                leaves_at_the_other_end: room.leaves,
             })
         })
         .collect();
@@ -153,6 +174,8 @@ pub fn plan(
 struct Room {
     least: f64,
     most: f64,
+    /// [`EndPastBend::leaves_at_the_other_end`], of any of the contact lines.
+    leaves: bool,
 }
 
 impl Room {
@@ -160,6 +183,7 @@ impl Room {
         Self {
             least: self.least.max(other.least),
             most: self.most.min(other.most),
+            leaves: self.leaves || other.leaves,
         }
     }
 
@@ -261,18 +285,46 @@ impl End {
         Ok(Some(Room {
             least,
             most: along_at(0.0) * climb,
+            leaves: false,
         }))
     }
 
-    /// The ends of the straight smooth edge at which `wall`'s boundary along the end face stops.
-    fn bend(
+    /// Whether the contact line on `wall`, `reach` in from the edge in the direction `into`, leaves
+    /// it at this end over a sharp edge: where the wall's straight boundary along the end face
+    /// stops nearer the edge than that, and not at a smooth edge.
+    #[allow(clippy::too_many_arguments)]
+    fn leaves_before(
         &self,
         k: &Kernel,
         b: &mut Brep,
         wall: FaceId,
+        into: Vec3,
+        reach: f64,
         tangency_tol_rad: f64,
         tolerance: f64,
-    ) -> Result<Option<(Point3, Point3)>> {
+    ) -> Result<bool> {
+        let Some((rim, far)) = self.beside(b, wall)? else {
+            return Ok(false);
+        };
+        let Some(next) = next_edge(b, wall, rim, far)? else {
+            return Ok(false);
+        };
+        let far = vertex::point(b, far)?;
+        let Ok(along) = (far - self.at).unitize() else {
+            return Ok(false);
+        };
+        let straight = match edge::curve(b, rim)? {
+            Some(c) => straight_along(c, self.at, along, tolerance)?,
+            None => false,
+        };
+        Ok(straight
+            && (far - self.at).dot(into) < reach - tolerance
+            && edge::faces(b, next, None)?.len() == 2
+            && !test_manifold_tangent_rollover(k, b, next, tangency_tol_rad)?.0)
+    }
+
+    /// The edge of `wall` along the end face at the blended edge's end, and its far vertex.
+    fn beside(&self, b: &Brep, wall: FaceId) -> Result<Option<(EdgeId, VertexId)>> {
         let mut beside = None;
         for e in face_edges(b, wall)? {
             let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
@@ -284,32 +336,52 @@ impl End {
                     .map(|far| (e, far));
             }
         }
-        let Some((rim, far)) = beside else {
+        Ok(beside)
+    }
+
+    /// The ends of the straight smooth edge at which `wall`'s boundary along the end face stops.
+    fn bend(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        wall: FaceId,
+        tangency_tol_rad: f64,
+        tolerance: f64,
+    ) -> Result<Option<(Point3, Point3)>> {
+        let Some((rim, far)) = self.beside(b, wall)? else {
             return Ok(None);
         };
-        for e in face_edges(b, wall)? {
-            let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
-                continue;
-            };
-            if e == rim || !(s == far || t == far) || s == t {
-                continue;
-            }
-            let (from, to) = (vertex::point(b, s)?, vertex::point(b, t)?);
-            let Ok(along) = (to - from).unitize() else {
-                return Ok(None);
-            };
-            let straight = match edge::curve(b, e)? {
-                Some(c) => straight_along(c, from, along, tolerance)?,
-                None => false,
-            };
-            let two = edge::faces(b, e, None)?.len() == 2;
-            return Ok((straight
-                && two
-                && test_manifold_tangent_rollover(k, b, e, tangency_tol_rad)?.0)
-                .then_some((from, to)));
-        }
-        Ok(None)
+        let Some(e) = next_edge(b, wall, rim, far)? else {
+            return Ok(None);
+        };
+        let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            return Ok(None);
+        };
+        let (from, to) = (vertex::point(b, s)?, vertex::point(b, t)?);
+        let Ok(along) = (to - from).unitize() else {
+            return Ok(None);
+        };
+        let straight = match edge::curve(b, e)? {
+            Some(c) => straight_along(c, from, along, tolerance)?,
+            None => false,
+        };
+        let two = edge::faces(b, e, None)?.len() == 2;
+        Ok(
+            (straight && two && test_manifold_tangent_rollover(k, b, e, tangency_tol_rad)?.0)
+                .then_some((from, to)),
+        )
     }
+}
+
+/// The open edge of `wall` that goes on from its edge `rim` at the vertex `far`.
+fn next_edge(b: &Brep, wall: FaceId, rim: EdgeId, far: VertexId) -> Result<Option<EdgeId>> {
+    for e in face_edges(b, wall)? {
+        let (s, t) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+        if e != rim && s != t && s.is_some() && t.is_some() && [s, t].contains(&Some(far)) {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
 }
 
 /// The outward unit normal of `face` where it is flat.
