@@ -1710,6 +1710,8 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
             }))
         }
         CornerDefinition::TightCorner(d) => {
+            // Wall curvature is already carried by SupportRecord. Keep the same
+            // fields and stored frame numbers for planar and cylindrical walls.
             let Some(form) = as_b_spline(k, surface)? else {
                 return Err(SolidError::surface(
                     OP_CORNER_TO,
@@ -1863,6 +1865,8 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
             return Ok(net);
         }
         CornerRecord::TightCorner(r) => {
+            // The support kinds select the exact construction during recertification;
+            // no new record tag or replacement of the stored planar frame is needed.
             use crate::blend::blend_corner::tight_spec::TightCornerSpec;
             let base = corner_surface_of(k, &r.base)?;
             let cylinder = corner_surface_of(k, &r.cylinder)?;

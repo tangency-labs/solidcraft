@@ -1,4 +1,5 @@
 use super::*;
+use cad_values::Vec3;
 
 #[test]
 fn piece_names_parse_into_stem_and_bounding_faces() {

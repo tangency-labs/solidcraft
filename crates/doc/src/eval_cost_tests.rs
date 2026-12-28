@@ -14757,6 +14757,33 @@ fn saved_body_copies_without_thread_marker_rebuild() {
     }
 }
 
+/// #41594: a Move with Copy of a body with a thread has a mark in its fingerprint, so one saved
+/// before the copy had the thread is evaluated once again; in a model without threads it keeps its
+/// key, and its saved result.
+#[test]
+fn a_saved_move_copy_of_a_threaded_body_rebuilds_once() {
+    let copied = |mut doc: Document| {
+        let kind = serde_json::json!({"type": "move", "bodies": ["Plate"], "translate": ["0", "60", "0"], "copy": true});
+        let id = doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+        let model = built(&doc);
+        assert_eq!(model.state().bodies.len(), 2);
+        let old = mirror_fingerprint_before_salt(&doc, id, &model);
+        (doc, model.result(id).unwrap().fingerprint, old, model)
+    };
+    for plate in [threaded_copy_plate(), modelled_copy_plate()] {
+        let (doc, now, old, model) = copied(plate);
+        assert_eq!(now, old ^ super::move_copy_threads_salt());
+        let mut saved = model.saved(&doc).unwrap();
+        assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the mark is kept");
+        saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        assert!(Model::adopt(&doc, &saved).is_err(), "a copy saved without its thread is evaluated again");
+    }
+    let mut plain = Document::new("a plate without a thread");
+    block(&mut plain, "Plate", Vec3::ZERO, [30.0, 30.0, 10.0]);
+    let (_, now, old, _) = copied(plain);
+    assert_eq!(now, old);
+}
+
 /// A Mirror of the first body in the plane YZ, after a body from `make`: its id and the model.
 fn mirrored_in_yz(make: impl FnOnce(&mut Document)) -> (Document, u64, Model) {
     let mut doc = Document::new("mirror of a body");
@@ -15251,6 +15278,68 @@ fn a_refold_on_a_sheet_with_a_flat_cut_is_salted_and_a_refold_without_a_cut_is_n
     assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
     saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
     assert!(Model::adopt(&doc, &saved).is_err(), "a refold saved under the old fingerprint is evaluated again");
+}
+
+/// Only fixed unfolds whose plane has connected coplanar panels need a new cache key. The C
+/// below has lips 18 and 12 wide at y = 0, and its back at y = 24. Picking the back or omitting
+/// the fixed point retains the old key. A changed unfold key reaches the following refold through
+/// the chain, without salting that refold separately.
+#[test]
+fn only_fixed_unfolds_with_competing_coplanar_anchors_rebuild_old_caches() {
+    for (fixed, salted) in
+        [(None, false), (Some(Vec3::new(9.0, 0.0, 20.0)), true), (Some(Vec3::new(48.0, 0.0, 20.0)), true), (Some(Vec3::new(27.0, 24.0, 20.0)), false)]
+    {
+        let mut doc = Document::new("held coplanar lip");
+        let mut rule = crate::sheet::SheetRule::steel();
+        rule.thickness = "2 mm".into();
+        rule.bend_radius = "1 mm".into();
+        rule.k_factor = "0.4".into();
+        doc.sheet.rules = vec![rule];
+        let mut sketch = Sketch::new();
+        let points = [Vec2::new(18.0, 0.0), Vec2::ZERO, Vec2::new(0.0, 24.0), Vec2::new(54.0, 24.0), Vec2::new(54.0, 0.0), Vec2::new(42.0, 0.0)]
+            .map(|p| sketch.add_point(p, None).unwrap());
+        let curves = points
+            .windows(2)
+            .map(|p| {
+                let line = sketch.add_line_pts(p[0], p[1], None).unwrap();
+                sketch.curves[line].id.clone()
+            })
+            .collect();
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::SheetContour {
+                sketch: SketchId(sketch),
+                curves,
+                distance: "40 mm".into(),
+                radius: None,
+                rule: None,
+                orientation: None,
+                symmetric: false,
+                flip: false,
+                reverse: false,
+            },
+            None,
+        )
+        .unwrap();
+        let unfold = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: false, fixed: fixed.map(Position) }, None).unwrap();
+        let refold = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: true, fixed: None }, None).unwrap();
+        let model = built(&doc);
+        let old = fingerprint_before_salts(&doc, unfold, &model);
+        let now = model.result(unfold).unwrap().fingerprint;
+        let salt = super::more::unfold_held_salt();
+        assert_eq!(now, if salted { old ^ salt } else { old }, "fixed: {fixed:?}");
+        assert_eq!(model.result(refold).unwrap().fingerprint, fingerprint_before_salts(&doc, refold, &model));
+
+        let mut saved = model.saved(&doc).unwrap();
+        assert!(Model::adopt(&doc, &saved).is_ok());
+        let at = doc.features.iter().position(|f| f.id == unfold).unwrap();
+        saved.records["features"][at]["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        // Old sheets have no held field: serde's default must still read them.
+        for sheet in saved.records["surface_sheets"].as_array_mut().unwrap() {
+            sheet.as_object_mut().unwrap().remove("held");
+        }
+        assert_eq!(Model::adopt(&doc, &saved).is_err(), salted, "fixed: {fixed:?}");
+    }
 }
 
 // Reproduce the previous hash without the tapped hole's thread marker.
