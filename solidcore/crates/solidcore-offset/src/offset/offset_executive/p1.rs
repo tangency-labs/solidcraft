@@ -385,6 +385,10 @@ pub struct OffsetExecutive {
     /// before, so the merged inset is checked for lost pockets under its openings too
     /// (`cavity::points_under_openings`).
     pub(super) outer_loop_cut: bool,
+    /// Not upstream (solidcraft#37585): gaps the merge left where two cuts of a face cross at a
+    /// small angle were closed (`crossing_ends`). Such a body was refused or lost its hollow
+    /// before, so it is checked as one with a cut outer loop is.
+    pub(super) crossing_ends_closed: bool,
     /// Not upstream (solidcraft#38155): `resolve_crossing_loops` rebuilt a face of several loops
     /// beside its uncut seam. Only crossings of two loops are cut there, so a loop of it that
     /// crosses itself stays as it is, and the cavity is tried for a lost pocket
@@ -655,6 +659,7 @@ impl OffsetExecutive {
             inverted_faces: BTreeSet::new(),
             rebuilt_with_seam: false,
             outer_loop_cut: false,
+            crossing_ends_closed: false,
             rebuilt_beside_seam: false,
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
@@ -2090,6 +2095,29 @@ impl OffsetExecutive {
         forget_seconds(&mut self.vertex_to_faces, gone, None)?;
         forget_seconds(&mut self.blend_to_faces, gone, None)?;
         forget_firsts(&mut self.blend_to_faces, gone)
+    }
+
+    /// Forgets every face and edge use the relations name that `result` no longer has.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and of the relations.
+    pub(super) fn forget_deleted(&mut self, result: &Brep) -> Result<()> {
+        let named = [
+            self.faceuse_to_faces.all_seconds(),
+            self.edge_to_faces.all_seconds(),
+            self.vertex_to_faces.all_seconds(),
+            self.blend_to_faces.all_seconds(),
+            self.blend_to_faces.all_firsts(),
+        ];
+        let mut gone: BTreeSet<FaceId> = named.into_iter().flatten().collect();
+        gone.retain(|&f| result.face(f).is_err());
+        let mut live = BTreeSet::new();
+        for e in bp1::edges(result, None)? {
+            live.extend(edge::edgeuses(result, e, None, None)?);
+        }
+        forget_seconds(&mut self.edgeuse_to_edgeuses, &BTreeSet::new(), Some(&live))?;
+        self.forget_faces(&gone)
     }
 
     fn excess_faces(

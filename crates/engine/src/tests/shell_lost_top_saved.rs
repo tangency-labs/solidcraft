@@ -13,19 +13,35 @@ fn volume(s: &mut Session) -> f64 {
 /// out differently; undo shows the rebuild, with that hollow.
 #[test]
 fn a_shell_left_solid_under_its_opening_says_so_when_opened() {
+    says_so_when_opened("shell-lost-top", "Slotted", 4590.544, 3978.076, 1e-6);
+}
+
+/// `shell-hole-under-top-0.69.0.sc` and `shell-hole-under-top-0.70.0.sc`, saved the same way: the
+/// part of #37585, a 33 x 17 x 13 block with a round hole whose wall passes the open top by 0.03,
+/// shelled by 2.7. Both made only the corner of the hollow beside the hole: 7074.847, where
+/// 4424.372 is left by hand (the kernel's `shell_hole_under_open_top` test has the sum).
+#[test]
+fn a_shell_left_solid_beside_a_hole_under_its_opening_says_so_when_opened() {
+    says_so_when_opened("shell-hole-under-top", "Holed", 7074.847, 4424.372, 1e-2);
+}
+
+/// Opens `{file}-0.69.0.sc` and `{file}-0.70.0.sc`: the body `name` is shown with the volume
+/// `saved` and said to come out differently, and undo shows it with the volume `rebuilt`
+/// (each to `within`).
+fn says_so_when_opened(file: &str, name: &str, saved: f64, rebuilt: f64, within: f64) {
     for version in ["0.69.0", "0.70.0"] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/shell-lost-top-{version}.sc"));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/{file}-{version}.sc"));
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
         let got = volume(&mut s);
-        assert!((got - 4590.544).abs() < 1e-6, "{version}, as saved: {got}");
+        assert!((got - saved).abs() < within, "{version}, as saved: {got}");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("Slotted") && said.contains("came out differently"), "{version}: {said}");
+        assert!(said.contains(name) && said.contains("came out differently"), "{version}: {said}");
         let got = volume(&mut s);
-        assert!((got - 4590.544).abs() < 1e-6, "{version}, kept: {got}");
+        assert!((got - saved).abs() < within, "{version}, kept: {got}");
         run(&mut s, "edit.undo", json!({}));
         let got = volume(&mut s);
-        assert!((got - 3978.076).abs() < 1e-6, "{version}, rebuilt: {got}");
+        assert!((got - rebuilt).abs() < within, "{version}, rebuilt: {got}");
     }
 }
 
@@ -78,7 +94,8 @@ fn a_shell_that_loses_a_pocket_of_its_hollow_is_refused() {
         ));
     }
     if let Some(got) = hollow(&holes, [20.191866416856527, 12.932747584628798, 19.32], 2.04) {
-        assert!((got - 3167.592).abs() < 2e-3, "hollow {got}");
+        // by hand: the section less the slot and the holes, each grown by the wall, times its depth
+        assert!((got - 3_167.594_431).abs() < 1e-4, "hollow {got}");
     }
     let got = hollow(&notches, [0.8670277918759961, 7.8400631471074895, 12.76], 1.44).expect("a right shell is built");
     assert!((got - 742.270).abs() < 2e-3, "hollow {got}");

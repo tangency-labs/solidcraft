@@ -3269,6 +3269,9 @@ impl OffsetExecutive {
                 Some(before) => vertices_made(&result, &before)?,
                 None => Vec::new(),
             };
+            if self.inset() && self.operation() == OffsetOperation::SolidOffset {
+                self.crossing_ends_closed = self.close_crossing_ends(kernel, &mut result)?;
+            }
             // (WR-341: this also runs for a solid input whatever `m_bCreateOffsetSolid`
             // says: a sheet's side walls, built for an offset solid, run from the sheet
             // itself and would be taken for excess; a solid has none. A local operation has no
@@ -3436,8 +3439,9 @@ impl OffsetExecutive {
             //
             // A pocket the merge did not close leaves its pieces with one region on both sides,
             // and they are dropped: any shell that drops a piece looks behind it.
+            let cut = self.outer_loop_cut || self.crossing_ends_closed;
             let along_walls = self.rebuilt_with_seam
-                || self.outer_loop_cut
+                || cut
                 || self.inset()
                     && (self.rebuilt_beside_seam
                         || !self.round_ends.faces.is_empty()
@@ -3456,7 +3460,7 @@ impl OffsetExecutive {
                 let mut lost = false;
                 // a cut outer loop can also cost a pocket beside an opening, too small for the
                 // walls' points to meet, of which no piece is left to look behind
-                let under = if self.outer_loop_cut {
+                let under = if cut {
                     super::cavity::points_under_openings(kernel, original, open, wall)?
                 } else {
                     Vec::new()
@@ -3476,7 +3480,7 @@ impl OffsetExecutive {
                 }
                 // the cut can also leave a bit of the hollow too many, inside the wall
                 lost = lost
-                    || self.outer_loop_cut
+                    || cut
                         && !crate::offset::wall_room::wall_kept(
                             kernel, original, &result, open, wall,
                         )?;

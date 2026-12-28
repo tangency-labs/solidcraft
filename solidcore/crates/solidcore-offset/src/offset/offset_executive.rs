@@ -20,6 +20,7 @@ pub mod closed_thicken;
 pub(in crate::offset) mod consumed;
 mod covered_opening;
 mod covered_recess;
+mod crossing_ends;
 mod crossing_loops;
 mod edgeuse;
 mod eliminated_strip;
