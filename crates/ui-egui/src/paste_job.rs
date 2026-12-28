@@ -85,6 +85,18 @@ fn start(app: &mut SolveApp, id: &str, asked: Vec<(u64, Value)>, what: What, int
     whole
 }
 
+/// Runs a command that waited its turn, or runs again for a design changed meanwhile. The window
+/// waits for no copy of a paste then, as for those after the first in [`start`].
+pub(crate) fn run_waiting(app: &mut SolveApp, id: &str, params: Value, serial: u64) -> Result<Value, String> {
+    let wait = app.apply_off_thread;
+    if at(app, serial).is_some() {
+        app.apply_off_thread = wait.map(|_| std::time::Duration::ZERO);
+    }
+    let result = app.run_heavy_as(id, params, serial);
+    app.apply_off_thread = wait;
+    result
+}
+
 /// Which paste the operation `serial` belongs to.
 fn at(app: &SolveApp, serial: u64) -> Option<usize> {
     app.pastes.iter().position(|paste| paste.waiting.contains(&serial))
@@ -120,8 +132,15 @@ pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, S
     let Some(at) = at(app, serial) else { return };
     let mut paste = app.pastes.remove(at);
     let Ok(out) = result else {
-        // It has said why. Those after it are not pasted; those before it stay.
+        // It has said why. Those after it are not pasted; those before it stay, and are selected and
+        // named after the reason.
         app.deferred_queue.retain(|(_, _, queued)| !paste.waiting.contains(queued));
+        if !paste.made.is_empty() {
+            let why = app.status.as_ref().filter(|(_, _, error)| *error).map(|(why, ..)| why.trim_end_matches('.').to_string());
+            let (done, _) = paste.report(app);
+            let done = crate::i18n::tr_diagnostic(&done);
+            app.set_localized_status(why.map_or(done.clone(), |why| format!("{why}. {done}")), true);
+        }
         return;
     };
     paste.waiting.retain(|waiting| *waiting != serial);
@@ -130,7 +149,8 @@ pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, S
     }
     paste.take(app, out);
     if paste.waiting.is_empty() {
-        paste.report(app);
+        let (done, error) = paste.report(app);
+        app.set_status(done, error);
     } else {
         app.pastes.insert(at, paste);
     }
@@ -170,8 +190,8 @@ impl Paste {
         }
     }
 
-    /// Select what was pasted and say it.
-    fn report(self, app: &mut SolveApp) {
+    /// Select what was pasted. What to say of it, and whether that is an error.
+    fn report(self, app: &mut SolveApp) -> (String, bool) {
         let bodies: Vec<&str> = self.made.iter().filter_map(|made| if let Sel::Body { name } = made { Some(name.as_str()) } else { None }).collect();
         let done = match &self.what {
             What::Here { pasted, .. } => format!("Pasted a new copy of {}", pasted.join(", ")),
@@ -185,10 +205,9 @@ impl Paste {
             group["items"] = json!(bodies);
             if let Err(why) = app.run("browser.move", group) {
                 // The group went while the paste computed: the bodies are in, outside it.
-                app.set_status(format!("{done}, but not into the group: {}", crate::friendly_error("browser.move", &why)), true);
-                return;
+                return (format!("{done}, but not into the group: {}", crate::friendly_error("browser.move", &why)), true);
             }
         }
-        app.set_status(if self.notices.is_empty() { done } else { format!("{done}. {}", self.notices.join("; ")) }, false);
+        (if self.notices.is_empty() { done } else { format!("{done}. {}", self.notices.join("; ")) }, false)
     }
 }

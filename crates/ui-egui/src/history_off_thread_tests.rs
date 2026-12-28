@@ -4288,6 +4288,44 @@ fn many_small_copies_do_not_hold_the_window_one_after_another() {
     assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1".into(), false)));
 }
 
+/// The window waits for no later copy when its turn comes either (#42177 review): with a third copy
+/// asked for, there is a frame with two in and that one computing.
+#[test]
+fn a_copy_that_waited_its_turn_does_not_hold_the_window() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let again = h.app.copied_placements.first().cloned().unwrap();
+    h.app.copied_placements.push(again);
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while component_names(&h).len() < before + 2 && std::time::Instant::now() < until {
+        h.frames(1);
+    }
+    assert_eq!((component_names(&h).len(), h.app.computing_since().is_some()), (before + 2, true));
+    assert_eq!(h.app.apply_off_thread, Some(Duration::from_secs(60)), "what is run next is waited for as before");
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before + 3);
+}
+
+/// A copy that fails after another is in leaves that one selected and says both: why it failed, and
+/// what was pasted (#42177 review). Here the second part is deleted before its turn.
+#[test]
+fn a_copy_that_fails_after_another_leaves_that_one_said_and_selected() {
+    let mut h = two_copied_parts();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let right = h.app.copied_placements.last().cloned().unwrap();
+    h.app.run("selection.delete", json!({"occurrences": [right.last().unwrap()]})).unwrap();
+    let left = component_names(&h);
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), left.len() + 1, "{:?}", status(&h));
+    let (said, error) = status(&h).expect("a message");
+    assert!(error && said.ends_with(". Pasted a new copy of Left:1") && !said.starts_with("Pasted"), "{said}");
+    assert_eq!((h.app.session.selection.len(), h.app.pastes.len(), h.app.deferred_queue.len()), (1, 0, 0));
+}
+
 /// One of two copies cancelled by its own row is not said to be pasted: only the other one is.
 #[test]
 fn a_paste_new_says_only_the_copies_that_landed() {

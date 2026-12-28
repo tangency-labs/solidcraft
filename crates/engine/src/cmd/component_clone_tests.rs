@@ -3497,7 +3497,7 @@ impl solidcraft_kernel::watch::Watch for Told {
 }
 
 /// The copied bodies are checked on several threads (#35940): each is still measured against its
-/// own original, the first that differs is named, whoever watches is told how many are done, and
+/// own original, the first that differs is named, whoever watches is told how many are done, never fewer than before, and
 /// a cancelled paste measures nothing more.
 #[test]
 fn copied_bodies_are_checked_together_and_the_one_that_differs_is_named() {
@@ -3521,8 +3521,7 @@ fn copied_bodies_are_checked_together_and_the_one_that_differs_is_named() {
     };
     let told = std::sync::Arc::new(Told::default());
     check(&same, &told).unwrap();
-    let mut said = told.0.lock().unwrap().clone();
-    said.sort_unstable();
+    let said = told.0.lock().unwrap().clone();
     assert_eq!(said, [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
     let error = check(&other, &told).unwrap_err().to_string();
     assert!(error.contains("copy geometry differs for body Block 3"), "{error}");

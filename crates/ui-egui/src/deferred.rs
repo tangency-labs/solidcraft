@@ -735,7 +735,7 @@ impl SolveApp {
                 if changed {
                     // The design changed meanwhile: computed again for the design as it is now.
                     let params = crate::joint_drag::params_now(self, job.serial, params);
-                    let r = self.run_heavy_as(&id, params, job.serial);
+                    let r = crate::paste_job::run_waiting(self, &id, params, job.serial);
                     if !self.heavy_waiting(job.serial) {
                         crate::joint_drag::hide_released(self);
                         self.heavy_finished(job.serial, &r);
@@ -782,7 +782,7 @@ impl SolveApp {
         {
             let (id, params, serial) = self.deferred_queue.remove(next);
             let param_changes = (id == "parameters.change").then(|| params.clone());
-            let r = self.run_heavy_as(&id, params, serial);
+            let r = crate::paste_job::run_waiting(self, &id, params, serial);
             if let Some(params) = param_changes
                 && self.deferred.is_none()
             {
