@@ -884,6 +884,7 @@ pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_with;
 pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
+pub use surface_trim::cut_to_next;
 pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::mutual_trim_noted;

@@ -385,6 +385,23 @@ pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
 /// are each the prism's face or the body's face it is a piece of: its history is over
 /// `[prism, bodies…]`.
 pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    to_next(prism, bodies, along, solidcore_ops::stop::extrude_to_next)
+}
+
+/// [`extrude_to_next`] for the tool of a cut ([`solidcore_ops::stop::cut_to_next`]): of a
+/// profile partly inside `bodies` and partly outside, the part inside is kept.
+pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    to_next(prism, bodies, along, solidcore_ops::stop::cut_to_next)
+}
+
+type OpsToNext = fn(
+    &solidcore_ops::Body,
+    &solidcore_ops::Order,
+    &[(&solidcore_ops::Body, &solidcore_ops::Order)],
+    [f64; 3],
+) -> solidcore_ops::Result<solidcore_ops::stop::ToNext>;
+
+fn to_next(prism: &Body, bodies: &[&Body], along: Vec3, stop: OpsToNext) -> Result<ToNextEnd> {
     const NAME: &str = "the extrude To Next";
     use solidcore_ops::stop::{NextFace, ToNext};
     let _span = solidcraft_profile::span("kernel", "extrude_to_next");
@@ -404,7 +421,7 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
         return Ok(ToNextEnd::NoBody);
     }
     let tools: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
-    let found = stopped(NAME, || solidcore_ops::stop::extrude_to_next(&form.0, &form.1, &tools, [along.x, along.y, along.z]))?;
+    let found = stopped(NAME, || stop(&form.0, &form.1, &tools, [along.x, along.y, along.z]))?;
     let body_of = |k: usize| given.get(k).copied().ok_or_else(|| KernelError::Internal(format!("{NAME}: no body {k}")));
     Ok(match found {
         ToNext::Stopped(next) => {

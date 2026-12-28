@@ -132,8 +132,8 @@ pub use stub::validation::{
 };
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, draft_corners,
-    extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, cut_to_next,
+    draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space,
     half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_regions_shaped,
     loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
     loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,

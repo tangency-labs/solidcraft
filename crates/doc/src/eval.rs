@@ -37952,7 +37952,9 @@ fn extrude_to_next(
         let which = if regions.len() > 1 { format!("profile region {}", r + 1) } else { "the profile".to_string() };
         for tool in centered_extrude(&ss.plane, region, start, far, Some(ss), None, CapRoles::ByHeight, None)? {
             let refused = |why: String| Err(DocError::Invalid(why));
-            match kernel::extrude_to_next(&tool.body, &kernel_bodies, along)? {
+            // A cut has nothing to cut where the profile starts in air (#42468).
+            let to_next = if operation == Operation::Cut { kernel::cut_to_next } else { kernel::extrude_to_next };
+            match to_next(&tool.body, &kernel_bodies, along)? {
                 kernel::ToNextEnd::Stopped { body, hit, inside } => {
                     if operation == Operation::Cut && !inside {
                         return refused(format!(

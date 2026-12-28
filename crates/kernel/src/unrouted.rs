@@ -260,6 +260,12 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
     solidcraft_kernel_solidcore::extrude_to_next(prism, bodies, along)
 }
 
+/// [`solidcraft_kernel_solidcore::cut_to_next`], marking the Split operation's family used.
+pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::cut_to_next(prism, bodies, along)
+}
+
 /// [`solidcraft_kernel_solidcore::face_split_extended`], marking the Split operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {

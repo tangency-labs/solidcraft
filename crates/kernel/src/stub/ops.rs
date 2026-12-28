@@ -2870,6 +2870,14 @@ pub fn extrude_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result
     refused("the extrude To Next")
 }
 
+/// [`extrude_to_next`] for the tool of a cut.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn cut_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToNextEnd> {
+    refused("the extrude To Next")
+}
+
 /// A chamfer of a turned part's end: the revolved section cut from the body.
 ///
 /// # Errors
