@@ -144,8 +144,9 @@ fn offer_recalled(app: &SolveApp, f: &mut ConstrainForm, fit: &[Constraint]) {
         return;
     }
     let Some(r) = &f.recalled else { return };
-    if (r.rule == Constraint::Angle || app.preferences.constrain_quick_mates)
-        && fit.contains(&Constraint::Angle)
+    // The first pair may only fit Distance. Keep the accepted angle in the form
+    // before that choice prevents another recall when a point is replaced by a face.
+    if (app.preferences.constrain_quick_mates || (r.rule == Constraint::Angle && fit.contains(&r.rule)))
         && let Some(angle) = &r.angle
     {
         f.angle.clone_from(angle);
@@ -258,7 +259,10 @@ struct Refs {
 impl Refs {
     /// Loaded rules keep their own origins and the usual Type menu.
     fn quick_picks(&self, app: &SolveApp) -> Option<&[Value; 2]> {
-        self.params.as_ref().filter(|_| app.preferences.constrain_quick_mates && self.parts[0] != self.parts[1])
+        // Two copies of one assembly share their children's occurrence IDs.
+        self.params
+            .as_ref()
+            .filter(|p| app.preferences.constrain_quick_mates && (self.parts[0] != self.parts[1] || p[0].get("path") != p[1].get("path")))
     }
 }
 

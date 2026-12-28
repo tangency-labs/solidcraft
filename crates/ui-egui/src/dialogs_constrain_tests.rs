@@ -297,6 +297,63 @@ fn rule_buttons_remember_only_an_applied_angle() {
     }
 }
 
+#[test]
+fn rule_buttons_keep_the_angle_when_a_point_is_replaced_by_a_plane() {
+    let mut app = plate_and_block();
+    app.preferences.remember_dialog_values = true;
+    app.preferences.constrain_quick_mates = true;
+    let mut f = start_form(&app.session.doc);
+    f.recalled = Some(Recalled { rule: Constraint::Distance, offset: None, angle: Some("37.25 deg".into()) });
+    let point = Constraint::fitting(RefShape::Plane, RefShape::Point);
+    assert!(!point.contains(&Constraint::Angle));
+    offer_recalled(&app, &mut f, &point);
+    assert_eq!(f.rule, Some(Constraint::Distance));
+    let planes = Constraint::fitting(RefShape::Plane, RefShape::Plane);
+    assert!(planes.contains(&Constraint::Angle));
+    offer_recalled(&app, &mut f, &planes);
+    assert_eq!(f.angle, "37.25 deg");
+    f.angle = "18 deg".into();
+    offer_recalled(&app, &mut f, &planes);
+    assert_eq!(f.angle, "18 deg", "leave an edit alone");
+}
+
+#[test]
+fn rule_buttons_distinguish_copies_of_the_same_subassembly() {
+    let mut h = crate::scenario::Harness::new();
+    let mut s = solidcraft_engine_app::session();
+    for (id, params) in [
+        ("component.create", json!({"name":"Board","parent":"root"})),
+        ("component.create", json!({"name":"Pin","parent":"Board"})),
+        ("solid.box", json!({"length":10,"width":10,"height":10})),
+        ("component.activate", json!({"component":"root"})),
+        ("occurrence.copy", json!({"component":"Board","translate":[100,0,0]})),
+    ] {
+        s.execute(id, &params).unwrap();
+    }
+    *h.app = SolveApp::new(s, Services::default());
+    h.app.preferences.constrain_quick_mates = true;
+    h.app.start("assembly.constraint.create");
+    let mut d = h.app.dialog.take().unwrap();
+    for (i, p) in [Vec3::new(5.0, 5.0, 10.0), Vec3::new(105.0, 5.0, 0.0)].into_iter().enumerate() {
+        d.active = i;
+        d.pick(&h.app.session, face(&h.app, p));
+    }
+    let [(_, a), (_, b)] = picks(&h.app, &d.inputs).unwrap();
+    assert_eq!(part_of(&a), part_of(&b));
+    assert_ne!(a.param["path"], b.param["path"]);
+    h.app.dialog = Some(d);
+    h.frames_after_preview(3);
+    assert!(!h.app.preview.active);
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    choose_button(&mut h, Constraint::Mate);
+    let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].1["a"]["path"], a.param["path"]);
+    assert_eq!(cmds[0].1["b"]["path"], b.param["path"]);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.joints.is_empty());
+}
+
 /// Pick a centre offered by the face on either side of a plate. Use the same woken
 /// points, placement and outward normals as Joint, including a second, displaced part.
 #[test]
