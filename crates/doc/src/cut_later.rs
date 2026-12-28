@@ -49,6 +49,25 @@ pub(crate) fn was_there_first(doc: &Document, by: &Feature, face: &str, round: &
     !between.iter().filter(|g| !g.suppressed).any(|g| may_bring(doc, g, face))
 }
 
+/// Whether the face named `face` is a round a pattern or a mirror made by repeating a fillet. Such
+/// a copy's round is named by its place among the faces the feature made (`F6:face:0`), not after
+/// the edge it rounds as the fillet's own is.
+pub(crate) fn copied_round(doc: &Document, face: &str) -> bool {
+    let face = strip_qualifiers(face);
+    let face = crate::naming::split_instance(&face).0;
+    let maker = crate::parting_draft::feature_id(face).filter(|id| face.starts_with(&format!("F{id}:face:")));
+    maker
+        .and_then(|id| doc.features.iter().find(|f| f.id == id))
+        .is_some_and(|f| repeats(doc, f, |kind| matches!(kind, FeatureKind::Fillet { .. })) > 0)
+}
+
+/// How many of the features `f` repeats, where it is a pattern or a mirror, are of a kind `which`
+/// takes.
+pub(crate) fn repeats(doc: &Document, f: &Feature, which: impl Fn(&FeatureKind) -> bool) -> usize {
+    let (FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) = &f.kind else { return 0 };
+    features.iter().filter(|id| doc.features.iter().any(|g| g.id == id.0 && which(&g.kind))).count()
+}
+
 /// Whether feature `g` may have put the older face named `face` where it is: it moves that face, or
 /// it brings bodies together. A feature that cuts or joins with a shape of its own leaves faces
 /// named after itself.

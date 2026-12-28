@@ -34,9 +34,10 @@ use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
-    blend_with, carried_faces, carry_on, edge_rides_left, make_box, make_cylinder, make_sphere,
-    session, BlendOptions, Body, BooleanOp, CarriedFace, CarryOnBool, CarryOnOps, CheckLevel,
-    Contract, EdgeOverflow, Error, FitKind, Lids, PastTurn, Raised, RoomReason,
+    blend_with, carried_faces, carry_on, edge_rides_left, lost_beside, make_box, make_cylinder,
+    make_sphere, session, with_bores_unread, BlendOptions, Body, BooleanOp, CarriedFace,
+    CarryOnBool, CarryOnOps, CheckLevel, Contract, EdgeOverflow, Error, FitKind, Lids, PastTurn,
+    Raised, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -394,7 +395,11 @@ fn curvature_and_chord_rounds_past_the_flat_roll_onto_the_rim_s_round() {
 
 /// [`solidcore_ops::carry_on`]'s operations straight on ops bodies, as far as a blend built between
 /// its edge's ends needs them: keeping what stands over the face's outline fails.
-struct Steps;
+#[derive(Default)]
+struct Steps {
+    /// The asked body, its edge and how far the blend reaches, where the holes in its bosses are read.
+    beside: Option<(Body, usize, f64)>,
+}
 
 impl CarryOnOps for Steps {
     type Body = Body;
@@ -474,9 +479,11 @@ impl CarryOnOps for Steps {
         valid.then_some(b).ok_or(Error::Argument)
     }
 
-    // no part here has a boss
-    fn keeps_features(&self, _: &Body) -> Result<bool, Error> {
-        Ok(true)
+    fn keeps_features(&self, made: &Body) -> Result<bool, Error> {
+        let Some((asked, edge, reach)) = &self.beside else {
+            return Ok(true);
+        };
+        lost_beside(asked, &asked.own_order(), *edge, *reach, made).map(|lost| lost.is_none())
     }
 
     fn rolled_off_other_face(&self, _: &CarriedFace, _: &Body, _: &Body) -> Result<bool, Error> {
@@ -536,7 +543,7 @@ fn blends_past_the_flat_on_a_strip_longer_than_the_wall_roll_onto_the_rim_s_roun
                 };
                 assert!(build(&b).is_err(), "{what}: built without carrying on");
                 let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
-                let made = carry_on(&Steps, &b, &found, 30.0, section(kind), build)
+                let made = carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build)
                     .unwrap_or_else(|err| panic!("{what}: {err:?}"))
                     .unwrap_or_else(|| panic!("{what}: refused"))
                     .body;
@@ -571,11 +578,86 @@ fn a_blend_past_the_flat_is_not_built_over_a_slot_in_a_strip_longer_than_the_wal
             Ok(b)
         };
         let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
-        let made = carry_on(&Steps, &b, &found, 30.0, section(kind), build);
+        let made = carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build);
         assert!(
             !matches!(made, Ok(Some(_))),
             "{kind:?}: built over the slot"
         );
+    }
+}
+
+/// solidcraft#43090: a boss of radius 0.5 stands 1 high beside the foot, on the strip or on the wall, with
+/// a blind hole of radius 0.25 in its top. The blend is made with such holes left to the caller, as
+/// SolidCraft makes it with a face carried on ([`with_bores_unread`]), and fills the hole between the
+/// wall's ends: the strip gives way. Without the hole the blend covers the boss, and adds its section times
+/// the wall's length less the boss, `pi / 4`.
+#[test]
+fn a_blend_past_the_flat_that_fills_a_hole_in_a_boss_gives_way() {
+    fixes();
+    let (w, r1) = (8.0, 3.0);
+    let foot = [0.0, 0.0, LENGTH / 2.0];
+    // a cylinder off the strip, or off the wall, from `from` to `to` over it
+    let stands = |on_strip: bool, radius: f64, from: f64, to: f64| {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let plane = Plane {
+            origin: if on_strip {
+                Vec3::new(1.5, 0.0, 5.0)
+            } else {
+                Vec3::new(0.0, 1.5, 5.0)
+            },
+            x: if on_strip { z } else { y },
+            y: if on_strip { x } else { z },
+        };
+        let circle = Region2 {
+            outer: Loop2::circle(Vec2::new(0.0, 0.0), radius),
+            holes: vec![],
+        };
+        extrude_planar_regions(&plane, &[circle], from, to).unwrap()
+    };
+    for on_strip in [true, false] {
+        let boss = stands(on_strip, 0.5, -1.0, 1.0);
+        let bossed = boolean(longer_strip(w, r1, [3.0, 3.0]), boss, BooleanOp::Union);
+        let bossed = bossed.unwrap().unwrap();
+        let hole = stands(on_strip, 0.25, 0.5, 9.0);
+        let bored = boolean(bossed.copy().unwrap(), hole, BooleanOp::Subtract);
+        let bored = bored.unwrap().unwrap();
+        for r in [5.75, 6.75] {
+            for kind in [Blend::Round, Blend::Curvature] {
+                let build = |b: &Body| {
+                    let b = b.copy()?;
+                    let e = edge_at(&b, foot);
+                    with_bores_unread(|| {
+                        blend(&b, kind, &[e], &[r], &[], Corners::Filled).map(drop)
+                    })?;
+                    Ok(b)
+                };
+                let carried = |b: &Body| {
+                    let edge = edge_at(b, foot);
+                    let mut found = carried_faces(b, edge, r).unwrap();
+                    // the wall is carried on too, which `Steps` can't
+                    found.retain(|c| c.turn.is_some());
+                    assert_eq!(found.len(), 1);
+                    let steps = Steps {
+                        beside: Some((b.copy().unwrap(), edge, r)),
+                    };
+                    carry_on(&steps, b, &found, 30.0, section(kind), build)
+                };
+                let what = format!("{kind:?} {r}, the boss on the strip: {on_strip}");
+                let made = carried(&bossed).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let made = made.unwrap_or_else(|| panic!("{what}: refused with no hole"));
+                let added = made.body.volume(1e-9).unwrap() - bossed.volume(1e-9).unwrap();
+                let expected = LENGTH * blend_added_area(kind, w - r1, r1, r) - PI / 4.0;
+                assert!(
+                    (added - expected).abs() < 1e-4,
+                    "{what}: adds {added}, expected {expected}"
+                );
+                assert!(
+                    matches!(carried(&bored), Ok(None)),
+                    "{what}: the hole was filled"
+                );
+            }
+        }
     }
 }
 
@@ -635,7 +717,7 @@ fn a_blend_past_the_flat_that_a_hole_stops_gives_way_whichever_face_comes_first(
                     if tried.iter().all(|c| c.turn.is_none()) {
                         continue;
                     }
-                    let made = carry_on(&Steps, &b, tried, 30.0, section(kind), build);
+                    let made = carry_on(&Steps::default(), &b, tried, 30.0, section(kind), build);
                     assert!(
                         matches!(made, Ok(None)),
                         "{kind:?}, the strip {ends:?} longer, the wall made first: {wall_first}, \
@@ -698,7 +780,7 @@ fn only_a_blend_that_keeps_its_section_is_cut_off_just_past_the_flat() {
             // the wall is carried on too, which `Steps` can't
             found.retain(|c| c.turn.is_some());
             assert_eq!(found.len(), 1);
-            let made = carry_on(&Steps, &b, &found, 30.0, section(kind), build);
+            let made = carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build);
             let what = format!("{kind:?}, {past} times the flat");
             if kind == Blend::Round && thin {
                 // kept as far as the flat, which goes on to the step that `Steps` hasn't
@@ -756,7 +838,14 @@ fn a_curvature_round_past_the_flat_beside_a_leaning_wall_is_not_cut_off() {
         let mut found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
         found.retain(|c| c.turn.is_some());
         assert_eq!(found.len(), 1);
-        let made = carry_on(&Steps, &b, &found, 60.0, PastTurn::OtherSection, build);
+        let made = carry_on(
+            &Steps::default(),
+            &b,
+            &found,
+            60.0,
+            PastTurn::OtherSection,
+            build,
+        );
         assert!(
             matches!(made, Ok(None)),
             "{past}: {}",
@@ -806,7 +895,7 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
             };
             let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
             match (
-                carry_on(&Steps, &b, &found, 30.0, section(kind), build),
+                carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build),
                 buried,
             ) {
                 (Ok(Some(made)), Some(buried)) => {
@@ -6713,6 +6802,72 @@ fn a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim() {
                 "{case}: volume {volume}, expected {want}"
             );
         }
+    }
+}
+
+/// #42616: the same with a rounded top edge the ball touches above the post's straight wall: it rolls
+/// on the ledge's rim and on that round. By hand, in the plane through the axis: the ball's centre
+/// lies `r` from the rim and `r + top` from the centre of the top's round; the section between post
+/// and ball is turned about the axis, slice by slice. The post is turned, so its seam lies elsewhere.
+#[test]
+fn a_foot_round_on_a_narrow_ledge_s_rim_ends_on_the_round_of_the_post_s_top() {
+    fixes();
+    for (q, ledge, height, top, r, turn) in [
+        (5.292_f64, 1.333_f64, 3.917_f64, 0.716_f64, 5.244_f64, 0.0),
+        (5.292, 1.333, 3.917, 0.716, 4.9, 2.15),
+        (5.292, 1.333, 3.917, 0.716, 5.3, 4.71),
+        (9.7788, 2.5987, 6.0742, 2.5654, 6.0898, 0.65),
+        (44.7963, 19.0171, 42.9857, 12.3364, 53.5155, 4.71),
+    ] {
+        let case = format!("post {q}, ledge {ledge}, height {height}, top {top}, r {r}");
+        let (rim, round) = ([q + ledge, 0.0], [q - top, height - top]);
+        let (dx, dz) = (round[0] - rim[0], round[1] - rim[1]);
+        let apart = (dx * dx + dz * dz).sqrt();
+        let along = (r * r - (r + top) * (r + top) + apart * apart) / (2.0 * apart);
+        let off = (r * r - along * along).sqrt();
+        let ball = [
+            rim[0] + (along * dx + off * dz) / apart,
+            rim[1] + (along * dz - off * dx) / apart,
+        ];
+        let reach = round[1] + (ball[1] - round[1]) * top / (r + top);
+        assert!(reach > height - top && reach < height, "{case}: {reach}");
+        let slice = |z: f64| {
+            let outer = ball[0] - (r * r - det::powi(z - ball[1], 2)).sqrt();
+            let up = (z - round[1]).max(0.0);
+            let inner = round[0] + (top * top - up * up).sqrt();
+            PI * (outer * outer - inner * inner)
+        };
+        let mut added = 0.0;
+        for (from, to) in [(0.0, round[1]), (round[1], reach)] {
+            let n = 2_000;
+            let step = (to - from) / f64::from(n);
+            for i in 0..n {
+                let z = from + step * f64::from(i);
+                added += step / 6.0 * (slice(z) + 4.0 * slice(z + 0.5 * step) + slice(z + step));
+            }
+        }
+        let base = make_cylinder([0.0, 0.0, -9.0], q + ledge, 9.0).unwrap();
+        let post = make_cylinder([0.0; 3], q, height).unwrap();
+        let b = boolean(base, post, BooleanOp::Union).unwrap().unwrap();
+        let rounded = |b: &Body, at: [f64; 3], r: f64| {
+            let e = edge_at(b, at);
+            blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        };
+        rounded(&b, [0.0, q, height], top);
+        b.transform(&solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+            .unwrap();
+        let want = b.volume(1e-10).unwrap() + added;
+        // (clear of the seam)
+        let at = turn + 1.0;
+        rounded(&b, [q * det::cos(at), q * det::sin(at), 0.0], r);
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let volume = b.volume(1e-10).unwrap();
+        assert!(
+            (volume - want).abs() < 1e-8 * want,
+            "{case}: volume {volume}, expected {want}"
+        );
     }
 }
 
