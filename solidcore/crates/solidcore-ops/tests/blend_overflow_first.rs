@@ -505,3 +505,248 @@ fn the_fuzz_round_near_a_focal_distance_builds_within_its_budget() {
     let v = body.volume(1e-8).unwrap();
     assert!((v - 5_550.953_986_400).abs() <= 1e-6 * v, "{v}");
 }
+
+/// tangency-labs/solidcraft#37198: a bar 30 long (x from -15 to 15) whose side leans out, turns up
+/// through an arc of radius 4.35 and goes on as an upright wall at y = 20.35; with `stepped`, its
+/// end x = 15 is cut back above z = 32, across the arc, by a step leaning 45 degrees.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn bar_with_a_narrow_round(stepped: bool) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let along_x = |points: &[[f64; 2]]| -> Vec<Curve> {
+        points
+            .windows(2)
+            .map(|w| Curve::Line {
+                start: [-15.0, w[0][0], w[0][1]],
+                end: [-15.0, w[1][0], w[1][1]],
+            })
+            .collect()
+    };
+    let mut profile = along_x(&[[-4.0, 9.0], [-0.85, 9.0], [19.15, 30.0]]);
+    profile.push(Curve::Arc {
+        center: [-15.0, 16.0, 33.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 4.35,
+        start: -(3.0_f64.atan2(3.15)),
+        end: 0.0,
+    });
+    profile.extend(along_x(&[
+        [20.35, 33.0],
+        [20.35, 56.0],
+        [-4.0, 56.0],
+        [-4.0, 9.0],
+    ]));
+    let bar = extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        30.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    if stepped {
+        cut_step(bar)
+    } else {
+        bar
+    }
+}
+
+/// `bar` ([`bar_with_a_narrow_round`]) with its step cut.
+fn cut_step(bar: Body) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let corners = [
+        [10.0, 37.0],
+        [10.0, 57.0],
+        [16.0, 57.0],
+        [16.0, 31.0],
+        [10.0, 37.0],
+    ];
+    let profile: Vec<Curve> = corners
+        .windows(2)
+        .map(|w| Curve::Line {
+            start: [w[0][0], -5.0, w[0][1]],
+            end: [w[1][0], -5.0, w[1][1]],
+        })
+        .collect();
+    let step = extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        27.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(bar, step, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// tangency-labs/solidcraft#37198: the end edges of the leaning side and of the arc over it, rounded
+/// together. The leaning side's round overflows its face and goes first; carried on straight past the
+/// arc's edge into the step, it takes that edge whole. At 1 one pass over both builds, so both are
+/// rounded and neither is `dropped`: the same volume as the bar without its step, its whole end
+/// outline rounded on that side, and the step cut after. At 2.3 and 2.4 the arc's own round does not
+/// fit, so the leaning side's round stands as it is built alone, and the arc's pick is `dropped`.
+#[test]
+fn a_round_that_runs_on_into_an_arc_rounds_it_too_where_that_builds() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let leaning = [15.0, 9.15, 19.5];
+    let on_arc = [15.0, 19.825, 30.928];
+    for r in [2.3, 2.4] {
+        let volumes: Vec<f64> = [&[on_arc, leaning][..], &[leaning][..]]
+            .into_iter()
+            .map(|picks| {
+                let b = bar_with_a_narrow_round(true);
+                let edges = edges_at(&b.to_smb(false).unwrap(), picks);
+                let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+                let taken: Vec<bool> = picks.iter().map(|&p| p == on_arc).collect();
+                assert_eq!(made.dropped, taken, "r {r}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+                b.volume(1e-8).unwrap()
+            })
+            .collect();
+        let (v, alone) = (volumes[0], volumes[1]);
+        assert!(
+            (v - alone).abs() <= 1e-10 * alone,
+            "r {r}: {v}, alone {alone}"
+        );
+    }
+    let b = bar_with_a_narrow_round(true);
+    let edges = edges_at(&b.to_smb(false).unwrap(), &[on_arc, leaning]);
+    let made = blend(&b, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false, false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let whole = bar_with_a_narrow_round(false);
+    let outline = edges_at(
+        &whole.to_smb(false).unwrap(),
+        &[on_arc, leaning, [15.0, 20.35, 45.0]],
+    );
+    blend(&whole, Blend::Round, &outline, &[1.0], &[], Corners::Filled).unwrap();
+    let (v, want) = (
+        b.volume(1e-8).unwrap(),
+        cut_step(whole).volume(1e-8).unwrap(),
+    );
+    assert!((v - want).abs() <= 1e-8 * want, "{v}, want {want}");
+}
+
+/// tangency-labs/solidcraft#38050: a 60 x 30 x 10 block with a slot cut through it along y, leaning
+/// `deg` degrees up from x (`sin`, `cos` its direction), `w` wide, the centres of its two round ends
+/// at `low` and `high` in the front plane. The slot cuts the top front edge in two.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn block_with_a_leaning_slot(
+    [low, high]: [[f64; 2]; 2],
+    [sin, cos]: [f64; 2],
+    deg: f64,
+    w: f64,
+) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let h = 0.5 * w;
+    let lean = deg.to_radians();
+    // `side` 1 is the wall over the slot's middle line, -1 the one under it
+    let at = |c: [f64; 2], side: f64| [c[0] - side * h * sin, 40.0, c[1] + side * h * cos];
+    let round_end = |c: [f64; 2], start: f64| Curve::Arc {
+        center: [c[0], 40.0, c[1]],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: h,
+        start,
+        end: start + PI,
+    };
+    let profile = [
+        Curve::Line {
+            start: at(low, -1.0),
+            end: at(high, -1.0),
+        },
+        round_end(high, lean - FRAC_PI_2),
+        Curve::Line {
+            start: at(high, 1.0),
+            end: at(low, 1.0),
+        },
+        round_end(low, lean + FRAC_PI_2),
+    ];
+    let slot = extrude(
+        &profile,
+        [0.0, -1.0, 0.0],
+        50.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let block = solidcore_ops::make_box([0.0; 3], [60.0, 30.0, 10.0]).unwrap();
+    solidcore_ops::boolean::boolean(block, slot, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// tangency-labs/solidcraft#38050: both pieces of an edge a leaning slot cuts in two, rounded
+/// together and one at a time. At 45 degrees the right piece ends on the slot's upper round end,
+/// whose axis is at z = 11.121 and which the flat wall takes over from at z = 9.707. A round of 1
+/// touches the front face at z = 9, under that round end's lowest point (z = 9.121): its contact
+/// line never meets the round end's surface, but ends on the flat wall the round end runs on into.
+/// The same holds for a round of 2 at 30 and 45 degrees, and for none of the others.
+///
+/// The volumes are integrals over z of the slot's outline. With `a(z)` and `b(z)` where the slot
+/// begins and ends at height z (on a round end's circle or a flat wall), the slot takes
+/// `30 (b - a)`, and a round `r` takes `d(z) a(z)` from the left piece and `d(z) (60 - b(z))` from
+/// the right one over `10 - r <= z <= 10`, `d = r - sqrt(r^2 - (z - 10 + r)^2)`. The two pieces
+/// share nothing, so what both rounds take is the sum: 17282.009097 for the 45 degree block,
+/// less 5.997736 and 5.667802, is 17270.343559.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn both_pieces_of_an_edge_a_leaning_slot_cuts_are_rounded_together() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let left = [2.0, 0.0, 10.0];
+    let right = [58.0, 0.0, 10.0];
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    // sin 60 = cos 30, and sin 15 = (sqrt 6 - sqrt 2) / 4, cos 15 = (sqrt 6 + sqrt 2) / 4
+    let long = 0.5 * 3.0_f64.sqrt();
+    let (six, two) = (6.0_f64.sqrt(), 2.0_f64.sqrt());
+    let at_15 = [0.25 * (six - two), 0.25 * (six + two)];
+    // the round ends' centres 3 either way of (30, 9)
+    let about = |[sin, cos]: [f64; 2]| {
+        [
+            [30.0 - 3.0 * cos, 9.0 - 3.0 * sin],
+            [30.0 + 3.0 * cos, 9.0 + 3.0 * sin],
+        ]
+    };
+    let at_45 = ([[27.879, 6.879], [32.121, 11.121]], [half, half], 45.0);
+    let at_15 = (about(at_15), at_15, 15.0);
+    let at_30 = (about([0.5, long]), [0.5, long], 30.0);
+    let at_60 = (about([long, 0.5]), [long, 0.5], 60.0);
+    let both = &[left, right][..];
+    for ((centres, lean, deg), r, picks, want) in [
+        (at_45, 1.0, both, 17_270.343_559),
+        (at_45, 1.0, &[left][..], 17_276.011_361),
+        (at_45, 1.0, &[right][..], 17_276.341_295),
+        (at_45, 2.0, both, 17_235.352_711),
+        (at_45, 2.0, &[right][..], 17_259.151_926),
+        (at_30, 2.0, both, 17_183.542_206),
+        (at_15, 1.0, both, 17_163.219_880),
+        (at_15, 2.0, both, 17_130.519_335),
+        (at_60, 1.0, both, 17_301.055_469),
+        (at_60, 2.0, both, 17_265.400_749),
+    ] {
+        let b = block_with_a_leaning_slot(centres, lean, deg, 4.0);
+        let edges = edges_at(&b.to_smb(false).unwrap(), picks);
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled);
+        let made = made.unwrap_or_else(|e| panic!("{deg} degrees, r {r}, {picks:?}: {e}"));
+        assert_eq!(
+            made.dropped,
+            vec![false; picks.len()],
+            "{deg} degrees, r {r}"
+        );
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{deg} degrees, r {r}, {picks:?}"
+        );
+        let v = b.volume(1e-8).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-7 * want,
+            "{deg} degrees, r {r}, {picks:?}: {v}, want {want}"
+        );
+    }
+}

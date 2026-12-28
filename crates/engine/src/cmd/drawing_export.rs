@@ -13,10 +13,11 @@ use serde_json::Value;
 use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
+use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::line::LineKind;
-use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, Pictures, Prepared, Scene};
+use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, ObjectKind, Pictures, Prepared, Scene};
 use solidcraft_io::MAX_DRAWING_BYTES;
-use solidcraft_io::paper::{DPI, Lines, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
+use solidcraft_io::paper::{DPI, Lines, MAX_PICTURE_DPI, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
 
 use super::CommandSpec;
 use crate::drawing_pictures::SheetPictures;
@@ -201,6 +202,13 @@ pub fn print_pdf(s: &mut Session) -> Result<PrintedPdf> {
     Ok(PrintedPdf { bytes, outside_sheet })
 }
 
+/// The resolution sheet `sheet`'s pictures (its shaded views) are embedded at in an SVG or a PDF,
+/// in dots per inch: the sheet's own, at most [`MAX_PICTURE_DPI`], the finest a picture is drawn
+/// at, as `drawing.view.snapshot` reports a picture's grid.
+fn picture_dpi(d: &Drawing, sheet: u64) -> f64 {
+    d.sheets.iter().find(|s| s.id == sheet).map_or(DEFAULT_DPI, |s| s.dpi).min(MAX_PICTURE_DPI)
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     reply_value(export_reply(s, p, None, false)?)
 }
@@ -321,6 +329,7 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
         }
         (ExportFormat::Pdf, _) => {
             let sources: Vec<&dyn Pictures> = pictures.iter().map(|p| p as &dyn Pictures).collect();
+            let resolutions: Vec<f64> = sheets.iter().map(|&sheet| picture_dpi(&d, sheet)).collect();
             let options = PdfOptions {
                 title: Some(d.name.clone()).filter(|name| !name.is_empty()),
                 output_time: None,
@@ -335,7 +344,7 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
                 &scenes,
                 &options,
                 lines,
-                Some(PdfPictures { pages: &sources, dpi: DEFAULT_DPI }),
+                Some(PdfPictures { pages: &sources, dpi: &resolutions }),
                 metadata,
             )
             .map_err(|e| bad(CMD, e.to_string()))?;
@@ -347,8 +356,8 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
             (pdf, grid, None)
         }
         (_, None) => {
-            let (svg, grid) =
-                solidcraft_io::paper::paper_svg_on(prepared, paper, lines, &pictures[0], DEFAULT_DPI).map_err(|e| bad(CMD, e.to_string()))?;
+            let (svg, grid) = solidcraft_io::paper::paper_svg_on(prepared, paper, lines, &pictures[0], picture_dpi(&d, sheet))
+                .map_err(|e| bad(CMD, e.to_string()))?;
             let svg = match &stamp {
                 Some((stamp, _)) => stamp.into_svg(svg),
                 None => svg,
@@ -441,9 +450,16 @@ fn stamp_sheets(
     stamp.drawing = Some(d.name.clone()).filter(|name| !name.is_empty());
     stamp.revision = sheets.first().and_then(|sheet| super::export_stamp::sheet_revision(d, *sheet));
     let mut lines = Vec::with_capacity(sheets.len());
-    for &sheet in sheets {
+    for (&sheet, built) in sheets.iter().zip(drawn.iter()) {
         let line = stamp.line(super::export_stamp::sheet_revision(d, sheet).as_deref());
-        let (group, fonts) = super::export_stamp::sheet_line(d, sheet, &line)?;
+        // The line keeps clear of the tables as the sheet drew them, rows read and columns fitted.
+        let tables: Vec<Aabb2> = built
+            .objects
+            .iter()
+            .filter(|object| matches!(object.kind, ObjectKind::RevisionTable | ObjectKind::PartsList))
+            .map(|object| object.bounds_mm)
+            .collect();
+        let (group, fonts) = super::export_stamp::sheet_line(d, sheet, &line, &tables)?;
         lines.push((line, group, fonts));
     }
     // A sheet drawn up to the paper scene's record limit has no room for the line: every sheet is

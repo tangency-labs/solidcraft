@@ -111,9 +111,10 @@ use core::cell::OnceCell;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::query::QueryFailure;
-use crate::error::{native_failure, EntityRef, Result, SolidError};
+use crate::error::{ignored, native_failure, EntityRef, Result, SolidError};
 use crate::geom::attribute::{Attribute, AttributeValue, Behavior};
-use crate::geom::extent3d::Extent3d;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::{Extent3d, LineHit};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
@@ -835,9 +836,22 @@ impl<'a> ProvenBrepIdentity<'a> {
     /// not recorded in `b.geometry_owner_keys()` is still excluded.
     #[must_use]
     pub fn new(base: BrepIdentity<'a>, b: &Brep) -> Self {
+        use core::ops::Bound;
         let base_keys = base.keys;
         let mut overrides = std::collections::BTreeMap::new();
-        for (&entity, &proven) in b.geometry_owner_keys() {
+        // Only `Face` and `Edge` entries can differ from `base_keys` (other `EntityRef`
+        // variants, notably the ~4x more numerous `Edgeuse` trim owners, always match).
+        // Scan only the two contiguous `EntityRef` variant ranges in `geometry_owner_keys`.
+        let owners = b.geometry_owner_keys();
+        let faces = owners.range((
+            Bound::Included(EntityRef::Face(FaceId::from_index(0))),
+            Bound::Excluded(EntityRef::Loop(crate::topology::LoopId::from_index(0))),
+        ));
+        let edges = owners.range((
+            Bound::Included(EntityRef::Edge(crate::topology::EdgeId::from_index(0))),
+            Bound::Excluded(EntityRef::Vertex(crate::topology::VertexId::from_index(0))),
+        ));
+        for (&entity, &proven) in faces.chain(edges) {
             let matches_base = match entity {
                 EntityRef::Edge(e) => b
                     .edges()
@@ -967,6 +981,114 @@ fn classify_rays(cylinders: &[(Point3, Vec3, f64)], point: Point3, tol: f64) -> 
         .into_iter()
         .partition(|&(forward, _)| !grazes(forward));
     clean.into_iter().chain(grazing).collect()
+}
+
+/// The most pieces of one edge [`passes_edge`] looks at: a ray that runs along an edge meets the
+/// boxes of all its pieces.
+const EDGE_PASS_MAX_PIECES: usize = 256;
+
+/// The edges of `b` with the box of each one's curve ([`Curve::certified_bounding_box`]), read
+/// once for a query ([`BrepQuery::point_3d_classify`] keeps them). An edge without a curve, or
+/// whose curve has no such box, is left out.
+///
+/// # Errors
+///
+/// Those of reading `b`'s edges; the kernel's unported and cancelled statuses.
+fn edge_boxes(k: &Kernel, b: &Brep) -> Result<Vec<(crate::topology::EdgeId, Extent3d)>> {
+    let mut boxes = Vec::new();
+    for e in bp1::edges(b, None)? {
+        let record = b.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            continue;
+        };
+        let bbox = ignored(curve.certified_bounding_box(k, &record.interval))?.flatten();
+        boxes.extend(bbox.map(|bbox| (e, bbox)));
+    }
+    Ok(boxes)
+}
+
+/// Whether the ray from `point` along the unit `direction` passes an edge of `boxes`
+/// ([`edge_boxes`]) before `reach`, where it meets the body ([`passes_edge`]).
+///
+/// # Errors
+///
+/// Those of [`passes_edge`].
+fn passes_an_edge(
+    k: &Kernel,
+    b: &Brep,
+    boxes: &[(crate::topology::EdgeId, Extent3d)],
+    point: Point3,
+    direction: Vec3,
+    reach: f64,
+) -> Result<bool> {
+    for (e, bbox) in boxes {
+        if passes_edge(k, b, *e, *bbox, point, direction, reach)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the ray from `point` along the unit `direction` passes edge `e` of `b`, its curve in
+/// `bbox`, within the edge's tolerance and short of `reach`, the distance at which the ray meets
+/// the body (not upstream). The faces of an edge meet only within its tolerance, so a ray that
+/// close to it can slip between them and meet neither, and what it meets farther on says nothing
+/// of where `point` lies (solidcraft#29727). A ray that meets the body in that very place, or
+/// starts there, has not passed it. The edge is halved down to pieces a few tolerances long whose
+/// boxes, grown by the tolerance, the ray meets.
+///
+/// # Errors
+///
+/// Those of reading the edge; the kernel's unported and cancelled statuses.
+fn passes_edge(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    bbox: Extent3d,
+    point: Point3,
+    direction: Vec3,
+    reach: f64,
+) -> Result<bool> {
+    let record = b.edge(e)?;
+    let Some(curve) = record.curve.as_ref() else {
+        return Ok(false);
+    };
+    let tolerance = record.tolerance;
+    let mut pending = vec![(record.interval, bbox)];
+    let mut looked = 0;
+    while let Some((interval, bbox)) = pending.pop() {
+        let mut zone = bbox;
+        zone.expand_absolute(tolerance);
+        let (enter, exit) = match ignored(zone.intersect_line(point, direction))? {
+            Some(LineHit::Through { enter, exit }) => (enter, exit),
+            Some(LineHit::Touch { t }) => (t, t),
+            Some(LineHit::Miss) | None => continue,
+        };
+        // (behind the start, or past where the ray meets the body)
+        if exit < 0.0 || enter > reach {
+            continue;
+        }
+        if bbox.size().length() <= 4.0 * tolerance {
+            if enter > 0.0 && enter + zone.size().length() < reach {
+                return Ok(true);
+            }
+            continue;
+        }
+        looked += 1;
+        if looked > EDGE_PASS_MAX_PIECES {
+            return Ok(true);
+        }
+        let middle = interval.evaluate(0.5);
+        for half in [
+            Extent1d::from_min_max(interval.min(), middle),
+            Extent1d::from_min_max(middle, interval.max()),
+        ] {
+            if let Some(bbox) = ignored(curve.certified_bounding_box(k, &half))?.flatten() {
+                pending.push((half, bbox));
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// A ray (not upstream): a finite origin and a unit direction, so a distance along it is its
@@ -1584,6 +1706,9 @@ pub struct BrepQuery<'a> {
     /// The body's cylinders ([`body_cylinders`]), read at the first classification that fires
     /// rays and kept for the next (not upstream).
     cylinders: OnceCell<Vec<(Point3, Vec3, f64)>>,
+    /// The body's edges with their curves' boxes ([`edge_boxes`]), read and kept as `cylinders`
+    /// is (not upstream).
+    edge_boxes: OnceCell<Vec<(crate::topology::EdgeId, Extent3d)>>,
 }
 
 impl core::fmt::Debug for BrepQuery<'_> {
@@ -1635,6 +1760,7 @@ impl<'a> BrepQuery<'a> {
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
             cylinders: OnceCell::new(),
+            edge_boxes: OnceCell::new(),
         }
     }
 
@@ -1656,6 +1782,7 @@ impl<'a> BrepQuery<'a> {
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
             cylinders: OnceCell::new(),
+            edge_boxes: OnceCell::new(),
         }
     }
 
@@ -1781,7 +1908,6 @@ impl<'a> BrepQuery<'a> {
             direction,
             tolerance,
             limit,
-            true,
             |b, point, options| {
                 solve_mutable_brep_point_kept(
                     k,
@@ -1998,7 +2124,10 @@ impl<'a> BrepQuery<'a> {
     /// lies on (`BrepPointSolve`, `SM_SO_INTERSECT`, single solution) is the answer when
     /// there is one. Otherwise the region: the only one when there is one, else the
     /// region a ray fire ([`bp2::ray_fire`]) from the point finds along `+x` (then `-x`
-    /// when that fails), then `+y`/`-y`, then `+z`/`-z` while none was found. The ray
+    /// when that fails), then `+y`/`-y`, then `+z`/`-z` while none was found. A ray whose
+    /// hit is on one face alone, on that face's boundary within tolerance, or that passes an edge
+    /// within its tolerance before its hit, is passed over for the next, and its region answers
+    /// only where no other ray does. The ray
     /// fires may make missing UV trim curves on `b` (upstream's `const` method makes them
     /// too); a caller holding the B-rep shared classifies on a copy.
     ///
@@ -2135,7 +2264,14 @@ impl<'a> BrepQuery<'a> {
             self.cylinders.get_or_init(|| c)
         };
         let rays = classify_rays(cylinders, point, point_zone_tol_3d);
-        let mut fire = |direction: Vec3| -> Result<Option<Option<RegionId>>> {
+        let edges = if let Some(edges) = self.edge_boxes.get() {
+            edges
+        } else {
+            let edges = edge_boxes(k, target.shared())?;
+            self.edge_boxes.get_or_init(|| edges)
+        };
+        // the region a ray finds, and whether its hit is certain; `None` where the ray fails
+        let mut fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, bool)>> {
             let b = target.mutable()?;
             let fired = self.cache(k, b).and_then(|cache| {
                 let bbox = self.bounding_box(k, b)?;
@@ -2147,7 +2283,6 @@ impl<'a> BrepQuery<'a> {
                     direction,
                     point_zone_tol_3d,
                     None,
-                    true,
                     |b, point, options| {
                         solve_mutable_brep_point_kept(
                             k,
@@ -2161,27 +2296,89 @@ impl<'a> BrepQuery<'a> {
                     },
                 )
             });
-            Ok(native_failure(fired)?.map(|r| r.region))
-        };
-        let mut region = None;
-        for (forward, backward) in rays {
-            region = match fire(forward)? {
-                Some(r) => r,
-                None => fire(backward)?.flatten(),
+            let Some(fired) = native_failure(fired)? else {
+                return Ok(None);
             };
+            let hit = &fired.intersection;
+            let certain = match (hit.point_class(), hit.object()) {
+                (PointClassType::Face, Some(EntityRef::Face(face))) => {
+                    let b = target.mutable()?;
+                    !self.on_face_boundary(k, b, face, hit.uv_param(), point_zone_tol_3d)?
+                }
+                _ => true,
+            };
+            // the distance to what the ray meets, without end where it meets nothing
+            let reach = hit.object().map_or(f64::INFINITY, |_| hit.pre_snap_param());
+            let certain =
+                certain && !passes_an_edge(k, target.shared(), edges, point, direction, reach)?;
+            Ok(Some((fired.region, certain)))
+        };
+        // Not upstream (solidcraft#36483): a face takes hits a tolerance beyond its edges, so a
+        // ray whose hit is on one face alone, on that face's boundary, may only pass by the
+        // face, and the side of that face says nothing certain about the start. The next ray is
+        // fired, and the first such answer is kept for a point no ray settles. A hit that two
+        // faces share is an edge or a vertex by now, and classified by it.
+        // A ray that passes an edge before its hit is no more certain (solidcraft#29727): it can
+        // slip between the edge's faces, and miss the body's boundary there.
+        let mut region = None;
+        let mut uncertain = None;
+        for (forward, backward) in rays {
+            for direction in [forward, backward] {
+                match fire(direction)? {
+                    Some((found, true)) => {
+                        region = found;
+                        break;
+                    }
+                    Some((found, false)) => uncertain = uncertain.or(found),
+                    None => {}
+                }
+            }
             if region.is_some() {
                 break;
             }
         }
 
-        let region =
-            region.ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::RegionNotFound))?;
+        let region = region
+            .or(uncertain)
+            .ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::RegionNotFound))?;
 
         // load output
         pc.set_class_object(PointClassType::Region, Some(EntityRef::Region(region)));
         pc.set_deviation(0.0); // SM_USE_OLDTOL
         pc.set_pre_snap_param(BIG_DOUBLE);
         Ok(pc)
+    }
+
+    /// Whether `uv` of face `f` is on one of the face's edges or vertices, within the tolerances
+    /// a ray's hits on the face are taken at. A classification the kernel cannot make says no.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and port errors of the classification.
+    fn on_face_boundary(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        f: FaceId,
+        uv: Point2,
+        zone_tol_3d: f64,
+    ) -> Result<bool> {
+        let mut pc = PointClassification::new(zone_tol_3d);
+        let options = crate::query::face::p2::PointClassifyOptions {
+            src_zone_tol_3d: zone_tol_3d,
+            do_boundary_intersections: true,
+            use_uv_classification: true,
+            ..Default::default()
+        };
+        let classified = native_failure(
+            self.face_caches
+                .point_classify(k, b, f, uv, &mut pc, options),
+        )?;
+        Ok(classified.is_some()
+            && matches!(
+                pc.point_class(),
+                PointClassType::Edge | PointClassType::Vertex
+            ))
     }
 }
 
@@ -2267,6 +2464,9 @@ pub enum LazyBrep<'a> {
     /// a copy; the query that would make one returns
     /// [`SolidError::PreparationRequired`] instead.
     Prepared(&'a Brep),
+    /// The caller's B-rep, lent copy on write: its first edit takes the snapshot that
+    /// [`Brep::with_rollback_on_write`] puts back.
+    Edit(BrepEdit<'a>),
 }
 
 impl<'a> From<&'a mut Brep> for LazyBrep<'a> {
@@ -2289,6 +2489,7 @@ impl LazyBrep<'_> {
             Self::Own(b) => b,
             Self::Shared { source, copy } => copy.as_deref().unwrap_or(source),
             Self::Prepared(b) => b,
+            Self::Edit(b) => b,
         }
     }
 
@@ -2298,7 +2499,8 @@ impl LazyBrep<'_> {
     /// # Errors
     ///
     /// Those of [`Brep::clone_standing_for_self`], at the first edit of a shared B-rep;
-    /// [`SolidError::PreparationRequired`] for a [`LazyBrep::Prepared`] one.
+    /// [`SolidError::PreparationRequired`] for a [`LazyBrep::Prepared`] one; those of
+    /// [`BrepEdit::edit`] for a [`LazyBrep::Edit`] one.
     pub fn get_mut(&mut self) -> Result<&mut Brep> {
         match self {
             Self::Own(b) => Ok(b),
@@ -2309,6 +2511,7 @@ impl LazyBrep<'_> {
             Self::Prepared(_) => Err(SolidError::PreparationRequired {
                 operation: OP_TIGHT_BOX,
             }),
+            Self::Edit(b) => b.edit(),
         }
     }
 }
@@ -4489,5 +4692,140 @@ mod tests {
             .unwrap();
         assert_eq!(outside.point_class(), PointClassType::Region);
         assert_eq!(outside.object(), Some(EntityRef::Region(inf)));
+    }
+
+    #[test]
+    fn proven_brep_identity_range_scan_matches_full_scan_including_boundary_ids() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0)
+                .unwrap();
+        let base = BrepIdentity::of_naming_with_id(BrepId::from_index(0), &b);
+
+        // Helper implementing the reference full scan over `b.geometry_owner_keys()`.
+        let full_scan = |b: &Brep| -> std::collections::BTreeMap<EntityRef, ObjectRef> {
+            let mut map = std::collections::BTreeMap::new();
+            for (&entity, &proven) in b.geometry_owner_keys() {
+                let matches_base = match entity {
+                    EntityRef::Edge(e) => b
+                        .edges()
+                        .get(e)
+                        .and_then(|edge| edge.curve.as_ref())
+                        .and_then(Curve::owner)
+                        .is_some_and(|actual| actual == (base.keys)(CacheObject::Edge(e))),
+                    EntityRef::Face(f) => b
+                        .faces()
+                        .get(f)
+                        .and_then(|face| face.surface.as_ref())
+                        .and_then(Surface::owner)
+                        .is_some_and(|actual| actual == (base.keys)(CacheObject::Face(f))),
+                    _ => true,
+                };
+                if !matches_base {
+                    map.insert(entity, proven);
+                }
+            }
+            map
+        };
+
+        // Case 1: Only non-Face/Edge variants (including numerous Edgeuse entries) differ
+        // -> no overrides are recorded.
+        let make_ref = |key: u64| ObjectRef {
+            type_code: 0,
+            key: crate::geom::attribute::ObjectKey(key),
+        };
+        let non_face_edge_ref = make_ref(0xDEAD_BEEF);
+        b.set_geometry_owner_key(
+            EntityRef::Brep(BrepId::from_index(0)),
+            Some(non_face_edge_ref),
+        );
+        b.set_geometry_owner_key(
+            EntityRef::Shell(crate::topology::ShellId::from_index(0)),
+            Some(non_face_edge_ref),
+        );
+        b.set_geometry_owner_key(
+            EntityRef::Loop(crate::topology::LoopId::from_index(0)),
+            Some(non_face_edge_ref),
+        );
+        b.set_geometry_owner_key(
+            EntityRef::Vertex(crate::topology::VertexId::from_index(0)),
+            Some(non_face_edge_ref),
+        );
+        for eu in b.edgeuses().ids().collect::<Vec<_>>() {
+            b.set_geometry_owner_key(EntityRef::Edgeuse(eu), Some(non_face_edge_ref));
+        }
+        assert!(full_scan(&b).is_empty());
+        let plain = ProvenBrepIdentity::new(base, &b);
+        assert!(plain.proven_keys.is_none());
+
+        // Case 2: Override a real face, a real edge (mutating their geometry owners so they
+        // differ from `base.keys`), plus boundary indices (`0` and `u32::MAX`) for Face and Edge.
+        let f_live = b.faces().ids().next().unwrap();
+        let e_live = b.edges().ids().next().unwrap();
+        let f_min = FaceId::from_index(0);
+        let e_min = crate::topology::EdgeId::from_index(0);
+        let f_max = FaceId::from_index(u32::MAX);
+        let e_max = crate::topology::EdgeId::from_index(u32::MAX);
+        let custom_f0 = make_ref(0x1001);
+        let custom_e0 = make_ref(0x2002);
+        let custom_fmin = make_ref(0x1005);
+        let custom_emin = make_ref(0x2006);
+        let custom_fmax = make_ref(0x3003);
+        let custom_emax = make_ref(0x4004);
+        b.face_mut(f_live)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(custom_f0));
+        b.edge_mut(e_live)
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(custom_e0), None);
+        b.set_geometry_owner_key(EntityRef::Face(f_min), Some(custom_fmin));
+        b.set_geometry_owner_key(EntityRef::Edge(e_min), Some(custom_emin));
+        b.set_geometry_owner_key(EntityRef::Face(f_live), Some(custom_f0));
+        b.set_geometry_owner_key(EntityRef::Edge(e_live), Some(custom_e0));
+        b.set_geometry_owner_key(EntityRef::Face(f_max), Some(custom_fmax));
+        b.set_geometry_owner_key(EntityRef::Edge(e_max), Some(custom_emax));
+
+        let expected = full_scan(&b);
+        assert_eq!(expected.get(&EntityRef::Face(f_live)), Some(&custom_f0));
+        assert_eq!(expected.get(&EntityRef::Edge(e_live)), Some(&custom_e0));
+        assert_eq!(expected.get(&EntityRef::Face(f_max)), Some(&custom_fmax));
+        assert_eq!(expected.get(&EntityRef::Edge(e_max)), Some(&custom_emax));
+
+        let proven = ProvenBrepIdentity::new(base, &b);
+        let id = proven.identity();
+        for f in b.faces().ids().chain([f_min, f_max]) {
+            let want = expected
+                .get(&EntityRef::Face(f))
+                .copied()
+                .unwrap_or_else(|| (base.keys)(CacheObject::Face(f)));
+            assert_eq!((id.keys)(CacheObject::Face(f)), want);
+            assert_eq!(
+                (id.keys)(CacheObject::Surface(f)),
+                expected
+                    .get(&EntityRef::Face(f))
+                    .copied()
+                    .unwrap_or_else(|| (base.keys)(CacheObject::Surface(f)))
+            );
+        }
+        for e in b.edges().ids().chain([e_min, e_max]) {
+            let want = expected
+                .get(&EntityRef::Edge(e))
+                .copied()
+                .unwrap_or_else(|| (base.keys)(CacheObject::Edge(e)));
+            assert_eq!((id.keys)(CacheObject::Edge(e)), want);
+            assert_eq!(
+                (id.keys)(CacheObject::Curve(e)),
+                expected
+                    .get(&EntityRef::Edge(e))
+                    .copied()
+                    .unwrap_or_else(|| (base.keys)(CacheObject::Curve(e)))
+            );
+        }
     }
 }

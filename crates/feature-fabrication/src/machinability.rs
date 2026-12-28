@@ -7,7 +7,8 @@
 //! negative component along the setup beyond rounding) and, for a plane or a cylinder, a ray
 //! from a point inside the face, set a hair off it, along the setup meets no face of the body
 //! (nothing shades it). The stock's underside, a plane square to the setup at the lowest level
-//! of the body, counts as reached. Other surfaces are not judged. The shadow test is skipped
+//! of the body, counts as reached. Other surfaces are not judged: they are neither reached nor
+//! undercuts, and [`Report::unjudged`] lists them with their surface kind. The shadow test is skipped
 //! for a body whose faces squared times its setups pass [`MAX_RAY_WORK`] (the report says so:
 //! [`Report::shadows`]); the faces are then judged by orientation alone.
 //!
@@ -123,6 +124,19 @@ pub struct Undercut {
     pub at: Vec3,
 }
 
+/// A face the reach test did not judge, so it is neither reached nor an undercut: its surface is
+/// not a plane or a cylinder, or it has no shell side or boundary to read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Unjudged {
+    /// The record face.
+    pub face: usize,
+    /// The kind of its surface (`plane`, `cylinder`, `cone`, `sphere`, `torus`, `spline`,
+    /// `revolution`, `blend` or `sweep`).
+    pub surface: &'static str,
+    /// A point on the face's boundary, near its middle (none for a face with no boundary).
+    pub at: Option<Vec3>,
+}
+
 /// Two opposite parallel planar faces with material between them, closer than the limit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThinWall {
@@ -168,6 +182,8 @@ pub struct Report {
     pub corners: Vec<Corner>,
     /// The faces no setup reaches.
     pub undercuts: Vec<Undercut>,
+    /// The faces that were not judged for reach, so none of them is an undercut here.
+    pub unjudged: Vec<Unjudged>,
     /// The walls under the limit.
     pub thin_walls: Vec<ThinWall>,
     /// The planar wall-to-wall air gaps up to the gap limit along a reachable setup.
@@ -260,6 +276,7 @@ pub fn analyse(query: &Query, setups: &[Vec3], min_wall: f64, max_gap: f64) -> R
         rounds: rounds(record, &forward, &bounds, &units, &reach),
         corners: corners(record, &forward, &units, &reach),
         undercuts: undercuts(&reach, &bounds),
+        unjudged: unjudged(record, &reach, &bounds),
         thin_walls,
         thin_walls_checked,
         gaps,
@@ -401,6 +418,35 @@ fn interior(query: &Query, f: usize, skin: Skin, points: &[Vec3]) -> Option<(Vec
 /// so that the face may clear a corner.
 type Row = Vec<(bool, bool)>;
 
+/// How far (mm) a ray from the body can go and still meet it. A ray along a wall whose plane is
+/// turned a rounding off it meets that plane some 10¹⁵ mm away, where the kernel can't place the
+/// point on the wall: past this distance there is nothing to test (#41968). Every point of a face on
+/// a plane, a cylinder or a cone lies between two points of its boundary, and a sphere lies about
+/// its centre; with any other face, or an edge that gives no points, there is no limit.
+fn farthest(record: &Brep, samples: &[Vec<Vec3>], bounds: &[Vec<Vec3>]) -> f64 {
+    if samples.iter().any(Vec::is_empty) {
+        return f64::INFINITY;
+    }
+    let mut points: Vec<Vec3> = bounds.iter().flatten().copied().collect();
+    for face in &record.faces {
+        match &face.surface {
+            Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => {}
+            Surface::Sphere { frame, radius } => {
+                let (centre, r) = (Vec3::from(frame.origin), radius.abs());
+                points.extend([centre - Vec3::new(r, r, r), centre + Vec3::new(r, r, r)]);
+            }
+            _ => return f64::INFINITY,
+        }
+    }
+    let Some(&first) = points.first() else {
+        return f64::INFINITY;
+    };
+    // Any two points of the body are at most twice that far apart; twice again, as the boundaries'
+    // points are samples and the ray starts a hair off the body.
+    let reach = points.iter().map(|p| p.dist(first)).fold(0.0, f64::max);
+    if reach.is_finite() { 4.0 * reach + 1.0 } else { f64::INFINITY }
+}
+
 /// For each face its row (`None`: not judged: not a plane or a cylinder, no shell side, or no
 /// boundary). Where `shadows` is off, no pair proves anything.
 fn reachability(
@@ -412,6 +458,7 @@ fn reachability(
     shadows: bool,
     failed: &std::cell::Cell<bool>,
 ) -> Vec<Option<Row>> {
+    let far = farthest(query.record(), samples, bounds);
     // The lowest level of the body along each setup, from every edge's samples.
     let lowest: Vec<f64> = setups.iter().map(|d| samples.iter().flatten().map(|p| p.dot(*d)).fold(f64::INFINITY, f64::min)).collect();
     query
@@ -452,7 +499,7 @@ fn reachability(
                         } else if *l < -BACK {
                             (false, false)
                         } else {
-                            match shaded(query, sight, *d, failed) {
+                            match shaded(query, sight, *d, far, failed) {
                                 Some(shade) => (!shade, !shade),
                                 // Not tested: reached as far as orientation goes, but nothing
                                 // is proven, so it clears no corner.
@@ -466,17 +513,18 @@ fn reachability(
         .collect()
 }
 
-/// Whether the ray from the inside point `sight` (and its normal) along `d` meets a face;
-/// `None` when there is no point, or a face the ray cannot be tested against exactly (which
-/// sets `failed`).
-fn shaded(query: &Query, sight: Option<(Vec3, Vec3)>, d: Vec3, failed: &std::cell::Cell<bool>) -> Option<bool> {
+/// Whether the ray from the inside point `sight` (and its normal) along `d` meets a face within
+/// `far`: one it is known to meet shades it, whatever the others are. `None` when there is no
+/// point, or it meets none and a face is left that it cannot be tested against exactly (which sets
+/// `failed`).
+fn shaded(query: &Query, sight: Option<(Vec3, Vec3)>, d: Vec3, far: f64, failed: &std::cell::Cell<bool>) -> Option<bool> {
     let (q, n) = sight?;
-    if let Ok(hits) = query.ray(q + n * OFFSET, d, ACCEPT, f64::INFINITY) {
-        Some(!hits.is_empty())
-    } else {
+    let (hits, untested) = query.ray_known(q + n * OFFSET, d, ACCEPT, far);
+    if hits.is_empty() && untested.is_some() {
         failed.set(true);
-        None
+        return None;
     }
+    Some(!hits.is_empty())
 }
 
 /// The concave cylinder faces whose axis runs along a setup, that do not close round it and
@@ -587,6 +635,34 @@ fn undercuts(reach: &[Option<Row>], bounds: &[Vec<Vec3>]) -> Vec<Undercut> {
         }
     }
     out
+}
+
+/// The faces `reachability` left without a row: not judged, so no setup reaches them and none
+/// names them an undercut.
+fn unjudged(record: &Brep, reach: &[Option<Row>], bounds: &[Vec<Vec3>]) -> Vec<Unjudged> {
+    let mut out = Vec::new();
+    for (f, (row, face)) in reach.iter().zip(&record.faces).enumerate() {
+        if row.is_none() {
+            let points = bounds.get(f).map_or(&[][..], Vec::as_slice);
+            out.push(Unjudged { face: f, surface: surface_kind(&face.surface), at: representative(points) });
+        }
+    }
+    out
+}
+
+/// The name of a surface's kind, for a reply.
+fn surface_kind(surface: &Surface) -> &'static str {
+    match surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } => "plane",
+        Surface::Cylinder { .. } => "cylinder",
+        Surface::Cone { .. } => "cone",
+        Surface::Sphere { .. } | Surface::BallPatch { .. } => "sphere",
+        Surface::Torus { .. } => "torus",
+        Surface::Spline { .. } | Surface::RationalSpline { .. } => "spline",
+        Surface::PlacedRevolution { .. } => "revolution",
+        Surface::Blend { .. } => "blend",
+        Surface::Sweep { .. } => "sweep",
+    }
 }
 
 /// Two unit vectors square to `n` and to each other.
@@ -1018,9 +1094,10 @@ fn gap_overlap(
             sight.cast = true;
             // Reject pairs separated by solid material (e.g. a rib between two grooves), and do
             // not treat an untested surface whose box reaches the segment as clear air.
+            // Certified enclosures may exclude unreadable faces outside this finite segment.
             #[cfg(test)]
             probe::ray();
-            let (hits, untested) = query.ray_known(on_a, a.normal, ACCEPT, grid.thickness);
+            let (hits, untested) = query.ray_known_in_segment(on_a, a.normal, ACCEPT, grid.thickness);
             let blocked = hits.iter().any(|(dist, face, _)| *face != a.face && *face != b.face && *dist > ACCEPT && *dist < grid.thickness - ACCEPT);
             if blocked {
                 continue;
@@ -1064,7 +1141,7 @@ impl Ahead {
     fn of(query: &Query, a: &Slab, on_a: Vec3, reach: f64) -> Ahead {
         #[cfg(test)]
         probe::ray();
-        let (hits, untested) = query.ray_known(on_a, a.normal, ACCEPT, reach);
+        let (hits, untested) = query.ray_known_in_segment(on_a, a.normal, ACCEPT, reach);
         let met = || hits.iter().filter(|(dist, face, _)| *face != a.face && *dist > ACCEPT);
         let first = met().map(|(dist, face, _)| (*dist, *face)).min_by(|x, y| x.0.total_cmp(&y.0));
         let other = first.map_or(f64::INFINITY, |(_, f)| met().filter(|h| h.1 != f).map(|h| h.0).fold(f64::INFINITY, f64::min));

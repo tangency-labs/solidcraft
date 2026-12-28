@@ -48,7 +48,7 @@ impl DepthPipelines {
                 depth_write_enabled: Some(true),
                 depth_compare: Some(depth_compare(target.reversed_depth(), wgpu::CompareFunction::Less)),
                 stencil: Default::default(),
-                bias: depth_bias(target.reversed_depth(), FACE_BIAS),
+                bias: depth_bias(target.reversed_depth(), with_slope_gain(FACE_BIAS, slope_gain(device.adapter_info().backend))),
             }));
             let push = face_push(push);
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -154,7 +154,7 @@ impl Renderer {
         queue.write_buffer(
             &self.uniform,
             0,
-            &uniform_bytes(frame, frame.size_px[0], frame.size_px[1], self.linear_out, self.target.reversed_depth()),
+            &uniform_bytes(frame, frame.size_px[0], frame.size_px[1], self.linear_out, self.target.reversed_depth(), self.slope_gain),
         );
         failed.is_none()
     }

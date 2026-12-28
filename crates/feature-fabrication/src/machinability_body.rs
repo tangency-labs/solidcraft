@@ -6,7 +6,7 @@
 //! - [`analyse`]: a body's rounds, sharp corners, undercuts and thin walls against the setups
 //!   (directions the cutter comes from).
 
-pub use crate::ops::machinability::{Corner, Gap, MAX_SETUPS, Report, Round, ThinWall, Undercut};
+pub use crate::ops::machinability::{Corner, Gap, MAX_SETUPS, Report, Round, ThinWall, Undercut, Unjudged};
 
 use solidcraft_kernel::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
@@ -17,7 +17,8 @@ use solidcraft_kernel::{KernelError, Result, guard};
 /// many planar faces to compare for thin walls or gaps is not refused: the pass is skipped
 /// (`Report::thin_walls_checked` / `Report::gaps_checked` is false). A body with too many faces for
 /// the shadow test, or a face a ray cannot be tested against, is judged by orientation alone
-/// (`Report::shadows` is false), and no extra setup then clears a corner or a round.
+/// (`Report::shadows` is false), and no extra setup then clears a corner or a round. A face that is
+/// not a plane or a cylinder is not judged for reach: it is listed in `Report::unjudged`.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a mesh body, no setups or more than [`MAX_SETUPS`], a setup with
