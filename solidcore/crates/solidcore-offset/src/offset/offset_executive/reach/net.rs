@@ -376,7 +376,13 @@ impl Net {
         Self::of_bare_ruled(k, surface, tolerance, net_used)
     }
 
-    fn of_bare_ruled(
+    /// [`Net::of_bare`], also for a net that lies on a cylinder or cone, which the executive
+    /// reads as that surface instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`Net::of`].
+    pub(super) fn of_bare_ruled(
         k: &Kernel,
         surface: &Surface,
         tolerance: f64,

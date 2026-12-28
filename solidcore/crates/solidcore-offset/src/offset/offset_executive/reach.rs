@@ -9575,6 +9575,12 @@ mod tests {
         )
     }
 
+    /// `surface` as its net, also where [`exact_class`] reads it as the cylinder it lies on.
+    fn ruled_net(k: &Kernel, surface: &Surface, tolerance: f64) -> std::rc::Rc<net::Net> {
+        let net = net::Net::of_bare_ruled(k, surface, tolerance, false).unwrap();
+        std::rc::Rc::new(net.unwrap())
+    }
+
     /// The round kept as its bare net beside the side moved in by 0.1: as on its cylinder
     /// (`a_plane_moved_into_a_round_is_reached_where_it_meets_it`), the side's trace meets
     /// the net `√(2 r δ) = 1` from the old tangent edge's points, the bottom as far at its
@@ -9615,9 +9621,7 @@ mod tests {
         let mut k = Kernel::default();
         let (b, round, side, _) = rounded_cube(&mut k);
         let net = bare_net(&k, &b, round);
-        let Some(Exact::Net(net)) = exact_class(&k, &net, 0.0).unwrap() else {
-            panic!("a bare net");
-        };
+        let net = ruled_net(&k, &net, 0.0);
         let tangent = crate::topology::face::p4::edges(&b, side, None, false, None)
             .unwrap()
             .into_iter()
@@ -9701,9 +9705,7 @@ mod tests {
         let mut k = Kernel::default();
         let (b, round, _, bottom) = rounded_cube(&mut k);
         let net = bare_net(&k, &b, round);
-        let Some(Exact::Net(net)) = exact_class(&k, &net, 0.0).unwrap() else {
-            panic!("a bare net");
-        };
+        let net = ruled_net(&k, &net, 0.0);
         let arc = crate::topology::face::p4::edges(&b, bottom, None, false, None)
             .unwrap()
             .into_iter()
@@ -9739,19 +9741,32 @@ mod tests {
         assert!(bounds(&b, reach, 0.45) && !apart, "{reach}");
     }
 
-    /// The same net beside the side moved out by 0.1, off the round: the side's trace passes
-    /// the net and meets it nowhere near, which no box proves (on the cylinder the plan
-    /// decides it apart, `a_plane_moved_off_a_round_is_apart`): refused as uncertified.
+    /// The same net beside the side moved out by 0.1, off the round: the net lies on the
+    /// round's cylinder and is read as it, so the side is apart from it as on the cylinder
+    /// itself (`a_plane_moved_off_a_round_is_apart`), and reaches 0.1 at its other edges.
     #[test]
-    fn a_plane_moved_off_a_round_kept_as_its_net_is_uncertified() {
+    fn a_plane_moved_off_a_round_kept_as_its_net_is_apart() {
         let mut k = Kernel::default();
         let (b, round, side, _) = rounded_cube(&mut k);
         let net = bare_net(&k, &b, round);
         let off = plane_at_x(20.1);
-        assert_eq!(
-            refusal(&k, &b, side, &[(side, &off)], &[(round, &net)]),
-            Some(OffsetFailure::ReachUncertified { face: side })
-        );
+        let found = local_extension_reach(
+            &k,
+            &b,
+            faceuse_of(&b, side),
+            &[(side, &off)],
+            &[(round, &net)],
+            1e-3,
+            &mut EdgeBounds::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(bounds(&b, found.reach, 0.1), "{found:?}");
+        assert!(bounds(&b, found.shift, 0.1), "{found:?}");
+        let on_cylinder = reach_of(&k, &b, side, &[(side, &off)]);
+        assert_eq!(found.apart, on_cylinder.apart, "{found:?}");
+        assert_eq!(found.apart.len(), 1, "{found:?}");
+        assert!(found.crossing.is_empty(), "{found:?}");
     }
 
     /// The de Casteljau split at a half: the quadratic `(0, 1, 4)` splits into
@@ -12060,10 +12075,7 @@ mod tests {
             })
             .unwrap();
         let closed_net_surf = bare_net(&k, &cb, side);
-        let Some(Exact::Net(net)) = exact_class(&k, &closed_net_surf, cb.tolerance()).unwrap()
-        else {
-            panic!("a closed bare net");
-        };
+        let net = ruled_net(&k, &closed_net_surf, cb.tolerance());
         assert!(net.is_closed(), "seamed cylinder bare net must be closed");
         let arc = edge_between(&cb, cbottom, side);
         let plane = Tangent {
