@@ -31,8 +31,9 @@ use solidcore_ops::sweep::{
     arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
     join_profile_arcs, loft, loft_row_params, loft_sheet, loft_to_point, loft_to_point_tangent,
     loft_to_point_through, planar_faces, project_curves, project_curves_past_face,
-    project_curves_with_turns, revolve, screw_sweep, sweep_placed, sweep_stations, Affine,
-    CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame, SweepRoute, Verdict,
+    project_curves_with_turns, revolve, screw_sweep, sweep_along_open_path, sweep_placed,
+    sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame,
+    SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
     loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
@@ -2256,6 +2257,163 @@ fn the_route_taken_is_reported() {
     );
 }
 
+/// The path of a line and a quarter arc of radius 10 about z, tangent where they meet.
+fn line_then_arc() -> Vec<Curve> {
+    vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, 10.0, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 10.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+    ]
+}
+
+/// Two lines along x that turn by 5e-7 where they meet, the second ending 5e-6 off the first's
+/// line, are one line to the zone tolerance: a 2 x 2 square sweeps one wall a side between two
+/// caps, ends where the path ends, by its motion and by the body's corners, and has the volume of
+/// its sections square to x, `4 * 20`. In both frames.
+#[test]
+fn a_path_of_nearly_collinear_lines_is_one_line_to_its_end() {
+    rig_fixes();
+    let path = [
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [20.0, 5e-6, 0.0]),
+    ];
+    let square = across(0.0, 1.0, 2.0);
+    for frame in [SweepFrame::Follow, SweepFrame::Translate] {
+        let (b, placed, route) = sweep_placed(&square, &path, frame, true).unwrap();
+        assert_eq!(route, SweepRoute::Line, "{frame:?}");
+        assert_eq!(faces(&b), 6, "{frame:?}");
+        let end = placed[2].t;
+        let off = [end[0] - 20.0, end[1] - 5e-6, end[2]];
+        assert!(off.iter().all(|x| x.abs() < 1e-12), "{frame:?}: {end:?}");
+        let v = b.volume(1e-8).unwrap();
+        assert!(rel(v, 80.0) < 1e-9, "{frame:?}: {v}");
+        let (record, _) = b.to_record().unwrap();
+        for (y, z) in [(-1.0, 0.0), (1.0, 0.0), (1.0, 2.0), (-1.0, 2.0)] {
+            let there = |p: &[f64; 3]| {
+                let off = [p[0] - 20.0, p[1] - y - 5e-6, p[2] - z];
+                off.iter().all(|x| x.abs() < 1e-9)
+            };
+            assert!(
+                record.vertices.iter().any(|v| there(&v.point)),
+                "{frame:?} {y} {z}: {:?}",
+                record.vertices
+            );
+        }
+    }
+}
+
+/// [`sweep_along_open_path`] is `sweep_placed`'s own exact sweep along a line, an arc, and a line
+/// into an arc: the same bytes and placements. It gives none for a path `sweep_placed` sweeps
+/// another way: a corner, a spline, a closed loop, an arc or a line into an arc the section only
+/// moves along, lines that run back along themselves, and a path left undecided (`sweep_placed`
+/// refuses that one). An up direction that is not finite is refused.
+#[test]
+fn the_exact_open_sweep_is_the_one_sweep_placed_takes() {
+    rig_fixes();
+    let open = |path: &[Curve], frame| {
+        sweep_along_open_path(&rod(), path, frame, true, Contract::Proved).unwrap()
+    };
+    let straight = vec![line([0.0; 3], [10.0, 0.0, 0.0])];
+    let bent = line_then_arc();
+    let quarter = vec![Curve::Arc {
+        center: [0.0, 10.0, 0.0],
+        axis: Z,
+        reference: [0.0, -1.0, 0.0],
+        radius: 10.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    }];
+    for (path, frame) in [
+        (&straight, SweepFrame::Follow),
+        (&straight, SweepFrame::Translate),
+        (&quarter, SweepFrame::Follow),
+        (&bent, SweepFrame::Follow),
+    ] {
+        let (b, placed) = open(path, frame).unwrap();
+        let (whole, motions, _) = sweep_placed(&rod(), path, frame, true).unwrap();
+        assert_eq!(b.to_smb(false).unwrap(), whole.to_smb(false).unwrap());
+        assert_eq!(placed, motions);
+    }
+    let corner = vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+    ];
+    let spline = vec![Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [5.0, 0.0, 0.0, 1.0],
+            [10.0, 3.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    }];
+    // two lines exactly the path gap (1e-9) apart
+    let undecided = vec![
+        line([0.0; 3], [5.0, 0.0, 0.0]),
+        line([5.0, 1e-9, 0.0], [10.0, 1e-9, 0.0]),
+    ];
+    // back along itself
+    let back = vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+    ];
+    for (path, frame) in [
+        (&corner, SweepFrame::Follow),
+        (&back, SweepFrame::Follow),
+        (&back, SweepFrame::Translate),
+        (&spline, SweepFrame::Follow),
+        (&rounded_rectangle(20.0, 10.0, 2.0), SweepFrame::Follow),
+        (&quarter, SweepFrame::Translate),
+        (&bent, SweepFrame::Translate),
+        (&undecided, SweepFrame::Follow),
+    ] {
+        assert!(open(path, frame).is_none(), "{frame:?} {path:?}");
+    }
+    let nan = SweepFrame::Upright([0.0, f64::NAN, 1.0]);
+    assert_eq!(
+        sweep_along_open_path(&rod(), &straight, nan, true, Contract::Proved).err(),
+        Some(Error::Argument)
+    );
+}
+
+/// A section reaching past the centre of an open path's arc makes no solid, but an open one is
+/// swept as a sheet. The line from z = 0 to 2 at y = 2, along 10 of line and a quarter arc of
+/// radius 1.5 about (10, 1.5): a plane 10 long, and, half a unit past the centre, a quarter of a
+/// cylinder of radius 0.5, `2 (10 + 0.5 pi / 2)` of area. The 4 x 2 rectangle round the path is
+/// refused as a solid, with its reach of 2.
+#[test]
+fn a_sheet_past_the_centre_of_an_arc_is_swept_where_a_solid_is_refused() {
+    rig_fixes();
+    let path = [
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, 1.5, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 1.5,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+    ];
+    let upright = [line([0.0, 2.0, 0.0], [0.0, 2.0, 2.0])];
+    let (b, placed, route) = sweep_placed(&upright, &path, SweepFrame::Follow, false).unwrap();
+    assert_eq!(route, SweepRoute::Segments);
+    assert_eq!(faces(&b), 2);
+    let area = b.area(1e-8).unwrap();
+    assert!(rel(area, 20.0 + 0.5 * PI) < 1e-9, "{area}");
+    let end = placed[2].t;
+    let off = [end[0] - 11.5, end[1] - 1.5, end[2]];
+    assert!(off.iter().all(|x| x.abs() < 1e-12), "{end:?}");
+    let got = sweep_placed(&across(0.0, 2.0, 2.0), &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.0, 1.5);
+}
+
 #[test]
 fn a_closed_path_whose_ends_are_almost_meeting_is_refused() {
     rig_fixes();
@@ -3422,6 +3580,155 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
     assert_eq!(all, (0..8).collect::<Vec<_>>());
 }
 
+/// A half-disc on a block, in a radial plane about Z. The block extends `width` inwards
+/// from the half-disc's diameter at `distance`; positive angles turn towards +Y.
+fn radial_loft_section(radius: f64, width: f64, distance: f64, angle: f64) -> Vec<Curve> {
+    let (sin, cos) = det::sin_cos(angle);
+    let point = |r: f64, z: f64| [r * cos, r * sin, z];
+    vec![
+        line(point(distance, radius), point(distance - width, radius)),
+        line(
+            point(distance - width, radius),
+            point(distance - width, -radius),
+        ),
+        line(point(distance - width, -radius), point(distance, -radius)),
+        Curve::Arc {
+            center: point(distance, 0.0),
+            axis: [sin, -cos, 0.0],
+            reference: [cos, sin, 0.0],
+            radius,
+            start: -FRAC_PI_2,
+            end: FRAC_PI_2,
+        },
+    ]
+}
+
+/// A ruling at radius r sweeps a triangle, so V = |sin(theta)| integral r dA.
+/// The block's first moment is 2*R*w*(d-w/2); the half-disc's is
+/// (pi*R^2/2)*d + 2*R^3/3. For R=4, w=6, d=40 their sum is
+/// M = 40*(48+8*pi)-144+128/3 = 2823.9763158 mm^3. Thus at 30,60,90,120 degrees
+/// V = 1411.9881579, 2445.6352292, 2823.9763158, 2445.6352292 mm^3.
+#[test]
+fn turned_solid_lofts_pair_the_half_disc_with_the_half_disc() {
+    use solidcore_ops::sweep::{loft_with, LoftOptions};
+    rig_fixes();
+    let moment = 40.0 * (48.0 + 8.0 * PI) - 144.0 + 128.0 / 3.0;
+    for sign in [-1.0, 1.0] {
+        for (degrees, sine) in [
+            (30.0, 0.5),
+            (60.0, 3.0_f64.sqrt() / 2.0),
+            (90.0, 1.0),
+            (120.0, 3.0_f64.sqrt() / 2.0),
+        ] {
+            let angle = sign * degrees * PI / 180.0;
+            let sections = [
+                radial_loft_section(4.0, 6.0, 40.0, 0.0),
+                radial_loft_section(4.0, 6.0, 40.0, angle),
+            ];
+            let expected = moment * sine;
+            let turns_matched = LoftOptions {
+                turns_matched: true,
+                ..LoftOptions::default()
+            };
+            for (matched, body) in [
+                ("not", loft(&sections, 1, true)),
+                ("on turns", loft_with(&sections, 1, true, turns_matched)),
+                (
+                    "all",
+                    loft_leaving(&sections, 1, true, [LoftLeave::default(); 2], false),
+                ),
+            ] {
+                let body = body.unwrap();
+                assert!(body.check(CheckLevel::All).unwrap().is_valid());
+                let got = body.volume(1e-9).unwrap();
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "angle {angle}, matched {matched}: {got} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// The issue's R=5, w=5, d=50: M = 50*(50+12.5*pi)-125+250/3
+/// = 4421.8287418 mm^3. A larger neighbour (R=8,w=8,d=70) gives
+/// 70*(128+32*pi)-512+1024/3 = 15826.5008774 mm^3. Neither is a revolution:
+/// these are the triangles swept by the ruled walls between paired section points.
+#[test]
+fn quarter_turn_solid_lofts_keep_their_radial_first_moments() {
+    rig_fixes();
+    for (radius, width, distance, expected) in [
+        (
+            5.0,
+            5.0,
+            50.0,
+            50.0 * (50.0 + 12.5 * PI) - 125.0 + 250.0 / 3.0,
+        ),
+        (
+            8.0,
+            8.0,
+            70.0,
+            70.0 * (128.0 + 32.0 * PI) - 512.0 + 1024.0 / 3.0,
+        ),
+    ] {
+        let sections = [
+            radial_loft_section(radius, width, distance, 0.0),
+            radial_loft_section(radius, width, distance, FRAC_PI_2),
+        ];
+        let got = loft(&sections, 1, true).unwrap().volume(1e-9).unwrap();
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "R={radius}: {got} vs {expected}"
+        );
+    }
+}
+
+/// Three sections at 0,60,120 degrees with degree-one walls sweep two disjoint
+/// triangular sectors: V = 2*sin(60)*M = sqrt(3)*M = 4891.2704584 mm^3,
+/// where M is the first moment derived above. The same holds turning the other way.
+#[test]
+fn three_turned_sections_keep_their_pairing_through_both_spans() {
+    rig_fixes();
+    let expected = 3.0_f64.sqrt() * (40.0 * (48.0 + 8.0 * PI) - 144.0 + 128.0 / 3.0);
+    for sign in [-1.0, 1.0] {
+        let sections =
+            [0.0, PI / 3.0, 2.0 * PI / 3.0].map(|a| radial_loft_section(4.0, 6.0, 40.0, sign * a));
+        let got = loft(&sections, 1, true).unwrap().volume(1e-9).unwrap();
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "turn {sign}: {got} vs {expected}"
+        );
+    }
+}
+
+/// Parallel copies of the r4 section, 10 mm apart: V = 10*A = 480+80*pi.
+/// Automatic alignment and keeping the caller's correspondence give identical records.
+#[test]
+fn parallel_half_disc_sections_keep_the_same_solid_record() {
+    rig_fixes();
+    let lower = radial_loft_section(4.0, 6.0, 40.0, 0.0);
+    let mut upper = lower.clone();
+    for curve in &mut upper {
+        match curve {
+            Curve::Line { start, end } => {
+                start[1] += 10.0;
+                end[1] += 10.0;
+            }
+            Curve::Arc { center, .. } => center[1] += 10.0,
+            Curve::Nurbs { .. } => panic!("the synthetic section has only lines and an arc"),
+        }
+    }
+    let sections = [lower, upper];
+    let automatic = loft(&sections, 1, true).unwrap();
+    let kept = loft_leaving(&sections, 1, true, [LoftLeave::default(); 2], false).unwrap();
+    let expected = 480.0 + 80.0 * PI;
+    assert!((automatic.volume(1e-9).unwrap() - expected).abs() < 1e-4);
+    assert_eq!(
+        automatic.to_record().unwrap().0,
+        kept.to_record().unwrap().0
+    );
+}
+
 /// A loft at degree 1 between two 40 by 40 squares 20 apart, each with a circular hole of
 /// radius 5 on the axis, is the block less the straight bore: 32000 - 500 pi. A circle has no
 /// corner, so where each is drawn from (its reference direction) or which way round it runs
@@ -3503,6 +3810,17 @@ fn a_ruled_loft_between_circles_a_quarter_turn_apart_keeps_its_twist_when_asked(
     for b in [
         loft(&[lower(), upper()], 1, true).unwrap(),
         loft_with(&[lower(), upper()], 1, true, LoftOptions::default()).unwrap(),
+        // sections matched on their turns: these are parallel, so the circles line up as before
+        loft_with(
+            &[lower(), upper()],
+            1,
+            true,
+            LoftOptions {
+                turns_matched: true,
+                ..LoftOptions::default()
+            },
+        )
+        .unwrap(),
     ] {
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         let v = b.volume(1e-9).unwrap();

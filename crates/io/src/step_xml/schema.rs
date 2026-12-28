@@ -41,7 +41,7 @@ impl std::fmt::Display for Schema {
 
 impl Schema {
     /// The schema with this target namespace.
-    fn of_namespace(uri: &str) -> Option<Self> {
+    pub(super) fn of_namespace(uri: &str) -> Option<Self> {
         let rest = uri.trim().trim_end_matches('/');
         let rest = rest.strip_prefix("http://").or_else(|| rest.strip_prefix("https://"))?;
         let (part, rest) = rest.strip_prefix("standards.iso.org/iso/ts/10303/-")?.split_once('/')?;
