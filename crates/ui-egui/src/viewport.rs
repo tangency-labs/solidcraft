@@ -15153,6 +15153,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A rim marker of T-spline Fill's Opening: Corner, Straight, Remove.
             } else if crate::tspline_edit::open_menu(app, p) {
                 // The T-spline cage editor: its menu, on the hovered point, line or square.
+            } else if crate::dialogs_assembly::open_part_menu(app, &proj, p) {
+                // A part, or the space beside the parts, while the Joint window is open: hide and show (#40808).
             } else if app.preferences.right_click_confirms {
                 crate::dialogs::right_click(app);
             }

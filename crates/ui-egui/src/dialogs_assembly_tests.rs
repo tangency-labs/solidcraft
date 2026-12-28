@@ -5202,6 +5202,57 @@ fn joint_picking_component_1() -> crate::scenario::Harness {
     h
 }
 
+/// #40808: a right-click on a part while the Joint window is open offers to hide or isolate it, and
+/// one beside the parts to show everything again. The window and its picks stay as they are.
+#[test]
+fn a_right_click_hides_a_part_while_the_joint_window_is_open() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = joint_picking_component_1();
+    h.step(&json!({ "click": { "world": [40, 10, 10] } })).unwrap();
+    let picks = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>();
+    let picked = picks(&h);
+    assert_eq!(picked.iter().map(Vec::len).sum::<usize>(), 1, "{picked:?}");
+    let right_click = |h: &mut crate::scenario::Harness, at: [f64; 3]| {
+        h.step(&json!({ "click": { "world": at }, "button": "right" })).unwrap();
+        assert!(h.app.viewport.context_menu.is_some(), "a menu at {at:?}");
+        let Target::JointPart { body } = h.app.menu.target.clone() else { panic!("{:?}", h.app.menu.target) };
+        (body, items(&h.app, &h.app.menu.target))
+    };
+    let run = |h: &mut crate::scenario::Harness, menu: &[crate::ui_kit::Item], label: &str| {
+        let item = menu.iter().find(|i| i.label == label && i.enabled).unwrap_or_else(|| panic!("no {label} in {menu:?}")).clone();
+        crate::context_menu::close(&mut h.app);
+        run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
+        h.settle();
+    };
+    let hidden = |h: &crate::scenario::Harness| h.app.session.visibility.hidden_bodies.len();
+
+    let (body, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert_eq!(menu.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Show/Hide", "Isolate"]);
+    run(&mut h, &menu, "Show/Hide");
+    assert!(h.app.session.visibility.hidden_bodies.contains(&body.expect("the part under the pointer")));
+    assert_eq!(picks(&h), picked, "the window keeps its picks");
+
+    // Where the hidden part was there is nothing now.
+    let (body, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert_eq!(body, None);
+    run(&mut h, &menu, "Show All");
+    assert_eq!(hidden(&h), 0);
+
+    let (_, menu) = right_click(&mut h, [40.0, 10.0, 10.0]);
+    run(&mut h, &menu, "Isolate");
+    let (_, menu) = right_click(&mut h, [40.0, 10.0, 10.0]);
+    run(&mut h, &menu, "Exit Isolation");
+    let (body, _) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert!(body.is_some(), "the other part is back");
+    crate::context_menu::close(&mut h.app);
+    assert_eq!(picks(&h), picked);
+
+    // With Right-click confirms on, the right-click goes to the window as before.
+    h.app.preferences.right_click_confirms = true;
+    h.step(&json!({ "click": { "world": [10, 10, 10] }, "button": "right" })).unwrap();
+    assert!(h.app.viewport.context_menu.is_none());
+}
+
 /// Hovering an edge in a joint input wakes the points of the face beside it (#11227, #11476): the
 /// edge's middle, clicked from past the edge's own reach, lies on that face, with the face's
 /// normal as z rather than the edge's direction, kept by the edge's and the face's names.

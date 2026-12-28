@@ -236,6 +236,11 @@ with the motion axis along that edge. A revolute joint turns about the picked ed
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins
 keep their axes.
 
+When a part is in the way, right-click it in the 3D view while the Joint window is open and choose
+**Show/Hide** or **Isolate**. Right-click beside the parts and choose **Show All** to bring
+everything back. The window stays open and keeps its picks. With **Right-click confirms dialog
+inputs** on in Preferences, a right-click goes to the window instead.
+
 The Browser lists named joint origins under **Joints**, even before you create a joint.
 Click the eye beside an origin to hide its marker. The folder eye hides all the markers
 and remembers the individual choices. To remove an origin, select its row and press **Delete**.
