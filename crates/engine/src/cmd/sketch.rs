@@ -4876,6 +4876,7 @@ fn turn_line(sk: &mut Sketch, a: usize, b: usize, horizontal: bool) {
 
 fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.coincident";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["a", "b"]);
     if let Some(reply) = super::sketch_3d::coincident_3d(s, p, cmd)? {
         return Ok(reply);
     }
@@ -5393,6 +5394,7 @@ fn c_collinear(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.midpoint";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["a", "b", "point", "line"]);
     if let Some(reply) = super::sketch_3d::midpoint_3d(s, p, cmd)? {
         return Ok(reply);
     }
@@ -5808,6 +5810,7 @@ fn round_center(sk: &Sketch, c: usize) -> Option<usize> {
 
 fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.fix";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["entity", "entities"]);
     let want = bool_(p, "fixed");
     let mut refs = string_list(cmd, p, "entities")?;
     if let Some(e) = str_(p, "entity") {
@@ -5999,6 +6002,7 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`dimension`]'s reply, as the typed value the output schema describes.
 fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let cmd = "sketch.dimension";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["entities"]);
     if let Some(reply) = super::sketch_3d::dimension_3d(s, p, cmd)? {
         return Ok(reply);
     }

@@ -6959,8 +6959,10 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         name_kept_by,
         section_face_order,
+        section_whole_sides,
         pattern_names_in_order,
         pattern_names_by_place,
+        inactive_pattern_pieces: _,
         made_component,
         link_faces,
         link_threads,
@@ -7006,6 +7008,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
+        && *section_whole_sides == b.section_whole_sides
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
@@ -7036,6 +7039,7 @@ fn import_json(f: &Feature, step: &Arc<str>, digest: u64, of_records: Option<u64
     import_fingerprint_tests::count_written();
     let mut g = f.clone();
     g.requested_body_names.clear();
+    g.inactive_pattern_pieces = None;
     if let FeatureKind::Import { step: text, records: kept, .. } = &mut g.kind {
         *kept = None;
         *text = match of_records {
@@ -7054,7 +7058,7 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // How an older feature finds its sheet is left out too: the result a design was saved with
     // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
     let definition;
-    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && !f.sheet_by_order {
+    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && !f.sheet_by_order && f.inactive_pattern_pieces.is_none() {
         f
     } else {
         definition = {
@@ -7062,6 +7066,7 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
             feature.sheet_by_order = false;
+            feature.inactive_pattern_pieces = None;
             feature
         };
         &definition
@@ -32279,9 +32284,12 @@ fn new_surface_test<'a>(old: &'a Body, new: &'a Body, hints: &'a [Option<usize>]
 /// the change by itself (#35894): a slot in line with an earlier one has its walls in the earlier
 /// slot's planes, but where there was material before ([`a_tool_face_lies_off`]).
 fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
-    if before.is_empty() || st.bodies.len() != before.len() {
-        return false;
-    }
+    CutLeft::new(before, st).all_unchanged()
+}
+
+/// Whether a cut left body `b` with the same material as `old`, the body before the cut
+/// ([`cut_left_bodies_unchanged`]).
+fn cut_left_body_unchanged(old: &Body, b: &ModelBody) -> bool {
     // Equal to rounding only: a body the cut rebuilt without removing anything has the same exact
     // volume (the faces it split add up to the faces they were), while a cut can remove very
     // little of a large body (a 0.005 mm wall between two pockets in a 1 m cube is 5e-10 of it).
@@ -32293,14 +32301,144 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
             _ => false,
         }
     };
-    st.bodies.iter().zip(before).all(|(b, old)| {
-        old.same(&b.body)
-            || (!b.body.is_mesh()
-                && !old.is_mesh()
-                && !has_a_new_surface(old, &b.body, &own_face_hints(b))
-                && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
-                    || !a_tool_face_lies_off(old, b) && same_volume(old, &b.body)))
-    })
+    old.same(&b.body)
+        || (!b.body.is_mesh()
+            && !old.is_mesh()
+            && !has_a_new_surface(old, &b.body, &own_face_hints(b))
+            && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
+                || !a_tool_face_lies_off(old, b) && same_volume(old, &b.body)))
+}
+
+/// The bodies before a cut against the bodies after it, each body's answer of
+/// [`cut_left_body_unchanged`] asked once: the whole cut and its named targets ask about the
+/// same bodies.
+struct CutLeft<'a> {
+    before: &'a [Body],
+    st: &'a ModelState,
+    asked: Vec<Option<bool>>,
+}
+
+impl<'a> CutLeft<'a> {
+    fn new(before: &'a [Body], st: &'a ModelState) -> Self {
+        Self { before, st, asked: vec![None; before.len()] }
+    }
+
+    /// Whether the body at `i` both before and after the cut lost nothing.
+    fn unchanged_at(&mut self, i: usize) -> bool {
+        let (Some(old), Some(b), Some(slot)) = (self.before.get(i), self.st.bodies.get(i), self.asked.get_mut(i)) else { return false };
+        *slot.get_or_insert_with(|| cut_left_body_unchanged(old, b))
+    }
+
+    /// Whether every body lost nothing: the same bodies, each unchanged.
+    fn all_unchanged(&mut self) -> bool {
+        !self.before.is_empty() && self.st.bodies.len() == self.before.len() && (0..self.before.len()).all(|i| self.unchanged_at(i))
+    }
+
+    /// The bodies named in `targets` that lost nothing, in the order named. A target the cut
+    /// split, or one not found once before and once after it, is not counted as unchanged.
+    fn targets_unchanged(&mut self, before_names: &[String], targets: &[String]) -> Vec<String> {
+        let mut kept: Vec<String> = Vec::new();
+        for name in targets.iter().filter(|t| *t != "*") {
+            if kept.contains(name) {
+                continue;
+            }
+            fn once(mut found: impl Iterator<Item = usize>) -> Option<usize> {
+                let first = found.next()?;
+                found.next().is_none().then_some(first)
+            }
+            let was = once(before_names.iter().enumerate().filter(|(_, n)| *n == name).map(|(i, _)| i));
+            let now = once(self.st.bodies.iter().enumerate().filter(|(_, b)| b.name == *name).map(|(i, _)| i));
+            let unchanged = match (was, now) {
+                (Some(i), Some(j)) if i == j && self.st.bodies.len() == self.before.len() => self.unchanged_at(i),
+                (Some(i), Some(j)) => match (self.before.get(i), self.st.bodies.get(j)) {
+                    (Some(old), Some(b)) => cut_left_body_unchanged(old, b),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if unchanged {
+                kept.push(name.clone());
+            }
+        }
+        kept
+    }
+}
+
+/// The warning for a cut that removes nothing from the named targets `kept` while it changes
+/// another body.
+fn cut_targets_unchanged_note(kept: &[String], check: &str) -> String {
+    let names: Vec<String> = kept.iter().map(|n| format!("`{n}`")).collect();
+    let names = match names.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    };
+    format!("the cut removes no material from {names}; {check}")
+}
+
+#[cfg(test)]
+mod cut_left_tests {
+    use super::*;
+
+    /// Two 10 mm cubes, `A` at the origin and `B` 20 mm along X, and a 4 mm square under `B`
+    /// cut 10 mm up, through `B` only, with `targets` as its Target Bodies.
+    fn two_boxes_cut(targets: &[&str]) -> (Model, u64) {
+        let mut doc = Document::new("two boxes");
+        for (name, x) in [("A", 0.0), ("B", 20.0)] {
+            let kind = FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(x, 0.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            let id = doc.add_feature(kind, None).unwrap();
+            doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+        }
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p = [(23.0, 3.0), (27.0, 3.0), (27.0, 7.0), (23.0, 7.0)].map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let kind = FeatureKind::Extrude {
+            target_features: Vec::new(),
+            thin: None,
+            sketch: crate::SketchId(sketch),
+            profiles: ProfileSel::All,
+            extent: serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap(),
+            operation: Operation::Cut,
+            targets: targets.iter().map(|&t| t.into()).collect(),
+        };
+        let cut = doc.add_feature(kind, Some("Cut")).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        (model, cut)
+    }
+
+    fn volume(model: &Model, body: &str) -> f64 {
+        kernel::measure(&model.state().body(body).unwrap().body).unwrap().volume
+    }
+
+    /// A cut that takes 160 mm³ from `B` and nothing from `A`, both named, names `A` only. A
+    /// cut that names `A` alone still says it removes no material at all.
+    #[test]
+    fn a_named_target_the_cut_misses_is_named() {
+        let (model, cut) = two_boxes_cut(&["A", "B"]);
+        let result = model.result(cut).unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!((volume(&model, "A") - 1000.0).abs() < 1e-6, "{}", volume(&model, "A"));
+        assert!((volume(&model, "B") - 840.0).abs() < 1e-6, "{}", volume(&model, "B"));
+        let warning = result.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("the cut removes no material from `A`;"), "{warning}");
+        assert!(!warning.contains("`B`"), "{warning}");
+
+        let (model, cut) = two_boxes_cut(&["A"]);
+        let warning = model.result(cut).unwrap().warning.clone().unwrap_or_default();
+        assert!(warning.contains("the cut removes no material; check where"), "{warning}");
+        assert!(!warning.contains("from `A`"), "{warning}");
+    }
 }
 
 /// What a blind hole says when its depth runs past the far side of the body it cuts: it is a
@@ -41346,15 +41484,26 @@ fn eval_feature_kind(
             let before: Option<Vec<Body>> =
                 matches!(operation, Operation::Cut | Operation::Join).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
             let mesh = if *operation == Operation::Cut { mesh_left_alone(st, f, targets, &tools) } else { None };
+            let before_names: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+            // A cut that changes one named target and misses another says which it missed: the
+            // other body's change does not stand for every target.
             let unchanged = |st: &ModelState, warning: &mut Option<String>| {
-                if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
+                const CHECK: &str = "check where its profile lies, the direction and the distance";
+                let Some(before) = before.as_deref() else { return };
+                let mut left = CutLeft::new(before, st);
+                if left.all_unchanged() {
                     if *operation == Operation::Join {
-                        append_warning(warning, join_adds_nothing_note(st, "check where its profile lies, the direction and the distance"));
+                        append_warning(warning, join_adds_nothing_note(st, CHECK));
                     } else {
-                        append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the distance".into());
+                        append_warning(warning, format!("the cut removes no material; {CHECK}"));
                         if let Some(why) = &mesh {
                             append_warning(warning, why.clone());
                         }
+                    }
+                } else if *operation == Operation::Cut {
+                    let kept = left.targets_unchanged(&before_names, targets);
+                    if !kept.is_empty() {
+                        append_warning(warning, cut_targets_unchanged_note(&kept, CHECK));
                     }
                 }
             };
