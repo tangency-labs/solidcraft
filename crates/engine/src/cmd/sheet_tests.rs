@@ -18377,7 +18377,8 @@ fn a_flange_is_copied_onto_the_opposite_wall_without_a_tab() {
 }
 
 /// Holes copied with a flange stay in the flat pattern, whichever of the two came first: a 6 mm hole
-/// takes pi x 9 x 2 mm3 on each side.
+/// takes pi x 9 x 2 mm3 on each side. They stay when a later feature builds the sheet again too
+/// (#42750): a tab of 20 x 8 on the plate's free end adds 320.
 #[test]
 fn holes_copied_with_a_flange_stay_in_the_flat() {
     for hole_first in [false, true] {
@@ -18395,6 +18396,11 @@ fn holes_copied_with_a_flange_stay_in_the_flat() {
         let want = WALLED + lip_adds(160.0) - 36.0 * PI;
         assert!(rel(volume(&mut s), want) < 1e-9, "hole first {hole_first}: {}, not {want}", volume(&mut s));
         assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(2), "hole first {hole_first}");
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "End"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -8], "p1": [10, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.tab", json!({"sketch": "End"}));
+        assert!(rel(volume(&mut s), want + 320.0) < 1e-9, "a tab after, hole first {hole_first}: {}", volume(&mut s));
     }
 }
 
