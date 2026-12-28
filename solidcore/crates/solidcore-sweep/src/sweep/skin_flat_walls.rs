@@ -17,6 +17,7 @@ use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::solution_array::{SolutionArray, SolutionType};
+use crate::geom::tol::contact_tol_3d;
 use crate::kernel::Kernel;
 use crate::math::{Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
@@ -406,13 +407,17 @@ fn edges_cross(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<bool> {
 pub(super) fn sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
     let ends = a.ends(k)?;
     let other = b.ends(k)?;
-    let found = a.global_curve_intersect::<ObjectHandle>(
+    // Use the same contact rule as the swept walls. Rounding a tangent
+    // arc's radius can put two roots well outside the shared vertex zone
+    // even though the overlap is smaller than the contact tolerance.
+    let found = a.global_curve_intersect_in_contact::<ObjectHandle>(
         k,
         &a.natural_interval(),
         b,
         &b.natural_interval(),
         tol,
         &CurveIntersectOptions::default(),
+        contact_tol_3d(k),
     )?;
     let shared: Vec<_> = [ends.start, ends.end]
         .into_iter()

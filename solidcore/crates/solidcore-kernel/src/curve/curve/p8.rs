@@ -913,14 +913,13 @@ impl Curve {
 
     /// Not upstream (#15049): [`Curve::global_curve_intersect`] with a contact tolerance:
     /// coplanar circles, or a circle and a line in its plane, overlapping past touching by
-    /// less than `contact_tol` touch at one point ([`analytic_curve_intersect`]), as in
-    /// [`Curve::global_curve_intersect_cached_with_zone_tols`]; zero is
+    /// less than `contact_tol` touch at one point. A zero contact tolerance gives
     /// [`Curve::global_curve_intersect`].
     ///
     /// # Errors
     ///
     /// As [`Curve::global_curve_intersect`].
-    pub(crate) fn global_curve_intersect_in_contact<O: SolutionObject>(
+    pub fn global_curve_intersect_in_contact<O: SolutionObject>(
         &self,
         k: &Kernel,
         interval: &Extent1d,
