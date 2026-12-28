@@ -1152,6 +1152,27 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
     best.map(|(_, sel)| sel)
 }
 
+/// The Joint, As-built Joint or Edit Joint window is open.
+pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
+}
+
+/// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
+/// under the pointer, or beside the parts to show everything again (#40808). False when no such
+/// window is open, or when a right-click confirms the dialog's input instead (Preferences).
+pub(crate) fn open_part_menu(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    use crate::viewport::Hit;
+    if app.preferences.right_click_confirms || !joint_window_open(app) {
+        return false;
+    }
+    let body = crate::viewport::pick(app, proj, at).into_iter().find_map(|hit| match hit {
+        Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } | Hit::CutFace { body, .. } if !body.is_empty() => Some(body),
+        _ => None,
+    });
+    crate::context_menu::open_for(app, at, crate::context_menu::Target::JointPart { body });
+    true
+}
+
 /// The Edit Joint dialog for a joint (by id). Its two sides show as the Joint dialog's do, each
 /// pre-filled with the pick it sits on.
 pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
