@@ -1406,7 +1406,8 @@ Each cause is decided from its own geometry, before the construction that it wou
   its end meet in a ridge too, but the bound above asks for every side. Once every route has refused,
   `open_limit` reads the size at which nothing is left of the face, its sharp sides kept in place,
   and at that size (or within its fit margin below) each blend is built alone and the bodies are
-  intersected, as with all sides blended. Only where each blend's ends run out through the sides
+  intersected, as with all sides blended. A size above it by no more than the edges' tolerance counts
+  as the limit: a round is then built at the limit, a chamfer at the size asked for. Only where each blend's ends run out through the sides
   beside them: past the far end of a shorter side a blend made alone may stop short, and the
   intersection would keep what it left.
 - **A collapsed offset.** A ball as wide as a face it rolls on (a cylinder or sphere of its radius,

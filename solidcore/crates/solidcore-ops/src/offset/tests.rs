@@ -12775,7 +12775,7 @@ fn a_tube_joined_to_a_flared_loft_shells_open_at_both_ends() {
 /// neutral plane's, and the refusals.
 mod drafts {
     use super::{all_fixes, block, face, order, rel, top, volume, ABC};
-    use crate::offset::{draft, draft_with, mark_moved, moved_faces};
+    use crate::offset::{draft, draft_with, drafted_plane, mark_moved, moved_faces};
     use crate::{make_box, make_cone, make_cylinder, Contract, Error, Order};
     use solidcore::geom::attribute::{ids, Attribute, Behavior};
     use solidcore::math::det;
@@ -14251,6 +14251,39 @@ mod drafts {
                 Z,
                 1.569_796_326_794_896
             ),
+            Err(Error::Argument)
+        );
+    }
+
+    /// The side x = 10 drafted as a plane by 5 degrees about z = 2, pulled up: it turns about the
+    /// line x = 10, z = 2 to lean in going up, its normal (cos 5, 0, sin 5). The block's top, square
+    /// to the pull, and a draft of no angle are refused as [`draft`] refuses them.
+    #[test]
+    fn a_plane_drafts_as_a_side_does() {
+        let side = [[10.0, 4.0, 7.0], [1.0, 0.0, 0.0]];
+        let [at, n] = drafted_plane(side, [[0.0, 0.0, 2.0], Z], Z, FIVE).unwrap();
+        assert!(
+            (at[0] - 10.0).abs() < 1e-12 && (at[2] - 2.0).abs() < 1e-12,
+            "{at:?}"
+        );
+        assert!(
+            (n[0] * n[0] + n[2] * n[2] - 1.0).abs() < 1e-14
+                && n[1].abs() < 1e-14
+                && n[0] > 0.0
+                && (n[2] - n[0] * TAN_FIVE).abs() < 1e-14,
+            "{n:?}"
+        );
+        let top = [[0.0, 0.0, 20.0], Z];
+        assert!(matches!(
+            drafted_plane(top, [[0.0; 3], Z], Z, FIVE),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(
+            drafted_plane(side, [[0.0; 3], Z], Z, 0.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            drafted_plane([side[0], [0.0; 3]], [[0.0; 3], Z], Z, FIVE),
             Err(Error::Argument)
         );
     }
@@ -27700,6 +27733,206 @@ fn a_flat_face_moved_out_takes_the_fillet_in_its_corner_along() {
     }
 }
 
+/// solidcraft#42585: a flat face moved straight in takes the fillet in its inside corner along too,
+/// as [`offset_faces`] does, where the body reaches deeper behind the face than the move. The
+/// fillet stayed where it was, on a step as high as the move: the issue's rib, 6 wide, 8 out and 10
+/// high on the side y = 0 of an 80 x 20 x 24 block, with a fillet of 2 at one foot, its wall moved 1
+/// in, was 38828.584 for 38808.584. The volumes are the sharp part's plus the fillet's, as in
+/// [`a_flat_face_moved_out_takes_the_fillet_in_its_corner_along`]: `(1 - pi/4) r^2` along a
+/// straight edge, and round a circle of radius `R` that area turned about the axis at its centroid.
+/// A move that also slides the face along its own plane is the same move. A pocket's floor moved
+/// onto the underside is no face offset (Offset Face has no room for it): it leaves the through
+/// hole with the ledge under the fillet and the fillet, `57200 + 14 (5 r + (1 - pi/4) r^2)`, as
+/// before (solidcraft#36367).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed forms, not ops geometry
+fn a_flat_face_moved_in_takes_the_fillet_in_its_corner_along() {
+    // the part, a point of the rounded edge, one of the moved face, the move by `d`, the volume
+    // by the round's radius and `d`, the faces, the radii and the moves
+    type Case<'a> = (
+        &'a str,
+        &'a dyn Fn() -> Body,
+        [f64; 3],
+        [f64; 3],
+        &'a dyn Fn(f64) -> [f64; 3],
+        &'a dyn Fn(f64, f64) -> f64,
+        usize,
+        &'a [f64],
+        &'a [f64],
+    );
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let rib = || {
+        let side = make_box([-40.0, -20.0, 0.0], [80.0, 20.0, 24.0]).unwrap();
+        let rib = make_box([-3.0, -1.0, 0.0], [6.0, 9.0, 10.0]).unwrap();
+        op(side, rib, crate::BooleanOp::Union)
+    };
+    let block = || make_box([-15.0, -15.0, -10.0], [30.0, 30.0, 10.0]).unwrap();
+    let boss = || {
+        let pin = make_cylinder([0.0, 0.0, -2.0], 3.0, 8.0).unwrap();
+        op(block(), pin, crate::BooleanOp::Union)
+    };
+    let bore = || {
+        let drill = make_cylinder([0.0, 0.0, -6.0], 4.0, 8.0).unwrap();
+        op(block(), drill, crate::BooleanOp::Subtract)
+    };
+    let step = || {
+        let upper = make_box([0.0, -15.0, -1.0], [15.0, 30.0, 7.0]).unwrap();
+        op(block(), upper, crate::BooleanOp::Union)
+    };
+    // a 60 x 50 x 20 block with a 14 x 10 pocket whose floor is at z = 5
+    let pocket = || {
+        let block = make_box([0.0; 3], [60.0, 50.0, 20.0]).unwrap();
+        let cut = make_box([17.0, 20.0, 5.0], [14.0, 10.0, 25.0]).unwrap();
+        op(block, cut, crate::BooleanOp::Subtract)
+    };
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    // `side` 1.0 outside the circle, -1.0 inside it
+    let ring = |r: f64, at: f64, side: f64| {
+        let off = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+        corner(r) * 2.0 * PI * (at + side * off)
+    };
+    let issue: &[f64] = &[1.0, 2.0];
+    let small: &[f64] = &[0.8, 1.5];
+    let cases: [Case<'_>; 10] = [
+        (
+            "the rib's wall",
+            &rib,
+            [3.0, 0.0, 5.0],
+            [3.0, 7.0, 5.0],
+            &|d| [-d, 0.0, 0.0],
+            &|r, d| 38400.0 + (6.0 - d) * 80.0 + 10.0 * corner(r),
+            11,
+            issue,
+            &[0.25, 1.0, 2.5],
+        ),
+        (
+            "the rib's wall, slid along itself as well",
+            &rib,
+            [3.0, 0.0, 5.0],
+            [3.0, 7.0, 5.0],
+            &|d| [-d, 0.5, 1.5],
+            &|r, d| 38400.0 + (6.0 - d) * 80.0 + 10.0 * corner(r),
+            11,
+            issue,
+            &[1.0],
+        ),
+        (
+            "the side the rib stands on",
+            &rib,
+            [3.0, 0.0, 5.0],
+            [-30.0, 0.0, 12.0],
+            &|d| [0.0, -d, 0.0],
+            &|r, d| 1920.0 * (20.0 - d) + 60.0 * (8.0 + d) + 10.0 * corner(r),
+            11,
+            issue,
+            &[0.25, 1.0, 3.0],
+        ),
+        (
+            "the side the rib stands on, slid along itself as well",
+            &rib,
+            [3.0, 0.0, 5.0],
+            [-30.0, 0.0, 12.0],
+            &|d| [0.7, -d, 0.5],
+            &|r, d| 1920.0 * (20.0 - d) + 60.0 * (8.0 + d) + 10.0 * corner(r),
+            11,
+            issue,
+            &[1.0],
+        ),
+        (
+            "the top round a boss's foot",
+            &boss,
+            [0.0, 3.0, 0.0],
+            [10.0, 0.0, 0.0],
+            &|d| [0.0, 0.0, -d],
+            &|r, d| 900.0 * (10.0 - d) + 9.0 * PI * (6.0 + d) + ring(r, 3.0, 1.0),
+            9,
+            small,
+            &[0.3, 1.0, 3.0],
+        ),
+        (
+            "a bore's floor",
+            &bore,
+            [0.0, 4.0, -6.0],
+            [0.0, 0.0, -6.0],
+            &|d| [0.0, 0.0, -d],
+            &|r, d| 9000.0 - 16.0 * PI * (6.0 + d) + ring(r, 4.0, -1.0),
+            9,
+            small,
+            &[0.3, 1.0, 3.0],
+        ),
+        (
+            "a step's floor",
+            &step,
+            [0.0, 0.0, 0.0],
+            [-10.0, 0.0, 0.0],
+            &|d| [0.0, 0.0, -d],
+            &|r, d| 9000.0 + 2700.0 - 450.0 * d + 30.0 * corner(r),
+            9,
+            small,
+            &[0.3, 1.0, 3.0],
+        ),
+        (
+            "a step's wall",
+            &step,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0],
+            &|d| [d, 0.0, 0.0],
+            &|r, d| 9000.0 + 180.0 * (15.0 - d) + 30.0 * corner(r),
+            9,
+            small,
+            &[0.3, 1.0, 3.0],
+        ),
+        (
+            "a pocket's floor",
+            &pocket,
+            [24.0, 20.0, 5.0],
+            [28.0, 27.0, 5.0],
+            &|d| [0.0, 0.0, -d],
+            &|r, d| 60000.0 - 140.0 * (15.0 + d) + 14.0 * corner(r),
+            12,
+            small,
+            &[2.0, 4.5],
+        ),
+        (
+            "a pocket's floor onto the underside",
+            &pocket,
+            [24.0, 20.0, 5.0],
+            [28.0, 27.0, 5.0],
+            &|d| [0.0, 0.0, -d],
+            &|r, _| 57200.0 + 14.0 * (5.0 * r + corner(r)),
+            13,
+            small,
+            &[5.0],
+        ),
+    ];
+    for (what, part, edge, on, by, want, faces, radii, moves) in cases {
+        for &r in radii {
+            for &d in moves {
+                let b = part();
+                let e = edge_at(&b, edge);
+                blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+                let o = order(&b);
+                let f = through(&b, &o, on);
+                let moved = transform_face(&b, &o, f, by(d), [0.0; 3], [0.0, 0.0, 1.0], 0.0)
+                    .unwrap_or_else(|e| panic!("{what}, round {r}, moved {d}: {e:?}"));
+                assert!(moved, "{what}, round {r}, moved {d}");
+                b.check_solid().unwrap();
+                let (got, want) = (volume(&b), want(r, d));
+                assert!(
+                    rel(got, want) < 1e-9,
+                    "{what}, round {r}, moved {d}: {got} not {want}"
+                );
+                assert_eq!(
+                    b.counts().unwrap()[0],
+                    faces,
+                    "{what}, round {r}, moved {d}"
+                );
+            }
+        }
+    }
+}
+
 /// solidcraft#37378: a skin of the body moved over another whole, so no face crosses any other.
 /// A 20 cube's side moved 15 over a separate 5 cube 5 beside it left that cube a hollow of the
 /// 35 x 20 x 20 block (13 875). A piece in another's hollow, grown past the hollow's walls or past
@@ -27992,6 +28225,91 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
             volume(&b)
         );
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    }
+}
+
+/// A separate piece in a ball-shaped hollow, of a block and of a ball: its moved faces change the
+/// piece alone, and the hollow stays round it whole (#37791).
+#[test]
+fn a_piece_moved_in_a_balls_hollow_leaves_the_hollow_whole() {
+    fn op(a: &Body, b: Body, op: crate::BooleanOp) -> Body {
+        crate::boolean::boolean(a.copy().unwrap(), b, op)
+            .unwrap()
+            .unwrap()
+    }
+    all_fixes();
+    let sphere = |r: f64| 4.0 / 3.0 * PI * r * r * r;
+    let ball = |r: f64| make_sphere([0.0; 3], r).unwrap();
+    let block = make_box([-20.0; 3], [40.0; 3]).unwrap();
+    for (outside, solid, faces) in [(block, 64_000.0, 6), (ball(18.0), sphere(18.0), 1)] {
+        let hollowed = op(&outside, ball(12.0), crate::BooleanOp::Subtract);
+        for (what, piece, at, by, holds, own) in [
+            (
+                "a cube's side out",
+                make_box([-3.0; 3], [6.0; 3]).unwrap(),
+                [3.0, 0.5, 1.0],
+                3.0,
+                324.0,
+                6,
+            ),
+            (
+                "a cube's side in",
+                make_box([-3.0; 3], [6.0; 3]).unwrap(),
+                [3.0, 0.5, 1.0],
+                -2.0,
+                144.0,
+                6,
+            ),
+            (
+                "a ball grown",
+                make_sphere([1.0, 0.0, 0.0], 4.0).unwrap(),
+                [5.0, 0.0, 0.0],
+                2.0,
+                sphere(6.0),
+                1,
+            ),
+            (
+                "a ball shrunk",
+                make_sphere([1.0, 0.0, 0.0], 4.0).unwrap(),
+                [5.0, 0.0, 0.0],
+                -2.0,
+                sphere(2.0),
+                1,
+            ),
+            (
+                "a cylinder's end out",
+                make_cylinder([0.0, 0.0, -3.0], 3.0, 6.0).unwrap(),
+                [0.5, 0.5, 3.0],
+                2.0,
+                72.0 * PI,
+                3,
+            ),
+            (
+                "a cylinder's wall out",
+                make_cylinder([0.0, 0.0, -3.0], 3.0, 6.0).unwrap(),
+                [3.0, 0.0, 0.0],
+                2.0,
+                150.0 * PI,
+                3,
+            ),
+        ] {
+            let b = op(&hollowed, piece, crate::BooleanOp::Union);
+            let picked = through(&b, &order(&b), at);
+            offset_faces(&b, &order(&b), &[picked], by)
+                .unwrap_or_else(|e| panic!("{what}, outside {faces}: {e:?}"));
+            b.check_solid().unwrap();
+            let want = solid - sphere(12.0) + holds;
+            assert!(
+                rel(volume(&b), want) <= 1e-9,
+                "{what}, outside {faces}: {} not {want}",
+                volume(&b)
+            );
+            assert_eq!(
+                b.counts().unwrap()[0],
+                faces + 1 + own,
+                "{what}, outside {faces}"
+            );
+        }
     }
 }
 
