@@ -15411,6 +15411,41 @@ mod tests {
         assert!((area(&opened, "Sheet") - sewn).abs() < 1e-6, "as saved and as built here: {}", area(&opened, "Sheet"));
     }
 
+    /// Two flat walls that meet at 0.2° and 0.42°, one level on top and the other rising from it:
+    /// both offsets of the level wall's top end within the gap's tolerance of one line, so its rim
+    /// wall isn't trimmed there. The walls' area is a rectangle and a trapezoid; the mitre adds
+    /// or takes at most `t² tan(a / 2)` times the corner's height to one side, and nothing half each way.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn thicken_closes_two_walls_that_hardly_bend_under_a_rising_top() {
+        for (corner, end, height, start, rise, first_level, thickness, area, mitre) in [
+            ([151.2673, 104.7424], [280.2053, 194.6908], 135.27, 74.3985, 0.2, true, 6.824, 37_734.686_028, 8.51),
+            ([99.7251, -115.9411], [208.2026, -243.944], 92.88, 51.084, -0.2, false, 6.414, 11_511.841_901, 4.70),
+        ] {
+            let mid = [corner[0] / 2.0, corner[1] / 2.0];
+            let other = [(corner[0] + end[0]) / 2.0, (corner[1] + end[1]) / 2.0];
+            let top = |x: f64| start + rise * x;
+            let level = if first_level { mid } else { other };
+            for (t, symmetric) in [(thickness, false), (-thickness, false), (thickness, true)] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], corner], "ids": ["c0"]}));
+                run(&mut s, "sketch.line", json!({"points": [corner, end], "ids": ["c1"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["c0", "c1"], "distance": height, "body_name": "P"}));
+                let keep = [[mid[0], mid[1], top(mid[0]) / 2.0], [other[0], other[1], top(other[0]) / 2.0]];
+                run(&mut s, "surface.trim", json!({"body": "P", "plane": {"origin": [0, 0, start], "normal": [-rise, 0, 1]}, "keep": keep}));
+                run(&mut s, "surface.extend", json!({"body": "P", "edges": [[level[0], level[1], top(level[0])]], "up_to": "bounds"}));
+                run(&mut s, "surface.stitch", json!({"bodies": ["P"]}));
+                s.execute("surface.thicken", &json!({"bodies": ["P"], "thickness": t, "symmetric": symmetric, "body_name": "T"}))
+                    .unwrap_or_else(|e| panic!("{t}, symmetric {symmetric}: {e}"));
+                assert!(s.world_state().unwrap().body("T").unwrap().body.is_manifold_solid().unwrap(), "{t}, symmetric {symmetric}");
+                let v = volume(&s, "T");
+                assert!((v - area * thickness).abs() <= mitre, "{t}, symmetric {symmetric}: {v} vs {}", area * thickness);
+            }
+        }
+    }
+
     /// The shorter wall starts at a gentle angle to the taller one. Rotating the arc
     /// about the seam keeps its length (27.902419 mm) and the sheet area unchanged.
     #[cfg(feature = "solidcore")]

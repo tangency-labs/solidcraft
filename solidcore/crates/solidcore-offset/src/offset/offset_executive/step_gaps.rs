@@ -3574,6 +3574,11 @@ impl OffsetExecutive {
                 let Some((_, normal)) = diagonal.cross(far - p).length_and_unit() else {
                     continue;
                 };
+                // At a gentle bend the step runs back along the moved edge within the gap's
+                // tolerance: the wall trimmed by it would fold onto itself.
+                if (r - q).cross(axis).length() <= gap.tol {
+                    continue;
+                }
                 if (r - p).dot(normal).abs() <= tol
                     && (d - c).cross(axis).length() <= tol
                     && (d - c).dot(axis) > tol
