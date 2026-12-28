@@ -8791,6 +8791,13 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
+    /// Document-wide classification tags per parameter name. Expressions never read this section.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::param_tags::ParameterTags::is_empty",
+        deserialize_with = "crate::param_tags::deserialize_parameter_tags"
+    )]
+    pub parameter_tags: crate::param_tags::ParameterTags,
     #[serde(serialize_with = "crate::format::serialize_features", deserialize_with = "crate::format::deserialize_features")]
     pub features: Vec<Feature>,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
@@ -9050,6 +9057,8 @@ pub enum DesignPart {
     Browser,
     /// [`Document::drawings`].
     Drawings,
+    /// [`Document::parameter_tags`].
+    ParameterTags,
 }
 
 /// Every field, by [`Document::same_apart_from`] with nothing left out.
@@ -9635,6 +9644,7 @@ impl Document {
             params: Vec::new(),
             text_params: Vec::new(),
             user_parameter_groups: Default::default(),
+            parameter_tags: Default::default(),
             features: Vec::new(),
             marker: None,
             next_id: 1,
@@ -10139,6 +10149,7 @@ impl Document {
             metadata,
             params,
             user_parameter_groups,
+            parameter_tags,
             text_params,
             features,
             marker,
@@ -10279,6 +10290,7 @@ impl Document {
             && *markup_images == other.markup_images
             && *params == other.params
             && *user_parameter_groups == other.user_parameter_groups
+            && (leave(DesignPart::ParameterTags) || *parameter_tags == other.parameter_tags)
             && *text_params == other.text_params
             && *assembly == other.assembly
             && *occurrences == other.occurrences
@@ -11610,6 +11622,17 @@ impl Document {
         // How many of them come before the rollback marker: it keeps its place among the rest.
         let before_marker = self.marker.map(|m| self.features.iter().take(m).filter(|f| gone.contains(&f.id)).count());
         let gone_params: Vec<String> = self.features.iter().filter(|f| gone.contains(&f.id)).flat_map(|f| f.param_names.clone()).collect();
+        let gone_driven: Vec<String> = self
+            .features
+            .iter()
+            .filter(|f| gone.contains(&f.id))
+            .filter_map(|f| match &f.kind {
+                FeatureKind::Sketch { sketch, .. } => Some(sketch.driven_dimension_params()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
         // A Pattern of components takes the occurrences it made with it (#12116).
         let patterned: std::collections::BTreeSet<u64> = self
             .features
@@ -11665,16 +11688,21 @@ impl Document {
         if let (Some(m), Some(n)) = (self.marker, before_marker) {
             self.marker = Some(m.saturating_sub(n));
         }
-        // Drop model parameters nobody references any more.
+        // Drop model parameters nobody references any more, and prune deleted driven-dimension marks.
         self.prune_model_params();
+        if !gone_driven.is_empty() {
+            self.forget_input_marks(&gone_driven);
+        }
         Ok(gone)
     }
 
     /// Remove model parameters not referenced by any dimension, feature or other parameter,
-    /// and their places among the favourites.
+    /// their places among the favourites, and any tags whose parameter no longer exists (including
+    /// deleted sketch driven dimensions).
     pub fn prune_model_params(&mut self) {
         let used = self.referenced_names();
         let favorites = &mut self.favorites;
+        let parameter_tags = &mut self.parameter_tags;
         self.params.retain(|p| {
             #[cfg(test)]
             if p.model {
@@ -11683,18 +11711,43 @@ impl Document {
             let keep = !p.model || used.contains(&p.name);
             if !keep {
                 favorites.remove(&p.name);
+                parameter_tags.remove_param(&p.name);
             }
             keep
         });
+        if !self.parameter_tags.is_empty() {
+            let live: std::collections::HashSet<&str> = self
+                .params
+                .iter()
+                .map(|p| p.name.as_str())
+                .chain(self.text_params.iter().map(|p| p.name.as_str()))
+                .chain(self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)))
+                .chain(
+                    self.features
+                        .iter()
+                        .filter_map(|f| match &f.kind {
+                            FeatureKind::Sketch { sketch, .. } => Some(sketch.driven_dimension_params()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .map(String::as_str),
+                )
+                .collect();
+            let stale: Vec<String> = self.parameter_tags.entries().keys().filter(|name| !live.contains(name.as_str())).cloned().collect();
+            for name in stale {
+                self.parameter_tags.remove_param(&name);
+            }
+        }
     }
 
-    /// Forget the comment and favourite of each of `inputs`, the feature inputs of deleted
+    /// Forget the comment, favourite and tags of each of `inputs`, the feature inputs of deleted
     /// features, that no longer names anything: a later feature may take the name.
     pub fn forget_input_marks(&mut self, inputs: &[String]) {
         let gone: Vec<&String> = inputs.iter().filter(|name| !self.name_taken(name)).collect();
         for name in gone {
             self.param_comments.remove(name);
             self.favorites.remove(name);
+            self.parameter_tags.remove_param(name);
         }
     }
 
@@ -11806,8 +11859,10 @@ impl Document {
             Some(u) => u.trim().to_string(),
             None => next.infer_unit(expr_s),
         };
+        let mut is_model = false;
         match next.params.iter_mut().find(|p| p.name == name) {
             Some(p) => {
+                is_model = p.model;
                 p.expr = expr_s.trim().to_string();
                 if let Some(u) = unit {
                     p.unit = u.trim().to_string();
@@ -11829,7 +11884,9 @@ impl Document {
                 })
             }
         }
-        next.user_parameter_groups.bind(name, namespace);
+        if !is_model {
+            next.user_parameter_groups.bind(name, namespace);
+        }
         let (_, errors) = next.param_values();
         if let Some(e) = errors.get(name) {
             return Err(DocError::Expr(e.clone()));

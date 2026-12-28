@@ -3894,3 +3894,228 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
         }
     }
 }
+
+#[test]
+fn structured_export_and_opt_in_dotted_import_round_trip_in_one_undo_step() {
+    let mut s = Session::default();
+    let servo = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":servo,"namespace":true}));
+    let enc = run(&mut s, "parameters.group.create", json!({"name":"Enclosure","namespace":false}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.group.create", json!({"name":"Thermal","namespace":false}));
+    run(&mut s, "parameters.add", json!({"name":"servo.width","expression":"25 mm","favorite":true}));
+    run(&mut s, "parameters.add", json!({"name":"servo.mounting.hole","expression":"3.8 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"servo.mounting.hole_fit","expression":"servo.mounting.hole + 0.2 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"plate_thickness","expression":"4 mm"}));
+    run(&mut s, "parameters.group.assign", json!({"name":"plate_thickness","group":enc}));
+
+    // Structured JSON export preserves namespaces, organizational folders, empty groups, and favorites.
+    let exported = run(&mut s, "parameters.export", json!({"format":"json","structured":true}))["text"].as_str().unwrap().to_owned();
+    let mut fresh = Session::default();
+    let imported = run(&mut fresh, "parameters.import", json!({"text":exported}));
+    assert_eq!(imported["created_groups"].as_array().unwrap().len(), 4);
+    assert_eq!(imported["imported"].as_array().unwrap().len(), 4);
+    assert!(fresh.doc.favorites.contains("servo.width"));
+    assert_eq!(run(&mut fresh, "parameters.export", json!({"format":"json","structured":true}))["text"].as_str().unwrap(), exported);
+
+    // Single undo step reverts both parameters and created groups cleanly.
+    run(&mut fresh, "edit.undo", json!({}));
+    assert!(fresh.doc.params.is_empty());
+    assert!(fresh.doc.user_parameter_groups.is_empty());
+
+    // Flat dotted JSON still refuses without opt-in and succeeds atomically with `create_namespace_groups: true`.
+    let flat = run(&mut s, "parameters.export", json!({"format":"json"}))["text"].as_str().unwrap().to_owned();
+    err(&mut fresh, "parameters.import", json!({"text":flat}));
+    assert!(fresh.doc.params.is_empty());
+    assert!(fresh.doc.user_parameter_groups.is_empty());
+    let opted = run(&mut fresh, "parameters.import", json!({"text":flat,"create_namespace_groups":true}));
+    assert_eq!(opted["created_groups"], json!(["servo", "servo.mounting"]));
+    assert_eq!(expr_of(&mut fresh, "servo.mounting.hole_fit"), "servo.mounting.hole + 0.2 mm");
+    // Idempotent second import creates zero duplicate groups and adds no no-op undo step.
+    let undo_before = fresh.undo.len();
+    let second = run(&mut fresh, "parameters.import", json!({"text":flat,"create_namespace_groups":true}));
+    assert!(second.get("created_groups").is_none());
+    assert_eq!(fresh.undo.len(), undo_before);
+    run(&mut fresh, "edit.undo", json!({}));
+    assert!(fresh.doc.params.is_empty());
+    assert!(fresh.doc.user_parameter_groups.is_empty());
+}
+
+#[test]
+fn parameter_group_reordering_and_tags_keep_geometry_untouched() {
+    let mut s = Session::default();
+    block(&mut s);
+    let servo = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].as_u64().unwrap();
+    let pcb = run(&mut s, "parameters.group.create", json!({"name":"pcb","namespace":true}))["group"]["id"].as_u64().unwrap();
+    let mount = run(&mut s, "parameters.group.create", json!({"name":"mount","namespace":false}))["group"]["id"].as_u64().unwrap();
+    let sub = run(&mut s, "parameters.group.create", json!({"name":"sub","parent":servo,"namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name":"servo.width","expression":"25 mm","tags":["Mechanical","Critical"]}));
+    run(&mut s, "parameters.add", json!({"name":"pcb.width","expression":"25 mm"}));
+    let expected_volume = volume(&mut s);
+
+    // Tagging, renaming tags, deleting tags, and sibling group reordering trigger ZERO geometry rebuilds.
+    s.evaluations = 0;
+    let saved = run(&mut s, "parameters.tags.set", json!({"name":"pcb.width","tags":["critical","Electrical"]}));
+    assert_eq!(saved["tags"], json!(["Critical", "Electrical"]));
+    assert_eq!(s.evaluations, 0);
+
+    // `parameters.list` stays backward compatible unless `include_tags: true`.
+    let plain = run(&mut s, "parameters.list", json!({}));
+    assert!(row(&plain, "servo.width").get("tags").is_none());
+    let tagged = run(&mut s, "parameters.list", json!({"include_tags": true}));
+    assert_eq!(row(&tagged, "servo.width")["tags"], json!(["Critical", "Mechanical"]));
+    assert_eq!(row(&tagged, "pcb.width")["tags"], json!(["Critical", "Electrical"]));
+
+    // Rename & delete tags document-wide with zero rebuilds and undo support.
+    let renamed = run(&mut s, "parameters.tags.rename", json!({"old_tag":"Critical","new_tag":"Key"}));
+    assert_eq!(renamed["to"], "Key");
+    assert_eq!(renamed["updated"], 2);
+    assert_eq!(s.evaluations, 0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.parameter_tags.get("servo.width"), &["Critical", "Mechanical"]);
+    assert_eq!(s.evaluations, 0);
+
+    let deleted = run(&mut s, "parameters.tags.delete", json!({"tag":"critical"}));
+    assert_eq!(deleted["removed_from"], 2);
+    assert_eq!(s.doc.parameter_tags.get("servo.width"), &["Mechanical"]);
+    assert_eq!(s.evaluations, 0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.parameter_tags.get("servo.width"), &["Critical", "Mechanical"]);
+    assert_eq!(s.evaluations, 0);
+
+    // Sibling group reordering updates display order with zero rebuilds and refuses cross-parent moves.
+    let next_before = s.doc.next_id;
+    let reordered = run(&mut s, "parameters.group.reorder", json!({"group": mount, "before": servo}));
+    assert_eq!(reordered["order"], json!([mount, servo, pcb]));
+    assert_eq!(s.doc.next_id, next_before, "reordering allocates zero IDs");
+    assert_eq!(s.evaluations, 0);
+    err(&mut s, "parameters.group.reorder", json!({"group": sub, "before": pcb}));
+    run(&mut s, "edit.undo", json!({}));
+    let roots: Vec<u64> = s.doc.user_parameter_groups.groups().iter().filter(|g| g.parent.is_none()).map(|g| g.id).collect();
+    assert_eq!(roots, vec![servo, pcb, mount]);
+    assert_eq!(s.evaluations, 0);
+    assert!(rel(volume(&mut s), expected_volume) < 1e-9);
+
+    // Structured JSON and CSV round-trips preserve Global Tags and sibling group order.
+    run(&mut s, "parameters.group.reorder", json!({"group": pcb, "before": servo}));
+    let exported = run(&mut s, "parameters.export", json!({"format":"json","structured":true}))["text"].as_str().unwrap().to_owned();
+    let mut fresh = Session::default();
+    run(&mut fresh, "parameters.import", json!({"text":exported}));
+    assert_eq!(fresh.doc.parameter_tags, s.doc.parameter_tags);
+    let fresh_roots: Vec<&str> = fresh.doc.user_parameter_groups.groups().iter().filter(|g| g.parent.is_none()).map(|g| g.name.as_str()).collect();
+    assert_eq!(fresh_roots, vec!["pcb", "servo", "mount"]);
+
+    // Save/reopen `.sc` container preserves tags.
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let reopened = solidcraft_io::read_design(&bytes).unwrap();
+    assert_eq!(reopened.parameter_tags, s.doc.parameter_tags);
+}
+
+#[test]
+fn driven_dimension_tags_survive_clone_extract_and_delete_and_tag_limit_propagates() {
+    let mut s = Session::default();
+    let comp_id = run(&mut s, "component.create", json!({"name": "Bracket"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": comp_id}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "measured"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sk_id = s.doc.features.last().map(|f| f.id).unwrap();
+    run(&mut s, "parameters.tags.set", json!({"name": "measured", "tags": ["Critical"]}));
+    assert_eq!(s.doc.parameter_tags.get("measured"), &["Critical"]);
+
+    // Same-document component clone installs remapped sketches before copying tags (`measured_2`).
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.paste_new", json!({"component": comp_id}));
+    assert_eq!(s.doc.parameter_tags.get("measured_2"), &["Critical"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.parameter_tags.get("measured_2").is_empty());
+
+    // Extracting component preserves surviving driven-dimension tags.
+    let extract_path = std::env::temp_dir().join(format!("sc_gen3_extract_driven_tags_{}.sc", std::process::id()));
+    let _ = std::fs::remove_file(&extract_path);
+    run(&mut s, "component.extract", json!({"component": comp_id, "path": extract_path.to_string_lossy()}));
+    let extracted_bytes = std::fs::read(&extract_path).unwrap();
+    let _ = std::fs::remove_file(&extract_path);
+    let extracted_doc = solidcraft_io::read_design(&extracted_bytes).unwrap();
+    assert_eq!(extracted_doc.parameter_tags.get("measured"), &["Critical"]);
+
+    // Restore Bracket's own sketch via undo before testing timeline.delete.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.parameter_tags.get("measured"), &["Critical"]);
+    run(&mut s, "timeline.delete", json!({"feature": sk_id}));
+    assert!(s.doc.parameter_tags.get("measured").is_empty());
+
+    // Filling target to MAX_TAGS_PER_DOC causes clone/copy tag propagation to error cleanly instead of dropping tags.
+    let mut capped = Session::default();
+    let src_comp = run(&mut capped, "component.create", json!({"name": "Src"}))["component"].as_u64().unwrap();
+    run(&mut capped, "component.activate", json!({"component": src_comp}));
+    run(&mut capped, "sketch.create", json!({"plane": "XY"}));
+    run(&mut capped, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut capped, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "m_tag"}));
+    run(&mut capped, "sketch.finish", json!({}));
+    run(&mut capped, "parameters.tags.set", json!({"name": "m_tag", "tags": ["Tag0"]}));
+    run(&mut capped, "component.activate", json!({"component": 0}));
+    for i in 1..256 {
+        let pname = format!("p_{i}");
+        run(&mut capped, "parameters.add", json!({"name": pname, "expression": "1 mm"}));
+        run(&mut capped, "parameters.tags.set", json!({"name": pname, "tags": [format!("Tag{i}")]}));
+    }
+    let mut foreign = Session::default();
+    let fc = run(&mut foreign, "component.create", json!({"name": "Foreign"}));
+    let fc_occ = fc["occurrence"].as_u64().unwrap();
+    run(&mut foreign, "parameters.add", json!({"name": "fw", "expression": "5 mm", "tags": ["TagOverflow"]}));
+    run(&mut foreign, "solid.box", json!({"length": "fw", "width": 5, "height": 5}));
+    run(&mut foreign, "component.activate", json!({"component": 0}));
+    capped.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&foreign, Vec::new(), vec![vec![fc_occ]]).unwrap()));
+    let clone_err = err(&mut capped, "component.paste_from_design", json!({}));
+    assert!(clone_err.contains("256") || clone_err.contains("tag"), "unexpected error: {clone_err}");
+}
+
+#[test]
+fn foreign_sketch_paste_copies_unreferenced_driven_dimension_tags_without_stored_param() {
+    let mut source = Session::default();
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "SourceSketch"}));
+    run(&mut source, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut source, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "measured"}));
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "parameters.tags.set", json!({"name": "measured", "tags": ["Critical"]}));
+    assert_eq!(source.doc.parameter_tags.get("measured"), &["Critical"]);
+
+    run(&mut source, "timeline.copy", json!({"features": ["SourceSketch"]}));
+
+    // Pasting into a clean target preserves `measured` and its tag without creating a stored Param.
+    let mut clean_target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    run(&mut clean_target, "timeline.paste", json!({"from_design": true}));
+    assert_eq!(clean_target.doc.parameter_tags.get("measured"), &["Critical"]);
+    assert!(clean_target.doc.param("measured").is_none(), "driven dimension must not become a stored model parameter");
+    assert!(clean_target.doc.is_driven_param("measured"));
+
+    // Pasting into a target that already owns `measured` remaps the driven dimension and follows its tags.
+    let mut clashing_target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    run(&mut clashing_target, "parameters.add", json!({"name": "measured", "expression": "5 mm"}));
+    run(&mut clashing_target, "timeline.paste", json!({"from_design": true}));
+    assert!(clashing_target.doc.parameter_tags.get("measured").is_empty());
+    assert_eq!(clashing_target.doc.parameter_tags.get("measured_2"), &["Critical"]);
+    assert!(clashing_target.doc.param("measured_2").is_none(), "remapped driven dimension must stay read-only");
+    assert!(clashing_target.doc.is_driven_param("measured_2"));
+}
+
+#[test]
+fn tags_only_parameters_change_skips_value_settlement() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "W", "width": 10, "height": 5}));
+    let expr_change = run(&mut s, "parameters.change", json!({"name": "W", "expression": "25 mm"}));
+    assert!(expr_change["recomputed"].as_u64().unwrap_or(0) > 0);
+    let prev_recomputed = s.model.last_recomputed;
+    assert!(prev_recomputed > 0);
+    s.evaluations = 0;
+
+    let tags_only = run(&mut s, "parameters.change", json!({"name": "W", "tags": ["Critical"]}));
+    assert_eq!(s.evaluations, 0, "tags-only parameters.change must not run model evaluation");
+    assert_eq!(s.model.last_recomputed, prev_recomputed, "tags-only parameters.change must not run settle_value_edit");
+    assert_eq!(tags_only["recomputed"], json!(0));
+    assert_eq!(tags_only["restored"], json!(0));
+    assert_eq!(s.doc.parameter_tags.get("W"), &["Critical"]);
+}

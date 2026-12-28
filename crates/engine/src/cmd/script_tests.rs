@@ -79,6 +79,7 @@ fn same(a: &mut Session, b: &mut Session) {
     assert_eq!(a.doc.marker, b.doc.marker, "marker");
     assert_eq!(a.doc.favorites, b.doc.favorites, "favourites");
     assert_eq!(a.doc.param_comments, b.doc.param_comments, "comments");
+    assert_eq!(a.doc.parameter_tags, b.doc.parameter_tags, "tags");
     assert_eq!(a.doc.materials, b.doc.materials, "materials");
     assert_eq!(a.doc.user_materials, b.doc.user_materials, "user materials");
     assert_eq!(errors(a), errors(b), "feature results");
@@ -1984,4 +1985,38 @@ fn cable_routes_are_listed_as_left_out_and_a_cable_body_is_refused() {
     run(&mut s, "route.body", json!({"route": "Route1"}));
     let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
     assert!(e.contains("not supported yet") && e.contains("a Cable body"), "{e}");
+}
+
+#[test]
+fn script_export_preserves_parameter_tags_and_sibling_order_and_omits_unexported_param_tags() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    let a = run(&mut s, "parameters.group.create", json!({"name": "alpha", "namespace": true}))["group"]["id"].as_u64().unwrap();
+    let b = run(&mut s, "parameters.group.create", json!({"name": "beta", "namespace": true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name": "alpha.w", "expression": "10 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "beta.w", "expression": "20 mm"}));
+    run(&mut s, "parameters.group.reorder", json!({"group": b, "before": a}));
+    run(&mut s, "parameters.tags.set", json!({"name": "alpha.w", "tags": ["Critical"]}));
+    run(&mut s, "parameters.add", json!({"name": "part_label", "expression": "REV-A", "unit": "text"}));
+    run(&mut s, "parameters.tags.set", json!({"name": "part_label", "tags": ["Printable"]}));
+    // A broken built text parameter referencing a missing name is left out by script export; its
+    // tags must be reported as omitted rather than failing replay.
+    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam {
+        name: "broken_label".into(),
+        text: "'x' + number(ghost, 0)".into(),
+        comment: String::new(),
+        built: true,
+    });
+    run(&mut s, "parameters.tags.set", json!({"name": "broken_label", "tags": ["Draft"]}));
+
+    let res = run(&mut s, "timeline.export_script", json!({}));
+    let omitted = res["omitted"].to_string();
+    assert!(omitted.contains("broken_label"), "omitted must report skipped parameter tags: {res}");
+
+    let replayed = replay(&res["script"]);
+    assert_eq!(replayed.doc.parameter_tags.get("alpha.w"), &["Critical"]);
+    assert_eq!(replayed.doc.parameter_tags.get("part_label"), &["Printable"]);
+    assert!(replayed.doc.parameter_tags.get("broken_label").is_empty());
+    let roots: Vec<&str> = replayed.doc.user_parameter_groups.groups().iter().filter(|g| g.parent.is_none()).map(|g| g.name.as_str()).collect();
+    assert_eq!(roots, vec!["beta", "alpha"], "sibling namespace order must survive interleaved replay");
 }

@@ -17,9 +17,10 @@ use crate::schema::parameters::{
     ExprEvaluatedBody, FailedFeature, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged, ParamChangedBody, ParamChangedOne,
     ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
     ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
-    ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
-    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
-    ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
+    ParamGroupRename, ParamGroupReorder, ParamGroupReordered, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams,
+    ParamListResult, ParamMoveParams, ParamMoved, ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed,
+    ParamTagDelete, ParamTagDeleted, ParamTagRename, ParamTagRenamed, ParamTagsSaved, ParamTagsSet, ParamUsersParams, ParamUsersResult,
+    ParameterGroup, ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
 };
 use crate::schema::sketch_modify::LostWithCopy;
 use crate::schema::{TypedContract, output_schema_for};
@@ -53,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
-             favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
+             favorite?: bool, tags?: [string] (replace document-wide tags; empty clears them), new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
          or sets `new` when the expression is just `new`); or delete: name; or changes: {name: expression, …} (existing \
          parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
          restored: features whose earlier result for the same inputs was reused (e.g. a value set back), warnings?: [{feature, warning}] (the \
@@ -69,8 +70,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<ParamListResult>)
         .params(
-        "include_user_groups?: bool, favorites?: bool (only favourites), filter?: all|user|sketch|driven|feature|model|favorites → parameters (name, expression, unit, value (mm/deg in every \
-         reply), display_value (in its own unit), source, feature/input, comment, favorite, uses, used_by, read_only, error) and cycles",
+        "include_user_groups?: bool, include_tags?: bool, favorites?: bool (only favourites), filter?: all|user|sketch|driven|feature|model|favorites → parameters (name, expression, unit, value (mm/deg in every \
+         reply), display_value (in its own unit), source, feature/input, comment, favorite, uses, used_by, read_only, error, tags?) and cycles",
     ),
     CommandSpec::new("parameters.add", "Add User Parameter", crate::checked!("parameters.add", add))
         .icon("new")
@@ -78,7 +79,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ParamAdded>)
         .params(
             "name, expression, value?: another name for expression (read when expression is not given as a number or text), unit?: as \
-             parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool",
+             parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool, tags?: [string]",
         ),
     CommandSpec::new("parameters.rename", "Rename Parameter", crate::checked!("parameters.rename", rename))
         .icon("rename")
@@ -129,6 +130,30 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<ParamGroupAssign>::new())
         .output(output_schema_for::<ParamGroupAssigned>)
         .params("name: a user parameter, group: id or null to unassign"),
+    CommandSpec::new("parameters.group.reorder", "Reorder Parameter Group", crate::checked!("parameters.group.reorder", reorder_group))
+        .icon("reorder")
+        .doc_only()
+        .contract(&TypedContract::<ParamGroupReorder>::new())
+        .output(output_schema_for::<ParamGroupReordered>)
+        .params("group: id, before | after: a sibling group id with the same parent"),
+    CommandSpec::new("parameters.tags.set", "Set Parameter Tags", crate::checked!("parameters.tags.set", set_tags))
+        .icon("filter")
+        .doc_only()
+        .contract(&TypedContract::<ParamTagsSet>::new())
+        .output(output_schema_for::<ParamTagsSaved>)
+        .params("name: parameter name, tags: [string] (empty clears all tags on the parameter)"),
+    CommandSpec::new("parameters.tags.rename", "Rename Parameter Tag", crate::checked!("parameters.tags.rename", rename_tag))
+        .icon("rename")
+        .doc_only()
+        .contract(&TypedContract::<ParamTagRename>::new())
+        .output(output_schema_for::<ParamTagRenamed>)
+        .params("old_tag: existing tag, new_tag: replacement tag (merges cleanly when it already exists)"),
+    CommandSpec::new("parameters.tags.delete", "Delete Parameter Tag", crate::checked!("parameters.tags.delete", delete_tag))
+        .icon("delete")
+        .doc_only()
+        .contract(&TypedContract::<ParamTagDelete>::new())
+        .output(output_schema_for::<ParamTagDeleted>)
+        .params("tag: tag to remove from all parameters in the design"),
     CommandSpec::new("parameters.name_driven", "Name Driven Dimension", crate::checked!("parameters.name_driven", name_driven))
         .icon("dimension")
         .contract(&NAME_DRIVEN_CONTRACT)
@@ -152,15 +177,22 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<ParamExportResult>)
         .params(
-            "format?: csv|json (default csv, or from the path), path?: write to a file, include_model?: bool (default false: user parameters only; \
-             true: also report sketch dimensions, named driven dimensions and feature inputs, with source, owner and input) → text, \
-             not_exported (dimension parameters left out), note (when nothing was written)",
+            "format?: csv|json (default csv, or from the path), path?: write to a file, structured?: bool (default false; true writes \
+             `solidcraft.parameters/v3` JSON or CSV with `group` and `tags` columns preserving groups, namespaces, empty groups and tags), \
+             include_model?: bool (default false: user parameters only; true: also report sketch dimensions, named driven dimensions and \
+             feature inputs, with source, owner and input) → text, not_exported (dimension parameters left out), note (when nothing was written)",
         ),
     CommandSpec::new("parameters.import", "Import Parameters", crate::checked!("parameters.import", import))
         .icon("import")
         .contract(&IMPORT_CONTRACT)
         .output(output_schema_for::<ParamImportResult>)
-        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing → imported, errors, mate_warnings?: [one line for each assembly joint that held before and no longer does after the import: its name, the occurrences it joins and how far off it is, in the design's length unit; the import is kept; left out when every joint holds]"),
+        .params(
+            "text: CSV (header with name, expression, unit?, comment?, favorite?, group?, tags?), flat JSON [{name, expression, unit?, comment?, \
+             favorite?}], or structured JSON (`solidcraft.parameters/v3`) | path, create_namespace_groups?: bool (default false; true atomically \
+             creates missing dot-notated namespace groups for flat imports); all or nothing → imported, created_groups?, errors, mate_warnings?: \
+             [one line for each assembly joint that held before and no longer does after the import: its name, the occurrences it joins and how \
+             far off it is, in the design's length unit; the import is kept; left out when every joint holds]",
+        ),
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
@@ -367,7 +399,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut e = if has_expr {
         Some(expr_arg(p, "expression").or_else(|| expr_arg(p, "value")).ok_or_else(|| bad(cmd, "`expression` must be a number or text"))?)
-    } else if renamed.is_some() || p.get("favorite").is_some() || p.get("comment").is_some() {
+    } else if renamed.is_some() || p.get("favorite").is_some() || p.get("comment").is_some() || p.get("tags").is_some_and(|v| !v.is_null()) {
         None
     } else {
         return Err(bad(cmd, "`expression` must be a number or text"));
@@ -425,6 +457,12 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = bool_(p, "favorite") {
         s.doc_mut().set_favorite(&name, f)?;
     }
+    if let Some(raw_tags_val) = p.get("tags").filter(|v| !v.is_null()) {
+        let raw_tags = raw_tags_val.as_array().ok_or_else(|| bad(cmd, "`tags` must be a list of strings"))?;
+        let tags: std::result::Result<Vec<String>, _> =
+            raw_tags.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`tags` must be a list of strings"))).collect();
+        s.doc_mut().set_param_tags(&name, &tags?)?;
+    }
     let switched = switch_by_rules(s, &before);
     s.doc.check_edit_limits()?;
     if let Some(expr) = e.as_deref()
@@ -436,7 +474,10 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         keep_dimension_start(s, &name);
         keep_lines_at_rounds(s);
     }
-    s.settle_value_edit(&solved)?;
+    let settled = e.is_some() || renamed.is_some() || !switched.is_empty();
+    if settled {
+        s.settle_value_edit(&solved)?;
+    }
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Only a new expression is refused for a text it can't make; a comment or a rename alone
@@ -452,15 +493,15 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         text,
         value: vals.get(&name).map(|v| expr::round_reported(expr::reported_value(*v))),
         display_value: s.doc.param_display_value(&vals, &name).map(expr::round_reported),
-        recomputed: s.model.last_recomputed,
-        restored: s.model.last_restored,
+        recomputed: if settled { s.model.last_recomputed } else { 0 },
+        restored: if settled { s.model.last_restored } else { 0 },
         errors: failing(s),
         warnings: WarnedFeature::changed(&warned, &s.model.results),
         name,
         expression: e,
     };
-    let mate_warnings = broken_mates(s, &issues_before);
-    let lost_with_copies = lost_with_pattern_copies(s, &patterned);
+    let mate_warnings = if settled { broken_mates(s, &issues_before) } else { Vec::new() };
+    let lost_with_copies = if settled { lost_with_pattern_copies(s, &patterned) } else { Vec::new() };
     reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), mate_warnings, lost_with_copies })
 }
 
@@ -880,13 +921,18 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let cycles = solidcraft_doc::cycles(&s.doc.all_param_exprs());
     let count = rows.len();
     let include_groups = bool_(p, "include_user_groups") == Some(true);
+    let include_tags = bool_(p, "include_tags") == Some(true);
     let groups = &s.doc.user_parameter_groups;
+    let tags = &s.doc.parameter_tags;
     let parameters = rows
         .into_iter()
         .map(|row| {
             let mut row = ParameterRow::from(row);
             if include_groups && row.source == "user" {
                 row.user_group = groups.membership(&row.name);
+            }
+            if include_tags {
+                row.tags = tags.get(&row.name).to_vec();
             }
             row
         })
@@ -942,6 +988,42 @@ fn assign_group(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ParamGroupAssigned { name: name.to_string(), group: input.group })
 }
 
+fn reorder_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.group.reorder";
+    let input: ParamGroupReorder = group_input(cmd, p)?;
+    let (target, after) = match (input.before, input.after) {
+        (Some(t), None) => (t, false),
+        (None, Some(t)) => (t, true),
+        _ => return Err(bad(cmd, "give one of `before` or `after`: a sibling parameter group id")),
+    };
+    let order = s.doc_mut().reorder_user_parameter_group(input.group, target, after)?;
+    reply(cmd, ParamGroupReordered { group: input.group, order, param_warnings: Vec::new() })
+}
+
+fn set_tags(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.tags.set";
+    let input: ParamTagsSet = group_input(cmd, p)?;
+    let name = input.name.trim().to_string();
+    let tags = s.doc_mut().set_param_tags(&name, &input.tags)?;
+    reply(cmd, ParamTagsSaved { name, tags, param_warnings: Vec::new() })
+}
+
+fn rename_tag(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.tags.rename";
+    let input: ParamTagRename = group_input(cmd, p)?;
+    let from = input.old_tag.trim().to_string();
+    let (to, updated) = s.doc_mut().rename_param_tag(&input.old_tag, &input.new_tag)?;
+    reply(cmd, ParamTagRenamed { from, to, updated, param_warnings: Vec::new() })
+}
+
+fn delete_tag(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.tags.delete";
+    let input: ParamTagDelete = group_input(cmd, p)?;
+    let tag = solidcraft_doc::param_tags::normalize_tag(&input.tag)?;
+    let removed_from = s.doc_mut().delete_param_tag(&tag)?;
+    reply(cmd, ParamTagDeleted { tag, removed_from, param_warnings: Vec::new() })
+}
+
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.add";
     let name = param_name(cmd, p)?.to_string();
@@ -954,6 +1036,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     s.settle_value_edit(&solved)?;
     if let Some(f) = bool_(p, "favorite") {
         s.doc_mut().set_favorite(&name, f)?;
+    }
+    if let Some(raw_tags_val) = p.get("tags").filter(|v| !v.is_null()) {
+        let raw_tags = raw_tags_val.as_array().ok_or_else(|| bad(cmd, "`tags` must be a list of strings"))?;
+        let tags: std::result::Result<Vec<String>, _> =
+            raw_tags.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`tags` must be a list of strings"))).collect();
+        s.doc_mut().set_param_tags(&name, &tags?)?;
     }
     let live_driven = s.model.state().driven_params();
     // A text parameter's text may read any number; a number's reply reads its own value only.
@@ -1121,6 +1209,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`include_model` must be true or false")),
     };
+    let structured = match p.get("structured") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`structured` must be true or false")),
+    };
+    if structured && include_model {
+        return Err(bad(cmd, "`structured` export writes user parameters for import and cannot be combined with `include_model`"));
+    }
     // Without `include_model` the feature inputs and sketch dimensions, driven ones included, are left out; the reply
     // counts them, and says why when nothing was written (#28815).
     let (users, not_exported) = if include_model {
@@ -1134,6 +1230,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).
     let text = match format.as_str() {
+        "csv" if structured => s.doc.export_params_structured_csv(),
         "csv" if !include_model => s.doc.params_csv(),
         "csv" => {
             let q = solidcraft_doc::csv::field;
@@ -1154,6 +1251,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             }
             out
         }
+        "json" if structured => s.doc.export_params_structured_json()?,
         "json" => {
             let rows: Vec<Value> = export_rows(s, include_model)
                 .into_iter()
@@ -1175,7 +1273,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = path {
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     }
-    let note = (users == Some(0) && not_exported > 0).then(|| export_note(not_exported));
+    let has_groups = structured && (!s.doc.user_parameter_groups.groups().is_empty() || !s.doc.parameter_tags.is_empty());
+    let note = (users == Some(0) && not_exported > 0 && !has_groups).then(|| export_note(not_exported));
     reply(cmd, ParamExportResult { format, path: path.map(str::to_string), text, not_exported, note, param_warnings: Vec::new() })
 }
 
@@ -1201,12 +1300,26 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
+    let create_namespace_groups = match p.get("create_namespace_groups") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`create_namespace_groups` must be true or false")),
+    };
     let solved = s.solved_sketches();
     let issues_before = s.joint_issues().clone();
-    let names = s.doc_mut().import_params(&text)?;
+    let outcome = s.doc_mut().import_params_with_options(&text, solidcraft_doc::param_interchange::ImportOptions { create_namespace_groups })?;
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
+    reply(
+        cmd,
+        ParamImportResult {
+            imported: outcome.imported,
+            created_groups: outcome.created_groups,
+            errors: failing(s),
+            param_warnings: Vec::new(),
+            mate_warnings,
+        },
+    )
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {

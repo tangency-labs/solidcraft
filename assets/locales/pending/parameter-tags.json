@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "cmd.parameters.group.reorder": "إعادة ترتيب مجموعة المعاملات",
+    "cmd.parameters.tags.delete": "حذف وسم المعاملات",
+    "cmd.parameters.tags.rename": "إعادة تسمية وسم المعاملات",
+    "cmd.parameters.tags.set": "تعيين وسوم المعامل"
+  },
+  "de": {
+    "cmd.parameters.group.reorder": "Parametergruppe neu anordnen",
+    "cmd.parameters.tags.delete": "Parameter-Tag löschen",
+    "cmd.parameters.tags.rename": "Parameter-Tag umbenennen",
+    "cmd.parameters.tags.set": "Parameter-Tags festlegen"
+  },
+  "en": {
+    "cmd.parameters.group.reorder": "Reorder Parameter Group",
+    "cmd.parameters.tags.delete": "Delete Parameter Tag",
+    "cmd.parameters.tags.rename": "Rename Parameter Tag",
+    "cmd.parameters.tags.set": "Set Parameter Tags"
+  },
+  "he": {
+    "cmd.parameters.group.reorder": "שינוי סדר קבוצת פרמטרים",
+    "cmd.parameters.tags.delete": "מחיקת תגית פרמטר",
+    "cmd.parameters.tags.rename": "שינוי שם תגית פרמטר",
+    "cmd.parameters.tags.set": "הגדרת תגיות פרמטר"
+  },
+  "ja": {
+    "cmd.parameters.group.reorder": "パラメーターグループを並べ替え",
+    "cmd.parameters.tags.delete": "パラメータータグを削除",
+    "cmd.parameters.tags.rename": "パラメータータグ名を変更",
+    "cmd.parameters.tags.set": "パラメータータグを設定"
+  },
+  "ko": {
+    "cmd.parameters.group.reorder": "매개변수 그룹 순서 변경",
+    "cmd.parameters.tags.delete": "매개변수 태그 삭제",
+    "cmd.parameters.tags.rename": "매개변수 태그 이름 변경",
+    "cmd.parameters.tags.set": "매개변수 태그 설정"
+  },
+  "vi": {
+    "cmd.parameters.group.reorder": "Sắp xếp lại nhóm tham số",
+    "cmd.parameters.tags.delete": "Xóa thẻ tham số",
+    "cmd.parameters.tags.rename": "Đổi tên thẻ tham số",
+    "cmd.parameters.tags.set": "Đặt thẻ tham số"
+  },
+  "zh": {
+    "cmd.parameters.group.reorder": "重新排序参数组",
+    "cmd.parameters.tags.delete": "删除参数标签",
+    "cmd.parameters.tags.rename": "重命名参数标签",
+    "cmd.parameters.tags.set": "设置参数标签"
+  }
+}

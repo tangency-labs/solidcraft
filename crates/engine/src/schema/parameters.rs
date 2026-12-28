@@ -58,6 +58,9 @@ pub struct ParamAddParams {
     /// List it with the favourites, first. Default: false.
     #[serde(default)]
     pub favorite: Option<bool>,
+    /// Optional document-wide classification tags to assign to this parameter.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// `expression` and `value`: a number or text, as `expr_arg` reads them. `null` is left out, as
@@ -387,7 +390,7 @@ pub struct ParamChangeKeys {
     /// parameter's expression is its text, quotes round it optional, or a words expression it is
     /// built from (`'STRIP-' + number(k, 0)`). `name = value` renames
     /// the parameter to `name` and sets the value (or sets `name` when the value is just
-    /// `name`). Needed unless `new_name`, `favorite` or `comment` is given.
+    /// `name`). Needed unless `new_name`, `favorite`, `comment` or `tags` is given.
     #[serde(default, deserialize_with = "expression")]
     #[schemars(schema_with = "expression_schema")]
     pub expression: Option<Value>,
@@ -410,6 +413,9 @@ pub struct ParamChangeKeys {
     /// With an `expression` the new value is set too.
     #[serde(default, deserialize_with = "new_name_key")]
     pub new_name: Option<String>,
+    /// Replace the parameter's document-wide classification tags (an empty list removes all tags).
+    #[serde(default, deserialize_with = "tags_key")]
+    pub tags: Option<Vec<String>>,
 }
 
 fn changes_map<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Map<String, Value>>, D::Error> {
@@ -461,6 +467,23 @@ fn favorite_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Err
     }
 }
 
+fn tags_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) => out.push(s),
+                    _ => return Err(D::Error::custom(whole("`tags` must be a list of strings"))),
+                }
+            }
+            Ok(Some(out))
+        }
+        _ => Err(D::Error::custom(whole("`tags` must be a list of strings"))),
+    }
+}
+
 /// `name` of a single change, as `param_name` reads it: text that isn't blank, `null` included
 /// in what is refused.
 fn change_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -478,7 +501,8 @@ fn change_forms(schema: &mut Schema) {
             {"required": ["value"], "properties": {"value": {"type": ["number", "string"]}}},
             {"required": ["new_name"]},
             {"required": ["favorite"]},
-            {"required": ["comment"]}
+            {"required": ["comment"]},
+            {"required": ["tags"], "properties": {"tags": {"type": "array", "items": {"type": "string"}}}}
         ]
     });
     schema.insert(
@@ -524,7 +548,7 @@ impl<'de> Deserialize<'de> for ParamChangeParams {
     }
 }
 
-const CHANGE_KEYS: [&str; 9] = ["changes", "delete", "name", "expression", "value", "unit", "comment", "favorite", "new_name"];
+const CHANGE_KEYS: [&str; 10] = ["changes", "delete", "name", "expression", "value", "unit", "comment", "favorite", "new_name", "tags"];
 
 impl JsonSchema for ParamChangeParams {
     fn schema_name() -> Cow<'static, str> {
@@ -709,6 +733,9 @@ pub struct ParamListKeys {
     /// Include the saved user groups and the group ID of each member.
     #[serde(default)]
     pub include_user_groups: bool,
+    /// Include document-wide tags on each parameter row.
+    #[serde(default)]
+    pub include_tags: bool,
     /// Only the favourites. When true, `filter` isn't read. Default: false.
     #[serde(default, deserialize_with = "list_favorites")]
     pub favorites: Option<bool>,
@@ -793,6 +820,9 @@ pub struct ParameterRow {
     /// True for read-only evaluated parameters (such as driven sketch dimensions).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// Document-wide classification tags assigned to this parameter, when requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl From<ParamRow> for ParameterRow {
@@ -814,6 +844,7 @@ impl From<ParamRow> for ParameterRow {
             used_by: r.used_by,
             text: r.text,
             read_only: r.read_only,
+            tags: Vec::new(),
         }
     }
 }
@@ -916,6 +947,97 @@ pub struct ParamGroupDeleted {
 pub struct ParamGroupAssigned {
     pub name: String,
     pub group: Option<u64>,
+}
+
+fn group_before_or_after(schema: &mut Schema) {
+    schema.insert(
+        "oneOf".into(),
+        json!([
+            {"required": ["before"], "properties": {"before": {"type": "integer", "minimum": 0}}},
+            {"required": ["after"], "properties": {"after": {"type": "integer", "minimum": 0}}}
+        ]),
+    );
+}
+
+/// Reorder a parameter group before or after a sibling group with the same parent. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = group_before_or_after)]
+pub struct ParamGroupReorder {
+    pub group: u64,
+    #[serde(default)]
+    pub before: Option<u64>,
+    #[serde(default)]
+    pub after: Option<u64>,
+}
+
+/// What `parameters.group.reorder` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamGroupReordered {
+    pub group: u64,
+    /// Sibling group IDs under the same parent in their new display order.
+    pub order: Vec<u64>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Set the exact list of document-wide tags on a parameter (an empty list clears them). One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamTagsSet {
+    #[serde(deserialize_with = "param_name")]
+    #[schemars(length(min = 1))]
+    pub name: String,
+    pub tags: Vec<String>,
+}
+
+/// What `parameters.tags.set` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamTagsSaved {
+    pub name: String,
+    pub tags: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Rename a tag across every parameter in the design (merging cleanly if `new_tag` already exists). One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamTagRename {
+    #[schemars(length(min = 1))]
+    pub old_tag: String,
+    #[schemars(length(min = 1))]
+    pub new_tag: String,
+}
+
+/// What `parameters.tags.rename` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamTagRenamed {
+    pub from: String,
+    pub to: String,
+    pub updated: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Remove a tag from every parameter in the design. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamTagDelete {
+    #[schemars(length(min = 1))]
+    pub tag: String,
+}
+
+/// What `parameters.tags.delete` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamTagDeleted {
+    pub tag: String,
+    pub removed_from: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// List what uses a parameter: other parameters, feature inputs, sketch dimensions,
@@ -1043,6 +1165,11 @@ pub struct ParamExportParams {
     /// `owner` (sketch or feature name) and `input` (input label) to each row. Default: false.
     #[serde(default)]
     pub include_model: Option<bool>,
+    /// Write Generation 3 structured output preserving groups, namespaces, empty groups and tags
+    /// (`solidcraft.parameters/v3` JSON, or `# solidcraft.parameters/v3` marked CSV with `group`
+    /// and `tags` columns). Default: false.
+    #[serde(default)]
+    pub structured: Option<bool>,
     /// A file to write the text to. Default: none is written.
     #[serde(default)]
     pub path: Option<String>,
@@ -1083,12 +1210,24 @@ pub struct ParamImportKeys {
     #[serde(default, deserialize_with = "import_text", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
+    /// Atomically create missing dot-notated namespace groups inferred from dotted parameter names
+    /// in flat JSON or CSV imports. Default: false (preserves legacy refusal semantics).
+    #[serde(default, deserialize_with = "import_create_groups")]
+    pub create_namespace_groups: Option<bool>,
 }
 
 /// `text` and `path`: text; `null` is left out, as `str_` reads it. Anything else gets the
 /// message the handler gives when it finds neither.
 fn import_text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     text_or_null(d, "give `text` or `path`")
+}
+
+fn import_create_groups<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`create_namespace_groups` must be true or false"))),
+    }
 }
 
 /// `parameters.import` needs `text` or `path` as text.
@@ -1145,6 +1284,9 @@ impl JsonSchema for ParamImportParams {
 pub struct ParamImportResult {
     /// The names of the parameters added, in order.
     pub imported: Vec<String>,
+    /// Groups and namespaces created during this import, in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_groups: Vec<String>,
     /// The features that failed to rebuild with them.
     pub errors: Vec<FailedFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

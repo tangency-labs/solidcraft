@@ -8,7 +8,7 @@ use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[path = "params_import_order.rs"]
-mod import_order;
+pub(crate) mod import_order;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -18,7 +18,7 @@ use crate::walk::Walk;
 use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
 
 /// Most rows a refused import names one by one.
-const MOST_ROWS_NAMED: usize = 10;
+pub(crate) const MOST_ROWS_NAMED: usize = 10;
 
 /// Whether an expression of a feature is one of its inputs, which become model parameters named
 /// in walk order (`dN`), or a coordinate of a primitive's placement point, which gets no name and
@@ -335,21 +335,31 @@ impl Document {
         let mut next = self.clone();
         let sk = next.sketch_mut(sketch_id)?;
         let mut found = false;
+        let mut old_name = None;
         if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == constraint_id) {
             if !c.driven || !c.kind.is_dimension() {
                 return Err(DocError::Invalid(format!("`{constraint_id}` is not a driven dimension")));
             }
+            old_name = c.driven_param.clone();
             c.driven_param = name.map(str::to_string);
             found = true;
         } else if let Some(c) = sk.wire_constraints.iter_mut().find(|c| c.id == constraint_id) {
             if !c.driven || !c.kind.is_dimension() {
                 return Err(DocError::Invalid(format!("`{constraint_id}` is not a driven dimension")));
             }
+            old_name = c.driven_param.clone();
             c.driven_param = name.map(str::to_string);
             found = true;
         }
         if !found {
             return Err(DocError::Unknown(format!("constraint `{constraint_id}`")));
+        }
+        if let Some(old) = old_name.as_deref() {
+            match name {
+                Some(new) if new != old => next.parameter_tags.rekey_params(&|k| (k == old).then_some(new)),
+                None => next.parameter_tags.remove_param(old),
+                _ => {}
+            }
         }
         next.check_driven_timeline()?;
         *self = next;
@@ -1179,160 +1189,27 @@ impl Document {
         out
     }
 
-    /// Import user parameters (CSV with a header, or JSON `[{name, expression, unit?, comment?,
-    /// favorite?}]`): existing ones are updated, new ones added, all checked before anything
+    /// Import user parameters (CSV with a header, legacy flat JSON array, or Generation 3
+    /// structured JSON): existing ones are updated, new ones added, all checked before anything
     /// changes. A `favorite` column or field, which export writes, sets or clears the favourite mark.
     pub fn import_params(&mut self, text: &str) -> Result<Vec<String>> {
-        // An editor may put a byte order mark in front of a JSON list; it is not part of the JSON.
-        let json = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let rows: Vec<ImportRow> = if json.trim_start().starts_with('[') {
-            let v: serde_json::Value = serde_json::from_str(json).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
-            v.as_array()
-                .ok_or_else(|| DocError::Invalid("parameters JSON must be a list".into()))?
-                .iter()
-                .map(|r| {
-                    let s = |k: &str| r.get(k).and_then(|x| x.as_str().map(str::to_string).or_else(|| x.as_f64().map(|n| n.to_string())));
-                    Ok((
-                        s("name").ok_or_else(|| DocError::Invalid("a parameter without `name`".into()))?,
-                        s("expression").or_else(|| s("value")).unwrap_or_default(),
-                        s("unit"),
-                        s("comment"),
-                        match r.get("favorite") {
-                            None | Some(serde_json::Value::Null) => None,
-                            Some(serde_json::Value::Bool(b)) => Some(*b),
-                            Some(other) => Some(favorite_mark(other.as_str().unwrap_or_default())?),
-                        },
-                        r.get("value").and_then(serde_json::Value::as_f64),
-                    ))
-                })
-                .collect::<Result<_>>()?
-        } else {
-            let text = crate::csv::line_feeds(text.strip_prefix('\u{feff}').unwrap_or(text));
-            let mut records = split_csv(&text, '\n');
-            let header_line = records.next().unwrap_or_default();
-            let separator = crate::csv::separator(header_line);
-            let header = csv_fields(header_line, separator)?;
-            let col = |n: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
-            let (Some(ni), Some(ei)) = (col("name"), col("expression").or(col("value"))) else {
-                return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
-            };
-            let (ui, ci, fi, vi) = (col("unit"), col("comment"), col("favorite"), col("value"));
-            records
-                .filter(|record| !record.trim().is_empty())
-                .take(MAX_PARAMS + 1)
-                .map(|record| {
-                    let c = csv_fields(record, separator)?;
-                    let get = |i: Option<usize>| i.and_then(|i| c.get(i)).map(|s| s.trim().to_string());
-                    let comment = ci.and_then(|i| c.get(i)).cloned();
-                    let favorite = match get(fi).filter(|mark| !mark.is_empty()) {
-                        Some(mark) => Some(favorite_mark(&mark)?),
-                        None => None,
-                    };
-                    // A spreadsheet may write the number back with a decimal comma.
-                    let value = get(vi).and_then(|v| v.replace(',', ".").parse().ok());
-                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite, value))
-                })
-                .collect::<Result<_>>()?
-        };
-        if rows.len() > MAX_PARAMS {
-            return Err(DocError::Invalid("too many parameters".into()));
-        }
-        let own_values: BTreeSet<&str> = self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)).collect();
-        let mut row_by_name: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut previous_row = vec![None; rows.len()];
-        let mut text_rows = vec![false; rows.len()];
-        for (index, (name, expression, unit, ..)) in rows.iter().enumerate() {
-            // Validate before reference extraction, which caches expressions independently
-            // of the document transaction.
-            if expression.len() > 4096 {
-                return Err(DocError::Expr("expression too long".into()));
-            }
-            previous_row[index] = row_by_name.insert(name, index);
-            let was_text = previous_row[index].map_or(self.text_param(name).is_some(), |previous| text_rows[previous]);
-            // A feature's own value is a number, whatever unit its row gives (`import_row`).
-            text_rows[index] = !own_values.contains(name.as_str()) && unit.as_deref().map_or(was_text, crate::text_params::is_text_unit);
-        }
-        let imported = self.with_imported_rows(&rows, &text_rows);
-        // A table is typed too: `2 500 mm` in it would come in as 1000 mm. Nothing is guessed, and
-        // every such row is named, so that the file can be put right in one go. A table exported from
-        // an older design that holds such a product has the product in its `value` column too, so
-        // that row is what it says.
-        let is_product = |name: &str, given: Option<f64>| {
-            let read = imported.as_ref().ok().and_then(|(next, vals)| next.param_display_value(vals, name));
-            given.zip(read).is_some_and(|(given, read)| (given - read).abs() <= 1e-9 * read.abs())
-        };
-        let mut separated = rows.iter().zip(&text_rows).filter(|(_, is_text)| !**is_text).filter_map(|((name, expression, .., value), _)| {
-            let why = expr::thousands_separator(expression)?;
-            (!is_product(name, *value)).then(|| format!("`{name}`: {why}"))
-        });
-        let named: Vec<String> = separated.by_ref().take(MOST_ROWS_NAMED).collect();
-        if !named.is_empty() {
-            let more = match separated.count() {
-                0 => String::new(),
-                n => format!("; and {n} more"),
-            };
-            return Err(DocError::Expr(format!("{}{more}. Nothing was imported", named.join("; "))));
-        }
-        let (next, _) = imported?;
-        *self = next;
-        Ok(rows.into_iter().map(|(name, ..)| name).collect())
-    }
-
-    /// The design with an imported table's rows in it, all checked, and its values.
-    fn with_imported_rows(&self, rows: &[ImportRow], text_rows: &[bool]) -> Result<(Self, BTreeMap<String, Value>)> {
-        let graph: Vec<_> =
-            rows.iter().zip(text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();
-        let ordered_rows =
-            import_order::order(&graph, expr::references).ok_or_else(|| DocError::Expr("circular parameter references in import".into()))?;
-
-        // Evaluate in dependency order, but keep the Parameters table and reply in input
-        // order. Existing parameters retain their positions; new ones follow first appearance.
-        let mut next = self.clone();
-        let (mut vals, _) = next.param_values();
-        for index in ordered_rows {
-            let (n, e, u, c, ..) = &rows[index];
-            next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals)?;
-        }
-        for (name, .., favorite, _) in rows {
-            if let Some(on) = favorite {
-                next.set_favorite(name.trim(), *on)?;
-            }
-        }
-        let numeric_order: BTreeMap<String, usize> =
-            self.params.iter().map(|p| p.name.clone()).chain(rows.iter().map(|(n, ..)| n.clone())).enumerate().fold(
-                BTreeMap::new(),
-                |mut order, (index, name)| {
-                    order.entry(name).or_insert(index);
-                    order
-                },
-            );
-        next.params.sort_by_key(|p| numeric_order.get(&p.name).copied().unwrap_or(usize::MAX));
-        let text_order: BTreeMap<String, usize> =
-            self.text_params.iter().map(|p| p.name.clone()).chain(rows.iter().map(|(n, ..)| n.clone())).enumerate().fold(
-                BTreeMap::new(),
-                |mut order, (index, name)| {
-                    order.entry(name).or_insert(index);
-                    order
-                },
-            );
-        next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
-        let (vals, errors) = next.param_values();
-        if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
-            return Err(DocError::Expr(e.clone()));
-        }
-        // A text built from parameters must come to a text, as `parameters.add` asks of it: one
-        // that reads an unknown name, or texts built from each other in a circle, are refused.
-        if let Some((n, e)) = rows.iter().find_map(|(n, ..)| next.text_param(n).and_then(|_| next.text_value(n, &vals).err()).map(|e| (n, e))) {
-            return Err(DocError::Expr(format!("`{n}`: {}", e.to_string().trim_start_matches("expression: "))));
-        }
-        next.check_driven_timeline()?;
-        Ok((next, vals))
+        self.import_params_with_options(text, crate::param_interchange::ImportOptions::default()).map(|outcome| outcome.imported)
     }
 
     /// One imported row: the checks and change of `change_param` (a feature's parameter) or
     /// `set_param` (a user parameter, a new one taking the unit of its value) without evaluating
     /// every parameter. `vals` are the values so far, for the units of the rows after it.
-    fn import_row(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>, vals: &mut BTreeMap<String, Value>) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_row(
+        &mut self,
+        name: &str,
+        expr_s: &str,
+        unit: Option<&str>,
+        comment: Option<&str>,
+        vals: &mut BTreeMap<String, Value>,
+        roots: &HashSet<String>,
+        namespaces: &BTreeMap<String, u64>,
+    ) -> Result<()> {
         if expr_s.len() > 4096 {
             return Err(DocError::Expr("expression too long".into()));
         }
@@ -1354,9 +1231,9 @@ impl Document {
             return Ok(());
         }
         if unit.map_or(self.text_param(name).is_some(), crate::text_params::is_text_unit) {
-            return self.set_text_param(name, expr_s, comment);
+            return self.set_text_param_with_namespaces(name, expr_s, comment, roots, namespaces);
         }
-        let namespace = self.user_parameter_namespace(name)?;
+        let namespace = user_parameter_namespace_with(name, roots, namespaces)?;
         if expr_s.trim().is_empty() {
             return Err(DocError::Expr("empty expression".into()));
         }
@@ -1366,8 +1243,10 @@ impl Document {
         if comment.is_some_and(|c| c.len() > 4096) {
             return Err(DocError::Invalid("comment too long".into()));
         }
+        let mut is_model = false;
         match self.params.iter_mut().find(|p| p.name == name) {
             Some(p) => {
+                is_model = p.model;
                 p.expr = expr_s.trim().to_string();
                 if let Some(u) = unit {
                     p.unit = u.trim().to_string();
@@ -1393,7 +1272,9 @@ impl Document {
                 });
             }
         }
-        self.user_parameter_groups.bind(name, namespace);
+        if !is_model {
+            self.user_parameter_groups.bind(name, namespace);
+        }
         let def = self.params.iter().find(|p| p.name == name).map(|p| ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() });
         let value = def.and_then(|d| {
             expr::eval_def(&d, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(&self.units)).ok()
@@ -1538,6 +1419,10 @@ impl UserParameterGroups {
         self.members.remove(name);
     }
 
+    pub(crate) fn roots_iter(&self) -> impl Iterator<Item = &str> {
+        self.roots()
+    }
+
     fn roots(&self) -> impl Iterator<Item = &str> {
         self.groups.iter().filter(|g| g.namespace && g.parent.is_none()).map(|g| g.name.as_str())
     }
@@ -1586,7 +1471,7 @@ impl UserParameterGroups {
         Ok(out)
     }
 
-    fn namespaces(&self) -> Result<BTreeMap<String, u64>> {
+    pub(crate) fn namespaces(&self) -> Result<BTreeMap<String, u64>> {
         Ok(self.tree()?.into_iter().filter(|(g, ..)| g.namespace).map(|(g, path, _)| (path, g.id)).collect())
     }
 
@@ -1597,12 +1482,22 @@ impl UserParameterGroups {
     }
 }
 
-fn qualified_group(name: &str, paths: &BTreeMap<String, u64>) -> Result<u64> {
+pub(crate) fn qualified_group(name: &str, paths: &BTreeMap<String, u64>) -> Result<u64> {
     if name.len() > 64 || !expr::parameter_path(name) || name.split('.').any(expr::is_reserved) || paths.contains_key(name) {
         return Err(DocError::Invalid(format!("invalid or reserved parameter path `{name}`")));
     }
     let (prefix, _) = name.rsplit_once('.').ok_or_else(|| DocError::Invalid(format!("expected a qualified name, got `{name}`")))?;
     paths.get(prefix).copied().ok_or_else(|| DocError::Unknown(format!("parameter namespace `{prefix}`")))
+}
+
+pub(crate) fn user_parameter_namespace_with(name: &str, roots: &HashSet<String>, paths: &BTreeMap<String, u64>) -> Result<Option<u64>> {
+    if !name.contains('.') {
+        if let Some(why) = Document::param_name_problem(name).or_else(|| roots.contains(name).then(|| format!("`{name}` names a namespace"))) {
+            return Err(DocError::Invalid(why));
+        }
+        return Ok(None);
+    }
+    qualified_group(name, paths).map(Some)
 }
 
 fn check_group_label(name: &str) -> Result<()> {
@@ -1706,7 +1601,7 @@ impl Document {
 
     /// Qualified user parameters currently unbound and without a matching namespace (left over
     /// after load repair dropped a damaged or missing namespace folder).
-    fn orphaned_qualified_parameters(&self) -> HashSet<String> {
+    pub(crate) fn orphaned_qualified_parameters(&self) -> HashSet<String> {
         let Ok(paths) = self.user_parameter_groups.namespaces() else {
             return HashSet::new();
         };
@@ -1800,6 +1695,33 @@ impl Document {
         qualified_group(name, &self.user_parameter_groups.namespaces()?).map(Some)
     }
 
+    /// Reorder sibling parameter group `id` to just before (or with `after`, just after) sibling
+    /// group `target` under the same parent. Allocates no IDs and triggers no geometry rebuild.
+    pub fn reorder_user_parameter_group(&mut self, id: u64, target: u64, after: bool) -> Result<Vec<u64>> {
+        if id == target {
+            return Err(DocError::Invalid("a parameter group cannot move next to itself".into()));
+        }
+        let Some(from) = self.user_parameter_groups.groups.iter().position(|g| g.id == id) else {
+            return Err(DocError::Unknown(format!("parameter group {id}")));
+        };
+        let Some(dest) = self.user_parameter_groups.groups.iter().position(|g| g.id == target) else {
+            return Err(DocError::Unknown(format!("parameter group {target}")));
+        };
+        let parent = self.user_parameter_groups.groups[from].parent;
+        if self.user_parameter_groups.groups[dest].parent != parent {
+            return Err(DocError::Invalid("parameter groups can only reorder among siblings with the same parent".into()));
+        }
+        let moving = self.user_parameter_groups.groups.remove(from);
+        let at = self
+            .user_parameter_groups
+            .groups
+            .iter()
+            .position(|g| g.id == target)
+            .map_or(self.user_parameter_groups.groups.len(), |i| if after { i + 1 } else { i });
+        self.user_parameter_groups.groups.insert(at, moving);
+        Ok(self.user_parameter_groups.groups.iter().filter(|g| g.parent == parent).map(|g| g.id).collect())
+    }
+
     pub fn delete_user_parameter_group(&mut self, id: u64) -> Result<usize> {
         let groups = &self.user_parameter_groups;
         let current = groups.group(id)?;
@@ -1840,7 +1762,7 @@ impl Document {
     /// Strict invariant check for live group/namespace edits. Unchanged pre-existing orphaned
     /// qualified parameters (left behind by load repair) are allowed while unbound, whereas any
     /// newly invalid path or assignment is still rejected.
-    fn check_user_parameter_groups_allowing(&self, preexisting_orphans: &HashSet<String>) -> Result<()> {
+    pub(crate) fn check_user_parameter_groups_allowing(&self, preexisting_orphans: &HashSet<String>) -> Result<()> {
         if self.user_parameter_groups.groups.iter().any(|g| g.namespace)
             && self.driven_names().any(|name| self.user_parameter_groups.roots().any(|root| name == root))
         {
@@ -1892,7 +1814,7 @@ impl Document {
         Ok(())
     }
 
-    fn dotted_model_names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn dotted_model_names(&self) -> impl Iterator<Item = &str> {
         self.params
             .iter()
             .filter(|p| p.model)
@@ -2705,6 +2627,7 @@ impl Document {
         self.params.retain(|p| p.name != name);
         self.user_parameter_groups.members.remove(name);
         self.favorites.remove(name);
+        self.parameter_tags.remove_param(name);
         Ok(())
     }
 
@@ -3140,6 +3063,7 @@ impl Document {
         }
         next.param_comments =
             std::mem::take(&mut next.param_comments).into_iter().map(|(key, comment)| (lookup(&key).map_or(key, str::to_owned), comment)).collect();
+        next.parameter_tags.rekey_params(lookup);
         Ok(n)
     }
 
@@ -3310,12 +3234,8 @@ impl Document {
     }
 }
 
-/// One row of an imported parameter table: name, expression, unit, comment, favourite mark, and
-/// the number in the `value` column beside an expression.
-type ImportRow = (String, String, Option<String>, Option<String>, Option<bool>, Option<f64>);
-
 /// The `favorite` cell export writes: `true` or `false`.
-fn favorite_mark(text: &str) -> Result<bool> {
+pub(crate) fn favorite_mark(text: &str) -> Result<bool> {
     match text.trim().to_ascii_lowercase().as_str() {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -3325,7 +3245,7 @@ fn favorite_mark(text: &str) -> Result<bool> {
 
 /// Split records or fields only outside quotes. A doubled quote toggles twice
 /// before the next separator, leaving it inside the same field.
-fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
+pub(crate) fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     text.split(move |c| {
         if c == '"' {
@@ -3335,7 +3255,7 @@ fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
     })
 }
 
-fn csv_fields(record: &str, separator: char) -> Result<Vec<String>> {
+pub(crate) fn csv_fields(record: &str, separator: char) -> Result<Vec<String>> {
     split_csv(record, separator)
         .map(|raw| {
             // `unguard` takes off the `'` an export put before a value a spreadsheet would run.
@@ -4258,6 +4178,27 @@ mod user_group_tests {
         assert!(!doc.same_apart_from(&other, &[]));
         assert!(!doc.same_apart_from(&other, &[crate::document::DesignPart::Render]));
         assert!(other.differs_only_in_user_parameter_groups(&doc));
+    }
+
+    #[test]
+    fn namespace_edits_do_not_adopt_a_repaired_model_dimension() {
+        let mut doc = Document::new("old");
+        let id = doc.create_parameter_group("legacy", None, true).unwrap().id;
+        doc.params.push(crate::Param { name: "legacy.d1".into(), expr: "3 mm".into(), unit: "mm".into(), comment: String::new(), model: true });
+        let restored = Document::from_json(&doc.to_json()).unwrap();
+        for import in [false, true] {
+            let mut edited = restored.clone();
+            if import {
+                edited.import_params("name,expression\nlegacy.d1,4 mm").unwrap();
+            } else {
+                edited.set_param("legacy.d1", "4 mm", None, None).unwrap();
+            }
+            assert_eq!(edited.user_parameter_groups.membership("legacy.d1"), None);
+            edited.rename_user_parameter_group(id, "newgroup").unwrap();
+            let model = edited.param("legacy.d1").unwrap();
+            assert!(model.model);
+            assert_eq!(model.expr, "4 mm");
+        }
     }
 
     #[test]
