@@ -2313,21 +2313,24 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
 
 /// The accuracy a file must state, from `from` to `most`, for the reader to close `s` as far as it
 /// can be closed ([`closed_within`]); `from` where nothing of it closes by `most`. A face whose
-/// loop lies across the seam is refused on a surface left open.
+/// loop lies across the seam is refused on a surface left open. An end line that no accuracy closes
+/// (the surface is too narrow there) asks for none.
 pub(crate) fn accuracy_closing(s: &BSurface, from: f64, most: f64) -> f64 {
     let [u, v] = [0, 1].map(|d| seam_repair(s, most, d, None, EFF_ZERO).filter(|repair| repair.differs));
     // Room for the rounding of the written file.
-    let stated = |least: f64| (CLOSING_MARGIN * least).max(from);
+    let stated = |least: f64| (CLOSING_MARGIN * least).min(most).max(from);
     let least = |repair: &SeamRepair| stated(repair.gap.max(repair.moves));
-    let along = match (&u, &v) {
+    let closes = |tol: f64| closed_within(s, tol).is_some();
+    let mut each: Vec<f64> = [&u, &v].into_iter().flatten().map(least).collect();
+    each.sort_by(f64::total_cmp);
+    if let (Some(u), Some(v)) = (&u, &v) {
         // A ring closed along both is moved twice.
-        (Some(u), Some(v)) => {
-            let (a, b) = (least(u), least(v));
-            [Some(stated(u.moves + v.moves).max(a).max(b)), Some(a.max(b)), Some(a.min(b))]
+        let both = each.iter().copied().fold(stated(u.moves + v.moves), f64::max);
+        if [0, 1].iter().all(|d| close_spline_in(s, both, *d, None, EFF_ZERO).is_some()) && closes(both) {
+            return both;
         }
-        (one, other) => [one.as_ref().or(other.as_ref()).map(least), None, None],
-    };
-    along.into_iter().flatten().find(|stated| *stated <= most && closed_within(s, *stated).is_some()).unwrap_or(from)
+    }
+    each.into_iter().find(|tol| closes(*tol)).unwrap_or(from)
 }
 
 /// How much more than the least accuracy that closes a surface a file states.

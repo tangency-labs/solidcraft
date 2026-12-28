@@ -1387,6 +1387,10 @@ mod tests {
             (0.0, 0.0, 2.0, 0.03, 3e-4),
             (0.2, 5.0, 2.0, 0.03, 3e-4),
             (3e-3, 5e-4, 0.5, 0.25, 3.03e-3),
+            // A band too narrow to close along v, whose ends there lie farther apart.
+            (2e-3, 0.02, 0.05, 0.03, 2.02e-3),
+            // The gap and its margin just past the loosest edge.
+            (0.0299, 5.0, 2.0, 0.03, 0.03),
         ];
         for ((open, slit, half, loosest, want), rational) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             let what = format!("{open} {slit} {half}, rational {rational}");
@@ -1431,7 +1435,7 @@ mod tests {
     #[test]
     fn a_closed_edge_states_the_gap_between_its_ends() {
         use solidcore_record::brep::Curve;
-        for (gap, want) in [(2e-3, 2.04e-3), (0.2, 3e-4)] {
+        for (gap, want) in [(2e-3, 2.04e-3), (0.0299, 0.03), (0.2, 3e-4)] {
             let mut record = box_record();
             record.edges[0].tolerance = 0.03;
             let mut edge = record.edges[0].clone();
