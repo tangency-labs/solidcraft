@@ -3904,14 +3904,19 @@ fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
     // 65679.51) and 3970.50 mm³ (was 3999.38). Checked here in the orientation that passes the
     // kernel's seam check on `main` (the upright triangulation currently trips SMLib's pre-existing
     // Test #36 missing-seam check tracked in #40638; `solidcraft-feature-mesh-fit` tests both
-    // orientations directly).
+    // orientations directly). The other way up is right too, or the conversion says that it is off the mesh (#36372).
     for (name, r_foot, h_foot, r_ball, z_c, top_deg, want) in
         [("comment_1", 30.0, 9.58, 30.38, 4.79, 45.0, 65_219.15), ("comment_2", 12.0, 3.81, 12.15, 1.905, 40.0, 3_970.50)]
     {
         let (rings, exact) = foot_rings(r_foot, h_foot, r_ball, z_c, top_deg, 9);
         assert!((exact - want).abs() < 0.02, "{name} closed-form {exact} vs {want}");
-        let [_, (got, faces, also_round)] = converted_part(&rings, 96, Some("0.05 mm"), false);
-        assert!(!also_round, "{name}: unexpected also_round");
+        let [(upright, _, told), (got, faces, notes)] = converted_and_told(&rings, 96, Some("0.05 mm"), false);
+        println!("{name} upright: {upright} vs exact {exact}, {told:?}");
+        assert!(
+            (upright - exact).abs() < 0.1 || told.iter().any(|n| n.contains("mm off the mesh near")),
+            "{name}: {upright} vs exact {exact}, {told:?}"
+        );
+        assert!(notes.is_empty(), "{name}: {notes:?}");
         assert_eq!(
             (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
             (Some(&1), Some(&1), Some(&2), 4),
