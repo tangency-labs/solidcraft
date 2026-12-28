@@ -283,6 +283,34 @@ fn a_free_block_falls_freely() {
 }
 
 #[test]
+fn closure_between_output_samples_is_checked_for_both_motion_commands() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Left", 0.0);
+    bar(&mut s, "Right", 60.0);
+    run(&mut s, "joint.gear", json!({"a":"Left hinge","b":"Right hinge","ra":20,"rb":10}));
+    // The shafts agree at both reported instants, but the follower makes a
+    // quarter turn and comes back while the driver is held still.
+    let mut sim = json!({"duration":1.0, "output_interval":1.0, "step":0.01, "gravity":[0,0,0], "drives":[
+        {"joint":"Left hinge","profile":{"type":"constant","value":0}},
+        {"joint":"Right hinge","profile":{"type":"table","points":[[0,0],[0.5,90],[1,0]]}}
+    ]});
+    let loads = |params: &Value| json!({"occurrence":"Left", "simulation":params});
+    for (cmd, params) in [("motion.simulate", sim.clone()), ("motion.load_case", loads(&sim))] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("came apart") && error.contains("Right hinge"), "{cmd}: {error}");
+    }
+    sim["require_closure"] = json!(false);
+    let diagnostic = run(&mut s, "motion.simulate", sim.clone());
+    assert_eq!(diagnostic["samples"].as_array().unwrap().len(), 2);
+    assert!(diagnostic["max_constraint_error"].as_f64().unwrap() < 1e-6);
+    assert!(diagnostic["warnings"].to_string().contains("came apart"));
+    let part = run(&mut s, "motion.load_case", loads(&sim));
+    assert_eq!(part["balance"]["complete"], false);
+    assert!(part["warnings"].to_string().contains("came apart"));
+}
+
+#[test]
 fn geared_bars_keep_their_ratio() {
     // Two equal bars hinged 60 mm apart, geared 10 : 20: the second turns −0.5 of the first.
     // Both swing as one pendulum whose inertia and gravity stiffness are each 1.25 of a bar's,

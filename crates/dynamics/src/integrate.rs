@@ -80,6 +80,8 @@ fn arrival_time(g0: f64, r0: f64, a0: f64) -> Option<f64> {
 /// What a finished step met on the rigid stops, kept until the step is accepted.
 #[derive(Default)]
 struct Pending {
+    /// Residual after position projection. Trial steps contribute only if accepted.
+    residual: f64,
     /// The stop ends the value reached: (stop, end), the value rests on them from then on.
     touched: Vec<(usize, Bound)>,
     /// The impacts among them.
@@ -103,6 +105,7 @@ struct Run<'a> {
     /// Integration stages see the inside of this segment, even at its endpoints.
     drive_segment: std::ops::Range<f64>,
     sys: &'a System,
+    monitor: &'a mut dyn FnMut(f64, f64) -> bool,
     settings: &'a Settings,
     stats: Stats,
     /// What each impact did, as it is found.
@@ -136,6 +139,8 @@ impl Run<'_> {
         let mut pending = Pending::default();
         if self.settings.projection {
             pending = self.project(prev, t0, y, t)?;
+        } else {
+            pending.residual = self.sys.constraint_error(t, y);
         }
         self.sys.resync(y);
         if !y.iter().all(|x| x.is_finite() && x.abs() < MAX_MAGNITUDE) {
@@ -147,16 +152,16 @@ impl Run<'_> {
     /// Projects `y` onto the joints (positions, then velocities), and records what the rigid
     /// stops the velocity projection meets took: `prev` is the state at `t0` it was stepped from.
     fn project(&mut self, prev: &[f64], t0: f64, y: &mut [f64], t: f64) -> Result<Pending> {
-        self.sys.project_positions(t, y, self.settings.projection_tol).map_err(|e| at_time(e, t))?;
+        let residual = self.sys.project_positions(t, y, self.settings.projection_tol).map_err(|e| at_time(e, t))?;
         let pushes = self.sys.project_velocities(t, y, &self.resting).map_err(|e| at_time(e, t))?;
         let arrivals: Vec<StopPush> =
             pushes.into_iter().filter(|p| !self.resting.get(p.stop).is_some_and(|r| r.get(side(p.bound)) == Some(&true))).collect();
         if arrivals.is_empty() {
-            return Ok(Pending::default());
+            return Ok(Pending { residual, ..Pending::default() });
         }
         let (hits, absorbed) = self.rigid_impacts(prev, t0, t, &arrivals);
         self.sys.book_dissipated(y, absorbed);
-        Ok(Pending { touched: arrivals.iter().map(|p| (p.stop, p.bound)).collect(), hits })
+        Ok(Pending { residual, touched: arrivals.iter().map(|p| (p.stop, p.bound)).collect(), hits })
     }
 
     /// The impacts of `arrivals`, met by the velocity projection of a step from `prev` at `t0` to
@@ -216,7 +221,10 @@ impl Run<'_> {
 
     /// Takes in what an accepted step met on the rigid stops, and lets the value leave the limits
     /// it has moved away from.
-    fn accept(&mut self, pending: Pending, y: &[f64]) {
+    fn accept(&mut self, pending: Pending, y: &[f64], time: f64) -> Result<()> {
+        if !(self.monitor)(time, pending.residual) {
+            return Err(DynamicsError::Cancelled);
+        }
         for (stop, bound) in pending.touched {
             if let Some(flag) = self.resting.get_mut(stop).and_then(|r| r.get_mut(side(bound))) {
                 *flag = true;
@@ -236,6 +244,7 @@ impl Run<'_> {
                 }
             }
         }
+        Ok(())
     }
 
     /// The rigid stop ends a value rests on at the start: on the limit and not moving toward it,
@@ -282,7 +291,17 @@ impl Run<'_> {
     }
 
     /// Advance `y` from `t` to `t_end` exactly.
-    fn advance(&mut self, y: &mut Vec<f64>, t: &mut f64, t_end: f64, h_next: &mut f64) -> Result<()> {
+    fn advance(&mut self, model: &Model, y: &mut Vec<f64>, t: &mut f64, t_end: f64, h_next: &mut f64) -> Result<()> {
+        // Report the incoming speed at a final key, then start the next segment
+        // at rest. Project the whole mechanism, including any coupled axes.
+        if *t == self.drive_segment.start
+            && model.drives.iter().any(|d| match &d.motion {
+                Profile::Table { points } | Profile::Eased { points, .. } => points.last().is_some_and(|p| p.0 == *t) && d.motion.eval(*t).1 != 0.0,
+                _ => false,
+            })
+        {
+            self.sys.project_velocities(t.next_up(), y, &self.resting).map_err(|e| at_time(e, *t))?;
+        }
         // With end-stop elements the steps stop at the instants a value reaches one (`events.rs`).
         if self.sys.stop_count() > 0 {
             return self.advance_stops(y, t, t_end, h_next);
@@ -305,7 +324,7 @@ impl Run<'_> {
                     let pending = self.finish_step(&y[..], t0, &mut next, *t)?;
                     *y = next;
                     self.stats.steps += 1;
-                    self.accept(pending, y);
+                    self.accept(pending, y, *t)?;
                 }
                 *t = t_end;
             }
@@ -324,7 +343,7 @@ impl Run<'_> {
                         let pending = self.finish_step(&y[..], t0, &mut next, *t)?;
                         *y = next;
                         self.stats.steps += 1;
-                        self.accept(pending, y);
+                        self.accept(pending, y, *t)?;
                         // Keep the step chosen before a shortened landing step.
                         if !landed || factor < 1.0 {
                             *h_next = h * factor;
@@ -362,11 +381,19 @@ impl Run<'_> {
 /// Simulates `model` for `settings.duration`, returning the states at every output interval
 /// (the first at t = 0, after the start has been projected onto the joints).
 pub fn simulate(model: &Model, settings: &Settings) -> Result<Trajectory> {
+    simulate_monitored(model, settings, &mut |_, _| true)
+}
+
+/// As [`simulate`], reporting time and remaining constraint error at the projected
+/// start and each accepted step, including internal keys. Return false to cancel.
+pub fn simulate_monitored(model: &Model, settings: &Settings, monitor: &mut dyn FnMut(f64, f64) -> bool) -> Result<Trajectory> {
     settings.validate()?;
     let sys = System::new(model, settings.baumgarte)?;
     let mut y = sys.initial_state(model)?;
     let mut run = Run {
-        drive_segment: f64::NEG_INFINITY..next_drive_key(model, 0.0),
+        // At time zero the final key of a drive may already have been reached.
+        drive_segment: 0.0..next_drive_key(model, 0.0),
+        monitor,
         sys: &sys,
         settings,
         stats: Stats::default(),
@@ -380,7 +407,7 @@ pub fn simulate(model: &Model, settings: &Settings) -> Result<Trajectory> {
     let start = y.clone();
     let pending = run.project(&start, 0.0, &mut y, 0.0)?;
     sys.resync(&mut y);
-    run.accept(pending, &y);
+    run.accept(pending, &y, 0.0)?;
     run.begin(&y);
     let count = (settings.duration / settings.output_interval).ceil() as usize;
     let mut samples = Vec::with_capacity(count + 1);
@@ -402,11 +429,11 @@ pub fn simulate(model: &Model, settings: &Settings) -> Result<Trajectory> {
         // Landing here is internal and must not add samples to the trajectory.
         while run.drive_segment.end <= t_end {
             let key = run.drive_segment.end;
-            run.advance(&mut y, &mut t, key, &mut h_next)?;
+            run.advance(model, &mut y, &mut t, key, &mut h_next)?;
             run.drive_segment = key..next_drive_key(model, key);
         }
         if t < t_end {
-            run.advance(&mut y, &mut t, t_end, &mut h_next)?;
+            run.advance(model, &mut y, &mut t, t_end, &mut h_next)?;
         }
         samples.push(run.sample(&y, t)?);
     }
