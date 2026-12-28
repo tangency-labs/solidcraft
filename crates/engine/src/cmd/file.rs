@@ -559,9 +559,19 @@ const REVERT_SAVED_CONTRACT: TypedContract<crate::schema::file::RevertSavedParam
 fn revert_saved(s: &mut Session, _p: &Value) -> Result<Value> {
     let path = s.path.clone().ok_or_else(|| bad("file.revert_saved", "the design has no file to go back to yet; save it first"))?;
     // Only what was asked for is passed on: the open looks at the file again and keeps that reason.
-    let mut reply = open(s, &json!({"path": path, "read_only": s.read_only && !s.read_only_on_disk}))?;
+    let on_disk = s.read_only_on_disk;
+    let mut reply = open(s, &json!({"path": path, "read_only": s.read_only && !on_disk}))?;
+    // The open looks at the file's mode only. Read-only because of its file, the design stays so
+    // while another app has it open, as without the revert.
+    if on_disk && !s.read_only {
+        s.set_read_only(false);
+        s.recheck_read_only();
+    }
     // `RevertedDesign`: the design read again has an id of its own, which the caller goes on with.
     if let Some(reply) = reply.as_object_mut() {
+        if s.read_only {
+            reply.insert("read_only".into(), json!(true));
+        }
         reply.insert("document_id".into(), json!(s.document_id));
     }
     Ok(reply)
@@ -7774,11 +7784,10 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     // replaces work written since, and a design opened read-only stays so.
     let saving = crate::recovery::saving(&dir, id);
     recovered.disk = saving.disk;
-    // A design read-only because its file is read-only on disk stays so only while the file is.
-    let on_disk =
-        !saving.read_only && entry.path.as_deref().is_some_and(|path| solidcraft_io::safe_write::is_read_only_on_disk(std::path::Path::new(path)));
-    recovered.read_only = saving.read_only || on_disk;
-    recovered.read_only_on_disk = on_disk;
+    recovered.read_only = saving.read_only;
+    // Read-only only because of its file, it is so only while that still holds.
+    recovered.read_only_on_disk = saving.read_only && saving.read_only_on_disk;
+    recovered.recheck_read_only();
     // Where each drawing kept in a file of its own is, so a save writes it there again.
     recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
     if bool_(p, "discard").unwrap_or(false) {
@@ -11207,9 +11216,16 @@ Shape { geometry Box { size 2 2 2 } }",
         ro.execute("doc.open", &json!({"path": own})).unwrap();
         ro.execute("file.revert_saved", &json!({})).unwrap();
         assert_eq!(ro.execute("doc.info", &json!({})).unwrap()["read_only"], json!(true), "reverted while the file is read-only");
+        // The file is writable, but another app has the design open: it is the one writing it.
         lock(false);
-        assert_eq!(ro.execute("doc.info", &json!({})).unwrap()["read_only"], json!(false), "the reply follows the file");
+        let now = solidcraft_io::design_lock::now_secs();
+        let other_app = solidcraft_io::design_lock::Lock { host: "WORKSHOP-PC".into(), ..solidcraft_io::design_lock::Lock::mine(now) };
+        solidcraft_io::design_lock::write(&own, &other_app).unwrap();
+        assert_eq!(ro.execute("file.revert_saved", &json!({})).unwrap()["read_only"], json!(true), "reverted while another app has it open");
         ro.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+        assert!(ro.execute("file.save", &json!({})).is_err());
+        std::fs::remove_file(solidcraft_io::design_lock::lock_path(&own)).unwrap();
+        assert_eq!(ro.execute("doc.info", &json!({})).unwrap()["read_only"], json!(false), "the reply follows the file");
         ro.execute("file.save", &json!({})).unwrap();
         assert!(!ro.read_only && !ro.is_dirty());
 
@@ -11221,15 +11237,35 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(autosave.save(&crashed).unwrap());
         let id = autosave.id.clone();
         drop(autosave);
-        let mut recovered = Session::default();
-        recovered.execute("doc.recover", &json!({"dir": recovery.to_string_lossy(), "id": id})).unwrap();
+        let recover = || {
+            let mut s = Session::default();
+            s.execute("doc.recover", &json!({"dir": recovery.to_string_lossy(), "id": id})).unwrap();
+            s
+        };
+        let mut recovered = recover();
         assert!(recovered.read_only, "recovered while the file is read-only");
         assert!(recovered.execute("file.save", &json!({})).is_err());
         lock(false);
+        solidcraft_io::design_lock::write(&own, &other_app).unwrap();
+        let mut held = recover();
+        assert!(held.read_only && held.execute("file.save", &json!({})).is_err(), "recovered while another app has it open");
+        std::fs::remove_file(solidcraft_io::design_lock::lock_path(&own)).unwrap();
+        let moved = dir.path().join("moved.sc");
+        std::fs::rename(&own, &moved).unwrap();
+        let mut gone = recover();
+        assert!(gone.read_only && gone.execute("file.save", &json!({"overwrite": true})).is_err(), "recovered while its file is gone");
+        assert!(!own.exists(), "no file is made");
+        std::fs::rename(&moved, &own).unwrap();
+        assert!(!recover().read_only, "nothing keeps it read-only any more");
         recovered.execute("file.save", &json!({})).unwrap();
         assert!(!recovered.read_only);
+        // A copy an earlier release wrote does not say why: its design stays read-only.
+        let entry = recovery.join(format!("{id}.json"));
+        let mut earlier: Value = serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
+        assert_eq!(earlier["saving"].as_object_mut().unwrap().remove("read_only_on_disk"), Some(json!(true)));
+        std::fs::write(&entry, earlier.to_string()).unwrap();
+        assert!(recover().read_only);
 
-        lock(false);
         let mut asked = Session::default();
         asked.execute("doc.open", &json!({"path": own, "read_only": true})).unwrap();
         asked.execute("solid.sphere", &json!({"diameter": 8})).unwrap();
