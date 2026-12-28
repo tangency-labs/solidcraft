@@ -995,11 +995,15 @@ fn a_driven_rotor_dissipates_nothing_after_its_last_key() {
                         let body = s.bodies.first().unwrap();
                         if s.time == end {
                             assert!((body.angular_velocity.z - if table { 1.0 } else { 0.0 }).abs() < 1e-9);
-                            if !table {
+                            if table {
+                                // The sample still sees the incoming damping torque.
+                                assert!((s.drives[0] - 3.0).abs() < 1e-9);
+                            } else {
                                 assert!((body.angular_acceleration.z + 6.0).abs() < 1e-8);
                             }
                         } else if s.time > end {
                             assert!(body.angular_velocity.z.abs() < 1e-9);
+                            assert!((s.energy.dissipated - last.energy.dissipated).abs() < 1e-9);
                         }
                     }
                 }

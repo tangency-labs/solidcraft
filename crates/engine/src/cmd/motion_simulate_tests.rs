@@ -298,7 +298,7 @@ fn closure_between_output_samples_is_checked_for_both_motion_commands() {
     let loads = |params: &Value| json!({"occurrence":"Left", "simulation":params});
     for (cmd, params) in [("motion.simulate", sim.clone()), ("motion.load_case", loads(&sim))] {
         let error = s.execute(cmd, &params).unwrap_err().to_string();
-        assert!(error.contains("came apart") && error.contains("Right hinge"), "{cmd}: {error}");
+        assert!(error.contains("came apart") && error.contains("Right hinge") && error.contains("require_closure: false"), "{cmd}: {error}");
     }
     sim["require_closure"] = json!(false);
     let diagnostic = run(&mut s, "motion.simulate", sim.clone());
