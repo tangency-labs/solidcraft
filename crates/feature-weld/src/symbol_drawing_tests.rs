@@ -15,6 +15,7 @@ fn fillet(size: f64) -> WeldSide {
     }
 }
 
+
 /// A groove's root gap inside its sign, on one side of the line only, and its included angle
 /// outside it on both (ISO 2553:2019 6.2, 6.3): a double V of 50 and 60 degrees, 2.04 apart, the gap as
 /// given (W549: it was 2). A gap of nothing is left off, and neither is taken by a fillet.
@@ -355,18 +356,28 @@ fn contradictory_round_and_intermittent_requirements_are_rejected() {
     n.all_round = true;
     assert!(n.validate().is_err());
     n.all_round = false;
-    n.other_side = Some(fillet(5.0));
-    assert!(n.validate().is_err());
+    n.other_side = Some(WeldSide { length_mm: None, ..fillet(5.0) });
+    n.all_round = true;
+    assert!(n.validate().is_err()); // Not with one side continuous either.
+    n.all_round = false;
+    // AWS A2.4:2012 Figure 10(B): lengths of 50 at 100 on the arrow side, the other side continuous.
+    for (convention, lengths) in [(Convention::AwsA2_4_2020, "50-100"), (a(IdentificationLine::Above), "50 (50)")] {
+        let drawing = draw(&n, convention);
+        assert_eq!(label(&drawing, TextRole::Length(Side::Arrow)).text, lengths);
+        assert!(!drawing.text.iter().any(|t| t.role == TextRole::Length(Side::Other)));
+    }
+    assert!(!n.text().unwrap().contains("chain"));
     n.other_side = n.arrow_side.clone();
     assert!(n.validate().is_ok());
     n.arrow_side.as_mut().unwrap().intermittent.as_mut().unwrap().count = Some(3);
-    assert!(n.validate().is_err()); // One side cannot silently supply the other side's count.
     n.other_side.as_mut().unwrap().intermittent.as_mut().unwrap().count = Some(4);
-    assert!(n.validate().is_err());
+    // Each side its own row, neither supplying the other's count: no chain.
+    let summary = n.text().unwrap();
+    assert!(summary.contains("intermittent count=3") && summary.contains("intermittent count=4") && !summary.contains("chain"), "{summary}");
     n.other_side.as_mut().unwrap().intermittent.as_mut().unwrap().count = Some(3);
     assert!(n.validate().is_ok());
     n.other_side.as_mut().unwrap().length_mm = Some(25.0);
-    assert!(n.validate().is_err());
+    assert!(!n.text().unwrap().contains("chain"));
 }
 
 #[test]
@@ -769,6 +780,7 @@ const EVERY_KIND: [Kind; 21] = [
     Kind::BackingRun,
     Kind::BackingStrip,
 ];
+
 
 /// W426: a plug's depth of filling stands inside its sign (ISO 2553:2019 5.6, 5.7), not before it; a
 /// plug to the full depth has no number.

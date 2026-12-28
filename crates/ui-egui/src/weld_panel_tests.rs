@@ -1233,6 +1233,112 @@ fn weld_sketch_dimension_click_focuses_the_corresponding_field() {
     }
 }
 
+/// W479: the other side's own weld behind a web leaning at 60 degrees: its a3 is a leg of 2 x 3 = 6 there,
+/// not the arrow side's 3 / cos 30 = 3.464, in its boxes and in an AWS sign.
+#[test]
+fn the_other_side_s_throat_and_leg_follow_its_own_corner_w479() {
+    use solidcraft_feature_weld::symbol_drawing::Size;
+    let mut state = WeldPanelState { both_sides: true, symbol_standard: "aws_a2_4_2020".into(), ..WeldPanelState::default() };
+    (state.leg_per_throat, state.other_leg_per_throat) = (1.154_700_538, 2.0);
+    (state.size.a, state.size.z) = ("3".into(), "4.2".into());
+    state.other = Some(Box::new(WeldPanelState { other: None, ..state.clone() }));
+    state.other_in_step();
+    let symbol = symbol::drawn(&state).unwrap();
+    let sizes = [symbol.arrow_side, symbol.other_side].map(|side| side.and_then(|side| side.size));
+    assert_eq!(sizes, [Some(Size::Leg(3.5)), Some(Size::Leg(6.0))]);
+    let other = state.other.as_deref_mut().unwrap();
+    sections::size::carry_size(other);
+    assert_eq!(other.size.z, "6");
+    sections::size::carry_size(&mut state);
+    assert_eq!(state.size.z, "3.464");
+}
+
+/// W62 Q3 (AlexanderMech, 21 Dec): under Both, a tick gives the other side a weld of its own, and Editing
+/// says whose Type, Size and Finish the panel shows. The rest stays the weld's.
+#[test]
+fn weld_other_side_gets_a_weld_of_its_own_in_the_side_panel_w471() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Accessory, Element, Field};
+    use solidcraft_feature_weld::symbol_drawing::Size;
+
+    /// Lists the fields shown, and sets the tick, the switch and the throat where asked.
+    #[derive(Default)]
+    struct Host {
+        ids: Vec<String>,
+        own: Option<bool>,
+        editing: Option<usize>,
+        throat: Option<&'static str>,
+    }
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                self.ids.push(field.id.to_string());
+                match (field.id, field.element) {
+                    ("other_own", Element::Toggle(_, on)) => *on = self.own.unwrap_or(*on),
+                    ("editing_side", Element::Choice { selected, .. }) => *selected = self.editing.unwrap_or(*selected),
+                    (_, Element::Accessory(Accessory::WeldSize(section))) => {
+                        for row in section.rows {
+                            if let ("a", Some(text)) = (row.name, self.throat) {
+                                *row.value = text.into();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    crate::i18n::install();
+    let pass = |state: &mut WeldPanelState, mut host: Host| {
+        let _event = show_body(&mut host, state);
+        host.ids
+    };
+    let has = |ids: &[String], id: &str| ids.iter().any(|shown| shown == id);
+    let mut state = WeldPanelState { spans: true, ..WeldPanelState::default() };
+    state.size.a = "5".into();
+    assert!(!has(&pass(&mut state, Host::default()), "other_own"), "one side: nothing to tell apart");
+    state.both_sides = true;
+    let ids = pass(&mut state, Host::default());
+    assert!(has(&ids, "other_own") && has(&ids, "staggered") && !has(&ids, "editing_side"), "{ids:?}");
+    // ticked: the other side's boxes, its throat typed
+    pass(&mut state, Host { own: Some(true), ..Host::default() });
+    assert!(state.edits_other());
+    let ids = pass(&mut state, Host { throat: Some("3"), ..Host::default() });
+    assert!(["editing_side", "symbol_other_type", "face_profile", "size_up_to", "spans"].iter().all(|id| has(&ids, id)), "{ids:?}");
+    assert!(["weld_type", "ends", "staggered"].iter().all(|id| !has(&ids, id)), "{ids:?}");
+    let other = state.other.as_deref().expect("a weld of its own");
+    assert_eq!((state.size.a.as_str(), other.size.a.as_str()), ("5", "3"));
+    let record = symbol::record(&state).expect("record");
+    let sizes = [record.arrow_side, record.other_side].map(|side| side.and_then(|side| side.size));
+    assert_eq!(sizes, [Some(Size::Throat(5.0)), Some(Size::Throat(3.0))]);
+    // its own lengths (W478): off here, on in front; From/To is the weld's, under the arrow side
+    assert!(!has(&ids, "extent") && has(&ids, "span_length"), "{ids:?}");
+    state.other.as_deref_mut().unwrap().spans = false;
+    let ids = pass(&mut state, Host::default());
+    assert!(has(&ids, "spans") && !has(&ids, "span_length"), "{ids:?}");
+    assert!(state.spans && state.in_rows(false) && !state.in_rows(true));
+    (state.span_count, state.path_length) = ("3".into(), Some(120.0));
+    let record = symbol::record(&state).expect("record");
+    let counts = [record.arrow_side, record.other_side].map(|side| side.and_then(|side| side.intermittent?.count));
+    assert_eq!(counts, [Some(3), None]);
+    // back to the arrow side: its own boxes, the other side's weld kept
+    pass(&mut state, Host { editing: Some(0), ..Host::default() });
+    let ids = pass(&mut state, Host { throat: Some("6"), ..Host::default() });
+    assert!(has(&ids, "weld_type") && has(&ids, "ends") && !has(&ids, "symbol_other_type"), "{ids:?}");
+    assert_eq!((state.size.a.as_str(), state.other.as_deref().map(|other| other.size.a.as_str())), ("6", Some("3")));
+    // unticked: the same weld on both sides again
+    pass(&mut state, Host { own: Some(false), ..Host::default() });
+    assert!(state.other.is_none() && state.both_sides);
+    // a T cut from one face: always another weld behind the stem, so the switch alone
+    let mut t = WeldPanelState::default();
+    t.pick_type(WeldType::Butt);
+    (t.t_one_face, t.both_sides, t.other) = (true, true, Some(Box::default()));
+    let ids = pass(&mut t, Host::default());
+    assert!(has(&ids, "editing_side") && !has(&ids, "other_own"), "{ids:?}");
+}
+
 #[test]
 fn weld_side_is_three_icons_with_the_side_names_as_hover_text() {
     use crate::dialogs::tool_body::{Picks, ToolBody};
@@ -1747,6 +1853,67 @@ fn the_second_half_rows_show_only_with_different_halves_on_a_fillet() {
     assert_eq!(shown(&mut state), ["different_halves", "h1", "face2_profile", "h2"]);
     state.pick_type(WeldType::Butt);
     assert!(shown(&mut state).is_empty(), "a butt weld has one face");
+}
+
+/// W62: while the other side of a fillet is edited, "Throat with penetration" is that side's own. A throat of 5 with 7
+/// in all on both; 4 typed for the other side leaves the 7 in front. Its halves are its own too (H46): switched on there,
+/// the arrow side has one face, and they stay on while the arrow side is edited.
+#[test]
+fn the_penetration_typed_for_the_other_side_is_its_own_w920() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Accessory, Element};
+    #[derive(Default)]
+    struct Host(Vec<String>, Option<&'static str>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            for field in fields {
+                self.0.push(field.id.to_string());
+                if let Element::Accessory(Accessory::WeldSize(section)) = field.element {
+                    for row in section.rows {
+                        if let ("s", Some(text)) = (row.name, self.1) {
+                            *row.value = text.into();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pass = |state: &mut WeldPanelState, typed: Option<&'static str>| {
+        let mut host = Host(Vec::new(), typed);
+        let _event = show_body(&mut host, state);
+        host.0
+    };
+    let has = |ids: &[String], id: &str| ids.iter().any(|shown| shown == id);
+    crate::i18n::install();
+    let mut state = WeldPanelState { both_sides: true, advanced_open: true, ..WeldPanelState::default() };
+    (state.size.a, state.size.s) = ("5".into(), "7".into());
+    state.other = Some(Box::new(WeldPanelState { other: None, ..state.clone() }));
+    state.other_in_step();
+    state.editing_other = true;
+    let ids = pass(&mut state, Some("4"));
+    assert!(has(&ids, "advanced_values") && has(&ids, "different_halves") && !has(&ids, "face2_profile"), "{ids:?}");
+    state.other.as_mut().unwrap().different_halves = true;
+    let ids = pass(&mut state, None);
+    assert!(has(&ids, "face2_profile") && !state.different_halves, "{ids:?}");
+    let own = |state: &WeldPanelState| (state.size.s.clone(), state.other.as_ref().map(|other| other.size.s.clone()));
+    assert_eq!(own(&state), ("7".into(), Some("4".into())));
+    state.editing_other = false;
+    let ids = pass(&mut state, Some("8"));
+    assert!(has(&ids, "advanced_values") && has(&ids, "different_halves") && !has(&ids, "face2_profile"), "{ids:?}");
+    assert!(state.other.as_ref().unwrap().different_halves);
+    assert_eq!(own(&state), ("8".into(), Some("4".into())));
+}
+
+/// A flare groove on a sketch offers blended toes, as one on parts does.
+#[test]
+fn a_flare_groove_on_a_sketch_offers_blended_toes_w493() {
+    let mut state = WeldPanelState { floating: true, ..WeldPanelState::default() };
+    state.pick_type(WeldType::Butt);
+    for name in solidcraft_engine::doc::weld::FLARE_GROOVES {
+        state.groove = solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|g| g == name).unwrap();
+        assert!(state.blends(), "{name}");
+    }
 }
 
 /// Each half's height starts at 0.5 mm when "Different shape per half" turns on (#29353), shown in

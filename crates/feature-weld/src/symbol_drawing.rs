@@ -213,8 +213,8 @@ pub enum Contour {
     ToesBlended,
 }
 
-/// Centre-to-centre pitch, never the clear gap between elements. Supports single-sided
-/// intermittent fillets or matching two-sided chain fillets, never a staggered arrangement.
+/// Centre-to-centre pitch, never the clear gap between elements. Each side has its own, or none
+/// where it is continuous (AWS A2.4:2012 Figure 10(B)); never a staggered arrangement.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Intermittent {
@@ -376,15 +376,6 @@ impl Weld {
             require(tail.len() <= MAX_TAIL_BYTES && !tail.trim().is_empty(), "tail must contain text and be at most 512 bytes")?;
             require(solidcraft_geom::plain_text::is_plain_line(tail), "tail must be a plain single line without controls or invisible formatting")?;
         }
-        if let (Some(a), Some(b)) = (&self.arrow_side, &self.other_side)
-            && (a.intermittent.is_some() || b.intermittent.is_some())
-        {
-            require(a.intermittent.is_some() && b.intermittent.is_some(), "continuous and intermittent welds on opposite sides are not supported")?;
-            require(
-                a.intermittent == b.intermittent && a.length_mm == b.length_mm,
-                "two-sided intermittent fillets must have matching chain spacing",
-            )?;
-        }
         Ok(())
     }
 
@@ -392,7 +383,10 @@ impl Weld {
     /// Values are in mm and retain their full stored precision; tail text is quoted.
     pub fn text(&self) -> Result<String> {
         self.validate()?;
-        let arrangement = if self.arrow_side.is_some() && self.other_side.is_some() { "chain" } else { "intermittent" };
+        // (lengths opposite each other on both sides are a chain)
+        let sides = self.arrow_side.as_ref().zip(self.other_side.as_ref());
+        let chain = sides.is_some_and(|(a, b)| a.intermittent == b.intermittent && a.length_mm == b.length_mm);
+        let arrangement = if chain { "chain" } else { "intermittent" };
         let mut parts = Vec::new();
         for (name, side) in [("arrow", &self.arrow_side), ("other", &self.other_side)] {
             if let Some(s) = side {

@@ -29,9 +29,9 @@ external notes or WPS references.
 
 Dimensions are finite mm in `1e-6..=100000`. Intermittent fillets require element length and
 a centre pitch exceeding it by at least `1e-6 mm`. An optional count is 2 to 65535 and never
-allocates repeated geometry. Two-sided chain arrangements require matching length, pitch
-and optional count. Staggered patterns, all-round intermittent notes, intermittent butt
-welds and a continuous weld paired with an intermittent weld are unsupported. These bounds
+allocates repeated geometry. Each side has its own length, pitch and count, or none where it is
+continuous beside an intermittent one. Staggered patterns, all-round intermittent notes and
+intermittent butt welds are unsupported. These bounds
 are implementation limits, not universal manufacturing rules. Tails contain nonblank text of
 at most 512 UTF-8 bytes. Ordinary spaces are allowed, and controls, line separators,
 nonbreaking spaces and bidi overrides/isolates are rejected.

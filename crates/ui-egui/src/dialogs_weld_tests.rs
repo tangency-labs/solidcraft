@@ -512,6 +512,30 @@ fn weld_size_up_to_box_takes_the_next_pick_once_and_lets_go() {
     assert!(!state.panel.size_target_active);
 }
 
+/// W477: the plate's corner 26 behind the web sizes a weld on the other side, alone or the same on both
+/// sides, and the other side's own weld while that one is edited, the arrow side's size left as it was.
+#[test]
+fn weld_size_up_to_sizes_the_side_being_edited_w477() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
+    for (side, both, own) in [(1, false, false), (0, true, false), (0, true, true)] {
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        (state.panel.side, state.panel.both_sides) = (side, both);
+        (state.panel.size_by_leg, state.panel.size.z) = (true, "5".into());
+        state.panel.other = own.then(|| Box::new(state.panel.clone()));
+        state.panel.editing_other = own;
+        state.panel.other_in_step();
+        state.size_from = Some(1);
+        d.inputs[0].items.push(Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(-30.0, 20.0, 0.0) });
+        size_up_to(&mut app, &mut d);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        let other = state.panel.other.as_deref().map(|other| other.size.z.as_str());
+        let want = if own { ("5", Some("26")) } else { ("26", None) };
+        assert_eq!((state.panel.size.z.as_str(), other), want, "{side} {both} {own}: {:?}", d.error);
+    }
+}
+
 /// pg2 W7: Size up to through the live panel, as clicked: the T's two faces picked in the view,
 /// the box clicked (orange), then the face the weld reaches picked: the box lets go and the size
 /// is measured or refused, never left waiting (he saw it stay orange).

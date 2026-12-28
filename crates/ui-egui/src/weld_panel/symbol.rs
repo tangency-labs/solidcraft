@@ -84,7 +84,12 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
     let kept = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_owned());
     // the other side's own weld, its symbol and sizes its own
     let other_side = match state.other.as_deref().filter(|_| state.both_sides) {
-        Some(other) => Some(solidcraft_engine::doc::weld::WeldOtherSide::of(&settings(other, sized)?)),
+        Some(other) => {
+            let own = settings(other, sized)?;
+            // (its lengths where they are not the arrow side's, as they are sent)
+            let lengths = (other.extent_built() && own.spans != spans).then(|| own.spans.clone());
+            Some(solidcraft_engine::doc::weld::WeldOtherSide { spans: lengths, ..solidcraft_engine::doc::weld::WeldOtherSide::of(&own) })
+        }
         None => None,
     };
     // the spots where they are, for a row labelled once (`WeldSettings::spot_row`)

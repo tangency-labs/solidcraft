@@ -324,6 +324,10 @@ pub struct WeldPanelState {
     /// the symbol editor: its type, groove, finish and sizes are read from here, the rest is this
     /// panel's). None: the same weld on both sides.
     pub other: Option<Box<WeldPanelState>>,
+    /// Type, Size and Finish show the other side's own weld (`other`), not the arrow side's.
+    pub editing_other: bool,
+    /// This is the panel of the other side's own weld: it has only what that side has of its own.
+    pub is_other: bool,
     pub staggered: bool,
     /// The start end's shape and the last end's (6c): square, tapered, rounded.
     pub ends: usize,
@@ -572,6 +576,8 @@ impl Default for WeldPanelState {
             skipping: false,
             both_sides: false,
             other: None,
+            editing_other: false,
+            is_other: false,
             staggered: false,
             ends: 0,
             last_end: 0,
@@ -975,9 +981,85 @@ impl WeldPanelState {
         matches!(self.weld_type, WeldType::Fillet | WeldType::Butt)
     }
 
-    /// Staggered is offered: a fillet's or an edge weld's intermittent lengths on both sides (6b).
+    /// Whether the weld may have depths along its joint: a partial butt weld between plates.
+    pub(crate) fn depths_shown(&self) -> bool {
+        self.weld_type == WeldType::Butt && self.partial_penetration && !self.floating && !self.is_other
+    }
+
+    /// The text of the weld's depth `s`: its first one along the joint, where it has several.
+    pub(crate) fn depth_text(&self) -> &String {
+        self.depths.first().filter(|_| self.depths_shown()).map_or(&self.size.s, |[_, depth]| depth)
+    }
+
+    /// Whether Type, Size and Finish are the other side's own weld's now.
+    pub fn edits_other(&self) -> bool {
+        self.editing_other && self.both_sides && self.other.is_some()
+    }
+
+    /// The weld whose Type, Size and Finish are shown: this one, or the other side's own.
+    pub fn side_edited(&self) -> &Self {
+        self.other.as_deref().filter(|_| self.edits_other()).unwrap_or(self)
+    }
+
+    /// The other side's own weld with what it shares with this one as it is now (the unit, the joint
+    /// as read, the process, the overlap, From/To): it was copied when it was made. What is its own
+    /// stays, its intermittent lengths too.
+    pub fn other_in_step(&mut self) {
+        let Some(own) = self.other.take() else { return };
+        let own = *own;
+        self.other = Some(Box::new(Self {
+            weld_type: own.weld_type,
+            type_drafts: own.type_drafts,
+            groove: own.groove,
+            partial_penetration: own.partial_penetration,
+            size: own.size,
+            size_by_leg: own.size_by_leg,
+            unequal_legs: own.unequal_legs,
+            face: own.face,
+            blend_toes: own.blend_toes,
+            spans: own.spans,
+            span_count: own.span_count,
+            span_length: own.span_length,
+            span_pitch: own.span_pitch,
+            span_gap: own.span_gap,
+            span_by_gap: own.span_by_gap,
+            fit_when_told: own.fit_when_told,
+            is_other: true,
+            // (behind a leaning part the corner has another angle, W479)
+            leg_per_throat: self.other_leg_per_throat,
+            editing_other: false,
+            both_sides: false,
+            side: 0,
+            different_halves: own.different_halves,
+            face2: own.face2,
+            advanced_open: false,
+            ..self.clone()
+        }));
+    }
+
+    /// The weld and, where the other side is built as a weld of its own, that one: each with its own
+    /// intermittent lengths.
+    fn sides(&self) -> impl Iterator<Item = &Self> {
+        let both = self.both_sides && matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge);
+        std::iter::once(self).chain(self.other.as_deref().filter(|_| both))
+    }
+
+    /// Whether a side is laid in intermittent lengths: the other one by its own weld's, where that is
+    /// a type that has them, else both by the weld's.
+    pub fn in_rows(&self, other: bool) -> bool {
+        let side = self.sides().skip(1).find(|own| other && own.extent_built()).unwrap_or(self);
+        side.spans && side.spans_built()
+    }
+
+    /// Whether the lengths typed for a side leave no gap between them.
+    pub fn no_gap_left(&self) -> bool {
+        self.sides().any(|side| side.spans_problem().is_some())
+    }
+
+    /// Staggered is offered: intermittent lengths on both sides (6b), the same weld on each, of a fillet, an edge
+    /// weld or a butt weld in a groove open to both sides (w691).
     pub fn staggered_shown(&self) -> bool {
-        self.spans && self.both_sides && matches!(self.weld_type, WeldType::Fillet | WeldType::Edge) && self.extent_built()
+        self.spans && self.both_sides && self.other.is_none() && matches!(self.weld_type, WeldType::Fillet | WeldType::Edge) && self.extent_built()
     }
 
     /// Where From/To starts on the path, mm; 0 with no From/To, or while its box holds no number.

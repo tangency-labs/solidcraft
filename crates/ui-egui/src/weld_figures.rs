@@ -74,7 +74,8 @@ pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
         // on a sketch a groove's side is the plate prepared, and a groove cut from both faces is
         // welded from both
         side: if p.floating && p.weld_type == crate::weld_panel::WeldType::Butt { 0 } else { p.side },
-        both_sides: p.both_sides || (p.floating && matches!(p.groove_name(), "x" | "k" | "uu" | "jj")),
+        // (a weld of its own on the other side is not this one mirrored)
+        both_sides: (p.both_sides && p.other.is_none()) || (p.floating && matches!(p.groove_name(), "x" | "k" | "uu" | "jj")),
         partial: p.partial_penetration,
         root: p.root,
         groove: p.groove,

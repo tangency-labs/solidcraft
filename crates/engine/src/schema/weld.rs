@@ -86,6 +86,15 @@ mod tests {
         assert!(saved(json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"butt","groove":"w"}})).is_err());
         assert_eq!(saved(json!({"weld_type":"fillet","extent":["5 mm","2 cm"]})).unwrap().extent, Some([5., 20.]));
         assert!(saved(json!({"weld_type":"fillet","extent":["0 mm","0 mm"]})).is_err());
+        // its own lengths: none said the arrow side's, null continuous (W478)
+        let behind = |other: serde_json::Value| {
+            let p = json!({"weld_type":"fillet","both_sides":true,"spans":{"count":3,"length_mm":20,"pitch_mm":40},"other_side":other});
+            saved(p).map(|s| s.spans_of(true).map(|r| (r.count, r.length_mm, r.pitch_mm)))
+        };
+        assert_eq!(behind(json!({"weld_type":"fillet"})).unwrap(), Some((3, 20., 40.)));
+        assert_eq!(behind(json!({"weld_type":"fillet","spans":null})).unwrap(), None);
+        assert_eq!(behind(json!({"weld_type":"fillet","spans":{"count":2,"length_mm":"3 cm","pitch_mm":50}})).unwrap(), Some((2, 30., 50.)));
+        assert!(behind(json!({"weld_type":"fillet","spans":{"count":0,"length_mm":30,"pitch_mm":50}})).is_err());
         let row = json!({"count":4,"length_mm":"30 mm","pitch_mm":"50 mm"});
         let sections = saved(json!({"weld_type":"fillet","spans":row,"sections":[{"number":2,"start":"6.5 cm","length":"35 mm","ends":"tapered"},{"number":3,"skip":true}]}))
             .unwrap()
@@ -1339,7 +1348,7 @@ pub struct WeldCreateParams {
     /// bevelled from one face, a fillet a 3 mm behind the stem.
     #[serde(default)]
     pub other_side: Option<WeldOtherSideParams>,
-    /// staggered. Default: false.
+    /// staggered: the same weld on both sides, without other_side. Default: false.
     #[serde(default)]
     pub staggered: Option<bool>,
     /// sharp mitre. Default: false.

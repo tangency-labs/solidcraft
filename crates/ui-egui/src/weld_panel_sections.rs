@@ -414,7 +414,9 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             let hint = if state.closed_run && in_lengths {
                 Some("This joint runs closed (a ring): what is set under Length is laid round it, each length with its own two ends.")
             } else if state.closed_run {
-                Some("This joint runs closed (a ring): the bead goes all the way round, with no ends. All around sets only the circle in its symbol.")
+                Some(
+                    "This joint runs closed (a ring): the bead goes all the way round, with no ends. All around sets only the circle in its symbol.",
+                )
             } else if state.all_around {
                 Some("All around: the bead runs round the standing part's foot, its ends too.")
             } else {
@@ -453,7 +455,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
 /// Whether the weld is laid in lengths, a From/To or intermittent ones: each has two ends, on a ring
 /// too.
 fn laid_in_lengths(state: &WeldPanelState) -> bool {
-    state.extent_built() && (state.extent || state.spans)
+    state.extent_built() && state.extent || state.in_rows(false) || state.in_rows(true)
 }
 
 /// Whether a floating weld lies otherwise on the left of its path than on the right: a fillet's first
@@ -510,12 +512,8 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
     }
     let current = if state.both_sides { 2 } else { state.side.min(1) };
     let mut selected = current;
-    let off = if no_both {
-        Some((2, solidcraft_engine::doc::weld_build::NO_BOTH_T))
-    } else {
-        cut_one_way(state)
-            .then_some((1, "This groove is open on the other face only, so there is nothing to fill from this side. Both gives it a backing run."))
-    };
+    let off = cut_one_way(state)
+        .then_some((1, "This groove is open on the other face only, so there is nothing to fill from this side. Both gives it a backing run."));
     let field = Field::control(
         id,
         Control::Icons {
@@ -534,6 +532,16 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
     }
 }
 
+/// `draw` a section for the side being edited. The overlap of blended toes is shared by both sides.
+fn of_side(state: &mut WeldPanelState, draw: impl FnOnce(&mut WeldPanelState)) {
+    if !state.edits_other() {
+        draw(state);
+    } else if let Some(mut other) = state.other.take() {
+        draw(&mut other);
+        state.overlap.clone_from(&other.overlap);
+        state.other = Some(other);
+    }
+}
 /// The finishes a bead can be built with: its face, whether its toes are blended, its name (a
 /// catalog key, or English for now) and its contour mark ([`finish_icon`]).
 static FINISHES: [(Face, bool, &str, &str); 5] = [
@@ -580,11 +588,14 @@ pub(super) fn finished(weld_type: WeldType) -> bool {
 pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) -> &'static str {
     let (weld_type, mitre) = (state.weld_type, state.mitre_joint);
     // (blended toes are a groove or fillet weld's own finish)
+    let level = state.level_only;
     let choices: Vec<&(Face, bool, &str, &str)> = FINISHES
         .iter()
         .filter(|(face, blended, ..)| match weld_type {
             // no concave face on a touching mitre (B18, AlexanderMech 18 Dec)
-            WeldType::Butt => !(mitre && *face == Face::Concave),
+            WeldType::Butt if mitre && *face == Face::Concave => false,
+            // the level face alone round a tube as wide as the round one it stands on (H128)
+            WeldType::Butt => !level || matches!(face, Face::Standard | Face::Flat),
             WeldType::Fillet => true,
             WeldType::Edge => !*blended && !(mitre && *face == Face::Concave),
             _ => !*blended,
@@ -635,6 +646,10 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 "A convex cap that runs out smoothly over the plates. Its height and its overlap are under Size."
             };
             render(sink, [Field::hint("blend_hint", hint)]);
+        }
+        // (the other side's own weld has no root and no end shapes of its own)
+        if state.is_other {
+            return;
         }
         // the root's shape under a full-penetration weld (a backing strip is not offered: 8a). A
         // groove welded from both sides has its root inside the weld: no root to choose; nor on a flare,
@@ -697,6 +712,14 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         group_titled(host, "instances", "Instances", |sink| skip_row(sink, state));
         return;
     }
+    if state.edits_other() {
+        other_length(host, state);
+        return;
+    }
+    if state.rows_separate() {
+        row_lengths(host, state);
+        return;
+    }
     if !state.extent_built() {
         return;
     }
@@ -743,50 +766,91 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 ],
             );
         }
-        // intermittent lengths (6b): weld length and gap or pitch, from the path's start (or the
-        // From/To start), as many as fit unless a count is typed
-        render(sink, [Field::toggle("spans", "Intermittent", &mut state.spans)]);
+        intermittent(sink, state);
+        let in_rows = state.in_rows(false) || state.in_rows(true);
+        rows_edited(sink, state, in_rows);
+    });
+}
+
+/// The Length section of a surfacing layer's bead rows (W89): their intermittent lengths, whole rows
+/// unless ticked. A layer has no path, so no From/To.
+fn row_lengths(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    group_titled(host, "length", "Length", |sink| {
+        intermittent(sink, state);
         if state.spans {
-            let spaced = state.span_by_gap;
-            render(sink, [Field::choice("span_by_gap", "Spacing", &mut state.span_by_gap, &["Pitch (centre to centre)", "Gap (end to start)"])]);
-            if state.span_by_gap != spaced {
-                state.respaced();
-            }
-            let (gap_label, pitch_label, weld_label) = (format!("Gap, {unit}"), format!("Pitch, {unit}"), format!("Weld length, {unit}"));
-            let (length_hint, gap_hint) = (state.shown(10.0), state.shown(30.0));
-            let (key, label, text) = if state.span_by_gap == 1 {
-                ("span_gap", gap_label.as_str(), &mut state.span_gap)
-            } else {
-                ("span_pitch", pitch_label.as_str(), &mut state.span_pitch)
-            };
-            let count = state.span_count.clone();
-            render(
-                sink,
-                [
-                    Field::text("span_length", &weld_label, &mut state.span_length, &length_hint),
-                    Field::text(key, label, text, &gap_hint),
-                    Field::text("span_count", "Count (empty: as many as fit)", &mut state.span_count, ""),
-                ],
-            );
-            // a count typed is built: the gap gives way where it is too wide for it
-            if state.span_count != count {
-                state.fit_spans();
-            }
-            if let Some(why) = state.spans_problem().or_else(|| state.spans_short()) {
-                render(sink, [Field::warning("spans_why", &why)]);
-            }
-            if state.staggered_shown() {
-                let staggered = state.staggered;
-                render(sink, [Field::toggle("staggered", "Staggered (other side in the gaps)", &mut state.staggered)]);
-                if state.staggered != staggered {
-                    state.fit_spans();
-                }
-            }
-            section_rows(sink, state);
-        } else {
-            (state.section_picked, state.skipping) = (None, false);
+            let hint = "Every row is laid in these lengths, counted along the longest one. Layers below the rows stay whole.";
+            render(sink, [Field::hint("row_lengths_hint", hint)]);
         }
     });
+}
+
+/// The Length section of the other side's own weld: its intermittent lengths (W62 Q2; AWS A2.4:2012
+/// Figure 10(B)). From/To is both sides', under the arrow side.
+fn other_length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    let Some(mut other) = state.other.take() else { return };
+    if other.extent_built() {
+        group_titled(host, "length", "Length", |sink| {
+            intermittent(sink, &mut other);
+            let in_rows = other.spans || state.in_rows(false);
+            rows_edited(sink, state, in_rows);
+        });
+    }
+    state.other = Some(other);
+}
+
+/// The lengths set on their own, both sides', where a side is laid `in_rows`; none is picked where
+/// neither is.
+fn rows_edited(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, in_rows: bool) {
+    if in_rows {
+        section_rows(sink, state);
+    } else {
+        (state.section_picked, state.skipping) = (None, false);
+    }
+}
+
+/// Intermittent lengths (6b): weld length and gap or pitch, from the path's start (or the From/To
+/// start), as many as fit unless a count is typed.
+fn intermittent(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    render(sink, [Field::toggle("spans", "Intermittent", &mut state.spans)]);
+    if !state.spans {
+        return;
+    }
+    let unit = state.unit.0.clone();
+    let spaced = state.span_by_gap;
+    render(sink, [Field::choice("span_by_gap", "Spacing", &mut state.span_by_gap, &["Pitch (centre to centre)", "Gap (end to start)"])]);
+    if state.span_by_gap != spaced {
+        state.respaced();
+    }
+    let (gap_label, pitch_label, weld_label) = (format!("Gap, {unit}"), format!("Pitch, {unit}"), format!("Weld length, {unit}"));
+    let (length_hint, gap_hint) = (state.shown(10.0), state.shown(30.0));
+    let (key, label, text) = if state.span_by_gap == 1 {
+        ("span_gap", gap_label.as_str(), &mut state.span_gap)
+    } else {
+        ("span_pitch", pitch_label.as_str(), &mut state.span_pitch)
+    };
+    let count = state.span_count.clone();
+    render(
+        sink,
+        [
+            Field::text("span_length", &weld_label, &mut state.span_length, &length_hint),
+            Field::text(key, label, text, &gap_hint),
+            Field::text("span_count", "Count (empty: as many as fit)", &mut state.span_count, ""),
+        ],
+    );
+    // a count typed is built: the gap gives way where it is too wide for it
+    if state.span_count != count {
+        state.fit_spans();
+    }
+    if let Some(why) = state.spans_problem().or_else(|| state.spans_short()) {
+        render(sink, [Field::warning("spans_why", &why)]);
+    }
+    if state.staggered_shown() {
+        let staggered = state.staggered;
+        render(sink, [Field::toggle("staggered", "Staggered (other side in the gaps)", &mut state.staggered)]);
+        if state.staggered != staggered {
+            state.fit_spans();
+        }
+    }
 }
 
 /// A weld's end shapes as saved, in the order of the panel's choices.
@@ -1001,7 +1065,9 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     // what is inside, said on the closed row (English for now). Density is not in the panel (7 Dec,
     // weld playground): it goes in the weld table; a saved weld's density is kept as it is.
     // (a butt weld's passes have a section of their own: [`passes`])
-    let inside = match state.weld_type {
+    // While the other side is edited: its own penetration and halves (W62).
+    let of_other = state.edits_other();
+    let inside = match state.side_edited().weld_type {
         // (a relief filled is through the sheet already, and its halves meet at one height)
         _ if state.fills_relief() => return,
         // (a sketch has no parts for a penetration to lie in)
@@ -1034,7 +1100,10 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             name: "s",
             label: "Throat with penetration",
             letter: Some("s"),
-            value: &mut state.size.s,
+            value: match state.other.as_mut() {
+                Some(other) if of_other => &mut other.size.s,
+                _ => &mut state.size.s,
+            },
             placeholder: "",
             unit,
             hint: Some("The throat (a) plus the depth fused past the corner, so larger than the throat. Drawn inside the parts: seen in a section."),
@@ -1046,7 +1115,10 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 crate::tool_form::Accessory::WeldSize(SizeSection { sketch: None, rows, focus: &mut state.focus_dimension, reveal: false }),
             )],
         );
-        second_half(sink, state);
+        match state.other.as_deref_mut() {
+            Some(other) if of_other => second_half(sink, other),
+            _ => second_half(sink, state),
+        }
     });
 }
 
@@ -1283,9 +1355,9 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     made(host, state, &mut event);
     types(host, state, &mut event);
     where_section(host, state, can_pick, &mut event);
-    size::show(host, state, &mut event);
+    of_side(state, |side| size::show(host, side, &mut event));
     length(host, state);
-    finish(host, state);
+    of_side(state, |side| finish(host, side));
     advanced(host, state);
     look::passes(host, state);
     notices(host, state, &mut event);

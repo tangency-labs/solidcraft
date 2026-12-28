@@ -305,6 +305,11 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
             "`penetration_shown`: a {kind} weld's penetration is drawn with its bead where its depth s is given (fillet, edge) or on a butt weld"
         ));
     }
+    if settings.staggered && settings.both_sides && settings.other_side.is_some() {
+        return Some(
+            "`staggered`: lengths are staggered where both sides are the same weld; give each side its own `spans`, or leave `other_side` out".into(),
+        );
+    }
     if settings.sharp_mitre && !matches!(kind, "fillet" | "edge") {
         return Some("`sharp_mitre`: corners are turned by fillet and edge welds".into());
     }
@@ -557,10 +562,14 @@ fn size_up_to(s: &mut Session, p: &Value) -> Result<Value> {
     let mut names: Vec<&str> = settings.picks.values().flatten().chain([&target]).filter_map(|pick| pick.body.as_deref()).collect();
     names.sort_unstable();
     names.dedup();
-    let mut parts = Vec::new();
-    for name in names {
-        let body = state.body(name).ok_or_else(|| bad(CMD, "picked body does not exist"))?;
-        parts.push((name, &body.body));
+    if names.iter().any(|name| state.body(name).is_none()) {
+        return Err(bad(CMD, "picked body does not exist"));
+    }
+    // every part, as the bead is built: an edge's joint is with the part beside it, which no pick names
+    let parts: Vec<_> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    if p.get("other_side").and_then(Value::as_bool) == Some(true) {
+        settings = solidcraft_doc::weld_build::other_side_alone(&settings, &parts)
+            .ok_or_else(|| bad(CMD, "other_side: the weld has no weld of its own on the other side"))?;
     }
     let value_mm = solidcraft_doc::weld_build::size_up_to(&settings, &parts, key, &target).map_err(|e| bad(CMD, e.to_string()))?;
     serde_json::to_value(WeldSizeMeasured { value_mm, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
@@ -741,8 +750,10 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     // the other side's own weld: its sizes and face the same way (the tack mode is the weld's)
     if let Some(other) = raw.get_mut("other_side") {
         let other = other.as_object_mut().ok_or_else(|| bad(cmd, "other_side must be an object"))?;
-        other.retain(|_, v| !v.is_null());
+        // (but its spans: null is a continuous side)
+        other.retain(|key, v| key == "spans" || !v.is_null());
         sized(s, cmd, other, tack_mode.as_deref())?;
+        spans_in_mm(s, cmd, other)?;
     }
     // spans' keys say millimetres: a bare number there is mm in any design (a unit may be typed)
     if let Some(spans) = raw.get_mut("spans") {

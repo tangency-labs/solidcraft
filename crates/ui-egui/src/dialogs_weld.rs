@@ -555,6 +555,11 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.keep_what_a_fill_has();
             state.panel.path_run = built.path_run;
             state.panel.fit_typed_count();
+            // (the other side's own lengths are counted along the same path)
+            state.panel.other_in_step();
+            if let Some(other) = state.panel.other.as_deref_mut() {
+                other.fit_typed_count();
+            }
             state.panel.path_course = built.path_course;
             state.panel.no_hollow = built.notices.iter().find_map(|n| match n {
                 solidcraft_engine::doc::weld_build::WeldNotice::NoHollow { why } => Some(*why),
@@ -877,7 +882,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     let Kind::Weld(state) = &mut d.kind else { return false };
     state.panel.standard_bead = app.preferences.weld_bead_colour;
     // what it says stands under its boxes: the bead stays as last drawn until they are right
-    if state.panel.spans_problem().is_some() {
+    if state.panel.no_gap_left() {
         return false;
     }
     if state.editing.is_some() {
@@ -1348,9 +1353,11 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
 }
 
 /// The lengths set on their own as weld.create reads them: their starts and lengths are mm, and
-/// a bare number there is the design's unit, so outside a mm design they go with "mm" written.
+/// a bare number there is the design's unit, so outside a mm design they go with "mm" written. The
+/// ones of a side now continuous are kept in the panel, unsent.
 fn sections_sent(p: &WeldPanelState) -> Value {
-    let mut sent = json!(p.sections);
+    let laid: Vec<_> = p.sections.iter().filter(|section| p.instances_built() || p.in_rows(section.other_side)).collect();
+    let mut sent = json!(laid);
     if p.unit.0 != "mm"
         && let Some(list) = sent.as_array_mut()
     {
@@ -1681,19 +1688,35 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
     let blended = p.blend_toes && matches!(p.weld_type, WeldType::Butt | WeldType::Fillet);
     let face = if blended && no_overlap { Face::Convex } else { p.face };
     // the overlap is a blended cap's over the plates, or a surfacing layer's between its rows
-    let overlapped = blended || (p.weld_type == WeldType::Surfacing && p.surfacing_rows);
+    // (one overlap for both sides, whichever of them is blended)
+    let other_blended = p.both_sides && p.other.as_deref().is_some_and(|o| o.blend_toes && o.blends());
+    let overlapped = blended || other_blended || (p.weld_type == WeldType::Surfacing && p.surfacing_rows);
     // a weld on both sides is kept as the arrow side with `both_sides`; only a fillet and a
     // groove weld are built on both
     let both_sides = p.both_sides && matches!(p.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge);
+    // intermittent lengths on the types that lay them (6b), as many as fit when no count is typed
+    let spans = if p.spans && p.spans_built() {
+        let count = p.span_count_value().ok_or_else(|| tr!("ui.weld.create.invalid_spans").to_string())?;
+        json!({"count":count,"length_mm":p.sent(&p.span_length),"pitch_mm":p.span_pitch_text()})
+    } else {
+        Value::Null
+    };
     // the other side's own weld, as its panel gives it
     let other_side = match p.other.as_deref().filter(|_| both_sides) {
         Some(other) => {
             let o = panel_params(other)?;
             // no size given: the type's basic sizes
             let size = o["size"].as_object().filter(|size| !size.is_empty()).map(|_| o["size"].clone());
-            Some(
-                json!({"weld_type":o["weld_type"],"groove":o["groove"],"penetration":o["penetration"],"face":o["face"],"size_by_leg":o["size_by_leg"],"size":size}),
-            )
+            let mut own = json!({"weld_type":o["weld_type"],"groove":o["groove"],"penetration":o["penetration"],"face":o["face"],"size_by_leg":o["size_by_leg"],"blend_toes":o["blend_toes"],"size":size});
+            // its lengths where they are not the arrow side's: null is a continuous side
+            if other.extent_built() && o["spans"] != spans {
+                own["spans"] = o["spans"].clone();
+            }
+            // (said only while its halves are set on their own)
+            if let Some(face2) = o.get("face2") {
+                own["face2"] = face2.clone();
+            }
+            Some(own)
         }
         None => None,
     };
@@ -1712,11 +1735,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "blend_toes":blended && !no_overlap,
         "sheet_picked":p.sheet_picked,
         "tangent_chain":p.tangent_chain,
-        // intermittent lengths on the types that lay them (6b), as many as fit when no count is typed
-        "spans":if p.spans && p.extent_built() {
-            let count = p.span_count_value().ok_or_else(|| tr!("ui.weld.create.invalid_spans").to_string())?;
-            Some(json!({"count":count,"length_mm":p.sent(&p.span_length),"pitch_mm":p.span_pitch_text()}))
-        } else {None},
+        "spans":spans,
         // From/To: on the types that build it, with a length typed (an empty start is 0)
         "extent":(p.extent && p.extent_built() &&!p.extent_length.trim().is_empty()).then(|| {
             let start = if p.extent_start.trim().is_empty() { "0" } else { p.extent_start.as_str() };
@@ -1724,7 +1743,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         }),
         // the row's lengths set on their own (6d), with the row they belong to; the tacks or
         // spots left out (pg2-4)
-        "sections":(((p.spans && p.extent_built()) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p)),
+        "sections":((p.in_rows(false) || p.in_rows(true) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p)),
         "both_sides":both_sides,
         // staggered: a fillet's, an edge or a butt weld's intermittent lengths on both sides only (6b)
         "staggered":p.staggered_shown() && p.staggered,
@@ -2079,6 +2098,15 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     }
 }
 
+/// The panel's intermittent lengths as saved: count, length and pitch (6b); none: continuous.
+fn lengths_from(p: &mut WeldPanelState, saved: Option<&solidcraft_engine::doc::weld::WeldSpans>) {
+    p.spans = saved.is_some();
+    if let Some(r) = saved {
+        (p.span_count, p.span_length, p.span_pitch, p.span_by_gap) = (r.count.to_string(), p.shown(r.length_mm), p.shown(r.pitch_mm), 1);
+        p.respaced();
+    }
+}
+
 /// A face set on each half (W23), as `s` has it; the switch saved alone builds the one arc, so it opens off.
 fn halves_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSettings) {
     let h2 = s.size.get("h2");
@@ -2183,11 +2211,9 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     if let Some([from, length]) = s.extent {
         (p.extent_start, p.extent_length) = (p.shown(from), p.shown(length));
     }
-    // intermittent lengths as saved: count, length and pitch (6b)
-    p.spans = s.spans.is_some();
-    if let Some(r) = &s.spans {
-        (p.span_count, p.span_length, p.span_pitch, p.span_by_gap) = (r.count.to_string(), p.shown(r.length_mm), p.shown(r.pitch_mm), 1);
-        p.respaced();
+    lengths_from(p, s.spans.as_ref());
+    if let Some(other) = p.other.as_deref_mut() {
+        lengths_from(other, s.spans_of(true));
     }
     p.staggered = s.staggered;
     state.editing = Some(id);
@@ -2675,7 +2701,9 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     }
     // Size up to's box armed: only a fillet has it; a pick made since is what the weld reaches
     if let Kind::Weld(state) = &mut d.kind
-        && state.panel.weld_type != WeldType::Fillet
+        && state.panel.side_edited().weld_type != WeldType::Fillet
+        && !(state.panel.rows_separate() && state.panel.rows_on_flat)
+        && !state.panel.angle_from_offered()
     {
         state.size_from = None;
         state.panel.size_target_active = false;

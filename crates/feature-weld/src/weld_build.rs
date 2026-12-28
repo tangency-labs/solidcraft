@@ -1557,7 +1557,7 @@ const NO_METAL: WeldBuildRefusal = WeldBuildRefusal::Picks(
 /// the second of the two (W114). Both sides lays each joint picked and the one behind it, so each
 /// was laid twice, staggered into its own gaps. `None` for every other weld.
 fn arrow_side_only(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
-    if s.weld_type != "fillet" || !s.both_sides || s.all_around || (s.spans.is_none() && s.extent.is_none()) {
+    if s.weld_type != "fillet" || !s.both_sides || s.all_around || (s.spans.is_none() && s.spans_of(true).is_none() && s.extent.is_none()) {
         return None;
     }
     let line = picked(s, "line", parts).ok()?;
@@ -5045,12 +5045,12 @@ fn over_roots(mut passes: Vec<Body>, roots: Vec<Body>) -> Vec<Body> {
 /// tells the size (W864). What has no one distance to give (W136: a curved edge or face, one that
 /// leans, a point or an edge off both joint faces) is reached where it is picked: a face where the
 /// leg runs into it beside the pick, an edge at its point nearest the pick, the leg on the joint
-/// face [`up_to::leg_face`] tells.
+/// face [`up_to::leg_face`] tells. Measured on the side the weld is on ([`size_side`], W477).
 ///
 /// # Errors
 /// [`WeldBuildRefusal::NotBuiltYet`] for a weld other than a fillet; [`WeldBuildRefusal::Picks`] in
-/// words where the picks give no one size; [`WeldBuildRefusal::PartMissing`] for a part not among
-/// `parts`.
+/// words where the picks give no one size; [`WeldBuildRefusal::WrongJoint`] on the other side of a
+/// joint that has none; [`WeldBuildRefusal::PartMissing`] for a part not among `parts`.
 pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, target: &WeldPick) -> Result<f64> {
     use WeldBuildRefusal::Picks;
     let s = settings;
@@ -5059,6 +5059,12 @@ pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, t
     }
     if !["z", "a", "z1", "z2"].contains(&key) {
         return Err(Picks("a fillet's size up to a pick is z, a, z1 or z2"));
+    }
+    // from an edge of a rounded or chamfered foot: the joint is the sharp one's (B45-U3)
+    if let Some(sharp) = edge_break::sharp(s, parts, s.both_sides || s.side == "other")
+        && let Some(target) = sharp.target(target, parts)
+    {
+        return size_up_to(&sharp.asked, &sharp.parts(parts), key, &target);
     }
     let line = picked(s, "line", parts)?;
     // the joint's two faces: its two face picks, or the faces of its one edge pick (a pick of a
@@ -5076,11 +5082,9 @@ pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, t
         }
         _ => return Err(Picks("the picks name no joint a size could be measured at")),
     };
-    let plane = |(part, face): (usize, usize)| -> Result<up_to::Plane> {
-        let p = parts[part].1.planar_face(face).ok_or(Picks("the joint's faces are not flat: no one size reaches the pick"))?;
-        Ok([p.origin, p.x, p.y].map(|v| [v.x, v.y, v.z]))
-    };
-    let planes = [plane(faces[0])?, plane(faces[1])?];
+    let faces = size_side::faces(s, parts, &line, faces, target)?;
+    let planes = size_side::planes(parts, faces, size_side::place(target, parts))
+        .ok_or(Picks("the joint cannot be read beside the pick: pick a place nearer to the joint"))?;
     let one = |on: [bool; 2], why: &'static str| -> Result<usize> {
         match on {
             [true, false] => Ok(0),

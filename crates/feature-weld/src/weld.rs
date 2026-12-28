@@ -431,7 +431,9 @@ pub struct WeldNdt {
 }
 /// The other side's own weld, where a weld on both sides differs from side to side (ISO 2553:2019
 /// 4.4.3 and 5.4.2: each side of a double-sided weld is given, and dimensioned, on its own): its
-/// type, groove shape, penetration, face and sizes. Everything else is the arrow side's.
+/// type, groove shape, penetration, face (each half's), blended toes and sizes, its own intermittent lengths, and
+/// the ones of its row set or left out ([`WeldSection::other_side`]). Everything else is the arrow
+/// side's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WeldOtherSide {
@@ -441,6 +443,22 @@ pub struct WeldOtherSide {
     pub face: String,
     pub size_by_leg: bool,
     pub size: BTreeMap<String, f64>,
+    /// Its toes blended. Left out of the file when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blend_toes: bool,
+    /// Its own intermittent lengths (AWS A2.4:2012 Figure 10(B)); `Some(None)`, `null` in the file:
+    /// continuous, whatever the arrow side is. None: laid as the arrow side. Left out of the file
+    /// when none.
+    #[serde(deserialize_with = "own_spans", skip_serializing_if = "Option::is_none")]
+    pub spans: Option<Option<WeldSpans>>,
+    /// A fillet's second half's face on this side, its height the size `h2`: given, each half of its face is set on its
+    /// own ([`WeldSettings::face2`]). None: one face, whatever the arrow side's halves are. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face2: Option<String>,
+}
+/// A `null` that is there says continuous: only a key left out is none.
+fn own_spans<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Option<WeldSpans>>, D::Error> {
+    Option::deserialize(from).map(Some)
 }
 impl Default for WeldOtherSide {
     fn default() -> Self {
@@ -448,7 +466,7 @@ impl Default for WeldOtherSide {
     }
 }
 impl WeldOtherSide {
-    /// The side `s` describes, as the other side of another weld.
+    /// The side `s` describes, as the other side of another weld, laid in that weld's lengths.
     pub fn of(s: &WeldSettings) -> Self {
         Self {
             weld_type: s.weld_type.clone(),
@@ -816,15 +834,28 @@ impl WeldSettings {
         Some(other)
     }
 
+    /// The other side's own intermittent lengths, where it has its own: `Some(None)`, continuous.
+    pub(crate) fn other_row(&self) -> Option<Option<&WeldSpans>> {
+        self.other_side.as_ref().filter(|_| self.both_sides)?.spans.as_ref().map(Option::as_ref)
+    }
+
+    /// The intermittent lengths of one side of the weld, the `other` one or the arrow side; none
+    /// where that side is continuous.
+    pub fn spans_of(&self, other: bool) -> Option<&WeldSpans> {
+        self.other_row().filter(|_| other).unwrap_or(self.spans.as_ref())
+    }
+
     /// A weld on both sides whose other side is a weld of its own (`other_side`), as two one-sided
-    /// welds: the arrow side's and the other side's. All around is left to the symbol: each side
-    /// is built along its own joint only. None: one weld, the same on both sides.
+    /// welds: the arrow side's and the other side's. All around is left to the symbol here (the
+    /// builder keeps it where the other side is a hollow). None: one weld, the same on both sides.
     pub fn sides_apart(&self) -> Option<(WeldSettings, WeldSettings)> {
         if !self.both_sides {
             return None;
         }
         let mut other = self.other_settings()?;
         let mut arrow = WeldSettings { both_sides: false, side: "arrow".into(), other_side: None, ..self.clone() };
+        arrow.sections.retain(|section| !section.other_side);
+        arrow.staggered = false;
         // (each side is welded: the other one's weld takes the place of a root bead, as on a weld alike on both)
         for side in [&mut arrow, &mut other] {
             if matches!(side.root.as_str(), "melt_through" | "backing_run") {
@@ -1323,7 +1354,7 @@ impl WeldSettings {
             return Err("a weld's From/To is a start of 0 or more and a positive length, finite".into());
         }
         // (a tack's or a spot's are the tacks or spots left out, pg2-4)
-        if !self.sections.is_empty() && self.spans.is_none() && !matches!(self.weld_type.as_str(), "tack" | "spot") {
+        if self.sections.iter().any(|section| self.spans_of(section.other_side).is_none()) && !matches!(self.weld_type.as_str(), "tack" | "spot") {
             return Err("sections are lengths of an intermittent weld: give it spans".into());
         }
         for (k, section) in self.sections.iter().enumerate() {
@@ -1557,8 +1588,10 @@ pub fn places_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Vec
         let w = &weld.settings;
         let theirs = sides(w);
         w.weld_type == settings.weld_type
-            && ((mine[0] && theirs[0]) || (mine[1] && theirs[1]))
-            && (w.spans.is_none() || settings.spans.is_none() || w.spans == settings.spans)
+            && [false, true].into_iter().any(|other| {
+                let rows = (w.spans_of(other), settings.spans_of(other));
+                mine[usize::from(other)] && theirs[usize::from(other)] && (rows.0.is_none() || rows.1.is_none() || rows.0 == rows.1)
+            })
             && overlap(w)
             && place(w) == wanted
             && !elsewhere(w)
