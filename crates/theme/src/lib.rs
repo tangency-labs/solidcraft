@@ -1308,6 +1308,13 @@ pub struct Tokens {
     pub isoparm: Color32,
     /// Command manipulators (direction arrows, handles).
     pub manipulator: Color32,
+    /// Neutral handle ink in idle, hover and drag order.
+    pub handle_neutral: [Color32; 3],
+    /// Handle ink by world X, Y and Z, in idle, hover and drag order.
+    pub handle_axes: [[Color32; 3]; 3],
+    pub handle_outline: Color32,
+    /// Plane patch fill in idle, hover and drag order.
+    pub handle_patch: [Color32; 3],
     /// Allowed assembly motion, separate from the selected face's blue.
     pub joint_manipulator: Color32,
     /// Assembly Move axis and centre, distinct from its draggable amber arrows.
@@ -1725,6 +1732,10 @@ impl Tokens {
             body_edge: view.body_edge,
             isoparm: view.isoparm,
             manipulator: view.manipulator,
+            handle_neutral: view.handle_neutral,
+            handle_axes: view.handle_axes,
+            handle_outline: view.handle_outline,
+            handle_patch: view.handle_patch,
             joint_manipulator: view.joint_manipulator,
             joint_axis: view.joint_axis,
             preview_add: view.preview_add,
@@ -1888,6 +1899,7 @@ impl Tokens {
         t.figure_axis_x = t.axis_x;
         t.figure_axis_y = t.axis_y;
         t.figure_axis_z = t.axis_z;
+        t.handle_axes = t.axes().map(|ink| [ink, ink.lerp_to_gamma(Color32::WHITE, 0.4), ink]);
         // Match SketchState::ink: fully constrained, under constrained, and conflicting.
         t.figure_ok = t.sketch_fixed;
         t.figure_warn = t.sketch;
