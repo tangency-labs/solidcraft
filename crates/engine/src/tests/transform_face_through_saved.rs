@@ -157,11 +157,48 @@ fn a_fillet_0_70_0_left_behind_a_moved_top_follows_it_after_undo() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
-/// #37981: only a fillet in an inside corner of a flat face moved straight out follows it. What else
-/// a move beside a round gives is as in 0.70.0, for the designs that hold it. A boss's top moved in
-/// leaves the round on its rim standing, a wall as thick as the round and as high as the move; and
-/// a block's top moved up with a fillet round its boss's foot and a round on an outside edge takes
-/// the fillet along and leaves the round, below a step as wide as the round.
+/// `transform-face-in-leaves-fillet-0.74.0.sc`, saved by SolidCraft 0.74.0 (`solidcraft-cli run
+/// --save`): an 80 x 20 x 24 block with a rib 6 wide, 8 out and 10 high on its side, a fillet of 2
+/// at one foot of the rib, and a Transform Face that moves that wall of the rib 1 in. 0.74.0 left
+/// the fillet where it was, with a step 1 wide, 2 high and 10 long between it and the wall
+/// (#42585). Opened, it is shown as saved; the rebuild says the body came out differently and keeps
+/// the saved one, and Undo shows the fillet at the foot of the moved wall: the block, the rib 5
+/// wide, and the fillet, `(1 - pi/4) 2^2` along 10.
+#[test]
+fn a_fillet_0_74_0_left_behind_a_rib_s_wall_moved_in_follows_it_after_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-in-leaves-fillet-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let follows = 80.0 * 20.0 * 24.0 + 5.0 * 8.0 * 10.0 + (4.0 - PI) * 10.0;
+    let step = 1.0 * 2.0 * 10.0;
+    assert!(rel(volume(&mut s), follows + step) < 1e-9, "shown as 0.74.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), follows + step) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), follows) < 1e-9, "the rebuild: {} not {follows}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// #42585: the side a rib stands on moved 1 in takes the fillet at the rib's foot along, as its wall
+/// moved in does: the block 19 deep, the rib 9 out, and the fillet, `(1 - pi/4) 2^2` along 10.
+#[test]
+fn the_side_under_a_rib_moved_in_takes_the_fillet_at_its_foot_along() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -20, 0], "length": 80, "width": 20, "height": 24, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [-3, -1, 0], "length": 6, "width": 9, "height": 10, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[3, 0, 5]], "radius": 2}));
+    run(&mut s, "solid.transform_face", json!({"body": "P", "face": [-30, 0, 12], "translate": [0, -1, 0]}));
+    let want = 80.0 * 19.0 * 24.0 + 6.0 * 9.0 * 10.0 + (4.0 - PI) * 10.0;
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} not {want}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// #37981, #42585: only a fillet in an inside corner of a flat face moved straight out or in
+/// follows it. What else a move beside a round gives is as in 0.70.0, for the designs that hold it.
+/// A boss's top moved in leaves the round on its rim standing, a wall as thick as the round and as
+/// high as the move; and a block's top moved up with a fillet round its boss's foot and a round on
+/// an outside edge takes the fillet along and leaves the round, below a step as wide as the round.
 #[test]
 fn a_round_on_an_outside_edge_stays_where_a_face_moves_beside_it() {
     let part = || {

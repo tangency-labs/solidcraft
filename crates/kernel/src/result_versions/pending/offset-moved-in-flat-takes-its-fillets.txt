@@ -1,0 +1,1 @@
+offset: Transform Face on a flat face moved straight in takes the fillets in its inside corners along, as Offset Face does, where they stayed on a step as high as the move (#42585)
