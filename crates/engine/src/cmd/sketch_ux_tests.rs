@@ -3439,6 +3439,23 @@ fn a_pasted_taper_and_a_replaced_sketch_keep_the_ratio_on_the_new_dimensions() {
 }
 
 #[test]
+fn a_named_taper_only_keeps_its_parameter_in_the_same_design() {
+    let (s, pasted) = copied_profile("slope = 1:10");
+    let local = sketch(&s);
+    let name = local.constraints.iter().find(|c| c.id == pasted).unwrap().param.as_deref().unwrap();
+    assert_eq!(s.doc.param(name).unwrap().expr, "slope");
+
+    let mut other = new_sketch();
+    other.sketch_clipboard = Some(s.sketch_clipboard.as_ref().unwrap().for_another_design());
+    run(&mut other, "sketch.paste", json!({}));
+    let foreign = sketch(&other);
+    let taper = foreign.constraints.iter().find(|c| foreign.diametral_tapers.contains(&c.id)).unwrap();
+    let param = other.doc.param(taper.param.as_deref().unwrap()).unwrap();
+    assert_eq!(param.expr, "atan2((1) / 2; (10))");
+    assert!(other.doc.param("slope").is_none());
+}
+
+#[test]
 fn a_shared_angle_becomes_a_taper_only_outside_a_closed_group() {
     let (mut s, pasted) = copied_profile("slope = 5 deg");
     run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2"]}));

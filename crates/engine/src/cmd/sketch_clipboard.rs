@@ -82,7 +82,8 @@ pub struct ClipCurve {
 pub struct ClipConstraint {
     pub kind: ConstraintKind,
     pub param: Option<(String, String)>,
-    pub diametral_taper: bool,
+    /// A marked taper's self-contained angle expression, for pasting without the source design's parameters.
+    pub diametral_taper: Option<String>,
     pub driven: bool,
     pub text: Option<Vec2>,
     /// Its tolerance, role and count (RFC 0025), pasted with it.
@@ -177,6 +178,10 @@ impl SketchClip {
         clip.pastes = 0;
         for c in &mut clip.constraints {
             let Some((expr, unit)) = c.param.as_mut() else { continue };
+            if let Some(taper) = &c.diametral_taper {
+                expr.clone_from(taper);
+                continue;
+            }
             if solidcraft_doc::expr::references(expr).is_empty() {
                 continue;
             }
@@ -458,11 +463,16 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             Some(x) => (x.expr.clone(), x.unit.clone()),
             None => (format!("{}", kind.value().unwrap_or_default()), if kind.is_angle() { "rad".into() } else { "mm".into() }),
         });
+        let diametral_taper = param.as_ref().filter(|_| sk.diametral_tapers.contains(&c.id)).and_then(|(text, _)| {
+            let source = solidcraft_doc::expr::without_formula_marker(text).trim();
+            let expression = doc.param(source).map_or(source, |p| p.expr.as_str());
+            solidcraft_doc::expr::diametral_taper_ratio(expression).map(|_| expression.to_owned())
+        });
         copied.insert(c.id.as_str(), clip.constraints.len());
         clip.constraints.push(ClipConstraint {
             kind,
             param,
-            diametral_taper: sk.diametral_tapers.contains(&c.id),
+            diametral_taper,
             driven: c.driven,
             text: c.text,
             tolerance: c.tolerance.clone(),
@@ -820,7 +830,7 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         // Each pasted dimension gets its own parameter, with the same expression.
         let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
         let id = sk.add_constraint(kind, param)?;
-        if c.diametral_taper {
+        if c.diametral_taper.is_some() {
             sk.diametral_tapers.insert(id.clone());
         }
         if let Some(nc) = sk.constraints.last_mut() {
