@@ -166,7 +166,18 @@ fn quarters(points: &[Vec3]) -> Vec<Vec3> {
     pieces.flat_map(|(p, q)| [0.0, 0.25, 0.5, 0.75].map(|s| *p + (*q - *p) * s)).chain(points.last().copied()).collect()
 }
 
-/// The joints of the faces `open` of `b`, three points to an edge; with `smooth` the smooth ones only.
+/// Three places along an edge given by its `points`, which lie on its curve: points of its own, as
+/// one between two of them lies off a curved face. A straight edge has only its two ends, and there
+/// the places are between them.
+fn places_along(points: &[Vec3]) -> Vec<Vec3> {
+    let inner = points.get(1..points.len().saturating_sub(1)).filter(|inner| !inner.is_empty());
+    let from = inner.map_or_else(|| quarters(points).into_iter().skip(1).take(3).collect(), <[Vec3]>::to_vec);
+    let mut places: Vec<usize> = [1, 2, 3].map(|part| from.len() * part / 4).into();
+    places.dedup();
+    places.into_iter().filter_map(|i| from.get(i).copied()).collect()
+}
+
+/// The joints of the faces `open` of `b`, up to three points to an edge; with `smooth` the smooth ones only.
 fn joints(b: &Body, open: &[usize], smooth: bool) -> std::result::Result<Vec<Joint>, KernelError> {
     let edges = b.edge_faces_and_points();
     let number = |f: &u32| usize::try_from(*f).ok();
@@ -193,10 +204,8 @@ fn joints(b: &Body, open: &[usize], smooth: bool) -> std::result::Result<Vec<Joi
             (true, false) => (g, f),
             _ => continue,
         };
-        let inner = quarters(points);
         let mut found = Vec::new();
-        for part in [1, 2, 3] {
-            let Some(at) = inner.get(inner.len() * part / 4).copied() else { continue };
+        for at in places_along(points) {
             let Some(n) = normal(opened, at)? else { continue };
             let joins = normal(closed, at)?.is_some_and(|m| (m - n).length() < 0.02);
             if joins || !smooth {
@@ -428,4 +437,28 @@ pub(crate) fn none_overlap(made: &Body) -> std::result::Result<bool, KernelError
 /// Shell's refusal of walls that came out open, or left a solid full, where solids touch.
 pub(crate) fn not_solid() -> DocError {
     DocError::Invalid("the shell's walls don't come out right where the solids of this body touch; another thickness may work".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A curved edge is asked about at points of its own, whatever their number: one between two of
+    /// them lies off the curve, and the face there has no normal to give. A straight edge, given by
+    /// its ends alone, is asked about between them.
+    #[test]
+    fn a_curved_edge_is_looked_at_on_its_curve() {
+        let arc = |n: u32| -> Vec<Vec3> {
+            let at = |i: u32| f64::from(i) / f64::from(n - 1);
+            (0..n).map(|i| Vec3::new(at(i), at(i) * at(i), 0.0)).collect()
+        };
+        for (n, places) in [(3, vec![1]), (4, vec![1, 2]), (5, vec![1, 2, 3]), (6, vec![2, 3, 4]), (18, vec![5, 9, 13])] {
+            let points = arc(n);
+            let want: Vec<Vec3> = places.into_iter().map(|i| points[i]).collect();
+            assert_eq!(places_along(&points), want, "{n} points");
+        }
+        let straight = [Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)];
+        assert_eq!(places_along(&straight), [1.0, 2.0, 3.0].map(|x| Vec3::new(x, 0.0, 0.0)));
+        assert!(places_along(&[]).is_empty());
+    }
 }
