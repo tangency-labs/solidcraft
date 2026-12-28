@@ -586,7 +586,7 @@ body has them, and its corner stays open. Where such flanges meet all the same, 
 overlapping in the flat or their walls touching, no sheet has the body's shape: Recognize refuses
 the body, or closes the corner and warns. Faces left out (`skip`) and sharp edges, bent or cut
 open, count as no such difference; where one lies too near such a corner to tell, a warning asks
-you to check it. What the sheet lacks away from such corners, a hole's chamfer say, is no reason to
+you to check it. What the sheet lacks away from such corners, a hole's rounded rim say, is no reason to
 refuse the body: a warning gives its volume. Where the body has all its bends rounded, and the sheet has its thickness and bend
 radii (the rule's, or kept), a warning says how much volume the sheet has more or less than the
 body; where corners of an opening are cut on the diagonal, it gives the volume of those cuts alone.

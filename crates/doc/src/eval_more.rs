@@ -2060,6 +2060,11 @@ fn converted_face_names(mb: &ModelBody, plain: Option<&(ModelBody, crate::lineag
         .collect()
 }
 
+/// Whether one of `b`'s faces is a cone.
+fn has_cone(b: &Body) -> bool {
+    (0..b.face_count()).any(|f| matches!(solidcraft_kernel::face_surface(b, f), Some(solidcraft_kernel::FaceSurface::Cone { .. })))
+}
+
 /// Converts the body `body` to sheet metal from its surfaces (#6748), its `faces` as Convert or
 /// Recognize chooses them, the faces at `engrave` engravings of Convert's panels, and the model
 /// keeps the sheet. The sheet is the rule's: its thickness and bends are, whatever the body's.
@@ -2088,14 +2093,15 @@ fn convert_to_sheet(
     let to_world = doc.model_body_offset(&mb).map(|offset| crate::mat_mul(&placement, offset)).unwrap_or(placement);
     let plain = crate::sheet_plain_threads::plain_threads(&mb);
     let source = plain.as_ref().map_or(&mb, |(p, _)| p);
-    let convert = |values: &dyn Fn(Option<f64>) -> Result<crate::ConvertRule>, faces: crate::SheetFaces| {
-        let outward = direction == "outside";
-        crate::sheet_surface_convert::convert_surfaces_checked(source, values, &picks, faces, engrave, outward, &to_world, f.require_sheet_faces)
+    // The body read with the countersinks that open from its surface, or as holes as wide as they open.
+    let convert = |values: &dyn Fn(Option<f64>) -> Result<crate::ConvertRule>, faces: crate::SheetFaces, countersinks: bool| {
+        let (outward, require_all) = (direction == "outside", f.require_sheet_faces);
+        if countersinks {
+            crate::sheet_surface_convert::convert_surfaces_checked(source, values, &picks, faces, engrave, outward, &to_world, require_all)
+        } else {
+            crate::sheet_surface_convert::recognize_without_countersinks(source, values, &picks, faces, &to_world, require_all)
+        }
     };
-    let conversion = convert(&values, faces)?;
-    for note in &conversion.notes {
-        append_warning(warning, note.clone());
-    }
     // Converting, the sheet is a body of its own, whether the body converted is kept or not: the
     // name the feature keeps for it, else the body's. Recognizing, the body becomes the sheet.
     let sheet_name = match keep_body {
@@ -2107,19 +2113,18 @@ fn convert_to_sheet(
         None => mb.name.clone(),
     };
     let names = converted_face_names(&mb, plain.as_ref());
-    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id, &names)?;
     // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
     // the body has its own thickness, and kept, each as deep from its face, at the rule's.
     // Converting, the body has none of its own: only the engravings the user picked are kept,
     // and the conversion has them already.
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
-    let bend_radius = |j: usize| match conversion.sheet.joints.get(j).map(|joint| &joint.kind) {
-        Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) => Some(bend.radius),
-        _ => None,
+    let as_ruled = |sheet: &crate::SurfaceSheet, c: &crate::SurfaceConversion, own: f64| {
+        let bend_radius = |j: usize| match c.sheet.joints.get(j).map(|joint| &joint.kind) {
+            Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) => Some(bend.radius),
+            _ => None,
+        };
+        same(own, sheet.thickness) && c.modelled_radii.iter().all(|(j, r)| bend_radius(*j).is_some_and(|b| same(*r, b)))
     };
-    let as_ruled =
-        |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(j, r)| bend_radius(*j).is_some_and(|b| same(*r, b)));
-    let own_rule = conversion.own_thickness.is_some_and(as_ruled);
     // The sheet `sheet` of the conversion `c` at the body's own thickness `own` and bends, with
     // what the body has cut in it.
     let read_back = |sheet: &crate::SurfaceSheet, c: &crate::SurfaceConversion, own: f64| {
@@ -2132,55 +2137,78 @@ fn convert_to_sheet(
     let skip = if let crate::SheetFaces::Sheet { skip, .. } = faces { skip } else { &[] };
     // The body's own gap, for the rule's where that cuts flanges back.
     let own_gap = |c: &crate::SurfaceConversion| c.own_gap.filter(|_| !c.cut_corners.is_empty());
-    let at_gap = |gap: f64, faces: crate::SheetFaces| convert(&|t| values(t).map(|rule| crate::ConvertRule { gap, ..rule }), faces);
+    let at_gap = |gap: f64, faces: crate::SheetFaces, countersinks: bool| {
+        convert(&|t| values(t).map(|rule| crate::ConvertRule { gap, ..rule }), faces, countersinks)
+    };
     // How much more than the body its sheet with nothing left out has, at the body's own sizes.
-    let whole = || -> Result<f64> {
+    let whole = |countersinks: bool| -> Result<f64> {
         let crate::SheetFaces::Sheet { face, keep_radii, .. } = faces else { return Err(DocError::Invalid("not a recognition".into())) };
         let all = crate::SheetFaces::Sheet { face, skip: &[], keep_radii };
-        let mut c = convert(&values, all)?;
+        let mut c = convert(&values, all, countersinks)?;
         if let Some(gap) = own_gap(&c) {
-            c = at_gap(gap, all)?;
+            c = at_gap(gap, all, countersinks)?;
         }
         let own = c.own_thickness.ok_or_else(|| DocError::Invalid("the body has no thickness of its own".into()))?;
         let (sheet, _) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &c, f.id, &names)?;
         Ok(kernel::measure_mass(&read_back(&sheet, &c, own)?.1)?.volume - kernel::measure_mass(&source.body)?.volume)
     };
-    let compared = |made: &Body, own: f64| match own_gap(&conversion) {
-        _ if conversion.kept_ends.is_empty() => Ok(Ok(None)),
-        None => unlike(&source.body, made, skip, &conversion.departures, &whole),
-        Some(gap) => {
-            let c = at_gap(gap, faces)?;
-            let (sheet, _) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &c, f.id, &names)?;
-            unlike(&source.body, &read_back(&sheet, &c, own)?.1, skip, &c.departures, &whole)
-        }
+    // The conversion's sheet and its solid, and what to warn of where it keeps flanges set back.
+    let made = |conversion: &crate::SurfaceConversion, countersinks: bool| -> Result<(crate::SurfaceSheet, Body, Option<String>)> {
+        let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, conversion, f.id, &names)?;
+        let whole = || whole(countersinks);
+        let compared = |made: &Body, own: f64| match own_gap(conversion) {
+            _ if conversion.kept_ends.is_empty() => Ok(Ok(None)),
+            None => unlike(&source.body, made, skip, &conversion.departures, &whole),
+            Some(gap) => {
+                let c = at_gap(gap, faces, countersinks)?;
+                let (sheet, _) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &c, f.id, &names)?;
+                unlike(&source.body, &read_back(&sheet, &c, own)?.1, skip, &c.departures, &whole)
+            }
+        };
+        // A check that fails refuses nothing: it says so.
+        let holds = |made: &Body, own: f64| match compared(made, own) {
+            Ok(found) => found.map_err(DocError::Invalid),
+            Err(e) if cancelled() => Err(e),
+            Err(_) => Ok(Some("the sheet could not be compared with the body: check its corners and where its walls touch".to_string())),
+        };
+        Ok(match conversion.own_thickness {
+            None => (sheet, solid, None),
+            Some(own) if as_ruled(&sheet, conversion, own) => {
+                let (sheet, solid) = crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?;
+                let unsure = holds(&solid, own)?;
+                (sheet, solid, unsure)
+            }
+            Some(own) => {
+                let (read, back) = read_back(&sheet, conversion, own)?;
+                let unsure = holds(&back, own)?;
+                let mut sheet = sheet;
+                sheet.recesses = read.recesses;
+                sheet.countersinks = read.countersinks;
+                let solid = if sheet.recesses.is_empty() && sheet.countersinks.is_empty() { solid } else { sheet.build()? };
+                (sheet, solid, unsure)
+            }
+        })
     };
-    // A check that fails refuses nothing: it says so.
-    let holds = |made: &Body, own: f64| match compared(made, own) {
-        Ok(found) => found.map_err(DocError::Invalid),
-        Err(e) if cancelled() => Err(e),
-        Err(_) => Ok(Some("the sheet could not be compared with the body: check its corners and where its walls touch".to_string())),
-    };
-    let mut unsure = None;
-    let (sheet, solid) = match conversion.own_thickness {
-        None => (sheet, solid),
-        Some(own) if as_ruled(own) => {
-            let (sheet, solid) = crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?;
-            unsure = holds(&solid, own)?;
-            (sheet, solid)
+    let mut countersinks = true;
+    let read = convert(&values, faces, true).and_then(|conversion| made(&conversion, true).map(|sheet| (conversion, sheet)));
+    let (conversion, (sheet, solid, unsure)) = match read {
+        // A body recognized that can't be made with the countersinks on its surface is made with
+        // holes as wide as they open, and says so.
+        Err(e) if keep_body.is_none() && !e.to_string().to_ascii_lowercase().contains("cancel") && has_cone(&source.body) => {
+            countersinks = false;
+            let conversion = convert(&values, faces, false)?;
+            let sheet = made(&conversion, false)?;
+            (conversion, sheet)
         }
-        Some(own) => {
-            let (read, made) = read_back(&sheet, &conversion, own)?;
-            unsure = holds(&made, own)?;
-            let mut sheet = sheet;
-            sheet.recesses = read.recesses;
-            sheet.countersinks = read.countersinks;
-            let solid = if sheet.recesses.is_empty() && sheet.countersinks.is_empty() { solid } else { sheet.build()? };
-            (sheet, solid)
-        }
+        read => read?,
     };
+    for note in &conversion.notes {
+        append_warning(warning, note.clone());
+    }
     if let Some(note) = unsure {
         append_warning(warning, note);
     }
+    let own_rule = conversion.own_thickness.is_some_and(|own| as_ruled(&sheet, &conversion, own));
     let sharp = !conversion.departures.sharp.is_empty();
     // A rule gap wider than the body's flanges stand apart at a corner cuts them back: say where,
     // and by how much.
@@ -2220,7 +2248,7 @@ fn convert_to_sheet(
         let left = if skip.is_empty() && !sharp {
             Ok((true, now - was))
         } else {
-            let found = told_apart(&source.body, &solid, skip, &conversion.departures, &whole)?;
+            let found = told_apart(&source.body, &solid, skip, &conversion.departures, &|| whole(countersinks))?;
             // With no end kept, all of it is away from one.
             found.map(|d| (d.more_away + d.less_away > was.abs() * SAME_VOLUME, d.more_away - d.less_away))
         };
