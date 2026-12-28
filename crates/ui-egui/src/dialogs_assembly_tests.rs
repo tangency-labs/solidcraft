@@ -7094,12 +7094,16 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
 }
 
 /// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
-/// unchanged form keeps the saved points, which the command takes where the sheet is shown.
+/// unchanged form keeps the saved points, which the command takes where the sheet is shown; the
+/// places of a Thicken's varying thickness among them.
 #[test]
 fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
     let cases = [
         ("surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5})),
         ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]], "in_place": true})),
+        ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]]})),
+        ("surface.offset", json!({"body": "Sheet", "faces": [[102, 2, 0]], "distance": 3})),
+        ("surface.ruled", json!({"body": "Sheet", "edges": [[110, 0, 0]], "distance": 3, "mode": "normal"})),
         ("surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Sheet", "edges": [[120, 5, 0]], "order": "g1"})),
         (
             "surface.fillet",
@@ -7109,6 +7113,8 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
             "surface.chamfer",
             json!({"a": {"body": "Post", "point": [113, 5, 5]}, "b": {"body": "Sheet", "point": [118, 5, 0]}, "distance": 1, "trim": "first"}),
         ),
+        // Its window shows the size at the first place alone.
+        ("surface.thicken", json!({"bodies": ["Next"], "thickness": {"sizes": [{"at": [130, 0, 0], "size": 1}, {"at": [150, 0, 0], "size": 3}]}})),
     ];
     for (command, params) in cases {
         let mut h = crate::scenario::Harness::new();

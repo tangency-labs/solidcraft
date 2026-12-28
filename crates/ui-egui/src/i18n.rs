@@ -24,7 +24,7 @@ const HINDI_TABLE: &[u8] = &[];
 
 static ENGLISH: Catalog = Catalog::numbered(
     "en",
-    "English",
+    "English (US)",
     include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")),
     include_bytes!(concat!(env!("OUT_DIR"), "/locales/en.tbl.z")),
 );
@@ -155,6 +155,9 @@ pub trait LocaleNames {
     /// is given in display order like a catalog message (see [`solidcraft_ui_text::bidi`]), so a
     /// multi-word Hebrew or Arabic name reads from the right like the interface's own labels (#10471).
     fn given_name(self, text: &str) -> String;
+    /// A design's own name, from its file or typed: shown as it is, also when it is a feature's
+    /// default name (a file `Wedge2`, #42127). Only `Untitled`, a design never named, is translated.
+    fn design_name(self, text: &str) -> String;
     /// Evaluation errors stay English for scripts; the empty Cut/Intersect hint that names
     /// another component, a feature's request to reselect a reference it lost, an open Stitch
     /// result, a revolve axis hint, a profile pick with too many curves and a pattern's coordinate
@@ -190,7 +193,8 @@ fn split_piece_suffix(text: &str) -> Option<(&str, &str)> {
 }
 
 /// The default names SolidCraft gives (`Untitled` for a new design, `Sketch1`, `Body2`,
-/// `Component3`, `Extrude1`, `Chamfer1`, …), translated.
+/// `Component3`, `Extrude1`, `Chamfer1`, …), translated. A drawing's paper reads the first four through
+/// [`solidcraft_engine::paper_words::default_name`].
 fn default_name(locale: Locale, text: &str) -> Option<String> {
     if let Some((base, number)) = split_piece_suffix(text)
         && let Some(base) = default_name(locale, base)
@@ -310,6 +314,8 @@ fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
 /// The catalog ids of a Delete Face's note of the faces it deleted beyond its pick, the one-face
 /// form of each before the other.
 const DELETE_FACE_GREW: &[&str] = &[
+    "diagnostic.delete_face_grew_continued_one",
+    "diagnostic.delete_face_grew_continued",
     "diagnostic.delete_face_grew_enclosed_one",
     "diagnostic.delete_face_grew_enclosed",
     "diagnostic.delete_face_grew_emptied_one",
@@ -389,6 +395,71 @@ fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
     }
     out.push_str(rest);
     changed.then_some(out)
+}
+
+/// Translate a single Mutual Trim extension-gap warning clause when it matches one of the three
+/// English forms emitted by `crates/doc/src/eval_surface.rs`.
+fn mutual_trim_extension_gap_clause(locale: Locale, clause: &str) -> Option<String> {
+    if let Some(rest) = clause.strip_prefix("the side of `").and_then(|s| s.strip_suffix('`'))
+        && let Some((before_name, name)) = rest.rsplit_once(" mm short of extended `")
+        && let Some((other, mid)) = before_name.split_once("` at ")
+        && let Some((point, gap)) = mid.rsplit_once(" stops ")
+        && !other.is_empty()
+        && !name.is_empty()
+        && !gap.is_empty()
+        && point.starts_with('[')
+        && point.ends_with(']')
+    {
+        let (other, name) = (locale.given_name(other), locale.given_name(name));
+        return Some(tr!(locale, "diagnostic.mutual_trim_side_stops_short", other = &other, point = point, gap = gap, name = &name));
+    }
+    if let Some(rest) = clause.strip_prefix("extended `").and_then(|s| s.strip_suffix(", leaving an open gap"))
+        && let Some((bodies, point)) = rest.rsplit_once("` only at ")
+        && let Some((name, other)) = bodies.split_once("` touches `")
+        && !name.is_empty()
+        && !other.is_empty()
+        && point.starts_with('[')
+        && point.ends_with(']')
+    {
+        let (name, other) = (locale.given_name(name), locale.given_name(other));
+        return Some(tr!(locale, "diagnostic.mutual_trim_touches_point", name = &name, other = &other, point = point));
+    }
+    if let Some(rest) = clause.strip_prefix("there is an open gap between extended `").and_then(|s| s.strip_suffix('`'))
+        && let Some((name, other)) = rest.split_once("` and `")
+        && !name.is_empty()
+        && !other.is_empty()
+    {
+        let (name, other) = (locale.given_name(name), locale.given_name(other));
+        return Some(tr!(locale, "diagnostic.mutual_trim_open_gap", name = &name, other = &other));
+    }
+    None
+}
+
+/// Translate Mutual Trim extension-gap warnings joined by `; `, keeping any other clauses intact.
+fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
+    let mut changed = false;
+    let parts: Vec<String> = text
+        .split("; ")
+        .map(|clause| match mutual_trim_extension_gap_clause(locale, clause) {
+            Some(translated) => {
+                changed = true;
+                translated
+            }
+            None => clause.to_string(),
+        })
+        .collect();
+    changed.then(|| parts.join("; "))
+}
+
+/// A Shell's note of a wall that runs out thin beside its opening (`doc::thin_wall_notice`),
+/// wherever it stands in `text`.
+fn thin_wall_beside_round(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.shell_thin_beside_round";
+    let english = Locale::new(&ENGLISH).text(id);
+    let (start, end) = english.split_once("{point}")?;
+    let (before, from) = text.split_once(start)?;
+    let (point, after) = from.split_once(end)?;
+    Some(format!("{before}{}{after}", locale.format(id, &[("point", point)])))
 }
 
 /// Each Boundary Surface note of a side that turns back over itself (`doc::boundary_notice`) in
@@ -641,6 +712,10 @@ impl LocaleNames for Locale {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
     }
 
+    fn design_name(self, text: &str) -> String {
+        if text == "Untitled" { tr!(self, "ui.untitled").to_string() } else { solidcraft_ui_text::bidi::visual(text).into_owned() }
+    }
+
     fn diagnostic(self, text: &str) -> String {
         if let Some(message) = airfoil_binary_hint(self, text) {
             return message;
@@ -759,10 +834,16 @@ impl LocaleNames for Locale {
         if let Some(message) = delete_face_grew(self, text) {
             return message;
         }
+        if let Some(message) = mutual_trim_extension_gap(self, text) {
+            return message;
+        }
         if let Some(message) = sheet_recognition_refusal(self, text) {
             return message;
         }
         if let Some(message) = boundary_turns_back(self, text) {
+            return message;
+        }
+        if let Some(message) = thin_wall_beside_round(self, text) {
             return message;
         }
         if let Some(message) = curve_pick_error(self, text) {
@@ -826,6 +907,10 @@ pub fn tr_dyn(text: &str) -> String {
 }
 pub fn tr_name(text: &str) -> String {
     solidcraft_ui_text::locale().given_name(text)
+}
+/// A design's own name ([`LocaleNames::design_name`]).
+pub fn tr_design_name(text: &str) -> String {
+    solidcraft_ui_text::locale().design_name(text)
 }
 pub fn tr_diagnostic(text: &str) -> String {
     solidcraft_ui_text::locale().diagnostic(text)
@@ -1084,6 +1169,35 @@ mod tests {
         assert!(failure.text().starts_with("Dutchman konnte cube.f3d nicht öffnen: Es verlangt 2048 MiB Arbeitsspeicher, Plugins dürfen 128 MiB"));
     }
 
+    /// A drawing's built-in paper words (#19884): the engine's English is the catalog's, every
+    /// language a drawing can be written in (Drawing Settings offers every catalog) has each word, so
+    /// none prints a word of English left over, and a word whose English a label already had leaves
+    /// that label as it was: [`Locale::label`] still shows the older message's text. English and its
+    /// regional forms print the English, through their base language.
+    #[test]
+    fn the_paper_words_are_in_every_label_language_and_take_over_no_label() {
+        use solidcraft_engine::paper_words::MESSAGES;
+        install();
+        let english = Locale::for_language("en").catalog().messages();
+        for (id, text) in MESSAGES {
+            assert_eq!(Locale::for_language("en").text(id), *text, "{id}: the engine's English is the catalog's");
+            let older: Vec<&str> = english
+                .iter()
+                .filter(|(other, said)| said.as_str() == *text && !other.starts_with("drawing.paper."))
+                .map(|(other, _)| other.as_str())
+                .collect();
+            for catalog in LOCALES.iter().filter(|catalog| catalog.id.split('-').next() != Some("en")) {
+                let (language, locale) = (catalog.id, Locale::new(catalog));
+                assert!(locale.catalog().messages().contains_key(*id), "{language} has no {id}");
+                let label = locale.label(text);
+                assert!(
+                    older.is_empty() || older.iter().any(|other| locale.text(other) == label),
+                    "{language}: `{text}` now shows `{label}`, none of {older:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn component_ambiguity_is_translated_without_truncating_names() {
         install();
@@ -1253,6 +1367,32 @@ mod tests {
             let unknown = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; another reason");
             assert_eq!(super::tr_engine_error(&unknown), unknown);
         }
+    }
+
+    #[test]
+    fn mutual_trim_extension_gap_warnings_are_translated() {
+        install();
+        let de = Locale::for_language("de");
+        let en = Locale::for_language("en");
+        let joined = "the side of `Plate` at [30, 25, 12.5] stops 5 mm short of extended `Wall`; the side of `Plate` at [30, 35, 12.5] stops 5 mm short of extended `Wall`";
+        assert_eq!(en.diagnostic(joined), joined);
+        assert_eq!(
+            de.diagnostic(joined),
+            "Die Seite von `Plate` bei [30, 25, 12.5] endet 5 mm vor dem verlängerten `Wall`; Die Seite von `Plate` bei [30, 35, 12.5] endet 5 mm vor dem verlängerten `Wall`"
+        );
+        let touch = "extended `Body1` touches `Body2` only at [0, 10, 0], leaving an open gap";
+        assert_eq!(en.diagnostic(touch), touch);
+        assert_eq!(
+            de.diagnostic(touch),
+            format!(
+                "Das verlängerte `{}` berührt `{}` nur bei [0, 10, 0] und lässt eine offene Lücke",
+                de.given_name("Body1"),
+                de.given_name("Body2")
+            )
+        );
+        let fallback = "there is an open gap between extended `Wall` and `Plate`";
+        assert_eq!(en.diagnostic(fallback), fallback);
+        assert_eq!(de.diagnostic(fallback), "Zwischen dem verlängerten `Wall` und `Plate` bleibt eine offene Lücke");
     }
 
     /// #16164: the refusal to move a point the sketch holds fixed, or projects from a body, says
@@ -1661,7 +1801,8 @@ mod tests {
             "Material is missing from the recognised sheet at face `F4:side` at (1.000, 2.000, 3.000). The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
         ] {
             let wrapped = format!("sheet.recognize: {message}; another warning");
-            assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped);
+            assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped.replace("recognise", "recognize"));
+            assert_eq!(Locale::for_language("en-GB").diagnostic(&wrapped), wrapped);
             let translated = Locale::for_language("de").diagnostic(&wrapped);
             assert_ne!(translated, wrapped);
             assert!(translated.contains("`F4:side`") && translated.contains("(1.000, 2.000, 3.000)"), "{translated}");
@@ -1769,7 +1910,13 @@ mod tests {
     fn delete_face_grown_note_is_translated_with_its_count() {
         install();
         use solidcraft_engine::kernel::Growth;
-        let growths = [(Growth::Enclosed, "enclosed"), (Growth::Emptied, "emptied"), (Growth::Stranded, "stranded"), (Growth::Lump, "lump")];
+        let growths = [
+            (Growth::Continued, "continued"),
+            (Growth::Enclosed, "enclosed"),
+            (Growth::Emptied, "emptied"),
+            (Growth::Stranded, "stranded"),
+            (Growth::Lump, "lump"),
+        ];
         for (growth, key) in growths {
             let note = |faces: Vec<usize>| solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth }.notice();
             let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));
@@ -1785,6 +1932,24 @@ mod tests {
                 );
                 assert_eq!(translated, expected, "{language} {key}");
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
+            }
+        }
+    }
+
+    /// #42475: the note of a wall that runs out thin beside a Shell's opening keeps the place it
+    /// names and what stands round it, in every complete language.
+    #[test]
+    fn a_shells_thin_wall_note_is_translated_with_its_place() {
+        install();
+        let note = solidcraft_engine::doc::thin_wall_notice([-12.5, 0.0, 7.1234].into());
+        for (before, after) in [("", ""), ("Shell1: ", "; another warning")] {
+            let message = format!("{before}{note}{after}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["ar", "he", "ja", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let said = locale.format("diagnostic.shell_thin_beside_round", &[("point", "[-12.500, 0.000, 7.123]")]);
+                assert_eq!(locale.diagnostic(&message), format!("{before}{said}{after}"), "{language}");
+                assert!(!said.contains("runs out thin") && said.contains("7.123"), "{language}: {said}");
             }
         }
     }
@@ -2066,6 +2231,19 @@ mod tests {
         }
     }
 
+    /// SolidCraft's materials print in English by the name its library gives them, which is the US
+    /// spelling, and as Aluminium in the UK's (#22084).
+    #[test]
+    fn a_materials_english_word_is_its_library_name() {
+        install();
+        let (english, uk) = (Locale::for_language("en"), Locale::for_language("en-GB"));
+        let read: std::collections::BTreeSet<&str> =
+            english.catalog().messages().iter().filter(|(id, _)| id.starts_with("drawing.paper.material.")).map(|(_, text)| text.as_str()).collect();
+        let library = solidcraft_engine::doc::MATERIALS.iter().map(|(name, ..)| *name).filter(|name| *name != "Default").collect();
+        assert_eq!(read, library);
+        assert_eq!(uk.catalog().messages().get("drawing.paper.material.aluminum").map(String::as_str), Some("Aluminium"));
+    }
+
     /// English first, then by id, so adding a locale edits only its own line.
     #[test]
     fn locales_are_listed_english_first_then_by_id() {
@@ -2080,7 +2258,7 @@ mod tests {
     fn english_uk_shows_uk_spelling_and_english_for_the_rest() {
         install();
         let (uk, english) = (Locale::for_language("en-GB"), Locale::for_language("en"));
-        assert_eq!(uk.name(), "English (UK)");
+        assert_eq!((Locale::for_language("en").name(), uk.name()), ("English (US)", "English (UK)"));
         assert_eq!(uk.label("Center X"), "Centre X");
         assert_eq!(uk.label("Customize Toolbar"), "Customise Toolbar");
         assert_eq!(uk.text("ui.design_properties.organization"), "Organisation");
@@ -2156,6 +2334,28 @@ mod tests {
         // Only the whole default name: names people type stay as typed.
         assert_eq!(ja.given_name("Untitled bracket"), "Untitled bracket");
         assert_eq!(ja.given_name("Boss"), "Boss");
+    }
+
+    /// The screen and a drawing's paper show a default name alike (#19884): both ask the engine's one
+    /// rule, so in every left-to-right language an untitled design reads on its drawing as on its tab,
+    /// and so does each other name. Right to left, paper keeps the catalog's reading order, which the
+    /// screen turns into display order for egui.
+    #[test]
+    fn the_screen_and_paper_show_a_default_name_alike() {
+        use solidcraft_engine::paper_words::given_name as on_paper;
+        install();
+        let names = ["Untitled", "Sketch1", "Body2", "Component3", "Untitled bracket", "untitled", "Sans titre", "Boss"];
+        let left_to_right = LOCALES.iter().filter(|catalog| !catalog.messages().values().any(|text| bidi::has_rtl(text)));
+        for catalog in left_to_right {
+            let locale = Locale::for_language(catalog.id);
+            for name in names {
+                assert_eq!(locale.given_name(name), on_paper(catalog.id, name), "{}: {name}", catalog.id);
+            }
+        }
+        assert_eq!(on_paper("fr", "Untitled"), "Sans titre");
+        let hebrew = Locale::for_language("he");
+        assert_eq!(on_paper("he", "Untitled"), hebrew.catalog().messages()["ui.untitled"], "reading order");
+        assert_eq!(hebrew.given_name("Untitled"), hebrew.text("ui.untitled"), "display order");
     }
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     use std::collections::BTreeSet;
