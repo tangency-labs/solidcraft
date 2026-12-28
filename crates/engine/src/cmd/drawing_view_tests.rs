@@ -8100,7 +8100,7 @@ fn drawn_material_hatches(s: &Session, id: u64) -> (ShownSet, crate::drawing_vie
     let view = crate::drawing_view::drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
     let shown = crate::drawing_view::shown(s);
     let (set, extents) = crate::drawing_view::measured(&shown, &view).unwrap();
-    let frame = crate::drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&view, &extents, Vec2::ZERO, "test").unwrap();
     let list = view.material_hatches.as_deref().map_or(&[][..], Vec::as_slice);
     let material = |body: &str| s.doc.resolved_body_material(body).map(str::to_string);
     let hatching = crate::drawing_view::hatches_by_material(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value, list, &material);
