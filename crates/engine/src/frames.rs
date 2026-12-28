@@ -256,8 +256,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
-        // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
-        "surface.rebuild" => &[("faces", Picks), ("body", Body)],
+        // Rebuild Surface refits its faces, and Convert to NURBS converts them, in their body's own
+        // frame, as Offset Faces does.
+        "surface.rebuild" | "surface.convert_to_nurbs" => &[("faces", Picks), ("body", Body)],
         // Edit Face moves its face's points in their body's own frame, as Rebuild Surface does.
         "surface.edit_face" => &[("face", Pick), ("body", Body)],
         // Convert to Freeform opens its face's net in that body's frame, as Edit Face reads it.
@@ -336,7 +337,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
     }
 }
 
-/// Commands with no row in [`table`] that keep the picks of a body or surface in the feature:
+/// Commands with no row in [`table`] that keep picks, points or directions in the feature:
 /// Edit Feature gives them back as they are shown (in the world), and the constructor takes them
 /// into the feature's component, as it does for a new one (`component::to_active_frame`). Marking
 /// the redefine as mapped would keep them in the world, where the rebuild looks for the face or
@@ -358,7 +359,14 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
             | "surface.boundary"
             | "surface.unstitch"
             | "surface.reverse_normal"
+            | "surface.extrude"
             | "solid.pipe"
+            | "solid.rib"
+            | "solid.web"
+            | "construct.plane.tangent"
+            | "construct.plane.midplane"
+            | "construct.plane.along_path"
+            | "construct.plane.square_to_line"
     )
 }
 
@@ -1344,7 +1352,10 @@ impl Mapper<'_> {
 
     fn body(&mut self, v: &Value) -> Option<Value> {
         match v {
-            Value::String(n) => self.own_name(n).map(Value::String),
+            Value::String(n) => self.own_name(n).map(|own| {
+                NAMED.with(|named| named.replace(Some((own.clone(), n.clone()))));
+                Value::String(own)
+            }),
             Value::Array(a) => {
                 let out: Vec<Value> = a.iter().map(|x| self.body(x).unwrap_or_else(|| x.clone())).collect();
                 Some(Value::Array(out))
@@ -1380,6 +1391,9 @@ thread_local! {
     static OUTER_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The picks of the running command.
     static PICKS: std::cell::RefCell<Vec<Pick>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The placement the running command's `body` named, where that isn't the part's own name:
+    /// (the part's own name, which the command is given, the placement's), for [`named_placement`].
+    static NAMED: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
     /// A new box's corner coordinates shifted by a size that defines a parameter: (axis, the text
     /// given, the text naming the parameter), for [`name_box_corner`].
     static BOX_NAMES: std::cell::RefCell<Vec<(usize, String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1443,10 +1457,22 @@ pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
     PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.frame))
 }
 
+/// The frame the running command's `nth` pick seen at `point` was taken into (counting from 0, as
+/// [`picked_world`] does), when it was picked on a face.
+pub(crate) fn picked_frame_nth(point: Vec3, nth: usize) -> Option<Mat> {
+    PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).filter(|p| !p.bodies.is_empty()).map(|p| p.frame))
+}
+
 /// Where the running command's `nth` pick seen at `point` was picked (counting from 0: two picks
 /// on parts placed apart can be the same point in their own frames).
 pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).map(|p| p.world))
+}
+
+/// The placement (`Panel (Part:2)`) the running command named where it is given the part's own name
+/// `own` (`Panel`). `None` where it was called by that name, which is also every placement's.
+pub(crate) fn named_placement(own: &str) -> Option<String> {
+    NAMED.with(|named| named.borrow().as_ref().filter(|(o, _)| o == own).map(|(_, placement)| placement.clone()))
 }
 
 /// `world`, a point where the model shows it, in the frame of the placed body `body` (its world
@@ -1466,6 +1492,7 @@ pub(crate) fn in_body_frame(s: &Session, body: &str, world: Vec3) -> Option<Vec3
 /// Start a command with picks from the viewport and map them into their components' frames.
 pub(crate) fn prepare_world_picks(s: &Session, id: &str, params: &Value) -> crate::Result<Option<Value>> {
     PICKS.with(|picks| picks.borrow_mut().clear());
+    NAMED.with(|named| named.take());
     BOX_NAMES.with(|names| names.borrow_mut().clear());
     refuse_posed_picks(s, id, params)?;
     to_local(s, id, params)
@@ -1564,6 +1591,7 @@ pub(crate) fn host_call() -> HostCall {
         outer_move: OUTER_MOVE.with(|v| v.replace(false)),
         refusal: REFUSAL.with(|v| v.take()),
         picks: PICKS.with(|v| v.take()),
+        named: NAMED.with(|v| v.take()),
         box_names: BOX_NAMES.with(|v| v.take()),
         copy_frames: COPY_FRAMES.with(|v| v.take()),
     }
@@ -1575,6 +1603,7 @@ pub(crate) struct HostCall {
     outer_move: bool,
     refusal: Option<String>,
     picks: Vec<Pick>,
+    named: Option<(String, String)>,
     box_names: Vec<(usize, String, String)>,
     copy_frames: Option<Value>,
 }
@@ -1586,6 +1615,7 @@ impl Drop for HostCall {
         OUTER_MOVE.with(|v| v.set(self.outer_move));
         REFUSAL.with(|v| v.replace(self.refusal.take()));
         PICKS.with(|v| v.replace(std::mem::take(&mut self.picks)));
+        NAMED.with(|v| v.replace(self.named.take()));
         BOX_NAMES.with(|v| v.replace(std::mem::take(&mut self.box_names)));
         COPY_FRAMES.with(|v| v.replace(self.copy_frames.take()));
     }
@@ -2840,7 +2870,7 @@ fn world_vectors(cmd: &str) -> &'static [(&'static str, &'static str, bool)] {
         "solid.sweep" | "surface.sweep" => {
             &[("/orientation", "/orientation/direction", false), ("/orientation/direction", "/orientation/direction", false)]
         }
-        "solid.draft" => &[("/pull", "/pull", false)],
+        "solid.draft" | "solid.rib" | "solid.web" => &[("/pull", "/pull", false)],
         "solid.dogbone" => &[("/along", "/along", false)],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("/direction", "/direction", false), ("/hook", "/hook", false), ("/along", "/along", false)]

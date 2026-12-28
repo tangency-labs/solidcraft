@@ -88,10 +88,63 @@ fn whole_profile_indices(ss: &SolvedSketch, profiles: &[WholeProfileBoundary]) -
     whole_profile_indices_in(&ss.profiles, &ss.name, profiles)
 }
 
+/// The sketch's curves that bound profiles, each with the link that draws it.
+type LinkOf<'a> = std::collections::HashMap<&'a str, Option<&'a str>>;
+
+fn links_of_curves(ss: &SolvedSketch) -> LinkOf<'_> {
+    let mut links = LinkOf::new();
+    for curve in ss.sketch.curves.iter().filter(|curve| !curve.construction && !curve.centerline) {
+        links.entry(curve.id.as_str()).or_insert(curve.link.as_deref());
+    }
+    links
+}
+
+/// The complete loop that a projection now draws in place of the saved loop `saved`, some of whose
+/// curves it no longer draws: a release that projects a face's edge as one curve instead of
+/// several, or an edit of the face, gives its outline other curves (#15629). It is the only loop
+/// in `now` drawn wholly by one projection and holding every curve left of the saved one, all of
+/// them that projection's too. `None` where any of that is in doubt.
+fn projected_again<'a>(ss: &SolvedSketch, links: &LinkOf<'_>, saved: &[String], now: &BTreeSet<&'a Vec<String>>) -> Option<&'a Vec<String>> {
+    let link_of = |id: &String| links.get(id.as_str()).copied();
+    let left: BTreeSet<&String> = saved.iter().filter(|id| link_of(id).is_some()).collect();
+    if left.len() == saved.len() {
+        return None;
+    }
+    let link = link_of(left.first()?)??;
+    let projects = |link: &solidcraft_sketch::Link| link.kind == solidcraft_sketch::LinkKind::Project && !link.lost;
+    if !ss.sketch.links.iter().any(|l| l.id == link && projects(l)) || left.iter().any(|id| link_of(id) != Some(Some(link))) {
+        return None;
+    }
+    let holds_what_is_left = |l: &Vec<String>| l.iter().filter(|id| left.contains(id)).count() == left.len();
+    let mut fits = now.iter().filter(|l| holds_what_is_left(l) && l.iter().all(|id| link_of(id) == Some(Some(link))));
+    let found = fits.next()?;
+    fits.next().is_none().then_some(*found)
+}
+
+/// The saved boundary `identity` with each loop that a projection draws again named as it is now
+/// ([`projected_again`]). `None` where no loop is.
+fn with_projections_now(
+    ss: &SolvedSketch,
+    links: &LinkOf<'_>,
+    identity: &WholeProfileBoundary,
+    current: &[Option<WholeProfileBoundary>],
+) -> Option<WholeProfileBoundary> {
+    let now: BTreeSet<&Vec<String>> = current.iter().flatten().flat_map(|b| std::iter::once(&b.outer).chain(&b.holes)).collect();
+    let renamed = |saved: &Vec<String>| {
+        let again = if now.contains(saved) { None } else { projected_again(ss, links, saved, &now) };
+        again.unwrap_or(saved).clone()
+    };
+    let mut holes: Vec<Vec<String>> = identity.holes.iter().map(renamed).collect();
+    holes.sort();
+    let boundary = WholeProfileBoundary { outer: renamed(&identity.outer), holes };
+    (boundary != *identity).then_some(boundary)
+}
+
 /// Lenient evaluation of [`ProfileSel::WholeBoundaries`] (#35262): matches exact complete
 /// boundaries first; when a non-offset profile's outer boundary no longer exists after a sketch
 /// edit (trimmed, split, or cut by a chord line), falls back via [`fallback_loop`] with a
-/// localized warning note just like [`ProfileSel::Curves`]. Offset outputs and hole-only changes
+/// localized warning note just like [`ProfileSel::Curves`]. A loop that a projection draws with
+/// other curves now is that loop ([`projected_again`]). Offset outputs and other hole-only changes
 /// remain strictly exact.
 fn whole_profile_indices_lenient(
     ss: &SolvedSketch,
@@ -101,6 +154,7 @@ fn whole_profile_indices_lenient(
 ) -> Result<Vec<usize>> {
     validate_whole(profiles)?;
     let current = ss.profiles.iter().map(whole_boundary).collect::<Vec<_>>();
+    let links = std::cell::OnceCell::new();
     let mut indices = Vec::new();
     for identity in profiles {
         let mut matches = current.iter().enumerate().filter(|(_, candidate)| candidate.as_ref() == Some(identity));
@@ -119,6 +173,19 @@ fn whole_profile_indices_lenient(
             .any(|id| is_offset_output(&ss.sketch, id) || is_freeform_offset_output(&ss.sketch, id));
         if has_offset_curve {
             return Err(DocError::Unknown(format!("complete source profile in {}", ss.name)));
+        }
+        if let Some(renamed) = with_projections_now(ss, links.get_or_init(|| links_of_curves(ss)), identity, &current) {
+            let mut matches = current.iter().enumerate().filter(|(_, candidate)| candidate.as_ref() == Some(&renamed));
+            if let (Some((index, _)), None) = (matches.next(), matches.next()) {
+                let note = format!("a projection in {} draws a picked profile's outline with other curves now; using that outline", ss.name);
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                if !indices.contains(&index) {
+                    indices.push(index);
+                }
+                continue;
+            }
         }
         if loop_is_gone(&ss.sketch, &identity.outer) {
             notes.push(format!(
@@ -379,7 +446,8 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
 
 /// The profiles a solid feature takes when `profiles` is left out: even-odd nesting over what was
 /// drawn, so a loop inside an outline is its hole and a loop inside that hole is material again
-/// (#5172), and a gap that crossing loops close off without holding it stays out (#19963).
+/// (#5172), and a gap that crossing loops close off without holding it stays out (#19963) unless an
+/// outline holds them, where it is that outline's material ([`material_profiles`]).
 /// Projected reference geometry neither adds to it nor cuts it, as for `All` (#15521), unless
 /// the drawn curves make no profile. Without nesting or gaps this is `All`, and so it is for a
 /// sketch past the limits the nesting is worked out within, as before. Otherwise the material
@@ -494,16 +562,21 @@ pub(crate) fn profiles_inside(ss: &SolvedSketch, regions: &[solidcraft_sketch::P
         .collect()
 }
 
-/// The profiles of `ps` that are material: inside an even number of the others' holes, and not
-/// a gap (`gaps`, by index; none when empty).
+/// The profiles of `ps` that are material. With no `gaps` flag set, those inside an even number
+/// of the others' holes. A gap (`gaps`, by index; none when empty) is a region inside none of the
+/// drawn loops that close it off: empty on its own, and part of the material around it where an
+/// outline holds those loops (#19963, #37589). So is a region that holes touching only at their
+/// corners close off ([`enclosed_between`]). Such a region adds no level of nesting: a loop drawn
+/// inside one that is material is a hole in it.
 pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Vec<&'a solidcraft_sketch::Profile> {
     // Only a profile with holes has others inside it: each hole's polyline (as `Loop2::contains`
     // builds it) and box once, by the profile it is a hole of.
-    let holes: Vec<Vec<(solidcraft_geom::Ring<cad_values::Vec2>, solidcraft_geom::Aabb2)>> = ps
+    let holes: Vec<(usize, Vec<_>)> = ps
         .iter()
-        .filter(|other| !other.region.holes.is_empty())
-        .map(|other| {
-            other
+        .enumerate()
+        .filter(|(_, other)| !other.region.holes.is_empty())
+        .map(|(owner, other)| {
+            let rings = other
                 .region
                 .holes
                 .iter()
@@ -512,20 +585,121 @@ pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]
                     let bounds = ring.bounds();
                     (ring, bounds)
                 })
+                .collect();
+            (owner, rings)
+        })
+        .collect();
+    // The profiles whose holes each profile lies in.
+    let around: Vec<Vec<usize>> = ps
+        .iter()
+        .map(|p| {
+            let probe = p.region.interior_point();
+            holes
+                .iter()
+                .filter(|(_, of)| of.iter().any(|(ring, bounds)| bounds.contains(probe) && ring.contains(probe)))
+                .map(|(owner, _)| *owner)
                 .collect()
         })
         .collect();
-    ps.iter()
-        .enumerate()
-        .filter(|(i, p)| {
-            if gaps.get(*i).copied().unwrap_or(false) {
-                return false;
+    let between = if gaps.is_empty() { Vec::new() } else { enclosed_between(ps, &around, gaps) };
+    let flagged = |flags: &[bool], i: usize| flags.get(i).copied().unwrap_or(false);
+    // Outermost first, so that every profile around one is decided before it.
+    let mut order: Vec<usize> = (0..ps.len()).collect();
+    order.sort_by_key(|i| around.get(*i).map_or(0, Vec::len));
+    let mut filled = vec![false; ps.len()];
+    let mut material = vec![false; ps.len()];
+    for i in order {
+        let Some(of) = around.get(i) else { continue };
+        let odd = of.iter().filter(|owner| !flagged(&filled, **owner)).count() % 2 == 1;
+        let enclosed = flagged(gaps, i) || flagged(&between, i);
+        if let Some(slot) = material.get_mut(i) {
+            *slot = odd == enclosed;
+        }
+        if let Some(slot) = filled.get_mut(i) {
+            *slot = odd && enclosed;
+        }
+    }
+    ps.iter().zip(material).filter(|(_, m)| *m).map(|(p, _)| p).collect()
+}
+
+/// The curves of profile `i`'s outer loop, where it runs along whole curves only.
+fn outer_curve_set(ps: &[solidcraft_sketch::Profile], i: usize) -> Option<BTreeSet<&str>> {
+    Some(ps.get(i)?.whole_outer_curves()?.iter().map(String::as_str).collect())
+}
+
+/// The regions that holes touching only at their corners close off inside a plate, as four squares
+/// in a ring do (#37589): four curve ends meet at such a corner, so no drawn loop says which side
+/// is the hole. Such a region lies in a hole of a plate (`around`, the profiles whose holes hold
+/// each profile) and every curve of it also bounds a region on the outline, one that has a curve no
+/// other region has. Those regions on the outline share no curve among themselves: separate holes
+/// all round it. Regions joined by shared curves are judged together, so one hole drawn split in
+/// two says nothing about another. Only whole curves count, so a region that crossing curves cut
+/// out is left to the drawn loops (`gaps`).
+fn enclosed_between(ps: &[solidcraft_sketch::Profile], around: &[Vec<usize>], gaps: &[bool]) -> Vec<bool> {
+    let depth = |i: usize| around.get(i).map_or(0, Vec::len);
+    // The regions directly in each plate's holes: a plate is material by nesting alone.
+    let mut inside: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, of) in around.iter().enumerate() {
+        if let Some(&plate) = of.iter().max_by_key(|owner| depth(**owner))
+            && depth(plate) % 2 == 0
+            && !gaps.get(plate).copied().unwrap_or(false)
+        {
+            inside.entry(plate).or_default().push(i);
+        }
+    }
+    let mut found = vec![false; ps.len()];
+    for regions in inside.into_values() {
+        // How many of the regions each curve bounds, and which of them are joined by one.
+        let mut joined: Vec<usize> = (0..regions.len()).collect();
+        let mut used: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
+        for (k, i) in regions.iter().enumerate() {
+            let curves: BTreeSet<&str> = ps.get(*i).into_iter().flat_map(|p| &p.outer_curves).map(String::as_str).collect();
+            for id in curves {
+                let (first, count) = used.entry(id).or_insert((k, 0));
+                *count += 1;
+                let (a, b) = (root(&mut joined, *first), root(&mut joined, k));
+                if let Some(slot) = joined.get_mut(b) {
+                    *slot = a;
+                }
             }
-            let probe = p.region.interior_point();
-            holes.iter().filter(|of| of.iter().any(|(ring, bounds)| bounds.contains(probe) && ring.contains(probe))).count() % 2 == 0
-        })
-        .map(|(_, p)| p)
-        .collect()
+        }
+        let outer = |id: &str| used.get(id).is_some_and(|(_, count)| *count == 1);
+        // The curves of the regions on the outline, and the joined sets where two of them share one.
+        let mut ring: BTreeSet<&str> = BTreeSet::new();
+        let mut split: BTreeSet<usize> = BTreeSet::new();
+        for (k, i) in regions.iter().enumerate() {
+            let Some(curves) = outer_curve_set(ps, *i).filter(|c| c.iter().any(|id| outer(id))) else { continue };
+            for id in curves {
+                if !ring.insert(id) {
+                    split.insert(root(&mut joined, k));
+                }
+            }
+        }
+        for (k, i) in regions.iter().enumerate() {
+            if !split.contains(&root(&mut joined, k))
+                && outer_curve_set(ps, *i).is_some_and(|c| !c.is_empty() && c.iter().all(|id| !outer(id) && ring.contains(id)))
+                && let Some(slot) = found.get_mut(*i)
+            {
+                *slot = true;
+            }
+        }
+    }
+    found
+}
+
+/// The set `k` is joined into, by its first member in `joined`, shortening the way there.
+fn root(joined: &mut [usize], mut k: usize) -> usize {
+    while let Some(&up) = joined.get(k) {
+        if up == k {
+            break;
+        }
+        let above = joined.get(up).copied().unwrap_or(up);
+        if let Some(slot) = joined.get_mut(k) {
+            *slot = above;
+        }
+        k = above;
+    }
+    k
 }
 
 /// What a feature that takes every profile of a sketch says when a closed loop of the sketch
@@ -866,6 +1040,42 @@ fn selection_indices_in(
                     }
                     indices.push(unique_profile(ss, &ss.sketch.offset_boundary(id)?)?);
                 } else {
+                    // A saved walk can name both pieces at a touch even when its set of
+                    // curves names just one (#40159). Check it before discarding repeats.
+                    let repeated = curves.iter().collect::<BTreeSet<_>>().len() != curves.len();
+                    if repeated
+                        && notes.is_some()
+                        && let Some(pieces) = solidcraft_sketch::split_profile_by_curves(&ss.profiles, curves)
+                        && is_analytic_loop(&ss.sketch, curves)
+                    {
+                        for index in pieces {
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        }
+                        continue;
+                    }
+                    // An outline drawn twice, a hair apart (#38512): its area is bounded by the first
+                    // drawing now, where the saved loop changed between the two at each crossing.
+                    // Only while a feature is evaluated: a command's pick stays exact.
+                    if notes.is_some()
+                        && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
+                        && let Some(pick) = solidcraft_sketch::pick_drawn_twice(&ss.profiles, curves)
+                    {
+                        let mut add = |index: usize| {
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        };
+                        match pick {
+                            solidcraft_sketch::DrawnTwicePick::Profile(index) => add(index),
+                            solidcraft_sketch::DrawnTwicePick::Divided(parts) => parts.into_iter().for_each(add),
+                            solidcraft_sketch::DrawnTwicePick::Crumb => {
+                                gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
+                            }
+                        }
+                        continue;
+                    }
                     // Every curve of the loop deleted (a hole taken out of the sketch): leave the
                     // loop out and say so; the other loops still build.
                     if let Some(notes) = notes.as_deref_mut()
@@ -880,21 +1090,6 @@ fn selection_indices_in(
                             quoted(&distinct)
                         ));
                         gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
-                        continue;
-                    }
-                    // A saved walk can name both pieces at a touch even when its set of
-                    // curves names just one (#40159). Check it before discarding repeats.
-                    let repeated = curves.iter().collect::<BTreeSet<_>>().len() != curves.len();
-                    if repeated
-                        && notes.is_some()
-                        && let Some(pieces) = solidcraft_sketch::split_profile_by_curves(&ss.profiles, curves)
-                        && is_analytic_loop(&ss.sketch, curves)
-                    {
-                        for index in pieces {
-                            if !indices.contains(&index) {
-                                indices.push(index);
-                            }
-                        }
                         continue;
                     }
                     // Repeated saved IDs of free curves identify exact graph spans. Their

@@ -110,7 +110,6 @@ crates/doc/src/eval.rs:ModelBody::sketch_frame dot=2
 crates/doc/src/eval.rs:bridge_tools cross=1,dot=2,normalized=1
 crates/doc/src/eval.rs:build_import_mesh triangles=2
 crates/doc/src/eval.rs:curved_face cross=1
-crates/doc/src/eval.rs:edge_dir normalized=1
 crates/doc/src/eval.rs:eval_feature_kind components=5
 crates/doc/src/eval.rs:face_plane closest_on_triangle=1,components=2,dot=10,triangles=1
 crates/doc/src/eval.rs:face_samples triangles=1
@@ -388,6 +387,7 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::clear_of_neighbours dot=5
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::copied cross=1,dot=5
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::curved_edge_at components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_left_by_cuts dot=2
+crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_near components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_slants dot=2,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::far_edge cross=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::flanges_on_checked cross=3,dot=18,normalized=1
@@ -395,7 +395,6 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_markers components=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_panel_at components=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_setup components=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_side dot=5
-crates/doc/src/sheet_surface_features.rs:SurfaceSheet::free_edge_at components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::free_rip_stretches dot=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::held_beside dot=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::joint_along cross=1,dot=1
@@ -564,7 +563,7 @@ crates/engine/src/cmd/measure_exact.rs:PlaneFrame::dir dot=2
 crates/engine/src/cmd/measure_exact.rs:PlaneFrame::new cross=2,normalized=1
 crates/engine/src/cmd/measure_exact.rs:PlaneFrame::point dot=2
 crates/engine/src/cmd/measure_exact.rs:cylinder_band dot=3
-crates/engine/src/cmd/measure_exact.rs:edge_sweep dot=4
+crates/engine/src/cmd/measure_exact.rs:edge_sweep dot=3
 crates/engine/src/cmd/measure_exact.rs:flat_patch dot=2
 crates/engine/src/cmd/measure_exact.rs:straight_along dot=1,normalized=1
 crates/engine/src/cmd/measure_sel.rs:arc_points cross=1
@@ -1312,14 +1311,6 @@ crates/geom/src/drawing_sheet.rs:SheetLayout::frame_labels components=4
 crates/geom/src/drawing_view.rs:basis_looking cross=2,dot=1,normalized=2
 crates/geom/src/drawing_view.rs:iso cross=1
 crates/geom/src/drawing_view.rs:projected_basis cross=1
-crates/geom/src/fill_general.rs:Net::frame cross=1,normalized=1
-crates/geom/src/fill_general.rs:check_folds cross=1,dot=1
-crates/geom/src/fill_general.rs:crown dot=1
-crates/geom/src/fill_general.rs:develop cross=2,dot=3,normalized=4
-crates/geom/src/fill_general.rs:fit_coupled dot=1
-crates/geom/src/fill_general.rs:fit_grid dot=1
-crates/geom/src/fill_general.rs:locate dot=5
-crates/geom/src/fill_general.rs:measure acos=1,components=1,dot=5
 crates/geom/src/fill_iso.rs:IsoEdge::tangent normalized=1
 crates/geom/src/fill_iso.rs:corner_agreement cross=2,dot=5,normalized=1
 crates/geom/src/fill_iso.rs:crowned dot=1
@@ -1501,8 +1492,8 @@ crates/kernel-solidcore/src/bridge.rs:third_derivative components=1,dot=6
 crates/kernel-solidcore/src/build.rs:arc_corners cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:canonical_revolve_axis cross=1,dot=3,normalized=2
 crates/kernel-solidcore/src/build.rs:frame_ok dot=1
+crates/kernel-solidcore/src/build.rs:loft_order cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:loft_regions_by components=3
-crates/kernel-solidcore/src/build.rs:loft_reversed cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:meet cross=3
 crates/kernel-solidcore/src/build.rs:mitre cross=2
 crates/kernel-solidcore/src/build.rs:offset_curve dot=7
@@ -1535,7 +1526,6 @@ crates/kernel-solidcore/src/fill.rs:normal_curvature dot=6
 crates/kernel-solidcore/src/helix.rs:check_turns_clear cross=1,dot=4,normalized=1
 crates/kernel-solidcore/src/helix.rs:helix_profile normalized=1
 crates/kernel-solidcore/src/iso.rs:iso_record cross=1
-crates/kernel-solidcore/src/loft_blend.rs:section_frames normalized=1
 crates/kernel-solidcore/src/loft_rails.rs:line_of dot=1,normalized=1
 crates/kernel-solidcore/src/loft_rails.rs:railed_ending normalized=2
 crates/kernel-solidcore/src/loft_rails.rs:section_normals dot=3
@@ -1543,7 +1533,7 @@ crates/kernel-solidcore/src/loft_rails.rs:section_planes cross=1,dot=1,normalize
 crates/kernel-solidcore/src/matchsurf.rs:Patch::normal_near cross=1,normalized=1
 crates/kernel-solidcore/src/matchsurf.rs:angle_deg dot=1
 crates/kernel-solidcore/src/matchsurf.rs:chain_distance dot=1
-crates/kernel-solidcore/src/matchsurf.rs:match_surface dot=1,normalized=1
+crates/kernel-solidcore/src/matchsurf.rs:match_surface_with_warning dot=1,normalized=1
 crates/kernel-solidcore/src/matchsurf.rs:seam_continuity dot=1,normalized=1
 crates/kernel-solidcore/src/matchsurf.rs:shape components=2,dot=6
 crates/kernel-solidcore/src/matchsurf.rs:support_faces dot=1
@@ -1657,7 +1647,6 @@ crates/kernel-solidcore/src/splitface.rs:extruded components=1,dot=2,normalized=
 crates/kernel-solidcore/src/splitface.rs:sweep_of dot=2,normalized=2
 crates/kernel-solidcore/src/step_in/records.rs:mesh_part triangles=3
 crates/kernel-solidcore/src/surface_kind.rs:circle_through cross=3,dot=3,normalized=1
-crates/kernel-solidcore/src/surface_kind.rs:find_torus dot=1
 crates/kernel-solidcore/src/surface_ruled.rs:Affine::apply dot=1
 crates/kernel-solidcore/src/surface_ruled.rs:Field::ruling cross=2,dot=2,normalized=1
 crates/kernel-solidcore/src/surface_ruled.rs:Joint::corner_faces dot=1,normalized=2
