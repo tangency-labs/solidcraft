@@ -482,7 +482,7 @@ pub use shaft_spline::SplineMaster;
 pub use shaft_spline::SplineNumbers;
 pub use shaft_spline::SplinePlan;
 pub use shaft_spline::SplineRefusal;
-pub use shell_outward::thin_wall_notice;
+pub use shell_outward::{over_opening_notice, thin_wall_notice};
 pub use size_places::SizePlace;
 pub use size_places::SizePlaces;
 pub use size_places::places_problem;

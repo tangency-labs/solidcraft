@@ -44169,9 +44169,15 @@ fn eval_feature_kind(
                             Err(stop) if rebuild_stopped(&stop) => return Err(stop),
                             asked => asked.unwrap_or_default(),
                         };
-                        let thin =
-                            thin.map(|p| kernel::warned_at(crate::shell_outward::thin_wall_notice(p), kernel::failure::location::Site::point(p)));
-                        (cut, vec![outer, cavity], thin.into_iter().collect())
+                        // On a small part the flats beside an opened round can run on over it instead.
+                        let over = match crate::shell_outward::runs_over(&mb.body, &cut, &open_whole, out) {
+                            Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                            asked => asked.unwrap_or_default(),
+                        };
+                        let note = |p, what: fn(Vec3) -> String| kernel::warned_at(what(p), kernel::failure::location::Site::point(p));
+                        let thin = thin.map(|p| note(p, crate::shell_outward::thin_wall_notice));
+                        let over = over.map(|p| note(p, crate::shell_outward::over_opening_notice));
+                        (cut, vec![outer, cavity], thin.into_iter().chain(over).collect())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
                 })
