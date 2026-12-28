@@ -261,9 +261,6 @@ pub struct OffsetExecutive {
 
     /// (not upstream, solidcraft#37182) Which gaps in the offset faces' loops are closed.
     pub(super) loop_gaps: super::step_gaps::LoopGaps,
-    /// (not upstream, #40644) By vertex of the input: whether the short gaps in the loops at its
-    /// offsets are closed by their tolerance, or each by a bridge (`grown_corners`).
-    pub(super) corner_grows: BTreeMap<VertexId, bool>,
     /// (not upstream, #34749) Whether a tangent edge whose offset copies part was mated.
     pub(super) parted_edge_mated: bool,
     offset_brep: Option<Brep>,
@@ -618,7 +615,6 @@ impl OffsetExecutive {
             shell_cavity: false,
 
             loop_gaps: super::step_gaps::LoopGaps::default(),
-            corner_grows: BTreeMap::new(),
             parted_edge_mated: false,
             offset_brep: None,
             closing_faces: Vec::new(),

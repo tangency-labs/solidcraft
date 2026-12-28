@@ -1395,9 +1395,6 @@ impl OffsetExecutive {
         closed_edges: &mut Vec<(FaceId, Option<(EdgeId, FaceId)>)>,
         segments: &mut Vec<GapSegment>,
     ) -> Result<()> {
-        if self.loop_gaps == LoopGaps::PastTenTolerances {
-            self.corner_grows = self.grown_corners(kernel, original, b)?;
-        }
         for f in bp1::faces(b, None)? {
             // (not upstream, #27064) a kept face of a local operation has the input's loops,
             // its edges and vertices unmoved and none shared with a moved face: no gap.
@@ -2193,16 +2190,13 @@ impl OffsetExecutive {
         // body's vertex/edge gaps must (docs/validity-and-tolerances.md, #34749 review).
         // Not in the run that closes the narrow gaps too (#37182): it is made because a corner
         // grown over both ends did not merge, so there every gap past the tolerance is bridged.
-        // The corner's offsets on the other faces are closed the same way, or none is
-        // ([`Self::grown_corners`], #40644). An offset as traced
-        // ([`OffsetEdges`](crate::kernel::OffsetEdges)) grows none.
+        // An offset as traced ([`OffsetEdges`](crate::kernel::OffsetEdges)) grows none.
         let offset_edges = kernel.contact_readings().offset_edges();
         let gap_length = vertex_point.distance(gap_end);
         let grown = max2(2.0 * gap_length, b.tolerance());
         if self.loop_gaps == LoopGaps::PastTenTolerances
             && !offset_edges.are_as_traced()
             && gap_length <= tolerance_gap(b)
-            && original_vertex.is_none_or(|v| self.corner_grows.get(&v) != Some(&false))
             && ball_is_clear(kernel, b, v, grown, |w| self.are_copies(original, b, v, w))?
         {
             crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
@@ -6711,95 +6705,6 @@ impl OffsetExecutive {
             }
         }
         Ok(found)
-    }
-
-    /// Not upstream (#40644): for each corner of `original` with a gap in a loop at one of its offsets,
-    /// whether its short gaps are closed by its tolerance ([`ball_is_clear`]), and not each by a bridge.
-    ///
-    /// Each face round a corner has an offset of it of its own until the faces are merged, and the
-    /// merge makes one vertex of them, whose tolerance covers them all. A bridge in one face is an
-    /// edge that ends at that vertex, a gap's length away: where the vertex is grown over a gap in
-    /// another face it reaches the bridge's far end, and the merge refuses it
-    /// (`certified_vertex_gaps`) or the shell comes out with edges that lie on one another. So a
-    /// corner is decided once for all of its offsets, by the widest gap among them: every gap is
-    /// within [`tolerance_gap`], and the ball of twice that gap about each offset is clear; or each gap
-    /// is bridged. A corner as near to one that is bridged as that one's bridges are long is bridged
-    /// with it.
-    ///
-    /// They are all told before the first gap is closed: once a wide one is bridged in one face, the
-    /// corner's other faces no longer show it.
-    ///
-    /// Pinned by `a_block_lofted_to_a_cylinder_about_its_middle_shells_closed` (solidcore-ops): with
-    /// each face deciding for itself, its wall of 1.01 mm built only in a second run without grown
-    /// corners. Bridged everywhere, eight walls of the #25995 dome were refused.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`ball_is_clear`] and of the topology queries.
-    fn grown_corners(
-        &self,
-        kernel: &Kernel,
-        original: &Brep,
-        b: &mut Brep,
-    ) -> Result<BTreeMap<VertexId, bool>> {
-        struct Corner {
-            offsets: Vec<VertexId>,
-            widest: f64,
-            grows: bool,
-        }
-        let mut corners: BTreeMap<VertexId, Corner> = BTreeMap::new();
-        let vertices = b.vertex_list().to_vec();
-        for w in vertices {
-            kernel.check_cancelled(OP)?;
-            let Some(corner) = self.original_vertex(original, b, w)? else {
-                continue;
-            };
-            let at = b.vertex(w)?.point;
-            let mut widest = 0.0_f64;
-            for e in crate::topology::vertex::edges(b, w, None)? {
-                for u in edge::edgeuses(b, e, None, None)? {
-                    if edgeuse_vertex(b, u)? == w {
-                        widest = max2(widest, point_at(kernel, b, u, 0.0)?.distance(at));
-                    }
-                }
-            }
-            let known = corners.entry(corner).or_insert(Corner {
-                offsets: Vec::new(),
-                widest: 0.0,
-                grows: true,
-            });
-            known.offsets.push(w);
-            known.widest = max2(known.widest, widest);
-        }
-        corners.retain(|_, c| c.widest > b.tolerance());
-        for c in corners.values_mut() {
-            c.grows = c.widest <= tolerance_gap(b);
-            for &w in &c.offsets {
-                let copy = |o| Ok(c.offsets.contains(&o));
-                c.grows = c.grows && ball_is_clear(kernel, b, w, 2.0 * c.widest, copy)?;
-            }
-        }
-        let places = |c: &Corner| -> Result<Vec<Point3>> {
-            c.offsets.iter().map(|&w| Ok(b.vertex(w)?.point)).collect()
-        };
-        let mut bridged = Vec::new();
-        for c in corners.values().filter(|c| !c.grows) {
-            bridged.push((places(c)?, 2.0 * c.widest));
-        }
-        while let Some((from, reach)) = bridged.pop() {
-            kernel.check_cancelled(OP)?;
-            for c in corners.values_mut().filter(|c| c.grows) {
-                let here = places(c)?;
-                if from
-                    .iter()
-                    .any(|p| here.iter().any(|q| p.distance(*q) <= reach))
-                {
-                    c.grows = false;
-                    bridged.push((here, 2.0 * c.widest));
-                }
-            }
-        }
-        Ok(corners.into_iter().map(|(v, c)| (v, c.grows)).collect())
     }
 
     /// Whether offset vertices `v` and `w` are copies of one another on neighbouring offset faces
