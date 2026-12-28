@@ -675,6 +675,20 @@ fn flip_with_pos(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, pos
         if across > allowed || m1.off > allowed || m2.off > allowed {
             continue;
         }
+        // Nor a triangle held to a finer tolerance than its lines with a side that is off by more at a
+        // quarter of its length, as [`refine`] asks: `allowed` takes the coarser old pair's distance.
+        // (A pair folded over is still undone: that shows more than any sag.) Pinned by
+        // `a_flip_into_the_box_keeps_the_quarters_of_its_sides`.
+        let quarters_pass = |x: [Vec3; 3], [qa, qb, qc]: [[f64; 2]; 3]| {
+            let [xa, xb, xc] = x;
+            !chord.finer_than_lines(x)
+                || [([qa, qb], [xa, xb]), ([qb, qc], [xb, xc]), ([qc, qa], [xc, xa])]
+                    .into_iter()
+                    .all(|(q, x)| quarter_sag(&off, &mean, q, x) <= chord.over([xa, xb, xc]))
+        };
+        if worse.is_finite() && !(quarters_pass([pa, pd, pc], [qa, qd, qc]) && quarters_pass([pd, pb, pc], [qd, qb, qc])) {
+            continue;
+        }
         // Nor a side that turns more than the facet angle that was held ([`refine`]).
         let turn = four.iter().find_map(|&t| chord.turn_over(t));
         if turn.is_some_and(|t| {
@@ -828,6 +842,43 @@ mod tests {
         }
         assert!(held > 4, "{held} sides in the box");
         assert!(uv.len() > 22 && uv.len() < 200, "only the box is divided: {} points", uv.len());
+    }
+
+    /// (#42225 review) The wall (u, 3 w^3 (w^2 - 1/4), v), w = u - 1/2, is on its section's chord at
+    /// u = 0, 1/2 and 1 and lies flat at the middle. Two triangles about the line u = 1/2 turn 3 degrees from
+    /// it, and flipped to the side from u = 0 to 1 not at all, with the surface on that side's middle. So
+    /// the side is flipped where one tolerance holds for all, and not in a box finer than 0.0088 mm, by
+    /// which the surface leaves the new side at its quarters.
+    #[test]
+    fn a_flip_into_the_box_keeps_the_quarters_of_its_sides() {
+        let y = [0.0, 0.075, -0.1125, 0.1125, -0.075, 0.0];
+        let ctrl = [0.0, 100.0].into_iter().flat_map(|v| (0..6).map(move |i| [i as f64 / 5.0, y[i], v, 1.0])).collect();
+        let knots = [[[0.0; 6], [1.0; 6]].concat(), vec![0.0, 0.0, 100.0, 100.0]];
+        let face = super::super::poles::Face::new(EvalSurface::nurbs([5, 1], knots, [6, 2], ctrl), 0.0);
+        let at = face.derivs(0.25, 30.0).unwrap().0;
+        assert!((at.y - 0.008_789_062_5).abs() < 1e-12 && (at.z - 30.0).abs() < 1e-12, "the wall is laid out as meant: {at:?}");
+        let poles = Poles::new(&face, 1e-9);
+        let uv = [[0.5, 49.5], [0.5, 50.5], [0.0, 50.0], [1.0, 50.0]];
+        let pos = uv.map(|[u, v]| Vec3::new(u, 0.0, v));
+        let old = [[0, 1, 2], [1, 0, 3]];
+        let p = solidcore_record::Vec3::new;
+        let within = cad_geom::Aabb3 { min: p(-2.0, -2.0, 47.0), max: p(3.0, 2.0, 53.0) };
+        let flipped = |tol: f64| {
+            let rules = super::super::size::Rules {
+                tol,
+                max_len: f64::INFINITY,
+                turn: None,
+                focus: Some(super::super::size::Focus { within, tol: 0.1, turn: None }),
+            };
+            let mut tris = old;
+            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None);
+            tris != old
+        };
+        let mut everywhere = old;
+        flip(&face, 0.005, &poles, &[], &uv, &mut everywhere);
+        assert_ne!(everywhere, old, "one tolerance for all: flipped");
+        assert!(flipped(0.02), "a box the quarters keep to");
+        assert!(!flipped(0.005), "a box they do not");
     }
 
     /// Refining and flipping a coarse patch of a cylinder (every sag over the tolerance, so the
