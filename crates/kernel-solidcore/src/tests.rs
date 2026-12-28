@@ -2099,6 +2099,35 @@ fn a_box_corner_beside_a_balls_poles_builds() {
     }
 }
 
+/// #42940: a union that holds a ball twice is told from a right one by what is missing from the sum of
+/// the volumes, and beside a plate too large for that by the whole ball still in it. The wrong unions are
+/// the plate raised clear of the ball, joined with the ball: all of both, as if the ball in the plate had
+/// been kept. A small block round the ball's centre leaves the ball, a tenth of it less than the sum.
+#[test]
+fn a_ball_held_twice_is_told_from_a_dot_on_a_large_plate() {
+    let plate = |side: f64, thick: f64, up: f64| box_solid(Vec3::new(0.0, 0.0, up), Vec3::new(side, side, up + thick)).unwrap();
+    for (side, thick, radius, under) in [
+        (40.0, 10.0, 2.0, 1.2),
+        (400.0, 10.0, 2.0, 1.2),
+        (400.0, 20.0, 0.15, 0.09),
+        (4000.0, 20.0, 5.0, 3.0),
+        (4000.0, 20.0, 0.5, 0.3),
+        (4000.0, 20.0, 0.5, 6.0),
+    ] {
+        let what = format!("a ball of {radius}, {under} under the top of a plate of {side} by {thick}");
+        let (sheet, ball) = (plate(side, thick, 0.0), sphere(Vec3::new(0.3 * side, 0.4 * side, thick - under), radius).unwrap());
+        let both = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+        let joined = both(&sheet, &ball);
+        assert!(!crate::smlib_boolean::holds_a_ball_twice(&joined, &sheet, &ball), "right: {what}");
+        let twice = both(&plate(side, thick, 2.0 * thick), &ball);
+        assert!(crate::smlib_boolean::holds_a_ball_twice(&twice, &sheet, &ball), "twice: {what}");
+    }
+    let (block, ball) = (box_solid(Vec3::new(-1.9, -1.9, -1.9), Vec3::new(1.9, 1.9, 1.9)).unwrap(), sphere(Vec3::ZERO, 5.0).unwrap());
+    let joined = boolean(&block, &ball, BoolOp::Union).unwrap().unwrap();
+    assert!(rel(joined.volume_at(1e-7).unwrap(), 500.0 / 3.0 * PI) < 1e-6);
+    assert!(!crate::smlib_boolean::holds_a_ball_twice(&joined, &block, &ball), "a block in a ball");
+}
+
 /// #29854: half a ball and a box whose corner lies `a` from the ball's axis, a side of it 0.00002
 /// past the axis. A meridian of the ball ends up to a fifth of the radius from the pole here, and the
 /// step that joins it to the next edge moves it only twice as far as its end: too little for a

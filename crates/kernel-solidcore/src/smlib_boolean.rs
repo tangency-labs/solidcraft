@@ -9,7 +9,7 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, holds_a_ball_twice, refuse_ahead, tries};
 
 mod smlib {
     use solidcore_ops::session::BallTurn;
@@ -316,18 +316,48 @@ mod smlib {
 
     /// Whether `made`, the union of `a` and `b`, one of them a whole ball, holds all of both though most
     /// of the ball lies in the other: what they share is in it twice (#42940). Asked of the points
-    /// halfway out from the ball's centre in 26 directions, and only where the volume is the sum.
-    fn holds_a_ball_twice(made: &Body, a: &Body, b: &Body) -> bool {
-        let sums =
-            |volume: fn(&Body) -> Option<f64>, slack: f64| -> Option<bool> { Some(volume(made)? >= (volume(a)? + volume(b)?) * (1.0 - slack)) };
-        if sums(Body::rough_volume, CLEAR) == Some(false) || sums(|b| b.measured_volume().ok(), 1e-7) != Some(true) {
-            return false;
-        }
+    /// halfway out from the ball's centre in 26 directions, and only where nearly nothing is missing from
+    /// the sum of the two volumes. "Nearly nothing" is a hundredth of the ball: a right union lacks more,
+    /// even where the other body is a small one round the ball's centre and all that is lacking. Beside a
+    /// body so large that its own volume is not known to a hundredth of the ball, the volumes say nothing,
+    /// and the union is wrong only where the whole ball is still a shell of its own in it.
+    pub(crate) fn holds_a_ball_twice(made: &Body, a: &Body, b: &Body) -> bool {
+        // (ten times what the volumes are integrated to)
+        const KNOWN: f64 = 1e-7;
         [(a, b), (b, a)].into_iter().any(|(ball, other)| {
-            let points: Vec<Vec3> =
-                ball_center(ball).map(|(center, radius)| directions().map(|along| center + along * (0.5 * radius)).collect()).unwrap_or_default();
+            let Some((center, radius)) = ball_center(ball) else { return false };
+            let little = 0.04 / 3.0 * std::f64::consts::PI * radius * radius * radius;
+            let both = |volume: fn(&Body) -> Option<f64>| Some(volume(a)? + volume(b)?);
+            let lacks = |volume: fn(&Body) -> Option<f64>| Some(both(volume)? - volume(made)?);
+            let twice = if both(Body::rough_volume).is_some_and(|both| little < KNOWN * both) {
+                holds_a_whole_ball(made, center, radius)
+            } else {
+                let clearly_right =
+                    lacks(Body::rough_volume).zip(both(Body::rough_volume)).is_some_and(|(lacks, both)| lacks > little + CLEAR * both);
+                !clearly_right && lacks(|b| b.measured_volume().ok()).is_some_and(|lacks| lacks < little)
+            };
             let inside = |found: Vec<PointClass>| 2 * found.iter().filter(|f| **f == PointClass::Inside).count() > found.len();
-            !points.is_empty() && other.classify_points(&points).is_ok_and(inside)
+            twice && {
+                let points: Vec<Vec3> = directions().map(|along| center + along * (0.5 * radius)).collect();
+                other.classify_points(&points).is_ok_and(inside)
+            }
+        })
+    }
+
+    /// Whether a shell of `made` is the whole ball of `radius` about `center`, one spherical face.
+    fn holds_a_whole_ball(made: &Body, center: Vec3, radius: f64) -> bool {
+        use solidcore_record::brep::{Shell, Surface};
+        let record = made.kernel_record();
+        record.shells.iter().any(|shell| {
+            let Shell::Faces { faces, .. } = shell else { return false };
+            let [only] = faces.as_slice() else { return false };
+            let face = usize::try_from(only.face).ok().and_then(|face| record.faces.get(face));
+            face.is_some_and(|face| match &face.surface {
+                Surface::Sphere { frame, radius: own, .. } => {
+                    (Vec3::from(frame.origin) - center).len() < 1e-3 * radius && (own - radius).abs() < 1e-3 * radius
+                }
+                _ => false,
+            })
         })
     }
 
