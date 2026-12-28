@@ -5756,6 +5756,11 @@ fn constraints_project_preselected_external_edges_and_vertices() {
     }
 }
 
+/// A search that has used `trials` of its solves.
+fn search(trials: usize) -> super::Search {
+    super::Search { trials, max_trials: super::MAX_TRIALS, judged: 0, total: 0, stopped: false }
+}
+
 /// At the limit of solves a group's count is not handed to a half that nobody judged: it would
 /// keep both sizes of one circle and report the other's freedom as gone (#40053).
 #[test]
@@ -5772,7 +5777,7 @@ fn dimensions_left_unjudged_at_the_limit_of_solves_are_not_kept() {
     ];
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let kept = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
         (dims.kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), dims.dof)
     };
@@ -5806,11 +5811,11 @@ fn the_freedom_left_is_right_wherever_the_limit_of_solves_is_met() {
         .collect();
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let judge = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
         let (_, fresh) = super::solved_with(&sk, dims.kept.iter().map(|(_, k)| k)).unwrap();
         assert_eq!(dims.dof, fresh, "{} solves", super::MAX_TRIALS - trials);
-        (dims.kept.len(), dims.trials - trials)
+        (dims.kept.len(), dims.search.trials - trials)
     };
     let (all, needed) = judge(0);
     assert!(all == 6 && needed > 2, "{all} {needed}");
