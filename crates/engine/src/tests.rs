@@ -3127,6 +3127,7 @@ mod lost_piece_beside_rounded_bore_saved;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
 mod midsurface_stepped_wall_saved;
+mod midsurface_steps_saved;
 mod mirror_placed;
 mod mirror_planes;
 mod narrow_bevelled_end_chamfer_saved;

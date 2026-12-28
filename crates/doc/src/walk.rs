@@ -191,6 +191,7 @@ impl Walk for crate::document::EditFaceBase {}
 impl Walk for crate::document::DrivenPoint {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
+impl Walk for crate::document::MidsurfaceSteps {}
 impl Walk for crate::document::RuledCorners {}
 impl Walk for crate::document::FilletTrim {}
 impl Walk for crate::document::ChamferReference {}

@@ -5548,6 +5548,8 @@ mod tests {
             faces_one_way: false,
             remove_original: false,
             tolerance: None,
+            steps: crate::MidsurfaceSteps::Apart,
+            level: None,
         };
         let id = doc.add_feature(midsurface, None).unwrap();
         model.evaluate(&doc);
