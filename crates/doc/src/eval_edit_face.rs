@@ -6,7 +6,7 @@
 //! changed under a moved side.
 
 use super::*;
-use crate::{DrivenMove, EditFaceBase, EditField, NetCounts};
+use crate::{DrivenMove, EditFaceBase, EditField, NetCounts, SavedLoftNet};
 use kernel::nets::{FaceField, FaceNet, NetEditRefused, NetRefused, WeightedMove};
 
 /// The most control points an Edit Face's field holds along u or v, as Rebuild Surface's nets.
@@ -173,19 +173,53 @@ fn turned_over(then: [[f64; 2]; 2], now: [[f64; 2]; 2]) -> bool {
     then.into_iter().zip(now).any(|(then, now)| then != now && now == [-then[1], -then[0]])
 }
 
-/// Whether a step saved without its surface's parameter box (`made_on.domain`, so by solidcore) was
-/// made on `net` with u and v swapped. Solidcore swaps a reversed surface's u and v where scx runs
-/// one of them backwards, so what it saved as reversed (`same_sense` false) is not reversed on scx
-/// but transposed. Told only where the degrees and counts fit swapped and don't fit as they are,
-/// and neither parameter runs backwards now; any other such step is refused as reversed.
-fn saved_transposed(made_on: &EditFaceBase, net: &FaceNet, now: &NetNow) -> bool {
-    let swapped = |c: NetCounts| NetCounts { u: c.v, v: c.u };
-    made_on.domain.is_none()
-        && made_on.same_sense == Some(false)
-        && net.same_sense == Some(true)
-        && (made_on.degree, made_on.count) != (now.degree, now.count)
-        && (swapped(made_on.degree), swapped(made_on.count)) == (now.degree, now.count)
-        && net.domain.iter().all(|[start, _]| *start >= 0.0)
+/// How the net a saved step was made on lies to the face's net now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lies {
+    /// The same way.
+    Same,
+    /// With u and v swapped; where `backward`, scx also runs v, which is across the loft's
+    /// sections, the other way.
+    Swapped { backward: bool },
+    /// The steps before it don't tell.
+    Untold,
+}
+
+/// How the net of a step solidcore made on a sheet loft (`loft_net`) lies to `net`, by what came
+/// before the step and the sense its face had, never by the net's numbers. A backward face
+/// (`same_sense` false) has the loft's own net; the first edit without `keeps_directions` swapped it
+/// into scx's. A face that ran with its surface's normal was never swapped, and scx runs it backward
+/// across the sections. Anything else was turned over since, and a loft of closed curves has a net on
+/// solidcore whose directions don't follow the order of the sections: neither is told.
+fn saved_net_lies(made_on: &EditFaceBase, loft_net: Option<SavedLoftNet>, net: &FaceNet) -> Lies {
+    let Some(loft_net) = loft_net.filter(|_| made_on.domain.is_none()) else { return Lies::Same };
+    if net.same_sense != Some(true) || closes_along_u(net) {
+        return Lies::Untold;
+    }
+    let forward = net.domain.iter().all(|[start, _]| *start >= 0.0);
+    let backward = super::net_edit::backward_across(net);
+    match (loft_net, made_on.same_sense) {
+        (SavedLoftNet::AsLofted, Some(false)) if forward => Lies::Swapped { backward: false },
+        (_, Some(true)) if backward => Lies::Swapped { backward: true },
+        (SavedLoftNet::Edited, Some(true)) if forward => Lies::Same,
+        _ => Lies::Untold,
+    }
+}
+
+/// Whether the net's first and last rows along u are the same points: a loft of closed curves.
+fn closes_along_u(net: &FaceNet) -> bool {
+    let [rows, columns] = net.count;
+    let last = rows.saturating_sub(1);
+    let near = |a: [f64; 3], b: [f64; 3]| Vec3::from(a).dist(Vec3::from(b)) <= 1e-6;
+    (0..columns).all(|j| net.point(0, j).zip(net.point(last, j)).is_some_and(|(a, b)| near(a, b)))
+}
+
+/// `field` with v run the other way: the same displacement at the same point of the face.
+fn backward_along_v(mut field: EditField) -> EditField {
+    let columns = (field.count.v as usize).max(1);
+    field.vectors.chunks_mut(columns).for_each(<[_]>::reverse);
+    field.knots.v = field.knots.v.iter().rev().map(|k| 1.0 - k).collect();
+    field
 }
 
 /// `field` with u and v swapped: the same displacement at the same point of the face.
@@ -220,7 +254,7 @@ fn refused(why: NetEditRefused, made_on: &EditFaceBase, field: &EditField, now: 
 /// `EditFace`: the face of `body` at the feature's pick displaced by its field and its moves
 /// given as expressions.
 pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::EditFace { body, face, field, made_on, freeform, keeps_directions, driven } = &f.kind else {
+    let FeatureKind::EditFace { body, face, field, made_on, freeform, keeps_directions, loft_net, driven } = &f.kind else {
         return Err(DocError::Invalid("Edit Face: not an Edit Face".into()));
     };
     if let Some(why) = field_problem(field) {
@@ -247,15 +281,26 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
         untrims_whole: untrims_whole(&mb, &net),
     };
     let (swapped_field, swapped_base);
-    let (field, made_on) = if saved_transposed(made_on, &net, &now) {
-        for (at, _) in moves.iter_mut().flat_map(|m| &mut m.points) {
-            at.swap(0, 1);
+    let (field, made_on) = match saved_net_lies(made_on, *loft_net, &net) {
+        Lies::Same => (field, made_on),
+        Lies::Swapped { backward } => {
+            swapped_field = if backward { backward_along_v(transposed(field)) } else { transposed(field) };
+            for (at, _) in moves.iter_mut().flat_map(|m| &mut m.points) {
+                at.swap(0, 1);
+                if backward {
+                    at[1] = (swapped_field.count.v as usize).saturating_sub(at[1] + 1);
+                }
+            }
+            let turned = |c: NetCounts| NetCounts { u: c.v, v: c.u };
+            swapped_base = EditFaceBase { degree: turned(made_on.degree), count: turned(made_on.count), same_sense: net.same_sense, domain: None };
+            (&swapped_field, &swapped_base)
         }
-        swapped_field = transposed(field);
-        swapped_base = EditFaceBase { degree: swapped_field.degree, count: swapped_field.count, same_sense: net.same_sense, domain: None };
-        (&swapped_field, &swapped_base)
-    } else {
-        (field, made_on)
+        Lies::Untold => {
+            return Err(DocError::Invalid(
+                "Edit Face can't follow its face: another version of SolidCraft made the edit on this loft, and how its net ran then isn't known; edit the face again"
+                    .into(),
+            ));
+        }
     };
     let turned = made_on.domain.is_some_and(|then| turned_over(then, net.domain))
         || made_on.same_sense.zip(net.same_sense).is_some_and(|(then, now)| then != now);
@@ -372,6 +417,54 @@ mod tests {
         assert_eq!((moved(0, 1), moved(2, 0)), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
         assert_eq!(swapped.vectors.iter().filter(|v| **v != [0.0; 3]).count(), 2);
         assert_eq!(transposed(&swapped), field);
+        // v the other way: (0, 1) is (0, 0), (2, 0) is (2, 1), and a knot at 0.25 is at 0.75
+        let mut knotted = swapped;
+        knotted.knots.v = vec![0.0, 0.0, 0.25, 1.0, 1.0];
+        let back = backward_along_v(knotted);
+        assert_eq!((back.vectors[0], back.vectors[2 * 2 + 1]), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+        assert_eq!(back.knots.v, [0.0, 0.0, 0.75, 1.0, 1.0]);
+    }
+
+    /// How a step solidcore made on a sheet loft lies to scx's net, also where the net has the same
+    /// degrees and counts both ways, 2 by 2 here: by the steps before it and the sense it was saved
+    /// with. A step made here (with its surface's box), and one nothing is told of, lies as it is.
+    #[test]
+    fn a_solidcore_edit_of_a_loft_lies_as_the_steps_before_it_say() {
+        use SavedLoftNet::{AsLofted, Edited};
+        let input = |points| kernel::nets::NetInput { degree: [1, 1], knots: None, points, weights: None };
+        let sheet = |points| {
+            let (body, _) = kernel::nets::sheet_from_net(&input(points)).unwrap();
+            kernel::nets::face_net(&body, 0, usize::MAX).unwrap()
+        };
+        let open = sheet(vec![vec![[0.0, 0.0, 0.0], [0.0, 0.0, 30.0]], vec![[30.0, 0.0, 0.0], [30.0, 5.0, 30.0]]]);
+        assert!(!closes_along_u(&open));
+        let base =
+            |sense: bool| EditFaceBase { degree: NetCounts { u: 1, v: 1 }, count: NetCounts { u: 2, v: 2 }, same_sense: Some(sense), domain: None };
+        let (forward, backward) = ([0.0, 1.0], [-1.0, 0.0]);
+        for (across, loft_net, sense, want) in [
+            (forward, Some(AsLofted), false, Lies::Swapped { backward: false }),
+            (forward, Some(Edited), true, Lies::Same),
+            (backward, Some(AsLofted), true, Lies::Swapped { backward: true }),
+            (backward, Some(Edited), true, Lies::Swapped { backward: true }),
+            // turned over since
+            (backward, Some(AsLofted), false, Lies::Untold),
+            (forward, Some(AsLofted), true, Lies::Untold),
+            (forward, Some(Edited), false, Lies::Untold),
+            (forward, None, false, Lies::Same),
+            (forward, None, true, Lies::Same),
+        ] {
+            let mut net = open.clone();
+            net.domain = [[0.0, 1.0], across];
+            assert_eq!(saved_net_lies(&base(sense), loft_net, &net), want, "{across:?}, {loft_net:?}, {sense}");
+            let here = EditFaceBase { domain: Some(net.domain), ..base(sense) };
+            assert_eq!(saved_net_lies(&here, loft_net, &net), Lies::Same, "made here");
+        }
+        // a loft of closed curves: the first and last points of each curve are one
+        let mut tube = open;
+        tube.count = [3, 2];
+        tube.points = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 30.0], [30.0, 0.0, 0.0], [30.0, 5.0, 30.0], [0.0, 0.0, 0.0], [0.0, 0.0, 30.0]];
+        tube.domain = [[0.0, 1.0], forward];
+        assert_eq!(saved_net_lies(&base(false), Some(AsLofted), &tube), Lies::Untold);
     }
 
     /// The ways an Edit Face can't follow its face each say what changed.
@@ -464,6 +557,7 @@ mod tests {
             },
             freeform: false,
             keeps_directions: true,
+            loft_net: None,
             driven: Vec::new(),
         };
         doc.add_feature(edit, Some("Edit")).unwrap();

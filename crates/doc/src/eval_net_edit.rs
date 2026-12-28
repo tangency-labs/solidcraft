@@ -44,6 +44,24 @@ pub(crate) fn kernel_continuity(c: NetContinuity) -> Continuity {
     }
 }
 
+/// Whether scx runs a sheet loft's net backwards across the sections, as it does where solidcore's
+/// face runs with its surface's normal: v, which runs across them, is then on a negated interval.
+pub(super) fn backward_across(net: &kernel::nets::FaceNet) -> bool {
+    let [_, [start, end]] = net.domain;
+    start < 0.0 && end <= 0.0
+}
+
+/// Whether a step solidcore made on the net `made_on` of a sheet loft has u and v the other way
+/// round than the net has here: always on the loft's own net, and after an edit without
+/// `keeps_directions` where that didn't swap them, the face running with its surface's normal.
+fn swapped(made_on: Option<crate::SavedLoftNet>, net: Option<&kernel::nets::FaceNet>) -> bool {
+    match made_on {
+        None => false,
+        Some(crate::SavedLoftNet::AsLofted) => true,
+        Some(crate::SavedLoftNet::Edited) => net.is_some_and(backward_across),
+    }
+}
+
 /// The edits a rebuild asks of the kernel: one per face, each to `degree` and `spans`.
 pub(crate) fn rebuild_edits(faces: &[usize], degree: NetCounts, spans: NetCounts) -> Vec<FaceEdit> {
     faces
@@ -128,7 +146,7 @@ pub(super) fn convert(f: &Feature, st: &mut ModelState, warning: &mut Option<Str
 
 /// `SurfaceRebuild`: the faces of `body` at the feature's picks rebuilt in place.
 pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity, keeps_directions } = &f.kind else {
+    let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity, keeps_directions, loft_net } = &f.kind else {
         return Err(DocError::Invalid("Rebuild Surface: not a rebuild".into()));
     };
     let tol = val(vals, tolerance, Kind::Length)?;
@@ -139,7 +157,16 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
         return Err(DocError::Invalid(format!("Rebuild Surface: {why}")));
     }
     let (i, mb, picked) = picked_faces(st, body, faces, "Rebuild Surface", "rebuild")?;
-    let edits = rebuild_edits(&picked, *degree, *spans);
+    let along = |c: NetCounts| NetCounts { u: c.v, v: c.u };
+    let edits: Vec<FaceEdit> = picked
+        .iter()
+        .flat_map(|&face| {
+            // (a face without a net is the kernel's to refuse)
+            let net = loft_net.and_then(|_| kernel::nets::face_net(&mb.body, face, usize::MAX).ok());
+            let (degree, spans) = if swapped(*loft_net, net.as_ref()) { (along(*degree), along(*spans)) } else { (*degree, *spans) };
+            rebuild_edits(&[face], degree, spans)
+        })
+        .collect();
     let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity), keep_directions: *keeps_directions };
     let (rebuilt, report) = kernel::nets::edit_nets(&mb.body, &edits, &limits).map_err(refused)?;
     let points = |n: [usize; 2]| n[0].saturating_mul(n[1]);
@@ -216,6 +243,38 @@ mod tests {
     use crate::{DocError, FeatureKind};
     use solidcraft_kernel::KernelError;
     use solidcraft_kernel::nets::{NetEditRefused, NetSheetRefused};
+
+    /// A step made on the loft's own net has u and v swapped. One made after an edit that hands a
+    /// backward face back swapped has not, unless the face ran with its surface's normal, when that
+    /// edit left it: scx then runs v on a negated interval. A step made here never has.
+    #[test]
+    fn a_solidcore_step_on_a_loft_is_swapped_by_what_came_before_it() {
+        use crate::SavedLoftNet::{AsLofted, Edited};
+        let mut net = kernel_net();
+        for (across, loft_net, want) in [
+            ([0.0, 1.0], None, false),
+            ([0.0, 1.0], Some(AsLofted), true),
+            ([0.0, 1.0], Some(Edited), false),
+            ([-1.0, 0.0], None, false),
+            ([-1.0, 0.0], Some(AsLofted), true),
+            ([-1.0, -0.0], Some(Edited), true),
+        ] {
+            net.domain = [[0.0, 1.0], across];
+            assert_eq!(super::swapped(loft_net, Some(&net)), want, "{across:?}, {loft_net:?}");
+        }
+    }
+
+    /// The net of a flat bilinear face, 10 by 20.
+    fn kernel_net() -> solidcraft_kernel::nets::FaceNet {
+        let input = solidcraft_kernel::nets::NetInput {
+            degree: [1, 1],
+            knots: None,
+            points: vec![vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]], vec![[10.0, 0.0, 0.0], [10.0, 20.0, 1.0]]],
+            weights: None,
+        };
+        let (body, _) = solidcraft_kernel::nets::sheet_from_net(&input).unwrap();
+        solidcraft_kernel::nets::face_net(&body, 0, usize::MAX).unwrap()
+    }
 
     /// solidcraft#32569's review: a stopped rebuild is passed on as the kernel's stopped work, as
     /// midsurface passes it on; a refusal stays the design's invalid input, with its code.

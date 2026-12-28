@@ -5114,20 +5114,31 @@ fn a_loft_to_a_point_through_sections_makes_one_wall_per_drawn_curve() {
     assert!(pyramid.validity().is_empty(), "{:?}", pyramid.validity());
     let got = solidcraft_kernel::measure(pyramid).unwrap().volume;
     assert!(rel(got, 400.0 * 20.0 / 3.0) < 1e-6, "{got}");
-    // a guide rail keeps that: the rail from the spline's point (0, 12) through the circle's
-    // (0, 6) at z = 10 to the point, on the plane x = 0 (#34991 review)
+    // a guide rail keeps that between its corners: the rail of two lines on the plane x = 0, from the
+    // spline's point (0, 12) through the circle's (0, r) at z = 10 to the point (#34991 review)
+    //
+    // Test change (round 49): main asks for one wall with the circle of radius 6 too. There the rail
+    // turns at the circle: it goes in by 6 over the first 10 up and by 6 over the next 20. The loft
+    // follows it, so it has a crease all round at z = 10, and scx makes a wall on each side of a
+    // crease. On the straight line from (12, 0) to (0, 30) the circle's point is at 12 (1 - 10 / 30) = 8:
+    // with that radius the same two lines have no corner, and the loft has its one wall.
     let yz = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
-    run(&mut s, "sketch.create", json!({"plane": yz, "name": "Rail"}));
-    run(&mut s, "sketch.line", json!({"points": [[12, 0], [6, 10], [0, 30]], "ids": ["r1", "r2"]}));
+    run(&mut s, "sketch.create", json!({"plane": plane(10.0, 1.0), "name": "Wide"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8}));
     run(&mut s, "sketch.finish", json!({}));
-    let mut railed = loft(json!([sec("Spline"), sec("Circle"), apex("Tip")]), "Railed");
-    railed["rails"] = json!([{"sketch": "Rail", "curves": ["r1", "r2"]}]);
-    run(&mut s, "solid.loft", railed);
-    let st = s.model.state();
-    let faces = |name: &str| st.body(name).unwrap().body.face_count();
-    let hull = &st.body("Railed").unwrap().body;
-    assert!(hull.validity().is_empty(), "{:?}", hull.validity());
-    assert_eq!(faces("Railed") - 1, 1, "walls of the railed loft to the point: one per drawn curve, not per span");
+    for (circle, radius, name, walls) in [("Circle", 6, "Cornered", 2), ("Wide", 8, "Straight", 1)] {
+        let rail = format!("{name} rail");
+        run(&mut s, "sketch.create", json!({"plane": yz, "name": rail}));
+        run(&mut s, "sketch.line", json!({"points": [[12, 0], [radius, 10], [0, 30]], "ids": ["r1", "r2"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut railed = loft(json!([sec("Spline"), sec(circle), apex("Tip")]), name);
+        railed["rails"] = json!([{"sketch": rail, "curves": ["r1", "r2"]}]);
+        run(&mut s, "solid.loft", railed);
+        let st = s.model.state();
+        let hull = &st.body(name).unwrap().body;
+        assert!(hull.validity().is_empty(), "{name}: {:?}", hull.validity());
+        assert_eq!(hull.face_count() - 1, walls, "{name}: walls of the railed loft to the point, one per drawn curve between the rail's corners");
+    }
 }
 
 /// #21216: a flat face of a body is a loft section, as it is Extrude's profile. The 20 mm square

@@ -4887,6 +4887,9 @@ pub enum FeatureKind {
         /// turned, which the steps saved after it were made on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keeps_directions: bool,
+        /// Made by solidcore on a sheet loft's net, which `degree` and `spans` are along.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loft_net: Option<SavedLoftNet>,
     },
     /// The faces at `faces` of `body` put on their exact NURBS forms (`surface.convert_to_nurbs`):
     /// a plane, cylinder, cone, sphere or torus face becomes a face on the B-spline surface it is
@@ -4927,6 +4930,9 @@ pub enum FeatureKind {
         /// [`FeatureKind::SurfaceRebuild`]'s `keeps_directions`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keeps_directions: bool,
+        /// Made by solidcore on a sheet loft's net, which `field`, `made_on` and `driven` are along.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loft_net: Option<SavedLoftNet>,
         /// The moves given as expressions, worked out again on every evaluation and added to
         /// `field`, which holds the moves given as numbers.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5675,6 +5681,20 @@ pub struct EditFaceBase {
     pub same_sense: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<[[f64; 2]; 2]>,
+}
+
+/// The net of a sheet loft a net edit was made on in solidcore, whose nets of such lofts run
+/// across the sections along u and along the drawn curves along v, where scx's run the other way
+/// round. Read from the steps before the edit as a design saved there opens
+/// (`format/pending/loft-net-directions.rs`); an edit made here has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedLoftNet {
+    /// The loft's own net.
+    AsLofted,
+    /// The net after an edit without `keeps_directions`: that hands a backward face back with u and
+    /// v swapped, and leaves any other as it was.
+    Edited,
 }
 
 /// What a face next to a rebuilt one keeps with it across their shared edge.

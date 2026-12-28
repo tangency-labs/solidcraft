@@ -1778,3 +1778,11 @@ Each entry says:
 - **Now:** the rest of the assembly opens, and a warning gives how many records were left out and what was wrong with the first.
 - **Why:** an ordinary STEP import does the same here: it leaves out what it can't read and says so.
 - **Decided:** this port, 2026-12-28.
+
+### 210. A net edit solidcore made on a sheet loft is read by the steps before it
+- **The case:** a sheet lofted between open curves has its control net on solidcore with u across the sections and v along the drawn curves, on scx with u along the curves and v across. A net with u and v swapped is the same surface, and scx keeps its own order. But a Rebuild Surface saves its degrees and spans, and an Edit Face its moved points, along the net it was made on.
+- **Which net that was:** made straight on the loft, solidcore's own. After an edit without `keeps_directions` (all of them up to 0.75), solidcore handed a backward face back with u and v swapped, which is scx's order. A loft drawn from the top down is not backward there and was never swapped.
+- **Now:** a design last saved on solidcore is read for this as it opens. Each such step is marked `as_lofted` or `edited` (`loft_net`) from the steps between the loft and it, and is swapped, turned round or taken as it is by that mark and the saved sense of its face, never by its numbers: a net of 4 by 4 points is read right too.
+- **Not told:** another feature that names the body or its faces stands between, a step before it is suppressed, the face is a piece or another feature's, or an Edit Face is on a loft of closed curves. An Edit Face that is reversed or not told is refused and asks to be made again; an unmarked Rebuild is read as it stands, as before.
+- **Decided:** scx's ruling, 2026-12-28 (its directions stay, an old step is mapped by the app).
+- **Tests:** engine `edits_solidcore_made_on_a_loft_of_equal_counts_move_the_points_they_were_made_on`, `rebuilds_solidcore_made_on_a_loft_put_their_spans_along_the_curves`; doc `a_net_edit_is_told_by_the_steps_before_it`, `a_solidcore_edit_of_a_loft_lies_as_the_steps_before_it_say`, `a_solidcore_step_on_a_loft_is_swapped_by_what_came_before_it`.

@@ -226,6 +226,7 @@ fn edit_picked(
         made_on: EditFaceBase { degree: net_counts(net.degree), count: net_counts(net.count), same_sense: net.same_sense, domain: Some(net.domain) },
         freeform,
         keeps_directions: true,
+        loft_net: None,
         driven,
     };
     let mut out = add_feature(s, p, kind)?;

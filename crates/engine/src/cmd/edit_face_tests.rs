@@ -777,23 +777,50 @@ fn skin_is(s: &mut Session, want: &[Vec<[f64; 3]>], same_sense: bool) {
 
 /// #36719: an Edit Face leaves its face's u, v, and sense as they were, so a later one still
 /// follows its face with the earlier one suppressed. The loft's net is the two splines; First
-/// moves point (1, 1), (10, -3, 30), by 4 in y, Second point (0, 2), (20, -10, 0), by 1 in y.
+/// moves (10, -3, 30) by 4 in y, Second (20, -10, 0) by 1 in y.
+///
+/// Test change (round 49): main writes the loft's net as solidcore has it, 2 across the sections by 4
+/// with the sense turned, and names the points by their place in it, (1, 1) and (0, 2). scx keeps u
+/// along the drawn curves. A net with u and v swapped is the same surface, so here the net the loft
+/// has is read first, each point is found in it by where it lies, and every later net has to be that
+/// one, in its order and sense, with only the points moved.
 #[test]
 fn an_edit_face_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed() {
     let mut s = Session::default();
     skin(&mut s);
-    let mut low = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 0.0], [20.0, -10.0, 0.0], [30.0, 0.0, 0.0]];
-    let mut high = vec![[0.0, 5.0, 30.0], [10.0, -3.0, 30.0], [20.0, 7.0, 30.0], [30.0, 0.0, 30.0]];
-    skin_is(&mut s, &[low.clone(), high.clone()], false);
-    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": [1, 1], "by": [0, 4, 0]}], "name": "First"}));
-    high[1] = [10.0, 1.0, 30.0];
-    skin_is(&mut s, &[low.clone(), high.clone()], false);
-    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": [0, 2], "by": [0, 1, 0]}], "name": "Second"}));
-    low[2] = [20.0, -9.0, 0.0];
-    skin_is(&mut s, &[low.clone(), high.clone()], false);
+    let (mut rows, sense) = skin_net(&mut s);
+    let mut drawn = [[0.0, 0.0, 0.0], [10.0, 10.0, 0.0], [20.0, -10.0, 0.0], [30.0, 0.0, 0.0]].to_vec();
+    drawn.extend([[0.0, 5.0, 30.0], [10.0, -3.0, 30.0], [20.0, 7.0, 30.0], [30.0, 0.0, 30.0]]);
+    let mut points = rows.concat();
+    sort_points(&mut points);
+    sort_points(&mut drawn);
+    assert!(points.len() == 8 && points.iter().zip(&drawn).all(|(&p, &w)| near(p, w)), "{points:?}");
+    let [first, second] = [[10.0, -3.0, 30.0], [20.0, -10.0, 0.0]].map(|p| place_of(&rows, p));
+    let edit = |at: [usize; 2], y: f64, name: &str| json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": at, "by": [0, y, 0]}], "name": name});
+    run(&mut s, "surface.edit_face", edit(first, 4.0, "First"));
+    rows[first[0]][first[1]] = [10.0, 1.0, 30.0];
+    skin_is(&mut s, &rows, sense);
+    run(&mut s, "surface.edit_face", edit(second, 1.0, "Second"));
+    rows[second[0]][second[1]] = [20.0, -9.0, 0.0];
+    skin_is(&mut s, &rows, sense);
     run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
-    high[1] = [10.0, -3.0, 30.0];
-    skin_is(&mut s, &[low, high], false);
+    rows[first[0]][first[1]] = [10.0, -3.0, 30.0];
+    skin_is(&mut s, &rows, sense);
+}
+
+/// `Skin`'s net, row i holding u index i, and its face's sense.
+fn skin_net(s: &mut Session) -> (Vec<Vec<[f64; 3]>>, bool) {
+    let r = run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
+    let rows = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+    (rows, r["same_sense"].as_bool().unwrap_or_else(|| panic!("no sense: {r}")))
+}
+
+/// The u and v index of the net point at `p`.
+fn place_of(rows: &[Vec<[f64; 3]>], p: [f64; 3]) -> [usize; 2] {
+    let mut held = rows.iter().enumerate().flat_map(|(i, row)| row.iter().enumerate().filter(|(_, q)| near(**q, p)).map(move |(j, _)| [i, j]));
+    let at = held.next().unwrap_or_else(|| panic!("no net point at {p:?}: {rows:?}"));
+    assert_eq!(held.next(), None, "one point at {p:?}");
+    at
 }
 
 /// #36719: a move given as an expression keeps its lofted face's u, v, and sense too, as it is made
@@ -858,6 +885,124 @@ fn a_rebuild_saved_by_0_69_0_keeps_its_directions_when_it_is_redefined() {
     run(&mut s, "timeline.redefine", json!({"feature": "Rebuild", "command": "surface.rebuild", "params": rebuild}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     skin_is(&mut s, &net, true);
+}
+
+/// `s`'s design as solidcore would have saved it with `steps` after its last feature, the sheet loft
+/// `Skin`, opened again. Each step is a Rebuild Surface or an Edit Face on that loft's one face.
+fn saved_by_solidcore(s: &Session, steps: &[Value]) -> Session {
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file.as_object_mut().unwrap().remove("kernel");
+    file["format_pending"].as_array_mut().unwrap().retain(|name| name != "loft-net-directions");
+    let mut id = file["next_id"].as_u64().unwrap();
+    let features = file["features"].as_array_mut().unwrap();
+    let loft = features.last_mut().unwrap();
+    assert_eq!(loft["type"], "surface_loft");
+    loft["body_names"] = json!(["Skin"]);
+    let face = json!([format!("F{}:face:0", loft["id"])]);
+    for step in steps {
+        let mut step = step.clone();
+        for (key, value) in [("id", json!(id)), ("name", json!(format!("Step{id}"))), ("suppressed", json!(false)), ("body", json!("Skin"))] {
+            step[key] = value;
+        }
+        step["face_names"] = face.clone();
+        features.push(step);
+        id += 1;
+    }
+    file["next_id"] = json!(id);
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    run(&mut opened, "timeline.compute_all", json!({}));
+    opened
+}
+
+/// The control-point cubics `sections` as (height, points), lofted in that order into the sheet `Skin`.
+fn lofted_skin(sections: &[(f64, [[f64; 2]; 4])]) -> Session {
+    let mut s = Session::default();
+    let mut curves = Vec::new();
+    for (k, (z, points)) in sections.iter().enumerate() {
+        let name = format!("S{k}");
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        let c = run(&mut s, "sketch.spline.control_point", json!({"points": points}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        curves.push(json!({"sketch": name, "curves": [c]}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": curves, "body_name": "Skin"}));
+    s
+}
+
+/// An Edit Face solidcore made on a 4 x 4 cubic net, point `at` moved by 1 in y, the face backward
+/// (`same_sense` false) or not.
+fn solidcore_edit(at: [usize; 2], same_sense: bool) -> Value {
+    let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let mut vectors = [[0.0; 3]; 16];
+    vectors[4 * at[0] + at[1]] = [0.0, 1.0, 0.0];
+    let (degree, count) = (json!({"u": 3, "v": 3}), json!({"u": 4, "v": 4}));
+    json!({"type": "edit_face", "face": [0, 0, 0],
+        "field": {"degree": degree, "count": count, "knots": {"u": knots, "v": knots}, "vectors": vectors.to_vec()},
+        "made_on": {"degree": degree, "count": count, "same_sense": same_sense}})
+}
+
+/// Four cubic sections make a net of 4 x 4 points and degree 3 both ways, so its numbers can't tell
+/// how a saved edit lay to it; the steps before the edit do. solidcore's net of a sheet loft has u
+/// across the sections in their order and v along the curves. Its first and last rows along u are the
+/// outer sections' own points.
+/// - Straight on the loft, (0, 1) is the second point of the first section, (10, 10, 0).
+/// - The face was backward, so that edit handed it back with u along the curves: after it, (2, 0) is
+///   the third point of the first section, (20, -10, 0).
+/// - Lofted from the top down the face is not backward, and no edit swaps it: (3, 1) and then (3, 2)
+///   are those same two points, of the last section now.
+///
+/// Read the wrong way round, each would move a point of another section.
+#[test]
+fn edits_solidcore_made_on_a_loft_of_equal_counts_move_the_points_they_were_made_on() {
+    let mut sections = vec![
+        (0.0, [[0.0, 0.0], [10.0, 10.0], [20.0, -10.0], [30.0, 0.0]]),
+        (30.0, [[0.0, 5.0], [10.0, -3.0], [20.0, 7.0], [30.0, 0.0]]),
+        (60.0, [[0.0, 1.0], [11.0, 8.0], [19.0, -6.0], [30.0, 2.0]]),
+        (90.0, [[0.0, 2.0], [12.0, 4.0], [18.0, -7.0], [30.0, 3.0]]),
+    ];
+    for (what, first, second) in [
+        ("from the bottom up", solidcore_edit([0, 1], false), solidcore_edit([2, 0], true)),
+        ("from the top down", solidcore_edit([3, 1], true), solidcore_edit([3, 2], true)),
+    ] {
+        let mut s = lofted_skin(&sections);
+        let (mut rows, sense) = skin_net(&mut s);
+        assert_eq!((rows.len(), rows[0].len()), (4, 4), "{what}");
+        let mut opened = saved_by_solidcore(&s, &[first, second]);
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", opened.model.results);
+        for (from, to) in [([10.0, 10.0, 0.0], [10.0, 11.0, 0.0]), ([20.0, -10.0, 0.0], [20.0, -9.0, 0.0])] {
+            let [i, j] = place_of(&rows, from);
+            rows[i][j] = to;
+        }
+        skin_is(&mut opened, &rows, sense);
+        sections.reverse();
+    }
+}
+
+/// A Rebuild Surface saves nothing of the net it was made on, so the steps before it tell too.
+/// solidcore's net between two cubics is 2 (u, across) x 4. Straight on it, 2 cubic spans along
+/// the curves are degree 1 by 3 and 1 by 2 spans; after an edit that handed the face back swapped they
+/// are degree 3 by 1 and 2 by 1 spans. Both give 5 points along the curves and 2 across: one knot at
+/// 0.5 makes (0, 0), (5, 5), (15, 0), (25, -5), (30, 0) of the lower curve, by halves of its points.
+#[test]
+fn rebuilds_solidcore_made_on_a_loft_put_their_spans_along_the_curves() {
+    let s =
+        lofted_skin(&[(0.0, [[0.0, 0.0], [10.0, 10.0], [20.0, -10.0], [30.0, 0.0]]), (30.0, [[0.0, 5.0], [10.0, -3.0], [20.0, 7.0], [30.0, 0.0]])]);
+    let rebuild = |degree: [u32; 2], spans: [u32; 2]| {
+        json!({"type": "surface_rebuild", "faces": [[0, 0, 0]], "degree": {"u": degree[0], "v": degree[1]},
+            "spans": {"u": spans[0], "v": spans[1]}, "tolerance": "0.001"})
+    };
+    let as_it_was = rebuild([1, 3], [1, 1]);
+    for (what, steps) in
+        [("straight on the loft", vec![rebuild([1, 3], [1, 2])]), ("on the face handed back swapped", vec![as_it_was, rebuild([3, 1], [2, 1])])]
+    {
+        let mut opened = saved_by_solidcore(&s, &steps);
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", opened.model.results);
+        let points = skin_net(&mut opened).0.concat();
+        assert_eq!(points.len(), 10, "{what}: {points:?}");
+        for want in [[0.0, 0.0, 0.0], [5.0, 5.0, 0.0], [15.0, 0.0, 0.0], [25.0, -5.0, 0.0], [30.0, 0.0, 0.0], [5.0, 1.0, 30.0], [15.0, 2.0, 30.0]] {
+            assert!(points.iter().any(|&p| near(p, want)), "{what}: no point at {want:?}: {points:?}");
+        }
+    }
 }
 
 /// The net points of `body`'s face at `at`, sorted, to compare nets as sets of points.

@@ -6175,10 +6175,16 @@ fn hold_first_loft_angle(before: &FeatureKind, after: &mut FeatureKind) {
 
 /// A Rebuild Surface saved before it kept its face's u, v, and sense (`keeps_directions`, #36719)
 /// goes on handing the face back as it did, whatever a redefine changes: the steps after it were
-/// made on that face. Making it again keeps the directions.
+/// made on that face. Making it again keeps the directions. One solidcore made on a sheet loft's net
+/// goes on giving its degrees and spans along that net (`loft_net`) while it rebuilds the same faces.
 fn keep_rebuild_directions(before: &FeatureKind, after: &mut FeatureKind) {
-    if let (FeatureKind::SurfaceRebuild { keeps_directions: was, .. }, FeatureKind::SurfaceRebuild { keeps_directions, .. }) = (before, after) {
+    if let (
+        FeatureKind::SurfaceRebuild { body: was_on, faces: were, keeps_directions: was, loft_net: net, .. },
+        FeatureKind::SurfaceRebuild { body, faces, keeps_directions, loft_net, .. },
+    ) = (before, after)
+    {
         *keeps_directions = *was;
+        *loft_net = net.filter(|_| was_on == body && were == faces);
     }
 }
 

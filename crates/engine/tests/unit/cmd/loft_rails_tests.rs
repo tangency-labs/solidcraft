@@ -868,31 +868,39 @@ fn a_single_rail_airfoil_loft_keeps_the_equal_sections_span() {
 /// A pipe of radius 5 round a quarter bend of radius 30: four circles, each square to the bend,
 /// lofted along the arc on its outside, of radius 35. Pappus: the volume is the circle's area
 /// times the way of its centre, `25 pi * 15 pi`. No section is another one shifted, so the
-/// stations are on the curve through all four, which strays little from the bend.
+/// stations are on the curve through all four, which strays little from the bend. The same at a
+/// tenth, half and three times the size: the loft's tolerance goes with its size, and the points
+/// the rail is handed over as must not become corners in a small one (scx row PF11294).
 #[test]
 fn a_pipe_lofted_round_a_bend_along_one_rail_keeps_its_size() {
-    let mut s = crate::session();
-    let half = 3.0_f64.sqrt() / 2.0;
-    for (name, x, y) in [("A", 1.0, 0.0), ("B", half, 0.5), ("C", 0.5, half), ("D", 0.0, 1.0)] {
-        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [30.0 * x, 30.0 * y, 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    for k in [0.1, 0.5, 1.0, 3.0] {
+        let mut s = crate::session();
+        let half = 3.0_f64.sqrt() / 2.0;
+        for (name, x, y) in [("A", 1.0, 0.0), ("B", half, 0.5), ("C", 0.5, half), ("D", 0.0, 1.0)] {
+            run(
+                &mut s,
+                "sketch.create",
+                json!({"name": name, "plane": {"origin": [30.0 * k * x, 30.0 * k * y, 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}),
+            );
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5.0 * k}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "sketch.create", json!({"name": "Outside", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [35.0 * k, 0], "end": [0, 35.0 * k], "id": "bend"}));
         run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.loft",
+            json!({
+                "sections": [{"sketch": "A"}, {"sketch": "B"}, {"sketch": "C"}, {"sketch": "D"}],
+                "rails": [{"sketch": "Outside", "curves": ["bend"]}],
+                "operation": "new", "body_name": "Pipe"
+            }),
+        );
+        let true_volume = 25.0 * PI * 15.0 * PI * k * k * k;
+        let pipe = measure(&s, "Pipe").volume;
+        assert!((pipe - true_volume).abs() < 0.02 * true_volume, "{k} times the size: {pipe} against {true_volume}");
     }
-    run(&mut s, "sketch.create", json!({"name": "Outside", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
-    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [35, 0], "end": [0, 35], "id": "bend"}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(
-        &mut s,
-        "solid.loft",
-        json!({
-            "sections": [{"sketch": "A"}, {"sketch": "B"}, {"sketch": "C"}, {"sketch": "D"}],
-            "rails": [{"sketch": "Outside", "curves": ["bend"]}],
-            "operation": "new", "body_name": "Pipe"
-        }),
-    );
-    let true_volume = 25.0 * PI * 15.0 * PI;
-    let pipe = measure(&s, "Pipe").volume;
-    assert!((pipe - true_volume).abs() < 0.02 * true_volume, "{pipe} against {true_volume}");
 }
 
 /// #26060: a pipe of radius 5.229148 that runs 11.146052 straight on and then round a quarter bend

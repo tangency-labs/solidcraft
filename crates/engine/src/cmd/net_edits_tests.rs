@@ -1103,7 +1103,12 @@ fn a_sheet_from_a_net_is_redefined_in_place_where_it_is_shown() {
 
 /// #36719: a rebuild leaves its face's u, v, and sense as they were, so a later rebuild puts its
 /// spans along the same direction with the earlier one suppressed. The loft between two cubics is
-/// 2 (u, across the sections) x 4; "Same net" keeps that, and 6 cubic spans along u give 9 x 4.
+/// 2 across the sections by 4 along them; "Same net" keeps that, and 6 cubic spans across give 9 by 4.
+///
+/// Test change (round 49): main has u across the sections and the sense turned, as solidcore makes the
+/// loft. scx keeps u along the drawn curves, the same surface with u and v swapped. So the loft's own
+/// net says which way is across (the way with 2 points), the rebuilds ask for their degrees and spans
+/// by that, and every net has to keep that way and that sense.
 #[test]
 fn a_rebuild_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed() {
     let mut s = Session::default();
@@ -1122,15 +1127,18 @@ fn a_rebuild_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed() {
         let r = run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
         (r["count"].clone(), r["same_sense"].clone())
     };
-    assert_eq!(net(&mut s), (json!({"u": 2, "v": 4}), json!(false)));
-    let same = json!({"faces": [[0, 0, 0]], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 1}, "tolerance": 0.001, "name": "Same net"});
+    let (count, sense) = net(&mut s);
+    let u_across = count["u"] == json!(2);
+    let uv = |across: u32, along: u32| if u_across { json!({"u": across, "v": along}) } else { json!({"u": along, "v": across}) };
+    assert_eq!(count, uv(2, 4));
+    let same = json!({"faces": [[0, 0, 0]], "degree": uv(1, 3), "spans": uv(1, 1), "tolerance": 0.001, "name": "Same net"});
     run(&mut s, "surface.rebuild", same);
-    assert_eq!(net(&mut s), (json!({"u": 2, "v": 4}), json!(false)));
-    let finer = json!({"faces": [[0, 0, 0]], "degree": {"u": 3, "v": 3}, "spans": {"u": 6, "v": 1}, "tolerance": 0.001});
+    assert_eq!(net(&mut s), (uv(2, 4), sense.clone()));
+    let finer = json!({"faces": [[0, 0, 0]], "degree": uv(3, 3), "spans": uv(6, 1), "tolerance": 0.001});
     run(&mut s, "surface.rebuild", finer);
-    assert_eq!(net(&mut s), (json!({"u": 9, "v": 4}), json!(false)));
+    assert_eq!(net(&mut s), (uv(9, 4), sense.clone()));
     run(&mut s, "timeline.suppress", json!({"feature": "Same net", "suppressed": true}));
-    assert_eq!(net(&mut s), (json!({"u": 9, "v": 4}), json!(false)));
+    assert_eq!(net(&mut s), (uv(9, 4), sense));
 }
 
 /// A converted flat face leaves a body the next features take (each volume by hand). 8 mm tall
