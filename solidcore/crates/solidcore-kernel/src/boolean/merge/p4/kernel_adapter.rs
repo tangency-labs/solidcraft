@@ -753,12 +753,9 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
         {
             if let Some(body) = primary.as_mut() {
                 // The merge has restored the result to world coordinates. Certify the
-                // copied boundaries at the coordinates and tolerances the result keeps.
-                crate::heal::bad_gaps::tighten_copied_edge_tolerances(
-                    kernels.primary,
-                    body,
-                    &self.merge.intersector.copied_edges,
-                )?;
+                // surviving boundaries at the coordinates and tolerances the result keeps,
+                // including shortened edges of the primary operand.
+                crate::heal::bad_gaps::tighten_boolean_edge_tolerances(kernels.primary, body)?;
             }
         }
         Ok(assigned)
