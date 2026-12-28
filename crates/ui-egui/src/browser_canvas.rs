@@ -2401,6 +2401,45 @@ mod tests {
         assert!(h.app.session.doc.canvases[0].anchor.is_none());
     }
 
+    /// Deleting a sketch an image follows asks first and names the image, from the Features list and
+    /// from the selection (#24348). A sketch no image follows goes at once.
+    #[test]
+    fn deleting_a_sketch_a_canvas_follows_asks_first() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        let c = &h.app.session.doc.canvases[0];
+        let (sketch, name) = (c.anchor.as_ref().unwrap().sketch, c.name.clone());
+        let kept = |h: &crate::scenario::Harness| h.app.session.doc.feature(sketch).is_some();
+
+        crate::timeline::delete_features(&mut h.app, vec![sketch]);
+        h.frames(3);
+        let Some(crate::dialogs::Kind::ConfirmDelete { with, fail, canvases, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+            panic!("the Features list asks before it deletes the sketch");
+        };
+        assert_eq!((with.len(), fail.len(), canvases.as_slice()), (0, 0, &[name.clone()][..]));
+        assert!(crate::scenario::rect_of("dialog:note:lost_canvases").is_some(), "the card names the image");
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.frames(2);
+        assert!(kept(&h) && h.app.dialog.is_none(), "Cancel keeps the sketch");
+
+        crate::delete::request(&mut h.app, json!({ "items": [{ "type": "feature", "id": sketch }] }));
+        h.frames(3);
+        assert_eq!(h.app.menu.confirm.as_ref().map(|p| p.report["lost_canvases"].clone()), Some(json!([name])));
+        assert!(crate::delete::confirm(&mut h.app, true));
+        assert!(!kept(&h), "Delete takes the sketch");
+        assert_eq!(h.app.session.doc.canvases.len(), 1, "the image stays");
+
+        let plain = h.app.run("sketch.create", json!({ "plane": "xy" })).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        crate::timeline::delete_features(&mut h.app, vec![plain]);
+        h.frames(3);
+        assert!(h.app.dialog.is_none() && h.app.session.doc.feature(plain).is_none(), "no question for a sketch no image follows");
+    }
+
     #[test]
     fn trace_region_asks_for_a_click_then_the_tolerance() {
         let mut h = crate::scenario::Harness::new();

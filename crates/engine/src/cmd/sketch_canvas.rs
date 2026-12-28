@@ -1778,6 +1778,33 @@ mod tests {
         }
     }
 
+    /// Before a sketch goes, `timeline.dependents` and the dry run of `selection.delete` name the
+    /// canvases that take their size and place from it (#24348). Other features name none, nor does
+    /// a delete that takes the canvas too.
+    #[test]
+    fn deleting_a_sketch_says_which_canvases_follow_it() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "name": "Base"})).unwrap();
+        let r = s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": "XY", "width": 20})).unwrap();
+        let id = r["canvas"].as_u64().unwrap();
+        let sketch = s.execute("canvas.frame_sketch", &json!({"canvas": id})).unwrap()["sketch"].as_u64().unwrap();
+        if s.active_sketch.is_some() {
+            s.execute("sketch.finish", &json!({})).unwrap();
+        }
+        let name = s.doc.canvases[0].name.clone();
+        let deps = s.execute("timeline.dependents", &json!({"feature": sketch})).unwrap();
+        assert_eq!((&deps["lost_canvases"], &deps["would_fail"]), (&json!([name]), &json!([])), "{deps}");
+        assert!(s.execute("timeline.dependents", &json!({"feature": "Base"})).unwrap().get("lost_canvases").is_none());
+        let items = json!([{"type": "feature", "id": sketch}]);
+        let dry = s.execute("selection.delete", &json!({"items": items, "dry_run": true})).unwrap();
+        assert_eq!(dry["lost_canvases"], json!([name]), "{dry}");
+        let both = s.execute("selection.delete", &json!({"items": items, "canvases": [id], "dry_run": true})).unwrap();
+        assert!(both.get("lost_canvases").is_none(), "{both}");
+        let done = s.execute("selection.delete", &json!({"items": items})).unwrap();
+        assert_eq!(done["lost_canvases"], json!([name]), "{done}");
+        assert!(s.doc.feature(sketch).is_none() && s.doc.canvases.len() == 1, "the canvas stays");
+    }
+
     /// An image put into the sketch being edited with `frame` gets its rectangle in that sketch,
     /// so a constraint to the sketch's own geometry and a dimension place and size it, while the
     /// sketch stays open; image and rectangle are one undo step. Frame Sketch does the same for an

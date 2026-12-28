@@ -736,6 +736,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
                 with: Vec<String>,
                 fail: Vec<String>,
+                /// Canvases that lose the sketch they take their size and place from (#24348).
+                canvases: Vec<String>,
             },
             /// Pick what the agent chat's next message is about (#2286): elements, features and bodies.
             /// OK hands the picks to the chat (`agent_chat::pick_done`); nothing is run.
@@ -2646,7 +2648,7 @@ impl Dialog {
 
     #[cfg(test)]
     pub fn confirm_delete(feature: u64, with: Vec<String>, fail: Vec<String>) -> Dialog {
-        Dialog::confirm_delete_many(vec![feature], Vec::new(), with, fail)
+        Dialog::confirm_delete_many(vec![feature], Vec::new(), with, fail, Vec::new())
     }
 
     pub fn confirm_delete_many(
@@ -2654,8 +2656,9 @@ impl Dialog {
         groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
         with: Vec<String>,
         fail: Vec<String>,
+        canvases: Vec<String>,
     ) -> Dialog {
-        Dialog::new(Kind::ConfirmDelete { features, groups, with, fail }, vec![])
+        Dialog::new(Kind::ConfirmDelete { features, groups, with, fail, canvases }, vec![])
     }
 
     pub fn edit_param(s: &Session, name: &str) -> Dialog {
@@ -9168,7 +9171,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let window = host.panel.window(ctx);
     let mut painted = false;
     let mut resize = crate::card_resize::Resize::None;
-    if let Kind::ConfirmDelete { with, fail, .. } = &d.kind {
+    if let Kind::ConfirmDelete { with, fail, canvases, .. } = &d.kind {
         let detail = with.join(" · ");
         let (closed, action) = crate::ui_kit::Confirm::new(window_id, "delete", &heading)
             .tone(crate::ui_kit::Tone::Danger)
@@ -9181,6 +9184,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 if !fail.is_empty() {
                     crate::ui_kit::text(ui, &format!("{}: {}", tr("Will fail"), fail.join(", ")), crate::ui_kit::Text::Report("will_fail", true));
+                }
+                if !canvases.is_empty() {
+                    let lost = tr!("delete.canvases_lose_sketch", names = &canvases.join(", "));
+                    crate::ui_kit::text(ui, &lost, crate::ui_kit::Text::Report("lost_canvases", true));
                 }
             });
         ok = action == crate::ui_kit::Action::Ok;
