@@ -27,6 +27,7 @@ fn new_tab_is_refused_where_there_are_no_tabs() {
     let refused = s.execute("file.new", &json!({"name": "Sheet 2", "new_tab": true})).unwrap_err().to_string();
     assert!(refused.contains("new_tab") && refused.contains("desktop window"), "{refused}");
     assert_eq!((s.document_id.clone(), s.doc.features.len()), before, "a refused call changes nothing");
+    s.mark_saved();
     for p in [json!({"new_tab": false}), json!({"name": "Sheet 2", "new_tab": null}), json!({"name": "Sheet 2"})] {
         let reply = s.execute("file.new", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert_eq!(reply, json!({"name": p["name"].as_str().unwrap_or("Untitled"), "document_id": s.document_id}), "{p}");
@@ -102,6 +103,19 @@ fn replies_match_the_output_schema() {
         assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{p}: {reply}");
     }
     assert_eq!(s.doc.name, "Untitled");
+}
+
+/// One design and no tabs: a new design takes the place of unsaved work, and the reply says so.
+#[test]
+fn a_design_replaced_with_unsaved_changes_is_said() {
+    let schema = output_schema_for::<NewDesignResult>();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+    let reply = s.execute("file.new", &json!({})).unwrap();
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("unsaved changes")), "{reply}");
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    let reply = s.execute("file.new", &json!({})).unwrap();
+    assert!(reply.get("warning").is_none(), "nothing was lost: {reply}");
 }
 
 /// A misspelt key still runs in Warn, says so, and the reply still matches.

@@ -940,6 +940,8 @@ fn a_stopped_script_cannot_forget_another_tabs_checkpoint() {
 fn a_stopped_script_goes_back_over_a_new_design() {
     let (mut app, tx, _, taken) = app_in_a_script(1);
     let ctx = crate::fonts::test_context();
+    // With unsaved changes the new design would open beside it.
+    app.session.mark_saved();
     let new = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}));
     assert_eq!(new["ok"], true, "{new}");
     assert!(app.session.doc.features.is_empty());
@@ -14936,11 +14938,15 @@ fn an_agent_program_asks_before_replacing_unsaved_changes() {
     app.agent_chat.tools_rx = Some(rx);
     send(&mut app, &ctx, "start a new design".into());
     let new_design = json!({"command": "file.new"});
-    // An empty design has nothing to lose.
+    // An empty design has nothing to lose, and a new one opens beside unsaved work.
     assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", new_design.clone())["ok"], true);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(0.0))["ok"], true);
+    let first = app.session.document_id.clone();
+    let beside = chat_tool(&mut app, &tx, &ctx, "engine.execute", new_design);
+    assert_eq!((&beside["ok"], &beside["result"]["kept_open"]["document_id"]), (&json!(true), &json!(first)), "{beside}");
     assert!(app.agent_chat.held.is_empty());
     assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(0.0))["ok"], true);
-    let reply = ask(&tx, "engine.execute", new_design);
+    let reply = ask(&tx, "engine.execute", json!({"command": "file.revert_saved"}));
     pump_tools(&mut app);
     app.drain_control(&ctx);
     assert_eq!(app.agent_chat.held.len(), 1, "one question");
@@ -14950,4 +14956,27 @@ fn an_agent_program_asks_before_replacing_unsaved_changes() {
     app.drain_control(&ctx);
     assert_eq!(reply.try_recv().unwrap()["ok"], false);
     assert_eq!(app.session.doc.features.len(), 1, "the box is still there");
+}
+
+/// With "follow tabs" off the Assistant's new design opens behind the design shown, and what the
+/// person has not saved there stays in front (#42238). A batch can't turn to a tab behind, so one that
+/// starts with a new design is not run and says what to send instead.
+#[test]
+fn an_assistants_new_design_leaves_unsaved_work_in_front() {
+    let (mut app, tx) = app_in_a_turn();
+    let ctx = crate::fonts::test_context();
+    // Without a question of its own for each new design.
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    let front = app.session.document_id.clone();
+    let new = json!({"command": "file.new", "params": {}});
+    let batch = chat_tool(&mut app, &tx, &ctx, "engine.batch", json!({"commands": [new]}));
+    assert!(batch["error"].as_str().is_some_and(|e| e.starts_with("not run") && e.contains("on its own")), "{batch}");
+    assert_eq!(app.docs.count(), 1, "{batch}");
+    let reply = chat_tool(&mut app, &tx, &ctx, "engine.execute", new);
+    assert_eq!(reply["result"]["kept_open"]["document_id"], json!(front), "{reply}");
+    assert_ne!(reply["result"]["document_id"], json!(front), "{reply}");
+    assert_eq!((app.docs.count(), &app.session.document_id), (2, &front), "{reply}");
+    assert!(app.session.is_dirty() && app.session.doc.features.len() == 1);
 }

@@ -1689,6 +1689,54 @@ fn a_batch_whose_save_fails_on_the_save_worker_rolls_back_as_on_the_window_threa
     assert!(!bad.exists());
 }
 
+/// A batch that starts a new design over unsaved work runs in a tab of its own (#42238). When the save
+/// it ends with fails on the worker, that tab closes and the unsaved design is shown as it was. (No other
+/// tab can be shown while a save is under way.) What someone did in the new design by then is
+/// kept: nothing is taken back, and the reply says so.
+#[test]
+fn a_new_design_whose_save_fails_leaves_the_unsaved_one_as_it_was() {
+    let boxed = json!({"length": 10, "width": 10, "height": 10});
+    for case in ["left alone", "worked on"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_off_thread = true;
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", boxed.clone()).unwrap();
+        let (kept, history) = (h.app.session.document_id.clone(), h.app.session.undo.len());
+        let tabs = h.app.docs.count();
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        let steps = json!([
+            {"command": "file.new", "params": {}},
+            {"command": "solid.box", "params": boxed},
+            {"command": "file.save", "params": {"path": h.dir.join("missing").join("Plate.sc")}},
+        ]);
+        let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps}));
+        h.app.run_control(&h.ctx, req);
+        assert!(h.app.saving.is_some() && reply.try_recv().is_err(), "{case}: the save is under way");
+        assert_eq!(h.app.docs.count(), tabs + 1, "{case}");
+        let made = h.app.session.document_id.clone();
+        if case == "worked on" {
+            h.app.session.execute("solid.box", &boxed).unwrap();
+        }
+        crate::save_job::tick(&mut h.app, true);
+        let reply = reply.try_recv().expect("the batch is answered");
+        assert_eq!(reply["result"]["failed"]["index"], 2, "{case}: {reply}");
+        if case == "worked on" {
+            assert_eq!(reply["result"]["rolled_back"], false, "{reply}");
+            assert!(reply["result"]["note"].as_str().is_some_and(|note| note.contains("stays open")), "{reply}");
+            assert_eq!(reply["result"]["kept_open"]["document_id"], json!(kept), "{reply}");
+            assert_eq!((h.app.docs.count(), &h.app.session.document_id), (tabs + 1, &made), "{reply}");
+            assert_eq!(h.app.session.doc.features.len(), 2, "{reply}");
+            continue;
+        }
+        assert_eq!(reply["result"]["rolled_back"], true, "{case}: {reply}");
+        assert_eq!(h.app.docs.count(), tabs, "{case}: the batch's tab is gone");
+        assert_eq!(h.app.session.document_id, kept, "{case}: {reply}");
+        assert!(h.app.session.is_dirty() && h.app.session.doc.features.len() == 1, "{case}: {reply}");
+        assert_eq!(h.app.session.undo.len(), history, "{case}: {reply}");
+    }
+}
+
 #[test]
 fn a_batch_save_preserves_design_also_export_and_error_as_on_window_thread() {
     let mut h = Harness::new();
