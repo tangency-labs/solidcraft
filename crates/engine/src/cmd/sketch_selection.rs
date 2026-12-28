@@ -122,7 +122,8 @@ fn equal_operands(selection: &[Sel], sketch: Option<&Sketch>, active: Option<u64
             Sel::SketchPoint { id } if own_points.contains(id.as_str()) => {}
             _ => {
                 let op = curve_operand(s, active)?;
-                if operands.contains(&op) {
+                // Past the limit nothing more is read: the duplicate scan grows with the list.
+                if operands.len() >= MOST || operands.contains(&op) {
                     return None;
                 }
                 operands.push(op);
@@ -401,7 +402,13 @@ pub fn params_for(command: &str, s: &Session, selection: &[Sel]) -> Option<Value
     let active = super::sketch_store::active(s)?;
     let solved = state.sketch(active)?;
     let sketch = &solved.sketch;
-    if !kinds_allow(command, selection, sketch, active) {
+    // A box's points and constraints don't suit Equal, which leaves them out (#42387).
+    let boxed_equal =
+        command == "sketch.constraint.equal" && selection.len() >= 3 && equal_operands(selection, Some(sketch), Some(active)).is_some() && {
+            let curves: Vec<Sel> = selection.iter().filter(|s| curve_operand(s, Some(active)).is_some()).cloned().collect();
+            kinds_allow(command, &curves, sketch, active)
+        };
+    if !boxed_equal && !kinds_allow(command, selection, sketch, active) {
         return None;
     }
     params_with_axes(command, selection, Some(sketch), Some(active), &|name| own_axis(solved, name))

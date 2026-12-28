@@ -446,6 +446,6 @@ fn equal_takes_the_lines_of_a_box_selection() {
     sel.extend(sk.curves.iter().map(|c| Sel::SketchCurve { id: c.id.clone(), sketch: None }));
     let ends: std::collections::BTreeSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
     sel.retain(|x| !matches!(x, Sel::SketchPoint { id } if sk.point_index(id).is_some_and(|i| !ends.contains(&i))));
-    let got = super::constraint_params("sketch.constraint.equal", &sel, Some(sk)).expect("Equal takes the box");
+    let got = params_for("sketch.constraint.equal", &s, &sel).expect("Equal takes the box");
     assert_eq!(got["curves"].as_array().map(Vec::len), Some(3), "{got}");
 }
