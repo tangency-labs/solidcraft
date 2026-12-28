@@ -4796,7 +4796,8 @@ impl SolveApp {
             sketch_tools::clear_snap();
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
-            self.set_tool_hint(tools::hint(id));
+            let hint = sketch_tools::hint_in_3d(self, id).unwrap_or_else(|| tools::hint(id));
+            self.set_tool_hint(hint);
             sketch3d::tool_started(self);
             return;
         }

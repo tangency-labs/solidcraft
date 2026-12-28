@@ -601,6 +601,9 @@ fn surface_fields(ui: &mut egui::Ui, app: &SolveApp, tool: &crate::tools::Tool) 
         };
         let mut out = PickOutcome::default();
         crate::tool_form::geometry_pick(ui, id, &pick, &mut out);
+        if let Some(rect) = crate::scenario::rect_of(&format!("dialog:field:{label}")) {
+            crate::scenario::publish_target(&format!("sketch_palette:{id}"), rect.intersect(ui.clip_rect()));
+        }
         if let Some(row) = out.removed {
             edit = Some(SurfaceEdit::Remove(to, row));
         } else if out.clear {
@@ -1009,25 +1012,26 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if along_curves && tool.surface.sources.iter().any(|s| matches!(s, Sel::Edge { .. } | Sel::Face { .. })) {
                     crate::ui_kit::caption(ui, "", tr!("sketch.surface.model_direction"));
                 }
-                let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
-                let options: Vec<&str> = options.iter().map(String::as_str).collect();
-                let mut selected = usize::from(along_curves || no_plane);
-                crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.project_surface_direction_tip"), |ui| {
-                    crate::ui_kit::row(ui, "ui.direction", |ui| {
-                        let segments = crate::ui_kit::Segments {
-                            targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
-                            enabled: &[!no_plane, true],
-                            small: true,
-                            // Each label as wide as its text, so neither is cut short.
-                            proportional: true,
-                            ..Default::default()
-                        };
-                        // A click where there is no choice leaves the one kept for other sketches.
-                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) && !no_plane {
-                            chosen_surface_along = Some(selected == 1);
-                        }
+                // With no plane chosen there is one direction, the curves' own: nothing to choose.
+                if !no_plane {
+                    let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
+                    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+                    let mut selected = usize::from(along_curves);
+                    crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.project_surface_direction_tip"), |ui| {
+                        crate::ui_kit::row(ui, "ui.direction", |ui| {
+                            let segments = crate::ui_kit::Segments {
+                                targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
+                                small: true,
+                                // Each label as wide as its text, so neither is cut short.
+                                proportional: true,
+                                ..Default::default()
+                            };
+                            if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                                chosen_surface_along = Some(selected == 1);
+                            }
+                        });
                     });
-                });
+                }
                 // Off, with the reason under it, for picks the command would refuse with it.
                 let refused = crate::sketch_tools::surface_past_edge_refusal(app, tool);
                 surface_past_edge_clicked = ui

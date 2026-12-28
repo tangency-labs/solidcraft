@@ -1991,6 +1991,11 @@ pub fn image_placement_finished(tool: &Tool) -> bool {
     matches!(tool.cmd, "canvas.insert" | "canvas.decal") && IMAGE.with(|image| image.borrow().is_none())
 }
 
+/// The first hint of a tool that works differently in a 3D sketch, when one is open.
+pub(crate) fn hint_in_3d(app: &SolveApp, id: &str) -> Option<String> {
+    (id == "sketch.project_to_surface" && crate::sketch3d::active(app)).then(|| tr!(app, "sketch.surface.pick_features_3d").to_string())
+}
+
 pub fn hint(id: &str) -> Option<String> {
     if solidcraft_engine::cmd::construction_line_mode(id).is_some() {
         return Some(crate::sketch_construction::hint(id));
@@ -5368,7 +5373,7 @@ mod project_surface_tests {
         assert!(crate::scenario::rect_of("sketch_palette:plane").is_none(), "no plane was chosen, so none is named");
 
         h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l"}).to_string());
-        h.step(&json!({"click": {"handle": "dialog:field:Face or plane"}})).unwrap();
+        h.step(&json!({"click": {"handle": "sketch_palette:project_surface_target"}})).unwrap();
         h.step(&json!({"click": {"world": [0, -20, 20]}})).unwrap();
         h.step(&json!({"click": {"handle": "sketch_palette:project_surface:apply"}})).unwrap();
         h.settle();
@@ -5403,12 +5408,12 @@ mod project_surface_tests {
         h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
         h.settle();
         h.frames(2);
-        for planar in ["sources", "targets", "source", "along_sketch"] {
+        for planar in ["sources", "targets", "source", "along_sketch", "along_curves"] {
             assert!(crate::scenario::handle_at(&format!("sketch_palette:project_surface:{planar}")).is_none(), "{planar}");
         }
         let curve = h.app.session.doc.sketch(src).unwrap().curves[0].id.clone();
         h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": curve}).to_string());
-        h.step(&json!({"click": {"handle": "dialog:field:Face or plane"}})).unwrap();
+        h.step(&json!({"click": {"handle": "sketch_palette:project_surface_target"}})).unwrap();
         assert!(h.app.picking_plane(), "the planes are shown to be picked");
         let hit = crate::viewport::Hit::Plane { name: "Top".into(), point: cad_values::Vec3::ZERO, feature: None };
         let mut tool = h.app.tool.take().unwrap();
