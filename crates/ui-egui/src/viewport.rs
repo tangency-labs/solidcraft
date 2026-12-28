@@ -4982,13 +4982,13 @@ fn thin_edges(
         };
         let mut cold = Vec::new();
         // A body moved since the last world (a drag's step) keeps its box, in a frame moved with
-        // it: walking its mesh again gives the same box.
+        // it: walking its mesh again gives the same box. (`cold` is in the order of the bodies.)
         let before = cache.world.take();
         let cold_before = std::mem::take(&mut cache.cold);
         let mut entries: Vec<_> = std::mem::take(&mut cache.bounds).into_iter().map(Some).collect();
         let mut moved_entry = |i: usize, body: &solidcraft_engine::doc::ModelBody| {
             let was = before.as_ref()?.bodies.get(i)?;
-            let motion = body.display_moved_from(was).filter(|_| !cold_before.contains(&i))?;
+            let motion = body.display_moved_from(was).filter(|_| cold_before.binary_search(&i).is_err())?;
             let (name, bounds, frame) = entries.get_mut(i)?.take()?;
             let frame = if motion == solidcraft_engine::doc::IDENTITY { frame } else { Mat4(solidcraft_engine::doc::mat_mul(&motion, &frame.0)) };
             Some((name, bounds, frame))
