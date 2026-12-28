@@ -4956,14 +4956,14 @@ mod tests {
     /// corner of 138.53° between a wall 20.224 long, from `w`, and a side 1.5 long, to `c`, where
     /// the next side, to the origin, turns from it by 5° towards the material. A chamfer wider
     /// than the side is the flat through its points along the wall and along the side carried on
-    /// past `c`. That flat lies in the open past the crease and never reaches the next side, so
-    /// SMLib does not roll it onto that side but refuses it, and carried on it ends square to the
-    /// side where the side ends. It adds the quadrilateral of `e`, its point on the wall, the
-    /// flat's point square over `c` (1.5 along the side) and `c`, over the height: 15.3254 at 2,
-    /// where 0.74.0 rolled it over the crease as a round is and added 12.1153. The same by two
-    /// distances and by a distance and an angle from the wall, which `flip` makes the first face.
+    /// past `c`, run on until it meets the next side, which bends into the material. It adds the
+    /// quadrilateral of `e`, its point on the wall, the flat's point on the next side and `c`, over
+    /// the height: 16.0639 at 2 (0.74.0, rolled over the crease as a round is, added 12.1153) and
+    /// 25.5159 at 2.5. The kernel builds it so, and SolidCraft's chamfer is the kernel's. The same
+    /// by two distances and by a distance and an angle from the wall, which `flip` makes the first
+    /// face.
     #[test]
-    fn an_inside_corner_chamfer_wider_than_a_short_side_ends_square_where_the_side_ends() {
+    fn an_inside_corner_chamfer_wider_than_a_short_side_runs_on_to_the_next_side() {
         let (w, e, c) =
             ((-21.954130908190976, 5.139016158339634), (-1.9541309081909755, 2.1390161583396337), (-0.9899494936611664, 0.9899494936611666));
         let outline = [(0.0, 0.0), (20.0, 0.0), (20.0, 30.0), (w.0, 30.0), w, e, c];
@@ -4982,14 +4982,15 @@ mod tests {
             (x / l, y / l)
         };
         let (wall, side) = (unit(w), unit(c));
-        // `a` along the wall and `b` along the side carried on: the flat is 1.5 along the side
-        // (square over `c`) at `t` of the way from its point on the wall to its point on the side
+        // `a` along the wall and `b` along the side carried on: the flat p + t (q - p) meets the
+        // next side, the line from `c` to the origin (the points `c` times 1 - u), at `t`
         let added = |a: f64, b: f64| {
             let p = (e.0 + wall.0 * a, e.1 + wall.1 * a);
             let q = (e.0 + side.0 * b, e.1 + side.1 * b);
-            let behind = a * (wall.0 * side.0 + wall.1 * side.1);
-            let t = (1.5 - behind) / (b - behind);
-            let m = (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t);
+            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+            let den = dx * -c.1 + dy * c.0;
+            let t = ((c.0 - p.0) * -c.1 + (c.1 - p.1) * c.0) / den;
+            let m = (p.0 + dx * t, p.1 + dy * t);
             let quad = [e, p, m, c];
             let twice: f64 = (0..4)
                 .map(|i| {
@@ -4999,10 +5000,12 @@ mod tests {
                 .sum();
             6.0 * twice.abs()
         };
-        assert!((added(2.0, 2.0) - 15.325_388_34).abs() < 1e-6, "{}", added(2.0, 2.0));
-        for d in [2.0, 2.5, 3.0] {
-            assert!(matches!(chamfer(&body, &[pick], d), Err(KernelError::TooLarge(_))), "{d}");
+        assert!((added(2.0, 2.0) - 16.063_905_45).abs() < 1e-6, "{}", added(2.0, 2.0));
+        assert!((added(2.5, 2.5) - 25.515_880_92).abs() < 1e-6, "{}", added(2.5, 2.5));
+        for d in [2.0, 2.5] {
+            let plain = chamfer(&body, &[pick], d).unwrap_or_else(|err| panic!("{d}: SMLib: {err}"));
             let out = chamfer_carrying_face(&body, &[pick], d).unwrap_or_else(|err| panic!("{d}: {err}"));
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{d}");
             let got = crate::measure(&out).unwrap().volume - before;
             assert!((got - added(d, d)).abs() < 1e-6, "{d}: {got} against {}", added(d, d));
         }

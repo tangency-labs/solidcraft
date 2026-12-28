@@ -1358,15 +1358,18 @@ chamfer's edge on the continued wall is split at the sliver's two ends. Test: `b
 `a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
 Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
 
-A concave chamfer, which adds material, does not roll over a convex crease between flat faces
-that the solver's tangency tolerance lets a round roll over. Its flat runs through its two
-contacts on its own faces, the narrow one carried on past its far edge, and past a convex crease
-that flat lies in the open, short of the face beyond. A ball rolled onto that face keeps its
-offset from it, and its section there is another flat, set back less along the other face. That
-side is left to the refusals, as past a sharper crease: the chamfer is refused as larger than the
-narrow face allows, naming the size whose contact stays on it, and SolidCraft carries the face on
-and ends the chamfer square where the face ends. Test: `blend_room.rs`
-`an_added_chamfer_wider_than_a_short_side_is_not_rolled_over_a_slight_crease`.
+A concave chamfer, which adds material, rolled over a convex crease between flat faces that the
+solver's tangency tolerance lets a round roll over, keeps its own flat. That flat runs through its
+two contacts on its own faces, the narrow one carried on past its far edge, and on until it meets
+the face beyond, which bends into the material a little way past the crease. A ball rolled onto
+that face keeps its offset from it, and its section there is another flat, set back less along
+the other face. So the chamfer is rolled onto the face beyond with the two offsets whose feet are
+where its flat meets the faces it runs on
+(`fillet_tangent_rollover::carried_flat_offsets`), on both sides where both faces beside the edge
+are narrower than it. With no crease this is the plain chamfer, and it changes continuously with
+the crease's turn. Where the flat meets the plane of the face beyond before the crease (in a corner
+near a straight angle), it is built as before. Test: `blend_room.rs`
+`an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease`.
 
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
 groove), so large that the ball touching both sides clears the strip, uses the strip up: it is

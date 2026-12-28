@@ -472,18 +472,19 @@ fn a_chamfer_past_an_earlier_chamfer_saved_by_0_69_0_says_it_came_out_differentl
 /// #42206: `chamfer-inside-corner-past-a-short-side-0.74.0.sc`, saved by the 0.74.0 release CLI, is a
 /// block 12 high whose upright edge at (-1.95413, 2.13902) lies in an inside corner of 138.53
 /// degrees between a wall 20.224 long and a side 1.5 long to (-0.98995, 0.98995), where the next
-/// side turns from it by 5 degrees towards the material. That edge is chamfered 2. 0.74.0 rolled the
-/// chamfer over that slight crease as a round is, set back 1.9605 along the wall, and added 12.1153.
+/// side, to the origin, turns from it by 5 degrees towards the material. That edge is chamfered 2.
+/// 0.74.0 rolled the chamfer over that slight crease as a round is, set back 1.9605 along the wall,
+/// and added 12.1153.
 ///
 /// The outline's area is 1183.84515881 (the shoelace formula), the block 14206.14190578. The flat
 /// runs through the points 2 from the edge along the wall, (-3.93200, 2.43570), and along the side
-/// carried on, (-0.66856, 0.60693), and ends square to the side where the side ends, at (-1.13495,
-/// 0.86828). With the edge and the side's end that is a quadrilateral of area 1.27711569, so the
-/// chamfer adds 15.32538834. The design opens as saved, the note says that P came out differently,
-/// and Undo shows it with the chamfer in its place.
+/// carried on, (-0.66856, 0.60693), and on until it meets the next side at (-0.52837, 0.52837),
+/// 0.65277 past the crease. With the edge and the side's end that is a quadrilateral of area
+/// 1.33865879, so the chamfer adds 16.06390545. The design opens as saved, the note says that P
+/// came out differently, and Undo shows it with the chamfer in its place.
 #[test]
 fn an_inside_corner_chamfer_past_a_short_side_saved_by_0_74_0_says_it_came_out_differently() {
-    let (saved, rebuilt) = (14218.2572240464, 14206.14190578 + 15.32538834);
+    let (saved, rebuilt) = (14218.2572240464, 14206.14190578 + 16.06390545);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-inside-corner-past-a-short-side-0.74.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));

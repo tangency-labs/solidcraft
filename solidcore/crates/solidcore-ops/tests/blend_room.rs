@@ -1354,97 +1354,175 @@ fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
     }
 }
 
-/// tangency-labs/solidcraft#42206: a block 12 high whose upright edge at E lies in an inside
-/// corner of 138.53 degrees between a wall from W = (-21.954, 5.139) and a side 1.5 long to
-/// C = (-0.990, 0.990), where the next side, to the origin, turns from it by 5 degrees towards the
-/// material: a convex crease, inside the tangency tolerance (10 degrees).
+/// The area a chamfer of the upright edge at corner `i` of the counter-clockwise outline `pts`
+/// adds, its flat run on: the flat through the points `a` from the corner along the side to the
+/// corner before and `b` along the side to the corner after, each side carried on past its far
+/// end where it is shorter, run on until it meets the side beyond each short side. The polygon of
+/// the corner, the flat's ends and the short sides' far ends (the shoelace formula). Each meeting
+/// point is checked to lie on its side, past the short side's end.
+#[allow(clippy::disallowed_methods)] // the closed form the tests check against
+fn flat_run_on(pts: &[(f64, f64)], i: usize, a: f64, b: f64) -> f64 {
+    let n = pts.len();
+    let at = |j: usize| pts[(i + n + j - 2) % n];
+    let (before, w, e, s, after) = (at(0), at(1), at(2), at(3), at(4));
+    let length = |p: (f64, f64)| det::sqrt((p.0 - e.0) * (p.0 - e.0) + (p.1 - e.1) * (p.1 - e.1));
+    let towards = |p: (f64, f64), d: f64| {
+        let l = length(p);
+        (e.0 + (p.0 - e.0) * d / l, e.1 + (p.1 - e.1) * d / l)
+    };
+    let (p, q) = (towards(w, a), towards(s, b));
+    // where the flat p + t (q - p) meets the side from `end` to `far`, at u along it
+    let meet = |end: (f64, f64), far: (f64, f64)| {
+        let (dx, dy, ex, ey) = (q.0 - p.0, q.1 - p.1, far.0 - end.0, far.1 - end.1);
+        let den = dx * ey - dy * ex;
+        let (gx, gy) = (end.0 - p.0, end.1 - p.1);
+        let (t, u) = ((gx * ey - gy * ex) / den, (gx * dy - gy * dx) / den);
+        assert!(u > 0.0 && u < 1.0, "the flat meets the side beyond at {u}");
+        (p.0 + dx * t, p.1 + dy * t)
+    };
+    let mut poly = vec![e];
+    if a <= length(w) {
+        poly.push(p);
+    } else {
+        poly.extend([w, meet(w, before)]);
+    }
+    if b <= length(s) {
+        poly.push(q);
+    } else {
+        poly.extend([meet(s, after), s]);
+    }
+    let twice: f64 = (0..poly.len())
+        .map(|j| {
+            let (u, v) = (poly[j], poly[(j + 1) % poly.len()]);
+            u.0 * v.1 - v.0 * u.1
+        })
+        .sum();
+    twice.abs() / 2.0
+}
+
+/// tangency-labs/solidcraft#42206: a chamfer that adds material, wider than the flat side beside
+/// its edge, where the next side turns from that side by a slight convex crease (under the
+/// tangency tolerance, 10 degrees). Its flat runs through the two points the chamfer's distances
+/// from the edge, the short side carried on, and runs on until it meets the next side, which bends
+/// into the material ([`flat_run_on`]): the chamfer is rolled onto the next side with the offsets
+/// that put its feet there. Rolled as a ball, it kept the ball's offset from the next side and was
+/// set back less along the other face, with no message.
 ///
-/// A chamfer `d` up to 1.5 lies on its two faces and adds the triangle of E and the two points `d`
-/// from it along them, 8.93994 at 1.5. A wider one is the flat through those points, the short
-/// side carried on past C. Past a convex crease that flat lies in the open and never reaches the
-/// next side, so the chamfer does not roll onto it: the kernel refuses it as larger than the short
-/// side allows, naming the size whose contact stays on it, as past a sharper crease, and SolidCraft
-/// ends it square where the side ends. Rolled over the crease as a ball, it kept the ball's
-/// offset from the next side instead: at 2 it was set back 1.9605 along the wall and added
-/// 12.1153 instead of 15.3254, with no refusal. The sizes that fit:
-/// - equal: the side's 1.5;
-/// - 2 along the wall and 2.5 along the side: the scale 1.5 / 2.5 = 0.6;
-/// - 2 along the wall at 20 degrees to it: the side's leg is d sin 20 / sin(138.53 + 20) by the
-///   triangle's sines, 1.5 at d = 1.605176.
-///
-/// Each one less the fit's margin, under a hundredth here.
+/// - The issue's block, 12 high: its edge in an inside corner of 138.53 degrees between a wall
+///   20.22 long and a side 1.5 long, the next side turning 5 degrees. 1.5 is the triangle,
+///   8.93994; 2 adds 16.06391 (it was 12.11532), 2.5 adds 25.51588; 2 along the wall and 2.5 along
+///   the side 20.57989; 2 along the wall at 20 degrees to it 14.94376 (the side's leg is
+///   2 sin 20 / sin(138.53 + 20) by the triangle's sines).
+/// - An inside corner of 90 degrees, a side of 1.5 and a chamfer of 3, the next side turning by
+///   0.05, 1 and 5 degrees: 4.50098, 4.51998 and 4.60786 over the height 12 (it was 4.493, 4.365
+///   and 3.863).
+/// - Short sides on both sides of the edge, each next side turning 0.3 degrees: a corner of 165
+///   degrees between sides of 3.58 and 3.26, chamfered 4.5, over the height 21.72: 57.06004.
 #[test]
 #[allow(clippy::disallowed_methods)] // the closed form the test checks against
-fn an_added_chamfer_wider_than_a_short_side_is_not_rolled_over_a_slight_crease() {
+fn an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease() {
     all_fixes();
-    let w = (-21.954130908190976, 5.139016158339634);
-    let e = (-1.9541309081909755, 2.1390161583396337);
-    let c = (-0.9899494936611664, 0.9899494936611666);
-    let outline = [(0.0, 0.0), (20.0, 0.0), (20.0, 30.0), (w.0, 30.0), w, e, c];
-    let unit = |to: (f64, f64)| {
-        let (x, y) = (to.0 - e.0, to.1 - e.1);
-        let l = det::sqrt(x * x + y * y);
-        (x / l, y / l)
-    };
-    let (along_wall, along_side) = (unit(w), unit(c));
-    // the triangle's area, d^2 / 2 times the sine of the corner's angle
-    let sine = (along_wall.0 * along_side.1 - along_wall.1 * along_side.0).abs();
-    let corner = det::acos(along_wall.0 * along_side.0 + along_wall.1 * along_side.1);
-    assert!(
-        (corner.to_degrees() - 138.530_765_6).abs() < 1e-6,
-        "{corner}"
-    );
-    let b = prism(&outline, 12.0);
-    let v0 = b.volume(1e-12).unwrap();
-    let edge = edge_at(&b, [e.0, e.1, 6.0]);
-    blend(&b, Blend::Chamfer, &[edge], &[1.5], &[], Corners::Filled).unwrap();
-    let added = b.volume(1e-12).unwrap() - v0;
-    assert!(
-        (added - 6.0 * 1.5 * 1.5 * sine).abs() < 1e-9,
-        "1.5: {added}"
-    );
-    assert!((added - 8.939_940_2).abs() < 1e-6, "1.5: {added}");
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    // the wall's outward normal (down, into the open), along which it is the first face
-    let wall = [-along_wall.1, along_wall.0, 0.0];
-    let twenty = 20_f64.to_radians();
-    let at_20 = 1.5 * det::sin(corner + twenty) / det::sin(twenty);
-    assert!((at_20 - 1.605_176).abs() < 1e-6, "{at_20}");
-    let sizes = [
-        (None, 1.7, FitKind::Distance, 1.5),
-        (None, 2.0, FitKind::Distance, 1.5),
-        (None, 2.5, FitKind::Distance, 1.5),
-        (None, 3.0, FitKind::Distance, 1.5),
-        (Some(ChamferSecond::Distance(2.5)), 2.0, FitKind::Scale, 0.6),
-        (
-            Some(ChamferSecond::Angle(twenty)),
-            2.0,
-            FitKind::Distance,
-            at_20,
-        ),
-    ];
-    for (second, first, kind, fit) in sizes {
-        let b = prism(&outline, 12.0);
-        let edge = edge_at(&b, [e.0, e.1, 6.0]);
-        let refused = match second {
-            None => blend(&b, Blend::Chamfer, &[edge], &[first], &[], Corners::Filled).map(|_| ()),
-            Some(second) => chamfer_sides_facing(&b, &[edge], first, second, wall),
-        };
-        match refused {
-            Err(Error::TooLarge {
-                size,
-                kind: k,
-                why: Some(RoomReason::RailLeavesFace),
-                ..
-            }) if k == kind && size <= fit && size > fit - 0.01 => {}
-            other => panic!("{first} {second:?}: not refused naming {fit}: {other:?}"),
+    let chamfered = |pts: &[(f64, f64)],
+                     i: usize,
+                     h: f64,
+                     sizes: (f64, Option<ChamferSecond>),
+                     first: [f64; 3]| {
+        let b = prism(pts, h);
+        let v0 = b.volume(1e-12).unwrap();
+        let (e, (d, second)) = (pts[i], sizes);
+        let edge = edge_at(&b, [e.0, e.1, h / 2.0]);
+        match second {
+            None => blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).map(|_| ()),
+            Some(second) => chamfer_sides_facing(&b, &[edge], d, second, first),
         }
-        assert_eq!(
-            b.volume(1e-12).unwrap(),
-            v0,
-            "{first} {second:?}: the block is as it was"
+        .unwrap_or_else(|err| panic!("{sizes:?}: {err:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{sizes:?}");
+        b.volume(1e-12).unwrap() - v0
+    };
+    // the issue's block, its edge at corner 5; along the wall's outward normal it is the first face
+    let (w, e) = (
+        (-21.954130908190976, 5.139016158339634),
+        (-1.9541309081909755, 2.1390161583396337),
+    );
+    let block = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 30.0),
+        (w.0, 30.0),
+        w,
+        e,
+        (-0.9899494936611664, 0.9899494936611666),
+    ];
+    let wall = {
+        let (x, y) = (e.0 - w.0, e.1 - w.1);
+        let l = det::sqrt(x * x + y * y);
+        [y / l, -x / l, 0.0]
+    };
+    let twenty = 20_f64.to_radians();
+    let corner = 138.530_765_609_948_13_f64.to_radians();
+    let at_20 = 2.0 * det::sin(twenty) / det::sin(corner + twenty);
+    for (sizes, (a, b), want) in [
+        ((1.5, None), (1.5, 1.5), 8.939_940),
+        ((2.0, None), (2.0, 2.0), 16.063_905),
+        ((2.5, None), (2.5, 2.5), 25.515_881),
+        (
+            (2.0, Some(ChamferSecond::Distance(2.5))),
+            (2.0, 2.5),
+            20.579_891,
+        ),
+        (
+            (2.0, Some(ChamferSecond::Angle(twenty))),
+            (2.0, at_20),
+            14.943_760,
+        ),
+    ] {
+        let exact = 12.0 * flat_run_on(&block, 5, a, b);
+        assert!((exact - want).abs() < 1e-6, "{sizes:?}: {exact}");
+        let got = chamfered(&block, 5, 12.0, sizes, wall);
+        assert!(
+            (got - exact).abs() < 1e-6,
+            "{sizes:?}: {got}, expected {exact}"
         );
     }
+    // the corner of 90 degrees at the origin, its short side up the y axis
+    for (turn, want) in [(0.05_f64, 4.500_982), (1.0, 4.519_986), (5.0, 4.607_861)] {
+        let x = -10.0 * det::tan(turn.to_radians());
+        let pts = [
+            (20.0, -20.0),
+            (20.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 1.5),
+            (x, 11.5),
+            (-20.0, 11.5),
+            (-20.0, -20.0),
+        ];
+        let exact = flat_run_on(&pts, 2, 3.0, 3.0);
+        assert!((exact - want).abs() < 1e-6, "{turn}: {exact}");
+        let got = chamfered(&pts, 2, 12.0, (3.0, None), [0.0, -1.0, 0.0]);
+        assert!(
+            (got - 12.0 * exact).abs() < 1e-6,
+            "{turn}: {got}, expected {}",
+            12.0 * exact
+        );
+    }
+    // short sides on both sides of the edge at the origin (corner 2), counter-clockwise
+    let both = [
+        (21.270258, -0.092624),
+        (3.5805, 0.0),
+        (0.0, 0.0),
+        (-3.144089, 0.842456),
+        (-18.407574, 4.846756),
+        (-18.731292, -3.38673),
+        (-14.751287, -12.03041),
+        (-7.084648, -17.667456),
+        (2.352583, -18.88906),
+        (11.201857, -15.38992),
+        (17.251569, -8.044539),
+    ];
+    let exact = 21.72 * flat_run_on(&both, 2, 4.5, 4.5);
+    assert!((exact - 57.060_041).abs() < 1e-5, "{exact}");
+    let got = chamfered(&both, 2, 21.72, (4.5, None), [0.0, 1.0, 0.0]);
+    assert!((got - exact).abs() < 1e-6, "both: {got}, expected {exact}");
 }
 
 /// A chamfer or round at the foot of a tab flush with the plate's side builds while a boss

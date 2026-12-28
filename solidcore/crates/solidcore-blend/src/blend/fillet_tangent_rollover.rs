@@ -30,6 +30,7 @@
 //! | `cylinder_rollover_supports`, `cylinder_section`, `CylinderSection`, `prismatic_profile`, `Profile`, `offset_meet`, `full_span_line` (private) | none (solidcore-native) |
 //! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `RolledBand` (private) | none (solidcore-native) |
 //! | [`rolled_edge_point`] | none (solidcore-native) |
+//! | `carried_flat_offsets` (crate) | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
 //! | `planar_section`, `planar_section_of_stretch`, `PlanarSection` (crate) | none (solidcore-native) |
 //! | `straight_stretch`, `section_along` (private) | none (solidcore-native) |
@@ -238,6 +239,153 @@ impl PlanarSection {
         let c = (self.centre.0 - na * offset, self.centre.1 - nb * offset);
         Some(self.m + self.x * c.0 + self.y * c.1)
     }
+}
+
+/// A chamfer of signed offsets `offsets` on `faces` along the straight edge `filleted`, both faces
+/// planes, rolled as `rollovers` says onto planes past far edges of its faces, kept as its own
+/// flat: the line through its two contacts on `faces`, each face carried on past its far edge,
+/// run on until it meets each face it lies on once rolled. Its signed offsets from those faces
+/// (from each one's surface normal, as the rolled solver keeps them: turned where
+/// `opposite_normals`), whose point's feet are where the flat meets them, and the angle (radians)
+/// between the two faces inside the wedge the flat cuts across.
+///
+/// A ball rolled onto a face beyond keeps its offset from that face, and its section there is
+/// another flat; these offsets keep the chamfer's (tangency-labs/solidcraft#42206).
+///
+/// `None` where the section is not one of planes, a face beyond is not a plane, the flat runs
+/// along a face it lies on or meets a face beyond outside it (no further on than the edge rolled
+/// over, or past the face's nearest other side parallel to the filleted edge, or the face has no
+/// such side), the two faces are parallel, or an offset would change sides.
+///
+/// # Errors
+///
+/// Those of [`planar_section`], [`prismatic_profile`] and the evaluations.
+pub(crate) fn carried_flat_offsets(
+    k: &Kernel,
+    target: &Brep,
+    filleted: EdgeId,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+    rollovers: &[Option<Rollover>; 2],
+) -> Result<Option<([f64; 2], f64)>> {
+    let Some(PlanarSection {
+        d,
+        m,
+        x,
+        y,
+        n2,
+        centre,
+        ..
+    }) = planar_section(k, target, filleted, faces, offsets)?
+    else {
+        return Ok(None);
+    };
+    let tol = target.tolerance();
+    let to2 = |p: Point3| {
+        let v = p - m;
+        (v.dot(x), v.dot(y))
+    };
+    let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
+    let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+    // the flat: through each face's contact, the foot of the section's centre on its line
+    let [c0, c1] = [0, 1].map(|rail| {
+        let (n, offset) = (n2.get(rail).copied(), offsets.get(rail).copied());
+        n.zip(offset)
+            .map(|(n, o)| (centre.0 - n.0 * o, centre.1 - n.1 * o))
+    });
+    let (Some(a), Some(b)) = (c0, c1) else {
+        return Ok(None);
+    };
+    let along = (b.0 - a.0, b.1 - a.1);
+    let length = dot(along, along).sqrt();
+    if length.is_nan() || length <= tol {
+        return Ok(None);
+    }
+    // each rail's face once rolled (its unit normal and its line's `h`, `n . q = h`), the rail's
+    // offset from it, and the flat's foot on it
+    let mut supports = [((0.0, 0.0), 0.0, 0.0, (0.0, 0.0)); 2];
+    for (((support, &n), &offset), rollover) in
+        supports.iter_mut().zip(&n2).zip(&offsets).zip(rollovers)
+    {
+        let Some(r) = rollover else {
+            *support = (n, 0.0, offset, (0.0, 0.0));
+            continue;
+        };
+        let Some(curve) = edge::curve(target, r.edge)? else {
+            return Ok(None);
+        };
+        let far = curve.evaluate_point(k, edge::interval(target, r.edge)?.evaluate(0.5))?;
+        let Some(Profile::Line { n: beyond, h }) =
+            prismatic_profile(k, target, r.face, far, m, [d, x, y], tol)?
+        else {
+            return Ok(None);
+        };
+        let offset = if r.opposite_normals { -offset } else { offset };
+        *support = (beyond, h, offset, to2(far));
+    }
+    let mut feet = [(0.0, 0.0); 2];
+    for ((foot, &(n, h, _, far)), rollover) in feet.iter_mut().zip(&supports).zip(rollovers) {
+        let rate = dot(n, along);
+        if rate.is_nan() || rate.abs() <= DIR_TOL * length {
+            return Ok(None);
+        }
+        let t = (h - dot(n, a)) / rate;
+        *foot = (a.0 + along.0 * t, a.1 + along.1 * t);
+        let Some(r) = rollover else {
+            continue;
+        };
+        // the face beyond runs on from the far edge away from the filleted edge (the section's
+        // origin), along its line, as far as its nearest other side parallel to the filleted
+        // edge: the foot must lie on it, past the far edge and short of that side
+        let mut on = (-n.1, n.0);
+        if dot(on, far) < 0.0 {
+            on = (-on.0, -on.1);
+        }
+        let along_face = |p: (f64, f64)| dot(on, (p.0 - far.0, p.1 - far.1));
+        let mut width = f64::INFINITY;
+        for e in face_p4::edges(target, r.face, None, false, None)? {
+            if e == r.edge {
+                continue;
+            }
+            let Some(curve) = edge::curve(target, e)? else {
+                continue;
+            };
+            let Some((point, vector)) = curve.is_line(k, 3, CURVE_TOL)? else {
+                continue;
+            };
+            let Ok(direction) = vector.unitize() else {
+                continue;
+            };
+            let side = along_face(to2(point));
+            if d.cross(direction).length() <= DIR_TOL && side > tol {
+                width = width.min(side);
+            }
+        }
+        let past = along_face(*foot);
+        if !(width.is_finite() && past > tol && past < width - tol) {
+            return Ok(None);
+        }
+    }
+    // the point on both faces' normals at the feet: p + s n = q + t o
+    let [(n, _, first, _), (o, _, second, _)] = supports;
+    let [p, q] = feet;
+    let turn = cross(n, o);
+    if turn.is_nan() || turn.abs() <= DIR_TOL {
+        return Ok(None);
+    }
+    let gap = (q.0 - p.0, q.1 - p.1);
+    let (s, t) = (cross(gap, o) / turn, cross(gap, n) / turn);
+    if !(s * first > 0.0 && t * second > 0.0) {
+        return Ok(None);
+    }
+    // the wedge: each normal turned towards that point, the faces meet at pi less their angle
+    let (toward_n, toward_o) = (s.signum(), t.signum());
+    let (n, o) = (
+        (n.0 * toward_n, n.1 * toward_n),
+        (o.0 * toward_o, o.1 * toward_o),
+    );
+    let wedge = det::atan2(cross(n, o).abs(), -dot(n, o));
+    Ok(Some(([s, t], wedge)))
 }
 
 /// The section of the constant round of signed offsets `offsets` on `faces` across the middle
