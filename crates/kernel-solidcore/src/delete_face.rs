@@ -5187,9 +5187,10 @@ mod tests {
     }
 
     /// A ring of rounds whose edges are proved smooth comes off, at the volume without it. A ring of
-    /// chamfers is told from it by its creases: no try at closing it is made, and it is refused.
+    /// chamfers is told from it by its creases: no try at closing it as rounds is made. It comes off
+    /// as a ring of chamfers instead ([`super::heal_ring_of_chamfers`]), at the same volume.
     #[test]
-    fn a_ring_of_rounds_comes_off_and_a_ring_of_chamfers_is_not_tried() {
+    fn a_ring_of_rounds_comes_off_and_a_ring_of_chamfers_is_not_tried_as_one() {
         let counted = |b: &crate::Body, faces: &[usize]| {
             super::TRIED.with(|n| n.set(0));
             (super::heal_ring_of_rounds(b, faces).unwrap(), super::TRIED.with(std::cell::Cell::get))
@@ -5204,8 +5205,10 @@ mod tests {
         let (healed, tried) = counted(&chamfered, &chamfers);
         assert!(healed.is_none());
         assert_eq!(tried, 0);
-        let why = delete_faces(&chamfered, &chamfers).unwrap_err().to_string();
-        assert!(why.contains("no round or chamfer could be taken off with this selection"), "{why}");
+        let healed = delete_faces(&chamfered, &chamfers).unwrap();
+        let v = healed.volume_at(1e-8).unwrap();
+        assert!((v - sharp).abs() < 1e-6 * sharp, "{v}, not {sharp}");
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
     }
 
     /// A stop at any check of a ring's heal, while its edges are proved smooth or while it is closed,
