@@ -5,15 +5,25 @@
 //! ([`blend::BlendDefinition::items`]), each one a 3D point (`[f64; 3]`): `items` counts a control
 //! point once and a knot or a weight once, so a net's points, which are what grows, are charged
 //! what they hold, and its knots and weights a little more.
+//!
+//! A value held with other records ([`Shared`]) is counted whole in each: a cache may let go of
+//! the others first, and the count is then what this record keeps.
 
 use std::mem::size_of;
 
 use super::sweep::{SweepDefinition, SweepMotion};
-use super::{Brep, Curve, Curve2, Face, Loop, Shell, Surface, blend};
+use super::{Brep, Curve, Curve2, Face, Loop, Shared, Shell, Surface, blend};
 
 /// The bytes a list of `T` holds on the heap, by its capacity.
 fn list<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(size_of::<T>())
+}
+
+/// The bytes a shared value holds, given what its own lists hold: itself and its two counters.
+fn shared<T>(value: &Shared<T>, lists: fn(&T) -> usize) -> usize {
+    size_of::<T>()
+        .saturating_add(2 * size_of::<usize>())
+        .saturating_add(lists(value))
 }
 
 impl Brep {
@@ -34,7 +44,7 @@ impl Brep {
             .fold(list(&self.faces), |n, f| n.saturating_add(face(f)));
         let edges = self.edges.iter().fold(list(&self.edges), |n, e| {
             n.saturating_add(curve(&e.curve))
-                .saturating_add(e.nurbs.as_ref().map_or(0, curve))
+                .saturating_add(e.nurbs.as_ref().map_or(0, |n| shared(n, curve)))
                 .saturating_add(list(&e.uses))
         });
         regions
@@ -56,12 +66,12 @@ fn shell(s: &Shell) -> usize {
 fn face(f: &Face) -> usize {
     let loops = f.loops.iter().fold(list(&f.loops), |n, l| match l {
         Loop::Edges { edges } => edges.iter().fold(n.saturating_add(list(edges)), |n, e| {
-            n.saturating_add(curve2(&e.pcurve))
+            n.saturating_add(shared(&e.pcurve, curve2))
         }),
         Loop::Vertex { .. } => n,
     });
     surface(&f.surface)
-        .saturating_add(f.nurbs.as_ref().map_or(0, surface))
+        .saturating_add(f.nurbs.as_ref().map_or(0, |n| shared(n, surface)))
         .saturating_add(loops)
 }
 
