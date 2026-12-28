@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use cad_geom::about_line::lean;
 use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::{Body, EdgeCurveKind};
+use solidcraft_kernel::{Body, EdgeCurveKind, edge_circle};
 
 use super::{BuiltWeld, Picked, Result, TOUCH, curved, dot, lengths, vsub};
 use crate::weld::WeldSettings;
@@ -214,7 +215,21 @@ fn contact_candidate<'a>(parts: &'a [(&str, &Body)]) -> impl Fn(usize, usize, Op
             }
             candidates.into_iter().min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
         };
-        let (_, on, face) = support(middle)?;
+        // The middle over an open groove or a slot, or past the seat's end (B46-7, a boss over the
+        // plate's edge): what carries the edge at two of its quarters, a closed edge's start one of them.
+        let round_it = || {
+            let first = support(quarter);
+            let start = curve.point(a).filter(|p| curve.point(b).is_some_and(|q| (q - *p).len() <= TOUCH));
+            if first.is_none() && start.is_none() {
+                return None;
+            }
+            let found = [first, support(three_quarters), start.and_then(support)];
+            if found.iter().flatten().count() < 2 {
+                return None;
+            }
+            found.into_iter().flatten().next()
+        };
+        let (_, on, face) = support(middle).or_else(round_it)?;
         let shoulders = [support(quarter), support(three_quarters)];
         if shoulders.iter().all(Option::is_none) {
             return None;
@@ -293,6 +308,47 @@ fn run_on(
     out
 }
 
+/// The rest of the arc that `picked` is a piece of, on the same part below: the foot of a tube rolled of
+/// sheet is one arc to the eye and stored as two edges, its flat end being two faces (B6-9), and so is the
+/// ring round a ball or on one, split where the ball's seam or the post's comes down to it: with one piece
+/// picked the bead ran all round and its lengths were laid along that piece (B44-9, B44-11). Only along the
+/// one circle: any other edge is what a tangent chain asks for.
+fn rest_of_arc(
+    picked: &(ContactEdge, bool),
+    parts: &[(&str, &Body)],
+    contact: impl Fn(usize) -> Option<(ContactEdge, bool)>,
+) -> Vec<(ContactEdge, bool)> {
+    let e = picked.0;
+    let Some(&(_, body)) = parts.get(e.part) else { return Vec::new() };
+    let top = body.topology();
+    let ends = |edge: usize| top.edge_vertices(edge);
+    // (an edge that comes back to its start is the whole ring)
+    if ends(e.edge).is_none_or(|[a, b]| a == b) {
+        return Vec::new();
+    }
+    let Some(own) = edge_circle(body, e.edge) else { return Vec::new() };
+    let same = |edge: usize| {
+        edge_circle(body, edge).is_some_and(|c| {
+            (c.center - own.center).len() <= TOUCH && (c.radius - own.radius).abs() <= TOUCH && lean(c.axis.vec(), own.axis.vec()).abs() > 1.0 - 1e-6
+        })
+    };
+    let meet = |a: usize, b: usize| ends(a).zip(ends(b)).is_some_and(|(a, b)| a.iter().any(|v| b.contains(v)));
+    let mut out: Vec<(ContactEdge, bool)> = Vec::new();
+    let mut from = vec![e.edge];
+    while let Some(at) = from.pop() {
+        for edge in 0..top.edge_count() {
+            if edge == e.edge || out.iter().any(|(o, _)| o.edge == edge) || !meet(at, edge) || !same(edge) {
+                continue;
+            }
+            if let Some(found) = contact(edge).filter(|(o, _)| o.on == e.on) {
+                out.push(found);
+                from.push(edge);
+            }
+        }
+    }
+    out
+}
+
 /// The edges picked in `line` that none of `roots` runs along, by part and edge: a weld names them,
 /// never drops them unsaid (W117).
 pub(super) fn lost_picks(line: &[Picked], parts: &[(&str, &Body)], roots: &[Root]) -> Vec<String> {
@@ -330,6 +386,8 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
     };
     let between: Vec<_> = slivers(&seeds, parts).into_iter().filter_map(|(part, edge)| candidate(part, edge, None)).collect();
     seeds.extend(between);
+    let arcs: Vec<_> = seeds.iter().flat_map(|seed| rest_of_arc(seed, parts, |edge| candidate(seed.0.part, edge, None))).collect();
+    seeds.extend(arcs);
     let faces: Vec<_> = line.iter().filter(|p| !p.edge).collect();
     // two faces of two parts name their joint; more faces name the joints between each two of them
     // on different parts (item 26: a round tube's face and the faces of the four tubes it stands

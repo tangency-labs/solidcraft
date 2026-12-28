@@ -640,7 +640,8 @@ fn weld_identification_renders_end_dashes_and_a_real_gap_in_png() {
     let (data, _) = bytes(&scene(p(10.0, 6.0), vec![carrier]), RGB_254);
     let image = read(&data);
     for (x, expected) in [(10, [0, 0, 0]), (20, [255, 255, 255]), (35, [0, 0, 0]), (50, [255, 255, 255]), (60, [0, 0, 0]), (80, [255, 255, 255])] {
-        assert_eq!(image.at(x, 40), expected, "column {x}, on the reference line");
+        // (0.6 of the 1 mm lettering up a sheet 6 high: the line covers rows 53 and 54)
+        assert_eq!(image.at(x, 54), expected, "column {x}, on the identification line");
     }
 }
 

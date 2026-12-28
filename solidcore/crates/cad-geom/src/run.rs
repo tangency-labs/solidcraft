@@ -196,6 +196,30 @@ pub fn joined(runs: &[[[f64; 3]; 2]], tol: f64) -> Vec<Vec<(usize, bool)>> {
     out
 }
 
+/// Whether `other` lies along `run` for more than `tol` of its length, no farther beside it than the two parts
+/// of `run` are sunk into each other all along (`gap`, below 0, at its two ends). `air`: the way out of the corner.
+#[must_use]
+pub fn in_overlap(
+    run: [[f64; 3]; 2],
+    gap: [f64; 2],
+    air: [f64; 3],
+    other: [[f64; 3]; 2],
+    tol: f64,
+) -> bool {
+    let way = sub(run[1], run[0]);
+    let (Some(along), Some(side)) = (normalized(way), across(run, air)) else {
+        return false;
+    };
+    let depth = (-gap[0]).min(-gap[1]);
+    let [s, e] = other.map(|p| dot(sub(p, run[0]), along));
+    let shared = s.max(e).min(dot(way, along)) - s.min(e).max(0.0);
+    depth > tol
+        && shared > tol
+        && other
+            .iter()
+            .all(|&p| dot(sub(p, run[0]), side).abs() <= depth + tol)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

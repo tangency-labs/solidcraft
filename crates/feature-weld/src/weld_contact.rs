@@ -206,7 +206,11 @@ fn resolve(parts: &[&Body], touches: &[crate::weld_touch::Touch<'_>], e: Contact
     };
     let curve = rest.edge_curve(e.edge).ok_or_else(|| format!("{name} has no curve"))?;
     let [a, b] = curve.interval();
-    let middle = 0.5 * (a + b);
+    // where the edge is read: its middle, or a place beside an open groove, a slot or the part's end there
+    let carried = |u: f64| curve.point(u).is_some_and(|p| under.near(p, TOUCH).is_some());
+    let half = 0.5 * (a + b);
+    let middle =
+        if carried(half) { half } else { [0.25, 0.75, 0.02, 0.98].map(|s| a + s * (b - a)).into_iter().find(|&u| carried(u)).unwrap_or(half) };
     let (Some(mid), Some(t)) = (curve.point(middle).map(arr), curve.tangent(middle).map(arr)) else {
         return Err(format!("{name} has no middle"));
     };
@@ -218,7 +222,7 @@ fn resolve(parts: &[&Body], touches: &[crate::weld_touch::Touch<'_>], e: Contact
     };
     // each face a little in from the edge: on the part below, or risen off it
     let asked = |face: u32| -> Result<(bool, [f64; 3], [f64; 3]), Why> {
-        let inward = rest.edge_inward(e.edge, face as usize).map_err(|err| format!("{name}: {err}"))?;
+        let inward = way_in(rest, e.edge, &curve, face as usize, middle).map_err(|err| format!("{name}: {err}"))?;
         let q = add(mid, scale(inward, STEP_IN));
         let q = rest.point_lies_on_face(face as usize, q.into(), STEP_IN).ok().flatten().map_or(q, arr);
         Ok((under.near(q.into(), TOUCH).is_some(), inward, q))
@@ -279,6 +283,20 @@ fn resolve(parts: &[&Body], touches: &[crate::weld_touch::Touch<'_>], e: Contact
     }
     let at = stations(&curve).filter(|at| at.len() >= 2).ok_or_else(|| format!("{name} does not evaluate"))?;
     Ok(Some(Line { rest: e.part, below: e.on, support_face, wall: wall as usize, edge: e.edge, at, sign, out: (mid, scale(in_seat, -1.0)) }))
+}
+
+/// The way into face `face` of `body`, square to its edge `edge`, at the parameter `u` of that edge's
+/// `curve`: the kernel's own at the edge's middle, else turned with the edge from there.
+fn way_in(body: &Body, edge: usize, curve: &EdgeCurve, face: usize, u: f64) -> Result<[f64; 3], Why> {
+    let inward = body.edge_inward(edge, face).map_err(|e| e.to_string())?;
+    let [a, b] = curve.interval();
+    let half = 0.5 * (a + b);
+    if (u - half).abs() <= 1e-9 * (b - a) {
+        return Ok(inward);
+    }
+    let way = |u: f64| unit(cross(normal(body, face, arr(curve.point(u)?))?, arr(curve.tangent(u)?)));
+    let (here, there) = way(u).zip(way(half)).ok_or("no way into its face")?;
+    Ok(scale(here, dot(there, inward).signum()))
 }
 
 /// Whether `body`'s face `face` is `covered` all along its edge `curve`, a little in from it.

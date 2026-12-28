@@ -8,6 +8,11 @@
 //! off the flat face the skin runs straight on down into the part, and that part is cut out of the
 //! bead: the toe then lies on the rounded edge.
 //!
+//! Blended toes round a foot whose walls all stand upright are round, not in strips: the section itself
+//! is extruded along each side and turned round each corner, or cut at its mitre, and those pieces sewn
+//! ([`rounded`]).
+//! shortcut: round a leaning foot a run-out is still laid in flat strips, and told ([`IN_STRIPS`]); upgrade when a face sewn from its outline can be round both ways (`SurfSpec` has none).
+//!
 //! Some of a foot's edges picked, meeting at such a corner (a channel cut at a slant, #24180 W133):
 //! the same bead along them, its two free ends square ([`along`]).
 //!
@@ -15,8 +20,11 @@
 //! closed course is told ([`WeldNotice::PathCourse`], in the bodies' order), and a weld that has
 //! them is built whole and says so.
 
-use cad_geom::ring_section::{Bend, Corner, Section, Shape, Side, between, curves, one_sided, placed, section};
-use solidcraft_kernel::api::Vec3;
+use cad_geom::ring_section::{
+    Bend, Corner, Course, Piece, Section, Shape, Side, between, curves, one_sided, outline as section_outline, placed, section,
+};
+use solidcraft_geom::PlaneGeom as _;
+use solidcraft_kernel::api::{Plane, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, FaceSurface, PointClass, SurfSpec, sew_touching_traced};
 use solidcraft_weld_curved::slack;
@@ -42,6 +50,10 @@ const SHARES: [f64; 7] = [1.0, 0.8, 0.6, 0.45, 0.3, 0.2, 0.1];
 /// Pieces of a rail round a rounded corner, and round a sharp one.
 const ROUND_PIECES: usize = 4;
 const SHARP_PIECES: usize = 3;
+
+/// Told where blended toes are not laid round ([`rounded`]).
+pub(super) const IN_STRIPS: &str =
+    "Blended toes: here they are drawn with flat strips, on the sides and at the corners, not as smooth rounds. They run out as far as asked.";
 
 const APART: WeldBuildRefusal = WeldBuildRefusal::NotBuiltYet("one closed bead round this foot");
 
@@ -301,7 +313,7 @@ pub(super) fn along(
         stopped |= foot.open && stop_ends(&mut foot, ask(1.0).size)?;
         feet.push(foot);
     }
-    if feet.iter().all(|f| f.runs.len() < 2) || !(stopped || feet.iter().any(|f| leans_away(f, size))) {
+    if feet.iter().all(|f| f.runs.len() < 2) {
         return None;
     }
     let _span = solidcraft_profile::span("weld", "fillet_along_foot");
@@ -437,6 +449,7 @@ fn stop_ends(foot: &mut Foot, size: FilletSize) -> Option<bool> {
 fn all(s: &WeldSettings, parts: &[(&str, &Body)], feet: &[Foot], ask: &dyn Fn(f64) -> Ask, face: FilletFace, level: Level) -> Result<BuiltWeld> {
     let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
     let (mut length, mut courses, mut joints, mut least) = (0.0, Vec::new(), 0, 1.0_f64);
+    let mut strips = false;
     for foot in feet {
         // (a straight skin has no height to lower)
         let shares = if ask(1.0).bow == 0.0 { &SHARES[..1] } else { &SHARES[..] };
@@ -451,7 +464,13 @@ fn all(s: &WeldSettings, parts: &[(&str, &Body)], feet: &[Foot], ask: &dyn Fn(f6
             ),
         })?;
         least = least.min(share);
-        let bead = sewn(foot, &plan, &ask(share))?;
+        let bead = match rounded(foot, &plan, &ask(share)) {
+            Some(bead) => bead,
+            None => {
+                strips |= ask(share).run_out.is_some();
+                sewn(foot, &plan, &ask(share))?
+            }
+        };
         let clear = clear_of(foot, &plan, &ask(share));
         let clear: Vec<bool> = (0..parts.len()).map(|k| clear.contains(&Some(k))).collect();
         super::keep_clear(std::slice::from_ref(&bead), parts, &clear);
@@ -476,6 +495,9 @@ fn all(s: &WeldSettings, parts: &[(&str, &Body)], feet: &[Foot], ask: &dyn Fn(f6
             least * depth
         ))),
         _ => {}
+    }
+    if strips {
+        built.notices.push(WeldNotice::Curved(IN_STRIPS.to_owned()));
     }
     built.notices.push(WeldNotice::PathLength { length });
     built.notices.extend(courses);
@@ -971,6 +993,52 @@ fn round(c: &Corner, skin: &mut Vec<Skin>) -> Option<()> {
         skin.push(Skin::Flat(edges));
     }
     Some(())
+}
+
+/// The bead of `plan` round a foot whose walls all stand upright, its toes blended: its section along each
+/// side and turned round each corner, every face as round as it is, the pieces' ends taken off and the rest
+/// sewn into one body (as [`super::relief`], where a union took longer). `None` for any other foot, and where
+/// the pieces do not close: the bead is then laid in strips, and the user told.
+fn rounded(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Body> {
+    if ask.run_out.is_none() || foot.open || plan.depth > 0.0 {
+        return None;
+    }
+    let (_, sizes) = legs(foot.runs.first()?.normals[0], foot.m, ask.size)?;
+    let shape = Shape { bow: ask.bow, run_out: ask.run_out, tip: false };
+    let (count, reach) = (foot.runs.len(), sizes[1] + ask.run_out?);
+    let mitred = |i: usize| plan.corners[i].as_ref().is_some_and(|c| !c.is_round());
+    let mut pieces: Vec<Piece> = Vec::new();
+    for (i, run) in foot.runs.iter().enumerate() {
+        let ([a, b], before, after) = (&plan.ends[i], (i + count - 1) % count, (i + 1) % count);
+        let mitres = [mitred(before).then(|| foot.runs[before].normals[1]), mitred(i).then(|| foot.runs[after].normals[0])];
+        pieces.push(match &run.bend {
+            Some(bend) => Piece::round_bend(bend)?,
+            None => Piece::straight([a.root, b.root], run.normals[0], foot.m, mitres, reach)?,
+        });
+        if let Some(corner) = plan.corners[i].as_ref().filter(|c| c.is_round()) {
+            pieces.push(Piece::round(corner.root, [run.normals[1], foot.runs[after].normals[0]], foot.m)?);
+        }
+    }
+    let opened = |piece: &Piece| -> Option<Body> {
+        let region = section_outline(sizes, &shape, piece.off)?;
+        let frame = Plane { origin: Vec3::from(piece.at), x: Vec3::from(piece.out), y: Vec3::from(foot.m) };
+        let made = match piece.course {
+            Course::Straight(long) => solidcraft_kernel::extrude(&frame, &[region], 0.0, long),
+            Course::Round(turn) => solidcraft_kernel::revolve(&frame, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), turn),
+        };
+        let mut made = made.ok()?;
+        let mut body = made.pop().filter(|_| made.is_empty())?;
+        for [at, square] in piece.cuts.into_iter().flatten() {
+            let plane = Plane::from_normal(Vec3::from(at), Vec3::from(square))?;
+            body = solidcraft_kernel::half_space(&body, &plane, true).ok()?.0?;
+        }
+        let ends = |&f: &usize| matches!(face_surface(&body, f), Some(FaceSurface::Plane { normal, .. }) if piece.ends_at(arr(normal.vec())));
+        let ends: Vec<usize> = (0..body.face_count()).filter(ends).collect();
+        if ends.len() == 2 { solidcraft_kernel::remove_faces(&body, &ends).ok() } else { None }
+    };
+    let skins = pieces.iter().map(opened).collect::<Option<Vec<Body>>>()?;
+    let bead = solidcraft_kernel::stitch(&skins.iter().collect::<Vec<_>>(), 0.0).ok()?;
+    (bead.open_edge_count().ok()? == 0 && bead.lumps().ok()?.len() == 1).then_some(bead)
 }
 
 /// The bead of `plan`, one body, cut to the floor's part where it runs on under it.

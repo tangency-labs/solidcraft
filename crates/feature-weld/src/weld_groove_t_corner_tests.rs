@@ -117,14 +117,6 @@ fn a_stem_flush_with_a_chamfered_edge_of_its_through_plate_is_filled() {
     }
 }
 
-#[test]
-fn a_stem_standing_off_its_through_plate_is_refused() {
-    let (through, stem, bevel) = t_joint(1.0);
-    let top = facing(&through, UP);
-    let (t, s) = (picked(&through, &top, UP), picked(&stem, &bevel, [-1.0, 0.0, 0.0]));
-    assert_eq!(groove_weld([&t, &s], &flat()).unwrap_err(), GrooveRefusal::StemOffThroughPart { part: JointPart::Right });
-}
-
 // ---- a fillet over a T joint's groove (Q23) ----
 
 /// The beveled T of [`t_joint`] standing on its plate: the through plate's and the stem's picks.

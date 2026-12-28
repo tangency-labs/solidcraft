@@ -66,7 +66,6 @@ const GAP_CAP: f64 = 10.0;
 const OBLIQUE: f64 = 0.05;
 /// A seam edge whose points stand this far off its chord at most is straight (mm).
 const STRAIGHT: f64 = 1e-4;
-
 /// The bead's face on a touching mitre.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MitreFace {

@@ -286,6 +286,28 @@ fn rounded_tube() -> Body {
     tube
 }
 
+/// A round post on a ball and on the side of a pipe elbow (a ring's skin), z 5 flat: refused as "not a
+/// plane or a cylinder" (B44-1). The volumes were worked out apart from this builder, by 240 sections
+/// of the corner between the two formulas: 1292.3 mm3 on the ball and 876.6 on the elbow. The legs'
+/// rows lie up to 0.01 mm under the skin, which adds 0.2 %.
+#[test]
+fn a_post_on_a_ball_and_on_an_elbow_gets_its_ring_w382() {
+    let ball = solidcraft_kernel::sphere(AT, 50.0).expect("a ball");
+    let elbow = solidcraft_kernel::torus(AT, 90.0, 30.0).expect("a ring");
+    for (label, seat, off, radius, want) in [("post on a ball", &ball, 20.0, 17.0, 1292.3), ("post on an elbow", &elbow, 90.0, 10.0, 876.6)] {
+        let rod = solidcraft_kernel::cylinder(AT + Vec3::new(off, 0.0, 0.0), Vec3::Z, radius, 80.0).expect("a rod");
+        let post = made(solidcraft_kernel::boolean(&rod, seat, BoolOp::Cut));
+        let beads = weld(label, &post, radius, seat, Size { legs: [5.0, 5.0], finish: Finish::Flat });
+        let total = sound(label, &beads);
+        assert!((total - want).abs() < 5e-3 * want, "{label}: {total} against {want}");
+        assert!(beads.iter().flatten().all(|b| b.notices.is_empty() && b.stats.covered > 0.999 * b.stats.length), "{label}: not whole");
+        // under the 1 % of a bead from which the weld builder cuts a part out of it
+        let shared = |b: &Body| solidcraft_kernel::boolean(b, seat, BoolOp::Intersect).ok().flatten().and_then(|s| s.volume_at(1e-6)).unwrap_or(0.0);
+        let inside: f64 = beads.iter().flatten().flat_map(|b| &b.bodies).map(shared).sum();
+        assert!(inside < 0.01 * total, "{label}: {inside} mm3 in the part");
+    }
+}
+
 /// A 38 mm post coped over that tube: its foot runs over the flat and down both rounded
 /// corners, so the legs on the tube cross from the flat onto a corner and from a corner onto the
 /// side. Each root builds on its own.

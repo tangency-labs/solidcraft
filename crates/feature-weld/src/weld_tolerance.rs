@@ -114,7 +114,7 @@ pub struct Sizes {
     /// A fillet's throat a; from its leg when not given.
     pub a: Option<f64>,
     /// The weld's own size across a gap, past which it is refused (Q227): an edge cap's height, a
-    /// fusion zone's depth, a stud collar's height, a projection's height. A fillet's leg gives its
+    /// fusion zone's depth, a stud collar's height. A fillet's leg gives its
     /// throat when `a` is not given; a fillet's gap is refused past its standard instead (29 Nov).
     pub reach: Option<f64>,
     /// The shorter leg of an angle (ISO 13920 Table 2); 400 mm or less when not given.

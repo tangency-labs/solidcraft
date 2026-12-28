@@ -2,7 +2,7 @@
 //! B12-8, B13-2, B46-3): all around a part whose flat foot stands off its floor, or tilted on it, round
 //! a tube standing so, and round a bar or a pipe loose in its hole. The builders of such beads want
 //! parts that touch, so for them alone the joint is closed: the foot carried on to the floor's plane,
-//! the hole's mouth filled up to the bar. The parts are only read and nothing moves. The bead lies where
+//! the hole's mouth filled up to the bar, a bar's end in a bore widened to its wall. The parts are only read and nothing moves. The bead lies where
 //! the faces' planes meet, the root under it left open (Q224 a), and the gap is judged at its widest, as
 //! between flat faces ([`crate::weld_fillet_apart`]): silent, or both legs grown by it and told, or
 //! refused.
@@ -68,6 +68,10 @@ enum By {
     /// A round hole of `radius` about `centre`, the point of its axis in the flat face (normal `n`)
     /// whose edge `rim` is its mouth, `deep` deep; and the bar in it: its axis' point there, its radius.
     Hole { rim: usize, centre: P3, radius: f64, n: P3, deep: f64, bar: P3, thick: f64 },
+    /// The flat end (normal `n`) of a round bar, a cap or a pipe, its outer edge `rim` of radius `thick`
+    /// about `at`, `deep` long behind it; and the bore it ends in: its axis' point there, its radius.
+    /// `slit`: the edge does not close, as a rolled tube's.
+    End { rim: usize, at: P3, thick: f64, n: P3, deep: f64, slit: bool, centre: P3, radius: f64 },
 }
 
 /// The fillet `s` built with its joint closed. `None` where none of its joints is open so, or one
@@ -132,7 +136,7 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
         let open = if sides {
             foot_off(true, &line, &now).filter(|open| open.gap[1] <= TOUCH)
         } else {
-            foot_off(s.all_around, &line, &now).or_else(|| loose_bar(&line, &now))
+            foot_off(s.all_around, &line, &now).or_else(|| loose_bar(&line, &now)).or_else(|| end_in_bore(&line, &now))
         };
         let Some(open) = open else { break };
         let thickness = open.pair.iter().filter_map(|&i| plate_thickness(now[i].1)).reduce(f64::min);
@@ -334,8 +338,75 @@ fn loose_bar(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Open> {
     None
 }
 
+/// The first round bar, cap or pipe picked by its flat end, or that end's outer edge, that ends with
+/// clearance in a round bore square to it: a cap in a tube, a pipe's end inside its flange.
+fn end_in_bore(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Open> {
+    let named = named(&[line]);
+    let square = |axis: P3, n: P3| dot(axis, n).abs() > 1.0 - 1e-6;
+    for &a in &named {
+        let body = parts[a].1;
+        let edges = body.edge_faces_and_points();
+        let bores: Vec<usize> = if named.len() > 1 { named.iter().copied().filter(|&c| c != a).collect() } else { others_near(a, parts) };
+        for (rim, (fs, pts)) in edges.iter().enumerate() {
+            let (&[f, g], Some(&q), Some(&z)) = (fs.as_slice(), pts.first(), pts.last()) else { continue };
+            if pts.len() <= 2 {
+                continue;
+            }
+            let q = arr(q);
+            let end = [(f, g), (g, f)].into_iter().find_map(|(f, g)| match face_surface(body, g as usize)? {
+                FaceSurface::Cylinder { origin, axis, radius } => Some((f, flat(body, f as usize)?, g, arr(origin), arr(axis.vec()), radius)),
+                _ => None,
+            });
+            let Some((f, n, wall, origin, axis, thick)) = end.filter(|&(_, n, _, _, axis, _)| square(axis, n)) else { continue };
+            if !line.iter().any(|p| p.part == a && if p.edge { p.index == rim } else { p.index == f as usize }) {
+                continue;
+            }
+            let at = axis_at(origin, axis, q, n);
+            // (its wall looks away from its own axis: a bar, no hole)
+            if on_face(body, wall as usize, q, TOUCH).is_none_or(|(_, out)| dot(out, vsub(q, at)) <= 0.0) {
+                continue;
+            }
+            let Some(plane) = Plane::from_normal(Vec3::from(at), Vec3::from(n)) else { continue };
+            let (x, y) = (arr(plane.x), arr(plane.y));
+            let ways = [x, y, vscale(x, -1.0), vscale(y, -1.0)];
+            for (c, face) in bores.iter().flat_map(|&c| (0..parts[c].1.face_count()).map(move |face| (c, face))) {
+                let holed = parts[c].1;
+                let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(holed, face) else { continue };
+                if !square(arr(axis.vec()), n) || thick >= radius {
+                    continue;
+                }
+                let centre = axis_at(arr(origin), arr(axis.vec()), at, n);
+                let off = to_segment(at, [centre; 2]);
+                let gap = [radius - thick - off, radius - thick + off];
+                // (its inside, on either side of the end)
+                let inside = |h: f64| {
+                    ways.iter().any(|&d| {
+                        let p = vadd(vadd(centre, vscale(d, radius)), vscale(n, h));
+                        on_face(holed, face, p, TOUCH).is_some_and(|(_, m)| dot(m, d) < 0.0)
+                    })
+                };
+                if gap[0] >= -GAP_SLACK && gap[1] > GAP_SLACK && inside(OFF_JOINT) && inside(-OFF_JOINT) {
+                    let walls = edges.iter().filter(|(fs, _)| fs.contains(&wall)).flat_map(|(_, pts)| pts.iter());
+                    let deep = walls.map(|&p| dot(vsub(at, arr(p)), n)).fold(0.0, f64::max);
+                    let slit = to_segment(q, [arr(z); 2]) >= 1e-3;
+                    return Some(Open { gap, pair: [a, c], by: By::End { rim, at, thick, n, deep, slit, centre, radius } });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether every side that rises from the foot faces `feet` of `body`, of normal `n`, stands square on them.
+fn upright(body: &Body, feet: &[u32], n: P3) -> bool {
+    body.edge_faces_and_points().iter().filter(|(fs, _)| fs.iter().filter(|f| feet.contains(f)).count() == 1).all(|(fs, pts)| {
+        let side = fs.iter().find(|f| !feet.contains(f));
+        side.zip(pts.get(pts.len() / 2)).and_then(|(&g, &p)| on_face(body, g as usize, arr(p), TOUCH)).is_some_and(|(_, m)| dot(m, n).abs() < 1e-6)
+    })
+}
+
 /// `body` with gap `open` closed for a fillet of `leg`: its foot carried on to the floor, or its hole's
-/// mouth filled up to the bar.
+/// mouth filled up to the bar, or its end widened to the bore's wall.
 fn close(open: &Open, body: &Body, leg: f64) -> Option<Body> {
     let [least, most] = open.gap;
     match open.by {
@@ -344,7 +415,7 @@ fn close(open: &Open, body: &Body, leg: f64) -> Option<Body> {
             let on: Vec<Vec3> = feet.iter().map(|&f| body.point_inside_face(f as usize)).collect::<std::result::Result<_, _>>().ok()?;
             // (a bent sheet's end, a face for each leg and each bend, its walls upright: moved whole, its faces as
             // exact as they are; round its end carried on face by face the kernel made no ring)
-            if most - least <= CLOSED && feet.len() > 1 && walls_upright(body, &feet, n) {
+            if most - least <= CLOSED && feet.len() > 1 && upright(body, &feet, n) {
                 return solidcraft_kernel::transform(body, Vec3::from(vscale(n, most)), Vec3::ZERO, Vec3::from(n), 0.0).ok();
             }
             if most - least <= CLOSED {
@@ -368,19 +439,31 @@ fn close(open: &Open, body: &Body, leg: f64) -> Option<Body> {
             let plug = extrude_planar_regions(&plane, &[ring], -deep.min(leg), 0.0).ok()?;
             solidcraft_kernel::boolean(body, &plug, BoolOp::Union).ok()?
         }
+        // (a ring would close the slit, which may be wider than a bead bridges: the whole wall is moved out)
+        By::End { rim, n, deep, slit: true, .. } => {
+            if most - least > GAP_SLACK {
+                return None;
+            }
+            let edges = body.edge_faces_and_points();
+            let (_, pts) = edges.get(rim)?;
+            let on = vsub(arr(*pts.get(pts.len() / 2)?), vscale(n, OFF_JOINT.min(deep / 2.0)));
+            solidcraft_kernel::offset_faces(body, &[Vec3::from(on)], most).ok()
+        }
+        By::End { at, thick, n, deep, centre, radius, .. } => {
+            let plane = Plane::from_normal(Vec3::from(centre), Vec3::from(n))?;
+            let off = vsub(at, centre);
+            // (a hair into the bar, so that the two unite)
+            let bar = Loop2::circle(Vec2::new(dot(off, arr(plane.x)), dot(off, arr(plane.y))), thick - TOUCH);
+            let ring = Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), radius), holes: vec![bar] };
+            let ring = extrude_planar_regions(&plane, &[ring], -deep.min(leg), 0.0).ok()?;
+            solidcraft_kernel::boolean(body, &ring, BoolOp::Union).ok()?
+        }
     }
 }
 
-/// Whether every side that rises from the foot faces `feet` of `body`, of normal `n`, stands square on them.
-fn walls_upright(body: &Body, feet: &[u32], n: P3) -> bool {
-    body.edge_faces_and_points().iter().filter(|(fs, _)| fs.iter().filter(|f| feet.contains(f)).count() == 1).all(|(fs, pts)| {
-        let side = fs.iter().find(|f| !feet.contains(f));
-        side.zip(pts.get(pts.len() / 2)).and_then(|(&g, &p)| on_face(body, g as usize, arr(p), TOUCH)).is_some_and(|(_, m)| dot(m, n).abs() < 1e-6)
-    })
-}
-
 /// The picks of `asked` on the part `open` changes, found again on it as closed (`body`): a foot's edge
-/// has moved to the floor, a hole's mouth is gone and named by the two faces of the joint there.
+/// has moved to the floor, a hole's mouth and a bar's end edge are gone and named by the two faces of the
+/// joint there.
 fn picks_on(asked: &WeldSettings, line: &[Picked], open: &Open, body: &Body, parts: &[(&str, &Body)]) -> Option<Vec<(String, Vec<WeldPick>)>> {
     let [changed, other] = open.pair;
     let pick = |part: usize, edge: bool, q: P3| {
@@ -420,7 +503,17 @@ fn picks_on(asked: &WeldSettings, line: &[Picked], open: &Open, body: &Body, par
                 }
                 Some(both)
             }
-            By::Hole { .. } => Some(vec![pick(p.part, p.edge, q)?]),
+            By::End { rim, at, thick, n, centre, radius, .. } if p.edge && p.index == rim => {
+                let out = vunit(vsub(q, at))?;
+                let mut both = vec![pick(changed, false, vadd(at, vscale(out, thick - TOUCH)))?];
+                if !line.iter().any(|p| p.part == other) {
+                    // (across from it where the bore is slit just there)
+                    let wall = |d: P3| pick(other, false, vadd(vadd(centre, vscale(d, radius)), vscale(n, OFF_JOINT)));
+                    both.push(wall(out).or_else(|| wall(vscale(out, -1.0)))?);
+                }
+                Some(both)
+            }
+            By::Hole { .. } | By::End { .. } => Some(vec![pick(p.part, p.edge, q)?]),
         }
     };
     let mut out = Vec::new();

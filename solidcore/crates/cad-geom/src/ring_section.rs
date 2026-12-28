@@ -13,6 +13,14 @@
 //!   conic on the floor that both sides' toe lines touch, to the tip where the two sides' skins
 //!   meet on the higher side's toe line. The nodes keep their places by those lines, their heights
 //!   over them carried from the one side's to the other's.
+//!
+//! Round a foot whose walls all stand upright one section runs all the way: [`outline`] is that
+//! section itself, no nodes of it, and a [`Piece`] how it goes along each side and turns round each
+//! corner about the corner's own upright edge, a surface of revolution whatever angle the two sides
+//! make. A leaning wall has no such axis (its toe on the floor turns about no line its toe on the
+//! wall turns about).
+
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::det::DetMath;
 use crate::vector::{add, cross, dot, scaled, sub, unit};
@@ -30,6 +38,8 @@ const LEAST: f64 = 0.069_813_170_079_773_18;
 const NEAR_TIP: f64 = 0.9;
 /// The most of the skin's width one toe's run-out takes.
 const MOST_RUN_OUT: f64 = 0.4;
+/// How far (a sine) a wall that is upright leans, by rounding alone.
+const UPRIGHT: f64 = 1e-9;
 
 fn add2(a: P2, b: P2) -> P2 {
     [a[0] + b[0], a[1] + b[1]]
@@ -111,6 +121,69 @@ pub struct Section {
     pub nodes: Vec<P2>,
 }
 
+/// The arc of less than half a turn about `centre` from `from` to `to`.
+fn arc(centre: P2, from: P2, to: P2) -> Seg2 {
+    let (a, b) = (sub2(from, centre), sub2(to, centre));
+    Seg2::Arc {
+        center: Vec2::new(centre[0], centre[1]),
+        radius: length2(a),
+        start: a[1].det_atan2(a[0]),
+        sweep: cross2(a, b).det_atan2(dot2(a, b)),
+    }
+}
+
+/// A toe's run-out: a conic from its own end on the part to where it leaves the skin, its two
+/// tangents meeting at `corner`.
+struct RunOut {
+    end: P2,
+    corner: P2,
+    leaves: P2,
+    weight: f64,
+    /// How far along the skin it leaves it.
+    place: f64,
+}
+
+impl RunOut {
+    /// Points along it, [`RUN_OUT`] pieces of it.
+    fn points(&self) -> Vec<P2> {
+        (0..=RUN_OUT)
+            .map(|i| {
+                let x = i as f64 / RUN_OUT as f64;
+                let (a, b, c) = (
+                    (1.0 - x) * (1.0 - x),
+                    2.0 * self.weight * x * (1.0 - x),
+                    x * x,
+                );
+                let sum = add2(
+                    add2(scaled2(self.end, a), scaled2(self.corner, b)),
+                    scaled2(self.leaves, c),
+                );
+                scaled2(sum, 1.0 / (a + b + c))
+            })
+            .collect()
+    }
+
+    /// The run-out itself: a circle's arc where its two tangents are as long as each other.
+    fn curve(&self) -> Seg2 {
+        let (came, goes) = (sub2(self.corner, self.end), sub2(self.leaves, self.corner));
+        let (one, other) = (length2(came), length2(goes));
+        if (one - other).abs() > 1e-9 * one {
+            let at = |p: P2| Vec2::new(p[0], p[1]);
+            return Seg2::Conic {
+                a: at(self.end),
+                apex: at(self.corner),
+                b: at(self.leaves),
+                w: self.weight,
+            };
+        }
+        // the centre lies square to the part over the run-out's end, on the side it turns to
+        let turn = cross2(came, goes).det_atan2(dot2(came, goes));
+        let off = 1.0 / (0.5 * turn).det_tan();
+        let centre = add2(self.end, scaled2([-came[1], came[0]], off));
+        arc(centre, self.end, self.leaves)
+    }
+}
+
 /// The skin between two toes: straight, or an arc.
 struct Skin {
     from: P2,
@@ -165,10 +238,19 @@ impl Skin {
         2.0 * (2.0 * self.bow).det_atan2(self.width)
     }
 
-    /// The run-out past the toe at `end` (0 or 1), `by` along the unit `way`: from its own end to
-    /// where it leaves the skin, and how far along the skin that is. A circle where one fits, its
-    /// two tangents as long as each other, else a conic that takes no more of the skin.
-    fn run_out(&self, end: f64, way: P2, by: f64) -> Option<(f64, Vec<P2>)> {
+    /// The run-outs past the toe on the floor and the one on the wall that rises along the unit `up`,
+    /// each `by`. `None` where they leave no face between them.
+    fn run_outs(&self, up: P2, by: f64) -> Option<[RunOut; 2]> {
+        let (floor, wall) = (
+            self.run_out(0.0, [1.0, 0.0], by)?,
+            self.run_out(1.0, up, by)?,
+        );
+        (floor.place <= wall.place - 0.05).then_some([floor, wall])
+    }
+
+    /// The run-out past the toe at `end` (0 or 1), `by` along the unit `way`. A circle where one
+    /// fits, its two tangents as long as each other, else a conic that takes no more of the skin.
+    fn run_out(&self, end: f64, way: P2, by: f64) -> Option<RunOut> {
         let toe = if end == 0.0 { self.from } else { self.to };
         let last = add2(toe, scaled2(way, by));
         let place = |share: f64| if end == 0.0 { share } else { 1.0 - share };
@@ -203,16 +285,13 @@ impl Skin {
             return None;
         }
         let bend = dot2(unit2(sub2(k, last))?, unit2(sub2(p, k))?).clamp(-1.0, 1.0);
-        let weight = ((1.0 + bend) / 2.0).sqrt();
-        let points = (0..=RUN_OUT)
-            .map(|i| {
-                let x = i as f64 / RUN_OUT as f64;
-                let (a, b, c) = ((1.0 - x) * (1.0 - x), 2.0 * weight * x * (1.0 - x), x * x);
-                let sum = add2(add2(scaled2(last, a), scaled2(k, b)), scaled2(p, c));
-                scaled2(sum, 1.0 / (a + b + c))
-            })
-            .collect();
-        Some((place(share), points))
+        Some(RunOut {
+            end: last,
+            corner: k,
+            leaves: p,
+            weight: ((1.0 + bend) / 2.0).sqrt(),
+            place: place(share),
+        })
     }
 }
 
@@ -240,14 +319,11 @@ pub fn section(up: P2, legs: P2, shape: &Shape, hit: f64, depth: f64) -> Option<
         if hit != 0.0 || depth != 0.0 {
             return None;
         }
-        let (from, mut nodes) = skin.run_out(0.0, [1.0, 0.0], by)?;
-        let (to, wall) = skin.run_out(1.0, up, by)?;
-        if from > to - 0.05 {
-            return None;
-        }
+        let [floor, wall] = skin.run_outs(up, by)?;
+        let (from, to, mut nodes) = (floor.place, wall.place, floor.points());
         let pieces = if shape.bow == 0.0 { 1 } else { STRIPS };
         nodes.extend((1..pieces).map(|k| skin.at(from + (to - from) * k as f64 / pieces as f64)));
-        nodes.extend(wall.iter().rev());
+        nodes.extend(wall.points().into_iter().rev());
         return Some(Section {
             foot: wide + by,
             top: scaled2(up, high + by),
@@ -282,6 +358,174 @@ pub fn section(up: P2, legs: P2, shape: &Shape, hit: f64, depth: f64) -> Option<
         top,
         nodes,
     })
+}
+
+/// The section between the floor and an upright wall, `legs` up the wall and out on the floor and both
+/// toes run out as `shape` asks, as it is: the lines and arcs [`section`] has nodes on. Its plane as a
+/// [`Piece`]'s, the wall `off` out in it. `None` for toes that do not run out, or do not fit.
+#[must_use]
+pub fn outline(legs: P2, shape: &Shape, off: f64) -> Option<Region2> {
+    let ([high, wide], by) = (legs, shape.run_out?);
+    let skin = Skin::new([off + wide, 0.0], [off, high], shape.bow)?;
+    let [floor, wall] = skin.run_outs([0.0, 1.0], by)?;
+    let line = |a: P2, b: P2| Seg2::Line {
+        a: Vec2::new(a[0], a[1]),
+        b: Vec2::new(b[0], b[1]),
+    };
+    let face = if shape.bow == 0.0 {
+        line(floor.leaves, wall.leaves)
+    } else {
+        let back = shape.bow - skin.radius() * shape.bow.signum();
+        let middle = scaled2(add2(skin.from, skin.to), 0.5);
+        arc(
+            add2(middle, scaled2(skin.out, back)),
+            floor.leaves,
+            wall.leaves,
+        )
+    };
+    let root = [off, 0.0];
+    let segs = vec![
+        line(root, floor.end),
+        floor.curve(),
+        face,
+        wall.curve().reversed(),
+        line(wall.end, root),
+    ];
+    Some(Region2 {
+        outer: Loop2 { segs },
+        holes: Vec::new(),
+    })
+}
+
+/// How the section of a [`Piece`] goes on from its first plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Course {
+    /// Straight on, so far.
+    Straight(f64),
+    /// Turned by this angle about the upright line through the plane's origin; positive starts the
+    /// way out × up points.
+    Round(f64),
+}
+
+/// A piece of a ring round upright walls, one section ([`outline`]) all along it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece {
+    /// The origin of its first section's plane, on the floor.
+    pub at: P3,
+    /// The unit way out over the floor in that plane; its other axis is up.
+    pub out: P3,
+    /// How far out from the origin the wall stands.
+    pub off: f64,
+    /// How the section goes on from there.
+    pub course: Course,
+    /// The planes it is cut at past its ends, where it meets the next side in a mitre: a point and the
+    /// unit normal towards the piece.
+    pub cuts: [Option<[P3; 2]>; 2],
+    caps: [P3; 2],
+}
+
+impl Piece {
+    /// Along the straight foot edge between `ends`, the wall over it of unit normal `normal`. `None`
+    /// for a wall that is not upright. `mitres`: at which end it meets the next side in a mitre, and
+    /// that side's unit normal; it then runs on past the end, far enough for a section `reach` wide,
+    /// to be cut there ([`Piece::cuts`]).
+    #[must_use]
+    pub fn straight(
+        ends: [P3; 2],
+        normal: P3,
+        up: P3,
+        mitres: [Option<P3>; 2],
+        reach: f64,
+    ) -> Option<Self> {
+        if dot(normal, up).abs() > UPRIGHT {
+            return None;
+        }
+        let way = unit(cross(normal, up))?;
+        let long = dot(sub(ends[1], ends[0]), way);
+        if long.abs() < 1e-6 {
+            return None;
+        }
+        let along = scaled(way, long.signum());
+        let (mut from_to, mut cuts, mut caps) = (ends, [None; 2], [way; 2]);
+        for (((end, cut), cap), (mitre, on)) in from_to
+            .iter_mut()
+            .zip(&mut cuts)
+            .zip(&mut caps)
+            .zip(mitres.into_iter().zip([-1.0, 1.0]))
+        {
+            let Some(next) = mitre else { continue };
+            // the mitre's plane holds the corner's edge and lies midway between the two ways out
+            let (apart, between) = (sub(normal, next), add(normal, next));
+            let square = unit(apart)?;
+            let half = (dot(apart, apart) / dot(between, between)).sqrt();
+            (*cut, *cap) = (Some([*end, square]), square);
+            *end = add(*end, scaled(along, on * reach * (half + 1.0)));
+        }
+        let [start, finish] = from_to;
+        Some(Self {
+            at: if long > 0.0 { start } else { finish },
+            out: normal,
+            off: 0.0,
+            course: Course::Straight(dot(sub(finish, start), along)),
+            cuts,
+            caps,
+        })
+    }
+
+    /// Round the sharp corner `at` from the wall of the first of `normals` to the wall of the second.
+    #[must_use]
+    pub fn round(at: P3, normals: [P3; 2], up: P3) -> Option<Self> {
+        let [first, last] = normals;
+        if dot(last, up).abs() > UPRIGHT {
+            return None;
+        }
+        let turn = dot(cross(first, last), up).det_atan2(dot(first, last));
+        Self::about(at, first, 0.0, turn, up)
+    }
+
+    /// Round the rounded corner `bend`. `None` for one that leans.
+    #[must_use]
+    pub fn round_bend(bend: &Bend) -> Option<Self> {
+        let lean = level(bend.axis, bend.up);
+        if dot(lean, lean) > UPRIGHT * UPRIGHT {
+            return None;
+        }
+        let rise = bend.floor - dot(bend.origin, bend.up);
+        let turn = bend.turn * dot(bend.axis, bend.up).signum();
+        Self::about(
+            add(bend.origin, scaled(bend.up, rise)),
+            bend.first,
+            bend.radius,
+            turn,
+            bend.up,
+        )
+    }
+
+    /// Turned by `turn` about `up` through `at`, from the way out `first`.
+    fn about(at: P3, first: P3, off: f64, turn: f64, up: P3) -> Option<Self> {
+        if dot(first, up).abs() > UPRIGHT || turn.abs() < 1e-6 {
+            return None;
+        }
+        // (out × up points against a turn that is right-handed about up)
+        let way = unit(cross(first, up))?;
+        Some(Self {
+            at,
+            out: first,
+            off,
+            course: Course::Round(-turn),
+            cuts: [None; 2],
+            caps: [way, turned(way, up, turn)],
+        })
+    }
+
+    /// Whether a flat face of the unit normal `normal` is one of the two sections it ends at: its
+    /// other flat faces lie on the floor, on the wall or along it.
+    #[must_use]
+    pub fn ends_at(&self, normal: P3) -> bool {
+        self.caps
+            .iter()
+            .any(|cap| dot(*cap, normal).abs() > 1.0 - 1e-9)
+    }
 }
 
 /// The most pieces a quarter turn round a rounded corner is laid in.
@@ -844,6 +1088,107 @@ mod tests {
             (length2(sub2(leaves, [5.0, 0.0])) - 2.0).abs() < 1e-6,
             "{leaves:?}"
         );
+    }
+
+    /// Throat 3, run-outs 2: the triangle's 9 and twice what a circle of radius r = 2 (1 + root 2)
+    /// turning 45 degrees leaves under its two tangents of 2, 2 r - r^2 pi / 8. Turned about the wall's
+    /// foot its moment is by hand 15.062: 9 x 4.2426 / 3, and 0.50158 at 4.3628 and at 0.2905 out.
+    #[test]
+    fn the_outline_of_a_section_with_run_outs_is_exact() {
+        use crate::profile::{Loop2Geom as _, Region2Geom as _};
+        let (z, r) = (18.0_f64.sqrt(), 2.0 * (1.0 + 2.0_f64.sqrt()));
+        let shape = |bow: f64| Shape {
+            bow,
+            run_out: Some(2.0),
+            tip: true,
+        };
+        let got = outline([z, z], &shape(0.0), 0.0).unwrap();
+        let want = 9.0 + 2.0 * (2.0 * r - r * r * std::f64::consts::PI / 8.0);
+        assert!((got.area() - want).abs() < 1e-9, "{}", got.area());
+        assert!(got.outer.is_ccw() && got.outer.is_closed(1e-9));
+        let moment = got.area() * got.centroid().x;
+        assert!((moment - 15.062).abs() < 0.05, "{moment}");
+        let circles =
+            |s: &&Seg2| matches!(s, Seg2::Arc { radius, .. } if (radius - r).abs() < 1e-9);
+        assert_eq!(got.outer.segs.iter().filter(circles).count(), 2);
+        // the nodes of the section lie on it, arched too, and off the wall's foot
+        for bow in [0.0, 0.5, -0.5] {
+            let whole = outline([z, z], &shape(bow), 7.0).unwrap();
+            assert!(whole.outer.is_closed(1e-9), "bow {bow}");
+            let nodes = section([0.0, 1.0], [z, z], &shape(bow), 0.0, 0.0)
+                .unwrap()
+                .nodes;
+            for n in nodes {
+                let p = Vec2::new(n[0] + 7.0, n[1]);
+                let off = |q: Vec2| length2([q.x - p.x, q.y - p.y]);
+                let steps = (0..=4000).map(|k| f64::from(k) / 4000.0);
+                let near = whole
+                    .outer
+                    .segs
+                    .iter()
+                    .flat_map(|s| steps.clone().map(move |t| off(s.point_at(t))));
+                assert!(
+                    near.fold(f64::INFINITY, f64::min) < 2e-3,
+                    "bow {bow}: {n:?}"
+                );
+            }
+        }
+    }
+
+    /// Sides that turn 90 and 120 degrees, and a rounded corner whose axis points down: each piece
+    /// turns the way the foot goes, and ends at the next side's own section.
+    #[test]
+    fn a_piece_turns_its_section_to_the_next_side() {
+        let out = |degrees: f64| -> P3 {
+            let a = degrees.to_radians();
+            [a.det_cos(), a.det_sin(), 0.0]
+        };
+        for degrees in [90.0, 120.0, -90.0_f64] {
+            let piece = Piece::round([1.0, 2.0, 0.0], [out(0.0), out(degrees)], UP).unwrap();
+            // positive starts along out x up, here -y
+            let turns = |a: f64| (a + degrees.to_radians()).abs() < 1e-12;
+            assert!(
+                matches!(piece.course, Course::Round(a) if turns(a)),
+                "{piece:?}"
+            );
+            assert!(piece.ends_at(out(90.0)) && piece.ends_at(out(degrees + 90.0)));
+            assert!(!piece.ends_at(UP));
+        }
+        let bend = Bend::through(
+            [0.0, 0.0, 9.0],
+            [0.0, 0.0, -1.0],
+            6.0,
+            UP,
+            [[6.0, 0.0, 0.0], scaled(out(45.0), 6.0), [0.0, 6.0, 0.0]],
+        )
+        .unwrap();
+        let piece = Piece::round_bend(&bend).unwrap();
+        assert!(far(piece.at, [0.0; 3]) < 1e-12 && (piece.off - 6.0).abs() < 1e-12);
+        assert!(
+            matches!(piece.course, Course::Round(a) if (a + std::f64::consts::FRAC_PI_2).abs() < 1e-12)
+        );
+        let foot = [[0.0; 3], [0.0, 5.0, 0.0]];
+        let side = Piece::straight(foot, out(0.0), UP, [None; 2], 3.0).unwrap();
+        assert!(far(side.at, [0.0, 5.0, 0.0]) < 1e-12);
+        assert!(matches!(side.course, Course::Straight(long) if (long - 5.0).abs() < 1e-12));
+        assert!(Piece::straight(foot, [0.8, 0.0, 0.6], UP, [None; 2], 3.0).is_none());
+    }
+
+    /// A side of 5 along y looking along x, mitred at its far end with one looking along y: the plane
+    /// x = y - 5 through the corner, the side kept. Its section 3 wide runs on by 3, and 3 to spare.
+    #[test]
+    fn a_mitred_piece_runs_on_past_the_plane_it_is_cut_at() {
+        let foot = [[0.0; 3], [0.0, 5.0, 0.0]];
+        let mitres = [None, Some([0.0, 1.0, 0.0])];
+        let side = Piece::straight(foot, [1.0, 0.0, 0.0], UP, mitres, 3.0).unwrap();
+        assert!(matches!(side.course, Course::Straight(long) if (long - 11.0).abs() < 1e-12));
+        assert!(side.cuts[0].is_none());
+        let [at, square] = side.cuts[1].unwrap();
+        let kept = |p: P3| dot(sub(p, at), square);
+        assert!(kept([3.0, 8.0, 1.0]).abs() < 1e-12);
+        assert!(kept([1.0, 2.0, 0.0]) > 0.0 && kept([1.0, 7.0, 0.0]) < 0.0);
+        assert!(side.ends_at(square) && side.ends_at([0.0, -1.0, 0.0]));
+        assert!(!side.ends_at([1.0, 0.0, 0.0]) && !side.ends_at(UP));
     }
 
     /// A cylinder leaning 45 degrees cut by the floor: its foot an ellipse, every line up its side

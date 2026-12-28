@@ -6,11 +6,12 @@ use cad_geom::det::DetMath;
 use cad_geom::track::{self, Track};
 use solidcraft_kernel::api::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
-use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, PointClass, extrude_planar_regions, face_surface, revolve, transform};
+use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, PointClass, face_surface, levels_along_direction, revolve, transform};
 
 use super::{Ring, StraightCorner, TOUCH, arr, corner_with_openings, cross, dot, joint_faces, ring_foot, vadd, vscale, vsub, vunit};
 use crate::weld::WeldSettings;
 use crate::weld_fillet::{FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, FootJoint, OutsideCorner, OutsideCorners, foot_told};
+use crate::weld_joints::DEFAULT_REACH_MM;
 use crate::weld_tolerance::{Deviation, Family, Level};
 
 /// The rounding (mm) two numbers read off the parts for one place may differ by.
@@ -34,12 +35,82 @@ pub(super) fn straight_runs(bodies: [&Body; 2], root: [f64; 3], along: [f64; 3],
 }
 
 /// The arcs of `ring`, as angles from its `y`, that its flat part and its round one (`bodies`, in that
-/// order) both lie beside; one from an angle to itself a turn on where nothing opens it.
-pub(super) fn ring_runs(bodies: [&Body; 2], ring: &Ring) -> Option<Vec<[f64; 2]>> {
+/// order) both lie beside; one from an angle to itself a turn on where nothing opens it. And the slits
+/// ([`is_slit`]) the arcs run on over.
+pub(super) fn ring_runs(bodies: [&Body; 2], ring: &Ring) -> Option<(Vec<[f64; 2]>, Vec<[f64; 2]>)> {
     let Ring { n, centre, radius, out, y, .. } = *ring;
     let flat = Track::OnFlat { centre, n, y, radius: radius + out * BESIDE };
     let wall = Track::OnWall { centre, n, y, radius, up: BESIDE };
-    stretches([(bodies[0], flat), (bodies[1], wall)], None, LEAST / radius)
+    let runs = stretches([(bodies[0], flat), (bodies[1], wall)], None, LEAST / radius)?;
+    Some(bridged(runs, |open| bodies.iter().any(|body| is_slit(body, ring, open))))
+}
+
+/// The arcs `runs` round a circle, each run on over the opening past it where that is a `slit`, and
+/// those slits.
+fn bridged(runs: Vec<[f64; 2]>, slit: impl Fn([f64; 2]) -> bool) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+    use std::f64::consts::TAU;
+    let count = runs.len();
+    if matches!(runs[..], [[a, b]] if b - a >= TAU - 1e-9) {
+        return (runs, Vec::new());
+    }
+    let open: Vec<[f64; 2]> = runs.iter().enumerate().map(|(i, &[_, to])| [to, to + (runs[(i + 1) % count][0] - to).rem_euclid(TAU)]).collect();
+    let over: Vec<bool> = open.iter().map(|&open| slit(open)).collect();
+    let slits: Vec<[f64; 2]> = open.iter().zip(&over).filter(|(_, over)| **over).map(|(open, _)| *open).collect();
+    if slits.is_empty() {
+        return (runs, slits);
+    }
+    let Some(last) = over.iter().position(|over| !over) else {
+        return (runs.first().map(|&[a, _]| [a, a + TAU]).into_iter().collect(), slits);
+    };
+    // from the arc past an opening that stays
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut on = false;
+    for i in (1..=count).map(|k| (last + k) % count) {
+        let [a, b] = runs[i];
+        match out.last_mut() {
+            Some(arc) if on => arc[1] += (a - arc[1]).rem_euclid(TAU) + (b - a),
+            _ => out.push([a, b]),
+        }
+        on = over[i];
+    }
+    (out, slits)
+}
+
+/// Whether the opening of `ring` between two angles is the slit of `body`, a tube rolled of sheet: right
+/// through its wall and from one end to the other, no wider than a fillet's gap may be. A ring closes
+/// over it (AlexanderMech, 10 Dec). A notch or a hole at the tube's foot, a keyway and a slot in a plate are
+/// none: the bead stops there (B14-1).
+fn is_slit(body: &Body, ring: &Ring, [from, to]: [f64; 2]) -> bool {
+    if (to - from) * ring.radius > DEFAULT_REACH_MM {
+        return false;
+    }
+    // the tube's inside and outside, about the ring's axis
+    let radius = |f: usize| match face_surface(body, f)? {
+        FaceSurface::Cylinder { origin, axis, radius } => {
+            let along = arr(axis.vec());
+            let off = cross(vsub(arr(origin), ring.centre), along);
+            (dot(along, ring.n).abs() > 1.0 - 1e-6 && dot(off, off) <= TOUCH * TOUCH).then_some(radius)
+        }
+        _ => None,
+    };
+    let [inner, outer] = (0..body.face_count()).filter_map(radius).fold([f64::INFINITY, 0.0_f64], |[lo, hi], r| [lo.min(r), hi.max(r)]);
+    if outer - inner <= 2.0 * BESIDE || (ring.radius - inner).abs().min((ring.radius - outer).abs()) > TOUCH {
+        return false;
+    }
+    let Ok([low, high]) = levels_along_direction(body, ring.centre.into(), ring.n.into()) else { return false };
+    let out = ring_foot(ring.centre, ring.radius, ring.y, ring.z, 0.5 * (from + to)).1;
+    [low + BESIDE, high - BESIDE].into_iter().all(|h| {
+        [inner + BESIDE, outer - BESIDE].into_iter().all(|r| {
+            let p = vadd(ring.centre, vadd(vscale(ring.n, h), vscale(out, r)));
+            matches!(body.classify_point(p.into()), Ok(PointClass::Outside))
+        })
+    })
+}
+
+/// Whether `angle` lies over one of `slits`, or beside it by less than its width: its sides run
+/// parallel, so nearer the axis it takes a wider angle.
+pub(super) fn over(slits: &[[f64; 2]], angle: f64) -> bool {
+    slits.iter().any(|&[a, b]| (angle - (2.0 * a - b)).rem_euclid(std::f64::consts::TAU) < 3.0 * (b - a))
 }
 
 /// The stretches of a joint both its parts lie beside, each asked along its own line there (`on`): an
@@ -145,6 +216,19 @@ pub(crate) fn straight_lengths(
     face: FilletFace,
     lines: &[[[f64; 3]; 2]],
 ) -> Option<Body> {
+    lengths_ended(parts, on, size, face, lines, [End::Square; 2])
+}
+
+/// [`straight_lengths`] with the ends of each line, from its first point, shaped as `ends`: within the line,
+/// however short it is ([`crate::weld_float::prism_ended`]).
+pub(crate) fn lengths_ended(
+    parts: &[&Body],
+    on: [(usize, usize); 2],
+    size: FilletSize,
+    face: FilletFace,
+    lines: &[[[f64; 3]; 2]],
+    ends: [End; 2],
+) -> Option<Body> {
     let _span = solidcraft_profile::span("weld", "straight_lengths");
     let named: Vec<(&str, &Body)> = parts.iter().map(|&b| ("", b)).collect();
     let flat = |(part, f): (usize, usize)| -> Option<([f64; 3], [f64; 3])> {
@@ -179,6 +263,11 @@ pub(crate) fn straight_lengths(
     if !spans.iter().all(|&span| (0..2).all(|i| leg_held(parts[on[i].0], on[i].1, &c, c.toes[i], span))) {
         return None;
     }
+    let turned = lines.first().is_some_and(|line| dot(vsub(line[1], line[0]), c.along) < 0.0);
+    let ends = if turned { [ends[1], ends[0]] } else { ends };
+    // the way out of the joint, square to the line between the toes
+    let [a, b] = c.toes.map(|toe| Vec2::new(dot(toe, arr(c.frame.x)), dot(toe, arr(c.frame.y))));
+    let out = cad_geom::section_points::out_by_reciprocal(a, b);
     let mut pieces: Vec<Body> = Vec::with_capacity(spans.len());
     for &[from, to] in &spans {
         // (a length as long as the first one is that one moved along)
@@ -186,7 +275,7 @@ pub(crate) fn straight_lengths(
             (Some(one), Some(&[a, b])) if ((to - from) - (b - a)).abs() <= 1e-9 => {
                 transform(one, Vec3::from(vscale(c.along, from - a)), Vec3::ZERO, Vec3::from(c.along), 0.0).ok()?
             }
-            _ => extrude_planar_regions(&c.frame, std::slice::from_ref(&c.region), from, to).ok()?,
+            _ => crate::weld_float::prism_ended(&c.frame, &c.region, out, [from, to], ends).ok()?,
         };
         pieces.push(piece);
     }
@@ -240,17 +329,22 @@ pub(super) fn told(
                 .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], t| [lo.min(t), hi.max(t)]);
             // the parts' edges along the joint
             let mut edges_along: Vec<[f64; 2]> = Vec::new();
+            // (and whether both faces go on past the bead at an end: an opening there stops it)
+            let mut past = [true; 2];
             for (part, face, n) in on {
                 let across = cross(n, along);
+                let mut reach = [f64::INFINITY, f64::NEG_INFINITY];
                 for (faces, points) in parts[part].1.edge_faces_and_points() {
                     if !faces.contains(&(face as u32)) {
                         continue;
                     }
                     let at: Vec<[f64; 2]> = points.into_iter().map(|p| vsub(arr(p), root)).map(|w| [dot(w, along), dot(w, across)]).collect();
+                    reach = at.iter().fold(reach, |[lo, hi], p| [lo.min(p[0]), hi.max(p[0])]);
                     if at.iter().all(|p| p[1].abs() <= TOUCH) {
                         edges_along.push(at.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], p| [lo.min(p[0]), hi.max(p[0])]));
                     }
                 }
+                past = [past[0] && reach[0] < lo - TOUCH, past[1] && reach[1] > hi + TOUCH];
             }
             // (one edge as long as the joint: the joint is that edge, whatever runs on past it)
             let whole = edges_along.iter().any(|e| (e[0] - lo).abs() <= TOUCH && (e[1] - hi).abs() <= TOUCH);
@@ -258,7 +352,15 @@ pub(super) fn told(
             stops = longer.map(|e| FilletNotice::StopsAtPartEnd { joint, length: hi - lo, edge_length: e[1] - e[0] });
             let middle = vadd(root, vscale(along, 0.5 * (lo + hi)));
             let laid = laid_along(bead, &Track::Straight { root, along, way: up, off: 0.0 }, hi - lo).filter(|(_, stopped)| stopped.is_some());
-            let (at, stopped) = laid.unwrap_or((middle, None));
+            // (an opening at the joint's end, B1-15: an edge of one part runs on over it, both faces beside it)
+            let cut_short = stops.is_some()
+                && edges_along
+                    .iter()
+                    .any(|e| (past[0] && e[0] < lo - TOUCH && e[1] >= hi - TOUCH) || (past[1] && e[1] > hi + TOUCH && e[0] <= lo + TOUCH));
+            if cut_short {
+                stops = None;
+            }
+            let (at, stopped) = laid.unwrap_or((middle, cut_short.then_some((1, hi - lo))));
             (-dot(n, m), at, hi - lo, stopped)
         }
         (flat, round) => {

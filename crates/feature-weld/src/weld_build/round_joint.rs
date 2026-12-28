@@ -1,0 +1,113 @@
+//! What the curved bead builder does not lay by itself on a joint that is its: the weld on both
+//! sides, the other side alone, and passes. Each side is the bead it is alone, and a throat keeps its
+//! right-angle legs whichever builder lays it (Q5, AlexanderMech, 9 Dec): the builders before it turn a
+//! throat into legs by the joint's angle, which gave 4.70 for 4.24 round a tube on a tube (B16-2).
+
+use solidcraft_kernel::{Body, EdgeCurveKind};
+
+use super::curved::{self, JointRead};
+use super::{
+    BuiltWeld, FAR_SIDE_IS_ARROW_SIDE, Result, WeldBuildRefusal, WeldEdit, WeldNotice, WeldTask, build_current, build_parts, fillet_in_passes,
+    fillet_passes, fillet_size, lengths, other_side_added,
+};
+use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_fillet::FilletSize;
+
+/// `s` on the arrow side alone.
+fn arrow_side(s: &WeldSettings) -> WeldSettings {
+    WeldSettings { both_sides: false, side: "arrow".to_owned(), ..s.clone() }
+}
+
+/// A fillet on both sides of a joint the curved builder takes: the arrow side as it is alone (B16-4:
+/// it had gaps the same bead alone has not), then the other side. `None` for every other weld.
+pub(super) fn both(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    task: Option<&WeldTask>,
+    curved: bool,
+) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    if !s.both_sides {
+        return None;
+    }
+    let near = arrow_side(s);
+    if !(curved || curved::chosen(&near, parts)) {
+        return None;
+    }
+    // (no editor open: the joint read is kept for this build's two sides)
+    let own = WeldEdit::with_curved(curved).next_task();
+    let task = task.unwrap_or(&own);
+    curved::joint(&near, parts, Some(task))?;
+    Some(two_sides(&near, parts, task, curved))
+}
+
+fn two_sides(near: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let (mut built, start) = build_parts(near, parts, Some(task), curved)?;
+    let other = WeldSettings { side: "other".to_owned(), ..near.clone() };
+    let far = build_parts(&other, parts, Some(task), curved).and_then(|(mut far, _)| {
+        // (all around a bar or a web the arrow side's ring runs along its other side already)
+        far.bodies.retain(|bead| !lies_along(&built.bodies, bead));
+        if far.bodies.is_empty() { Err(WeldBuildRefusal::Picks(FAR_SIDE_IS_ARROW_SIDE)) } else { Ok(far) }
+    });
+    other_side_added(&mut built, far, false);
+    Ok((built, start))
+}
+
+/// Whether `bead` lies where `beads` do: the middle of every edge of it on or in one of them.
+fn lies_along(beads: &[Body], bead: &Body) -> bool {
+    let edges = bead.edge_faces_and_points();
+    let mut middles = edges.iter().filter_map(|(_, points)| points.get(points.len() / 2)).peekable();
+    middles.peek().is_some() && middles.all(|p| lengths::off_bead(beads, [p.x, p.y, p.z]) <= lengths::ALONG)
+}
+
+/// [`build_current`], a throat laid with its right-angle legs where the joint is the curved
+/// builder's: one it refused (`refused`), or the other side of one.
+pub(super) fn current(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, refused: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let Some((throat, legs)) = throat_kept(s, parts, task, refused) else { return build_current(s, parts) };
+    build_current(&legs, parts).map_err(|why| match why {
+        // (told by the throat, which is what the user set)
+        WeldBuildRefusal::TooLarge { key: "z", asked, fits } if asked > 0.0 => {
+            WeldBuildRefusal::TooLarge { key: "a", asked: throat, fits: (10.0 * throat * fits / asked).floor() / 10.0 }
+        }
+        why => why,
+    })
+}
+
+/// The throat of `s`, and `s` with the legs the curved builder gives it.
+fn throat_kept(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, refused: bool) -> Option<(f64, WeldSettings)> {
+    if s.weld_type != "fillet" {
+        return None;
+    }
+    let Ok(FilletSize::Throat(throat)) = fillet_size(s) else { return None };
+    if !refused {
+        let near = arrow_side(&lengths::whole_of(s));
+        // (a weld that is its own arrow side was asked about already: not the curved builder's)
+        if near == *s || !curved::chosen(&near, parts) {
+            return None;
+        }
+        // (along a round, at one angle, both builders take the legs from that angle: B19-2)
+        if curved::joint(&near, parts, task).is_none_or(|joint| curved::by_angle(&near, parts, &joint)) {
+            return None;
+        }
+    }
+    let [z1, z2] = curved::size_of(s).ok()?.legs;
+    let mut legs = s.clone();
+    legs.size.insert("z1".to_owned(), z1);
+    legs.size.insert("z2".to_owned(), z2);
+    Some((throat, legs))
+}
+
+/// The curved builder's bead `built` along `joint` in the passes of `s`, where it is laid in passes.
+// shortcut: along straight roots only, else the bead whole and the user told; upgrade with sections
+// swept along a curved root
+pub(super) fn in_passes(s: &WeldSettings, parts: &[(&str, &Body)], joint: &JointRead, mut built: BuiltWeld) -> Result<BuiltWeld> {
+    if !fillet_in_passes(s) {
+        return Ok(built);
+    }
+    let straight =
+        joint.roots.iter().all(|root| parts.get(root.rest).is_some_and(|(_, body)| matches!(body.edge_curve_kind(root.edge), EdgeCurveKind::Line)));
+    let laid = straight && fillet_passes(s, parts, &mut built, Vec::new())?;
+    if !laid && !built.notices.contains(&WeldNotice::PassesNotShown) {
+        built.notices.push(WeldNotice::PassesNotShown);
+    }
+    Ok(built)
+}

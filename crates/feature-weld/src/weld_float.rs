@@ -756,13 +756,17 @@ pub(crate) fn prism_ended(frame: &Plane, region: &Region2, out: Vec2, [from, to]
     let along = frame.normal();
     let raised = frame.dir_to_world(out);
     // how much of each end is rounded, made apart from the rest
-    let round = ends.map(|end| if matches!(end, End::Square | End::Taper) { 0.0 } else { shape.reach.min((to - from) / 2.0) });
+    // (an end longer than there is room for beside the other one is shaped within that room)
+    let room = (to - from) / ends.iter().filter(|end| **end != End::Square).count().max(1) as f64;
+    let round = ends.map(|end| if matches!(end, End::Square | End::Taper) { 0.0 } else { shape.reach.min(room) });
+    let (high, ramp) = (shape.high - shape.low, (shape.high - shape.low).min(room));
     let mut pieces = Vec::new();
     if to - from - round[0] - round[1] > profiles::zone_tolerance()? {
         let mut middle = prism(from + round[0], to - round[1])?;
         for (end, tip, way) in [(ends[0], from, -1.0), (ends[1], to, 1.0)] {
             if end == End::Taper {
-                let plane = Plane::from_normal(frame.origin + along * tip + raised * shape.low, -(along * way + raised)).ok_or(NOTHING)?;
+                let steep = along * (way * high) + raised * ramp;
+                let plane = Plane::from_normal(frame.origin + along * tip + raised * shape.low, -steep).ok_or(NOTHING)?;
                 middle = half_space(&middle, &plane, true)?.0.ok_or(NOTHING)?;
             }
         }
