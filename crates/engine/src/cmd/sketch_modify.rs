@@ -4093,7 +4093,9 @@ fn keep_corner(sk: &mut Sketch, c: usize, [(ca, na), (cb, nb)]: [(usize, usize);
     } else {
         let id = sk.fresh("corner")?;
         if let Some(pt) = sk.points.get_mut(c) {
-            pt.id = id.clone();
+            let old = std::mem::replace(&mut pt.id, id.clone());
+            // A pattern copy's corner, or the original's, stays in its pattern (#34813).
+            sk.rename_pattern_point(&old, &id);
         }
         Some(id)
     };
@@ -6922,7 +6924,7 @@ fn freeze_offset_profiles(doc: &mut solidcraft_doc::Document, sketch: u64, bound
                         }
                         loops.push(roles.clone());
                     }
-                    *selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() };
+                    *selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
                 }
                 ProfileSel::Curves { loops, sides, .. } => {
                     for (k, ids) in loops.iter_mut().enumerate() {
@@ -7349,6 +7351,13 @@ fn held_point_refusal(x: &solidcraft_sketch::SPoint, cmd: &str) -> crate::Engine
 /// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
 fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
     let mut pts = involved_points(sk, cs, ps);
+    // A rounded pattern original's sharp corner is on none of its curves, but its copies follow
+    // it: left behind, it would bend them (#34813).
+    for corner in sk.pattern_corners_of(cs) {
+        if !pts.contains(&corner) {
+            pts.push(corner);
+        }
+    }
     // A point the sketch holds fixed, or one it projects from a body or another sketch, follows
     // its source: it cannot move by itself. The refusal names the point and says which of the
     // two it is, so the user knows what to move instead (#16164). One the transform takes onto
@@ -7707,6 +7716,9 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok((ids, point_ids(sk, &copies), drawn_ids));
         }
         with_ellipse_axes(sk, &mut cs);
+        if z == 0.0 {
+            cs.extend(sk.pattern_rounds_of(&cs));
+        }
         let mut groups = groups;
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
         let mut text_curves = Vec::new();
@@ -7820,14 +7832,22 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
+        // The rounds of a pattern's original go with its lines. A stretch can't keep them round,
+        // so there they keep their size and are fitted to the stretched corner below.
+        let mut rounds = sk.pattern_rounds_of(&cs);
+        if !stretched {
+            cs.append(&mut rounds);
+        }
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
         let (mut ellipses, mut centres) = (Vec::new(), Vec::new());
         if stretched {
-            refuse_stretch(sk, &cs, &ps, &groups, cmd)?;
+            let corners = if rounds.is_empty() { Vec::new() } else { sk.pattern_corners_of(&[cs.as_slice(), rounds.as_slice()].concat()) };
+            refuse_stretch(sk, &cs, &ps, &groups, (&corners, &rounds), cmd)?;
             (ellipses, centres) = stretch_round_curves(sk, &cs, &mut released)?;
             ps.extend(centres.iter().copied());
+            ps.extend(corners);
         }
         // As Move does (#2980): what ties the picked geometry to what stays and no longer holds
         // after the turn is let go, else the solve drags the shape back and bends it (#15697).
@@ -7838,6 +7858,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, super::sketch_create::TextTarget::InPlace)?);
         }
         let axes = stretched_ellipse_axes(sk, &ellipses, &f, cmd)?;
+        let places = sk.pattern_round_places(&rounds);
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
@@ -7849,7 +7870,11 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = rotate_axis_constraints(sk, doc, &moved, ang)?;
         sk.hold_added(&groups, &before);
         scale_dimensions(sk, doc, &cs, &moved, k)?;
+        if !places.is_empty() {
+            sk.settle_pattern_rounds(&places).map_err(|e| bad(cmd, e.to_string()))?;
+        }
         released.extend(release_broken(sk, &held));
+        sk.settle_pattern_rounds(&[]).map_err(|e| bad(cmd, e.to_string()))?;
         // An arc's centre or a fit spline's inner point that nothing uses any more goes with the
         // curve it was part of.
         if !centres.is_empty() {
@@ -7867,14 +7892,21 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A different width and height cannot keep a group's captured shape or a driving dimension
 /// inside the selection: refused, naming which, before anything changes. A circle left out of
-/// the selection keeps its radius wherever its centre goes, so its size is not inside.
-fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], cmd: &str) -> Result<()> {
+/// the selection keeps its radius wherever its centre goes, so its size is not inside. A pattern
+/// original's cut `corners` go along too, but its `rounds` there keep their size, and so do the
+/// dimensions on them.
+fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], (corners, rounds): (&[usize], &[usize]), cmd: &str) -> Result<()> {
     let moving = involved_points(sk, cs, ps);
+    let fitted = involved_points(sk, rounds, &[]);
+    let inside = |pts: &[usize]| {
+        pts.iter().all(|q| moving.contains(q))
+            || (pts.iter().all(|q| moving.contains(q) || corners.contains(q)) && !pts.iter().any(|q| fitted.contains(q)))
+    };
     let unpicked_circle = |l: usize| !cs.contains(&l) && matches!(sk.curves.get(l).map(|x| &x.kind), Some(CurveKind::Circle { .. }));
     let dimension = sk.constraints.iter().find(|c| {
         let pts = sk.constraint_points(&c.kind);
         let kept = matches!(c.kind, ConstraintKind::Radius { c: l, .. } | ConstraintKind::Diameter { c: l, .. } if unpicked_circle(l));
-        !c.driven && c.kind.is_dimension() && !kept && !pts.is_empty() && pts.iter().all(|q| moving.contains(q))
+        !c.driven && c.kind.is_dimension() && !kept && !pts.is_empty() && inside(&pts)
     });
     let what = match (groups.first(), dimension) {
         (Some(g), _) => format!("the group `{g}` its shape"),
@@ -8166,6 +8198,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         let (links, text_points) = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
         let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
+        cs.extend(sk.pattern_rounds_of(&cs));
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
         // A constraint tying the selection to a point that stays (a fillet's virtual corner on
         // the curves' extensions, the sketch origin) is let go when the scale moves the selection
@@ -8185,6 +8218,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         let moved = [involved_points(sk, &cs, &ps), text_points].concat();
         scale_dimensions(sk, doc, &cs, &moved, k)?;
         release_broken(sk, &held);
+        sk.settle_pattern_rounds(&[]).map_err(|e| bad(cmd, e.to_string()))?;
         cs.extend(text_curves);
         Ok(ids_of(sk, &cs))
     })?;
