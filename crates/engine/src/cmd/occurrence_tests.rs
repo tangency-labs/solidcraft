@@ -5722,3 +5722,78 @@ fn a_captured_position_typed_with_a_parameter_follows_only_an_unturned_parent() 
     run(&mut s, "parameters.change", json!({"name": "gap", "expression": "60 mm"}));
     near(&json!(placed_at(&s, &[shifted_at, part])[3][0]), 60.0);
 }
+
+/// A World capture of a part at the root is replayed against its parent's frame of that moment,
+/// so it is turned with the Local ones where a later capture turns the new parent, and left as
+/// typed where none does.
+#[test]
+fn a_world_capture_before_the_new_parent_turns_stays_put() {
+    for (turn_later, typed) in [(true, false), (true, true), (false, true)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "10 mm"}));
+        let (_, part) = created(&mut s, "Part");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let (holder, holder_at) = created(&mut s, "Holder");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        // The holder's quarter turn, as a capture of its own.
+        let turn = json!({"moves": [{"occurrence": holder_at, "rotate_axis": [0, 0, 1], "angle": "90 deg"}]});
+        if !turn_later {
+            run(&mut s, "component.capture_position", turn.clone());
+        }
+        // Along Z the typed distance keeps its axis in the turned holder.
+        let z = if typed { json!("gap") } else { json!(10) };
+        for (x, space) in [(10, "world"), (-10, "local")] {
+            run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": part, "translate": [x, 0, z], "space": space}]}));
+        }
+        if turn_later {
+            run(&mut s, "component.capture_position", turn);
+        }
+        let before = placed_at(&s, &[part]);
+        let features = s.doc.features.clone();
+        run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": holder}));
+        same_place(placed_at(&s, &[holder_at, part]), before, &format!("turn later {turn_later}, typed {typed}"));
+        if !turn_later {
+            let world = |f: &[solidcraft_doc::Feature]| {
+                f.iter().find_map(|f| match &f.kind {
+                    solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => {
+                        moves.iter().find(|m| m.space == solidcraft_doc::MoveSpace::World).cloned()
+                    }
+                    _ => None,
+                })
+            };
+            assert_eq!(world(&s.doc.features), world(&features), "left as typed");
+        }
+        if typed {
+            run(&mut s, "parameters.change", json!({"name": "gap", "expression": "30 mm"}));
+            near(&json!(placed_at(&s, &[holder_at, part])[3][2]), 60.0);
+        }
+    }
+}
+
+/// Whether a move typed with a parameter may stay is decided by the new parent's frame, not by
+/// what the parameter holds today.
+#[test]
+fn a_typed_capture_is_refused_for_a_turned_parent_whatever_the_parameter_holds() {
+    for (value, key, typed) in [
+        ("0 mm", "translate", json!(["gap", "0", "0"])),
+        ("40 mm", "translate", json!(["gap", "0", "0"])),
+        ("0 mm", "origin", json!(["gap", "0", "0"])),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": value}));
+        let (_, part) = created(&mut s, "Part");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mut step = json!({"occurrence": part, "rotate_axis": [0, 0, 1], "angle": if key == "origin" { "30 deg" } else { "0 deg" }});
+        step[key] = typed.clone();
+        run(&mut s, "component.capture_position", json!({"moves": [step]}));
+        let (turned, turned_at) = created(&mut s, "Turned");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": turned_at, "axis": [0, 0, 1], "angle": "90 deg"}));
+        let features = s.doc.features.clone();
+        let e = s.execute("occurrence.reparent", &json!({"occurrence": part, "parent": turned})).unwrap_err().to_string();
+        assert!(e.contains("typed with parameters"), "{value} {key} {typed}: {e}");
+        assert_eq!(s.doc.features, features, "a refusal changes nothing");
+    }
+}
