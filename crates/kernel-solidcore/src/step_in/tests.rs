@@ -4248,7 +4248,12 @@ fn an_inch_written_as_a_complex_instance_reads_as_an_inch() {
         measure(&imp.bodies[0].body).unwrap()
     };
     let inch = 25.4f64;
-    for factor in ["LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31)", "(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31))"] {
+    for factor in [
+        "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31)",
+        "(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31))",
+        "(LMWU()MSWTUN(LENGTH_MEASURE(25.4),#31))",
+        "(length_measure_with_unit()measure_with_unit(length_measure(25.4),#31))",
+    ] {
         let m = cube(factor, StepReadMode::default());
         assert_eq!(m.faces, 6, "{factor}");
         assert!(rel(m.volume, inch.det_powi(3)) < 1e-9, "{factor}: volume {}", m.volume);
