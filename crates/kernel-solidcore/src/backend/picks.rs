@@ -21,6 +21,48 @@ impl FacePicks for Solidcore {
         crate::topo::cylinder_between_rims(body, face)
     }
 
+    fn flat_hole_support(&self, body: &Body, face: usize, near: Vec3) -> Option<solidcraft_kernel_api::picks::FlatHoleSupport> {
+        use solidcore::query::circle_edge::{SupportSurface, flat_support};
+        let point = |p: Vec3| solidcore::Point3::new(p.x, p.y, p.z);
+        let vector = |p: Vec3| solidcore::Vec3::new(p.x, p.y, p.z);
+        let value = |p: solidcore::Vec3| Vec3::new(p.x, p.y, p.z);
+        let topology = body.topology();
+        let tolerance = body.tolerance().max(1e-6);
+        let support = flat_support(
+            face,
+            point(near),
+            tolerance,
+            |f| {
+                crate::surface_kind::face_edge_indices(body, f)
+                    .into_iter()
+                    .filter_map(|edge| {
+                        let c = crate::surface_kind::edge_circle(body, edge)?;
+                        // Read only whole circular boundary edges.
+                        solidcore::query::circle_edge::whole_support_rim(edge, point(c.start), point(c.end), point(c.center), c.radius, tolerance)
+                    })
+                    .collect()
+            },
+            |edge, f| topology.edge_uses(edge)?.map(|u| u.face as usize).find(|&g| g != f),
+            |f| {
+                if let Some((cone, _)) = crate::topo::cone_face(body, f).filter(|(c, _)| c.internal) {
+                    return Some(SupportSurface::WideningCone(vector(*cone.axis)));
+                }
+                match crate::surface_kind::face_surface(body, f)? {
+                    solidcraft_kernel_api::face_surface::FaceSurface::Plane { normal, .. } => Some(SupportSurface::Plane(vector(*normal))),
+                    _ => None,
+                }
+            },
+        )?;
+        Some(solidcraft_kernel_api::picks::FlatHoleSupport {
+            face: support.face,
+            point: value(support.rim.point),
+            centre: value(support.rim.center),
+            outward: value(support.outward),
+            radius: support.rim.radius,
+            widened: support.widened,
+        })
+    }
+
     fn cylinder_face_at(&self, body: &Body, p: Vec3) -> Option<CylinderFace> {
         crate::topo::cylinder_face_at(body, p)
     }

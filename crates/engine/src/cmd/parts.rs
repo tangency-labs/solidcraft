@@ -3441,46 +3441,13 @@ fn flat_reach(sh: &Shape) -> Option<f64> {
     }
 }
 
-/// Where a flat seating face that reaches `reach` from its axis rests on a chamfered or countersunk
-/// hole: the way out from [`countersink_bore`]'s. From the rim of wall `bore` nearest `wall.at`, over
-/// each internal cone that widens outwards, to the last one's outer rim, where a flat face square to
-/// the axis begins: the outermost cone, a point on that rim, and the rim's centre. `None` where
-/// there is no such cone (a drill tip narrows), a rim isn't whole, the hole opens into anything
-/// but that flat face, or the part is narrower than the rim, which would leave it on no face.
-fn flat_support(body: &solidcraft_kernel::Body, bore: usize, wall: &HoleWall, reach: f64) -> Option<(usize, Vec3, Vec3)> {
-    let topology = body.topology();
-    let tolerance = body.tolerance().max(1e-6);
-    let rims = |face: usize| {
-        solidcraft_kernel::face_edge_indices(body, face)
-            .into_iter()
-            .filter_map(move |edge| Some((edge, solidcraft_kernel::edge_circle(body, edge)?)))
-            .filter(move |(_, rim)| rim.start.dist(rim.end) <= tolerance)
-    };
-    let across = |edge: usize, face: usize| topology.edge_uses(edge)?.map(|u| u.face as usize).find(|&f| f != face);
-    let (mut face, mut outward) = (bore, None);
-    let (mut edge, mut rim) = rims(bore).min_by(|(_, a), (_, b)| a.center.dist(wall.at).total_cmp(&b.center.dist(wall.at)))?;
-    loop {
-        let next = across(edge, face)?;
-        let Some((cone, _)) = solidcraft_kernel::cone_face(body, next).filter(|(cone, _)| cone.internal) else {
-            let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(body, next) else { return None };
-            // A cone's axis runs the way it widens, and a plane's normal out of the material.
-            return (Vec3::from(normal).dist(outward?) <= 1e-6).then_some((face, rim.start, rim.center));
-        };
-        let (wide, wide_rim) = rims(next).max_by(|(_, a), (_, b)| a.radius.total_cmp(&b.radius))?;
-        // Each step is wider than the one before, so the walk ends.
-        if wide_rim.radius <= rim.radius + tolerance || wide_rim.radius > reach + tolerance {
-            return None;
-        }
-        (face, edge, rim, outward) = (next, wide, wide_rim, Some(Vec3::from(cone.axis)));
+/// The insert-time choice to span a widening chamfer: the part must reach the outer rim.
+fn flat_wall(body: &solidcraft_kernel::Body, wall: HoleWall, face: usize, sh: &Shape) -> Option<HoleWall> {
+    let support = solidcraft_kernel::flat_hole_support(body, face, wall.at)?;
+    if !support.widened || support.radius > flat_reach(sh)? + body.tolerance().max(1e-6) {
+        return None;
     }
-}
-
-/// `wall`, the wall of `face`, seated where `sh`'s flat face rests on the hole's chamfer
-/// ([`flat_support`]), with the face that names that seat. The radius and the ends stay the
-/// bore's: they size the part, measure a stack and tell one hole from another.
-fn flat_wall(body: &solidcraft_kernel::Body, wall: HoleWall, face: usize, sh: &Shape) -> Option<(HoleWall, usize)> {
-    let (cone, at, centre) = flat_support(body, face, &wall, flat_reach(sh)?)?;
-    Some((HoleWall { at, seat: centre, flat_support: Some(centre), ..wall }, cone))
+    Some(HoleWall { at: support.point, seat: support.centre, flat_support: Some(support.centre), ..wall })
 }
 
 /// Naming data shared by every coordinate pick in one insert, like the world in `HoleScene`.
@@ -3523,8 +3490,8 @@ fn flat_seat_at(
             let Some((wall, bore)) = picked_wall(body, &pick, true) else { continue };
             let Some((_, source, component, path, _)) = names.placements.iter().find(|(name, ..)| name == &body.name) else { continue };
             // A hole without such a support counts too: a point as near to it as to a chamfered one is ambiguous.
-            let seat = flat_wall(&body.body, wall, bore, sh).and_then(|(supported, face)| {
-                let origin = named_bore_origin(s, &names.document, &names.state, source, *component, path, &supported, face, cmd)?;
+            let seat = flat_wall(&body.body, wall, bore, sh).and_then(|supported| {
+                let origin = named_bore_origin(s, &names.document, &names.state, source, *component, path, &supported, bore, cmd)?;
                 Some((supported, origin))
             });
             hits.push((distance, wall, path.clone(), seat));
@@ -3638,8 +3605,8 @@ fn resolve_insert_pick(
     let (_, source, component, path, _) =
         placements.iter().find(|(name, ..)| name == &pick.body).ok_or_else(|| bad(cmd, "the picked placement is missing"))?;
     if let Some((wall, face)) = picked_wall(body, pick, false) {
-        if let Some((supported, support_face)) = flat_wall(&body.body, wall, face, sh)
-            && let Some(origin) = named_bore_origin(s, placed, st, source, *component, path, &supported, support_face, cmd)
+        if let Some(supported) = flat_wall(&body.body, wall, face, sh)
+            && let Some(origin) = named_bore_origin(s, placed, st, source, *component, path, &supported, face, cmd)
         {
             return Ok((supported, path.clone(), SeatOrigin::Named(origin)));
         }
@@ -3747,7 +3714,13 @@ fn named_bore_origin(
     let circle = solidcraft_doc::naming::face_names(source_body).get(face).filter(|n| !n.is_empty()).cloned()?;
     let inv = placed.path_transform(component, path).and_then(|m| solidcraft_doc::mat_inverse(&m))?;
     let at = solidcraft_doc::apply_point(&inv, wall.at);
-    let mut snap = solidcraft_doc::joints::Snap::CircleCenter { pick: at, face: Some(circle.clone()), end: None, x: None };
+    let mut snap = solidcraft_doc::joints::Snap::CircleCenter {
+        pick: at,
+        face: Some(circle.clone()),
+        end: None,
+        past_chamfer: wall.flat_support.is_some(),
+        x: None,
+    };
     solidcraft_doc::joints::pin_end(placed, st, component, &mut snap);
     // A round face with one circular rim only (a hole into a cross bore) has no two rims to pin an end by.
     // That rim must be where the part is seated: under a curved mouth the one circle is the hole's floor.
@@ -3761,7 +3734,14 @@ fn named_bore_origin(
     let solidcraft_doc::joints::Snap::CircleCenter { face: Some(circle), end: Some(end), .. } = snap else {
         return None;
     };
-    let origin = BoreOrigin { body: source.to_string(), occurrence: path.last().copied().unwrap_or(0), path: path.to_vec(), circle, end };
+    let origin = BoreOrigin {
+        body: source.to_string(),
+        occurrence: path.last().copied().unwrap_or(0),
+        path: path.to_vec(),
+        circle,
+        end,
+        past_chamfer: wall.flat_support.is_some(),
+    };
     let value = reply(cmd, &origin).ok()?;
     let resolved = super::joints::origin_param(s, Some(&value), cmd).ok()?;
     (!lone_rim || super::joints::same_place(s, &resolved, at)).then_some(value)
@@ -4164,13 +4144,19 @@ fn resolve_seats(s: &mut Session, p: &Value) -> Result<Value> {
             .path_transform(*component, path)
             .and_then(|m| solidcraft_doc::mat_inverse(&m))
             .ok_or_else(|| bad(cmd, "invalid bore placement"))?;
-        let mut snap =
-            solidcraft_doc::joints::Snap::CircleCenter { pick: solidcraft_doc::apply_point(&inv, wall.at), face: Some(circle), end: None, x: None };
+        let mut snap = solidcraft_doc::joints::Snap::CircleCenter {
+            pick: solidcraft_doc::apply_point(&inv, wall.at),
+            face: Some(circle),
+            end: None,
+            past_chamfer: false,
+            x: None,
+        };
         solidcraft_doc::joints::pin_end(&placed, &st, *component, &mut snap);
         let solidcraft_doc::joints::Snap::CircleCenter { face: Some(circle), end: Some(end), .. } = snap else {
             return Err(bad(cmd, "the bore needs a named end face"));
         };
-        let origin = BoreOrigin { body: source.clone(), occurrence: path.last().copied().unwrap_or(0), path: path.clone(), circle, end };
+        let origin =
+            BoreOrigin { body: source.clone(), occurrence: path.last().copied().unwrap_or(0), path: path.clone(), circle, end, past_chamfer: false };
         let resolved = super::joints::origin_param(s, Some(&reply(cmd, &origin)?), cmd)?;
         let m = placed.origin_world(&st, &resolved)?;
         seats.push(BoreSeat {
@@ -4777,6 +4763,77 @@ mod tests {
         assert!(fastener_seat(&reopened, &inserted).dist(Vec3::new(20., 15., 28.)) < 1e-6);
     }
 
+    /// The 60 x 30 x 20 plate has a 6.6 bore (r=3.3). Its 1 x 45-degree chamfer
+    /// ends at r=4.3 on z=20, within the M6 cap's r=5 and washer's r=6. Removing the
+    /// chamfer extends the wall to the face; thickening the plate moves that face to z=28.
+    #[test]
+    fn flat_fasteners_follow_the_plate_when_its_chamfer_is_suppressed_or_deleted() {
+        use solidcraft_doc::joints::{Snap, named_end_kept, named_round_radius};
+        let (base, bevel) = chamfered_fastener_plate(false);
+        let picks = chamfered_fastener_picks(&base, 20., 20.);
+        let reopen = |s: &Session| Session::new(crate::io::read_design(&crate::io::write_design_container(&s.doc).unwrap()).unwrap());
+        for family in ["socket_head_cap_screw", "washer"] {
+            for pick in &picks {
+                for delete in [false, true] {
+                    let mut s = base.scratch();
+                    let inserted = run(&mut s, "parts.fastener", json!({"family":family, "size":"M6", "picks":[pick]}));
+                    let host = s.doc.assembly.joints.iter().find(|j| Some(j.id) == inserted["joint"].as_u64()).unwrap().a.clone();
+                    let Snap::CircleCenter { face: Some(wall), end: Some(end), past_chamfer: true, .. } = &host.snap else {
+                        panic!("a flat seat names the wall and the face past its chamfer");
+                    };
+                    let names = solidcraft_doc::naming::face_names(s.model.state().body("Plate").unwrap());
+                    let state = s.model.state();
+                    let body = &state.body("Plate").unwrap().body;
+                    let wall_index = names.iter().position(|n| n == wall).unwrap();
+                    let end_index = names.iter().position(|n| n == end).unwrap();
+                    assert!(solidcraft_kernel::cylinder_between_rims(body, wall_index).is_some());
+                    assert!(matches!(solidcraft_kernel::face_surface(body, end_index), Some(solidcraft_kernel::FaceSurface::Plane { .. })));
+                    assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 20.)) < 1e-6);
+                    assert_eq!(named_end_kept(&s.doc, &state, &host), Some(true));
+                    assert!((named_round_radius(&s.doc, &state, &host).unwrap() - 3.3).abs() < 1e-6, "sizing reads the bore, not the mouth");
+                    s = reopen(&s);
+                    if delete {
+                        run(&mut s, "timeline.delete", json!({"feature":bevel}));
+                    } else {
+                        run(&mut s, "timeline.suppress", json!({"feature":bevel, "suppressed":true}));
+                    }
+                    run(&mut s, "timeline.edit", json!({"feature":"Blank", "set":{"height":"28 mm"}}));
+                    assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 28.)) < 1e-6, "{family}, {pick}, delete={delete}");
+                    assert_eq!(named_end_kept(&s.doc, &s.model.state(), &host), Some(true));
+                    s = reopen(&s);
+                    assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 28.)) < 1e-6);
+                    if !delete {
+                        run(&mut s, "timeline.suppress", json!({"feature":bevel, "suppressed":false}));
+                        assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 28.)) < 1e-6);
+                        assert_eq!(named_end_kept(&s.doc, &s.model.state(), &host), Some(true));
+                        assert!(fastener_seat(&reopen(&s), &inserted).dist(Vec3::new(20., 15., 28.)) < 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    /// If the named flat end is gone, the pick chooses the wall's end as before, but its
+    /// widening chamfer still leads to z=20. With no widening cone, the fallback is z=0.
+    #[test]
+    fn a_flat_chamfer_joint_with_a_lost_end_walks_from_the_end_nearer_its_pick() {
+        use solidcraft_doc::joints::{Snap, named_end_kept, resolve_origin};
+        let (mut s, _) = chamfered_fastener_plate(false);
+        let pick = bore_pick_at(&s, [23.3, 15., 18.]);
+        let inserted = run(&mut s, "parts.fastener", json!({"family":"socket_head_cap_screw", "size":"M6", "picks":[pick]}));
+        let mut host = s.doc.assembly.joints.iter().find(|j| Some(j.id) == inserted["joint"].as_u64()).unwrap().a.clone();
+        let Snap::CircleCenter { end, .. } = &mut host.snap else { panic!("circle seat") };
+        *end = Some("F999:+z".into());
+        let state = s.model.state();
+        assert_eq!(named_end_kept(&s.doc, &state, &host), Some(false));
+        let frame = resolve_origin(&s.doc, &state, &host).unwrap();
+        assert!((frame[3][2] - 20.).abs() < 1e-6 && frame[2][2] > 0.999);
+        let Snap::CircleCenter { pick, .. } = &mut host.snap else { panic!("circle seat") };
+        *pick = Vec3::new(23.3, 15., 0.);
+        let frame = resolve_origin(&s.doc, &state, &host).unwrap();
+        assert!(frame[3][2].abs() < 1e-6 && frame[2][2] < -0.999);
+    }
+
     #[test]
     fn countersunk_heads_and_partless_seats_keep_the_bore_below_a_chamfer() {
         let (base, _) = chamfered_fastener_plate(false);
@@ -4960,6 +5017,14 @@ mod tests {
         run(&mut s, "timeline.edit", json!({"feature":bevel, "set":{"distance":"2.5 mm"}}));
         let pick = bore_pick_at(&s, [23.3, 15., 16.]);
         let screw = run(&mut s, "parts.fastener", json!({"family":"socket_head_cap_screw", "size":"M6", "picks":[pick]}));
+        let host = &s.doc.assembly.joints.iter().find(|j| Some(j.id) == screw["joint"].as_u64()).unwrap().a;
+        assert!(matches!(host.snap, solidcraft_doc::joints::Snap::CircleCenter { past_chamfer: false, .. }));
+        let saved_snap = serde_json::to_value(&host.snap).unwrap();
+        assert!(saved_snap.get("past_chamfer").is_none(), "old seats omit the new field");
+        let old_snap: solidcraft_doc::joints::Snap = serde_json::from_value(saved_snap).unwrap();
+        assert_eq!(old_snap, host.snap, "an absent field keeps the old joint");
+        // The undersized cap cannot span r=3.3+2.5=5.8, so the legacy wall end is z=20-2.5=17.5.
+        assert!(fastener_seat(&s, &screw).dist(Vec3::new(20., 15., 17.5)) < 1e-6);
         // This joint has the old bore-end form. After narrowing the chamfer, a fresh insert
         // would choose z=20; the existing joint still names the bore's end, now at 20-1=19.
         run(&mut s, "timeline.edit", json!({"feature":bevel, "set":{"distance":"1 mm"}}));
