@@ -6571,6 +6571,10 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// every release has built it. Where it is refused and there was such a seam, all of it runs once
 /// more with the seam taken off the chain ([`with_band_seams`], #34107). Refused both times: the
 /// first refusal, or of two size refusals the one whose largest fit is larger.
+///
+/// Last of all, a blend beside a wall is built with the seams ending in its band turned away
+/// ([`into_walls_seams_away`], solidcraft#41015), so whatever anything above builds is kept. A
+/// blend inside a blend does not come to that.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
     body: &Body,
@@ -6585,9 +6589,11 @@ fn blend_impl_in(
     in_turn: InTurn,
     split: SplitEnds,
 ) -> Result<Blended> {
+    let walls = WallsRefused::default();
     let run = || {
         blend_routes(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn,
+            split, &walls,
         )
     };
     if band_seams_asked() {
@@ -6599,7 +6605,7 @@ fn blend_impl_in(
             Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
         )
     };
-    match with_band_seams(false, || or_split_at_crossings(run)) {
+    let made = match with_band_seams(false, || or_split_at_crossings(run)) {
         (Err(refused), true) if !stops(&refused) => {
             match with_band_seams(true, || or_split_at_crossings(run)).0 {
                 Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
@@ -6607,7 +6613,89 @@ fn blend_impl_in(
             }
         }
         (made, _) => made,
+    };
+    let refused = match made {
+        Err(refused) if !stops(&refused) => refused,
+        made => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match into_walls_seams_away(body, order, kind, edges, sizes, options, split, &walls) {
+        Ok(Some(made)) => Ok(Blended {
+            dropped: vec![false; edges.len()],
+            holes: Vec::new(),
+            made,
+        }),
+        Err(e) if stops(&e) => Err(e),
+        // the refusal is the part's as it was asked
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
     }
+}
+
+/// How [`blend_routes`] asked [`round_into_wall::blend_into_walls`] where that built nothing, for
+/// [`into_walls_seams_away`].
+#[derive(Default)]
+struct WallsRefused {
+    /// The first answer: whether the blend was refused for want of room.
+    first: std::cell::Cell<Option<bool>>,
+    /// The last, the open runs of square walls planned too ([`square_walls`]): whether with those
+    /// alone.
+    square: std::cell::Cell<Option<bool>>,
+}
+
+/// (tangency-labs/solidcraft#41015) The blend beside a wall that `walls` notes as refused, with the
+/// seams that end in its band turned away ([`round_into_wall::blend_with_seams_away`]). The faces
+/// it made, by index in the result's face list, `body` taking the result; `None`, `body` untouched,
+/// where no such blend was refused, no seam is in the way, or it is not built so either.
+///
+/// # Errors
+/// Those of [`round_into_wall::blend_with_seams_away`].
+#[allow(clippy::too_many_arguments)]
+fn into_walls_seams_away(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    options: BlendOptions,
+    split: SplitEnds,
+    walls: &WallsRefused,
+) -> Result<Option<Vec<usize>>> {
+    let first = walls.first.get().map(|no_room| (no_room, false, false));
+    let square = walls.square.get().map(|only| (false, true, only));
+    let Some(&size) = sizes.first().filter(|&r| sizes.iter().all(|s| s == r)) else {
+        return Ok(None);
+    };
+    let each = vec![size; edges.len()];
+    for (no_room, square_runs, square_only) in [first, square].into_iter().flatten() {
+        // separate runs of square walls are blends of their own ([`square_walls`])
+        if square_runs && round_into_wall::separate_square_runs(body, order, edges, size)?.is_some()
+        {
+            continue;
+        }
+        // a blend inside this one is part of its try, as inside the ones before
+        let (made, _) = with_band_seams(false, || {
+            round_into_wall::blend_with_seams_away(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options,
+                no_room,
+                split,
+                square_runs,
+                square_only,
+            )
+        });
+        if let Some(made) = made? {
+            return Ok(Some(made));
+        }
+    }
+    Ok(None)
 }
 
 /// What `run` ([`blend_routes`]) makes, and where it is refused and a session saw a round whose
@@ -6652,6 +6740,7 @@ fn blend_routes(
     options: BlendOptions,
     in_turn: InTurn,
     split: SplitEnds,
+    walls: &WallsRefused,
 ) -> Result<Blended> {
     let turn = options.turn;
     let one_size = sizes.len() == 1;
@@ -7421,7 +7510,10 @@ fn blend_routes(
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     return Err(e);
                 }
-                Ok(None) | Err(_) => {
+                nothing @ (Ok(None) | Err(_)) => {
+                    if nothing.is_ok() {
+                        walls.first.set(Some(no_room));
+                    }
                     crate::session::note_back(note);
                     Err(refused)
                 }
@@ -7877,7 +7969,10 @@ fn blend_routes(
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
-                    Ok(None) | Err(_) => {
+                    nothing @ (Ok(None) | Err(_)) => {
+                        if nothing.is_ok() {
+                            walls.square.set(Some(beside));
+                        }
                         crate::session::note_back(note);
                         crate::session::failure_back(failed);
                     }

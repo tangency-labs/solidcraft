@@ -66,10 +66,10 @@
 //!
 //! (tangency-labs/solidcraft#41015) A post's seam that ends a hair beside where its foot will
 //! leave the face for the blend cuts an edge of a few hundredths of a millimetre or less there,
-//! and the boolean that gives the post back fails on it. Where nothing is built and a wall's seam
-//! ends within the blend's band on the face, the steps are taken once more on the part with
-//! those seams turned away ([`seams_out_of_the_band`]) and the seams put back on what they
-//! built, which must still be a valid solid.
+//! and the boolean that gives the post back fails on it. Where nothing is built, no other answer to
+//! the refusal builds either, and a wall's seam ends within the blend's band on the face, the steps
+//! are taken once more on the part with those seams turned away ([`blend_with_seams_away`]) and the
+//! seams put back on what they built, which must still be a valid solid.
 
 use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::chain_seams::{seam_turns_out_of_band, seams_back, turn_seams, TurnedSeam};
@@ -472,31 +472,16 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
     Ok(Through::Made)
 }
 
-/// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
-/// `order`), refused as running into a wall standing on a face beside it, built as the module
-/// says. `body` takes the result ([`IntoWalls::Made`]). [`IntoWalls::TooLarge`], `body`
-/// untouched, where a wall's foot is left open on its cylinder and the step is not built at
-/// this size; [`IntoWalls::Failed`], `body` untouched, where a step of it failed with an error
-/// of its own. `None`, `body` untouched, where the kernel plans no wall, or, no foot left open
-/// on a cylinder, a sweep or a boolean gives nothing or fails, the edges are not found again
-/// without the walls, or the blend there is refused.
-///
-/// `no_room`: the blend was refused as having no room on its face. It is built only where a
-/// planned wall leaves none at any size ([`WallColumn::leaves_no_room`]: one leaning over its
-/// face, T-7242, or one whose foot is left open, ending on the picked edge,
-/// tangency-labs/solidcraft#18424), and not with the loops' columns alone: a refusal beside
-/// walls square to the face on feet that close into loops stands. `split`: the End split along
-/// a notch's line the blends are built with ([`SplitEnds`]). `square_runs`: the last answer to
-/// the refusal, with the open runs of walls all square to the face planned too; `None` where
-/// none is planned (the build without them was tried first). `square_only`: with those runs
-/// alone, for a blend refused beside such a wall and not as running into one: the part's other
-/// walls, on which it may end, stay. `pieces`: which
-/// edges are blended where the cut parts a picked one ([`Pieces`]).
+/// (tangency-labs/solidcraft#41015) [`blend_into_walls`], which built nothing, on `body` with the
+/// seams that end within the blend's band on a face beside it turned away
+/// ([`seams_out_of_the_band`]), and put back on what it built, which must still be a valid solid.
+/// The faces the blend made, by index in the result's face list, `body` taking the result; `None`,
+/// `body` untouched, where no seam ends there or nothing is built so either. For a blend that every
+/// other try has refused: it can build what one of those builds too.
 ///
 /// # Errors
-/// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
-/// where `body` changed while this was built.
-pub(super) fn blend_into_walls(
+/// As [`blend_into_walls`]; those of [`seams_out_of_the_band`].
+pub(super) fn blend_with_seams_away(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
@@ -507,34 +492,15 @@ pub(super) fn blend_into_walls(
     split: SplitEnds,
     square_runs: bool,
     square_only: bool,
-    pieces: Pieces<'_>,
-) -> Result<Option<IntoWalls>> {
-    let made = with_the_seams_as_they_are(
-        body,
-        order,
-        kind,
-        edges,
-        each,
-        options,
-        no_room,
-        split,
-        square_runs,
-        square_only,
-        pieces,
-    )?;
-    let (None, Some(&size)) = (&made, each.first()) else {
-        return Ok(made);
+) -> Result<Option<Vec<usize>>> {
+    let Some(&size) = each.first() else {
+        return Ok(None);
     };
-    let away = match seams_out_of_the_band(body, order, edges, size, options) {
-        Ok(Some(away)) => away,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e)
-        }
-        // the refusal stands
-        Ok(None) | Err(_) => return Ok(None),
+    let Some(away) = seams_out_of_the_band(body, order, edges, size, options)? else {
+        return Ok(None);
     };
     let again = crate::attempts::run_opt("ops.blend.into_walls_seams_away", || {
-        with_the_seams_as_they_are(
+        blend_into_walls(
             &away.body,
             None,
             kind,
@@ -545,18 +511,13 @@ pub(super) fn blend_into_walls(
             split,
             square_runs,
             square_only,
-            pieces,
+            Pieces::Either,
         )
-    });
-    let blended = match again {
-        Ok(Some(IntoWalls::Made(blended))) => blended,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e)
-        }
-        // the refusal is the part's as it was asked
-        Ok(_) | Err(_) => return Ok(None),
+    })?;
+    let Some(IntoWalls::Made(blended)) = again else {
+        return Ok(None);
     };
-    let back = with_body("blend_into_walls", &away.body, |k, b| {
+    let blended = with_body("blend_into_walls", &away.body, |k, b| {
         let faces = b.face_list().to_vec();
         seams_back(k, b, &away.turned)?;
         if let Err(e) = done(k, b, away.expect, options.contract)? {
@@ -571,15 +532,9 @@ pub(super) fn blend_into_walls(
             })
             .collect();
         Ok(made.ok_or(Error::Exception))
-    });
-    let blended = match back {
-        Ok(Ok(blended)) => blended,
-        Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })))
-        | Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Ok(Err(_)) | Err(_) => return Ok(None),
-    };
+    })??;
     if body.take_from_unchanged(&away.body, away.seen) {
-        Ok(Some(IntoWalls::Made(blended)))
+        Ok(Some(blended))
     } else {
         Err(Error::ChangedMeanwhile)
     }
@@ -630,7 +585,7 @@ fn seams_out_of_the_band(
         if turns.is_empty() {
             return Ok(Ok(None));
         }
-        let expect = blend_expect(k, b, options.contract)?;
+        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
         let turned = turn_seams(k, b, turns)?;
         let now: Option<Vec<usize>> = picked
             .iter()
@@ -647,8 +602,31 @@ fn seams_out_of_the_band(
     }))
 }
 
-/// [`blend_into_walls`] on `body` as it stands.
-fn with_the_seams_as_they_are(
+/// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
+/// `order`), refused as running into a wall standing on a face beside it, built as the module
+/// says. `body` takes the result ([`IntoWalls::Made`]). [`IntoWalls::TooLarge`], `body`
+/// untouched, where a wall's foot is left open on its cylinder and the step is not built at
+/// this size; [`IntoWalls::Failed`], `body` untouched, where a step of it failed with an error
+/// of its own. `None`, `body` untouched, where the kernel plans no wall, or, no foot left open
+/// on a cylinder, a sweep or a boolean gives nothing or fails, the edges are not found again
+/// without the walls, or the blend there is refused.
+///
+/// `no_room`: the blend was refused as having no room on its face. It is built only where a
+/// planned wall leaves none at any size ([`WallColumn::leaves_no_room`]: one leaning over its
+/// face, T-7242, or one whose foot is left open, ending on the picked edge,
+/// tangency-labs/solidcraft#18424), and not with the loops' columns alone: a refusal beside
+/// walls square to the face on feet that close into loops stands. `split`: the End split along
+/// a notch's line the blends are built with ([`SplitEnds`]). `square_runs`: the last answer to
+/// the refusal, with the open runs of walls all square to the face planned too; `None` where
+/// none is planned (the build without them was tried first). `square_only`: with those runs
+/// alone, for a blend refused beside such a wall and not as running into one: the part's other
+/// walls, on which it may end, stay. `pieces`: which
+/// edges are blended where the cut parts a picked one ([`Pieces`]).
+///
+/// # Errors
+/// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
+/// where `body` changed while this was built.
+pub(super) fn blend_into_walls(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,

@@ -121,7 +121,7 @@
 //! that has three without it. The foot's round got one contact of its section from the corner
 //! and the other from the ball there, and no face closed. No piece is cut off, so none is
 //! joined: the seam is only moved away, as above, and only for a blend refused with it left
-//! ([`with_band_seams`]).
+//! ([`with_band_seams`]) whose chain has no seam inside its band.
 //!
 //! The Roll-over's second pass does the same for its cylinders
 //! ([`crate::blend::blend_corner::rollover::chain_off_seams`], #19505). The seam is not put back
@@ -722,6 +722,10 @@ fn pieces(
     // at different sizes or along different sides, or a touch's next piece neither picked nor
     // run on into
     let mut apart: Vec<FaceId> = Vec::new();
+    // the faces whose seam stands on a corner of the chain ([`seam_at_corner`]), taken only where
+    // no seam inside the band is: a chain with both is built as with that one alone
+    let mut at_corners: Vec<FaceId> = Vec::new();
+    let mut band_taken = false;
     for (i, &e) in edges.iter().enumerate() {
         let Some(&eu) = edge::edgeuses(b, e, None, None)?.first() else {
             continue;
@@ -766,8 +770,8 @@ fn pieces(
                     stands => stands.unwrap_or(None),
                 };
                 if let Some(f) = stands {
-                    if taken_where_refused() && !out.faces.contains(&f) {
-                        out.faces.push(f);
+                    if taken_where_refused() && !at_corners.contains(&f) {
+                        at_corners.push(f);
                     }
                 }
             }
@@ -923,8 +927,8 @@ fn pieces(
                     || (length == PieceLength::AnyConcave
                         && is_concave_edge(k, b, e)?
                         && is_concave_edge(k, b, n)?)
-                    || (along.is_empty()
-                        && seam_in_band_taken(
+                    || (along.is_empty() && {
+                        let taken = seam_in_band_taken(
                             k,
                             b,
                             [e, n],
@@ -932,7 +936,10 @@ fn pieces(
                             split.as_ref(),
                             &seam_faces,
                             reach,
-                        )?)
+                        )?;
+                        band_taken |= taken;
+                        taken
+                    })
             };
             if !short {
                 continue;
@@ -961,6 +968,13 @@ fn pieces(
             // the one it leaves with the chain
             if !edges.contains(&n) && !out.run_on.contains(&n) {
                 out.run_on.push(n);
+            }
+        }
+    }
+    if !band_taken {
+        for f in at_corners {
+            if !out.faces.contains(&f) {
+                out.faces.push(f);
             }
         }
     }
