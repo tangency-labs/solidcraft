@@ -436,3 +436,39 @@ fn a_chamfer_on_an_off_centre_bores_rim_is_the_same_all_round_the_ball() {
         }
     }
 }
+
+/// #22901, the rim close to the ball's pole: a ball r 7.803 with a bore r 2.9 whose axis is 2.988
+/// from the centre, so the rim passes 0.088 from the pole, and a chamfer of 0.087. There a section
+/// found across the seam can be the wrong one of two. The chamfer takes the same off in every
+/// direction of the bore, and never nothing without a message.
+#[test]
+fn a_chamfer_on_a_rim_close_to_the_balls_pole_takes_its_whole_share() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for turn in [30.0_f64, 32.2, 45.0, 75.0] {
+        let (s, c) = turn.to_radians().sin_cos();
+        let bore = make_cylinder([2.988 * c, 2.988 * s, -23.409], 2.9, 46.818).unwrap();
+        let ball = make_sphere([0.0; 3], 7.803).unwrap();
+        let b = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
+        // (-0.7634, 0.4268) lies on the rim of the bore at 75 degrees
+        let (ps, pc) = (turn - 75.0).to_radians().sin_cos();
+        let at = [
+            -0.7634 * pc - 0.4268 * ps,
+            -0.7634 * ps + 0.4268 * pc,
+            7.7538,
+        ];
+        let edge = edge_at(&b, at);
+        let whole = volume(&b);
+        match blend(&b, Blend::Chamfer, &[edge], &[0.087], &[], Corners::Filled) {
+            Ok(_) => {
+                b.check_solid().unwrap();
+                let off = whole - volume(&b);
+                if (off / 0.0639 - 1.0).abs() > 0.01 {
+                    wrong.push(format!("{turn} degrees: {off} off"));
+                }
+            }
+            Err(e) => wrong.push(format!("{turn} degrees: {e:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

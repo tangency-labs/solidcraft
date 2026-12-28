@@ -2925,7 +2925,7 @@ fn geom_offset_surface_copy(
 /// `Evaluate1stDerivatives(uv, TRUE, TRUE, ..)` of an offset surface (the inherited
 /// `SmSurface` body over `SmOffsetSurface::Evaluate`); an extension of the base it
 /// makes is kept, as upstream's `const` evaluators do.
-fn offset_evaluate_1st(
+pub(super) fn offset_evaluate_1st(
     k: &Kernel,
     s: &mut OffsetSurface,
     uv: Point2,
@@ -2942,7 +2942,7 @@ fn offset_evaluate_normal(k: &Kernel, s: &mut OffsetSurface, uv: Point2) -> Resu
 }
 
 /// The solver's offset surface of `rail` (`GetSurface(rail)`), for evaluation.
-fn solver_surface_mut(s: &mut FilletSolver, rail: usize) -> Result<&mut OffsetSurface> {
+pub(super) fn solver_surface_mut(s: &mut FilletSolver, rail: usize) -> Result<&mut OffsetSurface> {
     s.surface_mut(rail)?
         .map(|slot| &mut slot.surface)
         .ok_or_else(|| invalid("no offset surface"))
