@@ -283,6 +283,40 @@ fn the_first_solids_that_share_material_are_found() {
     assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0)], 0.0).unwrap(), None);
 }
 
+/// Two stars left between touching circles of radius 10, their tips a ten-millionth of a mm apart:
+/// round walls that all but touch, where the certificate searches for seconds (#42836). They are
+/// compared without it: hundreds of polls, the kernel's count of its own work, not 3.8 million. A star
+/// 2 mm into the other (0.5 mm³) still overlaps it.
+#[test]
+fn solids_whose_round_walls_all_but_touch_are_compared_with_little_work() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use std::f64::consts::FRAC_PI_2;
+    let star = |x: f64| {
+        let side = |(k, (dx, y)): (i32, (f64, f64))| Seg2::Arc {
+            center: Vec2::new(x + dx, y),
+            radius: 10.0,
+            start: f64::from(3 + k) * FRAC_PI_2,
+            sweep: -FRAC_PI_2,
+        };
+        let segs = (0..).zip([(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)]).map(side).collect();
+        crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 8.0).unwrap().remove(0)
+    };
+    let polls = |work: &mut dyn FnMut()| {
+        let token = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+        solidcore_ops::cancel::within(&token, work);
+        token.polls().unwrap()
+    };
+    let (a, b) = (star(0.0), star(20.0 + 1e-7));
+    for pair in [[&a, &b], [&b, &a]] {
+        let compared = polls(&mut || assert_eq!(first_overlap(&pair, 0.0).unwrap(), None));
+        assert!(compared < 10_000, "{compared} polls");
+    }
+    let c = star(18.0);
+    for pair in [[&a, &c], [&c, &a]] {
+        assert_eq!(first_overlap(&pair, 0.0).unwrap(), Some([0, 1]), "2 mm in");
+    }
+}
+
 /// Solids into each other by so little that a stitch still gives the right volume only touch, whether
 /// compared before or as pieces of one body. A post of radius 4, 20 long, sunk d into a plate of
 /// 6000 mm³ shares 16π d, 0.05 mm³ for 0.001, and a hundred-thousandth of the two is 0.07. A wire of

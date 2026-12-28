@@ -1075,17 +1075,15 @@ fn deepest(shared: &Body, solid: &Body) -> Result<f64> {
 
 /// Whether two solids share material when sewn at `tol` ([`first_overlap`]).
 fn share_material(a: &Body, b: &Body, tol: f64) -> Result<bool> {
-    let disjoint = interiors_disjoint(a, b);
-    if disjoint == Some(true) {
-        return Ok(false);
-    }
-    // The certificate leaves most curved overlaps open: the part the two share decides. The boolean
-    // can fail or misread a pair in one order of the two only (#31908), so the other is tried too.
+    // The part the two share decides. The boolean can fail or misread a pair in one order of the two
+    // only (#31908), so the other is tried too. The certificate can search for many seconds where
+    // round walls all but touch, or where a body has many faces, and may still leave the pair open
+    // (#42836): it is asked only about an overlap found, or where neither order gives an answer.
     for (first, second) in [(a, b), (b, a)] {
         let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(first, second, crate::BoolOp::Intersect)).0;
         match shared.and_then(|part| part.map(|p| crate::measure_mass(&p).map(|m| (m, p))).transpose()) {
             Ok(Some((part, body))) if !only_touch(&part, &body, (a, b), tol)? => match misread(&part, &body, a, b) {
-                None => return Ok(true),
+                None => return Ok(interiors_disjoint(a, b) != Some(true)),
                 Some(why) => log::debug!("overlap: {why}"),
             },
             Ok(_) => return Ok(false),
@@ -1093,7 +1091,7 @@ fn share_material(a: &Body, b: &Body, tol: f64) -> Result<bool> {
             Err(e) => log::debug!("overlap: the part two solids share could not be made: {e}"),
         }
     }
-    Ok(disjoint == Some(false))
+    Ok(interiors_disjoint(a, b) == Some(false))
 }
 
 /// Why `shared`, measured as `part`, can't be what `a` and `b` share, or can't be checked. One as
