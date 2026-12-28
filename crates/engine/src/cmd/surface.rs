@@ -17324,6 +17324,19 @@ mod tests {
         assert_eq!(warning.matches("stops").count(), 2, "{reply}");
     }
 
+    /// The gaps beside an extended side are named once also where they are narrow enough for the check of
+    /// what a Trim leaves open to name them (#24356): the notch is 8 wide and 11 high, and the wall comes
+    /// down its middle, 4 from either side, under 0.41 of 11.
+    #[test]
+    fn mutual_trim_names_the_narrow_gaps_beside_an_extended_side_once() {
+        let points = json!([[0, 7], [26, 7], [26, 18], [34, 18], [34, 7], [60, 7], [60, 24], [0, 24]]);
+        let reply = trim_wall_to_plate(points, None, false, 7, false, json!([[30, 5, 12], [30, 55, 12]]));
+        let mut said: Vec<&str> = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}")).split("; ").collect();
+        said.sort_unstable();
+        let side = |y: i32| format!("the side of `Plate` at [30, {y}, 12.5] stops 4 mm short of extended `Wall`");
+        assert_eq!(said, [side(26), side(34)], "{reply}");
+    }
+
     #[test]
     fn mutual_trim_measures_past_a_rounded_outer_corner() {
         let points = json!([[0, 22], [0, 7], [25, 7], [25, 18], [35, 18], [35, 7], [60, 7], [60, 24], [2, 24]]);
