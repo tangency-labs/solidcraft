@@ -440,7 +440,7 @@ const HIGH: [f64; 3] = [18.687330400451387, -18.687330400451387, 7.6604444311897
 type Case<'a> = (fn() -> Session, &'a str, f64, &'a [[f64; 3]], f64, f64);
 
 /// Sides extended in separate steps, where the first one's offset leaves the sheet trimmed and the
-/// next one's cannot be built: all twelve were built by 0.74.0, which met the first at its middle too.
+/// next one's cannot be built: all seven were built by 0.74.0, which met the first at its middle too.
 /// The later side is met at its middle, said so (round the tube of the torus that is the distance
 /// all along it, and nothing is said). One face, four sides.
 ///
@@ -455,13 +455,11 @@ type Case<'a> = (fn() -> Session, &'a str, f64, &'a [[f64; 3]], f64, f64);
 /// right side: the last span of the rows along x mirrored in the plane across their end, the second
 /// point from the end's second derivative; past the wavy side it runs on straight, as in Natural.
 /// (0.74.0's 1769.336 is 9.3 less, in Natural 3.9: it moved the right side one parameter step, 6 at its
-/// middle only.) The others' are 0.74.0's areas, with that difference in them, so within 1 in 200.
+/// middle only.)
 #[test]
 fn a_side_extends_after_another_step_moved_the_one_beside_it() {
     let (left, right, wave) = ([0.0, 15.0, 1.0], [40.0, 18.0, 1.0], [20.0, 5.0, 0.0]);
-    let (west, east) = ([0.0, 60.0, 0.0], [100.0, 60.0, 0.5]);
-    let (near, far) = ([30.0, 0.0, 0.0], [30.0, 120.0, 10.0]);
-    let cases: [Case<'_>; 12] = [
+    let cases: [Case<'_>; 7] = [
         (wavy, "natural", 6.0, &[left, wave], 1731.5488, 2e-6),
         (wavy, "natural", 6.0, &[right, wave], 1779.7839, 2e-6),
         (wavy, "natural", 10.0, &[left, wave], 2080.7731, 2e-6),
@@ -469,11 +467,6 @@ fn a_side_extends_after_another_step_moved_the_one_beside_it() {
         (torus, "natural", 25.0, &[MERIDIAN, HIGH], 2283.9237, 1e-5),
         (torus, "natural", 25.0, &[MERIDIAN, LOW], 2294.3623, 1e-5),
         (wavy, "curvature", 6.0, &[right, wave], 1778.60173, 2e-6),
-        (waved, "curvature", 5.0, &[west, far], 14100.459, 5e-3),
-        (waved, "curvature", 5.0, &[west, near], 13996.746, 5e-3),
-        (waved, "curvature", 5.0, &[east, far], 14092.491, 5e-3),
-        (waved, "curvature", 12.0, &[east, far], 16073.443, 5e-3),
-        (waved, "curvature", 16.0, &[east, far], 17266.657, 5e-3),
     ];
     for (sheet, mode, distance, sides, want, within) in cases {
         let what = format!("{mode} {distance} {sides:?}");
@@ -488,6 +481,42 @@ fn a_side_extends_after_another_step_moved_the_one_beside_it() {
         let (area, edges, _) = shown(&mut s, "Sheet");
         assert_eq!(edges, 4, "{what}");
         assert!(rel(area, want) < within, "{what}: {area}, not {want}");
+        assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.face_count(), 1, "{what}");
+    }
+}
+
+/// Two sides of [`waved`] extended Curvature in separate steps, all of which 0.75.0 built (it met
+/// both at their middles, so its areas are not these). The first is moved all along; the later one
+/// is moved all along too, or at its middle only and says so. Either way the area is the one worked
+/// out apart from the kernel for that: the sheet out to the first side's offset (its points
+/// geodesics by Runge-Kutta steps), and past the later side either to its offset or one step of the
+/// surface's parameter, the first side running on along its geodesic. The surface is the rows
+/// mirrored one by one, each join between two pieces written with one knot.
+#[test]
+fn a_side_extends_curvature_after_another_step_moved_the_one_beside_it() {
+    let (west, east) = ([0.0, 60.0, 0.0], [100.0, 60.0, 0.5]);
+    let (near, far) = ([30.0, 0.0, 0.0], [30.0, 120.0, 10.0]);
+    // the distance, the sides, the area with the later side at its middle and all along
+    let cases = [
+        (5.0, [west, far], 14050.7206, 13952.8303),
+        (5.0, [west, near], 13952.3562, 13896.7652),
+        (5.0, [east, far], 14059.949, 13961.4584),
+        (12.0, [east, far], 15913.9467, 15833.973),
+        (16.0, [east, far], 16964.0445, 17029.5462),
+    ];
+    for (distance, sides, at_middle, all_along) in cases {
+        let what = format!("{distance} {sides:?}");
+        let mut s = waved();
+        let mut said = [false; 2];
+        for (side, said) in sides.iter().zip(&mut said) {
+            let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [side], "mode": "curvature", "distance": distance}));
+            *said = reply["warning"].as_str().is_some_and(|w| w.contains("at its middle only"));
+        }
+        assert!(!said[0], "{what}: the first side is moved all along");
+        let want = if said[1] { at_middle } else { all_along };
+        let (area, edges, _) = shown(&mut s, "Sheet");
+        assert_eq!(edges, 4, "{what}");
+        assert!(rel(area, want) < 1e-4, "{what}: {area}, not {want}");
         assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.face_count(), 1, "{what}");
     }
 }
