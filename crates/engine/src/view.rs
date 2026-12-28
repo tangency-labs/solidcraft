@@ -399,7 +399,8 @@ pub fn sketch_bounds(ss: &solidcraft_doc::SolvedSketch) -> Aabb3 {
             b.add(ss.plane.to_world(p));
         }
     }
-    for w in ss.sketch.wires.iter().filter(|w| !w.fit.is_empty() || !ss.sketch.view.hide_projected) {
+    // (a tangent handle of a 3D spline shows only while its spline is selected)
+    for w in ss.sketch.wires.iter().filter(|w| w.handle_of.is_none()).filter(|w| !w.fit.is_empty() || !ss.sketch.view.hide_projected) {
         for p in &w.pts {
             b.add(*p);
         }

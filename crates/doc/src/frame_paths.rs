@@ -381,6 +381,7 @@ fn default_member_lines(ss: &SolvedSketch) -> Result<Vec<Piece>> {
 
 /// A drawn line's defining points, or one linked exact line on its retained interval.
 pub(super) fn wire_line(w: &solidcraft_sketch::Wire) -> Result<Option<PieceData>> {
+    crate::eval::no_tangent_handle(w)?;
     if w.arc.is_some() {
         return Ok(None);
     }

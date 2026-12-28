@@ -733,6 +733,9 @@ impl Sketch {
                             .ok_or_else(|| SketchError::Invalid("a 3D arc's points must differ and not be collinear".into()))?;
                         (Some(arc), arc_polyline(&arc, ARC_TOL))
                     }
+                    // The handles have not followed yet: `follow_handles` below makes the curve
+                    // again with them, and refuses one that cannot be.
+                    None if w.has_or_is_handle() => (None, w.pts.clone()),
                     None => match w.samples_of(&fit) {
                         Ok(pts) => (None, pts),
                         Err(e) if self.is_following_blend(&w.id) => {

@@ -4756,6 +4756,7 @@ impl SolveApp {
                 let state = crate::open_meshing::session_world(&self.session);
                 if let Some(ss) = state.sketch(sid) {
                     t.spline_handles = crate::viewport::selected_spline_handle_parents(&ss.sketch, &self.session.selection);
+                    t.spline_handles.extend(crate::sketch3d::shown_handle_splines(self, None, &ss.sketch));
                 }
             }
             if id == "sketch.dimension" {

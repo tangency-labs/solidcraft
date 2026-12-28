@@ -29,9 +29,21 @@ pub struct WireHandleOf {
     pub index: usize,
 }
 
-/// How far (mm, and per mm of its distance from the origin) a handle may lie from where the fit
-/// points put it and still count as one nobody has turned.
+/// How far, as a share of its own length, a handle may lie from where the fit points put it and
+/// still count as one nobody has turned.
 const NATURAL: f64 = 1e-6;
+
+/// What the rounding of coordinates adds to that, as a share of their distance from the origin.
+const ROUNDING: f64 = 1e-14;
+
+/// A drawn point by its curve's id and its number.
+pub(crate) type PointName<'a> = (&'a str, usize);
+
+/// The point `p` stands for: a tangent handle's start is the fit point `starts` has for its line
+/// ([`Sketch::handle_starts`]).
+pub(crate) fn point_name<'a>(starts: &std::collections::HashMap<&'a str, PointName<'a>>, p: &'a WirePoint) -> PointName<'a> {
+    (p.index == 0).then(|| starts.get(p.wire.as_str()).copied()).flatten().unwrap_or((p.wire.as_str(), p.index))
+}
 
 /// A spline with handles as it was before its points moved, for [`Sketch::follow_handles`].
 pub(crate) struct HandledBefore {
@@ -98,6 +110,12 @@ impl Wire {
         self.control.is_some() || !self.handles.is_empty()
     }
 
+    /// Whether [`Sketch::follow_handles`] makes this wire again: a spline with handles, or the line
+    /// of one.
+    pub(crate) fn has_or_is_handle(&self) -> bool {
+        !self.handles.is_empty() || self.handle_of.is_some()
+    }
+
     /// Whether the handles and the handle mark a saved wire has fit what else it says.
     pub(crate) fn handles_ok(&self) -> bool {
         let n = self.fit.len();
@@ -128,6 +146,11 @@ impl Sketch {
     pub(crate) fn handle_start(&self, p: &WirePoint) -> Option<WirePoint> {
         let of = self.wires.iter().find(|w| w.id == p.wire)?.handle_of.as_ref().filter(|_| p.index == 0)?;
         Some(WirePoint { wire: of.wire.clone(), index: of.index })
+    }
+
+    /// The fit point each tangent handle's line starts at, by the line's id.
+    pub(crate) fn handle_starts(&self) -> std::collections::HashMap<&str, PointName<'_>> {
+        self.wires.iter().filter_map(|w| w.handle_of.as_ref().map(|of| (w.id.as_str(), (of.wire.as_str(), of.index)))).collect()
     }
 
     /// Why the 3D curve `id` may not take tangent handles, if it may not.
@@ -193,6 +216,10 @@ impl Sketch {
     fn draw_handles(&mut self, id: &str, space: WireSpace, ends: &[Vec3]) -> Result<Vec<String>> {
         let wi = self.wire_index(id).ok_or_else(|| SketchError::Unknown(id.to_string()))?;
         let fit = self.wires.get(wi).map(|w| w.fit.clone()).unwrap_or_default();
+        // The ends first: each line's place in the sketch's budget is counted with them.
+        if let Some(w) = self.wires.get_mut(wi) {
+            w.handles = ends.to_vec();
+        }
         let mut made = Vec::with_capacity(ends.len());
         for (index, (at, end)) in fit.iter().zip(ends).enumerate() {
             let line = self.add_drawn_wire_in(&[*at, *end], space)?;
@@ -200,9 +227,6 @@ impl Sketch {
                 w.handle_of = Some(WireHandleOf { wire: id.to_string(), index });
             }
             made.push(line);
-        }
-        if let Some(w) = self.wires.get_mut(wi) {
-            w.handles = ends.to_vec();
         }
         Ok(made)
     }
@@ -261,8 +285,9 @@ impl Sketch {
             .enumerate()
             .filter(|(_, w)| !w.handles.is_empty())
             .map(|(wire, w)| {
+                let unturned = |((at, end), now): ((&Vec3, &Vec3), &Vec3)| end.dist(*now) <= NATURAL * end.dist(*at) + ROUNDING * end.len();
                 let natural = catmull_rom::tangent_handles(&w.fit)
-                    .is_some_and(|at| at.len() == w.handles.len() && at.iter().zip(&w.handles).all(|(a, b)| a.dist(*b) <= NATURAL * (1.0 + a.len())));
+                    .is_some_and(|ends| ends.len() == w.handles.len() && w.fit.iter().zip(&ends).zip(&w.handles).all(unturned));
                 HandledBefore { wire, fit: w.fit.clone(), handles: w.handles.clone(), natural }
             })
             .collect()

@@ -237,5 +237,13 @@ mod tests {
         let wire = sketch.wires.iter().find(|w| w.id == controlled).unwrap();
         let piece = crate::eval::wire_piece(wire).unwrap();
         assert!(matches!(&piece, solidcraft_kernel::PointPiece::Spans(segs) if matches!(segs[..], [PathSeg::Bezier(_)])), "{piece:?}");
+
+        // A tangent handle of a spline is no path, split line or frame member, also when it is named (#29544).
+        let handle = sketch.add_wire_handles(&spline).unwrap().swap_remove(0);
+        let wire = sketch.wires.iter().find(|w| w.id == handle).unwrap();
+        for why in [crate::eval::wire_piece(wire).map(drop), crate::eval::wire_path(wire).map(drop)] {
+            assert!(why.unwrap_err().to_string().contains("tangent handle"));
+        }
+        assert!(!crate::frame::is_straight_curve(&sketch, &handle) && crate::frame::is_straight_curve(&sketch, &line));
     }
 }

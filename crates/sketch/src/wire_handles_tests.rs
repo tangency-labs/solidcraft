@@ -149,6 +149,114 @@ fn a_reference_to_a_handles_start_is_the_splines_point() {
 }
 
 #[test]
+fn a_handles_own_end_is_kept_where_a_curve_end_is_named() {
+    // Tangent takes the line's start as an end of the line, though that point is the spline's.
+    let (mut sk, id) = drawn(&path());
+    let lines = sk.add_wire_handles(&id).unwrap();
+    for role in ["start", "end"] {
+        assert!(sk.tangent_to_plane(&format!("{}.{role}", lines[1]), PlaneOf::Origin(OriginPlane::Xy)).is_some(), "{role}");
+    }
+}
+
+#[test]
+fn a_fix_on_either_name_of_a_shared_point_fixes_it() {
+    let (mut sk, id) = drawn(&path());
+    let lines = sk.add_wire_handles(&id).unwrap();
+    let (start, own) = (WirePoint { wire: lines[2].clone(), index: 0 }, WirePoint { wire: id.clone(), index: 2 });
+    let at = sk.wire_point_at(&own).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: start.clone(), at, exprs: Default::default() }).unwrap();
+    assert!(sk.wire_point_fixed(&start) && sk.wire_point_fixed(&own));
+    assert!(!sk.wire_point_fixed(&WirePoint { wire: id.clone(), index: 1 }));
+    // A point joined to it is held too, near it and far down a chain of joined points.
+    let mut last = start;
+    for k in 0..40 {
+        let line = sk.add_drawn_wire_in(&[at, at + v(1.0 + f64::from(k), 3.0, 0.0)], WireSpace::Component).unwrap();
+        let p = WirePoint { wire: line, index: 0 };
+        sk.add_wire_constraint(WireConstraintKind::Coincident { a: last, b: p.clone() }).unwrap();
+        assert!(sk.wire_point_fixed(&p), "link {k}");
+        last = p;
+    }
+}
+
+#[test]
+fn a_point_may_go_where_its_handle_ended() {
+    let (mut sk, id) = drawn(&path());
+    let lines = sk.add_wire_handles(&id).unwrap();
+    sk.move_drawn_point(&lines[1], 1, v(20.0, 5.0, 25.0)).unwrap();
+    let to = wire(&sk, &id).handles[1];
+    let arm = to - path()[1];
+    let mut solved = sk.clone();
+    // A move, and a solve that puts the point there.
+    sk.move_drawn_point(&id, 1, to).unwrap();
+    let p = WirePoint { wire: id.clone(), index: 1 };
+    solved.add_wire_constraint(WireConstraintKind::Fix { p, at: to, exprs: Default::default() }).unwrap();
+    assert!(solved.solve_wires(None).ok);
+    for sk in [&sk, &solved] {
+        let w = wire(sk, &id);
+        assert!(w.fit[1].dist(to) < 1e-9 && w.handles[1].dist(to + arm) < 1e-9, "{:?} {:?}", w.fit, w.handles);
+        assert_eq!(wire(sk, &lines[1]).fit, vec![w.fit[1], w.handles[1]]);
+        assert!(apart(&w.pts, &handled_polyline(&w.fit, &w.handles).unwrap()) < 1e-12);
+    }
+}
+
+#[test]
+fn a_whole_spline_moves_by_one_of_its_handles() {
+    let (mut sk, id) = drawn(&path());
+    let lines = sk.add_wire_handles(&id).unwrap();
+    let before = wire(&sk, &id).clone();
+    let by = before.handles[0] - before.fit[0];
+    let moves: Vec<_> = (before.fit.iter().enumerate().map(|(k, p)| (id.clone(), k, *p + by)))
+        .chain(lines.iter().zip(&before.handles).map(|(l, p)| (l.clone(), 1, *p + by)))
+        .collect();
+    sk.move_drawn_points(&moves).unwrap();
+    let now = wire(&sk, &id);
+    for (a, b) in [(&before.fit, &now.fit), (&before.handles, &now.handles), (&before.pts, &now.pts)] {
+        let moved: Vec<Vec3> = a.iter().map(|p| *p + by).collect();
+        assert!(apart(&moved, b) < 1e-9);
+    }
+}
+
+#[test]
+fn a_small_turn_far_from_the_origin_is_kept() {
+    let far = v(1e7, 0.0, 0.0);
+    let fit: Vec<Vec3> = path().iter().map(|p| *p + far).collect();
+    let (mut sk, id) = drawn(&fit);
+    let lines = sk.add_wire_handles(&id).unwrap();
+    // Unturned there still counts as unturned.
+    let to = fit[2] + v(3.0, 0.0, 0.0);
+    sk.move_drawn_point(&id, 2, to).unwrap();
+    let (plain, plain_id) = drawn(&[fit[0], fit[1], to, fit[3]]);
+    assert!(apart(&wire(&sk, &id).pts, &wire(&plain, &plain_id).pts) < 1e-6);
+    // Turned by 2 mm, it keeps its direction and length.
+    let turned = wire(&sk, &id).handles[1] + v(0.0, 2.0, 0.0);
+    sk.move_drawn_point(&lines[1], 1, turned).unwrap();
+    sk.move_drawn_point(&id, 2, fit[2]).unwrap();
+    assert_eq!(wire(&sk, &id).handles[1], turned);
+}
+
+#[test]
+fn handles_fit_the_sketchs_budget_with_their_ends() {
+    // Three handles take 12 points for their lines and 3 for the ends the spline keeps.
+    let fit = [v(0.0, 0.0, 0.0), v(9.0, 1.0, 4.0), v(11.0, 30.0, 8.0)];
+    for (room, fits) in [(15, true), (14, false), (12, false)] {
+        let (mut sk, id) = drawn(&fit);
+        let used = wire(&sk, &id).pts.len() + 3;
+        let mut left = 1_000_000 - room - used;
+        while left > 0 {
+            let n = left.min(crate::MAX_WIRE_POINTS);
+            let mut filler = sk.wires[0].clone();
+            filler.id = format!("filler{left}");
+            (filler.fit, filler.link, filler.pts) = (Vec::new(), Some("gone".into()), vec![Vec3::ZERO; n]);
+            sk.wires.push(filler);
+            left -= n;
+        }
+        assert!(sk.validate_wires().is_ok());
+        assert_eq!(sk.add_wire_handles(&id).is_ok(), fits, "room for {room}");
+        assert!(sk.validate_wires().is_ok());
+    }
+}
+
+#[test]
 fn reset_and_delete_take_the_handles_away() {
     let (mut sk, id) = drawn(&path());
     let plain = wire(&sk, &id).clone();

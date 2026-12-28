@@ -564,7 +564,11 @@ pub(crate) fn center_arc_sweep(t: &Tool, end: Vec2) -> f64 {
 }
 
 pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
+    let stored = crate::sketch3d::store_offered_for_tool(app, proj, pos);
     crate::sketch_tools::with_clicked_tool(app, |app| click(app, proj, pos, shift));
+    if let Some(start) = stored {
+        start.fold(&mut app.session.undo);
+    }
     // Its point took the held snap: the next one starts afresh.
     crate::snap_cycle::release(app);
 }

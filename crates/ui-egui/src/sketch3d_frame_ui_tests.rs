@@ -647,6 +647,88 @@ fn a_selected_3d_spline_shows_tangent_handles_that_a_drag_turns() {
     assert_eq!(h.app.session.doc.to_json(), before, "one undo step");
 }
 
+/// #29544: a constraint tool started on a selected 3D spline still offers its tangent handles; a
+/// click on one stores them and picks that line, in one undo step.
+#[test]
+fn a_constraint_tool_takes_an_offered_3d_tangent_handle() {
+    use solidcraft_engine::Sel;
+    let (mut h, sketch) = box_and_3d_sketch("Spline3dOffered");
+    let spline = h.app.run("sketch.spline3d", json!({"points": OFF_PLANE})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.session.selection = vec![Sel::SketchCurve { id: spline.clone(), sketch: None }];
+    h.frames(2);
+    let end = {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        state.sketch(sketch).unwrap().sketch.wire_handle_preview(&spline).unwrap()[0]
+    };
+    let start = Vec3::new(OFF_PLANE[0][0], OFF_PLANE[0][1], OFF_PLANE[0][2]);
+    let on = start + (end - start) * 0.8;
+    let click = json!({"click": {"world": [on.x, on.y, on.z]}});
+    let (before, steps) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    // A tool that takes no 3D line leaves the sketch as it is.
+    h.app.start("sketch.constraint.concentric");
+    h.frames(2);
+    h.step(&click).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.app.session.selection = vec![Sel::SketchCurve { id: spline.clone(), sketch: None }];
+    h.app.start("sketch.constraint.perpendicular");
+    h.frames(2);
+    h.step(&click).unwrap();
+    h.frames(2);
+    let line = {
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        sk.wires[sk.handle_lines(&spline)[0]].id.clone()
+    };
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![line.clone()]), "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    // The box's top face is the other pick.
+    h.step(&json!({"click": {"world": [18.0, 2.0, 10.0]}})).unwrap();
+    h.frames(2);
+    let d = wire_direction(&h, sketch, &line);
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6, "square to the face: {d:?} / {:?}", h.app.status);
+}
+
+/// #29544: stored handles that do not show take no pick from the 3D Blend Curve tool, and those of
+/// another sketch none from a tool that takes 3D points.
+#[test]
+fn hidden_3d_tangent_handles_take_no_pick() {
+    let (mut h, sketch) = box_and_3d_sketch("Spline3dHidden");
+    let spline = h.app.run("sketch.spline3d", json!({"points": OFF_PLANE})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    let handles = h.app.run("sketch.spline.handles", json!({"curve": spline})).unwrap()["handles"].clone();
+    // The first handle is turned away from everything else.
+    let end = [12.0, 4.0, 15.0];
+    h.app.run("sketch.move3d", json!({"wire": handles[0], "index": 1, "to": end})).unwrap();
+    h.app.run("sketch.line3d", json!({"points": [[20, 0, 10], [20, 0, 14]]})).unwrap();
+    h.app.session.selection.clear();
+    h.frames(2);
+    let count = |h: &crate::scenario::Harness| h.app.session.doc.sketch(sketch).unwrap().wires.len();
+    let before = count(&h);
+    h.app.start("sketch.blend_curve3d");
+    h.frames(2);
+    h.step(&json!({"click": {"world": end}})).unwrap();
+    h.step(&json!({"click": {"world": [20, 0, 14]}})).unwrap();
+    assert_eq!(count(&h), before, "the hidden end was not the first of two: {:?}", h.app.status);
+    h.step(&json!({"click": {"world": OFF_PLANE[2]}})).unwrap();
+    assert_eq!(count(&h), before + 1, "the curves' own ends are: {:?}", h.app.status);
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let second = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let same = h.app.run("sketch.spline3d", json!({"points": [[-30, 0, 0], [-20, 9, 5], [-9, 0, 2]]})).unwrap()["curves"][0].clone();
+    assert_eq!(same, spline, "ids repeat from one sketch to the next");
+    h.app.preferences.select_3d_curve_points = true;
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: spline, sketch: Some(second) }];
+    h.frames(2);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let points = |at: [f64; 3]| {
+        let hits = crate::viewport::pick(&h.app, &proj, proj.to_screen(Vec3::new(at[0], at[1], at[2])).unwrap());
+        hits.iter().filter(|h| matches!(h, crate::viewport::Hit::SketchPoint3d { sketch: s, .. } if *s == sketch)).count()
+    };
+    assert_eq!(points([20.0, 0.0, 14.0]), 1, "the finished sketch's points are picked");
+    assert_eq!(points(end), 0, "but not its hidden handles");
+}
+
 #[test]
 fn undo_takes_back_the_last_point_of_a_3d_spline_before_a_curve() {
     let (mut h, sketch) = box_and_3d_sketch("Spline3dUndoPoint");

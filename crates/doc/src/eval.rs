@@ -3224,6 +3224,7 @@ fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
 /// curve, an intersection curve) as its curves. `None` for a point, and for a curve known only as
 /// points (projected onto a face, an iso curve).
 pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel::PathSeg>>> {
+    no_tangent_handle(w)?;
     Ok(Some(match w {
         solidcraft_sketch::Wire { arc: Some(arc), .. } => {
             vec![kernel::PathSeg::Arc { a: arc.start, center: arc.center, axis: arc.normal, angle: solidcraft_sketch::arc_sweep(arc) }]
@@ -28390,8 +28391,20 @@ fn sweep_readers(doc: &Document, profile: u64, path: &[crate::PathEntry], path_s
     owners
 }
 
+/// Refuse a tangent handle of a 3D spline by name: it is reference geometry, no feature's curve.
+pub(crate) fn no_tangent_handle(w: &solidcraft_sketch::Wire) -> Result<()> {
+    match &w.handle_of {
+        Some(of) => Err(DocError::Invalid(format!(
+            "`{}` is a tangent handle of the 3D spline `{}`, not a curve to build with: pick the spline",
+            w.id, of.wire
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// One 3D sketch curve as a path's piece, as drawn (see [`path_points`]).
 pub(crate) fn wire_piece(wire: &solidcraft_sketch::Wire) -> Result<kernel::PointPiece> {
+    no_tangent_handle(wire)?;
     use solidcraft_kernel::api::record::brep::{Curve, Frame};
     Ok(match wire {
         // A drawn 3D arc is its circle, from its start counter-clockwise about its normal (its

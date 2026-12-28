@@ -8378,7 +8378,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let shown = snapping.then(|| crate::dialogs::SnapPoints::of(&ss.sketch));
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
         if dialog_accepts_3d_curve_points(app) && !ss.sketch.view.hide_points {
-            let handled = crate::sketch3d::shown_handle_splines(app, active_tool, &ss.sketch);
+            let own = Some(sid) == app.session.active_sketch;
+            let handled = if own { crate::sketch3d::shown_handle_splines(app, active_tool, &ss.sketch) } else { Default::default() };
             for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none() && crate::sketch3d::handle_shown(&handled, w)) {
                 if wire_nodes
                     || (Some(sid) == app.session.active_sketch && active_tool.is_none_or(|t| crate::tools::takes_drawn_3d_point(t.cmd)))
