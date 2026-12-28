@@ -78,7 +78,8 @@ use solidcore::blend::fillet_executive::p3::{
 };
 pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
-    not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    not_noting_narrow_rims, note_narrow_rim_chamfer, runs_on_across_seams, FilletObject,
+    FilletSession, BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -5926,7 +5927,8 @@ fn blend_routes(
                 options,
                 split,
             };
-            if let Some(made) = to_tangent_end(|| {
+            let widest = each.iter().copied().reduce(f64::max);
+            if let Some(made) = to_tangent_end(widest, || {
                 tangent_end::chamfer_to_tangent_end(
                     body,
                     order,
@@ -14136,7 +14138,7 @@ fn cut_where_refused(
             if !mitred || crowded || breaks_through {
                 return Err(refused);
             }
-            let made = to_tangent_end(|| {
+            let made = to_tangent_end(None, || {
                 let ask = tangent_end::Ask::Equal(each);
                 let none = |_: &Body, _: Option<&crate::Order>, _: &[bool]| Ok(None);
                 tangent_end::chamfer_to_tangent_end(
@@ -14327,21 +14329,34 @@ fn these_first(
 }
 
 /// `chamfer` ([`tangent_end::chamfer_to_tangent_end`]), a failure of it as `None`: the chamfer is
-/// then the executives', as before. The session's note and code are left as they were.
+/// then the executives', as before, and it has no width where the faces run smoothly into each
+/// other. A size they build is not refused for that; where it was `asked`, the chamfer is noted as
+/// that narrow instead ([`take_narrow_rim_chamfer`]). The session's note and code are left as they
+/// were.
 ///
 /// # Errors
 /// A cancellation, a spent budget, or a change of the body meanwhile.
-fn to_tangent_end<T>(chamfer: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
+fn to_tangent_end<T>(
+    asked: Option<f64>,
+    chamfer: impl FnOnce() -> Result<Option<T>>,
+) -> Result<Option<T>> {
     let (note, code) = (crate::session::note(), crate::session::code_now());
-    match crate::attempts::run_opt("ops.blend.chamfer_to_tangent_end", chamfer) {
-        Ok(Some(made)) => Ok(Some(made)),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Ok(None) | Err(_) => {
-            crate::session::note_back(note);
-            crate::session::code_back(code);
-            Ok(None)
+    let made = crate::attempts::run_opt("ops.blend.chamfer_to_tangent_end", chamfer);
+    match made {
+        Ok(Some(made)) => return Ok(Some(made)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e);
+        }
+        Ok(None) => {}
+        Err(_) => {
+            if let Some(asked) = asked {
+                note_narrow_rim_chamfer(0.0, asked);
+            }
         }
     }
+    crate::session::note_back(note);
+    crate::session::code_back(code);
+    Ok(None)
 }
 
 /// The kernel's size of a chamfer of `distance` along its first face and `second`.
@@ -14426,7 +14441,7 @@ fn chamfer_sides_once(
     // (not upstream, solidcraft#41179) two distances along edges whose faces run smoothly into
     // each other at an end, as the equal chamfers there ([`tangent_end`])
     if let (InTurn::No, ChamferSecond::Distance(other)) = (in_turn, second) {
-        let made = to_tangent_end(|| {
+        let made = to_tangent_end(Some(distance.max(other)), || {
             tangent_end::chamfer_to_tangent_end(
                 body,
                 order,

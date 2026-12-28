@@ -66,6 +66,7 @@ use crate::{Result, SolidError};
 mod cone_residual;
 pub(crate) mod polynomial_pieces;
 mod screw_cylinder_section;
+pub mod setback;
 
 /// A direction's knot samples (parameter, spacing, span index) and its slack.
 /// A direction's pieces of a box, its overshoot, and the part past a knot line taken as an

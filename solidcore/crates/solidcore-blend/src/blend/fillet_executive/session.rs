@@ -168,7 +168,8 @@ pub(super) fn features_kept_in_fills() -> bool {
 /// along a face anywhere round the rim, taken at an enclosed upper bound of the wedge between
 /// the faces, so no station of an edge so enclosed is narrower; on an edge that cannot be
 /// enclosed it is the least at points along it. It reads the faces as flat across the edge, so
-/// it is approximate where a face bends there.
+/// it is approximate where a face bends there. So also a chamfer an application noted
+/// ([`note_narrow_rim_chamfer`]).
 #[must_use]
 pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
     NARROW_RIM_CHAMFER.with(std::cell::Cell::take)
@@ -203,7 +204,7 @@ pub fn not_noting_narrow_rims<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Note a chamfer `width` wide where `asked` was asked, keeping the narrowest against its size.
-fn note_narrow_rim_chamfer(width: f64, asked: f64) {
+pub fn note_narrow_rim_chamfer(width: f64, asked: f64) {
     NARROW_RIM_CHAMFER.with(|c| {
         if c.get().is_none_or(|[w, a]| width * a < w * asked) {
             c.set(Some([width, asked]));

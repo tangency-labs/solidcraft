@@ -18,19 +18,26 @@
 //! Deviations: none. No recursion.
 
 use crate::blend::chamfer_side::outward;
+use crate::blend::fillet_section::setback_station::{setback_foot, EdgeJet};
 use crate::blend::foot_blend::bead_end::read_edge_use;
+use crate::curve::curve::Curve;
 use crate::error::blend::trace::defect;
 use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+use crate::query::curve_surface_gap::setback::{keeps_setback, Part};
 use crate::query::face::p1::point_on_face;
 use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "blend::tangent_end";
@@ -49,6 +56,10 @@ const ALONG: f64 = 0.05;
 /// The most spans of a tool's sections.
 const MOST_SPANS: usize = 512;
 
+/// How far a contact line may be off its distance, in the body's tolerance or its edge's own: the
+/// edge lies that close to each of its two faces, and the tool's skin a tenth of it off the feet.
+const PLACED: f64 = 2.0;
+
 /// The tool that takes the chamfer of one edge.
 #[derive(Clone, Debug)]
 pub struct EdgeTool {
@@ -62,6 +73,63 @@ pub struct EdgeTool {
     /// Where a flat face stands across an end of the edge, the part going on behind it (a loft on
     /// a plate): a box behind that face past the whole tool, to take off the tool.
     pub stops: Vec<Stop>,
+    /// The edge, as it was.
+    edge: (Curve, Extent1d),
+    /// The two faces' surfaces, continued past their sides, and the distance along each.
+    supports: [(Surface, f64); 2],
+}
+
+impl EdgeTool {
+    /// Whether the chamfer face `f` of `b`, made by this tool, is proved to have the distance asked
+    /// along both faces of its edge: its contact lines (its edges that lie on one of the two
+    /// surfaces and not on the other) each keep that distance from the edge at every point
+    /// ([`keeps_setback`]), to within how closely `b` places them, and there is one on each.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the edges, dropping points on the surfaces and in the proof; a
+    /// cancellation.
+    pub fn keeps_its_size(&self, k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+        let (leader, along) = &self.edge;
+        let mut found = [false; 2];
+        for e in face_p4::edges(b, f, None, false, None)? {
+            let record = b.edge(e)?;
+            let Some(curve) = record.curve.as_ref() else {
+                return Ok(false);
+            };
+            let near = b.tolerance().max(record.tolerance);
+            let mut on = [true; 2];
+            for part in [0.25, 0.5, 0.75] {
+                let p = curve.evaluate_point(k, record.interval.evaluate(part))?;
+                for (on, (surface, _)) in on.iter_mut().zip(&self.supports) {
+                    let all = surface.natural_uv_domain_with_nurb(k)?;
+                    let d =
+                        surface.drop_point::<NoObject>(k, p, &all, &DropPointOptions::default())?;
+                    *on = *on && d.success && d.gap <= near;
+                }
+            }
+            if on == [true; 2] {
+                continue;
+            }
+            for ((found, on), (_, distance)) in found.iter_mut().zip(on).zip(&self.supports) {
+                if !on {
+                    continue;
+                }
+                let line = Part {
+                    curve,
+                    range: [record.interval.min(), record.interval.max()],
+                };
+                let edge = Part {
+                    curve: leader,
+                    range: [along.min(), along.max()],
+                };
+                if !keeps_setback(k, line, edge, *distance, PLACED * near)? {
+                    return Ok(false);
+                }
+                *found = true;
+            }
+        }
+        Ok(found == [true; 2])
+    }
 }
 
 /// A box with a corner at the origin and its sides along the axes, and where it goes.
@@ -126,7 +194,7 @@ type Station = (f64, Point3, [Foot; 2]);
 /// The edge's curve, carried on past its ends by its derivatives there.
 struct Leader {
     ends: [(f64, [Vec3; 4]); 2],
-    curve: crate::curve::curve::Curve,
+    curve: Curve,
 }
 
 impl Leader {
@@ -213,33 +281,20 @@ impl Support {
         let Some(by) = step(du, dv, into * self.distance) else {
             return Ok(None);
         };
-        let mut uv = Point2::new(root.x + by.x, root.y + by.y);
-        for _ in 0..30 {
-            let Some((p, du, dv, _)) = frame(k, &self.surface, uv)? else {
-                return Ok(None);
-            };
-            // square to the edge, and the distance from it
-            let from = p - e;
-            let off = from.dot(t);
-            let far = 0.5 * (from.dot(from) / self.distance - self.distance);
-            let g = from * (1.0 / self.distance);
-            let (a, b, c, d) = (du.dot(t), dv.dot(t), du.dot(g), dv.dot(g));
-            let det = a * d - b * c;
-            if det == 0.0 || !det.is_finite() {
-                return Ok(None);
-            }
-            let (x, y) = ((b * far - d * off) / det, (c * off - a * far) / det);
-            uv = Point2::new(uv.x + x, uv.y + y);
-            if (du * x + dv * y).length() <= 1e-10 * self.distance {
-                let at = self.surface.evaluate_point(k, uv)?;
-                return Ok(((at - e).dot(into) > 0.0).then_some(Foot {
-                    at,
-                    root,
-                    out: n * self.out,
-                }));
-            }
-        }
-        Ok(None)
+        let start = Point2::new(root.x + by.x, root.y + by.y);
+        let edge = EdgeJet {
+            point: e,
+            d1: t,
+            d2: Vec3::ZERO,
+        };
+        let foot = setback_foot(k, &self.surface, &edge, self.distance, start)?;
+        Ok(foot
+            .filter(|foot| (foot.point - e).dot(into) > 0.0)
+            .map(|foot| Foot {
+                at: foot.point,
+                root,
+                out: n * self.out,
+            }))
     }
 }
 
@@ -254,7 +309,7 @@ pub fn runs_smooth(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
     if faces.len() != 2 || start == end {
         return Ok(false);
     }
-    let mut uses = Vec::with_capacity(2);
+    let mut uses = Vec::new();
     for face in faces {
         for &used in &b.edge(e)?.edgeuses {
             if eu1::face(b, used)? == Some(face) {
@@ -397,8 +452,11 @@ pub fn plan(
     let leader = Leader { ends, curve };
     let widest = distances.iter().copied().fold(0.0, f64::max);
 
-    // the distances in the order of the edge uses' faces
+    // the distances in the order of the edge uses' faces; a first face that is neither has none
     let face0 = eu1::face(b, u0)?;
+    if first.is_some() && first != face0 && first != eu1::face(b, u1)? {
+        return Ok(None);
+    }
     let [d0, d1] = distances;
     let distances = if first.is_some() && first != face0 {
         [d1, d0]
@@ -417,7 +475,7 @@ pub fn plan(
         let Some(out) = unit(along * sign) else {
             return Ok(None);
         };
-        let mut behind = Vec::with_capacity(2);
+        let mut behind = Vec::new();
         for (used, distance) in [u0, u1].into_iter().zip(distances) {
             let Some(on) = end_on(k, b, used, t, out, distance)? else {
                 return Ok(None);
@@ -451,8 +509,8 @@ pub fn plan(
         }
     }
 
-    let mut supports = Vec::with_capacity(2);
-    let mut near = Vec::with_capacity(2);
+    let mut supports = Vec::new();
+    let mut near = Vec::new();
     for ((used, distance), (at, normal_out)) in [u0, u1]
         .into_iter()
         .zip(distances)
@@ -482,6 +540,7 @@ pub fn plan(
         });
         near.push(at.uv);
     }
+    let edge = (leader.curve.clone(), interval);
     let ([s0, s1], &[near0, near1]) = (supports.as_slice(), near.as_slice()) else {
         return Err(defect(OP, "an edge between two faces has two supports"));
     };
@@ -604,5 +663,7 @@ pub fn plan(
         sections,
         on_chamfer,
         stops,
+        edge,
+        supports: [s0, s1].map(|s| (s.surface.clone(), s.distance)),
     }))
 }

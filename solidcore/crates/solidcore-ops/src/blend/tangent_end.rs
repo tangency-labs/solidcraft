@@ -90,13 +90,12 @@ pub(super) enum Ask<'a> {
 /// (`all`: every one) cut by the tools through their lines ([`plan`]), after `others` has chamfered the rest. `others` is given a copy of `body`, its order
 /// and which edges those are, and gives the chamfered copy and the faces it made; it is not called
 /// where there are none. The faces made are returned by index in `body`'s native face list.
-/// `None`, `body` untouched, where that is not the chamfer asked for: no edge has a plan; a tool
-/// meets the part anywhere but on the chamfer's own face; the part comes apart, or a hollow in it
-/// opens; `others` gives nothing.
+/// `None` where no edge is such a one.
 ///
 /// # Errors
-/// The kernel's errors from the reads, the skins and the cuts; those of `others`; the contract's
-/// refusals; [`Error::ChangedMeanwhile`] where another call changed `body` while the chamfer was
+/// `body` is untouched: [`Error::Unsupported`] where the cuts are not the chamfer asked for
+/// ([`laid_out`]); the kernel's errors from the reads, the skins and the cuts; those of `others`;
+/// the contract's refusals; [`Error::ChangedMeanwhile`] where another call changed `body` while the chamfer was
 /// built.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn chamfer_to_tangent_end(
@@ -125,7 +124,7 @@ pub(super) fn chamfer_to_tangent_end(
             }
         }
         // one that ends on such an edge goes with it, so both are measured the same way
-        let mut cut = Vec::with_capacity(edges.len());
+        let mut cut = Vec::new();
         for e in picked {
             let (start, end) = match e {
                 Some(e) => edge::start_end_vertices(b, e)?,
@@ -138,6 +137,31 @@ pub(super) fn chamfer_to_tangent_end(
     if !cut.contains(&true) {
         return Ok(None);
     }
+    let laid_out = laid_out(body, order, edges, ask, &cut, contract, judge, others)?;
+    laid_out.map(Some).ok_or(Error::Unsupported(
+        "the chamfer of an edge whose faces run smoothly into each other could not be laid out",
+    ))
+}
+
+/// [`chamfer_to_tangent_end`] with the edges to cut through their lines marked in `cut`. `None`,
+/// `body` untouched, where that is not the chamfer asked for: no edge has a plan; a tool meets the
+/// part anywhere but on the chamfer's own face; a chamfer is not proved to have its size all along
+/// its edge ([`EdgeTool::keeps_its_size`]); the part comes apart, or a hollow in it opens; `others`
+/// gives nothing.
+///
+/// # Errors
+/// Those of [`chamfer_to_tangent_end`] but the first.
+#[allow(clippy::too_many_arguments)]
+fn laid_out(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    ask: Ask<'_>,
+    cut: &[bool],
+    contract: Contract,
+    judge: Option<FinishJudge>,
+    others: impl FnOnce(&Body, Option<&crate::Order>, &[bool]) -> Result<Option<(Body, Vec<usize>)>>,
+) -> Result<Option<Vec<usize>>> {
     let (snapshot, copied_order, seen) = if let Some(o) = order {
         let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
         (copy, Some(mapped), seen)
@@ -149,7 +173,7 @@ pub(super) fn chamfer_to_tangent_end(
         let edge_order = copied_order
             .as_ref()
             .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let mut picked = Vec::with_capacity(edges.len());
+        let mut picked = Vec::new();
         for &i in edges {
             match edge_order.get(i) {
                 Some(&e) if b.edge_list().contains(&e) && !picked.contains(&e) => picked.push(e),
@@ -164,8 +188,8 @@ pub(super) fn chamfer_to_tangent_end(
                 None => return Ok(Ok(None)),
             },
         };
-        let mut tools = Vec::with_capacity(picked.len());
-        for (i, (&e, &cut)) in picked.iter().zip(&cut).enumerate() {
+        let mut tools = Vec::new();
+        for (i, (&e, &cut)) in picked.iter().zip(cut).enumerate() {
             let distances = match ask {
                 Ask::Equal(each) => each.get(i).map(|&d| [d, d]),
                 Ask::Sides(_, distances) => Some(distances),
@@ -231,7 +255,8 @@ pub(super) fn chamfer_to_tangent_end(
                 for p in planned.on_chamfer {
                     on = on && point_on_face(k, b, f, p, tolerance)?.is_some();
                 }
-                held |= on;
+                // (and the chamfer has its size all along the edge, not only there)
+                held |= on && planned.keeps_its_size(k, b, f)?;
             }
             if !held {
                 return Ok(Ok(None));
