@@ -127,7 +127,8 @@ const PER_BLEND: &str = "the Join has no solver or geometry for a blend, though 
 impl FilletCorner {
     /// Whether all side seams of a tangent Join lie in both square end-cap planes.
     /// Such a seam can bound either round independently. Otherwise the contact-line
-    /// transition can move past the cap on inclined supports, requiring a shared pass.
+    /// transition can move past the cap on inclined supports. If the original split
+    /// refuses, a shared pass can avoid that cap; it need not build every such join.
     /// The extrema of each seam's exact curve, projected onto each cap normal, bound
     /// its whole interval; the corner's existing positional tolerance is unchanged.
     ///

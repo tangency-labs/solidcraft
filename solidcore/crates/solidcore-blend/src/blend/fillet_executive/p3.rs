@@ -771,6 +771,9 @@ pub struct FilletExecutive<O> {
     /// [`crate::blend::fillet_corner::p3::FilletCorner::mitre`] is set), two by two, in
     /// corner order.
     pub mitred_edges: Vec<O>,
+    /// Fitting tangent joins for a retry after the original overflow split refuses.
+    /// These pairs never constrain the first attempt.
+    pub tangent_join_edges: Vec<[O; 2]>,
     /// Edges whose ends must stay in the same overflow pass. One section runs
     /// past the other's corner and would change its end boundary if built first.
     pub overflow_end_pairs: Vec<[O; 2]>,
@@ -3082,10 +3085,13 @@ pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
         );
         Ok(false)
     }
-    /// Edges that the overflow-first pass must keep together: mitres, tight joins,
-    /// and inseparable tangent joins whose two rail sheets fit. Splitting a tangent
-    /// join inserts a cap through the original vertex, which need not contain the
-    /// contact-line transition on inclined supports. `fitting` holds the target edges whose rails
+    /// Edges that an overflow-first pass can keep together: mitres, tight joins,
+    /// and tangent joins whose two rail sheets fit. With `fitting` empty only
+    /// mandatory mitres and tight bridges are returned, for the first attempt.
+    /// The fitting tangent joins are additional pairs for a refused split's retry.
+    /// Splitting a tangent join inserts a cap through the original vertex, which
+    /// need not contain the contact-line transition on inclined supports.
+    /// `fitting` holds the target edges whose rails
     /// fit in the joint classification; an unfit neighbour retains its own overflow
     /// construction instead of being forced into the first pass. A join whose side
     /// seams lie in both square cap planes can retain the split/consume construction.
@@ -3812,18 +3818,28 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             self.overflow_edges = overflowing;
             self.overflow_end_pairs = overflow_end_pairs;
-            // Keep shared joins in one pass. A tangent join's contact lines can meet
-            // away from the original vertex: separating its rounds would insert an
-            // artificial smooth-end cap before the neighbouring round is built.
+            // Preserve the original split first: only mitres and tight bridges
+            // are mandatory. Additional tangent pairs are for a retry, never a
+            // reason to refuse the first split or to change a result it builds.
             self.mitred_edges.clear();
+            self.tangent_join_edges.clear();
             let mut index = 0;
             while let Some(corner) = self.corners.get(index).copied() {
                 index += 1;
                 if let Some((first, second)) =
-                    access.geometry_coupled_corner_edges(k, corner, &fitting)?
+                    access.geometry_coupled_corner_edges(k, corner, &[])?
                 {
                     self.mitred_edges.push(first);
                     self.mitred_edges.push(second);
+                } else {
+                    match access.geometry_coupled_corner_edges(k, corner, &fitting) {
+                        Ok(Some((first, second))) => {
+                            self.tangent_join_edges.push([first, second]);
+                        }
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        // An optional seam query must not prevent the original split.
+                        Ok(None) | Err(_) => {}
+                    }
                 }
             }
             // The generic NoteError overload changes exactly these two members.

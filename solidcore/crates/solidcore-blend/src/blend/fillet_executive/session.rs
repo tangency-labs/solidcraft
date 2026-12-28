@@ -8529,13 +8529,13 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let Some(corner) = self.corners.get(id.0 as usize) else {
             return Ok(None);
         };
-        // Mitres and tight bridges already require a shared construction. Tangent
-        // joins require it too when both sheets fit and their side seams leave a
-        // square cap plane. Square seams retain the split/consume construction:
-        // fitting untrimmed rails alone do not prove that an arc's round survives.
+        // Mitres and tight bridges require a shared construction in both tries.
+        // With no fitting edges, report only those mandatory pairs. Fitting
+        // tangent joins with tilted side seams are additional retry candidates:
+        // their untrimmed rails do not prove the joined construction will build.
         let coupled = corner.tight_corner.is_some()
             || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
-        if !coupled && !corner.is_tangent_corner() {
+        if !coupled && (fitting.is_empty() || !corner.is_tangent_corner()) {
             return Ok(None);
         }
         let (first, second) = corner.filleted_edgeuses()?;

@@ -1,1 +1,1 @@
-blend: Keep fitting tangent joins together when their side seams leave a square cap plane; separating them could refuse a drafted notch rim, while square seams must retain the existing split/consume construction.
+blend: Preserve the original overflow split and every result it builds; only after refusal retry with fitting tangent joins whose side seams leave a square cap plane kept together, allowing previously refused drafted notch rims to build. If both tries refuse, keep the original refusal.

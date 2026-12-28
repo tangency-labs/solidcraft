@@ -85,10 +85,9 @@ impl FilletSession<'_> {
     /// `do_fillet` stopped with
     /// [`crate::blend::fillet_geom::p1::FilletErrorType::OverflowFirst`], the target edges
     /// of coupled blends, two by two in corner order; empty otherwise (preparing the
-    /// edges clears them). Besides mitres and tight bridges, this includes tangent
-    /// joins whose rail sheets both fit and whose side seams leave a square cap plane:
-    /// splitting them can insert a cap across the contact-line transition. Square-seam
-    /// joins retain the split/consume construction. Mitres at such corners come from
+    /// edges clears them). Only mitres and tight bridges constrain the first try.
+    /// Tangent joins are reported separately by [`Self::tangent_join_edges`], for
+    /// a retry only if the original split refuses. Mitres at such corners come from
     /// the mixed-convexity mitre (WR-642) or a corner set to bevel.
     #[must_use]
     pub fn mitred_edges(&self) -> Vec<EdgeId> {
@@ -97,6 +96,26 @@ impl FilletSession<'_> {
             .iter()
             .filter_map(|edge| match edge {
                 FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge)) => Some(*edge),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Additional pairs for a refused overflow split's retry, in corner
+    /// order. Both rail sheets fit and the side seams leave a square cap plane.
+    /// A successful first split is kept without trying these pairs. The retry must
+    /// retain [`Self::mitred_edges`] and [`Self::overflow_end_pairs`] too, start
+    /// from the untouched input, and keep the first refusal if neither try builds.
+    #[must_use]
+    pub fn tangent_join_edges(&self) -> Vec<[EdgeId; 2]> {
+        self.executive
+            .tangent_join_edges
+            .iter()
+            .filter_map(|&pair| match pair {
+                [
+                    FilletObject::Topology(FilletBody::Target, EntityRef::Edge(a)),
+                    FilletObject::Topology(FilletBody::Target, EntityRef::Edge(b)),
+                ] => Some([a, b]),
                 _ => None,
             })
             .collect()
