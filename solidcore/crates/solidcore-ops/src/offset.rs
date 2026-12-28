@@ -1144,7 +1144,8 @@ pub fn offset_faces_with(
         if let Some(event) = event {
             match offset_flat_past_neighbours(k, b, &picked, distance, only != 2) {
                 Ok(Some(FlatPast::Moved)) => {}
-                // a wall the body does not show there: the layer is not begun
+                // a wall the faces do not show there: only the layer, a solid of its own, has been
+                // cut so far, the body is as it was
                 Ok(Some(FlatPast::HidesAWall)) if only == 0 => past = false,
                 Ok(answer) => {
                     let face = faces.first().copied();
