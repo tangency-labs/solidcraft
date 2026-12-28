@@ -2363,6 +2363,9 @@ impl SolveApp {
         // The steps go to one drawing or the model: the view that takes the first takes them all.
         workspace::command_receiver(self, first, params)?;
         let commands: Vec<(String, Value)> = steps.iter().map(|(id, params)| ((*id).to_string(), params.clone())).collect();
+        if weld_wait::come_too_early(self, &commands) {
+            return Err(weld_wait::too_early(self, first));
+        }
         let mut prepared = self.session.scratch().compute_commands(&commands, None).map_err(|e| e.to_string())?;
         prepared.coalesce_undo(solidcraft_engine::find_command(first).map_or(*first, |spec| spec.label));
         let mut replies = Vec::with_capacity(steps.len());
@@ -3310,6 +3313,9 @@ impl SolveApp {
                 let msg = friendly_error(id, e);
                 self.session.echo(msg.clone());
                 self.set_status(msg, true);
+                if solidcraft_engine::private_data::command(id) {
+                    self.notice_frame.reason = Some(i18n::tr_diagnostic(&whole_error(id, e)));
+                }
             }
         }
         if self.session.active_sketch.is_none() && self.ui.tab == "SKETCH" {
@@ -5296,6 +5302,7 @@ impl SolveApp {
     /// the text with [`i18n::tr_diagnostic`] before building it.
     pub(crate) fn set_localized_status(&mut self, text: String, error: bool) {
         self.notice_frame.status_revision = self.notice_frame.status_revision.wrapping_add(1);
+        self.notice_frame.reason = None;
         self.messages.push(&text, error, now_ms());
         self.status = Some((text, self.status_now_ms(), error));
         // Stickiness is matched by time; a frame clock gives two messages one time, so a new
@@ -7539,7 +7546,14 @@ pub fn display_user_path(path: &str) -> &str {
 
 /// An engine error with the command's label instead of its id: "Shell: offset must be …".
 /// The command label and catalogued engine messages follow the interface language.
+/// Of a command about people without the reason: a report holds the messages, and an agent reads the
+/// status. The user is told it on screen alone (`notice_host`).
 pub fn friendly_error(id: &str, e: &str) -> String {
+    whole_error(id, issue_report::ticket::reason(id, e))
+}
+
+/// [`friendly_error`] with the reason, whatever the command is about.
+fn whole_error(id: &str, e: &str) -> String {
     let label = solidcraft_ui_text::tr_command(id, command_label(id));
     let msg = e.replace(&format!("invalid parameters for `{id}`: "), "").replace(&format!("{id}: "), "").replace(&format!("`{id}`"), label);
     let msg = i18n::tr_engine_error(&msg);

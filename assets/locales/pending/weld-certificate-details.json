@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.weld.library.test.confirm": "The standard asks for the certificate to be confirmed every 6 months (9.2).",
+    "ui.weld.library.test.layer": "Layers",
+    "ui.weld.library.test.layer.multi": "Multi-layer",
+    "ui.weld.library.test.layer.single": "Single layer",
+    "ui.weld.library.test.layer.told": "Layers covered: {layers} (Table 12).",
+    "ui.weld.library.test.type": "Covering or core of the filler",
+    "ui.weld.library.test.type.told": "Coverings or cores covered: {types} ({table}). For a root run without backing only the one tested counts."
+  },
+  "de": {
+    "ui.weld.library.test.confirm": "Die Norm verlangt, die Bescheinigung alle 6 Monate zu bestätigen (9.2).",
+    "ui.weld.library.test.layer": "Lagen",
+    "ui.weld.library.test.layer.multi": "Mehrlagig",
+    "ui.weld.library.test.layer.single": "Einlagig",
+    "ui.weld.library.test.layer.told": "Erfasste Lagen: {layers} (Tabelle 12).",
+    "ui.weld.library.test.type": "Umhüllung oder Füllung des Zusatzes",
+    "ui.weld.library.test.type.told": "Erfasste Umhüllungen oder Füllungen: {types} ({table}). Für eine Wurzellage ohne Schweißbadsicherung zählt nur die geprüfte."
+  },
+  "ko": {
+    "ui.weld.library.test.confirm": "표준은 인증서를 6개월마다 확인하도록 요구합니다(9.2).",
+    "ui.weld.library.test.layer": "층수",
+    "ui.weld.library.test.layer.multi": "다층",
+    "ui.weld.library.test.layer.single": "단층",
+    "ui.weld.library.test.layer.told": "포함되는 층: {layers}(표 12).",
+    "ui.weld.library.test.type": "용가재의 피복 또는 심선 충전물",
+    "ui.weld.library.test.type.told": "포함되는 피복 또는 충전물: {types}({table}). 받침 없는 루트 패스에는 시험한 것만 해당합니다."
+  },
+  "ar": {
+    "ui.weld.library.test.confirm": "يطلب المعيار تأكيد الشهادة كل 6 أشهر (9.2).",
+    "ui.weld.library.test.layer": "الطبقات",
+    "ui.weld.library.test.layer.multi": "عدة طبقات",
+    "ui.weld.library.test.layer.single": "طبقة واحدة",
+    "ui.weld.library.test.layer.told": "الطبقات المشمولة: {layers} (الجدول 12).",
+    "ui.weld.library.test.type": "تغليف معدن الحشو أو لبّه",
+    "ui.weld.library.test.type.told": "أنواع التغليف أو اللبّ المشمولة: {types} ({table}). في تمريرة الجذر دون سند يُحتسب النوع المختبَر وحده."
+  },
+  "he": {
+    "ui.weld.library.test.confirm": "התקן דורש לאשר את התעודה כל 6 חודשים (9.2).",
+    "ui.weld.library.test.layer": "שכבות",
+    "ui.weld.library.test.layer.multi": "כמה שכבות",
+    "ui.weld.library.test.layer.single": "שכבה אחת",
+    "ui.weld.library.test.layer.told": "שכבות מכוסות: {layers} (טבלה 12).",
+    "ui.weld.library.test.type": "ציפוי או ליבה של חומר המילוי",
+    "ui.weld.library.test.type.told": "ציפויים או ליבות מכוסים: {types} ({table}). במעבר שורש ללא גיבוי נחשב רק זה שנבדק."
+  },
+  "ja": {
+    "ui.weld.library.test.confirm": "規格は証明書を6か月ごとに確認することを求めています（9.2）。",
+    "ui.weld.library.test.layer": "層",
+    "ui.weld.library.test.layer.multi": "多層",
+    "ui.weld.library.test.layer.single": "単層",
+    "ui.weld.library.test.layer.told": "対象の層: {layers}（表12）。",
+    "ui.weld.library.test.type": "溶加材の被覆またはフラックス",
+    "ui.weld.library.test.type.told": "対象の被覆またはフラックス: {types}（{table}）。裏当てなしの初層には試験したものだけが有効です。"
+  },
+  "vi": {
+    "ui.weld.library.test.confirm": "Tiêu chuẩn yêu cầu xác nhận chứng chỉ 6 tháng một lần (9.2).",
+    "ui.weld.library.test.layer": "Số lớp",
+    "ui.weld.library.test.layer.multi": "Nhiều lớp",
+    "ui.weld.library.test.layer.single": "Một lớp",
+    "ui.weld.library.test.layer.told": "Số lớp được bao gồm: {layers} (Bảng 12).",
+    "ui.weld.library.test.type": "Vỏ bọc hoặc lõi của vật liệu hàn",
+    "ui.weld.library.test.type.told": "Vỏ bọc hoặc lõi được bao gồm: {types} ({table}). Với lớp lót không có lót đáy, chỉ loại đã thử được tính."
+  },
+  "zh": {
+    "ui.weld.library.test.confirm": "标准要求每 6 个月确认一次证书（9.2）。",
+    "ui.weld.library.test.layer": "层数",
+    "ui.weld.library.test.layer.multi": "多层",
+    "ui.weld.library.test.layer.single": "单层",
+    "ui.weld.library.test.layer.told": "覆盖的层数：{layers}（表 12）。",
+    "ui.weld.library.test.type": "填充材料的药皮或药芯",
+    "ui.weld.library.test.type.told": "覆盖的药皮或药芯：{types}（{table}）。无衬垫的根部焊道只认所考的那一种。"
+  }
+}

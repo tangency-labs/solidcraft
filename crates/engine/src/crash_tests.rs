@@ -287,6 +287,19 @@ fn child() {
             assert!(list(&STATE.get().unwrap().dir).is_empty(), "the worker's panic waits for the command to end");
             command_done(true, false, &before, &s.doc, ("test.guarded_worker", &params, s.ids.seed()), Err("the item failed".into()));
         }
+        // The same in a command about people, whose panic quotes what it was given.
+        "about_people" => {
+            let before = s.doc.clone();
+            let (id, params) = ("weld.library.certificate.set", json!({"certificate": {"name": "Example Welder"}}));
+            command_begin(&s, id, &params);
+            let scope = Scope::enter();
+            let r = solidcraft_kernel::map_with_local_pools(&[0], 1, |_| -> solidcraft_kernel::Result<()> {
+                std::panic::panic_any(String::from("no room for Example Welder"))
+            });
+            drop(scope);
+            assert!(matches!(r.as_slice(), [Err(solidcraft_kernel::KernelError::Internal(_))]), "{r:?}");
+            command_done(true, false, &before, &s.doc, (id, &params, s.ids.seed()), Err("no room for Example Welder".into()));
+        }
         // `thread_dies`: the panic ends the app, as one on the window's thread does.
         "thread" | "thread_dies" => {
             let r = std::thread::Builder::new()
@@ -557,6 +570,19 @@ fn a_guarded_panic_on_a_pool_worker_is_reported_when_the_command_ends() {
     assert_eq!(design.features.len(), 1);
     let replay: Value = serde_json::from_slice(&fs::read(v["replay_path"].as_str().unwrap()).unwrap()).unwrap();
     assert_eq!(replay["commands"], json!([{"command": "test.guarded_worker", "params": {"case": "guarded_worker"}}]));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A panic's own words may quote what a command about people was given: the report has the command and
+/// where it panicked, not the words (#24180 W72).
+#[test]
+fn a_panic_in_a_command_about_people_is_reported_without_its_words() {
+    let d = fresh_dir("about-people");
+    assert!(run_child(&d, "about_people").1, "the worker panic was caught");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.command.as_deref(), Some("weld.library.certificate.set"));
+    assert_eq!(v["message"], crate::private_data::WITHHELD);
+    assert!(!v.to_string().contains("Example Welder"), "{v}");
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -1059,6 +1085,58 @@ fn startup_steps_survive_a_rebase_and_running_ends_startup() {
     let r = read_journal_file(j.file.as_ref().unwrap().try_clone().unwrap());
     assert_eq!(r.phase, Some((RUNNING.to_string(), 9)));
     assert!(from_journal(r).fields.get("startup_phase").is_none(), "a running app is past startup");
+    drop(j);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// What a welder's certificate says stands in no journal and no report, whether the command was
+/// accepted, refused or never ended, inside another command or mistyped (#24180 W72).
+#[test]
+fn a_command_about_people_leaves_nothing_of_them() {
+    use std::io::{Read, Seek, SeekFrom};
+    let d = fresh_dir("people");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    let mut j = Journal::open(&d, &build(), now());
+    let cart = json!({"length": 1, "name": "Welder cart"});
+    j.run("solid.box", &cart);
+    j.done(&kept_outcome("solid.box", &cart, Err("no width".into())), false);
+    let certificate = json!({"welder_id": "W-07", "certificate_no": "C-1", "name": "Example Welder"});
+    let calls = [
+        ("weld.library.certificate.set", json!({"certificate": certificate.clone()})),
+        ("weld.library.certificate.delete", json!({"welder_id": "W-07", "certificate_no": "C-1"})),
+        ("weld.library.import", json!({"text": json!({"certificates": [certificate.clone()]}).to_string()})),
+        ("weld.library.certifcate.set", json!({"certificate": certificate.clone()})),
+        ("plugin.run", json!({"commands": [{"command": "weld.library.certificate.set", "params": {"certificate": certificate}}]})),
+        // the fields mistyped, then the command too, then a text that would be run
+        ("plugin.run", json!({"commands": [{"command": "weld.library.certificate.set", "params": {"no": "C-1", "nme": "Example Welder"}}]})),
+        ("plugin.run", json!({"params": {"id": "weld.libary.papers.set", "params": {"who": "W-07", "nme": "Example Welder"}}})),
+        ("plugin.run", json!({"params": {"script": "run('weld.library.certificate.set', {nme: 'Example Welder, W-07'})"}})),
+        // a person's name as a file's, and a command of the library that is not known to hold nothing
+        ("weld.library.export", json!({"path": "C:/shared/Example Welder.json"})),
+        ("plugin.run", json!({"commands": [{"command": "weld.library.export", "params": {"path": "C:/shared/Example Welder.json"}}]})),
+        ("weld.library.papers.set", json!({"who": "Example Welder"})),
+    ];
+    let mut reported = String::new();
+    for (id, params) in &calls {
+        for outcome in [Ok(()), Err("no C-1 of W-07, Example Welder".to_owned())] {
+            j.run(id, params);
+            j.done(&kept_outcome(id, params, outcome), true);
+        }
+        reported += &called(id, params).to_string();
+    }
+    // the last one never ended
+    j.run(calls[0].0, &calls[0].1);
+    let mut file = j.file.as_ref().unwrap().try_clone().unwrap();
+    let mut text = String::new();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.read_to_string(&mut text).unwrap();
+    assert!(text.contains("no width") && text.contains("Welder cart"), "any other command is kept, whatever a part is called: {text}");
+    // eleven calls, each written twice, and the one that never ended
+    assert_eq!(text.matches("params_omitted").count(), 23, "{text}");
+    for word in ["W-07", "C-1", "Example Welder"] {
+        assert!(!text.contains(word) && !reported.contains(word), "{word}: {text} {reported}");
+    }
+    drop(file);
     drop(j);
     let _ = fs::remove_dir_all(&d);
 }

@@ -1,0 +1,27 @@
+{
+  "en": {
+    "ui.weld.library.test": "Test piece (ISO 9606-1)",
+    "ui.weld.library.test.diameter": "Outside diameter of the pipe",
+    "ui.weld.library.test.dip": "Dip transfer ({process}-D) is covered only where the test was welded with it (5.2).",
+    "ui.weld.library.test.hollow": "For a hollow section enter its smaller side (Table 7, a).",
+    "ui.weld.library.test.layers": "The thickness range holds only if the test piece was welded in at least 3 layers (Table 6, e).",
+    "ui.weld.library.test.no_group": "ISO 9606-1 has no such filler group (Table 2).",
+    "ui.weld.library.test.no_material": "A test without filler (142, or 311 with no filler group) covers only its own material group (5.6). Enter that group below under Material group, then propose again.",
+    "ui.weld.library.test.no_plates": "A test on a pipe of 25 mm or less covers no plates (5.3 a).",
+    "ui.weld.library.test.no_position": "ISO 9606-1 gives no range for this position (Tables 9 and 10).",
+    "ui.weld.library.test.no_process": "ISO 9606-1 does not cover this process (4.2). Enter the range yourself.",
+    "ui.weld.library.test.no_size": "Enter the thickness, and the diameter of a pipe, above 0.",
+    "ui.weld.library.test.not_worked_out": "Not worked out: branches under 60°, which need a test piece of their own (5.4 d).",
+    "ui.weld.library.test.other_standard": "The certificate names another standard. Only a test to ISO 9606-1 can be worked out here.",
+    "ui.weld.library.test.own_material": "Welded without filler, only the material group of the test piece is covered (5.6): check that the group below is that one.",
+    "ui.weld.library.test.pipe": "Pipe",
+    "ui.weld.library.test.plate": "Plate",
+    "ui.weld.library.test.position": "Position",
+    "ui.weld.library.test.product": "Product",
+    "ui.weld.library.test.propose": "Propose the range",
+    "ui.weld.library.test.proposed": "Proposed below from ISO 9606-1. {from}. Compare it with the certificate, which counts, and change what differs.",
+    "ui.weld.library.test.thickness": "Thickness",
+    "ui.weld.library.test.turning": "Pipes that turn are covered from {diameter} in PA, PB, PC and PD (5.3 c).",
+    "ui.weld.library.test.weld": "Weld"
+  }
+}

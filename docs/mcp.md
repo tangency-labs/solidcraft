@@ -475,7 +475,8 @@ and what it did, ready to train or evaluate a model on. Nothing leaves the machi
 Each line has `tool` (`execute` or `batch`; `call_command` logs as `execute`), `index` (the step's
 place in a batch), `command`, `params`, then `delta` or, for a refused step, `error`. An `execute`
 with `expect` adds `expect` and its `expectation` (`ok`, `measured`, `expected`, `mismatch`). A
-refused step followed by one that goes through is a failure and its fix. A line that cannot be
+refused step followed by one that goes through is a failure and its fix. A step about welder
+certificates, or of a command that does not exist, has `params_omitted` in place of `params`. A line that cannot be
 written is dropped; the log never fails a step.
 
 ### Structured results
@@ -574,7 +575,12 @@ desktop app only:
 `assistant_read` returns the conversation as the Assistant had it, including its tool inputs and
 outputs, which may name files the Assistant reached with its own permissions rather than this
 client's folders; only tabs outside the client's folders are filtered, not what a visible tab's
-history says.
+history says. Once the conversation has touched welder certificates, `assistant_read` and
+`assistant_wait` give its state and no messages (`messages_left_out`), and `screenshot` leaves the chat
+out, until a new chat is started.
+
+An MCP client gets of the user's [welder certificates](weld-tool.md) what each covers, the day it is valid
+until and a row number, never a name, an identity or a certificate number, whatever it asks for.
 
 Approvals stay with the person: there is no tool to answer an Assistant's question, and what the
 Assistant's permission mode (Ask, Edits or All, or the organization's policy) asks about waits in

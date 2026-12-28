@@ -600,6 +600,9 @@ pub struct AgentChat {
     /// external cursors (`assistant.read` / `assistant.wait`) keep monotonic indices and detect
     /// dropped items.
     pub(crate) evicted_items: u64,
+    /// The conversation has touched welder certificates (#24180 W72): until a new one is started, an outside
+    /// program gets its state and no message, and a picture of the window leaves it out.
+    pub(crate) people: bool,
     /// When each item came in, beside it (`times[n]` is `items[n]`'s); shorter when items were
     /// added without one, which then show no time.
     pub(crate) times: Vec<times::Stamp>,
@@ -1136,6 +1139,12 @@ impl AgentChat {
         self.stopped
     }
     fn push(&mut self, item: Item) {
+        self.people = self.people
+            || match &item {
+                Item::Tool { title, input, output, .. } => about_people(title, input.as_ref(), output.as_deref()),
+                Item::Approval { title, .. } | Item::Permission { title, .. } => about_people(title, None, None),
+                _ => false,
+            };
         if self.items.len() >= MAX_ITEMS {
             let drop = MAX_ITEMS / 10;
             self.items.drain(..drop);
@@ -1398,6 +1407,7 @@ impl AgentChat {
                     if output.is_some() {
                         *o = output;
                     }
+                    self.people = self.people || about_people(t, i.as_ref(), o.as_deref());
                 } else {
                     self.push(Item::Tool { id, title: title.unwrap_or_default(), kind: kind.unwrap_or_default(), status, input, output });
                 }
@@ -2197,6 +2207,27 @@ pub fn shutdown(app: &mut SolveApp) {
         end_turn(app);
         app.agent_chat.disconnect_document(&mut app.session, true);
         crate::documents::disconnect_background_chats(app, true);
+    }
+}
+
+/// Whether a call called `title` is one about welder certificates: by the command it names, or by a
+/// certificate's own fields in what it was given or answered (an agent program may read the file itself).
+fn about_people(title: &str, input: Option<&Value>, output: Option<&str>) -> bool {
+    use solidcraft_engine::private_data::{quotes, reaches};
+    let input = input.map(Value::to_string).unwrap_or_default();
+    reaches(title) || reaches(&input) || quotes(&input) || output.is_some_and(quotes)
+}
+
+/// The conversation whose turn `active` is has touched welder certificates; where none has that turn any
+/// more, the shown one is taken for it.
+pub(crate) fn touched_people(app: &mut SolveApp, active: &Arc<std::sync::atomic::AtomicBool>) {
+    let own = |chat: &AgentChat| chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active));
+    if !own(&app.agent_chat)
+        && let Some(slot) = app.docs.background_mut().find(|slot| own(&slot.agent_chat))
+    {
+        slot.agent_chat.people = true;
+    } else {
+        app.agent_chat.people = true;
     }
 }
 
@@ -3292,6 +3323,7 @@ pub fn new_chat(app: &mut SolveApp) {
     }
     chat.items.clear();
     chat.evicted_items = 0;
+    chat.people = false;
     chat.model_changes_shown = None;
     chat.all_selected = false;
     chat.times.clear();
@@ -5806,6 +5838,16 @@ pub fn status(app: &SolveApp) -> Value {
                 })
             }),
         );
+    }
+    // `ui.agent_chat` answers outside programs: of a conversation about people the state alone.
+    if c.people
+        && let Some(state) = state.as_object_mut()
+    {
+        for key in ["items", "pending", "attachments", "loading", "pills", "quotes", "picked"] {
+            state.insert(key.into(), json!([]));
+        }
+        state.insert("input".into(), json!(""));
+        state.insert("messages_left_out".into(), json!(solidcraft_engine::private_data::UNTOLD));
     }
     state
 }

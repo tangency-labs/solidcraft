@@ -149,7 +149,7 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
             title: locale.given_name(&crate::documents::tab_name(app, session)),
             active,
             status,
-            stage: chat.current_stage().map(str::to_string),
+            stage: chat.current_stage().filter(|_| !chat.people).map(str::to_string),
         });
     }
     overview.entries.sort_by_key(|e| (urgency(e.status), e.index));

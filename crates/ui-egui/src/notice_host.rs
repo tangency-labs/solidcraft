@@ -7,6 +7,9 @@ pub(crate) use notices::{RETURNED_SECONDS, STATUS_MS};
 #[derive(Default)]
 pub(crate) struct NoticeFrame {
     pub(crate) status_revision: u64,
+    /// Why the command the status tells of failed, where it is about people: painted for the user in the
+    /// status's place, and in no message, log, report, answer to an agent or picture ([`tell_reason`]).
+    pub(crate) reason: Option<String>,
     pub(crate) mouse_revision: u64,
     pub(crate) mouse_offer: Option<crate::space_mouse_offer::Offer>,
     pub(crate) pen: bool,
@@ -129,10 +132,35 @@ pub(crate) fn report_status(app: &mut SolveApp) {
     }
 }
 
+/// Whether a picture of the window is asked for, by an agent, a problem report or a markup, and has not
+/// come yet: it shows a frame drawn after it was asked for.
+pub(crate) fn pictured(app: &SolveApp) -> bool {
+    !app.shots.queued.is_empty() || !app.shots.pending.is_empty() || crate::issue_report::pending(app) || crate::review_pins::pending(app)
+}
+
+/// The reason kept for the user alone ([`NoticeFrame::reason`]), while no picture is asked for.
+pub(crate) fn reason_shown(app: &SolveApp) -> Option<&str> {
+    app.notice_frame.reason.as_deref().filter(|_| !pictured(app))
+}
+
+/// Put the reason kept for the user alone ([`NoticeFrame::reason`]) in the status notice about to be painted.
+/// The notices described to agents and the status itself stay without it.
+pub(crate) fn tell_reason(app: &SolveApp, module: &mut std::sync::Arc<crate::ui_intent::Described>) {
+    use crate::ui_intent::{NodeKind, Text};
+    let Some(reason) = reason_shown(app) else { return };
+    let NodeKind::Feed { entries } = &mut std::sync::Arc::make_mut(module).root.kind else { return };
+    for node in entries.iter_mut().filter(|node| notices::source(&node.id) == "status") {
+        if let NodeKind::Notice { text, .. } = &mut node.kind {
+            *text = Text::User(reason.to_owned());
+        }
+    }
+}
+
 /// Place the described notices in the free rectangle supplied by the owning surface.
 pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, free: egui::Rect, only: Option<&str>) -> Vec<egui::Rect> {
     let mut shown = Vec::new();
-    if let Some(module) = app.ui_runtime.placement(app, "notices", None) {
+    if let Some(mut module) = app.ui_runtime.placement(app, "notices", None) {
+        tell_reason(app, &mut module);
         let place = match crate::viewport::ToastPlace::current(ui.ctx()) {
             crate::viewport::ToastPlace::Corner => crate::ui_kit::toast::Place::Corner,
             crate::viewport::ToastPlace::Centre => crate::ui_kit::toast::Place::Centre,
