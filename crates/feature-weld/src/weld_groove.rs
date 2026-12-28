@@ -66,13 +66,13 @@
 //! ends are both cut at an angle gives no section.
 
 use cad_geom::det::DetMath;
+pub(crate) use cad_geom::section_points::near;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel::Contour;
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
 use solidcraft_kernel::{
-    Body, BoolOp, ChannelFill, FillFailure, FillNote, FillOptions, FillSide, KernelError, PlanarPiece, Straight, boolean, extrude_planar_regions,
-    fill_channel, fill_margin, loft_regions, profiles, straight_direction,
+    Body, BoolOp, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillSide, KernelError, PlanarPiece, Straight, boolean,
+    extrude_planar_regions, fill_channel, fill_margin, loft_regions, profiles, straight_direction,
 };
 
 /// Which of the two parts of a joint something is about.
@@ -106,7 +106,7 @@ pub enum GrooveRefusal {
     TJoint { part: JointPart },
     /// A T joint whose stem (`part`) does not stand on the through part's outer face: the stem's
     /// outer face does not meet that face ahead of the stem's toe, or the stem's groove does not
-    /// end on it (a stem standing off it). Not built.
+    /// end on it nor, over a root gap, nearest to it ([`over_gap`]).
     #[error("the {part:?} part's groove does not end on the through part's outer face")]
     StemOffThroughPart { part: JointPart },
     /// A fillet's leg on `part` ends off that part's outer face: the face is shorter than the leg.
@@ -528,6 +528,21 @@ pub struct GrooveWeld {
     /// Its notes that are not the fill's: plates offset past ISO 5817 level B (T202), a groove face
     /// drifting past [`DRIFT`] (T203).
     own: Vec<WeldNote>,
+    /// Butt plates' root, for [`GrooveWeld::back_run`]; `None` at a T or a corner joint.
+    root: Option<Root>,
+}
+
+/// The root of a groove between butt plates.
+#[derive(Debug, Clone, Copy)]
+struct Root {
+    /// Where the left and the right wall start at the plates' outer faces, in the frame.
+    toe: [Vec2; 2],
+    /// Where they end.
+    at: [Vec2; 2],
+    /// The thinner plate's thickness (mm).
+    thickness: f64,
+    /// The joint's direction, the frame's normal.
+    d: [f64; 3],
 }
 
 /// A stretch of the joint that keeps one section: from `from` to `to` mm along the joint from
@@ -563,7 +578,7 @@ pub struct Stretch {
 /// groove face is a T joint's through part (brett19 on #18500): its toe is where the other
 /// part's (the stem's) outer face meets that face, found by a ray from the stem's toe along the
 /// frame's `x`, and its wall runs along that face from the toe to the stem's root, which must
-/// lie on it. The frame is then the stem's, whichever part was passed first, and the through
+/// lie on it or, over a root gap, stand nearest to it. The frame is then the stem's, whichever part was passed first, and the through
 /// part only counts where it runs alongside the stem.
 ///
 /// # Errors
@@ -583,7 +598,7 @@ pub struct Stretch {
 /// [`GrooveRefusal::Sliver`] where they are only just apart. The errors of the kernel calls otherwise, a
 /// fill's input the kernel refuses among them.
 pub fn groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<GrooveWeld> {
-    whole_joint(picks, options, false, None)
+    whole_joint(picks, options, false, None, false)
 }
 
 /// [`groove_weld`], except where one part ends before the other along the joint (T208): where the
@@ -596,24 +611,26 @@ pub fn groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result
 /// # Errors
 /// As [`groove_weld`].
 pub fn groove_weld_to_part_end(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<GrooveWeld> {
-    whole_joint(picks, options, true, None)
+    whole_joint(picks, options, true, None, false)
 }
 
 /// [`groove_weld_to_part_end`] with the root gap `gap` asked (mm): between butt plates the bead is
 /// built at that gap whatever the plates' own, each wall moved half the difference across; the
 /// plates do not move and the bead may lie in them (ruling of 18 Dec). `None`: the plates' gap.
+/// `level`: one side of a groove cut from both faces, closed level with its root ([`level_ends`]).
+/// A depth less than the groove's fills the groove's lowest part ([`lowest`]).
 ///
 /// # Errors
-/// As [`groove_weld`]; [`GrooveRefusal::Invalid`] for a gap asked on a T or corner joint.
-pub fn groove_weld_to_part_end_at_gap(picks: [&GroovePick<'_>; 2], options: &FillOptions, gap: Option<f64>) -> Result<GrooveWeld> {
-    whole_joint(picks, options, true, gap)
+/// As [`groove_weld`].
+pub fn groove_weld_to_part_end_at_gap(picks: [&GroovePick<'_>; 2], options: &FillOptions, gap: Option<f64>, level: bool) -> Result<GrooveWeld> {
+    whole_joint(picks, options, true, gap, level)
 }
 
 /// [`groove_weld`], and with `to_part_end` [`groove_weld_to_part_end`], at the root gap `gap`.
-fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: bool, gap: Option<f64>) -> Result<GrooveWeld> {
+fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: bool, gap: Option<f64>, level: bool) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
     let (picks, parts, through) = stem_first(picks)?;
-    let joint = cut(picks, parts, through, zone)?;
+    let joint = cut(picks, parts, through, zone)?.ended(level, to_part_end, zone);
     let length = joint.end - joint.start;
     let [(s, walls)] = joint.stretches.as_slice() else {
         return Err(joint.refusal());
@@ -644,23 +661,121 @@ fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: 
 /// mm" (Q56).
 ///
 /// An `over` that reaches past its stretch by no more than the zone tolerance is held to the
-/// stretch, so the weld never runs past the plates' faces (CodeRabbit on #22033).
+/// stretch, so the weld never runs past the plates' faces (CodeRabbit on #22033). `gap`: the root
+/// gap asked, `level`: one side of a double groove, and the depth, as
+/// [`groove_weld_to_part_end_at_gap`] takes them.
 ///
 /// # Errors
 /// [`GrooveRefusal::SectionChanges`] for an `over` that is not within one such stretch, or, held
 /// to it, no longer than the zone tolerance; otherwise as [`groove_weld`].
-pub fn groove_weld_over(picks: [&GroovePick<'_>; 2], options: &FillOptions, over: Stretch) -> Result<GrooveWeld> {
+pub fn groove_weld_over(picks: [&GroovePick<'_>; 2], options: &FillOptions, over: Stretch, gap: Option<f64>, level: bool) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
     let (picks, parts, through) = stem_first(picks)?;
-    let joint = cut(picks, parts, through, zone)?;
+    let joint = cut(picks, parts, through, zone)?.ended(level, true, zone);
     let within = |s: &Stretch| s.from <= over.from + zone && over.to <= s.to + zone;
     match joint.stretches.iter().find(|(s, _)| within(s)) {
         Some((s, walls)) => {
             let held = Stretch { from: over.from.max(s.from), to: over.to.min(s.to) };
-            if held.to - held.from > zone { build(picks, &joint, held, walls, options, zone, None) } else { Err(joint.refusal()) }
+            if held.to - held.from > zone { build(picks, &joint, held, walls, options, zone, gap) } else { Err(joint.refusal()) }
         }
         None => Err(joint.refusal()),
     }
+}
+
+/// The weld on one flat wall of a hollow section's end: `walls` is the groove across that wall, read half
+/// way along the toe ([`crate::weld_groove_bent::hollow_section`]), `toe` the toe's first edge and `run` its
+/// two ends, which the bead runs between. `gap`: the root gap asked. A joint with no groove gets no seam in
+/// the bore.
+///
+/// # Errors
+/// As [`groove_weld`]'s once its section is read.
+pub(crate) fn groove_weld_on_wall(
+    picks: [&GroovePick<'_>; 2],
+    options: &FillOptions,
+    toe: usize,
+    run: [[f64; 3]; 2],
+    walls: &[Vec<Seg2>; 2],
+    gap: Option<f64>,
+) -> Result<GrooveWeld> {
+    let zone = zone_tolerance()?;
+    let parts = [JointPart::Left, JointPart::Right];
+    let outer = outer_normal(picks[0], parts[0])?;
+    let [p, q] = run;
+    let d = affine::directed_unit([q[0] - p[0], q[1] - p[1], q[2] - p[2]]).ok_or(GrooveRefusal::Invalid("a toe with no length"))?;
+    let (frame, d) = signed_frame(picks[0], toe, d, outer.value)?;
+    let [a, b] = run.map(|at| affine::distance_along(point(frame.origin), d, at));
+    let (start, end) = (a.min(b), a.max(b));
+    let reads = [Vec::new(), Vec::new()];
+    let joint = Joint { frame, d, start, end, stretches: Vec::new(), reads, parts, through: false, drift: None, level: false, lowest: true };
+    build(picks, &joint, Stretch { from: 0.0, to: end - start }, walls, options, zone, gap).map_err(|e| match e {
+        GrooveRefusal::NoGroove(none) => GrooveRefusal::NoGroove(Box::new(NoGroove { other: None, ..*none })),
+        e => e,
+    })
+}
+
+/// `built`, a weld (or the mark of a joint with no groove) `length` long, with the note that it stops
+/// where a plate's outline rounds off.
+fn rounded_off(built: Result<GrooveWeld>, length: f64) -> Result<GrooveWeld> {
+    let note = WeldNote {
+        text: format!("a plate is rounded off at the end of the joint: the weld stops where its straight edge ends, {length:.2} mm long"),
+        warning: false,
+    };
+    match built {
+        Ok(mut weld) => {
+            weld.own.push(note);
+            Ok(weld)
+        }
+        Err(GrooveRefusal::NoGroove(mut none)) => {
+            none.notes.push(note);
+            Err(GrooveRefusal::NoGroove(none))
+        }
+        refused => refused,
+    }
+}
+
+/// Whether face `face` of `part` rounds off the outline of a plate whose sides lie square to
+/// `square`: a cylinder with its axis along it (a rounded corner, the wall of a hole or of a round
+/// cut-out), not a groove's round face, whose axis runs along the joint.
+pub(crate) fn rounds_outline(part: &Body, face: usize, square: [f64; 3]) -> bool {
+    match solidcraft_kernel::face_surface(part, face) {
+        Some(solidcraft_kernel::FaceSurface::Cylinder { axis, .. }) => affine::distance_along([0.0; 3], square, point(axis.vec())).abs() > 0.999,
+        _ => false,
+    }
+}
+
+/// The stretches of the joint between `picks` where a hole or a notch interrupts its walls: two or
+/// more with one section (or walls that drift) and nothing between them, or the one left where it takes an end of the
+/// joint. `None` for a joint in one stretch from where a part begins to where one ends, and where the
+/// section itself changes.
+///
+/// # Errors
+/// As [`groove_weld`]'s before its section is built.
+pub(crate) fn interrupted(picks: [&GroovePick<'_>; 2]) -> Result<Option<Vec<Stretch>>> {
+    let zone = zone_tolerance()?;
+    let (picks, parts, through) = stem_first(picks)?;
+    let joint = cut(picks, parts, through, zone)?;
+    let [(s, first), rest @ ..] = joint.stretches.as_slice() else { return Ok(None) };
+    if rest.is_empty() {
+        let reach = joint.reach(picks);
+        let of_part = |k: usize, at: f64| reach.iter().any(|r| (r[k] - at).abs() <= zone);
+        let taken = (s.from > zone && !of_part(0, s.from)) || (s.to < joint.end - joint.start - zone && !of_part(1, s.to));
+        return Ok(taken.then(|| vec![*s]));
+    }
+    let alike = |walls: &[Vec<Seg2>; 2]| first.iter().zip(walls).all(|(a, b)| a.len() == b.len());
+    let one = rest.iter().all(|(_, walls)| same_walls(first, walls, zone * ALLOWANCE) || (joint.drift.is_some() && alike(walls)));
+    Ok(one.then(|| joint.stretches.iter().map(|(s, _)| *s).collect()))
+}
+
+/// The joint's start and its end, on the line its [`Stretch`]es are measured along: a point's distance
+/// from the first is its place in one.
+///
+/// # Errors
+/// As [`groove_weld`]'s before its section is read.
+pub(crate) fn joint_run(picks: [&GroovePick<'_>; 2]) -> Result<[[f64; 3]; 2]> {
+    let (picks, parts, through) = stem_first(picks)?;
+    let joint = cut(picks, parts, through, zone_tolerance()?)?;
+    let at = |along: f64| affine::parallelogram_point(point(joint.frame.origin), joint.d, [0.0; 3], along, 0.0);
+    Ok([at(joint.start), at(joint.end)])
 }
 
 /// The legs of a fillet over a T joint's groove (Q100): each measured from C, where the stem's
@@ -808,7 +923,7 @@ pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions
 ///
 /// # Errors
 /// [`GrooveRefusal::Invalid`] when both are.
-fn stem_first<'p, 'a>(picks: [&'p GroovePick<'a>; 2]) -> Result<([&'p GroovePick<'a>; 2], [JointPart; 2], bool)> {
+pub(crate) fn stem_first<'p, 'a>(picks: [&'p GroovePick<'a>; 2]) -> Result<([&'p GroovePick<'a>; 2], [JointPart; 2], bool)> {
     let through = |p: &GroovePick<'_>| !p.faces.is_empty() && p.faces.iter().all(|&f| f == p.outer);
     let [left, right] = picks;
     match (through(left), through(right)) {
@@ -839,6 +954,27 @@ struct Joint {
     through: bool,
     /// The groove face that drifts furthest across the joint (T203): its part, its face, how far.
     drift: Option<(JointPart, usize, f64)>,
+    /// Whether its walls end level at the root ([`level_ends`]).
+    level: bool,
+    /// Whether a depth fills the bottom of the groove, not its top ([`lowest`]).
+    lowest: bool,
+}
+
+/// One side of a groove cut from both faces of a plate: the wall that runs on past the other one's
+/// root (a square end beside a K or a double J is one face from top to bottom, both sides') ended
+/// level with that root. The bead closes there, not aslant through the groove of the other side
+/// (B21-2).
+pub(crate) fn level_ends(walls: &mut [Vec<Seg2>; 2], tol: f64) {
+    let level_of = |wall: &[Seg2]| wall.last().map(|s| ends(s).1.y);
+    let (Some(l), Some(r)) = (level_of(&walls[0]), level_of(&walls[1])) else { return };
+    // (y is up out of the joint: the higher root is where the bead closes)
+    let (long, root) = if l < r { (0, r) } else { (1, l) };
+    if let Some(Seg2::Line { a, b }) = walls[long].last_mut() {
+        let (from, to) = (a.y, b.y);
+        if from - root > tol && root - to > tol {
+            *b = lerp([(from, *a), (to, *b)], root);
+        }
+    }
 }
 
 impl Joint {
@@ -968,7 +1104,7 @@ fn cut(picks: [&GroovePick<'_>; 2], parts: [JointPart; 2], through: bool, zone: 
         .flat_map(|(r, part)| r.iter().map(move |r| (part, r.face, r.drift())))
         .filter(|&(_, _, e)| e > 0.0)
         .max_by(|a, b| a.2.total_cmp(&b.2));
-    Ok(Joint { frame, d, start, end, stretches, reads, parts, through, drift })
+    Ok(Joint { frame, d, start, end, stretches, reads, parts, through, drift, level: false, lowest: false })
 }
 
 /// A piece of the joint: from `along[0]` to `along[1]` along `d`, measured from the frame's
@@ -1102,8 +1238,8 @@ fn part_wall(
 /// A T joint's through part's wall in `piece`, beside the stem's wall `stem`: along its outer
 /// face (straight along the joint) from its toe, where the stem's outer face meets it (the
 /// first face a ray from the stem's toe along the frame's `x` meets: the stem's toe moved the
-/// hit's distance along `x`), to the stem's root, which must lie on that face. `None` where the
-/// outer face is not straight along the joint.
+/// hit's distance along `x`), to the stem's root, which must lie on that face or stand over it
+/// across a root gap ([`over_gap`]). `None` where the outer face is not straight along the joint.
 ///
 /// The face must be whole under the wall, from the toe to the root, all along the piece
 /// ([`whole_under`]): a hole or a notch elsewhere in it does not matter (CodeRabbit on #22504).
@@ -1111,7 +1247,7 @@ fn part_wall(
 /// # Errors
 /// [`GrooveRefusal::StemOffThroughPart`] naming the stem (the first of `parts`) where the ray
 /// meets no face, or only other faces at its nearest hit, or the stem's root is not on the outer
-/// face; [`GrooveRefusal::GrooveFaceInterrupted`] naming the through part (the second) where the
+/// face nor over it; [`GrooveRefusal::GrooveFaceInterrupted`] naming the through part (the second) where the
 /// face is not whole under the wall; the errors of the kernel calls.
 fn through_wall(pick: &GroovePick<'_>, parts: [JointPart; 2], stem: &[Seg2], piece: &Piece<'_>) -> Result<Option<Vec<Seg2>>> {
     let tol = piece.zone * ALLOWANCE;
@@ -1131,14 +1267,49 @@ fn through_wall(pick: &GroovePick<'_>, parts: [JointPart; 2], stem: &[Seg2], pie
     let Some(hit) = hits.iter().take_while(|h| h.distance <= nearest + piece.zone).find(|h| h.face == pick.outer) else {
         return Err(off);
     };
-    let (toe, root) = (Vec2::new(start.x + hit.distance, start.y), ends(last).1);
-    if near(toe, root, tol) || !on_face_along(pick, pick.outer, root, piece)? {
+    let (toe, end) = (Vec2::new(start.x + hit.distance, start.y), ends(last).1);
+    let root = if on_face_along(pick, pick.outer, end, piece)? { Some(end) } else { over_gap(pick, stem, toe, piece)? };
+    let Some(root) = root.filter(|&root| !near(toe, root, tol)) else {
         return Err(off);
-    }
+    };
     if !on_face_along(pick, pick.outer, toe, piece)? || !whole_under(pick, pick.outer, toe, root, piece)? {
         return Err(GrooveRefusal::GrooveFaceInterrupted { part: parts[1], face: pick.outer });
     }
     Ok(Some(vec![Seg2::Line { a: toe, b: root }]))
+}
+
+/// Where a T joint's through part's wall ends under a stem standing off it by a root gap (B21-1):
+/// straight ahead of the stem's root along the frame's `x`, so that the bead closes flush with the
+/// stem's side there. `toe`: where the wall starts. `None` where the part's outer face is not what
+/// lies ahead of the root, or lies farther off than a groove weld bridges
+/// ([`crate::weld_tolerance::butt_gap_past`]), or the root is not where the stem comes nearest the
+/// face (a K read from side to side ends at the stem's far toe, with its nose between).
+///
+/// # Errors
+/// The errors of the kernel calls.
+fn over_gap(pick: &GroovePick<'_>, stem: &[Seg2], toe: Vec2, piece: &Piece<'_>) -> Result<Option<Vec2>> {
+    let Some(end) = stem.last().map(|s| ends(s).1) else {
+        return Ok(None);
+    };
+    let hits = pick.part.face_hits_by_ray(piece.in_space(end), point(piece.frame.x))?;
+    let nearest = hits.first().map_or(0.0, |h| h.distance);
+    let ahead = hits.iter().take_while(|h| h.distance <= nearest + piece.zone).find(|h| h.face == pick.outer);
+    let Some(gap) = ahead.map(|h| h.distance).filter(|&g| g <= crate::weld_tolerance::butt_gap_past(f64::MAX)) else {
+        return Ok(None);
+    };
+    let [x, y, _] = affine::parallelogram_point([end.x, end.y, 0.0], [1.0, 0.0, 0.0], [0.0; 3], gap, 0.0);
+    let (from, to) = (toe.y, y);
+    if (from - to).abs() <= piece.zone {
+        return Ok(None);
+    }
+    let root = Vec2::new(x, y);
+    // how far the stem's wall stands from the face, at each of its corners
+    let off = |p: Vec2| {
+        let (face, own) = (lerp([(from, toe), (to, root)], p.y).x, p.x);
+        face - own
+    };
+    let least = stem.iter().flat_map(|s| <[Vec2; 2]>::from(ends(s))).map(off).fold(f64::INFINITY, f64::min);
+    Ok((gap <= least + piece.zone * ALLOWANCE).then_some(root))
 }
 
 /// `wall` ended at `root`, the other wall's end, where its last piece is a line along `face`, a
@@ -1159,7 +1330,7 @@ fn ended_at(pick: &GroovePick<'_>, face: usize, wall: &[Seg2], root: Vec2, piece
 /// The fill of a fillet over a T joint's groove, the stem's wall and the through part's wall
 /// `walls`: the fillet's wedge from its toes to C filled ([`fill_channel`]), its two legs then
 /// replaced by the groove under them, so the region is the whole weld's section. The other
-/// fields are the wedge's.
+/// fields are the wedge's. With what is told of blended toes ([`toes`]).
 ///
 /// # Errors
 /// [`GrooveRefusal::NoGrooveUnderFillet`], [`GrooveRefusal::LegPastFace`],
@@ -1173,7 +1344,7 @@ fn fillet_fill(
     piece: &Piece<'_>,
     options: &FillOptions,
     fillet: TFillet,
-) -> Result<ChannelFill> {
+) -> Result<(ChannelFill, Option<WeldNote>)> {
     let tol = piece.zone * ALLOWANCE;
     let [stem, through] = walls;
     let (Some(first), Some(&Seg2::Line { a: c, b: root })) = (stem.first(), through.first()) else {
@@ -1203,6 +1374,29 @@ fn fillet_fill(
     if !on_face_along(picks[1], picks[1].outer, right, piece)? || !whole_under(picks[1], picks[1].outer, c, right, piece)? {
         return Err(GrooveRefusal::LegPastFace { part: parts[1] });
     }
+    let (sharp, overlap) = toes::sharp(options, piece.zone);
+    let mut fill = wedge_fill(stem, [left, c, right], root, &sharp, tol)?;
+    let told = match overlap {
+        Some(asked) => {
+            let corner = [vec![Seg2::Line { a: left, b: c }], vec![Seg2::Line { a: right, b: c }]];
+            toes::run_out(&mut fill, picks, &corner, Some(toe), sharp.face, asked, piece)?
+        }
+        None => None,
+    };
+    Ok((fill, told))
+}
+
+/// The fillet's wedge from its toes `left` (on the stem's side) and `right` (on the through part's
+/// face) to the corner `c`, its legs replaced by the groove under them: the stem's wall `stem` down
+/// to the through part's face at `root`.
+///
+/// # Errors
+/// [`GrooveRefusal::Fill`]; [`GrooveRefusal::Invalid`] for a wedge whose legs the fill did not keep
+/// as given; the errors of the kernel calls.
+pub(crate) fn wedge_fill(stem: &[Seg2], [left, c, right]: [Vec2; 3], root: Vec2, options: &FillOptions, tol: f64) -> Result<ChannelFill> {
+    let Some(toe) = stem.first().map(|s| ends(s).0) else {
+        return Err(GrooveRefusal::Invalid("a T joint's walls that are not a groove beside a face"));
+    };
     let mut fill = match fill_channel(&[Seg2::Line { a: left, b: c }], &[Seg2::Line { a: right, b: c }], None, options)? {
         Ok(fill) => fill,
         Err(refusal) => return Err(GrooveRefusal::Fill { why: refusal.why, fit: refusal.fit }),
@@ -1218,12 +1412,18 @@ fn fillet_fill(
     };
     let next = (at + 1) % segs.len();
     // in their place: the groove's face flush with the stem's side to the stem's toe (or the stem's
-    // side down to it), the stem's wall to the root, and the face from the root to the toe
+    // side down to it), the stem's wall to the root, across a root gap to the face, and the face
+    // from the root to the toe
     let mut groove: Vec<Seg2> = Vec::new();
     if !near(left, toe, tol) {
         groove.push(Seg2::Line { a: left, b: toe });
     }
     groove.extend(stem.iter().copied());
+    if let Some(end) = stem.last().map(|s| ends(s).1)
+        && !near(end, root, tol)
+    {
+        groove.push(Seg2::Line { a: end, b: root });
+    }
     groove.push(Seg2::Line { a: root, b: right });
     let mut out: Vec<Seg2> = Vec::new();
     for (i, s) in segs.iter().enumerate() {
@@ -1366,13 +1566,20 @@ fn build(
     let right = picks[1];
     let butt = right.part.face_square_level(right.outer, frame.y, frame.origin)?.is_some();
     let depth_normal = butt.then_some(Vec2::new(0.0, 1.0));
+    // square ends a little inside each other (B20-8): built as if they touched, in the middle
+    let lap = if butt && !joint.through && gap_asked.is_none() { lap(&walls[0], &walls[1], zone) } else { None };
     // the root gap asked: the left wall (lower x) and the right one each moved half the difference
     // across, so the bead is built at that gap; the plates stay where they are
-    let at_gap = match (gap_asked, walls[0].last(), walls[1].last()) {
+    let at_gap = match (gap_asked.or(lap.map(|_| 0.0)), walls[0].last(), walls[1].last()) {
         (None, ..) => None,
         (Some(g), Some(l), Some(r)) if butt && !joint.through => {
-            let half = (g - (ends(r).1.x - ends(l).1.x)) / 2.0;
-            Some([crate::weld_float::moved(&walls[0], Vec2::new(-half, 0.0)), crate::weld_float::moved(&walls[1], Vec2::new(half, 0.0))])
+            let half = (g - (ends(r).1 - ends(l).1).x) / 2.0;
+            let run = Piece { frame: &frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
+            // (one side of a groove cut from both faces ends at its root: the rest is the other side's)
+            let [left, right] = if joint.level { walls.clone() } else { with_root_faces(picks, walls, &run)? };
+            let mut moved = [crate::weld_float::moved(&left, Vec2::new(-half, 0.0)), crate::weld_float::moved(&right, Vec2::new(half, 0.0))];
+            shut_at_root(&mut moved, tol);
+            Some(moved)
         }
         _ => return Err(GrooveRefusal::Invalid("a root gap asked on a T or corner joint is not built yet: it is built between butt plates")),
     };
@@ -1383,7 +1590,12 @@ fn build(
     // own refusal until a corner or T without a groove is asked for
     let gap = apart(left_wall, right_wall, tol);
     // square ends that touch with a step between them: no groove either (T202)
-    let stepped = if butt { step(left_wall, right_wall, tol).filter(|s| s.abs() > zone) } else { None };
+    // (of plates inside each other the step is read at 0 too: each plate's own thickness is needed)
+    let stepped = if butt {
+        step(left_wall, right_wall, tol).map(|s| if s.abs() > zone { s } else { 0.0 }).filter(|s| s.abs() > 0.0 || lap.is_some())
+    } else {
+        None
+    };
     if (gap.is_some_and(|g| g <= zone) || stepped.is_some())
         && let (true, Some(first), Some(last)) = (butt, left_wall.first(), left_wall.last())
     {
@@ -1394,19 +1606,32 @@ fn build(
             Some(_) => thickness_below(picks[0], Vec2::new(toe.x - 1.0, toe.y), &piece)?.unwrap_or(toe.y - root.y),
             None => toe.y - root.y,
         };
-        let arrow = Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness, step: stepped.unwrap_or(0.0) };
         let right_thickness = match stepped {
             Some(s) => thickness_below(picks[1], Vec2::new(toe.x + 1.0, toe.y + s), &piece)?,
             None => None,
         };
+        // the marks are as wide as the thinner plate asks, whichever was clicked first (B9-10; his
+        // answer on W118)
+        let thinner = right_thickness.map_or(thickness, |t| t.min(thickness));
+        // of plates inside each other a step's seam lies at the end of the plate standing proud
+        let seam_x = |step: f64| match lap {
+            Some(lap) if step > 0.0 => toe.x - lap / 2.0,
+            Some(lap) if step < 0.0 => toe.x + lap / 2.0,
+            _ => toe.x,
+        };
+        let step_up = stepped.unwrap_or(0.0);
+        let arrow = Seam { at: Vec2::new(seam_x(step_up), toe.y), normal: Vec2::new(0.0, 1.0), thickness: thinner, step: step_up };
         // plates of one thickness offset (linear misalignment): each underside as far under its
         // own outer face, so the other side's seam has the arrow side's step the other way, and
         // its mark follows it (item 24: from 1e-4 mm on that mark was dropped with no word)
         let (left_root, right_root) = match (stepped, right_thickness) {
-            (Some(s), Some(t)) if (t - thickness).abs() <= tol => (Vec2::new(root.x, toe.y - thickness), Vec2::new(root.x, toe.y + s - t)),
+            (Some(s), Some(t)) if s.abs() > 0.0 && (t - thickness).abs() <= tol => {
+                (Vec2::new(root.x, toe.y - thickness), Vec2::new(root.x, toe.y + s - t))
+            }
             _ => (root, root),
         };
-        let under = Seam { at: left_root, normal: Vec2::new(0.0, -1.0), thickness, step: left_root.y - right_root.y };
+        let step_down = left_root.y - right_root.y;
+        let under = Seam { at: Vec2::new(seam_x(step_down), left_root.y), normal: Vec2::new(0.0, -1.0), thickness: thinner, step: step_down };
         // the other side's seam only where both parts' undersides are flat at their roots' level
         // beside it, out to the default mark's edges (brett19's point 1 on #22504), and its mark's
         // space is clear of both parts all over (CodeRabbit on #22504); undersides with another
@@ -1419,7 +1644,11 @@ fn build(
         if let Some(s) = stepped {
             notes.extend(right_thickness.and_then(|t| misalignment(s.abs(), [thickness, t], tol)));
         }
-        return Err(GrooveRefusal::NoGroove(Box::new(NoGroove { frame, along, arrow, other, notes })));
+        // (silent up to the accuracy of a built bead, as a fillet's overlap: W129)
+        if let Some(lap) = lap.filter(|&d| d > crate::weld_tolerance::ACCURACY + tol) {
+            notes.push(WeldNote { text: format!("the plates run {lap:.2} mm into each other: welded as if their ends touched"), warning: false });
+        }
+        return Err(GrooveRefusal::NoGroove(Box::new(NoGroove { frame, along, arrow, other, round: seam_radius(picks, tol)?, notes })));
     }
     if let Some(gap) = gap
         && gap > zone
@@ -1437,13 +1666,20 @@ fn build(
         && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (walls[0].first(), walls[0].last(), walls[1].first(), walls[1].last())
         && let Some(opening) = span(ends(ll).1, ends(rl).1)
     {
-        let thinner = (ends(lf).0.y - ends(ll).1.y).abs().min((ends(rf).0.y - ends(rl).1.y).abs());
+        let thinner = (ends(lf).0 - ends(ll).1).y.abs().min((ends(rf).0 - ends(rl).1).y.abs());
         let limit = crate::weld_tolerance::butt_gap_past(thinner);
         if opening > limit + tol {
             return Err(GrooveRefusal::RootOpeningPastLimit { opening, limit });
         }
     }
-    let fill = fill_of(left_wall, right_wall, depth_normal, options)?;
+    let crossed = butt && !joint.through && left_wall.last().zip(right_wall.last()).is_some_and(|(l, r)| ends(l).1.x - ends(r).1.x > zone);
+    let fill = fill_from_root([left_wall, right_wall], depth_normal, options, joint.lowest).map_err(|refused| match refused {
+        GrooveRefusal::Kernel(_) if crossed => {
+            GrooveRefusal::Invalid("the plates run into each other at the groove's root: move them apart until they touch or leave a root gap")
+        }
+        refused => refused,
+    })?;
+    let mut fill = fill;
     let mut own: Vec<WeldNote> = Vec::new();
     if butt && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (left_wall.first(), left_wall.last(), right_wall.first(), right_wall.last()) {
         let ([lt, lr], [rt, rr]) = ([ends(lf).0, ends(ll).1], [ends(rf).0, ends(rl).1]);
@@ -1466,11 +1702,15 @@ fn build(
             for u in along {
                 let end = Piece { frame: &frame, d: joint.d, along: [u, u], zone };
                 let mut why = None;
-                let Some([l, r]) = piece_walls(picks, joint.parts, false, &joint.reads, &end, &mut why)? else {
+                let Some(mut walls) = piece_walls(picks, joint.parts, false, &joint.reads, &end, &mut why)? else {
                     return Err(GrooveRefusal::GrooveFaceNotStraight { part, face });
                 };
+                if joint.level {
+                    level_ends(&mut walls, tol);
+                }
+                let [l, r] = walls;
                 let [x, y, z] = end.at(Vec2::new(0.0, 0.0), u);
-                sections.push((Plane { origin: Vec3::new(x, y, z), ..frame }, fill_of(&l, &r, depth_normal, options)?.region));
+                sections.push((Plane { origin: Vec3::new(x, y, z), ..frame }, fill_from_root([&l, &r], depth_normal, options, joint.lowest)?.region));
             }
             own.push(WeldNote {
                 text: format!(
@@ -1483,7 +1723,14 @@ fn build(
         }
         _ => extrude_planar_regions(&frame, std::slice::from_ref(&fill.region), along[0], along[1])?,
     };
-    Ok(GrooveWeld { body, frame, fill, zone, along: (!lofted).then_some(along), own })
+    let root = match (walls[0].first(), walls[0].last(), walls[1].first(), walls[1].last()) {
+        (Some(lf), Some(ll), Some(rf), Some(rl)) if butt && !joint.through => {
+            let [left, right] = [[lf, ll], [rf, rl]].map(|[first, last]| (ends(first).0.y - ends(last).1.y).abs());
+            Some(Root { toe: [ends(lf).0, ends(rf).0], at: [ends(ll).1, ends(rl).1], thickness: left.min(right), d: joint.d })
+        }
+        _ => None,
+    };
+    Ok(GrooveWeld { body, frame, fill, zone, along: (!lofted).then_some(along), own, root })
 }
 
 /// [`fill_of`] the left and the right one of `walls`; with `from_root` a depth is filled from the bottom
@@ -1498,6 +1745,7 @@ pub(crate) fn fill_from_root(walls: [&[Seg2]; 2], depth_normal: Option<Vec2>, op
     fill.notes.extend(low.told);
     Ok(fill)
 }
+
 /// The lowest part of a groove deeper than the depth asked ([`lowest`]).
 pub(crate) struct LowestFill {
     walls: [Vec<Seg2>; 2],
@@ -1506,6 +1754,7 @@ pub(crate) struct LowestFill {
     /// Blended toes asked, which it cannot have.
     pub(crate) told: Option<FillNote>,
 }
+
 impl LowestFill {
     /// Its walls, from the level it is filled to down to the root.
     pub(crate) fn walls(&self) -> [&[Seg2]; 2] {
@@ -1513,6 +1762,7 @@ impl LowestFill {
         [left, right]
     }
 }
+
 /// A partial penetration weld in a groove cut deeper than its depth: a welder cannot lay it over the
 /// open groove, so its lowest part is filled that deep, from the root up, and the rest stays empty
 /// (AlexanderMech, 22 Dec 2026). Measured from where the groove closes, or opens on the far side (the higher
@@ -1570,6 +1820,15 @@ fn step(left: &[Seg2], right: &[Seg2], tol: f64) -> Option<f64> {
     ([*b, *p, *q].iter().all(|v| (*v - *a).x.abs() <= tol) && touch).then_some((*p - *a).y)
 }
 
+/// How far (mm, past `zone`) the square ends of two butt plates run into each other: each wall one
+/// line square to the plates, the right one on the left plate's side of the left one. `None` for
+/// any other walls.
+fn lap(left: &[Seg2], right: &[Seg2], zone: f64) -> Option<f64> {
+    let depth = (ends(left.first()?).0 - ends(right.first()?).0).x;
+    let onto = crate::weld_float::moved(right, Vec2::new(depth, 0.0));
+    (depth > zone && step(left, &onto, zone * ALLOWANCE).is_some()).then_some(depth)
+}
+
 /// How thick `pick`'s part is under the point `at` of its outer face (in the frame's plane): how far
 /// apart the first two faces a ray down along `-y` from 1 mm above meets are, the first its outer
 /// face. `None` where the ray does not meet the outer face first, or meets no second face.
@@ -1623,7 +1882,7 @@ fn flat_under(pick: &GroovePick<'_>, root: Vec2, side: f64, piece: &Piece<'_>) -
     let at = Vec2::new(root.x + side, root.y);
     let hits = pick.part.face_hits_by_ray(piece.in_space(Vec2::new(at.x, at.y - MARK_HEIGHT)), y)?;
     let Some(hit) = hits.first() else {
-        return Ok(false);
+        return Ok(None);
     };
     if (hit.distance - MARK_HEIGHT).abs() > tol {
         return Ok(false);
@@ -1822,8 +2081,23 @@ fn stretches_text(stretches: &[Stretch]) -> String {
     if stretches.is_empty() {
         return "the groove keeps one section over no stretch of the joint".to_owned();
     }
-    let list: Vec<String> = stretches.iter().map(|s| format!("{:.2} to {:.2} mm", s.from, s.to)).collect();
-    format!("the groove does not keep one section all along the joint: weld {} along it on their own", list.join(", "))
+    // (rounded into the stretch, so that the numbers typed as From/To lie in it)
+    let within = |s: &Stretch| format!("{:.2} to {:.2} mm", (s.from * 100.0 - 1e-6).ceil().abs() / 100.0, (s.to * 100.0 + 1e-6).floor() / 100.0);
+    let list: Vec<String> = stretches.iter().map(within).collect();
+    // what parts two stretches: a notch through a wall, say (W96); not a step, where they meet
+    let between: Vec<String> = stretches
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [a, b] if b.from - a.to > 0.01 => Some(format!("{:.2} to {:.2} mm", a.to, b.from)),
+            _ => None,
+        })
+        .collect();
+    let broken = if between.is_empty() {
+        String::new()
+    } else {
+        format!(" (a groove wall is interrupted, by a notch say, or changes from {})", between.join(" and from "))
+    };
+    format!("the groove does not keep one section all along the joint{broken}: weld {} along it on their own", list.join(", "))
 }
 
 /// What the weld tool tells the user about a groove weld that built ([`GrooveWeld::notes`]).
@@ -1842,6 +2116,79 @@ impl GrooveWeld {
     #[must_use]
     pub fn notes(&self) -> Vec<WeldNote> {
         self.fill.notes.iter().map(|note| weld_note(note, self.zone)).chain(self.own.iter().cloned()).collect()
+    }
+
+    /// The flat backing run on the back of the groove between the butt plates `picks`, along the bead:
+    /// the seam's flat mark ([`Seam::mark_width`] of the thinner plate wide, [`MARK_HEIGHT`] high),
+    /// centred on the gap at the root and never narrower than it. Between undersides at two levels it
+    /// slopes from root to root; where one plate runs on below the root it stops at that plate's side.
+    /// With `shut` the plates touch at the root, where the walls may end on root faces lying against each
+    /// other: the undersides are read from the plates' thickness beside the groove. `None` where there
+    /// is no flat underside beside the root, a plate stands in its way, or the bead is lofted.
+    /// `height`: a convex run that high in place of the flat one, under level undersides; `None` too where
+    /// it is higher than half a circle.
+    ///
+    /// # Errors
+    /// The errors of the kernel calls.
+    pub(crate) fn back_run(&self, picks: [&GroovePick<'_>; 2], shut: bool, height: Option<f64>) -> Result<Option<Body>> {
+        let (Some(root), Some(along)) = (self.root, self.along) else { return Ok(None) };
+        let piece = Piece { frame: &self.frame, d: root.d, along, zone: self.zone };
+        let (tol, gap) = (self.zone * ALLOWANCE, slab_gap(&piece));
+        let ([mut l, mut r], mut thickness) = (root.at, root.thickness);
+        if shut {
+            // (1 mm in from the groove, as [`build`] measures plates that touch)
+            let [a, b] = root.toe;
+            let (Some((left, left_level)), Some((right, right_level))) =
+                (underside_at_root(picks[0], a, -1.0, l.x, &piece)?, underside_at_root(picks[1], b, 1.0, r.x, &piece)?)
+            else {
+                return Ok(None);
+            };
+            // (the higher underside: a thicker plate runs on below it)
+            let under = left_level.max(right_level);
+            (l.y, r.y, thickness) = (under, under, left.min(right));
+        }
+        let half = Seam { at: l, normal: Vec2::new(0.0, -1.0), thickness, step: 0.0 }.mark_width() / 2.0;
+        let middle = ((l + r) / 2.0).x;
+        let (lo, hi) = ((middle - half).min(l.x), (middle + half).max(r.x));
+        let under = |pick, root, side: f64| if side.abs() <= tol { Ok(Some(0.0)) } else { flat_under(pick, root, side, &piece) };
+        let rises = [under(picks[0], l, lo - l.x)?, under(picks[1], r, hi - r.x)?];
+        let [left, right] = rises.map(|rise| rise.is_some());
+        // how far each plate's underside stands off its root's level at the run's end (plates a little off flat)
+        let [rise_left, rise_right] = rises.map(|rise| rise.unwrap_or(0.0));
+        let level = (l - r).y.abs() <= tol;
+        let bent = !level || rise_left.abs().max(rise_right.abs()) > tol;
+        let (beside, apart) = (left || right, (r - l).x > tol);
+        if !beside || (!level && !apart) {
+            return Ok(None);
+        }
+        let (lo, hi) = (if left { lo } else { l.x }, if right { hi } else { r.x });
+        // the strip from `top` below the undersides to its height, its ends moved in by `inset`
+        let strip = |top: f64, inset: [f64; 2]| {
+            let (a, b) = (lo + inset[0], hi - inset[1]);
+            let mut line = vec![Vec2::new(a, l.y + rise_left)];
+            // (roots that touch are one point: a line of no length is refused, and the whole weld with it)
+            let roots = [Some(l), apart.then_some(r)];
+            line.extend(roots.into_iter().flatten().filter(|p| bent && p.x > a + tol && p.x < b - tol));
+            line.push(Vec2::new(b, r.y + rise_right));
+            let below = |p: &Vec2, by: f64| Vec2::new(p.x, p.y - by);
+            let corners: Vec<Vec2> = line.iter().map(|p| below(p, MARK_HEIGHT)).chain(line.iter().rev().map(|p| below(p, top))).collect();
+            Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }
+        };
+        // its space clear of both plates, a hair off the faces it lies on ([`slab`])
+        let off = |flat: bool| if flat { 0.0 } else { gap };
+        let probe = extrude_planar_regions(&self.frame, &[strip(gap, [off(left), off(right)])], along[0] + gap, along[1] - gap)?;
+        for pick in picks {
+            if boolean(&probe, pick.part, BoolOp::Intersect)?.is_some() {
+                return Ok(None);
+            }
+        }
+        let section = match height {
+            Some(_) if !level => None,
+            Some(_) => run_section([lo, hi], l.y, height),
+            None => Some(strip(0.0, [0.0; 2])),
+        };
+        let Some(section) = section else { return Ok(None) };
+        Ok(Some(extrude_planar_regions(&self.frame, &[section], along[0], along[1])?))
     }
 
     /// The body as a prism: the fill's region in the frame and where it runs along the frame's
@@ -1901,6 +2248,14 @@ pub(crate) fn weld_note(note: &FillNote, zone: f64) -> WeldNote {
         FillNote::BelowToes { side, depth, .. } => {
             (format!("the concave {} dips {depth:.2} mm below the chord, not below either plate's surface", face_name(side)), false)
         }
+        FillNote::SharpToes { side, .. } => (
+            format!(
+                "the {} has sharp toes: beside them is no plate surface for blended toes to run out on, or the overlap asked is within the \
+                 model tolerance",
+                face_name(side)
+            ),
+            false,
+        ),
         // shortcut: a note the kernel adds later shows in its own words until it gets weld words
         _ => (format!("{note:?}"), false),
     };
@@ -1924,7 +2279,7 @@ fn fill_text(why: &FillFailure, fit: Option<f64>) -> String {
         }
         FillFailure::BlendedToesOffChord { side } => {
             format!(
-                "blended toes on the {} need the plates beside the toes to lie square to the joint's depth (a butt joint), at levels close \
+                "blended toes on the {} need the plates beside the toes to lie square to the joint's depth (a butt joint, or a straight T), at levels close \
                  enough for this overlap and height",
                 face_name(side)
             )
@@ -2179,10 +2534,6 @@ pub(crate) fn ends(s: &Seg2) -> (Vec2, Vec2) {
     }
 }
 
-pub(crate) fn near(p: Vec2, q: Vec2, tol: f64) -> bool {
-    (p.x - q.x).abs() <= tol && (p.y - q.y).abs() <= tol
-}
-
 /// Whether two reads of a face's ends are the same line or arc, either way round.
 fn same(a: &Seg2, b: &Seg2, tol: f64) -> bool {
     let ((a0, a1), (b0, b1)) = (ends(a), ends(b));
@@ -2220,38 +2571,3 @@ pub(crate) fn reversed(s: &Seg2) -> Seg2 {
 #[path = "weld_groove_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
-
-fn below(wall: &[Seg2], level: f64, tol: f64) -> Option<Vec<Seg2>> {
-    let mut kept: Vec<Seg2> = Vec::new();
-    for &s in wall.iter().rev() {
-        let (a, b) = ends(&s);
-        if a.y <= level + tol {
-            kept.push(s);
-            if a.y >= level - tol {
-                break;
-            }
-            continue;
-        }
-        if b.y < level - tol {
-            kept.push(match s {
-                Seg2::Line { .. } => Seg2::Line { a: lerp([(a.y, a), (b.y, b)], level), b },
-                Seg2::Arc { center, radius, start, sweep } => {
-                    let up = (level - center.y) / radius;
-                    let at = up.det_atan2((1.0 - up * up).max(0.0).sqrt());
-                    // the last of the two places on the circle at that level that lie on the arc
-                    let turn = [at, std::f64::consts::PI - at]
-                        .into_iter()
-                        .map(|t| ((t - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU))
-                        .filter(|&t| t < sweep.abs())
-                        .max_by(f64::total_cmp)?
-                        .copysign(sweep);
-                    Seg2::Arc { center, radius, start: start + turn, sweep: sweep - turn }
-                }
-                _ => return None,
-            });
-        }
-        break;
-    }
-    kept.reverse();
-    (!kept.is_empty()).then_some(kept)
-}

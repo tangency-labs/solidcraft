@@ -679,6 +679,39 @@ mod outline_tests {
 mod turned_tests {
     use super::*;
 
+    /// On the plane through (1, 2, 3) with x = (0.6, 0.8, 0) and y = Z the normal is
+    /// x × y = (0.8, -0.6, 0), so 5 along it is (1 + 4, 2 - 3, 3) = (5, -1, 3). 2 along x and 3
+    /// along y from there is (6.2, 0.6, 6), which lies at (2, 3) in the first plane, 5 above it.
+    /// Both maps keep to the plain component sums, bit for bit: callers' results rest on them.
+    #[test]
+    fn an_offset_plane_moves_along_its_normal_and_keeps_its_coordinates() {
+        let base = Plane {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            x: Vec3::new(0.6, 0.8, 0.0),
+            y: Vec3::Z,
+        };
+        let moved = base.offset(5.0);
+        assert!((moved.origin - Vec3::new(5.0, -1.0, 3.0)).len() < 1e-12);
+        assert_eq!((moved.x, moved.y), (base.x, base.y));
+        let p = Vec3::new(6.2, 0.6, 6.0);
+        for plane in [base, moved] {
+            let at = plane.to_local(p);
+            assert!((at.x - 2.0).abs() < 1e-12 && (at.y - 3.0).abs() < 1e-12);
+        }
+        assert!((base.height(p) - 5.0).abs() < 1e-12);
+
+        let skew = base.turned(0.3);
+        let (o, x, y, n) = (skew.origin, skew.x, skew.y, skew.normal());
+        let by = Vec3::new(o.x + n.x * 0.7, o.y + n.y * 0.7, o.z + n.z * 0.7);
+        assert_eq!(skew.offset(0.7).origin, by);
+        let d = [p.x - o.x, p.y - o.y, p.z - o.z];
+        let local = Vec2::new(
+            d[0] * x.x + d[1] * x.y + d[2] * x.z,
+            d[0] * y.x + d[1] * y.y + d[2] * y.z,
+        );
+        assert_eq!(skew.to_local(p), local);
+    }
+
     /// `turned(a)` turns the frame about its normal from x towards y:
     /// x' = x·cos a + y·sin a, y' = y·cos a − x·sin a. On XY (x = X, y = Y, normal Z):
     /// a = 90° gives x' = Y, y' = −X; a = 30° gives x' = (√3/2, 1/2, 0), y' = (−1/2, √3/2, 0).

@@ -598,7 +598,7 @@ fn stretches_of(got: &GrooveRefusal, want: &[(f64, f64)]) {
 }
 
 fn weld_over(parts: &[Body; 2], faces: &[Vec<usize>; 2], from: f64, to: f64) -> Result<GrooveWeld> {
-    groove_weld_over([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], &flat(), Stretch { from, to })
+    groove_weld_over([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], &flat(), Stretch { from, to }, None, false)
 }
 
 #[test]

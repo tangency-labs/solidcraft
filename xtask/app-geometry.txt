@@ -1226,9 +1226,6 @@ crates/feature-sheet-metal/src/flat/slit.rs:stretch_through cross=2,dot=3,normal
 crates/feature-sheet-metal/src/flat/slit.rs:tear_slit dot=3,normalized=1
 crates/feature-sheet-metal/src/flat/slit.rs:wall_to_corner dot=1,normalized=1
 crates/feature-weld/src/weld_float.rs:float_layer components=5
-crates/feature-weld/src/weld_passes.rs:Section::near components=7
-crates/feature-weld/src/weld_passes.rs:Section::same_at components=3
-crates/feature-weld/src/weld_passes.rs:Section::straight components=3
 crates/geom/src/arcfit.rs:Seg2::dist_on_span dot=2
 crates/geom/src/arcfit.rs:Seg2::tangent_in normalized=2
 crates/geom/src/arcfit.rs:Seg2::tangent_out normalized=2

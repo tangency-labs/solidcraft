@@ -11,7 +11,7 @@ use solidcraft_kernel::api::{Loop2, Region2, Seg2, Vec2};
 use super::WeldNotice;
 
 /// How far each of a fillet's two toes runs out; `None`: left sharp.
-pub(super) type RunOuts = [Option<f64>; 2];
+pub(crate) type RunOuts = [Option<f64>; 2];
 
 /// The longest run-out that `holds`: `asked`, else in whole tenths of a mm below it.
 pub(super) fn longest(asked: f64, holds: impl Fn(f64) -> bool) -> Option<f64> {
@@ -34,7 +34,7 @@ pub(super) fn longest(asked: f64, holds: impl Fn(f64) -> bool) -> Option<f64> {
 /// The run-outs of a fillet asked to run out `asked`: no longer than its face takes (`section`: the
 /// weld's section with both toes run out that far) and than each toe's part reaches beside it (`room`).
 /// `None` where neither toe can run out.
-pub(super) fn fitted(asked: f64, section: impl Fn(Option<f64>) -> Option<Region2>, room: [&dyn Fn(f64) -> bool; 2]) -> Option<RunOuts> {
+pub(crate) fn fitted(asked: f64, section: impl Fn(Option<f64>) -> Option<Region2>, room: [&dyn Fn(f64) -> bool; 2]) -> Option<RunOuts> {
     let most = longest(asked, |run| section(Some(run)).is_some())?;
     let runs = room.map(|holds| longest(most, holds));
     runs.iter().any(Option::is_some).then_some(runs)
@@ -42,7 +42,7 @@ pub(super) fn fitted(asked: f64, section: impl Fn(Option<f64>) -> Option<Region2
 
 /// The section between `toes` with each run out as `runs` says, put together from the sections `whole`
 /// gives with both toes run out alike.
-pub(super) fn section(toes: [Vec2; 2], runs: RunOuts, whole: impl Fn(Option<f64>) -> Option<Region2>) -> Option<Region2> {
+pub(crate) fn section(toes: [Vec2; 2], runs: RunOuts, whole: impl Fn(Option<f64>) -> Option<Region2>) -> Option<Region2> {
     if runs[0] == runs[1] {
         return whole(runs[0]);
     }
@@ -97,7 +97,7 @@ fn between(face: Seg2, first: Option<Seg2>, last: Option<Seg2>) -> Option<Seg2> 
 }
 
 /// What is told of toes run out `runs` where `asked` was asked; `None` where both are as asked.
-pub(super) fn told(asked: f64, runs: RunOuts) -> Option<WeldNotice> {
+pub(crate) fn told(asked: f64, runs: RunOuts) -> Option<WeldNotice> {
     let text = match runs {
         [Some(a), Some(b)] if a == asked && b == asked => return None,
         [Some(a), Some(b)] if a == b => format!("Blended toes: they run out {a:.2} mm, not {asked:.2} mm, the most that fits on this weld."),

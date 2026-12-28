@@ -28,21 +28,24 @@
 //! # Not covered
 //!
 //! A section that changes along the joint is refused naming the toe edge where it changes (Q217
-//! builds some with a notice later). A toe that closes on itself (a tube with rounded corners)
-//! and a toe edge that is no line or arc (a free curve, Q200) are not built yet; a tube's joint
-//! all the way round is [`crate::weld_groove_revolved`]'s. A J or U face on a flange (a cylinder
+//! builds some with a notice later). A toe that closes on itself (a box section's) is built by
+//! [`hollow_groove_weld`] only, a round tube's by [`crate::weld_groove_revolved`]; a toe edge that is
+//! no line or arc (a free curve, Q200) is not built yet. A J or U face on a flange (a cylinder
 //! along the line) gives no section here. A curved T joint takes the stem first (the plate first
 //! is refused); a stem standing off its plate is refused, as a straight T joint's is. The plate's
 //! face is read in the cuts only: a hole or notch in it between them is not seen.
 
 use std::collections::BTreeMap;
 
-use cad_values::{Plane, Seg2, Vec2, Vec3};
+use cad_geom::space_points::within as near3;
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{
     Body, ChannelFill, FillOptions, KernelError, PathSeg, affine, edge_circle, edge_middle, edge_path, fill_channel, revolved_face_section, sweep,
 };
 
-use crate::weld_groove::{ALLOWANCE, GrooveRefusal, JointPart, WeldNote, ends, near, reversed, same_walls, weld_note, zone_tolerance};
+use crate::weld_groove::{
+    ALLOWANCE, GrooveRefusal, JointPart, MARK_HEIGHT, Seam, WeldNote, apart, ends, lowest, near, reversed, same_walls, weld_note, zone_tolerance,
+};
 use crate::weld_groove_revolved::seg;
 
 /// One part's side of a joint of lines and arcs.
@@ -74,7 +77,7 @@ pub enum BentRefusal {
     /// branch, or fall apart into runs.
     #[error("the Left part's toe does not run as one line of edges from one end to the other")]
     ToeNotOneRun,
-    /// The first part's toe closes on itself (a tube with rounded corners): not built yet.
+    /// The first part's toe closes on itself (a tube's end): not built here.
     #[error("the Left part's toe closes on itself: a joint all the way round is not built here yet")]
     ToeClosed,
     /// Toe edge `edge` of the first part is not one line or one arc (a free curve): not built yet
@@ -133,7 +136,7 @@ impl BentGrooveWeld {
     /// The fill's notes in weld words, as [`crate::weld_groove::GrooveWeld::notes`] says them.
     #[must_use]
     pub fn notes(&self) -> Vec<WeldNote> {
-        self.fill.notes.iter().map(|note| weld_note(note, self.zone)).collect()
+        self.fill.notes.iter().map(|note| weld_note(note, self.zone)).chain(self.own.clone()).collect()
     }
 }
 
@@ -149,14 +152,8 @@ struct Toe {
 struct Station {
     walls: [Vec<Seg2>; 2],
     faces: [Vec<usize>; 2],
-}
-
-/// Where along a toe edge `length` long the section is read (fractions of it): twice the
-/// tolerance in from each end and in the middle. That the walls reach the edge's very ends is
-/// [`reaches_ends`]'s.
-fn stations(length: f64, tol: f64) -> [f64; 3] {
-    let end = (2.0 * tol / length).min(0.5);
-    [end, 0.5, 1.0 - end]
+    /// Whether each part's last groove face lies in the cut in pieces: round a bore.
+    hollow: [bool; 2],
 }
 
 /// The weld that fills the groove between the two picks all along a joint of lines and arcs, as
@@ -313,7 +310,7 @@ fn toe_section(picks: [&BentPick<'_>; 2], hollow: bool) -> Result<ToeSection> {
     let zone = zone_tolerance()?;
     let tol = zone * ALLOWANCE;
     let [left, right] = picks;
-    let toe = toe_run(left, tol)?;
+    let toe = toe_run(left, tol, hollow)?;
     let Some(first) = toe.first() else {
         return Err(GrooveRefusal::Invalid("a toe with no edge").into());
     };
@@ -353,21 +350,50 @@ fn toe_section(picks: [&BentPick<'_>; 2], hollow: bool) -> Result<ToeSection> {
     // shortcut: between those readings a face is taken to run whole (a hole or notch inside a
     // flange or the bend is not seen); a kernel check of each face's extent along its toe edge if
     // one comes up.
+    let closed = toe.len() > 1 && toe.last().is_some_and(|t| near3(t.seg.end(), first.seg.start(), tol));
     let mut sections: Vec<Station> = Vec::with_capacity(toe.len());
-    for t in &toe {
+    for (i, t) in toe.iter().enumerate() {
         let Some(length) = t.seg.length().filter(|&l| l > 4.0 * tol) else {
             return Err(BentRefusal::NoSection { part: JointPart::Left, edge: t.edge });
         };
-        let mut read: Vec<Station> = Vec::with_capacity(3);
-        for f in stations(length, tol) {
-            read.push(station(picks, t, f, across, through, tol)?);
+        let read = |f: f64| {
+            let section = station(picks, t, f, across, [through, hollow], tol)?;
+            if hollow { on_plate(section, tol) } else { Ok(section) }
+        };
+        let mid = read(0.5)?;
+        if hollow && !mid.hollow.contains(&true) {
+            return Err(BentRefusal::NoSection { part: JointPart::Left, edge: t.edge });
         }
-        let mid = read.swap_remove(1);
         let reference = sections.first().unwrap_or(&mid);
-        if read.iter().chain([&mid]).any(|s| !same_walls(&s.walls, &reference.walls, tol)) {
+        let same = |s: &Station| same_walls(&s.walls, &reference.walls, tol);
+        if !same(&mid) {
             return Err(BentRefusal::SectionChanges { edge: t.edge });
         }
-        reaches_ends(picks, t, &mid, across, tol)?;
+        // at a tube's sharp corner the next wall stands in the cut: this one is read from where
+        // that one's inner face meets it on (twice the wall's depth in at an open end, whose corner is not known)
+        let depth = mid.walls.iter().flatten().flat_map(|s| <[Vec2; 2]>::from(ends(s))).map(|p| p.y.abs()).fold(0.0, f64::max);
+        let corner = |one: Option<&Toe>, two: Option<&Toe>| {
+            let ways = one.zip(two).and_then(|(p, q)| Some((p.seg.tangents()?.1, q.seg.tangents()?.0)));
+            let turn = ways.map_or(2.0, |(u, v)| {
+                let c = cad_geom::about_line::lean(u, v).clamp(-1.0, 1.0);
+                ((1.0 - c) / (1.0 + c)).sqrt()
+            });
+            if hollow { turn * depth } else { 0.0 }
+        };
+        let before = if i > 0 { toe.get(i - 1) } else { toe.last().filter(|_| closed) };
+        let after = toe.get(i + 1).or_else(|| toe.first().filter(|_| closed));
+        let mut whole_at = Vec::with_capacity(2);
+        for (at_end, inset) in [(false, corner(before, Some(t))), (true, corner(Some(t), after))] {
+            if inset <= tol {
+                whole_at.push(if at_end { 1.0 } else { 0.0 });
+            }
+            // (clear of that inner face: a cut that holds it reads the bore as part of the end face)
+            let f = (inset + 2.0 * tol) / length;
+            if f < 0.5 && !same(&read(if at_end { 1.0 - f } else { f })?) {
+                return Err(BentRefusal::SectionChanges { edge: t.edge });
+            }
+        }
+        reaches_ends(picks, t, &mid, across, &whole_at, tol)?;
         sections.push(mid);
     }
     // every groove face gives a wall somewhere
@@ -376,10 +402,169 @@ fn toe_section(picks: [&BentPick<'_>; 2], hollow: bool) -> Result<ToeSection> {
             return Err(GrooveRefusal::PicksNotOneChain { part, face }.into());
         }
     }
-    let Some(section) = sections.first() else {
+    let Some(section) = sections.into_iter().next() else {
         return Err(GrooveRefusal::Invalid("a toe with no edge").into());
     };
-    let [left_wall, right_wall] = &section.walls;
+    let whole = section.walls.clone();
+    let walls = if hollow {
+        settled(section.walls, section.hollow, tol).ok_or(BentRefusal::NoSection { part: JointPart::Right, edge: first.edge })?
+    } else {
+        section.walls
+    };
+    Ok(ToeSection { walls, whole, toe, across, zone, tol })
+}
+
+/// Why a hollow section standing on a plate with no gap gets no butt weld.
+pub(crate) const STANDS_SHUT: &str =
+    "there is no groove to fill here: the parts meet with no gap. Weld the foot of a T joint with a fillet, or cut a groove (bevel, V, J)";
+
+/// The section `read` across a hollow part's wall (the first), the second part's wall no higher and no deeper
+/// than that one where it is the flat face of a plate the hollow part stands on: a cap flush with it, or a
+/// plate that reaches past it by at least the wall's own thickness (less is a step, sloped over as between
+/// plates). Read so in every cut, a hole in the plate clear of the wall changes nothing.
+///
+/// # Errors
+/// [`GrooveRefusal::Invalid`] with [`STANDS_SHUT`] for a square end on such a plate with no gap.
+fn on_plate(mut read: Station, tol: f64) -> Result<Station> {
+    let reach = |wall: &[Seg2]| Some([ends(wall.first()?).0.y, ends(wall.last()?).1.y]);
+    let (Some([top, low]), Some([plate_top, plate_low])) = (reach(&read.walls[0]), reach(&read.walls[1])) else { return Ok(read) };
+    let stands = plate_top - top >= top - low;
+    let capped = (plate_top - top).abs() <= tol && !read.hollow[1];
+    if !(stands || capped) || plate_low > low + tol {
+        return Ok(read);
+    }
+    let land = read.walls[1].iter().enumerate().find_map(|(i, s)| match *s {
+        Seg2::Line { a, b } if a.y >= top - tol && b.y <= low + tol && (a - b).y > tol => Some((i, a, b)),
+        _ => None,
+    });
+    let Some((i, a, b)) = land else { return Ok(read) };
+    let at = |y: f64| {
+        let y = y.clamp(b.y, a.y);
+        cad_geom::section_points::line_at(a, b, y)
+    };
+    let (from, to) = (at(top), at(low));
+    // (the first wall's toe is the cut's origin)
+    if stands && from.x <= tol {
+        return Err(GrooveRefusal::Invalid(STANDS_SHUT).into());
+    }
+    read.walls[1] = vec![Seg2::Line { a: from, b: to }];
+    // (each wall's faces in its order: the land's first)
+    read.faces[1].swap(0, i);
+    Ok(read)
+}
+
+/// The walls of a hollow section's end as they are filled: a cap plate's face, whole across the bore,
+/// ended level with the tube's wall, and root faces lying against each other left off,
+/// as between plates. `None` where the two walls do not stand beside each other.
+fn settled(mut walls: [Vec<Seg2>; 2], hollow: [bool; 2], tol: f64) -> Option<[Vec<Seg2>; 2]> {
+    let [left, right] = &mut walls;
+    let reach = |wall: &[Seg2]| Some([ends(wall.first()?).0.y, ends(wall.last()?).1.y]);
+    let ([top, low], [other_top, other_low]) = (reach(left)?, reach(right)?);
+    let root = low.max(other_low);
+    for wall in [&mut *left, &mut *right].into_iter().filter(|_| hollow[0] != hollow[1]) {
+        if let Some(Seg2::Line { a, b }) = wall.last_mut()
+            && a.y - root > tol
+            && root - b.y > tol
+        {
+            *b = cad_geom::section_points::line_share_at(*a, *b, root);
+        }
+    }
+    if root > top.min(other_top) - tol {
+        return None;
+    }
+    while left.len() > 1
+        && right.len() > 1
+        && let (Some(l), Some(r)) = (left.last(), right.last())
+        && near(ends(l).0, ends(r).0, tol)
+        && near(ends(l).1, ends(r).1, tol)
+    {
+        left.pop();
+        right.pop();
+    }
+    Some(walls)
+}
+
+/// A joint of lines and arcs read across its toe ([`toe_section`]).
+pub(crate) struct ToeSection {
+    /// The two walls the groove is filled between, from their toes.
+    pub(crate) walls: [Vec<Seg2>; 2],
+    /// The same with the root faces that lie against each other.
+    pub(crate) whole: [Vec<Seg2>; 2],
+    toe: Vec<Toe>,
+    across: [f64; 3],
+    zone: f64,
+    tol: f64,
+}
+
+impl ToeSection {
+    /// The first toe edge, a record edge of the first part.
+    pub(crate) fn edge(&self) -> usize {
+        self.toe.first().map_or(0, |t| t.edge)
+    }
+
+    /// Where the toe starts and ends.
+    pub(crate) fn run(&self) -> [[f64; 3]; 2] {
+        let end = |t: Option<&Toe>, at_end: bool| t.map_or([0.0; 3], |t| arr(if at_end { t.seg.end() } else { t.seg.start() }));
+        [end(self.toe.first(), false), end(self.toe.last(), true)]
+    }
+}
+
+/// The groove across the walls of a hollow section's end: `picks` name the outer faces of one wall, of
+/// several that meet, or of all, and the groove faces from them in to the bore. As [`bent_groove_weld`]
+/// reads its joint, but the toe may turn sharp corners and close on itself.
+///
+/// # Errors
+/// As [`bent_groove_weld`]'s before it fills; [`BentRefusal::NoSection`] where neither part is hollow in the
+/// cut, or the two walls do not stand beside each other.
+pub(crate) fn hollow_section(picks: [&BentPick<'_>; 2]) -> Result<ToeSection> {
+    toe_section(picks, true)
+}
+
+/// A bead along walls of a hollow section's end ([`hollow_groove_weld`]).
+pub(crate) struct HollowWeld {
+    pub(crate) body: Body,
+    /// The plane its section `region` lies in, where `path` starts.
+    pub(crate) section: Plane,
+    pub(crate) region: Region2,
+    pub(crate) path: Vec<PathSeg>,
+    pub(crate) notes: Vec<WeldNote>,
+    /// The ends touch with no groove: the flat mark on their seam.
+    pub(crate) mark: bool,
+}
+
+/// The weld between the ends of two hollow sections along the walls `picks` name ([`hollow_section`]),
+/// mitred at sharp corners; `gap`: the root gap asked, as [`crate::weld_groove::groove_weld_to_part_end_at_gap`]
+/// takes it.
+///
+/// # Errors
+/// As [`hollow_section`]'s; [`GrooveRefusal::Fill`] with the size that builds; the errors of the kernel calls.
+pub(crate) fn hollow_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions, gap: Option<f64>) -> Result<HollowWeld> {
+    let mut read = toe_section(picks, true)?;
+    let gap = opened_on_plate(picks, &mut read, gap);
+    if let (Some(gap), Some(l), Some(r)) = (gap, read.walls[0].last(), read.walls[1].last()) {
+        let half = (gap - (ends(r).1 - ends(l).1).x) / 2.0;
+        let by = |wall: &[Seg2], x: f64| crate::weld_float::moved(wall, Vec2::new(x, 0.0));
+        read.walls = [by(&read.walls[0], -half), by(&read.walls[1], half)];
+    }
+    let mark = apart(&read.walls[0], &read.walls[1], read.tol).is_some_and(|g| g <= read.zone);
+    let (region, notes) = if let (true, Some(first), Some(last)) = (mark, read.walls[0].first(), read.walls[0].last()) {
+        let (toe, root) = (ends(first).0, ends(last).1);
+        let seam = Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness: (toe - root).y, step: 0.0 };
+        let half = seam.mark_width() / 2.0;
+        let (lo, hi) = (toe.y, toe.y + MARK_HEIGHT);
+        let corners = [(toe.x - half, lo), (toe.x + half, lo), (toe.x + half, hi), (toe.x - half, hi)].map(|(x, y)| Vec2::new(x, y));
+        (Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }, Vec::new())
+    } else {
+        let (fill, told) = filled_over(picks, &read, options)?;
+        (fill.region, fill.notes.iter().map(|note| weld_note(note, read.zone)).chain(told).collect())
+    };
+    let (body, section, path) = swept_along(picks[0], &read, &region)?;
+    Ok(HollowWeld { body, section, region, path, notes, mark })
+}
+
+/// The groove `read` filled as `options` asks ([`fill_channel`]), a depth from the bottom up ([`lowest`]).
+fn filled(read: &ToeSection, options: &FillOptions) -> Result<ChannelFill> {
+    let [left_wall, right_wall] = &read.walls;
     // the depth along y where the second toe is level with the first
     let level = right_wall.first().is_some_and(|s| ends(s).0.y.abs() <= tol);
     let fill = match fill_channel(left_wall, right_wall, level.then(|| Vec2::new(0.0, 1.0)), options)? {
@@ -387,15 +572,25 @@ fn toe_section(picks: [&BentPick<'_>; 2], hollow: bool) -> Result<ToeSection> {
         Err(refusal) => return Err(GrooveRefusal::Fill { why: refusal.why, fit: refusal.fit }.into()),
     };
     // the sweep starts where `across` × y runs along the path; else from the toe's other end
-    let mut path: Vec<(PathSeg, usize)> = toe.iter().map(|t| (t.seg, t.outer)).collect();
-    let (plane, forward) = start_plane(left, path.first(), across, false)?;
+    let mut path: Vec<(PathSeg, usize)> = read.toe.iter().map(|t| (t.seg, t.outer)).collect();
+    // round sharp corners it starts half way along a side, not in a mitre
+    if let (Some(&(first @ PathSeg::Line { a, b }, outer)), Some((last, _))) = (path.first(), path.last())
+        && near3(last.end(), a, read.tol)
+        && let (Some((from, _)), Some((_, into))) = (first.tangents(), last.tangents())
+        && cad_geom::about_line::lean(from, into) < 1.0 - 1e-6
+    {
+        let middle = a + (b - a) * 0.5;
+        path[0].0 = PathSeg::Line { a: middle, b };
+        path.push((PathSeg::Line { a, b: middle }, outer));
+    }
+    let (plane, forward) = start_plane(left, path.first(), read.across, false)?;
     if !forward {
         path = path.into_iter().rev().map(|(s, o)| (s.reversed(), o)).collect();
     }
-    let (plane, _) = if forward { (plane, true) } else { start_plane(left, path.first(), across, true)? };
+    let (plane, _) = if forward { (plane, true) } else { start_plane(left, path.first(), read.across, true)? };
     let path: Vec<PathSeg> = path.into_iter().map(|(s, _)| s).collect();
-    let body = sweep(&plane, &fill.region, &path)?;
-    Ok(BentGrooveWeld { body, section: plane, path, fill, zone })
+    let body = sweep(&plane, region, &path)?;
+    Ok((body, plane, path))
 }
 
 /// Whether `pick` is a T joint's through part: its one groove face is its one outer face, in range.
@@ -437,8 +632,9 @@ fn toe_edges(pick: &BentPick<'_>, part: JointPart) -> Result<Vec<(usize, usize)>
 }
 
 /// The first part's toe edges in order from one end to the other (by their vertices, from the
-/// end vertex of lowest index), each as its one line or arc ([`line_or_arc`]) running that way.
-fn toe_run(pick: &BentPick<'_>, tol: f64) -> Result<Vec<Toe>> {
+/// end vertex of lowest index), each as its one line or arc ([`line_or_arc`]) running that way; with
+/// `closes` also round a toe that comes back to where it starts.
+fn toe_run(pick: &BentPick<'_>, tol: f64, closes: bool) -> Result<Vec<Toe>> {
     let edges = toe_edges(pick, JointPart::Left)?;
     let topology = pick.part.topology();
     let vertices = |e: usize| topology.edge_vertices(e).ok_or(GrooveRefusal::Invalid("an edge the kernel does not have"));
@@ -456,7 +652,7 @@ fn toe_run(pick: &BentPick<'_>, tol: f64) -> Result<Vec<Toe>> {
     }
     let lone: Vec<u32> = count.iter().filter(|&(_, &n)| n == 1).map(|(&v, _)| v).collect();
     let mut at = match lone.as_slice() {
-        [] => return Err(BentRefusal::ToeClosed),
+        [] => *count.keys().next().filter(|_| closes && edges.len() > 2).ok_or(BentRefusal::ToeClosed)?,
         [first, _] => *first,
         _ => return Err(BentRefusal::ToeNotOneRun),
     };
@@ -508,7 +704,7 @@ pub(crate) fn line_or_arc(part: &Body, edge: usize) -> Result<PathSeg> {
 
 /// The section across toe edge `t`, a fraction `f` of the way along it: both walls from their
 /// toes in the plane square to it (see [`bent_groove_weld`]).
-fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], through: bool, tol: f64) -> Result<Station> {
+fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], [through, hollow]: [bool; 2], tol: f64) -> Result<Station> {
     let (p, y) = cut_frame(picks[0], t, f, across)?;
     let plane = Plane { origin: v3(p), x: v3(across), y: v3(y) };
     let at = |q: [f64; 3]| Vec2::new(affine::distance_along(p, across, q), affine::distance_along(p, y, q));
@@ -526,17 +722,23 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], through
         // (the cut's origin; a cut across one wall of a channel's end meets its other wall too,
         // just as far across the joint, B15 SM34)
         let outer: Vec<Vec2> = pieces(right, right.outer, &plane, &at)?.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).collect();
-        let right_toe = right_pieces
-            .iter()
-            .flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s)))
-            .filter(|p| outer.iter().any(|q| near(*p, *q, tol)))
-            .min_by(|p, q| (p.x * p.x + p.y * p.y).total_cmp(&(q.x * q.x + q.y * q.y)))
+        let nearest = |on: &dyn Fn(Vec2) -> bool| {
+            let points = right_pieces.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).filter(|p| on(*p));
+            points.min_by(|&p, &q| cad_geom::section_points::leaning(p, p).total_cmp(&cad_geom::section_points::leaning(q, q)))
+        };
+        // (square to a round corner of a hollow section the cut runs aslant off the plate it stands on: the plate's sides
+        // give no line there, and its face ends on the weld's side)
+        let right_toe = nearest(&|p| outer.iter().any(|q| near(p, *q, tol)))
+            .or_else(|| if hollow { nearest(&|p| p.y >= -tol) } else { None })
             .ok_or(no(JointPart::Right))?;
         walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?
     };
+    let in_pieces =
+        |pieces: &[(usize, Seg2)], wall: &[(usize, Seg2)]| wall.last().is_some_and(|(last, _)| pieces.iter().filter(|(f, _)| f == last).count() > 1);
+    let hollow = [in_pieces(&left_pieces, &left_wall), in_pieces(&right_pieces, &right_wall)];
     let faces = [left_wall.iter().map(|&(f, _)| f).collect(), right_wall.iter().map(|&(f, _)| f).collect()];
     let walls = [left_wall.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), right_wall.into_iter().map(|(_, s)| s).collect()];
-    Ok(Station { walls, faces })
+    Ok(Station { walls, faces, hollow })
 }
 
 /// A T joint's through part's wall in a cut, from its face's `pieces` there: along the line of
@@ -609,15 +811,15 @@ fn out_of_face(pick: &BentPick<'_>, seg: PathSeg, outer: usize, p: [f64; 3]) -> 
     }
 }
 
-/// Both walls of `section` (read inside toe edge `t`) reach the edge's very ends: every end of
-/// every line or arc of a wall, placed in the cut at each end of the edge, lies on its face within
+/// Both walls of `section` (read inside toe edge `t`) reach the edge's very ends, those of `at` (0 its
+/// start, 1 its end): every end of every line or arc of a wall, placed in the cut there, lies on its face within
 /// `tol` (the kernel's closest point). Readings inside the edge cannot see a part that stops short
 /// of its end by less than their distance from it (CodeRabbit on #24123).
 ///
 /// # Errors
 /// [`BentRefusal::NoSection`] naming the part whose face stops short; the kernel's errors.
-fn reaches_ends(picks: [&BentPick<'_>; 2], t: &Toe, section: &Station, across: [f64; 3], tol: f64) -> Result<()> {
-    for f in [0.0, 1.0] {
+fn reaches_ends(picks: [&BentPick<'_>; 2], t: &Toe, section: &Station, across: [f64; 3], at: &[f64], tol: f64) -> Result<()> {
+    for &f in at {
         let (p, y) = cut_frame(picks[0], t, f, across)?;
         for ((pick, part), (walls, faces)) in picks.into_iter().zip([JointPart::Left, JointPart::Right]).zip(section.walls.iter().zip(&section.faces))
         {
@@ -717,10 +919,6 @@ fn middle(part: &Body, edge: usize) -> Result<[f64; 3]> {
         Some(p) => Ok(arr(p)),
         None => Err(GrooveRefusal::Invalid("an edge whose middle the kernel cannot find").into()),
     }
-}
-
-fn near3(p: Vec3, q: Vec3, tol: f64) -> bool {
-    (p.x - q.x).abs() <= tol && (p.y - q.y).abs() <= tol && (p.z - q.z).abs() <= tol
 }
 
 fn arr(v: Vec3) -> [f64; 3] {

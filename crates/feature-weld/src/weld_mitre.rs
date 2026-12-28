@@ -50,7 +50,7 @@ pub const MITRE_TOES: f64 = 4.0;
 /// exactly tangent, the cut by the part finds the bead face and the skin within its zone all along
 /// a band at the toe and refuses (SM14); 5° parts them 0.01 mm within 0.1 mm of the toe. Upgrade
 /// if the kernel cuts tangent contacts.
-const RUN_OUT_LIFT: f64 = 5.0 * std::f64::consts::PI / 180.0;
+pub(crate) const RUN_OUT_LIFT: f64 = 5.0 * std::f64::consts::PI / 180.0;
 /// How far Convex's arc runs on past each toe, under its skin (mm along the arc).
 const RUN_PAST: f64 = 0.3;
 /// How far under its skin Blended's run-out starts (mm), past the toe by this over the lift's
@@ -1567,7 +1567,7 @@ fn section(face: MitreFace, half: f64, e: f64, bottom: &[[f64; 2]], room: f64, s
 }
 
 /// The arc from `p` through `q` to `r`.
-fn arc3(p: [f64; 2], q: [f64; 2], r: [f64; 2]) -> Seg2 {
+pub(crate) fn arc3(p: [f64; 2], q: [f64; 2], r: [f64; 2]) -> Seg2 {
     let d = 2.0 * (p[0] * (q[1] - r[1]) + q[0] * (r[1] - p[1]) + r[0] * (p[1] - q[1]));
     if d.abs() < 1e-12 {
         return Seg2::Line { a: v2(p), b: v2(r) };
@@ -1587,7 +1587,7 @@ fn arc3(p: [f64; 2], q: [f64; 2], r: [f64; 2]) -> Seg2 {
 }
 
 /// A part's thickness: the nearest flat face facing back from one of its flat `skins`.
-fn thickness(body: &Body, skins: &[usize]) -> Option<f64> {
+pub(crate) fn thickness(body: &Body, skins: &[usize]) -> Option<f64> {
     skins
         .iter()
         .filter_map(|&s| Some((arr(body.planar_face(s)?.origin), normal(body, s)?)))
@@ -1616,7 +1616,7 @@ fn thinner((a, skins): (&Body, &[usize]), (b, fb): (&Body, usize), path: &[Vec<[
 }
 
 /// The flush mark's width on a plate `t` thick, as a square butt's (Q98).
-fn mark_width(t: f64) -> f64 {
+pub(crate) fn mark_width(t: f64) -> f64 {
     if t > 10.0 { 5.0 } else { t }
 }
 

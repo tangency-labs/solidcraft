@@ -365,7 +365,11 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             let side_hint = if state.fills_relief() {
                 "Other side: the face on the inside of the corner. Both: a face on each side."
             } else if state.weld_type == WeldType::Butt && state.t_one_face {
-                "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line). Both: the bevel, and a fillet of its own size behind the stem."
+                "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line)."
+            } else if state.hollow_joint {
+                "Other side: inside the tube or box section. Both: inside and outside."
+            } else if groove && state.groove_name() == "square" {
+                "Other side: welded from the opposite face. Both: the gap welded from each face, with a finish on both."
             } else if groove {
                 "Other side: welded from the opposite face. Both: one bead from each face of the double groove."
             } else if state.weld_type == WeldType::Fillet && (state.closed_run || state.all_around) {
@@ -410,6 +414,10 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             if !state.no_corners && !state.round_gap {
                 render(sink, [Field::choice("fillet_corners", "Corners", &mut state.fillet_corners, &["Wrapped", "Mitred"])]);
             }
+        }
+        // a box section's end is welded round all its walls, or on the ones clicked
+        if state.weld_type == WeldType::Butt && !state.floating && state.hollow_joint {
+            render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
         }
         // (main's both-sides toggle is the side choice above here)
         if state.weld_type == WeldType::Edge && !state.no_corners {

@@ -413,6 +413,8 @@ pub struct WeldPanelState {
     /// A butt weld's picks are two cut faces touching on a mitre (B18): its toes' width `w` is
     /// asked for and Concave is not offered.
     pub mitre_joint: bool,
+    /// A butt weld's picks lie on a hollow section's end, which it can run all around.
+    pub hollow_joint: bool,
     /// The Symbol section's rows are shown.
     pub symbol_open: bool,
     /// Set by a click on the pinned symbol, which only reads the panel: the next pass opens the
@@ -573,6 +575,7 @@ impl Default for WeldPanelState {
             tack_mode: 0,
             stud_picked: false,
             mitre_joint: false,
+            hollow_joint: false,
             symbol_open: false,
             symbol_requested: std::sync::Arc::default(),
             quality: String::new(),

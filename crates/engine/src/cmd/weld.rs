@@ -282,6 +282,16 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &state);
         // a seam clicked at the ends of a guide sketch's curves follows them (SE16)
         solidcraft_doc::weld_path::seam_clicks_on_sketch(&mut settings, &state);
+        // (built or refused, never taken and dropped)
+        if replace.is_none() && !settings.corner_sides.is_empty() {
+            let parts: Vec<(&str, _)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+            let clicked = WeldSettings { corner_sides: Vec::new(), ..settings.clone() };
+            if solidcraft_doc::weld_build::corner_sides(&clicked, &parts).is_empty() {
+                return Err(bad(CMD, "`corner_sides`: the picks name no corner between bends that this weld fills from one side"));
+            }
+        }
+        // the welds beside it that a fillet runs on over (B42-1), for the build alone
+        settings.over = s.seams_beside(&settings, replace, &state);
         // the bead the weld tool previewed for exactly this weld on this model is placed as it
         // is: building it again here would hold the window for as long as the preview took
         // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)

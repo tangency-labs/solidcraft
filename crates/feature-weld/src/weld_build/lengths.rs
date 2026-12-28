@@ -1082,7 +1082,15 @@ fn groove_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> 
     let [a, b] = named(&[&groove])[..] else { return None };
     let area = picked(s, "area", parts).ok()?;
     let other_side = s.side == "other" && !s.both_sides;
-    let sides: Vec<(usize, Vec<usize>, Vec<usize>)> = match bent_sides(parts, &groove, [a, b], other_side) {
+    // (round an axis: from the outside a welder measures, whichever face is clicked)
+    let round = || {
+        let near = groove.iter().find_map(|p| p.at);
+        if area.is_empty() { super::round_groove::sides_round([parts[a].1, parts[b].1], near, other_side) } else { None }
+    };
+    let read = bent_sides(parts, &groove, [a, b], other_side).or_else(|| round().map(|[(oa, ga), (ob, gb)]| ((vec![oa], ga), (vec![ob], gb))));
+    // (read a plate at a time: neither round bends nor round an axis)
+    let apart = read.is_none();
+    let mut sides: Vec<(usize, Vec<usize>, Vec<usize>)> = match read {
         Some(((oa, ga), (ob, gb))) => vec![(a, oa, ga), (b, ob, gb)],
         None => [(a, b), (b, a)]
             .into_iter()
