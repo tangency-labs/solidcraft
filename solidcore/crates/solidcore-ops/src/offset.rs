@@ -10,7 +10,7 @@
 //!   move inward.
 //! - [`transform_face`]: one support moved rigidly, its neighbours retrimmed on their own
 //!   supports, without rebuilding tangent blends.
-//! - [`thicken`]: a sheet thickened, or moved back by half first.
+//! - [`thicken`]: a sheet thickened to one side or half each way.
 //! - [`offset_sheet`]: every face of a sheet moved onto its surface's offset
 //!   (`SmApiOffsetBrepFull`).
 //! - [`offset_sheet_joined`]: a sheet's faces moved as one sheet, extended or trimmed to meet
@@ -47,7 +47,7 @@ use solidcore::offset::offset_executive::closed_thicken::{
 use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
 use solidcore::offset::offset_executive::p2::{
     cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
-    shell_brep_simple, OffsetOptions, ShellOptions,
+    shell_brep_simple, thicken_symmetric_at_steps, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -1877,8 +1877,12 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
     })
 }
 
-/// The sheet `body` thickened by `thickness` along its normals, or (`symmetric`) moved back by
-/// half first: a closed manifold solid ([`Expect::SOLID`] under the plain call's contract,
+/// The sheet `body` thickened by `thickness` along its normals, or (`symmetric`) half each
+/// way. A symmetric wall starts half a thickness back except at a stepped rim, where
+/// both halves start on the sheet if they close and unite. Otherwise the
+/// single shell must keep both skins of every face and pass the full check.
+/// The result is a closed manifold solid
+/// ([`Expect::SOLID`] under the plain call's contract,
 /// [`finish_closed`]; [`Error::NotSolid`] if not). Its walls are offset surfaces, often with no
 /// NURBS form, so no proof of the volume's sign is asked for.
 ///
@@ -1986,6 +1990,7 @@ fn thicken_sheet(
         let back = -0.5 * thickness;
         // (solidcraft#13618) the sheet as given, for its two halves should the one wall fail
         let mut given = None;
+        let mut step = None;
         if symmetric {
             // (solidcraft#36969) half of the wall lies on the side where the offset folds at a
             // cone's tip, so a sheet with such a tip on its rim is refused before it is moved
@@ -1994,18 +1999,32 @@ fn thicken_sheet(
                     return Ok(Err(Error::NotSolid));
                 }
             }
+            match thicken_symmetric_at_steps(k, b, back) {
+                Ok(Some(made)) => return replace_closed(k, b, made, expect),
+                Ok(None) => {}
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(e) => {
+                    // (the sheet for its halves without the marks the one wall is read by)
+                    given = Some(b.clone_standing_for_self_keeping_definitions()?);
+                    step = Some((e, crate::history::SheetFaces::tag(b)?));
+                }
+            }
             match offset_brep_simple(k, b, offset_options(back)) {
-                Ok(moved) => given = Some(std::mem::replace(b, moved)),
+                Ok(moved) => {
+                    let sheet = std::mem::replace(b, moved);
+                    given = given.or(Some(sheet));
+                }
                 Err(e) if e.is_cancelled() => return Err(e),
                 // the move itself can be refused where each half builds
                 Err(e) => {
-                    return match thicken_by_halves(k, Some(b), back, expect)? {
-                        Some(solid) => {
-                            *b = solid;
-                            Ok(Ok(()))
-                        }
-                        None => Ok(Err(status(e, &in_list(b)))),
-                    }
+                    let whole = given.as_ref().unwrap_or(&*b);
+                    return if let Some(solid) = thicken_by_halves(k, Some(whole), back, expect)? {
+                        *b = solid;
+                        Ok(Ok(()))
+                    } else {
+                        let why = step.map_or(e, |(refused, _)| refused);
+                        Ok(Err(status(why, &in_list(b))))
+                    };
                 }
             }
             // the move can also fold a sheet cut short of a tip onto one
@@ -2015,7 +2034,24 @@ fn thicken_sheet(
                 }
             }
         }
-        match shell_brep_full(k, b, thickness, &[]) {
+        let shell = shell_brep_full(k, b, thickness, &[]);
+        if let Some((refused, faces)) = step {
+            return match shell.and_then(|made| complete_step_wall(k, made, faces)) {
+                Ok(Some(made)) => {
+                    *b = made;
+                    Ok(Ok(()))
+                }
+                Err(e) if e.is_cancelled() => Err(e),
+                Ok(None) | Err(_) => match thicken_by_halves(k, given.as_ref(), back, expect)? {
+                    Some(solid) => {
+                        *b = solid;
+                        Ok(Ok(()))
+                    }
+                    None => Ok(Err(status(refused, &in_list(b)))),
+                },
+            };
+        }
+        match shell {
             Ok(made) => match replace_wall(k, b, made, expect)? {
                 Err(refused) if !symmetric => {
                     if thicken_back_from_moved(k, b, thickness, expect)? {
@@ -2070,6 +2106,34 @@ fn thicken_sheet(
             run(k, b)
         }
     })?
+}
+
+/// At a gentle bend the shell from the moved sheet can enclose the whole
+/// wall with extra caps attached at the step. Keep only the boundaries of
+/// its finite regions. A closed region can also be just one wall, so check
+/// both skins of every input face after removing those caps.
+fn complete_step_wall(
+    k: &mut Kernel,
+    mut made: Brep,
+    faces: crate::history::SheetFaces,
+) -> solidcore::Result<Option<Brep>> {
+    use solidcore::topology::brep::p5::make_manifold;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+
+    if !is_manifold_solid(&made)? {
+        make_manifold(k, &mut made, None, false)?;
+    }
+    match edit_brep(k, &mut made, |k, b, scope| {
+        solidcore::heal::curve_cusps::heal_fitted_curves(k, b, scope.env)
+    }) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        _ => {}
+    }
+    solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
+    let complete = is_manifold_solid(&made)?
+        && faces.both_skins(&mut made)?
+        && check_brep(k, &mut made, CheckLevel::Level2)?.is_valid();
+    Ok(complete.then_some(made))
 }
 
 /// The symmetric wall of the sheet `given` (`None` for a one-sided thicken, which has none) as

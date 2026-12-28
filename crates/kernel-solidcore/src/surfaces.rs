@@ -9179,6 +9179,21 @@ mod tests {
         assert!(rel(m.volume, 200.0) < 1e-9 && (m.bbox.min.z + 1.0).abs() < 1e-9, "{:?}", m.bbox);
     }
 
+    /// The two extrusions share ten millimetres of the taller one's edge.
+    /// Only that length gains or loses the square at the mitre.
+    #[test]
+    fn thicken_stitched_extrusions_of_different_heights() {
+        let wall = |b, height| extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::ZERO, b }]], 0.0, height).unwrap();
+        let tall = wall(Vec2::new(20.0, 0.0), 20.0);
+        let short = wall(Vec2::new(0.0, 20.0), 10.0);
+        let sheet = stitch(&[&tall, &short], 1e-5).unwrap();
+        for (distance, symmetric, want) in [(-0.5, false, 297.5), (0.5, false, 302.5), (0.5, true, 300.0)] {
+            let body = thicken(&sheet, distance, symmetric).unwrap();
+            let v = measure(&body).unwrap().volume;
+            assert!(!body.is_surface() && rel(v, want) < 1e-9 && body.validity().is_empty(), "{v} vs {want}");
+        }
+    }
+
     fn open_rectangle(origin: Vec3, x: Vec3, y: Vec3, w: f64, h: f64) -> Body {
         let outer = Loop2::polygon(&[Vec2::ZERO, Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)]);
         patch_region(&Plane { origin, x, y }, &Region2 { outer, holes: vec![] }).unwrap()

@@ -2244,22 +2244,24 @@ impl OffsetExecutive {
         original: Option<EdgeuseId>,
     ) -> Result<()> {
         self.build_side_wall_of_edgeuse_with(kernel, original_brep, original, None)
+            .map(|_| ())
     }
 
     /// [`Self::build_side_wall_of_edgeuse`] notifying the new face through
     /// `notifications`, keyed by result identities (`None`: an arena-only store).
+    /// Returns the wall when the edge use has a unique offset.
     pub(super) fn build_side_wall_of_edgeuse_with(
         &mut self,
         kernel: &mut Kernel,
         original_brep: &mut Brep,
         original: Option<EdgeuseId>,
         notifications: Option<&mut NotifyState<'_>>,
-    ) -> Result<()> {
+    ) -> Result<Option<FaceId>> {
         let Some(original) = original else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(offset) = self.offset_edgeuse(original) else {
-            return Ok(());
+            return Ok(None);
         };
         let within = self.approximation_tol_3d;
         let offset_brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
@@ -2319,7 +2321,7 @@ impl OffsetExecutive {
             )?,
         };
         self.closing_faces.push(new_face); // [B549]
-        Ok(())
+        Ok(Some(new_face))
     }
 
     /// Not upstream (solidcraft#13704): the side wall of the open edge `edge` of a collapsed
