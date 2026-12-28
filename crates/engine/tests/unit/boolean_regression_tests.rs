@@ -5760,6 +5760,25 @@ fn a_block_sunk_a_hair_into_a_slab_with_two_rounded_edges_joins() {
     assert!((-1e-3..=3e-6 * length * 80.0 + 1e-3).contains(&shared), "shared {shared}");
 }
 
+/// #42255: another such join, of which only the union the other way round, with each face placed as
+/// in the first try, gives a body.
+/// Expected, by the parts themselves: both less what they share, the block's foot 3e-6 deep.
+#[test]
+fn a_block_sunk_a_hair_over_the_corner_of_two_rounds_joins_the_other_way_round() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[100, 40, 20]], "radius": 4.292487758, "body": "A", "type": "curvature"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 1.159418563, "body": "A"})).unwrap();
+    let (x, length, width) = (75.51320000000001, 31.579366, 92.109481);
+    let block = json!({"corner": [x, -11.486048000000002, 19.999997], "length": length, "width": width, "height": 7.455485, "operation": "new", "body_name": "B"});
+    s.execute("solid.box", &block).unwrap();
+    let both = volume(&s, "A") + volume(&s, "B");
+    s.execute("solid.combine", &json!({"target": "B", "tools": ["A"], "operation": "join"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let shared = both - volume(&s, "B");
+    assert!((-1e-3..=3e-6 * (100.0 - x) * 80.0 + 1e-3).contains(&shared), "shared {shared}");
+}
+
 /// #42255: a cylinder sunk 3e-6 into the corner of a slab with two rounded edges is joined. The
 /// first try leaves the slab open to the outside, the repeat with the plain search fails another
 /// way, and only the join the other way round builds: it is still tried. Expected, by the parts
