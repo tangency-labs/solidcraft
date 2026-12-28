@@ -8639,6 +8639,110 @@ fn feature_curve_selection_rib_web_and_thin_extrude() {
     }
 }
 
+/// Ribs and webs along a chosen direction, from followed sketches and from the same curves picked by
+/// hand. A wall is a 20 x 2 strip moved along (0, 3, -4) / 5 from Z=10 to the plate's top at Z=0, so
+/// 12.5 mm far: 20 * 2 * 12.5 = 500 mm3 each, and as much with a depth that ends inside the plate.
+#[test]
+fn followed_sketches_and_picked_curves_make_the_same_walls_along_a_direction() {
+    // One line at Y=10 in `A` and one at Y=22 in `B`, which also has a construction line at Y=15.
+    let plate = |moved: bool| {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"corner": [0, 0, -5], "length": 40, "width": 60, "height": 5, "body_name": "Base"})).unwrap();
+        s.execute("construct.axis.two_points", &json!({"name": "Lean", "a": {"point": [0, 0, 10]}, "b": {"point": [0, 3, 6]}})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "offset": 10, "name": "A"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 10], [30, 10]], "ids": ["a"]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        if moved {
+            s.execute("component.create", &json!({"name": "Side", "activate": true})).unwrap();
+        }
+        s.execute("sketch.create", &json!({"plane": "XY", "offset": 10, "name": "B"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 22], [30, 22]], "ids": ["b"]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 15], [30, 15]], "ids": ["help"], "construction": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        if moved {
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+            s.execute("occurrence.ground", &json!({"occurrence": "Side:1", "grounded": false})).unwrap();
+            s.execute("occurrence.move", &json!({"occurrence": "Side:1", "translate": [8, 0, 0]})).unwrap();
+        }
+        s
+    };
+    let check = |s: &Session, walls: f64, what: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{what}: {:?}", s.model.results);
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "{what}");
+        let body = &st.body("Base").unwrap().body;
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+        let (got, want) = (solidcraft_kernel::measure(body).unwrap().volume, 12_000.0 + 500.0 * walls);
+        assert!((got - want).abs() < 1e-6 * want, "{what}: {got}, expected {want}");
+        body.face_count()
+    };
+    let inside = |s: &Session, x: f64, y: f64| {
+        let st = s.model.state();
+        // Halfway down, a wall from Y = `y` has moved 3.75 mm along Y.
+        st.body("Base").unwrap().body.classify_point(Vec3::new(x, y + 3.75, 5.0)).unwrap() == solidcraft_kernel::PointClass::Inside
+    };
+    let one = [("solid.rib", json!({"sketch": "A", "curves": ["a"]}))];
+    let two = [("solid.web", json!({"sketch": "A", "curves": ["a"]})), ("solid.web", json!({"sketch": "B", "curves": ["b"]}))];
+    for (command, picked, followed, walls) in [("solid.rib", &one[..], json!(["A"]), 1.0), ("solid.web", &two[..], json!(["A", "B"]), 2.0)] {
+        for growth in [json!([0, 3, -4]), json!({"axis": "Lean"})] {
+            for depth in [None, Some(14)] {
+                let run = |features: &[(&str, Value)]| {
+                    let mut s = plate(false);
+                    let mut names = Vec::new();
+                    for (i, (command, params)) in features.iter().enumerate() {
+                        let mut p = params.clone();
+                        p["name"] = json!(format!("Wall{i}"));
+                        p["thickness"] = json!(2);
+                        p["direction"] = json!("custom");
+                        p["growth"] = growth.clone();
+                        if let Some(depth) = depth {
+                            p["depth"] = json!(depth);
+                        }
+                        s.execute(command, &p).unwrap();
+                        names.push(format!("Wall{i}"));
+                    }
+                    let what = format!("{features:?} along {growth}, depth {depth:?}");
+                    let faces = check(&s, walls, &what);
+                    assert!(inside(&s, 20.0, 10.0) && inside(&s, 20.0, 22.0) == (walls > 1.0) && !inside(&s, 20.0, 15.0), "{what}");
+                    s.execute("solid.pattern.rectangular", &json!({"features": names, "dir1": [0, 1, 0], "count1": 2, "spacing1": 25})).unwrap();
+                    let copied = check(&s, 2.0 * walls, &format!("{what}, copied"));
+                    let reopened = Session::new(solidcraft_doc::format::read(&serde_json::to_string(&*s.doc).unwrap()).unwrap());
+                    check(&reopened, 2.0 * walls, &format!("{what}, reopened"));
+                    (faces, copied)
+                };
+                assert_eq!(run(picked), run(&[(command, json!({"curve_features": followed}))]), "{command} along {growth}, depth {depth:?}");
+            }
+        }
+    }
+
+    // A line drawn later in a followed sketch gets its wall in a web. A rib takes one line only.
+    let along = |curves: Value| json!({"curve_features": curves, "thickness": 2, "direction": "custom", "growth": [0, 3, -4]});
+    for (command, walls) in [("solid.web", Some(3.0)), ("solid.rib", None)] {
+        let mut s = plate(false);
+        let id = s.execute(command, &along(if walls.is_some() { json!(["A", "B"]) } else { json!(["A"]) })).unwrap()["feature"].as_u64().unwrap();
+        s.execute("sketch.edit", &json!({"sketch": "A"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 34], [30, 34]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        match walls {
+            Some(walls) => {
+                check(&s, walls, "a line added");
+                assert!(inside(&s, 20.0, 34.0));
+            }
+            None => {
+                let error = s.model.result(id).unwrap().error.clone();
+                assert!(error.as_deref().is_some_and(|e| e.contains("one straight line")), "{error:?}");
+            }
+        }
+    }
+
+    // A followed sketch in a moved component: its wall stands where that sketch is shown, 8 mm along X.
+    let mut s = plate(true);
+    s.execute("solid.web", &along(json!(["A", "B"]))).unwrap();
+    check(&s, 2.0, "a moved component");
+    assert!(inside(&s, 11.0, 10.0) && !inside(&s, 37.0, 10.0));
+    assert!(!inside(&s, 11.0, 22.0) && inside(&s, 37.0, 22.0));
+}
+
 /// #38458: a 90 degree bend and a straight pipe of the same radius that start on one circle, some meters
 /// from the origin. The pipes touch where the curve they cross in runs into that circle. Rounding put the
 /// curve's end up to 1.3e-3 mm beside where the curve arrived, a kink the check refused (the first two
