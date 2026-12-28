@@ -5933,6 +5933,26 @@ fn measure_part_offsets_keep_the_distance_and_the_order_of_the_faces() {
 }
 
 #[test]
+fn measure_part_offsets_follow_a_preview_with_both_moves_and_poses() {
+    use cad_values::Vec3;
+    let mut s = Session::default();
+    let outer = run(&mut s, "component.create", json!({"name":"Holder","grounded":false}))["occurrence"].as_u64().unwrap();
+    let inner = run(&mut s, "component.create", json!({"name":"Leaf","parent":"Holder","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"body_name":"Plate","corner":[-10,-6,0],"length":20,"width":12,"height":4}));
+    // As in motion.play preview: the holder moves 10 mm and the plate inside turns 90° about Y.
+    let shift = solidcraft_doc::rigid(Vec3::X * 10., Vec3::ZERO, Vec3::Z, 0.);
+    let transform = solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Y, PI / 2.);
+    s.drag_preview = Some(DragPreview { design: s.doc.clone(), moves: [(outer, shift)].into() });
+    s.pending_poses = Some(vec![solidcraft_doc::joints::PlacedPose { occurrence: outer, through: Vec::new(), inner, transform }]);
+    let face = |x: i32| json!({"type":"face","body":"Plate","point":[x,0,0]});
+    let r = crate::cmd::measure_sel::measure_items(&s, &json!([face(10), face(14)])).unwrap();
+    let read = |v: &Value| serde_json::from_value::<Vec3>(v.clone()).unwrap();
+    assert!(read(&r["delta"]).dist(Vec3::X * 4.) < 1e-9);
+    assert!(read(&r["part_offsets"]["delta"]).dist(Vec3::Z * 4.) < 1e-9);
+    assert!(s.doc.assembly.poses.is_empty());
+}
+
+#[test]
 fn measure_part_offsets_require_the_whole_path_even_with_coincident_copies() {
     let mut s = Session::default();
     let holder = run(&mut s, "component.create", json!({"name":"Holder","grounded":false}))["occurrence"].as_u64().unwrap();

@@ -3123,6 +3123,7 @@ fn measure_rows(
     if part.is_some() {
         render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), part_axes).target("measure:part_axes")]);
     }
+    let shown_part = part.filter(|_| *part_axes);
     render(
         host,
         [
@@ -3207,7 +3208,6 @@ fn measure_rows(
                 true,
             ));
         }
-        let shown_part = part.filter(|_| *part_axes);
         for (axis, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
             let label = if shown_part.is_some() { tr!("measure.world_offset", axis = axis) } else { axis.to_owned() };
             rows.push((
@@ -3278,7 +3278,7 @@ fn measure_rows(
                 secondary_label,
                 // Keep both sets of offsets in the panel's own scroll area. A nested
                 // table below two face reports can shrink to just its column headings.
-                wrapped: part.is_some(),
+                wrapped: shown_part.is_some(),
                 rows: readouts,
                 chosen: &mut chosen,
                 hovered: &mut hovered,

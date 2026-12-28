@@ -282,6 +282,7 @@ fn measure_shows_signed_part_offsets_on_request_without_replacing_world_distance
     h.step(&json!({"click":{"handle":"measure:part_axes"}})).unwrap();
     h.frames(3);
     assert!(crate::scenario::rect_of("dialog:report:part_z").is_none());
+    assert!(crate::scenario::rect_of("dialog:column:measure_results:Value").is_some());
 }
 
 fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
@@ -293,6 +294,11 @@ fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
     };
     h.frames(5);
     save(h, "");
+    assert_eq!(rect_of("dialog:report:part_z").is_some(), local);
+    if !local {
+        assert!(rect_of("dialog:column:measure_results:Value").is_some());
+        return;
+    }
     let body = rect_of("dialog:body:viewport").unwrap();
     let scroll = |h: &mut Harness, delta: f32| {
         let at = body.center();
@@ -301,11 +307,7 @@ fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
         h.call("ui.move", json!({"x":5,"y":5}));
         h.frames(3);
     };
-    assert_eq!(rect_of("dialog:report:part_z").is_some(), local);
     for (first, last, suffix) in [("distance", "ΔZ", "-world"), ("part_frame", "part_z", "-part")] {
-        if !local && first == "part_frame" {
-            break;
-        }
         let cell = |key: &str| rect_of(&format!("dialog:report:{key}")).unwrap();
         scroll(h, body.center().y - cell(first).union(cell(last)).center().y);
         save(h, suffix);
@@ -316,11 +318,8 @@ fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
                 && s.clip_rect.intersect(body).contains(t.pos + t.galley.size() * 0.5))
             })
         };
-        let expected = if first == "distance" {
-            [if local { "World ΔX" } else { "ΔX" }, "2.000 mm", "3.464 mm", "4.000 mm"]
-        } else {
-            ["Part ΔX", "Part ΔY", "Part ΔZ", "-4.000 mm"]
-        };
+        let expected =
+            if first == "distance" { ["World ΔX", "2.000 mm", "3.464 mm", "4.000 mm"] } else { ["Part ΔX", "Part ΔY", "Part ΔZ", "-4.000 mm"] };
         for label in expected {
             assert!(visible(label), "{name} {suffix}: {label} in {body:?}");
         }
