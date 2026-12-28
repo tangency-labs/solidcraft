@@ -5619,7 +5619,7 @@ fn coil_reverse_direction_winds_the_coil_down_its_axis() {
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     h.app.dialog = Some(d.clone());
     h.frames(2);
-    h.step(&json!({"expect":{"shown": "Reverse Direction"}})).unwrap();
+    h.step(&json!({"expect":{"shown": "Reverse direction"}})).unwrap();
     let (id, p) = apply_commands(&h.app, &d).unwrap().remove(0);
     h.app.run(&id, p.clone()).unwrap_or_else(|e| panic!("{e}: {p}"));
     let reversed = h.app.session.doc.features.iter().rev().find_map(|f| match &f.kind {
@@ -6993,6 +6993,67 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     assert_eq!(d.inputs[0].items, bodies);
     let commands = apply_commands(&h.app, d).unwrap();
     assert!(commands[0].1.get("as").is_none() && commands[0].1.get("components").is_none());
+}
+
+/// #34438: Mirror on the bodies of whole components says so and offers to mirror the components,
+/// as Pattern does. The button switches Object Type, and OK then places each component again. Part
+/// of a component, or a Mirror being edited, gets no offer, and Object Type still starts on Bodies.
+#[test]
+fn a_mirror_of_whole_components_bodies_offers_and_mirrors_the_components() {
+    let offer = "dialog:action:use_components";
+    let mut h = Harness::new();
+    let mut placed = Vec::new();
+    for (name, x) in [("Stud", 20), ("Pin", 50)] {
+        let comp = h.app.run("component.create", json!({"name": name})).unwrap()["component"].as_u64().unwrap();
+        for (part, z) in [("Base", 0), ("Top", 10)] {
+            let at = json!({"corner": [x, 0, z], "length": 10, "width": 10, "height": 10, "body_name": format!("{name}{part}")});
+            h.app.run("solid.box", at).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        placed.push(Sel::Occurrence { path: vec![h.app.session.doc.occurrence_of(comp).unwrap().id] });
+    }
+    let bodies: Vec<Sel> = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| Sel::Body { name: b.name.clone() }).collect();
+    assert_eq!(bodies.len(), 4);
+    let open = |h: &mut Harness, picked: &[Sel]| {
+        h.app.dialog = None;
+        h.app.session.selection = picked.to_vec();
+        h.app.start("solid.mirror");
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((d.inputs[0].accept, d.inputs[0].items.as_slice()), (crate::selection::BODIES, picked), "it starts on Bodies");
+    };
+
+    open(&mut h, &bodies[..1]);
+    assert!(h.step(&json!({"click": {"handle": offer}})).is_err(), "one of a component's two bodies is not the whole component");
+
+    for (picked, components) in [(&bodies[..2], &placed[..1]), (&bodies[..], &placed[..])] {
+        open(&mut h, picked);
+        h.step(&json!({"click": {"handle": offer}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((d.inputs[0].accept, d.inputs[0].label), (crate::selection::OCCURRENCES, "Components"));
+        assert_eq!(d.inputs[0].items, components);
+        assert!(h.step(&json!({"click": {"handle": offer}})).is_err(), "nothing left to offer");
+        mirror_object_type(&mut h, "Bodies");
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked, "Bodies gives the bodies back");
+        h.step(&json!({"click": {"handle": offer}})).unwrap();
+        h.frames(2);
+    }
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    let (features, occurrences) = (h.app.session.doc.features.len(), h.app.session.doc.occurrences.len());
+    for (command, params) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    assert_eq!(h.app.session.doc.occurrences.len(), occurrences + 2, "each component is placed once more");
+    assert_eq!(h.app.session.doc.features.len(), features, "and no body is copied");
+
+    // An existing Mirror of bodies can't become one of components.
+    let mirror = h.app.run("solid.mirror", json!({"bodies": ["StudBase", "StudTop"], "plane": "YZ"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.dialog = for_feature(&h.app, mirror, None);
+    h.frames(3);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some()));
+    assert!(h.step(&json!({"click": {"handle": offer}})).is_err(), "no offer while editing");
 }
 
 /// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens

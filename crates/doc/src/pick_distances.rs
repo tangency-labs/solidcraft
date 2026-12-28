@@ -1,12 +1,14 @@
-//! Distances of each pick's own, and the older build that edits around them.
+//! Distances of each pick's own, or that vary between places, and the older build that edits
+//! around them.
 //!
-//! A feature that gives each of its picks a distance of its own saves them beside its one
-//! distance, which is all an older build reads. That build keeps what it can't read and writes it
-//! back as it came ([`crate::newer_file`]), whatever it did to the feature. Once the distance or the
-//! picks were changed there, the distances it put back are of a feature that is gone: read again,
-//! they would win over the edit on every pick but the first, or go to the wrong ones. Once a
-//! setting was changed that they are built by, they may be ones the feature can't be built with (two
-//! distances on one smooth chain), where that build showed it with the one.
+//! A feature that gives each of its picks a distance of its own, or one that varies
+//! ([`crate::SizePlaces`]), saves them beside its one distance, which is all an older build reads.
+//! That build keeps what it can't read and writes it back as it came ([`crate::newer_file`]),
+//! whatever it did to the feature. Once the distance or the picks were changed there, the distances
+//! it put back are of a feature that is gone: read again, they would win over the edit on every
+//! pick but the first, or go to the wrong ones. Once a setting was changed that they are built by,
+//! they may be ones the feature can't be built with (a thickness that varies, on a curved sheet;
+//! two distances on one smooth chain), where that build showed it with the one.
 //!
 //! So a design's file says what they go with, the one distance, the picks and those settings
 //! ([`SavedWith`]), and they are read only with the same. Otherwise they are dropped with a
@@ -26,6 +28,15 @@
 //! read it, also through other parameters, were lengths of the size it named and would now be some of
 //! another input, without a word: they are dropped as well ([`readers_of_lost`]). What that build reads
 //! itself it showed with that other input, and stays so; a warning says what does.
+//!
+//! A thickness that varies is kept only where its sheets are surely the saved ones: made by the
+//! same features of the same design. A feature given on its own, as a file has it (`timeline.add`),
+//! doesn't say which design that is, so there it is dropped with a warning ([`settle_recorded`]).
+//!
+//! The places of a size that varies are picks as well, and are kept as the picks of the surface
+//! tools are ([`FeatureKind::keeps_picks_on_bodies`]): in the own frame of a sheet, so that they stay
+//! on it when its part moves. All are in the frame of one sheet, also where the feature has more:
+//! the distance between two places then means something. [`sheet_of_places`] says which.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -38,7 +49,7 @@ use solidcraft_kernel::OffsetCorners;
 
 use crate::expr::{Kind, eval_with_units_given, is_bare_number, is_literal, references};
 use crate::params::ParamUser;
-use crate::{DocError, Document, Expr, Feature, FeatureKind, Position};
+use crate::{BodyName, DocError, Document, Expr, Feature, FeatureKind, Mat, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,7 +59,7 @@ pub struct SavedWith {
     pub picks: Vec<Position>,
     /// The settings that decide whether, and how, the other distances are built, by the names and
     /// values the feature saves them with; one at its default is not named. A setting that goes
-    /// with any distances (a tolerance) is not here.
+    /// with any distances (which side of the sheet, a tolerance) is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Value>,
     /// The one sheet the picks are on, as [`picked_sheet`] tells it: the same points may be on another one
@@ -74,9 +85,11 @@ impl crate::walk::Walk for SavedWith {}
 
 /// The field a [`SavedWith`] is saved in.
 const NOTE: &str = "distances_saved_with";
+/// The field that names the sheet of a varying size's places ([`sheet_of_places`]).
+const PLACES_ON: &str = "places_on";
 /// The distances this build reads beside a feature's one: the kind of feature, by the name a file
 /// has it under, and the field they are saved in.
-const READ: [(&str, &str); 1] = [("surface_offset", "face_distances")];
+const READ: [(&str, &str); 2] = [("thicken", "varying"), ("surface_offset", "face_distances")];
 
 /// Two picks this near (mm) are one: a window gives a pick back through its body's placement,
 /// which rounds.
@@ -90,7 +103,7 @@ struct Own<'a> {
     settings: BTreeMap<String, Value>,
     /// [`SavedWith::sheet`], as it is now.
     sheet: Option<Value>,
-    /// Whether the feature goes by a distance at all (an extension up to a target doesn't).
+    /// Whether the feature goes by a distance at all (an extension that goes up to a target doesn't).
     by_distance: bool,
     /// How many of the feature's inputs are its other distances: the last ones.
     sizes: usize,
@@ -100,6 +113,26 @@ struct Own<'a> {
 /// `None` for a feature with one distance. `earlier`: the features before it in the design.
 fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
     match &feature.kind {
+        FeatureKind::Thicken { bodies, body_features, thickness, varying: Some(places), places_on, distances_saved_with, .. } => {
+            // The places are in the frame of one of these sheets: an older build leaves them as they
+            // are when it gives the feature other sheets, or moves a sheet to another part, whose
+            // frame it is in from then on.
+            let settings = [
+                ("bodies", (!bodies.is_empty()).then(|| bodies.iter().map(|sheet| sheet_id(&sheet.0, earlier)).collect())),
+                ("body_features", (!body_features.is_empty()).then(|| json!(body_features))),
+                ("places_on", places_on.as_ref().map(|sheet| sheet_id(&sheet.0, earlier))),
+            ];
+            Some(Own {
+                distance: thickness,
+                picks: Vec::new(),
+                settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
+                // (its sheets are among the settings)
+                sheet: None,
+                by_distance: true,
+                sizes: places.then.len(),
+                saved_with: distances_saved_with.as_ref(),
+            })
+        }
         FeatureKind::SurfaceOffset { faces, body, distance, face_distances, distances_saved_with, chain, corners, .. }
             if !face_distances.is_empty() =>
         {
@@ -138,6 +171,33 @@ fn picked_sheet(name: &str, earlier: &[Feature]) -> Value {
     id
 }
 
+/// The sheet whose own frame the places of a size that varies are in, where `kind` keeps them on one
+/// of its sheets: the one it names for them (`places_on`), else the first of its `bodies`.
+pub fn sheet_of_places(kind: &FeatureKind) -> Option<&BodyName> {
+    let FeatureKind::Thicken { bodies, varying: Some(_), places_on, .. } = kind else { return None };
+    places_on.as_ref().or_else(|| bodies.first())
+}
+
+/// What a feature or an edit of one says when the sheet its places are on ([`sheet_of_places`]) is not
+/// in the design at that step: the places are in that sheet's frame, so without it they are nowhere.
+pub fn sheet_of_places_gone(sheet: &str) -> String {
+    format!(
+        "Thicken: its varying thickness is placed on the sheet `{sheet}`, which is not there (suppressed or deleted): \
+         bring it back, or give the thickness again"
+    )
+}
+
+/// Move the places of a size that varies with the sheet they are kept on, by `moved(sheet)`; they
+/// stay where it doesn't move. `false`, and nothing moved, for a feature that keeps none so.
+pub(crate) fn move_places(kind: &mut FeatureKind, moved: &dyn Fn(&str) -> Option<Mat>) -> bool {
+    let by = sheet_of_places(kind).and_then(|sheet| moved(sheet));
+    let FeatureKind::Thicken { varying: Some(places), .. } = kind else { return false };
+    if let Some(by) = by {
+        places.move_by(&by);
+    }
+    true
+}
+
 /// The kinds of `features` that have distances an older build keeps but doesn't read, each once: a
 /// model saved with the design says it was computed with them ([`crate::SavedModel::reads_own_distances`]).
 pub(crate) fn kinds(features: &[Feature]) -> BTreeSet<&'static str> {
@@ -147,25 +207,42 @@ pub(crate) fn kinds(features: &[Feature]) -> BTreeSet<&'static str> {
 /// The most distances a message names.
 const NAMED: usize = 8;
 
-/// The first [`NAMED`] saved picks' distances as a message names them, and how many there are.
+/// The first [`NAMED`] saved distances as a message names them, and how many there are.
 fn each(kind: &FeatureKind) -> (Vec<String>, usize) {
-    let FeatureKind::SurfaceOffset { face_distances, .. } = kind else { return (Vec::new(), 0) };
-    (face_distances.iter().take(NAMED).map(shown).collect(), face_distances.len())
+    match kind {
+        FeatureKind::Thicken { thickness, varying: Some(places), distances_saved_with, .. } => {
+            let first = distances_saved_with.as_ref().map_or(thickness, |was| &was.distance);
+            let sizes = std::iter::once(first).chain(places.then.iter().map(|next| &next.size));
+            (sizes.take(NAMED).map(shown).collect(), places.then.len().saturating_add(1))
+        }
+        FeatureKind::SurfaceOffset { face_distances, .. } => (face_distances.iter().take(NAMED).map(shown).collect(), face_distances.len()),
+        _ => (Vec::new(), 0),
+    }
 }
 
 /// Take the note out of `kind`, and with `all` the distances it goes with.
 fn take(kind: &mut FeatureKind, all: bool) {
-    if let FeatureKind::SurfaceOffset { face_distances, distances_saved_with, .. } = kind {
-        *distances_saved_with = None;
-        if all {
-            face_distances.clear();
+    match kind {
+        FeatureKind::Thicken { varying, places_on, distances_saved_with, .. } => {
+            *distances_saved_with = None;
+            if all {
+                *varying = None;
+                *places_on = None;
+            }
         }
+        FeatureKind::SurfaceOffset { face_distances, distances_saved_with, .. } => {
+            *distances_saved_with = None;
+            if all {
+                face_distances.clear();
+            }
+        }
+        _ => {}
     }
 }
 
 /// Write `note` into `kind`, where it is of a kind that has distances of its picks' own.
 fn put_note(kind: &mut FeatureKind, note: SavedWith) {
-    if let FeatureKind::SurfaceOffset { distances_saved_with, .. } = kind {
+    if let FeatureKind::Thicken { distances_saved_with, .. } | FeatureKind::SurfaceOffset { distances_saved_with, .. } = kind {
         *distances_saved_with = Some(note);
     }
 }
@@ -212,7 +289,9 @@ fn saved_inputs(feature: &Feature, sizes: usize, units: &str) -> SavedInputs {
 /// What `kind`, just read, says its distances were read with.
 fn inputs_said(kind: &FeatureKind) -> Option<&SavedInputs> {
     match kind {
-        FeatureKind::SurfaceOffset { distances_saved_with, .. } => distances_saved_with.as_ref()?.inputs.as_ref(),
+        FeatureKind::Thicken { distances_saved_with, .. } | FeatureKind::SurfaceOffset { distances_saved_with, .. } => {
+            distances_saved_with.as_ref()?.inputs.as_ref()
+        }
         _ => None,
     }
 }
@@ -470,11 +549,23 @@ fn sizes_it_had(kind: &FeatureKind) -> String {
 /// what the file says its distances go with. What to say of those dropped, which a feature read as
 /// a design of its own would lose with that design's warnings.
 ///
-/// They go with its picks, which it has with it. The sheet is not compared: the note tells it by the
-/// feature that made it, and nothing says that this is a step of the design that feature is in.
+/// A varying thickness always is: its sheets are told by the ids of the features that made them,
+/// every design counts those from 1, and nothing says which design they are of. The distances of a
+/// Surface Offset's faces go with its picks, which it has with it; its sheet goes by its name in any
+/// design, and is not compared.
 pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<String> {
-    put_note(&mut feature.kind, SavedWith { sheet: None, ..saved_with });
-    settle_one(feature, &[])
+    if let FeatureKind::SurfaceOffset { distances_saved_with, .. } = &mut feature.kind {
+        *distances_saved_with = Some(SavedWith { sheet: None, ..saved_with });
+        return settle_one(feature, &[]);
+    }
+    let FeatureKind::Thicken { thickness, varying: Some(_), distances_saved_with, .. } = &mut feature.kind else { return None };
+    let everywhere = shown(thickness);
+    *distances_saved_with = Some(saved_with);
+    let sizes = sizes_it_had(&feature.kind);
+    take(&mut feature.kind, true);
+    Some(format!(
+        "{sizes} are dropped, and it is {everywhere} thick everywhere: they go with a sheet of the design it was saved in, and nothing says that this is that sheet; give them again with surface.thicken"
+    ))
 }
 
 /// The sizes of the feature `id`, a step's that [`settle_recorded`] left as they are and that is in
@@ -508,6 +599,7 @@ pub(crate) fn leave_out_dropped(raw: &mut Map<String, Value>, known: &Map<String
         if given && !known.contains_key(field) && raw.get("type").and_then(Value::as_str) == Some(kind) {
             raw.remove(NOTE);
             raw.remove(field);
+            raw.remove(PLACES_ON);
         }
     }
 }
@@ -532,6 +624,9 @@ pub fn in_file(design: &Document) -> Cow<'_, Document> {
     Cow::Owned(noted)
 }
 
+#[cfg(test)]
+#[path = "pick_distances_face_tests.rs"]
+mod face_tests;
 #[cfg(test)]
 #[path = "pick_distances_tests.rs"]
 mod tests;
