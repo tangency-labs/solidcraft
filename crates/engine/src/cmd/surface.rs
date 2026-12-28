@@ -14744,6 +14744,52 @@ mod tests {
         }
     }
 
+    /// A trim of three sheets that each stop short of another, in a list: `S` in x = 0, y −20…10.5 and
+    /// z 4…14; `O` in the plane y = 10 + z/2, z −2…14 from x = (z − 2)/4 to 20; and `W`, z 0…12, in the
+    /// upright plane x = (y − 50)/5 from y = −10 to 32. `S` comes to the plane of `O` at its end, where
+    /// `O` begins beside it until it is extended itself, to `W`; trimmed first, `S` is not grown at its
+    /// bottom for that, and the trim builds. So, whichever is first:
+    /// - `S` ends on `O`: 305 + (3/2 + 13/2)/2 × 10 = 345;
+    /// - `O` ends at x = 0, 20 wide all the way: 20 × 16 × √5/2 = 160 √5;
+    /// - `W` runs from `O` to the line it shares with the plane of `S`, y = 50:
+    ///   (40 × 12 − 12²/4) √26/5 = 444 √26/5.
+    #[test]
+    fn mutual_trim_of_three_ends_a_sheet_on_one_that_is_extended_to_it() {
+        let keeps = [("O", json!([10, 13, 6])), ("W", json!([-4, 30, 6])), ("S", json!([0, -5, 9]))];
+        for order in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+            let mut s = Session::default();
+            let (root5, root26) = (5.0_f64.sqrt(), 26.0_f64.sqrt());
+            let (along, up) = (|y: f64| (y + 10.0) * root26 / 5.0, |z: f64| z * root5 / 2.0);
+            for (name, plane, points) in [
+                ("S", json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), json!([[-20, 4], [10.5, 4], [10.5, 14], [-20, 14]])),
+                (
+                    "O",
+                    json!({"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 2]}),
+                    json!([[-1, up(-2.0)], [20, up(-2.0)], [20, up(14.0)], [3, up(14.0)]]),
+                ),
+                (
+                    "W",
+                    json!({"origin": [-12, -10, 0], "x_dir": [1, 5, 0], "y_dir": [0, 0, 1]}),
+                    json!([[0, 0], [along(32.0), 0], [along(32.0), 12], [0, 12]]),
+                ),
+            ] {
+                run(&mut s, "sketch.create", json!({"name": format!("Sk{name}"), "plane": plane}));
+                run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": format!("Sk{name}"), "body_name": name}));
+            }
+            let [first, second, third] = order.map(|k| keeps[k].clone());
+            let trim = json!({
+                "body": first.0, "keep": first.1, "with": [second.0, third.0], "keep_with": [second.1, third.1], "extend": true
+            });
+            let reply = run(&mut s, "surface.trim", trim);
+            assert!(reply["warning"].is_null(), "{order:?}: {reply}");
+            for (name, want) in [("S", 345.0), ("O", 160.0 * root5), ("W", 444.0 * root26 / 5.0)] {
+                assert!((area(&s, name) - want).abs() < 1e-6, "{order:?}, {name}: {} against {want}", area(&s, name));
+            }
+        }
+    }
+
     /// A side that comes to no line of its own is not extended (#36215). The end of `B`, a curved
     /// sheet leaning a twentieth, extended runs through the curved sheet `A` twice. It ends at the
     /// first line; `A` is cut along the second too, and the side of `B` nearest that one heads
