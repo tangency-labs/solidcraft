@@ -1,0 +1,1 @@
+offset: a revolved face whose offset would pass through the axis between two crossings is refused, not built (#42739)
