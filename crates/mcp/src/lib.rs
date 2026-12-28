@@ -19,6 +19,7 @@ mod find;
 pub mod http;
 mod mesh_warnings;
 mod options;
+mod own_steps;
 mod plugin_tools;
 mod prompts;
 mod resources;
