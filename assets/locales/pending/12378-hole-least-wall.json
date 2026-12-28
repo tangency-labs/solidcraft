@@ -17,6 +17,9 @@
   "ja": {
     "ui.hole_min_wall": "最小肉厚"
   },
+  "ko": {
+    "ui.hole_min_wall": "최소 벽 두께"
+  },
   "vi": {
     "ui.hole_min_wall": "Thành tối thiểu"
   },

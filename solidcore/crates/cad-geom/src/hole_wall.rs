@@ -133,6 +133,14 @@ impl Drilled {
     }
 }
 
+/// How deep the bore of a drilled hole goes when its drill, `drill` in radius with the half angle
+/// `half` (radians) at its point, is sunk to `depth` and the bore is `bore` in radius: where the
+/// drill point is as wide as the bore.
+#[must_use]
+pub fn drill_shoulder(depth: f64, drill: f64, bore: f64, half: f64) -> f64 {
+    depth + (drill - bore) / half.det_tan()
+}
+
 /// The part of an outline between the depths `from` and `to`.
 fn clip(points: &[[f64; 2]], from: f64, to: f64) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> = Vec::new();
@@ -344,6 +352,8 @@ pub struct Between {
     pub widths: [f64; 2],
     /// The point half way between the two holes at each end.
     pub middles: [Vec3; 2],
+    /// The unit direction from the first hole straight to the second.
+    pub out: Vec3,
 }
 
 impl Between {
@@ -351,8 +361,22 @@ impl Between {
     /// second.
     #[must_use]
     pub fn least(&self, [from, to]: [f64; 2]) -> f64 {
+        self.width(from).min(self.width(to))
+    }
+
+    /// The width at the part `at` of the piece.
+    #[must_use]
+    pub fn width(&self, at: f64) -> f64 {
         let [a, b] = self.widths;
-        (a + (b - a) * from).min(a + (b - a) * to)
+        a + (b - a) * at
+    }
+
+    /// The line from the first hole straight to the second at the part `at` of the piece.
+    #[must_use]
+    pub fn across(&self, at: f64) -> [Vec3; 2] {
+        let [a, b] = self.middles;
+        let (middle, half) = (a + (b - a) * at, self.out * (self.width(at) * 0.5));
+        [middle - half, middle + half]
     }
 }
 
@@ -399,9 +423,74 @@ pub fn between_holes(
             let middle =
                 |depth: f64, ra: f64, width: f64| a + dir * depth + out * (ra + width * 0.5);
             let middles = [middle(*lo, a0, widths[0]), middle(*hi, a1, widths[1])];
-            Some(Between { widths, middles })
+            Some(Between {
+                widths,
+                middles,
+                out,
+            })
         })
         .collect()
+}
+
+/// The shortest lines between the sides two parallel holes turn to each other that run between two
+/// depths, as between the edges of two recesses one lower than the other: each under `least` long,
+/// with its length, the shortest first. [`between_holes`] has the lines square to the holes.
+#[must_use]
+pub fn slanted_gaps(
+    dir: Vec3,
+    (a, outline_a): (Vec3, &[[f64; 2]]),
+    (b, outline_b): (Vec3, &[[f64; 2]]),
+    least: f64,
+) -> Vec<(f64, [Vec3; 2])> {
+    let across = b - a;
+    let shift = across.dot(dir);
+    let flat = across - dir * shift;
+    let apart = flat.len();
+    let Some(out) = flat.normalized() else {
+        return Vec::new();
+    };
+    // Both outlines in the plane of the two axes: how far out from the first one, and how deep.
+    // The points nearest to each other lie in it, as each hole is round about its own axis.
+    let side_a: Vec<[f64; 2]> = outline_a.to_vec();
+    let side_b: Vec<[f64; 2]> = outline_b
+        .iter()
+        .map(|[r, d]| [apart - r, d + shift])
+        .collect();
+    let mut found: Vec<(f64, [Vec3; 2])> = Vec::new();
+    // Two pieces that do not cross are nearest to each other at an end of one of them.
+    for (ends, side, swap) in [(&side_a, &side_b, false), (&side_b, &side_a, true)] {
+        for end in ends {
+            for pair in side.windows(2) {
+                let [from, to] = pair else { continue };
+                let near = nearest_on(*end, *from, *to);
+                let [p, q] = if swap { [near, *end] } else { [*end, near] };
+                let (wide, deep) = (q[0] - p[0], q[1] - p[1]);
+                let length = (wide * wide + deep * deep).sqrt();
+                if wide > 0.0 && deep.abs() > 1e-6 && length < least {
+                    let at = |[x, d]: [f64; 2]| a + dir * d + out * x;
+                    found.push((length, [at(p), at(q)]));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.dedup();
+    found
+}
+
+/// The point of the piece `from` to `to` nearest to `p`.
+fn nearest_on(p: [f64; 2], from: [f64; 2], to: [f64; 2]) -> [f64; 2] {
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    let square = dx * dx + dy * dy;
+    let along = (p[0] - from[0]) * dx + (p[1] - from[1]) * dy;
+    if along <= 0.0 || square <= 0.0 {
+        from
+    } else if along >= square {
+        to
+    } else {
+        let part = along / square;
+        [from[0] + dx * part, from[1] + dy * part]
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +668,44 @@ mod tests {
                 && (pieces[0].least([0.5, 1.0]) - 3.0).abs() < 1e-12,
             "{pieces:?}"
         );
+    }
+
+    /// Two recesses one lower than the other are nearest between their edges: 9 mm apart with
+    /// counterbores of 4 mm radius, the floor of one at 3 mm and the top of the other at 4 mm leave
+    /// 1 mm across and 1 mm down, so the square root of 2. At one depth the lines run straight
+    /// across, and are left to `between_holes`. The line across a piece ends on both holes.
+    #[test]
+    fn the_wall_between_the_edges_of_two_recesses_runs_slanted() {
+        let bore = Drilled {
+            near: Some(Recess::Bore {
+                radius: 4.0,
+                depth: 3.0,
+            }),
+            ..drilled(2.0, 10.0)
+        }
+        .outline();
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let lines =
+            |b: Vec3, least: f64| slanted_gaps(down, (Vec3::ZERO, &bore), (b, &bore), least);
+        let low = lines(Vec3::new(9.0, 0.0, -4.0), 2.0);
+        let (length, [from, to]) = low[0];
+        assert!((length - SQRT_2).abs() < 1e-12, "{low:?}");
+        assert!((from - Vec3::new(4.0, 0.0, -3.0)).len() < 1e-12, "{low:?}");
+        assert!((to - Vec3::new(5.0, 0.0, -4.0)).len() < 1e-12, "{low:?}");
+        assert!(lines(Vec3::new(9.0, 0.0, -4.0), 1.4).is_empty());
+        assert!(
+            lines(Vec3::new(9.0, 0.0, 0.0), 1.4)
+                .iter()
+                .all(|l| l.0 > 1.0)
+        );
+        assert!(lines(Vec3::ZERO, 2.0).is_empty(), "on one axis");
+        let level = between_holes(down, (Vec3::ZERO, &bore), (Vec3::new(9.0, 0.0, 0.0), &bore));
+        let [from, to] = level[0].across(0.5);
+        assert!((from - Vec3::new(4.0, 0.0, -1.5)).len() < 1e-12, "{from:?}");
+        assert!((to - Vec3::new(5.0, 0.0, -1.5)).len() < 1e-12, "{to:?}");
+        // A bore 0.5 mm wider than its drill stops where the point of 45 degrees is as wide.
+        let deep = drill_shoulder(10.0, 2.0, 2.5, std::f64::consts::FRAC_PI_4);
+        assert!((deep - 9.5).abs() < 1e-12, "{deep}");
     }
 
     /// A cone's stretch gives the point at its radius for the depth and the direction square to the

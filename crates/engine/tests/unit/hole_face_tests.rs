@@ -4145,6 +4145,73 @@ fn the_least_wall_sees_plates_countersinks_drill_points_and_bridges() {
     assert_eq!(bridged(Some(0.6)), "something may be nearer to the bridge layers under the counterbore, and 1 mm was asked for");
 }
 
+/// More places where a wall is told from a gap, each read off the part:
+/// - Holes of 10 mm at x = 20 and 32 have 2 mm between them, but a slit from 25.4 to 25.6 parts the
+///   block there: no wall is shared, and the first hole's own is 0.4 mm.
+/// - A countersink of 12 mm on the far side of a block, 4 mm from its side, breaks out through that
+///   side as one on the near side does; 7 mm from it, it leaves 1 mm.
+/// - The block is a stair: the second hole starts 10 mm lower, 9 mm beside the first. The far
+///   counterbore of the first starts 14 mm down, the near one of the second ends 13 mm down, both
+///   with 4 mm of radius: 1 mm across and 1 mm down, so 1.414 mm.
+#[test]
+fn the_least_wall_sees_slits_far_countersinks_and_slanted_gaps() {
+    let block = |size: [f64; 3]| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2]}));
+        s
+    };
+    let cut = |s: &mut Session, corner: Value, size: [f64; 3]| {
+        run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"}));
+    };
+    let mut s = block([60.0, 40.0, 20.0]);
+    cut(&mut s, json!([25.4, -1, -1]), [0.2, 42.0, 22.0]);
+    let ids = points_sketch(&mut s, 20.0, &[[20.0, 20.0], [32.0, 20.0]]);
+    drill(&mut s, &ids, json!({"min_wall": 3}));
+    assert_eq!(said(&s, "H"), "2 of 2 holes: the wall beside the hole is 0.4 mm, and 3 mm was asked for");
+
+    for (x, want) in
+        [(4.0, "the hole breaks out through its side, and 1.2 mm was asked for"), (7.0, "the wall beside the hole is 1 mm, and 1.2 mm was asked for")]
+    {
+        let mut s = block([60.0, 40.0, 20.0]);
+        let far = json!({"type": "countersink", "cs_diameter": 12, "cs_angle": "90 deg"});
+        run(&mut s, "solid.hole", json!({"position": [x, 20, 20], "diameter": 5, "far": far, "min_wall": 1.2, "name": "H"}));
+        assert_eq!(said(&s, "H"), want, "far countersink at x = {x}");
+    }
+
+    let mut s = block([49.0, 40.0, 28.0]);
+    cut(&mut s, json!([24.5, -1, 18]), [30.0, 42.0, 11.0]);
+    cut(&mut s, json!([-1, -1, -1]), [25.5, 42.0, 9.0]);
+    let ids = points_sketch(&mut s, 28.0, &[[20.0, 20.0], [29.0, 20.0]]);
+    let far = json!({"type": "counterbore", "cb_diameter": 8, "cb_depth": 6});
+    drill(&mut s, &ids, json!({"diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 3, "far": far, "min_wall": 2}));
+    let stair = said(&s, "H");
+    assert!(stair.contains("the wall between two of the holes is 1.414 mm"), "{stair}");
+}
+
+/// A hole drilled To a point of the curved face it comes out through has no floor, also in a
+/// component that was moved: the check looks for that face where the cut does. The point is at
+/// z = 10, the hole comes out at z = 6: taken for the hole's end, it would leave a floor of 2.4 mm.
+#[test]
+fn a_hole_to_a_curved_face_of_a_moved_component_leaves_no_floor() {
+    for (moved, inside) in [(false, false), (true, false), (true, true)] {
+        let mut s = crate::session();
+        if moved {
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        }
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 42, "base": [30, -1, -10], "axis": [0, 1, 0], "operation": "cut"}));
+        if moved {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        }
+        if moved && !inside {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let x = if moved { 100.0 } else { 0.0 };
+        run(&mut s, "solid.hole", json!({"position": [42.0 + x, 20, 20], "to": [30.0 + x, 20, 10], "diameter": 4, "min_wall": 5, "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "moved={moved}, in the component={inside}");
+    }
+}
+
 /// A least wall that is no length over 0 is refused, and the design stays as it was.
 #[test]
 fn a_least_wall_has_to_be_a_length_over_zero() {

@@ -90,10 +90,12 @@ pub fn hole_wall(body: &Body, start: Vec3, dir: Vec3, outline: &[[f64; 2]], thro
     if look_closer {
         turns.extend((0..TURNS).map(|i| f64::from(i) / f64::from(TURNS)));
         let opens = through || found.floor == Some(0.0);
-        let entry = first_face(body, start, dir, 10.0 * tol)?;
+        let entry = first_face(body, wall_point(start, dir, 0.0, 0.0, -10.0 * tol).0, dir)?;
+        let last = outline.last().map_or(0.0, |p| p[1]);
+        let exit = if opens { first_face(body, wall_point(start, dir, 0.0, 0.0, last).0, dir)? } else { None };
         for band in bands(outline) {
             let enters = outline.first().is_some_and(|p| p[1] == band.depths[0]);
-            along_the_wall(body, &Wall { start, dir, band, enters, entry, through: opens, tol }, &turns, least, &mut found)?;
+            along_the_wall(body, &Wall { start, dir, band, enters, entry, exit, through: opens, tol }, &turns, least, &mut found)?;
         }
     }
     Ok(found)
@@ -108,6 +110,8 @@ struct Wall {
     enters: bool,
     /// The face its axis goes in through.
     entry: Option<usize>,
+    /// The face its axis comes out through.
+    exit: Option<usize>,
     /// Whether the hole comes out at its end.
     through: bool,
     tol: f64,
@@ -122,10 +126,8 @@ struct Stretch {
     ends_at: Option<usize>,
 }
 
-/// The face of `body` a hole from `start` along the unit `dir` goes in through, looked for from
-/// `back` mm before its start; `None` where the axis runs beside the body.
-fn first_face(body: &Body, start: Vec3, dir: Vec3, back: f64) -> Result<Option<usize>> {
-    let from = wall_point(start, dir, 0.0, 0.0, -back).0;
+/// The first face of `body` on the way from `from` along the unit `dir`; `None` where there is none.
+fn first_face(body: &Body, from: Vec3, dir: Vec3) -> Result<Option<usize>> {
     let hits = body.face_hits_by_ray(from.into(), dir.into())?;
     Ok(hits.into_iter().min_by(|a, b| a.distance.total_cmp(&b.distance)).map(|h| h.face))
 }
@@ -219,9 +221,13 @@ fn stretches(body: &Body, from: Vec3, to: Vec3, tol: f64) -> Result<Vec<Stretch>
 /// neither. A hollow the whole hole passes through has no material round it at that depth.
 fn breaks_out(body: &Body, wall: &Wall, lines: &[(f64, Vec<Stretch>)]) -> Result<bool> {
     for (turn, line) in lines {
-        for open in line.iter().filter(|s| !s.solid) {
+        // The face each part starts at is the one the part before it ends at.
+        let starts_at = std::iter::once(None).chain(line.iter().map(|s| s.ends_at));
+        for (open, starts_at) in line.iter().zip(starts_at).filter(|(s, _)| !s.solid) {
             let [a, b] = open.span;
-            if wall.through && b >= 1.0 && a > 0.0 {
+            // A recess wider at its end than the body is there comes out through the body's side
+            // before it, not through the face the hole ends on.
+            if wall.through && b >= 1.0 && a > 0.0 && !runs_beside(body, wall, *turn, a, starts_at.filter(|f| Some(*f) != wall.exit), -wall.dir)? {
                 continue;
             }
             let middle = (a + b) * 0.5;
@@ -230,7 +236,8 @@ fn breaks_out(body: &Body, wall: &Wall, lines: &[(f64, Vec<Stretch>)]) -> Result
             }
             // A recess wider at its top than the body is there goes back in through the body's
             // side, not through the face it starts on.
-            if !(wall.enters && a <= 0.0 && b < 1.0) || comes_in_sideways(body, wall, *turn, open)? {
+            if !(wall.enters && a <= 0.0 && b < 1.0) || runs_beside(body, wall, *turn, b, open.ends_at.filter(|f| Some(*f) != wall.entry), wall.dir)?
+            {
                 return Ok(true);
             }
         }
@@ -238,13 +245,13 @@ fn breaks_out(body: &Body, wall: &Wall, lines: &[(f64, Vec<Stretch>)]) -> Result
     Ok(false)
 }
 
-/// Whether the line down `wall` at `turn`, `open` at its top, comes into the material through a
-/// side of the body.
-fn comes_in_sideways(body: &Body, wall: &Wall, turn: f64, open: &Stretch) -> Result<bool> {
-    let Some(face) = open.ends_at.filter(|f| Some(*f) != wall.entry) else { return Ok(false) };
+/// Whether `face`, which the line down `wall` at `turn` crosses at the part `at` of its length, is a
+/// side of the body rather than one a hole along `dir` starts on.
+fn runs_beside(body: &Body, wall: &Wall, turn: f64, at: f64, face: Option<usize>, dir: Vec3) -> Result<bool> {
+    let Some(face) = face else { return Ok(false) };
     let [lo, hi] = wall.band.depths;
-    let at = wall.band.point(wall.start, wall.dir, turn, lo + (hi - lo) * open.span[1]).0;
-    Ok(body.face_normal_at(face, at)?.is_some_and(|n| is_beside(n, wall.dir)))
+    let at = wall.band.point(wall.start, wall.dir, turn, lo + (hi - lo) * at).0;
+    Ok(body.face_normal_at(face, at)?.is_some_and(|n| is_beside(n, dir)))
 }
 
 /// The wall straight out from the hole at `[turn, depth]`: how far to the first face, `None` when

@@ -221,11 +221,15 @@ impl Preset {
                 Ok(if expr::is_bare_number(text) { format!("{} {unit}", text.trim()) } else { format!("({text}) * 1 {unit}") })
             } else if expr::differs_between_design_units(text, &lookup) {
                 // A bare number beside a length (`1 + 1 mm`) is in this design's unit, too. Where
-                // its unit can't be written after it (`max(w, 1)`), the length it comes to is kept.
+                // its unit can't be written after it, a formula with parameters is kept as typed
+                // (`max(w, 1)`), so that it follows them, and one without as the length it comes to.
                 let unit = expr::length_unit_or_mm(&doc.units);
                 let scale = expr::unit_info(unit).map_or(1.0, |(_, mm)| mm);
                 if let Some(written) = expr::with_unit_on_added_numbers(text, unit, scale, &lookup) {
                     return Ok(written);
+                }
+                if !expr::references(text).is_empty() {
+                    return Ok(text.into());
                 }
                 let defaults = expr::Defaults { len: scale, ..expr::Defaults::default() };
                 let read = expr::eval_with_defaults(text, &lookup, defaults).and_then(|v| v.to_kind_in(expr::Kind::Length, defaults));
@@ -770,6 +774,14 @@ mod tests {
             assert_eq!(preset.min_wall.as_deref(), Some(kept), "{typed}");
             assert_eq!(preset.validate_active(&Document::default()), Ok(()), "{typed}: in a design in mm");
         }
+        // A formula with a parameter follows it still, in the diameter and in the least wall.
+        let mut doc = doc;
+        doc.set_param("w", "3 in", None, None).unwrap();
+        let mut dialog = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { diameter, opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+        (*diameter, opts.min_wall) = ("max(w, 1)".into(), "max(w, 1)".into());
+        let preset = Preset::capture(&dialog, "Follows", &doc).unwrap();
+        assert_eq!((preset.diameter.as_str(), preset.min_wall.as_deref()), ("max(w, 1)", Some("max(w, 1)")));
     }
 
     /// A clearance preset keeps the bolt size, the fit and a diameter typed over the table's;

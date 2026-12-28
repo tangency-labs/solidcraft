@@ -3,7 +3,7 @@
 //! costs nothing here.
 
 use super::*;
-use cad_geom::hole_wall::{Between, Drilled, Recess, between_holes, reach};
+use cad_geom::hole_wall::{Between, Drilled, Recess, between_holes, drill_shoulder, reach, slanted_gaps};
 
 /// What to say of hole `f`, drilled at `spots` along `dir`, when it leaves less than its `min_wall`
 /// beside it, under it or between two of its own holes. `None` when it asks for no wall or leaves
@@ -34,7 +34,7 @@ pub(super) fn hole_wall_warning(
     }
     // A wall of the very size asked for is enough: what the measure rounds is not said.
     let under = least * (1.0 - 1e-9) - 1e-7;
-    let found = match measured(doc, vals, st, f, spots, dir, under, &targets) {
+    let found = match measured(doc, vals, &shown, f, spots, dir, under, &targets) {
         Ok(found) => found,
         Err(DocError::Kernel(why)) if !matches!(why, kernel::KernelError::Stopped(_)) => return not_checked(&why.to_string()),
         Err(why) => return Err(why),
@@ -81,7 +81,8 @@ impl Walls {
     }
 }
 
-/// Measures the hole at each of `spots` against `targets`, and against the others.
+/// Measures the hole at each of `spots` against `targets`, and against the others. `st` is the
+/// model the targets are of, where the cut finds the hole's end too.
 #[allow(clippy::too_many_arguments)]
 fn measured(
     doc: &Document,
@@ -124,7 +125,10 @@ fn measured(
     }
     for (n, (i, a, outline_a)) in drilled.iter().enumerate() {
         for (j, b, outline_b) in drilled.iter().skip(n + 1) {
-            let measure = |of_a: &[[f64; 2]], of_b: &[[f64; 2]]| shared_wall(targets, &between_holes(dir, (*a, of_a), (*b, of_b)), least);
+            let measure = |of_a: &[[f64; 2]], of_b: &[[f64; 2]]| {
+                let (a, b) = ((*a, of_a), (*b, of_b));
+                shared_wall(targets, &between_holes(dir, a, b), &slanted_gaps(dir, a, b, least), least)
+            };
             let mut wall = measure(outline_a.widest(), outline_b.widest())?;
             if wall.is_some() && (outline_a.bridged.is_some() || outline_b.bridged.is_some()) {
                 let sure = measure(&outline_a.points, &outline_b.points)?;
@@ -148,23 +152,49 @@ fn under(found: Option<f64>, sure: Option<f64>) -> bool {
     found.is_some_and(|found| sure.is_none_or(|sure| found < sure - 1e-6))
 }
 
-/// The least width under `least` of the `pieces` between two holes that is in the material of one
-/// of `targets`. Holes in separate bodies, or with a gap between them already, share no wall; two
-/// plates one over the other each have their own.
-fn shared_wall(targets: &[&ModelBody], pieces: &[Between], least: f64) -> Result<Option<f64>> {
+/// The least width under `least` of the `pieces` between two holes, and of the shortest lines
+/// between their edges at two depths (`slanted`, the shortest first), that is all in the material
+/// of one of `targets`. Holes in separate bodies, or with a gap between them already, share no
+/// wall; two plates one over the other each have their own.
+fn shared_wall(targets: &[&ModelBody], pieces: &[Between], slanted: &[(f64, [Vec3; 2])], least: f64) -> Result<Option<f64>> {
     let mut found: Option<f64> = None;
     for piece in pieces.iter().filter(|p| p.least([0.0, 1.0]) < least) {
         let [from, to] = piece.middles;
         for t in targets {
-            for part in kernel::solid_along(&t.body, from, to)? {
-                let width = piece.least(part);
-                if width < least {
-                    found = Some(found.map_or(width, |f| f.min(width)));
+            for [a, b] in kernel::solid_along(&t.body, from, to)? {
+                // The width at the ends of the part and in between, each looked at just inside it.
+                let at = |part: f64| a + (b - a) * part;
+                let mut widths = [(0.0, 1e-3), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1.0, 0.999)].map(|(w, line)| (piece.width(at(w)), at(line)));
+                widths.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (width, line) in widths {
+                    if width >= least || found.is_some_and(|f| f <= width) {
+                        break;
+                    }
+                    if width <= 0.0 || joined(&t.body, piece.across(line))? {
+                        found = Some(width);
+                        break;
+                    }
                 }
             }
         }
     }
+    for (width, line) in slanted {
+        if found.is_some_and(|f| f <= *width) {
+            break;
+        }
+        for t in targets {
+            if joined(&t.body, *line)? {
+                return Ok(Some(*width));
+            }
+        }
+    }
     Ok(found)
+}
+
+/// Whether the whole line between the two points runs in the material of `body`.
+fn joined(body: &kernel::Body, [from, to]: [Vec3; 2]) -> Result<bool> {
+    // Its ends lie on the walls of the holes: a face there within the body's tolerance is no gap.
+    Ok(matches!(kernel::solid_along(body, from, to)?.as_slice(), [[a, b]] if *a < 1e-3 && *b > 0.999))
 }
 
 /// A hole as it is measured.
@@ -257,7 +287,7 @@ fn hole_outline(
     // The drill point stays where the drill's is, and the bore meets it at its own radius, as the
     // cut makes them.
     if let Some(half) = tip.filter(|half| *half > 1e-3 && *half < std::f64::consts::FRAC_PI_2) {
-        end += (drill - radius) / half.det_tan();
+        end = drill_shoulder(end, drill, radius, half);
     }
     let hole = Drilled { radius, start: clear, end, near, far: far.filter(|_| blind.is_none()), tip };
     let points = hole.outline();
