@@ -601,7 +601,7 @@ fn preset_question(id: &str, params: &Value) -> String {
         let end = name.chars().skip(before).map(|c| if c.is_control() { char::REPLACEMENT_CHARACTER } else { c });
         (before > 0).then_some('\u{2026}').into_iter().chain(end).collect::<String>()
     };
-    format!("{id}: write {}, with the print settings read from {}", shown("path"), shown("preset"))
+    tr!("ui.agent_chat_preset_question", command = id, path = &shown("path"), preset = &shown("preset"))
 }
 
 /// The longest path a question shows whole, in characters: several times what Windows takes without
@@ -618,8 +618,8 @@ const SHOWN_STEPS: usize = 6;
 fn batch_question(asks: &[(String, bool)]) -> String {
     let shown: Vec<&str> = asks.iter().enumerate().filter(|(i, (_, reads))| *i < SHOWN_STEPS || *reads).map(|(_, (ask, _))| ask.as_str()).collect();
     let more = asks.len() - shown.len();
-    let rest = if more == 0 { String::new() } else { format!("; and {more} more") };
-    format!("batch: {}{rest}", shown.join("; "))
+    let shown = shown.join("; ");
+    format!("batch: {}", if more == 0 { shown } else { tr!("ui.agent_chat_batch_more", steps = &shown, count = &more.to_string()) })
 }
 
 /// One request from the agent's tools: `method` and its `params` as the control channel has them.
@@ -818,16 +818,19 @@ pub fn by_hand(question: String, method: &str, params: &Value, reach: Reach, uns
         let (id, params) = (command_of(step)?, step.get("params").unwrap_or(&nothing));
         let quiet = matches!(command_on(id, params, usize::MAX, reach, unsaved), Verdict::Run { change: true });
         let id = resolve(id)?;
-        quiet.then(|| if reads_preset(id, params) { preset_question(id, params) } else { id.to_string() })
+        let reads = reads_preset(id, params);
+        quiet.then(|| (if reads { preset_question(id, params) } else { id.to_string() }, reads))
     };
-    let changes: Vec<String> = steps.iter().filter_map(change).collect();
+    let changes: Vec<(String, bool)> = steps.iter().filter_map(change).collect();
     if changes.is_empty() {
         return question;
     }
-    let shown = changes.iter().take(SHOWN_STEPS).map(String::as_str).collect::<Vec<_>>().join(", ");
-    let more = changes.len().saturating_sub(SHOWN_STEPS);
+    // As in [`batch_question`]: a step that reads a file is named wherever it is.
+    let named: Vec<&str> =
+        changes.iter().enumerate().filter(|(i, (_, reads))| *i < SHOWN_STEPS || *reads).map(|(_, (change, _))| change.as_str()).collect();
+    let more = changes.len() - named.len();
     let rest = if more == 0 { String::new() } else { format!(" (+{more})") };
-    format!("{question}; and the changes {shown}{rest}")
+    tr!("ui.agent_chat_batch_changes", question = &question, changes = &format!("{}{rest}", named.join(", ")))
 }
 
 /// The MCP server saves the pictures it hands back in its own scratch folder, inside its
@@ -1993,6 +1996,7 @@ mod tests {
     /// can't be shown whole is refused, alone and as a step of a batch, instead of shown without a part.
     #[test]
     fn the_question_about_a_preset_shows_both_names_whole_or_refuses() {
+        crate::i18n::install();
         solidcraft_engine_app::install();
         let folder = format!("/home/u/{}", "deep folder/".repeat(20));
         for id in ["file.export_3mf", "file.save_mesh"] {
@@ -2054,6 +2058,7 @@ mod tests {
     /// named the first six and left the rest out without a word.
     #[test]
     fn a_batch_names_every_preset_it_reads_and_counts_what_it_leaves_out() {
+        crate::i18n::install();
         solidcraft_engine_app::install();
         let plain = |i: usize| json!({"command": "file.export_3mf", "params": {"path": format!("out{i}.3mf")}});
         let into = |i: usize| json!({"command": "File.Export_3MF", "params": {"path": format!("into{i}.3mf"), "preset": format!("mine{i}.3mf")}});

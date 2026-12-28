@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.agent_chat_batch_changes": "{question}; and the changes {changes}",
+    "ui.agent_chat_batch_more": "{steps}; and {count} more",
+    "ui.agent_chat_preset_question": "{command}: write {path}, with the print settings read from {preset}"
+  },
+  "ar": {
+    "ui.agent_chat_batch_changes": "{question}؛ والتغييرات {changes}",
+    "ui.agent_chat_batch_more": "{steps}؛ و{count} أخرى",
+    "ui.agent_chat_preset_question": "{command}: كتابة {path} بإعدادات الطباعة المقروءة من {preset}"
+  },
+  "de": {
+    "ui.agent_chat_batch_changes": "{question}; und die Änderungen {changes}",
+    "ui.agent_chat_batch_more": "{steps}; und {count} weitere",
+    "ui.agent_chat_preset_question": "{command}: {path} schreiben, mit den Druckeinstellungen aus {preset}"
+  },
+  "he": {
+    "ui.agent_chat_batch_changes": "{question}; והשינויים {changes}",
+    "ui.agent_chat_batch_more": "{steps}; ועוד {count}",
+    "ui.agent_chat_preset_question": "{command}: כתיבת {path} עם הגדרות ההדפסה מתוך {preset}"
+  },
+  "ja": {
+    "ui.agent_chat_batch_changes": "{question}、および変更 {changes}",
+    "ui.agent_chat_batch_more": "{steps}、ほか {count} 件",
+    "ui.agent_chat_preset_question": "{command}: {preset} の印刷設定を使って {path} に書き込む"
+  },
+  "ko": {
+    "ui.agent_chat_batch_changes": "{question}; 및 변경 {changes}",
+    "ui.agent_chat_batch_more": "{steps}; 외 {count}개",
+    "ui.agent_chat_preset_question": "{command}: {preset}의 인쇄 설정으로 {path} 쓰기"
+  },
+  "vi": {
+    "ui.agent_chat_batch_changes": "{question}; và các thay đổi {changes}",
+    "ui.agent_chat_batch_more": "{steps}; và {count} bước khác",
+    "ui.agent_chat_preset_question": "{command}: ghi {path} với thiết lập in đọc từ {preset}"
+  },
+  "zh": {
+    "ui.agent_chat_batch_changes": "{question}；以及更改 {changes}",
+    "ui.agent_chat_batch_more": "{steps}；以及另外 {count} 项",
+    "ui.agent_chat_preset_question": "{command}：使用从 {preset} 读取的打印设置写入 {path}"
+  }
+}

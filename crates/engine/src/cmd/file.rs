@@ -5951,9 +5951,25 @@ fn slicer_project(p: &Value, cmd: &str, dest: &str) -> Result<Option<solidcraft_
         .map_err(|e| bad(cmd, format!("preset {}", solidcraft_io::vfs::named(path, &e))))?;
     // (once it could be read: a file outside the folders an agent may use is refused as that)
     if solidcraft_io::vfs::same_file(path, dest) {
-        return Err(bad(cmd, "`preset` is the file this would write: the project's own objects and plates would be lost, so give another `path`"));
+        return Err(bad(cmd, WRITES_THE_PRESET));
     }
     solidcraft_io::SlicerProject::read(&bytes).map(Some).map_err(|e| bad(cmd, format!("preset {}", solidcraft_io::vfs::named(path, &e))))
+}
+
+/// Why an export into the slicer project it takes its settings from is refused.
+const WRITES_THE_PRESET: &str = "`preset` is the file this would write: the project's own objects and plates would be lost, so give another `path`";
+
+/// The last step before `path` is written with the settings of the project at `preset`: its folder is
+/// made, and `path` must still be another file. `missing/../project.3mf` leads to no file, and so not
+/// to the project, until `missing` is there; a link can appear while the bodies are meshed
+/// (#36103 review).
+fn keep_preset_whole(path: &str, preset: Option<&str>) -> Result<()> {
+    let Some(preset) = preset else { return Ok(()) };
+    make_export_folder(path)?;
+    if solidcraft_io::vfs::same_file(preset, path) {
+        return Err(EngineError::Other(WRITES_THE_PRESET.into()));
+    }
+    Ok(())
 }
 
 /// The reply of an export into `project` (#34951), saying so when the project gives no printable
@@ -5981,6 +5997,7 @@ fn write_laid(
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
     layout: solidcraft_io::ThreeMfLayout<'_>,
+    preset: Option<&str>,
 ) -> Result<(usize, print_face::Laid)> {
     let name = export_name(s, path);
     let mut state = s.doc.painted(&*s.world_state()?);
@@ -5990,6 +6007,7 @@ fn write_laid(
     let (bytes, notes) =
         solidcraft_io::export_with_parts_as_noted(&state, bodies, parts, layout, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())?;
     laid.warnings.extend(notes);
+    keep_preset_whole(path, preset)?;
     write_export_file(path, &bytes)?;
     Ok((bytes.len(), laid))
 }
@@ -6004,8 +6022,9 @@ fn export_laid(
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
     layout: solidcraft_io::ThreeMfLayout<'_>,
+    preset: Option<&str>,
 ) -> Result<Value> {
-    let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality, layout)?;
+    let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality, layout, preset)?;
     let skipped = skipped_from_warnings(&laid.warnings);
     let reply = ExportResult {
         path: path.to_string(),
@@ -6029,7 +6048,7 @@ fn export_laid_to(
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
 ) -> Result<Value> {
-    export_laid_as(s, path, format, bodies, parts, quality, solidcraft_io::PartsAs::Components.into())
+    export_laid_as(s, path, format, bodies, parts, quality, solidcraft_io::PartsAs::Components.into(), None)
 }
 
 /// [`export_laid_to`] with a 3MF written as `layout` says (`file.save_mesh`'s `preset`, #34951).
@@ -6041,8 +6060,9 @@ fn export_laid_as(
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
     layout: solidcraft_io::ThreeMfLayout<'_>,
+    preset: Option<&str>,
 ) -> Result<Value> {
-    let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality, layout)?;
+    let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality, layout, preset)?;
     let reply = SaveMeshResult {
         path: path.to_string(),
         bytes,
@@ -6402,7 +6422,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return export_face_solids(s, path, &bodies, quality, lay);
     }
     if lay {
-        return export_laid(s, path, format, &bodies, &parts, quality, solidcraft_io::PartsAs::Components.into());
+        return export_laid(s, path, format, &bodies, &parts, quality, solidcraft_io::PartsAs::Components.into(), None);
     }
     // Pictures are written only when asked (or for distribution), as URDF's are.
     let distribution = purpose == crate::schema::file::UsdPurpose::Distribution;
@@ -6680,7 +6700,7 @@ fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
         return export_face_solids(s, path, &bodies, quality, lay);
     }
     if lay {
-        return export_laid(s, path, format, &bodies, &[], quality, solidcraft_io::PartsAs::Components.into());
+        return export_laid(s, path, format, &bodies, &[], quality, solidcraft_io::PartsAs::Components.into(), None);
     }
     export_to(s, cmd, path, format, &bodies, &[], quality, true)
 }
@@ -6734,12 +6754,14 @@ fn export_3mf(s: &mut Session, p: &Value) -> Result<Value> {
     let project = slicer_project(p, cmd, path)?;
     let layout = solidcraft_io::ThreeMfLayout { parts_as: solidcraft_io::PartsAs::Components, project: project.as_ref() };
     if lay_on_print_faces(p, cmd, Format::THREE_MF)? {
-        return export_laid(s, path, Format::THREE_MF, &bodies, &parts, quality, layout).map(|r| with_bed_note(r, project.as_ref()));
+        return export_laid(s, path, Format::THREE_MF, &bodies, &parts, quality, layout, str_(p, "preset"))
+            .map(|r| with_bed_note(r, project.as_ref()));
     }
     if project.is_none() {
         return export_to(s, cmd, path, Format::THREE_MF, &bodies, &parts, quality, true);
     }
     let (bytes, warnings) = mesh_file(s, &export_name(s, path), Format::THREE_MF, &bodies, &parts, quality, layout)?;
+    keep_preset_whole(path, str_(p, "preset"))?;
     write_export_reply(path, Format::THREE_MF, &bytes, warnings, Vec::new(), None).map(|r| with_bed_note(r, project.as_ref()))
 }
 
@@ -7583,12 +7605,13 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let bodies = named_bodies(s, cmd, p)?;
     let layout = solidcraft_io::ThreeMfLayout { parts_as: solidcraft_io::PartsAs::Components, project: project.as_ref() };
     if lay {
-        return export_laid_as(s, path, format, &bodies, &parts, quality, layout).map(|r| with_bed_note(r, project.as_ref()));
+        return export_laid_as(s, path, format, &bodies, &parts, quality, layout, str_(p, "preset")).map(|r| with_bed_note(r, project.as_ref()));
     }
     if project.is_none() {
         return export_to(s, cmd, path, format, &bodies, &parts, quality, true);
     }
     let (bytes, warnings) = mesh_file(s, &export_name(s, path), format, &bodies, &parts, quality, layout)?;
+    keep_preset_whole(path, str_(p, "preset"))?;
     write_export_reply(path, format, &bytes, warnings, Vec::new(), None).map(|r| with_bed_note(r, project.as_ref()))
 }
 
@@ -9176,6 +9199,8 @@ Shape { geometry Box { size 2 2 2 } }",
         {
             std::os::unix::fs::symlink(&project, dir.join("link.3mf")).unwrap();
             others.push(path("link.3mf"));
+            // The folder is made for the export, and only then is this the project.
+            others.push(path("missing/../project.3mf"));
         }
         if cfg!(windows) {
             others.push(path("PROJECT.3mf"));
@@ -9187,6 +9212,7 @@ Shape { geometry Box { size 2 2 2 } }",
                 for lay in [false, true] {
                     let e = s.execute(cmd, &json!({"path": to, "preset": project, "lay_on_print_faces": lay})).unwrap_err().to_string();
                     assert!(e.contains("`preset` is the file this would write") && e.contains("give another `path`"), "{cmd} {to}: {e}");
+                    let _ = std::fs::remove_dir(dir.join("missing"));
                     assert!(std::fs::read(&project).unwrap() == before, "{cmd} {to}: the project changed");
                 }
             }

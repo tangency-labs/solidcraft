@@ -3010,6 +3010,22 @@ fn approving_a_batch_by_hand_names_its_modelling_steps_beside_the_export() {
     }
 }
 
+/// #36103 review: an agent program may write files without a question, so in a batch that asks for
+/// another step its export into a slicer project is one of the changes named after it. It was only
+/// counted when it came after six of them; it is named with both its files wherever it is.
+#[test]
+fn a_batch_approved_by_hand_names_a_preset_export_that_comes_late() {
+    solidcraft_engine_app::install();
+    crate::i18n::install();
+    let mut steps = vec![json!({"command": "edit.undo", "params": {}})];
+    steps.extend((0..8).map(|i| boxed(20.0 * f64::from(i))));
+    steps.push(json!({"command": "file.export_3mf", "params": {"path": "/tmp/lid.3mf", "preset": "/tmp/petg.3mf"}}));
+    let batch = json!({"commands": steps});
+    let question = gate::by_hand("batch: edit.undo".into(), "engine.batch", &batch, gate::Reach::OwnFiles, false);
+    let export = "file.export_3mf: write /tmp/lid.3mf, with the print settings read from /tmp/petg.3mf";
+    assert_eq!(question, format!("batch: edit.undo; and the changes {}, {export} (+2)", ["solid.box"; 6].join(", ")));
+}
+
 /// A plan approved with "Yes, manually approve edits" makes each design change ask, even under
 /// Auto-allow model edits, until the agent's mode moves on from the one that answer chose; New
 /// chat ends it too. Approved with "auto mode", changes go by the permission setting (#19571).
