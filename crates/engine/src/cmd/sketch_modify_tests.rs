@@ -13341,7 +13341,7 @@ fn a_curve_one_trim_stroke_takes_away_whole_is_missing_for_its_features() {
             run(&mut s, "sketch.finish", json!({}));
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
             let made = run(&mut s, "sketch.spline.fit_point", json!({"points": [[30, -5], [30, 5], [30, 15], [30, 25]]}));
-            assert_eq!(made["id"], "s1", "{made}");
+            assert_eq!(made["curves"], json!(["s1"]), "{made}");
             run(&mut s, "sketch.line", json!({"points": [[24, -5], [34, 25]], "ids": ["cutter"]}));
             run(&mut s, "sketch.line", json!({"points": [[30, 25], [30, 35]], "ids": ["next"]}));
             run(&mut s, "sketch.finish", json!({}));
