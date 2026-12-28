@@ -252,7 +252,10 @@ surfaces keep their label, which their records require. Rebuilding is exact, and
 net is certified again (§2.4) before the round is an operand; a net not proved within ε is
 refused, naming its face. Evaluating S is a pure function of the definition: the station memo
 keys a definition by its own identity, never by a kernel's count, so kernels on other threads
-evaluating the same rounds agree with one kernel bit for bit.
+evaluating the same rounds agree with one kernel bit for bit. A second memo, which kernels share,
+keeps the solved stations under what a solve reads (supports, sides, radius or law, leader, seeds,
+and the kernel's tolerances), so a copy of a round, which has an identity of its own, takes them
+bit for bit instead of solving them again.
 
 Rounds of the exact classes (§4) are stored as their analytic or rational surface, with no
 definition.
@@ -1238,6 +1241,9 @@ each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner t
 (#41649). Tests: `tangent_rollover.rs`
 `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
 `a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
+do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
+face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
 A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
 the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
 beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
@@ -1321,11 +1327,13 @@ body, at such an end is refused naming a size that stays on the face. Tests: `ta
 `a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`.
 
 A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
-ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. The
-wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. A
+cone is continued as deep as the blend's corners lie, not only to their feet on it, which lie nearer its
+wide end; a cone that closes to its apex before that depth is continued to the feet only. The wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
 blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
 any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
 Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
+`a_blend_ending_on_a_conical_notch_follows_it_below_the_notch_s_floor`,
 `a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
