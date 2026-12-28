@@ -1968,6 +1968,10 @@ pub struct SvgPlacement {
     pub dpi: Option<f64>,
     /// How far in millimetres simplification may deviate from the outline. Default: 0.
     pub simplify: Option<f64>,
+    /// Mirror left to right about the anchor before turning. Default: false.
+    pub flip_x: Option<bool>,
+    /// Mirror top to bottom about the anchor before turning. Default: false.
+    pub flip_y: Option<bool>,
 }
 
 /// Another SolidCraft that has the design open, from its lock file.

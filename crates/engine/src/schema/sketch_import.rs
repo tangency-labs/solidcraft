@@ -91,6 +91,18 @@ pub struct InsertDrawingKeys {
     /// drawings; a DXF has no pixels.
     #[serde(default)]
     pub dpi: Option<f64>,
+    /// SVG only. `true` mirrors the drawing left to right about the anchor (the file's origin
+    /// with `align` "origin", or the drawing's or sheet's middle with `align` "center"), before
+    /// `angle` turns it. Text keeps readable letters at its mirrored position, with a warning.
+    /// Default: false.
+    #[serde(default)]
+    pub flip_x: Option<bool>,
+    /// SVG only. `true` mirrors the drawing top to bottom about the anchor (the file's origin
+    /// with `align` "origin", or the drawing's or sheet's middle with `align` "center"), before
+    /// `angle` turns it. Text keeps readable letters at its mirrored position, with a warning.
+    /// With `flip_x` too, the drawing turns 180 degrees (including its text). Default: false.
+    #[serde(default)]
+    pub flip_y: Option<bool>,
     /// The distance in mm within which ends join into one point, 1e-9 to 10 (a value outside is
     /// brought inside; one that is not above 0 reads as the default). Default: 0.0001.
     #[serde(default)]
@@ -184,9 +196,16 @@ fn read_keys<'de, D: Deserializer<'de>>(d: D) -> Result<InsertDrawingKeys, D::Er
 #[derive(Debug)]
 pub struct InsertDxfParams(pub InsertDrawingKeys);
 
+/// The keys only an SVG insert reads.
+const SVG_ONLY_KEYS: [&str; 2] = ["flip_x", "flip_y"];
+
 impl<'de> Deserialize<'de> for InsertDxfParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        read_keys(d).map(InsertDxfParams)
+        let value = Value::deserialize(d)?;
+        if let Some(key) = SVG_ONLY_KEYS.iter().find(|k| value.get(**k).is_some_and(|v| !v.is_null())) {
+            return Err(D::Error::custom(whole(format!("`{key}` is for SVG drawings; a DXF is not mirrored on insert"))));
+        }
+        read_keys(value).map(InsertDxfParams).map_err(D::Error::custom)
     }
 }
 

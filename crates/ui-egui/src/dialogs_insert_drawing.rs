@@ -64,6 +64,10 @@ pub struct Place {
     pub scale: f64,
     /// Degrees, counter-clockwise.
     pub angle: f64,
+    /// Mirror left to right about the anchor before turning (SVG only).
+    pub flip_x: bool,
+    /// Mirror top to bottom about the anchor before turning (SVG only).
+    pub flip_y: bool,
     /// The drawing's own width and height in the file, when it could be read (at `dpi`).
     pub natural: Option<(f64, f64)>,
     /// The dots per inch an SVG's pixels are read at; 96 is CSS's, and what the command does
@@ -288,6 +292,8 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination
         z: 0.0,
         scale: 1.0,
         angle: 0.0,
+        flip_x: false,
+        flip_y: false,
         natural,
         dpi: DEFAULT_DPI,
         measured_dpi: DEFAULT_DPI,
@@ -425,6 +431,18 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
     }
     fields.push(number("dialog:insert:scale", "Scale", &mut p.scale, 0.0001..=MAX_SCALE, 0.01, "", true));
     fields.push(number("dialog:insert:angle", "Angle", &mut p.angle, -360.0..=360.0, 1.0, "°", true));
+    if svg {
+        fields.push(
+            Field::toggle("flip_x", tr!("ui.insert_drawing.flip_horizontal"), &mut p.flip_x)
+                .with_help(tr!("ui.insert_drawing.flip_horizontal_tip"))
+                .target("dialog:insert:flip_x"),
+        );
+        fields.push(
+            Field::toggle("flip_y", tr!("ui.insert_drawing.flip_vertical"), &mut p.flip_y)
+                .with_help(tr!("ui.insert_drawing.flip_vertical_tip"))
+                .target("dialog:insert:flip_y"),
+        );
+    }
     let flat = !p.three_d;
     // A File Open makes a new design: there is nothing to group the drawing apart from.
     if !opens_design {
@@ -492,9 +510,10 @@ pub fn placement(p: &Place) -> Option<Similarity2> {
 }
 
 /// Where the drawing's point `q` — as the preview has it, with its anchor at the sketch's origin
-/// — goes when [`Place`] puts it down. The confirm command applies the same similarity to the
-/// file's coordinates.
+/// — goes when [`Place`] puts it down. The confirm command applies the same flip and similarity to
+/// the file's coordinates.
 pub fn placed(q: Vec2, p: &Place) -> Vec2 {
+    let q = Vec2::new(if p.flip_x { -q.x } else { q.x }, if p.flip_y { -q.y } else { q.y });
     placement(p).map_or(q, |m| m.apply(q))
 }
 
@@ -507,10 +526,19 @@ pub fn placed_3d(q: cad_values::Vec3, p: &Place) -> cad_values::Vec3 {
     at
 }
 
-/// A piece of the drawing, as the preview has it, where [`Place`] puts it: the similarity keeps
-/// every piece's own kind, so lines stay lines and arcs keep their sweep (exactly).
+/// A piece of the drawing, as the preview has it, where [`Place`] puts it: the flip and similarity
+/// keep every piece's own kind, so lines stay lines and arcs keep their mirrored sweep (exactly).
 pub fn placed_seg(seg: Seg2, place: &Place) -> Seg2 {
-    placement(place).map_or(seg, |m| seg.similar(&m))
+    let Some(m) = placement(place) else { return seg };
+    if !place.flip_x && !place.flip_y {
+        return seg.similar(&m);
+    }
+    let (flip_x, flip_y) = (place.flip_x, place.flip_y);
+    let arc_angle = if flip_x { m.angle() + std::f64::consts::PI } else { m.angle() };
+    seg.mapped(
+        |q| m.apply(Vec2::new(if flip_x { -q.x } else { q.x }, if flip_y { -q.y } else { q.y })),
+        solidcraft_engine::geom::ArcMap { angle: arc_angle, mirrored: flip_x != flip_y, scale: m.scale() },
+    )
 }
 
 /// The command the live preview runs: the drawing as it is drawn, its middle at the sketch's
@@ -542,6 +570,8 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         }
         if let Some(map) = params.as_object_mut() {
             map.remove("group");
+            map.remove("flip_x");
+            map.remove("flip_y");
         }
     }
 }
@@ -587,11 +617,19 @@ fn params(p: &Place) -> Result<serde_json::Map<String, Value>, String> {
         params.insert("at_z".into(), json!(p.z));
         params.remove("simplify");
     }
-    if !p.command.ends_with("dxf") && p.dpi != DEFAULT_DPI {
-        if !(p.dpi.is_finite() && (1.0..=10000.0).contains(&p.dpi)) {
-            return Err("the resolution must be from 1 to 10000 dpi".into());
+    if !p.command.ends_with("dxf") {
+        if p.flip_x {
+            params.insert("flip_x".into(), json!(true));
         }
-        params.insert("dpi".into(), json!(p.dpi));
+        if p.flip_y {
+            params.insert("flip_y".into(), json!(true));
+        }
+        if p.dpi != DEFAULT_DPI {
+            if !(p.dpi.is_finite() && (1.0..=10000.0).contains(&p.dpi)) {
+                return Err("the resolution must be from 1 to 10000 dpi".into());
+            }
+            params.insert("dpi".into(), json!(p.dpi));
+        }
     }
     Ok(params)
 }
@@ -748,6 +786,8 @@ mod tests {
             z: 0.0,
             scale: 2.0,
             angle: 90.0,
+            flip_x: false,
+            flip_y: false,
             natural: Some((20.0, 10.0)),
             middle: Some((10.0, 5.0)),
             align: Align::Middle,
@@ -798,6 +838,8 @@ mod tests {
             z: 0.0,
             scale: 2.0,
             angle: 90.0,
+            flip_x: false,
+            flip_y: false,
             natural: None,
             middle: None,
             align: Align::Middle,
@@ -1288,6 +1330,8 @@ mod tests {
             z: 0.0,
             scale: 1.0,
             angle: 0.0,
+            flip_x: false,
+            flip_y: false,
             natural: None,
             dpi: DEFAULT_DPI,
             measured_dpi: DEFAULT_DPI,
@@ -1312,6 +1356,88 @@ mod tests {
         open(&mut h.app, "sketch.insert_dxf", svg_file("dpi.dxf"));
         h.frames(2);
         assert!(handle_at("dialog:insert:dpi").is_none(), "no resolution for a DXF");
+    }
+
+    /// A new Resolution measures the file again, beside the window.
+    #[test]
+    fn flip_toggles_preview_and_send_flags_for_svg_only() {
+        use cad_values::Seg2;
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.settle();
+        open(&mut h.app, "sketch.insert_svg", svg_file("flip.svg"));
+        h.frames(2);
+        assert!(handle_at("dialog:insert:flip_x").is_some(), "flip horizontal is drawn for an SVG");
+        assert!(handle_at("dialog:insert:flip_y").is_some(), "flip vertical is drawn for an SVG");
+        let base = Place {
+            command: "sketch.insert_svg".into(),
+            destination: Destination::Insert,
+            path: "a.svg".into(),
+            x: 5.0,
+            y: -3.0,
+            z: 0.0,
+            scale: 2.0,
+            angle: 30.0,
+            flip_x: false,
+            flip_y: false,
+            natural: Some((20.0, 10.0)),
+            middle: Some((10.0, 5.0)),
+            align: Align::Middle,
+            dpi: DEFAULT_DPI,
+            measured_dpi: DEFAULT_DPI,
+            simplify: 0.0,
+            auto: false,
+            auto_value: None,
+            group: false,
+            three_d: false,
+            dropped: false,
+        };
+        assert!(commands(&base).unwrap()[0].1.get("flip_x").is_none());
+        assert!(commands(&base).unwrap()[0].1.get("flip_y").is_none());
+        let flipped = Place { flip_x: true, flip_y: true, ..base.clone() };
+        let ok = commands(&flipped).unwrap();
+        assert_eq!(ok[0].1["flip_x"], json!(true));
+        assert_eq!(ok[0].1["flip_y"], json!(true));
+        let mut shown = ok.clone();
+        preview_placement(&flipped, &mut shown);
+        assert!(shown[0].1.get("flip_x").is_none() && shown[0].1.get("flip_y").is_none(), "preview flips without re-importing");
+        let dxf = Place { command: "sketch.insert_dxf".into(), ..flipped };
+        assert!(commands(&dxf).unwrap()[0].1.get("flip_x").is_none());
+        assert!(commands(&dxf).unwrap()[0].1.get("flip_y").is_none());
+
+        // Check point and arc transforms for all 4 flip combinations at angle = 30°.
+        let arc = Seg2::Arc { center: cad_values::Vec2::ZERO, radius: 3.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 };
+        let rot = 30.0_f64.to_radians();
+        for (fx, fy, want_mid_angle) in [
+            (false, false, rot + std::f64::consts::FRAC_PI_4),
+            (true, false, rot + 3.0 * std::f64::consts::FRAC_PI_4),
+            (false, true, rot - std::f64::consts::FRAC_PI_4),
+            (true, true, rot + 5.0 * std::f64::consts::FRAC_PI_4),
+        ] {
+            let p = Place { flip_x: fx, flip_y: fy, ..base.clone() };
+            let q = placed(cad_values::Vec2::new(2.0, 1.0), &p);
+            let want_local = cad_values::Vec2::new(if fx { -4.0 } else { 4.0 }, if fy { -2.0 } else { 2.0 });
+            let (s, c) = rot.det_sin_cos();
+            let want = cad_values::Vec2::new(5.0 + want_local.x * c - want_local.y * s, -3.0 + want_local.x * s + want_local.y * c);
+            assert!(q.dist(want) < 1e-9, "flip=({fx},{fy}): {q:?} vs {want:?}");
+            match placed_seg(arc, &p) {
+                Seg2::Arc { center, radius, start, sweep } => {
+                    assert!(center.dist(cad_values::Vec2::new(5.0, -3.0)) < 1e-9);
+                    assert!((radius - 6.0).abs() < 1e-9);
+                    let mid = start + sweep * 0.5;
+                    let diff = (mid - want_mid_angle).rem_euclid(std::f64::consts::TAU);
+                    assert!(diff < 1e-9 || (std::f64::consts::TAU - diff) < 1e-9, "flip=({fx},{fy}): mid={mid} want={want_mid_angle}");
+                }
+                other => panic!("expected arc, got {other:?}"),
+            }
+        }
+
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        open(&mut h.app, "sketch.insert_dxf", svg_file("flip.dxf"));
+        h.frames(2);
+        assert!(handle_at("dialog:insert:flip_x").is_none(), "no flip horizontal for a DXF");
+        assert!(handle_at("dialog:insert:flip_y").is_none(), "no flip vertical for a DXF");
     }
 
     /// A new Resolution measures the file again, beside the window.
@@ -1357,6 +1483,8 @@ mod tests {
             z: 0.0,
             scale: 0.0,
             angle: 0.0,
+            flip_x: false,
+            flip_y: false,
             natural: None,
             dpi: DEFAULT_DPI,
             measured_dpi: DEFAULT_DPI,
