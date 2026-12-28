@@ -1118,10 +1118,15 @@ fn drag_rows(
             if holds(folder) {
                 let last = || {
                     let inside = crate::timeline_left::folder_features(app, &[folder]);
-                    inside.last().and_then(|id| app.session.doc.feature_index(*id)).map_or(first, |index| index + 1)
+                    inside.last().and_then(|id| app.session.doc.feature_index(*id))
                 };
-                let position = if crate::timeline_folders::is_open(app, folder, true) { first } else { last() };
-                crate::timeline_left::drop_items(app, plan, &drag.features, &drag.groups, Some(folder), position, rect.center().y < marker_y);
+                // In a closed folder the marker may stand above its last feature, which the rows
+                // follow: they are active or rolled back as that one.
+                let (position, active) = match last().filter(|_| !crate::timeline_folders::is_open(app, folder, true)) {
+                    Some(last) => (last + 1, app.session.doc.marker.is_none_or(|marker| last < marker)),
+                    None => (first, rect.center().y < marker_y),
+                };
+                crate::timeline_left::drop_items(app, plan, &drag.features, &drag.groups, Some(folder), position, active);
             }
         } else if let Some(drop) = slot {
             let (group, _) = drop_group(folders, drop, right);
@@ -2930,8 +2935,17 @@ mod tests {
         let three = row(&h, "Three");
         drag(&mut h, three, header("First"));
         assert_eq!(order(&h), ["One", "Three", "Two", "Four"]);
-        let holds = h.app.session.doc.timeline_groups.iter().find(|g| g.id == first).unwrap().features.len();
-        assert_eq!(holds, 2);
+        let holds = |h: &Harness| h.app.session.doc.timeline_groups.iter().find(|g| g.id == first).unwrap().features.len();
+        assert_eq!(holds(&h), 2);
+
+        // Closed with the history marker between its features: last in it, rolled back as Two is.
+        h.app.run("timeline.roll_to", json!({"position": 2})).unwrap();
+        crate::timeline_folders::set_open(&mut h.app, first, false);
+        h.frames(2);
+        let one = row(&h, "One");
+        drag(&mut h, one, header("First"));
+        assert_eq!(order(&h), ["Three", "Two", "One", "Four"]);
+        assert_eq!((holds(&h), h.app.session.doc.marker), (3, Some(1)));
     }
 
     /// #7221: a closed folder carries the worst mark of its features, Find in Timeline opens the

@@ -1462,10 +1462,10 @@ fn move_to_group(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `next`, the design with the features `moving` already listed in the folder `target`, with them
 /// moved next to what the folder holds besides them, or, when it holds nothing, next to what the
-/// nearest folder around it holds, or to each other and the folders they were in. They go after it when one of them stands
-/// after its first feature, else before it, and to its other side when that would break a feature.
-/// They are active or rolled back as the feature they land next to. Returns the design and the
-/// model the move was checked on.
+/// nearest folder around it holds, or to each other, or, when that is refused, next to the folders
+/// they leave. They go after it when one of them stands after its first feature, else before it, and
+/// to its other side when that would break a feature. They are active or rolled back as the feature
+/// they land next to. Returns the design and the model the move was checked on.
 fn move_beside_folder(
     s: &Session,
     next: &Document,
@@ -1481,27 +1481,36 @@ fn move_beside_folder(
         beside.retain(|feature| !moving.contains(feature));
         folder = s.doc.timeline_groups.iter().find(|group| group.id == id).and_then(|group| group.parent);
     }
+    let mut clear = None;
     if beside.is_empty() {
-        // Clear of the folders they leave, which they would split.
-        beside = group_feature_ids(&s.doc, &outermost_folders(&s.doc, moving));
-        beside.extend(moving.iter().copied());
+        beside.clone_from(moving);
+        // Clear of the folders they leave, which they may split next to each other.
+        let mut around = group_feature_ids(&s.doc, &outermost_folders(&s.doc, moving));
+        around.extend(moving.iter().copied());
+        clear = Some(around).filter(|around| around != moving);
     }
     let features = &s.doc.features;
     let place = |ids: &std::collections::BTreeSet<u64>| {
         let first = features.iter().position(|feature| ids.contains(&feature.id));
         first.zip(features.iter().rposition(|feature| ids.contains(&feature.id)))
     };
-    let (Some((first, last)), Some((_, moving_last))) = (place(&beside), place(moving)) else {
-        return Err(bad(cmd, "the features to move are not in the timeline"));
-    };
     let marker = s.doc.marker.unwrap_or(features.len());
     let ids: Vec<u64> = moving.iter().copied().collect();
     let go = |slot: usize, neighbour: usize| {
         reorder_features(s, next.clone(), &ids, slot, Some(neighbour < marker), false, cmd).map(|(doc, _, _, model)| (doc, model))
     };
-    let (after, before) = ((last.saturating_add(1), last), (first, first));
-    let (one, other) = if moving_last < first { (before, after) } else { (after, before) };
-    go(one.0, one.1).or_else(|refusal| go(other.0, other.1).map_err(|_| refusal))
+    let next_to = |ids: &std::collections::BTreeSet<u64>| {
+        let (Some((first, last)), Some((_, moving_last))) = (place(ids), place(moving)) else {
+            return Err(bad(cmd, "the features to move are not in the timeline"));
+        };
+        let (after, before) = ((last.saturating_add(1), last), (first, first));
+        let (one, other) = if moving_last < first { (before, after) } else { (after, before) };
+        go(one.0, one.1).or_else(|refusal| go(other.0, other.1).map_err(|_| refusal))
+    };
+    match clear {
+        Some(clear) => next_to(&beside).or_else(|_| next_to(&clear)),
+        None => next_to(&beside),
+    }
 }
 
 /// The outermost timeline folders around `features`.

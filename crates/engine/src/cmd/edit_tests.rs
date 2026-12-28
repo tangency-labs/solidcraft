@@ -1536,6 +1536,22 @@ fn features_moved_into_a_folder_go_next_to_what_it_holds() {
     assert_eq!(feature_names(&s), ["A", "C", "B", "D"]);
     assert_eq!((folder_names(&s, full), folder_names(&s, empty)), (vec!["A".to_string(), "C".into()], vec!["B".to_string()]));
 
+    // Out of two folders: next to each other between them. After both, F has no E to round; before
+    // both, C no longer joins A.
+    let mut s = boxes(&["A"]);
+    let cube = |name: &str, corner: [i32; 3], operation: &str| json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": operation, "name": name});
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 5, 10]], "radius": 1, "name": "B"}));
+    run(&mut s, "solid.box", cube("C", [0, 10, 0], "join"));
+    run(&mut s, "solid.box", cube("D", [40, 0, 0], "new_body"));
+    run(&mut s, "solid.box", cube("E", [60, 0, 0], "new_body"));
+    run(&mut s, "solid.fillet", json!({"edges": [[70, 5, 10]], "radius": 1, "name": "F"}));
+    let one = new_folder(&mut s, json!({"name": "One", "features": ["A", "B", "C"]}));
+    let two = new_folder(&mut s, json!({"name": "Two", "features": ["D", "E", "F"]}));
+    let empty = new_folder(&mut s, json!({"name": "Empty"}));
+    run(&mut s, "timeline.move_to_group", json!({"features": ["C", "E"], "group": empty}));
+    assert_eq!(feature_names(&s), ["A", "B", "C", "E", "D", "F"]);
+    assert_eq!([one, empty, two].map(|id| folder_names(&s, id).join(" ")), ["A B", "C E", "D F"]);
+
     // Behind the history marker, a feature that joins an active folder becomes active with it.
     let mut s = boxes(&["A", "B", "C", "D"]);
     let folder = new_folder(&mut s, json!({"name": "Front", "features": ["A"]}));
