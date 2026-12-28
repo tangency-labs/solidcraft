@@ -266,9 +266,11 @@ pub fn gap_below(top: &Body, below: &Body, wall: usize) -> Result<Option<f64>> {
 /// is sized (AWS A2.4 9.2), and its rim there is that cylinder's circle. `None` for any other hole (a
 /// slot, a countersunk, stepped or slanting one) and one a part stands in.
 fn round_diameter(t: &Body, hole: &Hole, tol: f64) -> Result<Option<f64>> {
-    let Some(first) = hole.faces.first().and_then(|&f| solidcraft_kernel::exact_cylinder_face(t, f)) else { return Ok(None) };
+    let bore = |f: usize| solidcraft_kernel::exact_cylinder_face(t, f).filter(|c| c.internal);
+    let Some((&wall, others)) = hole.faces.split_first() else { return Ok(None) };
+    let Some(first) = bore(wall) else { return Ok(None) };
     let same = |r: f64| (r - first.radius).abs() <= tol;
-    let walls = hole.faces.iter().all(|&f| solidcraft_kernel::exact_cylinder_face(t, f).is_some_and(|c| c.internal && same(c.radius)));
+    let walls = others.iter().all(|&f| bore(f).is_some_and(|c| same(c.radius)));
     let rim = hole.bottom_loop.iter().all(|&e| solidcraft_kernel::edge_circle(t, e).is_some_and(|c| same(c.radius)));
     if hole.standing || !(walls && rim) {
         return Ok(None);

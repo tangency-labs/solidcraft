@@ -9288,6 +9288,9 @@ pub fn plug_size(notices: &[WeldNotice]) -> Option<f64> {
 /// are not all within the zone tolerance of each other, and of no diameters.
 fn one_size(diameters: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
     let all: Vec<f64> = diameters.into_iter().collect::<Option<_>>()?;
+    if let [one] = all[..] {
+        return Some(one);
+    }
     let least = all.iter().copied().reduce(f64::min)?;
     let most = all.iter().copied().reduce(f64::max)?;
     (most - least <= solidcraft_kernel::profiles::zone_tolerance().ok()?).then_some(least)

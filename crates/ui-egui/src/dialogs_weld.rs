@@ -805,6 +805,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         state.jobs.build = None;
         state.jobs.since = None;
         app.session.drop_weld_draft();
+        state.panel.plug_size = None;
         show_preview(state, Err("the weld could not be built: change a setting to try again".into()));
     }
     let landed = built.is_some();
