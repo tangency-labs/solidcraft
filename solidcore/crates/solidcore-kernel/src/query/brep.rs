@@ -951,6 +951,24 @@ fn body_cylinders(b: &Brep) -> Result<Vec<(Point3, Vec3, f64)>> {
     Ok(cylinders)
 }
 
+/// At a zero-width cut such as a tear relief the ray can hit both banks at once.
+/// Only a tie on the face that was actually chosen can make its side uncertain.
+/// Edge and vertex hits are classified by their sectors.
+fn same_region_contact(b: &Brep, hit: FaceId, ties: &[(FaceId, FaceId)]) -> Result<bool> {
+    for &(candidate, other) in ties {
+        if candidate != hit {
+            continue;
+        }
+        let sides = face::p2::face_side_regions(b, hit)?;
+        for r in face::p2::face_side_regions(b, other)?.into_iter().flatten() {
+            if sides.contains(&Some(r)) && b.region(r)?.is_void() == 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// [`CLASSIFY_RAYS`] in the order [`BrepQuery::point_3d_classify`] fires them from `point`
 /// (not upstream): upstream's order, but an axis whose line through `point` runs tangent to
 /// one of `cylinders` ([`body_cylinders`]), or along its wall, within ten times `tol` goes after the others.
@@ -1739,6 +1757,7 @@ impl<'a> BrepQuery<'a> {
             direction,
             tolerance,
             limit,
+            |_, _| {},
             |b, point, options| {
                 solve_mutable_brep_point_kept(
                     k,
@@ -2097,6 +2116,7 @@ impl<'a> BrepQuery<'a> {
         // the region a ray finds, and whether its hit is certain; `None` where the ray fails
         let mut fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, bool)>> {
             let b = target.mutable()?;
+            let mut ties = Vec::new();
             let fired = self.cache(k, b).and_then(|cache| {
                 let bbox = self.bounding_box(k, b)?;
                 bp2::ray_fire_with_bbox_and_solver(
@@ -2107,6 +2127,7 @@ impl<'a> BrepQuery<'a> {
                     direction,
                     point_zone_tol_3d,
                     None,
+                    |candidate, other| ties.push((candidate, other)),
                     |b, point, options| {
                         solve_mutable_brep_point_kept(
                             k,
@@ -2127,7 +2148,8 @@ impl<'a> BrepQuery<'a> {
             let certain = match (hit.point_class(), hit.object()) {
                 (PointClassType::Face, Some(EntityRef::Face(face))) => {
                     let b = target.mutable()?;
-                    !self.on_face_boundary(k, b, face, hit.uv_param(), point_zone_tol_3d)?
+                    !same_region_contact(b, face, &ties)?
+                        && !self.on_face_boundary(k, b, face, hit.uv_param(), point_zone_tol_3d)?
                 }
                 _ => true,
             };
@@ -2136,7 +2158,8 @@ impl<'a> BrepQuery<'a> {
         // Not upstream (solidcraft#36483): a face takes hits a tolerance beyond its edges, so a
         // ray whose hit is on one face alone, on that face's boundary, may only pass by the
         // face, and the side of that face says nothing certain about the start. The next ray is
-        // fired, and the first such answer is kept for a point no ray settles. A hit that two
+        // fired, and the first such answer is kept for a point no ray settles. The same
+        // holds for hits in two face interiors of one solid. A boundary hit that two
         // faces share is an edge or a vertex by now, and classified by it.
         let mut region = None;
         let mut uncertain = None;

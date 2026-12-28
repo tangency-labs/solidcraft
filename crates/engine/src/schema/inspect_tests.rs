@@ -1276,6 +1276,56 @@ fn body_features_list_what_built_each_body() {
     assert!(s.execute("model.body_features", &json!({"body": "Nope"})).is_err());
 }
 
+fn setback_bend(relief: &str, setback: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"active":true,"bend_radius":"1 mm","k_factor":0.3,"name":"R","thickness":"1 mm"}));
+    run(&mut s, "sketch.create", json!({"name":"S","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]},"project_edges":false}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[0,40],[40,40]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"curves":["l1","l2"],"distance":"50 mm","name":"Base","orientation":"side1","sketch":"S","type":"contour"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({
+            "type":"edge","edges":[[20,39,0]],"angle":"90 deg","height":"15 mm","height_from":"inner",
+            "position":"inside","bend_relief_shape":relief,"start_setback":setback,"end_setback":setback,"name":"End"
+        }),
+    );
+    s
+}
+
+/// At a zero-width tear the end of the bend lies against the unbent strip.
+/// The first three +X rays meet both, the last two only the bend end.
+#[test]
+fn classify_points_inside_setback_bend() {
+    for (relief, setback) in [("tear", "1 mm"), ("tear", "0 mm"), ("rectangular", "1 mm")] {
+        let mut s = setback_bend(relief, setback);
+        let points: [[f64; 3]; 9] = [
+            [20., 39.494, 1.869],
+            [20., 39.299, 1.25],
+            [20., 39.061, 0.9390000000000001],
+            [20., 38.75, 0.7010000000000001],
+            [20., 38.131, 0.506],
+            // Along (4/5, -3/5), radii 0.75, 1, 2 and 2.25 mm.
+            [20., 38.6, 1.55],
+            [20., 38.8, 1.4],
+            [20., 39.6, 0.8],
+            [20., 39.8, 0.65],
+        ];
+        let params = json!({"body":"Body1","points":points});
+        let classes = run(&mut s, "inspect.classify_points", params.clone());
+        let distances = run(&mut s, "inspect.distance_to_body", params);
+        let expected_classes = ["inside", "inside", "inside", "inside", "inside", "outside", "on", "on", "outside"];
+        for (i, [_, y, z]) in points.into_iter().enumerate() {
+            // Signed distance to the nearer of the two cylinders, radii 1 and 2 mm.
+            let r = cad_geom::det::hypot(y - 38., z - 2.);
+            let expected = -(r - 1.).min(2. - r);
+            assert_eq!(classes["results"][i]["class"], expected_classes[i], "{relief} {setback} {i}");
+            assert!((num(&distances["results"][i]["distance_mm"]) - expected).abs() < 1e-9, "{relief} {setback} {i}");
+        }
+    }
+}
+
 /// A 40 mm cube with a radius-3 through bore and a radius-4 boss: a hole is void,
 /// its wall points toward its axis, and the boss wall points away from its axis.
 #[test]
