@@ -6902,6 +6902,7 @@ fn a_blend_whose_band_goes_round_the_part_does_not_take_the_end_off_it_never_com
 /// ball's hull is the cone round the line of its centres). The volumes are those bodies'
 /// integrals, evaluated apart from the kernel.
 #[test]
+#[allow(clippy::disallowed_methods)] // places the test's own picks, not ops geometry
 fn a_varying_round_and_a_curved_edge_s_chamfer_end_past_a_ridge_inside_them() {
     let h = det::sqrt(0.5);
     for (r, s, w0, w1, y1, want) in [
