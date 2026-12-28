@@ -792,6 +792,7 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
                 && let &[face] = picked.input.as_slice()
                 && let Some(healed) = crate::swept_face::without_walls_taken_in(b, face, distance)?
                 && let Some((moved, _)) = crate::swept_face::unless_stopped(offset_faces(&healed, at, distance))?
+                && crate::swept_face::corners_stay_on_faces(&healed, face, distance, &moved)?
             {
                 return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
             }
@@ -856,6 +857,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
                 && let Some(along) = along
                 && let Some(healed) = crate::swept_face::without_walls_taken_in(b, chosen, along)?
                 && let Some(moved) = crate::swept_face::unless_stopped(transform_face(&healed, at, translate, origin, axis, angle))?
+                && crate::swept_face::corners_stay_on_faces(&healed, chosen, along, &moved)?
             {
                 let moved = record::after(moved, &healed, &record::counts(&[b]));
                 return Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
