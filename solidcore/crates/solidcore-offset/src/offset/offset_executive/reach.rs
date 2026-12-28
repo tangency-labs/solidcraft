@@ -1788,6 +1788,231 @@ fn plane_touches_torus(flat: Tangent, ring: &Implicit, tangent_sine: f64, tolera
     n.dot(flat.point - centre).abs() + tolerance >= minor.abs() * sqrt(1.0 - sine * sine)
 }
 
+/// The circle a ring torus touches a plane or a coaxial cylinder along ([`tangent_circle`]).
+#[derive(Debug, Clone, Copy)]
+struct TangentCircle {
+    /// The torus's centre and axis, as stored.
+    centre: Vec3,
+    axis: Vec3,
+    /// The circle's radius about the axis and its height over the centre along it.
+    radius: Ivl,
+    height: Ivl,
+    /// Where on the tube it lies: its top or bottom (a plane) or its outer or inner side
+    /// (a cylinder), as 1 or -1.
+    side: f64,
+    /// How far from the circle the two surfaces can meet, for how far off tangent they are.
+    spread: f64,
+}
+
+/// The circle the ring torus `ring` touches `flat` along: a plane square to its axis at its
+/// tube's top or bottom, or a cylinder about its axis at its tube's outer or inner side.
+/// `None` for any other pair, and where the two are not proved within `tolerance` of tangent.
+///
+/// With `R`, `r` the radii, `w` a point's offset from the centre (at most `R + r` long where
+/// the point is on the torus) and `θ` the angle between the plane's normal (the cylinder's
+/// axis) and the torus's axis, the point's height along the one and the other (its distance
+/// from the one and the other) differ by at most `√2 |w| sin θ`, and by how far the cylinder's
+/// axis passes the centre. So a point on both surfaces is within `g` of the tube's extreme:
+/// `g` is that, with the plane's height (the cylinder's radius) off the extreme and the
+/// stored axes' slack ([`torus_axis_slack`], [`cylinder_axis_slack`]). The tube's points
+/// within `g` of its extreme are within `√(2 r g)` of the circle across, hence every meeting
+/// is within `√(2 r g) + g` of it.
+fn tangent_circle(ring: &Implicit, flat: &Exact, tolerance: f64) -> Option<TangentCircle> {
+    let Implicit::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    } = *ring
+    else {
+        return None;
+    };
+    // (a NaN fails the test)
+    if !(minor > 0.0 && major > minor) {
+        return None;
+    }
+    let (big, r, two) = (Ivl::from(major), Ivl::from(minor), Ivl::from(2.0));
+    let far = big + r;
+    let c = Dv::constant(centre);
+    let length = |v: Dv| v.dot(v).v.sqrt();
+    let sine = |n: Vec3| {
+        let (n, a) = (Dv::constant(n), Dv::constant(axis));
+        length(n.cross(a)) / (length(n) * length(a))
+    };
+    let slack = Ivl::from(torus_axis_slack(axis, major, minor)?);
+    let (radius, height, side, off) = match flat {
+        Exact::Plane(plane) => {
+            let n = Dv::constant(plane.raw);
+            let h = Dv::constant(plane.point).sub(c).dot(n).v / length(n);
+            let above = (h.mid() > 0.0) == (plane.raw.dot(axis) > 0.0);
+            let off = Ivl::new(h.mig(), h.mag()) - r;
+            let (height, side) = if above {
+                (r, 1.0)
+            } else {
+                (Ivl::from(-minor), -1.0)
+            };
+            (
+                big,
+                height,
+                side,
+                Ivl::from(off.mag()) + two * far * sine(plane.raw),
+            )
+        }
+        Exact::Quadric(
+            cylinder @ Implicit::Cone {
+                origin,
+                axis: along,
+                radius,
+                tan_angle: 0.0,
+            },
+        ) => {
+            let past = length(c.sub(Dv::constant(*origin)).cross(Dv::constant(*along)))
+                / length(Dv::constant(*along));
+            let own = Ivl::from(cylinder_axis_slack(cylinder, c, (two * far).hi)?);
+            let (outer, inner) = (big + r, big - r);
+            let (outer_off, inner_off) = (Ivl::from(*radius) - outer, Ivl::from(*radius) - inner);
+            let (at, side, off) = if outer_off.mag() <= inner_off.mag() {
+                (outer, 1.0, outer_off)
+            } else {
+                (inner, -1.0, inner_off)
+            };
+            let off = Ivl::from(off.mag()) + past + own + two * far * sine(*along);
+            (at, Ivl::from(0.0), side, off)
+        }
+        _ => return None,
+    };
+    let gap = Ivl::from((off + slack).mag());
+    // (a NaN fails the test)
+    if !(gap.hi <= tolerance && gap.hi < minor) {
+        return None;
+    }
+    let spread = ((two * r * gap).sqrt() + gap).hi;
+    spread.is_finite().then_some(TangentCircle {
+        centre,
+        axis,
+        radius,
+        height,
+        side,
+        spread,
+    })
+}
+
+/// The certified upper bound of the reach over a piece where a torus and the surface beside it
+/// touch along `circle` ([`tangent_circle`]): the distance `√((ρ − R)² + (h − h0)²)` from the
+/// edge's points to the circle, and the circle's spread.
+fn tangent_circle_piece(over: Dv, mid: Dv, dt: Ivl, circle: &TangentCircle) -> PieceBound {
+    let still = |v: Ivl| Di {
+        v,
+        d: Ivl::from(0.0),
+    };
+    let squared = |x: Dv| {
+        let y = x.sub(Dv::constant(circle.centre));
+        let a = Dv::constant(circle.axis);
+        let along = y.dot(a) / a.dot(a).sqrt();
+        let rho = (y.dot(y) - along * along).sqrt() - still(circle.radius);
+        let height = along - still(circle.height);
+        rho * rho + height * height
+    };
+    let at = squared(mid);
+    let upper =
+        round_up(round_up(sqrt(mean_value(squared(over), at, dt).hi.max(0.0))) + circle.spread);
+    if upper.is_finite() {
+        PieceBound::Value {
+            upper,
+            // (steers the halving only: the spread is no length to halve away)
+            lower: sqrt(at.v.lo.max(0.0)) + circle.spread,
+            crosses: false,
+        }
+    } else {
+        PieceBound::Unknown
+    }
+}
+
+/// The ring torus `surface` is, its NURBS form proved on it ([`implicit::lies_on`]): a torus
+/// label's, or a revolved arc's, as a round about a circle is built. `None` for any other
+/// surface.
+///
+/// # Errors
+///
+/// Those of reading the arc and of the proof.
+fn proved_torus(k: &Kernel, surface: &Surface) -> Result<Option<Implicit>> {
+    use crate::surface::procedural_blend::exact::revolved_circle_torus;
+    let Some((centre, axis, major, minor)) = revolved_circle_torus(surface)? else {
+        return Ok(None);
+    };
+    let equation = Implicit::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    };
+    let Some(form) = as_b_spline(k, surface)? else {
+        return Ok(None);
+    };
+    Ok(implicit::lies_on(&form, &equation)?.then_some(equation))
+}
+
+/// Where the faces `faces` (their new classes `classes`) are a round about a circle and the
+/// plane or cylinder it rolls on, tangent before the move and, on the same side of the tube,
+/// after it (a round moved with both its supports: the three offsets are tangent again): the
+/// circle the new surfaces touch along. Their meeting is that circle, which no transversal
+/// certificate proves; a straight round's, a cylinder's ruling, is met in closed form by
+/// [`plan_of`]. `given` are the moved and kept faces' new surfaces. `None` for every other
+/// pair, a round moved alone among them: its new surface cuts its support twice or not at all.
+///
+/// # Errors
+///
+/// Those of [`proved_torus`] and [`exact_class`]; [`SolidError::NotFound`] for a dangling id.
+fn tangent_round(
+    k: &Kernel,
+    b: &Brep,
+    faces: [Option<FaceId>; 2],
+    classes: [&Exact; 2],
+    given: &[&[(FaceId, &Surface)]],
+    tolerance: f64,
+) -> Result<Option<TangentCircle>> {
+    let (round, flat, flat_class) = match (faces, classes) {
+        (
+            [Some(f), Some(g)],
+            [Exact::Torus(_) | Exact::Net(_), c @ (Exact::Plane(_) | Exact::Quadric(_))],
+        ) => (f, g, c),
+        (
+            [Some(f), Some(g)],
+            [c @ (Exact::Plane(_) | Exact::Quadric(_)), Exact::Torus(_) | Exact::Net(_)],
+        ) => (g, f, c),
+        _ => return Ok(None),
+    };
+    let old_round = crate::topology::face::p2::surface(b, round)?;
+    let new_round = given
+        .iter()
+        .flat_map(|list| list.iter())
+        .find(|(f, _)| *f == round)
+        .map(|(_, s)| *s)
+        .or(old_round);
+    let (Some(old_round), Some(new_round)) = (old_round, new_round) else {
+        return Ok(None);
+    };
+    let Some(ring) = proved_torus(k, new_round)? else {
+        return Ok(None);
+    };
+    let Some(after) = tangent_circle(&ring, flat_class, tolerance) else {
+        return Ok(None);
+    };
+    let Some(ring) = proved_torus(k, old_round)? else {
+        return Ok(None);
+    };
+    let old_flat = match crate::topology::face::p2::surface(b, flat)? {
+        Some(s) => exact_class(k, s, tolerance)?,
+        None => None,
+    };
+    let before = old_flat.and_then(|c| tangent_circle(&ring, &c, tolerance));
+    Ok(before
+        .filter(|before| {
+            before.axis.dot(after.axis) > 0.0 && (before.side > 0.0) == (after.side > 0.0)
+        })
+        .map(|_| after))
+}
+
 /// How far the plane `old` of a moved face could move and still meet the quadric `q` beside
 /// it, when its new plane `new` (parallel to it) passes the quadric's extent along their
 /// normal and `old` cut the quadric at an angle (strictly inside that extent, by more than
@@ -6005,11 +6230,15 @@ fn kept_straight_edge_corner(
 /// the edge's distance from it, `|dist(x, C) − r|` from its centre circle `C`, by its
 /// mean-value form ([`quadric_distance_piece`], [`torus_distance`]).
 ///
+/// A round about a circle beside the plane or the coaxial cylinder it rolls on, tangent before
+/// the move and after it (moved with both): the circle they touch along, in closed form
+/// ([`tangent_round`]).
+///
 /// Anything else beside an edge or at a vertex where something moves (two curved
 /// quadrics without a certified meeting, any
 /// three faces at the vertex but those above, even three that all stay, a net
-/// [`net::Net::of`] turns away, a torus beside a net or tangent to its neighbour, moved and
-/// not a ring, or at a vertex with a net, a blend or sweep, a plane not proved on its label,
+/// [`net::Net::of`] turns away, a torus beside a net or tangent to its neighbour (but for
+/// a round moved with both faces it rolls on, above), moved and not a ring, or at a vertex with a net, a blend or sweep, a plane not proved on its label,
 /// an edge curve with no NURBS form), a meeting with a net that is not proved, and a piece
 /// left undecided past the caps, has no certified bound here:
 /// [`OffsetFailure::ReachUncertified`].
@@ -6295,6 +6524,27 @@ pub fn local_extension_reach_across(
                     Some(shift) => found.shift = found.shift.max(shift),
                     None => net_moved = true,
                 }
+            }
+            // a round about a circle moved with the face it rolls on: tangent again
+            if let Some(circle) = tangent_round(
+                k,
+                b,
+                [own_face, other_face],
+                [&own, &other],
+                &[moved, kept],
+                tolerance,
+            )? {
+                let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                    Ok(tangent_circle_piece(over.0, mid.0, dt, &circle))
+                };
+                let pair =
+                    EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                let (reach, _, _) = pieces_to(&piece, Slack::Part, bounds, pair, None)?;
+                found.reach = found.reach.max(reach);
+                if net_moved {
+                    found.shift = found.shift.max(reach);
+                }
+                continue;
             }
             // surfaces turned about one line, where the normal sections are not proved: they
             // meet on a circle about it, which the edge is as far from however it is turned
@@ -11333,12 +11583,13 @@ mod tests {
             assert!(quadric::Radical::of(&bore, &tilted).is_none(), "{tilt}");
         }
         // (solidcraft#29695) the round's axis a rounding off the bore's, as an
-        // offset's stored axis is (an ulp along, or a few in the 16th digit across): one
-        // direction, the plane built on the bore's with the difference allowed for, and the
+        // offset's stored axis is (an ulp along, or a few in the 16th digit across), or 15 ulps
+        // as two walls of a groove cut with a joined body were: one direction, the plane built on the bore's with the difference allowed for, and the
         // same meetings as on one axis exactly, within the rounding of a double root
         for axis in [
             Vec3::new(0.0, 0.0, 1.0 + f64::EPSILON),
             Vec3::new(4.4e-16, -3.3e-16, -1.0),
+            Vec3::new(3.3e-15, 6.0e-16, 1.0),
         ] {
             let skewed = cylinder(15.5, axis, 3.5);
             let radical = quadric::Radical::of(&bore, &skewed).unwrap();
