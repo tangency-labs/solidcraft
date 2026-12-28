@@ -26,7 +26,7 @@ use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::link::LinkSource;
-use crate::model::{ConstraintKind, Curve, CurveKind, Result, Sketch, SketchError};
+use crate::model::{ConstraintKind, Curve, CurveKind, Result, Sketch, SketchError, in_range};
 use crate::nurbs::Nurbs;
 use crate::solver::{Analysis, DrivingValues, Hold, SolveReport, refresh_driven_dimensions, solve_after_edit_with_analysis, solve_with};
 use crate::source_order::SourceOrder;
@@ -307,6 +307,10 @@ impl Source {
         let end = if from.max(to) > 1.0 { 2.0 } else { 1.0 };
         let (knots, ctrl) = bspline::part(self.degree, &knots, &ctrl, from.clamp(0.0, end), to.clamp(0.0, end), self.count()).map_err(refused)?;
         let points: Vec<Vec2> = ctrl.iter().map(flat).collect::<Option<_>>().ok_or_else(|| refused("a control point has no place"))?;
+        // The source's own can lie farther out than the points it is drawn through.
+        if !points.iter().all(|p| in_range(*p)) {
+            return Err(refused("a control point is outside the range of a sketch"));
+        }
         // Its control polygon is at least as long as the piece, and as long where it is this short.
         let polygon: f64 = points.windows(2).filter_map(|w| if let [a, b] = w { Some(a.dist(*b)) } else { None }).sum();
         if polygon <= AS_NEAR {
@@ -484,6 +488,15 @@ pub struct CutRepair {
     pub parted: Vec<String>,
     /// Pieces that had a freed inner point, or are drawn elsewhere now that they are computed again.
     pub restored: Vec<String>,
+}
+
+/// A piece as it is in another state of its sketch, to be given back.
+struct PieceIn<'a> {
+    ci: usize,
+    was: &'a Curve,
+    ends: [Vec2; 2],
+    /// The points between, each with its id.
+    inner: Vec<(&'a str, Vec2)>,
 }
 
 /// A piece as a sketch stores it: its control points and what goes with them.
@@ -1136,9 +1149,10 @@ impl Sketch {
         // As the next refresh computes it, from where the ends are: the place found again for a point
         // differs from the one it was put at in the last bit. An end that stays elsewhere has none.
         let piece = new.piece(p, q, span).unwrap_or(piece);
-        // All that storing it asks for but room, which was counted: it can't fail once others have moved.
+        // All that storing it asks for but room, which was counted, and points in range, which every
+        // piece has ([`Source::between`]): it can't fail once others have moved.
         new.span(&piece)?;
-        piece.points.iter().all(|p| p.x.is_finite() && p.y.is_finite()).then_some((piece, [p, q]))
+        [p, q].into_iter().all(in_range).then_some((piece, [p, q]))
     }
 
     /// Store `piece` of `new` as piece `ci`, with its ends at `[p, q]`: these last, so that one that can't
@@ -1160,11 +1174,12 @@ impl Sketch {
     /// After a solve that failed: every piece as it is in `solved`, ends, inside and all, so that
     /// both are of one state. The source may have another number of points by now, and the piece
     /// with it: it gets as many as it had, which can renumber the sketch's points. Returns whether
-    /// there was a piece to put back. What is offset from the pieces and what driven dimensions measure
+    /// there was a piece to put back; where the sketch hasn't room for all of them none is, and nothing
+    /// has changed. What is offset from the pieces and what driven dimensions measure
     /// is as they are then.
     pub fn restore_cut_pieces(&mut self, solved: &Sketch) -> bool {
         let all: Vec<usize> = self.cut_splines().into_iter().map(|(ci, _)| ci).collect();
-        self.restore_pieces(&all, solved)
+        self.pieces_in(&all, solved).is_some_and(|pieces| self.restore_pieces(pieces))
     }
 
     /// After a solve that brought the ends of the pieces `met` together
@@ -1194,6 +1209,8 @@ impl Sketch {
                 break;
             }
         }
+        let theirs: Vec<usize> = pieces.iter().filter(|(_, a, _)| back.contains(a)).map(|(ci, ..)| *ci).collect();
+        let Some(theirs) = self.pieces_in(&theirs, solved) else { return false };
         for p in &back {
             if let Some(point) = self.points.get_mut(*p)
                 && let Some(at) = solved.point_index(&point.id).and_then(|i| solved.point(i))
@@ -1201,13 +1218,42 @@ impl Sketch {
                 point.pos = at;
             }
         }
-        let theirs: Vec<usize> = pieces.iter().filter(|(_, a, _)| back.contains(a)).map(|(ci, ..)| *ci).collect();
-        self.restore_pieces(&theirs, solved)
+        self.restore_pieces(theirs)
     }
 
-    fn restore_pieces(&mut self, pieces: &[usize], solved: &Sketch) -> bool {
+    /// What the `pieces` are in `solved`, to give back in this order: those that give points up come
+    /// first, so that the others have their room and their ids whatever order the curves are in. `None`
+    /// where none is a piece there, or where the sketch hasn't room for all of them together.
+    fn pieces_in<'a>(&self, pieces: &[usize], solved: &'a Sketch) -> Option<Vec<PieceIn<'a>>> {
+        let mut found: Vec<PieceIn> = pieces.iter().filter_map(|ci| self.piece_in(*ci, solved)).collect();
+        let have = |piece: &PieceIn| self.inner_points(piece.ci).len();
+        let more: usize = found.iter().map(|piece| piece.inner.len().saturating_sub(have(piece))).sum();
+        let fewer: usize = found.iter().map(|piece| have(piece).saturating_sub(piece.inner.len())).sum();
+        let after = self.points.len().saturating_sub(fewer).saturating_add(more);
+        if found.is_empty() || (more > 0 && after > crate::limits::max_points()) {
+            return None;
+        }
+        found.sort_by_key(|piece| piece.inner.len() > have(piece));
+        Some(found)
+    }
+
+    /// Piece `ci` as it is in `solved`: `None` where it is no piece there.
+    fn piece_in<'a>(&self, ci: usize, solved: &'a Sketch) -> Option<PieceIn<'a>> {
+        let now = self.curves.get(ci)?;
+        now.kind.ends()?;
+        let was = solved.curves.get(solved.curve_index(&now.id)?).filter(|c| c.cut_from.is_some() && c.cut_from == now.cut_from)?;
+        let CurveKind::Spline { pts, .. } = &was.kind else { return None };
+        let points: Vec<(&str, Vec2)> = pts.iter().map(|i| solved.points.get(*i).map(|p| (p.id.as_str(), p.pos))).collect::<Option<_>>()?;
+        let [(_, start), inner @ .., (_, end)] = points.as_slice() else { return None };
+        Some(PieceIn { ci, was, ends: [*start, *end], inner: inner.to_vec() })
+    }
+
+    fn restore_pieces(&mut self, pieces: Vec<PieceIn>) -> bool {
         // By index: points are renumbered on the way, curves never.
-        let restored = pieces.iter().filter(|ci| self.restore_piece(**ci, solved).is_some()).count() > 0;
+        let mut restored = false;
+        for piece in pieces {
+            restored |= self.restore_piece(piece).is_some();
+        }
         if restored {
             // The pieces aren't computed again: their source may have another shape by now. An offset
             // that can't be made from the old shape stays as it was.
@@ -1217,21 +1263,16 @@ impl Sketch {
         restored
     }
 
-    /// Piece `ci` as it is in `solved`: `None`, and nothing changed, where it is no piece there.
-    fn restore_piece(&mut self, ci: usize, solved: &Sketch) -> Option<()> {
-        let now = self.curves.get(ci)?;
-        let was = solved.curves.get(solved.curve_index(&now.id)?).filter(|c| c.cut_from.is_some() && c.cut_from == now.cut_from)?;
-        let CurveKind::Spline { pts: from, .. } = &was.kind else { return None };
-        let from: Vec<(&str, Vec2)> = from.iter().map(|i| solved.points.get(*i).map(|p| (p.id.as_str(), p.pos))).collect::<Option<_>>()?;
-        let [(_, start), inner @ .., (_, end)] = from.as_slice() else { return None };
-        let (a, b) = now.kind.ends()?;
+    fn restore_piece(&mut self, piece: PieceIn) -> Option<()> {
+        let PieceIn { ci, was, ends: [start, end], inner } = piece;
+        let (a, b) = self.curves.get(ci)?.kind.ends()?;
         let have = self.inner_points(ci);
         let mut kept: Vec<usize> = have.iter().copied().take(inner.len()).collect();
         if !self.grow_inner(&mut kept, inner.iter().skip(have.len()).map(|(id, at)| (Some(*id), *at))) {
             return None;
         }
         let places = inner.iter().map(|(_, at)| *at);
-        for (i, at) in [(a, *start), (b, *end)].into_iter().chain(kept.iter().copied().zip(places)) {
+        for (i, at) in [(a, start), (b, end)].into_iter().chain(kept.iter().copied().zip(places)) {
             if let Some(point) = self.points.get_mut(i) {
                 point.pos = at;
             }

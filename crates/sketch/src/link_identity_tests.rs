@@ -4097,6 +4097,88 @@ fn pieces_with_shared_ends_follow_all_or_stay_all_where_the_sketch_is_full() {
     }
 }
 
+/// A piece of a source that loses two knots, and with them two points, and one of another that gains
+/// two, in a sketch that then has room for one more point. Put back together the second gives up the
+/// two that the first takes, whichever of the curves comes first. Where the second source stayed as it
+/// was there is no room for the two, and then nothing changes.
+#[test]
+fn pieces_are_put_back_where_there_is_room_for_all_of_them_in_any_order() {
+    let up = |p: Vec2| p + Vec2::new(0.0, 50.0);
+    for (grower_first, other_shrinks) in [(true, true), (false, true), (true, false)] {
+        let what = format!("the one that grows first: {grower_first}, the other gives up: {other_shrinks}");
+        let (more, fewer) = ([-10.0, 5.0], []);
+        let (mut sk, link, source) = projected(s_curve(3, &more, |p| p));
+        let other_link = sk.add_link(LinkKind::Project, sketch_curve("s2"), &[s_curve(3, &fewer, up)]).unwrap();
+        let other = sk.link_curves(&other_link)[0];
+        let mut ids = Vec::new();
+        for grows in [grower_first, !grower_first] {
+            let (of, by) = if grows { (source, Vec2::ZERO) } else { (other, Vec2::new(0.0, 50.0)) };
+            ids.push(cut(&mut sk, of, (on_s(-20.0) + by, 0.2), (on_s(12.0) + by, 0.7)));
+        }
+        let solved = sk.clone();
+        sk.update_link_detail(&link, &[s_curve(3, &fewer, |p| p)]).unwrap();
+        if other_shrinks {
+            sk.update_link_detail(&other_link, &[s_curve(3, &more, up)]).unwrap();
+        }
+        {
+            let free = crate::limits::max_points() - sk.points.len();
+            let mut batch = sk.batch();
+            for _ in 1..free {
+                batch.add_point(Vec2::new(0.0, -200.0), None).unwrap();
+            }
+        }
+        let was = sk.clone();
+        assert_eq!(sk.restore_cut_pieces(&solved), other_shrinks, "{what}");
+        if !other_shrinks {
+            assert_eq!(sk, was, "{what}");
+            continue;
+        }
+        let piece = |sk: &Sketch, id: &str| {
+            let curve = sk.curves[sk.curve_index(id).unwrap()].clone();
+            let points: Vec<_> = curve.kind.point_ids().iter().map(|p| &sk.points[*p]).map(|p| (p.id.clone(), p.pos, p.fixed)).collect();
+            (points, curve.cut_span)
+        };
+        for id in &ids {
+            assert_eq!(piece(&sk, id), piece(&solved, id), "{what}: {id}");
+        }
+    }
+}
+
+/// A line from (-r, 0) to (r, 0) that becomes the spline through half a regular hexagon: with all
+/// chords as long, the natural spline through the heights 0, h, h, 0 has the second derivative
+/// `-6h/5` at the inner two, so the slope 3h/5 there, and the control points between them are
+/// `h + h/5 = 1.2 h` high, while the points it is drawn through are no higher than h. The line has two
+/// inner control points, the spline four, so each piece gets new points. With h = 0.75e9 all is in the
+/// range of a sketch, which ends at 1e9, and both pieces follow. With 0.85e9 the points of the source
+/// are too, but the piece over its middle would have points 1.02e9 high. It has no place there, and
+/// the one that shares an end with it stays with it: both are as they were.
+#[test]
+fn a_piece_with_points_outside_the_range_is_released_with_the_one_that_shares_its_end() {
+    for (h, follow) in [(0.75e9, true), (0.85e9, false)] {
+        let r = h / 0.75_f64.sqrt();
+        let (mut sk, link, source) = projected(fit(&[[-r, 0.0], [r, 0.0]]));
+        let shares = [0.0, 0.2, 0.8];
+        let ends = shares.map(|s| sk.add_point(Vec2::new(r * (2.0 * s - 1.0), 0.0), None).unwrap());
+        let ids = [0, 1].map(|i| {
+            let ci = sk.add_cut_piece(source, [ends[i], ends[i + 1]], [shares[i], shares[i + 1]]).unwrap();
+            sk.curves[ci].id.clone()
+        });
+        let was = sk.clone();
+        let hexagon = fit(&[[-r, 0.0], [-0.5 * r, h], [0.5 * r, h], [r, 0.0]]);
+        let update = sk.update_link_detail(&link, &[hexagon]).unwrap();
+        assert_eq!(update.released, if follow { Vec::new() } else { ids.to_vec() }, "{h}");
+        for id in &ids {
+            let points = |sk: &Sketch| sk.curves[sk.curve_index(id).unwrap()].kind.point_ids().len();
+            if follow {
+                assert_eq!((points(&was), points(&sk)), (4, 6), "{h}: {id}");
+                assert!(ends_of(&sk, id)[1].y > 0.1 * h, "{h}: {id} went along");
+            } else {
+                assert_eq!((along(&sk, id), ends_of(&sk, id)), (along(&was, id), ends_of(&was, id)), "{h}: {id} is as it was");
+            }
+        }
+    }
+}
+
 /// Pieces from x = -20 to 5 and from 5 to 12 with one end in common, to which a line of the sketch
 /// is joined, and one from 15 to 25. The first one's ends are brought together at x = 6, and the
 /// last one's start goes to x = 18. The first has no shape there, so it goes back, and with it the
