@@ -884,11 +884,12 @@ fn a_line_section_takes_an_arc_sections_weights_under_three_rails() {
     assert!(made.bounds.iter().all(|b| *b <= 1e-6), "{:?}", made.bounds);
 }
 
-/// A quadratic whose control points are off a line, against the same arc under three rails: its
-/// points are not the arc's, so it is refused as curves that do not pair (it is not given the
-/// arc's weights).
+/// A quadratic whose control points are off a line, against the same arc under three rails: both
+/// are put over the arc's denominator, so the loft runs through each as it is drawn. Given the
+/// arc's weights instead, the quadratic would be the arc, whose middle is
+/// `sqrt(2) (7.5 - 10 / sqrt(2)) = 0.61` off its own middle (7.5, 7.5).
 #[test]
-fn a_bent_curve_against_an_arc_does_not_pair_under_three_rails() {
+fn a_bent_curve_against_an_arc_stays_as_drawn_under_three_rails() {
     let mut k = Kernel::default();
     let lower = [spline(
         2,
@@ -912,13 +913,15 @@ fn a_bent_curve_against_an_arc_does_not_pair_under_three_rails() {
             curves: upper.iter().collect(),
         },
     ];
-    let rails = three_rails_chord_to_arc();
-    let refs: Vec<&Curve> = rails.iter().collect();
-    match loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(1e-6)) {
-        Err(SolidError::Unsupported { reason, .. }) => {
-            assert!(reason.contains("do not pair"), "{reason}");
-        }
-        other => panic!("{other:?}"),
+    let [first, last, _] = three_rails_chord_to_arc();
+    let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let middle = line(Point3::new(7.5, 7.5, 0.0), Point3::new(r, r, 40.0));
+    let refs = [&first, &last, &middle];
+    let made = loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(1e-6)).unwrap();
+    assert!(made.bounds.iter().all(|b| *b <= 1e-6), "{:?}", made.bounds);
+    for drawn in lower.iter().chain(&upper) {
+        let off = sampled_off(&k, &made, drawn, 20);
+        assert!(off <= 1e-9, "{off}");
     }
 }
 
