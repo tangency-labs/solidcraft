@@ -44,7 +44,9 @@ pub fn settings_mouse_mapping(ui: &mut Ui, bindings: &[(Vec<String>, String)], m
     let gap = t.space_24 - t.space_2;
     // Long key names (in German, say) put the figure above the legend rather than beside it.
     let (keys, actions) = binding_widths(ui, bindings);
-    let legend_width = (keys + actions + t.space_24 * 2.0).max(t.space_24 * 12.0);
+    // The table's own 56 points: its margin, then the gaps and insets of two columns.
+    let table = t.space_12 * 2.0 + t.space_8 * 3.0 + t.space_4 * 2.0;
+    let legend_width = (keys + actions + table).max(t.space_24 * 12.0);
     let beside = available >= figure_size.x + gap + legend_width;
     let content_width = if beside { available - figure_size.x - gap } else { available };
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
