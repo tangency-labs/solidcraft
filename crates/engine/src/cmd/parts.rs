@@ -2963,7 +2963,13 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {
                     let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
                     let flat = outward_normal(s, &path, a);
-                    (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0, face: None }, path, flat)
+                    // A hole's centre with a bolt through it: the part nearest the point is the bolt,
+                    // and the point lies on no face of it, so the hole round it is the one meant.
+                    let round = if flat.is_none() { hole_centred_at(scene.as_ref(), a)? } else { None };
+                    match round {
+                        Some((wall, path)) => (wall, path, None),
+                        None => (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0, face: None }, path, flat),
+                    }
                 }
             };
             add_seat(&mut seats, i, host, wall, SeatOrigin::At(flat));
@@ -3752,6 +3758,32 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
         }
     }
     Ok(None)
+}
+
+/// The hole `a` lies on the axis of, by the rim nearest `a`; where the bores of a stepped hole meet,
+/// the narrowest one, whose rim is the seat a head or a nut rests on. For a pick at the centre of a
+/// hole that something else stands in, where the nearest body is not the one with the hole.
+fn hole_centred_at(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
+    let Some((world, body_paths)) = scene else {
+        return Ok(None);
+    };
+    let mut hits = Vec::new();
+    for b in world.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let tol = b.display_tol().max(1e-3);
+        if b.body.exact_bounds().is_ok_and(|bb| !bb.inflated(tol + 2.0 * b.body.tolerance()).contains(a)) {
+            continue;
+        }
+        for face in 0..b.body.face_count() {
+            let Some(c) = solidcraft_kernel::cylinder_between_rims(&b.body, face).filter(|c| c.internal) else { continue };
+            let near =
+                cad_geom::cylinder::rim_centred_near(a.into(), c.axis_point.into(), Vec3::from(c.axis).into(), c.radius, [c.start, c.end], tol);
+            if let Some((dist, q)) = near {
+                hits.push((dist, wall_from_cylinder(&b.body, c, Vec3::from(q)), body_paths.get(&b.name).cloned().unwrap_or_default()));
+            }
+        }
+    }
+    hits.sort_by(|(_, a, _), (_, b, _)| a.radius.total_cmp(&b.radius));
+    nearest_hole(hits)
 }
 
 /// The hole of the nearest hits `(distance, wall, path)`, one hole counted once (its open end
