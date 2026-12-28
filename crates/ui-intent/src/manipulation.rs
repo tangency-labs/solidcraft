@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod edit;
 pub mod selection;
+pub mod surface;
 pub use edit::{Candidate, Capture, Edit, EditSession, PairEdit, PreviewTag};
 
 pub const VERSION: u16 = 1;

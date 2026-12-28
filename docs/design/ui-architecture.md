@@ -166,6 +166,22 @@ labelled Value nodes. Use `manipulation_schema()` for the canvas data schema
 and `ManipulationSet::decode` for field and operation integrity checks.
 Report fallback-only support separately from direct interaction.
 
+**Surface recipe.** The toolkit-free Surface recipe has its own version and
+starts with a named occurrence and face. The tool resolves these references
+for the current model revision and supplies exact geometry to the shared
+resolver. Spatial rays and exact points produce the same absolute placement
+on the trimmed face, with its point, parameters and normal. An explicit
+support change advances the draft revision and retains any named attachment.
+If the attachment cannot be evaluated on the new face, the resolver refuses
+the candidate. Indexed turns carry a legal index from the tool's angle list.
+Modes without heading or editable span omit those values.
+
+The recipe has no canvas or intent route of its own. The current tool's exact
+fields remain the fallback. A consumer will need to use the recipe from its
+own field reducer and negotiate spatial presentation before offering direct
+editing. Preview continuity over seams and path frames belong to the
+consumer and subsequent recipes.
+
 **Editing.** Queue exact input on the original node. A manipulation field uses
 the revision-bearing form of Set (`Act::SetAt`). Send the observed field
 revision on the first write and keep it through Live, Commit and Cancel,

@@ -7,6 +7,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod coverage;
+pub mod surface;
 
 use self::ResolveError::{InvalidOperation, InvalidSnap, NonFinite, Unavailable};
 use cad_geom::displacement::{Axis, Pair, Turn, orientation_base, quantise, quantise_bounded};

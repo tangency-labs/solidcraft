@@ -727,3 +727,147 @@ fn dial_restores_a_grab_without_a_legal_grid_tick() {
     assert_eq!(resolver.resolve_dial(Sample::Point(Y), Snap::Step(0.1)), Err(InvalidSnap));
     assert_eq!(resolver.resolve_dial(at, Snap::Step(0.1)), Ok(initial));
 }
+
+mod surface_conformance {
+    use super::*;
+    use solidcraft_kernel::query::Query;
+    use solidcraft_manipulation::surface::{EvaluatedFace, resolve};
+    use solidcraft_ui_intent::InstanceEpoch;
+    use solidcraft_ui_intent::manipulation::surface::{Heading, Recipe, Revision, Span, Support, Turn, VERSION};
+
+    fn recipe() -> Recipe {
+        Recipe {
+            version: VERSION,
+            revision: Revision { instance: InstanceEpoch { module: "tool".into(), instance: 1 }, draft: 2, model: 3 },
+            support: Support { occurrence: id("assembly/occurrence"), face: id("box/top") },
+            attachment: None,
+            turn: Some(Turn::Indexed { radians: vec![0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2] }),
+            span: Some(Span { min_mm: 0.1, max_mm: 50.0 }),
+        }
+    }
+
+    fn box_body() -> solidcraft_kernel::Body {
+        solidcraft_kernel::box_solid([0., 0., 0.].into(), [4., 4., 4.].into()).unwrap()
+    }
+
+    fn on_face(body: &solidcraft_kernel::Body, point: Triple) -> usize {
+        let query = Query::of(body);
+        let faces = query.faces_at(point.into(), query.tolerance());
+        assert_eq!(faces.len(), 1);
+        faces[0].1
+    }
+
+    #[test]
+    fn ray_point_and_exact_hosts_resolve_the_same_absolute_placement() {
+        let recipe = recipe();
+        let body = box_body();
+        let at = [2.0, 3.0, 4.0];
+        let face = on_face(&body, at);
+        let evaluated = EvaluatedFace { revision: &recipe.revision, support: &recipe.support, body: &body, face, attachment: None };
+        let heading = Some(Heading::Index(3));
+        let expected = resolve(&recipe, &evaluated, Sample::Point(at), heading, Some(12.0)).unwrap();
+        for (host, sample) in [
+            ("mouse", ray(2., 3.)),
+            ("touch", Sample::Ray { origin: [2., 3., 20.], direction: [0., 0., -1.] }),
+            ("pen", Sample::Ray { origin: [1., 3., 5.], direction: [1., 0., -1.] }),
+            ("controller", ray(2., 3.)),
+            ("near hand", Sample::Point(at)),
+            ("keyboard fallback", Sample::Point(at)),
+            ("agent exact entry", Sample::Point(at)),
+        ] {
+            // An intervening valid preview cannot change the final absolute placement.
+            resolve(&recipe, &evaluated, Sample::Point([1., 1., 4.]), heading, Some(10.0)).unwrap();
+            let actual = resolve(&recipe, &evaluated, sample, heading, Some(12.0)).unwrap_or_else(|err| panic!("{host}: {err}"));
+            for (a, b) in actual.point_mm.into_iter().zip(expected.point_mm) {
+                close(a, b);
+            }
+            for (a, b) in actual.uv.into_iter().zip(expected.uv) {
+                close(a, b);
+            }
+            assert_eq!(actual.normal, Z);
+            assert_eq!(actual.heading, heading);
+            assert_eq!(actual.span_mm, Some(12.0));
+            assert_eq!(actual.support, recipe.support);
+        }
+    }
+
+    #[test]
+    fn face_reselection_preserves_the_named_attachment_at_a_shared_edge() {
+        let mut recipe = recipe();
+        recipe.attachment = Some(id("sketch/corner"));
+        let body = box_body();
+        let edge = [4.0, 2.0, 4.0];
+        let top = on_face(&body, [2., 2., 4.]);
+        let side = on_face(&body, [4., 2., 2.]);
+        let mut revision = recipe.revision.clone();
+        revision.draft += 1;
+        let support = Support { face: id("box/right"), ..recipe.support.clone() };
+        let next = recipe.reselect(revision, support).unwrap();
+        let mut evaluated = EvaluatedFace {
+            revision: &recipe.revision,
+            support: &recipe.support,
+            body: &body,
+            face: top,
+            attachment: recipe.attachment.as_ref().map(|id| (id, edge)),
+        };
+        let heading = Some(Heading::Index(1));
+        let old = resolve(&recipe, &evaluated, ray(5., 2.), heading, Some(7.)).unwrap();
+        evaluated.revision = &next.revision;
+        evaluated.support = &next.support;
+        evaluated.face = side;
+        let new = resolve(&next, &evaluated, ray(5., 2.), heading, Some(7.)).unwrap();
+        assert_eq!(new.point_mm, old.point_mm);
+        assert_eq!(new.attachment, old.attachment);
+        assert_eq!(new.normal, X);
+        assert_eq!(new.heading, old.heading);
+        assert_eq!(resolve(&recipe, &evaluated, ray(5., 2.), heading, Some(7.)), Err(InvalidOperation));
+        evaluated.attachment = next.attachment.as_ref().map(|id| (id, [2., 2., 4.]));
+        assert_eq!(resolve(&next, &evaluated, ray(5., 2.), heading, Some(7.)), Err(Unavailable));
+    }
+
+    #[test]
+    fn refuses_illegal_turns_trim_misses_and_inactive_spans() {
+        let mut recipe = recipe();
+        let body = box_body();
+        let at = Sample::Point([2., 2., 4.]);
+        let revision = recipe.revision.clone();
+        let support = recipe.support.clone();
+        let face = on_face(&body, [2., 2., 4.]);
+        let evaluated = EvaluatedFace { revision: &revision, support: &support, body: &body, face, attachment: None };
+        for bad in [None, Some(Heading::Radians(0.0)), Some(Heading::Index(4))] {
+            assert_eq!(resolve(&recipe, &evaluated, at, bad, Some(1.)), Err(InvalidOperation));
+        }
+        let heading = Some(Heading::Index(0));
+        assert_eq!(resolve(&recipe, &evaluated, ray(5., 2.), heading, Some(1.)), Err(Unavailable));
+        assert_eq!(resolve(&recipe, &evaluated, Sample::Point([5., 2., 4.]), heading, Some(1.)), Err(Unavailable));
+        assert_eq!(resolve(&recipe, &evaluated, Sample::Point([f64::NAN, 2., 4.]), heading, Some(1.)), Err(NonFinite));
+        recipe.span = None;
+        recipe.turn = None;
+        assert_eq!(resolve(&recipe, &evaluated, at, None, Some(1.)), Err(InvalidOperation));
+        assert_eq!(resolve(&recipe, &evaluated, at, heading, None), Err(InvalidOperation));
+        assert!(resolve(&recipe, &evaluated, at, None, None).is_ok());
+        recipe.version += 1;
+        assert_eq!(resolve(&recipe, &evaluated, at, None, None), Err(InvalidOperation));
+    }
+
+    #[test]
+    fn curved_support_uses_the_local_normal_and_current_occurrence() {
+        let mut recipe = recipe();
+        recipe.turn = None;
+        recipe.span = None;
+        let body = solidcraft_kernel::cylinder([0., 0., 0.].into(), Z.into(), 2., 4.).unwrap();
+        let point = [0., 2., 2.];
+        let face = on_face(&body, point);
+        let mut evaluated = EvaluatedFace { revision: &recipe.revision, support: &recipe.support, body: &body, face, attachment: None };
+        let exact = resolve(&recipe, &evaluated, Sample::Point(point), None, None).unwrap();
+        let ray = Sample::Ray { origin: [0., 8., 2.], direction: [0., -1., 0.] };
+        let spatial = resolve(&recipe, &evaluated, ray, None, None).unwrap();
+        for ((reported, wanted), picked) in exact.normal.into_iter().zip(Y).zip(spatial.normal) {
+            close(reported, wanted);
+            close(picked, wanted);
+        }
+        let other = Support { occurrence: id("assembly/another-occurrence"), ..recipe.support.clone() };
+        evaluated.support = &other;
+        assert_eq!(resolve(&recipe, &evaluated, ray, None, None), Err(InvalidOperation));
+    }
+}
