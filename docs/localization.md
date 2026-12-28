@@ -95,7 +95,7 @@ that looks untranslated. Two guards catch that in the build:
 - `every_complete_catalog_carries_every_english_message` — adding a key to `en.json`
   without giving it to a complete catalog fails the tests. English is the source catalog,
   Arabic, Hebrew, Japanese and Chinese are delivered complete; Bosnian, Croatian, Serbian, Georgian, Greek, Latvian and Slovak carry
-  every English message today but are not held to it, so a new label may follow later in them; Danish, German, Spanish, Basque, Finnish, Galician, Italian, Korean, Malay, Norwegian Bokmål, Polish, Brazilian Portuguese, European Portuguese, Russian, French, Ukrainian and
+  every English message today but are not held to it, so a new label may follow later in them; Danish, German, Estonian, Spanish, Basque, Finnish, Galician, Italian, Korean, Malay, Norwegian Bokmål, Polish, Brazilian Portuguese, European Portuguese, Russian, French, Ukrainian and
   Turkish are partial — their gaps fall back to English and are reported by `cargo xtask i18n` without
   failing the build. A new label needs en, ar, he, ja, zh, de and ko; Russian, French, Ukrainian and Malay may
   follow later.
@@ -158,6 +158,8 @@ is a Μοντέλο and a drawing a Σχέδιο. Loft is Μετάβαση δι�
 (Αποθήκευση, Διαγραφή); instructions address the user in the polite plural. Greek nouns change with the number and
 messages have no plural selection, so a count follows a label (`Σώματα: {count}`). Quotes are «…». Headings in
 capitals carry no accents, except ribbon tab and group names: the app cases those itself, so they are written normally. Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
+
+The Estonian catalog (`et`, shown as Eesti) uses Visand (Sketch), Keha (Body), Tahk (Face), Serv (Edge), Tipp (Vertex), Toiming (timeline Feature), Seos (Constraint), Ekstrusioon (Extrude), Pööramine (Revolve), Ümardus (Fillet), Faas (Chamfer), Muster (Pattern), Kest (Shell) and Koost (Assembly); a design is a Kavand and a drawing a Joonis. Origin is Nullpunkt, a hole is Ava, a flange is Flants, a wedge is Kiil, a finger joint is Sõrmjätk, and the weldments tab is Keevitus. Quotes are „…“. Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
 The Finnish catalog (`fi`, shown as Suomi) uses Luonnos (Sketch), Kappale (Body), Piirre (timeline Feature), Rajoite (Constraint), Mitta (Dimension), Pyöristys (Fillet), Viiste (Chamfer), Pursotus (Extrude) and Pyöräytys (Revolve); a design is a malli and an AI model a tekoälymalli. Draft is Päästö, Flat Pattern is Levityskuva, Hem is Huulos, and Counterbore/Countersink are Upotus/Kartioupotus. Camera and view angles are Nyökkäys (pitch), Kääntö (yaw) and Kallistus (roll); a saved render shot is a Kuvakulma. Finnish puts a space before % (50 %). Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
