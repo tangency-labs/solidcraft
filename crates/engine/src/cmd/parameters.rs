@@ -322,6 +322,10 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
     if let Some(form) = s.forms_prototype.as_deref_mut() {
         n += form.rename_driven(lookup)?;
     }
+    // What Cancel puts back of the sheet sketch being edited: the drawing's own is counted already.
+    if let Some(entry) = &mut s.active_sheet_sketch {
+        super::edit::entry_params_renamed(entry, lookup)?;
+    }
     Ok(n)
 }
 

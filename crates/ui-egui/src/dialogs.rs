@@ -227,6 +227,11 @@ pub fn two_sided(direction: usize) -> bool {
     direction == TWO_SIDES || direction == TWO_SIDES_REVERSED
 }
 
+/// Help replaces the clipped label tooltip. Keep the full label available.
+fn extrude_tip(label: &str, help: &str) -> String {
+    format!("{}\n{help}", solidcraft_ui_text::tr_label(label))
+}
+
 /// Whether the Extrude window offers (and sends) a taper for `direction`: every direction but a
 /// thin wall on two sides or symmetric, or a symmetric extrude with Symmetric Offset
 /// (`symmetric_offset`), which the build does not draft yet.
@@ -757,6 +762,12 @@ crate::dialog_descriptor::dialog_descriptors! {
                 pmi: bool,
                 /// The AP242 edition declared: an index into `toolbar::STEP_EDITIONS`.
                 edition: usize,
+                /// Write the curves of the visible sketches beside the bodies.
+                sketch_curves: bool,
+            },
+            IgesExport {
+                /// Write the curves of the visible sketches beside the bodies.
+                sketch_curves: bool,
             },
             Package(crate::dialogs_package::Package),
             ViewDxf {
@@ -893,6 +904,10 @@ pub struct HoleOpts {
     /// A clearance hole's diameter when it is not the table's for the size and fit (the
     /// command's `diameter`); none: the table's.
     pub clearance_diameter: Option<String>,
+    /// A clearance hole's bolt given as a text parameter or words expression (#36051), and the
+    /// size it came to when the hole was opened: sent back while that size is still chosen, so
+    /// the hole keeps following it.
+    pub clearance_follows: Option<(String, String)>,
     pub(crate) clearance_drafts: std::collections::BTreeMap<(String, usize), String>,
     pub(crate) recess_drafts: crate::dialogs_hole::RecessDrafts,
     /// A clearance counterbore's cap screw head, an index into
@@ -901,6 +916,10 @@ pub struct HoleOpts {
     /// The head and bolt size the counterbore's diameter and depth were last filled for, so a
     /// new head or size fills them again and typed values stay otherwise.
     pub head_filled: Option<(usize, String)>,
+    /// Edit Hole's record of the near recess (#36051): the bolt size, head and recess diameter it
+    /// opened with, and whether the head sized that recess, which an OK with all three unchanged
+    /// keeps. None in a new hole, and for a hole whose record does not say.
+    pub recess_record: Option<(String, usize, String, bool)>,
     /// Custom nominal diameter and pitch being edited, separate from the saved designation.
     pub custom_thread: Option<Box<crate::dialogs_thread::HoleThreadDraft>>,
     /// The Custom series' rows of the tapped thread (its profile, diameter, pitch and a V's angle),
@@ -939,6 +958,9 @@ pub struct HoleOpts {
     pub far_depth: String,
     /// The far countersink's angle.
     pub far_angle: String,
+    /// A print allowance on the diameter, as typed (the command's `allowance`, #36051; empty:
+    /// none).
+    pub allowance: String,
 }
 
 /// The Hole window's choices for the seat on the far side (#17908).
@@ -958,10 +980,12 @@ impl Default for HoleOpts {
             clearance_size: "M4".into(),
             clearance_fit: crate::dialogs_hole::NORMAL_FIT,
             clearance_diameter: None,
+            clearance_follows: None,
             clearance_drafts: Default::default(),
             recess_drafts: Default::default(),
             head: 0,
             head_filled: None,
+            recess_record: None,
             custom_thread: None,
             custom_rows: None,
             refs: Default::default(),
@@ -979,6 +1003,7 @@ impl Default for HoleOpts {
             far_diameter: "10 mm".into(),
             far_depth: "3 mm".into(),
             far_angle: "90 deg".into(),
+            allowance: String::new(),
         }
     }
 }
@@ -998,7 +1023,7 @@ struct HolePlacementDraft {
 /// The viewport picks before a command distributed them among its inputs (#32769).
 /// A dialog may convert a face to a body, skip a pick or replace it during editing.
 #[derive(Clone, Debug)]
-struct Preselection {
+pub(crate) struct Preselection {
     design: solidcraft_engine::plugin::DesignToken,
     history: u64,
     sketch: Option<u64>,
@@ -1010,7 +1035,7 @@ struct Preselection {
 pub struct Dialog {
     pub kind: Kind,
     /// Preview copies of the dialog share the original selection until Cancel or Apply.
-    preselection: Option<std::sync::Arc<Preselection>>,
+    pub(crate) preselection: Option<std::sync::Arc<Preselection>>,
     /// Selection inputs, in order; clicks in the viewport go to the active one.
     pub inputs: Vec<SelInput>,
     pub active: usize,
@@ -1097,8 +1122,8 @@ pub struct Dialog {
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
     /// Object Type row, restored when it is chosen again.
     pub(crate) other_objects: [Vec<Sel>; 4],
-    /// The placements a pattern's body objects make up whole, for its offer to pattern those
-    /// components instead ([`crate::pattern_components`]).
+    /// The placements a pattern's or Mirror's body objects make up whole, for its offer to take
+    /// those components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
     /// Whole pattern placements left out, stored independently of their displayed numbers.
     skipped_pattern_slots: Vec<PatternAddress>,
@@ -1133,6 +1158,9 @@ pub struct Dialog {
     /// An extrude Press Pull opened with nothing selected: its first pick may be a curved face or
     /// an edge, which reopens Press Pull on it (an offset or a fillet).
     pub press_pull: bool,
+    /// Press Pull opened this window in place of another and kept that one's distance, which is then
+    /// no start value, whatever it reads.
+    pub(crate) distance_kept: bool,
     /// The operation the window chooses by itself (#6901).
     pub op_auto: crate::op_auto::OpAuto,
     /// Plane, Axis or Point standing in for the method its picks call for: this dialog is that
@@ -1647,6 +1675,7 @@ impl Dialog {
             parting_flat_back: Default::default(),
             pick_listing: Default::default(),
             press_pull: false,
+            distance_kept: false,
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
@@ -2459,6 +2488,23 @@ impl Dialog {
                         Vec::new()
                     }
                     (Kind::Measure { .. }, _) => vec![crate::viewport::measurement_selection(s, sel)],
+                    (
+                        Kind::SketchModify(
+                            crate::sketch_modify_ui::Mod::PatternRect { .. }
+                            | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                            | crate::sketch_modify_ui::Mod::Move { .. }
+                            | crate::sketch_modify_ui::Mod::Transform { .. }
+                            | crate::sketch_modify_ui::Mod::Scale { .. }
+                            | crate::sketch_modify_ui::Mod::Mirror,
+                        ),
+                        _,
+                    ) if inp.multi => {
+                        if inp.items.iter().any(|y| selection::same_item(y, sel)) {
+                            Vec::new()
+                        } else {
+                            crate::sketch_group_tree::whole_groups(s, crate::viewport::grouped_selection(s, sel))
+                        }
+                    }
                     _ if inp.multi => crate::viewport::grouped_selection(s, sel),
                     _ => vec![sel.clone()],
                 };
@@ -3876,6 +3922,19 @@ impl Dialog {
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
+        let whole_sketch_entities = self.active == 0
+            && matches!(
+                self.kind,
+                Kind::SketchModify(
+                    crate::sketch_modify_ui::Mod::Scale { .. }
+                        | crate::sketch_modify_ui::Mod::Mirror
+                        | crate::sketch_modify_ui::Mod::Move { .. }
+                        | crate::sketch_modify_ui::Mod::Transform { .. }
+                        | crate::sketch_modify_ui::Mod::PatternRect { .. }
+                        | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                )
+            );
+        let single = if whole_sketch_entities { crate::sketch_group_tree::whole_groups(s, single) } else { single };
         // Tangent chain: an edge brings the edges that continue it smoothly.
         let picked = if is_fillet
             && self.sheet_corners
@@ -4045,6 +4104,17 @@ impl Dialog {
             }
             // A marquee over members in Trim/Extend's To takes the members, not each edge's line.
             Kind::FrameTrim(_) if self.active == 1 => crate::dialogs_frame::trim_window(s, sels),
+            Kind::SketchModify(
+                crate::sketch_modify_ui::Mod::PatternRect { .. }
+                | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                | crate::sketch_modify_ui::Mod::Move { .. }
+                | crate::sketch_modify_ui::Mod::Transform { .. }
+                | crate::sketch_modify_ui::Mod::Scale { .. }
+                | crate::sketch_modify_ui::Mod::Mirror,
+            ) if self.active == 0 => {
+                let in_sketch: Vec<Sel> = sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect();
+                crate::sketch_group_tree::whole_groups(s, in_sketch)
+            }
             Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
             _ => sels,
         };
@@ -5516,6 +5586,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::UrdfExport(_) => "Export URDF",
         Kind::SdfExport(_) => "cmd.file.export_sdf",
         Kind::StepExport { .. } => "cmd.file.export_step",
+        Kind::IgesExport { .. } => "iges_export.title",
         Kind::Package(_) => "cmd.file.package",
         Kind::ViewDxf { .. } => "Export Current View as DXF",
         Kind::ViewNavigator(_) => "CUSTOM VIEW NAVIGATOR",
@@ -5605,10 +5676,10 @@ pub(crate) fn start_from_sketch(app: &mut SolveApp, command: &str, sketch: u64) 
     sync_feature_edit(app);
 }
 
-/// Whether the dialog is an extrude opened by Press Pull (the Q shortcut), which says
-/// PRESS PULL, not EXTRUDE (#11705).
+/// Whether the dialog is an extrude or a flat face's offset opened by Press Pull (the Q shortcut),
+/// which says PRESS PULL, not EXTRUDE or OFFSET FACE (#11705, #20226).
 fn press_pull_extrude(d: &Dialog) -> bool {
-    d.press_pull && matches!(d.kind, Kind::Extrude { .. })
+    d.press_pull && matches!(d.kind, Kind::Extrude { .. } | Kind::OffsetFaces { .. })
 }
 
 /// The dialog's title: an extrude opened by Press Pull (the Q shortcut) says PRESS PULL, not
@@ -5768,7 +5839,7 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     if ty == 3 {
         host.show([crate::tool_form::Field::hint("pattern_faces_note", tr!("ui.pattern_faces_tip"))]);
     }
-    if d.editing.is_none() && !mirror && ty == 0 {
+    if d.editing.is_none() && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
     // Placements in a subassembly's other placements, in two components, or placed by another
@@ -6694,7 +6765,7 @@ impl PickEvents {
             }
             None => {}
         }
-        outcome.activate || outcome.clear
+        (outcome.activate || outcome.clear) && !outcome.by_keyboard
     }
 }
 
@@ -6768,8 +6839,12 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
 
 /// Only one field may look active at a time (#10066): while any control in this dialog (or a
 /// text editor, including a canvas value box) holds the keyboard, no pick field draws its accent
-/// ring, and clicking a pick field takes the keyboard back.
+/// ring, and clicking a pick field takes the keyboard back. A pick field holding it is no other
+/// control: the active one keeps its look (#39320).
 pub(crate) fn keyboard_elsewhere(ui: &egui::Ui) -> bool {
+    if crate::ui_kit::pick_field_has_focus(ui.ctx()) {
+        return false;
+    }
     crate::ui_kit::editor_has_focus(ui.ctx())
         || ui.ctx().memory(|m| m.focused()).is_some_and(|id| ui.ctx().read_response(id).is_some_and(|r| r.layer_id == ui.layer_id()))
 }
@@ -8677,6 +8752,7 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::UrdfExport(_) => ("Export URDF…", "Cancel"),
         Kind::SdfExport(_) => ("Export SDF Model…", "Cancel"),
         Kind::StepExport { .. } => ("Export STEP…", "Cancel"),
+        Kind::IgesExport { .. } => ("iges_export.button", "Cancel"),
         Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
         // A new section is kept by Save or thrown away by Done; a section opened again is
@@ -8789,6 +8865,7 @@ pub(crate) fn takes_full_height(kind: &Kind) -> bool {
 /// view, sized to its content. The right edge is its place, except while a sketch is open: the
 /// Sketch Palette keeps the right there, and the dialog takes the left so both stay on screen.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    crate::press_pull::sync(app);
     // The Custom Opacity card is drawn after this dialog and owns the keyboard while it is open.
     let opacity_card = crate::opacity_menu::asking(app);
     let escape_routed_here =
@@ -8962,6 +9039,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // no failure to report (#39530).
         Kind::ModelGdt(k) => !k.placing(&d.inputs),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
+        Kind::IgesExport { .. } => crate::toolbar::FileAction::Export("igs").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
@@ -9072,7 +9150,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let icon = spec.as_ref().map_or("", |s| s.icon);
     let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));
-    let label = if d.editing.is_some() { heading.as_str() } else { label };
+    // `file.export` writes every format, so the command's name does not say this is IGES.
+    let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
     let host = ToolHost::new(panel, header, actions, drag_key, moved, docked);
     let window = host.panel.window(ctx);
@@ -9510,6 +9589,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
     if applied && apply_again {
         d.preselection = None;
         d.other_hole_placement = None;
+        if matches!(d.kind, Kind::Move { .. }) {
+            crate::dialogs_move::clear_directions(&mut d);
+        }
         if let Kind::Weld(state) = &mut d.kind {
             crate::dialogs_weld::applied_again(app, state);
         }
@@ -11133,12 +11215,23 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::SdfExport(f) = &d.kind {
         return crate::dialogs_sdf::run(app, f);
     }
-    if let Kind::StepExport { named_selections, pmi, edition } = d.kind {
+    let export = match d.kind {
+        Kind::StepExport { .. } => Some("step"),
+        Kind::IgesExport { .. } => Some("igs"),
+        _ => None,
+    };
+    if let Some(ext) = export {
         // A keyboard confirmation can arrive while a save is holding the picker.
-        if !crate::toolbar::FileAction::Export("step").enabled(app) {
+        if !crate::toolbar::FileAction::Export(ext).enabled(app) {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
-        crate::toolbar::export_step(app, named_selections, pmi, edition);
+        match d.kind {
+            Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
+                crate::toolbar::export_step(app, named_selections, pmi, edition, sketch_curves);
+            }
+            Kind::IgesExport { sketch_curves } => crate::toolbar::export_iges(app, sketch_curves),
+            _ => {}
+        }
         return Ok(());
     }
     if let Kind::Package(f) = &d.kind {
@@ -12818,6 +12911,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // Each end's continuity, as the dialog shows it (#20545).
             p["continuity"] = json!(continuity.map(solidcraft_engine::kernel::Continuity::as_str));
+            // Keep circle start points, once ticked or unticked.
+            if let Some(keep) = d.extra.get("keep_circle_starts").and_then(Value::as_bool) {
+                p["keep_circle_starts"] = json!(keep);
+            }
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {
@@ -13466,7 +13563,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("inspect.section", p)
         }
-        Kind::Move { .. } => return crate::dialogs_move::commands(app, d),
+        Kind::Move { .. } => return crate::dialogs_move::commands_for(app, d, preview),
         Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } => {
             let folder = crate::hole_folder::active(d);
             let position_start = d.extra.get("from_position").and_then(Value::as_bool);
@@ -13550,8 +13647,27 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     // A clearance hole: the bolt size and fit, and the diameter only when it is
                     // not the table's.
                     let (_, fit) = crate::dialogs_hole::CLEARANCE_FITS.get(opts.clearance_fit).copied().ok_or("select a clearance fit")?;
-                    solidcraft_engine::cmd::clearance_diameter(&opts.clearance_size, fit).ok_or("select a bolt size from M1.6 to M64")?;
-                    params["clearance"] = json!(opts.clearance_size.trim());
+                    if solidcraft_engine::cmd::clearance_diameter(&opts.clearance_size, fit).is_none() {
+                        // A bolt parameter that comes to a size the table lacks (#36051) is named.
+                        return Err(match &opts.clearance_follows {
+                            Some((given, size)) if size.as_str() == opts.clearance_size.trim() => format!(
+                                "`{given}` comes to {size}, which has no clearance hole: change the parameter, or select a bolt size from M1.6 to M64"
+                            ),
+                            _ => "select a bolt size from M1.6 to M64".to_string(),
+                        });
+                    }
+                    // A bolt given as a text parameter stays one while its size is the one chosen,
+                    // and no screw head sizes the recess: a recess sized to the head would not
+                    // follow it, so with a head the size goes written out (#36051).
+                    let head_sent = crate::dialogs_hole::SCREW_HEADS
+                        .get(opts.head)
+                        .and_then(|h| h.1)
+                        .is_some_and(|standard| crate::dialogs_hole::head_hole_kind(standard) == *kind);
+                    let bolt = match &opts.clearance_follows {
+                        Some((given, size)) if size.as_str() == opts.clearance_size.trim() && !head_sent => given.as_str(),
+                        _ => opts.clearance_size.trim(),
+                    };
+                    params["clearance"] = json!(bolt);
                     params["fit"] = json!(fit);
                     if let Some(d) = opts.clearance_diameter.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
                         params["diameter"] = json!(d);
@@ -13613,6 +13729,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         }
                     }
                 }
+                // A print allowance (#36051), on any hole but one with a modelled thread, which
+                // sets its own wall; empty: none.
+                let allowance = opts.allowance.trim();
+                if !allowance.is_empty() && !(opts.tapped && opts.modeled) {
+                    params["allowance"] = json!(allowance);
+                }
                 match *kind {
                     1 => {
                         // A clearance counterbore sized to a cap screw's head sends the head,
@@ -13624,11 +13746,36 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             }
                             let (d, h) = crate::dialogs_hole::head_counterbore_texts(opts).unwrap_or_default();
                             params["head"] = json!(standard);
-                            if cb_diameter.trim() != d {
-                                params["cb_diameter"] = json!(cb_diameter);
-                            }
-                            if cb_depth.trim() != h {
-                                params["cb_depth"] = json!(cb_depth);
+                            // A counterbore the head sized with a gap of its own (#36051: an edited
+                            // hole's record, a preset's) goes as that gap, so it stays the head's.
+                            // A gap given as a parameter goes as that, so the recess follows it.
+                            let head_sized = cb_diameter.trim() != d && crate::dialogs_hole::head_sized_record(opts, cb_diameter);
+                            let gap = head_sized.then(|| crate::dialogs_hole::head_gap_of(&app.session.doc, opts, 1, cb_diameter)).flatten();
+                            let formula = head_sized.then(|| crate::dialogs_hole::head_gap_formula(&app.session.doc, opts, 1, cb_diameter)).flatten();
+                            if let Some(inner) = formula {
+                                params["head_gap"] = json!(inner);
+                                if !crate::dialogs_hole::head_gap_depth(opts, cb_depth, &inner) {
+                                    params["cb_depth"] = json!(cb_depth);
+                                }
+                            } else if let Some(g) = gap {
+                                params["head_gap"] = json!(format!("{g} mm"));
+                                let depth = h
+                                    .trim_end_matches(" mm")
+                                    .parse::<f64>()
+                                    .ok()
+                                    .map(|h| ((h + g - solidcraft_engine::cmd::HEAD_GAP_MM) * 1e6).round() / 1e6);
+                                let typed = crate::length_input::eval(&app.session.doc, cb_depth, ValueKind::Length).ok();
+                                let plain = solidcraft_engine::doc::expr::references(cb_depth).is_empty();
+                                if !plain || !depth.zip(typed).is_some_and(|(want, typed)| (want - typed).abs() <= 1e-6) {
+                                    params["cb_depth"] = json!(cb_depth);
+                                }
+                            } else {
+                                if cb_diameter.trim() != d {
+                                    params["cb_diameter"] = json!(cb_diameter);
+                                }
+                                if cb_depth.trim() != h {
+                                    params["cb_depth"] = json!(cb_depth);
+                                }
                             }
                         } else {
                             params["cb_diameter"] = json!(cb_diameter);
@@ -13652,7 +13799,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             }
                             let (d, a) = crate::dialogs_hole::head_texts(opts, 2).unwrap_or_default();
                             params["head"] = json!(standard);
-                            if cs_diameter.trim() != d {
+                            // As a counterbore's head with a gap of its own (above).
+                            let head_sized = cs_diameter.trim() != d && crate::dialogs_hole::head_sized_record(opts, cs_diameter);
+                            let gap = head_sized.then(|| crate::dialogs_hole::head_gap_of(&app.session.doc, opts, 2, cs_diameter)).flatten();
+                            let formula = head_sized.then(|| crate::dialogs_hole::head_gap_formula(&app.session.doc, opts, 2, cs_diameter)).flatten();
+                            if let Some(inner) = formula {
+                                params["head_gap"] = json!(inner);
+                            } else if let Some(g) = gap {
+                                params["head_gap"] = json!(format!("{g} mm"));
+                            } else if cs_diameter.trim() != d {
                                 params["cs_diameter"] = json!(cs_diameter);
                             }
                             if cs_angle.trim() != a {
@@ -13897,6 +14052,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::UrdfExport(_)
         | Kind::SdfExport(_)
         | Kind::StepExport { .. }
+        | Kind::IgesExport { .. }
         | Kind::Package(_)
         | Kind::ViewDxf { .. }
         | Kind::ViewNavigator(_)
@@ -15860,6 +16016,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 *value = format!("{} mm", value.trim()).into();
             }
         }
+        // A clearance hole's record of its fields' texts (#36051) keeps matching them.
+        for value in f.kind.hole_record_texts_mut() {
+            if solidcraft_engine::doc::expr::is_bare_number(value) {
+                *value = format!("{} mm", value.trim());
+            }
+        }
     }
     let st = crate::open_meshing::session_world(s);
     let start = |cmd: &str| Dialog::for_command(app, cmd);
@@ -16388,8 +16550,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             far,
             // The bolt a clearance hole was sized for: it reopens as one (#17948).
             clearance,
+            // The Allowance row's (#36051).
+            allowance,
         } => {
             let mut d = start("solid.hole")?;
+            // A new window takes what is selected, and in the History that is often this very hole
+            // (#41634): an edit starts from the hole's saved picks alone.
+            d.inputs = single_hole_inputs();
+            d.other_hole_placement = None;
+            d.active = 0;
             let free_start = *from_position || *position_in_component;
             let frame = if *position_in_component { feature_frame(s, f.component) } else { solidcraft_engine::doc::IDENTITY };
             if free_start {
@@ -16438,23 +16607,41 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 // A record of a size or fit the window doesn't list (a hand-edited file, a later
                 // build's) is left out: the hole reopens from its numbers, as before.
                 let fit_of = |c: &solidcraft_engine::doc::HoleClearance| crate::dialogs_hole::CLEARANCE_FITS.iter().position(|fit| fit.1 == c.fit);
-                let clearance = clearance
-                    .as_ref()
-                    .filter(|_| thread.is_none())
-                    .filter(|c| fit_of(c).is_some() && solidcraft_engine::cmd::clearance_sizes().contains(&c.size));
+                // A bolt given as a text parameter or words expression (#36051) shows as the size
+                // it comes to now, and OK sends the parameter back. One that comes to a size the
+                // table lacks (`M7`) shows that size, and OK refuses it until a size is picked: the
+                // hole is not quietly drilled at a size of its own.
+                let follows =
+                    clearance.as_ref().filter(|c| thread.is_none() && !solidcraft_engine::doc::hole_clearance::is_written_size(&c.size)).map(|c| {
+                        let now = s.doc.hole_bolt_size(&c.size, &s.doc.param_values().0).unwrap_or_default();
+                        solidcraft_engine::doc::hole_clearance::clearance_size_name(&now).unwrap_or(now)
+                    });
+                // A hole that follows it is drilled at that size's diameter, not at the one saved
+                // when it was made: a change to Simple keeps the size the hole has now. One whose
+                // diameter was given keeps it as its own.
+                let following = solidcraft_engine::doc::hole_bolt_follows(&f);
+                if let Some(now) = s.doc.hole_drilled(f.id).filter(|_| following) {
+                    *dia = format!("{} mm", (now.nominal * 1e6).round() / 1e6);
+                }
+                let listed =
+                    |c: &solidcraft_engine::doc::HoleClearance| follows.is_some() || solidcraft_engine::cmd::clearance_sizes().contains(&c.size);
+                let clearance = clearance.as_ref().filter(|_| thread.is_none()).filter(|c| fit_of(c).is_some() && listed(c));
                 if let Some(c) = clearance {
                     opts.clearance = true;
-                    opts.clearance_size.clone_from(&c.size);
+                    opts.clearance_size.clone_from(follows.as_ref().unwrap_or(&c.size));
+                    opts.clearance_follows = follows.map(|now| (c.size.clone(), now));
                     opts.clearance_fit = fit_of(c).unwrap_or(crate::dialogs_hole::NORMAL_FIT);
                     // The table's diameter is a plain number equal to it; one that names
                     // parameters is the hole's own, and stays one.
                     let table = crate::dialogs_hole::clearance_table_diameter(opts);
                     let plain = solidcraft_engine::doc::expr::references(diameter.as_str()).is_empty();
                     let saved = s.doc.eval(diameter, ValueKind::Length).ok();
-                    if !plain || !table.zip(saved).is_some_and(|(t, d)| (t - d).abs() <= 1e-9) {
+                    let own = opts.clearance_follows.is_some() && !following;
+                    if own || (opts.clearance_follows.is_none() && (!plain || !table.zip(saved).is_some_and(|(t, d)| (t - d).abs() <= 1e-9))) {
                         opts.clearance_diameter = Some(diameter.to_string());
                     }
                 }
+                opts.allowance = allowance.as_ref().map(ToString::to_string).unwrap_or_default();
                 // The screw head the recess of Hole Type `kind` was sized to, by its place in
                 // `SCREW_HEADS`; 0 (none) for a recess typed by hand.
                 let head_of = |kind: usize| {
@@ -16504,6 +16691,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         opts.tip_angle = tip_angle.to_string();
                     }
                     HoleKind::Simple => {}
+                }
+                // Whether the head sized the near recess, as the hole's record says (#36051); an
+                // older design's hole without an allowance has no say, and the window guesses.
+                if let (Some(c), Some((_, text))) = (clearance, solidcraft_engine::doc::hole_recess_text(&f, false))
+                    && (c.head_diameter.is_some() || allowance.is_some())
+                {
+                    opts.recess_record =
+                        Some((opts.clearance_size.trim().to_string(), opts.head, text.to_string(), c.head_diameter.as_deref() == Some(text)));
                 }
             }
             d.kind = k;
@@ -17198,7 +17393,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, continuity, .. } => {
+        FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, continuity, keep_circle_starts, .. } => {
             // A section on a flat 3D sketch loop (#32026) has no profile pick to show: the dialog
             // would drop it on OK, so the loft is not edited here (timeline.redefine edits it).
             if sections.iter().any(|sec| !sec.loop_3d.is_empty()) {
@@ -17230,6 +17425,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     .collect();
             }
             crate::loft_handles::restore(&mut d.extra, connectors, leave);
+            if *keep_circle_starts {
+                d.extra.insert("keep_circle_starts".into(), json!(true));
+            }
             d
         }
         FeatureKind::Sweep {
@@ -19022,6 +19220,227 @@ mod refused_ok_tests {
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["far"], far);
     }
 
+    /// #36051: the Allowance row, a row like Bridge's, sends what is typed in it as `allowance`
+    /// and nothing while it is empty; it is gone for a modelled thread, which sets its own wall.
+    /// The hole OK makes is 0.2 mm wider than its 3.4 mm M3 clearance, and its edit window shows
+    /// the allowance and the bolt, a text parameter's too, and sends them back.
+    #[test]
+    fn hole_dialog_allowance_row_sends_saves_and_reopens_it() {
+        let mut h = hole_dialog();
+        h.frames(2);
+        assert_eq!(crate::scenario::rect_of("dialog:row:ui.hole_allowance").map(|r| r.height()), Some(Tokens::get().control_height));
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("allowance").is_none(), "empty: none");
+        steps(&mut h, &[json!({"click": {"handle": "dialog:ui.hole_allowance"}}), json!({"key": "A", "cmd": true}), json!({"text": "0.2 mm"})]);
+        h.frames(2);
+        if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            assert_eq!(opts.allowance, "0.2 mm", "typed in the row");
+            opts.clearance = true;
+            opts.clearance_size = "M3".into();
+        }
+        h.frames(2);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!((&commands[0].1["allowance"], &commands[0].1["clearance"]), (&json!("0.2 mm"), &json!("M3")));
+        if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            opts.clearance = false;
+            opts.tapped = true;
+            opts.modeled = true;
+        }
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:row:ui.hole_allowance").is_none(), "no row for a modelled thread");
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("allowance").is_none());
+        // OK drills it; the edit window reopens with it and sends it back.
+        if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            opts.tapped = false;
+            opts.modeled = false;
+            opts.clearance = true;
+        }
+        for (cmd, p) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+            h.app.run(&cmd, p).unwrap();
+        }
+        h.app.dialog = None;
+        let holes = h.app.run("inspect.holes", json!({})).unwrap();
+        assert_eq!(
+            holes["holes"].as_array().map(|v| v.iter().map(|h| (h["diameter"].as_f64().unwrap() * 1e3).round()).collect::<Vec<_>>()),
+            Some(vec![3600.0]),
+            "{holes}"
+        );
+        let feature = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(2);
+        let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
+        assert_eq!((opts.allowance.as_str(), opts.clearance, opts.clearance_size.as_str()), ("0.2 mm", true, "M3"));
+        let p = &apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"];
+        assert_eq!((&p["allowance"], &p["clearance"]), (&json!("0.2 mm"), &json!("M3")), "{p}");
+        // A bolt given as a text parameter reopens as the size it comes to and stays the parameter
+        // through OK; another size chosen is that size.
+        steps(&mut h, &[json!({"click": {"handle": "dialog:cancel"}})]);
+        assert!(h.app.dialog.is_none());
+        h.app.run("parameters.add", json!({"name": "screw", "expression": "M4", "unit": "text"})).unwrap();
+        h.app.run("solid.hole", json!({"position": [10, 10, 20], "clearance": "screw", "allowance": "0.1 mm", "name": "Follows"})).unwrap();
+        let feature = h.app.session.doc.find_feature("Follows").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(2);
+        let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
+        assert_eq!((opts.clearance, opts.clearance_size.as_str(), opts.clearance_diameter.as_deref()), (true, "M4", None));
+        let p = &apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"];
+        assert_eq!((&p["clearance"], &p["allowance"]), (&json!("screw"), &json!("0.1 mm")), "{p}");
+        assert!(p.get("diameter").is_none_or(Value::is_null), "the table's size follows the bolt: {p}");
+        // A screw head sizes a recess that would not follow the parameter: with one chosen, the
+        // bolt goes written out, and OK drills it (M4 normal fit 4.5 mm + 0.1 mm).
+        if let Some(Kind::Hole { kind, opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *kind = 1;
+            opts.head = crate::dialogs_hole::SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 4762")).unwrap();
+        }
+        h.frames(2);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let p = &commands[0].1["params"];
+        assert_eq!((&p["clearance"], &p["head"]), (&json!("M4"), &json!("ISO 4762")), "{p}");
+        if let Some(Kind::Hole { kind, opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *kind = 0;
+            opts.head = 0;
+        }
+        h.frames(2);
+        if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            opts.clearance_size = "M5".into();
+        }
+        let p = &apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"];
+        assert_eq!(p["clearance"], json!("M5"), "{p}");
+    }
+
+    /// Four holes for the Edit Hole tests of #36051: M3 clearance holes with an ISO 4762 head and
+    /// an allowance of 0.2 mm, a counterbore sized to the head with a `head_gap` of 0.3 mm (`Gap`),
+    /// one typed at the head's own size (`Typed`), one with a far seat `same` (`Far`), and a plain
+    /// hole that follows the bolt parameter `screw`, made at M3 and M4 now (`Follows`).
+    fn allowance_holes() -> Harness {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "screw", "expression": "M3", "unit": "text"})).unwrap();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 90, "width": 20, "height": 10})).unwrap();
+        let head = |x: f64, more: Value| {
+            let mut p = json!({"position": [x, 10, 10], "clearance": "M3", "head": "ISO 4762", "allowance": "0.2 mm"});
+            for (k, v) in more.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        h.app.run("solid.hole", head(10.0, json!({"head_gap": "0.3 mm", "name": "Gap"}))).unwrap();
+        h.app.run("solid.hole", head(30.0, json!({"cb_diameter": "6.5 mm", "name": "Typed"}))).unwrap();
+        h.app.run("solid.hole", head(50.0, json!({"far": "same", "name": "Far"}))).unwrap();
+        h.app.run("solid.hole", json!({"position": [70, 10, 10], "clearance": "screw", "name": "Follows"})).unwrap();
+        h.app.run("parameters.change", json!({"name": "screw", "expression": "M4"})).unwrap();
+        h
+    }
+
+    /// Each hole's wall widths, to 1 µm, narrowest first, by the x of its entry.
+    fn hole_walls(h: &mut Harness) -> Vec<(i64, Vec<f64>)> {
+        let r = h.app.run("inspect.holes", json!({})).unwrap();
+        let um = |v: f64| (v * 1e3).round() / 1e3;
+        let mut out: Vec<(i64, Vec<f64>)> = r["holes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hole| {
+                let mut w: Vec<f64> = [&hole["diameter"], &hole["counterbore"]["diameter"]]
+                    .into_iter()
+                    .filter_map(Value::as_f64)
+                    .chain(hole["stages"].as_array().into_iter().flatten().filter_map(|st| st["diameter"].as_f64()))
+                    .map(um)
+                    .collect();
+                w.sort_by(f64::total_cmp);
+                w.dedup();
+                (hole["center"][0].as_f64().unwrap().round() as i64, w)
+            })
+            .collect();
+        out.sort_by_key(|x| x.0);
+        out
+    }
+
+    /// #36051: Edit Hole and OK with nothing changed leaves each hole as it was: a counterbore sized
+    /// to the M3 head with a `head_gap` of 0.3 mm still grows with the allowance (6.1 + 0.2 mm), one
+    /// typed at the head's own size still does not (6.5 mm), a far seat `same` still grows (6.7 mm).
+    #[test]
+    fn edit_hole_ok_with_nothing_changed_keeps_each_hole() {
+        let mut h = allowance_holes();
+        let want = vec![(10, vec![3.6, 6.3]), (30, vec![3.6, 6.5]), (50, vec![3.6, 6.7]), (70, vec![4.5])];
+        assert_eq!(hole_walls(&mut h), want);
+        for name in ["Gap", "Typed", "Far"] {
+            let feature = h.app.session.doc.find_feature(name).unwrap().id;
+            h.app.edit_feature(feature);
+            h.frames(2);
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            steps(&mut h, &[json!({"click": {"handle": "dialog:cancel"}})]);
+            for (cmd, p) in commands {
+                h.app.run(&cmd, p).unwrap();
+            }
+        }
+        assert_eq!(hole_walls(&mut h), want, "OK with nothing changed");
+    }
+
+    /// #36051: a counterbore sized to the M3 head with a `head_gap` given as a parameter (`gap`, 0.3
+    /// mm: 6.1 x 3.3 mm) still follows it after Edit Hole and OK with nothing changed: `gap` at
+    /// 0.5 mm makes it 6.5 x 3.5 mm, as before. So it does with `gap` at -0.1 mm, which `head_gap`
+    /// takes none of: 5.3 x 2.9 mm after OK.
+    #[test]
+    fn edit_hole_ok_keeps_a_head_gap_parameter() {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "0.3 mm"})).unwrap();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("solid.hole", json!({"position": [10, 10, 10], "clearance": "M3", "head": "ISO 4762", "head_gap": "gap", "name": "Gap"})).unwrap();
+        let feature = h.app.session.doc.find_feature("Gap").unwrap().id;
+        let ok = |h: &mut Harness| {
+            h.app.edit_feature(feature);
+            h.frames(2);
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            steps(h, &[json!({"click": {"handle": "dialog:cancel"}})]);
+            for (cmd, p) in commands {
+                h.app.run(&cmd, p).unwrap();
+            }
+        };
+        let counterbore = |h: &mut Harness| {
+            let r = h.app.run("inspect.holes", json!({})).unwrap();
+            let um = |v: &Value| v.as_f64().map(|x| (x * 1e3).round() / 1e3);
+            let cb = &r["holes"][0]["counterbore"];
+            (um(&cb["diameter"]), um(&cb["depth"]))
+        };
+        ok(&mut h);
+        h.app.run("parameters.change", json!({"name": "gap", "expression": "0.5 mm"})).unwrap();
+        assert_eq!(counterbore(&mut h), (Some(6.5), Some(3.5)));
+        h.app.run("parameters.change", json!({"name": "gap", "expression": "-0.1 mm"})).unwrap();
+        ok(&mut h);
+        assert_eq!(counterbore(&mut h), (Some(5.3), Some(2.9)), "a gap the command takes none of");
+        h.app.run("parameters.change", json!({"name": "gap", "expression": "0.3 mm"})).unwrap();
+        assert_eq!(counterbore(&mut h), (Some(6.1), Some(3.3)), "still follows");
+    }
+
+    /// #36051: a hole that follows its bolt parameter (M4 now, made at M3) changed to Simple in Edit
+    /// Hole keeps the size it has, 4.5 mm, not the 3.4 mm saved when it was made.
+    #[test]
+    fn edit_hole_to_simple_keeps_the_size_a_bolt_parameter_gave() {
+        let mut h = allowance_holes();
+        let feature = h.app.session.doc.find_feature("Follows").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(2);
+        if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            opts.clearance = false;
+        }
+        let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone();
+        assert_eq!(p["diameter"], json!("4.5 mm"), "{p}");
+    }
+
+    /// #36051: with its bolt parameter at a size the table lacks (M7), Edit Hole shows that size,
+    /// and OK says so instead of drilling the hole at another size or a size of its own.
+    #[test]
+    fn edit_hole_shows_and_refuses_a_bolt_parameter_off_the_table() {
+        let mut h = allowance_holes();
+        h.app.run("parameters.change", json!({"name": "screw", "expression": "M7"})).unwrap();
+        let feature = h.app.session.doc.find_feature("Follows").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(2);
+        let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
+        assert_eq!((opts.clearance, opts.clearance_size.as_str()), (true, "M7"));
+        let refused = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).expect_err("no clearance hole for M7");
+        assert!(refused.contains("`screw` comes to M7"), "{refused}");
+    }
+
     /// #25466: the Hole dialog exposes Target Bodies in both Single and Multiple placement,
     /// letting a sketch-point hole drill through a wall into a part behind it, and restoring
     /// API-set `participants` when editing the feature.
@@ -19146,6 +19565,39 @@ mod refused_ok_tests {
         assert!(h.app.dialog.is_none());
         assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["Wall"]);
         assert!(has_bore(&h, "Wall") && !has_bore(&h, "Back") && !has_bore(&h, "Third"));
+    }
+
+    /// #41634: Edit Hole starts from the saved hole, whatever is selected. A hole clicked in the
+    /// History went into its own Target Bodies, which left its edit no body to cut.
+    #[test]
+    fn edit_hole_starts_from_the_saved_hole_whatever_is_selected() {
+        for selected in ["Bore", "Plate", "body", "edge", "sketch point"] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "name": "Plate"})).unwrap();
+            h.app.run("solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "name": "Bore"})).unwrap();
+            let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Points"})).unwrap()["sketch"].as_u64().unwrap();
+            h.app.run("sketch.point", json!({"point": [5, 5], "id": "p1"})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let bore = h.app.session.doc.find_feature("Bore").unwrap().id;
+            let feature = |name: &str| Sel::Feature { id: h.app.session.doc.find_feature(name).unwrap().id };
+            let selection = match selected {
+                "body" => Sel::Body { name: "Body1".into() },
+                "edge" => Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(20.0, 0.0, 10.0) },
+                "sketch point" => Sel::ExternalSketchPoint { sketch, id: "p1".into() },
+                name => feature(name),
+            };
+            h.app.session.selection = vec![selection];
+            h.app.edit_feature(bore);
+            h.frames(2);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.inputs.first().map(|i| i.label), Some("Face"), "{selected} selected");
+            assert_eq!(d.inputs[0].items.len(), 1, "{selected} selected: the hole's own face");
+            assert!(d.inputs[1..].iter().all(|i| i.items.is_empty()), "{selected} selected: nothing else was picked for the hole");
+            h.step(&json!({"widget": "OK"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{selected} selected: OK takes the unchanged hole: {:?}", h.app.session.log);
+            assert!(h.app.session.doc.feature(bore).unwrap().participant_features.is_empty(), "{selected} selected");
+        }
     }
 
     #[test]

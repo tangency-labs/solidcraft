@@ -284,6 +284,8 @@ fn a_linked_assembly_comes_in_as_a_subassembly_and_its_parts_count_in_the_bill_o
 
 #[test]
 fn update_links_follows_the_parts_a_linked_assembly_gains_moves_renames_and_loses() {
+    // The evaluation count below rests on this test's READS cache entry, which other tests clear (#37675).
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("update");
     let unit = save_unit(&dir);
     let mut s = Session::default();
@@ -3236,6 +3238,37 @@ fn a_new_link_takes_no_name_a_suppressed_link_holds() {
     }
 }
 
+/// Nor the name of a body that a join left apart, or a cut split off: it is kept on the join, or on the cut,
+/// and a Move of the linked body stays on that body when the join is back.
+#[test]
+fn a_new_link_takes_no_name_a_suppressed_join_or_cut_holds() {
+    for cut in [false, true] {
+        let dir = scratch(&format!("held-by-{}", if cut { "cut" } else { "join" }));
+        let path = dir.join("part.sc");
+        save_child(&path, "Block", 5);
+        let mut host = Session::default();
+        run(&mut host, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Bar"}));
+        // A block that touches the bar along one edge, or a slot across it: `Bar (1)`.
+        let (operation, size, corner) = if cut { ("cut", [1, 30, 30], [6, -10, -10]) } else { ("join", [8, 10, 10], [20, 10, 0]) };
+        let mut second = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "name": "Second"});
+        second["operation"] = json!(operation);
+        second["targets"] = json!(["Bar"]);
+        run(&mut host, "solid.box", second);
+        run(&mut host, "body.rename", json!({"body": "Bar (1)", "name": "Block"}));
+        let mut all = boxes(&host);
+        run(&mut host, "timeline.suppress", json!({"feature": "Second", "suppressed": true}));
+        let linked = run(&mut host, "component.insert_design", json!({"path": path, "translate": [100, 0, 0], "structure": true}));
+        assert_eq!(stored_names(&host, &linked), ["Block (2)"], "cut: {cut}");
+        run(&mut host, "solid.move", json!({"bodies": ["Block (2)"], "translate": [0, 0, 50]}));
+        run(&mut host, "timeline.suppress", json!({"feature": "Second", "suppressed": false}));
+        all.extend(mm(&[[100, 0, 50, 105, 2, 52]]));
+        all.sort_unstable();
+        assert_eq!(boxes(&host), all, "cut: {cut}");
+        assert_eq!(source_names(&host, &linked), ["Block"], "cut: {cut}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Update Links matches bodies by the file's names, so the numbered body follows its source.
 #[test]
 fn update_links_keeps_the_name_a_new_link_took_past_a_suppressed_one() {
@@ -4596,4 +4629,236 @@ fn update_links_keeps_the_root_component_of_a_selected_step_body() {
     assert!((volume(&mut s) - 16.0).abs() < 1e-6, "{} {reply}", volume(&mut s));
     assert_eq!((components(&s), placed_names(&s)), (before, placed), "{reply}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #42025: `component.update_links` names each uncarried joint (id, name, linked component, and
+/// exact reason) instead of collapsing them into one generic sentence.
+#[test]
+fn update_links_names_each_uncarried_joint_component_and_reason() {
+    use solidcraft_doc::joints::{Joint, JointOrigin};
+
+    let dir = scratch("uncarried-joints-update");
+    let (alpha_dir, beta_dir) = (dir.join("alpha"), dir.join("beta"));
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    let alpha_path = save_hinge(&alpha_dir);
+    let beta_path = save_hinge(&beta_dir);
+
+    let mut host = Session::default();
+    let alpha_comp =
+        run(&mut host, "component.insert_design", json!({"path": alpha_path, "name": "Alpha", "flexible": true}))["component"].as_u64().unwrap();
+    let beta_comp =
+        run(&mut host, "component.insert_design", json!({"path": beta_path, "name": "Beta", "flexible": true}))["component"].as_u64().unwrap();
+
+    // Add two uncarried joints to Alpha while keeping `Hinge` so Alpha stays flexible.
+    let mut alpha = open(&alpha_path);
+    let alpha_hinge = alpha.doc.assembly.joints[0].clone();
+    let both_id = alpha.doc_mut().allocate_id().unwrap();
+    let missing_id = alpha.doc_mut().allocate_id().unwrap();
+    alpha.doc_mut().assembly.joints.push(Joint {
+        id: both_id,
+        name: "BothSame".into(),
+        a: alpha_hinge.a.clone(),
+        b: alpha_hinge.a.clone(),
+        ..alpha_hinge.clone()
+    });
+    alpha.doc_mut().assembly.joints.push(Joint {
+        id: missing_id,
+        name: "MissingSide".into(),
+        a: alpha_hinge.a.clone(),
+        b: JointOrigin { occurrence: 999_999, ..alpha_hinge.b.clone() },
+        ..alpha_hinge
+    });
+    run(&mut alpha, "file.save", json!({"path": alpha_path}));
+
+    // Add one uncarried joint (missing side a) to Beta while keeping `Hinge`.
+    let mut beta = open(&beta_path);
+    let beta_hinge = beta.doc.assembly.joints[0].clone();
+    let lost_id = beta.doc_mut().allocate_id().unwrap();
+    beta.doc_mut().assembly.joints.push(Joint {
+        id: lost_id,
+        name: "LostOriginA".into(),
+        a: JointOrigin { occurrence: 888_888, ..beta_hinge.a.clone() },
+        b: beta_hinge.b.clone(),
+        ..beta_hinge
+    });
+    run(&mut beta, "file.save", json!({"path": beta_path}));
+
+    let updated = run(&mut host, "component.update_links", json!({"components": [alpha_comp, beta_comp]}));
+    let warnings: Vec<&str> = updated["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let want_both = format!("Alpha (component {alpha_comp}): joint BothSame (id {both_id}) is not carried: both sides are on what moves as one");
+    let want_missing = format!("Alpha (component {alpha_comp}): joint MissingSide (id {missing_id}) is not carried: side b can't be found");
+    let want_lost = format!("Beta (component {beta_comp}): joint LostOriginA (id {lost_id}) is not carried: side a can't be found");
+    assert!(warnings.contains(&want_both.as_str()), "{warnings:?}");
+    assert!(warnings.contains(&want_missing.as_str()), "{warnings:?}");
+    assert!(warnings.contains(&want_lost.as_str()), "{warnings:?}");
+    assert!(warnings.iter().all(|w| !w.contains("of the linked design's joints are not carried")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #42025: when the linked design's only joint loses a side, nothing is left to carry and the
+/// occurrence turns rigid; Update Links still names the joint. One made rigid before stays quiet.
+#[test]
+fn update_links_names_the_only_joint_when_it_can_no_longer_be_carried() {
+    let dir = scratch("uncarried-only-joint");
+    for rigid in [false, true] {
+        let dir = dir.join(if rigid { "rigid" } else { "flexible" });
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = save_hinge(&dir);
+        let mut host = Session::default();
+        let rig = run(&mut host, "component.insert_design", json!({"path": path, "name": "Rig", "flexible": true}))["component"].as_u64().unwrap();
+        assert_eq!(host.doc.assembly.joints.len(), 1);
+        if rigid {
+            run(&mut host, "component.link_mode", json!({"component": rig, "flexible": false}));
+        }
+
+        let mut hinge = open(&path);
+        let joint = &mut hinge.doc_mut().assembly.joints[0];
+        joint.b.occurrence = 999_999;
+        let id = joint.id;
+        run(&mut hinge, "file.save", json!({"path": path}));
+
+        let updated = run(&mut host, "component.update_links", json!({"components": [rig]}));
+        let said = format!("Rig (component {rig}): joint Hinge (id {id}) is not carried: side b can't be found");
+        let lines = updated["warnings"].as_array().into_iter().flatten().filter(|w| w.as_str().is_some_and(|w| w.contains("is not carried")));
+        let lines: Vec<&str> = lines.filter_map(Value::as_str).collect();
+        assert_eq!(lines, if rigid { vec![] } else { vec![said.as_str()] }, "rigid {rigid}: {updated}");
+        assert!(host.doc.assembly.joints.is_empty() && host.doc.links[&rig].tree.as_ref().is_some_and(|tree| tree.flexible.is_empty()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #42025: `SourceTree::with_joints` and `tree::sync_doc` distinguish a second-place side from a
+/// missing side (including when one joint has both problems) and from both sides moving as one.
+#[test]
+fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use cad_values::Vec3;
+    use solidcraft_doc::joints::{Joint, JointKind, JointOrigin, Snap};
+    use solidcraft_doc::{Component, DesignLink, Document, IDENTITY, LinkTree, ModelState, Occurrence};
+
+    let occ = |id: u64, component: u64, parent: u64, x: f64, grounded: bool| {
+        let mut transform = IDENTITY;
+        transform[3][0] = x;
+        Occurrence {
+            id,
+            component,
+            parent,
+            name: format!("c{component}:{id}"),
+            transform,
+            base_transform: None,
+            grounded,
+            bom_type: None,
+            expressed_moves: Vec::new(),
+        }
+    };
+    let comp = |id: u64, name: &str, parent: u64| Component { id, name: name.into(), parent, ..Component::default() };
+    let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
+    let side = |top: u64, inside: &[u64]| JointOrigin { occurrence: top, inside: inside.to_vec(), snap: frame() };
+    let slider = |id: u64, name: &str, a: JointOrigin, b: JointOrigin| Joint {
+        id,
+        name: name.into(),
+        kind: JointKind::Slider,
+        a,
+        b,
+        values: vec![0.0],
+        limits: vec![None],
+        flip: true,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+        center_faces: false,
+    };
+
+    let mut source_doc = Document {
+        components: vec![comp(1, "unit", 0), comp(2, "base", 1), comp(3, "arm", 1), comp(4, "carrier", 1), comp(5, "pin", 4)],
+        occurrences: vec![
+            occ(10, 1, 0, 100.0, true),
+            occ(11, 1, 0, 200.0, true),
+            occ(20, 2, 1, 5.0, false),
+            occ(21, 3, 1, 5.0, false),
+            occ(30, 4, 1, 0.0, false),
+            occ(31, 4, 1, 50.0, false),
+            occ(40, 5, 4, 1.0, false),
+        ],
+        next_id: 200,
+        ..Document::default()
+    };
+    source_doc.links.insert(
+        1,
+        DesignLink {
+            path: "unit.sc".into(),
+            feature: 0,
+            configuration: None,
+            configuration_identity: None,
+            parameters: Default::default(),
+            inherited: Vec::new(),
+            source_names: Vec::new(),
+            inherited_metadata: Default::default(),
+            file_sha256: None,
+            step_names: None,
+            canvases: None,
+            importer: None,
+            tree: Some(LinkTree {
+                occurrences: BTreeMap::from([(1, 20), (2, 21), (3, 30), (4, 31), (5, 40)]),
+                fixed: BTreeSet::from([20]),
+                flexible: BTreeMap::from([(10, BTreeMap::from([(7, 100), (8, 102)])), (11, BTreeMap::from([(7, 101)]))]),
+                ..LinkTree::default()
+            }),
+            ..Default::default()
+        },
+    );
+    source_doc.assembly.joints = vec![
+        slider(100, "J100", side(10, &[20]), side(10, &[21])),
+        slider(101, "J101", side(11, &[20]), side(11, &[21])),
+        slider(102, "J102", side(10, &[20]), side(10, &[30, 40])),
+        slider(103, "SameRigid", side(11, &[20]), side(11, &[30, 40])),
+        slider(104, "SecondPin", side(10, &[20]), side(10, &[31, 40])),
+        slider(105, "Mixed", side(999, &[]), side(10, &[31, 40])),
+    ];
+
+    let source = super::tree::SourceTree::of(&source_doc).with_joints(&source_doc, &ModelState::default());
+    assert_eq!(source.joints.len(), 3, "{:?}", source.joints);
+    assert_eq!(source.uncarried.len(), 3, "{:?}", source.uncarried);
+
+    let mut host_doc =
+        Document { components: vec![comp(100, "Rig", 0)], occurrences: vec![occ(300, 100, 0, 0.0, false)], next_id: 400, ..Document::default() };
+    host_doc.links.insert(
+        100,
+        DesignLink {
+            path: "rig.sc".into(),
+            feature: 200,
+            configuration: None,
+            configuration_identity: None,
+            parameters: Default::default(),
+            inherited: Vec::new(),
+            source_names: Vec::new(),
+            inherited_metadata: Default::default(),
+            file_sha256: None,
+            step_names: None,
+            canvases: None,
+            importer: None,
+            tree: Some(LinkTree { flexible: BTreeMap::from([(300, BTreeMap::new())]), ..LinkTree::default() }),
+            ..Default::default()
+        },
+    );
+    let mut warnings = Vec::new();
+    super::tree::sync_doc(&mut host_doc, &ModelState::default(), 100, 200, &source, super::tree::Keep::STRUCTURE, None, &mut warnings).unwrap();
+    assert_eq!(
+        warnings,
+        vec![
+            "Rig (component 100): joint SameRigid (id 103) is not carried: both sides are on what moves as one",
+            "Rig (component 100): joint SecondPin (id 104) is not carried: side b is on a second place of what a flexible occurrence's joints move",
+            "Rig (component 100): joint Mixed (id 105) is not carried: side a can't be found; side b is on a second place of what a flexible occurrence's joints move",
+        ]
+    );
 }

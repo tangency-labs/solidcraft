@@ -1199,6 +1199,20 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
     assert!(host.session.doc.features.is_empty(), "the open design is untouched");
     host.evaluate_close();
     assert!(host.evaluate_run("inspect.measure", &json!({})).is_err(), "nothing stays open");
+    // A later design shares the evaluation cache and measures as it would on its own.
+    let measure = |host: &mut SolidCraftHost, s: &Session| {
+        host.evaluate_open(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap();
+        let measured = host.evaluate_run("inspect.measure", &json!({})).unwrap();
+        host.evaluate_close();
+        measured["bodies"].clone()
+    };
+    let alone = made.execute("inspect.measure", &json!({})).unwrap()["bodies"].clone();
+    made.execute("solid.cylinder", &json!({"base":[5,5,5],"radius":2,"height":3,"operation":"join"})).unwrap();
+    let grown = made.execute("inspect.measure", &json!({})).unwrap()["bodies"].clone();
+    assert_ne!(alone, grown);
+    assert_eq!(measure(&mut host, &made), grown);
+    made.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(measure(&mut host, &made), alone);
     assert!(matches!(host.evaluate_open(b"not a design"), Err(HostError::InvalidInput { .. })));
 }
 

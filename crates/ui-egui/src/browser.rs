@@ -147,26 +147,23 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
 }
 
 /// Show the Browser and open the Joints folder that lists joint `id`: the design's own, or the
-/// one of the subassembly that holds both its parts, with the placements above it. While a
-/// subassembly is edited in place the top Joints row lists its joints, not the design's: a joint
-/// of the design is then shown in the "Joints in <design>" folder of a placement it attaches.
+/// one of the subassembly that holds both its parts, with the placements above it.
 pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
     let doc = app.session.doc.clone();
-    let (path, at_a, at_b) = doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.attaches(&doc)).unwrap_or_default();
+    let path = doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&doc)).unwrap_or_default();
     reveal_joints(app);
     if path.is_empty() {
-        if crate::dialogs_assembly::edited_assembly(&app.session).is_some()
-            && let Some(at) = at_a.or(at_b)
-        {
-            set_open(app, &occurrence_key(&[at]), true, true);
-            set_open(app, &format!("{}/joints", occurrence_key(&[at])), true, true);
-        }
         return;
     }
+    open_placements(app, &path);
+    set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
+}
+
+/// Open the rows of the placements down to the one at `path`, itself included.
+pub(crate) fn open_placements(app: &mut SolveApp, path: &[u64]) {
     for depth in 1..=path.len() {
         set_open(app, &occurrence_key(&path[..depth]), true, true);
     }
-    set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
 }
 
 /// Show the Browser and open the root Joints folder.
@@ -472,10 +469,16 @@ pub struct TreeState {
     picked_named: Option<crate::context_menu::RenameWhat>,
     /// Canvases picked in the tree.
     pub picked_canvases: Vec<ObjectId>,
+    /// The placement path of the subassembly being edited in place when the Joints row was last
+    /// drawn: its own Joints row starts open while it is ([`crate::dialogs_assembly::assembly_joints`]).
+    pub edited_assembly: Option<Vec<u64>>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
     pub picked_joints: Vec<u64>,
     /// Motion links picked in the tree, as `joint.list` numbers them (#6825).
     pub picked_links: Vec<usize>,
+    /// The section whose Analysis row was clicked last, in the session of that uid
+    /// (`section_look_at`).
+    pub(crate) picked_section: Option<(u64, crate::section_look_at::Section)>,
     /// Folders picked in the feature history (features use the engine selection).
     pub picked_timeline_groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
     /// Last feature-history item clicked, for Shift ranges (`f:<id>` or `g:<id>`).
@@ -540,8 +543,8 @@ struct BodyRevealSource {
     creator: u64,
 }
 
-/// What is picked in the browser (parts, canvases, joints, motion links, timeline folders) and the
-/// timeline's Shift-click range start, parked with their design in its tab slot while another
+/// What is picked in the browser (parts, canvases, joints, motion links, a section, timeline
+/// folders) and the timeline's Shift-click range start, parked with their design in its tab slot while another
 /// design is shown (#6990). They name things by numbers every design reuses, so another design
 /// must never see them; and a design shown only to draw its view window gives them back as they
 /// were.
@@ -552,6 +555,7 @@ pub(crate) struct BrowserPicks {
     canvases: Vec<ObjectId>,
     joints: Vec<u64>,
     links: Vec<usize>,
+    section: Option<(u64, crate::section_look_at::Section)>,
     timeline_groups: Vec<ObjectId>,
     timeline_anchor: Option<String>,
 }
@@ -565,12 +569,13 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
         canvases: std::mem::take(&mut t.picked_canvases),
         joints: std::mem::take(&mut t.picked_joints),
         links: std::mem::take(&mut t.picked_links),
+        section: t.picked_section.take(),
         timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
         timeline_anchor: t.timeline_anchor.take(),
     }
 }
 
-/// Lets go of the canvases, joints and motion links picked in the Browser. They are no part of the
+/// Lets go of the canvases, joints, motion links and section picked in the Browser. They are no part of the
 /// selection, so a click that replaces the selection calls this too: Delete then takes what was
 /// clicked last, and only that. A picked component is left to the caller: the History bar follows it.
 pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
@@ -578,6 +583,7 @@ pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
     t.picked_canvases.clear();
     t.picked_joints.clear();
     t.picked_links.clear();
+    t.picked_section = None;
 }
 
 /// Puts back the picks parked with the design now shown; picks parked with another session (the
@@ -591,6 +597,7 @@ pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
     t.picked_canvases = picks.canvases;
     t.picked_joints = picks.joints;
     t.picked_links = picks.links;
+    t.picked_section = picks.section;
     t.picked_timeline_groups = picks.timeline_groups;
     t.timeline_anchor = picks.timeline_anchor;
 }
@@ -1268,6 +1275,7 @@ pub(crate) fn update_folder_pick(app: &mut SolveApp, ctx: &egui::Context) {
     {
         app.tree.clear_folder_pick();
     }
+    crate::section_look_at::drop_stale(app);
 }
 
 fn pick_folder(app: &mut SolveApp, key: &str) {
@@ -1464,6 +1472,7 @@ pub(crate) mod class {
     pub(crate) const VIEW: u32 = 10;
     pub(crate) const RENDER: u32 = 11;
     pub(crate) const WELD: u32 = 12;
+    pub(crate) const SECTION: u32 = 13;
 }
 
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
@@ -2757,6 +2766,7 @@ fn component_rows_inner(
     // A search never matches the design itself: it is the matches' parent, dimmed.
     let searching = app.tree.search.on();
     let colour_bar = component_colour_bar(app, id);
+    let design = (id == 0).then(|| crate::i18n::tr_design_name(name));
     let row = Row {
         depth,
         fold: Some(open),
@@ -2764,6 +2774,7 @@ fn component_rows_inner(
         icon: "component",
         label: name,
         name: true,
+        shown: design.as_deref(),
         rename: true,
         selected: app.tree.picked_components.contains(&id),
         dim: faded || searching,
@@ -4806,14 +4817,14 @@ pub fn weld_symbol_items(app: &SolveApp, id: u64) -> Vec<Item> {
 }
 
 fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let mut planes: Vec<(solidcraft_engine::SectionPlane, bool)> =
-        app.session.section.iter().map(|c| (*c, true)).chain(app.session.section_hidden.iter().map(|c| (*c, false))).collect();
-    planes.sort_unstable_by_key(|(c, _)| c.id);
+    let mut planes: Vec<solidcraft_engine::SectionPlane> = app.session.section.iter().chain(&app.session.section_hidden).copied().collect();
+    planes.sort_unstable_by_key(|c| c.id);
     let saved: Vec<String> = app.session.doc.saved_sections.iter().map(|s| s.name.clone()).collect();
     if planes.is_empty() && saved.is_empty() {
         return;
     }
     let folder_shown = app.session.section_folder.is_none();
+    let picked = crate::section_look_at::picked(app).cloned();
     let key = "analysis";
     let start_open = rows_start_open(app);
     let open = is_open(app, key, start_open);
@@ -4859,7 +4870,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             });
         let r = node_row(
             rows,
-            Spec { key: &key, ..Default::default() },
+            Spec { key: &key, item: true, class: class::SECTION, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(shown),
@@ -4868,6 +4879,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
                 name: true,
                 rename: true,
                 dim: !shown || !folder_shown,
+                selected: matches!(&picked, Some(crate::section_look_at::Section::Saved(on)) if *on == name),
                 status: stale.as_ref().map(|_| Status::Warning),
                 status_tip: stale.as_ref(),
                 ..Default::default()
@@ -4879,6 +4891,8 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             start_inline_rename(app, crate::context_menu::RenameWhat::SavedSection(name.clone()), r.name_at());
         } else if r.double {
             crate::dialogs::edit_saved_section(app, &name);
+        } else if r.clicked {
+            crate::section_look_at::pick(app, crate::section_look_at::Section::Saved(name.clone()));
         }
         if r.clicked {
             app.tree.picked_named = Some(crate::context_menu::RenameWhat::SavedSection(name.clone()));
@@ -4888,22 +4902,32 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             acts.menu = Some((p, Target::SavedSection { name }));
         }
     }
-    let unsaved: Vec<_> = planes.into_iter().filter(|(c, _)| crate::dialogs::saved_section_of(app, c).is_none()).collect();
-    for (c, cutting) in unsaved {
+    let unsaved: Vec<_> = planes.into_iter().filter(|c| crate::dialogs::saved_section_of(app, c).is_none()).collect();
+    for c in unsaved {
         let id = c.id;
-        let shown = section_plane_shown(app, id, cutting);
+        let shown = section_plane_shown(app, id);
         let label = section_row_label(id);
         let plane_key = format!("section_plane:{id}");
         let r = node_row(
             rows,
-            Spec { key: &plane_key, ..Default::default() },
-            Row { depth: depth + 1, eye: Some(shown), icon: "section", label: &label, dim: !shown || !folder_shown, ..Default::default() },
+            Spec { key: &plane_key, item: true, class: class::SECTION, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                eye: Some(shown),
+                icon: "section",
+                label: &label,
+                dim: !shown || !folder_shown,
+                selected: picked == Some(crate::section_look_at::Section::Plane(id)),
+                ..Default::default()
+            },
         );
         if r.eye {
             set_section_shown(app, id, !shown);
         }
         if r.double {
             crate::dialogs::edit_section_plane(app, Some(id));
+        } else if r.clicked {
+            crate::section_look_at::pick(app, crate::section_look_at::Section::Plane(id));
         }
         if let Some(p) = r.secondary {
             acts.menu = Some((p, Target::Section { plane: id }));
@@ -4915,7 +4939,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
 /// with the hidden Analysis folder).
 pub fn saved_section_shown(app: &SolveApp, name: &str) -> bool {
     let planes = crate::dialogs::saved_section_planes(app, name);
-    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id, app.session.section.iter().any(|o| o.id == c.id)))
+    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id))
 }
 
 /// Show a saved section beside the planes on show, or take its planes out of the section.
@@ -4956,6 +4980,7 @@ pub fn saved_section_items(app: &SolveApp, name: &str) -> Vec<Item> {
     let shown = saved_section_shown(app, name);
     vec![
         Item::action("ui.editSavedSection", "Edit Section Analysis", "section").with(json!({ "section": name })),
+        Item::action("ui.lookAt", "Look At", "lookat").with(json!({ "section": name })),
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "section": name })),
         Item::action("ui.deleteSavedSection", "Delete", "delete").with(json!({ "section": name })),
@@ -4971,8 +4996,8 @@ pub fn section_row_label(id: u64) -> String {
 
 /// Whether a section plane's own eye is open: it cuts, or it comes back with the hidden Analysis
 /// folder.
-fn section_plane_shown(app: &SolveApp, id: u64, cutting: bool) -> bool {
-    cutting || app.session.section_folder.as_ref().is_some_and(|back| back.contains(&id))
+pub(crate) fn section_plane_shown(app: &SolveApp, id: u64) -> bool {
+    app.session.section.iter().any(|c| c.id == id) || app.session.section_folder.as_ref().is_some_and(|back| back.contains(&id))
 }
 
 /// Show or hide one section plane (its eye); while the Analysis folder is hidden, whether it
@@ -4998,10 +5023,10 @@ pub fn analysis_items(app: &SolveApp) -> Vec<Item> {
 
 /// The menu of a section plane's row.
 pub fn section_items(app: &SolveApp, plane: u64) -> Vec<Item> {
-    let cutting = app.session.section.iter().any(|c| c.id == plane);
-    let visible = section_plane_shown(app, plane, cutting);
+    let visible = section_plane_shown(app, plane);
     vec![
         Item::action("ui.editSection", "Edit Section Analysis", "section").with(json!({ "plane": plane })),
+        Item::action("ui.lookAt", "Look At", "lookat").with(json!({ "section": plane })),
         Item::action("ui.saveSection", "Save", "section").with(json!({ "plane": plane })),
         Item::sep(),
         Item::action("ui.removeSectionPlane", "Delete", "delete").with(json!({ "plane": plane })),
