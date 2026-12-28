@@ -209,6 +209,14 @@ pub fn weld_among(
     refused(WHAT)
 }
 
+/// The piece round an outside corner between two beads laid apart, each of its own size and face.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn corner_between(_parts: &[&Body], _beads: [(Placed, BeadFace); 2], _round: Option<[usize; 2]>) -> Result<Body> {
+    refused(WHAT)
+}
+
 /// The toes of `joints`' beads among `parts` that lie over a hole of their face.
 ///
 /// # Errors

@@ -124,9 +124,19 @@ towards the bead between the edge and the toe it still lies under its tangent at
 other face (the inside of a cylinder, a cone or a sphere, a torus, a free-form face) a section that
 curves towards the bead more tightly near the toe than the arc does comes back into a concave arc
 between the toe and the edge, and beyond the toe it rises on the bead's side and can come back
-across the toe's normal into a convex one (a bore's section in an oblique plane, a trough), so an
-arced bead there is refused as not built yet (`FootBlend::arc_unproved`,
-`WeldGap::ConcaveNotProved`, `WeldGap::ConvexNotProved`). The other toe's side is read at the
+across the toe's normal into a convex one (a bore's section in an oblique plane, a trough). There
+the lines from the toe to every other point of the section round it are enclosed
+(`ProofSupport::section_turns`: by the mean value the partials over a box of the face's parameters
+give their slopes, with no curvature asked), and the angle at the toe is moved by as much as they
+turn: min βi less the turn towards the bead for a concave arc, max βi plus the turn away from it for
+a convex one. Below the bound of that angle the arc meets the section round the toe at the toe
+alone, and lies in the corner between the two toes, no farther from the edge than the longer leg;
+the rest of the face is proved to stay out of that corner, cell by cell (`FootBlend::sheets_clear`).
+A half of a face of two takes its own toe's angle moved so, and the other face's line at the angle
+there moved by that face's turns.
+Where either is not proved (a trough tighter than the leg, a face that folds back over the bead), an
+arced bead is refused as not built yet
+(`FootBlend::arc_unproved`, `WeldGap::ConcaveNotProved`, `WeldGap::ConvexNotProved`). The other toe's side is read at the
 check stations (on a plane it is the side the other face leaves the edge on) and enclosed away
 from the tangent plane between them, so it does not change along a span; a joint where it does not
 hold, such as a curved face that comes back through a plane's level within its leg, is refused the
@@ -368,7 +378,10 @@ rolling-ball blend, which it leaves unchanged.
   proved by Krawczyk's test (`FootBlend::root_box`), not over the line between the piece's
   two ends' roots, which a root that curves on the form leaves. Where the rise is not decided the
   refusal is its own and names no size, so it cannot move a leg's fit. On the T-joint (4 mm
-  legs) the whole joint takes 354 pieces, both sides counted, none halved. In a shaped end's
+  legs) the whole joint takes 354 pieces, both sides counted, none halved. Along a joint that curves
+  gently (a radius r over about five times the smaller leg z) the pieces are first tried up to
+  sqrt(0.75 z r) / 8 long, as long as the joint's rise over the piece's chord lets the chain to the
+  root start; one not proved is cut as above. In a shaped end's
   zone (below) the leg over a piece is enclosed between its ends' legs, the feet are proved only
   where both legs are at least a quarter of the full ones, and the chain to the root is not
   proved there (the leg changes over the piece): towards the tip the feet close on the root and
@@ -512,6 +525,13 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   reports `BeadNotice::WrapOnLeaningWalls` with the larger lean (Q287). A wall leaning away from
   its bead is refused. With the same profile at both ends the piece is a solid of revolution (a
   cone and planes for a flat bead; Pappus gives its volume).
+- **Outside corner between two beads laid apart:** `corner_between` gives that piece alone, as a
+  body, for two beads each with its own legs and its own face (an arc beside another arc or a
+  chord, or two halves beside two halves or a chord). Each arc is taken as one rational quadratic
+  piece, so two of different height blend with no crease. The corner may be rounded off by a
+  cylinder square to the floor that both walls run on into: the piece then turns about its axis
+  (the profile a radius out), and its wall is the cylinder exactly. Its flat ends are the beads'
+  own end sections, so it unites with them face to face.
 - **Outside corner, mitred:** asked for (`OutsideCorner::Mitre`, Q03), or the outside pair at a
   vertex of three or more beads (an L of sheets on a plate welded on both sides, its two beads
   on each sheet back to back): two beads of the same legs on each face, mitred to a sharp point,
@@ -559,7 +579,7 @@ no other bead and keeps nothing the parts build out of the cut at its other end.
 | the corner's rise not proved of one sign over a piece of the joint after its halvings | `NotCertified` | `NotWithinTolerance` | none |
 | the net does not hold the tolerance after its refinements | `SkinPastStationCap` | `NotWithinTolerance` | none |
 | beads meeting at a vertex in a corner not built yet (see Corners) | `WeldNotBuilt(BeadsMeetAtVertex)`, naming the vertex | `Unsupported` | none |
-| a concave bead on a face where the bound at the toe is not proved enough: any face but a plane and the outside of a cylinder, a cone or a sphere, or one of those with the other toe not on the bead's side of its tangent plane (§2); checked on every joint before any sagitta is read against its size | `WeldNotBuilt(ConcaveNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
+| a concave bead on a face where the bound at the toe is not proved enough: a face other than a plane and the outside of a cylinder, a cone or a sphere whose section turns too far round the toe or that folds back over the bead, or any with the other toe not on the bead's side of its tangent plane (§2); checked on every joint before any sagitta is read against its size | `WeldNotBuilt(ConcaveNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a convex bead on such a face of a joint that is not straight between two planes (§2); checked at the same place | `WeldNotBuilt(ConvexNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a convex bead, on a joint that is not straight between two planes, with another face of the part over it beyond a toe: the face crosses a toe's normal between the toe and the point where the two toes' normals meet (at the check stations, §2) | `WeldNotBuilt(FaceBeyondToe)`, naming the edge, that face and the point | `Unsupported` | none |
 

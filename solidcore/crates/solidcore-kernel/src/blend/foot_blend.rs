@@ -1586,12 +1586,15 @@ impl FootBlend {
     ///
     /// The angle at a foot only says how the arc leaves the foot: an arc is bounded so only
     /// on supports where that is proved enough ([`FootBlend::arc_unproved`]); the planar
-    /// bead's convex arc is not gated.
+    /// bead's convex arc is not gated. On any other support the angle is first moved by as
+    /// much as the support's section turns round the foot ([`FootBlend::station_turns`]):
+    /// less for a concave arc, more for a convex one.
     ///
     /// For half `i` of a face of two ([`FacePart`]) the bound is [`half_bound`]'s over the
     /// half-chord `c / 2`: the same law at its own toe `beta_i`, the other face's line (through
-    /// the root and the other foot, at the angle the chord makes with it there) and the half
-    /// circle; it is gated as an arc of its sign is.
+    /// the root and the other foot, at the angle the chord makes with it there; where the walls
+    /// turn, at that foot's own angle moved by its turn) and the half circle; it is gated as an arc
+    /// of its sign is.
     ///
     /// # Errors
     ///
@@ -1600,32 +1603,22 @@ impl FootBlend {
     /// foot, for an arc on a support where the bound is not proved; those of the
     /// evaluations; a defect where a face's normal is not defined at its foot.
     fn station_bound(&self, k: &Kernel, s: &FootStation, part: FacePart) -> Result<f64> {
-        use crate::error::blend::WeldGap;
         let [a, b] = s.feet;
         let arc = self.arc_bound(part.sagitta);
-        let gap = match arc {
-            ArcBound::Concave => Some(WeldGap::ConcaveNotProved),
-            ArcBound::Overhang if part.sagitta > 0.0 => Some(WeldGap::ConvexNotProved),
-            ArcBound::Lean | ArcBound::Overhang => None,
+        let gated = match arc {
+            ArcBound::Concave => true,
+            ArcBound::Overhang => part.sagitta > 0.0,
+            ArcBound::Lean => false,
         };
-        let unproved = if gap.is_some() {
-            self.arc_unproved(k, s)?
-        } else {
-            None
-        };
-        if let (Some(i), Some(gap)) = (unproved, gap) {
-            return Err(Failure::new(OP, BlendFailure::WeldNotBuilt(gap))
-                .or_at(Site {
-                    edge: self.edge.map(TargetEdge::of_target),
-                    face: self
-                        .sides
-                        .get(i)
-                        .and_then(|side| side.face)
-                        .map(crate::error::TargetFace::of_target),
-                    at: s.feet.get(i).copied(),
-                    ..Site::default()
-                })
-                .into_error());
+        // the support the bound at the feet is not proved on, and how far the sections turn
+        let mut turned = None;
+        if gated {
+            if let Some(i) = self.arc_unproved(k, s)? {
+                let Some(turns) = self.station_turns(k, s)? else {
+                    return Err(self.arc_gap(part, s, i));
+                };
+                turned = Some((i, turns));
+            }
         }
         let mut toes = [0.0_f64; 2];
         for (i, (toe, other)) in toes.iter_mut().zip([b, a]).enumerate() {
@@ -1646,6 +1639,26 @@ impl FootBlend {
             let c = other - foot;
             *toe = det::atan2(c.cross(d).length(), c.dot(d));
         }
+        if let Some((i, turns)) = turned {
+            let mut clear = true;
+            for (toe, turn) in toes.iter_mut().zip(turns) {
+                let [towards, away] = turn.map(|half| 2.0 * det::atan(half));
+                // the root's side of the chord holds the whole section, and a convex arc's
+                // foot stays below square
+                clear &= *toe > towards;
+                if arc == ArcBound::Concave {
+                    // and none beyond the foot comes round to the chord
+                    clear &= *toe + away < core::f64::consts::PI;
+                    *toe -= towards;
+                } else {
+                    *toe += away;
+                    clear &= *toe < core::f64::consts::FRAC_PI_2;
+                }
+            }
+            if !clear {
+                return Err(self.arc_gap(part, s, i));
+            }
+        }
         let chord = b.distance(a);
         let Some(i) = part.half else {
             return Ok(match arc {
@@ -1662,9 +1675,18 @@ impl FootBlend {
             ArcBound::Lean => half_sagitta_bound(half, own, 1.0),
             ArcBound::Overhang => overhang_bound(half, [own; 2]),
         };
-        // the angle at the other foot between the chord and the line to the root
-        let (c, to_root) = (foot - other, s.root - other);
-        let gamma = det::atan2(c.cross(to_root).length(), c.dot(to_root));
+        // the angle at the other foot between the chord and the line to the root; where the walls
+        // turn, the angle of the wall itself there, already moved by its turn
+        let gamma = if turned.is_some() {
+            if i == 0 {
+                t2
+            } else {
+                t1
+            }
+        } else {
+            let (c, to_root) = (foot - other, s.root - other);
+            det::atan2(c.cross(to_root).length(), c.dot(to_root))
+        };
         Ok(half_bound(own, half, gamma, part.sagitta))
     }
 
@@ -1681,9 +1703,74 @@ impl FootBlend {
         }
     }
 
+    /// The refusal of the part `part` of a bead's face at the station `s`, its arc not proved
+    /// clear of support `i`: the edge, the face and the foot named.
+    fn arc_gap(&self, part: FacePart, s: &FootStation, i: usize) -> SolidError {
+        use crate::error::blend::WeldGap;
+        let gap = if part.sagitta < 0.0 {
+            WeldGap::ConcaveNotProved
+        } else {
+            WeldGap::ConvexNotProved
+        };
+        Failure::new(OP, BlendFailure::WeldNotBuilt(gap))
+            .or_at(Site {
+                edge: self.edge.map(TargetEdge::of_target),
+                face: self
+                    .sides
+                    .get(i)
+                    .and_then(|side| side.face)
+                    .map(crate::error::TargetFace::of_target),
+                at: s.feet.get(i).copied(),
+                ..Site::default()
+            })
+            .into_error()
+    }
+
+    /// Whether support `i` is a plane: its section is its own tangent, everywhere.
+    fn is_plane(&self, i: usize) -> bool {
+        use crate::surface::surface::p2::SurfaceKind;
+        self.sides
+            .get(i)
+            .is_some_and(|side| matches!(side.surface.geometry().kind(), SurfaceKind::Plane(_)))
+    }
+
+    /// Whether the other foot at the station `s` lies off support `i`'s tangent plane at its
+    /// foot, strictly, on the side the other face leaves the root on (the corner is an inside
+    /// one).
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations.
+    fn faces_bead(&self, k: &Kernel, s: &FootStation, i: usize) -> Result<bool> {
+        let (Some(side), Some(across)) = (self.sides.get(i), self.sides.get(1 - i)) else {
+            return Ok(false);
+        };
+        let (Some(&uv), Some(&root_uv), Some(&across_uv), Some(&foot), Some(&other)) = (
+            s.uv.get(i),
+            s.root_uv.get(i),
+            s.root_uv.get(1 - i),
+            s.feet.get(i),
+            s.feet.get(1 - i),
+        ) else {
+            return Ok(false);
+        };
+        let (Some(n), Some(at_root), Some(m)) = (
+            normal_at(k, &side.surface, uv)?,
+            normal_at(k, &side.surface, root_uv)?,
+            normal_at(k, &across.surface, across_uv)?,
+        ) else {
+            return Ok(false);
+        };
+        // the other face's direction from the root, and the other foot, off the support on
+        // one side (a NaN is not)
+        let rise = at_root.dot(m.cross(s.tangent) * across.side);
+        Ok(rise * n.dot(other - foot) > 0.0)
+    }
+
     /// The first support, if any, on which an arc at the station `s` (concave, or convex
     /// below the overhang bound) is not proved clear of the support by the bound at its feet
-    /// ([`FootBlend::station_bound`]). The bound is enough where, in the station's plane, the
+    /// alone ([`FootBlend::station_bound`]): there the section's turn round the foot is
+    /// asked too ([`FootBlend::station_turns`]). The bound is enough where, in the station's plane, the
     /// support's section lies on the material's side of its own tangent at the foot and the
     /// other foot on the bead's side of that tangent: below the bound the arc leaves the foot
     /// into the bead's side, it ends there, and a circle meets a line twice at most, so it
@@ -1697,7 +1784,7 @@ impl FootBlend {
     /// back through the plane's level within its leg. On the outside of a
     /// cylinder, a cone or a sphere the section bounds the convex region the plane cuts
     /// from the solid inside, which lies on one side of each of its tangents; the other foot
-    /// is checked against the tangent plane at the foot. Any other support is not proved:
+    /// is checked against the tangent plane at the foot. Any other support is not proved so:
     /// the inside of a cylinder, a cone or a sphere, a torus, a free-form face. There a
     /// section that curves towards the bead more tightly near the foot than the arc does
     /// comes back into the arc between the foot and the root, though the arc leaves the foot
@@ -1733,22 +1820,7 @@ impl FootBlend {
             };
             match side.surface.geometry().kind() {
                 SurfaceKind::Plane(_) => {
-                    let (Some(across), Some(&across_uv)) =
-                        (self.sides.get(1 - i), s.root_uv.get(1 - i))
-                    else {
-                        return Ok(Some(i));
-                    };
-                    let (Some(n), Some(m)) = (
-                        normal_at(k, &side.surface, uv)?,
-                        normal_at(k, &across.surface, across_uv)?,
-                    ) else {
-                        return Ok(Some(i));
-                    };
-                    // the other face's direction from the root, and the other foot, off
-                    // the plane on one side (a NaN is not)
-                    let rise = n.dot(m.cross(s.tangent) * across.side);
-                    let clear = rise * n.dot(other - foot) > 0.0;
-                    if !clear {
+                    if !self.faces_bead(k, s, i)? {
                         return Ok(Some(i));
                     }
                     continue;
@@ -1799,6 +1871,327 @@ impl FootBlend {
             }
         }
         Ok(None)
+    }
+
+    /// How far each support's section turns round its foot at the station `s`
+    /// ([`ProofSupport::section_turns`]: the tangents of half the largest angles, towards the
+    /// bead and away from it; 0 on a plane), for an arc on supports of any shape. In the
+    /// station's plane let `e` be the root, `F` a foot, `c` the chord to the other foot, `β`
+    /// the angle at `F` between `c` and the section's tangent towards the root, and `β - τ` to
+    /// `β + α` the angles between `c` and the lines from `F` to every point of the section in
+    /// a box round it (the root among them), with `0 < β - τ`. The arc leaves `F` at the angle
+    /// `φ` from `c`, `|sagitta| = (|c| / 2) tan(φ / 2)`.
+    ///
+    /// - Concave, `φ < β - τ` and `β + α < π` at both feet: from `F` every point of the arc is
+    ///   seen between `c` and `φ`, every point of the section on the root's side of `F` at
+    ///   `β - τ` or more, and every one behind `F` at `β + α - π` or less, on the other side of
+    ///   `c`: none is both. The root is among those points, so the arc lies in the triangle of
+    ///   the root and the two feet.
+    /// - Convex, `φ < π / 2 - (β + α)` at both feet: from `F` the arc is seen past `c`, away
+    ///   from the root, and the section on the root's side of `c`, or behind `F` at more than
+    ///   `φ` from it. The distance from the root falls as the arc leaves either foot (`φ` and
+    ///   the root's angle are under a right angle together), and on a circle's arc it has one
+    ///   least value and no greatest between two such ends: the arc is no farther from the
+    ///   root than the longer leg.
+    ///
+    /// A half of a face of two holds the same at its own foot. From the other foot, on its chord
+    /// too, a concave half stays clear of every line at `β - τ` or more, and a convex one of the
+    /// section beyond that foot, at `π - (β + α)` or more on the other side ([`other_face_bound`]
+    /// at the moved angle). It is less than a half turn, so no farther from the root than its ends.
+    ///
+    /// Either way the arc lies in the corner between the two feet as the root sees them, no
+    /// farther than the longer leg (to the gap between the root and the support, far inside
+    /// the fit tolerance the search adds). That the support has no other point there, outside
+    /// the box, is proved over the span ([`FootBlend::sheets_clear`]), as the turns are
+    /// ([`FootBlend::turn_pieces`]); this reads one station. `None` where it is not proved: a
+    /// support with no form, a foot on the wrong side ([`FootBlend::faces_bead`]), or a turn not
+    /// enclosed.
+    ///
+    /// [`other_face_bound`]: crate::surface::procedural_blend::bead::other_face_bound
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and the enclosures.
+    fn station_turns(&self, k: &Kernel, s: &FootStation) -> Result<Option<[[f64; 2]; 2]>> {
+        use crate::blend::fillet_section::certificate::NurbsCurve;
+        let leader = NurbsCurve::of(&self.leader)?;
+        let [a, b] = s.feet;
+        let (leg1, leg2) = (a.distance(s.root), b.distance(s.root));
+        let reach = leg1.max(leg2);
+        let feet = [(a, b - a, leg1), (b, a - b, leg2)];
+        let mut turns = [[0.0_f64; 2]; 2];
+        for (i, ((side, turn), (foot, across, leg))) in
+            self.sides.iter().zip(&mut turns).zip(feet).enumerate()
+        {
+            if !self.faces_bead(k, s, i)? {
+                return Ok(None);
+            }
+            if self.is_plane(i) {
+                continue;
+            }
+            let Some(form) = ProofSupport::of(k, &side.surface)? else {
+                return Ok(None);
+            };
+            let Some(toe) = form.place(k, foot, None)? else {
+                return Ok(None);
+            };
+            let Some(root) = form.place(k, s.root, Some(toe))? else {
+                return Ok(None);
+            };
+            let on = [form.unwrapped(root, toe), toe].map(|p| [p.x, p.y].map(Ivl::from));
+            let Some((found, _)) =
+                form.section_turns(&leader, [s.t; 2], on, across, [leg, reach])?
+            else {
+                return Ok(None);
+            };
+            *turn = found;
+        }
+        Ok(Some(turns))
+    }
+
+    /// Sets how far each support's section turns round its foot over each of the proved
+    /// `pieces` of a span ([`BoundPiece::turns`]; the enclosure of
+    /// [`FootBlend::station_turns`] with the leader's parameter over the piece), and proves
+    /// that no other part of a support comes into the corner between the feet
+    /// ([`FootBlend::sheets_clear`]). A plane is skipped: its section is its tangent. The
+    /// first support on which either is not proved, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and the enclosures.
+    fn turn_pieces(
+        &self,
+        k: &Kernel,
+        forms: [&ProofSupport; 2],
+        leader: &crate::blend::fillet_section::certificate::NurbsCurve,
+        legs: [f64; 2],
+        pieces: &mut [BoundPiece],
+    ) -> Result<Option<usize>> {
+        use crate::blend::fillet_section::certificate::curve_derivs_over_about;
+        let [leg1, leg2] = legs;
+        let reach = leg1.max(leg2);
+        pieces.sort_by(|a, b| a.from.total_cmp(&b.from));
+        let mut rounds: [Vec<SectionRound>; 2] = [Vec::new(), Vec::new()];
+        for piece in pieces.iter_mut() {
+            k.check_cancelled(OP)?;
+            let (lo, hi) = (piece.from, piece.to);
+            let tm = 0.5 * (lo + hi);
+            let dt = Ivl::new(lo, hi) - Ivl::from(tm);
+            let Some(about) = joint_point(leader, tm)? else {
+                return Ok(Some(0));
+            };
+            let over = curve_derivs_over_about(leader, Ivl::new(lo, hi), 0, None, about)?;
+            let Some(&e) = over.first() else {
+                return Ok(Some(0));
+            };
+            // each toe over the piece: its place on the form, and from the root
+            let toes = piece.paths.map(|p| {
+                let ([m0, m1], [s0, s1]) = (p.mid.map(Ivl::from), p.slope.map(Ivl::from));
+                let [d0, d1] = p.held;
+                [m0 + s0 * dt + d0, m1 + s1 * dt + d1]
+            });
+            let mut legs_over = Vec::with_capacity(2);
+            for (i, (form, toe)) in forms.iter().zip(toes).enumerate() {
+                let Some(p) = form.partials_shifted(toe, 0, Some(about))? else {
+                    return Ok(Some(i));
+                };
+                legs_over.push(isub(p.at(0, 0), e));
+            }
+            let &[w1, w2] = legs_over.as_slice() else {
+                return Ok(Some(0));
+            };
+            // a direction both toes lie ahead in: so does all of the corner between them
+            let (f1, f2) = (ivl_mid(w1).0, ivl_mid(w2).0);
+            let ahead = f1 * (1.0 / leg1) + f2 * (1.0 / leg2);
+            let behind = [w1, w2].iter().position(|w| {
+                let is_ahead = idot(*w, fixed(ahead)).lo > 0.0;
+                !is_ahead
+            });
+            if behind.is_some() {
+                return Ok(behind);
+            }
+            let ends = [self.root_at(k, lo)?.0, self.root_at(k, hi)?.0];
+            let across = [(f2 - f1, leg1), (f1 - f2, leg2)];
+            for (i, (((form, toe), (across, leg)), (turn, round))) in forms
+                .into_iter()
+                .zip(toes)
+                .zip(across)
+                .zip(piece.turns.iter_mut().zip(&mut rounds))
+                .enumerate()
+            {
+                if self.is_plane(i) {
+                    continue;
+                }
+                let Some([r0, r1]) = Self::root_box(k, form, leader, ends, [lo, hi])? else {
+                    return Ok(Some(i));
+                };
+                // on the toe's side of a seam
+                let [t0, t1] = toe;
+                let at = Point2::new(r0.mid(), r1.mid());
+                let on = form.unwrapped(at, Point2::new(t0.mid(), t1.mid()));
+                let root = [r0 + Ivl::from(on.x - at.x), r1 + Ivl::from(on.y - at.y)];
+                let Some((found, held)) =
+                    form.section_turns(leader, [lo, hi], [root, toe], across, [leg, reach])?
+                else {
+                    return Ok(Some(i));
+                };
+                *turn = found;
+                round.push(SectionRound { held, ahead });
+            }
+        }
+        for (i, (form, round)) in forms.into_iter().zip(&rounds).enumerate() {
+            if !self.is_plane(i) && !Self::sheets_clear(k, form, leader, pieces, round, reach)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `support`, outside the boxes `rounds` its section was read in, has no point in
+    /// the corner between the two feet no farther from the root than `reach`, at any
+    /// parameter of `pieces` (in order along the leader): where an arc could meet a part of
+    /// the support that folds back over the bead, which its section round the foot does not
+    /// show. The form's whole domain is cut into cells, each enclosed against the root and the
+    /// tangent over a run of pieces, and set aside where it misses the station's plane, lies
+    /// farther than `reach` (and the fit tolerance) from the root, or, over one piece, lies
+    /// behind the root ([`SectionRound::ahead`]) or in that piece's own box. A cell is cut in
+    /// two, down to [`SHEET_SMALLEST`] of the box and at most [`SHEET_CELLS`] cells a piece. Over
+    /// a run, one no larger than the root's own travel, in the first piece's box or cut down
+    /// that far goes to the run's two halves: only one piece alone sets aside what lies round
+    /// its root, and a joint traced between two faces can start in pieces far shorter than the
+    /// smallest cell. `false` where a cell is left over one piece: not proved, which is no claim
+    /// that the support is there. It takes the whole form, not the face on it, so a build and
+    /// its rebuild, which has no face, agree.
+    ///
+    /// # Errors
+    ///
+    /// Those of the enclosures; a cancel.
+    fn sheets_clear(
+        k: &Kernel,
+        support: &ProofSupport,
+        leader: &crate::blend::fillet_section::certificate::NurbsCurve,
+        pieces: &[BoundPiece],
+        rounds: &[SectionRound],
+        reach: f64,
+    ) -> Result<bool> {
+        use crate::blend::fillet_section::certificate::curve_derivs_over_about;
+        use crate::blend::fillet_section::interval::round_up;
+        use crate::blend::fillet_section::series::V3;
+        let (lo, hi) = (support.domain.min(), support.domain.max());
+        let finite = [lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite());
+        if !finite || pieces.len() != rounds.len() {
+            return Ok(false);
+        }
+        let far = reach + WELD_FIT_TOLERANCE;
+        let far2 = Ivl::from(far) * Ivl::from(far);
+        let [pu, pv] = support.period;
+        let mut budget = SHEET_CELLS.saturating_mul(pieces.len());
+        // a run of pieces, from and to (not in it), and the cells not yet set aside over it
+        let whole = [Ivl::new(lo.x, hi.x), Ivl::new(lo.y, hi.y)];
+        let mut work: Vec<(usize, usize, Vec<[Ivl; 2]>)> = vec![(0, pieces.len(), vec![whole])];
+        while let Some((from, to, mut cells)) = work.pop() {
+            let run = pieces.get(from..to).unwrap_or_default();
+            let (Some(first), Some(last), Some(round)) =
+                (run.first(), run.last(), rounds.get(from))
+            else {
+                return Ok(false);
+            };
+            let single = run.len() == 1;
+            let ts = Ivl::new(first.from, last.to);
+            let tm = ts.mid();
+            let Some(about) = joint_point(leader, tm)? else {
+                return Ok(false);
+            };
+            let at_mid = curve_derivs_over_about(leader, Ivl::from(tm), 0, None, about)?;
+            let over = curve_derivs_over_about(leader, ts, 2, None, about)?;
+            let (Some(&em), Some(&e), Some(&e1), Some(&e2)) =
+                (at_mid.first(), over.first(), over.get(1), over.get(2))
+            else {
+                return Ok(false);
+            };
+            let dt = ts - Ivl::from(tm);
+            let half = Ivl::from(dt.mag());
+            let smooth = !leader.u.iter().any(|&u| ts.lo < u && u < ts.hi);
+            let ahead = fixed(round.ahead);
+            let drift = idot(e1, ahead) * dt;
+            let size = |v: V3<Ivl>| {
+                [v.x, v.y, v.z]
+                    .iter()
+                    .fold(0.0, |m: f64, c| m.max(c.hi - c.lo))
+            };
+            let travel = size(e);
+            let [hu, hv] = round.held;
+            // whether a cell lies in the piece's box, in the period nearest it
+            let inside = |x: Ivl, h: Ivl, period: Option<f64>| {
+                let by = period.map_or(0.0, |p| p * ((h.mid() - x.mid()) / p).round());
+                x.lo + by >= h.lo && x.hi + by <= h.hi
+            };
+            let mut left = Vec::new();
+            while let Some([u, v]) = cells.pop() {
+                k.check_cancelled(OP)?;
+                if inside(u, hu, pu) && inside(v, hv, pv) {
+                    if !single {
+                        left.push([u, v]);
+                    }
+                    continue;
+                }
+                let Some(rest) = budget.checked_sub(1) else {
+                    return Ok(false);
+                };
+                budget = rest;
+                // `None`: a cell across a whole period or not enclosed, cut further
+                if let Some(p) = support.partials_shifted([u, v], 0, Some(about))? {
+                    let p = p.at(0, 0);
+                    let w = isub(p, e);
+                    let off = idot(w, e1);
+                    if off.lo > 0.0 || off.hi < 0.0 || ivl_gap(w, Point3::ZERO) > far {
+                        continue;
+                    }
+                    let from_mid = isub(p, em);
+                    if single {
+                        // where `w·e′ = 0`, `|S − e|²` is stationary in `t`, so it is below its
+                        // value at the piece's middle by its bend alone, `(|e′|² − w·e″) dt²`
+                        let bend = (idot(e1, e1) - idot(w, e2)).hi.max(0.0);
+                        let near = Ivl::from(ivl_gap(from_mid, Point3::ZERO));
+                        let least = near * near - Ivl::from(round_up(bend)) * half * half;
+                        if smooth && least.lo > far2.hi {
+                            continue;
+                        }
+                        if (idot(from_mid, ahead) - drift).hi < 0.0 {
+                            continue;
+                        }
+                    } else if size(p) <= travel {
+                        left.push([u, v]);
+                        continue;
+                    }
+                }
+                let share = |x: Ivl, h: Ivl| (x.hi - x.lo) / (h.hi - h.lo);
+                let (su, sv) = (share(u, hu), share(v, hv));
+                let large = su.max(sv) > SHEET_SMALLEST;
+                if !large {
+                    if single {
+                        return Ok(false);
+                    }
+                    left.push([u, v]);
+                    continue;
+                }
+                if su >= sv {
+                    let m = u.mid();
+                    cells.push([Ivl::new(u.lo, m), v]);
+                    cells.push([Ivl::new(m, u.hi), v]);
+                } else {
+                    let m = v.mid();
+                    cells.push([u, Ivl::new(v.lo, m)]);
+                    cells.push([u, Ivl::new(m, v.hi)]);
+                }
+            }
+            if !left.is_empty() {
+                let m = usize::midpoint(from, to);
+                work.push((from, m, left.clone()));
+                work.push((m, to, left));
+            }
+        }
+        Ok(true)
     }
 
     /// Whether an arc at the station `s` is clear of support `i`, a cylinder, where the other
@@ -2078,8 +2471,8 @@ impl FootBlend {
     ///
     /// Native invalid input for a `measure` that names no part of `face`;
     /// [`crate::error::blend::WeldGap::ConcaveNotProved`] for a concave arc on a support where
-    /// the bound is not proved (any but a plane and the outside of a cylinder, a cone or a
-    /// sphere); the refusal of a station of `within` that is not made at the legs; those of
+    /// the bound is not proved ([`FootBlend::station_turns`] where the angle at the foot is
+    /// not enough); the refusal of a station of `within` that is not made at the legs; those of
     /// [`FootBlend::prove_feet`]; [`BlendFailure::NotCertified`] where the feet are proved
     /// and the bound is still not enclosed above 0; those of the evaluations.
     pub fn sagitta_that_fits(
@@ -2261,7 +2654,9 @@ impl FootBlend {
     /// The normals are those of the supports' forms, the surfaces the feet are proved on.
     /// For an arc that is gated (every one but the planar bead's convex arc) the other foot
     /// is enclosed off each support's tangent plane at the foot over every part too, so what
-    /// [`FootBlend::arc_unproved`] reads at the check stations holds between them.
+    /// [`FootBlend::arc_unproved`] reads at the check stations holds between them. Where that
+    /// is not enough at some check station, `beta` is moved by how far the sections turn over
+    /// each piece ([`FootBlend::turn_pieces`]).
     ///
     /// With the lower end, the middle of the part of the leader it was found on. `Err` with
     /// the reason where no bound is proved: a station is not made, a support has no form, a
@@ -2308,6 +2703,8 @@ impl FootBlend {
         let reach = leg1.min(leg2) * PIECE_OF_LEG;
         let mut pieces = Vec::new();
         let mut near: Option<FootStation> = None;
+        // the first support on which the bound at the feet is not proved alone
+        let mut turned: Option<usize> = None;
         for t in self.check_stations(core::slice::from_ref(&span))? {
             let Ok(s) = self.try_station(k, t, legs, near.as_ref())? else {
                 return Ok(Err(
@@ -2316,6 +2713,9 @@ impl FootBlend {
             };
             // the refusal of an arc on a support where the bound is not proved
             self.station_bound(k, &s, part)?;
+            if turned.is_none() && self.arc_bound(part.sagitta) != ArcBound::Lean {
+                turned = self.arc_unproved(k, &s)?;
+            }
             let Some(before) = near.replace(s) else {
                 continue;
             };
@@ -2364,6 +2764,7 @@ impl FootBlend {
                         from: a.t.min(b.t),
                         to: a.t.max(b.t),
                         paths: [*path1, *path2],
+                        turns: [[0.0; 2]; 2],
                     });
                     continue;
                 }
@@ -2395,7 +2796,19 @@ impl FootBlend {
             arc: self.arc_bound(part.sagitta),
             half: part.half,
         };
-        least_bound(&pieces, &sides, &leader, law, &|| k.check_cancelled(OP))
+        let poll = || k.check_cancelled(OP);
+        let (Some(i), Some(s)) = (turned, near) else {
+            return least_bound(&pieces, &sides, &leader, law, &poll);
+        };
+        if let Some(i) = self.turn_pieces(k, [&first, &second], &leader, legs, &mut pieces)? {
+            return Err(self.arc_gap(part, &s, i));
+        }
+        let bound = least_bound(&pieces, &sides, &leader, law, &poll)?;
+        if bound.is_ok_and(|(lower, _)| lower > 0.0) {
+            Ok(bound)
+        } else {
+            Err(self.arc_gap(part, &s, i))
+        }
     }
 
     /// Checks that each toe lies on its face of `target` at the legs `legs`, with square ends:
@@ -3555,8 +3968,11 @@ impl FootBlend {
                     .map(move |p| (p, [a, b]))
             })
             .collect();
-        // the spans' ends' margins, in the joint's parameter: `η` over the joint's top speed
-        let speed = curve_derivs_over(&joint, Ivl::new(lo, hi), 1, None)?
+        // the spans' ends' margins, in the joint's parameter: `η` over the joint's top speed,
+        // enclosed about the joint itself: about the origin the bound on a rational joint grows
+        // with its distance from there, the margins shrink by as much, and a boundary edge that
+        // rises from the joint's end took pairs without end
+        let speed = curve_derivs_over_centred(&joint, Ivl::new(lo, hi), 1, None)?
             .get(1)
             .map(|d| ivl_norm(*d))
             .ok_or_else(|| {
@@ -3683,8 +4099,8 @@ impl FootBlend {
                 // pairs of a bead round a rod, against at most a few hundred for any other edge
                 if on_joint {
                     let hull = Ivl::new(ua.min(ta), ub.max(tb));
-                    let over_hull = curve_derivs_over(&joint, hull, 1, None)?;
-                    let over_piece = curve_derivs_over(&joint, Ivl::new(ta, tb), 1, None)?;
+                    let over_hull = curve_derivs_over_centred(&joint, hull, 1, None)?;
+                    let over_piece = curve_derivs_over_centred(&joint, Ivl::new(ta, tb), 1, None)?;
                     if let (Some(&m), Some(&d)) = (over_hull.get(1), over_piece.get(1)) {
                         if joint_pair_clears(m, d, pad, eta) {
                             return Ok(StripPair::Clear);
@@ -4777,6 +5193,30 @@ impl FootBlend {
                 rounds: REFINEMENTS,
             },
         ))
+    }
+
+    /// The joint's own curve over the leader's parameters `a..b`: the leader trimmed there, in
+    /// its own parameter. `None` where the trim fails, or where an end of it is off the root at
+    /// `a` or `b` by more than the kernel's zone tolerance, within which two points are one
+    /// vertex (a trim moves an end onto a knot right beside it, and drops an end piece shorter
+    /// than that tolerance).
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations.
+    fn joint_piece(&self, k: &Kernel, a: f64, b: f64) -> Result<Option<BSplineCurve>> {
+        let Some(piece) = self.leader.trimmed(k, a, b)? else {
+            return Ok(None);
+        };
+        let zone = crate::geom::tol::zone_tol3d(k, crate::geom::tol::USE_DEFAULT);
+        let over = piece.natural_interval();
+        for (t, end) in [(a, over.min()), (b, over.max())] {
+            let (root, _) = self.root_at(k, t)?;
+            if root.distance(piece.evaluate_point(end)?) > zone {
+                return Ok(None);
+            }
+        }
+        Ok(Some(piece))
     }
 
     /// Whether the joint runs straight between two planes, read from the blend's own parts:
@@ -7288,6 +7728,7 @@ mod tests {
                     held: exact,
                 },
             ],
+            turns: [[0.0; 2]; 2],
         }
     }
 
@@ -7420,7 +7861,7 @@ mod tests {
         let clear = Ft::from_poly(&[Ivl::from(0.5), Ivl::from(0.1)], Ivl::from(0.0));
         let bound = |height: Ft, arc: ArcBound| {
             let other = point(-0.5, 0.0, height);
-            toe_bound_over(&foot, &other, &normal, &root, &tangent, arc)
+            toe_bound_over(&foot, &other, &normal, &root, &tangent, arc, [0.0; 2])
         };
         for arc in [ArcBound::Concave, ArcBound::Overhang] {
             assert!(
@@ -7429,6 +7870,124 @@ mod tests {
             );
             let (lower, upper) = bound(clear, arc).expect("a bound with the other foot clear");
             assert!(lower > 0.0 && lower <= upper, "{arc:?}: {lower} {upper}");
+        }
+    }
+
+    /// How far a section turns round its foot, by hand: the wall `z = x^2 / 80` along `y` with
+    /// the root at x = 0 and the foot at x = 6. The wall's slope is 0.15 at the foot, and the
+    /// line from the foot to the root has the slope 0.075, so the turn towards the bead is at
+    /// least `atan 0.15 - atan 0.075` = 4.24 degrees, half of it a tangent of 0.0370. The box
+    /// reaches an eighth of the leg, 0.7438 in x, past both: to the slopes -0.0186 and 0.1686
+    /// there, 0.1691 / 2 and 0.0182 / 2 as half tangents from the foot's own, within a
+    /// twentieth of which the enclosure has to stay.
+    #[test]
+    fn a_section_s_turn_round_its_foot_holds_the_line_to_the_root() {
+        use super::ProofSupport;
+        use crate::geom::vector3d::{Point3, Vec3};
+        use crate::kernel::{Kernel, KernelOptions};
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        use crate::surface::surface::Surface;
+        let k = Kernel::new(&KernelOptions::default());
+        // x = -20 + 40 u and x^2 by their control values, y = 10 v
+        let net: Vec<Point3> = [(-20.0, 400.0), (0.0, -400.0), (20.0, 400.0)]
+            .iter()
+            .flat_map(|&(x, xx)| [0.0, 10.0].map(|y| Point3::new(x, y, xx / 80.0)))
+            .collect();
+        let wall = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 1,
+                control_points: &net,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let form = ProofSupport::of(&k, &wall).unwrap().unwrap();
+        let leader = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 1.0],
+        };
+        let leg = 36.2025_f64.sqrt();
+        let boxes = [[0.5, 0.5], [0.65, 0.5]].map(|uv: [f64; 2]| uv.map(Ivl::from));
+        let across = Vec3::new(-6.0, 0.0, leg - 0.45);
+        let ([towards, away], [u, _]) = form
+            .section_turns(&leader, [0.5, 0.5], boxes, across, [leg; 2])
+            .unwrap()
+            .expect("the turn is enclosed");
+        assert!((0.0370..=0.0846 * 1.05).contains(&towards), "{towards}");
+        assert!((0.0..=0.0091 * 1.05).contains(&away), "{away}");
+        assert!(
+            (u.lo - 0.4814).abs() < 1e-3 && (u.hi - 0.6686).abs() < 1e-3,
+            "{u:?}"
+        );
+    }
+
+    /// A wall that turns towards the bead beyond the foot comes round to the chord once the
+    /// angle at the foot and that turn make a half turn. The chord 1 long, 30 degrees off the
+    /// wall's line beyond the foot: the angle at the foot is 150, so the turn has to stay below
+    /// 30, half of it a tangent of tan 15 = 0.2679. At 0.25 a concave arc is bounded by
+    /// `tan 75 / 2` = 1.8660 (nothing turned towards the bead), at 0.28 by nothing.
+    #[test]
+    fn a_concave_arc_is_not_bounded_where_the_wall_comes_round_to_the_chord() {
+        let point = |x: f64, y: f64, z: f64| V3 {
+            x: Ft::constant(Ivl::from(x)),
+            y: Ft::constant(Ivl::from(y)),
+            z: Ft::constant(Ivl::from(z)),
+        };
+        let (foot, root) = (point(0.0, 0.0, 0.0), point(-1.0, 0.0, 0.0));
+        let other = point(0.75_f64.sqrt(), 0.0, 0.5);
+        let (normal, tangent) = (point(0.0, 0.0, 1.0), point(0.0, 1.0, 0.0));
+        let bound = |away: f64| {
+            let (arc, turn) = (ArcBound::Concave, [0.0, away]);
+            toe_bound_over(&foot, &other, &normal, &root, &tangent, arc, turn)
+        };
+        for away in [0.0, 0.25] {
+            let (lower, _) = bound(away).expect("the wall stays off the chord");
+            assert!((lower - 1.8660).abs() < 1e-4, "{away}: {lower}");
+        }
+        assert!(bound(0.28).is_none(), "the wall reaches the chord");
+    }
+
+    /// The other face's line for a half, the chord 4 long and the root 30 degrees off it at the
+    /// other foot (150 for a convex half, whose line beyond that foot is then at 30 too). Straight,
+    /// the line allows `(1 + sqrt 2)^2 tan 15` = 1.5617 and the half's one piece `sqrt(0.95 /
+    /// 1.05)` = 0.9512, the less. A wall that turns by 5.725 and 11.421 degrees (tangents of the
+    /// halves 0.05 and 0.1) leaves 12.854 degrees: `(1 + sqrt 2)^2 tan 6.427` = 0.6565. Turned past
+    /// 30 degrees the bound is under 0, and past a half turn there is none.
+    #[test]
+    fn a_half_s_other_line_is_moved_by_that_wall_s_turn() {
+        use super::other_face_over;
+        let point = |x: f64, y: f64| V3 {
+            x: Ft::constant(Ivl::from(x)),
+            y: Ft::constant(Ivl::from(y)),
+            z: Ft::constant(Ivl::from(0.0)),
+        };
+        let (foot, other) = (point(4.0, 0.0), point(0.0, 0.0));
+        let x = 0.75_f64.sqrt();
+        for (arc, root) in [
+            (ArcBound::Concave, point(x, 0.5)),
+            (ArcBound::Overhang, point(-x, 0.5)),
+        ] {
+            let bound = |turn: [f64; 2]| other_face_over(&foot, &other, &root, arc, turn);
+            for (turn, want) in [([0.0, 0.0], 0.9512), ([0.05, 0.1], 0.6565)] {
+                let (lower, upper) = bound(turn).expect("the line is enclosed");
+                assert!((lower - want).abs() < 1e-4, "{arc:?} {turn:?}: {lower}");
+                assert!((upper - want).abs() < 1e-4, "{arc:?} {turn:?}: {upper}");
+            }
+            assert!(bound([0.2, 0.2]).expect("enclosed").0 < 0.0, "{arc:?}");
+            assert!(bound([1.0, 1.0]).is_none(), "{arc:?}");
         }
     }
 
@@ -7883,9 +8442,17 @@ const PROOF_HALVINGS: usize = 5;
 const PIECE_OF_LEG: f64 = 0.25;
 
 /// The mark in a side's work list ([`SideWork`]) of a whole stretch between two stations
-/// tried as one piece ([`FootBlend::long_piece`]); not proved, it is cut into pieces of
+/// tried as one piece ([`FootBlend::long_piece`]), or of a piece of it longer than
+/// [`PIECE_OF_LEG`] ([`FootBlend::long_cuts`]); not proved, it is cut into pieces of
 /// [`PIECE_OF_LEG`] ([`FootBlend::cut_stretch`]), never halved.
 const LONG_PIECE: usize = usize::MAX;
+
+/// How near a long piece on a curved joint ([`FootBlend::long_cuts`]) comes to the longest whose
+/// chain can start: the share of [`CHAIN_FIRST`] of the leg that [`ROOT_GAP`] times the arc's rise
+/// over it takes. The gap is enclosed up to a tenth larger than that rise (a quarter circle as a
+/// rational curve), and the pieces are of one parameter length, not of one length: chosen, not
+/// derived. A piece still too long is only cut.
+const LONG_GAP: f64 = 0.75;
 
 /// The least share of the weld's legs a shaped end's zone is proved at
 /// ([`LegLaw::proved`]): nearer the tip the feet close on the root, and the pieces (a share
@@ -7924,8 +8491,8 @@ const CHAIN_HALVINGS: usize = 4;
 /// by at most one part in this many (the root itself is known no closer than that gap).
 const ROOT_GAP: f64 = 64.0;
 
-/// The most Krawczyk steps one of [`FootBlend::prove_chain`]'s boxes gets: twice
-/// `geom::krawczyk`'s, as it widens one unknown at a time.
+/// The most Krawczyk steps one of [`FootBlend::prove_piece`]'s or [`FootBlend::prove_chain`]'s
+/// boxes gets ([`krawczyk_about`]): twice `geom::krawczyk`'s, as it widens one unknown at a time.
 const CHAIN_KRAWCZYK_STEPS: usize = 16;
 
 /// The most cells [`FootBlend::reach_below`] encloses before it gives up proving that a
@@ -7935,6 +8502,38 @@ const REACH_CELLS: usize = 1 << 16;
 /// The smallest cell [`FootBlend::reach_below`] cuts to, as a share of the support's domain
 /// in each direction (chosen).
 const REACH_SMALLEST: f64 = 1e-6;
+
+/// How far past the root and past the foot (or the longer leg) the box a section is read in
+/// reaches ([`ProofSupport::section_turns`]), as a share of the leg: the ring of cells
+/// [`FootBlend::sheets_clear`] has to set aside lies in it. Wider, the turn of a wall that
+/// curves grows; narrower, the cells do. Chosen; no answer rests on it but by the proof.
+const SHEET_MARGIN: f64 = 0.125;
+
+/// The most cells [`FootBlend::sheets_clear`] encloses for each piece of the joint before it
+/// gives up (chosen: some 150 a piece are used on walls that curve gently).
+const SHEET_CELLS: usize = 1 << 12;
+
+/// The smallest cell [`FootBlend::sheets_clear`] cuts to, as a share of the box the section is
+/// read in (chosen).
+const SHEET_SMALLEST: f64 = 1.0 / 256.0;
+
+/// Where a support's section was read over a piece of the joint
+/// ([`ProofSupport::section_turns`]): the box of the form's parameters, and a direction from
+/// the root that all of the corner between the two feet lies ahead in.
+#[derive(Debug, Clone, Copy)]
+struct SectionRound {
+    held: [Ivl; 2],
+    ahead: Vec3,
+}
+
+/// `v` as an enclosure of itself.
+fn fixed(v: Vec3) -> crate::blend::fillet_section::series::V3<Ivl> {
+    crate::blend::fillet_section::series::V3 {
+        x: Ivl::from(v.x),
+        y: Ivl::from(v.y),
+        z: Ivl::from(v.z),
+    }
+}
 
 /// A support's NURBS form, for the feet's proof: its data, the surface over it (to place a
 /// foot on the form, whose parameters differ from an analytic support's own), its natural
@@ -8092,6 +8691,129 @@ impl ProofSupport {
         }
         Ok(out)
     }
+}
+
+impl ProofSupport {
+    /// How far the support's section turns round a foot `F` in the station's plane, for every
+    /// parameter in `t`: with `[root, toe]` the boxes of the form's parameters the root and
+    /// the foot are in, `across` a vector from `F` towards the other foot, `leg` the foot's
+    /// leg and `reach` the longer of the two, the tangents of half the largest angles by which
+    /// the line from `F` to another point of the section leans off the section's tangent at
+    /// `F`: towards the bead (the side `across` points to, about the side of the root) and
+    /// away from it. The points are all those of the section whose parameters lie in the box
+    /// given back: the root's and the foot's boxes, carried on past the foot to `reach`, and
+    /// [`SHEET_MARGIN`] of the leg round them.
+    ///
+    /// The box is convex, so for a point `S` of the section in it `S − F = A du + B dv`, `A`
+    /// and `B` the form's partials averaged along the segment between their parameters, each
+    /// in its own enclosure over the box. Both points lie in the station's plane, so
+    /// `A·e′ du + B·e′ dv = 0`, and the line runs along `B − A (B·e′ / A·e′)` (or with the two
+    /// exchanged). In the frame `t₀` (the tangent), `b₀` (towards the root), `n₀` (towards the
+    /// bead) that has a slope `m` of `n₀` over `b₀`. The tangent at `F` has the slope of the
+    /// partials there. For slopes `m₁` and `m₂` in the plane square to `e′ ∥ T = (1, τ₁, τ₂)`
+    /// the angle from the first to the second has the tangent `|T| (m₂ − m₁) / d`, with
+    /// `d = 1 + m₁ m₂ + (τ₁ + τ₂ m₁)(τ₁ + τ₂ m₂)`, and half an angle's tangent is at most half
+    /// its tangent. No curvature is asked, and no smoothness across a knot line. `None` where a
+    /// slope is not enclosed or an angle reaches a right one.
+    ///
+    /// # Errors
+    ///
+    /// Those of the enclosures.
+    fn section_turns(
+        &self,
+        leader: &crate::blend::fillet_section::certificate::NurbsCurve,
+        t: [f64; 2],
+        [root, toe]: [[Ivl; 2]; 2],
+        across: Vec3,
+        [leg, reach]: [f64; 2],
+    ) -> Result<Option<([f64; 2], [Ivl; 2])>> {
+        use crate::blend::fillet_section::certificate::curve_derivs_over_about;
+        use crate::blend::fillet_section::interval::round_up;
+        use crate::blend::fillet_section::series::V3;
+        let [lo, hi] = t;
+        let Some(about) = joint_point(leader, 0.5 * (lo + hi))? else {
+            return Ok(None);
+        };
+        let over = curve_derivs_over_about(leader, Ivl::new(lo, hi), 1, None, about)?;
+        let Some(&e1) = over.get(1) else {
+            return Ok(None);
+        };
+        let Some(at) = self.partials_shifted(toe, 1, Some(about))? else {
+            return Ok(None);
+        };
+        let (su, sv) = (at.at(1, 0), at.at(0, 1));
+        let [foot, du, dv, along] = [at.at(0, 0), su, sv, e1].map(|v| ivl_mid(v).0);
+        // the frame, in floats: any near these would do, square to each other to rounding
+        let Ok(t0) = along.unitize() else {
+            return Ok(None);
+        };
+        let n = du.cross(dv);
+        let n = n - t0 * n.dot(t0);
+        let Ok(n0) = (if n.dot(across) < 0.0 { n * -1.0 } else { n }).unitize() else {
+            return Ok(None);
+        };
+        // (`foot` is taken from the joint's point)
+        let b = n0.cross(t0);
+        let b0 = if b.dot(foot) > 0.0 { b * -1.0 } else { b };
+        let (t0, b0, n0) = (fixed(t0), fixed(b0), fixed(n0));
+        // the box: a direction of the form at a time
+        let (dlo, dhi) = (self.domain.min(), self.domain.max());
+        let [pu, pv] = self.period;
+        let held = |r: Ivl, f: Ivl, d: Vec3, period: Option<f64>, (a, b): (f64, f64)| {
+            let past = r.mid() + (f.mid() - r.mid()) * (reach / leg);
+            let margin = SHEET_MARGIN * leg / d.length();
+            let (lo, hi) = (r.lo.min(f.lo), r.hi.max(f.hi));
+            let (from, to) = (lo.min(past) - margin, hi.max(past) + margin);
+            if period.is_some() {
+                Ivl::new(from, to)
+            } else {
+                Ivl::new(from.max(a).min(lo), to.min(b).max(hi))
+            }
+        };
+        let ([ru, rv], [fu, fv]) = (root, toe);
+        let held = [
+            held(ru, fu, du, pu, (dlo.x, dhi.x)),
+            held(rv, fv, dv, pv, (dlo.y, dhi.y)),
+        ];
+        if !held.iter().all(|x| x.is_finite()) {
+            return Ok(None);
+        }
+        let Some(round) = self.partials_shifted(held, 1, Some(about))? else {
+            return Ok(None);
+        };
+        // the slope of a line of the plane, the partial that runs more along the joint taken
+        // out of the other
+        let by_u = du.dot(along).abs() * dv.length() >= dv.dot(along).abs() * du.length();
+        let slope = |su: V3<Ivl>, sv: V3<Ivl>| -> Option<Ivl> {
+            let (a, b) = if by_u { (su, sv) } else { (sv, su) };
+            let ratio = apart(idot(b, e1), idot(a, e1))?;
+            let part = |v: V3<Ivl>| idot(b, v) - idot(a, v) * ratio;
+            apart(part(n0), part(b0))
+        };
+        let (Some(m1), Some(m2)) = (slope(su, sv), slope(round.at(1, 0), round.at(0, 1))) else {
+            return Ok(None);
+        };
+        let rate = idot(e1, t0);
+        let (Some(t1), Some(t2)) = (apart(idot(e1, b0), rate), apart(idot(e1, n0), rate)) else {
+            return Ok(None);
+        };
+        let one = Ivl::from(1.0);
+        let run = one + m1 * m2 + (t1 + t2 * m1) * (t1 + t2 * m2);
+        let rise = (one + t1 * t1 + t2 * t2).sqrt() * (m2 - m1);
+        let acute = run.lo > 0.0;
+        if !acute {
+            return Ok(None);
+        }
+        let turn = rise / run;
+        // (a trillionth for the frame's own rounding)
+        let turns = [turn.hi, -turn.lo].map(|x| round_up(0.5 * x.max(0.0) + 1e-12));
+        Ok(turn.is_finite().then_some((turns, held)))
+    }
+}
+
+/// `a / b`, or `None` where `b` may be 0.
+fn apart(a: Ivl, b: Ivl) -> Option<Ivl> {
+    (b.lo > 0.0 || b.hi < 0.0).then(|| a / b)
 }
 
 /// The joint's point at `t`, the point the feet's proofs enclose the joint and the support
@@ -8272,6 +8994,10 @@ struct BoundPiece {
     from: f64,
     to: f64,
     paths: [PiecePath; 2],
+    /// How far each support's section turns round its foot over the piece, towards the bead
+    /// and away from it ([`FootBlend::turn_pieces`]: the tangents of half the angles); 0 where
+    /// the angle at the foot alone bounds the arc ([`FootBlend::arc_unproved`]).
+    turns: [[f64; 2]; 2],
 }
 
 /// The steps of Newton's method [`foot_on_cell`] takes for the path's polynomial.
@@ -8454,7 +9180,17 @@ impl From<ArcBound> for BoundLaw {
 /// [`crate::surface::procedural_blend::bead::half_circle_bound`] (`c / 4` times
 /// `sqrt((1 - w) / (1 + w))`, `w` the floor [`MIN_HALF_WEIGHT`]; `foot` the half's own foot;
 /// models over the part as in [`toe_bound_over`]). `None` where either is not enclosed.
-fn other_face_over(foot: &Ft3, other: &Ft3, root: &Ft3, arc: ArcBound) -> Option<(f64, f64)> {
+///
+/// The last argument is how far the other face's section turns round its foot, towards the bead and
+/// away from it ([`BoundPiece::turns`]). The line to the root lies somewhere between the two, so
+/// `gamma` (`pi - gamma`) is made less by both together; `None` where they reach a half turn.
+fn other_face_over(
+    foot: &Ft3,
+    other: &Ft3,
+    root: &Ft3,
+    arc: ArcBound,
+    [towards_bead, away]: [f64; 2],
+) -> Option<(f64, f64)> {
     let chord = ft_sub(foot, other);
     let to_root = ft_sub(root, other);
     let cc = ft_dot(&chord, &chord);
@@ -8465,6 +9201,18 @@ fn other_face_over(foot: &Ft3, other: &Ft3, root: &Ft3, arc: ArcBound) -> Option
         ((one - cos) / (one + cos)).sqrt_tm()
     } else {
         ((one + cos) / (one - cos)).sqrt_tm()
+    };
+    let tan_half = if towards_bead == 0.0 && away == 0.0 {
+        tan_half
+    } else {
+        let (a, b) = (Ivl::from(towards_bead), Ivl::from(away));
+        let rest = Ivl::from(1.0) - a * b;
+        let under_half_turn = rest.lo > 0.0;
+        if !under_half_turn {
+            return None;
+        }
+        let by = Ft::constant((a + b) / rest);
+        (tan_half - by) / (one + tan_half * by)
     };
     let quarter = cc.sqrt_tm().scale(Ivl::from(0.25));
     // (1 + sqrt 2)^2 = 3 + 2 sqrt 2, enclosed
@@ -8496,6 +9244,13 @@ fn other_face_over(foot: &Ft3, other: &Ft3, root: &Ft3, arc: ArcBound) -> Option
 /// is not enclosed. The parts of a span cover it and each holds its ends, so the other foot
 /// crosses no tangent plane between two check stations and lies on the side it lies on at
 /// them, the bead's.
+///
+/// `turn` is how far the support's section turns round the foot ([`BoundPiece::turns`],
+/// `x = tan(τ / 2)` for each): a concave arc's angle is then `beta - τ`, an overhang bound's
+/// `beta + τ`, by `tan(a ± b) = (tan a ± tan b) / (1 ∓ tan a tan b)`; a convex arc has
+/// the whole section on the root's side of the chord (`beta - τ` above 0) or is not enclosed;
+/// and either has the section beyond the foot off the chord (`beta` and the turn away from the
+/// bead below a half turn together: `1 - tan a tan b` above 0) or is not enclosed.
 fn toe_bound_over(
     foot: &Ft3,
     other: &Ft3,
@@ -8503,6 +9258,7 @@ fn toe_bound_over(
     root: &Ft3,
     tangent: &Ft3,
     arc: ArcBound,
+    [towards_bead, away]: [f64; 2],
 ) -> Option<(f64, f64)> {
     let chord = ft_sub(other, foot);
     if arc != ArcBound::Lean {
@@ -8527,11 +9283,33 @@ fn toe_bound_over(
     let cos = ft_dot(&chord, &along).scale(towards) / lengths;
     let one = Ft::constant(Ivl::from(1.0));
     let half = cc.sqrt_tm().scale(Ivl::from(0.5));
+    // beyond the foot the section stays on its own side of the chord
+    if arc != ArcBound::Lean && away != 0.0 {
+        let tan_half = ((one - cos) / (one + cos)).sqrt_tm();
+        let short = one - tan_half * Ft::constant(Ivl::from(away));
+        let off_chord = short.range().lo > 0.0;
+        if !off_chord {
+            return None;
+        }
+    }
+    // `tan(beta / 2)`, moved by a turn `x`
+    let turned = |x: f64| {
+        let tan_half = ((one - cos) / (one + cos)).sqrt_tm();
+        if x == 0.0 {
+            return tan_half;
+        }
+        let by = Ft::constant(Ivl::from(x));
+        (tan_half + by) / (one - tan_half * by)
+    };
     let bound = match arc {
-        ArcBound::Concave => half * ((one - cos) / (one + cos)).sqrt_tm(),
+        ArcBound::Concave => half * turned(-towards_bead),
         ArcBound::Lean => half * ((one + cos) / (one - cos)).sqrt_tm(),
         ArcBound::Overhang => {
-            let tan_half = ((one - cos) / (one + cos)).sqrt_tm();
+            let rootward = towards_bead == 0.0 || turned(-towards_bead).range().lo > 0.0;
+            if !rootward {
+                return None;
+            }
+            let tan_half = turned(away);
             half * ((one - tan_half) / (one + tan_half))
         }
     };
@@ -8627,12 +9405,13 @@ fn part_bound(
         }
     }
     let [feet1, feet2] = &feet;
+    let [turn1, turn2] = piece.turns;
     let (mut lower, mut upper) = (f64::INFINITY, f64::INFINITY);
     for (foot1, normal1) in feet1 {
         for (foot2, normal2) in feet2 {
             let (Some((lower1, upper1)), Some((lower2, upper2))) = (
-                toe_bound_over(foot1, foot2, normal1, e, e1, arc),
-                toe_bound_over(foot2, foot1, normal2, e, e1, arc),
+                toe_bound_over(foot1, foot2, normal1, e, e1, arc, turn1),
+                toe_bound_over(foot2, foot1, normal2, e, e1, arc, turn2),
             ) else {
                 return Ok(None);
             };
@@ -8645,12 +9424,12 @@ fn part_bound(
             // the capped half circle (the piece's weight at least `MIN_HALF_WEIGHT`); both
             // feet's own bounds enclosed, so each foot's side is decided and each support's
             // tangent plane cleared, as for the arc
-            let ((own_lower, own_upper), foot, other) = if i == 0 {
-                ((lower1, upper1), foot1, foot2)
+            let ((own_lower, own_upper), foot, other, turn) = if i == 0 {
+                ((lower1, upper1), foot1, foot2, turn2)
             } else {
-                ((lower2, upper2), foot2, foot1)
+                ((lower2, upper2), foot2, foot1, turn1)
             };
-            let Some((rest_lower, rest_upper)) = other_face_over(foot, other, e, arc) else {
+            let Some((rest_lower, rest_upper)) = other_face_over(foot, other, e, arc, turn) else {
                 return Ok(None);
             };
             lower = lower.min(0.5 * own_lower).min(rest_lower);
@@ -8776,7 +9555,9 @@ struct PiecePath {
 /// not proved is widened only in the unknowns whose operator leaves it, so an unknown that is
 /// already held is not widened with the others: near the root the chain's two unknowns are
 /// known to very different widths (along the joint to the gap's share, across it to its
-/// square), and the uniform widening of `geom::krawczyk` grows the first without end.
+/// square), and the uniform widening of `geom::krawczyk` grows the first without end. A foot on
+/// a free-curve wall ([`FootBlend::prove_piece`]) is the same: its place along the curve is held
+/// at once, and widening it moves the height's image faster than the height's box grows.
 ///
 /// # Errors
 ///
@@ -9092,7 +9873,8 @@ impl FootBlend {
     /// stations cut into pieces no longer than a share of the smaller leg ([`PIECE_OF_LEG`]:
     /// over a piece the toe moves along the joint as the root does, and the box encloses the
     /// two apart, so the Jacobian's spread grows with the piece's length over the leg),
-    /// except a straight stretch on a plane, first tried whole ([`FootBlend::long_piece`]). The
+    /// except a straight stretch on a plane, first tried whole ([`FootBlend::long_piece`]), and a
+    /// gently curved one, first tried in longer pieces ([`FootBlend::long_cuts`]). The
     /// pieces' ends are side `i`'s own stations; one that is not made is the miss.
     ///
     /// # Errors
@@ -9117,7 +9899,13 @@ impl FootBlend {
                 work.push((a, b, LONG_PIECE));
                 continue;
             }
-            match self.cut_stretch(k, i, law, a, b)? {
+            let long = self.long_cuts(k, law, &a, &b)?;
+            let mut cut = self.cut_stretch(k, i, law, a, b, long)?;
+            // (a station between two long pieces not made: from nearer ones, as without them)
+            if long.is_some() && cut.is_err() {
+                cut = self.cut_stretch(k, i, law, a, b, None)?;
+            }
+            match cut {
                 Ok(pieces) => work.extend(pieces),
                 Err(miss) => return Ok(Err(miss)),
             }
@@ -9144,9 +9932,50 @@ impl FootBlend {
         plane && law.ramp.is_none() && length > 0.0 && along(a.tangent) && along(b.tangent)
     }
 
+    /// Into how many pieces the stretch from `a` to `b` is first cut where the joint curves gently
+    /// enough for pieces longer than a share of the leg ([`PIECE_OF_LEG`]); `None` where it does not,
+    /// or in a shaped end's zone. What limits a piece there is the joint's rise over its chord,
+    /// `l^2 / 8 r` for a piece `l` long at the radius `r`: [`FootBlend::prove_chain`] starts
+    /// [`ROOT_GAP`] times that gap from the root, below [`CHAIN_FIRST`] of the leg. `r` is the
+    /// smaller of the stretch's two halves', each its chord over the difference of its end tangents
+    /// (none on a line). A guess only, as [`FootBlend::long_piece`]: each piece is proved, or cut as
+    /// before.
+    ///
+    /// # Errors
+    ///
+    /// Those of the joint's evaluation.
+    fn long_cuts(
+        &self,
+        k: &Kernel,
+        law: LegLaw,
+        a: &FootStation,
+        b: &FootStation,
+    ) -> Result<Option<usize>> {
+        let [z0, z1] = law.legs;
+        let z = z0.min(z1);
+        if law.ramp.is_some() || !(z.is_finite() && z > 0.0) {
+            return Ok(None);
+        }
+        let (middle, turned) = self.root_at(k, 0.5 * (a.t + b.t))?;
+        let before = a.root.distance(middle);
+        let after = middle.distance(b.root);
+        // (infinite on a line; `min` passes over a half of no length)
+        let radius =
+            (before / (turned - a.tangent).length()).min(after / (b.tangent - turned).length());
+        let longest = (8.0 * radius * LONG_GAP * CHAIN_FIRST * z / ROOT_GAP).sqrt();
+        let length = before + after;
+        if longest <= PIECE_OF_LEG * z || length <= PIECE_OF_LEG * z {
+            return Ok(None);
+        }
+        Ok(Some(
+            (length / longest).ceil().clamp(1.0, MAX_PIECES) as usize
+        ))
+    }
+
     /// The stretch from `a` to `b` (side `i`'s stations) cut into pieces no longer than a
     /// share of the smaller leg ([`PIECE_OF_LEG`], [`FootBlend::side_work`]), each not yet
-    /// halved; or the station of its own that is not made.
+    /// halved, or into `long` of them, each marked to be cut so where it is not proved
+    /// ([`LONG_PIECE`]); or the station of its own that is not made.
     ///
     /// # Errors
     ///
@@ -9159,6 +9988,7 @@ impl FootBlend {
         law: LegLaw,
         a: FootStation,
         b: FootStation,
+        long: Option<usize>,
     ) -> Result<std::result::Result<Vec<CutPiece>, SideMiss>> {
         // the smaller leg at a parameter: the weld's, or in a zone the law's there
         let least = |t: f64| law.at(t).iter().fold(f64::INFINITY, |m, leg| m.min(*leg));
@@ -9186,7 +10016,7 @@ impl FootBlend {
                     Err(kind) => return Ok(Err(SideMiss::Foot { t, kind })),
                 }
             };
-            pieces.push((from, to, 0));
+            pieces.push((from, to, depth));
             from = to;
         }
         Ok(Ok(pieces))
@@ -9270,7 +10100,7 @@ impl FootBlend {
             // a long piece not proved: its stretch cut as it would have been, each piece
             // proved and halved as before
             if depth == LONG_PIECE {
-                match self.cut_stretch(k, i, law, a, b)? {
+                match self.cut_stretch(k, i, law, a, b, None)? {
                     Ok(pieces) => work.extend(pieces.into_iter().rev()),
                     Err(miss) => return Ok(Err(miss)),
                 }
@@ -9608,7 +10438,6 @@ impl FootBlend {
     ) -> Result<Option<ProvedPiece>> {
         use crate::blend::fillet_section::certificate::curve_derivs_over_about;
         use crate::blend::fillet_section::series::V3;
-        use crate::geom::krawczyk::{inverse_of_columns2, krawczyk_region};
         // the feet on the form, the second placed near the first (one side of a seam)
         // (the piece before ended at this foot: its place is that piece's end)
         let ua = match *guess {
@@ -9698,17 +10527,9 @@ impl FootBlend {
                 ]
             }))
         };
-        // the preconditioner: the Jacobian's middle inverted
-        let Some(j) = jacobian([Ivl::from(0.0); 2])? else {
-            return Ok(None);
-        };
-        let middle = j.map(|col| col.map(Ivl::mid));
-        let Some(c) = inverse_of_columns2(&middle) else {
-            return Ok(None);
-        };
         // proved: one foot in the box for every t, and the box holds the path's ends (the
         // stations' feet, δ = 0 there), so that foot is theirs
-        let Some((delta, region)) = krawczyk_region::<2>([0.0; 2], c, &value, &jacobian)?
+        let Some((delta, region)) = krawczyk_about([0.0; 2], &value, &jacobian)?
             .filter(|(b, _)| b.iter().all(|x| x.lo <= 0.0 && x.hi >= 0.0))
         else {
             return Ok(None);
@@ -10320,6 +11141,14 @@ impl FootBlend {
                         }
                     });
                 }
+                continue;
+            }
+            // a long piece not proved, or its series not enclosed: cut as it would have been
+            if depth == LONG_PIECE {
+                let Some(pieces) = self.cut_span(k, legs, a, b)? else {
+                    return Ok(None);
+                };
+                work.extend(pieces);
                 continue;
             }
             if depth >= PROOF_HALVINGS {

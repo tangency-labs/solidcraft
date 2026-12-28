@@ -2308,6 +2308,68 @@ fn beads_round_a_stud_and_a_pipe_away_from_the_origin_are_sound() {
     }
 }
 
+/// The bead round one rounded corner (radius 6) of a post on a plate, legs 5, the part turned 37
+/// degrees about (1, 2, 3): the same sound body where it stands and moved by (1000, -1000, 500).
+/// Its volume is the triangle swept a quarter turn round the corner's axis (Pappus):
+/// `5^2 / 2 * pi / 2 * (6 + 5 / 3)` = 150.53. The proof that the toes stay on the faces enclosed
+/// the joint's speed about the origin, over a hundred times too high there, so the margin at the
+/// joint's ends shrank by as much and the corner face's two upright edges, which rise from those
+/// ends, used up its pairs: the leg was refused as not proved. A whole ring has no ends, and
+/// upright the edges are exactly square to the joint; neither shows it.
+#[test]
+fn a_bead_round_a_rounded_corner_is_the_same_far_from_the_origin() {
+    let (r, l) = (6.0, 5.0);
+    let line = |a: [f64; 2], b: [f64; 2]| {
+        Curve::from(
+            create_line_segment(Vec3::new(a[0], a[1], 0.0), Vec3::new(b[0], b[1], 0.0)).unwrap(),
+        )
+    };
+    let (s, c) = det::sin_cos(37.0_f64.to_radians());
+    let n = 14.0_f64.sqrt();
+    let (x, y, z, v) = (1.0 / n, 2.0 / n, 3.0 / n, 1.0 - c);
+    let want = l * l / 2.0 * FRAC_PI_2 * (r + l / 3.0);
+    for to in [[0.0; 3], [1000.0, -1000.0, 500.0]] {
+        let mut k = kernel();
+        let sides = [
+            line([0.0, 0.0], [40.0 - r, 0.0]),
+            Curve::from(create_arc(Point3::new(40.0 - r, r, 0.0), r, -90.0, 0.0).unwrap()),
+            line([40.0, r], [40.0, 40.0]),
+            line([40.0, 40.0], [0.0, 40.0]),
+            line([0.0, 40.0], [0.0, 0.0]),
+        ];
+        let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let post =
+            create_linear_sweep(&mut k, &sides, Vec3::new(0.0, 0.0, 1.0), 30.0, true).unwrap();
+        let plate =
+            create_box(&mut k, Point3::new(-30.0, -30.0, -10.0), 100.0, 100.0, 10.0).unwrap();
+        let mut part = boolean_union(&mut k, plate, post).unwrap();
+        // the rows are the images of x, y and z, then the move
+        let m = [
+            [c + v * x * x, v * x * y + s * z, v * x * z - s * y, 0.0],
+            [v * x * y - s * z, c + v * y * y, v * y * z + s * x, 0.0],
+            [v * x * z + s * y, v * y * z - s * x, c + v * z * z, 0.0],
+            [to[0], to[1], to[2], 1.0],
+        ];
+        transform_matrix(&mut k, &mut part, &m, true).unwrap();
+        // the middle of the corner's foot, at z = 0
+        let (px, py) = (
+            40.0 - r + r * std::f64::consts::FRAC_1_SQRT_2,
+            r - r * std::f64::consts::FRAC_1_SQRT_2,
+        );
+        let at = [0, 1, 2].map(|j| px * m[0][j] + py * m[1][j] + m[3][j]);
+        let joint = pick(&k, &part, at);
+        let size = ChamferSize::Distances([l; 2]);
+        let mut body = weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &[], &[], SQUARE)
+            .unwrap_or_else(|e| panic!("moved by {to:?}: {e}"));
+        assert_sound(&mut k, &mut body, &format!("moved by {to:?}"));
+        let got = volume_to(&k, &mut body, 1e-5);
+        assert!(
+            (got - want).abs() < 1e-3 * want,
+            "moved by {to:?}: {got} {want}"
+        );
+    }
+}
+
 /// The build is chosen per bead: in one call a straight joint between two planes (a block's
 /// foot on the plate) is the planar bead's while a curved one (the rod's foot) is the foot
 /// blend's, as each is built alone. The body is both beads, flat, legs 6: the block's foot
@@ -3715,7 +3777,8 @@ fn trough(k: &mut Kernel) -> (Brep, [f64; 3]) {
 }
 
 /// A concave arc is built only where the bound at its toes is proved to keep it off the
-/// faces: on a plane and on the outside of a cylinder, a cone or a sphere. On any other face
+/// faces: on a plane and on the outside of a cylinder, a cone or a sphere, and on another face
+/// whose section turns little round the toe ([`arcs_build_on_walls_that_bend_both_ways`]). Else
 /// the arc tangent to the face at the toe can come back into it between the toe and the
 /// edge, as in the trough (a free-form face, flat at the root and tighter towards the toe of
 /// a leg of 8). There a concave bead is refused as not built yet, naming the edge and the
@@ -3802,8 +3865,8 @@ fn a_concave_half_in_a_blind_hole_s_corner_builds() {
 }
 
 /// A convex arc, on a joint that is not straight between two planes, is built only where the
-/// overhang bound at its toes is proved to keep it off the faces, as a concave arc is: on a
-/// plane and on the outside of a cylinder, a cone or a sphere. On any other face the face's
+/// overhang bound at its toes is proved to keep it off the faces, as a concave arc is. On a
+/// face that turns more than a little round the toe the face's
 /// section can rise on the bead's side beyond the toe and come back across the toe's normal
 /// into the arc: in the trough, whose end stands 0.099 inside the arc of the sagitta that
 /// used to fit legs of 8 (3.857), a convex bead is refused as not built yet, naming the edge
@@ -3846,6 +3909,447 @@ fn a_convex_bead_is_refused_where_its_bound_is_not_proved() {
     let size = ChamferSize::Distances([3.0; 2]);
     if let Err(err) = weld_bead_body(&mut k, &mut cup, &[joint], &[size], 0.5, &[], &[], SQUARE) {
         panic!("a convex bead in the blind hole's corner builds: {err:?}");
+    }
+}
+
+/// One polynomial patch over the unit square, its control points row by row, as a B-spline
+/// surface of the degrees `[p, q]`.
+fn patch(net: &[Point3], [p, q]: [usize; 2]) -> solidcore::surface::surface::Surface {
+    use solidcore::nurbs::b_spline_curve::KnotType;
+    use solidcore::nurbs::b_spline_surface::{
+        BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+    };
+    solidcore::surface::surface::Surface::from(
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: p,
+            v_degree: q,
+            control_points: net,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[p + 1, p + 1],
+            v_multiplicities: &[q + 1, q + 1],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap(),
+    )
+}
+
+/// The foot blend of a web, the plane x = 0, standing on `wall` along the cubic `joint` (its
+/// control points, running along +y), on the side of +x: the wall the first support, `at` a
+/// place of the joint on it. No part.
+fn web_on(
+    k: &Kernel,
+    wall: solidcore::surface::surface::Surface,
+    at: solidcore::math::Point2,
+    joint: &[Point3; 4],
+) -> FootBlend {
+    use solidcore::blend::foot_blend::{normal_at, FootBlendDefinition, FootBlendParts};
+    use solidcore::surface::surface::Surface;
+    let web = Surface::from(solidcore::surface::plane::Plane::from_normal(
+        Point3::ZERO,
+        Vec3::new(1.0, 0.0, 0.0),
+    ));
+    // the side along which each leaves the joint
+    let side = |s: &Surface, uv: solidcore::math::Point2, into: Vec3| {
+        let n = normal_at(k, s, uv).unwrap().unwrap();
+        if n.cross(Vec3::new(0.0, 1.0, 0.0)).dot(into) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+    };
+    let sides = [
+        side(&wall, at, Vec3::new(1.0, 0.0, 0.0)),
+        side(
+            &web,
+            solidcore::math::Point2::new(0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ),
+    ];
+    FootBlendDefinition::from_parts(FootBlendParts {
+        supports: [wall, web],
+        sides,
+        leader: solidcore::primitive::api_curves::create_curve(joint).unwrap(),
+        interval: [0.0, 1.0],
+        legs: [6.0; 2],
+        face: BeadFace::Arc(0.0),
+        spans: vec![[0.0, 1.0]],
+        ends: SQUARE,
+        ramp: None,
+        half: None,
+        tol: solidcore::blend::foot_blend::WELD_FIT_TOLERANCE,
+        motions: Vec::new(),
+    })
+    .blend()
+    .unwrap()
+}
+
+/// [`web_on`] the wall `z = a x^2 + b y^2 + c x^2 y`, exact as a patch over x from -40 to 40
+/// and y from 10 before `y0` to 10 past `y1`, along the joint `(0, y, b y^2)`, y from `y0` to
+/// `y1`.
+fn web_on_a_bent_wall(k: &Kernel, [a, b, c]: [f64; 3], [y0, y1]: [f64; 2]) -> FootBlend {
+    // the control values of x and x^2, of y and y^2
+    let xs = [(-40.0, 1600.0), (0.0, -1600.0), (40.0, 1600.0)];
+    let (v0, v1) = (y0 - 10.0, y1 + 10.0);
+    let ys = [(v0, v0 * v0), (0.5 * (v0 + v1), v0 * v1), (v1, v1 * v1)];
+    let net: Vec<Point3> = xs
+        .iter()
+        .flat_map(|&(x, xx)| ys.map(|(y, yy)| Point3::new(x, y, a * xx + b * yy + c * xx * y)))
+        .collect();
+    let cross = 2.0 * y0 * y1;
+    let joint = [
+        (y0, y0 * y0),
+        ((2.0 * y0 + y1) / 3.0, (y0 * y0 + cross) / 3.0),
+        ((y0 + 2.0 * y1) / 3.0, (cross + y1 * y1) / 3.0),
+        (y1, y1 * y1),
+    ]
+    .map(|(y, yy)| Point3::new(0.0, y, b * yy));
+    let at = solidcore::math::Point2::new(0.5, 0.5);
+    web_on(k, patch(&net, [2, 2]), at, &joint)
+}
+
+/// Convex and concave beads on walls that bend both ways, legs 6, 0.6 high and 0.6 deep. A web
+/// stands on a saddle (`z = (x^2 - y^2) / 160`: it curves towards the bead across the joint
+/// and away along it), inside a dished head and on the outside of one (`z = +-(x^2 + y^2) /
+/// 160`), and on the loft from `z = x^2 / 80` to `z = -x^2 / 80` over 60, whose section turns
+/// from hollow to humped. They were refused as not proved.
+///
+/// The numbers are worked out apart from the kernel, section by section in the planes square
+/// to the joint: the toe solved at 6 from the root, the area between the wall, the web and the
+/// arc, and the volume `integral of (A - kappa M) ds` along the joint (`kappa` its curvature,
+/// `M` the section's first moment about the root towards its centre), by Simpson's rule, the
+/// same in 100 and 200 steps to 0.003. The largest sagittas are the ones at which the arc
+/// would run along the line from the toe to some point of the wall's section (concave) or
+/// lean square to the wall (convex) on some section. The bound proved is below them, and
+/// within a tenth. Every point of the built arc stands over the wall and off the web.
+///
+/// The bound is proved too over two pieces 0.002 to 0.003 long about the middle station, as a
+/// joint traced between two faces can have: far shorter than the smallest cell the rest of the
+/// wall is searched in (0.0195: a 4096th of the wall's 80).
+#[test]
+fn arcs_build_on_walls_that_bend_both_ways() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let r = 1.0 / 160.0;
+    let walls = [
+        (
+            "a saddle",
+            [r, -r, 0.0],
+            [-20.0, 20.0],
+            [894.740, 614.231],
+            [1.5889, 1.7696],
+            342.0,
+        ),
+        (
+            "inside a dished head",
+            [r, r, 0.0],
+            [-20.0, 20.0],
+            [847.398, 587.281],
+            [1.5889, 1.7696],
+            342.0,
+        ),
+        (
+            "on a dished head",
+            [-r, -r, 0.0],
+            [-20.0, 20.0],
+            [880.348, 590.083],
+            [1.8352, 1.6496],
+            354.0,
+        ),
+        (
+            "a loft",
+            [2.0 * r, 0.0, -1.0 / 2400.0],
+            [0.0, 60.0],
+            [1283.405, 874.581],
+            [1.4305, 1.5415],
+            516.0,
+        ),
+    ];
+    let legs = [6.0; 2];
+    for (what, wall, ends, volumes, limits, area) in walls {
+        let mut k = kernel();
+        let blend = web_on_a_bent_wall(&k, wall, ends);
+        let [a, b, c] = wall;
+        for ((h, want), limit) in [0.6, -0.6].into_iter().zip(volumes).zip(limits) {
+            let (lower, _) = blend
+                .bound_over(&k, legs, h, [0.0, 1.0])
+                .unwrap_or_else(|e| panic!("{what} {h}: {e}"))
+                .unwrap_or_else(|why| panic!("{what} {h}: {why}"));
+            assert!(
+                lower <= limit && lower >= 0.9 * limit,
+                "{what} {h}: {lower} against {limit}"
+            );
+            let (short, _) = blend
+                .bound_over(&k, legs, h, [0.5 - 5e-5, 0.5 + 5e-5])
+                .unwrap_or_else(|e| panic!("{what} {h}, short pieces: {e}"))
+                .unwrap_or_else(|why| panic!("{what} {h}, short pieces: {why}"));
+            assert!(short >= 0.9 * limit, "{what} {h}, short pieces: {short}");
+            let net = blend.section_face(&k, legs, h, WELD_FIT_TOLERANCE).unwrap();
+            for (i, j) in (0..=20).flat_map(|i| (1..20).map(move |j| (i, j))) {
+                let at = solidcore::math::Point2::new(f64::from(i) / 20.0, f64::from(j) / 20.0);
+                let p = net.evaluate_point(&k, at).unwrap();
+                let over = p.z - (a * p.x * p.x + b * p.y * p.y + c * p.x * p.x * p.y);
+                assert!(over > 0.0 && p.x > 0.0, "{what} {h} at {at:?}: {p:?}");
+            }
+            let mut body = blend
+                .body(&mut k, legs, h, WELD_FIT_TOLERANCE)
+                .unwrap_or_else(|e| panic!("{what} {h}: {e}"));
+            assert_sound(&mut k, &mut body, &format!("{what} {h}"));
+            let got = volume_to(&k, &mut body, 1e-6);
+            assert!(
+                (got - want).abs() <= WELD_FIT_TOLERANCE * area + 0.01,
+                "{what} {h}: {got} against {want}"
+            );
+        }
+        // past the bound the sagitta that fits is named, as on any other face
+        let err = blend
+            .body(&mut k, legs, -2.5, WELD_FIT_TOLERANCE)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{what}: {err:?}");
+        let fit = err.fit().unwrap().size;
+        assert!(fit <= limits[1] && fit >= 0.9 * limits[1], "{what}: {fit}");
+    }
+}
+
+/// A face in two halves on those walls, legs 6, each half 0.6 high or deep over its own half of the
+/// chord. First a flat square corner written as B-splines, 10 long: the triangle's 18 mm2 and a
+/// segment of 1.72391 mm2 for each half of 0.6, 0.85191 for each of 0.3. Then the saddle and the
+/// inside of the dished head of `arcs_build_on_walls_that_bend_both_ways`, the volumes worked out
+/// the same way, apart from the kernel. Every point of the face stands over the wall and off the
+/// web.
+///
+/// On the saddle a concave first half may be 0.8848 deep before it runs along a line from the toe
+/// to the wall (half of the whole arc's 1.7696), and 1.0 stands 0.004 in the wall: refused, with a
+/// size within a tenth below that, which builds.
+#[test]
+fn half_faces_build_on_walls_that_bend_both_ways() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let r = 1.0 / 160.0;
+    let legs = [6.0; 2];
+    let (flat, saddle, head) = ([0.0; 3], [r, -r, 0.0], [r, r, 0.0]);
+    for (what, wall, ends, halves, want) in [
+        ("flat", flat, [0.0, 10.0], [0.6, 0.6], 214.478),
+        ("flat", flat, [0.0, 10.0], [-0.3, -0.3], 162.962),
+        ("flat", flat, [0.0, 10.0], [0.3, -0.3], 180.0),
+        ("saddle", saddle, [-20.0, 20.0], [0.6, 0.6], 896.461),
+        ("saddle", saddle, [-20.0, 20.0], [-0.6, -0.6], 612.520),
+        ("saddle", saddle, [-20.0, 20.0], [0.6, -0.6], 752.095),
+        ("head", head, [-20.0, 20.0], [0.6, 0.6], 848.985),
+        ("head", head, [-20.0, 20.0], [-0.6, -0.6], 585.685),
+        ("head", head, [-20.0, 20.0], [0.6, -0.6], 719.731),
+    ] {
+        let mut k = kernel();
+        let blend = web_on_a_bent_wall(&k, wall, ends);
+        let [a, b, _] = wall;
+        // the face is less than 9 wide
+        let area = 9.0 * (ends[1] - ends[0]);
+        let face = BeadFace::Halves(halves);
+        let net = blend
+            .section_face(&k, legs, face, WELD_FIT_TOLERANCE)
+            .unwrap_or_else(|e| panic!("{what} {halves:?}: {e}"));
+        for (i, j) in (0..=20).flat_map(|i| (1..20).map(move |j| (i, j))) {
+            let at = solidcore::math::Point2::new(f64::from(i) / 20.0, f64::from(j) / 20.0);
+            let p = net.evaluate_point(&k, at).unwrap();
+            let over = p.z - (a * p.x * p.x + b * p.y * p.y);
+            assert!(
+                over > 0.0 && p.x > 0.0,
+                "{what} {halves:?} at {at:?}: {p:?}"
+            );
+        }
+        let mut body = blend.body(&mut k, legs, face, WELD_FIT_TOLERANCE).unwrap();
+        assert_sound(&mut k, &mut body, &format!("{what} {halves:?}"));
+        let got = volume_to(&k, &mut body, 1e-6);
+        assert!(
+            (got - want).abs() <= WELD_FIT_TOLERANCE * area + 0.01,
+            "{what} {halves:?}: {got} against {want}"
+        );
+    }
+
+    let mut k = kernel();
+    let blend = web_on_a_bent_wall(&k, saddle, [-20.0, 20.0]);
+    let deep = BeadFace::Halves([-1.0, 0.0]);
+    let err = blend
+        .body(&mut k, legs, deep, WELD_FIT_TOLERANCE)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err:?}");
+    let fit = err.fit().unwrap();
+    assert_eq!(fit.measure, FitMeasure::SagittaFirstHalf, "{err}");
+    assert!((0.9 * 0.8848..=0.8848).contains(&fit.size), "{err}");
+    let fits = BeadFace::Halves([-fit.size, 0.0]);
+    assert!(blend.body(&mut k, legs, fits, WELD_FIT_TOLERANCE).is_ok());
+}
+
+/// The same on a part: a rod of radius 10 standing in a dished head and on one (`z = +-rho^2 /
+/// 200` turned round the axis), united, legs 5, 0.5 high and 0.5 deep. The joint is a circle
+/// and every section the same, so the volume is Pappus': 2 pi times the section's first moment
+/// about the axis, the toe solved at 5 from the root.
+#[test]
+fn arcs_build_round_a_rod_on_a_dished_head() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use solidcore::primitive::api_curves::create_curve;
+    use solidcore::sweep::api_brep::create_rotational_sweep;
+    let cases = [
+        (
+            "in the head",
+            1.0,
+            -10.0,
+            [(0.5, 1091.871, 537.0), (-0.5, 744.273, 518.0)],
+        ),
+        (
+            "on the head",
+            -1.0,
+            -30.0,
+            [(0.5, 1099.270, 607.0), (-0.5, 705.986, 583.0)],
+        ),
+    ];
+    for (what, s, low, beads) in cases {
+        let mut k = kernel();
+        let p = |x: f64, z: f64| Point3::new(x, 0.0, z);
+        let line = |a, b| Curve::from(create_line_segment(a, b).unwrap());
+        // z = s rho^2 / 200 out to 60 as a cubic, and the block below it
+        let top = [
+            p(0.0, 0.0),
+            p(20.0, 0.0),
+            p(40.0, 6.0 * s),
+            p(60.0, 18.0 * s),
+        ];
+        let sides = [
+            Curve::from(create_curve(&top).unwrap()),
+            line(p(60.0, 18.0 * s), p(60.0, low)),
+            line(p(60.0, low), p(0.0, low)),
+            line(p(0.0, low), p(0.0, 0.0)),
+        ];
+        let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let head =
+            create_rotational_sweep(&mut k, &refs, Point3::ZERO, axis, 360.0, false).unwrap();
+        let rod = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 10.0, 45.0).unwrap();
+        let mut part = boolean_union(&mut k, head, rod).unwrap();
+        let joint = pick(&k, &part, [0.0, 10.0, 0.5 * s]);
+        let size = ChamferSize::Distances([5.0; 2]);
+        for (h, want, area) in beads {
+            let mut body =
+                weld_bead_body(&mut k, &mut part, &[joint], &[size], h, &[], &[], SQUARE)
+                    .unwrap_or_else(|e| panic!("{what} {h}: {e}"));
+            assert_sound(&mut k, &mut body, &format!("{what} {h}"));
+            let got = volume_to(&k, &mut body, 1e-6);
+            assert!(
+                (got - want).abs() <= WELD_FIT_TOLERANCE * area + 0.01,
+                "{what} {h}: {got} against {want}"
+            );
+        }
+    }
+}
+
+/// A wall that folds back over the bead is still refused: the web stands on the lower leaf of
+/// the fold `x = -10 + 150 u - 150 u^2`, `z = h (3 u^2 - 2 u^3)`, at x = 0, where the upper leaf
+/// stands `h` less twice 0.0147 `h` over the root. For `h` = 4 that is 3.88, nearer than the
+/// legs of 4, so it could cut the bead though the section round the toe is nearly straight:
+/// convex and concave are refused as not built yet, however low the arc. For `h` = 12 it is
+/// 11.65 and out of reach, and both are proved, to a little under the flat corner's 1.17.
+#[test]
+fn an_arc_under_a_wall_that_folds_back_over_it_is_refused() {
+    let u = 0.5 * (1.0 - (11.0_f64 / 15.0).sqrt());
+    for (h, clear) in [(4.0, false), (12.0, true)] {
+        let k = kernel();
+        let net: Vec<Point3> = [(-10.0, 0.0), (40.0, 0.0), (40.0, h), (-10.0, h)]
+            .iter()
+            .flat_map(|&(x, z)| [-5.0, 15.0].map(|y| Point3::new(x, y, z)))
+            .collect();
+        let z = h * (3.0 * u * u - 2.0 * u * u * u);
+        let joint = [0.0, 10.0 / 3.0, 20.0 / 3.0, 10.0].map(|y| Point3::new(0.0, y, z));
+        let at = solidcore::math::Point2::new(u, 0.5);
+        let blend = web_on(&k, patch(&net, [3, 1]), at, &joint);
+        for (sagitta, gap) in [
+            (-1e-3, WeldGap::ConcaveNotProved),
+            (1e-3, WeldGap::ConvexNotProved),
+        ] {
+            let got = blend.bound_over(&k, [4.0; 2], sagitta, [0.0, 1.0]);
+            if clear {
+                let (lower, _) = got.unwrap().unwrap();
+                assert!(lower > 1.0 && lower < 1.18, "{sagitta}: {lower}");
+            } else {
+                assert_not_built(&got.unwrap_err(), gap);
+            }
+        }
+    }
+}
+
+/// A wall that humps up beyond the toe and stands over the bead's chord: a concave arc there is
+/// refused. The web stands 20 degrees off the wall's line, legs 2.5 on the wall and 12 on the
+/// web, the joint 5 long. The wall is a cubic B-spline over s from -2 to 13 along that line, flat
+/// to s = 1, its control heights `hump` at s = 3 to 11. Worked out apart: the toe's angle is 167.5
+/// degrees; beyond the toe the wall stands up to 0.234 over the chord and 0.249 short of the web,
+/// and its section turns towards the bead by up to 41 degrees there, past a half turn together.
+/// The other toe's angle, 4.47, alone would let 0.188 through, and round the toe the wall stays 64.9
+/// at most off its tangent, so only that half turn refuses 0.1. With no hump the same net is flat
+/// and 0.1 builds (the most there is `4.844 tan 2.53` = 0.214): the triangle `15 sin 20` = 5.1303
+/// less the arc's segment on the chord 9.6886, 0.6460, is 4.4843, over 5 long 22.4217.
+#[test]
+fn an_arc_under_a_wall_that_humps_over_its_chord_is_refused() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use solidcore::nurbs::b_spline_curve::KnotType;
+    use solidcore::nurbs::b_spline_surface::{
+        BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+    };
+    let hump = [0.2, 0.7, 1.4, 2.0, 2.2, 1.8, 1.2, 0.6, 0.2];
+    let lean = 20.0_f64.to_radians();
+    let (sin, cos) = (det::sin(lean), det::cos(lean));
+    // the control points' places along the wall: x is then linear in the parameter
+    let mut places = vec![-2.0, -5.0 / 3.0];
+    places.extend((-1..=12).map(f64::from));
+    places.extend([38.0 / 3.0, 13.0]);
+    let knots: Vec<f64> = (-2..=13).map(f64::from).collect();
+    let mut repeats = vec![1; knots.len()];
+    repeats[0] = 4;
+    repeats[knots.len() - 1] = 4;
+    for high in [1.0, 0.0] {
+        let mut k = kernel();
+        // (the first height, at s = 3, is the seventh control point's)
+        let net: Vec<Point3> = places
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &s)| {
+                let up = i.checked_sub(6).and_then(|j| hump.get(j)).unwrap_or(&0.0) * high;
+                [-5.0, 10.0].map(|y| Point3::new(s * sin - up * cos, y, s * cos + up * sin))
+            })
+            .collect();
+        let wall = solidcore::surface::surface::Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 3,
+                v_degree: 1,
+                control_points: &net,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &repeats,
+                v_multiplicities: &[2, 2],
+                u_knots: &knots,
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let joint = [0.0, 5.0 / 3.0, 10.0 / 3.0, 5.0].map(|y| Point3::new(0.0, y, 0.0));
+        let blend = web_on(&k, wall, solidcore::math::Point2::new(0.0, 0.5), &joint);
+        let made = blend.body(&mut k, [2.5, 12.0], -0.1, WELD_FIT_TOLERANCE);
+        if high > 0.0 {
+            let err = made.expect_err("the bead under the hump was built");
+            assert_not_built(&err, WeldGap::ConcaveNotProved);
+        } else {
+            let mut body = made.unwrap_or_else(|e| panic!("beside the flat wall: {e}"));
+            assert_sound(&mut k, &mut body, "beside the flat wall");
+            let got = volume_to(&k, &mut body, 1e-6);
+            // the arc's face, 9.7 by 5, within the fit tolerance
+            assert!(
+                (got - 22.4217).abs() <= WELD_FIT_TOLERANCE * 48.5 + 0.01,
+                "{got}"
+            );
+        }
     }
 }
 
@@ -6830,7 +7334,8 @@ mod corners {
     /// each joint is the planar bead's straight edge between two planes, whose convex arc is
     /// not gated: a convex arc of 2.5 is built as between square walls, sound. With the wall
     /// along x written as a flat B-spline surface its joint is not that edge, and the arc is
-    /// gated ([`WeldGap::ConvexNotProved`]) as on any support where its bound is not proved.
+    /// held to the overhang bound, at two 45-degree toes `(5 sqrt 2 / 2) tan 22.5` = 1.4645:
+    /// 2.5 is refused with that size, less the ten-thousandth the proof stops within.
     #[test]
     fn a_wall_leaning_within_the_fit_tolerance_builds_flat_round_an_outside_corner() {
         let sizes = [ChamferSize::Distances([L; 2]); 2];
@@ -6859,7 +7364,9 @@ mod corners {
             .err()
             .unwrap_or_else(|| panic!("the convex beads beside the B-spline wall were built"));
         assert!(smb(&k, &part) == before, "the part changed");
-        assert_not_built(&err, WeldGap::ConvexNotProved);
+        assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err:?}");
+        let fit = err.fit().unwrap().size;
+        assert!(fit < 1.46447 && fit > 1.46447 * (1.0 - 3e-4), "{fit}");
     }
 
     /// [`outside_leaning`] with the upright wall's outer face (the plane `y = 0`, whatever

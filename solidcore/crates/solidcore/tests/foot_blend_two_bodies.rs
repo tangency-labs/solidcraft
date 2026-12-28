@@ -224,6 +224,29 @@ fn a_plate_lapped_on_a_plate_gets_its_bead_in_the_corner() {
     assert!((v - 1800.0).abs() <= ACCURACY * 1800.0, "{v}");
 }
 
+/// A wide ring's feet are proved over pieces as long as its curve allows, not a quarter of the leg: a
+/// rod of radius 100 on a plate, legs 4, a quarter of the turn. A piece may be
+/// sqrt(0.75 x 4 x 100) / 8 = 2.165 long: 157.1 / 2.165 = 72.6, so at most 2 (72.6 + 4) = 153 pieces
+/// on the two sides, one more for each stretch between stations, where a quarter of the leg, 1, takes
+/// 300 and more. Each has its chain, and none is halved.
+#[test]
+fn a_wide_ring_s_feet_are_proved_over_longer_pieces() {
+    let mut k = kernel();
+    let plate = block(&mut k, [0.0; 3], [300.0, 300.0, 10.0]);
+    let centre = Point3::new(150.0, 150.0, 10.0);
+    let rod = create_cylinder(&mut k, centre, 100.0, 50.0).unwrap();
+    let side = face_at(&k, &rod, [250.0, 150.0, 10.0], [250.0, 150.0, 60.0]);
+    let top = face_at(&k, &plate, [150.0, 0.0, 10.0], [0.0, 150.0, 10.0]);
+    let joint = Curve::from(create_circle(centre, 100.0).unwrap());
+    let blend = FootBlend::of_faces(&k, &rod, side, &plate, top, &joint).unwrap();
+    let turn = blend.interval();
+    let quarter = [turn.min(), turn.evaluate(0.25)];
+    let proof = blend.prove_feet(&k, [4.0; 2], quarter).unwrap();
+    assert!((100..=153).contains(&proof.pieces), "{proof:?}");
+    assert_eq!(proof.chains, proof.pieces, "{proof:?}");
+    assert_eq!(proof.halvings, 0, "{proof:?}");
+}
+
 /// The rod's foot is a closed joint: the bead runs round it in one piece of the foot blend
 /// (built in four segments), its volume the triangle's 18 mm² swept round radius 17 (Pappus).
 #[test]
@@ -265,6 +288,86 @@ fn a_rod_standing_on_a_plate_gets_its_bead_round_its_foot() {
         (v - pappus).abs() <= bound,
         "{v} against {pappus}, {bound} (deviation {deviation})"
     );
+}
+
+/// A web 3 thick and 30 high on a plate, both moved by `(ox, oy)`: its sides are one cubic each,
+/// an S from (-30, 0) to (30, 0) with the control points (-10, 12) and (10, -12). The web, its
+/// face at the S through the origin, the plate, its top, and the web's foot on that face.
+fn s_web(k: &mut Kernel, [ox, oy]: [f64; 2]) -> (Brep, FaceId, Brep, FaceId, Curve) {
+    use solidcore::math::Vec3;
+    use solidcore::primitive::api_curves::create_curve;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    let s = |dy: f64, back: bool| {
+        let mut points = [(-30.0, 0.0), (-10.0, 12.0), (10.0, -12.0), (30.0, 0.0)]
+            .map(|(x, y): (f64, f64)| Point3::new(ox + x, oy + y + dy, 0.0));
+        if back {
+            points.reverse();
+        }
+        Curve::from(create_curve(&points).unwrap())
+    };
+    let sides = [
+        s(0.0, false),
+        line([ox + 30.0, oy, 0.0], [ox + 30.0, oy + 3.0, 0.0]),
+        s(3.0, true),
+        line([ox - 30.0, oy + 3.0, 0.0], [ox - 30.0, oy, 0.0]),
+    ];
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    let web = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 30.0, true).unwrap();
+    let plate = block(k, [ox - 50.0, oy - 30.0, -8.0], [100.0, 60.0, 8.0]);
+    let side = face_at(k, &web, [ox, oy, 0.0], [ox - 30.0, oy, 15.0]);
+    let top = face_at(k, &plate, [ox, oy - 30.0, 0.0], [ox - 50.0, oy, 0.0]);
+    let foot = edge_at(k, &web, [ox, oy, 0.0]);
+    let joint = edge::curve(&web, foot).unwrap().unwrap().clone();
+    (web, side, plate, top, joint)
+}
+
+/// The feet of a bead along an S-shaped web (throat 3: legs 3 sqrt 2) are proved, at the origin
+/// and away from it, one chain a piece. The web's foot stands straight above the root, so its
+/// place along the curve is known at once and only its height is not: widening both alike never
+/// closed the proof's box, and the bead was refused as not certified.
+#[test]
+fn the_feet_along_an_s_shaped_web_are_proved() {
+    let legs = [3.0 * 2.0_f64.sqrt(); 2];
+    for at in [[0.0, 0.0], [650.0, -550.0]] {
+        let mut k = kernel();
+        let (web, side, plate, top, joint) = s_web(&mut k, at);
+        let blend = FootBlend::of_faces(&k, &web, side, &plate, top, &joint).unwrap();
+        let over = blend.interval();
+        let proof = blend
+            .prove_feet(&k, legs, [over.min(), over.max()])
+            .unwrap_or_else(|e| panic!("at {at:?}: {e}"));
+        assert!(
+            proof.pieces > 0 && proof.chains == proof.pieces,
+            "at {at:?}: {proof:?}"
+        );
+    }
+}
+
+/// The bead along the S-shaped web, legs 3 sqrt 2. By hand: the section is a triangle of 9 mm2
+/// in the plane square to the S. Swept along a plane curve it fills `9 L` less its first moment
+/// times the curve's whole turning, which is 0 here: the S leaves and arrives along (20, 12).
+/// With `x' = 60` and `y' = 216 s^2 - 18` for `s` from -1/2 to 1/2, `L` is the integral of
+/// `sqrt(60^2 + y'^2)`, 62.08467, so the volume is 558.762. The section face, 6 wide, has the
+/// area `6 L` in the same way, and is fitted within the fit tolerance.
+#[test]
+fn a_bead_along_an_s_shaped_web_has_the_swept_triangle_s_volume() {
+    let length = 62.084_665;
+    let legs = [3.0 * 2.0_f64.sqrt(); 2];
+    let want = 9.0 * length;
+    let slack = WELD_FIT_TOLERANCE * 6.0 * length + 1e-6 * want;
+    for at in [[0.0, 0.0], [650.0, -550.0]] {
+        let mut k = kernel();
+        let (web, side, plate, top, joint) = s_web(&mut k, at);
+        let blend = FootBlend::of_faces(&k, &web, side, &plate, top, &joint).unwrap();
+        blend
+            .toes_on_bodies(&k, [&web, &plate], legs, &[])
+            .unwrap_or_else(|e| panic!("the toes at {at:?}: {e}"));
+        let mut body = blend
+            .body(&mut k, legs, 0.0, WELD_FIT_TOLERANCE)
+            .unwrap_or_else(|e| panic!("the bead at {at:?}: {e}"));
+        let v = volume(&k, &mut body, 1e-6);
+        assert!((v - want).abs() <= slack, "at {at:?}: {v} not {want}");
+    }
 }
 
 /// A notch cut into the base from its edge to behind the web (x from -1 to 30, y from 40 to 60):

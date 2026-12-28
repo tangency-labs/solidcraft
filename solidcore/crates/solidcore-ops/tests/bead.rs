@@ -458,6 +458,206 @@ fn beads_round_an_outside_corner_wrap_by_default_and_mitre_when_asked() {
     assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
 }
 
+/// A bar 20 square and 20 high on a plate, two parts, its upright edge at `x = y = 40` rounded to
+/// `r` (0: sharp); the joints along its sides at `y = 40` and `x = 40`, from that corner on, at
+/// `beads`' sizes (the first leg on the plate) and faces, and the face of the round.
+#[allow(clippy::type_complexity)]
+fn round_a_bar(
+    r: f64,
+    beads: [(Size, BeadFace); 2],
+) -> (
+    [(Body, solidcore_ops::Order); 2],
+    [(Placed, BeadFace); 2],
+    Option<[usize; 2]>,
+) {
+    let bar = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
+    if r > 0.0 {
+        let e = edge_at(&bar, [40.0, 40.0, 20.0]);
+        solidcore_ops::blend(
+            &bar,
+            solidcore_ops::Blend::Round,
+            &[e],
+            &[r],
+            &[],
+            solidcore_ops::Corners::Filled,
+        )
+        .unwrap();
+    }
+    let plate = make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap();
+    let (top, plate_order) = record_face_at(&plate, [10.0, 10.0, 10.0]);
+    let (wall_a, bar_order) = record_face_at(&bar, [55.0, 40.0, 20.0]);
+    let (wall_b, _) = record_face_at(&bar, [40.0, 55.0, 20.0]);
+    let round = (r > 0.0).then(|| {
+        let d = 40.0 + r - r * std::f64::consts::FRAC_1_SQRT_2;
+        [0, record_face_at(&bar, [d, d, 20.0]).0]
+    });
+    let from = 40.0 + r;
+    let [(size_a, face_a), (size_b, face_b)] = beads;
+    let joint = |wall, line, size| {
+        Placed::Between(Between {
+            parts: [1, 0],
+            faces: [top, wall],
+            line,
+            size,
+        })
+    };
+    let a = joint(wall_a, [[from, 40.0, 10.0], [60.0, 40.0, 10.0]], size_a);
+    let b = joint(wall_b, [[40.0, from, 10.0], [40.0, 60.0, 10.0]], size_b);
+    (
+        [(bar, bar_order), (plate, plate_order)],
+        [(a, face_a), (b, face_b)],
+        round,
+    )
+}
+
+/// The piece round the corner between two separate beads of different size, at a sharp edge and
+/// round one of radius 4 (his answer of 24 Dec on w591): throats 5 and 3 flat, unequal legs that
+/// cross over (8 on the plate and 4 up, 3 and 5), a convex face beside a concave one and beside a
+/// flat one, and equal legs 6 round the radius, the section's revolve (Pappus: `pi / 2 * 18 * (4 +
+/// 2)`). The other volumes are the written-out faces' (`z` over the plate, and apart from it the
+/// divergence theorem; both agree to 1e-9), integrated outside this code. One of another order is
+/// the same body. It is one sound body with its two beads: their volumes add up, nothing shared.
+#[test]
+fn a_corner_piece_grows_from_one_bead_s_size_to_the_other_s() {
+    use solidcore_ops::bead::corner_between;
+    let flat = BeadFace::Arc(0.0);
+    let throats = [(Size::Throat(5.0), flat), (Size::Throat(3.0), flat)];
+    let crossing = [
+        (Size::Legs([8.0, 4.0]), flat),
+        (Size::Legs([3.0, 5.0]), flat),
+    ];
+    let bent = [
+        (Size::Legs([7.0; 2]), BeadFace::Arc(0.7)),
+        (Size::Legs([4.0; 2]), BeadFace::Arc(-0.3)),
+    ];
+    let to_flat = [bent[0], (Size::Legs([4.0; 2]), flat)];
+    let same = [(Size::Legs([LEG; 2]), flat); 2];
+    let revolve = std::f64::consts::FRAC_PI_2 * 18.0 * 6.0;
+    for (name, r, sizes, want) in [
+        ("throats 5 and 3", 0.0, throats, 47.657_741_008),
+        ("throats 5 and 3, round", 4.0, throats, 150.471_891_230),
+        ("crossing legs", 0.0, crossing, 32.971_511_988),
+        ("crossing legs, round", 4.0, crossing, 109.298_939_348),
+        ("convex to concave", 0.0, bent, 48.449_372_312),
+        ("convex to concave, round", 4.0, bent, 154.232_760_035),
+        ("convex to flat, round", 4.0, to_flat, 162.293_507_634),
+        ("the same, round", 4.0, same, revolve),
+    ] {
+        let near = |got: f64, want: f64| (got - want).abs() <= 1e-7 * want;
+        let (parts, beads, round) = round_a_bar(r, sizes);
+        let parts = [(&parts[0].0, &parts[0].1), (&parts[1].0, &parts[1].1)];
+        let before = [
+            parts[0].0.to_smb(false).unwrap(),
+            parts[1].0.to_smb(false).unwrap(),
+        ];
+        let piece =
+            corner_between(&parts, beads, round).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        piece
+            .check_solid()
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let v = piece.volume(1e-10).unwrap();
+        assert!(near(v, want), "{name}: {v} {want}");
+        let turned = corner_between(&parts, [beads[1], beads[0]], round).unwrap();
+        let back = turned.volume(1e-10).unwrap();
+        assert!(near(back, want), "{name}, the other way: {back} {want}");
+        let after = [
+            parts[0].0.to_smb(false).unwrap(),
+            parts[1].0.to_smb(false).unwrap(),
+        ];
+        assert_eq!(after, before, "{name}: a part changed");
+
+        let mut all = vec![piece];
+        let mut sum = want;
+        for (joint, face) in beads {
+            let bead = weld_among(&parts, &[joint], face, &[], [End::Square; 2]).unwrap();
+            sum += bead.volume(1e-10).unwrap();
+            all.push(bead);
+        }
+        let all = union_all(all).unwrap_or_else(|e| panic!("{name}, united: {e:?}"));
+        all.check_solid()
+            .unwrap_or_else(|e| panic!("{name}, united: {e:?}"));
+        assert_eq!(all.solid_count().unwrap(), 1, "{name}: not joined");
+        let v = all.volume(1e-10).unwrap();
+        assert!((v - sum).abs() <= 1e-6 * sum, "{name}, united: {v} {sum}");
+    }
+}
+
+/// Where the corner piece runs: throats 5 and 3 flat, the throat at 45 degrees round the corner is
+/// 3.86 at the sharp edge and 3.92 round the radius of 4 (from the written-out face), so 3.7 is
+/// inside and 4.1 outside; and at a sharp edge it is the corner one weld of both sizes builds.
+#[test]
+fn a_corner_piece_s_throat_lies_between_the_two_beads_throats() {
+    use solidcore_ops::bead::corner_between;
+    let flat = BeadFace::Arc(0.0);
+    let sizes = [(Size::Throat(5.0), flat), (Size::Throat(3.0), flat)];
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    for r in [0.0, 4.0] {
+        let (parts, beads, round) = round_a_bar(r, sizes);
+        let parts = [(&parts[0].0, &parts[0].1), (&parts[1].0, &parts[1].1)];
+        let piece = corner_between(&parts, beads, round).unwrap();
+        // `a` along the bisector of the section at 45 degrees, from the edge's foot
+        let at = |a: f64| {
+            let d = 40.0 + r - (r + a * c) * c;
+            [d, d, 10.0 + a * c]
+        };
+        let got: Vec<PointClass> = piece
+            .classify_points(&[at(3.7), at(4.1)])
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(got, [PointClass::Inside, PointClass::Outside], "r {r}");
+        if r == 0.0 {
+            let joints = beads.map(|(joint, _)| joint);
+            let whole = weld_among(&parts, &joints, flat, &[], [End::Square; 2]).unwrap();
+            // the beads: `a^2` a mm (legs `a sqrt 2` at 90 degrees) along 20 each
+            let want = 20.0 * (25.0 + 9.0) + piece.volume(1e-10).unwrap();
+            let v = whole.volume(1e-10).unwrap();
+            assert!((v - want).abs() <= 1e-7 * want, "{v} {want}");
+        }
+    }
+}
+
+/// What the corner piece refuses, each with an error to tell by: beads with no common corner (the
+/// rounded bar's round not named), a `round` that is no cylinder, a face index past the record, a
+/// concave face deep enough to cut into the plate (3 over a chord of `5 sqrt 2 * sqrt 2 = 10`; the
+/// bound at toes of 45 degrees is `5 tan(22.5) = 2.07`), and two halves beside an arc. Two halves
+/// beside a flat face build.
+#[test]
+fn a_corner_piece_not_built_is_refused_by_its_reason() {
+    use solidcore_ops::bead::corner_between;
+    let flat = BeadFace::Arc(0.0);
+    let legs = Size::Legs([5.0 * std::f64::consts::SQRT_2; 2]);
+    let build = |r: f64, faces: [BeadFace; 2], named: Option<Option<[usize; 2]>>| {
+        let (parts, beads, round) = round_a_bar(r, faces.map(|face| (legs, face)));
+        let parts = [(&parts[0].0, &parts[0].1), (&parts[1].0, &parts[1].1)];
+        corner_between(&parts, beads, named.unwrap_or(round))
+    };
+    let halves = BeadFace::Halves([0.4, -0.2]);
+    for (name, got) in [
+        ("the round not named", build(4.0, [flat; 2], Some(None))),
+        ("a flat round", build(0.0, [flat; 2], Some(Some([1, 0])))),
+    ] {
+        assert!(matches!(got, Err(Error::Refused { .. })), "{name}: {got:?}");
+    }
+    let past = build(4.0, [flat; 2], Some(Some([0, 99])));
+    assert!(matches!(past, Err(Error::Argument)), "{past:?}");
+    for (name, faces) in [
+        ("too deep", [BeadFace::Arc(-3.0), flat]),
+        ("two halves beside an arc", [halves, BeadFace::Arc(0.5)]),
+    ] {
+        for r in [0.0, 4.0] {
+            let got = build(r, faces, None);
+            assert!(
+                matches!(got, Err(Error::BlendFailed { .. })),
+                "{name}, r {r}: {got:?}"
+            );
+        }
+    }
+    let piece = build(4.0, [halves, flat], None).unwrap();
+    piece.check_solid().unwrap();
+}
+
 /// All round a block's foot on a plate with one corner picked to mitre (pg2 W2): that corner
 /// mitred (`L^3 / 3`), the other three wrapped (the section turned a quarter, Pappus), and the
 /// four corners read back, each one where a mitre builds.

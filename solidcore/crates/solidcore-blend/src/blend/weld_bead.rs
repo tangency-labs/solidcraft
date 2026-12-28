@@ -922,8 +922,8 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// other end; [`WeldGap::HalvesDifferAtCorner`] at the corner for an outside pair to mitre of
 /// two halves with different halves on the floor (their faces named in other orders); the same
 /// naming the edge for a concave bead on a
-/// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: any face but a
-/// plane and the outside of a cylinder, a cone or a sphere) and a convex bead on such a face
+/// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: one that curves
+/// towards the bead too tightly for its leg, or folds back over it) and a convex bead on such a face
 /// of a joint that is not straight between two planes ([`WeldGap::ConvexNotProved`]), or
 /// where another face of the part stands over the bead beyond a toe
 /// ([`WeldGap::FaceBeyondToe`]); the foot blend's refusals, typed and with the size that
@@ -3680,6 +3680,39 @@ struct CornerEnd {
 }
 
 impl CornerEnd {
+    /// The end of the bead of legs `legs` along `joint`: at the joint's start, or its end.
+    ///
+    /// # Errors
+    ///
+    /// Those of the joint's foot blend and of its station there.
+    fn at(
+        k: &Kernel,
+        parts: &[&mut Brep],
+        joint: &BeadJoint,
+        legs: [f64; 2],
+        at_start: bool,
+    ) -> Result<Self> {
+        let blend = joint.blend(k, parts)?;
+        let t = if at_start {
+            blend.interval().min()
+        } else {
+            blend.interval().max()
+        };
+        let station = blend.station(k, t, legs, None)?;
+        let away = if at_start {
+            station.tangent
+        } else {
+            -station.tangent
+        };
+        Ok(Self {
+            blend,
+            bodies: joint.bodies(),
+            t,
+            station,
+            away,
+        })
+    }
+
     /// Its supports' faces, each with the part it is on.
     fn faces(&self) -> Vec<(usize, FaceId)> {
         self.blend
@@ -4142,7 +4175,7 @@ fn corner_beads(
                     "a weld bead's size is its two legs",
                 ));
             };
-            let blend = joint.blend(k, parts)?;
+            let end = CornerEnd::at(k, parts, joint, legs, at_start)?;
             // the corner is joined square, whatever shape the weld asks for its ends (Q286)
             if let Some([start, end]) = square.get_mut(i) {
                 *if at_start { start } else { end } = true;
@@ -4150,33 +4183,12 @@ fn corner_beads(
             // the bead's length at the corner: its span there
             let share = reaching(i, at_start).map_or(1.0, |s| s.share());
             let length = share
-                * Curve::from(blend.leader().clone()).length(
+                * Curve::from(end.blend.leader().clone()).length(
                     k,
-                    blend.interval(),
+                    end.blend.interval(),
                     LENGTH_ACCURACY,
                 )?;
-            let t = if at_start {
-                blend.interval().min()
-            } else {
-                blend.interval().max()
-            };
-            let station = blend.station(k, t, legs, None)?;
-            let away = if at_start {
-                station.tangent
-            } else {
-                -station.tangent
-            };
-            corner.push((
-                CornerEnd {
-                    blend,
-                    bodies: joint.bodies(),
-                    t,
-                    station,
-                    away,
-                },
-                legs,
-                length,
-            ));
+            corner.push((end, legs, length));
         }
         // the unit normal of support `i` of a corner's bead end at `uv`
         let normal = |k: &Kernel, e: &CornerEnd, i: usize, uv: Point2| -> Result<Vec3> {
@@ -4504,8 +4516,12 @@ fn corner_beads(
                 return Err(defect("an outside corner's wrap named an end the corner does not hold, though the wraps are built from its ends"));
             };
             let [ja, jb] = w.floors;
-            let ends = [(ea, *legs_a, ja), (eb, *legs_b, jb)];
-            let (piece, lean) = wrap_piece(k, ends, face, w.axis, w.angle, WELD_FIT_TOLERANCE)?
+            let lead = legs_a[0].max(legs_a[1]).max(legs_b[0]).max(legs_b[1]) + rise(face);
+            let ends = [
+                (ea, ja, wrap_end(k, ea, *legs_a, ja, face, false)?),
+                (eb, jb, wrap_end(k, eb, *legs_b, jb, face, false)?),
+            ];
+            let (piece, lean) = wrap_piece(k, ends, lead, w.axis, w.angle, WELD_FIT_TOLERANCE)?
                 .ok_or_else(refuse)?;
             if let Some(lean) = lean {
                 notices.push(BeadNotice::WrapOnLeaningWalls { at: c.at, lean });
@@ -4649,19 +4665,57 @@ struct Wrap {
 /// rung from the root to the floor's foot, the end section to the wall, and back to the root),
 /// how far its wall's foot stands out over the bead from the floor's normal through the root
 /// (negative: back from it), the wall's lean off square to the floor in degrees (signed alike),
-/// the wall's unit normal toward the bead, and whether the wall's surface is a plane.
+/// the wall's unit normal toward the bead, whether the wall's surface is a plane, and whether the
+/// section keeps clear of the floor and the wall (no control point behind either: an arc's
+/// tangent at a toe runs to its control point).
 struct WrapEnd {
     curves: Vec<Curve>,
     off: f64,
     lean: f64,
     wall_normal: Vec3,
     wall_planar: bool,
+    clear: bool,
+}
+
+/// The arc of bead end `e`'s section at `sagitta`, from its first foot to its second, as one
+/// rational quadratic piece. The kernel's own sections are two pieces
+/// ([`BeadArc::rows`]), and two such arcs of other heights blend into a face with a crease along
+/// its middle; with one piece each the face is smooth.
+///
+/// # Errors
+///
+/// Those of the piece ([`half_rows`]): an arc that turns near a half circle has none.
+fn whole_arc(e: &CornerEnd, sagitta: f64) -> Result<BSplineCurve> {
+    use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+    use crate::surface::procedural_blend::bead::half_rows;
+    let [a, b] = e.station.feet;
+    let convex = (a + (b - a) * 0.5) - e.station.root;
+    // the first half of a face over a chord twice as long is the arc over this one
+    let ([_, corner, ..], [_, weight, ..]) = half_rows(
+        a,
+        a + (b - a) * 2.0,
+        e.station.tangent,
+        convex,
+        [sagitta, 0.0],
+    )?;
+    BSplineCurve::create_canonical(&CanonicalData {
+        dim: 3,
+        degree: 2,
+        control_points: &[a, corner, b],
+        form: BSplineCurveForm::Unspecified,
+        knot_multiplicities: &[3, 3],
+        knots: &[0.0, 1.0],
+        knot_type: KnotType::Unspecified,
+        weights: Some(&[1.0, weight, 1.0]),
+        trim: None,
+    })
 }
 
 /// The profile of bead end `e` (legs `legs`, floor support `floor`) that a wrap-around turns:
 /// in the plane of its end section, from the root along the floor to the floor's foot, along
 /// the end section (`face`: a curve, or a curve per half, the kink between them a vertex) to
-/// the wall's foot, and back to the root.
+/// the wall's foot, and back to the root. With `one_piece` an arc is one piece ([`whole_arc`]), so it
+/// pairs with an arc of another height and with a chord.
 ///
 /// # Errors
 ///
@@ -4672,6 +4726,7 @@ fn wrap_end(
     legs: [f64; 2],
     floor: usize,
     face: BeadFace,
+    one_piece: bool,
 ) -> Result<WrapEnd> {
     crate::profile::profile_scope!(k, "weld::bead::wrap_end");
     let wall = 1 - floor;
@@ -4683,24 +4738,35 @@ fn wrap_end(
     let rise = top - s.root;
     let off = rise.dot(u);
     let lean = det::atan2(off, (rise - u * off).length()).to_degrees();
+    let mut wall_normal = e.away.cross(e.toward(wall)?).unitize()?;
+    if wall_normal.dot(u) < 0.0 {
+        wall_normal = -wall_normal;
+    }
+    let mut floor_normal = e.away.cross(u);
+    if floor_normal.dot(rise) < 0.0 {
+        floor_normal = -floor_normal;
+    }
+    let arcs = match face {
+        BeadFace::Arc(sagitta) if one_piece && sagitta != 0.0 => vec![whole_arc(e, sagitta)?],
+        _ => e.blend.end_section_curves(k, e.t, legs, face)?,
+    };
+    let slack = 1e-9 * (1.0 + legs[0].max(legs[1]));
+    let mut clear = true;
+    for arc in &arcs {
+        for p in arc.control_polygon()?.0 {
+            let from_root = p - s.root;
+            clear &= from_root.dot(floor_normal) >= -slack && from_root.dot(wall_normal) >= -slack;
+        }
+    }
     // the end section from the floor's foot to the wall's: the curves run backwards and in
     // the other order where the floor is support 2, each half still at its own foot
-    let mut section: Vec<Curve> = e
-        .blend
-        .end_section_curves(k, e.t, legs, face)?
-        .into_iter()
-        .map(Curve::from)
-        .collect();
+    let mut section: Vec<Curve> = arcs.into_iter().map(Curve::from).collect();
     if floor != 0 {
         section.reverse();
         for arc in &mut section {
             let whole = arc.natural_interval();
             arc.reverse_parameterization(k, &whole)?;
         }
-    }
-    let mut wall_normal = e.away.cross(e.toward(wall)?).unitize()?;
-    if wall_normal.dot(u) < 0.0 {
-        wall_normal = -wall_normal;
     }
     let mut curves = vec![Curve::from(create_line_segment(s.root, foot)?)];
     curves.extend(section);
@@ -4711,13 +4777,15 @@ fn wrap_end(
         lean,
         wall_normal,
         wall_planar: e.planar(wall),
+        clear,
     })
 }
 
-/// The piece that closes an outside corner between two bead ends (each with its legs and its
-/// floor support), the first turned `angle` about the unit `axis` (the floor's normal) through
-/// its root to the second (Q06): a blended revolve whose section changes from the first end's
-/// profile to the second's ([`wrap_end`], [`blended_revolve`]), any legs and face profiles. A
+/// The piece that closes an outside corner between two bead ends (each with its floor support
+/// and its profile, [`wrap_end`]; `lead` the farthest a section reaches from the root), the first
+/// turned `angle` about the unit `axis` (the floor's normal) through its root to the second (Q06):
+/// a blended revolve whose section changes from the first end's profile to the second's
+/// ([`blended_revolve`]), any legs and face profiles. A
 /// wall whose foot stands out over its bead past `tolerance` (a wall leaning out) turns into
 /// the part near the walls' corner: the part's corner, the block behind both walls' planes, is
 /// cut from the piece (Q287), so both walls must then be flat (a plane, or a surface flat within
@@ -4729,21 +4797,17 @@ fn wrap_end(
 ///
 /// # Errors
 ///
-/// Those of the ends, the revolve and the boolean.
+/// Those of the revolve and the boolean.
 fn wrap_piece(
     k: &mut Kernel,
-    ends: [(&CornerEnd, [f64; 2], usize); 2],
-    face: BeadFace,
+    ends: [(&CornerEnd, usize, WrapEnd); 2],
+    lead: f64,
     axis: Vec3,
     angle: f64,
     tolerance: f64,
 ) -> Result<Option<(Brep, Option<f64>)>> {
     crate::profile::profile_scope!(k, "weld::bead::wrap_piece");
-    let [(ea, legs_a, ja), (eb, legs_b, jb)] = ends;
-    let (from, to) = (
-        wrap_end(k, ea, legs_a, ja, face)?,
-        wrap_end(k, eb, legs_b, jb, face)?,
-    );
+    let [(ea, ja, from), (eb, jb, to)] = ends;
     if from.off < -tolerance || to.off < -tolerance {
         return Ok(None);
     }
@@ -4768,7 +4832,6 @@ fn wrap_piece(
         tolerance,
     )?;
     if over {
-        let lead = legs_a[0].max(legs_a[1]).max(legs_b[0]).max(legs_b[1]) + rise(face);
         let wedge = corner_wedge(
             k,
             ea.station.root,
@@ -4785,6 +4848,177 @@ fn wrap_piece(
         to.lean
     };
     Ok(Some((piece, leaning.then_some(lean))))
+}
+
+/// One of the two beads [`corner_between`] closes a corner between.
+#[derive(Debug, Clone, Copy)]
+pub struct CornerBead<'a> {
+    /// The joints it lies along; one end of one of them is at the corner.
+    pub joints: &'a [BeadJoint],
+    /// Its two legs, the first along each joint's first face.
+    pub legs: [f64; 2],
+    /// Its face.
+    pub face: BeadFace,
+}
+
+impl<'a> CornerBead<'a> {
+    /// Its joints' ends: each with its joint, whether it is the joint's start, and its point.
+    ///
+    /// # Errors
+    ///
+    /// Those of the joints' curves.
+    fn ends(&self, k: &Kernel, parts: &[&mut Brep]) -> Result<Vec<(&'a BeadJoint, bool, Point3)>> {
+        let mut ends = Vec::with_capacity(2 * self.joints.len());
+        for joint in self.joints {
+            let (curve, interval) = joint.curve(parts)?;
+            for (at_start, t) in [(true, interval.min()), (false, interval.max())] {
+                ends.push((joint, at_start, curve.evaluate_point(k, t)?));
+            }
+        }
+        Ok(ends)
+    }
+}
+
+/// The piece round an outside corner between two beads laid apart, each with its own legs and its
+/// own face: the wrap-around of [`bead_body`]'s corners ([`OutsideCorner::Wrap`]) as a body of its
+/// own, its section growing round the corner from the first bead's end section to the second's,
+/// its two flat ends the beads' own end sections. The beads themselves are not built. The corner
+/// is where an end of a joint of the first meets one of the second's (within the weld's fit
+/// tolerance); or, with `round`, the part's face (its part and the face) that rounds the corner
+/// off, a cylinder both walls run on into smoothly: each bead then ends where its wall does, and
+/// the piece turns about the cylinder's axis, its wall that cylinder exactly.
+///
+/// Both beads lie on one plane (the floor) on the same side of it. Each face is flat, convex or
+/// concave as it likes, or both have two halves (a flat one counts as two flat halves); each leg
+/// changes on its own. A sharp corner takes leaning walls as [`bead_body`] does; a rounded one
+/// needs walls square to the floor. Every part is only read. Not looked at, as for the wrap in a
+/// weld: whether the piece's toe stays on the floor, and other faces of the parts near it.
+///
+/// # Errors
+///
+/// Native invalid input for a joint naming a part not given, beads with no one end each at the
+/// corner, a `round` that is not a cylinder and an arc that turns near a half circle;
+/// [`BlendFailure::SizeBelowResolution`]; [`WeldGap::BeadsMeetAtVertex`] at the corner where it is
+/// not an outside corner of two beads on one plane, a round corner's wall leans or does not run on
+/// into the round, two halves meet an arc, or a section would cut into the floor or its wall (its
+/// own bead is refused with the size that fits); those of the joints' foot blends and the revolve.
+pub fn corner_between(
+    k: &mut Kernel,
+    parts: &[&mut Brep],
+    beads: [CornerBead<'_>; 2],
+    round: Option<(usize, FaceId)>,
+) -> Result<Brep> {
+    crate::profile::profile_scope!(k, "weld::bead::corner_between");
+    use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use core::f64::consts::{PI, TAU};
+    let tol = WELD_FIT_TOLERANCE;
+    let [first, second] = beads;
+    for bead in &beads {
+        bead.face.check()?;
+    }
+    let rod = match round {
+        None => None,
+        Some((i, face)) => {
+            let surface = part(parts, i)?.face(face)?.surface.as_ref();
+            Some(surface.and_then(Rod::of).ok_or_else(|| {
+                SolidError::invalid_input(OP, "the face that rounds a corner off is a cylinder")
+            })?)
+        }
+    };
+    let on_rod = |r: &Rod, p: Point3| (r.off_axis(p).length() - r.radius).abs() <= tol;
+    let mut found = Vec::new();
+    for (joint_a, start_a, p) in first.ends(k, parts)? {
+        for (joint_b, start_b, q) in second.ends(k, parts)? {
+            let meet = match &rod {
+                None => p.distance(q) <= tol,
+                Some(r) => on_rod(r, p) && on_rod(r, q),
+            };
+            if meet {
+                found.push(((joint_a, start_a), (joint_b, start_b), p));
+            }
+        }
+    }
+    let [((joint_a, start_a), (joint_b, start_b), at)] = found[..] else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "two beads round a corner each have one end there",
+        ));
+    };
+    let refuse = || not_built_at(Site::point(at));
+    below_resolution(first.legs, joint_a.resolution(parts)?)?;
+    below_resolution(second.legs, joint_b.resolution(parts)?)?;
+    // flat beside two halves: two flat halves; an arc beside them has no halves to pair with
+    let faces = match (first.face, second.face) {
+        (BeadFace::Halves(a), BeadFace::Arc(0.0)) => {
+            [BeadFace::Halves(a), BeadFace::Halves([0.0; 2])]
+        }
+        (BeadFace::Arc(0.0), BeadFace::Halves(b)) => {
+            [BeadFace::Halves([0.0; 2]), BeadFace::Halves(b)]
+        }
+        (BeadFace::Halves(_), BeadFace::Arc(_)) | (BeadFace::Arc(_), BeadFace::Halves(_)) => {
+            return Err(refuse());
+        }
+        (a, b) => [a, b],
+    };
+    let ea = CornerEnd::at(k, parts, joint_a, first.legs, start_a)?;
+    let eb = CornerEnd::at(k, parts, joint_b, second.legs, start_b)?;
+    let on_a = ea.faces();
+    let common: Vec<(usize, FaceId)> = eb
+        .faces()
+        .into_iter()
+        .filter(|f| on_a.contains(f))
+        .collect();
+    let [floor] = common[..] else {
+        return Err(refuse());
+    };
+    let (Some(ja), Some(jb)) = (ea.side_on(floor), eb.side_on(floor)) else {
+        return Err(refuse());
+    };
+    if !ea.planar(ja) || !eb.planar(jb) {
+        return Err(refuse());
+    }
+    // the floor's normal, the way the corner turns on from the first bead's end
+    let (ua, ub) = (ea.toward(ja)?, eb.toward(jb)?);
+    let axis = ea.away.cross(ua).unitize()?;
+    let mut angle = det::atan2(ua.cross(ub).dot(axis), ua.dot(ub));
+    if angle < 0.0 {
+        angle += TAU;
+    }
+    // an outside corner: less than half a turn at a sharp edge, and the turn comes to the second
+    // bead's end the way that bead goes on
+    let most = if rod.is_some() { TAU } else { PI };
+    let outside = angle > EFF_ZERO_RAD
+        && angle < most - EFF_ZERO_RAD
+        && axis.cross(ub).dot(eb.away) > 0.0
+        && ea.toward(1 - ja)?.dot(axis) * eb.toward(1 - jb)?.dot(axis) > 0.0;
+    if !outside {
+        return Err(refuse());
+    }
+    let from = wrap_end(k, &ea, first.legs, ja, faces[0], true)?;
+    let to = wrap_end(k, &eb, second.legs, jb, faces[1], true)?;
+    if !from.clear || !to.clear {
+        return Err(refuse());
+    }
+    let reach = |b: &CornerBead<'_>| b.legs[0].max(b.legs[1]) + rise(b.face);
+    let lead = reach(&first).max(reach(&second));
+    let Some(rod) = rod else {
+        let ends = [(&ea, ja, from), (&eb, jb, to)];
+        return wrap_piece(k, ends, lead, axis, angle, tol)?
+            .map(|(piece, _)| piece)
+            .ok_or_else(refuse);
+    };
+    // round a cylinder: its axis the floor's normal, each wall square to the floor and running on
+    // into it, all to the tolerance over the section's reach
+    let mut runs_on =
+        from.off.abs() <= tol && to.off.abs() <= tol && rod.axis.cross(axis).length() * lead <= tol;
+    for (e, u) in [(&ea, ua), (&eb, ub)] {
+        runs_on &= (rod.off_axis(e.station.root).unitize()? - u).length() * lead <= tol;
+    }
+    if !runs_on {
+        return Err(refuse());
+    }
+    let centre = ea.station.root - rod.off_axis(ea.station.root);
+    blended_revolve(k, &from.curves, &to.curves, centre, axis, angle, tol)
 }
 
 /// The block of a part's outside corner at `at` between two planar walls of unit normals `na`
