@@ -5358,6 +5358,15 @@ pub fn save_all_skip_reason(s: &Session) -> Option<&'static str> {
     None
 }
 
+/// The `reason` and `error` `file.save_all` gives for a design whose save failed.
+pub fn save_all_failure(e: &EngineError) -> (String, Option<String>) {
+    match e {
+        // As [`save_all_skip_reason`] has it: the file changed only once the save was under way.
+        EngineError::FileChangedOnDisk(_) => ("changed_on_disk".to_owned(), None),
+        e => ("error".to_owned(), Some(e.to_string())),
+    }
+}
+
 fn save_all(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.save_all";
     if !p.is_null() && !p.is_object() {
@@ -5385,13 +5394,8 @@ fn save_all(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 Err(e) => {
                     let path = s.path.clone().filter(|path| solidcraft_io::vfs::check(path).is_ok());
-                    skipped.push(SaveAllSkipped {
-                        document_id: s.document_id.clone(),
-                        name: s.doc.name.clone(),
-                        path,
-                        reason: "error".to_owned(),
-                        error: Some(e.to_string()),
-                    });
+                    let (reason, error) = save_all_failure(&e);
+                    skipped.push(SaveAllSkipped { document_id: s.document_id.clone(), name: s.doc.name.clone(), path, reason, error });
                 }
             }
         }
@@ -11038,13 +11042,21 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no temporary file is left");
         assert!(s.is_dirty() && s.disk_changed(), "nothing was saved, and the next save is refused too");
 
-        watching(meanwhile(writes), || s.execute("file.save", &json!({"overwrite": true}))).unwrap();
+        watching(meanwhile(writes.clone()), || s.execute("file.save", &json!({"overwrite": true}))).unwrap();
         assert_eq!(std::fs::read(&backup).unwrap(), theirs, "replaced as asked, and kept as the backup");
         assert!(!s.is_dirty() && !s.disk_changed());
 
         let gone = path.clone();
         watching(meanwhile(move || std::fs::remove_file(gone).unwrap()), || s.execute("file.save", &json!({}))).unwrap();
         assert!(path.is_file() && !s.disk_changed());
+
+        s.execute("solid.sphere", &json!({"diameter": 5})).unwrap();
+        let all = watching(meanwhile(writes), || s.execute("file.save_all", &json!({}))).unwrap();
+        assert_eq!(
+            (&all["saved_count"], &all["skipped"][0]["reason"], &all["skipped"][0]["error"]),
+            (&json!(0), &json!("changed_on_disk"), &Value::Null)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), theirs);
     }
 
     /// A design whose file is read-only on disk opens read-only, as `read_only: true` does, and the
