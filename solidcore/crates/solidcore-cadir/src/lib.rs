@@ -730,9 +730,9 @@ impl<'a> Model<'a> {
         self.preflight(region_shells)?;
         b.join_collapsed(region_shells);
         let mut shells = Vec::new();
-        // The faces that cannot be read, with why: named together, so that a read without them
-        // leaves them all out.
-        let mut unread: Vec<(usize, String)> = Vec::new();
+        // The faces that cannot be read, by index and id, with why: named together, so that a read
+        // without them leaves them all out.
+        let mut unread: Vec<(usize, &str, String)> = Vec::new();
         let mut left_out = 0usize;
         let mut outer_left_out = false;
         for (k, s) in region_shells.iter().enumerate() {
@@ -766,7 +766,7 @@ impl<'a> Model<'a> {
                 match b.face(f.as_str()) {
                     Ok(face) => faces.push(face),
                     Err(why) => match self.faces.get(f.as_str()) {
-                        Some((i, _)) => unread.push((*i, why)),
+                        Some((i, _)) => unread.push((*i, f.as_str(), why)),
                         None => return Err(why),
                     },
                 }
@@ -779,19 +779,27 @@ impl<'a> Model<'a> {
                 shells.push(faces);
             }
         }
-        if let Some((_, first)) = unread.first() {
+        if let Some((_, _, first)) = unread.first() {
             if unread.len() == 1 {
                 return Err(first.clone());
             }
+            // Each named by its index, with its own reason.
             let named: Vec<String> = unread
                 .iter()
                 .take(MAX_NAMED_FACES)
-                .map(|(i, _)| format!("face #{i}"))
+                .map(|(i, id, why)| {
+                    let why = why
+                        .strip_prefix("face ")
+                        .and_then(|w| w.strip_prefix(*id))
+                        .and_then(|w| w.strip_prefix(": "))
+                        .unwrap_or(why);
+                    format!("face #{i}: {why}")
+                })
                 .collect();
             return Err(format!(
-                "{first} ({} faces that cannot be read: {})",
+                "{} faces that cannot be read: {}",
                 unread.len(),
-                named.join(", ")
+                named.join("; ")
             ));
         }
         let kind = match kind {

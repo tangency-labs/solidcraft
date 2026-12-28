@@ -349,7 +349,7 @@ fn a_vertex_far_from_its_edges_leaves_the_faces_at_it_out() {
     assert!(
         left_out
             .iter()
-            .all(|n| n.contains("off its curve") && n.contains("(3 faces that cannot be read: ")),
+            .all(|n| n.contains("off its curve") && n.contains("3 faces that cannot be read: ")),
         "{left_out:?}"
     );
 }
@@ -1977,9 +1977,17 @@ fn many_faces_that_cannot_be_read_are_left_out_together() {
         .collect();
     assert_eq!(left.len(), 1, "one read left all ten out: {:?}", s.notes);
     assert!(
-        left[0].contains("(10 faces that cannot be read: "),
+        left[0].contains("10 faces that cannot be read: "),
         "{left:?}"
     );
+    // Each face keeps its own reason.
+    for k in 0..10 {
+        let surface: cadmpeg_ir::ids::SurfaceId = tid("surface", k);
+        assert!(
+            left[0].contains(&format!(": missing surface {surface}")),
+            "{left:?}"
+        );
+    }
 }
 
 /// A refusal that names its face by the face's id in the model (as this reader names a face it
