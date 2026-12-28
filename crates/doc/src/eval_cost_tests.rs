@@ -8607,6 +8607,53 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
     });
 }
 
+/// #42380: a round at the foot of a boss as wide as the flat it stands on, one side of which is
+/// refused, gives the same refusal with "Certify geometry" on and off, though the certified runs
+/// after a fast one do not make the sides again.
+#[test]
+fn a_foot_with_a_refused_side_is_refused_alike_with_certify_geometry_on_and_off() {
+    let round = |at: &[Vec3], radius: &str, overflow| FeatureKind::Fillet {
+        faces: Vec::new(),
+        edges: at.iter().copied().map(Position).collect(),
+        radius: radius.into(),
+        body: None,
+        style: Default::default(),
+        fit: Default::default(),
+        corner: Default::default(),
+        setbacks: Vec::new(),
+        turn: Default::default(),
+        tangent_chain: true,
+        edge_radii: Vec::new(),
+        overflow,
+        saved_radii: Vec::new(),
+    };
+    let refusal = || {
+        let mut doc = Document::new("boss as wide as its flat");
+        block(&mut doc, "Part", Vec3::ZERO, [25.2, 55.6, 13.4]);
+        let sides = [Vec3::new(25.2, 27.8, 13.4), Vec3::new(0.0, 27.8, 13.4)];
+        doc.add_feature(round(&sides, "5", crate::FilletOverflow::RollPast), None).unwrap();
+        let boss = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(12.6, 27.8, 13.4)),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "7.6".into(),
+            height: "18.6".into(),
+            operation: Operation::Join,
+            references: Vec::new(),
+        };
+        doc.add_feature(boss, None).unwrap();
+        let foot = round(&[Vec3::new(12.6, 35.4, 13.4)], "4.14", crate::FilletOverflow::KeepEdges);
+        let foot = doc.add_feature(foot, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let errors = model.results.iter().filter(|r| r.error.is_some()).count();
+        assert_eq!(errors, 1, "only the foot is refused");
+        model.result(foot).and_then(|r| r.error.clone()).unwrap_or_default()
+    };
+    let on = refusal();
+    assert!(on.contains("the blend runs off the flat face beside its edge"), "{on}");
+    assert_eq!(kernel::rigor::following_designs(refusal), on);
+}
+
 /// #42380: with "Certify geometry" off, a round at the foot of a boss as wide as the flat it stands
 /// on, whose two sides take too long to join, is refused once. A certified run counts the same work
 /// and stops at the same place, and so does the round that rolls past the edges where keeping them
