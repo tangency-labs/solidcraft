@@ -1319,6 +1319,53 @@ mod tests {
             .unwrap()
     }
 
+    /// The trapezoid between (0, 0)-(10, 0) and (2, 6)-(7, 6) as a sheet, turned over if
+    /// `turned`, and its order. Not its plane's whole box, so its trim grows.
+    fn trapezoid(turned: bool) -> (Body, Order) {
+        let line = |start, end| vec![Curve::Line { start, end }];
+        let sections = [
+            line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            line([2.0, 6.0, 0.0], [7.0, 6.0, 0.0]),
+        ];
+        let body = crate::sweep::loft(&sections, 1, false).unwrap();
+        let mut order = body.own_order();
+        if turned {
+            order = body.turn_over(&order).unwrap().order;
+        }
+        (body, order)
+    }
+
+    /// A flat sheet moved out at one edge or at two at once faces the way it did, turned over or
+    /// not (#42126): its side is its plane's own, and its trim is drawn anew on that plane.
+    #[test]
+    fn a_flat_sheet_extended_at_one_edge_or_two_faces_the_way_it_did() {
+        let normal = |body: &Body, order: &Order| {
+            let at = body.face_normal_at_point(order, 0, [5.0, 3.0, 0.0]);
+            at.unwrap().unwrap().value
+        };
+        let was = |turned: bool| {
+            let (body, order) = trapezoid(turned);
+            normal(&body, &order)
+        };
+        assert!((was(false)[2] + was(true)[2]).abs() < 1e-12);
+        for turned in [false, true] {
+            let (body, order) = trapezoid(turned);
+            let picks = [[8.5, 3.0, 0.0], [4.5, 6.0, 0.0]].map(|p| edge_at(&body, &order, p));
+            let two = extend_flat_sheet(&body, &order, &picks, 2.0)
+                .unwrap()
+                .unwrap();
+            let one = extend_sheet(&body, &order, picks[0], 2.0, Continuation::Natural).unwrap();
+            for out in [two, one] {
+                let now = normal(&out, &out.own_order());
+                assert_eq!(
+                    now[2].signum(),
+                    was(turned)[2].signum(),
+                    "{turned}: {now:?}"
+                );
+            }
+        }
+    }
+
     fn step_box(body: &Body) -> (SurfaceKind, Extent2d) {
         let k = Kernel::default();
         let b = body.lock();

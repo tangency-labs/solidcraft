@@ -12,7 +12,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::error::{native_failure, Result, SolidError};
+use crate::error::intersect::IntersectFailure;
+use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::intersect::api_intersectors::intersect_curves;
 use crate::kernel::Kernel;
@@ -295,8 +296,17 @@ fn joint(k: &Kernel, before: &Out, after: &Out, by: &Frame) -> Result<[Meeting; 
         ]);
     }
     let crossing = intersect_curves(k, &before.now.run.curve, &after.now.run.curve, true);
-    let Some(found) = native_failure(crossing)? else {
-        return Err(apart());
+    let found = match crossing {
+        Ok(found) => found,
+        Err(e)
+            if matches!(
+                e.intersect_failure(),
+                Some(IntersectFailure::NoIntersection)
+            ) =>
+        {
+            return Err(apart());
+        }
+        Err(e) => return Err(e),
     };
     let points = found.points.unwrap_or_default();
     let mut best: Option<(Point3, f64, f64)> = None;

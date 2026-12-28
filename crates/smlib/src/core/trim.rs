@@ -147,19 +147,28 @@ pub(crate) fn extend_sheet_keeping_splits(
     extend_sheet_inner(sheet, point, tol, distance, how, measure, true)
 }
 
-/// The sheet `sheet`, of one flat face, continued `distance` past its edges nearest `points`
-/// (within `tol`) all at once ([`solidcore_ops::extend::extend_flat_sheet`]), each picked as
-/// [`extend_sheet_measured`] picks its one. `None` for any other sheet and for fewer than two
-/// edges.
-pub(crate) fn extend_flat_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance: f64) -> Result<Option<Body>> {
-    const CALL: &str = "smlib_extend_flat_sheet";
-    if !points.iter().flatten().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) || !distance.is_finite() || !(distance > 0.0) {
+const EXTEND_FLAT_SHEET: &str = "smlib_extend_flat_sheet";
+
+/// The edges of `sheet` nearest `points` (within `tol`), each picked as
+/// [`extend_sheet_measured`] picks its one, for [`extend_flat_sheet`].
+pub(crate) fn flat_sheet_edges(sheet: &Body, points: &[[f64; 3]], tol: f64) -> Result<Vec<usize>> {
+    if !points.iter().flatten().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) {
         return Err(Error::Argument);
     }
     let order = sheet.own_order();
-    let candidates = candidates(CALL, sheet, &order, extend_error)?;
-    let edges = nearest_edges(CALL, sheet, &order, &candidates, points, tol, extend_error)?;
-    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_flat_sheet(sheet, &order, &edges, distance))
+    let candidates = candidates(EXTEND_FLAT_SHEET, sheet, &order, extend_error)?;
+    nearest_edges(EXTEND_FLAT_SHEET, sheet, &order, &candidates, points, tol, extend_error)
+}
+
+/// The sheet `sheet`, of one flat face, continued `distance` past its edges `edges`
+/// ([`flat_sheet_edges`]) all at once ([`solidcore_ops::extend::extend_flat_sheet`]). `None` for
+/// any other sheet and for fewer than two edges.
+pub(crate) fn extend_flat_sheet(sheet: &Body, edges: &[usize], distance: f64) -> Result<Option<Body>> {
+    if !distance.is_finite() || !(distance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let order = sheet.own_order();
+    ops_as(EXTEND_FLAT_SHEET, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_flat_sheet(sheet, &order, edges, distance))
 }
 
 fn extend_sheet_inner(
