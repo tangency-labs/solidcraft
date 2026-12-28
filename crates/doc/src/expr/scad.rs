@@ -249,7 +249,7 @@ fn literal(v: f64) -> f64 {
 /// what it is for: rounding takes a number an ulp or two off a whole one as that whole number, `mod`
 /// is never negative, and a comparison takes two values this close as equal. A function stands
 /// after those that read it.
-pub const FUNCTIONS: [(&str, &str); 5] = [
+pub const FUNCTIONS: &[(&str, &str)] = &[
     (
         "remainder",
         "// What is left of a after whole steps of b, never negative: nothing where they fit but for rounding.\nfunction remainder(a, b) = abs(a / b) >= 1e12 ? rest(a, b) : snapped(a / b) == round(a / b) ? 0 : rest(a, b);",

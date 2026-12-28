@@ -425,7 +425,7 @@ impl Writer<'_> {
             "i", "j", "m",
         ]
         .into_iter()
-        .chain(FUNCTIONS.map(|(name, _)| name))
+        .chain(FUNCTIONS.iter().map(|(name, _)| *name))
         .map(String::from)
         .collect();
         let mut out = Vec::with_capacity(params.len());
@@ -1116,7 +1116,7 @@ impl Writer<'_> {
             text.push_str("// Steps without OpenSCAD code are drawn from their facets, which don't follow the\n// parameters; false leaves those steps out.\nfacets = true;\n");
         }
         let mut functions = String::new();
-        for (name, code) in FUNCTIONS {
+        for &(name, code) in FUNCTIONS {
             let read = |code: &str| names(code).any(|w| w == (name, true));
             let by_code =
                 used.iter().any(|(u, called)| if *called { all.get(u).map(|m| m.code.as_str()) } else { assigned.get(u).copied() }.is_some_and(read));
