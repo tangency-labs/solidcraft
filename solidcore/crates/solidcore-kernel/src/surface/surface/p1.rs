@@ -170,7 +170,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{directional_derivs, vec_lin_comb_two_vectors};
 use crate::geom::geom_utility::p2::ContinuityType;
-use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation};
+use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation, SortedRun};
 use crate::geom::local_solve1d::{EvalFunction, FunctionValue};
 use crate::geom::object::ObjectRef;
 use crate::geom::polar_box::PolarBox;
@@ -196,6 +196,7 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::certificate::{axis_foot, meridian_collapse, on_circle, Collapse, OnCircle};
 use crate::nurbs::knots::Side;
+use crate::nurbs::srf_nurb::IsoUSpan;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::plane::Plane;
 use crate::surface::surface_cache::face_context::FaceQueries;
@@ -1906,27 +1907,7 @@ impl Surface {
         flags: EvaluateFlags,
         d: &mut [[Vec3; 2]; 2],
     ) -> Result<()> {
-        let base = match self.kind() {
-            SurfaceKind::BSpline(s) => Some(s),
-            SurfaceKind::BallPatch(s) => Some(s.net()),
-            // inherited from SmBSplineSurface, which reads m_pNurb: upstream's analytic
-            // surfaces always hold one (the port makes it on demand, kind_with_nurb)
-            SurfaceKind::Cone(_)
-            | SurfaceKind::SurfOfRevolution(_)
-            | SurfaceKind::SurfOfExtrusion(_)
-            | SurfaceKind::Sphere(_)
-            | SurfaceKind::Torus(_) => Some(self.analytic_base_with_nurb(k)?),
-            // (a procedural blend: its own EvaluateSimple, the definition's or, in a
-            // net scope, the net's)
-            SurfaceKind::Plane(_)
-            | SurfaceKind::ProceduralBlend(_)
-            | SurfaceKind::CurveBounded(_)
-            | SurfaceKind::OffsetSurface(_)
-            | SurfaceKind::SrfInVolume(_)
-            | SurfaceKind::Step(_) => None,
-        };
-        if let Some(b) = base {
-            self.check_evaluation_copy_depth(0)?;
+        if let Some(b) = self.simple_evaluation_net(k)? {
             return b.evaluate_simple_first_into(
                 uv,
                 flags.u_side == Side::Left,
@@ -1942,6 +1923,46 @@ impl Surface {
             }
         }
         Ok(())
+    }
+
+    /// The B-spline whose net [`Surface::evaluate_simple_first_into`] evaluates; `None` for a
+    /// kind that it evaluates otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Those of making an analytic surface's NURB, and of a copy nested too deep.
+    fn simple_evaluation_net(&self, k: &Kernel) -> Result<Option<&BSplineSurface>> {
+        let base = match self.kind() {
+            SurfaceKind::BSpline(s) => s,
+            SurfaceKind::BallPatch(s) => s.net(),
+            // inherited from SmBSplineSurface, which reads m_pNurb: upstream's analytic
+            // surfaces always hold one (the port makes it on demand, kind_with_nurb)
+            SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_) => self.analytic_base_with_nurb(k)?,
+            // (a procedural blend: its own EvaluateSimple, the definition's or, in a
+            // net scope, the net's)
+            SurfaceKind::Plane(_)
+            | SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::OffsetSurface(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::Step(_) => return Ok(None),
+        };
+        self.check_evaluation_copy_depth(0)?;
+        Ok(Some(base))
+    }
+
+    /// The line of constant `uv.x` over the inside of the v knot span that holds `uv.y`: its
+    /// points are bit for bit those of [`Surface::evaluate_simple_first_into`] from the left
+    /// in u with only the upper half, without finding the spans and reading the control
+    /// points again at each. `None` for a surface that is not evaluated from a net, and
+    /// where its evaluation fails.
+    #[must_use]
+    pub fn iso_u_span(&self, k: &Kernel, uv: Point2) -> Option<IsoUSpan> {
+        self.simple_evaluation_net(k).ok()??.iso_u_span(uv)
     }
 
     /// The UV direction that the tangent plane maps onto `vec` (its projection) at
@@ -4775,6 +4796,8 @@ pub struct CsiGlobalSolver<'t, 's, O> {
     /// solutions name (`IdenticalSolutions` reads them through upstream's objects);
     /// `None` reads them from the handles themselves.
     pub operands: Option<SolveOperands<O>>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    pub(super) run: Option<SortedRun<O>>,
 }
 
 impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
@@ -4801,6 +4824,7 @@ impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
             interval,
             uv_domain,
             operands: None,
+            run: None,
         }
     }
 }
