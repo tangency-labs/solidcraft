@@ -180,7 +180,8 @@ pub struct SelInput {
     pub from_face: Vec<(Sel, solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)>,
     /// Whether the input offers Tangent Chain, and whether it is on: `None` for no switch. On,
     /// a picked edge or sketch curve brings its smooth continuations (a path,
-    /// rail or boundary to run along: [`crate::dialogs::Dialog::sync_input_chains`]).
+    /// rail or boundary to run along: [`crate::dialogs::Dialog::sync_input_chains`]), and in an
+    /// input that takes faces alone a picked face brings the faces that continue it smoothly.
     pub chain: Option<bool>,
     /// While Tangent Chain is on: each pick, with the items its chain brought in. `None` for a
     /// pick that lies in an earlier pick's chain: its own chain lies in that one too, so it is
