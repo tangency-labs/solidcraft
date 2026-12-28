@@ -59,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          damping? (N·m·s/rad or N·s/mm), rest? (deg or mm)} | {type: spring, a: {occurrence, point?}, b: {occurrence, point?}, stiffness (N/mm), damping? (N·s/mm), \
          free_length (mm), preload? (N)} | {type: load, occurrence, point?, force? [N], torque? [N·m]}] (points are world mm at the start, default the centre of \
          mass, or the world origin on the ground: occurrence 0 or a grounded one); \
-         require_closure?: bool (reject separated joints even between samples; default true for drives starting at the assembly pose, false for diagnostic replays); \
+         require_closure?: bool (reject separated joints even between samples; default true for drives starting at the assembly pose, false for diagnostic replays. Use require_closure: false to inspect the poses with a warning instead of rejecting a separated mechanism); \
          use_joint_dynamics?: bool (default false: apply the damping of joint.dynamics; its friction is not simulated); \
          end_stops?: {stiffness? (N/mm or N·m/rad: compliant end-stops), damping? (N·s/mm or N·m·s/rad), \
          limits?: [{joint, index?, bound?: min|max, stiffness?, damping?}]} (a joint value's saved limits are rigid stops by default; with a \

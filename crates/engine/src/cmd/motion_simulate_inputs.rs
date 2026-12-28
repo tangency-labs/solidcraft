@@ -541,7 +541,12 @@ pub(super) fn solve(
     });
     let torn = first.map(|time| torn_warning(map, inputs, time, worst));
     if strict && let Some(message) = &torn {
-        return Err(bad(CMD, format!("the motion diverged: {message}")));
+        return Err(bad(
+            CMD,
+            format!(
+                "the motion diverged: {message}. To inspect the poses anyway, run motion.simulate with require_closure: false. The loads are not valid after separation."
+            ),
+        ));
     }
     let traj = result.map_err(|e| {
         let unsolvable =
