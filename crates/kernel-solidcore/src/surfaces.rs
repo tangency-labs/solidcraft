@@ -2500,23 +2500,40 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
                 Ok(None) | Err(_) => Ok(walls),
             };
         }
-        // The mitre ends at the step. A wall ruled from the end of the
-        // crease to the mitre overlaps the projecting sheet on an inward
-        // turn. Cap each section at the step and remove their common area.
-        let stepped = crate::seam_ends::stepped_wall_parts(body).and_then(|parts| {
-            let Some(parts) = parts else { return Ok(None) };
-            thicken_parts(body, parts.into_iter().map(Ok), thickness, symmetric, every_wall, || failed("thicken: the walls at the step do not join"))
-                .map(Some)
-        });
-        match stepped {
-            Ok(Some(wall)) => return Ok(wall),
-            Err(e) if matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() => return Err(e),
-            // A split or its union can fail on a trim the unsplit offset handles.
-            Err(_) | Ok(None) => {}
+        // Symmetric stepped walls need the step split before thickening so each matched span
+        // builds cleanly without ruled step overhangs or split offset skins.
+        if symmetric {
+            let stepped = crate::seam_ends::stepped_wall_parts(body).and_then(|parts| {
+                let Some(parts) = parts else { return Ok(None) };
+                thicken_parts(body, parts.into_iter().map(Ok), thickness, true, every_wall, || failed("thicken: the walls at the step do not join"))
+                    .map(Some)
+            });
+            match stepped {
+                Ok(Some(wall)) => return Ok(wall),
+                Err(e) if matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() => return Err(e),
+                Err(_) | Ok(None) => {}
+            }
         }
     }
     let whole = |wall: Body| with_every_face(body, &|_| thickness, symmetric, wall);
     imp::thicken(body, thickness, symmetric, every_wall).and_then(whole).or_else(|refused| {
+        if matches!(refused, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
+            return Err(refused);
+        }
+        // For one-sided stepped walls, try direct thickening first so curved faces stay unsplit
+        // for downstream Offset Face edits; split at the step when the direct thicken refuses.
+        if !symmetric && body.face_count() > 1 {
+            let stepped = crate::seam_ends::stepped_wall_parts(body).and_then(|parts| {
+                let Some(parts) = parts else { return Ok(None) };
+                thicken_parts(body, parts.into_iter().map(Ok), thickness, false, every_wall, || failed("thicken: the walls at the step do not join"))
+                    .map(Some)
+            });
+            match stepped {
+                Ok(Some(wall)) => return Ok(wall),
+                Err(e) if matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() => return Err(e),
+                Err(_) | Ok(None) => {}
+            }
+        }
         // SMLib may still build with the proofs what it refused without them (a symmetric wall
         // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
         // too is built face by face. Its answer isn't this refusal, so this one isn't final.
@@ -2949,14 +2966,20 @@ fn thicken_parts(
                 .enumerate()
                 .any(|(i, edge)| matches!(edge.uses.as_slice(), [a, b] if a.face != b.face) && part.edge_line(i).is_none());
             if curved && (part.planar_face(0).is_none() || part.planar_face(1).is_none()) {
-                thicken_opposite_sides(&part, thickness).map(|(wall, _)| wall).or_else(|err| {
-                    if matches!(err, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
-                        return Err(err);
-                    }
-                    imp::thicken(&part, thickness, true, every_wall)
-                        .and_then(|wall| with_every_face(&part, &|_| thickness, true, wall))
-                        .map_err(|_| err)
-                })?
+                // Split a stepped curved pair at its step first so the matched-span pair can
+                // build symmetrically through `thicken_opposite_sides` with whole offset skins.
+                if crate::seam_ends::stepped_wall_parts(&part)?.is_some() {
+                    thicken_walls(&part, thickness, true, every_wall)?
+                } else {
+                    thicken_opposite_sides(&part, thickness).map(|(wall, _)| wall).or_else(|err| {
+                        if matches!(err, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
+                            return Err(err);
+                        }
+                        imp::thicken(&part, thickness, true, every_wall)
+                            .and_then(|wall| with_every_face(&part, &|_| thickness, true, wall))
+                            .map_err(|_| err)
+                    })?
+                }
             } else {
                 thicken_walls(&part, thickness, true, every_wall).or_else(|err| {
                     if matches!(err, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
@@ -9725,6 +9748,52 @@ mod tests {
             h.check(&wall, &[&sewn]).unwrap();
             let v = measure(&wall).unwrap().volume;
             assert!((v - 4893.502061).abs() < 1e-4, "{order:?}: {v}");
+        }
+    }
+
+    /// Curved revolved sheets with a step thickened to one side keep unsplit faces when the
+    /// direct thicken builds, so a downstream Offset Face on the longer cone moves it cleanly.
+    #[test]
+    fn thicken_curved_stepped_sheets_allows_offset_face() {
+        let turn = |r, z, degrees: f64| {
+            let line = Seg2::Line { a: Vec2::new(85.801, 0.), b: Vec2::new(r, z) };
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+            revolve_sheet(&plane, &[vec![line]], Vec2::ZERO, Vec2::new(0., 1.), 0., degrees.to_radians()).unwrap()
+        };
+        let w0 = turn(73.7922, 5.106, 60.);
+        let w1 = turn(76.0455, -12.7046, 95.);
+        let sewn = stitch(&[&w0, &w1], 0.).unwrap();
+        let wall = thicken(&sewn, 0.8, false).unwrap();
+        assert!(!wall.is_surface() && wall.validity().is_empty());
+        let moved = crate::offset_faces(&wall, &[Vec3::new(75.54362564342426, -20.06490494682576, -11.164147637828846)], 0.2).unwrap();
+        assert!(!moved.is_surface() && moved.validity().is_empty());
+        let v = measure(&moved).unwrap().volume;
+        assert!((v - 3127.823).abs() < 1e-2, "got {v}");
+    }
+
+    /// Four revolved sheets sharing a circular seam where one sheet runs on 10° further (155° vs
+    /// 145°) must build symmetrically in every pick order with exact volume and valid history.
+    /// Cyclic-adjacent pairing pairs `(W0, W3)` (50.3°) and `(W1, W2)` (40.9°); integrating the
+    /// exact 2D union of those two mitred symmetric strips over 145° plus `W0`'s strip over 10°
+    /// gives `4528.476 mm³`.
+    #[test]
+    #[allow(clippy::approx_constant)]
+    fn thicken_symmetric_stepped_revolved_fan_155_145_builds_in_every_order() {
+        use crate::history::BodyHistory as _;
+        let turn = |r, z, degrees: f64| {
+            let line = Seg2::Line { a: Vec2::new(35.544, 0.), b: Vec2::new(r, z) };
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+            revolve_sheet(&plane, &[vec![line]], Vec2::ZERO, Vec2::new(0., 1.), 0., degrees.to_radians()).unwrap()
+        };
+        let walls = [turn(48.076, 0., 155.), turn(25.244, -9.286, 145.), turn(20.126, -0.318, 145.), turn(42.547, 8.448, 145.)];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+            let sewn = stitch(&order.map(|i| &walls[i]), 0.).unwrap();
+            let wall = thicken(&sewn, 1.0, true).unwrap();
+            assert!(!wall.is_surface() && wall.validity().is_empty(), "{order:?}");
+            let h = wall.history().expect("symmetric stepped fan thicken must retain history");
+            h.check(&wall, &[&sewn]).unwrap();
+            let v = measure(&wall).unwrap().volume;
+            assert!((v - 4528.4764).abs() < 1e-2, "{order:?}: {v}");
         }
     }
 

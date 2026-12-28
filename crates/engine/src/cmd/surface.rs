@@ -20491,4 +20491,32 @@ mod tests {
         let picked = &s.doc.features.last().unwrap().face_names;
         assert!(picked.first().is_some_and(|n| !n.is_empty() && !n.starts_with("face:")), "expected named pick, got {picked:?}");
     }
+
+    #[test]
+    fn thicken_curved_stepped_sheets_keeps_named_faces_for_offset_face() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S0"}));
+        run(&mut s, "sketch.line", json!({"points": [[85.801, 0.0], [73.7922, 5.106]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S0", "curves": ["l1"], "axis": "Z", "angle": "60 deg", "body_name": "W0"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S1"}));
+        run(&mut s, "sketch.line", json!({"points": [[85.801, 0.0], [76.0455, -12.7046]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S1", "curves": ["l1"], "axis": "Z", "angle": "95 deg", "body_name": "W1"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["W0", "W1"], "allow_open": true, "body_name": "Z"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Z"], "thickness": "0.8 mm", "symmetric": false, "body_name": "Wall"}));
+        let names = solidcraft_doc::naming::face_names(s.model.state().bodies.iter().find(|b| b.name == "Wall").unwrap());
+        assert!(names.iter().all(|n| !n.starts_with("face:")), "expected topological names, got {names:?}");
+        run(
+            &mut s,
+            "solid.offset_face",
+            json!({"faces": [[75.54362564342426, -20.06490494682576, -11.164147637828846]], "distance": 0.2, "body": "Wall"}),
+        );
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let picked = &s.doc.features.last().unwrap().face_names;
+        assert!(picked.first().is_some_and(|n| !n.is_empty() && !n.starts_with("face:")), "expected named pick, got {picked:?}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let vol = m["total"]["volume_mm3"].as_f64().unwrap_or_else(|| panic!("no volume in {m}"));
+        assert!((vol - 3127.823).abs() < 1e-2, "expected 3127.823, got {vol}");
+    }
 }
