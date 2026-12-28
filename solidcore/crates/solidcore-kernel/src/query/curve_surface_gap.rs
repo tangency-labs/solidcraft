@@ -15269,6 +15269,62 @@ mod tests {
         }
     }
 
+    /// #37028: an edge whose trim crosses a knot of a large spline surface, its gap just under the
+    /// cutoff, is bounded at most at the cutoff without bisecting it. The surface is cubic in `u`
+    /// with one slope at its knot 1, about 2 m long, and straight in `v`; its rows are `10` apart,
+    /// so along the trim `u = t`, `v = 1/4 + t/10` it is the row plus `10 v` in `y`, a cubic on the
+    /// row's knots. The edge is that cubic `4.99e-8` mm up in `z`: its gap at every parameter, but
+    /// for the rounding of coordinates up to 2000 mm. The trim's own knots lie elsewhere, so its
+    /// piece is cut at the surface's knot only to a rounding; moved into its patch by a share of
+    /// the span, it cost some `3e-9` mm, thirty times the room left.
+    #[test]
+    fn a_gap_just_under_the_cutoff_on_a_large_surface_is_bounded_across_its_knot() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let gap = 4.99e-8;
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let greville = |u: &[f64], i: usize| (u[i + 1] + u[i + 2] + u[i + 3]) / 3.0;
+        // (`x` even along `u`, `z` waved)
+        let row: Vec<[f64; 2]> = [0.0, 90.0, 160.0, 120.0, 30.0, -40.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &z)| [1000.0 * greville(&u, i), z])
+            .collect();
+        let net = row
+            .iter()
+            .map(|&[x, z]| [0.0, 10.0].map(|y| CPoint::new(x, y, z, 1.0)).to_vec())
+            .collect();
+        let s = NurbSurface::new(net, 3, 1, u.clone(), vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(s, false));
+        let v = |t: f64| 0.25 + 0.1 * t;
+        let edge = row
+            .iter()
+            .enumerate()
+            .map(|(i, &[x, z])| CPoint::new(x, 10.0 * v(greville(&u, i)), z + gap, 1.0))
+            .collect();
+        let edge = NurbCurve::new(edge, 3, u).unwrap();
+        let edge = Curve::from(BSplineCurve::from_nurb(edge, 3, false));
+        let at = vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.7, 1.1, 1.7, 2.0, 2.0, 2.0, 2.0];
+        let trim = (0..at.len() - 4)
+            .map(|i| greville(&at, i))
+            .map(|t| CPoint::new(t, v(t), 0.0, 1.0))
+            .collect();
+        let trim = NurbCurve::new(trim, 3, at).unwrap();
+        let trim = Curve::from(BSplineCurve::from_nurb(trim, 2, false));
+        let before = k.work_counters.same_parameter_bisections();
+        let cut = [5e-8, 5e-5];
+        let g = trim_same_parameter_gap_bound_near(&k, &s, &edge, &trim, [0.0, 2.0], 1e-9, cut)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            k.work_counters.same_parameter_bisections(),
+            before,
+            "bisected: {g:e}"
+        );
+        assert!(gap - 1e-12 <= g && g <= 5e-8, "{g:e}");
+    }
+
     /// An arc on a cylinder's side, the net's row at `v1` over half its turn, and its trim, the
     /// cubic along that row with its points `share` of the net's height below it: the trim's
     /// image is `gap`, `share` times that height in mm, off its edge at every parameter, in

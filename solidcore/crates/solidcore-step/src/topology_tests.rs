@@ -13950,6 +13950,82 @@ fn a_cross_hole_s_spline_rims_are_read_without_healing_its_faces() {
     assert!(polls < 100_000, "{polls}");
 }
 
+/// #37028: a cone between a circle of radius 1200 and one of radius 50, 300 mm up and 400 mm aside,
+/// its side one spline face of degree 12 by 1 on the knots 0, π and 2π as they are written to 12
+/// digits, with no pcurves of its own. Each rim's pcurve is a fitted cubic with a knot a rounding
+/// off the face's knot at π. The proof of its gap moved the piece there into its patch by a share
+/// of the span, which alone cost 2.9e-8 mm of the 5e-8 mm the rim may lie off, so both rims were
+/// bisected into 50,000 pieces. The half circle is the polynomial through `cos πs` and `sin πs` at
+/// nine interior places, with their values and slopes at the ends: 4.1e-8 mm off at radius 1200.
+/// The work is the kernel's own count of its checks for a stop, the same on every machine. The
+/// section at each height is a circle whose radius runs evenly from one to the other, so the
+/// volume is `π h (R² + R r + r²) / 3`.
+#[test]
+fn an_oblique_cone_s_rims_are_proved_on_its_spline_face_without_bisecting_them() {
+    // (the first seven of the half circle's thirteen points; the others mirror them in x)
+    const HALF: [V; 7] = [
+        [1.0, 0.0, 0.0],
+        [1.0, 0.261_799_387_799_149_46, 0.0],
+        [0.925_230_268_187_360_8, 0.523_598_775_716_136_7, 0.0],
+        [0.775_690_819_606_073_1, 0.761_908_558_818_454_9, 0.0],
+        [0.559_580_995_497_183_1, 0.953_239_142_089_194_2, 0.0],
+        [0.293_299_900_192_381_1, 1.077_320_789_688_992, 0.0],
+        [0.0, 1.120_323_732_556_823_2, 0.0],
+    ];
+    let half = |i: usize| if i <= 6 { HALF[i] } else { [-HALF[12 - i][0], HALF[12 - i][1], 0.0] };
+    // (each half without its point at π: the knot there is written 11 times, so the two halves
+    // join with one slope and that point lies in the middle of its neighbours)
+    let round: Vec<V> = (0..12).map(half).chain((1..=12).map(|i| neg(half(i)))).collect();
+    let (big, small, height, aside) = (1200.0, 50.0, 300.0, 400.0);
+    let bottom_at = |p: V| [big * p[0], big * p[1], 0.0];
+    let top_at = |p: V| [aside + small * p[0], small * p[1], height];
+    let mut w = W::default();
+    let rows: Vec<String> = round
+        .iter()
+        .map(|&p| {
+            let (a, b) = (w.pt(bottom_at(p)), w.pt(top_at(p)));
+            format!("(#{a},#{b})")
+        })
+        .collect();
+    let surface = w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',12,1,({}),.UNSPECIFIED.,.T.,.F.,.F.,(13,11,13),(2,2),(0.,3.14159265359,6.28318530718),(0.,1.),.UNSPECIFIED.)",
+        rows.join(",")
+    ));
+    let (up, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let (p0, p1) = (bottom_at(HALF[0]), top_at(HALF[0]));
+    let (v0, v1) = (w.vertex(p0), w.vertex(p1));
+    let (c0, c1) = (w.circle([0.0; 3], up, x, big), w.circle([aside, 0.0, height], up, x, small));
+    let bottom = w.add(format!("EDGE_CURVE('',#{v0},#{v0},#{c0},.T.)"));
+    let top = w.add(format!("EDGE_CURVE('',#{v1},#{v1},#{c1},.T.)"));
+    let seam = w.line_edge((v0, p0), (v1, p1), true, len3(sub3(p1, p0)));
+    let uses = [w.oe(bottom, true), w.oe(seam, true), w.oe(top, false), w.oe(seam, false)];
+    let bx = w.bound(&uses, true, true);
+    let side = w.face(&[bx], surface, true);
+    let mut cap = |edge: u64, z: f64, upwards: bool| {
+        let plane = w.plane([0.0, 0.0, z], up, x);
+        let u = w.oe(edge, upwards);
+        let bx = w.bound(&[u], true, true);
+        w.face(&[bx], plane, upwards)
+    };
+    let caps = [cap(bottom, 0.0, false), cap(top, height, true)];
+    let shell = closed_shell(&mut w, &[side, caps[0], caps[1]]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('oblique cone',#{shell})"));
+    let ex = w.file(&[solid]);
+    let work = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+    let s = solidcore_ops::cancel::within(&work, || one_solid_with(&ex, &solidcore_ops::pcurve::KernelTrims));
+    let polls = work.polls().unwrap();
+    assert_eq!(counts(&s.brep), [2, 1, 3, 3, 2]);
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+    for e in &s.brep.edges {
+        assert_eq!(e.tolerance, 1e-7, "the file's");
+    }
+    let (volume, report) = volume_and_check(&s);
+    let whole = PI * height * (big * big + big * small + small * small) / 3.0;
+    assert!((volume - whole).abs() < 1e-9 * whole, "{volume} vs {whole}");
+    assert!(report.is_valid(), "{report}");
+    assert!(polls < 20_000, "{polls}");
+}
+
 /// #35994: a torus with a hole through it at an angle, from a file with no pcurves. On the hole's
 /// cylinder the sheet taken as it is gives a rim whose pcurve lies on the edge but runs 0.11 mm
 /// ahead of it in one short span, and the edge came in 0.22 mm wide to cover that. The healed
