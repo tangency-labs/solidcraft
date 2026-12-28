@@ -98,6 +98,8 @@ pub struct Entry {
     /// The persistent names of its faces, edges or vertex: they survive an edit, so an item whose names are
     /// all gone was changed away or deleted.
     pub names: Vec<String>,
+    /// Vertex names identify corners only within the design that supplied the pick.
+    pub vertex_document: Option<String>,
     /// The pill in the message it was picked for (`«n: …»`), 0 for what is not placed in the text
     /// (Attach selection).
     pub group: u32,
@@ -116,6 +118,7 @@ impl Entry {
         // `detail`) does not count.
         self.kind == other.kind
             && self.label == other.label
+            && self.vertex_document == other.vertex_document
             && (!matches!(self.sels.first(), Some(Sel::Vertex { .. })) || self.names == other.names)
             && self.sels.len() == other.sels.len()
             && self.sels.iter().zip(&other.sels).all(|(a, b)| same_item(a, b))
@@ -136,7 +139,7 @@ impl Entry {
     }
 
     fn new(kind: Kind, label: String, detail: String) -> Entry {
-        Entry { kind, label, detail, sels: Vec::new(), names: Vec::new(), group: 0, cut: None, attached: false }
+        Entry { kind, label, detail, sels: Vec::new(), names: Vec::new(), vertex_document: None, group: 0, cut: None, attached: false }
     }
 }
 
@@ -368,6 +371,9 @@ impl NameCache {
 /// In particular, a legacy entry containing coordinates alone is historical.
 fn current_vertex(session: &Session, entry: &Entry) -> Option<Sel> {
     let [Sel::Vertex { body, point }] = entry.sels.as_slice() else { return None };
+    if entry.vertex_document.as_ref() != Some(&session.document_id) {
+        return None;
+    }
     let [name] = entry.names.as_slice() else { return None };
     let state = session.world_state().ok()?;
     let model = state.body(body)?;
@@ -636,6 +642,7 @@ fn entry(session: &mut Session, sel: &Sel, listings: &mut HashMap<(&'static str,
                 && let Some(model) = state.body(body)
                 && let Some(name) = crate::doc::naming::exact_vertex_name_at(model, *point)
             {
+                item.vertex_document = Some(session.document_id.clone());
                 item.names.push(name);
             }
             item

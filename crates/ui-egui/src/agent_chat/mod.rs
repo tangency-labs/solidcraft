@@ -3124,7 +3124,7 @@ pub(crate) fn lit<'a>(
         // What it stands for too: two entries that read the same can point at different things
         // (an entry without persistent names lights its selection as it was picked). `Sel` holds
         // floats, so its text stands in for it.
-        (&e.label, &e.detail, e.group, &e.names, format!("{:?}", e.sels)).hash(&mut hasher);
+        (&e.label, &e.detail, e.group, &e.names, &e.vertex_document, format!("{:?}", e.sels)).hash(&mut hasher);
         context::cut_is_gone(session, e).hash(&mut hasher);
     }
     let key = hasher.finish();
