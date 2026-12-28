@@ -1550,6 +1550,37 @@ fn rails_wholly_past(
             &mut *target
         };
         if !carried(k, on, solver, inputs, &sides, out, true)? {
+            // a side rolled onto a sharp edge beside the other side's whole face is not rolled
+            // where, the other side on its own edge, the ball is back on that side's own face: a
+            // foot's round a little larger than its post is high hangs past the post's top edge
+            // beside the whole floor, but resting on the rim of a narrow ledge the ball touches
+            // the post below its top. The other side rolls alone. A coaxial ledge is asked below.
+            let mut back = [false; 2];
+            for (rail, slot) in back.iter_mut().enumerate() {
+                let (mut own, mut other) = (none, out);
+                if let (Some(own), Some(other)) = (own.get_mut(rail), other.get_mut(rail)) {
+                    *own = other.take();
+                }
+                *slot = out.iter().flatten().all(|r| r.onto_edge)
+                    && !rolls_off_coaxial_ledge(target, inputs, &own)?
+                    && back_on_face(
+                        k,
+                        copy_of(&mut copy, target)?,
+                        solver,
+                        inputs,
+                        &sides,
+                        other,
+                        rail,
+                    )?;
+            }
+            if back.iter().filter(|b| **b).count() == 1 {
+                for (slot, back) in out.iter_mut().zip(back) {
+                    if back {
+                        *slot = None;
+                    }
+                }
+                return Ok((out, sides.past_a_wall));
+            }
             // rolling the other side can bring the ball back over the ledge: a boss's foot
             // whose round touches the round of its top rests on the ledge, though beside the
             // boss's wall carried on it would hang past the rim (#39329). A ledge that is
@@ -2232,8 +2263,8 @@ fn end_on_far_edge(
 /// beyond's surface (its sign following the normals across the edge), each such side's contact
 /// lies on that face, and that face's offset by the ball does not fold there ([`offset_folds`]).
 /// A trial that fails is not carried ([`probe`]). The solver is as before after. `slight`:
-/// whether a ball may hang past a coaxial ledge by as little as the angle tolerance
-/// ([`rolls_off_coaxial_ledge`]), not the tangency tolerance.
+/// whether a ball rolled onto one sharp edge, its other side not, may hang past the face by as
+/// little as the angle tolerance, not the tangency tolerance.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the trial; those of saving and restoring
@@ -2253,6 +2284,65 @@ fn carried(
     let trial = probe(carried_rolled(
         k, target, solver, inputs, sides, rollovers, slight,
     ));
+    solver.base_mut().set_offsets_data(&saved)?;
+    solver.base_mut().rolled_faces = saved_rolled;
+    solver.base_mut().rolled_edges = saved_edges;
+    Ok(trial?.unwrap_or(false))
+}
+
+/// Whether the ball, the other side rolled onto its edge as `other` says, touches the own face of
+/// rail `rail` at every one of `sides`'s sections. A trial that fails is not back ([`probe`]). The
+/// solver is as before after.
+///
+/// # Errors
+/// [`SolidError::Unported`] and a cancellation from the trial; those of saving and restoring
+/// the solver's offset surfaces.
+fn back_on_face(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    sides: &Sides,
+    other: [Option<Rollover>; 2],
+    rail: usize,
+) -> Result<bool> {
+    let saved = solver.base().offsets_data()?;
+    let saved_rolled = solver.base().rolled_faces;
+    let saved_edges = solver.base().rolled_edges;
+    let trial = probe((|| {
+        if !carried_rolled(k, target, solver, inputs, sides, other, true)? {
+            return Ok(false);
+        }
+        // (`carried_rolled` leaves the solver rolled)
+        let mut past = sides.onto;
+        for (past, rollover) in past.iter_mut().zip(&other) {
+            *past = *past || rollover.is_some();
+        }
+        let past = read_past(solver, inputs, past)?;
+        let (Some(&face), Some(balls)) = (
+            inputs.faces.get(rail),
+            sections(
+                k,
+                target,
+                solver,
+                &inputs.offsets,
+                past,
+                &sides.curve,
+                &sides.ts,
+                inputs.seam_split,
+            )?,
+        ) else {
+            return Ok(false);
+        };
+        let tolerance = target.tolerance();
+        for ball in &balls {
+            let uv = ball.uv_pos(side_of(rail));
+            if off(classify(k, target, face, uv, tolerance)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })());
     solver.base_mut().set_offsets_data(&saved)?;
     solver.base_mut().rolled_faces = saved_rolled;
     solver.base_mut().rolled_edges = saved_edges;
@@ -2446,24 +2536,25 @@ fn carried_rolled(
         return Ok(false);
     };
     let tolerance = target.tolerance();
-    // How far inside the fan the ball must lie (#24374). For a round the closed form leaves
-    // unrolled, one side rolled onto a sharp edge and the other on its own face, that side's
-    // contact lies off its face at every section: the ball rolls on the edge at any direction
-    // of the fan. The tangency tolerance (10 degrees by default) as the margin only refused a
-    // ball a few degrees past the face (the L wall's 6.4 degrees, the lobes' 1.0 at r 6.1),
-    // which nothing else builds; there it is the kernel's angle tolerance (`SM_ANG_TOL_RAD`,
-    // 0.5 degrees), as the solver's angle tests take. The same holds on a flat ledge about a
-    // coaxial wall, the circular case of the straight step (#22150: a ledge 2.5 wide at r 3,
-    // 9.6 degrees past). A ball rolled onto two edges at once keeps the tangency tolerance, as
-    // before.
-    // At the end of the fan where the ball touches the face it rolls off, such a round has no
-    // margin (tangency-labs/solidcraft#41435): its contact lies off that face, so it is on the edge
-    // however little it is past it. A margin there refused a ball only just too large for the wall,
-    // and the caller then built the round on the wall carried on, up to a ledge beside its edge.
+    // How far inside the fan the ball must lie (#24374). For a round with one side rolled onto a
+    // sharp edge and the other on its own face, that side's contact lies off its face at every
+    // section: the ball rolls on the edge at any direction of the fan. The tangency tolerance (10
+    // degrees by default) as the margin only refused a ball a few degrees past the face (the L
+    // wall's 6.4 degrees, the lobes' 1.0 at r 6.1), which nothing else builds; there it is the
+    // kernel's angle tolerance (`SM_ANG_TOL_RAD`, 0.5 degrees), as the solver's angle tests take:
+    // along a lone edge, on a flat ledge about a coaxial wall (#22150: a ledge 2.5 wide at r 3,
+    // 9.6 degrees past), and along each edge of a chain, whose straight pieces hang past their
+    // ledge as its arcs do (#41649: a wall's foot round a corner, the ledge 4 wide at r 4.5, 6.4
+    // degrees past). A ball rolled onto two edges at once keeps the tangency tolerance, as before.
+    // At the end of the fan where the ball touches the face it rolls off, a round along a lone edge
+    // or on such a coaxial ledge has no margin (tangency-labs/solidcraft#41435): its contact lies off
+    // that face, so it is on the edge however little it is past it. A margin there refused a ball
+    // only just too large for the wall, and the caller then built the round on the wall carried on,
+    // up to a ledge beside its edge.
     let one_edge = rollovers.iter().flatten().count() == 1;
     let off_its_face = one_edge
         && (sides.onto_edge_only || slight && rolls_off_coaxial_ledge(target, inputs, &rollovers)?);
-    let fan_margin = if off_its_face {
+    let fan_margin = if one_edge && (sides.onto_edge_only || slight) {
         inputs.tangency.min(ANG_TOL_RAD)
     } else {
         inputs.tangency
