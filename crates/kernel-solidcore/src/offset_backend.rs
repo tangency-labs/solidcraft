@@ -557,7 +557,20 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     };
     let attempt = |t: f64, further: bool| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
-        let mut usual = settled(t, ShellRules::Usual);
+        // The wall asked for, refused with an edge or a corner made by the rules of #34749 for them,
+        // is made once more without those rules, as [`either_offset_edges`] does for the other offsets:
+        // where the wall of a hole at the rim meets the wall of the side, the curve nearer to the edge's
+        // copies can part two faces at their corner. The thinner walls a refusal tries are left out, or
+        // the tries would multiply. Pinned by
+        // `shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole` (engine).
+        let usually = || settled(t, ShellRules::Usual);
+        let mut usual = if further {
+            solidcore_ops::session::settling_offset_edges(usually, |done| {
+                done.as_ref().err().is_none_or(|refusal| ends_the_search(&refusal.0) || crate::smlib_boolean::stopped(&refusal.0))
+            })
+        } else {
+            usually()
+        };
         if let Err(first) = usual {
             let pole = further && crate::validation::left_a_pole(&first.0);
             usual = if pole && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
