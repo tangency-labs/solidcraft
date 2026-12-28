@@ -186,7 +186,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, form_seam: None } => {
+        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, form_seam: None, faces_one_way } => {
             let tol = val(vals, tolerance, Kind::Length)?;
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             let idx: Vec<usize> = resolved_bodies
@@ -213,8 +213,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
                 let surfaces: Vec<bool> = idx.iter().map(|&i| st.bodies.get(i).is_some_and(ModelBody::is_surface)).collect();
-                stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| {
-                    if *stays_surface { kernel::stitch_as_surface(bodies, tol, true) } else { kernel::stitch_at_requested_tolerance(bodies, tol) }
+                stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| match (*stays_surface, *faces_one_way) {
+                    (true, one_way) => kernel::stitch_as_surface(bodies, tol, true, one_way),
+                    (false, true) => kernel::stitch_sheets_at_requested_tolerance(bodies, tol),
+                    (false, false) => kernel::stitch_at_requested_tolerance(bodies, tol),
                 })?
             };
             let mut consumed = vec![false; st.bodies.len()];
@@ -1772,6 +1774,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stitch,
             remove_original,
             tolerance,
+            faces_one_way,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -1819,7 +1822,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let analysis = mid::analyze(&mb.body, &opts)?;
             let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
             let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
-            let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch)?;
+            let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch, *faces_one_way)?;
             let notes = mid::report_chosen(&analysis, &chosen, &sheets);
             mid::something_built(&sheets, &notes)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
@@ -2284,12 +2287,18 @@ fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
 
 /// Points on the edges picked at `picks`, where the edges are now (#33103). A pick whose edge
 /// was named when it was picked (`names`, one a pick, empty for none) is that edge wherever a
-/// change before the feature has moved it: the pick itself while it still lies on the edge, else
-/// the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
+/// change before the feature has moved it: the pick itself while it still lies on the edge and
+/// off its ends, else the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
 /// point it was, and the edge nearest that, as before names were kept.
 fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) -> Vec<Vec3> {
-    let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::naming::find_edge(b, name, at).ok());
+    let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::name_lookup::locate_edge_off_corners(b, name, at).ok());
     picks.iter().enumerate().map(|(i, p)| names.get(i).filter(|n| !n.is_empty()).and_then(|n| now(n, p.0)).unwrap_or(p.0)).collect()
+}
+
+/// The picks of an extension of `sheet`, the model before it, where their edges are now
+/// (`names`, its `Feature::edge_names`), as evaluating it finds them: what its Edit window shows.
+pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[crate::Position]) -> Vec<crate::Position> {
+    followed(&[sheet], names, picks).into_iter().map(crate::Position).collect()
 }
 
 /// The names of the edges of `bodies` picked at `picks`, one a pick: empty for a pick that lies

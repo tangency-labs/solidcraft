@@ -583,7 +583,7 @@ fn size_ok(x: f64) -> bool {
 
 /// The entity of `list` that record index `i` names, each once in `out`. The kernel's own
 /// order until the record's canonical order (the conversion's `Order`) takes its place.
-fn each_once<T: Copy + PartialEq>(list: &[T], indices: &[usize]) -> Result<Vec<T>> {
+pub(crate) fn each_once<T: Copy + PartialEq>(list: &[T], indices: &[usize]) -> Result<Vec<T>> {
     let mut out: Vec<T> = Vec::new();
     for &i in indices {
         let x = list.get(i).copied().ok_or(Error::Argument)?;

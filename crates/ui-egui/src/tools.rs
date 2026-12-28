@@ -33,6 +33,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it has no window: its face, direction and value come with the call",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.line.segment_kind",
+            reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
@@ -482,6 +488,7 @@ pub fn on_hover(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         crate::sketch_line_arc::rejoin(app, &mut tool);
         app.tool = Some(tool);
     }
+    crate::sketch_line_arc::follow_direction(app, proj, pos);
     // The alignment tool takes a line's middle as a point: with Shift held, from anywhere on the
     // line; with a point already picked, where the cursor is on the middle (#20442). With no
     // point picked the cursor takes the line, so a line picked on its own is still made
