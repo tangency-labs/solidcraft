@@ -2080,7 +2080,7 @@ fn offset_faces_noting(
 /// `mb` as it was before the feature that is being built, where that feature has changed it: one copy
 /// of a repeated face move has moved a face, and the next one is on the same body. `bodies` are the
 /// bodies the feature began with.
-fn before_this<'a>(bodies: Option<&'a [ModelBody]>, mb: &ModelBody) -> Option<&'a ModelBody> {
+fn before_this<'a>(bodies: Option<&'a BodyList>, mb: &ModelBody) -> Option<&'a ModelBody> {
     bodies?.iter().find(|b| b.name == mb.name).filter(|b| !b.body.same(&mb.body))
 }
 
@@ -37288,7 +37288,7 @@ fn replay_planned(
                     continue;
                 }
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                let nb = mb.traced().then(offset_faces_noting((doc, f), &mb, before_this(began_with.as_deref(), &mb), &moved, d, warning)?);
+                let nb = mb.traced().then(offset_faces_noting((doc, f), &mb, before_this(began_with.as_ref(), &mb), &moved, d, warning)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);
                 }
@@ -37361,7 +37361,7 @@ fn replay_planned(
                     }
                 };
                 let target = st.bodies.get_mut(i).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-                let before = before_this(began_with.as_deref(), target);
+                let before = before_this(began_with.as_ref(), target);
                 moved.apply((doc, f), target, before)?;
             }
             continue;
