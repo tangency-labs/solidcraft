@@ -253,7 +253,9 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         });
     }
     // A Motion Study step solving: the step of how many, once it has taken long enough to show.
-    if let Some(solve) = crate::motion_study_job::solving(app).filter(|s| s.long()) {
+    if crate::dialogs_motion::simulating(app) {
+        rows.push(Row { cancel: Some(Cancel::MotionStudy), ..Row::new(crate::motion_study_job::KEY.to_string(), command_name("motion.simulate")) });
+    } else if let Some(solve) = crate::motion_study_job::solving(app).filter(|s| s.long()) {
         rows.push(Row {
             steps: Some((solve.step as usize, solve.total as usize)),
             completed: true,

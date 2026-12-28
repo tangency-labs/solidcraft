@@ -62,6 +62,7 @@ type Answer = Result<Arc<Results>, String>;
 struct Job {
     inputs: Inputs,
     progress: Arc<Progress>,
+    started: web_time::Instant,
     reply: Mutex<mpsc::Receiver<Answer>>,
 }
 
@@ -75,7 +76,7 @@ impl Job {
     fn start(app: &crate::SolveApp, base: &BTreeMap<u64, Mat>, study: &Value, inputs: Inputs) -> Result<Arc<Self>, String> {
         let (send, receive) = mpsc::channel();
         let progress = Arc::new(Progress::default());
-        let job = Arc::new(Self { inputs, progress: progress.clone(), reply: Mutex::new(receive) });
+        let job = Arc::new(Self { inputs, progress: progress.clone(), started: web_time::Instant::now(), reply: Mutex::new(receive) });
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut scratch = app.session.scratch();
@@ -354,10 +355,14 @@ fn readout(v: f64) -> String {
 }
 
 impl Simulation {
-    pub(super) fn cancel_job(&mut self) {
-        if let Some(job) = self.job.take() {
-            job.progress.cancel();
-        }
+    pub(super) fn long(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.started.elapsed() >= crate::motion_study_job::SHOWN_AFTER)
+    }
+
+    pub(super) fn cancel_job(&mut self) -> bool {
+        let Some(job) = self.job.take() else { return false };
+        job.progress.cancel();
+        true
     }
 
     fn update_inputs(&mut self, current: Option<Inputs>, playing: &mut bool) {
@@ -573,7 +578,7 @@ mod tests {
         {
             let (send, reply) = mpsc::channel();
             let progress = Arc::new(Progress::default());
-            let job = Arc::new(Job { inputs, progress: progress.clone(), reply: Mutex::new(reply) });
+            let job = Arc::new(Job { inputs, progress: progress.clone(), started: web_time::Instant::now(), reply: Mutex::new(reply) });
             let mut sim = Simulation { inputs: Some(inputs), job: Some(job), cursor: 15.0, ..Simulation::default() };
             let mut playing = true;
             drop(sim.clone());
@@ -741,6 +746,49 @@ mod tests {
         assert!(r.drives[0].effort[mid].abs() < 1e-6);
         assert!(r.placements(mid).unwrap()[&block][3][2].abs() < 1e-7);
         assert_eq!(h.app.session.doc.assembly.studies.len(), 1);
+    }
+
+    #[test]
+    fn long_simulation_stops_on_edit_on_the_operations_x_and_on_close() {
+        let (mut h, _, _, _) = arm();
+        let duration = |h: &mut Harness, value: &str| {
+            let Some(Kind::Motion(Mo::MotionStudy { analysis, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no study") };
+            analysis.simulation.duration = value.to_owned();
+            h.frames(2);
+        };
+        let start = |h: &mut Harness| {
+            h.step(&json!({"widget":"Run simulation"})).unwrap();
+            let job = simulation(h).job.as_ref().expect("started");
+            Arc::downgrade(&job.progress)
+        };
+        let stopped = |progress: std::sync::Weak<Progress>| {
+            // The thread keeps a strong reference during the entire solve.
+            let began = std::time::Instant::now();
+            while progress.upgrade().is_some() && began.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(progress.upgrade().is_none(), "simulation thread did not exit");
+        };
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.call("ui.start", json!({"command":"motion.study","params":{"study":"Swing"}}));
+        h.frames(4);
+        h.step(&json!({"widget":"Motor torque"})).unwrap();
+        h.frames(3);
+        duration(&mut h, "600");
+        let first = start(&mut h);
+        duration(&mut h, "610");
+        assert!(simulation(&h).job.is_none() && simulation(&h).result.is_none());
+        let second = start(&mut h);
+        stopped(first);
+        std::thread::sleep(crate::motion_study_job::SHOWN_AFTER);
+        h.frame();
+        crate::operations::cancel(&mut h.app, crate::motion_study_job::KEY).unwrap();
+        h.frames(2);
+        assert!(simulation(&h).job.is_none() && simulation(&h).result.is_none());
+        stopped(second);
+        let last = start(&mut h);
+        crate::dialogs::cancel(&mut h.app);
+        stopped(last);
     }
 
     #[test]

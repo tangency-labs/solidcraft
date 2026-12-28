@@ -559,9 +559,19 @@ fn show_as_frame(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>, pre
     true
 }
 
-/// Stop the step `mo` is solving, and its playback (see [`crate::motion_study_job::cancel`]).
+/// A simulation that has run long enough for the operations panel.
+pub(crate) fn simulating(app: &SolveApp) -> bool {
+    let Some(Kind::Motion(Mo::MotionStudy { analysis, .. })) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
+    analysis.simulation.long()
+}
+
+/// Stop the step or simulation `mo` is solving, and its playback (see [`crate::motion_study_job::cancel`]).
 pub(crate) fn stop_solving(mo: &mut Mo) -> bool {
-    let Mo::MotionStudy { preview, playing, step, .. } = mo else { return false };
+    let Mo::MotionStudy { preview, playing, step, analysis, .. } = mo else { return false };
+    if analysis.simulation.cancel_job() {
+        *playing = false;
+        return true;
+    }
     let Some(job) = preview.solving.take() else { return false };
     job.cancel();
     preview.stopped = Some((step.round().max(0.0) as u64, job.key));
@@ -1002,7 +1012,8 @@ fn restore(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>) {
 pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
     let Kind::Motion(k) = &mut d.kind else { return };
     match k {
-        Mo::MotionStudy { saved, preview, .. } => {
+        Mo::MotionStudy { saved, preview, analysis, .. } => {
+            analysis.simulation.cancel_job();
             end_frames(app, preview);
             if preview.clear() {
                 app.session.revision += 1;

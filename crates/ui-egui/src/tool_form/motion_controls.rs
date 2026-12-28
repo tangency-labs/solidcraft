@@ -4,9 +4,11 @@ use egui::{Align2, FontId, Rect, Sense, Stroke, pos2, vec2};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::form::Transport;
 
-fn short(v: f64) -> String {
+fn short(v: f64, range: f64) -> String {
     let a = v.abs();
-    if a > 0.0 && a < 0.001 {
+    if a == 0.0 || (a < 0.001 && a < 1e-9 * range) {
+        "0.000".to_owned()
+    } else if a < 0.001 {
         format!("{v:.2e}")
     } else if a >= 1000.0 {
         format!("{v:.0}")
@@ -44,6 +46,8 @@ pub(super) fn chart(ui: &mut egui::Ui, xs: &[f64], ys: &[f64], unit: &str, total
     }
     let (lo, hi) = ys.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
     if lo.is_finite() {
+        // Use the range before padding: even a constant microscopic torque is significant.
+        let range = hi - lo;
         // A flat line sits in the middle.
         let pad = if hi - lo < 1e-9 * hi.abs().max(1.0) { 1.0f64.max(hi.abs() * 0.1) } else { 0.0 };
         let (lo, hi) = (lo - pad, hi + pad);
@@ -54,10 +58,10 @@ pub(super) fn chart(ui: &mut egui::Ui, xs: &[f64], ys: &[f64], unit: &str, total
         let pts: Vec<egui::Pos2> = xs.iter().zip(ys).filter(|(_, v)| v.is_finite()).map(|(s, v)| pos2(x(*s), y(*v))).collect();
         p.add(egui::Shape::line(pts, Stroke::new(1.5, t.accent)));
         let font = FontId::proportional(solidcraft_theme::Tokens::get().font_micro);
-        p.text(r.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, format!("{} {unit}", short(hi)), font.clone(), t.text_dim);
-        p.text(r.left_bottom() + vec2(4.0, -2.0), Align2::LEFT_BOTTOM, format!("{} {unit}", short(lo)), font.clone(), t.text_dim);
+        p.text(r.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, format!("{} {unit}", short(hi, range)), font.clone(), t.text_dim);
+        p.text(r.left_bottom() + vec2(4.0, -2.0), Align2::LEFT_BOTTOM, format!("{} {unit}", short(lo, range)), font.clone(), t.text_dim);
         if let Some(v) = value_at(xs, ys, now) {
-            p.text(r.right_top() + vec2(-4.0, 2.0), Align2::RIGHT_TOP, format!("{} {unit}", short(v)), font, t.text);
+            p.text(r.right_top() + vec2(-4.0, 2.0), Align2::RIGHT_TOP, format!("{} {unit}", short(v, range)), font, t.text);
         }
     }
     // Where steps 0 and `total` fall, for a scenario or an agent to click between.
@@ -133,4 +137,18 @@ pub(super) fn key_strip(ui: &mut egui::Ui, keys: &[u32], total: u32, now: u32, t
     }
     let px = x(now);
     p.line_segment([pos2(px, r.top()), pos2(px, r.bottom())], Stroke::new(1.5, t.warning));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short;
+
+    #[test]
+    fn motion_plot_hides_roundoff_but_keeps_small_loads() {
+        assert_eq!(short(-1.11e-16, 90.0), "0.000");
+        assert_eq!(short(-0.0, 0.0), "0.000");
+        assert_eq!(short(2.5e-8, 1.0e-7), "2.50e-8");
+        assert_eq!(short(1.11e-16, 0.0), "1.11e-16");
+        assert_eq!(short(0.002, 2.0), "0.002");
+    }
 }

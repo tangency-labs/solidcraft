@@ -28,7 +28,7 @@ pub(crate) const POLL: std::time::Duration = std::time::Duration::from_millis(30
 
 /// How long a step solves before it shows as an operation: a quick step (most of them) does not
 /// flash a row on every frame of playback.
-const SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+pub(crate) const SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 
 type Answer = Arc<Mutex<Option<Result<(StudyPose, Played), String>>>>;
 
