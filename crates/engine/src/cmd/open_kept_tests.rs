@@ -1615,6 +1615,54 @@ fn a_joint_on_a_divided_edge_keeps_the_saved_body() {
     }
 }
 
+/// #42898: `split-faces-kept-0.69.2.sc`, saved by SolidCraft 0.69.2, has two bodies on the outline
+/// (0, -10) (40, -10) (40, 30) (30, 30) (30, 0) (10, 0) (10, 30) (0, 30), of 40 x 40 - 20 x 30 =
+/// 1000 mm²: the sheet `U`, and `V`, the outline extruded 5 mm, with the larger piece of its top
+/// painted. Split Face cut the face of `U` and the top of `V` along a spline across the left arm,
+/// from (0, 15) to (10, 15), whose control points' heights 15, 16, 14, 15 average 15: 10 x 15 =
+/// 150 mm² of the arm lies under it, so the pieces are 10 x 30 - 150 = 150 mm² and 1000 - 150 =
+/// 850 mm². 0.69.2 cut along the spline alone; this version runs it on past its ends and cuts the
+/// right arm too, so both bodies come out differently and are kept as saved.
+///
+/// The kept bodies have the saved ones' faces, edges, vertices and face areas, counted as the
+/// kernel counts them and as Measure does, which counts the pieces of one plane as one face where
+/// nothing split it on purpose. `U`: 2 faces; the 8 sides, the 2 the spline ends on cut in two,
+/// and the spline: 8 + 2 + 1 = 11 edges; 8 + 2 = 10 vertices. Measured: the spline and each
+/// piece's rim, 3 edges, between the spline's 2 ends. `V`: the extrusion's 10 faces, 24 edges and
+/// 16 vertices, and 1, 3 and 2 more: 11, 27 and 18, counted either way.
+#[test]
+fn split_faces_kept_as_saved_keep_their_pieces_apart() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-faces-kept-0.69.2.sc");
+    let (_, saved) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).unwrap();
+    let saved = saved.final_state().unwrap();
+    let mut s = Session::default();
+    let said = warnings(&s.execute("doc.open", &json!({"path": path})).unwrap());
+    let measured = s.execute("inspect.measure", &json!({})).unwrap();
+    let now = s.model.state();
+    let areas = |b: &solidcraft_kernel::Body| {
+        let mut areas: Vec<f64> = (0..b.face_count()).map(|f| b.face_area(f).unwrap().unwrap()).collect();
+        areas.sort_by(f64::total_cmp);
+        areas
+    };
+    for (name, kernel, merged) in [("U", [2, 11, 10], [2, 3, 2]), ("V", [11, 27, 18], [11, 27, 18])] {
+        assert!(
+            said.contains(&format!("{name} came out differently")) && said.contains(&format!("the base feature {name} Saved Model")),
+            "{name}: {said}"
+        );
+        let was = &saved.body(name).unwrap().body;
+        let m = solidcraft_kernel::measure(was).unwrap();
+        assert_eq!(([m.faces, m.edges, m.vertices], [m.merged.faces, m.merged.edges, m.merged.vertices]), (kernel, merged), "{name}: as saved");
+        let shown = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap();
+        let count = |of: &Value| ["faces", "edges", "vertices"].map(|k| of[k].as_u64().unwrap() as usize);
+        assert_eq!((count(&shown["kernel"]), count(shown)), (kernel, merged), "{name}: kept");
+        let (was, is) = (areas(was), areas(&now.body(name).unwrap().body));
+        assert!(was.len() == is.len() && was.iter().zip(&is).all(|(a, b)| (a - b).abs() <= 1e-9 * a.max(1.0)), "{name}: {was:?} saved, {is:?} kept");
+        for piece in [150.0, 850.0] {
+            assert!(is.iter().any(|a| (a - piece).abs() < 1e-6 * piece), "{name}: a piece of {piece} mm² in {is:?}");
+        }
+    }
+}
+
 /// A 10 x 20 x 30 Block a newer version made with a feature the version before can't read, opened
 /// there, worked on (`later`), saved, and brought back: the file, with that feature built again as
 /// a box `height` tall (#38762). The older version kept the body as `Block Saved Model`.

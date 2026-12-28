@@ -218,6 +218,12 @@ pub struct RecordBody {
     /// leaves this empty and keeps the original body's list. Older records omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked_faces: Vec<usize>,
+    /// The lines this body's faces were split along on purpose (Split Face), each as points in the
+    /// record's own coordinates (millimetres): the pieces on either side stay apart, as they did
+    /// in the body the record was made of. Empty for a body with none. A copy
+    /// ([`RecordBody::copy_of`]) keeps the original body's. Older records omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_lines: Vec<Vec<[f64; 3]>>,
 }
 
 impl RecordBody {

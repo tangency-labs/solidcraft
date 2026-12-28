@@ -30,6 +30,7 @@ fn kept(text: &str) -> ImportRecords {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            split_lines: Vec::new(),
         })
         .collect();
     let tree = vec![StepNode {
@@ -577,6 +578,7 @@ fn shared_records_wire_compatible_and_ptr_eq_short_circuit() {
         copy_of: None,
         sheet: false,
         unchecked_faces: Vec::new(),
+        split_lines: Vec::new(),
     };
     let nan_raw = ImportRecords::new(vec![nan_body], Vec::new(), Vec::new(), String::new());
     let nan_a = SharedRecords::new(nan_raw.clone());
@@ -625,6 +627,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
         copy_of: None,
         sheet: false,
         unchecked_faces: Vec::new(),
+        split_lines: Vec::new(),
     };
     records.bodies.push(copy);
     records.bodies.push(mesh);
@@ -876,6 +879,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
             copy_of: Some(orig_index),
             mesh: None,
             unchecked_faces: Vec::new(),
+            split_lines: Vec::new(),
         });
         indices.push(copy_index);
     }
@@ -961,6 +965,7 @@ fn old_records_from_bodies(entries: &[super::NativeRecordBody<'_>]) -> (Vec<Reco
             copy_of: None,
             sheet,
             unchecked_faces: unchecked,
+            split_lines: Vec::new(),
         });
         made.push(body);
     }
@@ -1046,6 +1051,44 @@ fn records_from_bodies_matches_the_previous_path_exactly() {
         assert_eq!(new_body.face_sources(), old_body.face_sources(), "{name}: face sources");
         assert_eq!(new_body.unchecked_faces(), old_body.unchecked_faces(), "{name}: unchecked faces");
     }
+}
+
+/// A body whose faces were split on purpose (Split Face) keeps the lines they were split along in
+/// its record, and the body made of the record has them, both the one made with the records and
+/// one made of their text read back, as a design reads it: the pieces of one plane count apart, as
+/// they did. A 30 x 20 x 10 box split by the plane x = 12 has the four faces that plane crosses in
+/// two pieces each, 6 + 4 = 10 faces, and each of its 4 edges along x in two, so 12 + 4 + 4 = 20
+/// edges and 8 + 4 = 12 vertices (12 - 20 + 10 = 2). Without the lines the pieces of each plane
+/// count as one face, and the halves of each edge as one: the box's 6 faces, 12 edges and 8
+/// vertices. A body with no such lines gives a record with no such field, as before.
+#[test]
+fn records_keep_the_lines_faces_were_split_along() {
+    use solidcore_record::{Plane, Vec3};
+    use solidcraft_geom::PlaneGeom as _;
+    let block = crate::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+    let tool = crate::SplitTool::Plane(Plane::new(Vec3::new(12.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+    let (split, _, missed) = crate::split_faces_where_crossed(&block, &[0, 1, 2, 3, 4, 5], &tool).unwrap();
+    assert_eq!(missed.len(), 2, "the plane misses the two ends");
+    let counts = |b: &crate::Body| {
+        let m = measure(b).unwrap();
+        ((m.faces, m.edges, m.vertices), (m.merged.faces, m.merged.edges, m.merged.vertices))
+    };
+    assert_eq!(counts(&split), ((10, 20, 12), (10, 20, 12)));
+    assert_eq!(counts(&split.clone().with_split_lines(None)), ((10, 20, 12), (6, 12, 8)), "the pieces without the lines");
+    let lines = split.split_lines().unwrap().clone();
+    let input = [super::NativeRecordBody { name: "Block".into(), body: &split, issues: Vec::new() }];
+    let (records, made) = super::records_from_bodies("Part", &input).unwrap();
+    assert_eq!(records.bodies[0].split_lines.len(), lines.len());
+    let read: ImportRecords = serde_json::from_str(&serde_json::to_string(&*records).unwrap()).unwrap();
+    let again = records_import(&read).unwrap();
+    for (how, body) in [("made", &made.bodies[0].body), ("read back", &again.bodies[0].body)] {
+        assert_eq!(body.split_lines(), Some(&lines), "{how}");
+        assert_eq!(counts(body), ((10, 20, 12), (10, 20, 12)), "{how}");
+    }
+    let input = [super::NativeRecordBody { name: "Block".into(), body: &block, issues: Vec::new() }];
+    let (records, made) = super::records_from_bodies("Part", &input).unwrap();
+    assert!(!serde_json::to_string(&*records).unwrap().contains("split_lines"));
+    assert_eq!(made.bodies[0].body.split_lines(), None);
 }
 
 /// Counts, not times: before, a ready body's import cloned its record twice and checked it once;

@@ -111,6 +111,7 @@ fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            split_lines: Vec::new(),
         }],
         vec![step_node(name)],
         Vec::new(),

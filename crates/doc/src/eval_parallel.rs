@@ -780,6 +780,7 @@ mod tests {
                 copy_of: None,
                 mesh: None,
                 unchecked_faces: Vec::new(),
+                split_lines: Vec::new(),
             }],
             vec![kernel::StepNode {
                 name: name.into(),

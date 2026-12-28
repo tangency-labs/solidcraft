@@ -3972,6 +3972,7 @@ mod tests {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            split_lines: Vec::new(),
         };
         let tree = vec![solidcraft_kernel::StepNode {
             name: "block".into(),
@@ -5937,6 +5938,7 @@ mod tests {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            split_lines: Vec::new(),
         };
         let records = Arc::new(solidcraft_kernel::ImportRecords::new(vec![body], Vec::new(), Vec::new(), String::new()));
         let mut doc = document();
@@ -6066,6 +6068,7 @@ mod tests {
             copy_of: None,
             sheet: false,
             unchecked_faces: Vec::new(),
+            split_lines: Vec::new(),
         };
         solidcraft_kernel::ImportRecords::new(vec![tiny; count], Vec::new(), Vec::new(), system.into())
     }
