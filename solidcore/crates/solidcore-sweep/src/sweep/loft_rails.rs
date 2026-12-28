@@ -580,19 +580,16 @@ fn pair_section_column(sections: &mut [Vec<(Plain, NurbCurve)>], column: usize) 
     }
     let mut curves: Vec<_> = plains.iter().map(|(_, n)| n.clone()).collect();
     crate::nurbs::crv_tool::p2::make_compatible_exact(&mut curves)?;
-    // Preserve the existing refusal for a bent polynomial partner. This
-    // conversion unifies rational denominators, rather than assigning an
-    // arc's weights to a polynomial curve.
-    if can_cover_column(sections, column)
-        && curves.windows(2).any(|pair| match pair {
-            [a, b] => a.cpts().iter().zip(b.cpts()).any(|(x, y)| {
-                let x = if a.is_rational() { x.w } else { 1.0 };
-                let y = if b.is_rational() { y.w } else { 1.0 };
-                (x - y).abs() > 1e-9 * (1.0 + x.abs())
-            }),
-            _ => false,
-        })
-    {
+    // A polynomial curve has the denominator 1. It is multiplied by its partners' as they are
+    // by its, so it stays the curve it was; an arc's weights are never assigned to it.
+    if curves.windows(2).any(|pair| match pair {
+        [a, b] => a.cpts().iter().zip(b.cpts()).any(|(x, y)| {
+            let x = if a.is_rational() { x.w } else { 1.0 };
+            let y = if b.is_rational() { y.w } else { 1.0 };
+            (x - y).abs() > 1e-9 * (1.0 + x.abs())
+        }),
+        _ => false,
+    }) {
         common_denominators(&mut curves)?;
     }
     for (section, curve) in sections.iter_mut().zip(curves) {
@@ -619,13 +616,6 @@ fn pair_section_column(sections: &mut [Vec<(Plain, NurbCurve)>], column: usize) 
         *entry = (plain, curve);
     }
     Ok(())
-}
-
-fn can_cover_column(sections: &[Vec<(Plain, NurbCurve)>], column: usize) -> bool {
-    sections
-        .iter()
-        .filter_map(|s| s.get(column))
-        .all(|(p, _)| p.is_rational() || collinear(&p.points))
 }
 
 fn check_section_curves(curves: &[&Curve]) -> Result<()> {
@@ -655,36 +645,10 @@ fn paired_sections(
     // Convert each corresponding piece to a common exact spline basis before pairing.
     // Keep already paired columns unchanged, including their parameter domains.
     let columns = sections.first().map_or(0, Vec::len);
-    // Preserve the established unsupported polynomial/rational pairing refusal.
-    // These columns cannot use denominator covering. Resolve them with the same
-    // compatibility implementation before admitting rails; all coverable columns
-    // and all warp refinement wait until admission succeeds.
-    let mut preflight = Vec::new();
-    if sections.iter().all(|s| s.len() == columns) {
-        for column in 0..columns {
-            if !can_cover_column(&sections, column) {
-                pair_section_column(&mut sections, column)?;
-                let lead = sections
-                    .first()
-                    .and_then(|s| s.get(column))
-                    .ok_or_else(|| invalid("sections"))?;
-                if sections
-                    .iter()
-                    .filter_map(|s| s.get(column))
-                    .any(|p| !lead.0.pairs(&p.0))
-                {
-                    return Err(unsupported(unpaired));
-                }
-                preflight.push(column);
-            }
-        }
-    }
     admission?;
     if sections.iter().all(|s| s.len() == columns) {
         for column in 0..columns {
-            if !preflight.contains(&column) {
-                pair_section_column(&mut sections, column)?;
-            }
+            pair_section_column(&mut sections, column)?;
         }
     }
     take_partner_weights(&mut sections)?;
