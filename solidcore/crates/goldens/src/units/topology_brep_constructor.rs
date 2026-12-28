@@ -622,8 +622,7 @@ const TETRA_STEP: &str = include_str!("topology_brep_constructor_tetra.stp");
 
 fn step_bodies() -> Vec<Body> {
     solidcore_step_export::import(TETRA_STEP.as_bytes(), &solidcore_step_export::Limits::default())
-        .map(|m| m.bodies)
-        .unwrap_or_default()
+        .map_or_default(|m| m.bodies)
 }
 
 fn shapes() -> Vec<(String, Body)> {

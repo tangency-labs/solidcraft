@@ -23,6 +23,7 @@ pub mod nav_bar_layout;
 pub mod navigation_bar;
 pub mod panel_runtime;
 pub mod plugin_ui;
+pub use solidcraft_ui_kit_macros::plugin;
 pub mod prefs_appearance;
 pub mod prefs_appearance_figures;
 pub mod prefs_appearance_page;
@@ -46,6 +47,7 @@ mod assistant_entry;
 mod attention;
 #[cfg(not(target_arch = "wasm32"))]
 mod blur_plan;
+pub mod calendar;
 mod card;
 mod checks;
 mod choice;
@@ -98,6 +100,8 @@ pub mod preferences_figures;
 mod preferences_layout;
 mod preferences_navigation;
 mod preferences_small;
+pub mod prefs_navigation;
+pub mod prefs_navigation_page;
 mod radial;
 pub mod recent_colors;
 mod reports;
@@ -264,6 +268,7 @@ pub use preferences_navigation::*;
 pub use preferences_small::*;
 pub use radial::RADIAL_RADIUS;
 pub use radial::radial_menu;
+pub use radial::radial_menu_preview;
 pub use reports::*;
 pub use review::ReviewAndApply;
 pub use search::CommandSearch;
@@ -318,6 +323,8 @@ pub mod gallery;
 mod prefs_appearance_tests;
 #[cfg(test)]
 mod prefs_appearance_themes_tests;
+#[cfg(test)]
+mod prefs_navigation_tests;
 #[cfg(test)]
 mod slider_tests;
 #[cfg(any(test, feature = "test-support"))]

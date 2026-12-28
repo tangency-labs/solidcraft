@@ -540,6 +540,48 @@ fn a_cylinders_and_its_holes_sizes_come_in() {
     assert_eq!(skipped_for(&reply, "unmeasurable"), ["Height"], "{reply}");
 }
 
+/// #36051: a hole's diameter comes in as it is drilled. The shaft's bore 20 across with a print
+/// allowance of 0.2 mm is drilled 20.2 across, and its top view reads 20.2; a bore that follows a
+/// bolt given as a text parameter (M8, ISO 273 normal fit: 9 mm) reads 9 there, whatever diameter
+/// it was saved with.
+#[test]
+fn a_holes_diameter_comes_in_as_it_is_drilled() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 100, "operation": "new_body", "name": "Shaft"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 100], "diameter": 20, "allowance": "0.2 mm", "name": "Bore"}));
+    let top = view(&mut s, json!("top"), [120.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let read = added(&mut s, &reply);
+    let names: Vec<&str> = read.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["Radius", "Diameter"], "{reply}");
+    assert!(read.iter().zip([20.0, 20.2]).all(|((_, r), e)| near(*r, e)), "{read:?} {reply}");
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "screw", "expression": "M6", "unit": "text"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 100, "operation": "new_body", "name": "Shaft"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 100], "clearance": "screw", "name": "Bore"}));
+    run(&mut s, "parameters.change", json!({"name": "screw", "expression": "M8"}));
+    let top = view(&mut s, json!("top"), [120.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let read = added(&mut s, &reply);
+    assert!(read.iter().any(|(n, r)| n == "Diameter" && near(*r, 9.0)), "{read:?} {reply}");
+}
+
+/// #36051: in an inch design a bare number in a hole's diameter is inches, as the hole is drilled:
+/// `base + 0.1` with base 5 mm is 5 + 2.54 = 7.54 mm across, and its top view reads that.
+#[test]
+fn a_holes_diameter_in_an_inch_design_comes_in_as_it_is_drilled() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "base", "expression": "5 mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "40 mm", "height": "100 mm", "operation": "new_body", "name": "Shaft"}));
+    run(&mut s, "solid.hole", json!({"position": ["0 mm", "0 mm", "100 mm"], "diameter": "base + 0.1", "name": "Bore"}));
+    let top = view(&mut s, json!("top"), [120.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let read = added(&mut s, &reply);
+    assert!(read.iter().any(|(n, r)| n == "Diameter" && near(*r, 7.54)), "{read:?} {reply}");
+}
+
 /// #29581: a sketch's distance from a point to a line, and between two circles. A plate from (0, 0)
 /// through (100, 0) and (80, 40) to (0, 40) with holes 10 across at (20, 20), 16 across at (50, 20)
 /// and 8 across at (70, 20), extruded 10. The top-left corner is 160 / sqrt(5) = 71.5541753 from the
@@ -623,4 +665,58 @@ fn a_circle_to_circle_distance_along_x_is_skipped() {
     assert_eq!(skipped_for(&reply, "not_supported"), [gap], "{reply}");
     let why = reply["skipped"].as_array().unwrap().iter().find(|k| k["reason"] == "not_supported").unwrap()["why"].as_str().unwrap().to_string();
     assert!(why.contains("along x or y"), "{why}");
+}
+
+/// #33303: a sketch's circle that a feature built off the sketch's plane has no edge where the
+/// sketch drew it, and its diameter was skipped ("no edge at ..."), as was a distance between two
+/// circles' centres ("no corner at ..."). One sketch on XY makes a flange: a plate 10 thick with a
+/// Ø15 hole, a boss ring from Ø35 to Ø60 standing to 30 (its circles' edges lie at z = 10 and 30,
+/// none at z = 0) and a Ø20 hole through the plate. In the top view all four diameters come in,
+/// the boss's two from its own edges, and the 50 between the centres of the boss and the Ø15
+/// hole. A diameter no edge of the model has is still skipped.
+#[test]
+fn a_circle_built_off_its_sketchs_plane_and_a_centre_distance_come_in() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flange"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-40, -40], "p1": [80, 40]}));
+    let mut centres = Vec::new();
+    for (center, diameter) in [([0, 0], 60.0), ([0, 0], 35.0), ([0, 0], 20.0), ([50, 0], 15.0), ([-30, -30], 6.0)] {
+        let made = run(&mut s, "sketch.circle.center", json!({"center": center, "radius": diameter / 2.0}))["created"].clone();
+        run(&mut s, "sketch.dimension", json!({"entities": [made["curves"][0]], "type": "diameter", "value": diameter}));
+        centres.push(made["points"][0].clone());
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": [centres[0], centres[3]], "type": "distance"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The plate: everything but the Ø15 hole (the Ø6 circle is left a part of the plate, unbuilt).
+    let plate = json!({"sketch": "Flange", "profiles": [{"point": [-35, 35]}, {"point": [-30, -30]}, {"point": [25, 0]}, {"point": [14, 0]}, {"point": [0, 0]}], "exact_regions": true, "distance": 10, "body_name": "Flange"});
+    run(&mut s, "solid.extrude", plate);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Flange", "profiles": [{"point": [25, 0]}], "exact_regions": true, "distance": 30, "operation": "join", "targets": ["Flange"]}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Flange", "profiles": [{"point": [0, 0]}], "exact_regions": true, "distance": 10, "operation": "cut", "targets": ["Flange"]}),
+    );
+    let [boss, counterbore, bore, hole, unbuilt, apart]: [String; 6] = dimensions_of(&s, "Flange").try_into().unwrap();
+
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Flange"}));
+    let read = added(&mut s, &reply);
+    let want = [(boss, 60.0), (counterbore, 35.0), (bore, 20.0), (hole, 15.0), (apart, 50.0)];
+    assert_eq!(read.len(), want.len(), "{read:?} {reply}");
+    for (name, value) in &want {
+        assert!(read.iter().any(|(n, v)| n == name && near(*v, *value)), "{name} should read {value}: {read:?} {reply}");
+    }
+    assert_eq!(skipped_for(&reply, "not_found"), [unbuilt], "{reply}");
+    // The boss's diameter is of one of the boss's own edges: a circle of radius 30 off the plane.
+    let added_list = reply["added"].as_array().unwrap().clone();
+    let of_boss = added_list.iter().find(|a| name(&a["from"]) == want[0].0).unwrap();
+    let record = run(&mut s, "drawing.dimension.inspect", json!({"dimension": of_boss["dimension"]}))["record"]["kind"].clone();
+    assert_eq!(record["radial"]["diameter"], json!(true), "{record}");
+    // Again: each is shown already, so nothing comes in twice.
+    let again = brought(&mut s, &top, json!({"sketch": "Flange"}));
+    assert!(added(&mut s, &again).is_empty() && skipped_for(&again, "already_shown").len() == want.len(), "{again}");
 }

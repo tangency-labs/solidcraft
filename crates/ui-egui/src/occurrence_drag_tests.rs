@@ -131,6 +131,18 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
 }
 
+#[test]
+fn freecad_gesture_dragging_a_free_part_moves_it_without_orbiting() {
+    let (mut h, _, free) = two_parts();
+    h.app.preferences.navigation.nav = crate::prefs::FREECAD_GESTURE_NAV.to_owned();
+    let cam = h.app.cam;
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+    assert_eq!(h.app.cam, cam, "the part drag leaves the camera in place");
+}
+
 /// Only the primary button drags a part (owner, 12-04): outside Assemble mode (where the right
 /// button spins a free part instead) a right drag and a middle drag on the free part leave it where
 /// it was, start no part drag and add no undo step; the middle one pans the view instead. A left
@@ -716,6 +728,26 @@ fn in_assemble_mode_a_dragged_part_snaps_centre_to_centre() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9);
 }
 
+/// A part dragged where no other part is shown, as a whole assembly is, has nothing to snap to: no
+/// face is read when the drag begins, and it moves as before (#35177).
+#[test]
+fn a_part_dragged_alone_reads_no_faces_for_snaps() {
+    let (mut h, base, free) = two_parts();
+    let body = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).next_back().expect("the free cube");
+    let read = |h: &Harness| crate::assemble_snap::gather(&h.app, &[free], &[], &body, 0, Vec3::new(25.0, 5.0, 10.0));
+    let both = read(&h);
+    assert!(!both.own.is_empty() && !both.targets.is_empty(), "beside the base both parts' faces are read");
+    run(&mut h, "browser.visibility", json!({"paths": [[base]], "visible": false}));
+    h.frames(2);
+    let alone = read(&h);
+    assert!(alone.own.is_empty() && alone.own_faces.is_empty() && alone.targets.is_empty(), "{alone:?}");
+    let grab = Vec3::new(25.0, 5.0, 10.0);
+    let (a, b) = (screen(&mut h, grab), screen(&mut h, grab + Vec3::new(12.0, 7.0, 0.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(12.0, 7.0, 0.0)) < 0.5, "moved {:?}", origin(&h, &[free]));
+}
+
 /// The snap bar shows in Assemble mode's options panel; with every kind turned off there, the same
 /// drop lands where the pointer let go. The bar leaves with the mode.
 #[test]
@@ -845,4 +877,70 @@ fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
         h.app.session.occurrence_placement(&[free]).expect("placement").world == solidcraft_engine::doc::IDENTITY,
         "both faces on the part that moves: refused"
     );
+}
+
+/// Draw as on a GPU, with the display refinement held: refinement follows the wall clock and can
+/// change the key with nothing built, so it is held, as joint_drag's test holds it, and a test
+/// sees only what the drag builds.
+fn on_a_gpu(h: &mut Harness) {
+    h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: None,
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
+    h.app.viewport.suspend_refinement = true;
+    h.frames(3);
+}
+
+/// On a GPU, a part dragged in Assemble mode is drawn as the drag layer (#35177): the drag places
+/// the component in the design at every step, yet the layer's scene is built once, when the drag
+/// begins, and every later step only moves the part on the GPU. Before, such a drag was not drawn
+/// as a layer and the whole model scene was built at every step, which held a 426-part assembly
+/// to about 7 frames a second. Once the part is let go, the layer ends.
+#[test]
+fn a_part_dragged_in_assemble_mode_on_a_gpu_builds_no_model_scene_per_step() {
+    let (mut h, _, free) = two_parts();
+    on_a_gpu(&mut h);
+    let (a, b, c) =
+        (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 20.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(crate::occurrence_drag::owns_design(&h.app), "the drag has moved the part and its undo step is on top");
+    let layer = h.app.viewport.drag_layer_for_test();
+    assert!(layer.is_some(), "the drag is drawn as the layer");
+    let moved = origin(&h, &[free]);
+    for k in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(b + (c - b) * (k as f32 / 6.0)));
+        play(&mut h);
+        assert_eq!(h.app.viewport.drag_layer_for_test(), layer, "step {k} of the drag built the layer's scene again");
+    }
+    assert!(origin(&h, &[free]).dist(moved) > 5.0, "the part kept moving: {:?} -> {:?}", moved, origin(&h, &[free]));
+    release(&mut h, c);
+    assert!(!crate::occurrence_drag::owns_design(&h.app), "the drag is over");
+    assert_eq!(h.app.viewport.drag_layer_for_test(), None, "the layer ends with the drag");
+}
+
+/// Surface Types switched on while a part is dragged ends the layer built with the old colours
+/// (#35185 review): Assemble mode lets the command run mid-drag, and the whole scene's key holds
+/// the colouring, while the layer's key did not, so the layer went on drawing the part and the
+/// model with the colours they had before the switch until the part was let go. Now the next
+/// step of the drag draws from a scene with the new colours.
+#[test]
+fn surface_types_switched_on_mid_drag_ends_the_layer_drawn_in_the_old_colours() {
+    let (mut h, _, _) = two_parts();
+    on_a_gpu(&mut h);
+    let (a, b, c) =
+        (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 20.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    let layer = h.app.viewport.drag_layer_for_test();
+    assert!(layer.is_some(), "the drag is drawn as the layer");
+    h.app.run("inspect.surface_types", json!({"enabled": true})).expect("Surface Types runs in Assemble mode");
+    assert!(h.app.session.surface_types && crate::occurrence_drag::owns_design(&h.app), "Surface Types is on and the drag goes on");
+    h.app.synthetic.push(egui::Event::PointerMoved(c));
+    play(&mut h);
+    assert!(crate::occurrence_drag::owns_design(&h.app), "the drag still goes on");
+    assert_ne!(h.app.viewport.drag_layer_for_test(), layer, "the layer built before Surface Types was switched on is not drawn on");
+    release(&mut h, c);
 }

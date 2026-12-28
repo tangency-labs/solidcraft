@@ -13,9 +13,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use serde::Deserialize as _;
 use serde_json::Value;
 use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent};
 use solidcraft_doc::ids;
+use solidcraft_geom::cell::PaperText;
 use solidcraft_geom::drawing_sheet::{Margins, Orientation, SheetSize};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::title_block::{self, TitleBlock};
@@ -153,6 +155,7 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         None => Vec::new(),
         Some(Value::Null) => sheet.set_title_block(None),
         Some(Value::String(name)) if name == "built-in" => sheet.set_title_block(Some(title_block::default_block())),
+        Some(Value::String(name)) if name == "iso-7200" => sheet.set_title_block(Some(title_block::iso_7200_block())),
         Some(Value::String(name)) if name == "compact" => sheet.set_title_block(Some(title_block::compact_block())),
         Some(block) => {
             let block = serde_json::from_value::<TitleBlock>(block.clone()).map_err(|e| bad(cmd, format!("`title_block`: {e}")))?;
@@ -164,11 +167,18 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         Some(Value::Null) => sheet.title_block_overrides.clear(),
         Some(Value::Object(cells)) => {
             for (cell, text) in cells {
-                match text {
-                    Value::Null => sheet.title_block_overrides.remove(cell),
-                    Value::String(text) => sheet.title_block_overrides.insert(cell.clone(), text.clone()),
-                    _ => return Err(bad(cmd, format!("`title_block_overrides.{cell}` is text or null"))),
+                let given = match text {
+                    Value::Null => {
+                        sheet.title_block_overrides.remove(cell);
+                        continue;
+                    }
+                    text => PaperText::deserialize(text).map_err(|_| bad(cmd, format!("`title_block_overrides.{cell}` is text or null")))?,
                 };
+                // A built-in message as `drawing.inspect` gives one, so what it read can be sent back.
+                if let Some(id) = given.message().filter(|id| crate::paper_words::english(id).is_none()) {
+                    return Err(bad(cmd, format!("`title_block_overrides.{cell}`: SolidCraft has no built-in message `{id}`")));
+                }
+                sheet.title_block_overrides.insert(cell.clone(), given);
             }
         }
         Some(_) => return Err(bad(cmd, "`title_block_overrides` is {cell: text or null} or null")),
@@ -241,8 +251,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         let after = if p.get("after").is_some() { sheet_at(cmd, d, p, "after")? } else { d.sheets.len().saturating_sub(1) };
         let model = d.sheets.get(after).ok_or_else(|| bad(cmd, "the drawing has no sheet to follow"))?;
         let free = (d.sheets.len() + 1..).map(|n| format!("Sheet {n}")).find(|name| d.sheets.iter().all(|s| s.name != *name)).unwrap_or_default();
-        let mut sheet =
-            Sheet { id, name: free, documents: None, excluded: Excluded::default(), title_block_overrides: BTreeMap::new(), ..(**model).clone() };
+        // A new sheet has the profile's border zones, also after one that keeps those it was saved with.
+        let mut sheet = Sheet {
+            id,
+            name: free,
+            documents: None,
+            excluded: Excluded::default(),
+            title_block_overrides: BTreeMap::new(),
+            saved_zones: false,
+            ..(**model).clone()
+        };
         apply(cmd, &mut sheet, p)?;
         d.sheets.insert(after + 1, Arc::new(sheet));
         Ok(())

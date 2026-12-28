@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::checks::{Ended, HealedBody, ImportChecks};
-use super::{FileMaterial, ImportIssue, ImportReport, ImportedBody, StepImport, StepNode};
+use super::{FileMaterial, ImportIssue, ImportReport, ImportedBody, PartShape, ReadMode, StepImport, StepNode};
 use crate::{KernelError, Result};
 
 /// Where converted imports are kept, and who computed them: kernel-api's trait, so a build with
@@ -61,22 +61,25 @@ pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) 
     f()
 }
 
-/// The installed store, with the key of `text` read selecting `body_index` and healing or not
-/// (`heal`) under this thread's rigor.
-pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<(Arc<dyn ImportStore>, String)> {
+/// The installed store, with the key of `text` read selecting `body_index`, healing or not
+/// (`heal`), and reading closed-shell surface models as surfaces or solids and each part's best
+/// shape or those a design holds (`mode`), under this thread's rigor.
+pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode) -> Option<(Arc<dyn ImportStore>, String)> {
     let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
-    let key = key(store.identity(), text, body_index, heal, &format!("{:?}", crate::rigor::rigor()));
+    let key = key(store.identity(), text, body_index, heal, mode, &format!("{:?}", crate::rigor::rigor()));
     Some((store, key))
 }
 
 /// The bytes' format: a reader of another one finds nothing.
 /// 3: bodies keep their exact mass properties and tight bounding box.
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
-const MAGIC: &[u8; 8] = b"SCSTEPI4";
+/// 5: the import keeps the shapes of the parts the file gives alternatives of.
+const MAGIC: &[u8; 8] = b"SCSTEPI5";
 
-fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, rigor: &str) -> String {
+fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
-    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor]);
+    let saved = mode.saved.map(super::outline);
+    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor, mode.closed_surface_models, saved]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
 
@@ -183,6 +186,8 @@ struct Kept {
     report: ImportReport,
     /// How the SMLib check of the parts ended, when the read ran one.
     check: Option<KeptCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    representations: Vec<PartShape>,
     schema: String,
     system: String,
     preprocessor: String,
@@ -332,6 +337,8 @@ struct KeptHeal {
 struct KeptBody {
     source_item: u64,
     face_origin: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    face_numbers: Option<Vec<usize>>,
     name: String,
     common_face_name: Option<String>,
     color: Option<[f32; 3]>,
@@ -444,6 +451,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         bodies.push(KeptBody {
             source_item: b.source_item,
             face_origin: b.face_origin.clone(),
+            face_numbers: b.face_numbers.clone(),
             name: b.name.clone(),
             common_face_name: b.common_face_name.clone(),
             color: b.color,
@@ -496,6 +504,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         warnings: read.warnings.clone(),
         report: read.report.clone(),
         check,
+        representations: read.representations.clone(),
         schema: read.schema.clone(),
         system: read.system.clone(),
         preprocessor: read.preprocessor.clone(),
@@ -587,6 +596,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         bodies.push(ImportedBody {
             source_item: b.source_item,
             face_origin: b.face_origin,
+            face_numbers: b.face_numbers,
             name: b.name,
             common_face_name: b.common_face_name,
             body,
@@ -622,6 +632,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         tree: kept.tree,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
+        representations: kept.representations,
         schema: kept.schema,
         system: kept.system,
         preprocessor: kept.preprocessor,
@@ -716,6 +727,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
         bodies.push(ImportedBody {
             source_item: b.source_item,
             face_origin: b.face_origin,
+            face_numbers: b.face_numbers,
             name: b.name,
             common_face_name: b.common_face_name,
             body,
@@ -750,6 +762,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
         tree: kept.tree,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
+        representations: kept.representations,
         schema: kept.schema,
         system: kept.system,
         preprocessor: kept.preprocessor,

@@ -214,7 +214,7 @@
     "ui.drawing_gdt.letter": "Buchstabe",
     "ui.drawing_gdt.letter_taken": "Bereits in der Zeichnung",
     "ui.drawing_gdt.search_letter": "Buchstaben suchen oder eingeben",
-    "ui.drawing_gdt.letter_change_warning": "{count} Rahmen nennen Bezug {letter}: Sie brauchen Aufmerksamkeit, bis wieder ein Bezugselement {letter} heißt.",
+    "ui.drawing_gdt.letter_change_warning": "{count} Rahmen nennen Bezug {letter}: Diese brauchen Aufmerksamkeit, bis wieder ein Bezugselement {letter} heißt.",
     "ui.drawing_gdt.standard": "Norm",
     "ui.drawing_gdt.standards": "Normen",
     "ui.drawing_gdt.search_standard": "Suchen, z. B. iso",

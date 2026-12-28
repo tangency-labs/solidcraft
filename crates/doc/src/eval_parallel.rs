@@ -22,7 +22,7 @@ use solidcraft_kernel as kernel;
 
 use super::{
     CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
-    IMPORT_HEALS, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
+    IMPORT_HEALS, IMPORT_LAST, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
     copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_cut_removed, note_join_apart, now, overlap,
     own_copies, own_inputs, param_names, track_altered_sheets, with_named_face_points,
 };
@@ -123,25 +123,35 @@ fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
     h.finish()
 }
 
-enum ImportPayload {
-    Step { step: Arc<str>, digest: u64 },
-    Records { records: kernel::SharedRecords, digest: u64 },
+enum ImportPayload<'a> {
+    /// `saved`: the product tree the feature kept ([`kernel::step_import_of_design`]).
+    Step {
+        step: Arc<str>,
+        digest: u64,
+        closed_surface_models: bool,
+        saved: &'a [kernel::StepNode],
+    },
+    Records {
+        records: kernel::SharedRecords,
+        digest: u64,
+    },
 }
 
-impl ImportPayload {
+impl ImportPayload<'_> {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Step { step: a, digest: da }, Self::Step { step: b, digest: db }) => {
-                da == db && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
-            }
+            (
+                Self::Step { step: a, digest: da, closed_surface_models: ca, saved: sa },
+                Self::Step { step: b, digest: db, closed_surface_models: cb, saved: sb },
+            ) => da == db && ca == cb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()) && sa == sb,
             (Self::Records { records: a, digest: da }, Self::Records { records: b, digest: db }) => da == db && a == b,
             _ => false,
         }
     }
 }
 
-struct ImportJob {
-    payload: ImportPayload,
+struct ImportJob<'a> {
+    payload: ImportPayload<'a>,
     features: Vec<u64>,
 }
 
@@ -196,7 +206,7 @@ pub(super) fn prefetch_imports(
         if f.suppressed || subset_imports.contains(&f.id) {
             continue;
         }
-        let FeatureKind::Import { step, records, body_index, .. } = &f.kind else {
+        let FeatureKind::Import { step, records, body_index, components, .. } = &f.kind else {
             continue;
         };
         // A selected read is made by the main loop, which knows the selection.
@@ -230,7 +240,11 @@ pub(super) fn prefetch_imports(
             }
             None => {
                 let d = import_digests.get(f.id, step).unwrap_or(0);
-                ((0u8, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d })
+                let tag = if f.closed_surface_models { 2u8 } else { 0u8 };
+                (
+                    (tag, d, step.len()),
+                    ImportPayload::Step { step: step.clone(), digest: d, closed_surface_models: f.closed_surface_models, saved: components },
+                )
             }
         };
         let existing = by_digest.get(&bucket_key).and_then(|indices| indices.iter().copied().find(|&idx| jobs[idx].payload.same(&payload)));
@@ -258,8 +272,8 @@ pub(super) fn prefetch_imports(
             return None;
         }
         match &job.payload {
-            ImportPayload::Step { step, .. } => {
-                let imp = kernel::step_import_shared_with_workers(step, inner).ok()?;
+            ImportPayload::Step { step, closed_surface_models, saved, .. } => {
+                let imp = kernel::step_import_of_design(step, Some(inner), None, *closed_surface_models, saved).ok()?;
                 if kernel::watch::cancelled() {
                     return None;
                 }
@@ -301,6 +315,7 @@ fn relative_chain_candidate(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
             | FeatureKind::Sketch { .. }
@@ -581,6 +596,7 @@ fn eval_component_chain(
                 let _val_guard = EvalValidationGuard::new(validation);
                 let (r, deferred) = kernel::validating(validation, || {
                     IMPORT_HEALS.with(|h| *h.borrow_mut() = import_digests.heals(f.id).cloned());
+                    IMPORT_LAST.with(|l| *l.borrow_mut() = import_digests.last.get(&f.id).cloned());
                     // Only relative-key features reach this path. Replays that read an
                     // object-relative seed have no relative key and use the full timeline.
                     let history = ReplayHistory { doc, results: &[], empty };
@@ -600,6 +616,7 @@ fn eval_component_chain(
                         Some(&before_states),
                     );
                     IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
+                    IMPORT_LAST.with(|l| *l.borrow_mut() = None);
                     r
                 });
                 r.map_err(|e| kernel::KernelError::Failed(e.in_feature(&f.name).to_string()))?;
@@ -622,7 +639,7 @@ fn eval_component_chain(
                 note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
-                absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
+                absorb_sheet_cuts(doc, vals, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
             })
             // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
             .map(|()| note_cut_removed(doc, &state, &next, f, &mut warning))
@@ -637,7 +654,7 @@ fn eval_component_chain(
         if r.is_err() || kernel::watch::cancelled() || crate::progress::cancelled() {
             break;
         }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = super::ms_since(t0);
         let Some(change) = next.change_from(&state, f, read) else {
             break;
         };
@@ -666,6 +683,7 @@ fn eval_component_chain(
             import_report,
             repair,
             lost_projections: None,
+            refused_faces: None,
             ms,
             state: change,
             unchecked: None,
@@ -809,7 +827,7 @@ mod tests {
             f.component = comp;
             f.body_names = vec![if k < 2 { "SharedBlock".into() } else { format!("ImpBody{k}") }];
             if k == 2 {
-                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]].into();
                 f.link_threads = vec![vec![ThreadInfo {
                     feature: 0,
                     body: String::new(),
@@ -899,6 +917,8 @@ mod tests {
                         body: Some(BodyName(body_name)),
                         tangent_chain: false,
                         measure: crate::ChamferMeasure::NEW,
+                        corner: crate::ChamferCorner::Mitre,
+                        overflow: crate::FilletOverflow::NEW_CHAMFER,
                     },
                     Some(&format!("Chamfer{k}")),
                 )

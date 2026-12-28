@@ -191,7 +191,10 @@ fn case(name: &str) -> Case {
                     vec![[10.0 - d, 5.0 + d, 20.0], [10.0 + d, 5.0 - d, 20.0], [5.0, 0.0, 20.0], [15.0, 0.0, 20.0]],
                     3.0,
                 ),
-                Expect::Fails(Error::FaceClosesToPoint { at: Some([10.0, 0.0, 20.0]) }),
+                // the hole's wall touches the face y = 0 along the line x = 10: the top narrows
+                // between them, widest beside the chamfer at the front edge's far end (20, 0, 20),
+                // sqrt(10^2 + 5^2) - 5 from the rim
+                Expect::Fails(Error::FaceClosesToPoint { at: Some([10.0, 0.0, 20.0]), walls_gap: Some(nine_places(125f64.sqrt() - 5.0)) }),
             )
         }
         // √3 from all three edges at the corner (0, 0, 10).
@@ -255,11 +258,18 @@ fn timed<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) 
 
 type Got = std::result::Result<Measured, Error>;
 
+/// `x` rounded to nine decimal places.
+fn nine_places(x: f64) -> f64 {
+    (x * 1e9).round() / 1e9
+}
+
 /// `e` without the size solidcore names for a blend too large ([`Error::TooLarge`]): the C++
 /// kernel's [`Error::NoRoom`], which the capi here does not size.
 fn without_size(e: Error) -> Error {
     match e {
         Error::TooLarge { .. } => Error::NoRoom,
+        // the width is a closest-point solve's: compared to nine places
+        Error::FaceClosesToPoint { at, walls_gap } => Error::FaceClosesToPoint { at, walls_gap: walls_gap.map(nine_places) },
         Error::CornerUnsupported { .. } => Error::CornerUnsupported { why: None, at: None },
         e => e,
     }
@@ -420,13 +430,14 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
             [7.98, 8.0],
         ),
         // the chamfers take the whole top of a 10 cube at its depth 5, less the margin, as
-        // their distance (a can's rim chamfered across its top builds a cone, #17198)
+        // their distance (a can's rim chamfered across its top builds a cone, #17198). At 5
+        // itself they build the pyramid the top shrinks to; past it, at 5.5, they are refused
         (
             "square_top",
             Shape::Box([0.0; 3], [10.0; 3]).core(),
             Blend::Chamfer,
             vec![[5.0, 0.0, 10.0], [10.0, 5.0, 10.0], [5.0, 10.0, 10.0], [0.0, 5.0, 10.0]],
-            5.0,
+            5.5,
             R::FaceConsumed,
             K::Distance,
             [0.0, 5.0],
@@ -524,7 +535,8 @@ fn a_setback_short_of_where_the_rails_cross_names_the_least() {
 /// tangent into the top line) chamfered past its arc: the arc is a quarter circle, so its far
 /// end, `(TIP - R, -R)`, is `R sqrt 2 = 29.70` from the tip in a straight line, and no distance
 /// round it reaches farther (200 is past the circle's diameter too). Refused as a blend with no
-/// room on its faces; no other size is built in its place. 29 builds the closed form of
+/// room on its faces, its line leaving the face it runs along, at the knife edge's middle
+/// (solidcraft#32866); no other size is built in its place. 29 builds the closed form of
 /// `knife_edge_chamfers`: the triangle tip, top foot, arc foot (`d^3 / 4R`) less the arc's
 /// circular segment, `R^2 / 2 (phi - sin phi)`, `phi = 2 asin(d / 2R)`, over the height. (The
 /// ball's convention built 200 short of the whole part, naming 184.03, #15250.)
@@ -546,7 +558,16 @@ fn a_knife_edge_chamfer_past_its_arc_is_refused() {
     for d in [200.0, 30.0] {
         let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
         let e = timed("knife_past_arc", move || blend(&part, Blend::Chamfer, &[tip], &[d], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
-        assert!(matches!(e, Error::NoRoom), "d {d}: {e:?}");
+        let Error::Refused(solidcore_ops::Error::NoRoomBecause {
+            why: crate::RoomReason::RailLeavesFace,
+            said: None,
+            at: Some(solidcore_ops::RefusedAt::Edge(at)),
+            ..
+        }) = e
+        else {
+            panic!("d {d}: {e:?}")
+        };
+        assert!(at.iter().zip(tip).all(|(a, t)| (a - t).abs() < 1e-9), "d {d}: at {at:?}");
     }
     let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
     let cut = timed("knife_29_builds", move || blend(&part, Blend::Chamfer, &[tip], &[29.0], TOL, &[], &[], Corners::Filled).unwrap());
@@ -605,8 +626,10 @@ fn overlap_refusal(e: &Error) -> bool {
 
 /// The capi's `overflow_goes_first` (fork 241f7ba): R21 on a 20 cube's edge takes all of both faces
 /// that edge lies on, and rounds with it on other edges go after it. With R5 on the corner's other
-/// two edges those edges are gone (the two R5 points flagged) and the result is the R21's alone,
-/// 20 (F(w) - F(1) - (w - 1)) with F the integral of sqrt(441 - u²) and w = sqrt(440). With R5 on
+/// two edges the R21 takes those whole, and their own rounds are built too (#33887): the R21's alone,
+/// 20 (F(w) - F(1) - (w - 1)) with F the integral of sqrt(441 - u²) and w = sqrt(440), less what each
+/// R5 takes off inside its circle, the integral over 0 < y < 5 of c (20 - z), c = 5 - sqrt(25 - (5 - y)²)
+/// and z = 21 - sqrt(441 - (y - 21)²) (the two don't meet: z(5) = 7.4). With R5 on
 /// the back upright that upright's round runs above the R21 cylinder, taking the corner's piece
 /// over it too (Simpson on 4000 spans, against a bound of its quartic end edge's tolerance).
 #[test]
@@ -626,8 +649,22 @@ fn overflow_goes_first() {
     }
     let corner = sum * h / 3.0;
     assert!((corner - 106.612_300_588).abs() < 1e-6, "{corner}");
+    // y = 5 (1 - sin t), from the circle's y at z = 20 to 5
+    let top = (1.0 - (21.0 - w) / 5.0).det_asin();
+    let end = |t: f64| {
+        let y = 5.0 * (1.0 - t.det_sin());
+        let z = 21.0 - (441.0 - (y - 21.0) * (y - 21.0)).max(0.0).sqrt();
+        5.0 * (1.0 - t.det_cos()) * (20.0 - z) * 5.0 * t.det_cos()
+    };
+    let h = top / f64::from(n);
+    let mut taken = end(0.0) + end(top);
+    for i in 1..n {
+        taken += f64::from(if i % 2 == 1 { 4 } else { 2 }) * end(f64::from(i) * h);
+    }
+    let taken = taken * h / 3.0;
+    assert!((taken - 27.203_329).abs() < 1e-6, "{taken}");
     let cases: [(&[[f64; 3]], &[f64], &[bool], f64, f64); 2] = [
-        (&[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], &[21.0, 5.0, 5.0], &[false, true, true], alone, 1e-9 * alone),
+        (&[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], &[21.0, 5.0, 5.0], &[false; 3], alone - 2.0 * taken, 1e-7 * alone),
         (&[[10.0, 0.0, 0.0], [0.0, 20.0, 10.0]], &[21.0, 5.0], &[false, false], alone - corner, 0.02),
     ];
     for (points, sizes, dropped, want, bound) in cases {
@@ -986,7 +1023,7 @@ fn a_variable_round_is_the_union_of_its_balls() {
     assert!(rel(removed(&[1.0, 3.0], [30.0, 0.0, 10.0]), linear) < 1e-8);
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
     let folds = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]).err();
-    assert_eq!(folds, Some(Error::NoRoom));
+    assert!(matches!(folds, Some(Error::Refused(solidcore_ops::Error::NoRoomBecause { why: crate::RoomReason::BallsFold, .. }))), "{folds:?}");
     // A pick that misses is still named first.
     assert_eq!(fillet_variable(&b, [90.0; 3], TOL, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 3.0]).err(), Some(Error::NoMatch { point: 0 }));
 }
@@ -1294,8 +1331,9 @@ fn a_chamfer_ending_where_its_face_comes_to_a_point_is_refused_with_a_reason() {
     // The ledge's straight rim: the side y = -10 from the corner to the outer parabola, at z = 10.
     let side = [0.5 * (-10.0 + p0[0]), -10.0, 10.0];
     let e = blend(&body, Blend::Chamfer, &[side], &[1.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err();
-    // No room, the rail leaving its face (main: Status(1001)); a chamfer's words name no rolling ball.
-    assert_eq!(e, Error::NoRoom);
+    // No room, the rail leaving its face (main: Status(1001)); a chamfer's words name no rolling
+    // ball, nor the kernel's note of it, which speaks of a round's.
+    assert!(matches!(e, Error::Refused(solidcore_ops::Error::NoRoomBecause { why: crate::RoomReason::RailLeavesFace, said: None, .. })), "{e:?}");
     assert!(!e.to_string().contains("ball"), "{e}");
     // The wide part of the ledge takes the chamfer: one face more, 0.5 mm² along ~14 mm of parabola.
     let mid = para(a3, c3, b3, 0.5);
@@ -1331,6 +1369,19 @@ fn a_fillet_keeps_its_geometric_limit_when_the_corner_does_not_build() {
     assert!(!text.contains("it builds at"), "{text}");
     // A curvature bound alone proves no successful trial radius.
     assert!(!text.contains("largest radius that fits"), "{text}");
+}
+
+/// #34272: a blend whose face building finds no radial sector of an edge for a new face's edge
+/// use reaches the caller with ops' words for it, not as SMLib's bare "SMLib failed (status
+/// 1001)", and its status is still 1001 for the readers of the number (`generic_status`).
+#[test]
+fn a_blend_whose_new_edge_use_finds_no_radial_sector_keeps_ops_words() {
+    let refused = super::blend::refused("fillet", solidcore_ops::Error::NoSectorForNewEdgeuse, None);
+    assert_eq!(refused, Error::Refused(solidcore_ops::Error::NoSectorForNewEdgeuse));
+    let text = refused.to_string();
+    assert!(text.starts_with("solidcore failed (status 1001): ") && text.contains("no radial sector"), "{text}");
+    let Error::Refused(ops) = &refused else { panic!("{refused:?}") };
+    assert_eq!(ops.generic_status(), Some(1001));
 }
 
 /// [`timed`] with the chamfers on its worker thread made by the ball
@@ -1487,4 +1538,68 @@ fn knife_edge_chamfers_by_the_ball() {
             native(&to_arrays(&cut).unwrap()).unwrap();
         }
     }
+}
+
+/// PR #37330 / #36057: drafted trays rounded on the chamfer's upper edge chain through
+/// `solidcraft-smlib` (using `judged_as_kept` / `to_native_ordered`), covering the #36057
+/// tray plus all PR #37330 review regressions that built on main (0.69.0 / 0.70.0).
+#[test]
+fn issue_36057_drafted_trays_keep_main_builds_through_native_record() {
+    use super::sweep::extrude;
+    use crate::sweeps::{Curve, DraftCorner};
+    use cad_geom::det::DetMath;
+
+    solidcore_ops::session::certifying(false, || {
+        let rt = |b: Body| -> Body {
+            let made = crate::Brep::made_core(b);
+            let (rec, order) = made.to_native_ordered().unwrap();
+            let uncertified = made.unchecked_faces(&order).unwrap();
+            crate::Brep::from_record_unchecked(&rec, true, &uncertified).unwrap().body
+        };
+        for (hx, hy, h, draft_deg, upright_r, chamfer_d, round_r, expected_vol) in [
+            // #36057 original case:
+            (50.0f64, 35.0f64, 10.0f64, 2.0f64, 5.0f64, 2.0f64, 0.2f64, 69_727.277_860),
+            // PR #37330 review regressions (all three from set 1 + box from set 2):
+            (30.0, 30.0, 8.0, 2.0, 4.0, 1.5, 0.2, 28_700.832_358),
+            (50.0, 35.0, 10.0, 2.0, 8.0, 1.19, 0.4, 69_817.180_787),
+            (30.0, 30.0, 8.0, 0.8, 5.0, 1.5, 0.4, 28_478.344_198),
+            (20.0, 15.0, 15.0, 2.0, 4.0, 0.8, 0.36, 18_307.532_863),
+        ] {
+            let profile = [
+                Curve::Line { start: [-hx, -hy, 0.0], end: [hx, -hy, 0.0] },
+                Curve::Line { start: [hx, -hy, 0.0], end: [hx, hy, 0.0] },
+                Curve::Line { start: [hx, hy, 0.0], end: [-hx, hy, 0.0] },
+                Curve::Line { start: [-hx, hy, 0.0], end: [-hx, -hy, 0.0] },
+            ];
+            let draft = draft_deg.to_radians();
+            let tray = rt(extrude(&profile, [0.0, 0.0, 1.0], h, -draft, DraftCorner::Curvature, true).unwrap());
+            let dz_mid = (h * 0.5) * draft.det_tan();
+            let uprights = [
+                [hx + dz_mid, hy + dz_mid, h * 0.5],
+                [hx + dz_mid, -(hy + dz_mid), h * 0.5],
+                [-(hx + dz_mid), hy + dz_mid, h * 0.5],
+                [-(hx + dz_mid), -(hy + dz_mid), h * 0.5],
+            ];
+            let rounded = rt(blend(&tray, Blend::Round, &uprights, &[upright_r], TOL, &[], &[], Corners::Filled).unwrap());
+            let bottom_seed = solidcore_ops::pick::edges(&rounded, &[[0.0, -hy, 0.0]], TOL).unwrap().unwrap()[0];
+            let bottom_chain = solidcore_ops::tangent_chain(&rounded, None, &[bottom_seed], &[], 5.0_f64.to_radians()).unwrap().members;
+            let chamfered =
+                rt(super::blend::blend_dropping_edges(&rounded, Blend::Chamfer, Turn::Mitre, &bottom_chain, &vec![chamfer_d; bottom_chain.len()])
+                    .unwrap()
+                    .0);
+            let top_y = -(hy + chamfer_d * draft.det_sin());
+            let top_z = chamfer_d * draft.det_cos();
+            let top_seed = solidcore_ops::pick::edges(&chamfered, &[[0.0, top_y, top_z]], TOL).unwrap().unwrap()[0];
+            let top_chain = solidcore_ops::tangent_chain(&chamfered, None, &[top_seed], &[], 5.0_f64.to_radians()).unwrap().members;
+            let done = super::blend::blend_dropping_edges(&chamfered, Blend::Round, Turn::Mitre, &top_chain, &vec![round_r; top_chain.len()])
+                .unwrap_or_else(|e| panic!("{hx}x{hy} h={h} d={draft_deg} R={upright_r} C={chamfer_d} r={round_r} failed: {e:?}"))
+                .0;
+            let v = volume(&done, 1e-8).unwrap();
+            assert!(
+                (v - expected_vol).abs() < 1e-4,
+                "{hx}x{hy} h={h} d={draft_deg} R={upright_r} C={chamfer_d} r={round_r}: {v:.6} vs {expected_vol:.6}"
+            );
+            native(&to_arrays(&done).unwrap()).unwrap();
+        }
+    });
 }

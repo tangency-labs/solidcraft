@@ -44,7 +44,7 @@ impl Document {
     }
 
     /// The joints held from a Capture Position marker at or after the history marker.
-    fn joints_waiting_for_marker(&self) -> Vec<u64> {
+    pub fn joints_waiting_for_marker(&self) -> Vec<u64> {
         let Some(marker) = self.marker else { return Vec::new() };
         self.assembly
             .joints
@@ -90,11 +90,13 @@ impl Document {
         self.materials.retain(|name, _| !gone.contains(name));
         self.file_materials.retain(|name, _| !gone.contains(name));
         self.appearances.bodies.retain(|name, _| !gone.contains(name));
+        self.identification.bodies.retain(|name, _| !gone.contains(name));
         self.appearances.faces.retain(|face| !gone.contains(&face.body));
         self.collision_shapes.retain(|name, _| !gone.contains(name));
         self.edgeless_bodies.retain(|name| !gone.contains(name));
         self.triangle_edge_bodies.retain(|name| !gone.contains(name));
         self.massless_bodies.retain(|name| !gone.contains(name));
+        self.body_masses.retain(|name, _| !gone.contains(name));
         self.print_faces.retain(|name, _| !gone.contains(name));
         self.plastic.assigned.retain(|name, _| !gone.contains(name));
     }
@@ -181,7 +183,7 @@ impl Document {
         }
         let features: Vec<u64> = self.features.iter().filter(|f| inside.contains(&f.component)).map(|f| f.id).collect();
         let feature_bodies: Vec<(u64, Vec<String>)> =
-            self.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
+            self.features.iter().map(|f| (f.id, f.stored_body_names().cloned().collect::<Vec<_>>())).filter(|(_, names)| !names.is_empty()).collect();
         // A Pattern of components outside the tree that places only removed components has nothing
         // left to place: it goes with them rather than stay in the timeline placing nothing.
         let emptied_patterns = self.features.iter().filter(|f| !inside.contains(&f.component)).filter(|f| {
@@ -225,7 +227,7 @@ impl Document {
         self.annotations.standards.retain(|c, _| !removed_components.contains(c));
         self.notes.retain(|n| !removed_components.contains(&n.component) && !n.plane.is_some_and(|p| gone_planes.contains(&p)));
         let surviving: BTreeSet<String> =
-            self.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(self.body_components.keys().cloned()).collect();
+            self.features.iter().flat_map(|f| f.stored_body_names().cloned()).chain(self.body_components.keys().cloned()).collect();
         {
             let deleted_ids: BTreeSet<u64> = deleted.iter().copied().collect();
             for (id, names) in feature_bodies {
@@ -255,6 +257,7 @@ impl Document {
             }
         }
         self.components.retain(|c| !removed_components.contains(&c.id));
+        self.identification.assemblies.retain(|id, _| !removed_components.contains(id));
         for c in self.components.iter_mut() {
             if let Some(up) = kept_up.get(&c.id) {
                 c.parent = *up;
@@ -315,38 +318,54 @@ impl Document {
             return Ok((Vec::new(), BTreeSet::new()));
         }
         let joints_before: BTreeSet<u64> = self.assembly.joints.iter().map(|j| j.id).collect();
-        let component_of: std::collections::HashMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.component)).collect();
+        // Which listings of each pattern's `components` copy from a removed seed, read before any
+        // is changed: a component listed twice (#34451) loses only the listing of the one removed.
+        // A seed that is one of the pattern's own copies stands for one that is gone already.
+        let owners = self.pattern_copy_owners();
+        let lost_listings: std::collections::HashMap<u64, Vec<bool>> = self
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FeatureKind::Pattern { components, seeds, .. } if seeds.iter().any(|s| occurrences.contains(s)) => {
+                    let gone_before = self.pattern_seeds_lost(f, &owners);
+                    let lost = (0..components.len())
+                        .map(|l| {
+                            gone_before.get(l) != Some(&true)
+                                && self.pattern_seed_at(components, seeds, l).is_some_and(|o| occurrences.contains(&o.id) && seeds.contains(&o.id))
+                        })
+                        .collect();
+                    Some((f.id, lost))
+                }
+                _ => None,
+            })
+            .collect();
         let mut doomed = Vec::new();
         let mut copies_gone = BTreeSet::new();
         for f in &mut self.features {
             let FeatureKind::Pattern { components, occurrences: copies, seeds, .. } = &mut f.kind else { continue };
-            let lost: BTreeSet<u64> = seeds
-                .iter()
-                .filter(|seed| occurrences.contains(*seed))
-                .filter_map(|seed| component_of.get(seed).copied())
-                .filter(|c| components.contains(c))
-                .collect();
-            if lost.is_empty() {
+            let Some(lost) = lost_listings.get(&f.id) else { continue };
+            if !lost.iter().any(|l| *l) {
                 continue;
             }
-            if components.iter().all(|c| lost.contains(c)) {
+            if lost.iter().all(|l| *l) {
                 doomed.push(f.id);
                 continue;
             }
-            // Each component's copies are a block of the same length, in the order of `components`;
+            // Each listing's copies are a block of the same length, in the order of `components`;
             // a copy in no block is not kept, as `reconcile_component_patterns` drops it.
             let per = copies.len().checked_div(components.len()).unwrap_or(0);
             let mut kept_copies = Vec::new();
             for (i, copy) in copies.iter().enumerate() {
-                match components.get(i.checked_div(per).unwrap_or(usize::MAX)) {
-                    Some(component) if !lost.contains(component) => kept_copies.push(*copy),
+                match i.checked_div(per).and_then(|listing| lost.get(listing)) {
+                    Some(false) => kept_copies.push(*copy),
                     _ => {
                         copies_gone.insert(*copy);
                     }
                 }
             }
             *copies = kept_copies;
-            components.retain(|c| !lost.contains(c));
+            let mut listing = lost.iter();
+            components.retain(|_| listing.next().is_some_and(|l| !*l));
             seeds.retain(|seed| !occurrences.contains(seed));
         }
         let deleted = if doomed.is_empty() { Vec::new() } else { self.delete_features(&doomed)? };
@@ -358,10 +377,56 @@ impl Document {
         Ok((deleted, joints_before.difference(&joints_left).copied().collect()))
     }
 
+    /// Before `gone` are removed: a Pattern of components whose copies of a component outlive the
+    /// placement they were copied from names one of those copies in its `seeds`, which says that it
+    /// has nothing to copy ([`Document::pattern_seeds_lost`]), also when the component has another
+    /// placement, which the copies would jump to (#41887). [`Document::remove_pattern_seeds`], called
+    /// first where a placement is deleted, decides which patterns go instead.
+    fn mark_lost_pattern_seeds(&mut self, gone: &BTreeSet<u64>) {
+        let owners = self.pattern_copy_owners();
+        if owners.is_empty() {
+            return;
+        }
+        let placed: std::collections::HashSet<u64> = self.occurrences.iter().map(|o| o.id).filter(|id| !gone.contains(id)).collect();
+        let marked: Vec<(u64, Vec<u64>)> = self
+            .features
+            .iter()
+            .filter_map(|f| {
+                let FeatureKind::Pattern { components, occurrences: copies, seeds, .. } = &f.kind else { return None };
+                let per = copies.len().checked_div(components.len()).filter(|per| *per > 0)?;
+                let gone_before = self.pattern_seeds_lost(f, &owners);
+                let sources: Vec<Option<u64>> = (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| o.id)).collect();
+                let lost: Vec<bool> =
+                    sources.iter().zip(&gone_before).map(|(source, before)| *before || source.is_some_and(|o| gone.contains(&o))).collect();
+                if !lost.contains(&true) {
+                    return None;
+                }
+                let mut next = Vec::new();
+                for (listing, component) in components.iter().enumerate() {
+                    if lost.get(listing) == Some(&true) {
+                        next.extend(copies.iter().skip(listing.saturating_mul(per)).take(per).find(|id| placed.contains(*id)));
+                        continue;
+                    }
+                    // Named before, or one of two placements of the component: named still.
+                    let twice = components.iter().filter(|c| *c == component).count() > 1;
+                    next.extend(sources.get(listing).copied().flatten().filter(|o| twice || seeds.contains(o)));
+                }
+                (next != *seeds).then_some((f.id, next))
+            })
+            .collect();
+        for (id, next) in marked {
+            if let Some(FeatureKind::Pattern { seeds, .. }) = self.feature_mut(id).map(|f| &mut f.kind) {
+                *seeds = next;
+            }
+        }
+    }
+
     /// Remove these occurrences and every assembly record that refers to them: the joints with
     /// either side on one (with those joints' motion links and motion keys), the joint origins
     /// on them, their places in contact sets and their exploded moves. Returns the joints removed.
+    /// A Pattern of components that copied one of them keeps its copies where they stand.
     pub fn remove_occurrences(&mut self, occurrences: &BTreeSet<u64>) -> BTreeSet<u64> {
+        self.mark_lost_pattern_seeds(occurrences);
         let joints: BTreeSet<u64> = self.assembly.joints.iter().filter(|j| j.uses_any_occurrence(occurrences)).map(|j| j.id).collect();
         for group in &mut self.timeline_groups {
             group.joints.retain(|id| !joints.contains(id));
@@ -390,6 +455,7 @@ impl Document {
             tree.flexible.retain(|occurrence, _| !occurrences.contains(occurrence));
             tree.nested.retain(|occurrence| !occurrences.contains(occurrence));
         }
+        self.remove_configuration_occurrences(occurrences);
         self.occurrences.retain(|o| !occurrences.contains(&o.id));
         if !joints.is_empty() {
             let removed: Vec<u64> = joints.iter().copied().collect();
