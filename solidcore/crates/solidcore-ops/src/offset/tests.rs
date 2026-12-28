@@ -27299,7 +27299,9 @@ fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() 
 /// under the hole, also of one with a step in it, or with a slot beside its roof or a roof over a
 /// part of it only: over the groove it goes on. A roof further along the hole, a slot or a drill's
 /// tip from below say nothing of such a wall, but the hole's rule is not sure of it: it leaves the
-/// move to the general one, which builds them.
+/// move to the general one, which builds them. (The second hole of these is a groove in the top. Its
+/// seam lies over the top, not in the groove: that would make the groove's wall two faces, and the
+/// general move refuses to go past those.)
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -27490,23 +27492,30 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         let b = cut(b, make_box([8.0, 6.0, 9.0], [5.0, 2.0, 60.0]).unwrap());
         cut(b, make_box([8.0, 12.0, 9.0], [5.0, 2.0, 60.0]).unwrap())
     };
+    // a hole along x from the plate's side, its seam at z 10.44
+    let top_groove = || {
+        let b = make_cylinder([9.64, 4.2, -4.0], 0.8, 9.0).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], -PI / 2.0).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
     // no pocket, and the groove under a bridge goes through the plate's sides
     let bridge_alone = |plate: Body| {
         let b = cut(plate, y_cylinder(9.5, 9.8, 1.0));
-        bridge(cut(b, x_cylinder(-5.0, 4.2, 9.64, 0.8, 9.0)))
+        bridge(cut(b, top_groove()))
     };
     // the same wall ends at a step's floor, and further along the hole is a closed groove
     let step_before_groove = |plate: Body| {
         let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
         let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
-        let b = cut(b, x_cylinder(-5.0, 4.2, 9.64, 0.8, 9.0));
+        let b = cut(b, top_groove());
         let b = cut(b, make_box([9.4, 4.8, 8.0], [1.2, 10.4, 60.0]).unwrap());
         cut(b, make_box([9.4, 16.0, 8.0], [3.6, 3.0, 1.7]).unwrap())
     };
     // a closed groove under the hole, and an undercut slot along x from below, under its floor
     let slot_below_groove = |plate: Body| {
         let b = cut(plate, y_cylinder(9.5, 9.8, 1.0));
-        let b = cut(b, x_cylinder(-5.0, 4.2, 9.64, 0.8, 9.0));
+        let b = cut(b, top_groove());
         let b = cut(b, make_box([8.0, 2.0, 8.0], [5.0, 16.0, 1.7]).unwrap());
         let b = cut(b, make_box([-1.0, 9.0, -1.0], [32.0, 2.0, 3.0]).unwrap());
         cut(b, make_box([-1.0, 7.5, 2.0], [32.0, 5.0, 2.0]).unwrap())
@@ -27515,7 +27524,7 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
     let step_before_gable = |plate: Body| {
         let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
         let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
-        let b = cut(b, x_cylinder(-5.0, 4.2, 9.64, 0.8, 9.0));
+        let b = cut(b, top_groove());
         let b = cut(b, make_box([9.4, 4.8, 8.0], [1.2, 10.4, 60.0]).unwrap());
         let gable = prism(&[[16.0, 8.0], [19.0, 8.0], [17.5, 9.7]], 1.0, 32.0);
         let turn = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], PI / 2.0).unwrap();
@@ -27525,7 +27534,7 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
     // a drill's tip comes up into the hole
     let drill_tip = |plate: Body| {
         let b = cut(plate, y_cylinder(9.5, 9.8, 1.0));
-        let b = cut(b, x_cylinder(-5.0, 4.2, 9.64, 0.8, 9.0));
+        let b = cut(b, top_groove());
         let b = cut(b, make_cylinder([9.5, 17.0, -1.0], 1.2, 8.0).unwrap());
         cut(
             b,
