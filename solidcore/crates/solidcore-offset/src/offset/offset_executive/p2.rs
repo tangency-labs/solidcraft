@@ -901,7 +901,7 @@ pub(crate) fn inset_face_folds(
 /// be bounded. A face trimmed clear of that stretch is offset as before, and so is any face
 /// whose generator the offset cuts at the axis (an apex, a pole, a profile from the axis to the
 /// axis). The refusal is [`OffsetFailure::Folds`], naming the least radius of curvature on the
-/// displaced side over the face's parameter box
+/// displaced side over the face's own box
 /// ([`crate::offset::construction::sheets::least_wall_at`], sampled) as the largest wall that
 /// works; [`OffsetFailure::NotCertified`] where that search names none under the distance.
 ///
@@ -939,7 +939,9 @@ pub(crate) fn refuse_offset_past_axis(
     }
     let domain = crate::topology::face::p2::uv_domain(original, face)?;
     let whole = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
-    let size = (whole[1] - whole[0]).abs().max((whole[3] - whole[2]).abs());
+    // the boxes at most a 512th of the box's narrower side across, so that each is that close
+    // to the trims in either parameter
+    let size = (whole[1] - whole[0]).abs().min((whole[3] - whole[2]).abs());
     // the box of the face's own trims, or the surface's where they cannot be bounded
     let mut own = [
         f64::INFINITY,
@@ -985,9 +987,15 @@ pub(crate) fn refuse_offset_past_axis(
     if !past.iter().any(|p| p.min().max(lo) < p.max().min(hi)) {
         return Ok(());
     }
+    let clamped = [
+        own[0].clamp(whole[0], whole[1]),
+        own[1].clamp(whole[0], whole[1]),
+        own[2].clamp(whole[2], whole[3]),
+        own[3].clamp(whole[2], whole[3]),
+    ];
     let least = match crate::topology::brep::p3::with_nurb(kernel, surface)? {
         Some(nurb) => match nurb.gw_nurb() {
-            Some(base) => least_wall_at(kernel, base, signed, Some(whole))?,
+            Some(base) => least_wall_at(kernel, base, signed, Some(clamped))?,
             None => None,
         },
         None => None,

@@ -2844,99 +2844,211 @@ fn a_thickened_sheet_s_round_hole_is_a_cylinder() {
     }
 }
 
-/// solidcraft#42739: a revolved hourglass, the cubic Bézier x = (1, c, c, 1), z = 4t about +z,
-/// with c from the neck radius r (x(1/2) = 1/4 + 3c/4 = r). With r = 0.0035 its wall's offset
-/// by 0.1 towards the axis crosses the axis twice, above and below the neck, and the stretch
-/// between lies past it: that offset passes through the axis, so the offset of the wall, the
-/// shell and the thickened sheet are refused as a wall thicker than the face curves (largest
-/// 0.0035, the neck's distance from the axis, no thicker wall stays this side of it). Built
-/// where the offset stays this side of the axis: the hourglass sheet thickened away from the
-/// axis, and the body with a neck of 0.5 offset, shelled and its sheet thickened towards it.
-/// The volumes by quadrature of the exact integrands, the midpoint rule on 400 000 steps of
-/// t: pi int max(q_x, 0)^2 dz along the offset q = c + 0.1 n for the moved wall (q_x past the
-/// axis counts nothing), and 2 pi int x dA over the strip c + s n, s in [0, 0.1], for a
+/// The cubic Bézier x = (1, c, c, 1), z = 4t in the x-z plane, with c from the neck radius r
+/// (x(1/2) = 1/4 + 3c/4 = r): an hourglass's wall when revolved about +z.
+fn hourglass_wall(r: f64) -> solidcore_ops::sweep::Curve {
+    let c = (r - 0.25) / 0.75;
+    let points = [1.0, c, c, 1.0]
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| [x, 0.0, 4.0 * i as f64 / 3.0, 1.0])
+        .collect();
+    solidcore_ops::sweep::Curve::Nurbs {
+        degree: 3,
+        points,
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+/// `profile` closed by the axis from `top` down to `bottom` and revolved a whole turn about +z
+/// into a solid: `profile` runs from `bottom` to `top`, each at the radius `ends`.
+fn revolved_solid(
+    profile: solidcore_ops::sweep::Curve,
+    ends: [f64; 2],
+    [bottom, top]: [f64; 2],
+) -> Body {
+    use solidcore_ops::sweep::Curve as Path;
+    let line = |start: [f64; 3], end: [f64; 3]| Path::Line { start, end };
+    let mut all = vec![profile];
+    if ends[1] > 0.0 {
+        all.push(line([ends[1], 0.0, top], [0.0, 0.0, top]));
+    }
+    all.push(line([0.0, 0.0, top], [0.0, 0.0, bottom]));
+    if ends[0] > 0.0 {
+        all.push(line([0.0, 0.0, bottom], [ends[0], 0.0, bottom]));
+    }
+    solidcore_ops::sweep::revolve(&all, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+}
+
+/// The hourglass of neck radius `r` ([`hourglass_wall`]) as a solid, closed by planes at z = 0
+/// and z = 4.
+fn hourglass_solid(r: f64) -> Body {
+    revolved_solid(hourglass_wall(r), [1.0, 1.0], [0.0, 4.0])
+}
+
+/// The hourglass's wall alone, revolved into a sheet.
+fn hourglass_sheet(r: f64) -> Body {
+    solidcore_ops::sweep::revolve(
+        &[hourglass_wall(r)],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        2.0 * PI,
+        false,
+    )
+    .unwrap()
+}
+
+/// The body's one face that is not a plane (its revolved wall), with the order it is read in.
+fn revolved_side(b: &Body) -> (Order, usize) {
+    let (rec, o) = b.to_record().unwrap();
+    let f = rec
+        .faces
+        .iter()
+        .position(|f| !matches!(f.surface, Surface::Plane { .. }))
+        .unwrap();
+    (o, f)
+}
+
+/// The refusal of an offset whose wall is thicker than the face curves, naming `largest`.
+fn assert_wall_folds(what: &str, made: solidcore_ops::Result<()>, largest: f64) {
+    let Err(solidcore_ops::Error::WallFolds {
+        largest: Some(named),
+        ..
+    }) = made
+    else {
+        panic!("{what}: the offset passes through the axis: {made:?}");
+    };
+    assert!(
+        rel(named, largest) < 1e-6,
+        "{what}: {named} against {largest}"
+    );
+}
+
+/// A valid body of volume `want`, within `within` of it.
+fn assert_built(what: &str, b: &Body, want: f64, within: f64) {
+    use solidcore_ops::CheckLevel;
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+    let v = b.volume(1e-9).unwrap();
+    assert!(rel(v, want) < within, "{what}: {v} against {want}");
+}
+
+/// solidcraft#42739: the revolved hourglass ([`hourglass_wall`]). With r = 0.0035 its wall's
+/// offset by 0.1 towards the axis crosses the axis twice, above and below the neck, and the
+/// stretch between lies past it: that offset passes through the axis, so the offset of the
+/// wall, the shell (closed, or with its top open) and the thickened sheet are refused as a wall
+/// thicker than the face curves, the largest wall that works 0.0035: the face's least radius of
+/// curvature, round the axis at the neck (its distance from the axis there, the wall square to
+/// the axis). Built where the offset stays this side of the axis: the hourglass sheet thickened
+/// away from the axis, and the body with a neck of 0.5 offset, shelled and its sheet thickened
+/// towards it. The volumes by quadrature of the exact integrands, the midpoint rule on 400 000
+/// steps of t: pi int max(q_x, 0)^2 dz along the offset q = c + 0.1 n for the moved wall (q_x
+/// past the axis counts nothing), and 2 pi int x dA over the strip c + s n, s in [0, 0.1], for a
 /// thickened sheet (20 000 steps of t).
 #[test]
 fn issue_42739_offset_through_the_axis_between_two_crossings_is_refused() {
-    use solidcore_ops::sweep::{revolve, Curve as Path};
-    use solidcore_ops::CheckLevel;
     all_fixes();
-    let wall = |r: f64| {
-        let c = (r - 0.25) / 0.75;
-        let points = [1.0, c, c, 1.0]
-            .iter()
-            .enumerate()
-            .map(|(i, &x)| [x, 0.0, 4.0 * i as f64 / 3.0, 1.0])
-            .collect();
-        Path::Nurbs {
-            degree: 3,
-            points,
-            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-        }
-    };
-    let solid = |r: f64| {
-        let line = |start: [f64; 3], end: [f64; 3]| Path::Line { start, end };
-        let profile = [
-            wall(r),
-            line([1.0, 0.0, 4.0], [0.0, 0.0, 4.0]),
-            line([0.0, 0.0, 4.0], [0.0; 3]),
-            line([0.0; 3], [1.0, 0.0, 0.0]),
-        ];
-        revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
-    };
-    let sheet = |r: f64| revolve(&[wall(r)], [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false).unwrap();
-    // the revolved wall, the one face that is not a plane
-    let side = |b: &Body| {
-        let (rec, o) = b.to_record().unwrap();
-        let f = rec
-            .faces
-            .iter()
-            .position(|f| !matches!(f.surface, Surface::Plane { .. }))
-            .unwrap();
-        (o, f)
-    };
-    let folds = |what: &str, made: solidcore_ops::Result<()>| {
-        let Err(solidcore_ops::Error::WallFolds {
-            largest: Some(largest),
-            ..
-        }) = made
-        else {
-            panic!("{what}: the offset passes through the axis: {made:?}");
-        };
-        assert!(rel(largest, 0.0035) < 1e-6, "{what}: {largest}");
-    };
     let neck = 0.0035;
-    let b = solid(neck);
-    let (o, f) = side(&b);
-    folds(
-        "offset",
-        solidcore_ops::offset::offset_faces(&b, &o, &[f], -0.1),
-    );
-    let b = solid(neck);
+    let b = hourglass_solid(neck);
+    let (o, f) = revolved_side(&b);
+    let offset = solidcore_ops::offset::offset_faces(&b, &o, &[f], -0.1);
+    assert_wall_folds("offset", offset, neck);
+    let b = hourglass_solid(neck);
     let (_, o) = b.to_record().unwrap();
-    folds("shell", solidcore_ops::offset::shell(&b, &o, &[], -0.1));
-    folds(
-        "thicken",
-        solidcore_ops::offset::thicken(&sheet(neck), -0.1, false),
+    assert_wall_folds(
+        "shell",
+        solidcore_ops::offset::shell(&b, &o, &[], -0.1),
+        neck,
     );
-    let built = |what: &str, b: &Body, want: f64, within: f64| {
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
-        let v = b.volume(1e-9).unwrap();
-        assert!(rel(v, want) < within, "{what}: {v} against {want}");
-    };
-    let s = sheet(neck);
+    let b = hourglass_solid(neck);
+    let (_, o) = b.to_record().unwrap();
+    let top = face_at(&b, &o, [0.5, 0.0, 4.0]);
+    let open = solidcore_ops::offset::shell(&b, &o, &[top], -0.1);
+    assert_wall_folds("shell, top open", open, neck);
+    let thicken = solidcore_ops::offset::thicken(&hourglass_sheet(neck), -0.1, false);
+    assert_wall_folds("thicken", thicken, neck);
+    let s = hourglass_sheet(neck);
     solidcore_ops::offset::thicken(&s, 0.1, false).unwrap();
-    built("hourglass thickened away", &s, 1.170134870, 1e-5);
-    let b = solid(0.5);
-    let (o, f) = side(&b);
+    assert_built("hourglass thickened away", &s, 1.170134870, 1e-5);
+    let b = hourglass_solid(0.5);
+    let (o, f) = revolved_side(&b);
     solidcore_ops::offset::offset_faces(&b, &o, &[f], -0.1).unwrap();
-    built("neck 0.5 offset", &b, 4.245774533, 1e-5);
-    let b = solid(0.5);
+    assert_built("neck 0.5 offset", &b, 4.245774533, 1e-5);
+    let b = hourglass_solid(0.5);
     let (_, o) = b.to_record().unwrap();
     solidcore_ops::offset::shell(&b, &o, &[], -0.1).unwrap();
     // the body less the offset of its wall between the planes moved in, z in [0.1, 3.9]
-    built("neck 0.5 shell", &b, 5.864306287 - 3.776203299, 1e-4);
-    let s = sheet(0.5);
+    assert_built("neck 0.5 shell", &b, 5.864306287 - 3.776203299, 1e-4);
+    let s = hourglass_sheet(0.5);
     solidcore_ops::offset::thicken(&s, -0.1, false).unwrap();
-    built("neck 0.5 thickened towards", &s, 1.647801957, 1e-5);
+    assert_built("neck 0.5 thickened towards", &s, 1.647801957, 1e-5);
+}
+
+/// solidcraft#42739: a face that holds only a stretch of the hourglass's generator (the same
+/// surface, trimmed). Its offset by 0.1 towards the axis passes through the axis only where its
+/// stretch reaches the stretch past the axis, t in [0.3479111, 0.6520889] (z in [1.3916446,
+/// 2.6083554] on the wall, where c - 0.1 n has radius 0, by bisection). Cut to z > 3 the body
+/// shells with its top open and its wall offsets; the sheet trimmed to z > 3, and to z > 2.63
+/// (just clear: the face's least radius round the axis, at its rim, is 0.1073), thickens. The
+/// sheet trimmed to z > 2.59 (just reaching: 0.0940 at its rim) and to z > 2 (0.0035) is
+/// refused, naming that radius. A spindle, the cubic Bézier x = (0, 1, 1, 0), z = (0, 1, 3, 4),
+/// whose offset crosses the axis twice with one stretch on the generator's side (cut there),
+/// shells. Volumes by quadrature of the exact integrands: the cut body pi int x^2 dz less the
+/// cavity pi int q_x^2 dq_z along the offset wall q = c + 0.1 n up to the plane moved in (the
+/// trapezoid rule on 2 000 000 steps of t); 2 pi int x dA over the strip c + s n, s in [0, 0.1],
+/// t in [z0 / 4, 1] (the midpoint rule on 200 000 steps of t, two-point Gauss in s, exact
+/// there); the spindle shelled: the body less the cavity of its points 0.1 or more from its wall
+/// (the distance to 30 000 points of the wall, on 6 000 rows in z).
+#[test]
+fn issue_42739_a_face_clear_of_the_stretch_past_the_axis_is_offset() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::trim::{trim_sheet_by_solid, SolidKeep};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let neck = 0.0035;
+    let above = |z0: f64| make_box([-2.0, -2.0, z0], [4.0, 4.0, 5.0 - z0]).unwrap();
+    let cut = || {
+        boolean(hourglass_solid(neck), above(3.0), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+    };
+    let b = cut();
+    let (_, o) = b.to_record().unwrap();
+    let top = face_at(&b, &o, [0.5, 0.0, 4.0]);
+    solidcore_ops::offset::shell(&b, &o, &[top], -0.1).unwrap();
+    assert_built("cut to z > 3, shelled top open", &b, 0.428655232, 1e-5);
+    let b = cut();
+    let (o, f) = revolved_side(&b);
+    solidcore_ops::offset::offset_faces(&b, &o, &[f], -0.1).unwrap();
+    assert_built("cut to z > 3, wall offset", &b, 0.801751735, 1e-5);
+    let trimmed = |z0: f64| {
+        trim_sheet_by_solid(
+            &hourglass_sheet(neck),
+            &above(z0),
+            SolidKeep::Side([0.0, 0.0, 4.5]),
+        )
+        .unwrap()
+    };
+    for (z0, want) in [(3.0, 0.445968219), (2.63, 0.478241366)] {
+        let s = trimmed(z0);
+        solidcore_ops::offset::thicken(&s, -0.1, false).unwrap();
+        assert_built(&format!("sheet z > {z0} thickened"), &s, want, 1e-5);
+    }
+    for (z0, largest) in [(2.59, 0.094037931), (2.0, neck)] {
+        let thicken = solidcore_ops::offset::thicken(&trimmed(z0), -0.1, false);
+        assert_wall_folds(&format!("sheet z > {z0} thickened"), thicken, largest);
+    }
+    let spindle = solidcore_ops::sweep::Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0, 1.0],
+            [1.0, 0.0, 3.0, 1.0],
+            [0.0, 0.0, 4.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let b = revolved_solid(spindle, [0.0, 0.0], [0.0, 4.0]);
+    let (_, o) = b.to_record().unwrap();
+    solidcore_ops::offset::shell(&b, &o, &[], -0.1).unwrap();
+    assert_built("spindle shelled", &b, 1.244188270, 1e-5);
 }

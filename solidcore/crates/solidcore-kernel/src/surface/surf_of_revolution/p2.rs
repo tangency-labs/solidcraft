@@ -236,16 +236,17 @@ fn stretch_bounds<O>(
     Ok(Some(bounds))
 }
 
-/// Not upstream (#42739): the parameter of `curve`'s point nearest `point`: the nearest of
-/// [`NEAREST_SAMPLES`] points spread evenly over its natural interval, then a golden-section
-/// search of the distance over the samples' interval on either side of it, to a millionth of
-/// the interval. Its use, a point at the offset distance from the curve (an offset generator's
-/// end of a stretch), has one nearest point, near which the distance has its one minimum.
+/// Not upstream (#42739): the parameter of `curve`'s point nearest `point`, and its distance:
+/// the nearest of [`NEAREST_SAMPLES`] points spread evenly over its natural interval, then a
+/// golden-section search of the distance over the samples' interval on either side of it, to a
+/// millionth of the interval. Its use, a point at the offset distance from the curve (an offset
+/// generator's end of a stretch), has one nearest point, near which the distance has its one
+/// minimum; the caller checks the distance found is the offset distance.
 ///
 /// # Errors
 ///
 /// Those of the curve's evaluations.
-fn nearest_parameter(k: &Kernel, curve: &Curve, point: Point3) -> Result<f64> {
+fn nearest_parameter(k: &Kernel, curve: &Curve, point: Point3) -> Result<(f64, f64)> {
     let ivl = curve.natural_interval();
     let (t0, t1) = (ivl.min(), ivl.max());
     let span = t1 - t0;
@@ -281,7 +282,27 @@ fn nearest_parameter(k: &Kernel, curve: &Curve, point: Point3) -> Result<f64> {
             fd = curve.evaluate_point(k, d)?.distance(point);
         }
     }
-    Ok(0.5 * (a + b))
+    let t = 0.5 * (a + b);
+    Ok((t, curve.evaluate_point(k, t)?.distance(point)))
+}
+
+/// Not upstream (#42739): the stretch of the generator between the parameters of `ends` (each
+/// a parameter and its distance from an end of a stretch of the offset, [`nearest_parameter`]).
+/// An end of the offset lies at the offset `distance` from its point of the generator, within
+/// `slack`; a nearest point at any other distance is not that point (the search found another
+/// stretch of the generator, nearer or farther), and the stretch is then the generator's `whole`
+/// interval, so that a caller refuses every face of the surface rather than miss one.
+fn stretch_on_generator(
+    whole: Extent1d,
+    [(a, da), (b, db)]: [(f64, f64); 2],
+    distance: f64,
+    slack: f64,
+) -> Extent1d {
+    if (da - distance).abs() <= slack && (db - distance).abs() <= slack {
+        Extent1d::from_min_max(a.min(b), a.max(b))
+    } else {
+        whole
+    }
 }
 
 /// The samples [`nearest_parameter`] starts from.
@@ -1053,7 +1074,9 @@ impl SurfOfRevolution {
     /// one surface of revolution cannot hold two stretches apart. A face of this surface whose
     /// own stretch of the generator reaches one of these has an offset that passes through
     /// the axis, which the caller refuses. Each stretch's ends are the generator's points
-    /// nearest the offset's ends of it ([`nearest_parameter`]).
+    /// nearest the offset's ends of it ([`nearest_parameter`]); where either nearest point is
+    /// not at the offset distance (within a thousandth of it and ten times `approx_tol_3d`), the
+    /// stretch is the generator's whole interval.
     ///
     /// # Errors
     ///
@@ -1067,11 +1090,14 @@ impl SurfOfRevolution {
     ) -> Result<Vec<Extent1d>> {
         let (off_curve, past) = self.offset_generator(k, signed_offset_distance, approx_tol_3d)?;
         let gen = self.gen()?;
+        let whole = gen.natural_interval();
+        let distance = signed_offset_distance.abs();
+        let slack = 1e-3 * distance + 10.0 * approx_tol_3d;
         let mut stretches = Vec::with_capacity(past.len());
         for (lo, hi) in past {
             let a = nearest_parameter(k, gen, off_curve.evaluate_point(k, lo)?)?;
             let b = nearest_parameter(k, gen, off_curve.evaluate_point(k, hi)?)?;
-            stretches.push(Extent1d::from_min_max(a.min(b), a.max(b)));
+            stretches.push(stretch_on_generator(whole, [a, b], distance, slack));
         }
         Ok(stretches)
     }
@@ -1894,6 +1920,16 @@ mod tests {
         let got = [past[0].min(), past[0].max()];
         for (g, w) in got.into_iter().zip(want) {
             assert!((g - w).abs() <= 1e-5, "{got:?} against {want:?}");
+        }
+        // an end whose nearest point of the generator is not at the offset distance gives the
+        // whole generator, so that every face of the surface is refused
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        let ends = |d: f64| [(0.35, 0.1), (0.65, d)];
+        let kept = stretch_on_generator(whole, ends(0.1 + 1e-5), 0.1, 1e-4);
+        assert_eq!([kept.min(), kept.max()], [0.35, 0.65]);
+        for d in [0.05, 0.2] {
+            let kept = stretch_on_generator(whole, ends(d), 0.1, 1e-4);
+            assert_eq!([kept.min(), kept.max()], [0.0, 1.0], "{d}");
         }
     }
 
