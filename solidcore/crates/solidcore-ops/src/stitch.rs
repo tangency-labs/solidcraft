@@ -2639,7 +2639,9 @@ mod tests {
         all_fixes();
         for wedge in [0.02_f64, 0.005, 0.002] {
             let into = block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
-            let (sin, cos) = (wedge.cos(), wedge.sin());
+            // A quarter turn puts it beside the first block; `wedge` less leaves it that far inside.
+            let turn = std::f64::consts::FRAC_PI_2 - wedge;
+            let (sin, cos) = (turn.sin(), turn.cos());
             into.transform(&[
                 [cos, sin, 0.0, 0.0],
                 [-sin, cos, 0.0, 0.0],
