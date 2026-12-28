@@ -480,7 +480,7 @@ pub fn filled_twice(k: &Kernel, b: &mut Brep, tolerance: f64) -> Result<Option<P
         let Some(at) = middle_of_edge(k, b, first)? else {
             continue;
         };
-        let pieces = pieces_of_material(k, b, &round, at)?;
+        let pieces = pieces_of_material(k, b, &round, at, tolerance)?;
         for (i, x) in pieces.iter().enumerate() {
             if pieces.iter().skip(i + 1).any(|y| x.overlaps(y, tolerance)) {
                 return Ok(Some(at));
@@ -500,18 +500,10 @@ struct Piece {
 }
 
 impl Piece {
-    /// Whether the two share more of the way round than a gap of `tolerance` makes at the end of the
-    /// shorter one: at least [`ONE_DIRECTION`], which two walls that are one can differ by, and at
-    /// most [`TWO_DIRECTIONS`].
+    /// Whether the two share more of the way round than a gap makes at the end of the shorter one
+    /// ([`told_apart`]).
     fn overlaps(&self, other: &Self, tolerance: f64) -> bool {
-        let gap = tolerance / self.reach.min(other.reach);
-        let least = if gap > ONE_DIRECTION && gap < TWO_DIRECTIONS {
-            gap
-        } else if gap <= ONE_DIRECTION {
-            ONE_DIRECTION
-        } else {
-            TWO_DIRECTIONS
-        };
+        let least = told_apart(tolerance, self.reach.min(other.reach));
         let part = |x: &Self, y: &Self| {
             let mut to_y = y.from - x.from;
             if to_y < 0.0 {
@@ -523,14 +515,29 @@ impl Piece {
     }
 }
 
+/// How far apart two directions round an edge are two, for walls that go `reach` away from it: more
+/// than a gap of `tolerance` makes there, at least [`ONE_DIRECTION`], which two walls that are one
+/// can differ by, and at most [`TWO_DIRECTIONS`].
+fn told_apart(tolerance: f64, reach: f64) -> f64 {
+    let gap = tolerance / reach;
+    if gap <= ONE_DIRECTION {
+        ONE_DIRECTION
+    } else if gap < TWO_DIRECTIONS {
+        gap
+    } else {
+        TWO_DIRECTIONS
+    }
+}
+
 /// The pieces of material round the edges `round`, which lie on each other, at `at`. A piece whose
-/// two faces leave in directions that can't be told apart is left out: it may be nothing or the
-/// whole turn.
+/// two faces leave in directions that can't be told apart ([`told_apart`]) is left out: it may be
+/// nothing or the whole turn.
 fn pieces_of_material(
     k: &Kernel,
     b: &mut Brep,
     round: &[EdgeId],
     at: Point3,
+    tolerance: f64,
 ) -> Result<Vec<Piece>> {
     let mut pieces = Vec::new();
     let mut frame: Option<Way> = None;
@@ -563,14 +570,16 @@ fn pieces_of_material(
             if !ahead {
                 width = 2.0 * PI - width;
             }
-            if width < TWO_DIRECTIONS || width > 2.0 * PI - TWO_DIRECTIONS {
+            let reach = reach_from(b, e, at, frame.axis)?;
+            let least = told_apart(tolerance, reach);
+            if width < least || width > 2.0 * PI - least {
                 continue;
             }
             let from = if frame.turns_with(&x) { x } else { y };
             pieces.push(Piece {
                 from: frame.angle(from.into),
                 width,
-                reach: reach_from(b, e, at, frame.axis)?,
+                reach,
             });
         }
     }

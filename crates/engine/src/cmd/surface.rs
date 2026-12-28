@@ -8358,7 +8358,7 @@ mod tests {
             run(
                 s,
                 "solid.box",
-                json!({"length": "10 mm", "width": "10 mm", "height": format!("{height} mm"), "corner": [0, 0, z], "body_name": name}),
+                json!({"length": "10 mm", "width": "10 mm", "height": format!("{height} mm"), "corner": ["0 mm", "0 mm", format!("{z} mm")], "body_name": name}),
             );
             let made = run(s, "surface.unstitch", json!({"body": name}));
             faces.extend(made["created_bodies"].as_array().unwrap().iter().cloned());
@@ -8383,7 +8383,7 @@ mod tests {
             run(&mut s, "surface.stitch", json!({"bodies": faces, "body_name": "Stack"}));
             assert!((volume(&s, "Stack") - 1200.0).abs() < 1e-6, "{units}, {last_first}: {}", volume(&s, "Stack"));
             assert!(!s.world_state().unwrap().body("Stack").unwrap().body.is_surface());
-            let hole = json!({"length": "2 mm", "width": "2 mm", "height": "20 mm", "corner": [4, 4, -4], "operation": "cut", "targets": ["Stack"]});
+            let hole = json!({"length": "2 mm", "width": "2 mm", "height": "20 mm", "corner": ["4 mm", "4 mm", "-4 mm"], "operation": "cut", "targets": ["Stack"]});
             run(&mut s, "solid.box", hole);
             assert!((volume(&s, "Stack") - 1152.0).abs() < 1e-6, "{units}, {last_first}: {}", volume(&s, "Stack"));
         }

@@ -2662,7 +2662,8 @@ mod tests {
 
     /// Two blocks that share an edge, one turned a little into the other, are refused: sewn, they
     /// would hold that wedge twice. Down to a tenth of a degree or so, where the wedge is far wider
-    /// at its end than the stitch's tolerance (#42975 review).
+    /// at its end than the stitch's tolerance (#42975 review). So is a thin prism alone, that wedge
+    /// cut out, in the block whose edge it shares.
     #[test]
     fn two_blocks_turned_a_little_into_each_other_are_refused() {
         all_fixes();
@@ -2678,14 +2679,21 @@ mod tests {
                 [0.0, 0.0, 0.0, 1.0],
             ])
             .unwrap();
-            let boxes = [block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]), into];
-            for last_first in [false, true] {
-                let sewn = stitch_at_requested_tolerance(taken_apart(&boxes, last_first), 1e-4);
-                assert!(
-                    sewn.is_err(),
-                    "{wedge}: {:?}",
-                    sewn.map(|(b, closed)| (b.volume(1e-6), closed))
-                );
+            let first = || block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+            let turned = into.copy().unwrap();
+            let prism = boolean(first(), turned, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            for (what, other) in [("block", into), ("prism", prism)] {
+                let boxes = [first(), other];
+                for last_first in [false, true] {
+                    let sewn = stitch_at_requested_tolerance(taken_apart(&boxes, last_first), 1e-4);
+                    assert!(
+                        sewn.is_err(),
+                        "{what}, {wedge}: {:?}",
+                        sewn.map(|(b, closed)| (b.volume(1e-6), closed))
+                    );
+                }
             }
         }
     }
