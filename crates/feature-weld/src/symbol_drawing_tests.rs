@@ -551,6 +551,42 @@ fn a_tail_item_with_a_slash_of_its_own_stays_whole_w550() {
     assert_eq!(s.tail_items("1350 / see note//WPS 12/3 /PA/"), ["1350", "see note", "WPS 12/3", "PA"]);
 }
 
+/// W207: a weld nut's symbol has the resistance spot's sign without a size, and names the nut after the process; its
+/// thread's own `/` does not part it. A stud keeps its sign and size and is named by its name alone. The lists name both by
+/// their size, and what is told of a nut does not call it a stud.
+#[test]
+fn a_weld_on_part_is_named_in_the_tail_and_the_lists_w908() {
+    use crate::weld::{OnPart, OnPartWhat, Outside, WeldSettings};
+    let of = |what: OnPartWhat, name: &str, process: &str, outside: Outside| WeldSettings {
+        weld_type: "stud".into(),
+        size: [("d".to_owned(), 8.0)].into(),
+        process: Some(process.into()),
+        quality: Some("C".into()),
+        on_part: Some(OnPart { what, name: name.into(), outside, under: None }),
+        ..WeldSettings::default()
+    };
+    let nut = of(OnPartWhat::Nut, "1/4-20 UNC", "23", Outside::None);
+    let symbol = nut.symbol().unwrap();
+    let side = symbol.arrow_side.as_ref().unwrap();
+    assert_eq!((side.kind, side.size), (Kind::ResistanceSpot, None));
+    assert_eq!(symbol.tail.as_deref(), Some("23/weld nut 1/4-20 UNC/C"));
+    assert_eq!(nut.tail_items("23/weld nut 1/4-20 UNC/C"), ["23", "weld nut 1/4-20 UNC", "C"]);
+    assert_eq!((nut.kind_id(), nut.kind_name("Weld nut")), ("nut", "Weld nut 1/4-20".to_owned()));
+    assert_eq!(
+        nut.told_of_part("Stud 2 is left out: a stud needs room for its collar."),
+        "Weld nut 2 is left out: a weld nut needs room for its weld."
+    );
+
+    let stud = of(OnPartWhat::Stud, "M8 ISO 13918", "783", Outside::Usual);
+    let symbol = stud.symbol().unwrap();
+    let side = symbol.arrow_side.as_ref().unwrap();
+    assert_eq!((side.kind, side.size), (Kind::Stud, Some(Size::Nominal(8.0))));
+    assert_eq!(symbol.tail.as_deref(), Some("783/M8 ISO 13918/C"));
+    assert_eq!((stud.kind_id(), stud.kind_name("Stud")), ("stud", "Stud M8".to_owned()));
+    assert_eq!(stud.told_of_part("Stud 2 leans: the collar"), "Stud 2 leans: the collar");
+    assert_eq!(of(OnPartWhat::Tab, "", "784", Outside::Usual).told_of_part("a stud"), "an earth tab");
+}
+
 #[test]
 fn tail_limits_use_bytes_and_reject_visual_control_injection() {
     let mut n = note();

@@ -767,6 +767,10 @@ pub struct WeldSettings {
     /// (Q181). Left out of the file when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub flip_up: bool,
+    /// The weld-on part a stud weld holds (W207): what it is, its name and how its weld looks. None: a stud weld as
+    /// its process makes it. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_part: Option<OnPart>,
     /// The joint is welded from its other side too, by a weld of its own: set on both halves of such a weld
     /// ([`Self::sides_apart`]) for each build; never saved.
     #[serde(skip)]
@@ -875,6 +879,7 @@ impl Default for WeldSettings {
             root_face: None,
             root_radius: None,
             flip_up: false,
+            on_part: None,
             far_welded: false,
             near_way: None,
             near_ways: None,
@@ -1056,15 +1061,55 @@ impl WeldSettings {
         Some(note.map_or_else(|| what.to_owned(), |note| format!("{what} {note}")))
     }
 
-    /// The symbol's tail: process, `tack` for a tack weld, quality level, position, filler, what lies in
-    /// the root, the procedure and the free note, in that order with `/` between, as ISO 2553 lists them. Cut
+    /// The id of what the weld is called in the lists, `ui.weld.type.<this>`: its type's, or its weld-on part's (W207).
+    pub fn kind_id(&self) -> &str {
+        self.on_part.as_ref().map_or(self.weld_type.as_str(), |part| part.what.id())
+    }
+
+    /// What the weld is called in the lists: `kind`, the word for [`Self::kind_id`], and the size of the weld-on part it
+    /// holds, "Weld nut M8".
+    pub fn kind_name(&self, kind: &str) -> String {
+        match self.on_part.as_ref().and_then(|part| part.name.split_whitespace().next()) {
+            Some(size) => format!("{kind} {size}"),
+            None => kind.to_owned(),
+        }
+    }
+
+    /// The weld-on part as the symbol's tail names it, "weld nut M8 ISO 21670"; a stud, which its sign shows, by its name.
+    fn part_words(&self) -> Option<String> {
+        let part = self.on_part.as_ref()?;
+        Some(if part.what == OnPartWhat::Stud { part.name.clone() } else { format!("{} {}", part.what.words(), part.name) })
+    }
+
+    /// `text`, told of a stud weld, in the words for the weld-on part it holds: of a nut, a screw, a tab or a pin in place
+    /// of a stud, and of its weld where that is no collar.
+    pub fn told_of_part(&self, text: &str) -> String {
+        let Some(part) = &self.on_part else { return text.to_owned() };
+        let mut text = text.to_owned();
+        if !matches!(part.outside, Outside::Usual | Outside::Collar(_)) {
+            text = text.replace("collar", "weld");
+        }
+        if part.what == OnPartWhat::Stud {
+            return text;
+        }
+        let words = part.what.words();
+        let article = if part.what == OnPartWhat::Tab { "an" } else { "a" };
+        let first = words.get(..1).unwrap_or_default().to_uppercase();
+        let capital = format!("{first}{}", words.get(1..).unwrap_or_default());
+        text.replace("a stud", &format!("{article} {words}")).replace("stud", words).replace("Stud", &capital)
+    }
+
+    /// The symbol's tail: process, the weld-on part a stud weld holds, `tack` for a tack weld (or a back run's words), quality level, position,
+    /// filler, what lies in the root, the procedure and the free note, in that order with `/` between, as ISO 2553 lists them. Cut
     /// to the bytes a tail may hold.
     fn symbol_tail(&self, tack: Option<String>) -> Option<String> {
         use crate::symbol_drawing::MAX_TAIL_BYTES;
         let wps = self.wps.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("WPS {t}"));
         let insert = self.root_insert_words();
+        let part = self.part_words();
         let parts: Vec<&str> = [
             self.process.as_deref(),
+            part.as_deref(),
             tack.as_deref(),
             self.quality.as_deref(),
             self.position.as_deref(),
@@ -1100,7 +1145,9 @@ impl WeldSettings {
     pub fn tail_items(&self, tail: &str) -> Vec<String> {
         let wps = self.wps.as_deref().map(|t| format!("WPS {}", t.trim()));
         let insert = self.root_insert_words();
-        let typed = [&self.process, &self.quality, &self.position, &self.filler, &insert, &wps, &self.tail_text];
+        // (a thread's name has a `/` of its own: 1/4-20 UNC)
+        let part = self.part_words();
+        let typed = [&self.process, &part, &self.quality, &self.position, &self.filler, &insert, &wps, &self.tail_text];
         let typed: Vec<&str> = typed.into_iter().flatten().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
         let (mut items, mut rest) = (Vec::new(), tail.trim_start());
         while !rest.is_empty() {
@@ -1224,6 +1271,8 @@ impl WeldSettings {
         }
         // a spot or a seam made by resistance lies between the sheets (no process: resistance)
         let resistance = self.process.as_deref().is_none_or(|p| p.starts_with('2'));
+        // (a nut or a screw on its projections is joined by spots, whatever they are saved as: W207)
+        let on_spots = self.on_part.as_ref().is_some_and(|part| part.what.on_spots());
         // a groove welded from both sides carries its single shape on each side
         let (kind, double) = match (self.weld_type.as_str(), self.groove.as_str()) {
             ("fillet", _) => (Kind::Fillet, false),
@@ -1243,6 +1292,7 @@ impl WeldSettings {
             ("butt", "flare_bevel") => (Kind::FlareBevelButt, false),
             ("edge", _) => (Kind::Edge, false),
             ("plug", _) => (Kind::Plug, false),
+            ("stud", _) if on_spots => (if resistance { Kind::ResistanceSpot } else { Kind::Spot }, false),
             ("spot", _) => (if resistance { Kind::ResistanceSpot } else { Kind::Spot }, false),
             ("seam", _) => (if resistance { Kind::ResistanceSeam } else { Kind::Seam }, false),
             ("stud", _) => (Kind::Stud, false),
@@ -1286,6 +1336,8 @@ impl WeldSettings {
             let key = match self.weld_type.as_str() {
                 // (a long projection has no diameter: its width and length are in the tail)
                 "spot" if crate::weld_projected::long(self) => "",
+                // (a nut's thread is in the tail: its foot is no spot's diameter)
+                "stud" if on_spots => "",
                 "spot" | "stud" => "d",
                 "seam" => "w",
                 "surfacing" => "t",
@@ -1464,6 +1516,12 @@ impl WeldSettings {
         // `different_halves` alone on another type is ignored, so older files open
         if self.weld_type != "fillet" && (self.face2.is_some() || self.size.contains_key("h2")) {
             return Err("the second half's face belongs to a fillet weld".into());
+        }
+        if let Some(part) = &self.on_part {
+            if self.weld_type != "stud" {
+                return Err("only a stud weld holds a weld-on part (`on_part`)".into());
+            }
+            part.validate()?;
         }
         // a size key the type does not take, named with the ones it does (plug and seam refused
         // a wrong key without naming it)
@@ -1916,6 +1974,119 @@ impl WeldReview {
             Self::Checked => "checked",
             Self::Approved => "approved",
         }
+    }
+}
+/// What a weld-on part is to its weld and symbol (W207).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnPartWhat {
+    Stud,
+    Nut,
+    Screw,
+    Tab,
+    Pin,
+}
+impl OnPartWhat {
+    /// Its name in the app's texts: `ui.weld.type.<this>`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Stud => "stud",
+            Self::Nut => "nut",
+            Self::Screw => "screw",
+            Self::Tab => "tab",
+            Self::Pin => "pin",
+        }
+    }
+
+    /// Its name in a symbol's tail and in what is told of its weld.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Stud => "stud",
+            Self::Nut => "weld nut",
+            Self::Screw => "weld screw",
+            Self::Tab => "earth tab",
+            Self::Pin => "weld pin",
+        }
+    }
+
+    /// Whether spots join it to its sheet, on its projections: its symbol has the spot's sign, not the stud's.
+    fn on_spots(self) -> bool {
+        matches!(self, Self::Nut | Self::Screw)
+    }
+}
+/// What is seen of a weld-on part's weld round its foot, in millimetres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outside {
+    /// What the weld's process makes of a stud without a part.
+    #[default]
+    Usual,
+    /// Nothing: a nut on its projections shows no metal outside.
+    None,
+    /// The collar of a drawn arc: its outer diameter and height.
+    Collar([f64; 2]),
+    /// A smooth ring along the foot's own outline: how far it goes out, and up the foot's side.
+    Ring([f64; 2]),
+}
+/// The spots a projection weld melts under a foot, in millimetres: ovals turned about the upright, half in the part and
+/// half in the sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeltedSpots {
+    /// How many, evenly round the foot's middle. The first lies under a corner of a foot that has corners.
+    pub count: u32,
+    /// The diameter of the circle through their middles.
+    pub circle: f64,
+    /// How wide and how thick each is.
+    pub size: [f64; 2],
+}
+/// What is melted under a weld-on part's foot. It changes no part and adds no metal.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Under {
+    /// A layer this thick under the whole foot, half in the part and half in the sheet, in millimetres.
+    Layer(f64),
+    /// A few spots.
+    Spots(MeltedSpots),
+}
+/// The weld-on part a stud weld holds (W207), as its symbol and its bead need it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnPart {
+    /// What it is.
+    pub what: OnPartWhat,
+    /// Its size and standard as the symbol's tail names it, `M8 ISO 21670`.
+    pub name: String,
+    /// The weld round its foot. Left out of the file when the usual one.
+    #[serde(default, skip_serializing_if = "usual_outside")]
+    pub outside: Outside,
+    /// What is melted under its foot. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub under: Option<Under>,
+}
+fn usual_outside(outside: &Outside) -> bool {
+    *outside == Outside::Usual
+}
+/// The longest name of a weld-on part, and the most spots under its foot.
+const MAX_PART_NAME_BYTES: usize = 96;
+const MAX_MELTED_SPOTS: u32 = 64;
+impl OnPart {
+    /// # Errors
+    /// A name that is not one plain line, a size out of range, no spots or too many.
+    pub fn validate(&self) -> Result<(), String> {
+        plain("`on_part.name`", Some(&self.name), MAX_PART_NAME_BYTES)?;
+        let outside = match self.outside {
+            Outside::Usual | Outside::None => true,
+            Outside::Collar(size) | Outside::Ring(size) => size.iter().all(|v| dimension(*v)),
+        };
+        let under = match self.under {
+            None => true,
+            Some(Under::Layer(thick)) => dimension(thick),
+            Some(Under::Spots(spots)) => {
+                (1..=MAX_MELTED_SPOTS).contains(&spots.count) && dimension(spots.circle) && spots.size.iter().all(|v| dimension(*v))
+            }
+        };
+        if outside && under { Ok(()) } else { Err("the weld of `on_part` has a size out of range".into()) }
     }
 }
 /// A weld converted to bodies (#24180 W78): `feature`, a base feature, holds a copy of one of the

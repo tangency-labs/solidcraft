@@ -820,7 +820,8 @@ impl WeldSettings {
             // (the circle is a continuous weld's: 4.5.3)
             symbol.all_round = false;
             let sides = [&mut symbol.arrow_side, &mut symbol.other_side].into_iter().flatten();
-            for side in sides.filter(|side| matches!(side.kind, Kind::Stud | Kind::Plug | Kind::ResistanceSeam)) {
+            // (a stud weld's own sign, or a weld nut's or screw's: W207)
+            for side in sides.filter(|side| self.weld_type == "stud" || matches!(side.kind, Kind::Stud | Kind::Plug | Kind::ResistanceSeam)) {
                 if side.kind == Kind::ResistanceSeam {
                     (side.kind, side.length_mm) = (Kind::ResistanceSpot, None);
                 }
@@ -1025,6 +1026,9 @@ impl WeldSettings {
         let mut corner: Option<String> = None;
         for notice in notices {
             let Some(mut text) = notice.text() else { continue };
+            if matches!(notice, WeldNotice::Stud(_) | WeldNotice::StudLeftOut { .. }) {
+                text = self.told_of_part(&text);
+            }
             if one_side && matches!(notice, WeldNotice::OtherSideNotBuilt { .. }) {
                 text.push_str(" The symbol shows the arrow side only.");
             }

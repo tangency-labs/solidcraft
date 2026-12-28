@@ -493,6 +493,9 @@ mod weld_export;
 mod weld_import;
 mod weld_library;
 mod weld_limits;
+pub(crate) mod weld_on;
+pub mod weld_papers;
+mod weld_procedure;
 mod where_used;
 
 use serde::Serialize;

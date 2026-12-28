@@ -4,12 +4,12 @@
 //! as the browser lists them. The browser's search field and the `browser.find` command both use
 //! it, so they always agree.
 
-use solidcraft_doc::weld::WeldRecord;
 use std::collections::HashMap;
 
 use schemars::JsonSchema;
 use serde::Serialize;
 use solidcraft_doc::ids::ObjectId;
+use solidcraft_doc::weld::WeldRecord;
 use solidcraft_doc::{Feature, FeatureKind};
 
 use crate::occurrences::OccurrencePlacement;
@@ -225,11 +225,11 @@ fn holding_groups(s: &Session, held: &HashMap<(&str, &str), ObjectId>, found: &F
 }
 
 /// The name a weld is searched by, as its row in the Welds folder reads: its label or `W<number>`,
-/// then its type in this thread's language (the type's id where no catalog is installed).
+/// then its type, or its weld-on part and its size, in this thread's language (the type's id where no catalog is installed).
 fn weld_name(w: &WeldRecord) -> String {
-    let id = format!("ui.weld.type.{}", w.settings.weld_type);
+    let id = format!("ui.weld.type.{}", w.settings.kind_id());
     let kind = solidcraft_ui_text::tr_by_id(&id);
-    format!("{} {}", w.name(), if kind == id { w.settings.weld_type.as_str() } else { kind })
+    format!("{} {}", w.name(), w.settings.kind_name(if kind == id { w.settings.kind_id() } else { kind }))
 }
 
 /// What a search found.

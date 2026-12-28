@@ -7544,6 +7544,10 @@ pub struct Document {
     /// Components that are standard parts (by component id): what to rebuild them from.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parts: std::collections::BTreeMap<u64, StandardPart>,
+    /// Which of those standard parts are weld-on parts (by component id), each with its weld, its typed sizes and its
+    /// places (W207).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty", deserialize_with = "crate::weld_on::checked")]
+    pub weld_parts: std::collections::BTreeMap<u64, crate::weld_on::WeldPart>,
     /// Components that are spur gears (by component id): what to rebuild their teeth from.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub gears: std::collections::BTreeMap<u64, SpurGear>,
@@ -8226,6 +8230,7 @@ impl Document {
             plastic: Default::default(),
             configs: Default::default(),
             parts: Default::default(),
+            weld_parts: Default::default(),
             gears: Default::default(),
             links: Default::default(),
             linked_bodies_left_out: false,
@@ -8633,6 +8638,7 @@ impl Document {
             sheet,
             plastic,
             parts,
+            weld_parts,
             gears,
             links,
             linked_bodies_left_out,
@@ -8719,6 +8725,7 @@ impl Document {
             && *sheet == other.sheet
             && *plastic == other.plastic
             && *parts == other.parts
+            && *weld_parts == other.weld_parts
             && *gears == other.gears
             && *links == other.links
             && *linked_bodies_left_out == other.linked_bodies_left_out

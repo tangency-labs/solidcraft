@@ -93,7 +93,7 @@ pub(crate) struct Shown {
     back_run_after: bool,
     /// Where it stands now; None: its joint is no longer found between its parts.
     place: Option<Stand>,
-    /// The weld's type (`ui.weld.type.<type>` names it).
+    /// The weld's type, or its weld-on part (`ui.weld.type.<this>` names it).
     weld_type: String,
     /// How its face is finished after welding, by its saved name.
     finishing: Option<String>,
@@ -530,7 +530,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 convention,
                 back_run_after: record.settings.back_run_after,
                 place,
-                weld_type: record.settings.weld_type.clone(),
+                weld_type: record.settings.kind_id().to_owned(),
                 finishing: record.settings.finishing.clone(),
                 suppressed: record.suppressed,
                 spots,

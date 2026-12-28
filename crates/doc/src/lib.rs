@@ -200,6 +200,7 @@ pub use solidcraft_feature_weld::{
 };
 pub mod weld_import;
 pub mod weld_import_place;
+pub mod weld_on;
 pub mod weld_path;
 
 pub use assembly::BomType;

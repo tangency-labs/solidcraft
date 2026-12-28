@@ -1380,6 +1380,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Weld graphics do not feed feature evaluation.
         welds: _,
         weld_bodies: _,
+        weld_parts: _,
         weld_symbol_look: _,
         weld_execution_class: _,
         weld_procedures: _,

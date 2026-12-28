@@ -477,6 +477,13 @@ fn welds_and_their_symbols_are_found_by_number_type_and_label() {
     assert_eq!(found(&s, "spot"), [(Kind::Weld, one), (Kind::Weld, two), (Kind::WeldSymbol, one), (Kind::WeldSymbol, two)]);
     assert_eq!(found(&s, "w2"), both(two));
     assert_eq!(found(&s, "w2 spot"), both(two));
+    // A weld that holds a weld-on part is found by the part and its size (W207), no longer by its type.
+    let as_it_was = s.doc.welds[1].settings.clone();
+    s.doc_mut().welds[1].settings.weld_type = "stud".into();
+    s.doc_mut().welds[1].settings.on_part = Some(serde_json::from_value(json!({"what": "nut", "name": "M8 ISO 21670"})).unwrap());
+    assert_eq!(found(&s, "nut m8"), both(two));
+    assert!(found(&s, "w2 stud").is_empty());
+    s.doc_mut().welds[1].settings = as_it_was;
     // A weld with a label is listed under it, and still found by its number.
     s.doc_mut().welds[1].label = Some("Rail".into());
     assert_eq!(found(&s, "rail"), both(two));

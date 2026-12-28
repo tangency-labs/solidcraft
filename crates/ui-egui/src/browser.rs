@@ -3634,7 +3634,7 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
     let converted = app.session.converted_welds();
     weld_tree(app, rows, "welds", &ids, depth + 1, folder_hidden, acts, &mut |app, rows, acts, id, place| {
         let Some(w) = app.session.doc.welds.iter().find(|w| w.id == id) else { return };
-        let mut label = format!("{} {}", w.name(), crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.weld_type)));
+        let mut label = format!("{} {}", w.name(), w.settings.kind_name(&crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.kind_id()))));
         let emphasis = app.tree.search.hits().and_then(|h| h.span(&label));
         // (its review mark behind its name, T283)
         if w.review.is_some() {
@@ -3777,11 +3777,15 @@ pub(crate) fn weld_group_label(app: &SolveApp, folder: &str, w: &solidcraft_engi
 }
 
 /// The group a weld is listed in by type and size (W41): "Fillet a4", the size its type is
-/// given by first; the type alone for a weld with no size. A weld with its own other side names
+/// given by first; the type alone for a weld with no size; "Weld nut M8" for
+/// one that holds a weld-on part. A weld with its own other side names
 /// both, "Fillet a5 + Fillet a3" (ISO 2553:2019 5.4.2, 5.5.1: each side dimensioned on its own).
 pub(crate) fn weld_kind_label(w: &solidcraft_engine::doc::weld::WeldRecord) -> String {
     let label = |s: &solidcraft_engine::doc::weld::WeldSettings| {
-        let kind = crate::i18n::tr_dyn(&format!("ui.weld.type.{}", s.weld_type));
+        let kind = crate::i18n::tr_dyn(&format!("ui.weld.type.{}", s.kind_id()));
+        if s.on_part.is_some() {
+            return s.kind_name(&kind);
+        }
         let size = solidcraft_engine::doc::weld::size_keys(&s.weld_type).iter().find_map(|k| s.size.get(*k).map(|v| (*k, *v)));
         match size {
             // `{}` writes 4 for 4.0; to the thousandth, as sizes are typed

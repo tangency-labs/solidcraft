@@ -21,6 +21,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::threads as kernel_threads;
 
 use super::CommandSpec;
+use super::weld_on::{self, Dims, Made};
 use crate::params::{bad, direction3, num, str_, vec3};
 use crate::schema::parts::{
     BoreOrigin, BorePick, BorePickKind, BoreSeat, InsertedPart, PartFamily, PartsHoleSize, PartsHoleSizeParams, PartsInsertParams, PartsLibrary,
@@ -104,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("scale")
         .contract(&RESIZE_CONTRACT)
         .output(output_schema_for::<ResizedPart>)
-        .params("component: id|name of an inserted part; size?; length? — rebuilds it (joints keep it seated); thread?: cosmetic | modeled, as parts.insert takes it (left out: as the part has it)"),
+        .params("component: id|name of an inserted part; size?; length?; typed?: {key: mm}, a weld-on part's dimensions — rebuilds it (joints keep it seated; a weld-on part's weld follows); thread?: cosmetic | modeled, as parts.insert takes it (left out: as the part has it)"),
 ];
 
 /// A family: (id, name, standard).
@@ -1071,7 +1072,10 @@ fn canonical_size(family: &str, size: &str) -> String {
     let listed = match family {
         "hex_cap_screw_inch" | "hex_nut_inch" => unified(size).and_then(|_| kernel_threads::find(size.trim()).ok()).map(|t| t.designation),
         "bearing" => BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).map(|r| r.0.to_string()),
-        _ => metric_listed(size),
+        _ => match weld_on::kind(family) {
+            Some(k) => weld_on::listed(k.rows, size).map(|r| r.size.to_string()),
+            None => metric_listed(size),
+        },
     };
     listed.unwrap_or_else(|| size.trim().to_string())
 }
@@ -1209,6 +1213,8 @@ enum Shape {
     /// A cylinder down −z with a socket in its top (set screw), or plain (pin). `foot` is what its
     /// tip looks like: flat, rounded (a pin), or a cone or a dog point (a set screw's).
     Rod { d: f64, pitch: Option<f64>, len: f64, socket: Option<(f64, f64)>, foot: Foot },
+    /// A weld-on part (stud, nut, tab, pin), z = 0 on the plate and +z away from it.
+    WeldOn(Box<Made>),
 }
 
 /// What a rod's tip looks like.
@@ -1480,8 +1486,80 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
                 BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).copied().ok_or_else(|| need("bearing"))?;
             Shape::Bearing { bore, outer, width, od_chamfer: co, id_chamfer: ci, boundary: land }
         }
-        o => return Err(format!("unknown part family `{o}` (parts.library lists them)")),
+        _ => return shape_typed(family, size, length, &Dims::new()),
     })
+}
+
+/// [`shape`] with the dimensions (mm) typed for a weld-on part; every other family has none.
+fn shape_typed(family: &str, size: &str, length: Option<f64>, typed: &Dims) -> std::result::Result<Shape, String> {
+    let Some(k) = weld_on::kind(family) else {
+        if FAMILIES.iter().any(|f| f.0 == family) {
+            return shape(family, size, length);
+        }
+        return Err(format!("unknown part family `{family}` (parts.library lists them)"));
+    };
+    // With typed dimensions the size may be a name of its own (an inch thread).
+    let listed = weld_on::listed(k.rows, size).is_some();
+    let d = weld_on::dims(k, (listed || typed.is_empty()).then_some(size), typed, length)?;
+    let mut made = weld_on::build::made(k, &d)?;
+    // The length the part is named and rebuilt by: as asked for, not what stands after welding.
+    made.len = d.get("len").map(|l| typed.get("len").copied().or(length).unwrap_or(*l));
+    Ok(Shape::WeldOn(Box::new(made)))
+}
+
+/// `typed` as `weld.part.place` gives it: dimensions in mm by their key.
+fn typed_param(p: &Value, cmd: &str) -> Result<Option<Dims>> {
+    let given = match p.get("typed") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err(bad(cmd, "`typed` must be an object of lengths in mm")),
+    };
+    let mut typed = Dims::new();
+    for (key, v) in given {
+        let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`typed.{key}` must be a number (mm)")))?;
+        typed.insert(key.clone(), v);
+    }
+    Ok(Some(typed))
+}
+
+/// The dimensions typed for a placed weld-on part; none for any other part.
+fn typed_of(s: &Session, comp: u64) -> Dims {
+    s.doc.weld_parts.get(&comp).map(|w| w.typed.clone()).unwrap_or_default()
+}
+
+/// A weld-on part's size with its length and, when dimensions were typed, the word `typed`.
+fn weld_on_size(size: &str, len: Option<f64>, typed: &Dims) -> String {
+    let mut text = size.to_string();
+    if let Some(l) = len
+        && !size.split_whitespace().any(|word| word.ends_with(&format!("x{l}")))
+    {
+        text = format!("{size}x{l}");
+    }
+    if !typed.is_empty() && size != "typed" {
+        text.push_str(" typed");
+    }
+    text
+}
+
+/// [`part_name`], for a part that may have typed dimensions.
+fn name_typed(family: &str, size: &str, sh: &Shape, typed: &Dims) -> String {
+    match (sh, weld_on::kind(family)) {
+        (Shape::WeldOn(m), Some(k)) => format!("{} {}", k.name, weld_on_size(size, m.len, typed)),
+        _ => part_name(family, size, sh),
+    }
+}
+
+/// [`identity`], for a part that may have typed dimensions: those name no standard, and the part
+/// number lists them, so two different typed parts are two lines of the bill of materials.
+fn identity_typed(family: &str, size: &str, sh: &Shape, mode: ThreadMode, typed: &Dims) -> (String, String) {
+    let (Shape::WeldOn(m), Some(k)) = (sh, weld_on::kind(family)) else { return identity(family, size, sh, mode) };
+    let text = weld_on_size(size, m.len, typed);
+    let number = if typed.is_empty() && !k.standard.is_empty() {
+        format!("{} {text}", k.standard)
+    } else {
+        typed.iter().fold(format!("{} {text}", k.name), |t, (key, v)| format!("{t} {key}{v}"))
+    };
+    (number, format!("{} {text}", k.label))
 }
 
 fn run(s: &mut Session, id: &str, p: Value) -> Result<Value> {
@@ -1737,11 +1815,14 @@ fn threaded(family: &str) -> bool {
             | "set_screw_cone"
             | "set_screw_dog"
             | "shoulder_screw"
-    )
+    ) || weld_on::kind(family).is_some_and(|k| k.keys.contains(&"pitch"))
 }
 
 /// `thread` as a call gives it, or `base` when it is left out.
 fn thread_mode(p: &Value, cmd: &str, family: &str, base: ThreadMode) -> Result<ThreadMode> {
+    if weld_on::kind(family).is_some() && matches!(p.get("thread").and_then(Value::as_str), Some("modeled" | "modelled")) {
+        return Err(bad(cmd, "a weld-on part's thread is cosmetic"));
+    }
     let mode = match p.get("thread") {
         None | Some(Value::Null) => return Ok(base),
         Some(Value::String(t)) => match t.as_str() {
@@ -1871,6 +1952,7 @@ fn leaving_evaluation<T>(s: &mut Session, commands: &'static [&'static str], f: 
 fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
     let _frame = crate::frames::local_geometry();
     match *sh {
+        Shape::WeldOn(ref made) => weld_on::build::build(s, made, body_name)?,
         Shape::Screw { d, pitch, len, head, socket, tip } => {
             let k = match head {
                 // One revolved outline: the chamfered tip, the shank, and a head whose top edge is
@@ -2513,6 +2595,9 @@ fn length_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
 /// Building the part and seating it runs many feature and joint commands: as in
 /// [`resize_atomic`], they run on a scratch session and the insert is one undo step.
 fn insert_atomic(s: &mut Session, p: &Value) -> Result<Value> {
+    if str_(p, "family").is_some_and(|f| weld_on::kind(f).is_some()) {
+        return Err(bad("parts.insert", "a weld-on part is placed with its weld: use weld.part.place"));
+    }
     let mut computed = s.scratch();
     let result = insert(&mut computed, p)?;
     computed.undo.clear();
@@ -2527,18 +2612,21 @@ fn insert_atomic(s: &mut Session, p: &Value) -> Result<Value> {
 /// `parts.insert`: build the part as its own component, then seat it with a rigid joint at each
 /// hole picked in `at`, or place it at `point`, or once at each free pose in `placements`, or leave
 /// it at the origin; inside `parent` when one is given.
-fn insert(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.insert (Insert Fastener)";
     let family = canonical_family(str_(p, "family").ok_or_else(|| bad(cmd, "`family` is required (parts.library)"))?);
     // The size as the call gives it, or — given none — the one the first picked hole was made for
     // (#27506), so a script and the dialog find the same part in it.
+    let typed = typed_param(p, cmd)?.unwrap_or_default();
     let size = match p.get("size") {
         Some(Value::String(size)) => canonical_size(&family, size),
+        Some(Value::Null) | None if !typed.is_empty() => "typed".to_string(),
+        Some(Value::Null) | None if weld_on::kind(&family).is_some() => return Err(bad(cmd, "`size` or `typed` is required")),
         Some(Value::Null) | None => first_hole_size(s, &family, p, cmd)?,
         Some(_) => return Err(bad(cmd, "`size` must be text")),
     };
     let explicit = length_param(p, cmd)?;
-    let mut sh = shape(&family, &size, explicit).map_err(|e| bad(cmd, e))?;
+    let mut sh = shape_typed(&family, &size, explicit, &typed).map_err(|e| bad(cmd, e))?;
     let hardness = hardness_param(p, cmd, &family)?;
     let property_class = property_class_param(p, cmd, &family, &sh)?;
     let grade = grade_param(p, cmd, &family)?;
@@ -2613,7 +2701,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     // The material is part of what the part is called, so a design's tree says what it is made of.
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| match grade {
         Some(grade) => format!("{} {grade}", part_name(&family, &size, &sh)),
-        None => part_name(&family, &size, &sh),
+        None => name_typed(&family, &size, &sh, &typed),
     });
     let active = s.active_component;
     // Hardware is fitted to other parts: it starts free even as the design's first part (#2804).
@@ -2637,7 +2725,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
-    set_identity(s, comp, identity(&family, &size, &sh, mode), None);
+    set_identity(s, comp, identity_typed(&family, &size, &sh, mode, &typed), None);
     set_part_properties(s, comp, hardness, property_class, grade);
     run(s, "component.activate", json!({"component": active}))?;
     let mut out = InsertedPart {
@@ -3551,6 +3639,7 @@ fn resolve_seats(s: &mut Session, p: &Value) -> Result<Value> {
 fn shape_len(sh: &Shape) -> Option<f64> {
     match sh {
         Shape::Screw { len, .. } | Shape::Rod { len, .. } | Shape::Shoulder { len, .. } => Some(*len),
+        Shape::WeldOn(m) => m.len,
         _ => None,
     }
 }
@@ -3559,7 +3648,10 @@ fn shape_len(sh: &Shape) -> Option<f64> {
 /// and any failed build on a scratch session; the outer command records one complete undo.
 fn resize_atomic(s: &mut Session, p: &Value) -> Result<Value> {
     let mut computed = s.scratch();
-    let result = resize(&mut computed, p)?;
+    let result = match weld_on_component(s, p) {
+        Some(comp) => resize_weld_on(&mut computed, comp, p)?,
+        None => resize(&mut computed, p)?,
+    };
     computed.undo.clear();
     computed.active_component = s.active_component;
     computed.active_occurrence_path = s.active_occurrence_path.clone();
@@ -3567,6 +3659,34 @@ fn resize_atomic(s: &mut Session, p: &Value) -> Result<Value> {
     computed.sketching_view = computed.active_sketch.and(s.sketching_view);
     s.accept_computed(computed)?;
     Ok(result)
+}
+
+/// The weld-on part a `parts.resize` names, when it is one.
+fn weld_on_component(s: &Session, p: &Value) -> Option<u64> {
+    let key = match p.get("component")? {
+        Value::Number(n) => n.to_string(),
+        Value::String(x) => x.clone(),
+        _ => return None,
+    };
+    s.doc.resolve_component(&key).ok().flatten().filter(|c| s.doc.weld_parts.contains_key(c))
+}
+
+/// A weld-on part changes size together with its weld: `weld.part.edit` does both.
+fn resize_weld_on(s: &mut Session, comp: u64, p: &Value) -> Result<Value> {
+    let cmd = "parts.resize";
+    let part = s.doc.parts.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not a standard part"))?;
+    thread_mode(p, cmd, &part.family, ThreadMode::Cosmetic)?;
+    let mut edit = json!({"component": comp});
+    for key in ["size", "typed", "length"] {
+        if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+            edit[key] = v.clone();
+        }
+    }
+    run(s, "weld.part.edit", edit)?;
+    let name = s.doc.components.iter().find(|c| c.id == comp).map_or_else(String::new, |c| c.name.clone());
+    let now = s.doc.parts.get(&comp).cloned().unwrap_or(part);
+    let thread = threaded(&now.family).then(|| ThreadMode::Cosmetic.id().to_string());
+    reply(cmd, ResizedPart { component: comp, name, size: now.size, length: now.length, thread, param_warnings: Vec::new() })
 }
 
 /// A placement renamed to `{name}:{k}` that meets another component's placement of that name takes the
@@ -3705,7 +3825,7 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
     }
 }
 
-fn resize(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.resize";
     let key = match p.get("component") {
         Some(Value::Number(n)) => n.to_string(),
@@ -3719,7 +3839,15 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     // A part saved with another spelling (`m6`) is still that size: it keeps its length.
     let same_size = canonical_size(&part.family, &size) == canonical_size(&part.family, &part.size);
     let length = length_param(p, cmd)?.or(if same_size { part.length } else { None });
-    let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
+    let old_typed = typed_of(s, comp);
+    // A new listed size drops what was typed for the old one, unless the call types it again.
+    let typed = typed_param(p, cmd)?.unwrap_or_else(|| if same_size { old_typed.clone() } else { Dims::new() });
+    if !typed.is_empty() && weld_on::kind(&part.family).is_none() {
+        return Err(bad(cmd, "`typed` is for weld-on parts (weld.part.library)"));
+    }
+    // A typed length is the new one: the saved one does not stand against it.
+    let length = if typed.contains_key("len") && p.get("length").is_none_or(Value::is_null) { None } else { length };
+    let sh = shape_typed(&part.family, &size, length, &typed).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
     // A feature already failing is not the resize's to answer for (#28328).
@@ -3730,11 +3858,12 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let old_name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
     // A graded part carries its grade in its name, so the default it is compared with does too.
     let grade = part_property(s, comp, "grade");
-    let named = |size: &str, sh: &Shape| match &grade {
+    let named = |size: &str, sh: &Shape, typed: &Dims| match &grade {
         Some(g) => format!("{} {g}", part_name(&part.family, size, sh)),
-        None => part_name(&part.family, size, sh),
+        None => name_typed(&part.family, size, sh, typed),
     };
-    let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| named(&part.size, &old));
+    let old_shape = shape_typed(&part.family, &part.size, part.length, &old_typed).ok();
+    let old_default = old_shape.as_ref().map(|old| named(&part.size, old, &old_typed));
     let follows = old_name.is_some() && old_name == old_default;
     // The placed bodies as they are named now, to keep links to them (sketches, combine tools) through the rename.
     let before = follows.then(|| {
@@ -3776,9 +3905,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         let active = if marker > position || before_marker == count { added } else { before_marker.min(added) };
         marker.saturating_add(active)
     });
-    let default_name = named(&size, &sh);
-    let was = shape(&part.family, &part.size, part.length).ok().map(|old| identity(&part.family, &part.size, &old, ThreadMode::of(&part)));
-    set_identity(s, comp, identity(&part.family, &size, &sh, mode), was);
+    let default_name = named(&size, &sh, &typed);
+    let was = old_shape.map(|old| identity_typed(&part.family, &part.size, &old, ThreadMode::of(&part), &old_typed));
+    set_identity(s, comp, identity_typed(&part.family, &size, &sh, mode, &typed), was);
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: part.family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
@@ -3831,6 +3960,55 @@ mod tests {
             .filter(|b| s.doc.model_body_component(b) == comp)
             .fold(solidcraft_geom::Aabb3::EMPTY, |a, b| a.union(&b.mesh().bounds()));
         (b.min, b.max)
+    }
+
+    /// What a weld-on part is called and its part number: size, length once, standard where there is one, typed sizes.
+    #[test]
+    fn weld_on_parts_are_named_by_size_and_length_w902() {
+        let named = |family: &str, size: &str, length: Option<f64>, typed: &[(&str, f64)]| {
+            let typed: super::Dims = typed.iter().map(|(key, v)| ((*key).to_owned(), *v)).collect();
+            let sh = super::shape_typed(family, size, length, &typed).unwrap();
+            let (number, description) = super::identity_typed(family, size, &sh, super::ThreadMode::Cosmetic, &typed);
+            (super::name_typed(family, size, &sh, &typed), number, description, super::shape_len(&sh))
+        };
+        let text = |a: &str, b: &str, c: &str, len: Option<f64>| (a.to_owned(), b.to_owned(), c.to_owned(), len);
+        // The stud stands 19.7 high and is still called 20 long.
+        assert_eq!(
+            named("stud_pt", "M8", Some(20.0), &[]),
+            text("Weld Stud PT M8x20", "ISO 13918 PT M8x20", "Weld stud, threaded with flange, tip ignition M8x20", Some(20.0))
+        );
+        // Its length is in the size's name already, and a tab has no standard.
+        assert_eq!(named("earth_flange", "M6x17 disc 21", None, &[]).0, "Large Flange Stud M6x17 disc 21");
+        assert_eq!(named("earth_tab", "6.3", None, &[]).1, "Earth Tab 6.3");
+        // Two typed heights are two parts.
+        assert_eq!(named("nut_square", "M8", None, &[("height", 7.0)]).1, "Square Weld Nut M8 typed height7");
+        assert_eq!(named("nut_square", "M8", None, &[("height", 8.0)]).1, "Square Weld Nut M8 typed height8");
+        // A fastener is named as before.
+        assert_eq!(named("hex_nut", "M8", None, &[]).1, "ISO 4032 M8");
+    }
+
+    /// Square nut DIN 928: M8 14 x 14 x 6.5 less its thread 4² x 6.5 pi: 1274 - 326.7256 = 947.2744 mm3. M10 17 x 17 x 8
+    /// less 5² x 8 pi: 2312 - 628.3185 = 1683.6815. M8 typed 8 high: 1568 - 4² x 8 pi = 1568 - 402.1239 = 1165.8761.
+    #[test]
+    fn weld_on_nuts_are_built_and_resized_as_standard_parts_w902() {
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let mut s = Session::default();
+        let nut = super::insert(&mut s, &json!({"family": "nut_square", "size": "m8"})).unwrap();
+        assert!((volume(&mut s) - 947.2744).abs() < 0.9);
+        super::resize(&mut s, &json!({"component": nut["component"], "size": "M10"})).unwrap();
+        assert!((volume(&mut s) - 1683.6815).abs() < 1.6);
+        let mut s = Session::default();
+        super::insert(&mut s, &json!({"family": "nut_square", "size": "M8", "typed": {"height": 8}})).unwrap();
+        assert!((volume(&mut s) - 1165.8761).abs() < 1.1);
+    }
+
+    /// Placed as a fastener, a weld-on part would come without its weld: refused, and nothing is made.
+    #[test]
+    fn weld_on_parts_are_not_inserted_as_fasteners_w902() {
+        let mut s = Session::default();
+        let why = s.execute("parts.insert", &json!({"family": "nut_square", "size": "M8"})).unwrap_err().to_string();
+        assert!(why.contains("weld.part.place"), "{why}");
+        assert!(s.doc.parts.is_empty() && s.doc.features.is_empty());
     }
 
     /// A new size builds the part's features again under new ids: a joint picked on one of its
