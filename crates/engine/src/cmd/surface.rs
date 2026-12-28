@@ -17936,44 +17936,59 @@ mod tests {
         assert!(moved.iter().all(|by| (by - moved[0]).abs() < 1e-9), "{moved:?}");
     }
 
+    /// Checks 25 points along every edge of `body`'s only face: each must lie on the face's surface
+    /// itself, within `tolerance`.
+    #[cfg(feature = "solidcore")]
+    fn assert_edges_on_surface(body: &solidcraft_kernel::Body, tolerance: f64) {
+        let face = solidcraft_kernel::face_geometry(body, 0).unwrap();
+        for (li, edges) in face.loops.iter().enumerate() {
+            for edge in edges {
+                for k in 0..=24 {
+                    let (point, _) = edge.at(f64::from(k) / 24.0).unwrap();
+                    assert!(face.parameters(point, None, tolerance).is_ok(), "loop {li}, point {k}, tolerance {tolerance}");
+                }
+            }
+        }
+    }
+
+    /// The reported 30 x 30 sheet `S`, wavy along X, with a round hole for each `(x, radius)` of
+    /// `holes`, all at mid height.
+    #[cfg(feature = "solidcore")]
+    fn wavy_sheet(holes: &[(i32, i32)]) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "SS", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [5, 3], [10, -2], [15, 4], [20, -1], [25, 3], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SS", "distance": 30, "body_name": "S", "curves": ["s1"]}));
+        run(
+            &mut s,
+            "surface.rebuild",
+            json!({"body": "S", "faces": [[0, 0, 15]], "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 6}, "tolerance": 0.5}),
+        );
+        run(&mut s, "sketch.create", json!({"name": "H", "plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        for &(x, radius) in holes {
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 15], "radius": radius}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "S", "curves": {"sketch": "H"}, "keep": [0, 0, 1]}));
+        s
+    }
+
     #[cfg(feature = "solidcore")]
     #[test]
     fn fairing_the_wavy_sheet_keeps_its_round_hole_on_the_finished_surface() {
-        // The reported 30 x 30 sheet. A cubic point uses only the controls whose knot
-        // supports contain its parameters. Holding those along the trim makes its expected
-        // movement exactly zero; the finished body's own tolerance bounds its edge/face gap.
+        // A cubic point uses only the controls whose knot supports contain its parameters.
+        // Holding those along the trim makes its expected movement exactly zero; the finished
+        // body's own tolerance bounds its edge/face gap.
         for holes in [vec![(15, 5)], vec![(15, 14)], vec![(8, 3), (22, 3)]] {
-            let mut s = Session::default();
-            run(&mut s, "sketch.create", json!({"name": "SS", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
-            run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [5, 3], [10, -2], [15, 4], [20, -1], [25, 3], [30, 0]]}));
-            run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "surface.extrude", json!({"sketch": "SS", "distance": 30, "body_name": "S", "curves": ["s1"]}));
-            run(
-                &mut s,
-                "surface.rebuild",
-                json!({"body": "S", "faces": [[0, 0, 15]], "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 6}, "tolerance": 0.5}),
-            );
-            run(&mut s, "sketch.create", json!({"name": "H", "plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
-            for &(x, radius) in &holes {
-                run(&mut s, "sketch.circle.center", json!({"center": [x, 15], "radius": radius}));
-            }
-            run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "surface.trim", json!({"body": "S", "curves": {"sketch": "H"}, "keep": [0, 0, 1]}));
+            let mut s = wavy_sheet(&holes);
             let before = s.world_state().unwrap().body("S").unwrap().body.clone();
             let reply = run(&mut s, "surface.fair", json!({"body": "S", "strength": 1, "iterations": 20, "tolerance": 1}));
             let after = s.world_state().unwrap().body("S").unwrap().body.clone();
             let check = |body: &solidcraft_kernel::Body| {
-                let face = solidcraft_kernel::face_geometry(body, 0).unwrap();
-                assert_eq!(face.loops.len(), 1 + holes.len(), "the outer boundary and round holes are retained");
-                let tolerance = body.record().tolerance;
-                for (li, edges) in face.loops.iter().enumerate() {
-                    for edge in edges {
-                        for k in 0..=24 {
-                            let (point, _) = edge.at(f64::from(k) / 24.0).unwrap();
-                            assert!(face.parameters(point, None, tolerance).is_ok(), "loop {li}, point {k}, tolerance {tolerance}");
-                        }
-                    }
-                }
+                let loops = solidcraft_kernel::face_geometry(body, 0).unwrap().loops.len();
+                assert_eq!(loops, 1 + holes.len(), "the outer boundary and round holes are retained");
+                assert_edges_on_surface(body, body.record().tolerance);
             };
             check(&before);
             check(&after);
@@ -17983,6 +17998,30 @@ mod tests {
             let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
             check(&cold.world_state().unwrap().body("S").unwrap().body);
         }
+    }
+
+    /// The sheet's waves run from its lower side to its upper one, and between those sides and a
+    /// 5 mm hole in the middle it has control points that no edge hangs on. A surface held only at its
+    /// edges flattens between them, so the energy falls strictly and the area changes, while the
+    /// edges stay on the surface. Undo, redo, and a cold reopen keep it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn fairing_a_wavy_sheet_lowers_its_energy_and_moves_it_between_its_edges() {
+        let mut s = wavy_sheet(&[(15, 5)]);
+        let area_before = area(&s, "S");
+        let reply = run(&mut s, "surface.fair", json!({"body": "S", "tolerance": 1.0, "iterations": 3}));
+        let (energy_before, energy_after) = energies(&reply);
+        assert!(energy_before > 0.0 && energy_after < energy_before, "{energy_before:e} → {energy_after:e}");
+        let area_after = area(&s, "S");
+        assert!((area_after - area_before).abs() > 1e-3, "the fairing did not move the face: {area_before} → {area_after}");
+        let body = s.world_state().unwrap().body("S").unwrap().body.clone();
+        assert_edges_on_surface(&body, body.record().tolerance);
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "S") - area_before).abs() < 1e-9, "undo did not take the fairing back");
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "S") - area_after).abs() < 1e-9, "redo did not put the fairing back");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "S") - area_after).abs() < 1e-9, "a cold reopen did not rebuild the same sheet");
     }
 
     /// `fair-wavy-sheet-with-a-hole-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`)
@@ -18012,9 +18051,12 @@ mod tests {
     }
 
     /// Surface Fair on the fitted B-spline face of a patch on a rim that is not planar (a box's
-    /// top cut away by a sideways cylinder): the face is smoothed in place, its edges do not move
-    /// at all, the reply carries the energy before and after, undo, redo and a cold reopen keep
-    /// it, and hostile inputs are refused.
+    /// top cut away by a sideways cylinder). The rim runs inside the patch's own surface, and the control
+    /// points it leaves free are already as fair as they get: only a surface that left the rim (by
+    /// up to 0.18 mm in 0.75.0) could lower the energy. So the surface stays on its rim, the area
+    /// stays the same, the edges do not move at all, the reply carries both energies, undo, redo and a
+    /// cold reopen keep it, and hostile inputs are refused.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn fairing_a_b_spline_face_keeps_its_edges_and_reports_its_energy() {
         let mut s = Session::default();
@@ -18033,18 +18075,21 @@ mod tests {
         let before: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert!(!before.is_empty());
         let area_before = area(&s, "Shell");
-        // The fairing reports both energies. The fit is not the fairest surface on its own rim, so
-        // the energy falls strictly and the face moves: its area changes.
+        // The fitted surface starts within 1e-5 mm of its rim. It must still be there afterwards,
+        // measured on the surface, not only on the edges' own points.
+        let on_rim = 1e-4;
+        assert_edges_on_surface(&st.body("Shell").unwrap().body, on_rim);
         let reply = run(&mut s, "surface.fair", json!({"body": "Shell", "tolerance": 1.0, "iterations": 3}));
         let (energy_before, energy_after) = energies(&reply);
         let area_after = area(&s, "Shell");
-        assert!(energy_before > 0.0 && energy_after < energy_before, "{energy_before:e} → {energy_after:e}");
-        assert_ne!(area_after, area_before, "the fairing did not move the face");
+        assert!(energy_before > 0.0 && energy_after <= energy_before, "{energy_before:e} → {energy_after:e}");
+        assert!((area_after - area_before).abs() < 1e-6, "the surface moved between its rim: {area_before} → {area_after}");
         // The edges do not move: every boundary point of the faired body is where it was, bit for
         // bit, and the sheet is still the one face.
         let st = s.world_state().unwrap();
         let after: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert_eq!(after, before, "fairing must not move the face's edges");
+        assert_edges_on_surface(&st.body("Shell").unwrap().body, on_rim);
         assert_eq!(st.body("Shell").unwrap().body.face_count(), 1);
         // Undo takes the fairing back, redo puts it back, and a cold reopen rebuilds the same.
         run(&mut s, "edit.undo", json!({}));
