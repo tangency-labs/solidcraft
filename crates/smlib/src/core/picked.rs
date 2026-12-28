@@ -75,7 +75,7 @@ pub(crate) fn picks(body: &Body, read: Option<usize>, kind: PickKind, points: &[
 /// for one the record leaves out.)
 fn recorded_edges(b: &Body, own: &solidcore_ops::Order, read: Option<usize>) -> Result<Vec<Option<usize>>> {
     if let Some(n) = read {
-        return Ok((0..own.edges.len()).map(|i| Some(i).filter(|_| n == own.edges.len())).collect());
+        return Ok((0..own.edges.len()).map(|i| (n == own.edges.len()).then_some(i)).collect());
     }
     let (_, record) = ops_on(CALL, &[], || b.to_record())?;
     let places = record.record_edges();

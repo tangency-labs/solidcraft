@@ -423,9 +423,9 @@ mod tests {
         }
     }
 
-    /// A sheet read in the run from a record that lists its two holes the other way round, as the
-    /// record the sheet is written as need not: an edge picked has its index in the record read, the
-    /// one the trace gives a replay.
+    /// A sheet read in the run from a record that lists its two holes the other way round: an edge
+    /// picked has its index in the record read, the one the trace gives a replay. (This sheet is
+    /// written in that order again, so the place in the written record would do here too.)
     #[test]
     fn a_pick_on_a_sheet_read_in_the_run_is_in_the_record_read() {
         let square = |a: f64, z: f64| {
