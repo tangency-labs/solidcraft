@@ -396,6 +396,34 @@ fn face_normals_at_matches_single_queries_including_invalid_entries() {
     assert!(matches!(stopped_cached, Err(crate::KernelError::Stopped(_))), "{stopped_cached:?}");
 }
 
+#[test]
+fn face_forward_cached_matches_shell_orientations() {
+    let raw = cube(20.0);
+    let pocket = box_solid(Vec3::new(5.0, 5.0, -5.0), Vec3::new(15.0, 15.0, 25.0)).unwrap();
+    let holed = boolean(&raw, &pocket, BoolOp::Cut).unwrap().unwrap();
+    let cloned = holed.clone();
+    let mirrored =
+        crate::transform_matrix(&holed, [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+    for body in [&holed, &cloned, &mirrored] {
+        let count = body.record().faces.len();
+        for index in 0..count {
+            let expected = body
+                .record()
+                .shells
+                .iter()
+                .filter_map(|s| match s {
+                    solidcore_record::brep::Shell::Faces { faces, .. } => Some(faces),
+                    _ => None,
+                })
+                .flatten()
+                .find(|f| f.face as usize == index)
+                .is_none_or(|f| f.forward);
+            assert_eq!(body.face_forward(index), expected, "face {index}");
+        }
+        assert!(body.face_forward(count + 10));
+    }
+}
+
 /// Principal curvatures signed by the outward normal, positive round the material: a cylinder
 /// of radius 5 reads [1/5, 0] on its side and 0 on its caps; a bore of radius 5 cut through a
 /// cube reads [0, -1/5]; a torus R20 r5 about z reads [1/5, 1/25] on its outer side, a saddle

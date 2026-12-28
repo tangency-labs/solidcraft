@@ -629,6 +629,9 @@ pub(super) fn part_names(section: &Body) -> std::result::Result<PartNames, solid
     };
     // The cut body's edges as points, read only if the cut crosses a wall side on.
     let mut points: Option<Vec<Vec<Vec3>>> = None;
+    // Lazily index edges by incident face so flat-wall cut edges do not scan `history.edges`
+    // linearly ($O(E^2)$ on plates with many polygonal holes or slots).
+    let mut edges_by_face: Option<Vec<Vec<usize>>> = None;
     // Cache each face's plane so a cut cap meeting many walls does not re-scan the shell per edge.
     let mut face_planes: BTreeMap<usize, Option<Plane>> = BTreeMap::new();
     let mut curved: Vec<(usize, usize, usize, Vec3, Vec3)> = Vec::new();
@@ -663,7 +666,24 @@ pub(super) fn part_names(section: &Body) -> std::result::Result<PartNames, solid
             continue;
         }
         let (Some(&start), Some(&end)) = (line.first(), line.last()) else { continue };
-        let walls = history.edges.iter().enumerate().filter(|(other, prov)| *other != edge && prov.faces.contains(&wall));
+        let by_face = edges_by_face.get_or_insert_with(|| {
+            let mut map = vec![Vec::new(); history.faces.len()];
+            for (e, p) in history.edges.iter().enumerate() {
+                for &f in &p.faces {
+                    if let Some(slot) = map.get_mut(f) {
+                        slot.push(e);
+                    }
+                }
+            }
+            map
+        });
+        let walls = by_face
+            .get(wall)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&other| other != edge)
+            .filter_map(|other| Some((other, history.edges.get(other)?)));
         // How far each edge of the wall runs along the cut line.
         let runs = walls.filter_map(|(other, prov)| Some((run_along(start, end, points.get(other)?)?, piece(prov)?)));
         if let Some((_, part)) = runs.filter(|(run, _)| *run > OUTLINE_MM).max_by(|a, b| a.0.total_cmp(&b.0))
@@ -1239,5 +1259,74 @@ mod tests {
         assert_eq!(silhouette_faces.len(), 12, "expected all 12 distinct cylindrical hole faces");
         assert_eq!(flat_cut_edges, 4, "expected 4 outer side-wall cut edges, got {flat_cut_edges}");
         assert_eq!(flat_part_edges.len(), 4, "expected 4 distinct outer wall part edges");
+    }
+
+    /// A sectioned plate with many square through-holes maps every flat hole wall's cut line
+    /// segment (and all four outer walls) to an edge of that exact wall face without scanning
+    /// `history.edges` quadratically.
+    #[test]
+    fn part_names_maps_flat_wall_line_segments_on_a_multi_square_hole_plate() {
+        use crate::drawing_view::Source;
+
+        let mut plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 50.0, 10.0)).unwrap();
+        let mut tools = Vec::new();
+        for ix in 0..4 {
+            for iy in 0..3 {
+                let x0 = 6.0 + ix as f64 * 12.0;
+                let y0 = 6.0 + iy as f64 * 12.0;
+                tools.push(box_solid(Vec3::new(x0, y0, -2.0), Vec3::new(x0 + 4.0, y0 + 4.0, 12.0)).unwrap());
+            }
+        }
+        let tool_refs: Vec<&Body> = tools.iter().collect();
+        let holes = solidcraft_kernel::union_all(&tool_refs).unwrap();
+        plate = boolean(&plate, &holes, BoolOp::Cut).unwrap().unwrap();
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 5.0), Vec3::Z).unwrap();
+        let (kept, _) = half_space(&plate, &plane, true).unwrap();
+        let section = kept.unwrap();
+
+        let names = part_names(&section).unwrap();
+        let history = traced(&section).unwrap();
+        let mut flat_cut_edges = 0usize;
+        let mut flat_wall_faces = std::collections::BTreeSet::new();
+        let mut flat_part_edges = std::collections::BTreeSet::new();
+        for (edge, prov) in history.edges.iter().enumerate() {
+            if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { operand: 0, .. })) {
+                continue;
+            }
+            let &[a, b] = prov.faces.as_slice() else { continue };
+            let wall = match (made_by_cut(history, a), made_by_cut(history, b)) {
+                (false, true) => a,
+                (true, false) => b,
+                _ => continue,
+            };
+            let wall_face = history.faces[wall]
+                .origins
+                .iter()
+                .find_map(|o| match o {
+                    FaceOrigin::Face { operand: 0, face } => Some(*face),
+                    _ => None,
+                })
+                .expect("flat cut wall has an operand-0 face");
+            match names.of(Source::Edge { edge, tangent: false }) {
+                Some(Source::Edge { edge: part_edge, .. }) => {
+                    assert!(plate.planar_face(wall_face).is_some(), "expected planar wall face {wall_face}");
+                    assert!(
+                        plate
+                            .topology()
+                            .face_edge_loops(wall_face)
+                            .is_some_and(|loops| loops.iter().flatten().any(|&(e, _)| e as usize == part_edge)),
+                        "cut edge {edge} mapped to edge {part_edge} not on wall face {wall_face}"
+                    );
+                    flat_wall_faces.insert(wall_face);
+                    flat_part_edges.insert(part_edge);
+                    flat_cut_edges += 1;
+                }
+                other => panic!("expected Source::Edge for flat wall cut edge {edge} (wall {wall_face}), got {other:?}"),
+            }
+        }
+        // 12 square holes * 4 flat walls + 4 outer walls = 52 flat side-wall cut line segments.
+        assert_eq!(flat_cut_edges, 52, "expected 52 flat side-wall cut edges, got {flat_cut_edges}");
+        assert_eq!(flat_wall_faces.len(), 52, "expected 52 distinct flat wall faces");
+        assert_eq!(flat_part_edges.len(), 52, "expected 52 distinct flat wall part edges");
     }
 }

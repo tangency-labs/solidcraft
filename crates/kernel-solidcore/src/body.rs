@@ -418,6 +418,10 @@ pub(crate) struct RayKept {
     /// Each edge's faces and polyline points ([`Body::edge_faces_and_points`]): weld picks read
     /// them many times a build (item 20: most of a weld's time on the part-37 frame).
     edges: std::sync::OnceLock<std::sync::Arc<Vec<(Vec<u32>, Vec<Vec3>)>>>,
+    /// Each face's forward orientation from `record.shells` (first occurrence, defaulting to
+    /// `true`), indexed by record face index ([`Body::face_forward`]): avoids an $O(F)$ shell
+    /// scan on every planar-face query.
+    face_forwards: std::sync::OnceLock<Vec<bool>>,
 }
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
@@ -2264,6 +2268,34 @@ impl Body {
     /// Whether face `index`'s normal in its body is its surface's natural normal (its first
     /// oriented face's `forward`, the side the record walks it by).
     pub fn face_forward(&self, index: usize) -> bool {
+        let forwards = self.ray_kept.face_forwards.get_or_init(|| {
+            let count = self.record.faces.len();
+            let mut out = vec![true; count];
+            let mut seen = vec![false; count];
+            for oriented in self
+                .record
+                .shells
+                .iter()
+                .filter_map(|s| match s {
+                    Shell::Faces { faces, .. } => Some(faces),
+                    _ => None,
+                })
+                .flatten()
+            {
+                let f = oriented.face as usize;
+                if let (Some(was_seen), Some(slot)) = (seen.get_mut(f), out.get_mut(f))
+                    && !*was_seen
+                {
+                    *was_seen = true;
+                    *slot = oriented.forward;
+                }
+            }
+            out
+        });
+        if let Some(&forward) = forwards.get(index) {
+            return forward;
+        }
+        // Preserve exact first-occurrence semantics for out-of-range indices on malformed records.
         self.record
             .shells
             .iter()

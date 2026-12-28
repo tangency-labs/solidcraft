@@ -1612,13 +1612,23 @@ fn inward_normals(
                     }
                 }
             }
-            // One point the face has no normal at (a pole) refuses them all: each on its own
-            // ([`solidcraft_kernel::Body::face_normal_at`]).
+            // One point the face has no normal at (a pole) refuses them all: query the whole face
+            // in one batch ([`solidcraft_kernel::Body::face_normals_at`]) so singular points yield
+            // `None` without snapshotting the B-rep per vertex.
+            Err(solidcraft_kernel::KernelError::Stopped(_)) => break,
             Err(_) => {
-                for (&i, p) in at.iter().zip(points) {
-                    if let Ok(Some(n)) = b.body.face_normal_at(*f as usize, p) {
-                        inward.insert(i, (-n, p));
+                let face = *f as usize;
+                let queries: Vec<(usize, Vec3)> = points.iter().map(|&p| (face, p)).collect();
+                match b.body.face_normals_at(&queries) {
+                    Ok(normals) => {
+                        for ((&i, p), normal) in at.iter().zip(points).zip(normals) {
+                            if let Some(n) = normal {
+                                inward.insert(i, (-n, p));
+                            }
+                        }
                     }
+                    Err(solidcraft_kernel::KernelError::Stopped(_)) => break,
+                    Err(_) => {}
                 }
             }
         }
