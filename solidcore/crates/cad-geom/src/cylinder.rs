@@ -1,7 +1,9 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
+use crate::profile::Seg2Geom as _;
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
+use cad_values::{Region2, Vec2};
 
 mod fit;
 
@@ -392,6 +394,32 @@ pub fn plane_square_through_wall(
     off <= slack || (along <= slack && dot(sub(origin, point), n).abs() <= near)
 }
 
+/// The middle of the least and greatest finite, unwrapped angles; 0 when there are none.
+/// Extra corners or samples near one end do not move it. For a span shorter than a full turn,
+/// every angle is within half a turn of this middle.
+#[must_use]
+pub fn turn_middle(angles: impl IntoIterator<Item = f64>) -> f64 {
+    angles
+        .into_iter()
+        .map(|y| Vec2::new(0.0, y))
+        .collect::<crate::Aabb2>()
+        .center()
+        .y
+}
+
+/// The middle of a region's outer outline in a cylinder's chart (`y` is the unwrapped angle).
+/// Segment bounds include extrema inside arcs and other curves, not just their ends. Holes
+/// do not move the middle. An empty outline gives 0, as [`turn_middle`] does.
+#[must_use]
+pub fn outline_turn_middle(region: &Region2) -> f64 {
+    let bounds = region
+        .outer
+        .segs
+        .iter()
+        .fold(crate::Aabb2::EMPTY, |b, s| b.union(&s.bounds()));
+    turn_middle([bounds.min.y, bounds.max.y])
+}
+
 /// The angle of `off` (square to the axis) from the unit `radial` towards the unit `tangent`, on
 /// the turn about the angle `near`: within a half turn of it.
 fn angle_near(off: [f64; 3], radial: [f64; 3], tangent: [f64; 3], near: f64) -> f64 {
@@ -407,9 +435,101 @@ pub(crate) fn on_turn_about(a: f64, near: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use cad_values::{Loop2, Seg2};
+
     use super::*;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    #[test]
+    fn a_turns_middle_is_unchanged_by_corners_bunched_at_one_end() {
+        use crate::loop_close::on_turn_near;
+        use std::f64::consts::PI;
+
+        for turn in [PI / 2.0, 3.0 * PI / 2.0] {
+            let notch = turn - PI / 6.0;
+            let points = [
+                (0.0, 0.0),
+                (60.0, 0.0),
+                (60.0, turn),
+                (40.0, turn),
+                (40.0, notch),
+                (35.0, notch),
+                (35.0, turn),
+                (25.0, turn),
+                (25.0, notch),
+                (20.0, notch),
+                (20.0, turn),
+                (10.0, turn),
+                (10.0, notch),
+                (5.0, notch),
+                (5.0, turn),
+                (0.0, turn),
+            ]
+            .map(|(x, y)| Vec2::new(x, y));
+            let mut region = Region2 {
+                outer: Loop2::polygon(&points),
+                holes: Vec::new(),
+            };
+            let middle = outline_turn_middle(&region);
+            assert_eq!(middle, turn / 2.0);
+            // The 270 degree roll's corner mean is (8*270 + 6*240)/16 = 225
+            // degrees: it sends the start at 0 to 360. The extent's middle is 135.
+            // On the 90 degree neighbour both middles read every point on the same turn.
+            let mean = points.iter().map(|p| p.y).sum::<f64>() / points.len() as f64;
+            if turn > PI {
+                assert_eq!(on_turn_near(points[0], mean).y, 2.0 * PI);
+            }
+            for p in points {
+                let principal = Vec2::new(p.x, if p.y > PI { p.y - 2.0 * PI } else { p.y });
+                let got = on_turn_near(principal, middle);
+                assert!((got.y - p.y).abs() < 1e-14, "{p:?}: {got:?}");
+                if turn < PI {
+                    assert_eq!(got, on_turn_near(principal, mean));
+                }
+            }
+            // A hole cannot change the turn of the outer outline.
+            region.holes.push(Loop2::polygon(&[
+                Vec2::new(45.0, notch),
+                Vec2::new(45.0, notch + PI / 12.0),
+                Vec2::new(50.0, notch),
+            ]));
+            assert_eq!(outline_turn_middle(&region), middle);
+        }
+    }
+
+    #[test]
+    fn a_turns_middle_includes_an_arcs_extent_past_its_ends() {
+        use std::f64::consts::PI;
+
+        // A semicircle's ends have y = 0, but it reaches y = +/-2 inside the arc:
+        // the middle of its extent is +/-1, not 0.
+        for sign in [-1.0, 1.0] {
+            let region = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        Seg2::Arc {
+                            center: Vec2::ZERO,
+                            radius: 2.0,
+                            start: 0.0,
+                            sweep: sign * PI,
+                        },
+                        Seg2::Line {
+                            a: Vec2::new(-2.0, 0.0),
+                            b: Vec2::new(2.0, 0.0),
+                        },
+                    ],
+                },
+                holes: Vec::new(),
+            };
+            assert!((outline_turn_middle(&region) - sign).abs() < 1e-14);
+        }
+        let empty = Region2 {
+            outer: Loop2 { segs: Vec::new() },
+            holes: Vec::new(),
+        };
+        assert_eq!(outline_turn_middle(&empty), 0.0);
+    }
 
     /// A point on the axis names the rim nearer to it, and a point of the wall next to that rim;
     /// a point beside the axis, one beyond an end and one that is no number name none.

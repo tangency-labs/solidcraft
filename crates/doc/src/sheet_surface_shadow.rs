@@ -27,7 +27,7 @@
 //! single flat panel at a slant, on a cone, leaning on a roll, laid out flat, or at a slant to
 //! every flat panel, and walls whose shapes in the flat overlap.
 
-use cad_geom::cylinder::plane_square_through_wall;
+use cad_geom::cylinder::{outline_turn_middle, plane_square_through_wall, turn_middle};
 use cad_geom::det::DetMath;
 use cad_geom::loop_close::{OpenChain, close_chains, on_turn_near, orient_open_chain as orient_chain, unhook_ends};
 use cad_geom::vector::square_or_parallel_to_any;
@@ -555,6 +555,8 @@ struct Reader<'a> {
     /// How far a fold steps at most.
     step: f64,
     name: &'a str,
+    /// The walls known to run square through the sheet: edge-on all over, so without a fold.
+    square: BTreeSet<usize>,
 }
 
 impl Reader<'_> {
@@ -599,12 +601,27 @@ impl Reader<'_> {
     /// How wall `f` leans at its point `p`: its normal into the hole along the fiber, above
     /// [`EDGE_ON`] where the hole widens going deeper.
     fn lean(&self, f: usize, p: Vec3) -> Option<f64> {
+        if self.square.contains(&f) {
+            return Some(-EDGE_ON);
+        }
         let (_, n) = self.onto(f, p, self.tol * 10.0)?;
         Some(n.dot(self.slab.depth(p)?.deeper) - EDGE_ON)
     }
 
     fn widens(&self, f: usize, p: Vec3) -> Result<bool, String> {
         self.lean(f, p).map(|h| h > 0.0).ok_or_else(|| format!("a wall of the cut on {} can't be read", self.name))
+    }
+
+    /// Whether wall `f` leans neither way plainly ([`PLAIN`]) anywhere along its edges.
+    fn edge_on_all_along(&self, f: usize, edges: &[Edge]) -> Option<bool> {
+        for edge in edges.iter().filter(|e| e.kind.walls().contains(&f)) {
+            for (_, p) in self.q.edge_points(edge.e, self.sag)? {
+                if self.lean(f, p)?.abs() > PLAIN {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
     }
 
     /// Where wall `f`'s leaning changes along `curve` between parameters `a`, where it widens
@@ -950,7 +967,7 @@ pub(crate) fn shadow(
         Some(Wall { surface, sign })
     };
     let surfaces = rec.faces.iter().enumerate().map(|(f, face)| if mine.contains(&f) { wall(f, face) } else { None }).collect();
-    let r = Reader { q, slab, surfaces, tol, sag, step: (now.size() * 0.01).min(1.0).max(sag * 10.0), name };
+    let mut r = Reader { q, slab, surfaces, tol, sag, step: (now.size() * 0.01).min(1.0).max(sag * 10.0), name, square: BTreeSet::new() };
     let unread = || format!("a wall of the cut on {name} can't be read");
     // The walls' edges, each once, and what each is.
     let mut edges: Vec<Edge> = Vec::new();
@@ -1014,14 +1031,25 @@ pub(crate) fn shadow(
         None
     } else if let Some(roll) = r.slab.roll() {
         // The walls that reach it; the others lie inside the roll and may lean.
-        let at_outline = edges.iter().filter_map(|e| match e.kind {
-            Kind::Boundary { wall } => Some(wall),
-            _ => None,
-        });
-        if !square_through_roll(now, at_outline, &roll, tol * 10.0) {
+        let at_outline: BTreeSet<usize> = edges
+            .iter()
+            .filter_map(|e| match e.kind {
+                Kind::Boundary { wall } => Some(wall),
+                _ => None,
+            })
+            .collect();
+        if !square_through_roll(now, at_outline.iter().copied(), &roll, tol * 10.0) {
             return Err(slanted());
         }
-        Some(vec![roll.outline.clone()])
+        let outline = vec![roll.outline.clone()];
+        // A wall that carries on an older cut's holds both cuts' edges, a rounding apart: its
+        // leaning there changes sign over nothing, which is no fold.
+        for f in at_outline {
+            if r.edge_on_all_along(f, &edges).ok_or_else(unread)? {
+                r.square.insert(f);
+            }
+        }
+        Some(outline)
     } else {
         let Some((sheet_pieces, panel_normals)) = r.slab.boundary_closure() else {
             return Err(slanted());
@@ -1153,10 +1181,9 @@ pub(crate) fn shadow(
     Ok(regions)
 }
 
-/// The middle of a region's turn round a roll: the mean angle of its outline's points.
+/// The middle of a region's angular extent round a roll, including its curves' extrema.
 pub(crate) fn around(region: &Region2) -> f64 {
-    let ys: Vec<f64> = region.outer.segs.iter().map(|s| s.start().y).collect();
-    ys.iter().sum::<f64>() / ys.len().max(1) as f64
+    outline_turn_middle(region)
 }
 
 /// Those of `walls` that lie in the panel `region` of `slab`: every point of their edges within
@@ -1445,8 +1472,10 @@ fn cycle_to_segs(
     }
     if r.slab.angular() {
         let pts = || runs.iter().filter_map(|run| if let Run::Points(v) = run { Some(v) } else { None }).flatten();
-        let mean = pts().map(|p| p.y).sum::<f64>() / pts().count().max(1) as f64;
-        let shift = ((around - mean) / TAU).round() * TAU;
+        // Choose the turn from the whole extent, before runs along an old edge are removed.
+        // A long chain's many samples near one end must not pull its reference towards them.
+        let middle = turn_middle(pts().map(|p| p.y));
+        let shift = ((around - middle) / TAU).round() * TAU;
         for run in &mut runs {
             if let Run::Points(v) = run {
                 for p in v {
@@ -1652,6 +1681,7 @@ mod tests {
     use cad_values::{Loop2, Region2, Vec2, Vec3};
     use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
     use solidcraft_kernel::api::eval::RecordEval as _;
+    use std::collections::BTreeSet;
 
     use super::{Edge, Folded, Kind, Reader, Slab, components, reached, shadow, within};
     use crate::DocError;
@@ -1697,7 +1727,7 @@ mod tests {
         let rec = body.try_record().unwrap();
         let first = rec.edges.first().expect("a box has edges");
         let curve = solidcraft_kernel::RecordEvaluator::default().curve(first.parameters()).expect("a box's edge");
-        let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), tol: 1e-6, sag: 1e-3, step: 0.1, name: "the panel" };
+        let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), tol: 1e-6, sag: 1e-3, step: 0.1, name: "the panel", square: BTreeSet::new() };
         let stale = Edge { e: rec.edges.len() + 3, kind: Kind::Rim { far: false, wall: 0 }, curve, span: first.interval, corners: Vec::new() };
         assert_eq!(r.crossing(&stale, 0, Vec3::ZERO), Err("an edge of the cut on the panel can't be read".to_string()));
     }

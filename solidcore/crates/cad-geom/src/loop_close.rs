@@ -547,6 +547,58 @@ mod tests {
         assert_eq!(on_turn_near(pt(5.0, 0.1), 3.0), pt(5.0, 0.1));
     }
 
+    /// A 270 degree chart with an older notch 20 wide and 240 degrees deep. The next notch
+    /// runs beside it, 5 wide and 250 degrees deep. Samples bunched at the chain's low end
+    /// cannot put the old edge run on another turn before that run is removed.
+    #[test]
+    fn a_long_chains_turn_is_kept_when_runs_along_old_edges_are_removed() {
+        use crate::cylinder::turn_middle;
+
+        let rad = |degrees: f64| degrees.to_radians();
+        let outline = [Region2 {
+            outer: Loop2::polygon(&[
+                pt(20.0, 0.0),
+                pt(60.0, 0.0),
+                pt(60.0, rad(270.0)),
+                pt(0.0, rad(270.0)),
+                pt(0.0, rad(240.0)),
+                pt(20.0, rad(240.0)),
+            ]),
+            holes: Vec::new(),
+        }];
+        let mut samples: Vec<(f64, f64)> = (0..18).map(|i| (20.0, rad(f64::from(i)))).collect();
+        samples.extend([(20.0, rad(250.0)), (25.0, rad(250.0)), (25.0, 0.0)]);
+        // The extent's middle is 125 degrees. A reference at 225 lies on this turn,
+        // though the sample mean (153 + 500)/21 degrees would put the chain a turn on.
+        let middle = turn_middle(samples.iter().map(|p| p.1));
+        assert!((middle - rad(125.0)).abs() < 1e-14);
+        let shift = on_turn_near(pt(0.0, middle), rad(225.0)).y - middle;
+        assert_eq!(shift, 0.0);
+        let mean = samples.iter().map(|p| p.1).sum::<f64>() / samples.len() as f64;
+        assert!(
+            (on_turn_near(pt(0.0, mean), rad(225.0)).y - mean - std::f64::consts::TAU).abs()
+                < 1e-14
+        );
+        let on_turn: Vec<(f64, f64)> = samples.into_iter().map(|(x, y)| (x, y + shift)).collect();
+        let mut kept = without_runs_along(lines(&on_turn), &outline, 1e-10);
+        let want = lines(&[
+            (20.0, rad(240.0)),
+            (20.0, rad(250.0)),
+            (25.0, rad(250.0)),
+            (25.0, 0.0),
+        ]);
+        assert_eq!(kept.len(), want.len());
+        for (got, want) in kept.iter().zip(&want) {
+            assert!(got.start().dist(want.start()) < 1e-12 && got.end().dist(want.end()) < 1e-12);
+        }
+        let steps = [[pt(20.0, rad(245.0)), pt(20.05, rad(245.0))]];
+        let probe = orient_open_chain(&mut kept, &steps, 0.05).unwrap();
+        let closed = close_chains(&[OpenChain { segs: kept, probe }], &outline, 1e-8).unwrap();
+        assert_eq!(closed.loops.len(), 1);
+        // Only the 5 x 250-degree strip is new: the older notch is outside this loop.
+        assert!((area(&closed.loops[0]) - 5.0 * rad(250.0)).abs() < 1e-12);
+    }
+
     /// The lines through `points`, end to end.
     fn lines(points: &[(f64, f64)]) -> Vec<Seg2> {
         points
