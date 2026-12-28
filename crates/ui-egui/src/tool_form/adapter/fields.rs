@@ -62,9 +62,12 @@ impl Binding<'_> {
                 Act::Set(v) => Some(v),
                 _ => None,
             };
+            // The scrub controller restores its source expression. Its evaluated
+            // value may lie outside the slider range, which limits new edits.
+            let restore_expression = phase == Phase::Cancel && p.expressions.contains_key(self.id);
             if self.enabled
                 && let Some(next) = candidate
-                && write(next)
+                && (restore_expression || write(next))
             {
                 let next = next.clone();
                 if phase == Phase::Live {

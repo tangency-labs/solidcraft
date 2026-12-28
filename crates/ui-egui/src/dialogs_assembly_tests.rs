@@ -3804,7 +3804,13 @@ fn tool_form_drive_scrub_cancel_restores_the_original_expression() {
     *h.app = two_boxes();
     h.app.home.open = false;
     let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
-    h.app.run("joint.create", json!({"type":"revolute","a":{"occurrence":a,"face":[10,10,10]},"b":{"occurrence":b,"face":[40,10,0]}})).unwrap();
+    h.app
+        .run(
+            "joint.create",
+            json!({"type":"revolute","a":{"occurrence":a,"face":[10,10,10]},"b":{"occurrence":b,"face":[40,10,0]},
+                "limits":[["-45 deg","45 deg"]]}),
+        )
+        .unwrap();
     h.app.start("joint.drive");
     let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_mut() else { panic!("drive dialog") };
     values[0] = "1 rad".to_owned();
@@ -3828,6 +3834,8 @@ fn tool_form_drive_scrub_cancel_restores_the_original_expression() {
         let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_ref() else { panic!("drive dialog") };
         values[0].clone()
     };
+    // The source is about 57.3 degrees, outside the slider's admissible edits.
+    assert_eq!(value(&h), "1 rad");
     set(&mut h, "live");
     assert_eq!(value(&h), "12.3 deg");
     set(&mut h, "cancel");
