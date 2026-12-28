@@ -104,11 +104,22 @@ use crate::topology::{edge, Brep, EdgeId};
 
 use super::p1::{can_imprint, ignore_soft, FaceIntersection};
 use super::p2::IntersectorBrepP2;
+use super::seam_run::SeamRun;
 
 const OP_STRIP: &str =
     "boolean::topology_intersector::coincident_strip::crossing_inside_coincident_pair";
 const OP_STRIP_CONTACTS: &str = "boolean::topology_intersector::coincident_strip::strip_contacts";
 const OP_SEAM_STRIP: &str = "boolean::topology_intersector::coincident_strip::seam_strip_contacts";
+
+/// How far past a tolerance a curve intersection can still report a contact at `p`, and so how far
+/// past the band a strip beside a seam still counts as within it (#41283). The solver ends each
+/// curve's own point within its scaled zero, `EFF_ZERO * (1 + |x|)`, of the curve (the last step,
+/// as [`foot_on`] asks its drop for), so the distance of two of them is off by twice that, and by
+/// the rounding of their coordinates. A strip in between was neither one line with its seam nor two.
+fn last_step(p: Point3) -> f64 {
+    let size = p.x.abs().max(p.y.abs()).max(p.z.abs());
+    2.0 * EFF_ZERO * (1.0 + size) + gamma(32) * size
+}
 
 /// An edge definition (or a curve interval of a face pair that becomes one) as the strip
 /// test reads it: what it is (`id`: its index), its
@@ -255,16 +266,11 @@ pub(crate) fn crossing_inside_coincident_pair<O: ClassObject>(
         .enumerate()
     {
         k.check_cancelled(OP_STRIP)?;
-        let Some(hulls) = boundary_hulls(k, brep, face, own_plane, sine)? else {
-            continue;
-        };
-        let within = |sigma: f64| {
-            hulls
-                .iter()
-                .all(|hull| hull_within_band_on_side(hull, other_plane, flip * sigma, tol))
+        let within = |hull: &Hull, sigma: f64| {
+            hull_within_band_on_side(hull, other_plane, flip * sigma, tol)
         };
         if let Some(slot) = sides.get_mut(side) {
-            *slot = (within(1.0), within(-1.0));
+            *slot = boundary_sides(k, brep, face, own_plane, sine, within)?;
         }
     }
     let [(a_above, a_below), (b_above, b_below)] = sides;
@@ -281,43 +287,52 @@ pub(crate) fn crossing_inside_coincident_pair<O: ClassObject>(
 /// One edge's hull points, each with the error bound of its coordinates.
 type Hull = Vec<(Point3, f64)>;
 
-/// The hull points of every boundary edge of `face`, inner loops included, one list per
-/// edge, each with a bound on how far the face's own boundary near it can be in the
+/// Whether every boundary edge of `face`, inner loops included, is `within` on the side
+/// above (`1.0`) and on the side below (`-1.0`), judged by its hull points, each with a
+/// bound on how far the face's own boundary near it can be in the
 /// distance to the other plane ([`boundary_slack`]: the coordinates' error, the point's
 /// offset from the face's own plane `own`, and the edge's zone tolerance across the
-/// crossing, `sine` being the sine of the planes' angle); `None` when the face has no edges
+/// crossing, `sine` being the sine of the planes' angle); on neither when the face has no edges
 /// or an edge has no curve, no interval or no certain hull (a curve kind whose evaluation
 /// is not its control polygon's): the face then never qualifies.
 ///
 /// # Errors
 ///
 /// Those of the topology walk and the zone tolerances.
-fn boundary_hulls<O: ClassObject>(
+fn boundary_sides<O: ClassObject>(
     k: &Kernel,
     brep: &impl IntersectorBrepP2<O>,
     face: O,
     own: PlanePos,
     sine: f64,
-) -> Result<Option<Vec<Hull>>> {
-    let mut out = Vec::new();
-    for edge in brep.face_edges(face)? {
+    within: impl Fn(&Hull, f64) -> bool,
+) -> Result<(bool, bool)> {
+    const NEITHER: (bool, bool) = (false, false);
+    let (mut any, mut above, mut below) = (false, true, true);
+    for edge in brep.face_edges_kept(k, face)? {
         let edge_zone = object_zone_tol_3d(k, brep, Some(edge))?;
         let Some(ivl) = brep.edge_interval(edge) else {
-            return Ok(None);
+            return Ok(NEITHER);
         };
         let Some(curve) = brep.edge_curve(edge).flatten().and_then(|c| brep.curve(c)) else {
-            return Ok(None);
+            return Ok(NEITHER);
         };
         let Some(hull) = curve.hull_points_over(&ivl) else {
-            return Ok(None);
+            return Ok(NEITHER);
         };
-        out.push(
-            hull.into_iter()
-                .map(|(q, e)| (q, boundary_slack(own, sine, edge_zone, q, e)))
-                .collect(),
-        );
+        let hull: Hull = hull
+            .into_iter()
+            .map(|(q, e)| (q, boundary_slack(own, sine, edge_zone, q, e)))
+            .collect();
+        any = true;
+        above = above && within(&hull, 1.0);
+        below = below && within(&hull, -1.0);
+        // (nothing a later edge could change)
+        if !above && !below {
+            return Ok(NEITHER);
+        }
     }
-    Ok((!out.is_empty()).then_some(out))
+    Ok((any && above, any && below))
 }
 
 /// How far, in the distance to the other plane, the face's own boundary can be from the hull
@@ -370,7 +385,7 @@ fn crosses_plane<O: ClassObject>(
     sine: f64,
 ) -> Result<bool> {
     let (mut above, mut below) = (false, false);
-    for edge in brep.face_edges(face)? {
+    for edge in brep.face_edges_kept(k, face)? {
         let (Some(curve), Some(ivl)) = (
             brep.edge_curve(edge).flatten().and_then(|c| brep.curve(c)),
             brep.edge_interval(edge),
@@ -494,7 +509,9 @@ pub(super) fn strip_contacts<O: ClassObject + SolutionObject + Ord>(
 /// foot are one contact point, the segment between them widened by the band (the system
 /// zone tolerance, the curve's, plus the seam's own, at most the B-rep's): the strip's
 /// end, as the planar strips declare theirs ([`strip_contacts`]). A coincident pair, a
-/// face without a seam, or anything not proved declares nothing.
+/// face without a seam, or anything not proved declares nothing. With the contacts come the
+/// intervals whose strip is no wider than the band, which are on the seam
+/// ([`read_runs_on_seams`](super::seam_run::read_runs_on_seams), #41283).
 ///
 /// # Errors
 ///
@@ -503,7 +520,7 @@ pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
     k: &Kernel,
     brep: &impl IntersectorBrepP2<O>,
     intersections: &[FacePairIntersection<O>],
-) -> Result<Vec<DeclaredContact>> {
+) -> Result<(Vec<DeclaredContact>, Vec<SeamRun<O>>)> {
     // the curve's own tolerance, the system zone tolerance (each body's zone tolerance
     // reads the same)
     let tol = zone_tol3d(k, USE_DEFAULT);
@@ -512,7 +529,8 @@ pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
         _ => None,
     };
     let mut contacts = Vec::new();
-    for (f1, f2, coincident, fi, _) in intersections {
+    let mut runs = Vec::new();
+    for (pair, (f1, f2, coincident, fi, _)) in intersections.iter().enumerate() {
         if *coincident {
             continue;
         }
@@ -525,17 +543,17 @@ pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
         };
         // each face's seam edges, the face's surface and the other's
         let mut seams = Vec::new();
-        for (b, g, own, crossing) in [(b1, g1, s1, s2), (b2, g2, s2, s1)] {
+        for (first, b, g, own, crossing) in [(true, b1, g1, s1, s2), (false, b2, g2, s2, s1)] {
             for e in face_edges(b, g)? {
                 if edge::face_on_both_sides(b, e, g)? {
-                    seams.push((b, e, own, crossing));
+                    seams.push((first, b, e, own, crossing));
                 }
             }
         }
         if seams.is_empty() {
             continue;
         }
-        for cc in &fi.cc1 {
+        for (ci, cc) in fi.cc1.iter().enumerate() {
             let Some(curve) = cc.curve().and_then(|c| ClassGeometry::curve(brep, c)) else {
                 continue;
             };
@@ -545,13 +563,29 @@ pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
                 if !ordered {
                     continue;
                 }
-                for &(b, e, own, crossing) in &seams {
-                    contacts.extend(seam_strip_ends(k, b, e, curve, &ivl, [own, crossing], tol)?);
+                for &(first, b, e, own, crossing) in &seams {
+                    let Some(ends) = seam_strip_ends(k, b, e, curve, &ivl, [own, crossing], tol)?
+                    else {
+                        continue;
+                    };
+                    contacts.extend(ends);
+                    // (#41283) no wider than the band, the curve is on the seam
+                    let within = ends.iter().all(|c| c.a.distance(c.b) <= c.radius);
+                    if let (true, Some(seam)) =
+                        (within, brep.topology_handle_in(b, EntityRef::Edge(e)))
+                    {
+                        runs.push(SeamRun {
+                            at: [pair, ci, ll],
+                            first,
+                            seam,
+                            ends,
+                        });
+                    }
                 }
             }
         }
     }
-    Ok(contacts)
+    Ok((contacts, runs))
 }
 
 /// The two contacts [`seam_strip_contacts`] declares for the curve `curve` over `ivl`, the
@@ -565,24 +599,25 @@ fn seam_strip_ends(
     ivl: &Extent1d,
     surfaces: [&Surface; 2],
     tol: f64,
-) -> Result<Vec<DeclaredContact>> {
+) -> Result<Option<[DeclaredContact; 2]>> {
     let [own, crossing] = surfaces;
     if !may_have_normal_cones(own, crossing) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let Some(seam) = edge::curve(b, e)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let seam_ivl = edge::interval(b, e)?;
-    let band = tol + edge::tolerance(b, e)?.min(b.tolerance());
     let ends = [
         curve.evaluate_point(k, ivl.min())?,
         curve.evaluate_point(k, ivl.max())?,
     ];
+    let step = last_step(ends[0]).max(last_step(ends[1]));
+    let band = tol + edge::tolerance(b, e)?.min(b.tolerance()) + step;
     let mut feet = [0.0; 2];
     for (foot, end) in feet.iter_mut().zip(ends) {
         let Some((s, _)) = foot_on(k, seam, &seam_ivl, end)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         *foot = s;
     }
@@ -590,30 +625,30 @@ fn seam_strip_ends(
     let (lo, hi) = (s0.min(s1), s0.max(s1));
     let ordered = lo < hi;
     if !ordered {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let piece = Extent1d::from_min_max(lo, hi);
     let Some(width) = seam_strip_width(k, curve, ivl, own, crossing, seam, &piece, band)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let mut contacts = Vec::new();
-    for (end, s) in ends.into_iter().zip(feet) {
+    let mut contacts = [DeclaredContact {
+        a: Point3::UNDEF,
+        b: Point3::UNDEF,
+        radius: band,
+    }; 2];
+    for (contact, (end, s)) in contacts.iter_mut().zip(ends.into_iter().zip(feet)) {
         let on = seam.evaluate_point(k, s)?;
         let gap = end.distance(on) + gamma(8) * (end.length() + on.length());
         let within = gap <= width;
         if !within {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        contacts.push(DeclaredContact {
-            a: end,
-            b: on,
-            radius: band,
-        });
+        (contact.a, contact.b) = (end, on);
     }
     if !curve.proved_together(k, ivl, seam, &piece, width, &[])? {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    Ok(contacts)
+    Ok(Some(contacts))
 }
 
 impl Strip {

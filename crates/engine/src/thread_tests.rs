@@ -2438,6 +2438,75 @@ fn a_thread_of_some_length_starts_at_the_only_free_end() {
     assert!((z0 - 29.0).abs() < 1e-6 && (z1 - 35.0).abs() < 1e-6, "{th}");
 }
 
+/// #9088: a thread longer than its shaft's face runs the whole face, and the reply says so, as a
+/// tapped hole's does: a new thread and a redefined one, cosmetic and modelled. The feature keeps no
+/// warning. A length that fits gets no note, and nor does one longer than a plate a hole goes right
+/// through (#34136).
+#[test]
+fn a_thread_longer_than_its_shafts_face_says_so_in_the_reply() {
+    let note = |r: &Value| r["warning"].as_str().filter(|w| w.contains("thread length")).map(str::to_string);
+    let shaft = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+        run(&mut s, "parameters.add", json!({"name": "l", "expression": "50 mm"}));
+        s
+    };
+    let whole = "thread length 50 mm is longer than the 20 mm face; threaded along the whole face";
+    for (extra, run_mm, said) in [
+        (json!({"length": 50}), 20.0, Some(whole)),
+        (json!({"length": "l"}), 20.0, Some(whole)),
+        (json!({"length": 50, "modeled": true}), 20.0, Some(whole)),
+        // 5 mm in from the end at 0, 15 mm of the face are left.
+        (
+            json!({"length": 30, "offset": 5}),
+            15.0,
+            Some("thread length 30 mm is longer than the 15 mm face left past its offset; threaded along the whole face"),
+        ),
+        (json!({"length": 15, "offset": 5}), 15.0, None),
+        (json!({"length": 20}), 20.0, None),
+        (json!({"length": 12}), 12.0, None),
+        (json!({}), 20.0, None),
+    ] {
+        let mut p = json!({"face": [4, 0, 10], "designation": "M8", "from": [4, 0, 0]});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let check = |s: &Session, reply: &Value, how: &str| {
+            assert_eq!(note(reply).as_deref(), said, "{how} {p}");
+            let id = s.doc.find_feature("T").map(|f| f.id).unwrap();
+            let result = s.model.result(id).unwrap();
+            assert!(result.error.is_none() && result.warning.is_none(), "{how} {p}: {:?} {:?}", result.error, result.warning);
+            let of_feature = result.state.threads.iter().chain(result.state.modelled_threads.values().flatten());
+            let runs: Vec<f64> = of_feature.map(|t| t.end - t.start).collect();
+            assert!(runs.len() == 1 && (runs[0] - run_mm).abs() < 1e-9, "{how} {p}: {runs:?}");
+        };
+        let mut s = shaft();
+        let mut named = p.clone();
+        named["name"] = json!("T");
+        let made = run(&mut s, "solid.thread", named);
+        check(&s, &made, "solid.thread");
+
+        let mut s = shaft();
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "designation": "M8", "length": 6, "from": [4, 0, 0], "name": "T"}));
+        let edited = run(&mut s, "timeline.redefine", json!({"feature": "T", "command": "solid.thread", "params": p.clone()}));
+        check(&s, &edited, "timeline.redefine");
+    }
+
+    // One of two shafts is shorter than the thread.
+    let mut s = shaft();
+    run(&mut s, "solid.cylinder", json!({"base": [30, 0, 0], "radius": 4, "height": 60, "body_name": "Long"}));
+    let both = json!([{"body": "Shaft", "point": [4, 0, 5]}, {"body": "Long", "point": [34, 0, 5]}]);
+    let made = run(&mut s, "solid.thread", json!({"faces": both, "designation": "M8", "length": 50}));
+    let said = note(&made).unwrap_or_default();
+    assert!(said.contains("thread length 50 mm is longer than 1 of its 2 faces, the shortest 20 mm"), "{made}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "diameter": 6.8}));
+    let made = run(&mut s, "solid.thread", json!({"face": [3.4, 0, 5], "designation": "M8", "length": 50, "from": [3.4, 0, 10]}));
+    assert_eq!(note(&made), None, "{made}");
+}
+
 /// A 6 mm shaft's z=2 and z=4 picks lie exactly one third from their nearest end, so a 4 mm
 /// thread runs from that end: 0..4 for the z=2 pick and 2..6, from the top, for the z=4 pick.
 /// The reply gives the span along the axis, lower end first.
