@@ -455,7 +455,12 @@ impl Band {
         Ok(bounds)
     }
 
-    fn sources_at(&self, radius: Ivl, end: f64) -> Result<[Ivl; 2]> {
+    /// Where each flank's moved section, at `end`, crosses the cylinder of `radius` about the
+    /// axis: the enclosures of the parameters on the flanks' source lines.
+    ///
+    /// # Errors
+    /// A crossing not proved the only one within the sections' support ([`Flank::domain`]).
+    pub fn sources_at(&self, radius: Ivl, end: f64) -> Result<[Ivl; 2]> {
         let [a, b] = self.flanks.each_ref().map(|flank| {
             let family = Ivl::from(end);
             flank
