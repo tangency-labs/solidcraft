@@ -42,6 +42,7 @@ pub mod design_notes;
 pub mod display_opacity;
 pub mod display_quality;
 pub mod display_units;
+mod cut_later;
 mod document;
 pub mod dogbone;
 pub mod drafting_profile;

@@ -273,6 +273,9 @@ fn defined_round(b: &Brep, f: FaceId) -> Result<bool> {
 /// round covers the ledge beside it. `onto` is the surface the faces move onto, where that is known:
 /// a face that turns about the edge itself leaves the ball where it was.
 ///
+/// With each round the moved face that holds the edge, none where the wall moves. A round that was
+/// cut off at that face later looks the same, and only such a face may still move beside it.
+///
 /// # Errors
 ///
 /// Those of the topology queries, the evaluations and the drops.
@@ -282,14 +285,13 @@ pub fn rounds_left_on_edges(
     rounds: &[FaceId],
     faces: &[FaceId],
     onto: Option<&Surface>,
-) -> Result<Vec<FaceId>> {
+) -> Result<Vec<(FaceId, Option<FaceId>)>> {
     let tol: f64 = b.tolerance();
     let mut out = Vec::new();
     for &round in rounds {
         if let Some(rest) = rest_of(k, b, round, tol)? {
-            if hangs_on(k, b, round, &rest, faces, onto, tol)? {
-                out.push(round);
-            }
+            let left = hangs_on(k, b, round, &rest, faces, onto, tol)?;
+            out.extend(left.into_iter().map(|by| (round, by)));
         }
     }
     Ok(out)
@@ -303,7 +305,8 @@ struct Rest {
     walls: Vec<FaceId>,
 }
 
-/// Whether the ball of `round`, at rest as `rest` says, loses its place when `faces` move.
+/// Those of `faces` whose move takes the place of the ball of `round`, at rest as `rest` says: none
+/// for a wall, the face itself where it holds the edge.
 fn hangs_on(
     k: &Kernel,
     b: &Brep,
@@ -312,7 +315,8 @@ fn hangs_on(
     faces: &[FaceId],
     onto: Option<&Surface>,
     tol: f64,
-) -> Result<bool> {
+) -> Result<Vec<Option<FaceId>>> {
+    let mut by = Vec::new();
     let around = face_edges(b, round)?;
     let mut corners = Vec::new();
     for &e in &around {
@@ -320,7 +324,8 @@ fn hangs_on(
     }
     for &moved in faces {
         if rest.walls.contains(&moved) {
-            return Ok(true);
+            by.push(None);
+            continue;
         }
         let mut meets = false;
         for e in face_edges(b, moved)? {
@@ -338,10 +343,10 @@ fn hangs_on(
             None => false,
         };
         if holds && !still {
-            return Ok(true);
+            by.push(Some(moved));
         }
     }
-    Ok(false)
+    Ok(by)
 }
 
 /// How `round` rests on an edge; `None` for a face that does not.

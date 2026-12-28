@@ -1279,10 +1279,15 @@ pub struct Motion {
     pub angle: f64,
 }
 
+/// (rounds a move leaves behind: [`rounds_left_on_edges`])
+impl crate::session::Answer for Vec<(usize, Option<usize>)> {}
+
 /// The faces of `body`, by record index, that look like a round resting on a sharp edge and that a
 /// move of `faces` would leave behind (solidcraft#42589): the wall the round is tangent to, the
 /// ledge it rests on the edge of, or the face past that edge moves, along its normal or, with
 /// `motion`, by it. Whether such a face is a fillet's, and no arc somebody drew, the caller knows.
+/// With each the one of `faces` that holds the edge, none where the wall moves: a round that a later
+/// cut ended at that face looks the same, and the caller knows that too.
 ///
 /// # Errors
 /// [`Error::Argument`] for an index past the faces; the kernel's failures.
@@ -1291,7 +1296,7 @@ pub fn rounds_left_on_edges(
     order: &Order,
     faces: &[usize],
     motion: Option<Motion>,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<(usize, Option<usize>)>> {
     const CALL: &str = "RoundsLeftOnEdges";
     let picked = faces
         .iter()
@@ -1305,7 +1310,7 @@ pub fn rounds_left_on_edges(
             .collect::<Vec<usize>>())
     })?;
     if near.is_empty() {
-        return Ok(near);
+        return Ok(Vec::new());
     }
     let motion = motion
         .map(|m| {
@@ -1332,10 +1337,11 @@ pub fn rounds_left_on_edges(
             _ => None,
         };
         let left = rounds_left_on_edges_of(k, b, &near, &picked, onto.as_ref())?;
+        let place = |n: FaceId| order.faces.iter().position(|&f| f == n);
         Ok(left
-            .iter()
-            .filter_map(|n| order.faces.iter().position(|f| f == n))
-            .collect::<Vec<usize>>())
+            .into_iter()
+            .filter_map(|(round, by)| Some((place(round)?, by.and_then(place))))
+            .collect())
     })
 }
 
