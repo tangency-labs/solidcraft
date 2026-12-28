@@ -202,8 +202,7 @@ impl Side {
 }
 
 /// A box no point of face `f` is outside: its reach box ([`face_reach_box`]), with the surface's
-/// own box where the surface is linear in one direction ([`linear_face_surface_box`]). The reach
-/// box holds such a face by its edges alone, and misses it where it bulges between interior knots.
+/// own box where the surface is linear in one direction ([`linear_face_surface_box`]).
 ///
 /// # Errors
 /// Those of the two boxes.
@@ -1140,14 +1139,13 @@ pub(in crate::blend) mod tests {
         (k, b, face)
     }
 
-    /// The reach box of [`face_bulging_between_its_edges`] stops short of its top. The box a side
-    /// rules faces out by holds that point: a ball touching the bulge does not pass the face over.
+    /// A box of the edges of [`face_bulging_between_its_edges`] stops short of its top. The box a
+    /// side rules faces out by holds that point: a ball touching the bulge does not pass the face
+    /// over.
     #[test]
     fn a_side_s_box_holds_a_face_that_bulges_between_its_edges() {
         let (k, b, face) = face_bulging_between_its_edges();
         let top = Extent3d::from_point(Point3::new(0.5, 0.5, 1.0));
-        let reach = face_reach_box(&k, &b, face).unwrap();
-        assert!(reach.min_distance(&top) > 0.5, "{reach:?}");
         let mut side = Side {
             faces: vec![face],
             steps: vec![0],
