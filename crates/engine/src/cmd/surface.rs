@@ -8093,6 +8093,23 @@ mod tests {
         let got = area(&s, "Sewn");
         assert!((got - 3280.0).abs() < 1e-6, "{got}");
 
+        // So do two whose faces lie on each other, B's flush with A's: the kernel tells solids apart
+        // there, and refused the surface as if it were filled twice. 2200 + 2 (200 + 200 + 100) mm²
+        // where B's four side faces lie in A's.
+        let mut s = Session::default();
+        for (command, params) in [block_a(), block("B", [10.0, 0.0, 0.0], [10.0, 20.0, 10.0])] {
+            run(&mut s, command, params);
+        }
+        for name in ["A", "B"] {
+            run(&mut s, "surface.unstitch", json!({"body": name}));
+        }
+        let faces: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert!(s.execute("surface.stitch", &json!({"bodies": faces})).is_err(), "as solids they overlap");
+        run(&mut s, "surface.stitch", json!({"bodies": faces, "stays_surface": true, "body_name": "Sewn"}));
+        assert!(s.world_state().unwrap().body("Sewn").unwrap().is_closed_sheet());
+        let got = area(&s, "Sewn");
+        assert!((got - 3200.0).abs() < 1e-6, "{got}");
+
         // Two rings, each a surface body closed by the full turn of a square of 4, 10 out from its own
         // axis, cross: 8 faces of 2 · 320π mm² (walls 2π (12 + 8) 4, ends 2π (12² - 8²)).
         let mut s = Session::default();

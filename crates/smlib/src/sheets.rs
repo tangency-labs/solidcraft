@@ -44,6 +44,16 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch_at_requested_tolerance`] (without `requested`, [`Brep::stitch_copy`]) for a
+    /// result kept a surface: it holds no material, so solids in it may overlap. With `sheets`,
+    /// those at a seam are joined as [`Brep::stitch_sheets`] does.
+    pub fn stitch_as_surface(&self, tolerance: f64, requested: bool, sheets: bool) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_as_surface(self.core(), tolerance, requested, sheets).map(|(b, closed)| (Brep::made_core(b), closed));
+        let args = || json!({"tolerance": tolerance, "requested": requested, "sheets": sheets});
+        trace::call("stitch_as_surface", &[self], &r, |(b, _)| vec![b.id], args);
+        r
+    }
+
     /// Where a solid of this sewn body cuts into another
     /// ([`solidcore_ops::stitch::solids_that_cross`]).
     pub fn solids_that_cross(&self) -> Result<Option<[f64; 3]>> {

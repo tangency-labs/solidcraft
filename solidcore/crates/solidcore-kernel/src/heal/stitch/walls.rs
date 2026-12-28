@@ -21,6 +21,7 @@
 //! [`filled_twice`] is the same rule read backwards, of a sewn body: where two of its walls lie on
 //! each other, no two pieces of its material may take the same space.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::station::as_b_spline;
@@ -77,20 +78,24 @@ struct Rim {
     radius: f64,
 }
 
-/// A union-find over `0..n`.
-struct Sets(Vec<usize>);
+/// A union-find over `0..n`. Looking for a root shortens the way to it, so faces joined in falling
+/// order leave no chain to walk again each time.
+struct Sets(Vec<Cell<usize>>);
 
 impl Sets {
     fn new(n: usize) -> Self {
-        Self((0..n).collect())
+        Self((0..n).map(Cell::new).collect())
     }
 
     fn root(&self, mut i: usize) -> usize {
-        while let Some(&up) = self.0.get(i) {
-            if up == i {
+        while let Some(up) = self.0.get(i) {
+            if up.get() == i {
                 break;
             }
-            i = up;
+            if let Some(above) = self.0.get(up.get()) {
+                up.set(above.get());
+            }
+            i = up.get();
         }
         i
     }
@@ -99,8 +104,8 @@ impl Sets {
     /// the order of the joins.
     fn join(&mut self, a: usize, b: usize) {
         let (a, b) = (self.root(a), self.root(b));
-        if let Some(up) = self.0.get_mut(a.max(b)) {
-            *up = a.min(b);
+        if let Some(up) = self.0.get(a.max(b)) {
+            up.set(a.min(b));
         }
     }
 }

@@ -2110,7 +2110,8 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
 /// whose faces lie on each other are each sewn alone, as they were there. With `one_way`, sheets
 /// are joined at a seam as [`stitch_sheets`] does.
 pub fn stitch_copy(bodies: &[&Body], tol: f64, stays_surface: bool, one_way: bool) -> Result<Body> {
-    stitch_using(bodies, tol, Sew::Copy { one_way }, stays_surface, None)
+    let sew = if stays_surface { Sew::AsSurface { requested: false, one_way } } else { Sew::Copy { one_way } };
+    stitch_using(bodies, tol, sew, stays_surface, None)
 }
 
 /// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
@@ -2139,6 +2140,14 @@ enum Sew {
     /// [`Sew::Construction`] for a copy of what [`Sew::Requested`] sewed ([`stitch_copy`]).
     Copy {
         /// Of what [`Sew::RequestedSheets`] sewed.
+        one_way: bool,
+    },
+    /// The Sew command's, and a copy of it, for a result kept a surface, which holds no material
+    /// that could be there twice ([`stitch_as_surface`]).
+    AsSurface {
+        /// The command's own, not a copy's.
+        requested: bool,
+        /// Joining sheets at a seam as [`Sew::RequestedSheets`] does.
         one_way: bool,
     },
     /// The Sew command's, for sheets a user sees each side of
@@ -2194,8 +2203,7 @@ pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool, one_way: b
     let sew = match (requested, one_way) {
         (false, false) => Sew::Construction,
         (false, true) => Sew::Sheets,
-        (true, false) => Sew::Requested,
-        (true, true) => Sew::RequestedSheets,
+        (true, one_way) => Sew::AsSurface { requested: true, one_way },
     };
     stitch_using(bodies, tol, sew, true, None)
 }
@@ -2255,7 +2263,7 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
         let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, sew, rank.as_deref())?;
         (kept(body)?, h)
     };
-    if matches!(sew, Sew::Requested | Sew::RequestedSheets) {
+    if matches!(sew, Sew::Requested | Sew::RequestedSheets | Sew::AsSurface { requested: true, .. }) {
         within_widest_gap(body.record())?;
     }
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
@@ -6022,6 +6030,7 @@ mod imp {
             Sew::Sheets => tagged.stitch_sheets(tol),
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
             Sew::Copy { one_way } => tagged.stitch_copy(tol, one_way),
+            Sew::AsSurface { requested, one_way } => tagged.stitch_as_surface(tol, requested, one_way),
             Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
             Sew::Imported => tagged.stitch_imported(tol),
         }

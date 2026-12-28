@@ -42,6 +42,11 @@ pub(crate) fn stitch_copy(body: &Body, tolerance: f64, sheets: bool) -> Result<(
     stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_copy(body, tolerance, sheets))
 }
 
+/// The sewing of a result kept a surface ([`solidcore_ops::stitch::stitch_as_surface`]).
+pub(crate) fn stitch_as_surface(body: &Body, tolerance: f64, requested: bool, sheets: bool) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_as_surface(body, tolerance, requested, sheets))
+}
+
 /// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
 pub(crate) fn stitch_sheets_at_requested_tolerance(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets_at_requested_tolerance)

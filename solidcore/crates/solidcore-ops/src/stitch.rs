@@ -208,6 +208,29 @@ pub fn stitch_imported(body: Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_with(body, how)
 }
 
+/// A sewing whose result is kept a surface: with `requested` that of
+/// [`stitch_at_requested_tolerance`], else that of [`stitch_copy`]; with `sheets`, joined at a seam
+/// as [`stitch_sheets`] does. It holds no material, so solids whose faces lie on each other may
+/// overlap: sewn as one where their faces don't say which is whose, not refused.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_as_surface(
+    body: Body,
+    tolerance: f64,
+    requested: bool,
+    sheets: bool,
+) -> Result<(Body, bool)> {
+    let how = How {
+        requested,
+        sheets,
+        apart: true,
+        material: false,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
+}
+
 /// How [`stitch_with`] sews.
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)] // independent switches of the sewing
@@ -225,6 +248,8 @@ struct How {
     imported: bool,
     /// Solids whose faces lie on each other are told apart first ([`touching_shells_sewn`]).
     apart: bool,
+    /// A closed result holds material, so none of it may be there twice ([`filled_twice`]).
+    material: bool,
 }
 
 impl How {
@@ -237,6 +262,7 @@ impl How {
             sheets: false,
             imported: false,
             apart: false,
+            material: true,
         }
     }
 }
@@ -314,7 +340,7 @@ fn solid_or_sheets(
     touching: bool,
 ) -> solidcore::Result<Out<(Body, bool)>> {
     let closed = lamina == 0 && is_manifold_solid(&b)?;
-    if touching && closed {
+    if touching && closed && how.material {
         if let Some(at) = filled_twice(k, &mut b, how.tolerance)? {
             let at = [at.x, at.y, at.z];
             return Ok(Err(Error::FilledTwice { at }));
