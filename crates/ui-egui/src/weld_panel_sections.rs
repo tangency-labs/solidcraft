@@ -994,12 +994,10 @@ fn icon_name(kind: NoticeKind) -> &'static str {
 
 /// The rare things, closed until asked for. Only the types with something there have the section.
 fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
-    // (a root gap and an added fillet do not change the bead: never kept; the gap is the gap
-    // between the plates as modelled)
+    // (a root gap does not change the bead: never kept; the gap is the gap between the plates as modelled)
     if !state.floating {
         state.root_gap.clear();
     }
-    state.add_fillet = false;
     // what is inside, said on the closed row (English for now). Density is not in the panel (7 Dec,
     // weld playground): it goes in the weld table; a saved weld's density is kept as it is.
     // (a butt weld's passes have a section of their own: [`passes`])

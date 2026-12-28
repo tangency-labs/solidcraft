@@ -337,6 +337,33 @@ fn a_fillet_over_a_groove_fills_it_whole_whatever_depth_is_asked_w642() {
     }
 }
 
+/// w876c (W95): the plate ends 80 along the stem's 120. The groove's 6 · 6 / 2 = 18 and the fillet's 4 · 4 / 2 = 8 lie over
+/// those 80, told; a length of 50 asked within them is laid as asked, one that runs on past the plate is refused with
+/// the stretch there is.
+#[test]
+fn a_fillet_over_a_groove_is_laid_in_a_length_and_to_the_plates_end_w876c() {
+    let (_, stem, bevel) = t_joint(0.0);
+    let from = Plane { origin: Vec3::new(0.0, 0.0, -40.0), ..Plane::XY };
+    let through = swept_by(&from, &[(-40.0, -8.0), (40.0, -8.0), (40.0, 0.0), (-40.0, 0.0)], 120.0);
+    let top = facing(&through, UP);
+    let [t, s] = t_picks(&through, &stem, &top, &bevel);
+    for picks in [[&s, &t], [&t, &s]] {
+        let whole = groove_fillet_weld(picks, &flat(), legs(4.0, 4.0)).unwrap();
+        let volume = whole.body.volume_at(1e-9).unwrap();
+        assert!((volume - 80.0 * 26.0).abs() <= 1e-6 * volume, "{volume}");
+        assert!(whole.notes().iter().any(|n| n.text.contains("80.00 mm of the joint's 120.00 mm")), "{:?}", whole.notes());
+        // (the joint runs from either of its ends: the stretch there is, told by the refusal)
+        let past = groove_fillet_weld_over(picks, &flat(), legs(4.0, 4.0), Stretch { from: 0.0, to: 120.0 }).unwrap_err();
+        let GrooveRefusal::SectionChanges { stretches } = &past else { panic!("{past:?}") };
+        let [there] = stretches[..] else { panic!("{stretches:?}") };
+        assert!((there.to - there.from - 80.0).abs() < 1e-6, "{there:?}");
+        let over = Stretch { from: there.from + 10.0, to: there.from + 60.0 };
+        let length = groove_fillet_weld_over(picks, &flat(), legs(4.0, 4.0), over).unwrap();
+        let volume = length.body.volume_at(1e-9).unwrap();
+        assert!((volume - 50.0 * 26.0).abs() <= 1e-6 * volume, "{volume}");
+    }
+}
+
 /// brett19's point 4 on #22504: a square-ended stem standing on the plate, its end picked as its
 /// groove face: the stem's toe is on the plate, so no groove lies under the fillet, refused before
 /// any leg is placed.

@@ -379,6 +379,9 @@ pub struct WeldPanelState {
     /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
     /// Both is that bead and a fillet of its own behind the stem ([`Self::other`]).
     pub t_one_face: bool,
+    /// Whether a fillet can lie on top of a butt weld's groove, as read from the parts: "Fillet on top" is offered
+    /// there. `None`: not read yet.
+    pub takes_fillet: Option<bool>,
     /// A butt weld whose face can only be level, as read from the parts (a tube as wide as the round one it stands on): no
     /// convex, concave or blended finish is offered.
     pub level_only: bool,
@@ -592,6 +595,7 @@ impl Default for WeldPanelState {
             no_other_side: None,
             no_way_around: false,
             t_one_face: false,
+            takes_fillet: None,
             level_only: false,
             sketch_points: false,
             process: "135".into(),
@@ -1199,6 +1203,9 @@ impl WeldPanelState {
                 } else if self.floating {
                     // a floating groove has no plates: their thickness is its depth
                     letters.push("t");
+                }
+                if self.fillet_on_top() {
+                    letters.push(if self.size_by_leg { "z" } else { "a" });
                 }
             }
             WeldType::Spot | WeldType::Stud => {

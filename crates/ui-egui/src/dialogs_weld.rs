@@ -175,6 +175,8 @@ struct Built {
     t_one_face: bool,
     /// For a butt weld, whether it can have the level face alone.
     level_only: bool,
+    /// For a butt weld, whether a fillet can lie on top of its groove.
+    takes_fillet: Option<bool>,
     /// For a fillet, how many times its throat its equal legs are in its corner, on the arrow side and on
     /// the other.
     legs_per_throat: [Option<f64>; 2],
@@ -1065,6 +1067,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                             no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
                             no_around: solidcraft_engine::weld_beads::weld_no_way_around(&settings, &world),
                             t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
+                            takes_fillet: (settings.weld_type == "butt")
+                                .then(|| solidcraft_engine::weld_beads::weld_takes_fillet(&settings, &world)),
                             level_only: solidcraft_engine::weld_beads::weld_face_level_only(&settings, &world),
                             // (the start its From/To or intermittent lengths chose afresh is saved in
                             // the settings kept with the preview, for OK to place)
@@ -1091,6 +1095,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 state.panel.no_other_side = None;
                 state.panel.no_way_around = false;
                 state.panel.t_one_face = false;
+                state.panel.takes_fillet = None;
                 state.panel.level_only = false;
                 state.panel.hole_shut = false;
             }
@@ -1198,6 +1203,12 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             }
             // a T cut from one face: its side offered
             state.panel.t_one_face = built.t_one_face;
+            state.panel.takes_fillet = built.takes_fillet;
+            if state.panel.add_fillet && built.takes_fillet == Some(false) {
+                // (other parts than those it was ticked on: built again without it, OK waiting for it)
+                state.panel.add_fillet = false;
+                d.op_auto.pending = true;
+            }
             state.panel.level_only = built.level_only;
             // (other plates than that T's: the fillet Both laid behind its stem goes)
             if state.fillet_behind && !built.t_one_face {
@@ -1619,7 +1630,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
                 // w: a touching mitre's toes (B18)
                 "w" => p.mitre_joint,
                 // a, z: the added fillet's throat or legs (BT08), only with it
-                "a" | "z" => p.add_fillet,
+                "a" => p.fillet_on_top() && !p.size_by_leg,
+                "z" => p.fillet_on_top() && p.size_by_leg,
                 _ => true,
             },
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
@@ -1694,7 +1706,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "root":root,
         "tack_mode":tack_mode,
         "root_gap":(!p.root_gap.trim().is_empty()).then_some(&p.root_gap),
-        "add_fillet":p.add_fillet,
+        "add_fillet":p.fillet_on_top(),
         "face":face_name(face),
         "size_by_leg":p.size_by_leg,
         "blend_toes":blended && !no_overlap,
@@ -1996,6 +2008,16 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
     }
     if let Some(id) = state.editing {
         p["replace"] = json!(id);
+        // what the panel has no box for is left unsaid: weld.create keeps it as saved
+        if let Some(said) = p.as_object_mut() {
+            // (nor has it one for the fillet on top until its joint is read)
+            let (on_parts, unread) = (!state.panel.floating, state.panel.takes_fillet.is_none());
+            said.retain(|key, _| {
+                !matches!(key.as_str(), "merge_crossing" | "penetration_shown")
+                    && !(on_parts && key == "root_gap")
+                    && !(unread && key == "add_fillet")
+            });
+        }
     }
     Ok(p)
 }
@@ -2251,7 +2273,9 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
         // a count stays a count; the lengths in the panel's unit (item 18)
         *field = if key == "n" { value.to_string() } else { format!("{}", (value / p.unit.1 * 1e6).round() / 1e6) };
     }
-    p.size_by_leg = s.size_by_leg;
+    p.add_fillet = s.add_fillet;
+    // (a fillet on top is sized by the size it was given)
+    p.size_by_leg = s.size_by_leg || (s.weld_type == "butt" && s.size.contains_key("z"));
     // a leg of its own opens a fillet sized by its legs; a row width opens a surfacing layer as
     // separate rows
     p.unequal_legs = s.size.contains_key("z1") || s.size.contains_key("z2");

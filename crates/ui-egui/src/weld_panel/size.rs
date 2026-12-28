@@ -26,6 +26,38 @@ fn tidy(value: f64) -> String {
 }
 
 /// The equal leg the fillet has from its a or z box, `per_throat` times a throat.
+impl WeldPanelState {
+    /// The size in mm (a count as it is) the weld is built with while `letter`'s box is empty: what the
+    /// box shows then ([`stand_ins`]) and what the panel sends, so that the two are one. None where the
+    /// parts give the size, or the weld has none.
+    pub(crate) fn basic_size(&self, letter: &str) -> Option<f64> {
+        // (an edge weld on a mitre is the butt's bead there; its flush mark is as wide as the thinner wall)
+        let mitre = self.weld_type == WeldType::Edge && self.mitre_joint;
+        let flush = !(curved(self.face) || self.blend_toes);
+        Some(match (if mitre { WeldType::Butt } else { self.weld_type }, letter) {
+            (WeldType::Butt, "w") if mitre && flush => return None,
+            // (an edge weld's s has no basic one: with none typed its symbol has no number)
+            (WeldType::Butt, "s") if mitre => return None,
+            (WeldType::Butt, "s") => self.depth_opens,
+            (WeldType::Fillet | WeldType::Butt, "a") | (WeldType::Plug, "s") | (WeldType::Surfacing, "t") => 3.0,
+            (WeldType::Fillet | WeldType::Butt | WeldType::Plug, "h") => 1.0,
+            (WeldType::Fillet | WeldType::Butt, "o") => 2.0,
+            (WeldType::Butt, "t") => solidcraft_engine::doc::weld_float::basic_depth(self.groove_name()),
+            (WeldType::Butt, "w") | (WeldType::Tack, "n") => 4.0,
+            // (on a sketch a dip is a quarter of the width where that is less)
+            (WeldType::Edge, "h") if self.face == Face::Concave => match self.mm(&self.size.w) {
+                Some(width) if self.floating => solidcraft_engine::doc::weld_edge::proposed_height(width).min(1.0),
+                _ => 1.0,
+            },
+            (WeldType::Seam, "w") => 6.0,
+            (WeldType::Spot | WeldType::Stud, "d") | (WeldType::Tack, "l") => 5.0,
+            (WeldType::Tack, "e") => 40.0,
+            (WeldType::Surfacing, "w") => 10.0,
+            (WeldType::Surfacing, "n") => 1.0,
+            _ => return None,
+        })
+    }
+}
 fn kept_leg(state: &WeldPanelState, per_throat: f64) -> Option<f64> {
     let typed = crate::ui_kit::parse_number(if state.size_by_leg { &state.size.z } else { &state.size.a }).filter(|v| *v > 0.0)?;
     Some(if state.size_by_leg { typed } else { typed * per_throat })
@@ -74,6 +106,9 @@ pub(super) fn follow_leg(state: &mut WeldPanelState, before: &str) {
 /// moves to the message catalogs before the weld tool ships).
 fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
     match (weld_type, letter) {
+        // (of the fillet on top of its groove)
+        (WeldType::Butt, "a") => tr!("ui.weld.fillet_on_top.throat"),
+        (WeldType::Butt, "z") => tr!("ui.weld.fillet_on_top.leg"),
         (_, "a") => "Throat",
         (_, "z") => "Leg",
         (_, "z1") => "Leg on the first part",
@@ -338,7 +373,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             WeldType::Butt => tidy(solidcraft_engine::doc::weld_float::basic_depth(state.groove_name())),
             _ => kept_leg_text(state),
         };
-        let before = (state.weld_type == WeldType::Fillet).then(|| equal_size(state).to_owned());
+        let before = (state.weld_type == WeldType::Fillet || state.fillet_on_top()).then(|| equal_size(state).to_owned());
         // (the section sketch names a leg or a width, which a relief filled has not)
         let sketch = (!state.fills_relief()).then_some((figure, figure_state));
         if sketch.is_some() || !letters.is_empty() {

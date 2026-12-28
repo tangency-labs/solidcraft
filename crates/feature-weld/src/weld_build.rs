@@ -199,8 +199,8 @@ use crate::weld_float::{
 };
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_on, fusion_seam_site, widest_in_hollow};
 use crate::weld_groove::{
-    Backing, GroovePick, GrooveRefusal, GrooveWeld, MARK_HEIGHT, NoGroove, Stretch, TFillet, WeldNote, groove_fillet_weld, groove_weld_on_backing,
-    groove_weld_over, groove_weld_to_part_end_at_gap, joint_run, lowest, weld_note,
+    Backing, GroovePick, GrooveRefusal, GrooveWeld, MARK_HEIGHT, NoGroove, Stretch, TFillet, WeldNote, groove_fillet_weld, groove_fillet_weld_over,
+    groove_weld_on_backing_with, groove_weld_over_step, groove_weld_over_with, joint_run, lowest, twists, weld_note,
 };
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_back_run, bent_groove_weld_as_asked, bent_one_way};
 use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_fillet_fill};
@@ -4227,7 +4227,7 @@ fn beads_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) -> bool
         Ok(far) => far,
         Err(why) => {
             built.notices.push(WeldNotice::OtherSideNotBuilt { why: in_plain_words(&why) });
-            return;
+            return false;
         }
     };
     let Some(far) = not_twice(built, far) else { return false };
@@ -6371,6 +6371,51 @@ pub fn t_cut_one_face(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
         let [top, _, bottom] = plate_levels(&stem, up);
         top.is_empty() != bottom.is_empty()
     })
+}
+
+/// Whether a fillet can lie on the groove of the butt weld `s` (`add_fillet`): the groove ends in a corner between
+/// one part's side and the other's face, as on a T or a wall that runs on past the plate welded to it. Told by laying a
+/// small one there.
+pub fn takes_fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let strip = crate::weld::BACKING_ROOTS.contains(&s.root.as_str()) || s.picks.get("backing").is_some_and(|b| !b.is_empty());
+    if s.weld_type != "butt" || s.path.is_some() || strip || crate::weld::FLARE_GROOVES.contains(&s.groove.as_str()) {
+        return false;
+    }
+    let Ok(groove) = picked(s, "groove", parts) else { return false };
+    let mut two = named(&[&groove]);
+    two.extend(plate_across(&groove, parts).map(|(part, _)| part));
+    let [a, b] = two[..] else { return false };
+    // (the one part shows a groove, the other its side alone; the walls of a hollow end have builders of their own,
+    // which lay no fillet)
+    if read_plate(parts[a].1, parts[b].1).is_some() == read_plate(parts[b].1, parts[a].1).is_some()
+        || hollow::Joint::of(&groove, parts).is_some()
+        || leaning::Joint::of(&groove, parts).is_some()
+    {
+        return false;
+    }
+    let small = WeldSettings {
+        add_fillet: true,
+        size: [("a".to_owned(), 0.5)].into_iter().collect(),
+        face: "flat".into(),
+        blend_toes: false,
+        penetration: "full".into(),
+        root: "as_welded".into(),
+        root_gap: None,
+        both_sides: false,
+        other_side: None,
+        extent: None,
+        spans: None,
+        sections: Vec::new(),
+        passes_shown: false,
+        pass_height: None,
+        ..s.clone()
+    };
+    match butt_as_set(&small, parts) {
+        Ok(built) => !built.notices.iter().any(fillet_left_out),
+        // (laid in the lengths asked, each on its own section)
+        Err(WeldBuildRefusal::Groove(GrooveRefusal::SectionChanges { .. })) => true,
+        Err(_) => false,
+    }
 }
 
 /// Whether the butt weld `s` is asked on the other side alone of a groove cut from the arrow side
@@ -12617,7 +12662,33 @@ fn face_round_a_tab(s: &WeldSettings) -> Option<EdgeFace> {
     }
 }
 
+/// The butt weld `s`; without its added fillet, told, where the parts have no corner for one on the side welded (a
+/// corner joint whose outsides are flush or turn away from each other, plates in line, tubes end to end).
 fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let built = butt_as_set(s, parts);
+    let no_corner = |why: &GrooveRefusal| matches!(why, GrooveRefusal::Invalid(_) | GrooveRefusal::LegPastFace { .. });
+    match built {
+        // (a leg too long for a corner there is keeps its refusal)
+        Err(WeldBuildRefusal::Groove(why)) if s.add_fillet && no_corner(&why) && !takes_fillet(s, parts) => {
+            let Ok(mut plain) = butt_as_set(&WeldSettings { add_fillet: false, ..s.clone() }, parts) else { return Err(why.into()) };
+            plain.notices.push(WeldNotice::Curved(NO_CORNER_FOR_FILLET.to_owned()));
+            Ok(plain)
+        }
+        built => built,
+    }
+}
+
+const NO_CORNER_FOR_FILLET: &str =
+    "the fillet on top is left out: on this side the parts make no corner it can lie in, so the groove is welded alone. A convex finish raises its face";
+const NO_FILLET_ROUND_A_BEND: &str = "the fillet on top is not laid on a groove round a bend: lay it as a fillet weld of its own";
+
+/// Whether `notice` tells that a butt weld is laid without its added fillet.
+pub(crate) fn fillet_left_out(notice: &WeldNotice) -> bool {
+    matches!(notice, WeldNotice::Curved(why) if [NO_CORNER_FOR_FILLET, NO_FILLET_ROUND_A_BEND, NO_FILLET_ON_STRIP].contains(&why.as_str()))
+}
+
+/// [`butt`], with its added fillet or refused.
+fn butt_as_set(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     if crate::weld::FLARE_GROOVES.contains(&s.groove.as_str()) {
         return flare_to_fit(s, parts);
     }
@@ -12743,7 +12814,9 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     // is read from the two plates and filled whole (an X or a K groove is then one section, so
     // the bead's end is one face; a V with a run on its root side), else one bead from each face
     if s.both_sides {
+        // (a fillet on top of each side: one bead a side)
         if s.penetration != "partial"
+            && !s.add_fillet
             && let Ok(built) = butt_from(s, parts, false, true)
         {
             return Ok(built);
@@ -13287,7 +13360,7 @@ fn butt_faces_as_set(
 }
 
 /// An added fillet's throat where the weld gives no size: a fillet's opening size (3 mm).
-const ADDED_THROAT: f64 = 3.0;
+pub(crate) const ADDED_THROAT: f64 = 3.0;
 
 /// The legs of a butt weld's added fillet over a T's groove (Q100): `z` each, else from its
 /// throat `a` (else [`ADDED_THROAT`]) as `a √2`.
@@ -13590,10 +13663,10 @@ fn butt_bead(
     // a section that changes along the joint, or a wall that a notch cuts in pieces: all the pieces
     // are read, so that the refusal names the stretches on both sides of the notch (W96), and the
     // weld's From/To or lengths are built each in its own stretch (W95)
-    // shortcut: not on a backing strip, with an added fillet or on a stretch of the joint (T241),
-    // which are refused whole; upgrade when their builders take a stretch
+    // shortcut: not on a backing strip or on a stretch of the joint (T241), which are refused whole;
+    // upgrade when their builders take a stretch
     let straight = match straight {
-        Err(plain @ GrooveRefusal::SectionChanges { .. }) if backing.is_empty() && !s.add_fillet && s.stretch.is_none() => {
+        Err(plain @ GrooveRefusal::SectionChanges { .. }) if backing.is_empty() && s.stretch.is_none() => {
             let (la, lb) = (wall_pieces(parts[a].1, fa, oa0), wall_pieces(parts[b].1, fb, ob0));
             let (wide_a, wide_b) = (GroovePick { faces: &la, ..left }, GroovePick { faces: &lb, ..right });
             let (picks, got) = match crate::weld_groove::groove_weld_to_part_end_at_gap([&wide_a, &wide_b], options, s.root_gap, double.one_side()) {
@@ -13733,7 +13806,12 @@ fn butt_bead(
         }
         Err(e) => return Err(e.into()),
     };
-    straight_bead(s, parts, [a, b], [&left, &right], options, double, g)
+    let mut built = straight_bead(s, parts, [a, b], [&left, &right], options, double, g)?;
+    // (the strip's own builder lays the groove alone)
+    if s.add_fillet && !backing.is_empty() {
+        built.notices.push(WeldNotice::Curved(NO_FILLET_ON_STRIP.to_owned()));
+    }
+    Ok(built)
 }
 
 /// The arrow sides and groove faces `sides` of two parts that run round only a part of one round skin, rolled plates or
@@ -18238,6 +18316,30 @@ pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64;
             (_, false) if picks.iter().any(round_foot) => Some("fillet"),
             _ => None,
         }
+    })
+}
+
+/// Whether a part stands on the crest of the outer round `face` of part `part`, clicked at `at`, and its
+/// foot ends over the round (a branch a little narrower than its run, FT08): the fillet goes round that
+/// foot, and the round is no groove's wall. Under a foot as wide as the run the click lies right below it.
+fn foot_ends_over(parts: &[(&str, &Body)], part: usize, face: usize, at: [f64; 3]) -> bool {
+    let body = parts[part].1;
+    let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(body, face) else { return false };
+    let Some((v, n)) = on_face(body, face, at, PICK_SNAP) else { return false };
+    // (the axis beside the click; a hole's wall looks at it, and has none there)
+    let centre = vsub(v, vscale(n, radius));
+    let off = cross(vsub(centre, arr(origin)), arr(axis.vec()));
+    if dot(off, off).sqrt() > TOUCH {
+        return false;
+    }
+    (0..parts.len()).filter(|&o| o != part && !boxes_beyond(body, parts[o].1, TOUCH)).any(|o| {
+        let other = parts[o].1;
+        let Some((d, w)) = nearest_point(other, v).filter(|(d, _)| *d <= NEIGHBOUR_REACH) else { return false };
+        (0..other.face_count()).any(|f| {
+            let (Some(foot), Some(plane)) = (other.face_plane_normal(f).ok().flatten(), other.planar_face(f)) else { return false };
+            let over = |p: [f64; 3]| dot(vsub(p, arr(plane.origin)), foot.value);
+            (over(centre) - radius).abs() <= TOUCH && over(w).abs() <= TOUCH && d > over(v) + TOUCH
+        })
     })
 }
 

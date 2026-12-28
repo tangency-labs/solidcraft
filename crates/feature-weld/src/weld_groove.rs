@@ -747,12 +747,14 @@ fn whole_joint(
     if !(from_part || to_part) {
         return Ok(weld);
     }
-    let built = s.to - s.from;
-    weld.own.push(WeldNote {
-        text: format!("a part ends before the other along the joint: the weld stops there, {built:.2} mm of the joint's {length:.2} mm"),
-        warning: false,
-    });
+    weld.own.push(to_part_end_note(s.to - s.from, length));
     Ok(weld)
+}
+
+/// What the user is told of a weld `built` long that stops where a part of a joint `length` long ends.
+fn to_part_end_note(built: f64, length: f64) -> WeldNote {
+    let text = format!("a part ends before the other along the joint: the weld stops there, {built:.2} mm of the joint's {length:.2} mm");
+    WeldNote { text, warning: false }
 }
 
 /// [`groove_weld`] over `over` only: a stretch of the joint, or a part of one, that keeps one
@@ -1065,7 +1067,8 @@ pub struct TFillet {
 
 /// The weld of a T joint's groove with a fillet over it, as one body (Q23): the groove filled
 /// whole and the fillet's wedge between the stem's side and the through part's face filled as
-/// `options.face` asks ([`fill_channel`]), all along the joint. The legs are measured from C,
+/// `options.face` asks ([`fill_channel`]), all along the joint, or to where a part itself ends before the
+/// other as [`groove_weld_to_part_end`]. The legs are measured from C,
 /// where the stem's side meets the through part (Q100). A leg up the stem shorter than the
 /// groove leaves the groove flush with the stem's side from the stem's toe down to the fillet's
 /// toe (Q101). Nothing writes to a part.
@@ -1079,6 +1082,20 @@ pub struct TFillet {
 /// [`GrooveRefusal::GrooveFaceNotStraight`] for a stem face drifting past [`DRIFT`];
 /// otherwise as [`groove_weld`].
 pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fillet: TFillet) -> Result<GrooveWeld> {
+    fillet_along(picks, options, fillet, None)
+}
+
+/// [`groove_fillet_weld`] over `over` only, as [`groove_weld_over`] is [`groove_weld`].
+///
+/// # Errors
+/// [`GrooveRefusal::SectionChanges`] for an `over` that is not within a stretch of one section, or no longer than the
+/// zone tolerance; otherwise as [`groove_fillet_weld`].
+pub fn groove_fillet_weld_over(picks: [&GroovePick<'_>; 2], options: &FillOptions, fillet: TFillet, over: Stretch) -> Result<GrooveWeld> {
+    fillet_along(picks, options, fillet, Some(over))
+}
+
+/// [`groove_fillet_weld`], or with `over` [`groove_fillet_weld_over`].
+fn fillet_along(picks: [&GroovePick<'_>; 2], options: &FillOptions, fillet: TFillet, over: Option<Stretch>) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
     let legs = [fillet.stem, fillet.through];
     if !legs.iter().all(|&l| l.is_finite() && l > zone) {
@@ -1089,19 +1106,98 @@ pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fi
         return Err(GrooveRefusal::Invalid("a fillet over a groove needs a T joint: one part picks its outer face alone"));
     }
     let joint = cut(picks, parts, through, zone)?;
-    let (over, walls) = match joint.stretches.as_slice() {
-        [(s, walls)] if s.from <= zone && s.to >= joint.end - joint.start - zone => (*s, walls),
+    let length = joint.end - joint.start;
+    let whole = |s: &Stretch| s.from <= zone && s.to >= length - zone;
+    let mut to_end = None;
+    let (over, walls) = match (over, joint.stretches.as_slice()) {
+        (Some(over), stretches) => {
+            let within = |s: &Stretch| s.from <= over.from + zone && over.to <= s.to + zone;
+            let Some((s, walls)) = stretches.iter().find(|(s, _)| within(s)) else { return Err(joint.refusal()) };
+            let held = Stretch { from: over.from.max(s.from), to: over.to.min(s.to) };
+            if held.to - held.from <= zone {
+                return Err(joint.refusal());
+            }
+            (held, walls)
+        }
+        (None, [(s, walls)]) if whole(s) => (*s, walls),
+        (None, [(s, walls)]) if ends_with_a_part(&joint, picks, s, zone) => {
+            to_end = Some(to_part_end_note(s.to - s.from, length));
+            (*s, walls)
+        }
         _ => return Err(joint.refusal()),
     };
     let piece = Piece { frame: &joint.frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
-    let moved = fillet.gap.map(|gap| t_or_corner_at_gap(picks, &joint, walls, gap, &piece)).transpose()?;
+    let (moved, tol) = (fillet.gap.map(|gap| t_or_corner_at_gap(picks, &joint, walls, gap, &piece)).transpose()?, zone * ALLOWANCE);
+    // a stem drifting past [`DRIFT`] is followed, as [`build`] follows it: the fillet keeps its legs
+    let followed = 'followed: {
+        if let Some((part, face, _)) = joint.drift.filter(|(_, _, drift)| *drift > DRIFT) {
+            let not_straight = GrooveRefusal::GrooveFaceNotStraight { part, face };
+            let Some(read) = Stations::of(picks, &joint, piece.along, zone)? else { return Err(not_straight) };
+            let seat = moved.as_ref().and_then(|moved| root_face_end(walls, moved));
+            let walls_at = |at: f64| match fillet.gap {
+                Some(gap) => drifting_stem_at_gap(read.walls_at(at), seat, gap, tol),
+                None => read.walls_at(at),
+            };
+            // how much deeper the groove is than the fillet's leg up the stem at each end
+            let deeper = piece.along.map(|at| {
+                let [stem, through] = walls_at(at);
+                stem.first().zip(through.first()).map_or(0.0, |(s, t)| cad_geom::section_points::right_of(ends(s).0, ends(t).0) - fillet.stem)
+            });
+            let plain = FillOptions { depth: None, ..*options };
+            // the fillet's toe passes the groove's own on the way, the section then having one line more on one side of that place:
+            // the groove by itself and the fillet on its face, made one
+            if !(deeper.iter().all(|d| *d > tol) || deeper.iter().all(|d| *d < -tol)) {
+                let Some(&Seg2::Line { a: c, b: root }) = walls[1].first() else { return Err(not_straight) };
+                let [left, right] = fillet_toes(picks[1], parts[1], [c, root], &piece, fillet)?;
+                for (at, deeper) in piece.along.into_iter().zip(deeper) {
+                    if deeper < -tol && !on_face(picks[0], picks[0].outer, piece.at(left, at), tol)? {
+                        return Err(GrooveRefusal::LegPastFace { part: parts[0] });
+                    }
+                }
+                // shortcut: refused with blended toes, which are read on the whole section; run each piece's out if it is asked for
+                if toes::sharp(options, zone).1.is_some() {
+                    return Err(not_straight);
+                }
+                let flush = FillOptions { face: Contour::Flat, ..plain };
+                let groove = tapered::body(&joint, piece.along, &walls_at, None, &flush, zone, None)?.body;
+                let wedge = fill_of(&[Seg2::Line { a: left, b: c }], &[Seg2::Line { a: right, b: c }], None, &plain)?.region;
+                let wedge = extrude_planar_regions(&joint.frame, &[wedge], piece.along[0], piece.along[1])?;
+                break 'followed Some(boolean(&groove, &wedge, BoolOp::Union)?.ok_or(not_straight)?);
+            }
+            let region = |at: f64| -> Result<Region2> { Ok(fillet_fill(picks, parts, &walls_at(at), &piece, &plain, fillet)?.0.region) };
+            Some(tapered::lofted(&joint, piece.along, &region, zone)?.0)
+        } else {
+            None
+        }
+    };
     let walls = moved.as_ref().unwrap_or(walls);
     let plain = FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None };
     let deep = if options.depth.is_some() { fill_of(&walls[0], &walls[1], None, &plain)?.filled_depth } else { 0.0 };
     let (fill, told) = fillet_fill(picks, parts, walls, &piece, &FillOptions { depth: None, ..*options }, fillet)?;
-    let told: Vec<WeldNote> = told.into_iter().chain(depth_under_fillet(options.depth, deep, zone * ALLOWANCE)).collect();
-    let body = extrude_planar_regions(&joint.frame, std::slice::from_ref(&fill.region), piece.along[0], piece.along[1])?;
-    Ok(GrooveWeld { body, frame: joint.frame, fill, zone, along: Some(piece.along), own: told.into_iter().collect(), root: None })
+    let told: Vec<WeldNote> = told.into_iter().chain(depth_under_fillet(options.depth, deep, zone * ALLOWANCE)).chain(to_end).collect();
+    let lofted = followed.is_some();
+    let body = match followed {
+        Some(body) => body,
+        None => extrude_planar_regions(&joint.frame, std::slice::from_ref(&fill.region), piece.along[0], piece.along[1])?,
+    };
+    let run = piece.along.map(|at| piece.at(Vec2::new(0.0, 0.0), at));
+    let own = told.into_iter().collect();
+    let mut drifting = Vec::new();
+    if joint.drift.is_some_and(|(_, _, drift)| strays(drift, zone)) {
+        drifting.push((joint.start + (over.from + over.to) / 2.0, fill.region.clone()));
+    }
+    let along = (!lofted).then_some(piece.along);
+    Ok(GrooveWeld { body, frame: joint.frame, fill, zone, along, drifting, flat: false, near: None, back: None, run, own, root: None })
+}
+
+/// Whether the stretch `s` of `joint` is the one both parts' groove faces span, each of its ends inside the joint being
+/// where a part's whole body ends, as [`whole_joint`] reads it.
+fn ends_with_a_part(joint: &Joint, picks: [&GroovePick<'_>; 2], s: &Stretch, zone: f64) -> bool {
+    let reach = joint.reach(picks);
+    let part_ends = |at: f64, end: usize| reach.iter().any(|r| (r[end] - at).abs() <= zone);
+    joint.shared().is_some_and(|[lo, hi]| (s.from - lo).abs() <= zone && (s.to - hi).abs() <= zone)
+        && (s.from <= zone || part_ends(s.from, 0))
+        && (s.to >= joint.end - joint.start - zone || part_ends(s.to, 1))
 }
 
 /// What the user is told of a depth `asked` for a T joint's groove `deep` deep with a fillet over it. The fillet
@@ -1656,7 +1752,7 @@ fn part_wall(
 /// A T joint's through part's wall in `piece`, beside the stem's wall `stem`: along its outer
 /// face (straight along the joint) from its toe, where the stem's outer face meets it (the
 /// first face a ray from the stem's toe along the frame's `x` meets: the stem's toe moved the
-/// hit's distance along `x`), to the stem's root, which must lie on that face or stand over it
+/// hit's distance along `x`; where the stem stands out past the face, the face's own rim, [`rim_before`]), to the stem's root, which must lie on that face or stand over it
 /// across a root gap ([`over_gap`]). `None` where the outer face is not straight along the joint.
 ///
 /// The face must be whole under the wall, from the toe to the root, all along the piece
@@ -1682,10 +1778,16 @@ fn through_wall(pick: &GroovePick<'_>, parts: [JointPart; 2], stem: &[Seg2], pie
     // chamfer beside the outer face, a face split under the stem): the outer face among the
     // nearest counts (brett19's point 3 on #22504)
     let nearest = hits.first().map_or(0.0, |h| h.distance);
-    let Some(hit) = hits.iter().take_while(|h| h.distance <= nearest + piece.zone).find(|h| h.face == pick.outer) else {
-        return Err(off);
+    let hit = hits.iter().take_while(|h| h.distance <= nearest + piece.zone).find(|h| h.face == pick.outer);
+    let end = ends(last).1;
+    let toe = match hit {
+        Some(hit) => Vec2::new(start.x + hit.distance, start.y),
+        // a half-open corner: the stem's toe stands out past the face's rim, and the wall starts there
+        None => {
+            let foot = if on_face_along(pick, pick.outer, end, piece)? { Some(end) } else { ahead(pick, end, piece)?.map(|(_, foot)| foot) };
+            foot.map(|foot| rim_before(pick, start, foot, piece)).transpose()?.flatten().ok_or(off.clone())?
+        }
     };
-    let (toe, end) = (Vec2::new(start.x + hit.distance, start.y), ends(last).1);
     let root = if on_face_along(pick, pick.outer, end, piece)? { Some(end) } else { over_gap(pick, stem, toe, piece)? };
     let Some(root) = root.filter(|&root| !near(toe, root, tol)) else {
         return Err(off);
@@ -1694,6 +1796,56 @@ fn through_wall(pick: &GroovePick<'_>, parts: [JointPart; 2], stem: &[Seg2], pie
         return Err(GrooveRefusal::GrooveFaceInterrupted { part: parts[1], face: pick.outer });
     }
     Ok(Some(vec![Seg2::Line { a: toe, b: root }]))
+}
+
+/// Where the through part's outer face ends between the stem's root `end` (where it stands on that face, or the place ahead
+/// of it across a root gap, [`ahead`]) and the stem's toe `start`, which stands out past it (a half-open corner joint, H90,
+/// H94); `None` where `end` is not on that face, or it does not end there along a line that runs the whole piece.
+///
+/// # Errors
+/// The errors of the kernel calls.
+fn rim_before(pick: &GroovePick<'_>, start: Vec2, end: Vec2, piece: &Piece<'_>) -> Result<Option<Vec2>> {
+    if !on_face_along(pick, pick.outer, end, piece)? {
+        return Ok(None);
+    }
+    let ([lo, hi], tol) = (piece.along, piece.zone * ALLOWANCE);
+    let origin = point(piece.frame.origin);
+    // how far from the root towards the toe's side
+    let out = |p: Vec2| if start.y < end.y { (end - p).y } else { (p - end).y };
+    let mut rim: Option<Vec2> = None;
+    for (edge, (faces, _)) in pick.part.edge_faces_and_points().iter().enumerate() {
+        if !faces.iter().any(|&f| f as usize == pick.outer) {
+            continue;
+        }
+        let Some([a, b]) = pick.part.topology().edge_vertices(edge) else { continue };
+        let (Some(a), Some(b)) = (pick.part.vertex_point(a as usize), pick.part.vertex_point(b as usize)) else { continue };
+        let [a, b] = [a, b].map(|p| affine::distance_along(origin, piece.d, point(p)));
+        if a.min(b) > lo + piece.zone || a.max(b) < hi - piece.zone {
+            continue;
+        }
+        let Some(p) = edge_at(pick.part, edge, piece, (lo + hi) / 2.0)? else { continue };
+        if out(p) > tol && out(p) < out(start) - tol && rim.is_none_or(|nearer| out(p) < out(nearer)) {
+            rim = Some(p);
+        }
+    }
+    Ok(rim)
+}
+
+/// The through part's outer face straight ahead of the stem's root `end` along the frame's `x`, across a root gap: how far off
+/// it is, and where. `None` where another face lies there first, or it lies farther off than a groove weld bridges
+/// ([`crate::weld_tolerance::butt_gap_past`]).
+///
+/// # Errors
+/// The errors of the kernel calls.
+fn ahead(pick: &GroovePick<'_>, end: Vec2, piece: &Piece<'_>) -> Result<Option<(f64, Vec2)>> {
+    let hits = pick.part.face_hits_by_ray(piece.in_space(end), point(piece.frame.x))?;
+    let nearest = hits.first().map_or(0.0, |h| h.distance);
+    let ahead = hits.iter().take_while(|h| h.distance <= nearest + piece.zone).find(|h| h.face == pick.outer);
+    let gap = ahead.map(|h| h.distance).filter(|&g| g <= crate::weld_tolerance::butt_gap_past(f64::MAX));
+    Ok(gap.map(|gap| {
+        let [x, y, _] = affine::parallelogram_point([end.x, end.y, 0.0], [1.0, 0.0, 0.0], [0.0; 3], gap, 0.0);
+        (gap, Vec2::new(x, y))
+    }))
 }
 
 /// Where a T joint's through part's wall ends under a stem standing off it by a root gap (B21-1):
@@ -1709,18 +1861,13 @@ fn over_gap(pick: &GroovePick<'_>, stem: &[Seg2], toe: Vec2, piece: &Piece<'_>) 
     let Some(end) = stem.last().map(|s| ends(s).1) else {
         return Ok(None);
     };
-    let hits = pick.part.face_hits_by_ray(piece.in_space(end), point(piece.frame.x))?;
-    let nearest = hits.first().map_or(0.0, |h| h.distance);
-    let ahead = hits.iter().take_while(|h| h.distance <= nearest + piece.zone).find(|h| h.face == pick.outer);
-    let Some(gap) = ahead.map(|h| h.distance).filter(|&g| g <= crate::weld_tolerance::butt_gap_past(f64::MAX)) else {
+    let Some((gap, root)) = ahead(pick, end, piece)? else {
         return Ok(None);
     };
-    let [x, y, _] = affine::parallelogram_point([end.x, end.y, 0.0], [1.0, 0.0, 0.0], [0.0; 3], gap, 0.0);
-    let (from, to) = (toe.y, y);
+    let (from, to) = (toe.y, root.y);
     if (from - to).abs() <= piece.zone {
         return Ok(None);
     }
-    let root = Vec2::new(x, y);
     // how far the stem's wall stands from the face, at each of its corners
     let off = |p: Vec2| {
         let (face, own) = (lerp([(from, toe), (to, root)], p.y).x, p.x);
@@ -1775,15 +1922,13 @@ fn fillet_fill(
     if down.is_nan() || down <= piece.zone {
         return Err(GrooveRefusal::NoGrooveUnderFillet);
     }
+    // (a half-open corner: the face ends under the stem, so there is no corner for the fillet)
+    if (c - toe).y.abs() > tol {
+        return Err(GrooveRefusal::LegPastFace { part: parts[1] });
+    }
     // the fillet's toes: up the stem's side (along -x) from C, and along the through part's face
     // away from the root, square to the joint (`x = n × d` of [`affine::frame_axes`] lies in it)
-    let left = Vec2::new(c.x - fillet.stem, c.y);
-    let [on_through, _] = affine::frame_axes(piece.d, outer_normal(picks[1], parts[1])?.value)?;
-    let u = piece.in_frame_direction(on_through);
-    let (c3, u3) = ([c.x, c.y, 0.0], [u.x, u.y, 0.0]);
-    let out = if affine::distance_along(c3, u3, [root.x, root.y, 0.0]) > 0.0 { -fillet.through } else { fillet.through };
-    let [rx, ry, _] = affine::parallelogram_point(c3, u3, [0.0; 3], out, 0.0);
-    let right = Vec2::new(rx, ry);
+    let [left, right] = fillet_toes(picks[1], parts[1], [c, root], piece, fillet)?;
     if fillet.stem > down && !on_face_along(picks[0], picks[0].outer, left, piece)? {
         return Err(GrooveRefusal::LegPastFace { part: parts[0] });
     }
@@ -1802,6 +1947,20 @@ fn fillet_fill(
         None => None,
     };
     Ok((fill, told))
+}
+
+/// The toes of a fillet over a T's groove, on the stem's side and on the face of the part `on` it stands on, from the corner `c`
+/// between them; `root`: where the groove ends on that face.
+///
+/// # Errors
+/// The errors of the kernel calls.
+fn fillet_toes(on: &GroovePick<'_>, part: JointPart, [c, root]: [Vec2; 2], piece: &Piece<'_>, fillet: TFillet) -> Result<[Vec2; 2]> {
+    let [on_through, _] = affine::frame_axes(piece.d, outer_normal(on, part)?.value)?;
+    let u = piece.in_frame_direction(on_through);
+    let (c3, u3) = ([c.x, c.y, 0.0], [u.x, u.y, 0.0]);
+    let out = if affine::distance_along(c3, u3, [root.x, root.y, 0.0]) > 0.0 { -fillet.through } else { fillet.through };
+    let [rx, ry, _] = affine::parallelogram_point(c3, u3, [0.0; 3], out, 0.0);
+    Ok([Vec2::new(c.x - fillet.stem, c.y), Vec2::new(rx, ry)])
 }
 
 /// The fillet's wedge from its toes `left` (on the stem's side) and `right` (on the through part's

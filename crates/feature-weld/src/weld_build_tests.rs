@@ -24814,6 +24814,171 @@ fn a_t_or_corner_groove_is_filled_over_its_root_gap() {
     }
 }
 
+/// H94: that bevelled stem over a plate that ends at x 7, under its bevel. By hand, for a gap g: the section's corners are the
+/// stem's toe (12, g + 10), its nose (2, g) and (0, g), the plate under it (0, 0) and the plate's edge (7, 0): 25 + 9.5 g mm2.
+/// With a gap it was refused as a stem that does not end on the plate. A fillet asked on top has no corner: left out, and told.
+#[test]
+fn a_half_open_corner_is_filled_over_its_root_gap_w876g() {
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let plate = block([-30.0, -12.0, 0.0], [7.0, 0.0, 60.0]);
+    for gap in [1.0, 2.0] {
+        let bevel = section_60(&[[0.0, gap], [2.0, gap], [12.0, gap + 10.0], [12.0, 60.0], [0.0, 60.0]]);
+        let q = [7.0, gap + 5.0, 30.0];
+        assert_area(groove_area([&bevel, &plate], "bevel", [c, -c, 0.0], q, |_| {}), 25.0 + 9.5 * gap, &format!("gap {gap}"));
+        let pick = face("one", face_at(&bevel, [c, -c, 0.0], q), q);
+        let s = saved("butt", &[("h", 1.0), ("a", 5.0)], vec![("groove", vec![pick])], |s| {
+            (s.groove, s.face, s.process, s.add_fillet) = ("bevel".into(), "flat".into(), Some("141".into()), true);
+        });
+        let got = build_weld(&s, &[("one", &bevel), ("two", &plate)]).unwrap_or_else(|e| panic!("gap {gap}, fillet: {e}"));
+        about("with a fillet asked", &got, (25.0 + 9.5 * gap) * 60.0, 1e-3);
+        assert!(got.notices.iter().any(super::fillet_left_out), "{:?}", got.notices);
+    }
+}
+
+/// w876b: a fillet a 5 on top of each side of that K (gap 0): 40.5 of groove and 5√2 x 5√2 / 2 = 25 of fillet a side.
+/// Both sides laid one bead through the K, with a fillet on the arrow side alone.
+#[test]
+fn a_k_takes_a_fillet_on_top_of_each_side_w876b() {
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let kay = section_60(&[[0.0, 9.0], [9.0, 0.0], [11.0, 0.0], [20.0, 9.0], [20.0, 60.0], [0.0, 60.0]]);
+    let plate = block([-30.0, -12.0, 0.0], [60.0, 0.0, 60.0]);
+    for (both, want) in [(false, 65.5), (true, 131.0)] {
+        let got = groove_area([&kay, &plate], "k", [c, -c, 0.0], [15.5, 4.5, 30.0], |s| {
+            (s.both_sides, s.add_fillet) = (both, true);
+            s.size.insert("a".into(), 5.0);
+        });
+        assert_area(got, want, &format!("both sides: {both}"));
+    }
+}
+
+/// w876c (W95): the bevelled T with a notch through its stem's foot, x 50..60, and a fillet a 5 on top: 10 · 11.9175 / 2 of
+/// groove and 25 of fillet, 84.588 mm², on the 50 and the 60 it leaves; From/To 10..30 on its 20; the T without the
+/// notch cut to those 20 too, groove and fillet alike. The stem clicked alone or with the base.
+#[test]
+fn a_fillet_on_top_is_laid_past_a_notch_and_in_a_length_w876c() {
+    let (base, stem) = bevelled_t();
+    let notched = solidcraft_kernel::boolean(&stem, &block([50.0, -1.0, -1.0], [60.0, 13.0, 20.0]), BoolOp::Cut).unwrap().unwrap();
+    let area = 10.0 * 11.917_535_9 / 2.0 + 25.0;
+    let top = [20.0, 30.0, 0.0];
+    for (what, stem, extent, long, beads) in [
+        ("past the notch", &notched, None, 110.0, 2),
+        ("a length before the notch", &notched, Some([10.0, 20.0]), 20.0, 1),
+        ("a length of one section", &stem, Some([10.0, 20.0]), 20.0, 1),
+    ] {
+        let bevel = stem.face_hits_by_ray([20.0, 20.0, 6.0], [0.0, -1.0, 0.0]).unwrap()[0];
+        let clicked = face("stem", bevel.face, bevel.point);
+        for groove in [vec![clicked.clone()], vec![clicked, face("base", face_at(&base, UP, top), top)]] {
+            let s = saved("butt", &[("a", 5.0)], vec![("groove", groove)], |s| {
+                (s.groove, s.face, s.add_fillet, s.extent) = ("bevel".into(), "flat".into(), true, extent);
+                // (one bead, not laid in passes: no process is 135)
+                s.process = Some("141".into());
+            });
+            let got = build_weld(&s, &[("stem", stem), ("base", &base)]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(got.bodies.len(), beads, "{what}");
+            about(what, &got, area * long, 1e-6);
+        }
+    }
+}
+
+/// w876d: a fillet a 5 on top at corner joints, a plate 12 thick bevelled 45° over 10 (50 mm²): the wall starts flush with
+/// its plain side and runs on past the bevelled one, so the fillet's 25 lie in that corner. The wall ends flush with the
+/// bevelled side: no corner, the groove alone, told and not in the symbol. Two plates in line, 2 apart, the same:
+/// 2 · 20 + 9 · 11 / 2 = 89.5. A leg longer than the wall is refused as on a T.
+#[test]
+fn a_fillet_on_top_at_a_corner_joint_w876d() {
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let bevel = section_60(&[[0.0, 0.0], [2.0, 0.0], [12.0, 10.0], [12.0, 60.0], [0.0, 60.0]]);
+    let lying = section_60(&[[41.0, -20.0], [1.0, -20.0], [1.0, -11.0], [10.0, 0.0], [41.0, 0.0]]);
+    let (n, on_stem) = ([c, -c, 0.0], [7.0, 5.0, 30.0]);
+    let m = [-11.0 / 202.0_f64.sqrt(), 9.0 / 202.0_f64.sqrt(), 0.0];
+    let weld = |one: &Body, two: &Body, n: [f64; 3], q: [f64; 3], a: f64| {
+        let pick = face("one", face_at(one, n, q), q);
+        let s = saved("butt", &[("h", 1.0), ("a", a)], vec![("groove", vec![pick])], |s| {
+            (s.groove, s.face, s.process, s.add_fillet) = ("bevel".into(), "flat".into(), Some("141".into()), true);
+        });
+        let built = build_weld(&s, &[("one", one), ("two", two)]);
+        (s, built)
+    };
+    let runs_on = block([0.0, -12.0, 0.0], [60.0, 0.0, 60.0]);
+    for (what, one, two, n, q, area, left_out) in [
+        ("the wall runs on", &bevel, &runs_on, n, on_stem, 75.0, false),
+        ("the wall ends flush", &bevel, &block([-30.0, -12.0, 0.0], [12.0, 0.0, 60.0]), n, on_stem, 50.0, true),
+        ("plates in line", &lying, &block([-41.0, -20.0, 0.0], [-1.0, 0.0, 60.0]), m, [5.5, -5.5, 30.0], 89.5, true),
+    ] {
+        let got = weld(one, two, n, q, 5.0).1.unwrap_or_else(|e| panic!("{what}: {e}"));
+        about(what, &got, area * 60.0, 1e-3);
+        assert_eq!(got.notices.iter().any(super::fillet_left_out), left_out, "{what}: {:?}", got.notices);
+    }
+    // (legs of 50√2 on a wall that has 48 beside the plate)
+    assert!(weld(&bevel, &runs_on, n, on_stem, 50.0).1.is_err());
+}
+
+/// H90: a half-open corner, the plate ending at x 7 under the stem's bevel, whose toe is at (12, 10) and root at (2, 0): the
+/// groove's face goes from the stem's toe to the plate's edge, 5 x 10 / 2 = 25 mm2. It was refused as a stem that does not
+/// end on the plate. No corner for a fillet: with one asked the groove is laid alone, and told.
+#[test]
+fn a_half_open_corner_is_filled_to_the_plate_s_edge_w876f() {
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let bevel = section_60(&[[0.0, 0.0], [2.0, 0.0], [12.0, 10.0], [12.0, 60.0], [0.0, 60.0]]);
+    let plate = block([-30.0, -12.0, 0.0], [7.0, 0.0, 60.0]);
+    let parts = [("one", &bevel), ("two", &plate)];
+    let q = [7.0, 5.0, 30.0];
+    let pick = face("one", face_at(&bevel, [c, -c, 0.0], q), q);
+    for fillet in [false, true] {
+        let s = saved("butt", &[("h", 1.0), ("a", 5.0)], vec![("groove", vec![pick.clone()])], |s| {
+            (s.groove, s.face, s.process, s.add_fillet) = ("bevel".into(), "flat".into(), Some("141".into()), fillet);
+        });
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("fillet {fillet}: {e}"));
+        about("half-open corner", &got, 25.0 * 60.0, 1e-3);
+        assert_eq!(got.notices.iter().any(super::fillet_left_out), fillet, "{:?}", got.notices);
+        assert!(!super::takes_fillet(&s, &parts), "not offered");
+    }
+}
+
+/// H90: the bevel of 10 (50 mm2) with a fillet a 5 on top (25 mm2) in passes 1, 2, 2: they are laid from the root (x 2) out
+/// over groove and fillet as one, each layer farther out than the one before, and add up to both.
+#[test]
+fn passes_go_on_from_a_groove_into_the_fillet_on_top_of_it_w876f() {
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let bevel = section_60(&[[0.0, 0.0], [2.0, 0.0], [12.0, 10.0], [12.0, 60.0], [0.0, 60.0]]);
+    let plate = block([-30.0, -12.0, 0.0], [60.0, 0.0, 60.0]);
+    let q = [7.0, 5.0, 30.0];
+    let pick = face("one", face_at(&bevel, [c, -c, 0.0], q), q);
+    let s = saved("butt", &[("h", 1.0), ("a", 5.0)], vec![("groove", vec![pick])], |s| {
+        (s.groove, s.face, s.process, s.add_fillet) = ("bevel".into(), "flat".into(), Some("141".into()), true);
+        (s.passes_shown, s.passes) = (true, vec![1, 2, 2]);
+    });
+    let got = build_weld(&s, &[("one", &bevel), ("two", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got.bodies.len(), 5, "{:?}", got.notices);
+    assert!(got.notices.contains(&WeldNotice::PassLayout { layout: vec![1, 2, 2] }), "{:?}", got.notices);
+    about("all the passes", &got, 75.0 * 60.0, 1e-3);
+    let spans: Vec<[f64; 2]> = got.bodies.iter().map(|b| b.exact_bounds().unwrap()).map(|b| [b.min.x, b.max.x]).collect();
+    assert!((spans[0][0] - 2.0).abs() < 1e-3, "the first at the root: {spans:?}");
+    let out = |of: std::ops::Range<usize>| spans[of].iter().map(|s| s[1]).fold(f64::MIN, f64::max);
+    assert!(out(0..1) < out(1..3) && out(1..3) < 12.0 + 5.0 * 2f64.sqrt() + 1e-3, "{spans:?}");
+    assert!((out(3..5) - 12.0 - 5.0 * 2f64.sqrt()).abs() < 1e-3, "the last to the fillet's toe: {spans:?}");
+}
+
+/// w876b: the fillet on top is offered on a T bevelled from one face, not where the plate ends flush with the stem's
+/// bevelled side (no face for its leg), nor between two plates in line.
+#[test]
+fn a_fillet_on_top_is_offered_where_the_groove_ends_in_a_corner_w876b() {
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let bevel = section_60(&[[0.0, 0.0], [2.0, 0.0], [12.0, 10.0], [12.0, 60.0], [0.0, 60.0]]);
+    let lying = section_60(&[[41.0, -20.0], [1.0, -20.0], [1.0, -11.0], [10.0, 0.0], [41.0, 0.0]]);
+    let (n, on_stem) = ([c, -c, 0.0], [7.0, 5.0, 30.0]);
+    let m = [-11.0 / 202.0_f64.sqrt(), 9.0 / 202.0_f64.sqrt(), 0.0];
+    for (what, one, two, n, q, offered) in [
+        ("a T", &bevel, block([-30.0, -12.0, 0.0], [60.0, 0.0, 60.0]), n, on_stem, true),
+        ("a flush corner", &bevel, block([-30.0, -12.0, 0.0], [12.0, 0.0, 60.0]), n, on_stem, false),
+        ("plates in line", &lying, block([-41.0, -20.0, 0.0], [-1.0, 0.0, 60.0]), m, [5.5, -5.5, 30.0], false),
+    ] {
+        let pick = face("one", face_at(one, n, q), q);
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![pick])], |s| (s.groove, s.face) = ("bevel".into(), "flat".into()));
+        assert_eq!(super::takes_fillet(&s, &[("one", one), ("two", &two)]), offered, "{what}");
+    }
+}
+
 /// B30-11: a closed corner of 1.5 mm sheets, one wall's end 0.2 off the other's inner face, their
 /// outsides flush, was refused as B21-1's joints were. By hand the gap over the end: 0.2 x 1.5.
 #[test]

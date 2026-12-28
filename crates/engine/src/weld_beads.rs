@@ -984,6 +984,13 @@ pub fn weld_face_level_only(settings: &WeldSettings, world: &ModelState) -> bool
     solidcraft_doc::weld_build::butt_face_level_only(settings, &parts)
 }
 
+/// Whether a fillet can lie on top of the groove of a butt weld of `settings` on the model `world`
+/// ([`solidcraft_doc::weld_build::takes_fillet`]). For a thread of its own, like the preview.
+pub fn weld_takes_fillet(settings: &WeldSettings, world: &ModelState) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::takes_fillet(settings, &parts)
+}
+
 /// Whether a butt weld of `settings` joins a T whose stem is cut from one face only on the model
 /// `world` ([`solidcraft_doc::weld_build::t_cut_one_face`]): its side is offered, and
 /// Both is the groove and a fillet behind the stem.
