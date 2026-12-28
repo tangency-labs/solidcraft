@@ -2269,7 +2269,9 @@ impl OffsetExecutive {
         // Not in the run that closes the narrow gaps too (#37182): it is made because a corner
         // grown over both ends did not merge, so there every gap past the tolerance is bridged.
         // Where a corner grown here did not merge, the shell is made again with the bridge
-        // ([`LoopGaps::BridgedPastTenTolerances`]).
+        // ([`LoopGaps::BridgedPastTenTolerances`]); any other offset as traced
+        // ([`OffsetEdges`](crate::kernel::OffsetEdges)), which grows none.
+        let offset_edges = kernel.contact_readings().offset_edges();
         let stored_end = point_at(kernel, b, u, if at_start { 0.0 } else { 1.0 })?;
         let farther = if vertex_point.distance(stored_end) > vertex_point.distance(gap_end) {
             stored_end
@@ -2277,6 +2279,7 @@ impl OffsetExecutive {
             gap_end
         };
         if self.loop_gaps == LoopGaps::PastTenTolerances
+            && !offset_edges.are_as_traced()
             && vertex_point.distance(farther) <= tolerance_gap(b)
         {
             if let Some(cover) = certified_gap_cover(kernel, b, v, vertex_point, farther)? {
@@ -2286,6 +2289,7 @@ impl OffsetExecutive {
                 {
                     crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
                     self.corner_grown_over_gap = true;
+                    offset_edges.note_changed();
                     return Ok(None);
                 }
             }

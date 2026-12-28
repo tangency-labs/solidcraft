@@ -1190,6 +1190,7 @@ impl SurfaceIntersector<'_> {
                                     [this_uv(t), this_uv(solver_t)],
                                 ))? == Some(true) =>
                             {
+                                k.contact_readings().offset_edges().note_changed();
                                 t
                             }
                             _ => solver_t,
@@ -1379,6 +1380,7 @@ impl SurfaceIntersector<'_> {
                                         [this_uv(bt), this_uv(t)],
                                     ))? == Some(true) =>
                                 {
+                                    k.contact_readings().offset_edges().note_changed();
                                     bt
                                 }
                                 _ => t,
@@ -1679,6 +1681,10 @@ impl SurfaceIntersector<'_> {
         ivl: &Extent1d,
         uv_at: impl Fn(f64) -> Point2,
     ) -> Result<Option<f64>> {
+        // (an operation refused with this is done again without it)
+        if k.contact_readings().offset_edges().are_as_traced() {
+            return Ok(None);
+        }
         let target = curve.evaluate_point(k, t)?;
         let surface = self.surface(this);
         let start_gap = (surface.evaluate_point(k, uv_at(t))? - target).length();

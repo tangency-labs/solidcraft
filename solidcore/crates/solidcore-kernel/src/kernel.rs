@@ -340,6 +340,48 @@ impl TraceEnds {
     }
 }
 
+/// Where an offset's edges and corners come from (not upstream, tangency-labs/solidcraft#34749):
+/// whether a start point on a boundary is taken by the boundary's own parameter, whether a piece the
+/// intersection returns twice is taken once, whether of two curves beside an edge the one nearer to
+/// the edge's two offset copies is its offset, and whether a corner is grown over a short gap in
+/// place of a bridge; and whether any of it gave another edge or corner than without. Close to
+/// what a corner may leave open, a wall may build with
+/// them and not without, or the other way round, so an operation that is refused with them, and got
+/// something else by them, is done again without. A clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct OffsetEdges {
+    as_traced: bool,
+    changed: Arc<AtomicBool>,
+}
+
+impl OffsetEdges {
+    /// Start points and curves are taken as the intersection gives them, and every gap is bridged.
+    #[must_use]
+    pub fn as_traced() -> Self {
+        Self {
+            as_traced: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::as_traced`].
+    #[must_use]
+    pub const fn are_as_traced(&self) -> bool {
+        self.as_traced
+    }
+
+    /// Notes that an edge or a corner is not the one that [`Self::as_traced`] gives.
+    pub fn note_changed(&self) {
+        self.changed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether one was.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.changed.load(Ordering::Relaxed)
+    }
+}
+
 /// Whether a trimmed offset is carried on where the hair of it left past a knot closes to a point
 /// (not upstream, tangency-labs/solidcraft#40953), and whether one was left as it is that could be.
 /// A clone notes into the same record, as with [`TraceEnds`].
@@ -418,6 +460,7 @@ pub struct ContactReadings {
     grazes: Grazes,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
+    offset_edges: OffsetEdges,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -713,6 +756,21 @@ impl ContactReadings {
             grazes: grazes.clone(),
             ..self
         }
+    }
+
+    /// These readings, with an offset's edges taken as `offset_edges` says and noted there.
+    #[must_use]
+    pub fn with_offset_edges(self, offset_edges: OffsetEdges) -> Self {
+        Self {
+            offset_edges,
+            ..self
+        }
+    }
+
+    /// Where an offset's edges come from.
+    #[must_use]
+    pub const fn offset_edges(&self) -> &OffsetEdges {
+        &self.offset_edges
     }
 
     /// How an edge's two crossings of a face it grazes are held.
