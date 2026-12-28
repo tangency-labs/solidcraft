@@ -685,6 +685,18 @@ pub fn native_cad_sketches(bytes: &[u8], file: &str) -> Result<NativeDesign, Str
     })
 }
 
+/// The joints of a FreeCAD file's assembly, each between two parts where the file places them,
+/// with the parts the file grounds and what was left out (#30003). A file with no assembly has
+/// none. Panics inside cadmpeg become errors.
+pub fn native_cad_joints(bytes: &[u8], file: &str) -> Result<AssemblyJoints, String> {
+    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    let read = solidcraft_kernel::guard("cadmpeg joints", || convert::joints(&name, bytes).map_err(solidcraft_kernel::KernelError::Invalid));
+    read.map_err(|e| match e {
+        solidcraft_kernel::KernelError::Invalid(m) => m,
+        e => e.to_string(),
+    })
+}
+
 /// The sketches of a FreeCAD file that holds no solid or surface, only sketches or other edges
 /// (#26882), as [`native_cad_sketches`] makes them, for a file whose solids import finds nothing
 /// to build: `None` when the file holds a face, or when its design cannot be read (the import's
@@ -746,7 +758,9 @@ pub struct CadmpegOptions {
     pub omit_instance_suffix: bool,
 }
 
-pub use solidcraft_cadmpeg::{CouplingForm, DecalPlan, OpticsPlan, Simulation, SurfaceMap, SurfacePlan};
+pub use solidcraft_cadmpeg::{
+    AssemblyJoints, CouplingForm, DecalPlan, FileJoint, FileJointKind, JointPart, JointSide, OpticsPlan, Simulation, SurfaceMap, SurfacePlan,
+};
 
 impl CadmpegOptions {
     /// Whether an export of `bodies` (all when empty) of `doc` writes the physics
@@ -847,6 +861,15 @@ mod convert {
         // First: the window names only the first warning, and this one says that something is missing.
         design.warnings.splice(0..0, history.drawings_note);
         Ok(design)
+    }
+
+    /// The joints of a FreeCAD file (`name`)'s assembly, as `crates/cadmpeg` reads them; none for
+    /// a file of another format.
+    pub(super) fn joints(name: &str, bytes: &[u8]) -> Result<solidcraft_cadmpeg::AssemblyJoints, String> {
+        let format = solidcraft_cadmpeg::detect(bytes).unwrap_or(solidcraft_cadmpeg::Format::FreeCad);
+        let options = solidcraft_cadmpeg::ImportOptions { bodies: false, joints: true, ..super::cadmpeg_options(name) };
+        let imported = solidcraft_cadmpeg::import(bytes, format, &options).map_err(crate::limits::import_error)?;
+        imported.joints.unwrap_or_else(|| Ok(Default::default()))
     }
 
     /// The sketches of a FreeCAD file (`name`) alone.

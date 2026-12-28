@@ -2803,6 +2803,8 @@ mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
 mod flush_slot_cut_saved;
 mod foot_round_second_try;
+#[cfg(not(target_arch = "wasm32"))]
+mod freecad_joints;
 mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_corner_intersect_saved;

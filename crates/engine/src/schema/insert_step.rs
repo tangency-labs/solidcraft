@@ -410,6 +410,10 @@ pub struct StepInserted {
     /// added (with `sketches`, the sketches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
+    /// A FreeCAD assembly only: the ids of the joints made from the file's joints. The parts they
+    /// join left the rigid group (`rigid_members` counts what it still holds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joints_added: Option<Vec<u64>>,
     /// The program the file's header names as writing it.
     pub system: String,
     /// The SHA-256 of the file's exact bytes, as lower-case hex.

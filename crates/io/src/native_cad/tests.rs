@@ -1910,3 +1910,23 @@ fn a_dialog_that_goes_by_the_last_extension_lists_creo_versions() {
     assert_eq!(dialog_last_extensions("step"), ["step"]);
     assert_eq!(dialog_last_extensions("step.gz"), ["gz"], "all such a dialog sees of part.step.gz");
 }
+
+/// An Assembly workbench assembly of four boxes and a linked cylinder: a grounded base, and a
+/// revolute, a slider, a cylindrical and a fixed joint to it (`fixtures/make_jointed_fcstd.py`,
+/// FreeCAD 1.0.0).
+const JOINTED_FCSTD: &[u8] = include_bytes!("fixtures/jointed.FCStd");
+
+/// A FreeCAD assembly's joints are read whatever folder the file is in (#30003); a part file, and
+/// a Rhino file under FreeCAD's extension, have none; a file that cannot be read says so by name.
+#[test]
+fn a_freecad_assemblys_joints_are_read() {
+    let read = crate::native_cad_joints(JOINTED_FCSTD, "some/folder/jointed.FCStd").unwrap();
+    let names: Vec<&str> = read.joints.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(names, ["Hinge", "Rail", "Sleeve"]);
+    assert_eq!(read.grounded.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Base"]);
+    assert_eq!(read.warnings.len(), 2, "{:?}", read.warnings);
+    assert_eq!(crate::native_cad_joints(BLOCK_FCSTD, "block.FCStd").unwrap(), crate::AssemblyJoints::default());
+    assert_eq!(crate::native_cad_joints(BLOCK_3DM, "block.FCStd").unwrap(), crate::AssemblyJoints::default());
+    let e = crate::native_cad_joints(b"not a FreeCAD file", "broken.FCStd").unwrap_err();
+    assert!(e.contains("broken.FCStd"), "{e}");
+}

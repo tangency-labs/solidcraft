@@ -1,0 +1,1 @@
+| crates/io/src/native_cad/fixtures/jointed.FCStd | SolidCraft contributors | original test assembly of four boxes and a linked cylinder, with a grounded part and a revolute, a slider, a cylindrical and a fixed joint, saved by FreeCAD 1.0.0 run as an external program (`make_jointed_fcstd.py` beside it); no third-party geometry | MIT OR Apache-2.0 |

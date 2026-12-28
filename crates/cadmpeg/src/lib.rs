@@ -33,6 +33,7 @@ mod export_tests;
 mod export_textures;
 mod export_write;
 mod freecad_history;
+mod freecad_joints;
 mod records;
 #[cfg(test)]
 mod tests;
@@ -237,6 +238,8 @@ pub struct ImportOptions {
     pub history: bool,
     /// OpenUSD: also read the meshes and the prim tree as a mesh import ([`Imported::meshes`]).
     pub meshes: bool,
+    /// FreeCAD: also read the assembly's joints ([`Imported::joints`]).
+    pub joints: bool,
     /// Creo: where an assembly's parts and subassemblies are read from. `None` (the default, and
     /// a host with no files, such as the browser) leaves each out with a warning.
     pub siblings: Option<Siblings>,
@@ -266,6 +269,7 @@ impl ImportOptions {
             bodies: true,
             history: false,
             meshes: false,
+            joints: false,
             siblings: None,
         }
     }
@@ -301,6 +305,68 @@ pub struct Imported {
     /// The meshes, when asked for ([`ImportOptions::meshes`]) of an OpenUSD file; the error says
     /// why there are none, and does not fail the import.
     pub meshes: Option<Result<MeshScene, String>>,
+    /// The assembly's joints, when asked for ([`ImportOptions::joints`]) of a FreeCAD file; the
+    /// error says why they were not read, and does not fail the import.
+    pub joints: Option<Result<AssemblyJoints, String>>,
+}
+
+/// The joints of a FreeCAD assembly, each between two parts where the file places them, and the
+/// parts the file fixes in place. Coordinates are the file's, in millimetres; a transform is
+/// column-major (its fourth column the origin).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AssemblyJoints {
+    pub joints: Vec<FileJoint>,
+    /// The parts the file grounds: each stays where the assembly has it.
+    pub grounded: Vec<JointPart>,
+    /// The joints and limits that were left out, each with why.
+    pub warnings: Vec<String>,
+}
+
+/// One joint of a file. Its second side moves against its first about the z axis of the first
+/// side's frame: the turn is the second frame's x seen from the first frame, counter-clockwise
+/// about z, and the distance is the second frame's origin along z.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileJoint {
+    /// The joint's name in the file.
+    pub name: String,
+    pub kind: FileJointKind,
+    pub sides: [JointSide; 2],
+    /// The limits of the turn (radians), for a revolute or cylindrical joint that has both.
+    pub turn: Option<(f64, f64)>,
+    /// The limits of the distance (mm), for a slider or cylindrical joint that has both.
+    pub slide: Option<(f64, f64)>,
+    /// Whether the file has it switched off.
+    pub suppressed: bool,
+}
+
+/// How a [`FileJoint`]'s second side moves against its first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileJointKind {
+    /// Turns about z.
+    Revolute,
+    /// Moves along z.
+    Slider,
+    /// Turns about z and moves along it.
+    Cylindrical,
+}
+
+/// One side of a [`FileJoint`]: the part it is on, and its frame on that part where the file
+/// places the part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointSide {
+    pub part: JointPart,
+    pub frame: [[f64; 4]; 4],
+}
+
+/// A part a joint names, as the file's product tree places it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointPart {
+    /// The part's name: its product's, else its placement's.
+    pub name: String,
+    /// The name of its placement in the assembly, when the file gives one.
+    pub instance: Option<String>,
+    /// Where the file places it.
+    pub placement: [[f64; 4]; 4],
 }
 
 /// A body whose B-rep was not read.
@@ -397,13 +463,14 @@ pub(crate) fn read_nested(
     // the bodies do.
     let history = (options.history && format == Format::FreeCad).then(|| freecad_history::read(&name, bytes, options.max_bytes));
     let meshes = (options.meshes && format == Format::Usd).then(|| usd_meshes::read_usd_meshes(bytes, &options.name, options.max_bytes));
+    let joints = (options.joints && format == Format::FreeCad).then(|| freecad_joints::read(&name, bytes, options.max_bytes));
     if let Some(externals) = &externals {
         let said: Vec<&String> = records.warnings.iter().chain(&warnings).collect();
         let more = externals.unsaid(&said);
         warnings.extend(more);
     }
     let sources = externals.map(|e| e.take_sources(records.bodies.len())).unwrap_or_default();
-    Ok((Imported { format, records, warnings, refused, y_up, history, meshes }, sources))
+    Ok((Imported { format, records, warnings, refused, y_up, history, meshes, joints }, sources))
 }
 
 type Bodies = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, bool);
