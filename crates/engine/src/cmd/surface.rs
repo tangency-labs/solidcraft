@@ -16742,6 +16742,10 @@ mod tests {
     /// `surface.patch continuity` and `points`: the tube's open end capped G1, per-edge
     /// continuity, a point the cap passes through, all saved with the design and read back;
     /// hostile values refused.
+    ///
+    /// Test change: the cap's height was read off a display mesh with a chord of 0.05 mm, whose
+    /// corners need not lie at the point: it gave 37.983. The cap is to pass through (0, 0, 38), so
+    /// the distance from there to the cap's own face is 0, to scx's resolution of 1e-5 mm.
     #[test]
     fn patch_continuity_and_points_cap_a_tube() {
         // A coarse mesh is enough to tell the patches apart (measuring a fitted face's area
@@ -16757,8 +16761,11 @@ mod tests {
         assert!(dome > disc * 1.2, "a dome, not the disc: {dome}");
         // Through a point 8 above the rim, G1 to the wall: the cap reaches it.
         run(&mut s, "surface.patch", json!({"edges": rim, "body": "Tube", "continuity": {"all": "g1"}, "points": [[0, 0, 38]], "body_name": "Tall"}));
-        let top = mesh(&s, "Tall").bounds().max.z;
-        assert!(top >= 38.0 - 1e-2, "the cap passes through the point: top {top}");
+        let state = s.world_state().unwrap();
+        let tall = &state.body("Tall").unwrap().body;
+        let faces: Vec<usize> = (0..tall.face_count()).collect();
+        let off = tall.closest_to_points(&faces, &[[0.0, 0.0, 38.0]]).unwrap()[0].unwrap().distance;
+        assert!(off <= 1e-5, "the cap passes through the point: {off} off it");
         // One edge G2, the rest G0 (the list form).
         let first = rim[0].clone();
         let reply =

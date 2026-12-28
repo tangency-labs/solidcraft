@@ -2495,13 +2495,14 @@ fn curve_plane(pieces: &[(Curve, [f64; 2])], circle: Option<(Vec3, Vec3)>, p: &P
     let failed = |e: kernel::curves::CurveRefused| bad(e.to_string());
     // scx gives a curve touching the plane as a stretch within its zone of it (a circle of
     // radius 5 stays within 1e-5 mm of a tangent plane over 0.02 mm): a stretch that short
-    // is a touch, at its middle.
+    // is a touch, where the curve runs level with the plane. Not at the stretch's middle: it may
+    // begin at the touch (a circle whose curve starts there).
     const TOUCH_MM: f64 = 0.05;
     let mut touches: Vec<Vec2> = Vec::new();
     for (curve, interval) in pieces {
         match kernel::curves::plane_section(curve, *interval, p).map_err(failed)? {
             kernel::curves::PlaneSection::Meets { in_plane, .. } if in_plane.iter().all(|part| part.ends[0].dist(part.ends[1]) <= TOUCH_MM) => {
-                touches.extend(in_plane.iter().map(|part| p.to_local((part.ends[0] + part.ends[1]) * 0.5)));
+                touches.extend(in_plane.iter().map(|part| p.to_local(part.touch)));
             }
             _ => return Err(bad("the curve lies in the plane, or part of it does")),
         }

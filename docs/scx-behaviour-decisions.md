@@ -1719,10 +1719,11 @@ Each entry says:
 
 ### 202. Thicken says where it left a corner open between two sheets
 - **The case:** two sheets of one body meet at an angle but don't quite touch, and are thickened by half the thickness either way. solidcore thickens them together and fills the corner.
-- **The trouble:** scx doesn't thicken sheets together across such a gap yet, so each gets a wall of its own and the outside of the corner is left with a notch (1031.377 mm³ where 1036.004 is right), without a word.
-- **Now:** the feature says that the sheets don't touch at that edge and the corner has a notch.
-- **Until:** scx thickens the sheets together; then the corner is filled and nothing is said.
-- **Decided:** this port, 2026-12-27.
+- **The trouble:** scx thickens one sheet at a time, so each got a wall of its own and the outside of the corner was left with a notch (1031.377 mm³ where 1036.004 is right), without a word.
+- **Now (2026-12-28):** the sheets are stitched across the gap first, then thickened as one, and the corner is filled as on solidcore. Nothing is said. The gap is measured between the sheets' own edges at the corners, up to half the thickness, and nothing further apart is joined. The sheets in the design stay as they are.
+- **Still said:** where that doesn't work, each sheet is thickened on its own and the feature says that the sheets don't touch at that edge and the corner has a notch. So it is where the two sheets face opposite ways: solidcore leaves that corner open too, without a word.
+- **Until:** scx thickens a closed sheet, which it can't yet, whatever the gaps. So where the sheets close all round (six walls of a box), the corners keep their notches and the feature says so.
+- **Decided:** this port, 2026-12-27; the stitch 2026-12-28.
 - **Tests:** kernel `thicken_across_an_open_corner_says_that_it_left_a_notch`.
 
 ### 203. The farthest distance from a point to a body says when it is approximate

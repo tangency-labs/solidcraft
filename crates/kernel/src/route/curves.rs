@@ -60,6 +60,9 @@ pub struct PlanePart {
     pub interval: [f64; 2],
     /// The curve's points at the two ends of `interval`.
     pub ends: [Vec3; 2],
+    /// Where the part touches the plane ([`touch`]). It need not be the middle: scx promises that the
+    /// part is within its zone of the plane everywhere, not that it is all of the curve that is.
+    pub touch: Vec3,
 }
 
 /// A planar B-spline (unweighted, in a plane), for repeated calls.
@@ -169,10 +172,37 @@ pub fn plane_section(curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result
     for z in zeros {
         match z {
             Zero::At(t) | Zero::Near(t) => points.push(in_plane(plane, curve.point(t))),
-            Zero::Along(e) => parts.push(PlanePart { interval: [e.min(), e.max()], ends: [v3(curve.point(e.min())), v3(curve.point(e.max()))] }),
+            Zero::Along(e) => parts.push(PlanePart {
+                interval: [e.min(), e.max()],
+                ends: [v3(curve.point(e.min())), v3(curve.point(e.max()))],
+                touch: touch(curve, e, plane)?,
+            }),
         }
     }
     Ok(PlaneSection::Meets { points, in_plane: parts })
+}
+
+/// Where `curve` over `part`, a stretch within the zone of `plane`, touches it: where it runs level
+/// with the plane, else where it crosses it, else the nearer end of the stretch. Of several, the
+/// nearest to the plane.
+fn touch(curve: &Curve, part: Extent1d, plane: &Plane) -> Result<Vec3, CurveRefused> {
+    use solidcraft_geom::prelude::*;
+    /// How near level (the cosine to the normal) and how near the plane (mm) the place is found: on
+    /// a circle of radius `r` the one leaves it `r * 1e-9` along the curve.
+    const FINE: f64 = 1e-9;
+    let normal = normal(plane)?;
+    let origin = p3(plane.origin);
+    let off = |t: f64| plane.height(v3(curve.point(t))).abs();
+    let nearest = |places: Vec<f64>| places.into_iter().min_by(|a, b| off(*a).total_cmp(&off(*b)));
+    for prop in [Property::Across(normal), Property::Plane { origin, normal }] {
+        let (mut budget, stop) = work();
+        let zeros = curve.property_zeros(part, prop, FINE, &mut budget, &stop).map_err(refused)?;
+        if let Some(t) = nearest(zeros.iter().flat_map(|z| [z.start(), z.end()]).collect()) {
+            return Ok(v3(curve.point(t)));
+        }
+    }
+    let t = if off(part.max()) < off(part.min()) { part.max() } else { part.min() };
+    Ok(v3(curve.point(t)))
 }
 
 /// The point of `curve` nearest `p` over its own range; `None` where the solve finds none.
@@ -1225,6 +1255,25 @@ mod tests {
         assert!((end.x - 3.0).abs() < 1e-12 && (end.y - 4.0).abs() < 1e-12);
         let zero = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 2.0, start: 0.0, sweep: 0.0 };
         assert_eq!(seg_curve(&zero, &Plane::XY), Ok(None));
+    }
+
+    /// A circle of radius 30 in a plane that touches it at angle 0, over turns that start at, before
+    /// and past that place: the stretch scx gives there lies on one side of it or on both, and the
+    /// touch is the place itself each time.
+    #[test]
+    fn a_circle_touches_a_plane_at_one_place_wherever_its_turn_starts() {
+        use solidcraft_geom::prelude::*;
+        let circle = seg_curve(&Seg2::Arc { center: Vec2::ZERO, radius: 30.0, start: 0.0, sweep: 1.0 }, &Plane::XY).unwrap().unwrap();
+        let wall = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        for from in [0.0, -std::f64::consts::PI, 1.0, -0.0004] {
+            let PlaneSection::Meets { points, in_plane } = plane_section(&circle, [from, from + std::f64::consts::TAU], &wall).unwrap() else {
+                panic!("from {from}: in the plane")
+            };
+            assert!(points.len() + in_plane.len() > 0, "from {from}: missed");
+            for part in &in_plane {
+                assert!((part.touch - Vec3::new(30.0, 0.0, 0.0)).len() < 1e-6, "from {from}: {part:?}");
+            }
+        }
     }
 
     #[test]

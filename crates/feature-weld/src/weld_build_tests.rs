@@ -3181,9 +3181,15 @@ fn a_row_round_a_hole_s_rim_stays_on_the_face_and_comes_round_once() {
         .expect("the hole's top rim");
     let quarter = std::f64::consts::TAU * 7.0 / 4.0;
     let rim_quarter = std::f64::consts::TAU * 5.0 / 4.0;
-    for (size, count) in
-        [([("d", 2.0), ("o", 2.0), ("n", 4.0)], 4), ([("d", 2.0), ("o", 2.0), ("e", quarter)], 4), ([("d", 2.0), ("o", 2.0), ("e", rim_quarter)], 5)]
-    {
+    // a quarter of the radius 12 line, 7 in from the rim, and a pitch that leaves the line 0.01 short of 4
+    let wide = std::f64::consts::TAU * 12.0 / 4.0;
+    for (size, count) in [
+        ([("d", 2.0), ("o", 2.0), ("n", 4.0)], 4),
+        ([("d", 2.0), ("o", 2.0), ("e", quarter)], 4),
+        ([("d", 2.0), ("o", 2.0), ("e", rim_quarter)], 5),
+        ([("d", 2.0), ("o", 7.0), ("e", wide)], 4),
+        ([("d", 2.0), ("o", 7.0), ("e", wide + 0.0025)], 3),
+    ] {
         let line = WeldPick { edge: Some([5.0, 0.0, 2.5]), face: None, ..face("upper", rim, [5.0, 0.0, 2.5]) };
         let s = saved("spot", &size, vec![("line", vec![line]), ("point", vec![face("upper", top, [10.0, 0.0, 2.5])])], |_| {});
         let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{size:?}: {e}"));
@@ -3198,7 +3204,7 @@ fn a_row_round_a_hole_s_rim_stays_on_the_face_and_comes_round_once() {
         assert_eq!(middles.len(), count, "{size:?}: {middles:?}");
         for [x, y] in &middles {
             let r = ((x * x + y * y) as f64).sqrt() / 10.0;
-            assert!((r - 7.0).abs() < 0.15, "{size:?}: a spot at radius {r}, {middles:?}");
+            assert!((r - 5.0 - size[1].1).abs() < 0.15, "{size:?}: a spot at radius {r}, {middles:?}");
         }
     }
 }
