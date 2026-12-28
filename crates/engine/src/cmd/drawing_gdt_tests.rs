@@ -4292,6 +4292,49 @@ fn annotation_check_coverage_on_two_bores_is_opt_in() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn annotation_check_coverage_uses_the_file_bytes_across_checker_versions() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    let report = |s: &mut Session| run(s, "annotation.check", json!({"coverage":true}))["coverage"].clone();
+    let mut s = Session::default();
+    run(&mut s, "annotation.plane.add", json!({"on":{"view":"front"}}));
+    assert!(report(&mut s)["design_sha256"].as_str().unwrap().starts_with("unsaved:"));
+    run(&mut s, "file.save", json!({"path":path}));
+    let hash = Sha256::digest(std::fs::read(&path).unwrap());
+    let expected = format!("{hash:x}");
+    assert_eq!(report(&mut s)["design_sha256"], expected);
+
+    let open = || {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path":path}));
+        assert_eq!(opened.disk.unwrap().sha256(), Some(<[u8; 32]>::from(hash)));
+        opened
+    };
+    let before = report(&mut open());
+    let mut reopened = open();
+    let mut after = report(&mut reopened);
+    assert_eq!(before["design_sha256"], expected);
+    assert_eq!(after["design_sha256"], expected);
+    after["checker_version"] = json!("next");
+    let diff = run(&mut s, "annotation.check.compare", json!({"before":before,"after":after}));
+    assert!(diff.as_object().unwrap().values().all(|v| v == &json!([])));
+
+    // A stamp without a digest cannot establish identity from a path, time or length.
+    s.disk = solidcraft_io::design_lock::stamp(path.to_str().unwrap());
+    assert!(report(&mut s)["design_sha256"].as_str().unwrap().starts_with("unsaved:"));
+    run(&mut reopened, "annotation.plane.add", json!({"on":{"view":"top"}}));
+    let edited = report(&mut reopened);
+    assert!(edited["design_sha256"].as_str().unwrap().starts_with("unsaved:"));
+    let mixed = run(&mut s, "annotation.check.compare", json!({"before":before,"after":edited}));
+    assert!(mixed["incompatible"][0].as_str().unwrap().contains("save first"));
+    run(&mut reopened, "edit.undo", json!({}));
+    assert_eq!(report(&mut reopened)["design_sha256"], expected);
+}
+
 /// Two saved reports, independent of the installed rule list and of any open document.
 fn bore_reports() -> (Value, Value) {
     let row = |path: [u64; 2]| {
@@ -4336,6 +4379,26 @@ fn annotation_check_coverage_lost_with_zero_findings() {
     assert_eq!(missing["newly_evaluated"], json!([]));
     assert_eq!(missing["lost_coverage"], json!([]));
     assert_eq!(compare(&mut s, &after, &before)["changed_findings"][0]["after"], "evaluated");
+}
+
+#[test]
+fn annotation_check_coverage_limits_unsaved_fingerprints_to_one_version() {
+    let mut s = Session::default();
+    let (mut before, mut after) = bore_reports();
+    let hash = format!("unsaved:{}", "a".repeat(64));
+    before["design_sha256"] = json!(hash);
+    after["design_sha256"] = json!(hash);
+    let diff = run(&mut s, "annotation.check.compare", json!({"before":before,"after":after}));
+    assert!(diff["incompatible"][0].as_str().unwrap().contains("save first"));
+    assert_eq!(diff["lost_coverage"], json!([]));
+    after["checker_version"] = before["checker_version"].clone();
+    let diff = run(&mut s, "annotation.check.compare", json!({"before":before,"after":after}));
+    assert_eq!(diff["incompatible"], json!([]));
+    assert_eq!(diff["lost_coverage"][0]["key"]["occurrence"], json!([2, 4]));
+    for bad in ["unsaved:".to_owned(), format!("unsaved:{hash}"), format!("unsaved:{}", "g".repeat(64))] {
+        after["design_sha256"] = json!(bad);
+        assert!(refused(&mut s, "annotation.check.compare", json!({"before":before,"after":after})).contains("fingerprint"));
+    }
 }
 
 #[test]

@@ -957,7 +957,7 @@ fn read_input(
         }
         // As a window's `doc.open` sets it: the file's stamp, so `doc.info`'s `disk` says what
         // was read from the file, on the command line as in the window (#30605).
-        session.disk = solidcraft_engine::io::design_lock::stamp(path);
+        session.disk = solidcraft_engine::io::design_lock::stamp(path).map(|stamp| stamp.with_bytes(&bytes));
         session.param_check = check;
         return Ok((session, solidcraft_engine::io::read_stale_model(&bytes)));
     }
@@ -3249,6 +3249,8 @@ mod tests {
         let disk = s.disk.expect("the design was opened from a file");
         assert_eq!(disk.len as usize, bytes.len());
         assert!(disk.modified_ns.is_some(), "the file's modified time is kept");
+        assert!(disk.sha256().is_some());
+        assert_eq!(disk.sha256(), built.disk.unwrap().sha256(), "--in keeps the same file fingerprint as Save");
         // `--profile` records the evaluation, so the timeline is evaluated as before. Asked of
         // the command, not read off the process-wide profiler: the kernel cases these tests run
         // beside switch it on to count their own work, and a design opened meanwhile was

@@ -47,7 +47,13 @@ impl FileStamp {
         Self::from_metadata(&file.metadata().ok()?)
     }
 
-    pub(crate) fn with_bytes(self, bytes: &[u8]) -> Self {
+    /// Digest of the bytes read or written, absent for a metadata-only stamp.
+    pub fn sha256(&self) -> Option<[u8; 32]> {
+        self.sha256
+    }
+
+    /// Keep the digest of the complete file already read by the caller.
+    pub fn with_bytes(self, bytes: &[u8]) -> Self {
         Self { len: bytes.len() as u64, sha256: Some(solidcraft_format::container::sha256(bytes)), ..self }
     }
 

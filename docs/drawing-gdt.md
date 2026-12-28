@@ -116,11 +116,18 @@ unchanged. Neither report certifies a design or contains supplier inspection res
 
 Format 1 records a SHA-256 design fingerprint, the component scope,
 the standard and edition per component, the checker version and a revision per
-rule. The fingerprint covers the checked design JSON and any pending placement
-changes the checker sees, even before a move is captured.
-A different fingerprint, scope, standard, edition or unsupported format
-gives reasons in `incompatible` and no comparisons. Even an unrelated document
-edit can change the fingerprint. This comparison is for checker changes only.
+rule. For an unchanged saved design, `design_sha256` is the SHA-256 of the
+file bytes read at open or written at the last save. Opening the same file in
+a newer version can upgrade the document in memory without changing this hash.
+Re-saving it can change the bytes, so use the same file for both runs.
+
+With unsaved changes, pending moves or no file digest, `unsaved:` precedes
+the SHA-256 of the checked design JSON and any uncaptured placements. Two
+such reports can be compared only within one checker version. To compare
+versions, capture or revert pending moves, save once and check that file in
+both versions. A mix of saved and unsaved fingerprints, a different fingerprint,
+scope, standard, edition or an unsupported format gives reasons in
+`incompatible` and no comparisons.
 
 Each row names the record, its parent plane or sketch where present, its target,
 the component's full occurrence path and the rule. A face or edge is identified
@@ -144,7 +151,7 @@ with that path and reason.
 - `unknown` includes rows with no earlier evidence. A missing row is null.
   Rules missing from both reports cannot be detected by comparing runs.
 
-Rule revisions and checker versions may differ. Row order is immaterial.
+Rule revisions may differ. Row order is immaterial.
 Duplicate keys are refused.
 
 ## Geometry and text

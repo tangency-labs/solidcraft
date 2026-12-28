@@ -574,6 +574,7 @@ pub struct CheckResult {
 #[serde(deny_unknown_fields)]
 pub struct CoverageReport {
     pub format: u32,
+    /// SHA-256 of the saved file, or `unsaved:` plus a digest valid only for this checker version.
     pub design_sha256: String,
     /// `all` or `component:<id>`.
     pub scope: String,

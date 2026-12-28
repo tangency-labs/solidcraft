@@ -20,6 +20,7 @@ use crate::{Result, Session};
 pub(super) const COMPARE: &str = "annotation.check.compare";
 const CHECK: &str = "annotation.check";
 const FORMAT: u32 = 1;
+const UNSAVED: &str = "unsaved:";
 const MAX_ROWS: usize = 100_000;
 
 fn digest(bytes: impl AsRef<[u8]>) -> String {
@@ -235,23 +236,34 @@ impl Recorder {
         if self.rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
             return Err(bad(CHECK, "ambiguous coverage key in this design"));
         }
-        // The size rules also read the placements shown by placed_candidate. An
-        // uncaptured move changes that input without changing the saved document.
-        let mut design = Sha256::new();
-        design.update(s.doc.to_json_checked()?);
-        if !s.pending_moves.is_empty() {
-            design.update(b"\0");
-            design.update(serde_json::to_vec(&s.pending_moves)?);
-        }
         Ok(CoverageReport {
             format: FORMAT,
-            design_sha256: format!("{:x}", design.finalize()),
+            design_sha256: design_fingerprint(s)?,
             scope: component.map_or_else(|| "all".into(), |id| format!("component:{id}")),
             checker_version: env!("CARGO_PKG_VERSION").into(),
             standards,
             rows: self.rows,
         })
     }
+}
+
+fn design_fingerprint(s: &Session) -> Result<String> {
+    // Opening upgrades the document. Only the original file bytes are stable across releases.
+    if s.path.is_some()
+        && s.pending_moves.is_empty()
+        && !s.is_dirty()
+        && let Some(hash) = s.disk.and_then(|stamp| stamp.sha256())
+    {
+        return Ok(format!("{:x}", sha2::digest::Output::<Sha256>::from(hash)));
+    }
+    let mut design = Sha256::new();
+    design.update(s.doc.to_json_checked()?);
+    // The size rules also see placements that have not been captured in the document.
+    if !s.pending_moves.is_empty() {
+        design.update(b"\0");
+        design.update(serde_json::to_vec(&s.pending_moves)?);
+    }
+    Ok(format!("{UNSAVED}{:x}", design.finalize()))
 }
 
 fn blocked() -> Outcome {
@@ -262,6 +274,12 @@ pub(super) fn compare(_: &mut Session, params: &Value) -> Result<Value> {
     let CompareChecks { mut before, mut after } = crate::schema::read(COMPARE, params)?;
     let mut diff = CoverageDiff::default();
     for report in [&mut before, &mut after] {
+        if report.format == FORMAT {
+            let hash = report.design_sha256.strip_prefix(UNSAVED).unwrap_or(&report.design_sha256);
+            if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) || report.checker_version.trim().is_empty() {
+                return Err(bad(COMPARE, "invalid coverage fingerprint or checker version"));
+            }
+        }
         report.standards.sort_by_key(|s| s.component);
     }
     if before.format != FORMAT || after.format != FORMAT {
@@ -273,7 +291,11 @@ pub(super) fn compare(_: &mut Session, params: &Value) -> Result<Value> {
     if before.standards != after.standards {
         diff.incompatible.push("different component standards or editions".into());
     }
-    if before.design_sha256 != after.design_sha256 {
+    let old_unsaved = before.design_sha256.starts_with(UNSAVED);
+    let new_unsaved = after.design_sha256.starts_with(UNSAVED);
+    if old_unsaved != new_unsaved || (old_unsaved && before.checker_version != after.checker_version) {
+        diff.incompatible.push("unsaved design fingerprint. Capture or revert pending moves, save first and run both checks on the same file".into());
+    } else if before.design_sha256 != after.design_sha256 {
         diff.incompatible.push("different design fingerprints".into());
     }
     if !diff.incompatible.is_empty() {
@@ -302,10 +324,7 @@ fn evaluated(outcome: &Outcome) -> bool {
 }
 
 fn index(report: CoverageReport) -> Result<BTreeMap<CoverageKey, Outcome>> {
-    if report.checker_version.trim().is_empty()
-        || report.design_sha256.len() != 64
-        || !report.design_sha256.bytes().all(|c| c.is_ascii_hexdigit())
-        || report.rows.len() > MAX_ROWS
+    if report.rows.len() > MAX_ROWS
         || report.standards.is_empty()
         || report.standards.windows(2).any(|p| p[0].component == p[1].component)
         || report.standards.iter().any(|s| s.standard.trim().is_empty() || s.edition.trim().is_empty())
