@@ -1148,7 +1148,7 @@ fn c1_collect_points(
 }
 
 /// Not upstream: the name of the rail end's foot `uv` on the closed base surface `base`
-/// nearest `near`, its edge use's trim curve at the rail's end ([`super::p1::period_name_nearest`]),
+/// nearest `near`, its edge use's trim curve at the rail's end ([`super::p1::turn_name_nearest`]),
 /// taken only where it lies nearer `near` than `uv` does: a foot already named on the trim
 /// curve's side keeps its name. On a closed edge, whose trim curve's ends name one point a
 /// period apart, each end's foot can be named at the other end's name (a round on a
@@ -1157,14 +1157,14 @@ fn c1_collect_points(
 ///
 /// # Errors
 ///
-/// Those of [`super::p1::period_name_nearest`].
+/// Those of [`super::p1::turn_name_nearest`].
 fn rail_end_named_by_trim_end(
     k: &Kernel,
     base: &Surface,
     uv: Point2,
     near: Point2,
 ) -> Result<Point2> {
-    let named = super::p1::period_name_nearest(k, base, uv, near)?;
+    let named = super::p1::turn_name_nearest(k, base, uv, near)?;
     Ok(if named.distance(near) < uv.distance(near) {
         named
     } else {
