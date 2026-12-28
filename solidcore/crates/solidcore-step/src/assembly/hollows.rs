@@ -11,6 +11,8 @@
 //! Containing is asked of points of the shell that keep clear of the other one, on the exact
 //! geometry.
 
+use std::cell::OnceCell;
+
 use solidcore_ops::{Body, Order, PointClass, cancel};
 use solidcore_record::brep::part::Part;
 use solidcore_record::brep::{Brep, Loop, Region, Shell};
@@ -29,8 +31,11 @@ struct Alone {
     bounds: Option<([f64; 3], [f64; 3])>,
     faces: Vec<usize>,
     tolerance: f64,
-    /// Points of the shell: its corners, and one inside each face as clear of its edges as it has.
-    points: Vec<[f64; 3]>,
+    corners: Vec<[f64; 3]>,
+    /// A place among the corners of each face, in the order of the faces.
+    middles: Vec<[f64; 3]>,
+    /// The corners and a point inside each face, made when first asked for ([`Alone::points`]).
+    points: OnceCell<Option<Vec<[f64; 3]>>>,
 }
 
 /// A closed shell that bounds a region of material, and what is known of the shells around it.
@@ -149,7 +154,7 @@ fn stopped() -> R<()> {
 
 impl Alone {
     /// Shell `shell` of `brep`, turned over where it faces inward; `None` where its side is not
-    /// known, or it makes no body with a point inside each face.
+    /// known, or it makes no body.
     fn of(brep: &Brep, shell: u32, outward: Option<bool>) -> Option<Self> {
         let outward = outward?;
         let region = brep.regions.iter().skip(1).position(|r| !r.void && r.shells == [shell])?.checked_add(1)?;
@@ -161,18 +166,45 @@ impl Alone {
             }
             record = record.canonical().ok()?.brep;
         }
-        let (body, order) = Body::from_record(&record, false).ok()?;
-        let mut points: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
-        for (f, face) in record.faces.iter().enumerate() {
-            let corner = face.loops.iter().find_map(|l| match l {
-                Loop::Edges { edges } => record.edges.get(edges.first()?.edge as usize).map(|e| e.vertices[0]),
-                Loop::Vertex { vertex } => Some(*vertex),
-            });
-            let near = record.vertices.get(corner? as usize)?.point;
-            points.push(body.face_point_clear_of_edges(&order, f, near, f64::MAX).ok()??);
+        // (not healed: that takes most of the time a whole import does, and this body only tells
+        // inside from outside at points well clear of it)
+        let (body, order) = Body::from_record(&record, true).ok()?;
+        let corners: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+        let mut middles = Vec::new();
+        for face in &record.faces {
+            let of: Vec<u32> = match face.loops.first()? {
+                Loop::Edges { edges } => edges.iter().filter_map(|e| record.edges.get(e.edge as usize)).map(|e| e.vertices[0]).collect(),
+                Loop::Vertex { vertex } => vec![*vertex],
+            };
+            let of: Vec<[f64; 3]> = of.iter().filter_map(|v| corners.get(*v as usize).copied()).collect();
+            let sum = of.iter().fold([0.0; 3], |[x, y, z], [px, py, pz]| [x + px, y + py, z + pz]);
+            middles.push(sum.map(|x| x / of.len() as f64));
         }
         let bounds = body.ray_bounds().ok();
-        Some(Alone { body, order, bounds, faces: (0..record.faces.len()).collect(), tolerance: record.tolerance, points })
+        Some(Alone {
+            body,
+            order,
+            bounds,
+            faces: (0..record.faces.len()).collect(),
+            tolerance: record.tolerance,
+            corners,
+            middles,
+            points: OnceCell::new(),
+        })
+    }
+
+    /// Points of the shell: its corners, and one inside each face, clear of the face's edges.
+    /// `None` where a face has no such point. Finding them asks the kernel several times a face,
+    /// so only a shell whose corners all lie in the box of another one has them made.
+    fn points(&self) -> Option<&[[f64; 3]]> {
+        let made = || {
+            let mut points = self.corners.clone();
+            for (f, middle) in self.middles.iter().enumerate() {
+                points.push(self.body.face_point_clear_of_edges(&self.order, f, *middle, 2.0 * CLEAR * self.tolerance).ok()??);
+            }
+            Some(points)
+        };
+        self.points.get_or_init(made).as_deref()
     }
 
     /// Whether this shell lies inside `other`, and whether every point of it asked keeps clear of
@@ -181,15 +213,16 @@ impl Alone {
         let clear = CLEAR * (self.tolerance + other.tolerance);
         if let Some((lo, hi)) = &other.bounds {
             let past = |p: &[f64; 3]| p.iter().zip(lo.iter().zip(hi)).any(|(x, (lo, hi))| *x < lo - clear || *x > hi + clear);
-            if self.points.iter().any(past) {
+            if self.corners.iter().any(past) || self.points()?.iter().any(past) {
                 return Some((false, true));
             }
         }
-        let nearest = other.body.closest_to_points(&other.order, &other.faces, &self.points).ok()?;
+        let points = self.points()?;
+        let nearest = other.body.closest_to_points(&other.order, &other.faces, points).ok()?;
         let far = |n: &Option<solidcore_ops::MembersClosest>| n.as_ref().map(|n| n.distance > clear);
         let mut off = Vec::new();
         let mut all_clear = true;
-        for (point, nearest) in self.points.iter().zip(&nearest) {
+        for (point, nearest) in points.iter().zip(&nearest) {
             if far(nearest)? {
                 off.push(*point);
             } else {
