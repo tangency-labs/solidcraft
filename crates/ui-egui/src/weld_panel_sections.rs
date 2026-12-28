@@ -1275,7 +1275,8 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, fou
             kit::panel::header(ui, "weld", "Define weld", || close = true);
             // what the parts or the weld type cannot build, said in the corner: the editor hides
             // nothing for it
-            let said: Vec<String> = symbol_form::not_built(state).into_iter().chain(found.iter().cloned()).collect();
+            let said = symbol_form::not_built(state).into_iter().chain(symbol::told(state)).chain(symbol::standard_told(state));
+            let said: Vec<String> = said.chain(found.iter().cloned()).collect();
             symbol_form::notice(ui, &said, col, &t);
             let body =
                 egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height(height).auto_shrink([false, size.y <= 0.0]).show(ui, |ui| {

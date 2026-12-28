@@ -194,8 +194,9 @@ pub mod weld_follow;
 pub use solidcraft_feature_weld::{
     weld, weld_build, weld_contact, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
     weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projected, weld_projection, weld_seam, weld_spot, weld_stake,
-    weld_stud, weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance, weld_touch,
+    weld_standard_unknown, weld_stud, weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance, weld_touch,
 };
+pub use solidcraft_feature_weld::weld_limits;
 pub mod weld_import;
 pub mod weld_import_place;
 pub mod weld_path;

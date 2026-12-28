@@ -173,6 +173,7 @@ mod tests {
                 "face2",
                 "field_weld",
                 "filler",
+                "finishing",
                 "flip_up",
                 "fusion_depth",
                 "fusion_shape",
@@ -1397,6 +1398,9 @@ pub struct WeldCreateParams {
     /// add_fillet and root_gap (null resets one).
     pub replace: Option<u64>,
     /// Symbol convention: iso2553_2019_a (default), iso2553_2019_b or aws_a2_4_2020.
+    /// Also jis_z_3021_2016: JIS Z 3021:2016; what it has no sign for is told in the notes.
+    /// And gb_t_324_2008: GB/T 324-2008, in the proportions of GB/T 12212-2012; told likewise.
+    /// Also gost_2_312_72, which writes the symbol as text and needs joint_standard and weld_code.
     pub symbol_standard: Option<String>,
     /// Butt groove: square, v (default), bevel, u, j, y, hy, x, k, uu (double-U), jj (double-J),
     /// flare_bevel or flare_v.
@@ -1447,6 +1451,10 @@ pub struct WeldCreateParams {
     /// blend toes. Default: false.
     #[serde(default)]
     pub blend_toes: Option<bool>,
+    /// How the face is finished after welding: chipping, grinding, machining or polishing. Its letter (C, G, M
+    /// or P) stands by the contour sign in JIS Z 3021; no other standard here has letters for it.
+    #[serde(default)]
+    pub finishing: Option<String>,
     /// sheet picked. Default: false.
     #[serde(default)]
     pub sheet_picked: Option<bool>,
@@ -1539,6 +1547,10 @@ pub struct WeldCreateParams {
     /// all around. Default: false.
     #[serde(default)]
     pub all_around: Option<bool>,
+    /// The weld runs round three sides of a part: a mark on a fillet, butt or edge weld's symbol in
+    /// gb_t_324_2008 and gost_2_312_72, not beside all_around; no other standard here has a sign for it. Default: false.
+    #[serde(default)]
+    pub three_sides: Option<bool>,
     /// passes shown. Default: false.
     #[serde(default)]
     pub passes_shown: Option<bool>,

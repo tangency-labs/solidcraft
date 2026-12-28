@@ -369,6 +369,8 @@ pub struct WeldPanelState {
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
+    /// It runs round three sides of a part, a mark on the symbol (`WeldSettings::three_sides`).
+    pub three_sides: bool,
     pub all_around: bool,
     /// A fillet's run is closed round its joint, as read from the parts (a ring round a stud, a
     /// rod or a tube): all around by itself, so no ends and no other side are offered.
@@ -385,6 +387,9 @@ pub struct WeldPanelState {
     /// A plug weld only fills its hole shut, as read from the parts (none lies under it): its symbol
     /// is drawn without the plug's sign (W135).
     pub hole_shut: bool,
+    /// How wide a plug weld's hole is where the parts meet, whether it is a slot and how long a slot is, as read
+    /// from the parts: the d or c of its symbol (ISO 2553:2019 5.6, 5.7) and its length. None for any other weld.
+    pub plug_hole: Option<(f64, bool, Option<f64>)>,
     /// Why the parts give this weld no other side, as read from them (a fillet with no corner
     /// behind its standing part, an edge weld all around): the side is not offered then (W116).
     pub no_other_side: Option<&'static str>,
@@ -624,6 +629,7 @@ impl Default for WeldPanelState {
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
+            three_sides: false,
             all_around: false,
             closed_run: false,
             round_gap: false,

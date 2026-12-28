@@ -68,6 +68,7 @@ fn shape_of(settings: &WeldSettings) -> WeldSettings {
         field_weld: false,
         tail_text: None,
         wps: None,
+        finishing: None,
         filler: None,
         ndt: None,
         density: None,
@@ -790,7 +791,49 @@ pub fn build_weld_preview_for(
     }
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     let built = task.build_saving_start(settings, &parts);
-    preview_of(built.map(drawn_ahead), settings, world)
+    preview_of(built.map(drawn_ahead), settings, world).map(|shown| shown_at_steps(shown, settings, world))
+}
+
+/// The welds `settings` makes on `world` where a plate steps back at an end of its joint
+/// ([`solidcraft_doc::weld_build::at_steps`]), each from and to corners of that plate; none where it is one weld, and where a
+/// corner has no name to find it again by.
+pub(crate) fn weld_at_steps(settings: &WeldSettings, world: &ModelState) -> Vec<WeldSettings> {
+    if settings.weld_type != "fillet" {
+        return Vec::new();
+    }
+    // (with the picks Tangent Chain brings, which the preview has already: one weld in both or several in both)
+    let mut chained = settings.clone();
+    solidcraft_doc::weld_path::chain_edge_picks(&mut chained, world);
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let mut welds = solidcraft_doc::weld_build::at_steps(&chained, &parts);
+    let named = welds.iter_mut().all(|one| solidcraft_doc::weld_follow::take_limits(one, None, world).is_ok());
+    if named { welds } else { Vec::new() }
+}
+
+/// `shown`, the preview of `settings` as one weld, with the beads of the welds it makes in its place ([`weld_at_steps`]) and what is
+/// told of them; as it is where it stays one, or one of them does not build.
+fn shown_at_steps(mut shown: WeldPreview, settings: &WeldSettings, world: &ModelState) -> WeldPreview {
+    let welds = weld_at_steps(settings, world);
+    let each = welds.iter().map(|one| built(one, world).map(drawn_ahead)).collect::<Result<Vec<BuiltWeld>, _>>();
+    let Some(each) = each.ok().filter(|each| !each.is_empty()) else { return shown };
+    shown.notes = vec![solidcraft_doc::weld_build::steps_told(&welds)];
+    for (one, built) in welds.iter().zip(&each) {
+        for note in one.notices_in_words(&built.notices) {
+            if !shown.notes.contains(&note) {
+                shown.notes.push(note);
+            }
+        }
+    }
+    let sizes = solidcraft_doc::weld_build::step_sizes(&welds);
+    let step = |((settings, built), size): ((WeldSettings, BuiltWeld), String)| WeldStep {
+        size,
+        settings,
+        beads: built.bodies,
+        notices: built.notices.into(),
+    };
+    shown.steps = welds.into_iter().zip(each).zip(sizes).map(step).collect();
+    shown.beads = shown.steps.iter().flat_map(|one| one.beads.iter().cloned()).collect();
+    shown
 }
 
 /// What the Weld panel shows of `built`, the weld `settings` on the model `world`.
@@ -1558,6 +1601,43 @@ impl Session {
         let replaced = params.get("replace").and_then(serde_json::Value::as_u64);
         settings.over = self.seams_beside(&settings, replaced, &world);
         Ok(Some((settings, world)))
+    }
+
+    /// The design's butt and edge welds that are drawn, but for `besides` and those of `converted`, bodies now
+    /// ([`Session::converted_welds`]).
+    fn seams<'a>(&'a self, besides: Option<u64>, converted: &'a BTreeSet<u64>) -> impl Iterator<Item = &'a WeldSettings> {
+        let drawn = move |w: &&solidcraft_doc::weld::WeldRecord| !w.suppressed && Some(w.id) != besides && !converted.contains(&w.id);
+        let settings = self.doc.welds.iter().filter(drawn).map(|w| &w.settings);
+        settings.filter(|s| matches!(s.weld_type.as_str(), "butt" | "edge") && s.path.is_none())
+    }
+
+    /// The butt and edge welds a fillet of `settings` may run on over on `world` ([`WeldSettings::over`]), as
+    /// they are there: those whose parts all stand at one of its own (B42-1). Not the weld `besides`, which
+    /// the fillet takes the place of. None for another weld.
+    pub(crate) fn seams_beside(&self, settings: &WeldSettings, besides: Option<u64>, world: &ModelState) -> Vec<WeldSettings> {
+        if settings.weld_type != "fillet" || settings.path.is_some() {
+            return Vec::new();
+        }
+        let converted = self.converted_welds();
+        let mut seams = self.seams(besides, &converted).peekable();
+        if seams.peek().is_none() {
+            return Vec::new();
+        }
+        let bounds = |pick: &WeldPick| world.body(pick.body.as_deref()?)?.body.exact_bounds().ok();
+        let own: Vec<Aabb3> = settings.picks.values().flatten().filter_map(bounds).collect();
+        let parts: Vec<&ModelBody> = world.bodies.iter().collect();
+        let beside = |seam: &&WeldSettings| {
+            let on: Vec<Aabb3> = ["groove", "line"].into_iter().filter_map(|group| seam.picks.get(group)).flatten().filter_map(bounds).collect();
+            !on.is_empty() && own.iter().any(|o| on.iter().all(|b| !apart(o, b, CLEAR_MM)))
+        };
+        // (their look, which no builder reads, is no reason to build the fillet again)
+        let there = |seam: &WeldSettings| {
+            let now = shape_of(&solidcraft_doc::weld_follow::follow_picks(seam, &parts).ok()?);
+            // shortcut: a weld between limits is as long here as it was saved; take what they last measured when a
+            // fillet over one turns up
+            Some(WeldSettings { extent: seam.extent, limits: None, ..now })
+        };
+        seams.filter(beside).filter_map(there).collect()
     }
 
     /// `world` with the beads of the shown welds added, weld blue, each named after its weld

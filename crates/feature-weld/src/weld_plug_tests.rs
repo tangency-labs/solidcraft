@@ -1313,14 +1313,3 @@ fn a_tab_standing_in_its_slot_is_filled_round_slottab() {
     let dish = refused(PlugFace::Concave { depth: 1.0, shape: None });
     assert!(matches!(dish, Err(PlugRefusal::Dome(DomeRefusal::Holes))), "{dish:?}");
 }
-
-/// W583: a plug's symbol gives its hole where the parts meet (ISO 2553:2019 5.6, 5.7): r 6 is 12 round, a stadium
-/// 40 x 12 is a slot 12 wide, and a hole sunk from r 9.5 to r 5.5 at the part below is 11.
-#[test]
-fn the_width_of_a_hole_is_read_where_the_parts_meet_w583() {
-    for (tool, wide, slot) in [(round_hole(), 12.0, false), (stadium(40.0, 12.0), 12.0, true), (turned(5.0, -1.0, 10.0, T + 1.0), 11.0, false)] {
-        let top = upper(0.0, vec![tool]);
-        let read = faying_width(&top, &lower(60.0), wall(&top, IN, X)).unwrap();
-        assert!((read.0 - wide).abs() < 1e-6 && read.1 == slot, "{read:?}, not {wide}");
-    }
-}

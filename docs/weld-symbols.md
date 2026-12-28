@@ -59,6 +59,25 @@ The summary is not a standards callout, parser format, localized UI label or com
 
 `draw(convention, style, format_number, measure)` requires an explicit edition/system. Changing it never
 modifies the semantic record. No drawing-wide default or silent standard conversion is added.
+All that differs between the standards is a row of `STANDARDS` in
+`crates/feature-weld/src/symbol_standard.rs`; a name that has no row there is an error.
+
+JIS Z 3021:2016 is ISO 2553's system B with its own writing: a fillet's leg bare, a throat after `a`,
+unequal legs the smaller first (5.5.1), a groove weld's depth in brackets (5.4.1; bare it would be the
+groove's, 6.5), lengths `L(n)-P` and spots `(n)-P` centre to centre (5.3.2, 5.8), staggered signs shifted
+with no "Z" (Table 5 No. 1.5 and 2.6), and a letter past the contour sign for the finishing (Table 3 No. 14
+to 17: `WeldSettings::finishing`, put in by `Drawing::finish`). What it has no sign or rule for (a broad
+root face, a stake weld's size, a hole welded shut, inches) is not made up: `WeldSettings::standard_told`
+says so, in the panel and in the notes of `weld.create` and `weld.status`.
+
+GB/T 324-2008 is laid out as ISO 2553's system A, its signs in the proportions of GB/T 12212-2012 (`Drawn`): the
+reference lines and the arrow 0.7 as wide as the signs, the dashed line 0.3 of the lettering's height away. A fillet
+has its leg bare and nothing else (a throat is written as its leg); no size has a letter, for GB's `H` is a groove's
+depth and its `h` the height of the cap, not ISO's `h` and `s`. Lengths are `n×l(e)`, spots `n×(e)`. The root gap
+stands outside the sign after the angle, as `b2`. A backing strip has `M` or `MR` from the weld's root, and a weld with
+`three_sides` a bracket after the elbow: `WeldSettings::convention` puts both in the `Convention`, so ask it there and
+not by the name alone. Studs, stake welds, an unlettered backing strip and unequal legs have no sign and are errors to
+draw; a plug's depth of filling, a surfacing layer's thickness and a fillet's penetration are left off. All of it is told.
 
 | Convention | Arrow side | Other side | Supported dimension labels |
 |---|---|---|---|

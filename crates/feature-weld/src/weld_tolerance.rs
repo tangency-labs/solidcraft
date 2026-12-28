@@ -24,9 +24,11 @@ pub enum Family {
 }
 
 impl Family {
-    /// The family of a document's symbol standard (`WeldSettings::symbol_standard`).
+    /// The family of a document's symbol standard (`WeldSettings::symbol_standard`):
+    /// [`crate::symbol_standard::Standard::limits`]. ISO's for one this build does not know, which the user
+    /// is told ([`crate::weld_standard_unknown`]).
     pub fn of(symbol_standard: &str) -> Self {
-        if symbol_standard.starts_with("aws") { Self::Aws } else { Self::Iso }
+        crate::symbol_drawing::Convention::named(symbol_standard).map_or(Self::Iso, |convention| convention.standard().limits)
     }
 
     /// The family a weld's limits come from: its document's ([`Family::of`]), ISO 10042's in an

@@ -340,6 +340,7 @@ mod weld_tests {
             ("reference_plane", "0"),
             ("face", "unknown"),
             ("symbol_standard", "jis"),
+            ("finishing", "G"),
             ("groove", "double_v"),
             ("penetration", "unknown"),
             ("root", "unknown"),

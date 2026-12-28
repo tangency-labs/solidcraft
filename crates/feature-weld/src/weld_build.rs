@@ -16663,6 +16663,28 @@ pub fn plug_parts<'a>(s: &WeldSettings, parts: &[(&'a str, &'a Body)], is_bead: 
     parts.iter().copied().filter(|(name, _)| !is_bead(name) || named(name)).collect()
 }
 
+/// Plug weld `s`'s hole where the parts meet, for its symbol ([`crate::symbol_drawing::Weld::with_hole`]): how
+/// wide it is, whether it is a slot, and a slot's length. None for any other weld, for holes that are not all alike
+/// (one number says no two of them) and where one cannot be read ([`crate::weld_plug::faying_width`]). Slots of one
+/// width and different lengths have the width alone.
+pub fn plug_hole(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(f64, bool, Option<f64>)> {
+    if s.weld_type != "plug" {
+        return None;
+    }
+    let (hole, area) = (picked(s, "hole", parts).ok()?, picked(s, "area", parts).ok()?);
+    let (sites, _) = stack::plug_asked(&hole, &area, parts).ok()?;
+    let mut holes = sites.iter().map(|&(top, below, wall)| crate::weld_plug::faying_width(parts.get(top)?.1, parts.get(below)?.1, wall));
+    let (wide, slot, mut long) = holes.next()??;
+    for hole in holes {
+        let (its_wide, its_slot, its_long) = hole?;
+        if its_slot != slot || (its_wide - wide).abs() > TOUCH {
+            return None;
+        }
+        long = long.zip(its_long).filter(|(long, its)| (long - its).abs() <= TOUCH).map(|(long, _)| long);
+    }
+    Some((wide, slot, long))
+}
+
 /// Which of `holes` (of the top part `body`, over one part below) the picks name. `own`: the
 /// faces each pick on the top part names, with the pick; `through`: the points picked on the
 /// part below. A face of a hole names it. A face of the plate the holes open onto names the one

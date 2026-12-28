@@ -76,6 +76,8 @@ pub enum Target {
     Origin,
     /// Document Settings › Units.
     Units,
+    /// Document Settings › the standard every weld symbol of the design follows (W42).
+    WeldStandard,
     /// Insert › Insert Design: the designs open in other tabs, and Browse… (#8570).
     InsertDesign,
     /// Model › Edit Sketch: choose an existing sketch when none is uniquely selected.
@@ -941,6 +943,12 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 item
             })
             .collect(),
+        // (nothing to choose where the design has no standard of its own to set)
+        Target::WeldStandard if solidcraft_engine::find_command("weld.standard").is_some() => {
+            let names = solidcraft_engine::doc::weld::SYMBOL_STANDARDS.iter().zip(crate::weld_panel::symbol::standards().0);
+            names.map(|(name, label)| choice(app, "weld.standard", label, json!({ "standard": name }), &Value::Null)).collect()
+        }
+        Target::WeldStandard => Vec::new(),
         Target::Navigation => crate::prefs::NAV_PRESETS
             .iter()
             .map(|preset| {
@@ -3982,6 +3990,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Viewport
         | Target::Origin
         | Target::Units
+        | Target::WeldStandard
         | Target::InsertDesign
         | Target::EditSketch
         | Target::VisualStyle
@@ -4687,6 +4696,33 @@ mod tests {
         assert_eq!(h.app.session.doc.units, "mm");
         h.app.run("edit.redo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.units, "in");
+    }
+
+    /// W42: the design's weld standard is chosen of the six the symbols know, JIS, GB/T and GOST among them, once the
+    /// command that keeps it is there (#29347). A pick rewrites every weld or, where one has no form there, none.
+    #[test]
+    fn the_design_s_weld_standard_is_chosen_in_document_settings_w42() {
+        use solidcraft_engine::doc::weld::SYMBOL_STANDARDS;
+        let mut h = crate::scenario::Harness::new();
+        crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+        let menu = items(&h.app, &Target::WeldStandard);
+        if solidcraft_engine::find_command("weld.standard").is_none() {
+            assert!(menu.is_empty(), "nothing is offered that cannot be set");
+            return;
+        }
+        let offered: Vec<_> = menu.iter().map(|item| item.params.as_ref().unwrap()["standard"].as_str().unwrap()).collect();
+        assert_eq!(offered, SYMBOL_STANDARDS);
+        for name in ["jis_z_3021_2016", "gb_t_324_2008", "gost_2_312_72"] {
+            assert!(offered.contains(&name), "{name}");
+        }
+        for name in SYMBOL_STANDARDS {
+            let all = |h: &crate::scenario::Harness| h.app.session.doc.welds.iter().map(|w| w.settings.symbol_standard.clone()).collect::<Vec<_>>();
+            let before = all(&h);
+            match h.app.run("weld.standard", json!({ "standard": name })) {
+                Ok(_) => assert!(all(&h).iter().all(|own| own == name), "{name}"),
+                Err(why) => assert_eq!(all(&h), before, "{name}: {why}"),
+            }
+        }
     }
 
     #[test]

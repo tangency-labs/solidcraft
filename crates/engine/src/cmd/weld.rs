@@ -101,6 +101,14 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     if let Some(raw) = p.as_object_mut() {
         raw.remove("replace");
     }
+    // an edited weld keeps a symbol standard this version does not know, named again or left out: the rest is
+    // read without it
+    let edited = replace.and_then(|id| s.doc.welds.iter().find(|w| w.id == id)).map(|w| &w.settings);
+    let unknown = edited.filter(|saved| saved.unknown_standard().is_some()).map(|saved| saved.symbol_standard.clone());
+    let unknown = unknown.filter(|name| p.get("symbol_standard").is_none_or(|given| given.is_null() || given == name.as_str()));
+    if let (Some(_), Some(raw)) = (&unknown, p.as_object_mut()) {
+        raw.remove("symbol_standard");
+    }
     let (mut settings, mut symbol) = settings_from(s, CMD, &p)?;
     // the old key sharp_mitre: corners mitred, unless corners are named (ruling of 18 Dec)
     if settings.sharp_mitre && settings.corners.is_empty() && matches!(settings.weld_type.as_str(), "fillet" | "edge") {
@@ -119,6 +127,9 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
         && let Ok(state) = s.world_state()
     {
         solidcraft_doc::weld_follow::snap_picks(&mut settings, &state);
+    }
+    if let Some(name) = unknown {
+        settings.symbol_standard = name;
     }
     Ok((settings, symbol, replace))
 }
@@ -1077,9 +1088,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let name = record.name();
         let settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
-        settings.validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
-        let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
-        let symbol = if built { settings.symbol().ok() } else { record.symbol.clone() };
+        settings.as_known().validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
+        let built = record.symbol.is_some() && record.symbol == record.settings.as_known().symbol().ok();
+        let symbol = if built { settings.as_known().symbol().ok() } else { record.symbol.clone() };
         edited.push((index, settings, symbol));
     }
     let changed: Vec<_> = edited.into_iter().filter(|(i, settings, _)| s.doc.welds[*i].settings != *settings).collect();

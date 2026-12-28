@@ -22,7 +22,7 @@ pub const MAX_DIMENSION_MM: f64 = 100_000.0;
 /// A single line of complementary information, in UTF-8 bytes.
 pub const MAX_TAIL_BYTES: usize = 512;
 /// What the tail says of a hole welded shut (AlexanderMech, 21 Dec, W135).
-const HOLE_SHUT: &str = "hole welded shut";
+pub(crate) const HOLE_SHUT: &str = "hole welded shut";
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("welding symbol: {0}")]
@@ -162,12 +162,6 @@ impl Kind {
         matches!(self, Self::Spot | Self::ResistanceSpot)
     }
 
-    /// The shape drawn for this kind: AWS A2.4:2012 has no stake weld symbol, so there a stake
-    /// weld keeps the seam's.
-    fn drawn(self, aws: bool) -> Self {
-        if aws && self == Self::Stake { Self::Seam } else { self }
-    }
-
     /// Drawn on the middle of the reference line, whichever side it is given on.
     fn is_centred(self) -> bool {
         matches!(self, Self::ResistanceSpot | Self::ResistanceSeam)
@@ -265,8 +259,24 @@ pub enum Contour {
     ToesBlended,
 }
 
+/// What lies in a groove's root before welding, as the symbol draws it ([`Weld::draw_with_root`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootSign {
+    /// A spacer between the edges: an empty box on the middle of the reference line, the signs of the two sides
+    /// standing on it (ISO 2553:2019 Table 3 No. 8, 4.7.3; AWS A2.4:2012 7.9, Figure 28 (B)).
+    Spacer,
+    /// A consumable insert: an empty square on the side of the line away from the groove's sign (ISO 2553:2019 Table 3
+    /// No. 9; AWS A2.4:2012 7.10, Figure 29).
+    Insert,
+}
+
+/// The spacer's box, wide and high, and the insert's square, as parts of the sign's height: measured beside the V of ISO
+/// 2553:2019 Table 3 No. 8 and 9, which give no numbers.
+const SPACER_BOX: [f64; 2] = [0.8, 0.6];
+const INSERT_SQUARE: f64 = 0.6;
+
 /// Centre-to-centre pitch, never the clear gap between elements. Each side has its own, or none
-/// where it is continuous (AWS A2.4:2012 Figure 10(B)); never a staggered arrangement.
+/// where it is continuous (AWS A2.4:2012 Figure 10(B)).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Intermittent {
@@ -457,13 +467,31 @@ impl Weld {
 
     /// A seam's symbol drawn as the stake weld it is (laid through a flange into a web), sized by
     /// `d`, its width at the faying surface (ISO 2553:2019 5.13, Table 6 No. 5.3), or with no
-    /// size while it has none. Other kinds are kept.
+    /// size while it has none, written for a design whose length unit is `mm_per_unit` mm. Other
+    /// kinds are kept.
     #[must_use]
-    pub fn as_stake(mut self, d: Option<f64>) -> Self {
+    pub fn as_stake(mut self, d: Option<f64>, mm_per_unit: f64) -> Self {
         for side in [&mut self.arrow_side, &mut self.other_side].into_iter().flatten() {
             if matches!(side.kind, Kind::Seam | Kind::ResistanceSeam | Kind::Stake) {
                 side.kind = Kind::Stake;
-                side.size = d.map(Size::Nominal);
+                side.size = d.map(|d| Size::Nominal(measured(d, mm_per_unit)));
+            }
+        }
+        self
+    }
+
+    /// A plug's symbol with its hole, `(width, slot, a slot's length)` in mm as read where the parts meet
+    /// ([`crate::weld_build::plug_hole`]): "d" and a round hole's diameter, "c" and a slot's width (ISO
+    /// 2553:2019 5.6, 5.7), and the slot's length to the right of the sign (JIS Z 3021:2016 5.7; AWS A2.4:2012 10.3)
+    /// where it is not one of a row, which has its lengths; written for a design whose length unit is `mm_per_unit`
+    /// mm. Its depth of filling stays, as do other kinds; with none it is as it was.
+    #[must_use]
+    pub fn with_hole(mut self, hole: Option<(f64, bool, Option<f64>)>, mm_per_unit: f64) -> Self {
+        let Some((wide, slot, long)) = hole else { return self };
+        for side in [&mut self.arrow_side, &mut self.other_side].into_iter().flatten().filter(|side| side.kind == Kind::Plug) {
+            side.size = Some(Size::Hole { wide_mm: measured(wide, mm_per_unit), slot, depth_mm: side.size.and_then(Size::filling) });
+            if side.intermittent.is_none() {
+                side.length_mm = side.length_mm.or(long.map(|long| measured(long, mm_per_unit)));
             }
         }
         self
@@ -517,6 +545,11 @@ impl Weld {
         Ok(())
     }
 
+    /// Whether the lengths on one side lie opposite the spaces on the other.
+    pub(crate) fn is_staggered(&self) -> bool {
+        let row = |side: &Option<WeldSide>| side.as_ref().and_then(|s| s.intermittent).is_some_and(|row| row.staggered);
+        row(&self.arrow_side) && row(&self.other_side)
+    }
     /// A lossless, human-readable semantic summary, not a standards callout or a parser format.
     /// Values are in mm and retain their full stored precision; tail text is quoted.
     pub fn text(&self) -> Result<String> {
@@ -524,7 +557,13 @@ impl Weld {
         // (lengths opposite each other on both sides are a chain)
         let sides = self.arrow_side.as_ref().zip(self.other_side.as_ref());
         let chain = sides.is_some_and(|(a, b)| a.intermittent == b.intermittent && a.length_mm == b.length_mm);
-        let arrangement = if chain { "chain" } else { "intermittent" };
+        let arrangement = if self.is_staggered() {
+            "staggered"
+        } else if chain {
+            "chain"
+        } else {
+            "intermittent"
+        };
         let mut parts = Vec::new();
         for (name, side) in [("arrow", &self.arrow_side), ("other", &self.other_side)] {
             if let Some(s) = side {
@@ -590,7 +629,7 @@ pub enum IdentificationLine {
 
 /// How far ISO system A's dashed identification line runs from the continuous line, in
 /// lettering heights: close beside it.
-const IDENTIFICATION_GAP: f64 = 0.6;
+pub(crate) const IDENTIFICATION_GAP: f64 = 0.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -601,6 +640,15 @@ pub enum Convention {
     Iso2553_2019B,
     #[serde(rename = "aws_a2_4_2020")]
     AwsA2_4_2020,
+    #[serde(rename = "jis_z_3021_2016")]
+    JisZ3021_2016,
+    /// With what its symbol says of the weld that the note does not hold ([`Convention::of_weld`]): what
+    /// becomes of a backing strip, and that it runs round three sides of a part.
+    #[serde(rename = "gb_t_324_2008")]
+    GbT324_2008 { backing: Option<Strip>, three_sides: bool },
+    /// With whether the weld runs round three sides of a part, as [`Self::GbT324_2008`].
+    #[serde(rename = "gost_2_312_72")]
+    Gost2_312_72 { three_sides: bool },
 }
 
 /// Lettering height and line width on paper, never multiplied by a model/view scale.
@@ -626,6 +674,11 @@ pub enum TextRole {
     Gap(Side),
     /// A groove's included angle, outside its sign.
     Angle(Side),
+    /// A finishing method's letter, past the contour sign: there only where the standard has such letters,
+    /// and empty until [`Drawing::finish`].
+    Finishing(Side),
+    /// The letters of a backing strip, inside its sign.
+    Backing(Side),
     Tail,
 }
 
@@ -696,13 +749,88 @@ impl Weld {
         let Style { height_mm: h, width_mm: d } = style;
         require(h.is_finite() && (1.0..=20.0).contains(&h), "paper height must be 1 to 20 mm")?;
         require(d.is_finite() && d >= 0.01 && d <= h / 4.0, "line width must be 0.01 mm to one quarter of height")?;
-        let aws = convention == Convention::AwsA2_4_2020;
-        // AWS SI reference geometry is scaled together; lettering remains caller-measured.
-        let g = if aws { h * (10.0 / 7.0) } else { h };
+        let standard = convention.standard();
+        let g = h * standard.sign_scale;
+        let round_radius = if self.all_round { standard.circle * g } else { 0.0 };
+        let own = &standard.rules.drawn;
+        let lines_from = if own.lines_to_centre { 0.0 } else { round_radius };
+        let mut drawing = match standard.layout {
+            Layout::Text { .. } => return self.on_the_shelf(convention, style, &format_number, &mut measure),
+            Layout::Signs => self.signs_on_line(convention, style, lines_from, root, &format_number, &mut measure)?,
+        };
+        let end = drawing.reference_length_mm;
+        if self.all_round {
+            stroke(
+                &mut drawing.items,
+                vec![Seg2::Arc { center: Vec2::ZERO, radius: round_radius, start: 0.0, sweep: std::f64::consts::TAU }],
+                true,
+                d,
+            );
+        }
+        if self.field {
+            // (clear of the three-sided sign, where that stands over the line)
+            let lift = if self.three_sided(convention) == Some(Side::Arrow) { 0.5 * g } else { 0.0 };
+            (own.flag)(&mut drawing.items, round_radius, lift, g, d);
+        }
+        if let Some(tail) = &self.tail {
+            stroke(&mut drawing.items, vec![line(end + g, -g, end, 0.0), line(end, 0.0, end + g, g)], false, d);
+            let between = standard.tail_between;
+            let texts: Vec<String> = match items.split_last() {
+                Some((last, above)) => above.iter().map(|item| format!("{item}{between}")).chain([last.clone()]).collect(),
+                None => vec![tail.clone()],
+            };
+            let step = TAIL_STEP * h;
+            let mut up = step * (texts.len() - 1) as f64 / 2.0;
+            for text in texts {
+                let width = measure(&text, h);
+                require(width.is_finite() && width > 0.0 && width <= 1000.0, "tail metric must be finite, positive and at most 1000 mm")?;
+                let baseline = Vec2::new(end + 1.5 * g, up - h / 2.0);
+                drawing.text.push(Text { role: TextRole::Tail, text, baseline, height_mm: h, width_mm: width });
+                up -= step;
+            }
+        }
+        Ok(drawing)
+    }
+
+    /// The side of the line the sign of a weld on three sides of a part stands on, where `convention` has it: not
+    /// on a weld that goes all round.
+    fn three_sided(&self, convention: Convention) -> Option<Side> {
+        let there = convention.on_three_sides() && !self.all_round;
+        there.then(|| if self.arrow_side.is_some() || self.other_side.is_none() { Side::Arrow } else { Side::Other })
+    }
+
+    /// How wide the arrow side's sign is.
+    fn arrow_sign_width(&self, convention: Convention, g: f64) -> Result<f64> {
+        let standard = convention.standard();
+        self.arrow_side.as_ref().map_or(Ok(0.0), |side| Ok((standard.sign_size)((standard.sign)(side.kind)?, g)?.0))
+    }
+
+    /// [`Layout::Signs`]: the reference line, from the all-around circle's edge or middle (`round_radius`) on, the
+    /// dashed one beside it where there is one, and each side's sign with its lettering.
+    fn signs_on_line(
+        &self,
+        convention: Convention,
+        style: Style,
+        round_radius: f64,
+        root: Option<RootSign>,
+        format_number: impl Fn(f64) -> Result<(String, f64)>,
+        mut measure: impl FnMut(&str, f64) -> f64,
+    ) -> Result<Drawing> {
+        let grooves = [&self.arrow_side, &self.other_side].into_iter().flatten().filter(|side| side.kind.is_butt()).count();
+        let one_sided = self.arrow_side.is_none() || self.other_side.is_none();
+        let mut root = root.filter(|sign| grooves > 0 && (*sign == RootSign::Spacer || one_sided));
+        // (GB/T 324 T3, p. 4, has no sign for a spacer or an insert: the tail names it)
+        root = root.filter(|_| !matches!(convention, Convention::GbT324_2008 { .. }));
+        let spacer = root == Some(RootSign::Spacer);
+        let Style { height_mm: h, width_mm: d } = style;
+        let standard = convention.standard();
+        let g = h * standard.sign_scale;
         let symmetric = self.arrow_side.is_some() && self.arrow_side == self.other_side;
         // a weld between the sheets sits on the middle of the line: it names no side
         let sided = [&self.arrow_side, &self.other_side].into_iter().flatten().any(|s| !s.kind.is_centred());
-        let dual = matches!(convention, Convention::Iso2553_2019A { .. }) && !symmetric && sided;
+        // how far the dashed line runs from the other one, where it is drawn
+        let dashed = standard.dashed.filter(|_| !symmetric && sided).unwrap_or(0.0) * h;
+        let dual = dashed > 0.0;
         let mut labels = Vec::new();
         for (side, spec) in [(Side::Arrow, &self.arrow_side), (Side::Other, &self.other_side)] {
             if let Some(s) = spec {
@@ -718,37 +846,56 @@ impl Weld {
                 }
             }
         }
-        let left = labels.iter().filter(|t| matches!(t.role, TextRole::Size(_))).map(|t| t.width_mm).fold(0.0, f64::max);
+        // staggered lengths: in ISO a "Z" across the line between n × l and (e) (2553:2019 5.3.2.3,
+        // Table 3 No. 13, Table 6 No. 2.6); in AWS no sign of its own but the two sides' signs offset
+        // (A2.4:2012 8.4.4, 13.7.4, Figure 33 (C))
+        let staggered = self.is_staggered();
+        let mut spaces: Vec<Text> = Vec::new();
+        let (with_zed, offset) = match standard.staggered {
+            Staggered::Zed => (staggered, 0.0),
+            Staggered::Offset(by) => (false, if staggered { by * g } else { 0.0 }),
+            Staggered::PartOfSign(by) => (false, if staggered { by * self.arrow_sign_width(convention, g)? } else { 0.0 }),
+        };
+        if with_zed {
+            for label in labels.iter_mut().filter(|t| matches!(t.role, TextRole::Length(_))) {
+                let Some(at) = label.text.rfind('(') else { continue };
+                let space = label.text.split_off(at);
+                label.text.truncate(label.text.trim_end().len());
+                let mut wide = |text: &str| {
+                    let width = measure(text, h);
+                    require(width.is_finite() && width > 0.0 && width <= 1000.0, "text metric must be finite, positive and at most 1000 mm")?;
+                    Ok::<f64, Invalid>(width)
+                };
+                label.width_mm = wide(&label.text)?;
+                spaces.push(Text { role: label.role, width_mm: wide(&space)?, text: space, baseline: Vec2::ZERO, height_mm: h });
+            }
+        }
+        let left = labels.iter().filter(|t| matches!(t.role, TextRole::Size(_) | TextRole::Fillet(_))).map(|t| t.width_mm).fold(0.0, f64::max);
         let right = labels.iter().filter(|t| matches!(t.role, TextRole::Length(_))).map(|t| t.width_mm).fold(0.0, f64::max);
         let mut symbol_width = g;
         for s in [&self.arrow_side, &self.other_side].into_iter().flatten() {
-            symbol_width = symbol_width.max(elementary_size(s.kind.drawn(aws), aws, g)?.0);
+            symbol_width = symbol_width.max((standard.sign_size)((standard.sign)(s.kind)?, g)?.0);
         }
         let x = 3.0 * h + left;
-        let end = x + symbol_width + right + 3.0 * h;
+        let along = |side: Side| if side == Side::Other { x + offset } else { x };
+        // the middle of the "Z", past the longer n × l
+        let zed = x + symbol_width + h + right + ZED_ROOM * h;
+        let right = if spaces.is_empty() { right } else { right + 2.0 * ZED_ROOM * h + spaces.iter().map(|t| t.width_mm).fold(0.0, f64::max) };
+        let end = x + offset + symbol_width + right + 3.0 * h;
         let mut drawing = Drawing { convention, items: Vec::new(), text: Vec::new(), reference_length_mm: end };
-        let round_radius = if !self.all_round {
-            0.0
-        } else if aws {
-            0.45 * g
-        } else {
-            0.3 * g
-        };
-        stroke(&mut drawing.items, vec![line(round_radius, 0.0, end, 0.0)], false, d);
-        let dashed_y = match convention {
-            Convention::Iso2553_2019A { identification: IdentificationLine::Below } => -IDENTIFICATION_GAP * h,
-            _ => IDENTIFICATION_GAP * h,
-        };
+        let own = &standard.rules.drawn;
+        let thin = own.line_width * d;
+        stroke(&mut drawing.items, vec![line(round_radius, 0.0, end, 0.0)], false, thin);
+        let dashed_y = if convention.identification() == Some(IdentificationLine::Above) { dashed } else { -dashed };
         if dual {
             // Match the shared dashed-line proportions, in line widths (provisional).
-            let dash = 12.0 * d;
-            let gap = 3.0 * d;
+            let [dash, gap] = own.dashes.map(|widths| widths * d);
             // Equal end dashes: centre the carrier within a dash-symmetric pattern span.
             let phase = (dash - (end - round_radius)).rem_euclid(dash + gap) / 2.0;
             drawing.items.push(Item::Stroke {
                 path: vec![line(round_radius, dashed_y, end, dashed_y)],
                 closed: false,
-                width_mm: d,
+                width_mm: thin,
                 pattern: Some(Dashes { lengths_mm: vec![dash, gap], phase_mm: phase }),
             });
         }
@@ -756,10 +903,10 @@ impl Weld {
             if dual {
                 let sign = dashed_y.signum();
                 if side == Side::Arrow { (0.0, -sign) } else { (dashed_y, sign) }
-            } else if side == Side::Arrow {
-                (0.0, -1.0)
-            } else {
+            } else if (side == Side::Arrow) == standard.arrow_side_above {
                 (0.0, 1.0)
+            } else {
+                (0.0, -1.0)
             }
         };
         for label in &mut labels {
@@ -768,18 +915,103 @@ impl Weld {
                 TextRole::Length(s) => (s, false),
                 // (placed with their sign below)
                 TextRole::Gap(_) | TextRole::Angle(_) | TextRole::Tail => continue,
+                TextRole::Finishing(_) | TextRole::Backing(_) => continue,
             };
             let (y, sign) = position(side);
             label.baseline =
                 Vec2::new(if left_label { x - h - label.width_mm } else { x + symbol_width + h }, y + if sign > 0.0 { 0.25 * h } else { -1.25 * h });
         }
+        for space in &mut spaces {
+            let y = labels.iter().find(|t| t.role == space.role).map_or(0.0, |t| t.baseline.y);
+            space.baseline = Vec2::new(zed + ZED_ROOM * h, y);
+        }
+        if !spaces.is_empty() {
+            let [high, lean, bar] = own.zed.map(|part| part * g);
+            // (past the lettering by the dashed line too, where there is one)
+            let high = high + dashed;
+            let (top, foot) = (zed + lean, zed - lean);
+            let path = vec![line(top - bar, high, top, high), line(top, high, foot, -high), line(foot, -high, foot + bar, -high)];
+            stroke(&mut drawing.items, path, false, d);
+        }
         drawing.text = labels;
+        drawing.text.extend(spaces);
+        if let (Some(side), Some(part)) = (self.three_sided(convention), own.three_sides) {
+            let (y, sign) = position(side);
+            let [from, wide, high] = part.map(|part| part * g);
+            let (end, far) = (from + wide, y + sign * high);
+            stroke(&mut drawing.items, vec![line(end, y, from, y), line(from, y, from, far), line(from, far, end, far)], false, d);
+        }
+        // (a sign with an upright side stands by that side)
+        let upright = |s: &WeldSide| {
+            use Kind::{BevelBroadRootButt, Fillet, FlareBevelButt, SingleBevelButt, SingleJButt};
+            matches!(s.kind, Fillet | SingleBevelButt | BevelBroadRootButt | SingleJButt | FlareBevelButt)
+        };
+        let widest = match (&self.arrow_side, &self.other_side) {
+            (Some(a), Some(b)) if own.middles_in_line && !upright(a) && !upright(b) => {
+                let wide = |s: &WeldSide| Ok::<f64, Invalid>((standard.sign_size)((standard.sign)(s.kind)?, g)?.0);
+                Some(wide(a)?.max(wide(b)?))
+            }
+            _ => None,
+        };
         for (side, spec) in [(Side::Arrow, &self.arrow_side), (Side::Other, &self.other_side)] {
             if let Some(s) = spec {
                 let (y, sign) = position(side);
-                let (w, height) = elementary_size(s.kind.drawn(aws), aws, g)?;
+                let x = along(side);
+                let kind = (standard.sign)(s.kind)?;
+                let (w, height) = (standard.sign_size)(kind, g)?;
                 let y = if s.kind.is_centred() { y - sign * height / 2.0 } else { y };
-                elementary(&mut drawing.items, s.kind.drawn(aws), x, y, w, sign * height, d);
+                // (on the continuous line, the one the box lies on: it stands on the box)
+                let y = if spacer && !(dual && side == Side::Other) { y + sign * SPACER_BOX[1] / 2.0 * g } else { y };
+                if let Some(mark) = root.take_if(|_| s.kind.is_butt()) {
+                    let middle = x + w / 2.0;
+                    let [half, foot, top] = match mark {
+                        RootSign::Spacer => {
+                            let [half, up] = SPACER_BOX.map(|part| part / 2.0 * g);
+                            // the reference line stops at the box, which is empty
+                            let mut rest = None;
+                            if let Some(Item::Stroke { path, width_mm, .. }) = drawing.items.first_mut() {
+                                *path = vec![line(round_radius, 0.0, middle - half, 0.0)];
+                                rest = Some(*width_mm);
+                            }
+                            if let Some(width) = rest {
+                                stroke(&mut drawing.items, vec![line(middle + half, 0.0, end, 0.0)], false, width);
+                            }
+                            [half, -up, up]
+                        }
+                        RootSign::Insert => {
+                            let (foot, away) = position(if side == Side::Arrow { Side::Other } else { Side::Arrow });
+                            [INSERT_SQUARE / 2.0 * g, foot, foot + away * INSERT_SQUARE * g]
+                        }
+                    };
+                    let (left, right) = (middle - half, middle + half);
+                    let outline = vec![line(left, foot, left, top), line(left, top, right, top), line(right, top, right, foot), line(right, foot, left, foot)];
+                    stroke(&mut drawing.items, outline, true, d);
+                }
+                let signs = if kind != Kind::Edge || standard.edge_closed { own.signs } else { open_edge };
+                let x = widest.map_or(x, |widest| x + (widest - w) / 2.0);
+                signs(&mut drawing.items, kind, x, y, w, sign * height, d);
+                // the fillet over it, clear of the groove's sign; an upright of that runs on through the
+                // space into the fillet's (ISO 2553:2019 Table 2 No. 4, AWS A2.4:2012 Figure 7)
+                let (mut foot, mut out) = (y, height);
+                // (the face with the contour sign: its sign, and where that stands)
+                let mut faced = (kind, [x, y, w, sign * height]);
+                if s.fillet.is_some() {
+                    let (off, over, (wide, high)) = fillet_over(standard, s.kind, g)?;
+                    (foot, out) = (y + sign * off, off + high);
+                    if has_upright(kind) {
+                        stroke(&mut drawing.items, vec![line(x, y + sign * height, x, foot)], false, d);
+                    }
+                    (own.signs)(&mut drawing.items, over, x, foot, wide, sign * high, d);
+                    faced = (over, [x, foot, wide, sign * high]);
+                }
+                if own.lettered_backing && kind == Kind::BackingStrip {
+                    let letters = convention.backing().ok_or(Invalid("a backing strip has no sign without M or MR in this standard"))?.letters();
+                    let high = BACKING_HIGH * h;
+                    let width = measure(letters, high);
+                    require(width.is_finite() && width > 0.0 && width <= 1000.0, "text metric must be finite, positive and at most 1000 mm")?;
+                    let baseline = Vec2::new(x + (w - width) / 2.0, y + sign * height / 2.0 - 0.35 * high);
+                    drawing.text.push(Text { role: TextRole::Backing(side), text: letters.to_owned(), baseline, height_mm: high, width_mm: width });
+                }
                 if let Some(contour) = s.contour {
                     // The fillet's sloping face runs along (1, -sign) and faces (1, sign); the
                     // kernel takes each as its own direction.
@@ -788,8 +1020,17 @@ impl Weld {
                     } else {
                         (Vec2::new(x + w / 2.0, y + sign * height), Vec2::new(1.0, 0.0), Vec2::new(0.0, sign))
                     };
+                    // (clear of the angle, where the standard has the mark past it)
+                    let past_angle = standard.rules.contour_past_angle && s.angle_deg.is_some();
+                    let face = if past_angle { face + outward * (ANGLE_HIGH * h) } else { face };
+                    if !standard.rules.finishing.is_empty() {
+                        let room = if contour == Contour::ToesBlended && standard.toes_sign { TOES_ROOM } else { CONTOUR_ROOM };
+                        drawing.text.push(finishing_place(side, face, outward, room * g, h));
+                    }
                     let out_of_range = |_| Invalid("contour mark geometry is out of range");
-                    if contour == Contour::ToesBlended && !aws {
+                    if let Some(marks) = &own.contours {
+                        (marks.draw)(&mut drawing.items, contour, faced.0, faced.1, g, d);
+                    } else if contour == Contour::ToesBlended && standard.toes_sign {
                         // the cups as one stroke, the stem as another (a stroke is one polyline)
                         let [left, right, stem] = crate::symbol_mark::toes_blended_mark(face, tangent, outward, g).map_err(out_of_range)?;
                         stroke(&mut drawing.items, vec![left, right], false, d);
@@ -803,20 +1044,39 @@ impl Weld {
                 // included angle outside it, past the contour mark, on every side (6.3)
                 let gap = s.gap_mm.filter(|_| side == Side::Arrow || self.arrow_side.as_ref().is_none_or(|a| a.gap_mm.is_none()));
                 let room = match s.contour {
-                    Some(Contour::ToesBlended) if !aws => TOES_ROOM,
+                    Some(Contour::ToesBlended) if standard.toes_sign => TOES_ROOM,
                     Some(_) => CONTOUR_ROOM,
                     None => 0.0,
                 };
                 let beyond = height + g * room;
                 // a plug's depth of filling stands inside its sign (ISO 2553:2019 5.6, 5.7)
                 let (inside, role, high_at) = if s.kind == Kind::Plug {
-                    (s.size.map(Size::value), TextRole::Size(side), 0.5 * height)
+                    (s.size.and_then(Size::filling).filter(|_| !standard.rules.no_filling), TextRole::Size(side), 0.5 * height)
                 } else {
-                    (gap, TextRole::Gap(side), GAP_AT * height)
+                    (gap.filter(|_| !own.gap_outside), TextRole::Gap(side), GAP_AT * height)
                 };
+                if own.gap_outside {
+                    // the angle, then the gap with its letter, side by side over the sign's middle
+                    let mut beside = Vec::new();
+                    for (role, value, letter, unit) in [(TextRole::Angle(side), s.angle_deg, "", "°"), (TextRole::Gap(side), gap, "b", "")] {
+                        let Some(value) = value else { continue };
+                        let text = format!("{letter}{}{unit}", format_number(value)?.0);
+                        let width = measure(&text, h);
+                        require(width.is_finite() && width > 0.0 && width <= 1000.0, "text metric must be finite, positive and at most 1000 mm")?;
+                        beside.push(Text { role, text, baseline: Vec2::ZERO, height_mm: h, width_mm: width });
+                    }
+                    let between = 0.5 * h;
+                    let wide = beside.iter().map(|t| t.width_mm + between).sum::<f64>() - between;
+                    let mut from = x + (w - wide) / 2.0;
+                    for mut text in beside {
+                        text.baseline = Vec2::new(from, y + sign * (beyond + 0.7 * h) - 0.35 * h);
+                        from += text.width_mm + between;
+                        drawing.text.push(text);
+                    }
+                }
                 for (value, role, high, x_at, y_at, unit) in [
                     (inside, role, GAP_HIGH * h, x + w * opening(s.kind), high_at, ""),
-                    (s.angle_deg, TextRole::Angle(side), ANGLE_HIGH * h, x + w / 2.0, beyond + (0.5 * ANGLE_HIGH + 0.2) * h, "°"),
+                    (s.angle_deg.filter(|_| !own.gap_outside), TextRole::Angle(side), ANGLE_HIGH * h, x + w / 2.0, beyond + (0.5 * ANGLE_HIGH + 0.2) * h, "°"),
                 ] {
                     let Some(value) = value else { continue };
                     let text = format!("{}{unit}", format_number(value)?.0);
@@ -836,37 +1096,9 @@ impl Weld {
                 }
             }
         }
-        if self.all_round {
-            stroke(
-                &mut drawing.items,
-                vec![Seg2::Arc { center: Vec2::ZERO, radius: round_radius, start: 0.0, sweep: std::f64::consts::TAU }],
-                true,
-                d,
-            );
-        }
-        if self.field {
-            stroke(&mut drawing.items, vec![line(0.0, round_radius, 0.0, 1.2 * g)], false, d);
-            drawing.items.push(Item::Fill {
-                region: Region2 {
-                    outer: Loop2 { segs: vec![line(0.0, 1.2 * g, 0.0, 0.6 * g), line(0.0, 0.6 * g, g, 0.9 * g), line(g, 0.9 * g, 0.0, 1.2 * g)] },
-                    holes: Vec::new(),
-                },
-            });
-        }
-        if let Some(tail) = &self.tail {
-            let width = measure(tail, h);
-            require(width.is_finite() && width > 0.0 && width <= 1000.0, "tail metric must be finite, positive and at most 1000 mm")?;
-            stroke(&mut drawing.items, vec![line(end + g, -g, end, 0.0), line(end, 0.0, end + g, g)], false, d);
-            drawing.text.push(Text {
-                role: TextRole::Tail,
-                text: tail.clone(),
-                baseline: Vec2::new(end + 1.5 * g, -h / 2.0),
-                height_mm: h,
-                width_mm: width,
-            });
-        }
         Ok(drawing)
     }
+
 }
 
 fn callout(side: &WeldSide, convention: Convention, format_number: &impl Fn(f64) -> Result<(String, f64)>) -> Result<(String, String)> {
@@ -882,63 +1114,85 @@ fn callout(side: &WeldSide, convention: Convention, format_number: &impl Fn(f64)
         )?;
         Ok::<_, Invalid>((text, rounded))
     };
-    let aws = convention == Convention::AwsA2_4_2020;
+    const NO_FORM: Invalid = Invalid("this size meaning has no form in this standard; no automatic conversion");
+    let standard = convention.standard();
+    let (sizes, lengths) = (&standard.sizes, &standard.lengths);
     let size = match side.size {
         None => String::new(),
-        Some(Size::Leg(v)) => {
-            if aws {
-                number(v)?.0
-            } else {
-                format!("z{}", number(v)?.0)
-            }
-        }
-        Some(Size::Throat(v)) if !aws => format!("a{}", number(v)?.0),
-        Some(Size::DeepPenetrationThroat { total_mm, nominal_mm }) if !aws => {
+        Some(Size::Leg(v)) => format!("{}{}", sizes.leg, number(v)?.0),
+        Some(Size::Throat(v)) => format!("{}{}", sizes.throat.ok_or(NO_FORM)?, number(v)?.0),
+        Some(Size::DeepPenetrationThroat { total_mm, nominal_mm }) => {
+            let [before, between] = sizes.deep.ok_or(NO_FORM)?;
             let (total, rounded_total) = number(total_mm)?;
             let (nominal, rounded_nominal) = number(nominal_mm)?;
             require(rounded_total > rounded_nominal, "formatted total throat must exceed the formatted nominal throat")?;
-            format!("s{total} a{nominal}")
+            format!("{before}{total}{between}{nominal}")
         }
-        Some(Size::ButtPenetration(v)) if !aws => number(v)?.0,
-        // AWS A2.4 writes a groove weld's size in parentheses
-        Some(Size::ButtPenetration(v)) => format!("({})", number(v)?.0),
+        Some(Size::ButtPenetration(v)) => {
+            let [open, close] = sizes.depth;
+            format!("{open}{}{close}", number(v)?.0)
+        }
         Some(Size::Nominal(v)) => number(v)?.0,
-        Some(Size::UnequalLegs { first_mm, second_mm }) => {
-            let (first, second) = (number(first_mm)?.0, number(second_mm)?.0);
-            let times = char::from(0xd7_u8);
-            if aws { format!("({first}{times}{second})") } else { format!("z{first}{times}{second}") }
+        Some(Size::UnequalLegs { first_mm, second_mm }) if standard.rules.equal_legs_only => {
+            require((first_mm - second_mm).abs() < MIN_DIMENSION_MM, "a fillet with two different legs has no form in this standard")?;
+            format!("{}{}", sizes.leg, number(first_mm)?.0)
         }
-        Some(_) => return Err(Invalid("this size meaning has no supported AWS callout; no automatic conversion")),
+        Some(Size::Hole { wide_mm, slot, .. }) => {
+            let [round, wide] = sizes.hole;
+            format!("{}{}", if slot { wide } else { round }, number(wide_mm)?.0)
+        }
+        Some(Size::UnequalLegs { first_mm, second_mm }) => {
+            let turned = standard.rules.smaller_leg_first && second_mm < first_mm;
+            let (first_mm, second_mm) = if turned { (second_mm, first_mm) } else { (first_mm, second_mm) };
+            let (first, second) = (number(first_mm)?.0, number(second_mm)?.0);
+            // (two written alike are one leg)
+            if first == second {
+                format!("{}{first}", sizes.leg)
+            } else {
+                let [before, between] = sizes.unequal_legs;
+                format!("{before}{first}{between}{second}")
+            }
+        }
     };
     let length = match (side.length_mm, side.intermittent) {
-        // spots in series: n (e), e centre to centre (ISO 2553:2019 5.8, Table 6 No. 5.1)
-        (None, Some(Intermittent { count: Some(n), pitch_mm })) if side.kind.is_spot() => {
-            if aws {
-                return Err(Invalid("spots in series have no supported AWS callout; use one symbol per spot"));
-            }
-            format!("{n} ({})", number(pitch_mm)?.0)
+        // spots, studs and round plugs in a row
+        (None, Some(Intermittent { count: Some(n), pitch_mm, .. })) if side.kind.in_rows() => {
+            let write = lengths.spots.ok_or(Invalid("spots, studs and plugs in series have no form in this standard; use one symbol for each"))?;
+            write(&n.to_string(), &number(pitch_mm)?.0)
         }
         (None, _) => String::new(),
         (Some(l), None) => number(l)?.0,
-        (Some(l), Some(i)) if aws && i.count.is_none() => {
+        (Some(l), Some(Intermittent { count, pitch_mm, .. })) => {
+            // (how many there are is no part of it where it stands outside the sign)
+            let count = count.filter(|_| !side.kind.counted_outside(convention));
+            require(count.is_none() || lengths.count, "counted lengths have no form in this standard; use the semantic text")?;
+            require(count.is_some() || !standard.rules.needs_count, "lengths have no form without their count in this standard")?;
             let (length, rounded_length) = number(l)?;
-            let (pitch, rounded_pitch) = number(i.pitch_mm)?;
-            require(rounded_pitch > rounded_length, "formatted pitch must exceed the formatted element length")?;
-            format!("{length}-{pitch}")
+            let (space, rounded_space) = number(if lengths.centres { pitch_mm } else { pitch_mm - l })?;
+            require(!lengths.centres || rounded_space > rounded_length, "formatted pitch must exceed the formatted element length")?;
+            (lengths.write)(count.map(|n| n.to_string()).as_deref(), &length, &space)
         }
-        (Some(_), Some(_)) if aws => return Err(Invalid("counted AWS intermittent fillet callouts are not supported; use the semantic text")),
-        (Some(l), Some(Intermittent { count: Some(n), pitch_mm })) => format!("{n}×{} ({})", number(l)?.0, number(pitch_mm - l)?.0),
-        (Some(l), Some(Intermittent { count: None, pitch_mm })) => format!("{} ({})", number(l)?.0, number(pitch_mm - l)?.0),
     };
     Ok((size, length))
 }
 
-fn line(x1: f64, y1: f64, x2: f64, y2: f64) -> Seg2 {
+pub(crate) fn line(x1: f64, y1: f64, x2: f64, y2: f64) -> Seg2 {
     Seg2::Line { a: Vec2::new(x1, y1), b: Vec2::new(x2, y2) }
 }
 
-fn stroke(items: &mut Vec<Item>, path: Vec<Seg2>, closed: bool, width_mm: f64) {
+pub(crate) fn stroke(items: &mut Vec<Item>, path: Vec<Seg2>, closed: bool, width_mm: f64) {
     items.push(Item::Stroke { path, closed, width_mm, pattern: None });
+}
+
+/// The field weld's flag of ISO 2553 and AWS A2.4: a pennant, its pole from `from` over the elbow.
+pub(crate) fn pennant(items: &mut Vec<Item>, from: f64, _lift: f64, g: f64, d: f64) {
+    stroke(items, vec![line(0.0, from, 0.0, 1.2 * g)], false, d);
+    items.push(Item::Fill {
+        region: Region2 {
+            outer: Loop2 { segs: vec![line(0.0, 1.2 * g, 0.0, 0.6 * g), line(0.0, 0.6 * g, g, 0.9 * g), line(g, 0.9 * g, 0.0, 1.2 * g)] },
+            holes: Vec::new(),
+        },
+    });
 }
 
 fn mark_contour(contour: Contour) -> crate::symbol_mark::WeldContour {
@@ -947,15 +1201,31 @@ fn mark_contour(contour: Contour) -> crate::symbol_mark::WeldContour {
         Contour::Flush => WeldContour::Flush,
         Contour::Convex => WeldContour::Convex,
         Contour::Concave => WeldContour::Concave,
-        // (AWS: no toes sign, the convex face's mark)
+        // (where the standard has no toes sign: the convex face's mark)
         Contour::ToesBlended => WeldContour::Convex,
     }
 }
+
+/// ISO's "Z" of staggered lengths: how far it reaches either side of the line, how far its slope
+/// leans to either side of its middle and how long its two bars are, as parts of a fillet's sign, as
+/// ISO 2553:2019 Table 6 No. 2.6 draws it (measured there; the standard gives no numbers).
+pub(crate) const ZED_HIGH: f64 = 1.7;
+pub(crate) const ZED_LEAN: f64 = 0.45;
+pub(crate) const ZED_BAR: f64 = 1.05;
+/// The room between its middle and the lettering on either side, in lettering heights: as drawn there.
+const ZED_ROOM: f64 = 0.6;
+
+/// From one line of the tail to the next, in lettering heights: as ISO 2553:2019 Figure 6 a) draws
+/// them, 1.8 times its capitals, which are some 0.7 of the height.
+const TAIL_STEP: f64 = 1.25;
 
 /// The lettering of a groove's root gap and of its angle, as parts of the symbol's own: smaller,
 /// so the gap stands inside the sign.
 const GAP_HIGH: f64 = 0.6;
 const ANGLE_HIGH: f64 = 0.7;
+/// The letters inside a backing strip's sign, as a part of the lettering: as GB/T 12212-2012 T3 No. 5 and 6 draw
+/// them.
+const BACKING_HIGH: f64 = 0.6;
 /// How far out from the line the gap stands, as a part of the sign's height: where a V is open.
 const GAP_AT: f64 = 0.8;
 /// What a contour mark takes outside the sign, as a part of the symbol's height: half off the
@@ -974,34 +1244,18 @@ fn opening(kind: Kind) -> f64 {
     }
 }
 
-fn elementary_size(kind: Kind, aws: bool, g: f64) -> Result<(f64, f64)> {
-    let v_height = || crate::symbol_mark::v_groove_height(g).map_err(|_| Invalid("V groove height is out of range"));
-    Ok(match (kind, aws) {
-        (Kind::Fillet, _) => (g, g),
-        (Kind::SquareButt, true) => (0.6 * g, 1.2 * g),
-        (Kind::SquareButt, false) => (0.5 * g, g),
-        (Kind::SingleVButt, true) => (2.0 * g, g),
-        (Kind::SingleVButt, false) => (g, v_height()?),
-        (Kind::SingleBevelButt, true) => (g, g),
-        (Kind::SingleBevelButt, false) => (0.75 * g, v_height()?),
-        (Kind::VBroadRootButt, _) => (g, 1.3 * v_height()?),
-        (Kind::BevelBroadRootButt, _) => (0.75 * g, 1.3 * v_height()?),
-        (Kind::SingleUButt, _) => (g, 1.1 * g),
-        (Kind::SingleJButt, _) => (0.5 * g, 1.1 * g),
-        // two quarter rounds 0.75 g with 0.5 g between their feet, as ISO 2553:2019 Table 1
-        // No. 8 and 9 and AWS A2.4:2012 Figure 1 draw them
-        (Kind::FlareVButt, _) => (2.0 * g, 0.75 * g),
-        (Kind::FlareBevelButt, _) => (1.25 * g, 0.75 * g),
-        (Kind::Edge, _) => (0.6 * g, g),
-        (Kind::Plug | Kind::BackingStrip, _) => (1.2 * g, 0.6 * g),
-        (Kind::Spot | Kind::ResistanceSpot | Kind::Seam | Kind::ResistanceSeam | Kind::Stud, _) => (g, g),
-        (Kind::Stake, _) => (0.5 * g, g),
-        (Kind::Surfacing, _) => (1.6 * g, 0.4 * g),
-        (Kind::BackingRun, _) => (g, 0.5 * g),
-    })
+/// [`elementary`] where the standard has an edge weld's sign open on top
+/// ([`crate::symbol_standard::Standard::edge_closed`]): its three lines alone.
+pub(crate) fn open_edge(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64, d: f64) {
+    if kind != Kind::Edge {
+        return elementary(items, kind, x, y, w, h, d);
+    }
+    for at in [x, x + w / 2.0, x + w] {
+        stroke(items, vec![line(at, y, at, y + h)], false, d);
+    }
 }
 
-fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64, d: f64) {
+pub(crate) fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64, d: f64) {
     match kind {
         // The base belongs to the symbol, including over a gap in ISO A's dashed line.
         Kind::Fillet => stroke(items, vec![line(x, y, x, y + h), line(x, y + h, x + w, y), line(x + w, y, x, y)], true, d),
@@ -1135,3 +1389,4 @@ fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64,
 #[cfg(test)]
 #[path = "symbol_drawing_tests.rs"]
 mod tests;
+

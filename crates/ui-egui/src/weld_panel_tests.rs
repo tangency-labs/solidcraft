@@ -665,6 +665,7 @@ fn weld_symbol_invalid_sizes_paint_basic_geometry_without_panicking() {
     }
 }
 
+
 #[test]
 fn weld_symbol_flipped_side_moves_the_weld_to_the_other_side_of_the_line() {
     let mut state = WeldPanelState::specimen(WeldType::Fillet, false);
@@ -1064,6 +1065,17 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
     assert_ne!(first_leg, signature(&leg));
 }
 
+/// A weld whose symbol standard this version does not know: no symbol is drawn, the panel says why and keeps the name.
+#[test]
+fn an_unknown_symbol_standard_is_named_in_the_panel() {
+    let mut state = WeldPanelState { symbol_standard: "gost_9_999_2031".into(), ..WeldPanelState::default() };
+    assert!(symbol::drawn(&state).is_err());
+    assert!(symbol::told(&state).is_some_and(|told| told.contains("gost_9_999_2031")));
+    assert_eq!(state.symbol_standard, "gost_9_999_2031");
+    state.symbol_standard = "iso2553_2019_a".into();
+    assert_eq!(symbol::told(&state), None);
+}
+
 #[test]
 fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
     use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine};
@@ -1071,14 +1083,14 @@ fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
     // ISO 2553:2019 4.7.1 A: the dashed line is drawn below for the arrow side and the other side alike.
     for side in [0, 1] {
         state.side = side;
-        assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Below }, "side {side}");
+        assert_eq!(symbol::convention(&state), Ok(Convention::Iso2553_2019A { identification: IdentificationLine::Below }), "side {side}");
     }
     for (name, convention) in [("iso2553_2019_b", Convention::Iso2553_2019B), ("aws_a2_4_2020", Convention::AwsA2_4_2020)] {
         state.symbol_standard = name.into();
         state.size_by_leg = true;
         for side in [0, 1] {
             state.side = side;
-            assert_eq!(symbol::convention(&state), convention, "{name} side {side}");
+            assert_eq!(symbol::convention(&state), Ok(convention), "{name} side {side}");
         }
         let (defined, _, shapes, _) = symbol_frame(&state, false);
         assert!(defined);
@@ -1102,7 +1114,9 @@ fn weld_symbol_iso_a_side_shows_by_the_line_the_symbol_sits_on() {
         state.side = side;
         let record = symbol::record(&state).expect("record");
         let drawing = record
-            .draw(symbol::convention(&state), Style::default(), |v| Ok((v.to_string(), v)), |text, height| text.chars().count() as f64 * height * 0.6)
+            .draw(symbol::convention(&state).unwrap(), Style::default(), |v| Ok((v.to_string(), v)), |text, height| {
+                text.chars().count() as f64 * height * 0.6
+            })
             .expect("drawing");
         let dashed: Vec<f64> = drawing
             .items

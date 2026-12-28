@@ -2878,6 +2878,17 @@ impl SolveApp {
                 }
                 _ => {}
             }
+            // (a stud or a nut now over another weld's: no panel is open that would say so)
+            // (each of several by itself: together, joined by "; ", they are no text of the languages)
+            let told = v.get("warning").and_then(Value::as_str).into_iter().flat_map(|all| all.split("; "));
+            let words = |one: &str| {
+                let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                dialogs_weld::by_command(one, language).unwrap_or_else(|| one.to_owned())
+            };
+            let over: Vec<String> = told.filter(|one| one.contains(" stands over stud ")).map(words).collect();
+            if !over.is_empty() {
+                self.set_localized_status(over.join(" "), false);
+            }
             if id == "view.render_inspector" {
                 if v.get("visible").and_then(Value::as_bool).unwrap_or(true) {
                     render_workspace::reveal_inspector(self);
@@ -5261,6 +5272,15 @@ impl SolveApp {
                 self.messages.push(&text, false, now_ms());
             }
             let text = notice(file.format, file.reads_up_to, &file.unknown_changes, Some(&drawing.name));
+            if status.is_some() {
+                self.messages.push(&text, false, now_ms());
+            } else {
+                status = Some(text);
+            }
+        }
+        // its welds in a symbol standard this version doesn't know: they have a bead but no symbol
+        for (name, count) in solidcraft_engine::doc::weld_standard_unknown::named(&self.session.doc.welds) {
+            let text = tr!("ui.weld.notice.standards_unknown", name = &name, count = &count.to_string());
             if status.is_some() {
                 self.messages.push(&text, false, now_ms());
             } else {

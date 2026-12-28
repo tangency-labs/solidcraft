@@ -93,6 +93,8 @@ pub(crate) struct Shown {
     place: Option<Stand>,
     /// The weld's type (`ui.weld.type.<type>` names it).
     weld_type: String,
+    /// How its face is finished after welding, by its saved name.
+    finishing: Option<String>,
     /// Its weld is suppressed (W87): listed, not drawn.
     pub(crate) suppressed: bool,
     /// A spot weld's spots, each where its own symbol stands (empty for another type).
@@ -434,15 +436,16 @@ fn read_holes(app: &SolveApp, welds: &[WeldRecord], all: &[(&str, &Body)]) -> BT
     signs
 }
 
-/// The convention a weld's settings name, as the weld panel draws it: ISO 2553:2019 4.7.1 A's
-/// dashed identification line below the continuous line whichever side is welded, the side
-/// shown by the line the symbol sits on (Table 5, note 1).
-pub(crate) fn convention(record: &WeldRecord) -> weld::Convention {
-    match record.settings.symbol_standard.as_str() {
-        "iso2553_2019_b" => weld::Convention::Iso2553_2019B,
-        "aws_a2_4_2020" => weld::Convention::AwsA2_4_2020,
-        _ => weld::Convention::Iso2553_2019A { identification: weld::IdentificationLine::Below },
-    }
+/// What the hole of a plug weld of `settings` makes of its symbol, read from `parts`.
+fn hole_sign(settings: &WeldSettings, parts: &[(&str, &Body)]) -> HoleSign {
+    use solidcraft_engine::doc::weld_build::{hole_shut, plug_hole};
+    #[cfg(test)]
+    HOLE_READS.with(|c| c.set(c.get() + 1));
+    let (hole, shut) = (plug_hole(settings, parts), hole_shut(settings, parts));
+    std::rc::Rc::new(move |symbol: weld::Weld, unit: f64| {
+        let symbol = symbol.with_hole(hole, unit);
+        if shut { symbol.as_hole_shut() } else { symbol }
+    })
 }
 
 /// The welds with a symbol, each where it stands with the model now.
@@ -512,9 +515,13 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 id: record.id,
                 name,
                 symbol,
-                convention: convention(record),
+                root: record.settings.root_sign(),
+                tail,
+                convention,
+                back_run_after: record.settings.back_run_after,
                 place,
                 weld_type: record.settings.weld_type.clone(),
+                finishing: record.settings.finishing.clone(),
                 suppressed: record.suppressed,
                 spots,
                 runs,
@@ -867,10 +874,13 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // the weld the open panel edits shows the panel's symbol as it stands, not the saved one
     // (W3: Both redrew the panel's symbol, and this one only after Done)
     let live = match app.dialog.as_ref().map(|d| &d.kind) {
-        Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::drawn(&state.panel).ok()).map(|(id, symbol)| {
+        Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::drawn(&state.panel).ok()).and_then(|(id, symbol)| {
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());
-            (id, symbol, crate::weld_panel::symbol::convention(&state.panel), look)
+            let convention = crate::weld_panel::symbol::convention(&state.panel).ok()?;
+            let tail = crate::weld_panel::symbol::tail_items(&state.panel, &symbol);
+            let shown = crate::weld_panel::symbol::written(&state.panel, symbol.shown(convention, state.panel.unit.1)).ok()?;
+            Some((id, shown, convention, look, tail, state.panel.back_run_after == 1))
         }),
         _ => None,
     };
@@ -996,6 +1006,8 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 let wider = line - width as f32 * pixels_per_mm;
                 crate::weld_symbol_paint::paint_glow(&drawing, to_screen, pixels_per_mm, blue, wider, &family, painter);
             }
+            // (thinner than the signs, where the standard has it so)
+            let width = width * convention.standard().rules.drawn.line_width;
             // ISO 2553:2019 4.6.3: the arrow line need not be broken where the prepared member is
             // obvious, as the bevel is on the model; a straight one reads better there (14 Dec), so
             // it bends only where the look asks for it

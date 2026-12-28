@@ -24,7 +24,7 @@ pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "ar
 /// `h2` is the second half's face height of a fillet, read only when `different_halves` is on;
 /// saved, it builds the halves even with no `face2` ([`WeldSettings::face2`]).
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w", "t", "l", "e", "n"];
-pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
+pub const SYMBOL_STANDARDS: &[&str] = &crate::symbol_standard::NAMES;
 /// `x`, `k`, `uu`, `jj`: double-V, double-bevel, double-U and double-J, plates prepared from both
 /// faces (ISO 9692-1:2004 Table 2 refs. 2.5, 2.9, 2.7, 2.11), each its own joint; a `u` or `j`
 /// welded on both sides is a single U or J sealed from the back (refs. 2.6, 2.10).
@@ -561,6 +561,10 @@ pub struct WeldSettings {
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
+    /// It runs round three sides of a part: a mark on the symbol alone, where its standard has one (GB/T 324-2008
+    /// T3 No. 7). Left out of the file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub three_sides: bool,
     pub all_around: bool,
     /// The user keeps the all-around mark off: a weld that runs closed round its joint does not get
     /// it by itself ([`crate::weld_build::build_record`], T326). Left out of the file when false.
@@ -643,6 +647,11 @@ pub struct WeldSettings {
     /// Free text for the symbol's tail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail_text: Option<String>,
+    /// How its face is finished after welding, one of [`crate::symbol_standard::FINISHINGS`]: a letter by the
+    /// contour sign where the symbol's standard has one (JIS Z 3021:2016 Table 3 No. 14 to 17); no bead is
+    /// built otherwise for it. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finishing: Option<String>,
     /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filler: Option<String>,
@@ -772,6 +781,7 @@ impl Default for WeldSettings {
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
+            three_sides: false,
             all_around: false,
             all_around_kept_off: false,
             passes_shown: false,
@@ -799,6 +809,7 @@ impl Default for WeldSettings {
             wps: None,
             ndt: None,
             tail_text: None,
+            finishing: None,
             filler: None,
             treatment: None,
             plain_texture: false,
@@ -819,6 +830,7 @@ impl Default for WeldSettings {
             far_welded: false,
             near_way: None,
             near_ways: None,
+            limits: None,
             over: Vec::new(),
             cut_off: None,
         }
@@ -910,6 +922,22 @@ impl WeldSettings {
         self.weld_type == "butt" && self.both_sides && self.staggered && self.spans.is_some() && self.other_side.is_none()
     }
 
+    /// [`Self::sides_apart`], of a weld alike on both sides too. `None` for a weld on one side.
+    pub(crate) fn sides_alone(&self) -> Option<(WeldSettings, WeldSettings)> {
+        if self.other_side.is_some() {
+            return self.sides_apart();
+        }
+        let (arrow, other) = WeldSettings { other_side: Some(WeldOtherSide::of(self)), ..self.clone() }.sides_apart()?;
+        Some((arrow, WeldSettings { face2: self.face2.clone(), different_halves: self.different_halves, ..other }))
+    }
+
+    /// The sign on the symbol of what lies in the root.
+    pub fn root_sign(&self) -> Option<crate::symbol_drawing::RootSign> {
+        use crate::symbol_drawing::RootSign;
+        let insert = self.root_insert.as_deref().filter(|_| self.weld_type == "butt")?;
+        Some(if insert == "spacer" { RootSign::Spacer } else { RootSign::Insert })
+    }
+
     /// What lies in the root, in the tail's words, with its material and dimensions.
     pub fn root_insert_words(&self) -> Option<String> {
         let what = if self.root_insert.as_deref()? == "spacer" { "spacer" } else { "consumable insert" };
@@ -998,6 +1026,10 @@ impl WeldSettings {
             "points" => self.picks.get("point").map(|p| p.len().to_string()),
             _ => None,
         };
+        if let Some(write) = self.convention().ok().and_then(|convention| convention.standard().rules.tacks) {
+            let pitch = self.size.get("e").filter(|_| self.tack_mode == "pitch").map(|&e| mm(e));
+            return format!("tack {}", write(count.as_deref(), &mm(l), pitch.as_deref()));
+        }
         // a tack's e is its pitch, centre to centre; the symbol's (e) is the gap between tacks
         let gap = self.size.get("e").filter(|_| self.tack_mode == "pitch").map(|&e| e - l).filter(|&g| g > 0.0);
         let lengths = count.map_or_else(|| mm(l), |n| format!("{n}\u{d7}{}", mm(l)));
@@ -1031,8 +1063,16 @@ impl WeldSettings {
     /// this settings record; no symbol is invented.
     pub fn symbol(&self) -> crate::symbol_drawing::Result<Weld> {
         use crate::symbol_drawing::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
+        let standard = self.convention()?.standard();
         // each side its own elementary symbol and sizes (ISO 2553:2019 4.4.2, 4.4.3, 5.4.2, 5.5.1)
         if let Some((arrow, other)) = self.sides_apart() {
+            // (tacks have no sign on the line: which side they are on goes with their lengths in the tail)
+            let tacks: Vec<String> = [("arrow side", &arrow), ("other side", &other)]
+                .into_iter()
+                .filter(|(_, weld)| weld.weld_type == "tack")
+                .map(|(side, weld)| format!("{side}: {}", weld.tack_note(mm_per_unit)))
+                .collect();
+            let tacks = (!tacks.is_empty()).then(|| tacks.join(", "));
             let symbol = Weld {
                 arrow_side: arrow.symbol()?.arrow_side,
                 other_side: other.symbol()?.other_side,
@@ -1092,7 +1132,8 @@ impl WeldSettings {
             let equal = self.size.get(if self.size_by_leg { "z" } else { "a" }).copied();
             if self.size.contains_key("z1") || self.size.contains_key("z2") {
                 // a leg left out takes the equal size, as a leg
-                let leg = equal.map(|value| if self.size_by_leg { value } else { value * std::f64::consts::SQRT_2 });
+                let of_throat = |a: f64| crate::symbol_drawing::to_step(a * std::f64::consts::SQRT_2, crate::symbol_drawing::size_step(mm_per_unit));
+                let leg = equal.map(|value| if self.size_by_leg { value } else { of_throat(value) });
                 let first_mm = self.size.get("z1").copied().or(leg).ok_or(Invalid("missing fillet size"))?;
                 let second_mm = self.size.get("z2").copied().or(leg).ok_or(Invalid("missing fillet size"))?;
                 Some(Size::UnequalLegs { first_mm, second_mm })
@@ -1121,6 +1162,8 @@ impl WeldSettings {
             // width, a surfacing layer's thickness, a plug's depth of filling where it is not full
             // (its hole is read from the parts, `Weld::with_hole`)
             let key = match self.weld_type.as_str() {
+                // (a long projection has no diameter: its width and length are in the tail)
+                "spot" if crate::weld_projected::long(self) => "",
                 "spot" | "stud" => "d",
                 "seam" => "w",
                 "surfacing" => "t",
@@ -1152,8 +1195,9 @@ impl WeldSettings {
             contour: match self.face.as_str() {
                 _ if !(kind == Kind::Fillet || butt || matches!(kind, Kind::Edge | Kind::Plug)) => None,
                 _ if self.halves_differ() => None,
-                // ISO 2553:2019 Table 3 No. 4, over a fillet's or a groove's face
-                _ if self.blend_toes && (kind == Kind::Fillet || butt) => Some(Contour::ToesBlended),
+                // ISO 2553:2019 Table 3 No. 4, over a fillet's or a groove's face, or an edge weld's
+                // on a mitre
+                _ if self.blend_toes && (matches!(kind, Kind::Fillet | Kind::Edge) || butt) => Some(Contour::ToesBlended),
                 "standard" => None,
                 "flat" => Some(Contour::Flush),
                 "concave" => Some(Contour::Concave),
@@ -1163,11 +1207,10 @@ impl WeldSettings {
             angle_deg: None,
         };
         // spots in a row labelled once: n (e), e centre to centre (ISO 2553:2019 5.8, Table 6
-        // No. 5.1); otherwise each spot has a symbol of its own. shortcut: AWS A2.4's series form
-        // is not drawn yet, so an AWS weld keeps one symbol per spot; add it when asked for.
+        // No. 5.1; AWS A2.4:2012 11.3, 11.4.1); otherwise each spot has a symbol of its own
         if kind.is_spot()
             && self.spots_grouped
-            && self.symbol_standard != "aws_a2_4_2020"
+            && standard.lengths.spots.is_some()
             && let Some((count, pitch_mm)) = self.spot_row()
         {
             side.intermittent = Some(Intermittent { count: Some(count), pitch_mm });
@@ -1176,6 +1219,15 @@ impl WeldSettings {
         let backing = (butt && !double && !self.both_sides)
             .then_some(match self.root.as_str() {
                 "backing_run" => Some(Kind::BackingRun),
+                // the root reinforcement of a weld through the plates: in ISO only where its height is asked (2553:2019
+                // 4.5.5), in AWS with or without one (A2.4:2012 6.13, 6.13.2)
+                "melt_through"
+                    if self.penetration != "partial"
+                        && (self.root_height.is_some() || self.symbol_standard == "aws_a2_4_2020")
+                        && (standard.sign)(Kind::MeltThrough).is_ok() =>
+                {
+                    Some(Kind::MeltThrough)
+                }
                 "backing_permanent" | "backing_removable" => Some(Kind::BackingStrip),
                 _ => None,
             })
@@ -1184,6 +1236,7 @@ impl WeldSettings {
         // an X or a K welded from one side shows the side welded only, as its bead does; on a
         // sketch both faces are welded
         let (arrow_side, other_side) = if self.both_sides || (double && self.path.is_some()) {
+            // (each side has a bead of its own, and its fillet with it)
             (Some(side.clone()), Some(side))
         } else if self.side == "other" && self.path.is_none() {
             // (on a sketch the side is left or right of the path, no far side of a joint)
@@ -1329,6 +1382,7 @@ impl WeldSettings {
         }
         for (name, value, allowed) in [
             ("symbol_standard", self.symbol_standard.as_str(), SYMBOL_STANDARDS),
+            ("finishing", self.finishing.as_deref().unwrap_or("grinding"), crate::symbol_standard::FINISHINGS),
             ("groove", self.groove.as_str(), if FLARE_GROOVES.contains(&self.groove.as_str()) { FLARE_GROOVES } else { GROOVES }),
             ("penetration", self.penetration.as_str(), &["full", "partial"][..]),
             ("root", self.root.as_str(), ROOTS),
@@ -1625,7 +1679,8 @@ impl TryFrom<WrittenRecord> for WeldRecord {
         if r.id == 0 || r.id > MAX_FEATURE_ID || r.number == 0 || r.number > MAX_NUMBER || r.label.as_deref().is_some_and(|l| !label_valid(l)) {
             return Err("invalid weld identity".into());
         }
-        r.settings.validate()?;
+        // (a symbol standard this build does not know does not take the weld with it)
+        r.settings.as_known().validate()?;
         if let Some(symbol) = &r.symbol {
             symbol.validate().map_err(|e| e.to_string())?;
         }

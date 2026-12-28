@@ -24,18 +24,11 @@ pub(super) fn one_line(text: &mut String, bytes: usize) {
 /// The convention the symbol is drawn in: the ones the document knows.
 fn standard(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     use solidcraft_engine::doc::weld::SYMBOL_STANDARDS;
-    let current = SYMBOL_STANDARDS.iter().position(|name| *name == state.symbol_standard).unwrap_or(0);
+    // (one that is not in the list lights none of it)
+    let current = SYMBOL_STANDARDS.iter().position(|name| *name == state.symbol_standard).unwrap_or(SYMBOL_STANDARDS.len());
     let mut selected = current;
-    render(
-        sink,
-        [Field::segments(
-            "symbol_standard",
-            "Standard",
-            &mut selected,
-            &[tr!("ui.weld.standard.iso_a"), tr!("ui.weld.standard.iso_b"), tr!("ui.weld.standard.aws")],
-            &["weld:symbol:standard:iso_a", "weld:symbol:standard:iso_b", "weld:symbol:standard:aws"],
-        )],
-    );
+    let (names, targets) = symbol::standards();
+    render(sink, [Field::segments("symbol_standard", "Standard", &mut selected, &names, &targets)]);
     if selected != current
         && let Some(name) = SYMBOL_STANDARDS.get(selected)
     {
@@ -65,6 +58,9 @@ fn on_the_line(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, other: boo
     };
     // every type's contour is offered: one the type takes none of is said in the corner
     finish_choice(sink, state, contour, "Contour");
+    if !other {
+        finishing_choice(sink, state);
+    }
     // a groove weld that does not go through is sized by its depth s on its own side (ISO
     // 2553:2019 5.4.1, 5.4.2)
     if state.weld_type == WeldType::Butt {
@@ -88,6 +84,32 @@ fn on_the_line(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, other: boo
         if let Some(before) = before {
             size::follow_leg(state, &before);
         }
+    }
+}
+
+/// How the face is finished after welding, by the letters the standard has for it: offered with a contour,
+/// whose sign the letter stands by (JIS Z 3021:2016 4.5.1.A, Table 3 No. 14 to 17).
+fn finishing_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let methods = symbol::finishings(state);
+    if methods.is_empty() {
+        return;
+    }
+    let name = |method: &str| match method {
+        "chipping" => tr!("ui.weld.finishing.chipping"),
+        "grinding" => tr!("ui.weld.finishing.grinding"),
+        "machining" => tr!("ui.weld.finishing.machining"),
+        "polishing" => tr!("ui.weld.finishing.polishing"),
+        _ => "",
+    };
+    let named = |(method, letter): &(&str, &str)| if letter.is_empty() { name(method).to_owned() } else { format!("{} ({letter})", name(method)) };
+    let named: Vec<String> = methods.iter().map(named).collect();
+    let mut names = vec![tr!("ui.weld.finishing.none")];
+    names.extend(named.iter().map(String::as_str));
+    let before = methods.iter().position(|(method, _)| *method == state.finishing).map_or(0, |n| n + 1);
+    let mut chosen = before;
+    render(sink, [Field::choice("symbol_finishing", tr!("ui.weld.finishing"), &mut chosen, &names)]);
+    if chosen != before {
+        state.finishing = chosen.checked_sub(1).and_then(|n| methods.get(n)).map(|(method, _)| (*method).to_owned()).unwrap_or_default();
     }
 }
 
@@ -249,7 +271,7 @@ pub(super) fn notice(ui: &mut Ui, said: &[String], width: f32, t: &Tokens) {
 }
 
 /// The reference line, drawn between the two sides: the arrow at its left end, the tail's fork at
-/// its right, and the dashed line of ISO 2553 system A on the side the convention puts it.
+/// its right, and the dashed line of a standard that has one (ISO 2553 system A) on its side.
 pub(super) fn reference_line(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 2.0), Sense::hover());
     if rect.width() <= t.space_24 * 4.0 {
@@ -270,7 +292,7 @@ pub(super) fn reference_line(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) {
     for up in [-1.0, 1.0] {
         painter.line_segment([egui::pos2(right, y), egui::pos2(right + t.space_12, y + up * t.space_8)], stroke);
     }
-    if let weld::Convention::Iso2553_2019A { identification } = symbol::convention(state) {
+    if let Some(identification) = symbol::convention(state).ok().and_then(weld::Convention::identification) {
         let off = if matches!(identification, weld::IdentificationLine::Below) { t.space_6 } else { -t.space_6 };
         painter.extend(egui::Shape::dashed_line(&[egui::pos2(left, y + off), egui::pos2(right, y + off)], stroke, t.space_8, t.space_4));
     }
@@ -283,6 +305,9 @@ pub(super) fn marks(host: &mut impl ToolBody, state: &mut WeldPanelState, event:
         // all around, offered on every weld: a fillet's bead is built round the whole joint, on
         // the others it is a mark (said in the corner)
         render(sink, [Field::toggle("symbol_all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
+        if symbol::three_sides_offered(state) {
+            render(sink, [Field::toggle("symbol_three_sides", tr!("ui.weld.three_sides"), &mut state.three_sides)]);
+        }
         let hint = "Field weld is a mark on the symbol only. All around also builds a fillet's bead round the standing part and an edge weld's round the plates.";
         render(sink, [Field::hint("symbol_marks_hint", hint)]);
     });

@@ -169,6 +169,8 @@ struct Built {
     stake_size: Option<f64>,
     /// For a plug weld, whether it only fills its hole shut, no part lying under it.
     hole_shut: bool,
+    /// For a plug weld, how wide its hole is where the parts meet, whether it is a slot and how long one is.
+    plug_hole: Option<(f64, bool, Option<f64>)>,
     /// Why it has no other side on these parts (Other side and Both greyed), if it has none.
     no_other: Option<&'static str>,
     /// For a fillet, whether All around would lay nothing more.
@@ -1842,6 +1844,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // the beads' look; a colour still being typed does not stop the preview: Done refuses it
         object.insert("bead_colour".into(), json!(crate::weld_panel::symbol::bead_colour(p).unwrap_or(None)));
         object.insert("plain_texture".into(), json!(p.plain_texture));
+        object.insert("three_sides".into(), json!(p.three_sides && crate::weld_panel::symbol::along_a_joint(p)));
+        object.insert("finishing".into(), json!(crate::weld_panel::symbol::finishing(p)));
         for (key, text) in [("position", &p.position), ("quality", &p.quality), ("wps", &p.wps), ("tail_text", &p.tail_text), ("filler", &p.filler)] {
             if let Some(text) = line(text) {
                 object.insert(key.into(), json!(text));
@@ -2220,6 +2224,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.symbol_look = solidcraft_engine::doc::weld_symbol_place::Look { colour: None, ..look };
     p.bead_colour = s.bead_colour.map(crate::weld_panel::symbol::hex).unwrap_or_default();
     p.plain_texture = s.plain_texture;
+    p.finishing = s.finishing.clone().unwrap_or_default();
     // the other side's own weld, in a panel of its own
     p.other = s.sides_apart().map(|(_, other)| {
         let mut panel = (*p).clone();
@@ -2258,6 +2263,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     // what the Symbol section edits
     p.symbol_standard = s.symbol_standard.clone();
     p.field_weld = s.field_weld;
+    p.three_sides = s.three_sides;
     p.all_around = s.all_around;
     p.quality = s.quality.clone().unwrap_or_default();
     p.position = s.position.clone().unwrap_or_default();
@@ -3035,6 +3041,24 @@ pub(crate) fn symbol_window(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Cont
 /// The notices the weld panel words of weld `id`, as its beads were last built (the session's
 /// `weld_notices`, #24180 W19): none when it is not built.
 pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
+    let unknown = id.and_then(|id| app.session.weld_standard_unknown(id)).map(|name| {
+        let text = tr!(app, "ui.weld.notice.standard_unknown", name = &name);
+        WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.standard_unknown", text: Some(text), action: None }
+    });
+    let symbol = id.and_then(|id| app.session.weld_symbol_told(id)).map(|what| {
+        let text = tr!(app, "ui.weld.notice.symbol_only", what = &what);
+        WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.symbol_only", text: Some(text), action: None }
+    });
+    let standard = id.map_or_else(Vec::new, |id| app.session.weld_standard_told(id)).into_iter().map(|what| {
+        let text = tr!(app, "ui.weld.notice.standard", what = &what);
+        WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.standard", text: Some(text), action: None }
+    });
+    let symbol = symbol.into_iter().chain(standard);
+    builder_notices(app, id).into_iter().chain(unknown).chain(symbol).collect()
+}
+
+/// [`built_notices`], the builder's own alone.
+fn builder_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
     let Some(notices) = id.and_then(|id| app.session.weld_notices(id)) else {
         return Vec::new();
     };

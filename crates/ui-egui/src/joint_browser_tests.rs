@@ -1998,7 +1998,7 @@ fn weld_symbols_on_the_model_follow_the_panel_and_draw_each_spot() {
         let below = solidcraft_feature_weld::symbol_drawing::Convention::Iso2553_2019A {
             identification: solidcraft_feature_weld::symbol_drawing::IdentificationLine::Below,
         };
-        assert_eq!(crate::model_weld_symbols::convention(&record), below, "{side}");
+        assert_eq!(record.settings.convention(), Ok(below), "{side}");
     }
     crate::dialogs_weld::edit(&mut h.app, once);
     h.frames(2);

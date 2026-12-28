@@ -695,10 +695,11 @@ fn hole_size(part: &Body, hole: &Hole) -> Option<(f64, f64, Option<f64>)> {
     Some((hole.thickness, width, Some(length)))
 }
 
-/// How wide the hole of `top` with face `wall` is where it meets `below` (the faying surface), and whether it is
-/// a slot, not round: what a plug weld's symbol gives (ISO 2553:2019 5.6, 5.7). None where a part stands in the
-/// hole, in a curved plate, and for a hole that cannot be read.
-pub fn faying_width(top: &Body, below: &Body, wall: usize) -> Option<(f64, bool)> {
+/// How wide the hole of `top` with face `wall` is where it meets `below` (the faying surface), whether it is
+/// a slot, not round, and how long a slot is from end to end: what a plug weld's symbol gives (ISO 2553:2019 5.6,
+/// 5.7; JIS Z 3021:2016 5.7). None where a part stands in the hole, in a curved plate, and for a hole that cannot
+/// be read.
+pub fn faying_width(top: &Body, below: &Body, wall: usize) -> Option<(f64, bool, Option<f64>)> {
     let hole = find_hole(top, below, wall, profiles::zone_tolerance().ok()?).ok().filter(|hole| hole.room.is_none())?;
     hole_size(top, &hole).map(|(_, width, length)| (width, length.is_some(), length))
 }

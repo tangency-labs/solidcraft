@@ -404,6 +404,8 @@ fn csv(entries: &[Entry]) -> (String, usize) {
     header.extend(NDT_COLUMNS.iter().map(|method| format!("ndt_{}_percent", method.to_ascii_lowercase())));
     header.extend(["ndt_note", "filler", "tail_text", "status", "status_reason"].map(String::from));
     header.extend(LATER_SIZE_COLUMNS.iter().map(|key| format!("size_{key}_mm")));
+    header.extend(BEAD_AND_SYMBOL_COLUMNS.iter().copied().map(String::from));
+    header.extend(["spots_or_studs", "symbol_text", "run_sizes_mm"].map(String::from));
     header.push("root_insert".into());
     let mut out = header.iter().map(|name| quote(name)).collect::<Vec<_>>().join(",");
     out.push('\n');
