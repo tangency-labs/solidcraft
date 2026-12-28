@@ -1524,7 +1524,9 @@ its chart. The outer operand of the difference keeps its own chart in either cas
 
 Ops (`solidcore-ops/src/offset.rs`) calls this as `SmApiShellBrepFull` with convex edges extended,
 results merged, the offset solid made and the sheet's side walls merged. `thicken` with
-`symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t.
+`symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t. Where
+that move or that shell is refused, or the shell is not closed, the sheet itself is shelled by t/2 to each side and the two
+walls are united (`thicken_by_halves`): each side wall is then two faces that meet on the sheet's edge.
 `offset_sheet` is `offset_brep_simple` alone. A result is put in place only once it meets the
 expectation (`finish`, a closed solid for a thicken).
 
