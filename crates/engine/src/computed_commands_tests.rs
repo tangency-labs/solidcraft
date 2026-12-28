@@ -408,6 +408,37 @@ fn editor_visibility_changes_allow_apply_and_preserve_separate_undo_steps() {
     }
 }
 
+/// The commands of one OK folded into one undo step (Move/Copy, with a new name too) go back to the
+/// design as it was before the editor rolled History to its feature, not to the rolled back one. A
+/// parameter added while the editor was open stays.
+#[test]
+fn one_undo_of_an_editors_folded_commands_puts_the_history_marker_back() {
+    for parameter in [false, true] {
+        let (mut session, source, original, mut commands) = extrusion_editor();
+        let feature = commands[0].1["feature"].clone();
+        let name = |session: &Session| session.doc.features.last().unwrap().name.clone();
+        let named = name(&session);
+        commands.push(("timeline.rename".into(), json!({"feature": feature, "name": "Block"})));
+        if parameter {
+            session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+        }
+        let history = session.undo.len();
+        let mut prepared = session.scratch().compute_editor_commands(&commands, &source, original).unwrap();
+        prepared.coalesce_undo("Edit");
+        session.accept_commands(prepared).unwrap();
+        assert_eq!((session.undo.len(), name(&session).as_str()), (history + 1, "Block"));
+        assert_eq!(session.undo.last().map(|step| (step.label.as_str(), step.steps)), Some(("Edit", 2)));
+        assert_editor_volume(&mut session, 12024.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(name(&session), named);
+        assert_editor_volume(&mut session, 6024.0);
+        assert_eq!(session.doc.params.iter().any(|param| param.name == "len"), parameter);
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(name(&session), "Block");
+        assert_editor_volume(&mut session, 12024.0);
+    }
+}
+
 /// A section, an analysis or the selection changed while an editor is open changes only what is
 /// shown: OK still applies the edit and Cancel puts the design back (#10687).
 #[test]
@@ -1369,4 +1400,34 @@ fn hidden_joints_follow_the_session_through_prepared_commands_and_an_editor_canc
     session.visibility.hidden_joints = vec![7];
     session.restore_editor(&source, original).unwrap();
     assert_eq!(session.visibility.hidden_joints, [7]);
+}
+
+/// A gesture run frame by frame on a copy (`execute_step`): the steps with one id fold into one
+/// step and one undo step that goes back to before the first, the source is untouched until the
+/// result is accepted, and a source changed meanwhile refuses the result.
+#[test]
+fn steps_run_one_by_one_fold_into_one_undo_step() {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+    let (history, document) = (session.undo.len(), session.doc.clone());
+    let mut prepared = session.scratch().compute_commands(&[], None).unwrap();
+    for name in ["a", "b", "c"] {
+        prepared.execute_step("parameters.add", &json!({"name": name, "expression": "10 mm"})).unwrap();
+    }
+    assert_eq!(prepared.computed_doc().params.len(), document.params.len() + 3);
+    assert_eq!((prepared.steps.len(), prepared.computed.undo.len()), (1, 1), "one step, one undo step");
+    assert!(Arc::ptr_eq(&document, &session.doc) && session.undo.len() == history, "the source is untouched");
+    assert!(prepared.is_current(&session) && prepared.changes_document());
+    session.accept_commands(prepared).unwrap();
+    assert_eq!(session.undo.len(), history + 1);
+    assert_eq!(session.doc.params.len(), document.params.len() + 3);
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(*session.doc, *document, "one undo takes all three back");
+
+    let mut prepared = session.scratch().compute_commands(&[], None).unwrap();
+    prepared.execute_step("parameters.add", &json!({"name": "d", "expression": "1 mm"})).unwrap();
+    session.execute("parameters.add", &json!({"name": "e", "expression": "1 mm"})).unwrap();
+    assert!(!prepared.is_current(&session), "the source changed");
+    assert!(session.accept_commands(prepared).is_err());
+    assert!(!session.doc.params.iter().any(|p| p.name == "d"));
 }
