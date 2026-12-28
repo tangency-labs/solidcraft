@@ -418,10 +418,10 @@ pub fn seg_chords(s: &Seg2, tol: f64) -> f64 {
     }
 }
 
-/// Points along the segment from its start to its end, every chord within `tol` of it.
-pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
-    if let Seg2::Line { a, b } = *s {
-        return vec![a, b];
+/// Number of uniform chord steps along the segment that keep every chord within `tol` of it.
+pub fn seg_polyline_steps(s: &Seg2, tol: f64) -> usize {
+    if matches!(*s, Seg2::Line { .. }) {
+        return 1;
     }
     let tol = if let Seg2::Arc { radius, .. } = *s {
         tol.max(radius.abs() * 1e-6)
@@ -429,7 +429,15 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
         tol
     }
     .max(1e-9);
-    let n = (seg_chords(s, tol).ceil() as usize).clamp(2, 4096);
+    (seg_chords(s, tol).ceil() as usize).clamp(2, 4096)
+}
+
+/// Points along the segment from its start to its end, every chord within `tol` of it.
+pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
+    if let Seg2::Line { a, b } = *s {
+        return vec![a, b];
+    }
+    let n = seg_polyline_steps(s, tol);
     (0..=n)
         .map(|i| seg_point_at(s, i as f64 / n as f64))
         .collect()
@@ -604,6 +612,27 @@ pub fn corner_at_width(first: Vec2, edge: Vec2, cursor: Vec2, width: f64) -> Vec
 pub fn width_across(first: Vec2, edge: Vec2, p: Vec2) -> f64 {
     let n = perp(edge_dir(first, edge));
     crate::vec_geom::Vec2Geom::dot(n, p - first)
+}
+
+/// The radius at which rounded corners use up the whole of the line between them. `line` runs
+/// from its first end to its second, and `rounds` has, for an end where an arc tangent to the line
+/// begins, the point where that arc's two lines meet and the arc's radius now; every arc grows to
+/// one radius. An arc scales about that meeting point, so its end of the line moves along the line
+/// in proportion to the radius, and the length left falls evenly with it. `None` where no radius
+/// uses the line up.
+pub fn radius_using_up_line(line: [Vec2; 2], rounds: [Option<(Vec2, f64)>; 2]) -> Option<f64> {
+    let [from, to] = line;
+    let dir = line_direction(from, to)?;
+    // At radius r the line is `whole - r * per_mm` long.
+    let (mut whole, mut per_mm) = (along(to - from, dir), 0.0);
+    for (end, inward, round) in [(from, 1.0, rounds[0]), (to, -1.0, rounds[1])] {
+        if let Some((corner, radius)) = round {
+            let used = inward * along(end - corner, dir);
+            whole += used;
+            per_mm += used / radius;
+        }
+    }
+    Some(whole / per_mm).filter(|r| per_mm > 0.0 && r.is_finite() && *r > 0.0)
 }
 
 /// The unit direction of the line from `a` to `b`, as a sketch's infinite line through them
@@ -1366,6 +1395,42 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
         let along = end - start;
         along.x * dir.x + along.y * dir.y > tol
     })
+}
+
+/// The radius of an arc's copy at `distance` to the left of the way it is walked (negative: to its
+/// right), for an arc of radius `radius` walked anticlockwise when `ccw`; `None` where the
+/// distance uses the radius up and there is no arc left to draw.
+pub fn arc_copy_radius(radius: f64, ccw: bool, distance: f64) -> Option<f64> {
+    let copy = if ccw {
+        radius - distance
+    } else {
+        radius + distance
+    };
+    (copy > 1e-9).then_some(copy)
+}
+
+/// How far along the segment from `a` to `b` the point `at` lies: 0 at `a`, 1 at `b`, below or
+/// above them beyond the ends. `None` for a segment without a length.
+pub fn along_segment(a: Vec2, b: Vec2, at: Vec2) -> Option<f64> {
+    use crate::vec_geom::Vec2Geom;
+    let run = b - a;
+    let len2 = Vec2Geom::dot(run, run);
+    (len2 > 0.0).then(|| Vec2Geom::dot(at - a, run) / len2)
+}
+
+/// How far along the arc about `centre` from `start` to `end`, walked anticlockwise when `ccw`, a
+/// point `at` of its circle lies: 0 at `start`, 1 at `end`, above 1 for one the arc doesn't
+/// reach. `None` for an arc without a sweep.
+pub fn along_arc(centre: Vec2, (start, end): (Vec2, Vec2), ccw: bool, at: Vec2) -> Option<f64> {
+    use crate::det::DetMath;
+    let angle = |p: Vec2| (p - centre).y.det_atan2((p - centre).x);
+    let from = angle(start);
+    let swept = |p: Vec2| {
+        let turn = angle(p) - from;
+        (if ccw { turn } else { -turn }).rem_euclid(std::f64::consts::TAU)
+    };
+    let sweep = swept(end);
+    (sweep > 0.0).then(|| swept(at) / sweep)
 }
 
 /// The middles of a box's cells, `along` of them its longer way and `across` its shorter.
@@ -2196,6 +2261,42 @@ mod tests {
         ));
     }
 
+    /// A radius of 3 copied by 2 toward its centre is 1, away from it 5, and by 3 or 4 toward it
+    /// there is nothing left.
+    #[test]
+    fn an_arc_copy_has_a_radius_until_the_distance_uses_it_up() {
+        assert_eq!(arc_copy_radius(3.0, true, 2.0), Some(1.0));
+        assert_eq!(arc_copy_radius(3.0, true, -2.0), Some(5.0));
+        assert_eq!(arc_copy_radius(3.0, false, -2.0), Some(1.0));
+        assert_eq!(arc_copy_radius(3.0, true, 3.0), None);
+        assert_eq!(arc_copy_radius(3.0, false, -4.0), None);
+    }
+
+    /// Along the segment from (2, 0) to (6, 0): (3, 0) lies a quarter of the way, (1, 0) before it.
+    /// Along the quarter circle from (1, 0) to (0, 1): 45 degrees is half way, and the point at
+    /// -45 degrees isn't on it, whichever way it is walked.
+    #[test]
+    fn a_point_lies_a_share_of_the_way_along_a_segment_or_an_arc() {
+        let v = Vec2::new;
+        assert_eq!(
+            along_segment(v(2.0, 0.0), v(6.0, 0.0), v(3.0, 0.0)),
+            Some(0.25)
+        );
+        assert_eq!(
+            along_segment(v(2.0, 0.0), v(6.0, 0.0), v(1.0, 0.0)),
+            Some(-0.25)
+        );
+        assert_eq!(along_segment(v(2.0, 0.0), v(2.0, 0.0), v(1.0, 0.0)), None);
+        let (o, x, y) = (v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0));
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        for (ends, ccw) in [((x, y), true), ((y, x), false)] {
+            let on = along_arc(o, ends, ccw, v(half, half)).unwrap();
+            assert!((on - 0.5).abs() < 1e-12, "{on}");
+            assert!(along_arc(o, ends, ccw, v(half, -half)).unwrap() > 1.0);
+        }
+        assert_eq!(along_arc(o, (x, x), true, y), None);
+    }
+
     /// The right side of a 10 x 6 rectangle moved out by 2 and in by 3: 12 x 6 and 7 x 6. With its
     /// lower right corner rounded 1, the round goes along, and the area is less (1 - pi/4). The
     /// side split in two moves whole; half of it can't move alone. In by the whole width there is
@@ -2301,5 +2402,41 @@ mod tests {
             v(12.0, 6.0)
         );
         assert_eq!(with_corner(v(0.0, 6.0), &corners, 1e-6), v(0.0, 6.0));
+    }
+
+    /// A 30 mm side and square corners: a round of radius r takes r of it at each end. Both ends
+    /// use it up at 15, one at 30, whatever radius they have now. Two half-corners of 30 degrees
+    /// (lines at 60) take r / tan 30 each, so 30 mm lasts to 15 tan 30.
+    #[test]
+    fn rounds_use_up_the_line_between_them() {
+        let v = Vec2::new;
+        let both = radius_using_up_line(
+            [v(3.0, 0.0), v(25.0, 0.0)],
+            [Some((v(0.0, 0.0), 3.0)), Some((v(30.0, 0.0), 5.0))],
+        );
+        assert!(both.is_some_and(|r| (r - 15.0).abs() < 1e-12), "{both:?}");
+        let one = radius_using_up_line(
+            [v(0.0, 4.0), v(0.0, 30.0)],
+            [Some((v(0.0, 0.0), 4.0)), None],
+        );
+        assert!(one.is_some_and(|r| (r - 30.0).abs() < 1e-12), "{one:?}");
+        let tan30 = 1.0 / 3.0_f64.sqrt();
+        let at = 2.0 / tan30;
+        let sharp = radius_using_up_line(
+            [v(at, 0.0), v(30.0 - at, 0.0)],
+            [Some((v(0.0, 0.0), 2.0)), Some((v(30.0, 0.0), 2.0))],
+        );
+        assert!(
+            sharp.is_some_and(|r| (r - 15.0 * tan30).abs() < 1e-12),
+            "{sharp:?}"
+        );
+        assert_eq!(
+            radius_using_up_line([v(0.0, 0.0), v(30.0, 0.0)], [None, None]),
+            None
+        );
+        assert_eq!(
+            radius_using_up_line([v(1.0, 1.0), v(1.0, 1.0)], [Some((v(0.0, 0.0), 1.0)), None]),
+            None
+        );
     }
 }

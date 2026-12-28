@@ -26,9 +26,10 @@ pub(crate) fn stitch(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
 }
 
 /// [`stitch`], an open sheet facing as `side` says, `tolerance` a hard pairing distance when
-/// `requested` ([`solidcore_ops::stitch::stitch_facing`]).
-pub(crate) fn stitch_facing(body: &Body, tolerance: f64, requested: bool, side: SheetSide) -> Result<(Body, bool)> {
-    stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_facing(body, tolerance, requested, side))
+/// `requested`, and sheets that run on into each other across a seam a third ends on facing one way
+/// where they can with `one_way` ([`solidcore_ops::stitch::stitch_facing`]).
+pub(crate) fn stitch_facing(body: &Body, tolerance: f64, requested: bool, one_way: bool, side: SheetSide) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_facing(body, tolerance, requested, one_way, side))
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item

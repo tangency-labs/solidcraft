@@ -247,6 +247,9 @@ pub struct SheetStitch {
     /// An open sheet of the result faces the way its first face faces, a face of the first body
     /// in it; else the way most of its faces do. A closed shell faces the same way either way.
     pub first_side: bool,
+    /// Where more than two sheets end on one seam, two that run on into each other across it are
+    /// joined there if the order they come in left them facing opposite ways.
+    pub one_way: bool,
 }
 
 /// What an extension of a surface (`extend_surface`) does, over a build's body `B`.
@@ -383,6 +386,12 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// Whether a section loop that is one full circle, after a full circle on a parallel section,
+    /// starts at the angle the circle before starts at (`true`, the default: where a circle was
+    /// drawn from does not twist the walls), or keeps the start it was drawn from (`false`: a
+    /// ruled loft between circles drawn a quarter turn apart is a hyperboloid). Only the plain
+    /// skin moves a circle's start; with connectors or an end angle every start is kept anyway.
+    pub align_circle_seams: bool,
     /// The sections are spaced as before #33625, by the distances between their homogeneous
     /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
     /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
@@ -405,6 +414,7 @@ impl Default for LoftShape {
             leave: [LoftLeave::default(); 2],
             continuity: [crate::Continuity::G0; 2],
             draft: [0.0; 2],
+            align_circle_seams: true,
             homogeneous_spacing: false,
             control_point_ends: false,
             steady_halves: false,
@@ -753,6 +763,18 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+}
+
+/// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
+/// kernel's body.
+#[derive(Debug)]
+pub enum ClosedLoftSection<'a, B> {
+    /// A closed chain of `body`'s edges, each picked by a point on it.
+    Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
+    /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
+    /// segment before on one drawn curve the sketch gives only as chords (none given: none). A
+    /// path in space says so itself: a polyline is one drawn curve.
+    Curves { section: &'a SpaceLoftSection, chords: &'a [bool] },
 }
 
 /// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:

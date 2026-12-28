@@ -22,12 +22,14 @@ impl Brep {
 
     /// [`Brep::stitch`], an open sheet facing as `side` says: the way most of its faces came in, or
     /// the way its first face did. With `requested`, `tolerance` is the pairing distance, not
-    /// widened by entity uncertainty.
-    pub fn stitch_facing(&self, tolerance: f64, requested: bool, side: SheetSide) -> Result<(Brep, bool)> {
-        let r = core::merge::stitch_facing(self.core(), tolerance, requested, side).map(|(b, closed)| (Brep::made_core(b), closed));
-        // (`requested` and `first_side`, so that a replay sews it the same way)
+    /// widened by entity uncertainty. With `one_way`, where more than two sheets end on one seam, two
+    /// that run on into each other across it are joined there if the stored order left them facing
+    /// opposite ways.
+    pub fn stitch_facing(&self, tolerance: f64, requested: bool, one_way: bool, side: SheetSide) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_facing(self.core(), tolerance, requested, one_way, side).map(|(b, closed)| (Brep::made_core(b), closed));
+        // (`requested`, `one_way` and `first_side`, so that a replay sews it the same way)
         let first_side = side == SheetSide::FirstFace;
-        let params = || json!({"tolerance": tolerance, "requested": requested, "first_side": first_side});
+        let params = || json!({"tolerance": tolerance, "requested": requested, "one_way": one_way, "first_side": first_side});
         trace::call("stitch", &[self], &r, |(b, _)| vec![b.id], params);
         r
     }

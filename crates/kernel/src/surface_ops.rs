@@ -7,7 +7,7 @@
 //! [`reverse_faces`].
 //! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`],
 //! [`extend_surface`], [`extend_surface_growing_target`], [`blend_between`].
-//! Bodies joined or reshaped: [`stitch`], [`morph_surface`].
+//! Bodies joined or reshaped: [`stitch`], [`stitch_sheets`], [`morph_surface`].
 
 use std::sync::Arc;
 
@@ -239,8 +239,9 @@ pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
 }
 
 /// Surface bodies sewn as [`stitch`] sews them, as a Stitch feature asks for it (`how`): the
-/// tolerance as the gap limit, the side an open sheet faces, and a result whose shells close
-/// staying a surface with nothing inside ([`adapter::surfaces::stitch_sheets`]).
+/// tolerance as the gap limit, the side an open sheet faces, sheets that run on into each other
+/// across a seam facing one way, and a result whose shells close staying a surface with nothing
+/// inside ([`adapter::surfaces::stitch_sheets`]).
 ///
 /// # Errors
 /// The kernel's refusal when the bodies cannot be sewn.
