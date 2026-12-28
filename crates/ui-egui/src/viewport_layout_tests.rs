@@ -1870,14 +1870,14 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
 
 #[cfg(feature = "solidcore")]
 #[test]
-fn viewport_manipulation_span_style_stays_fixed_during_capture() {
+fn viewport_manipulation_handle_style_stays_fixed_during_capture() {
     use crate::viewport::Proj;
     use crate::viewport_manipulation::{Index, Owner, Press};
     use solidcraft_manipulation::Snap;
     use solidcraft_theme::Tokens;
     use solidcraft_ui_intent::manipulation::{Candidate, Frame};
     use solidcraft_ui_intent::{HostInstance, InstanceEpoch, IntentQueue, NodeId, PointerPrecision};
-    use solidcraft_ui_kit::manipulations::{Mark, SpanInk, SpanStyle};
+    use solidcraft_ui_kit::manipulations::{HandleInk, HandleStyle, Mark};
 
     let canvas = viewport_manipulation_canvas(Frame::World);
     let instance = InstanceEpoch { module: "fixture".into(), instance: 1 };
@@ -1888,31 +1888,49 @@ fn viewport_manipulation_span_style_stays_fixed_during_capture() {
     let proj = Proj { cam, vp: cam.view_proj(1.0, 1000.0), rect, bounds: None };
     let view = egui::Id::unique("span style");
     let mut first = Index::new(view, proj);
-    let mut revised = Index::with_span_style(view, proj, SpanStyle { scale: 2.0, ..SpanStyle::themed(&Tokens::get()) });
+    let mut revised = Index::with_handle_style(view, proj, HandleStyle { scale: 2.0, ..HandleStyle::themed(&Tokens::get()) });
     for index in [&mut first, &mut revised] {
         index.add(&instance, &canvas).unwrap();
     }
-    let (key, mark) = first.marks().find(|(_, mark)| matches!(mark, Mark::Span { .. })).unwrap();
-    assert!(matches!(mark, Mark::Span { ink: SpanInk::WorldX, .. }));
-    let point = mark.grip().unwrap();
-    let revised_mark = revised.marks().find(|(k, _)| *k == key).unwrap().1;
-    assert!(matches!((mark, revised_mark), (Mark::Span { end: a, .. }, Mark::Span { end: b, .. }) if a == b));
-    assert_ne!(revised_mark.grip(), Some(point));
-    assert!(revised_mark.grip_bounds(PointerPrecision::Fine).unwrap().width() > mark.grip_bounds(PointerPrecision::Fine).unwrap().width());
-
     let queue = IntentQueue::new();
     let sink = queue.sink(HostInstance(1));
-    let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
-    let mut drag = first.begin(press, key, 1, &sink, |_| true).unwrap();
-    assert_eq!(drag.update(&revised, point, Snap::Step(1.0)).unwrap(), Candidate::Span(12.0));
-    assert_eq!(drag.mark().grip(), Some(point));
-    drag.cancel().unwrap();
-
     let mut local = Index::new(view, proj);
     let support = Frame::Support(NodeId::new("fixture/base").unwrap());
     local.add(&instance, &viewport_manipulation_canvas(support)).unwrap();
-    let local_mark = local.marks().find(|(k, _)| *k == key).unwrap().1;
-    assert!(matches!(local_mark, Mark::Span { ink: SpanInk::Neutral, .. }));
+    assert_eq!(first.marks().count(), 3);
+    for (key, mark) in first.marks() {
+        let point = mark.grip().unwrap();
+        let revised_mark = revised.marks().find(|(k, _)| *k == key).unwrap().1;
+        let local_mark = local.marks().find(|(k, _)| *k == key).unwrap().1;
+        let initial = match (mark, revised_mark, local_mark) {
+            (Mark::Span { end: a, ink: HandleInk::WorldX, .. }, Mark::Span { end: b, .. }, Mark::Span { ink: HandleInk::Neutral, .. }) => {
+                assert_eq!(a, b);
+                assert_ne!(revised_mark.grip(), Some(point));
+                Candidate::Span(12.0)
+            }
+            (Mark::Turn { ink: HandleInk::WorldZ, .. }, Mark::Turn { .. }, Mark::Turn { ink: HandleInk::Neutral, .. }) => {
+                assert_eq!(revised_mark.grip(), Some(point));
+                Candidate::Turn(0.0)
+            }
+            (
+                Mark::Plane { inks: [HandleInk::WorldX, HandleInk::WorldY], .. },
+                Mark::Plane { .. },
+                Mark::Plane { inks: [HandleInk::Neutral, HandleInk::Neutral], .. },
+            ) => {
+                assert_ne!(revised_mark.grip(), Some(point));
+                Candidate::Translate([2.0, -1.0])
+            }
+            _ => panic!("unexpected mark or frame ink"),
+        };
+        let original_bounds = mark.grip_bounds(PointerPrecision::Fine).unwrap();
+        assert!(revised_mark.grip_bounds(PointerPrecision::Fine).unwrap().width() > original_bounds.width());
+        let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
+        let mut drag = first.begin(press, key, 1, &sink, |k| k == key).unwrap();
+        assert_eq!(drag.update(&revised, point, Snap::Step(1.0)).unwrap(), initial);
+        assert_eq!(drag.mark().grip(), Some(point));
+        assert_eq!(drag.mark().grip_bounds(PointerPrecision::Fine), Some(original_bounds));
+        drag.cancel().unwrap();
+    }
 }
 
 #[cfg(feature = "solidcore")]
