@@ -1102,7 +1102,12 @@ impl PathScope {
     fn text_refusal(&self, path: &str) -> Option<&'static str> {
         let why = windows_refusal(path)?;
         let Some((server, share, rest)) = share_of(path) else { return Some(why) };
-        if self.opens_share(&server, &share) { names_refusal(&rest) } else { Some(OTHER_SHARE) }
+        if !self.opens_share(&server, &share) {
+            return Some(OTHER_SHARE);
+        }
+        // The rule [`windows_refusal`] has for a verbatim path on a drive.
+        let verbatim = path.replace('/', "\\").starts_with(r"\\?\");
+        if verbatim && dots_in_verbatim(&rest) { Some(DOTS_IN_VERBATIM) } else { names_refusal(&rest) }
     }
 
     /// Whether the user named a folder on this network share, in any case of its letters (the ones
@@ -1199,7 +1204,7 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
             return Some("only paths on a local drive (no UNC, device or volume paths)");
         }
         if dots_in_verbatim(v) {
-            return Some("`.` or `..` in a path that starts with `\\\\?\\`");
+            return Some(DOTS_IN_VERBATIM);
         }
         v.get(2..).unwrap_or("")
     } else if norm.starts_with("\\\\") || norm.starts_with("\\??\\") {
@@ -1234,6 +1239,9 @@ fn names_refusal(body: &str) -> Option<&'static str> {
     }
     None
 }
+
+/// Why a path [`dots_in_verbatim`] finds is refused.
+const DOTS_IN_VERBATIM: &str = "`.` or `..` in a path that starts with `\\\\?\\`";
 
 /// Whether `rest`, a path after its `\\?\` with every slash a `\`, has a part of only dots and
 /// spaces, such as `.` or `..`: the text does not say which file is meant.
@@ -2457,6 +2465,8 @@ mod tests {
             r"\\nas\cad\jobs\NUL",
             r"\\nas\cad\jobs\x.sc:stream",
             r"\\nas\cad\JOBS~1\x.sc",
+            r"\\?\UNC\nas\cad\jobs\..\x.sc",
+            "//?/UNC/nas/cad/jobs/./x.sc",
         ] {
             assert!(scope.text_refusal(elsewhere).is_some(), "{elsewhere}");
         }
