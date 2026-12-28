@@ -527,3 +527,36 @@ fn up_to_a_target_the_side_the_extension_moved_is_followed_from_a_pick_at_a_corn
         at.rotate_left(1);
     }
 }
+
+/// A spline target over one of two sides extended at once, exactly as wide as it, is continued to the
+/// other where that one ends on the walls beside it at both ends, and so adds no corner off the sheet
+/// as it was. The leg x 0…10 up to y = 30, the floor y = 0 of the slot x 36…40 between walls up to
+/// y = 70, and the base y −10…0 under both, x 0…44. The target over the leg is at y = 35 in the mean
+/// (the cubic through 35 at x = 0 and 10, its inner points 10 / 3 below and above, falling 1 in 1 at
+/// both ends), and goes on past it as the line y = 45 − x. Under it lie 10 · 45 over the leg, 20 · 10
+/// of the base alone, and over x 30…44, where the line is at 8 in the mean, 14 · 18: 902.
+#[test]
+fn a_spline_target_as_wide_as_one_side_reaches_the_other_that_ends_on_its_neighbours() {
+    let s = outline(&[
+        [0.0, -10.0],
+        [44.0, -10.0],
+        [44.0, 70.0],
+        [40.0, 70.0],
+        [40.0, 0.0],
+        [36.0, 0.0],
+        [36.0, 70.0],
+        [30.0, 70.0],
+        [30.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 30.0],
+        [0.0, 30.0],
+    ]);
+    let third = 10.0 / 3.0;
+    let [p0, p1, p2, p3] = [[0.0, 35.0], [third, 35.0 - third], [2.0 * third, 35.0 + third], [10.0, 35.0]].map(|[x, y]| Vec2::new(x, y));
+    let wall = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Cubic { p0, p1, p2, p3 }]], -5.0, 5.0).unwrap();
+    let tool = SplitTool::Face { body: &wall, face: 0 };
+    let (leg, floor) = (Vec3::new(5.0, 30.0, 0.0), Vec3::new(38.0, 0.0, 0.0));
+    for picks in [[leg, floor], [floor, leg]] {
+        assert_area(&extended(&s, &picks, ExtendLimit::UpTo(&tool)).unwrap(), 902.0);
+    }
+}
