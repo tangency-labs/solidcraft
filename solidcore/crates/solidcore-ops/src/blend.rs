@@ -2378,11 +2378,7 @@ fn pass_on(
     p.trim.unmapped_edge.set(false);
     let before = face_set(b);
     let mut fit_edge = None;
-    let barred = if turns_apart() {
-        turn_made_faces(b)
-    } else {
-        Vec::new()
-    };
+    let barred = faces_not_rolled_onto(b);
     let done = {
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
@@ -6181,49 +6177,6 @@ fn with_wall_rolls<T>(state: WallRolls, run: impl FnOnce() -> T) -> (T, WallRoll
     (made, left)
 }
 
-thread_local! {
-    /// Whether a later turn of this thread's blend may not roll a round over a sharp edge onto a
-    /// face an earlier turn made ([`with_turns_apart`]).
-    static TURNS_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn turns_apart() -> bool {
-    TURNS_APART.try_with(std::cell::Cell::get).unwrap_or(false)
-}
-
-/// (tangency-labs/solidcraft#43194) `run`, the turns of a blend whose rounds roll past the edges
-/// they overflow though the caller asked to keep those edges, refused where a later turn's round
-/// rolls over a sharp edge onto a face an earlier turn made ([`TURN_MADE_ID`]).
-///
-/// A low rib's top edge and its foot on the other side, the radius larger than the rib is wide: the
-/// top edge's round rolls past the rib's far top edge and leaves the wall under it lower, and the
-/// foot's round rolls onto the edge between them. The rib comes out lower than with the edge kept.
-/// The trim refused every such roll until #40901; the caller then kept the edge, one round after
-/// the other. A turn that ends on an earlier round without such a roll is built as before.
-fn with_turns_apart<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let _ = TURNS_APART.try_with(|c| c.set(self.0));
-        }
-    }
-    let _restore = Restore(TURNS_APART.try_with(|c| c.replace(true)).unwrap_or(false));
-    run()
-}
-
-/// The faces of `b` an earlier turn of its blend made ([`TURN_MADE_ID`]).
-fn turn_made_faces(b: &Brep) -> Vec<FaceId> {
-    b.face_list()
-        .iter()
-        .copied()
-        .filter(|&f| {
-            b.entity_attributes(EntityRef::Face(f))
-                .iter()
-                .any(|(_, a)| a.attribute_id() == TURN_MADE_ID)
-        })
-        .collect()
-}
-
 /// (SolidCraft #37515) `run`, a whole blend; where it fails after a round rolled past the end
 /// of its wall, `run` again with none doing so, and that result: a blend the roll cannot build
 /// is refused as it is without the roll, as too large with the size that fits where that is why.
@@ -7818,7 +7771,11 @@ fn blend_routes(
             let alone = refused_for(RoomReason::RailLeavesFace);
             let mut turn_options = options;
             // the turns roll past edges the caller asked to keep
-            let past_kept = alone && options.edge_overflow.keeps_edges();
+            let onto_earlier = if alone && options.edge_overflow.keeps_edges() {
+                OntoEarlier::Barred
+            } else {
+                OntoEarlier::Allowed
+            };
             if alone {
                 turn_options.edge_overflow = EdgeOverflow::RollPast;
             }
@@ -7847,12 +7804,7 @@ fn blend_routes(
             let mut built = Ok(None);
             for &(name, sides) in orders {
                 match crate::attempts::run_opt(name, || {
-                    let turns = || sides_in_turns(body, asked, turn_options, sides, alone);
-                    if past_kept {
-                        with_turns_apart(turns)
-                    } else {
-                        turns()
-                    }
+                    sides_in_turns(body, asked, turn_options, sides, alone, onto_earlier)
                 }) {
                     Ok(Some(made)) => {
                         built = Ok(Some(made));
@@ -8232,6 +8184,7 @@ fn crossing_in_turns(
             tag: PICKED_ID,
             alone: false,
             later_contact: LaterContact::Allow,
+            onto_earlier: OntoEarlier::Allowed,
         };
         let built = match in_turns(body, turned, &sequence) {
             // the other order is only a comparison: out of work, the one already built stands
@@ -8290,13 +8243,14 @@ enum Side {
 /// A tangent chain or a shared vertex must never be split between those turns. `None`, `body`
 /// untouched, where the picks are all of one side, a turn is refused, or the turns leave some
 /// of a picked edge sharp ([`left_sharp`]). `alone`: each turn builds as a round asked alone does
-/// ([`Turned::alone`]).
+/// ([`Turned::alone`]). `onto_earlier`: whether the second turn may roll onto what the first made.
 fn sides_in_turns(
     body: &Body,
     asked: Asked<'_>,
     options: BlendOptions,
     sides: [Side; 2],
     alone: bool,
+    onto_earlier: OntoEarlier,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
@@ -8366,6 +8320,7 @@ fn sides_in_turns(
         } else {
             LaterContact::Allow
         },
+        onto_earlier,
     };
     let Some((out, made, seen)) = in_turns(body, turned, &[0, 1])? else {
         return Ok(None);
@@ -9071,6 +9026,7 @@ fn pinched_wall_in_turns(
             tag: PICKED_ID,
             alone: false,
             later_contact: LaterContact::Allow,
+            onto_earlier: OntoEarlier::Allowed,
         };
         if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
             if !body.take_from_unchanged(&out, seen) {
@@ -9246,6 +9202,7 @@ fn turned_over_in_turns(
         tag: PICKED_ID,
         alone: false,
         later_contact: LaterContact::Allow,
+        onto_earlier: OntoEarlier::Allowed,
     };
     let mut refused = None;
     match in_turns_noting(body, turned, &[0, 1], &mut refused) {
@@ -9372,6 +9329,7 @@ fn sides_turned_over_in_turns(
         tag: PICKED_ID,
         alone: false,
         later_contact: LaterContact::Allow,
+        onto_earlier: OntoEarlier::Allowed,
     };
     let mut refused = None;
     match in_turns_noting(body, turned, &[0, 1], &mut refused) {
@@ -9398,6 +9356,41 @@ enum LaterContact {
     /// first on a low step (#40031). A later round that ends inside the material the earlier one
     /// filled is refused too ([`ends_inside`]).
     KeepApart,
+}
+
+/// Whether a later turn in [`in_turns`] may roll a round over a sharp edge onto a face an earlier
+/// turn made (tangency-labs/solidcraft#43194).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OntoEarlier {
+    /// It may.
+    Allowed,
+    /// It is refused: for turns whose rounds roll past the edges they overflow though the caller
+    /// asked to keep those edges.
+    ///
+    /// A low rib's top edge and its foot on the other side, the radius larger than the rib is
+    /// wide: the top edge's round rolls past the rib's far top edge and leaves the wall under it
+    /// lower, and the foot's round rolls onto the edge between them. The rib comes out lower than
+    /// with the edge kept. The trim refused every such roll until #40901; the caller then kept the
+    /// edge, one round after the other. A turn that ends on an earlier round without such a roll
+    /// is built as before.
+    Barred,
+}
+
+/// The attribute id of the faces [`in_turns`] made that no later turn may roll onto over a sharp
+/// edge ([`OntoEarlier::Barred`]), marked on the body the turns build on.
+const NOT_ROLLED_ONTO_ID: u64 = ids::USER_1 - 13;
+
+/// The faces of `b` marked [`NOT_ROLLED_ONTO_ID`].
+fn faces_not_rolled_onto(b: &Brep) -> Vec<FaceId> {
+    b.face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            b.entity_attributes(EntityRef::Face(f))
+                .iter()
+                .any(|(_, a)| a.attribute_id() == NOT_ROLLED_ONTO_ID)
+        })
+        .collect()
 }
 
 /// What [`in_turns`] builds: each asked edge's place in the body's native edge list and its
@@ -9429,6 +9422,9 @@ struct Turned<'a> {
     /// Whether a later turn's non-planar round faces must stay apart from earlier turns'
     /// non-planar round faces ([`LaterContact`]).
     later_contact: LaterContact,
+    /// Whether a later turn's round may roll over a sharp edge onto a face an earlier turn made
+    /// ([`OntoEarlier`]).
+    onto_earlier: OntoEarlier,
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -9592,6 +9588,7 @@ fn in_turns_noting(
         tag,
         alone,
         later_contact,
+        onto_earlier,
     } = turned;
     let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
@@ -9827,6 +9824,12 @@ fn in_turns_noting(
                         EntityRef::Face(f),
                         Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
                     )?;
+                    if onto_earlier == OntoEarlier::Barred {
+                        b.add_attribute(
+                            EntityRef::Face(f),
+                            Attribute::application(NOT_ROLLED_ONTO_ID, Behavior::Copy, TurnMade),
+                        )?;
+                    }
                 }
             }
             Ok(Ok::<_, Error>(()))
@@ -9846,11 +9849,11 @@ fn in_turns_noting(
             if !marks.is_empty() {
                 made.push(i);
             }
-            let alongs = attributes
+            let others = attributes
                 .iter()
-                .filter(|(_, a)| a.attribute_id() == ALONG_ID)
+                .filter(|(_, a)| [ALONG_ID, NOT_ROLLED_ONTO_ID].contains(&a.attribute_id()))
                 .map(|&(h, _)| h);
-            for h in marks.iter().copied().chain(alongs).collect::<Vec<_>>() {
+            for h in marks.iter().copied().chain(others).collect::<Vec<_>>() {
                 b.remove_attribute(EntityRef::Face(f), h)?;
             }
         }
@@ -10012,6 +10015,7 @@ fn full_round_in_turns(
         tag: PICKED_ID,
         alone: false,
         later_contact: LaterContact::Allow,
+        onto_earlier: OntoEarlier::Allowed,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -10120,6 +10124,7 @@ fn square_walls(
         tag: PICKED_ID,
         alone: true,
         later_contact: LaterContact::Allow,
+        onto_earlier: OntoEarlier::Allowed,
     };
     let backwards: Vec<usize> = sequence.iter().rev().copied().collect();
     for sequence in [sequence, backwards] {
@@ -13522,6 +13527,7 @@ fn strips_then_the_rest(
         tag: PICKED_ID,
         alone: false,
         later_contact: LaterContact::Allow,
+        onto_earlier: OntoEarlier::Allowed,
     };
     let sequence: Vec<usize> = (0..turns).collect();
     let note = crate::session::note();
@@ -13662,6 +13668,7 @@ fn strips_without_their_ends(
         tag: PICKED_ID,
         alone: false,
         later_contact: LaterContact::Allow,
+        onto_earlier: OntoEarlier::Allowed,
     };
     let sequence: Vec<usize> = (0..=strips).collect();
     let alone = sequence.get(..strips).unwrap_or_default();
