@@ -340,6 +340,10 @@ pub struct ImportedBody<B> {
     pub source_item: u64,
     /// Original STEP face entity of each kernel face, including seam pieces.
     pub face_origin: Vec<u64>,
+    /// The number each kernel face has when the body's shells are taken in the order the file
+    /// lists them, where the body has them in another one (a hollow of a surface model comes after
+    /// every solid's outer shell). A design names an import's faces by these numbers.
+    pub face_numbers: Option<Vec<usize>>,
     /// Solid name (the brep's label), else the product name.
     pub name: String,
     /// Original face label shared by every imported face, when meaningful and unambiguous.
@@ -447,6 +451,7 @@ impl<B> ImportHeals<B> {
             if let Some(b) = bodies.get_mut(h.index) {
                 b.body = h.body.clone();
                 b.face_origin.clone_from(&h.face_origin);
+                b.face_numbers = b.face_numbers.take().and_then(|n| h.face_source.iter().map(|&f| n.get(f).copied()).collect());
             }
         }
     }

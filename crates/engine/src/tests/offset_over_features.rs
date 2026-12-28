@@ -725,6 +725,188 @@ fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
     }
 }
 
+/// `plate-side-off-its-disc-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the
+/// 32 x 32 x 6 plate of #39040 with a disc of radius 9 about its corner, in one outline, and its side
+/// y = 32 moved in by 9. The plate would touch the disc along a line only; 0.73.0 left the disc out,
+/// 32 x 23 x 6 without a word. This build refuses the move. Opened, the plate is shown as saved, the
+/// move is said not to build, and the plate is kept; Undo shows it with its disc, not moved.
+#[test]
+fn a_side_moved_off_its_disc_by_0_73_0_is_said_and_kept() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-side-off-its-disc-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 32.0 * 23.0 * 6.0;
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("OffsetFace1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let whole = (32.0 * 32.0 + 0.75 * std::f64::consts::PI * 81.0) * 6.0;
+    let got = volume(&mut s);
+    assert!(rel(got, whole) < 1e-9, "not moved: {got}, by hand {whole}");
+}
+
+/// #41831: a plate's side at a disc of radius 14 about the plate's corner, moved in past the 4 mm bevel at
+/// its other end. By hand: the plate cut off at the moved side, and the disc but for the part on the
+/// plate, `49 π` less the strip from the side as drawn to the moved one. The disc's wall ran on
+/// straight past its arc: 57.332 mm³ too large at 12 mm.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_side_moved_past_the_bevel_at_its_end_keeps_its_disc_round() {
+    use std::f64::consts::PI;
+    for d in [3.0_f64, 6.0, 8.0, 10.0, 12.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40], [4, -44], [50, -44], [50, 0]], "closed": true}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 14}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 10, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, -30, 5]], "distance": -d}));
+        let strip = 0.5 * (d * (196.0 - d * d).sqrt() + 196.0 * cad_geom::det::asin(d / 14.0));
+        let bevel = 0.5 * cad_geom::det::powi((4.0 - d).max(0.0), 2);
+        let want = 10.0 * ((50.0 - d) * 44.0 - bevel + 196.0 * PI - (49.0 * PI - strip));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "by {d}: {got} against {want}");
+    }
+}
+
+/// #41816: the flat side of a D-shaped bar with 3 degrees of draft, moved out in several steps, makes the
+/// body one move makes. The bar's cone ran on straight after the first: 1.837 mm³ too large by 0.5
+/// and then 2 mm.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_drafted_bars_flat_moved_in_steps_makes_what_one_move_makes() {
+    let (tan, cos) = (cad_geom::det::tan(3f64.to_radians()), cad_geom::det::cos(3f64.to_radians()));
+    let bar = |steps: &[f64]| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[7.794228634059948, 4.5], [-7.794228634059948, 4.5]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-7.794228634059948, 4.5], "through": [0, -9], "end": [7.794228634059948, 4.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S", "profiles": "all", "distance": 6, "operation": "new", "body_name": "B", "taper": "3 deg"}),
+        );
+        let mut at = 4.5 + 3.0 * tan;
+        for d in steps {
+            run(&mut s, "solid.offset_face", json!({"faces": [[0, at, 3]], "distance": d}));
+            at += d / cos;
+        }
+        volume(&mut s)
+    };
+    for steps in [&[1.5, 1.5][..], &[1.0, 1.0, 1.0], &[0.5, 2.0], &[-2.0, -2.0]] {
+        let (got, want) = (bar(steps), bar(&[steps.iter().sum()]));
+        assert!((got - want).abs() < 1e-3, "{steps:?}: {got} against {want}");
+    }
+}
+
+/// What a side of a 60 x 40 x 20 block, its top edge there rounded 3, loses when it leans in by
+/// `angle` degrees about its foot: 60 times the wedge, 20^2 tan(angle) / 2, and the round's corner,
+/// 3^2 (cot(45 + angle / 2) - (45 - angle / 2) pi / 180), less the corner before, 3^2 (1 - pi / 4).
+fn leaned_off(angle: f64) -> f64 {
+    let deg = PI / 180.0;
+    let tan = |a: f64| (a * deg).det_sin() / (a * deg).det_cos();
+    let corner = 1.0 / tan(45.0 + angle / 2.0) - (45.0 - angle / 2.0) * deg;
+    60.0 * (200.0 * tan(angle) + 9.0 * corner - 9.0 * (1.0 - PI / 4.0))
+}
+
+/// A round hole: a point on its axis, its direction and its radius.
+type Hole = ([f64; 3], [f64; 3], f64);
+
+/// That block, its foot along x, with bosses 8 high of radius `radius` on its top at `middles`,
+/// and round `holes` cut in it, each from its point on.
+fn block_with_bosses(s: &mut Session, radius: f64, middles: &[[f64; 2]], holes: &[Hole]) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
+    run(s, "solid.fillet", json!({"body": "B", "edges": [[30, 0, 20]], "radius": 3}));
+    for &[x, y] in middles {
+        run(
+            s,
+            "solid.cylinder",
+            json!({"base": [x, y, 20], "axis": [0, 0, 1], "radius": radius, "height": 8, "operation": "join", "targets": ["B"]}),
+        );
+    }
+    for &(base, axis, radius) in holes {
+        run(s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": radius, "height": 40, "operation": "cut", "targets": ["B"]}));
+    }
+}
+
+/// #43428: a side leans in under a boss that its round then reaches, and the boss has a hole that
+/// goes on into the block. The boss came off with the whole hole, the block was closed over the foot,
+/// and the hole was filled below the boss without a word: 31.416 mm^3 of it in the issue's part.
+///
+/// The draft takes the same off whatever holes there are ([`leaned_off`]). One under a boss with
+/// such a hole may be refused, and then the part stays as it was. The others were right in 0.76.0.
+#[test]
+fn a_draft_under_a_bored_boss_does_not_fill_the_hole() {
+    let up = [0.0, 0.0, 1.0];
+    let one: &[[f64; 2]] = &[[30.0, 9.0]];
+    let two: &[[f64; 2]] = &[[18.0, 9.0], [42.0, 9.0]];
+    let into_block = ([30.0, 9.0, 10.0], up, 1.0);
+    let cases: [(&str, f64, f64, &[[f64; 2]], &[Hole], bool); 13] = [
+        ("no hole", 10.0, 4.0, one, &[], false),
+        ("no hole, 5 degrees", 5.0, 4.0, &[[30.0, 7.5]], &[], false),
+        ("two bosses, no hole", 10.0, 4.0, two, &[], false),
+        ("a hole that ends in the boss", 10.0, 4.0, one, &[([30.0, 9.0, 25.0], up, 1.0)], false),
+        ("a hole that ends at the block's top", 10.0, 4.0, one, &[([30.0, 9.0, 20.0], up, 1.0)], false),
+        ("a hole across the boss", 10.0, 4.0, one, &[([20.0, 9.0, 24.0], [1.0, 0.0, 0.0], 1.0)], false),
+        ("the issue's part", 10.0, 4.0, one, &[into_block], true),
+        ("5 degrees", 5.0, 4.0, &[[30.0, 7.5]], &[([30.0, 7.5, 10.0], up, 1.0)], true),
+        ("a screw boss", 10.0, 3.0, &[[30.0, 8.0]], &[([30.0, 8.0, 16.0], up, 1.25)], true),
+        ("a hole down and one out of the side", 10.0, 4.0, one, &[into_block, ([30.0, 9.0, 24.0], [1.0, 0.0, 0.0], 1.0)], true),
+        ("a slanted hole", 10.0, 4.0, one, &[([26.0, 9.0, 12.0], [1.0, 0.0, 1.5], 1.0)], true),
+        ("a slanted hole out of the back", 10.0, 4.0, one, &[([30.0, 13.5, 13.0], [0.0, -1.0, 2.0], 0.8)], true),
+        ("two bosses, one with a hole", 10.0, 4.0, two, &[([18.0, 9.0, 10.0], up, 1.0)], true),
+    ];
+    for (what, angle, radius, middles, holes, may_refuse) in cases {
+        for tilt in [0.0, 30.0] {
+            let mut s = Session::default();
+            block_with_bosses(&mut s, radius, middles, holes);
+            let before = volume_of(&mut s, "B");
+            let (sin, cos) = ((tilt * PI / 180.0).det_sin(), (tilt * PI / 180.0).det_cos());
+            if tilt > 0.0 {
+                run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [1, 0, 0], "angle": tilt, "origin": [0, 0, 0]}));
+            }
+            let up = [0.0, -sin, cos];
+            let made = s.execute(
+                "solid.draft",
+                &json!({"body": "B", "faces": [[30.0, -8.0 * sin, 8.0 * cos]], "angle": angle, "neutral": {"origin": [0, 0, 0], "normal": up}, "pull": up}),
+            );
+            let got = volume_of(&mut s, "B");
+            assert!(made.is_ok() || may_refuse, "{what}, tilted {tilt}: volume {got}, {made:?}");
+            let want = if made.is_ok() { before - leaned_off(angle) } else { before };
+            assert!((got - want).abs() < 1e-4, "{what}, tilted {tilt}: volume {got}, want {want}, before {before}, {made:?}");
+        }
+    }
+}
+
+/// `draft-under-a-bored-boss-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run --save`):
+/// the part of #43428 after its draft, with 10 mm of the hole filled. By hand, the part is
+/// 48000 - (1 - pi/4) 3^2 60 + 128 pi - 18 pi before the draft and [`leaned_off`] less after it; saved,
+/// it has 10 pi more. Opened, it is shown as saved and said not to come out so any more. Undo shows
+/// the rebuild: the draft refused, which leaves the part as before it, or the right one.
+#[test]
+fn a_draft_0_76_0_filled_a_hole_in_says_so_when_opened() {
+    let before = 48_000.0 - (1.0 - PI / 4.0) * 9.0 * 60.0 + 110.0 * PI;
+    let right = before - leaned_off(10.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/draft-under-a-bored-boss-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let opened = volume_of(&mut s, "B");
+    let said = s.settle_recheck(true).join(" ");
+    let kept = volume_of(&mut s, "B");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume_of(&mut s, "B");
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    let all = format!("opened {opened}, kept {kept}, rebuilt {rebuilt} (right {right}, before the draft {before}), errors {errors:?}, said: {said}");
+    assert!((opened - right - 10.0 * PI).abs() < 1e-3 && (kept - opened).abs() < 1e-3, "{all}");
+    assert!(said.contains("no longer builds") || said.contains("came out differently"), "{all}");
+    let want = if errors.is_empty() { right } else { before };
+    assert!((rebuilt - want).abs() < 1e-3, "{all}");
+}
+
 /// The top of a block moves with the round along its front edge while a rib, a narrow rib or a pin
 /// stands on it and hangs out over the round (#43175). The edges of its foot are pieces of longer
 /// curves, and these moves were refused. By hand: the block is 60 x 40 x (20 + d) less the
@@ -752,46 +934,6 @@ fn a_top_moves_with_its_round_under_a_rib_that_hangs_over_it() {
             let got = volume(&mut s);
             assert!((got - want).abs() < 1e-4, "{params} at {d}: {got} against {want}");
         }
-    }
-}
-
-/// A side leans in by 10 degrees under a boss near the rounded rim of a block's top, and the boss has a hole
-/// down into the block (10 deep there). The boss came off with its hole and the block, closed over
-/// the foot, filled the lower part of it: 31.416 mm^3 too much, without a word. Such a draft may be
-/// refused, and then the part stays as it was, but it does not fill the hole.
-///
-/// By hand, without the hole: the section is 40 x 20 less the wedge 20^2 tan(10) / 2 and the round's
-/// corner, whose flats meet at 100 degrees, 3^2 (cot(50) - 40 pi / 180), over 60 mm; the boss adds
-/// pi 4^2 8.
-#[test]
-fn a_draft_under_a_bored_boss_does_not_fill_the_hole() {
-    let deg = PI / 180.0;
-    let tan = |a: f64| (a * deg).det_sin() / (a * deg).det_cos();
-    let drafted = 60.0 * (800.0 - 200.0 * tan(10.0) - 9.0 * (1.0 / tan(50.0) - 40.0 * deg)) + 128.0 * PI;
-    let before = 48_000.0 - (1.0 - PI / 4.0) * 9.0 * 60.0 + 128.0 * PI;
-    // (without a hole, with one that ends in the boss, and with one that goes on into the block)
-    for (floor, may_refuse) in [(28.0, false), (25.0, false), (10.0, true)] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
-        run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[30, 0, 20]], "radius": 3}));
-        run(
-            &mut s,
-            "solid.cylinder",
-            json!({"base": [30, 9, 20], "axis": [0, 0, 1], "radius": 4, "height": 8, "operation": "join", "targets": ["B"]}),
-        );
-        if floor < 28.0 {
-            run(
-                &mut s,
-                "solid.cylinder",
-                json!({"base": [30, 9, floor], "axis": [0, 0, 1], "radius": 1, "height": 40, "operation": "cut", "targets": ["B"]}),
-            );
-        }
-        let hole = PI * (28.0 - floor);
-        let made = s.execute("solid.draft", &json!({"body": "B", "faces": [[30, 0, 8]], "angle": 10, "neutral": "XY"}));
-        assert!(made.is_ok() || may_refuse, "floor {floor}: {made:?}");
-        let want = if made.is_ok() { drafted } else { before } - hole;
-        let got = volume(&mut s);
-        assert!((got - want).abs() < 1e-4, "floor {floor}: {got} against {want}; {made:?}");
     }
 }
 
