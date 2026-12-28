@@ -422,11 +422,9 @@ fn a_small_curved_face_leaves_its_shadow_unchecked() {
     let body = join_apart(&[block([0.0; 3], [100.0, 100.0, 5.0]), sphere(v(50.0, 50.0, 10.0), 1.0).unwrap()]).unwrap().unwrap();
     let report = check(&body, Z);
     let behind = faces(&report, |f| f.reason == Some(Reason::BehindUnchecked));
-    // The other solid blocks both ways, so the top and the underside.
-    assert!(!behind.is_empty(), "{report:#?}");
-    for f in behind {
-        near(report.faces[f].unchecked, 4.0, 0.05);
-    }
+    // The plate's top: the ball isn't in the way of its underside.
+    let [top] = behind[..] else { panic!("{report:#?}") };
+    near(report.faces[top].unchecked, 4.0, 0.05);
 }
 
 #[test]

@@ -101,7 +101,8 @@ pub struct Undercuts {
     /// One entry a face, in the body's order.
     pub faces: Vec<FaceUndercut>,
     /// "Free" means free down to this size, in mm. It is coarser than usual where a tall wall
-    /// leans a little off the pull.
+    /// leans a little off the pull. Beside a sharp inner corner or a round face a wider strip of
+    /// a wall can be missed.
     pub free_tolerance: f64,
     /// The steps the work took.
     pub steps: u64,
@@ -372,7 +373,7 @@ fn read_face(
             // Told first, whichever way it faces: finding that out can take long.
             let shape = Shape::Cylinder { origin, axis: axis.vec(), radius, outward: 1.0 };
             let either = Patch { face: f, solid, shape, rings: outline.rings, error: SAG };
-            if outline_offset(&either).is_some_and(|ends| ends.iter().all(|off| off.abs() > BESIDE)) {
+            if off_either_way(&either) {
                 return Ok(Err(Reason::NotCovered));
             }
             outline.rings = either.rings;
@@ -396,6 +397,12 @@ fn read_face(
     }
     let flat = matches!(shape, Shape::Plane { .. }) && outline.straight;
     Ok(Ok((patch, flat)))
+}
+
+/// Whether a round face's outline lies too far off its surface for [`mismatch`], both as a boss
+/// and as a hole.
+fn off_either_way(patch: &Patch) -> bool {
+    outline_offset(patch).is_some_and(|ends| ends.iter().all(|off| off.abs() > BESIDE))
 }
 
 /// Why the outline of a patch can't be this face's, if it can't. `area` is the kernel's area, and
@@ -669,6 +676,34 @@ mod tests {
     fn told(patch: &Patch, area: f64, gap: bool) -> Option<Reason> {
         let stopped = || false;
         mismatch(patch, area, gap, &mut Poll::new(&stopped, None)).ok().flatten()
+    }
+
+    /// The whole body is opened to see which way a round face faces, unless it is refused anyway.
+    #[test]
+    fn a_round_outline_off_its_surface_is_told_whichever_way_it_faces() {
+        // Around the axis Z at these distances, on a surface of radius 10.
+        let round = |far: [f64; 2]| {
+            let corner = |i: usize| v(far[i % 2] * [1.0, 0.0, -1.0, 0.0][i], far[i % 2] * [0.0, 1.0, 0.0, -1.0][i], 5.0);
+            let shape = Shape::Cylinder { origin: v(0.0, 0.0, 0.0), axis: Vec3::Z, radius: 10.0, outward: 1.0 };
+            Patch { face: 0, solid: 0, shape, rings: vec![(0..4).map(corner).collect()], error: SAG }
+        };
+        for (far, off) in [
+            ([10.0, 10.0], false),
+            ([10.01, 10.01], true),
+            ([9.99, 9.99], true),
+            ([9.99, 10.01], true),
+            ([10.0, 10.01], false),
+            ([9.99, 10.0], false),
+        ] {
+            let patch = round(far);
+            assert_eq!(off_either_way(&patch), off, "{far:?}");
+            // Refused only where both ways would be.
+            let refused = |outward: f64| {
+                let Shape::Cylinder { origin, axis, radius, .. } = patch.shape else { panic!("no cylinder") };
+                outline_offset(&Patch { shape: Shape::Cylinder { origin, axis, radius, outward }, ..patch.clone() }).unwrap()[1].abs() > BESIDE
+            };
+            assert_eq!(refused(1.0) && refused(-1.0), off, "{far:?}");
+        }
     }
 
     /// Side A 9 and 1 unchecked, against what the coarser pass finds.
