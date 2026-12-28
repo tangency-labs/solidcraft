@@ -55,6 +55,11 @@ pub struct Reading {
     pub points: Vec<Point>,
     pub curves: Vec<String>,
     pub constraints: Vec<String>,
+    /// Parameters its expressions name that the design doesn't have. The dimensions and points
+    /// that use them keep their last sizes; give those another expression, or add the parameters
+    /// again. Left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_parameters: Vec<String>,
 }
 /// The sheet Cancel reply names its exact drawing, sheet, view (a view's sketch only) and sketch
 /// by encoded ids.
