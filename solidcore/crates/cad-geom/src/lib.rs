@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
+pub mod about_line;
 pub mod affine;
 pub mod annotation;
 pub mod arc_fit;
@@ -62,6 +63,7 @@ pub mod retained_triangle;
 pub mod ribbon;
 pub mod rigid;
 pub mod ring;
+pub mod ring_section;
 pub mod rolling_circle;
 pub mod run;
 pub mod simple_region;

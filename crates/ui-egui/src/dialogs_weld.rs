@@ -21,6 +21,8 @@ pub struct WeldDialog {
     pub type_chosen: bool,
     /// The type the clicks chose last, to see the panel choose another.
     told_type: Option<WeldType>,
+    /// The type the last preview was built as: what it said is not said of another type.
+    previewed_type: Option<WeldType>,
     /// The picks the type was last told from.
     told_from: String,
     /// The fillet size the panel last set itself (its default, then the picked sheets'
@@ -489,6 +491,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.why = None;
             state.notes = built.notes.iter().map(|n| worded(n)).collect();
             state.panel.path_length = built.path_length;
+            state.panel.no_path = !built.beads.is_empty() && built.path_length.is_none();
             state.panel.path_run = built.path_run;
             state.panel.path_course = built.path_course;
             state.panel.section_runs = built.sections;
@@ -691,6 +694,10 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         asked.to_string()
     };
     let Kind::Weld(state) = &mut d.kind else { return false };
+    if state.previewed_type != Some(state.panel.weld_type) {
+        state.why = None;
+        state.notes.clear();
+    }
     restyle(state);
     // one preview is worked out at a time: a newer one starts when the one running is done, but
     // Done does not wait for one no longer asked for: it ends by itself, its beads dropped (W122)
@@ -704,6 +711,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     }
     if key != state.previewed && state.jobs.build.is_none() {
         state.previewed = key.clone();
+        state.previewed_type = Some(state.panel.weld_type);
         state.jobs.since = None;
         app.session.drop_weld_draft();
         let plan = if shown.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };

@@ -13,7 +13,7 @@ use solidcraft_kernel::bead::End;
 
 use crate::stock::{Face, Part, Rim};
 use crate::surf::Surf;
-use crate::{Cover, Ends, Finish};
+use crate::{Corner, Cover, Ends, Finish, Length, ROOT_STRIPS, Refusal};
 
 /// Thinner than this (mm) no bead is laid: the weld tolerance (0.1 mm, half the tightest fillet
 /// size limit of ISO 5817:2023 Table 1, No. 1.20 level C, 0.2 mm).
@@ -123,6 +123,12 @@ pub(crate) fn evened(need: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// How much further (1 the least) than it must a bead takes to turn its sections into an upright edge
+/// at its end ([`Upright`]), how many of its wall legs at least, and the most of its half root.
+const TURN_EASE: f64 = 1.4;
+const TURN_LEGS: f64 = 2.0;
+const TURN_ROOM: f64 = 0.9;
+
 /// The value at `x` (0 the first) of the smooth curve through `values`.
 fn through(values: &[f64], x: f64) -> f64 {
     let last = values.len().saturating_sub(1);
@@ -227,7 +233,8 @@ pub(crate) struct Section {
     /// Whether the section lies past an end of the root, where the bead runs on into another
     /// part ([`Tracer::guide`]).
     pub beyond: bool,
-    /// The shaped end the section is in (0 the root's start, 1 its end).
+    /// The shaped end the section is in, or the end where it turns into an upright edge (0 the
+    /// root's start, 1 its end).
     pub shaped: Option<usize>,
     /// The part the seat leg lies on ([`Tracer::seat_of`]).
     pub on: usize,
@@ -435,6 +442,39 @@ pub(crate) struct Tracer<'a> {
     /// How much prouder than asked the face is made along the root: the root's parameter at the
     /// first and last of the values, and the values, evenly apart ([`evened`]).
     pub prouder: RefCell<Option<([f64; 2], Vec<f64>)>>,
+    /// The bead's two ends at an upright edge of the wall that the weld goes on round
+    /// ([`Tracer::stand_upright`]).
+    pub upright: [Option<Upright>; 2],
+    /// Where along the root nothing lies under it ([`Tracer::open_under`]).
+    pub bare: Vec<[f64; 2]>,
+    /// The stretches of the root, by its parameter, where a leg (0 the wall's, 1 the seat's) runs on over an
+    /// opening in its part's face to its size ([`crate::openings`]), and whether each does at the section read.
+    pub openings: RefCell<Vec<([f64; 2], usize)>>,
+    pub running: Cell<[bool; 2]>,
+}
+
+/// An end of a bead at the foot of an upright edge of its wall that the weld goes on round. Square
+/// to its own root, the section there leans out of the edge wherever the root slopes (a post on a
+/// round tube): the two beads that meet there then ended on two planes with the corner open between
+/// them, or a leg ran off the wall and the bead thinned to nothing. Towards such an end the sections
+/// turn, all the way at the end itself, until they stand in the edge.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Upright {
+    at: Vec3,
+    along: Vec3,
+    /// How far (mm) from the corner the turn starts.
+    reach: f64,
+    /// The wall leg at the corner over the leg asked ([`Corner::lift`]).
+    lift: f64,
+}
+
+impl Upright {
+    /// How much of the way into the edge the section at `p` is turned: all of it (1) at the corner,
+    /// none (0) from `reach` on, which it leaves with no kink.
+    fn share(&self, p: Vec3) -> f64 {
+        let u = (1.0 - (p - self.at).len() / self.reach).clamp(0.0, 1.0);
+        u * u
+    }
 }
 
 /// A part the next bead at an end of the root lies on, its seat flush with this bead's.
@@ -532,8 +572,16 @@ impl<'a> Tracer<'a> {
                 let lies = on.iter().any(|[from, to]| t >= *from && t <= *to);
                 let Some(leg) = self.leg_from_beside(part, face, lies, r, tan, toward, z) else { continue };
                 // (over another part only where the leg is whole there)
-                let Some(surf) = leg.faces.last().filter(|_| k == 0 || !leg.short()).and_then(|&f| part.face(f).surf) else { continue };
-                if best.as_ref().is_none_or(|(_, _, held)| held.off(leg.toe()) > 0.0) {
+                if k > 0 && leg.short() {
+                    if lies {
+                        cut_off = Some((k, leg));
+                    }
+                    continue;
+                }
+                let Some(surf) = leg.faces.last().and_then(|&f| part.face(f).surf) else { continue };
+                // (as high on both where they are flush: the first keeps it. Rounding chose between them section
+                // by section beside a girth joint, and that stretch of the bead was not built, W360)
+                if best.as_ref().is_none_or(|(_, _, held)| held.off(leg.toe()) > FLUSH) {
                     best = Some((k, leg, surf));
                 }
             }
@@ -643,6 +691,113 @@ impl<'a> Tracer<'a> {
             }
         }
         stretch
+    }
+
+    /// Turns the bead's sections into the upright edges its ends stand at, as `corners` give them
+    /// (after [`Tracer::end_as`]). An end with no room to turn in stays square to its root: the
+    /// corner is then not made, and the weld says so.
+    pub(crate) fn stand_upright(&mut self, corners: &[Option<Corner>; 2]) {
+        let middle = self.curve.point(self.halfway());
+        for (which, corner) in corners.iter().enumerate() {
+            let (Some(corner), Some(&t), Some(middle)) = (corner, self.span.get(which), middle) else { continue };
+            let (Some(at), Some(tan)) = (self.curve.point(t), self.curve.tangent(t)) else { continue };
+            let lean = lean(tan, corner.along).abs();
+            let level2 = 1.0 - lean * lean;
+            if (lean < 1e-9 && corner.lift < 1.0 + 1e-9) || level2 < 1e-3 {
+                continue;
+            }
+            // Near the corner a leg that leans towards the edge must not reach it below its toe: the
+            // lean at `d` from the corner is at most 2 d / reach of the root's own.
+            let tall = self.legs[0] * corner.lift;
+            let least = 2.0 * tall * lean / level2;
+            let room = TURN_ROOM * (middle - at).len();
+            if room < 1.15 * least {
+                continue;
+            }
+            let reach = (TURN_EASE * least).max(TURN_LEGS * tall).min(room);
+            if let Some(slot) = self.upright.get_mut(which) {
+                *slot = Some(Upright { at, along: corner.along, reach, lift: corner.lift });
+            }
+        }
+    }
+
+    /// Keeps the bead, which would run along `stretch` of the root, to one length of it (after
+    /// [`Tracer::end_as`] and [`Tracer::stand_upright`]): the same sections as the whole bead's there but
+    /// for the length's own ends. Refused where such an end lies in the turn into an upright edge, where
+    /// the bead has its whole legs.
+    pub(crate) fn keep_to(&mut self, length: &Length, stretch: [f64; 2]) -> Result<[f64; 2], Refusal> {
+        let on = [stretch[0].max(length.on[0]), stretch[1].min(length.on[1])];
+        if !(on[1] > on[0]) {
+            return Err(Refusal::Short(0.0));
+        }
+        let turns = |t: f64| self.curve.point(t).is_some_and(|p| self.turning(p).is_some());
+        if length.shapes.iter().zip(on).any(|(shape, near)| shape.is_some_and(|shape| turns(near) || turns(shape.until))) {
+            return Err(Refusal::Nowhere("a tapered or rounded end does not fit beside a corner".to_string()));
+        }
+        self.shapes = length.shapes;
+        Ok(on)
+    }
+
+    /// Adds to `read`, the places along a length of the root `whole` with [`crate::whole_legs`] at each, those past its two
+    /// ends, `step` apart, where a leg is cut short there: on to where both have their size, the root ends or has no
+    /// section. So an opening the length starts, ends or lies in is found as on the whole root.
+    pub(crate) fn read_past(&mut self, whole: &crate::WholeRoot, read: &mut Vec<(f64, Option<[bool; 2]>)>, step: f64) {
+        let own = std::mem::replace(&mut self.shapes, whole.shapes);
+        // (what is met past the length is none of its own)
+        let (bulged, notes) = (self.bulged.get(), self.notes.borrow().len());
+        let [a, b] = whole.on;
+        for (end, way) in [(read.first().copied(), -step), (read.last().copied(), step)] {
+            let Some((from, mut is)) = end else { continue };
+            let mut past = Vec::new();
+            let mut t = from;
+            while is.is_some_and(|is| is != [true; 2]) && (t - from).abs() < b - a {
+                // (up to the very end of an open root)
+                let next = if whole.closed { t + way } else { (t + way).clamp(a, b) };
+                if next == t {
+                    break;
+                }
+                t = next;
+                let on = a + (t - a).rem_euclid(b - a);
+                let on = if whole.closed { on } else { t };
+                let bare = self.open_under([on - 0.5 * step, on + 0.5 * step].map(|t| t.clamp(a, b)), 1);
+                let open = bare.iter().any(|[from, to]| on >= *from && on <= *to);
+                is = if open { None } else { crate::whole_legs(&self.section(on)) };
+                past.push((t, is));
+            }
+            if way > 0.0 {
+                read.extend(past);
+            } else {
+                past.reverse();
+                past.append(read);
+                *read = past;
+            }
+        }
+        self.shapes = own;
+        self.bulged.set(bulged);
+        self.notes.borrow_mut().truncate(notes);
+    }
+
+    /// Whether the wall leg, whole at the root's parameter `whole` and cut short at `cut`, loses its length all at once
+    /// between the two, at the side of an opening in the wall, and not by and by, at an edge at a slant.
+    pub(crate) fn steps(&self, mut whole: f64, mut cut: f64) -> bool {
+        let leg = |t: f64| self.section(t).ok().map(|s| ((s.wall.toe() - s.r).len(), s.wall.short()));
+        for _ in 0..32 {
+            let mid = 0.5 * (whole + cut);
+            match leg(mid) {
+                Some((_, true)) => cut = mid,
+                Some((_, false)) => whole = mid,
+                None => return false,
+            }
+        }
+        leg(whole).zip(leg(cut)).is_some_and(|((long, _), (left, _))| left < long - THIN)
+    }
+
+    /// The end at an upright edge whose turn the section at `p` is in, which end, and how much of
+    /// the turn it has made.
+    fn turning(&self, p: Vec3) -> Option<(usize, Upright, f64)> {
+        // (the end it is turned furthest into: round a shaft with a flat both are near)
+        let turns = self.upright.iter().enumerate().filter_map(|(which, up)| up.map(|up| (which, up, up.share(p))));
+        turns.filter(|(.., share)| *share > 0.0).max_by(|a, b| a.2.total_cmp(&b.2))
     }
 
     /// The share of its legs the bead keeps where the joint opens to `open`, its ends aside.
@@ -791,7 +946,8 @@ impl<'a> Tracer<'a> {
     /// root, as far along the root's last direction as `t` lies past the end: the bead goes
     /// straight on into the part that ends the root, to be cut off at that part's skin. (A bead
     /// that stopped square to its root there left a wedge open against that part: the slit
-    /// between the brace's two beads in runs 4 to 6.)
+    /// between the brace's two beads in runs 4 to 6.) Near an upright edge the weld goes on round,
+    /// the direction is turned until the section square to it stands in that edge ([`Upright`]).
     pub(crate) fn guide(&self, t: f64) -> Option<(Vec3, Vec3, bool)> {
         let ([a, b], [start, end]) = (self.span, self.ends);
         if t < a
@@ -804,7 +960,9 @@ impl<'a> Tracer<'a> {
         {
             return Some((p + tan * ((t - b) * self.pace), tan, true));
         }
-        Some((self.curve.point(t)?, self.curve.tangent(t)?, false))
+        let (at, tan) = (self.curve.point(t)?, self.curve.tangent(t)?);
+        let turned = self.turning(at).and_then(|(_, up, share)| less_along(tan, up.along, share));
+        Some((at, turned.unwrap_or(tan), false))
     }
 
     /// A leg past an end of the root: over its face's own surface to its size, whatever edges
@@ -840,7 +998,12 @@ impl<'a> Tracer<'a> {
         let r = if beyond { meet(&wall_surf, &seat_surf, r, tan).ok_or(Flaw::Flat(open.to_degrees()))? } else { r };
         let (_, _, dw, ds) = sides(r).ok_or(Flaw::NoPoint)?;
         let (share, dome, shaped) = self.share(t, at, open);
-        let [on_wall, on_seat] = self.legs.map(|z| z * share);
+        // (at a corner the weld goes on round both beads have their whole legs, the wall legs of one
+        // height up the edge they share)
+        let turning = self.turning(at);
+        let (share, lift) = turning.map_or((share, 1.0), |(_, up, u)| (share + (1.0 - share) * u, 1.0 + (up.lift - 1.0) * u));
+        let shaped = shaped.or(turning.map(|(which, ..)| which));
+        let [on_wall, on_seat] = [self.legs[0] * share * lift, self.legs[1] * share];
         if on_wall.min(on_seat) < THIN {
             return Err(Flaw::Flat(open.to_degrees()));
         }

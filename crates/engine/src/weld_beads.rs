@@ -625,14 +625,15 @@ pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState
 }
 
 /// [`build_weld_preview_adding`] for the request `task` of the open Weld panel: a newer request
-/// stops a fillet's curved beads, and they are cut from the ones [`weld_stand_in_for`] sewed.
+/// stops a fillet's curved beads, and they are cut from the ones [`weld_stand_in_for`] sewed. A weld
+/// along a path is kept whole between requests, so that a dragged From/To arrow only cuts it (W126).
 pub fn build_weld_preview_for(
     task: &WeldTask,
     settings: &mut WeldSettings,
     world: &Arc<ModelState>,
     last: Option<&(WeldSettings, Arc<ModelState>, WeldPreview)>,
 ) -> Result<WeldPreview, String> {
-    if settings.weld_type != "fillet" || settings.path.is_some() {
+    if !matches!(settings.weld_type.as_str(), "fillet" | "butt" | "edge" | "seam") || settings.path.is_some() {
         return build_weld_preview_adding(settings, world, last);
     }
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
@@ -790,7 +791,9 @@ pub fn weld_stand_in_for(task: &WeldTask, settings: &WeldSettings, world: &Model
 /// with no ends. False for another weld type. For a thread of its own, like the preview.
 pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState) -> bool {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts) || solidcraft_doc::weld_build::fillet_picks_closed(settings, &parts)
+    solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts)
+        || solidcraft_doc::weld_build::fillet_picks_closed(settings, &parts)
+        || solidcraft_doc::weld_build::crossing_runs_closed(settings, &parts)
 }
 
 /// Whether the picks of `settings` name a curved joint on the model `world`, one the curved bead

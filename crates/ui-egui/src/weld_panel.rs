@@ -283,6 +283,9 @@ pub struct WeldPanelState {
     /// The length of the weld's path (mm), as its preview's builder tells it; none before a
     /// preview, or where the builder does not tell it.
     pub path_length: Option<f64>,
+    /// The weld previewed runs along no path (a relief filled): From/To and Intermittent mean
+    /// nothing on it and are not shown (W126).
+    pub no_path: bool,
     /// The straight run From/To is laid along, from the end its start is measured from, as the
     /// preview's builder tells it: the drag arrows for the start and the length stand on it.
     pub path_run: Option<[[f64; 3]; 2]>,
@@ -483,6 +486,7 @@ impl Default for WeldPanelState {
             extent_start: "0".into(),
             extent_length: "100".into(),
             path_length: None,
+            no_path: false,
             path_run: None,
             path_course: Vec::new(),
             section_runs: Vec::new(),
@@ -675,10 +679,10 @@ impl WeldPanelState {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
     }
 
-    /// The weld types whose bead From/To cuts (6a); a fillet closed round its joint too, laid
+    /// The weld types whose bead From/To cuts (6a), but for a weld along no path; a fillet closed round its joint too, laid
     /// from where its ring starts (#24180 W10).
     pub fn extent_built(&self) -> bool {
-        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam)
+        !self.no_path && matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam)
     }
 
     /// The weld types whose tacks or spots are numbered for Instances to skip, with no row of

@@ -11,6 +11,7 @@
 //! sections with the same faces under their legs make a segment; [`fit`] turns each of a
 //! segment's curves into one edge; [`shell`] lays the faces out for the kernel's sewing.
 
+mod corner;
 mod fit;
 mod section;
 mod shell;
@@ -27,6 +28,7 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, PointClass};
 
+pub use corner::corner;
 use fit::{MOST_PIECES, fair, leg_edge, off_surface};
 use section::{Flaw, Leg, Section, Sig, THIN, Tracer};
 use stock::Part;
@@ -443,6 +445,22 @@ pub struct Sewn {
     samples: Vec<Vec3>,
     /// Points of the root itself, for telling which piece of a cut bead is the bead.
     roots: Vec<Vec3>,
+    /// The sections its stretches end on: what [`corner`] carries round to the next bead.
+    tips: Vec<Section>,
+    /// The bead in cells ([`Sewn::cells`]).
+    cells: Option<Vec<Vec<Vec3>>>,
+}
+
+/// An outside corner of a standing part that a weld goes on round: the upright edge between the
+/// walls of the two beads that end at its foot. Both end on a section that stands in that edge, and
+/// [`corner`] makes the piece between them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Corner {
+    /// The way up the edge from its foot (a unit vector).
+    pub along: Vec3,
+    /// How much longer than asked the two beads' wall legs are up the edge, so that neither is
+    /// under its size square to its root: one over the cosine of the steeper root's slope there.
+    pub lift: f64,
 }
 
 impl Sewn {
@@ -476,12 +494,18 @@ pub struct Ends {
     /// What the weld's next beads at the root's ends are laid on where that is another part than
     /// this bead's seat: its place in [`Joint::others`], and its face under their roots.
     pub seats: Vec<(usize, usize)>,
+    /// The outside corners at the root's start and end that the weld goes on round.
+    pub corners: [Option<Corner>; 2],
+    /// The throat with penetration (mm, from the bead's face), of a bead fused past its legs.
+    pub deep: Option<f64>,
+    /// The seat's sharp edges are its own ends and none an opening: a leg ends at them, whole on both sides or not.
+    pub own_edges: bool,
 }
 
 impl Ends {
     /// Both ends free, and shaped as `end`.
     pub fn both(end: End) -> Self {
-        Ends { shapes: [Some(end); 2], meets: Vec::new(), seats: Vec::new() }
+        Ends { shapes: [Some(end); 2], meets: Vec::new(), seats: Vec::new(), corners: [None; 2], deep: None, own_edges: false }
     }
 }
 
@@ -539,6 +563,10 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
         over: Vec::new(),
         on_seat: Vec::new(),
         prouder: RefCell::new(None),
+        upright: [None; 2],
+        bare: Vec::new(),
+        openings: RefCell::new(Vec::new()),
+        running: Cell::new([false; 2]),
     };
     if tracer.wall.face(joint.wall_face).surf.is_none() {
         return Err(Refusal::Face("wall"));
@@ -548,6 +576,15 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
     }
     tracer.lie_over(&ends.seats);
     let [a, b] = if closed { [a, b] } else { tracer.end_as(ends) };
+    if !closed {
+        tracer.stand_upright(&ends.corners);
+    }
+    // (the whole root's stretch and ends, for what lies beside a length of it)
+    let root = WholeRoot { on: [a, b], closed, shapes: tracer.shapes };
+    let ([a, b], closed) = match only {
+        Some(length) => (tracer.keep_to(length, [a, b])?, false),
+        None => ([a, b], closed),
+    };
     // (a square end stops short of a flush one: what is left out there is no gap in the bead)
     let along: Vec<Vec3> = (0..=64).filter_map(|k| tracer.curve.point(a + (b - a) * f64::from(k) / 64.0)).collect();
     let length: f64 = along.windows(2).map(|w| (w[1] - w[0]).len()).sum();
@@ -671,6 +708,9 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
     // Points of the root itself, for telling which piece of a cut bead is the bead: what a cut
     // leaves on the far side of a thin part the bead ran on into is none of it.
     let mut roots: Vec<Vec3> = Vec::new();
+    let mut tips: Vec<Section> = Vec::new();
+    // (a fused bead is in its parts on purpose: not proved clear of them)
+    let mut cells: Option<Vec<Vec<Vec3>>> = tracer.deep.is_none().then(Vec::new);
     let mut first_refusal = None;
     for span in spans {
         let long: f64 = span.windows(2).map(|w| (w[1].r - w[0].r).len()).sum();
@@ -714,6 +754,7 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
                         stats.covered += within;
                         stats.faces += faces.len();
                         bodies.push(body);
+                        tips.extend(stops.into_iter().flatten());
                     }
                     Err(e) => {
                         let refusal = Refusal::Sew(e.to_string());

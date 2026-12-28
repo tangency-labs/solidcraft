@@ -8,7 +8,7 @@
 //! and bends and onto a rounded or ramped end. A flat end square to the sweep is laid out from
 //! the edge it shares with the sweep's face, so what runs along that face goes on down it. Faces
 //! side by side that run smoothly into each other (a crown and its blended toes) count as one face
-//! across.
+//! across, and so do the pieces a face is built of along the sweep: the texture runs through them.
 //!
 //! A body with no strip at all (a dome) is laid out flat from its curved faces, and the bodies of a
 //! sweep made in pieces, whose path the caller knows, are placed along that path ([`along`]).
@@ -37,6 +37,14 @@ const SMOOTH: f64 = 0.95;
 /// Most edges of a face looked at, and most for which an end may be several edges.
 const MOST_EDGES: usize = 64;
 const MOST_FOR_SPLIT_ENDS: usize = 14;
+/// How long a face's second loop is over its first from which the face closes on itself between the
+/// two, and the second is no hole in it.
+const RING: f64 = 0.1;
+/// How much farther a dome spreads one way than across it, over both together, from which it has a
+/// long way: about 5 percent longer than wide.
+const LONGER: f64 = 0.05;
+/// Segments of a side looked at together.
+const BLOCK: usize = 16;
 /// What each corner inside a long side takes off how well the face's sides fit.
 const CORNER_COST: f64 = 0.8;
 /// How well a face's sides must fit for a run to start from it, over how well the best does.
@@ -64,10 +72,124 @@ pub struct Strips {
 /// neighbours alone if such faces need a texture.
 #[must_use]
 pub fn strips(mesh: &Mesh) -> Strips {
+    if let Some((whole, patch_of)) = patches(mesh)
+        && let Some(mut out) = laid_out(&whole)
+    {
+        out.widths = patch_of
+            .iter()
+            .filter_map(|(f, patch)| Some((*f, *out.widths.get(patch)?)))
+            .collect();
+        return out;
+    }
+    laid_out(mesh).unwrap_or_else(|| dome(mesh))
+}
+
+/// `mesh` with the faces that run smoothly into each other as one, and the face each of its faces
+/// is part of there; `None` where no two do. A side cut up by the pieces beside it is one edge
+/// again as far as it has no corner and the same two faces beside it.
+fn patches(mesh: &Mesh) -> Option<(Mesh, BTreeMap<u32, u32>)> {
+    let mut own: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        own.entry(*f).or_default().extend(t.iter().copied());
+    }
+    let mut patch_of: BTreeMap<u32, u32> = own.keys().map(|f| (*f, *f)).collect();
+    let mut joined = false;
+    for (points, faces) in mesh.edges.iter().zip(&mesh.edge_faces) {
+        let (&[f, g], Some(at)) = (faces.as_slice(), points.get(points.len() / 2)) else {
+            continue;
+        };
+        let (Some(p), Some(q)) = (patch_of.get(&f).copied(), patch_of.get(&g).copied()) else {
+            continue;
+        };
+        if p == q || !one_normal(mesh, *at, own.get(&f)?, own.get(&g)?) {
+            continue;
+        }
+        for patch in patch_of.values_mut().filter(|patch| **patch == p.max(q)) {
+            *patch = p.min(q);
+        }
+        joined = true;
+    }
+    if !joined {
+        return None;
+    }
+    let of = |f: &u32| patch_of.get(f).copied().unwrap_or(*f);
+    let mut sides: Vec<(Vec<Vec3>, Vec<u32>)> = Vec::new();
+    for (e, (points, faces)) in mesh.edges.iter().zip(&mesh.edge_faces).enumerate() {
+        let mut beside: Vec<u32> = faces.iter().map(of).collect();
+        beside.sort_unstable();
+        let inside = matches!(beside.as_slice(), [p, q] if p == q)
+            || (beside.len() == 1 && mesh.seams.get(e) == Some(&true));
+        if !inside && points.len() > 1 && length(points) > 0.0 {
+            sides.push((points.clone(), beside));
+        }
+    }
+    let (edges, edge_faces) = whole_sides(&sides).into_iter().unzip();
+    let whole = Mesh {
+        positions: mesh.positions.clone(),
+        normals: mesh.normals.clone(),
+        triangles: mesh.triangles.clone(),
+        tri_face: mesh.tri_face.iter().map(of).collect(),
+        edges,
+        edge_faces,
+        ..Mesh::default()
+    };
+    Some((whole, patch_of))
+}
+
+/// `sides` with those that go on from each other as one: between the same faces, no corner where
+/// they meet and no other side there.
+fn whole_sides(sides: &[(Vec<Vec3>, Vec<u32>)]) -> Vec<(Vec<Vec3>, Vec<u32>)> {
+    let key = |p: &Vec3| [p.x, p.y, p.z].map(|x| (x / SAME_POINT).round() as i64);
+    let mut ends: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
+    for (i, (points, _)) in sides.iter().enumerate() {
+        for p in [points.first(), points.last()].into_iter().flatten() {
+            ends.entry(key(p)).or_default().push(i);
+        }
+    }
+    let mut used = BTreeSet::new();
+    let mut out = Vec::new();
+    for (i, (points, faces)) in sides.iter().enumerate() {
+        if !used.insert(i) {
+            continue;
+        }
+        let mut whole = points.clone();
+        // on from its last point, then, turned round, from its first
+        for _ in 0..2 {
+            while let Some(last) = whole.last().copied() {
+                let Some(&[a, b]) = ends.get(&key(&last)).map(Vec::as_slice) else {
+                    break;
+                };
+                let next = [a, b].into_iter().find(|k| !used.contains(k));
+                let Some((k, (on, beside))) = next.and_then(|k| Some((k, sides.get(k)?))) else {
+                    break;
+                };
+                let mut on = on.clone();
+                if on.first().is_none_or(|p| key(p) != key(&last)) {
+                    on.reverse();
+                }
+                let side = |points: &[Vec3]| Side {
+                    edges: Vec::new(),
+                    points: points.to_vec(),
+                };
+                if beside != faces || turns(&side(&whole), &side(&on)) {
+                    break;
+                }
+                used.insert(k);
+                whole.extend(on.into_iter().skip(1));
+            }
+            whole.reverse();
+        }
+        out.push((whole, faces.clone()));
+    }
+    out
+}
+
+/// The strips of `mesh`, each face by itself; `None` where it has none.
+fn laid_out(mesh: &Mesh) -> Option<Strips> {
     let faces = outlines(mesh);
     let found = follow(mesh, &faces);
     if found.is_empty() {
-        return dome(mesh);
+        return None;
     }
     let spans = side_by_side(mesh, &found);
     let mut out = Strips {
@@ -98,7 +220,7 @@ pub fn strips(mesh: &Mesh) -> Strips {
             .into_iter()
             .map(|t| t.map(|t| t.map(|[s, x]| [(s - least) as f32, x as f32]))),
     );
-    out
+    Some(out)
 }
 
 /// Place the flat faces left over, a sweep's square ends: each goes on from the edge it shares with
@@ -308,10 +430,24 @@ fn patch(mesh: &Mesh) -> Option<Strips> {
     }
     let [f0, f1] = first;
     let about = |total: f64, x: f64, y: f64| total - x * y / area;
-    let turn = 0.5
-        * (2.0 * about(second[2], f0, f1))
-            .det_atan2(about(second[0], f0, f0) - about(second[1], f1, f1));
+    let (along_u, along_v) = (about(second[0], f0, f0), about(second[1], f1, f1));
+    let (twist, more) = (2.0 * about(second[2], f0, f1), along_u - along_v);
+    // One about as long as wide has no long way: the triangles it is cut into, others at every
+    // zoom, would choose one. And of a long way's two directions always the same is taken: the
+    // angle jumps from a quarter turn to one back for a dome that lies along `v`, as one along X.
+    let round = twist.det_hypot(more) <= LONGER * (along_u + along_v);
+    let turn = if round {
+        0.0
+    } else {
+        0.5 * twist.det_atan2(more)
+    };
     let dir = u * turn.det_cos() + v * turn.det_sin();
+    let ahead = std::f64::consts::FRAC_PI_8;
+    let dir = if dir.dot(u * ahead.det_cos() + v * ahead.det_sin()) < 0.0 {
+        dir * -1.0
+    } else {
+        dir
+    };
     let side = dir.cross(up);
     let extent = |axis: Vec3| {
         let at = tris.iter().flatten().flatten().map(|p| p.dot(axis));
@@ -385,8 +521,11 @@ enum Edge {
 
 /// A face that is a strip: its two sides along the sweep, both running the same way.
 struct Strip {
-    a: Vec<Vec3>,
-    b: Vec<Vec3>,
+    a: Rail,
+    b: Rail,
+    /// The line midway between them, which the length along the face is read on; none where the
+    /// sides meet at a tip, whose nearest points say nothing: there the sides' lengths tell it.
+    centre: Option<Rail>,
     closed: bool,
     /// Length along `b` to length along `a`: `a = scale * b + shift`.
     scale: f64,
@@ -456,15 +595,144 @@ fn foot(points: &[Vec3], p: Vec3, closed: bool) -> (f64, Vec3, Vec3) {
     best
 }
 
+/// A polyline many points are placed along: its segments in blocks, those too far off left out.
+struct Rail {
+    points: Vec<Vec3>,
+    /// The length to the start of each block, its middle and how far it reaches from there.
+    blocks: Vec<(f64, Vec3, f64)>,
+    length: f64,
+}
+
+impl Rail {
+    fn new(points: Vec<Vec3>) -> Rail {
+        let mut run = 0.0;
+        let blocks = (0..points.len().saturating_sub(1))
+            .step_by(BLOCK)
+            .map(|i| {
+                let own = points.get(i..(i + BLOCK + 1).min(points.len()));
+                let own = own.unwrap_or_default();
+                let sum = own.iter().fold(Vec3::ZERO, |sum, p| sum + *p);
+                let middle = sum * (1.0 / own.len().max(1) as f64);
+                let reach = own.iter().map(|p| p.dist(middle)).fold(0.0, f64::max);
+                let from = run;
+                run += length(own);
+                (from, middle, reach)
+            })
+            .collect();
+        Rail {
+            points,
+            blocks,
+            length: run,
+        }
+    }
+
+    /// The length along it of its nearest point to `p`, and that point; with `past`, it goes on
+    /// straight past its ends.
+    fn foot(&self, p: Vec3, past: bool) -> (f64, Vec3) {
+        let (mut best, mut least) = ((0.0, p), f64::INFINITY);
+        let last = self.points.len().saturating_sub(2);
+        for (n, (from, middle, reach)) in self.blocks.iter().enumerate() {
+            let end = past && (n == 0 || n + 1 == self.blocks.len());
+            if !end && p.dist(*middle) - reach >= least {
+                continue;
+            }
+            let mut run = *from;
+            let own = self.points.windows(2).enumerate().skip(n * BLOCK);
+            for (i, w) in own.take(BLOCK) {
+                let [a, b] = w else { continue };
+                let (ab, l) = (*b - *a, a.dist(*b));
+                if l <= 0.0 {
+                    continue;
+                }
+                let mut t = (p - *a).dot(ab) / (l * l);
+                if !(past && i == 0) {
+                    t = t.max(0.0);
+                }
+                if !(past && i == last) {
+                    t = t.min(1.0);
+                }
+                let on = *a + ab * t;
+                let d = p.dist(on);
+                if d < least {
+                    least = d;
+                    best = (run + t * l, on);
+                }
+                run += l;
+            }
+        }
+        best
+    }
+
+    /// The length along it of its nearest point to `p`, and how far that is.
+    fn nearest(&self, p: Vec3, past: bool) -> (f64, f64) {
+        let (at, foot) = self.foot(p, past);
+        (at, p.dist(foot))
+    }
+
+    /// Its points, each with the length to it.
+    fn stations(&self) -> impl Iterator<Item = (f64, Vec3)> + '_ {
+        let mut run = 0.0;
+        let mut last = self.points.first().copied();
+        self.points.iter().map(move |p| {
+            run += last.replace(*p).map_or(0.0, |q| q.dist(*p));
+            (run, *p)
+        })
+    }
+}
+
+/// The line midway between two sides that run the same way: through the middle between each point
+/// of either and the other's nearest. A side that turns a corner while the other goes round it stays
+/// at that corner so long.
+fn midway(a: &Rail, b: &Rail, closed: bool) -> Option<Rail> {
+    let start = b.foot(*a.points.first()?, false).0;
+    // round a loop the second side is counted from beside the first's start
+    let on_b = |at_a: f64, at_b: f64| {
+        if closed {
+            let on = at_b - start;
+            on - b.length * (on / b.length - at_a / a.length).round()
+        } else {
+            at_b
+        }
+    };
+    let from_a = a.stations().map(|(s, p)| {
+        let (t, q) = b.foot(p, false);
+        (s, on_b(s, t), p.lerp(q, 0.5))
+    });
+    let from_b = b.stations().map(|(t, q)| {
+        let (s, p) = a.foot(q, false);
+        (s, on_b(s, t), p.lerp(q, 0.5))
+    });
+    let mut pairs: Vec<(f64, f64, Vec3)> = from_a.chain(from_b).collect();
+    if closed {
+        pairs.retain(|(s, t, _)| (0.0..a.length + b.length - SAME_POINT).contains(&(s + t)));
+    }
+    pairs.sort_by(|x, y| (x.0 + x.1).total_cmp(&(y.0 + y.1)));
+    let (mut at, mut points) = ((f64::NEG_INFINITY, f64::NEG_INFINITY), Vec::new());
+    for (s, t, middle) in pairs {
+        // (a nearest point that jumped ahead or back is left out)
+        if s >= at.0 - SAME_POINT && t >= at.1 - SAME_POINT {
+            at = (s, t);
+            points.push(middle);
+        }
+    }
+    if closed {
+        points.push(*points.first()?);
+    }
+    let line = Rail::new(points);
+    // (sides that do not run beside each other have no such line)
+    (line.length > 0.25 * (a.length + b.length)).then_some(line)
+}
+
 impl Strip {
     /// The strip between `a` and `b`, which run the same way, round a loop (`closed`) or to one
     /// end (`tip`); `None` where one has no length.
     fn new(a: Vec<Vec3>, b: Vec<Vec3>, closed: bool, tip: bool) -> Option<Strip> {
-        let (la, lb) = (length(&a), length(&b));
+        let (a, b) = (Rail::new(a), Rail::new(b));
+        let (la, lb) = (a.length, b.length);
         if !(la > 0.0 && lb > 0.0 && la.is_finite() && lb.is_finite()) {
             return None;
         }
-        let across = |f: f64| Some(nearest(&b, point_at(&a, la * f)?, closed));
+        let across = |f: f64| Some(b.nearest(point_at(&a.points, la * f)?, !closed));
         let (near, far, mid) = (across(0.25)?, across(0.75)?, across(0.5)?);
         let scale = la * 0.5 / (far.0 - near.0);
         let (scale, shift) = if closed {
@@ -479,6 +747,7 @@ impl Strip {
         Some(Strip {
             shift,
             middle: f64::midpoint(1.0, 1.0 / scale),
+            centre: if tip { None } else { midway(&a, &b, closed) },
             a,
             b,
             closed,
@@ -491,23 +760,28 @@ impl Strip {
 
     /// How far round a closed strip is, along its middle.
     fn round(&self) -> f64 {
-        length(&self.a) * self.middle
+        match &self.centre {
+            Some(centre) => centre.length,
+            None => self.a.length * self.middle,
+        }
     }
 
     /// The length along the middle of the face to `p`, and its place across.
     fn raw(&self, p: Vec3) -> [f64; 2] {
-        let (a, da) = nearest(&self.a, p, self.closed);
-        let (b, db) = nearest(&self.b, p, self.closed);
-        let mut b = self.scale * b + self.shift;
-        if self.closed {
-            let round = length(&self.a);
-            b -= ((b - a) / round).round() * round;
-        }
+        let (a, da) = self.a.nearest(p, !self.closed);
+        let (b, db) = self.b.nearest(p, !self.closed);
         let across = if da + db > 1.0e-9 {
             (da - db) / (da + db)
         } else {
             0.0
         };
+        if let Some(centre) = &self.centre {
+            return [centre.nearest(p, !self.closed).0, across];
+        }
+        let mut b = self.scale * b + self.shift;
+        if self.closed {
+            b -= ((b - a) / self.a.length).round() * self.a.length;
+        }
         let w = f64::midpoint(across, 1.0);
         [(a * (1.0 - w) + b * w) * self.middle, across]
     }
@@ -553,7 +827,7 @@ impl Strip {
     /// The sweep's direction where the two sides meet at the strip's end.
     fn to_tip(&self) -> Option<Vec3> {
         let whole = |points: &[Vec3]| Some(*points.last()? - *points.first()?);
-        (whole(&self.a)? + whole(&self.b)?).normalized()
+        (whole(&self.a.points)? + whole(&self.b.points)?).normalized()
     }
 
     /// The sweep's direction at the strip's end (`last`) or start, out of the face.
@@ -568,7 +842,7 @@ impl Strip {
                 (p - ends.next()?).normalized()
             }
         };
-        (out(&self.a)? + out(&self.b)?).normalized()
+        (out(&self.a.points)? + out(&self.b.points)?).normalized()
     }
 }
 
@@ -599,8 +873,9 @@ fn outline(mesh: &Mesh, edges: Vec<usize>) -> Option<Outline> {
     let mut loops = loops(mesh, edges)?;
     let long = |pieces: &[Side]| pieces.iter().map(Side::length).sum::<f64>();
     loops.sort_by(|a, b| long(b).total_cmp(&long(a)));
-    if let [a, b] = loops.as_slice()
-        && corners(a) == corners(b)
+    // (a toe round a square post turns its corners, the other goes round them)
+    if let [a, b, rest @ ..] = loops.as_slice()
+        && ((rest.is_empty() && corners(a) == corners(b)) || long(b) >= RING * long(a))
     {
         let whole = |pieces: &[Side]| Side {
             edges: pieces.iter().flat_map(|s| s.edges.clone()).collect(),
@@ -689,11 +964,21 @@ fn follow(mesh: &Mesh, faces: &BTreeMap<u32, Outline>) -> BTreeMap<u32, (Strip, 
     let mut edges = Known::new();
     let mut found: BTreeMap<u32, (Strip, Cut)> = BTreeMap::new();
     let mut open: Vec<u32> = faces.keys().copied().collect();
+    // what was known when the faces beside it were last looked for: they go in layers, so that the
+    // walls round a filled slot are all placed before the face on top of them
+    let mut layer = Known::new();
     while !open.is_empty() {
         // first the faces beside a strip, then the next one along, then the start of another run
         let each = || open.iter().enumerate();
-        let step = each()
-            .find_map(|(i, f)| Some((i, Some(beside(mesh, faces.get(f)?, &edges)?))))
+        let on = |known: &Known| {
+            each().find_map(|(i, f)| Some((i, Some(beside(mesh, faces.get(f)?, known)?))))
+        };
+        let mut next = on(&layer);
+        if next.is_none() {
+            layer.clone_from(&edges);
+            next = on(&layer);
+        }
+        let step = next
             .or_else(|| {
                 // the widest, so that places round a bend are counted on the crown, not on a leg
                 let width = |p: &Placed| p.as_ref().map_or(-1.0, |(s, _)| s.width);
@@ -701,7 +986,8 @@ fn follow(mesh: &Mesh, faces: &BTreeMap<u32, Outline>) -> BTreeMap<u32, (Strip, 
                     .filter_map(|(i, f)| Some((i, beyond(mesh, *f, faces.get(f)?, &edges)?)))
                     .max_by(|(_, p), (_, q)| width(p).total_cmp(&width(q)))
             })
-            .or_else(|| seed(&open, faces, &edges));
+            .or_else(|| seed(&open, faces, &edges))
+            .or_else(|| lid(&open, faces, &edges));
         let Some((i, placed)) = step else { break };
         let face = open.swap_remove(i);
         if let Some((strip, cut)) = placed {
@@ -1054,6 +1340,21 @@ fn seed(open: &[u32], faces: &BTreeMap<u32, Outline>, edges: &Known) -> Option<(
         .map(|(i, (_, _, strip, cut))| (i, Some((strip, cut))))
 }
 
+/// The face that closes the top of walls that run round (a filled slot's): every side of it runs
+/// along them, so it is no end of theirs, and is laid out by itself, along its own long sides.
+fn lid(open: &[u32], faces: &BTreeMap<u32, Outline>, edges: &Known) -> Option<(usize, Placed)> {
+    open.iter().enumerate().find_map(|(i, f)| {
+        let Outline::Loop(pieces) = faces.get(f)? else {
+            return None;
+        };
+        if kinds(pieces, edges).iter().any(|k| *k != Some(true)) {
+            return None;
+        }
+        let (_, strip, cut) = best(pieces, ways(pieces.len(), false), |w| w.fit(pieces))?;
+        Some((i, Some((strip, cut))))
+    })
+}
+
 /// Say what the edges of a face found to be `strip` are to the sweep.
 fn mark(mesh: &Mesh, cut: &Cut, strip: &Strip, edges: &mut Known) {
     for e in cut.a.iter().chain(&cut.b) {
@@ -1181,12 +1482,21 @@ fn runs_smoothly(mesh: &Mesh, e: usize, f: u32, g: u32) -> bool {
     let Some(p) = mesh.edges.get(e).and_then(|p| p.get(p.len() / 2)) else {
         return false;
     };
-    let normal = |face: u32| {
-        let own = mesh.triangles.iter().zip(&mesh.tri_face);
+    let own = |face: u32| -> BTreeSet<u32> {
+        let all = mesh.triangles.iter().zip(&mesh.tri_face);
+        all.filter(|(_, of)| **of == face)
+            .flat_map(|(t, _)| *t)
+            .collect()
+    };
+    one_normal(mesh, *p, &own(f), &own(g))
+}
+
+/// Whether two faces, given by their vertices, have one normal at `p`, which is on both.
+fn one_normal(mesh: &Mesh, p: Vec3, f: &BTreeSet<u32>, g: &BTreeSet<u32>) -> bool {
+    let normal = |own: &BTreeSet<u32>| {
         let at = own
-            .filter(|(_, of)| **of == face)
-            .flat_map(|(t, _)| t)
-            .filter_map(|v| Some((mesh.positions.get(*v as usize)?.dist(*p), *v)))
+            .iter()
+            .filter_map(|v| Some((mesh.positions.get(*v as usize)?.dist(p), *v)))
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         mesh.normals.get(at.1 as usize)?.normalized()
     };

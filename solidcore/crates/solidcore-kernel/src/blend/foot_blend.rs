@@ -63,7 +63,8 @@ pub use bead_end::{
     BeadEnd,
 };
 use bead_end::{
-    continuing_faces, held_on_any, reach_box, reaching_support, with_holes, FacesWithHoles,
+    continuing_faces, held_on_any, reach_box, reaching_support, rims_fall_away, with_holes,
+    FacesWithHoles,
 };
 
 /// A piece `cut_stretch` gives back: its two stations and the index that goes with them.
@@ -943,7 +944,9 @@ impl FootBlend {
     pub(crate) fn root_at(&self, k: &Kernel, t: f64) -> Result<(Point3, Vec3)> {
         let at = self.curve.evaluate(k, t, 1, false, false)?;
         let (Some(&root), Some(&d)) = (at.first(), at.get(1)) else {
-            return Err(defect("evaluating the leader at a parameter of its own interval returned no point or no tangent"));
+            return Err(defect(
+                "evaluating the leader at a parameter of its own interval returned no point or no tangent",
+            ));
         };
         Ok((root, d.unitize()?))
     }
@@ -1629,7 +1632,9 @@ impl FootBlend {
             let (Some(side), Some(&uv), Some(&foot)) =
                 (self.sides.get(i), s.uv.get(i), s.feet.get(i))
             else {
-                return Err(defect("a station lacked the side, the foot or the foot's parameters of one of its two supports, though every station is built with both"));
+                return Err(defect(
+                    "a station lacked the side, the foot or the foot's parameters of one of its two supports, though every station is built with both",
+                ));
             };
             let n = normal_at(k, &side.surface, uv)?.ok_or_else(|| {
                 defect("the support's surface had no normal at a foot just solved on it")
@@ -3096,7 +3101,9 @@ impl FootBlend {
                 let (Some(side), Some(&uv), Some(&foot)) =
                     (self.sides.get(i), s.uv.get(i), s.feet.get(i))
                 else {
-                    return Err(defect("a station whose toes' normals are read lacked a side, a foot or a foot's parameters, though every station is built with both of each"));
+                    return Err(defect(
+                        "a station whose toes' normals are read lacked a side, a foot or a foot's parameters, though every station is built with both of each",
+                    ));
                 };
                 let n = normal_at(k, &side.surface, uv)?.ok_or_else(|| {
                     defect("a support's surface had no normal at a toe whose normal is read")
@@ -3487,7 +3494,7 @@ impl FootBlend {
     ) -> Result<Strip> {
         crate::profile::profile_scope!(k, "weld::foot::strip_off_face");
         use crate::blend::fillet_section::certificate::{
-            curve_derivs_over, curve_derivs_over_about, NurbsCurve,
+            curve_derivs_over_about, curve_derivs_over_centred, NurbsCurve,
         };
         use crate::blend::fillet_section::series::{v_add, v_scale, v_sub, V3};
         use crate::surface::surface::SurfaceKind;
@@ -3732,7 +3739,9 @@ impl FootBlend {
                     let (Some(&js), Some(&ds), Some(&dds)) =
                         (over_t.first(), over_t.get(1), over_t.get(2))
                     else {
-                        return Err(defect("the leader's derivatives over a piece of its own interval came back short"));
+                        return Err(defect(
+                            "the leader's derivatives over a piece of its own interval came back short",
+                        ));
                     };
                     let gt = idot(v_sub(c, js), dds) - idot(ds, ds);
                     if !one_sign(gt) {
@@ -3742,7 +3751,9 @@ impl FootBlend {
                     let sm = 0.5 * (sa + sb);
                     let at = curve_derivs_over_about(&joint, Ivl::from(sm), 1, None, about)?;
                     let (Some(&jm), Some(&dm)) = (at.first(), at.get(1)) else {
-                        return Err(defect("the leader's derivatives at a parameter of its own interval came back short"));
+                        return Err(defect(
+                            "the leader's derivatives at a parameter of its own interval came back short",
+                        ));
                     };
                     let n = Ivl::from(sm) - idot(v_sub(c, jm), dm) / gt;
                     let ts = Ivl::new(n.lo.max(sa), n.hi.min(sb));
@@ -3790,7 +3801,9 @@ impl FootBlend {
                 let nm = Ivl::from(tm) - idot(v_sub(cm, jm), dm) / gt;
                 let tsm = Ivl::new(nm.lo.max(ts.lo), nm.hi.min(ts.hi));
                 if tsm.lo > tsm.hi || tsm.lo.is_nan() || tsm.hi.is_nan() {
-                    return Err(defect("interval Newton lost the root at the piece's middle, which every point of the piece has"));
+                    return Err(defect(
+                        "interval Newton lost the root at the piece's middle, which every point of the piece has",
+                    ));
                 }
                 let at_root = curve_derivs_over_about(&joint, tsm, 0, None, about)?;
                 let roots = curve_derivs_over_about(&joint, ts, 2, None, about)?;
@@ -5205,7 +5218,9 @@ fn net_through_rows(
     for (points, w) in rows {
         for (j, (column, wcol)) in columns.iter_mut().zip(weights.iter_mut()).enumerate() {
             let (Some(&p), Some(&w)) = (points.get(j), w.get(j)) else {
-                return Err(defect("a section row had fewer control points or weights than the net has columns, though every row is built with the same count"));
+                return Err(defect(
+                    "a section row had fewer control points or weights than the net has columns, though every row is built with the same count",
+                ));
             };
             column.push(Point3::new(p.x * w, p.y * w, p.z * w));
             wcol.push(Point3::new(w, 0.0, 0.0));
@@ -5637,7 +5652,9 @@ impl FootBlend {
             }
             let found = self.curve.find_parameter_at_arc_length(k, lo, d)?;
             if !found.converged || found.past_end {
-                return Err(defect("the arc-length search along the leader did not converge or ran past its end for a length inside the span"));
+                return Err(defect(
+                    "the arc-length search along the leader did not converge or ran past its end for a length inside the span",
+                ));
             }
             Ok(found.end_param.max(lo).min(hi))
         };
@@ -5921,7 +5938,9 @@ fn section_curves(row: &[Point3], weights: &[f64], face: BeadFace) -> Result<Vec
     for first in [0, 2] {
         let (Some(points), Some(w)) = (row.get(first..first + 3), weights.get(first..first + 3))
         else {
-            return Err(defect("a section of two halves had fewer than five rows or weights, though its rows are made five"));
+            return Err(defect(
+                "a section of two halves had fewer than five rows or weights, though its rows are made five",
+            ));
         };
         curves.push(BSplineCurve::create_canonical(&CanonicalData {
             dim: 3,
@@ -5968,7 +5987,9 @@ fn split_halves(net: &BSplineSurface) -> Result<([BSplineSurface; 2], BSplineCur
         || count % ACROSS != 0
         || !(rational || c.weights.is_empty())
     {
-        return Err(defect("a section net of two halves was not five columns of degree 2 on the knots 0, 0.5 and 1, though it is made so"));
+        return Err(defect(
+            "a section net of two halves was not five columns of degree 2 on the knots 0, 0.5 and 1, though it is made so",
+        ));
     }
     let weight = |k: usize| {
         if rational {
@@ -6168,7 +6189,9 @@ fn strip_samples(
         for &p in along.iter().take(count) {
             let guess = prev.map(|q| Point2::new(wrap(q.x, lo.x, pu), wrap(q.y, lo.y, pv)));
             let Some(uv) = dropped(k, surface, &natural, p, guess)? else {
-                return Err(defect("dropping a point of a bead face's boundary curve onto that face's surface found no parameter, though the curve was built on it"));
+                return Err(defect(
+                    "dropping a point of a bead face's boundary curve onto that face's surface found no parameter, though the curve was built on it",
+                ));
             };
             let uv = match prev {
                 Some(q) => Point2::new(unwrap(uv.x, q.x, pu), unwrap(uv.y, q.y, pv)),
@@ -9118,10 +9141,10 @@ impl FootBlend {
         if !(reach.is_finite() && reach > 0.0) {
             return Err(SolidError::invalid_input(OP, "a leg that is not positive"));
         }
-        let count = (a.root.distance(b.root) / reach)
-            .ceil()
-            .clamp(1.0, MAX_PIECES) as usize;
-        let mut pieces = Vec::with_capacity(count);
+        let cuts = (a.root.distance(b.root) / reach).ceil().max(1.0) as usize;
+        let count = long.unwrap_or(cuts).min(MAX_PIECES as usize);
+        let depth = if long.is_some() { LONG_PIECE } else { 0 };
+        let mut pieces = Vec::new();
         let mut from = a;
         for j in 1..=count {
             let to = if j == count {
@@ -9186,7 +9209,9 @@ impl FootBlend {
         while let Some((a, b, depth)) = work.pop() {
             k.check_cancelled(OP)?;
             let (Some(&fa), Some(&fb)) = (a.feet.get(i), b.feet.get(i)) else {
-                return Err(defect("a station lacked the foot of a support it is proved on, though every station is built with both"));
+                return Err(defect(
+                    "a station lacked the foot of a support it is proved on, though every station is built with both",
+                ));
             };
             // (a piece after a halving starts where its guess does not: place it afresh)
             if depth > 0 {
@@ -9341,7 +9366,9 @@ impl FootBlend {
                 };
                 let over = curve_derivs_over_about(&leader, Ivl::new(lo, hi), 1, None, about)?;
                 let Some(&d) = over.get(1) else {
-                    return Err(defect("the leader's derivatives over a piece of its own interval came back without the first"));
+                    return Err(defect(
+                        "the leader's derivatives over a piece of its own interval came back without the first",
+                    ));
                 };
                 let r = idot(icross(n1, n2), d);
                 if r.lo > 0.0 {
@@ -10227,7 +10254,9 @@ impl FootBlend {
             for (i, (support, analytic)) in supports.iter().enumerate() {
                 let (Some(&z), Some(&fa), Some(&fb)) = (legs.get(i), a.feet.get(i), b.feet.get(i))
                 else {
-                    return Err(defect("a station lacked the foot of a support it is solved on, though every station is built with both"));
+                    return Err(defect(
+                        "a station lacked the foot of a support it is solved on, though every station is built with both",
+                    ));
                 };
                 let proved = Self::prove_piece(
                     k,
@@ -10412,7 +10441,9 @@ impl FootBlend {
                     a.feet.get(i),
                     b.feet.get(i),
                 ) else {
-                    return Err(defect("a station or a series lacked the foot of a support, though both are made for the two"));
+                    return Err(defect(
+                        "a station or a series lacked the foot of a support, though both are made for the two",
+                    ));
                 };
                 let (Some(&a4), Some(&p0), Some(&r0), Some(&p1), Some(&r1)) =
                     (w.get(4), s0.first(), s0.get(1), s1.first(), s1.get(1))
@@ -10746,7 +10777,9 @@ impl FootBlend {
                 series.push(r);
             }
             let Ok([whole, start, end]) = <[[RowSeries; 5]; 3]>::try_from(series) else {
-                return Err(defect("the arc's rows were enclosed over the span and its two ends, three pieces, but not three came back"));
+                return Err(defect(
+                    "the arc's rows were enclosed over the span and its two ends, three pieces, but not three came back",
+                ));
             };
             if knots.is_empty() {
                 knots.push(a.t);
@@ -10788,7 +10821,9 @@ impl FootBlend {
                     let (Some((sp, sw)), Some(&p), Some(&wt)) =
                         (rows_end.get(j), at.0.get(j), at.1.get(j))
                     else {
-                        return Err(defect("a row of the arc lacked its end's series or value, though every end has its five"));
+                        return Err(defect(
+                            "a row of the arc lacked its end's series or value, though every end has its five",
+                        ));
                     };
                     // the station's row in homogeneous form about c₀
                     let ph = (p - about) * wt;
@@ -10841,7 +10876,9 @@ impl FootBlend {
         for i in 0..first.len() {
             for (p, w) in &rows {
                 let (Some(&pi), Some(&wi)) = (p.get(i), w.get(i)) else {
-                    return Err(defect("a row of the arc's net had fewer control points than the others, though every span adds the same to each"));
+                    return Err(defect(
+                        "a row of the arc's net had fewer control points than the others, though every span adds the same to each",
+                    ));
                 };
                 points.push(pi);
                 weights.push(wi);

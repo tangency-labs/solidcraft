@@ -10,7 +10,7 @@ use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, EdgeCurveKind};
 
-use super::{BuiltWeld, Picked, Result, TOUCH, curved, dot, vsub};
+use super::{BuiltWeld, Picked, Result, TOUCH, curved, dot, lengths, vsub};
 use crate::weld::WeldSettings;
 use crate::weld_contact::{ContactEdge, Root, contact_roots};
 
@@ -25,6 +25,8 @@ pub struct WeldEdit {
     pub(super) joint: Arc<Mutex<Option<Arc<curved::JointRead>>>>,
     /// The last joint's curved beads before their cuts.
     pub(super) sewn: Arc<Mutex<Option<Arc<curved::SewnJoint>>>>,
+    /// The last welds built whole, which a dragged From/To arrow only cuts again.
+    pub(super) whole: Arc<Mutex<Vec<Arc<lengths::Whole>>>>,
     revision: Arc<AtomicUsize>,
 }
 
@@ -38,7 +40,7 @@ impl WeldEdit {
     /// An editor that builds every joint the curved builder can take with curved beads, or (`false`,
     /// as the app does) the ones chosen for it up front.
     pub fn with_curved(curved: bool) -> Self {
-        Self { curved, joint: Default::default(), sewn: Default::default(), revision: Default::default() }
+        Self { curved, joint: Default::default(), sewn: Default::default(), whole: Default::default(), revision: Default::default() }
     }
 
     /// The editor's next request; the ones before it are superseded.
@@ -225,6 +227,87 @@ fn contact_candidate<'a>(parts: &'a [(&str, &Body)]) -> impl Fn(usize, usize, Op
     }
 }
 
+/// An edge no longer than this (mm) between two picked edges of one foot is taken with them: the
+/// kernel splits a foot where the parts under it meet, and no weld stops for a stretch that short.
+const SLIVER: f64 = 3.0;
+
+/// The slivers ([`SLIVER`]) between two edges of `picked` along one wall of a part.
+fn slivers(picked: &[(ContactEdge, bool)], parts: &[(&str, &Body)]) -> Vec<(usize, usize)> {
+    let ends = |body: &Body, edge: usize| -> Option<[Vec3; 2]> {
+        let curve = body.edge_curve(edge)?;
+        let [a, b] = curve.interval();
+        Some([curve.point(a)?, curve.point(b)?])
+    };
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (e, _) in picked {
+        let Some(&(_, body)) = parts.get(e.part) else { continue };
+        let top = body.topology();
+        let near: Vec<[Vec3; 2]> = picked.iter().filter(|(o, _)| o.part == e.part).filter_map(|(o, _)| ends(body, o.edge)).collect();
+        for face in top.edge_faces(e.edge) {
+            for (edge, _) in top.face_edge_loops(face).into_iter().flatten().flatten() {
+                let edge = edge as usize;
+                if out.contains(&(e.part, edge)) || picked.iter().any(|(o, _)| (o.part, o.edge) == (e.part, edge)) {
+                    continue;
+                }
+                let Some([p, q]) = ends(body, edge) else { continue };
+                // (its two ends at two picked edges, and the edge itself short: not the long way round)
+                let meets = |p: Vec3| near.iter().position(|n| n.iter().any(|r| (*r - p).len() <= TOUCH));
+                let short = body.edge_curve(edge).is_some_and(|c| {
+                    let [a, b] = c.interval();
+                    let points: Vec<Vec3> = (0..=8).filter_map(|k| c.point(a + (b - a) * f64::from(k) / 8.0)).collect();
+                    points.windows(2).map(|w| (w[1] - w[0]).len()).sum::<f64>() <= SLIVER
+                });
+                if short && (p - q).len() > TOUCH && meets(p).zip(meets(q)).is_some_and(|(i, j)| i != j) {
+                    out.push((e.part, edge));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The contact edges that `edges`, of one part round its face `wall`, run on into with no corner,
+/// whichever part lies under them (`contact`: an edge's contact, where it has one): a round tube's
+/// foot on a box section also stands on the member that ends flush at the section's edge, and the
+/// arc there was left bare because it lies on neither picked face (W115). Not past a gap.
+fn run_on(
+    body: &Body,
+    edges: &[(ContactEdge, bool)],
+    wall: usize,
+    contact: impl Fn(usize) -> Option<(ContactEdge, bool)>,
+) -> Vec<(ContactEdge, bool)> {
+    let top = body.topology();
+    let named: Vec<usize> = edges.iter().map(|(e, _)| e.edge).collect();
+    let mut next: Vec<(ContactEdge, bool)> = solidcraft_kernel::curve_chain_of_edges(body, &named, solidcraft_geom::TANGENT_CHAIN)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&e| !named.contains(&e) && top.edge_face_pair(e).is_some_and(|pair| pair.contains(&(wall as u32))))
+        .filter_map(contact)
+        .collect();
+    let meet = |a: usize, b: usize| top.edge_vertices(a).zip(top.edge_vertices(b)).is_some_and(|(a, b)| a.iter().any(|v| b.contains(v)));
+    let mut out: Vec<(ContactEdge, bool)> = Vec::new();
+    while let Some(i) = next.iter().position(|(e, _)| edges.iter().chain(&out).any(|(o, _)| meet(o.edge, e.edge))) {
+        out.push(next.swap_remove(i));
+    }
+    out
+}
+
+/// The edges picked in `line` that none of `roots` runs along, by part and edge: a weld names them,
+/// never drops them unsaid (W117).
+pub(super) fn lost_picks(line: &[Picked], parts: &[(&str, &Body)], roots: &[Root]) -> Vec<String> {
+    line.iter()
+        .filter(|p| p.edge)
+        .filter_map(|p| {
+            let &(name, body) = parts.get(p.part)?;
+            let welded = roots.iter().any(|r| {
+                (r.rest, r.edge) == (p.part, p.index)
+                    || (r.rest != p.part && parts.get(r.rest).is_some_and(|(_, other)| same_trim(body, p.index, other, r.edge)))
+            });
+            (!welded).then(|| format!("{name} edge {}", p.index))
+        })
+        .collect()
+}
+
 /// The contact edges the picks `line` name, with `all_around` every edge they run on into. `None`
 /// where a pick names none, or all of them are straight edges between flat faces of two parts,
 /// which another builder takes, unless `straight_too`.
@@ -234,14 +317,16 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
     let picks: Vec<_> = line.iter().filter(|p| p.edge).collect();
     let mut seeds: Vec<_> = if picks.len() >= 8 {
         let workers = crate::weld_contact::contact_workers();
-        solidcraft_kernel::map_on_threads(&picks, workers, |p| candidate(p.part, p.index, None))
+        solidcraft_kernel::map_on_threads(&picks, workers, |p| named(p))
             .into_iter()
-            .zip(picks)
-            .map(|(result, p)| result.unwrap_or_else(|| candidate(p.part, p.index, None)))
+            .zip(&picks)
+            .map(|(result, p)| result.unwrap_or_else(|| named(p)))
             .collect::<Option<_>>()?
     } else {
-        picks.into_iter().map(|p| candidate(p.part, p.index, None)).collect::<Option<_>>()?
+        picks.iter().map(|p| named(p)).collect::<Option<_>>()?
     };
+    let between: Vec<_> = slivers(&seeds, parts).into_iter().filter_map(|(part, edge)| candidate(part, edge, None)).collect();
+    seeds.extend(between);
     let faces: Vec<_> = line.iter().filter(|p| !p.edge).collect();
     // two faces of two parts name their joint; more faces name the joints between each two of them
     // on different parts (item 26: a round tube's face and the faces of the four tubes it stands

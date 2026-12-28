@@ -350,6 +350,8 @@ pub struct PlugHole {
     pub up: [f64; 3],
     /// A point of the hole's rim on the bottom face.
     pub at: [f64; 3],
+    /// The part below stands in the hole (a tab in its slot) rather than under it.
+    pub standing: bool,
 }
 
 /// Every closed hole of `top` with a flat top face that opens onto a face facing `below`, in the
@@ -361,7 +363,21 @@ pub struct PlugHole {
 pub fn plug_holes(top: &Body, below: &Body) -> Result<Vec<PlugHole>> {
     let tol = profiles::zone_tolerance()?;
     let holes = holes_over(top, below, None, tol)?;
-    Ok(holes.into_iter().map(|h| PlugHole { faces: h.faces, ends: [h.top, h.bottom], up: h.up, at: h.at }).collect())
+    Ok(holes.into_iter().map(|h| PlugHole { faces: h.faces, ends: [h.top, h.bottom], up: h.up, at: h.at, standing: h.standing }).collect())
+}
+
+/// Where the hole of `top` over `below` whose face is `wall` opens: the middle of its outline on
+/// the top face, and the way up out of it. Where a plug weld's symbol points.
+///
+/// Among the parts `others`, as [`plug_among`] fills it.
+///
+/// # Errors
+/// As [`gap_below`].
+pub fn hole_mouth(top: &Body, below: &Body, wall: usize) -> Result<([f64; 3], [f64; 3])> {
+    let hole = find_hole(top, below, wall, profiles::zone_tolerance()?)?;
+    let bounds = profiles::planar_faces(&curves(top, &hole.top_loop)?)?.exact_bounds()?;
+    let (lo, hi): ([f64; 3], [f64; 3]) = (bounds.min.into(), bounds.max.into());
+    Ok((std::array::from_fn(|i| f64::midpoint(lo[i], hi[i])), hole.up))
 }
 
 /// A hole of the top part: its record faces and edges.
@@ -528,6 +544,13 @@ fn stands_in(t: &Body, b: &Body, bottom_loop: &[usize], up: [f64; 3], at: [f64; 
         return Ok(false);
     }
     let prism = profiles::extrude_curves(&curves(t, bottom_loop)?, up, thickness, true)?;
+    // a part beside the hole, not in it: no need to cut the two (a large model's every part that
+    // reaches lower than the plate was cut with every slot, 20 s a click)
+    let hole = prism.exact_bounds()?;
+    let (from, to): ([f64; 3], [f64; 3]) = (hole.min.into(), hole.max.into());
+    if (0..3).any(|i| lo[i] >= to[i] || hi[i] <= from[i]) {
+        return Ok(false);
+    }
     let common = solidcraft_kernel::boolean(&prism, b, BoolOp::Intersect).ok().flatten();
     Ok(common.is_some_and(|c| c.volume_at(1e-9).unwrap_or(0.0) > tol))
 }

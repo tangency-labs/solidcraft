@@ -132,7 +132,7 @@ fn two_posts_on_a_plate_take_curved_beads_only_with_the_switch_on() {
     // in the weld editor: the beads before their cuts first, then the same beads as without it
     let task = WeldEdit::with_curved(true).next_task();
     let (shown, notes) = task.draft_beads(&s, &parts).expect("beads to show at once");
-    assert_eq!((shown.len(), notes.len()), (8, 1));
+    assert_eq!((shown.len(), notes.len()), (16, 1));
     assert!(same(&volumes(&task.build(&s, &parts).unwrap().bodies), &volumes(&on.bodies)));
 }
 
