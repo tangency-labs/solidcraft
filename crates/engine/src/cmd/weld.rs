@@ -214,7 +214,7 @@ fn other_side_dropped(settings: &WeldSettings) -> Option<String> {
         return Some(format!("`{key}`: a weld along a sketch is built on one side only: add the other side's weld as a weld of its own{same}"));
     }
     if own && !settings.both_sides {
-        return Some("`other_side`: the other side's own weld is built on a weld on both sides only: give `both_sides` true too".into());
+        return Some("`other_side`: the other side's own weld is built only on a weld with `both_sides` on: this one has it off".into());
     }
     None
 }
