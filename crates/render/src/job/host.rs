@@ -3564,7 +3564,21 @@ mod retained_request_tests {
                 assert!(stopped);
                 assert!(!job.work_released(), "terminal phase cannot release an undropped work lease");
                 assert!(!job.wait_work_released_timeout(std::time::Duration::ZERO));
-                drop(running);
+                std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                    let handle = &job;
+                    let observer = scope.spawn(move || {
+                        use std::time::Duration;
+                        // The terminal job still owns its work. A positive
+                        // timeout must not mistake cancellation for release.
+                        assert!(!handle.wait_work_released_timeout(Duration::from_millis(1)));
+                        tx.send(()).unwrap();
+                        handle.wait_work_released_timeout(Duration::from_secs(5))
+                    });
+                    rx.recv().unwrap();
+                    drop(running);
+                    assert!(observer.join().unwrap());
+                });
             }
             assert!(job.work_released());
             assert!(job.wait_work_released_timeout(std::time::Duration::ZERO));
