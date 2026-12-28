@@ -53,6 +53,27 @@ fn offset_cone_and_sphere_faces() {
     assert!((v - 4.0 / 3.0 * PI * 1728.0).abs() < 1e-3 * v, "{v} {r}");
 }
 
+/// `symmetric-bend-thicker-than-radius-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run
+/// --save`): an L-shaped sheet, flats 30 and a bend of radius 2, 20 wide, thickened by 5 with Symmetric
+/// on. The release made the outer corner sharp, 6,400 mm³. By hand, with the round of radius 4.5 outside
+/// and a sharp corner inside: 20 (4 * 30 * 2.5 + pi 4.5² / 4 - 0.5²) = 6,313.0863 mm³. It opens as saved,
+/// says that it came out differently, and Undo shows the round.
+#[test]
+fn a_symmetric_wall_past_its_bend_saved_by_0_75_0_is_said_and_made_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/symmetric-bend-thicker-than-radius-0.75.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..crate::session() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 6_400.0).abs() < 1e-3, "shown as 0.75.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.75.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    let want = 20.0 * (4.0 * 30.0 * 2.5 + std::f64::consts::PI * 4.5 * 4.5 / 4.0 - 0.25);
+    assert!((rebuilt - want).abs() < 1e-3, "{rebuilt} against {want}");
+}
+
 /// Offset Face on a torus changes its tube radius and keeps the major radius.
 #[test]
 fn offset_torus_face() {
