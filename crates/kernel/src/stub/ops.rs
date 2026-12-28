@@ -690,6 +690,14 @@ pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
+/// Sheets sewn along edges that coincide within `tol`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_sheets(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
 /// [`stitch`], the faces numbered by the rank of the body each came from.
 ///
 /// # Errors
@@ -714,11 +722,19 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
     refused("stitch")
 }
 
+/// Sew for the explicit Sew command, its sheets facing one way across a seam.
+///
+/// # Errors
+/// This kernel cannot sew bodies.
+pub fn stitch_sheets_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
 /// Surface bodies sewn into one that stays a surface where its shells close.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool) -> Result<Body> {
+pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool, _one_way: bool) -> Result<Body> {
     refused("stitch")
 }
 
@@ -1597,6 +1613,29 @@ pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimK
     refused("mutual trim")
 }
 
+/// One step of a trim of several surfaces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_part(
+    _part: &Body,
+    _sheet: &Body,
+    _tool: &Body,
+    _keep: TrimKeep,
+    _keep_tool: TrimKeep,
+    _extend: bool,
+) -> Result<(Body, bool, [bool; 2])> {
+    refused("mutual trim")
+}
+
+/// Two surfaces, the one that stops short of the other extended to meet it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extended_to_meet(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep) -> Result<([Option<Body>; 2], [bool; 2])> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -1811,6 +1850,14 @@ pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body
 /// Always, in the stub build.
 pub fn thicken_opposite_sides(_body: &Body, _thickness: f64) -> Result<(Body, History)> {
     refused("thicken opposite sides")
+}
+
+/// A sheet thickened by a thickness that changes at a constant rate from `from` to `to`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn thicken_tapered(_body: &Body, _from: Vec3, _from_thickness: f64, _to: Vec3, _to_thickness: f64, _symmetric: bool) -> Result<Body> {
+    refused("thicken with a varying thickness")
 }
 
 /// Per edge (in `Body::edges` order): is it a seam of a curved surface, between two pieces of it
@@ -2063,7 +2110,7 @@ pub fn loft_with_rails_shaped(
 /// `joins[s]` its segments' joins, `rails` its guide rails, `shape` its connectors) pairs with
 /// `point` on section `section`: one on every section, in the order given (solidcore's
 /// `solidcore_ops::sweep::loft_paired_points`, asked in the order the loft is matched in). `None`
-/// where the skin's pairing cannot be read there.
+/// where the skin's pairing cannot be read there. `ring` as [`loft_shown`] takes it.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -2072,6 +2119,7 @@ pub fn loft_paired_points(
     _joins: &[Vec<bool>],
     _rails: &[Vec<Vec3>],
     _shape: &LoftShape,
+    _ring: bool,
     _section: usize,
     _point: LoftPoint,
 ) -> Result<Option<Vec<LoftPoint>>> {
@@ -2123,11 +2171,19 @@ pub fn loft_sheet_shaped(
 }
 
 /// The connectors a loft through `sections` (closed or open, in the order given) shows
-/// (`crate::loft_shown`).
+/// (`crate::loft_shown`). `ring`: it is a surface loft with both ends g0, which takes closed
+/// sections in one plane where it has no `rails` and no end angle; they are refused here as the
+/// loft itself refuses them.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails: &[Vec<Vec3>], _shape: &LoftShape) -> Result<Vec<LoftShown>> {
+pub fn loft_shown(
+    _sections: &[(Plane, Vec<Seg2>)],
+    _joins: &[Vec<bool>],
+    _rails: &[Vec<Vec3>],
+    _shape: &LoftShape,
+    _ring: bool,
+) -> Result<Vec<LoftShown>> {
     refused("loft shown")
 }
 

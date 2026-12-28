@@ -2398,6 +2398,8 @@ fn recovery_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 pub struct RecoverResult {
     /// The entry opened.
     pub id: String,
+    /// The id the design has from now on: the recovered design took the place of the active one.
+    pub document_id: String,
     /// The design's file, or null when it never had one.
     pub path: Option<String>,
     /// The name the entry was saved under.
@@ -2466,6 +2468,15 @@ pub struct ImportCacheClearParams {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RevertSavedParams {}
+
+/// What `file.revert_saved` replies: what `doc.open` says of the file, and the design's new id.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RevertedDesign {
+    #[serde(flatten)]
+    pub opened: OpenResult,
+    /// The id the design has from now on. The one it had before the revert names no open design.
+    pub document_id: String,
+}
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ImportCacheClearResult {

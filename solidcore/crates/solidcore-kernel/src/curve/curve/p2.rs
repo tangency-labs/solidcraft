@@ -4996,6 +4996,15 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
         Some(&mut self.run)
     }
 
+    // (its `identical_solutions` only tells more solutions apart than the shared rule)
+    fn first_parameter_reach(&self, solution: &Solution<O>) -> Option<f64> {
+        let domains = TreeCurves {
+            trees: [self.base.trees[0], None],
+            curves: [self.curve, None],
+        };
+        GlobalSolver::first_parameter_reach_in(solution, &domains)
+    }
+
     fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
         solve_branch_in_run(self, branch)
     }
@@ -5056,6 +5065,8 @@ pub struct CciGlobalSolver<'t, O> {
     /// The kernel the local solves run in (upstream reaches it through the curves'
     /// context); `None` until set with [`CciGlobalSolver::with_curves`].
     pub kernel: Option<&'t Kernel>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    run: Option<SortedRun<O>>,
 }
 
 impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
@@ -5080,6 +5091,17 @@ impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
             self_intersection: core::ptr::eq(tree1, tree2),
             curves: None,
             kernel: None,
+            run: None,
+        }
+    }
+
+    /// The parameter domains of the curves the solutions name.
+    fn domains(&self) -> TreeCurves<'_, O> {
+        TreeCurves {
+            trees: [self.base.trees[0], self.base.trees[1]],
+            curves: self
+                .curves
+                .map_or([None, None], |[c1, c2]| [Some(c1), Some(c2)]),
         }
     }
 
@@ -5105,6 +5127,20 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CciGlobalSolver<'t, O> {
         &mut self.base
     }
 
+    // only the intersection test, which keeps one solution up to date, reads the list
+    // while it is filling
+    fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<O>>> {
+        (self.base.operation != SolverOperation::IntersectionTest).then_some(&mut self.run)
+    }
+
+    fn first_parameter_reach(&self, solution: &Solution<O>) -> Option<f64> {
+        GlobalSolver::first_parameter_reach_in(solution, &self.domains())
+    }
+
+    fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
+        solve_branch_in_run(self, branch)
+    }
+
     fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
         self.local_solve_branch(branch)
     }
@@ -5117,11 +5153,7 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CciGlobalSolver<'t, O> {
         sol1: &Solution<O>,
         sol2: &Solution<O>,
     ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-        let trees = [self.base.trees[0], self.base.trees[1]];
-        let curves = self
-            .curves
-            .map_or([None, None], |[c1, c2]| [Some(c1), Some(c2)]);
-        let domains = TreeCurves { trees, curves };
+        let domains = self.domains();
         self.base.identical_solutions_in(sol1, sol2, &domains)
     }
 }

@@ -11,7 +11,7 @@ use crate::profile::Seg2Geom;
 use crate::sketch::plane_normal;
 use crate::space_section::{
     FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, has_rational,
-    one_curve_runs, points_on_one_line, section_frame, section_in_frame, short_segment,
+    one_curve_runs, onto_plane, points_on_one_line, section_frame, section_in_frame, short_segment,
     span_beziers, span_in_frame, span_part, span_parts, vector_area, vector_area_and_rounding,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
@@ -1482,6 +1482,38 @@ fn points_lie_on_one_line_only_where_their_chords_are_it() {
         p(2.0, 0.0, 0.0)
     ]));
     assert!(!points_on_one_line(&[]));
+}
+
+/// A rational curve's control points moved square onto a plane make its projection: a quarter
+/// circle's conic (weights 1, s, 1 with s = √½) tilted off the plane z = 2 comes down to it with x
+/// and y as they were, at the control points and between them; one in the plane stays bit for bit.
+#[test]
+fn control_points_move_square_onto_a_plane() {
+    let plane = Plane {
+        origin: Vec3::new(7.0, -3.0, 2.0),
+        x: Vec3::new(0.0, 1.0, 0.0),
+        y: Vec3::new(1.0, 0.0, 0.0),
+    };
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let conic = |z: [f64; 3]| {
+        [
+            [1.0, 0.0, z[0], 1.0],
+            [s, s, z[1] * s, s],
+            [0.0, 1.0, z[2], 1.0],
+        ]
+    };
+    let mut tilted = conic([2.5, 1.0, 1.75]);
+    onto_plane(&mut tilted, &plane);
+    for (a, b) in tilted
+        .iter()
+        .flatten()
+        .zip(conic([2.0; 3]).iter().flatten())
+    {
+        assert!((a - b).abs() < 1e-15, "{tilted:?}");
+    }
+    let mut level = conic([2.0; 3]);
+    onto_plane(&mut level, &plane);
+    assert_eq!(level, conic([2.0; 3]));
 }
 
 /// Closing a joint by moving a short line's start onto its end leaves it no length, and that is
