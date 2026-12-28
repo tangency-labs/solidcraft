@@ -13669,34 +13669,61 @@ fn end_plate_split_carries_what_is_set_on_the_plates() {
     check(&mut s, "EP-2.3", "redone");
 }
 
-/// An end is skipped when an unrelated body made before has the name its plate would get. What is set on that body stays
-/// its own; the moved plate that is built takes its settings along.
+/// Three ends of the posts of [`two_posts`], picked: the top and the bottom of one, the top of the other.
+fn three_ends(s: &Session) -> [Value; 3] {
+    [
+        face_pick(s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]),
+        face_pick(s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        face_pick(s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]),
+    ]
+}
+
+/// An unrelated body is called `EP-2.3`, made before the connector or after it. The type an end moves to gets a mark
+/// whose plate names are free, so every plate is built and takes its settings along, and that body stays as it is.
 #[test]
-fn end_plate_split_leaves_a_body_that_has_a_new_plates_name_alone() {
-    let mut s = two_posts(tube());
-    run(&mut s, "solid.box", json!({"corner": [600, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "EP-2.3"}));
-    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
-    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
-    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
-    run(&mut s, "frame.end_plate", json!({"faces": [top, bottom, top2], "name": "Plates", "plate": end_plate_80(12.0)}));
-    for (body, material) in [("EP-2.3", "Brass"), ("EP-1.3", "Steel"), ("EP-1.2", "Copper")] {
-        run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+fn end_plate_split_takes_a_mark_no_body_is_called_after() {
+    for before in [true, false] {
+        let mut s = two_posts(tube());
+        let ends = three_ends(&s);
+        let body = json!({"corner": [600, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "EP-2.3"});
+        if before {
+            run(&mut s, "solid.box", body.clone());
+        }
+        run(&mut s, "frame.end_plate", json!({"faces": ends, "name": "Plates", "plate": end_plate_80(12.0)}));
+        if !before {
+            run(&mut s, "solid.box", body);
+        }
+        for (body, material) in [("EP-2.3", "Brass"), ("EP-1.3", "Steel"), ("EP-1.2", "Copper")] {
+            run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+        }
+        run(&mut s, "body.mass", json!({"body": "EP-2.3", "mass": 1.5}));
+        run(&mut s, "body.mass", json!({"body": "EP-1.3", "mass": 2.5}));
+        let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [2, 3]}));
+        assert_eq!((&r["mark"], &r["would_fail"]), (&json!("EP-3"), &json!([])), "{r}");
+        let mut made: Vec<(String, String)> =
+            s.model.state().bodies.iter().filter(|b| !b.name.starts_with("Post")).map(|b| (b.name.clone(), s.doc.body_material(&b.name))).collect();
+        made.sort();
+        let want = [("EP-1.1", "Default"), ("EP-2.3", "Brass"), ("EP-3.2", "Copper"), ("EP-3.3", "Steel")];
+        assert_eq!(made, want.map(|(name, material)| (name.to_string(), material.to_string())), "box first: {before}");
+        assert!((measured(&mut s, "EP-2.3").1 - 1000.0).abs() < 1e-6, "the box");
+        let masses: Vec<(&str, f64)> = s.doc.body_masses.iter().map(|(body, mass)| (body.as_str(), *mass)).collect();
+        assert_eq!(masses, [("EP-2.3", 1.5), ("EP-3.3", 2.5)]);
     }
-    run(&mut s, "appearance.assign", json!({"bodies": ["EP-2.3"], "color": "#112233"}));
-    run(&mut s, "appearance.assign", json!({"bodies": ["EP-1.3"], "color": "#445566"}));
-    run(&mut s, "body.mass", json!({"body": "EP-2.3", "mass": 1.5}));
-    run(&mut s, "body.mass", json!({"body": "EP-1.3", "mass": 2.5}));
-    let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [2, 3]}));
-    assert_eq!(r["mark"], "EP-2", "{r}");
-    let state = s.model.state();
-    let named: Vec<_> = state.bodies.iter().filter(|b| b.name == "EP-2.3").collect();
-    assert_eq!(named.len(), 1);
-    assert_ne!(Some(named[0].feature), r["feature"].as_u64(), "the box, not a plate");
-    assert_eq!(s.doc.body_material("EP-2.3"), "Brass");
-    assert_eq!(s.doc.appearances.bodies["EP-2.3"].hex(), "#112233");
-    assert_eq!(s.doc.body_masses["EP-2.3"], 1.5);
-    assert!(state.body("EP-2.2").is_some());
-    assert_eq!(s.doc.body_material("EP-2.2"), "Copper");
+}
+
+/// A new connector without a mark of its own steps over the names of bodies too, so no end is left out. A mark the
+/// user gives is taken as given: the end whose plate has no free name is skipped and named, as before.
+#[test]
+fn a_new_end_plate_takes_a_mark_no_body_is_called_after() {
+    let mut s = two_posts(tube());
+    let ends = three_ends(&s);
+    run(&mut s, "solid.box", json!({"corner": [600, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "EP-1.2"}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": ends}));
+    assert_eq!((&r["created_bodies"], &r["warning"]), (&json!(["EP-2.1", "EP-2.2", "EP-2.3"]), &Value::Null), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": ends, "mark": "EP-1"}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1", "EP-1.3"]), "{r}");
+    assert!(r["warning"].as_str().unwrap().contains("another body is already named EP-1.2"), "{r}");
 }
 
 #[test]
