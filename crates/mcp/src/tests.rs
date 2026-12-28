@@ -2920,11 +2920,6 @@ fn execute_checks_its_expect_like_batch() {
     assert!(rel(volume(&mut s), 23000.0) < 1e-9);
 }
 
-/// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
-/// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
-/// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
-/// bottom, and the wall's one seam line (a closed cylinder face carries a seam). A
-/// parameter change that makes the hole deeper than the box fails the hole, which the delta
 /// Two holes moved apart about a plate's middle keep its volume, area, box, face count and centre
 /// of mass: the report's inertia is all that shows the change.
 #[test]
@@ -2944,6 +2939,11 @@ fn batch_report_sees_holes_moved_apart_symmetrically() {
     assert!(iyy("after") < iyy("before"), "the holes moved out: {report}");
 }
 
+/// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
+/// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
+/// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
+/// bottom, and the wall's one seam line (a closed cylinder face carries a seam). A
+/// parameter change that makes the hole deeper than the box fails the hole, which the delta
 /// names. Reads keep no undo step and get no delta.
 #[test]
 fn execute_delta_reports_what_each_step_did() {
