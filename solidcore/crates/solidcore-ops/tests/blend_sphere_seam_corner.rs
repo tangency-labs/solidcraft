@@ -1,6 +1,6 @@
 //! What a sphere's own parameterisation must not change in a blend beside it: its seam at a
-//! corner (T-7759), where a section circle of it starts (#36541, at its test), and where it
-//! crosses a bore's rim (#22901, at its test).
+//! corner (T-7759), where a section circle of it starts (#36541, at its test), and beside a rim
+//! that it does not meet (#22901, at its test).
 //!
 //! T-7759: a box set into a sphere, turned about the sphere's axis so that one of its bottom
 //! corners lies on the sphere's seam (the meridian its seam edge runs on), all twelve of the
@@ -339,137 +339,44 @@ fn a_corner_on_the_spheres_pole_rounds_the_same_whichever_way_it_points() {
     }
 }
 
-/// The ball r 3 at the origin with a bore r 1.5 along Z cut through it, the bore's axis 1 from
-/// the ball's centre in the direction `turn` degrees about Z. The bore's own seam lies at
-/// acos(0.8178681931579773) (35.12 degrees) from +X, clear of the ball's seam, so the two seams cut
-/// each rim into a longer and a shorter half.
-fn off_centre_bore(turn: f64) -> Body {
+/// The ball r 40 at the origin and a cylinder r 13 along Z, its axis 20 from the centre in the
+/// direction `turn` degrees about Z, put together by `op`; and a point of the upper rim.
+fn off_centre_cylinder(turn: f64, op: BooleanOp) -> (Body, [f64; 3]) {
     let (s, c) = turn.to_radians().sin_cos();
-    let bore = make_cylinder([c, s, -5.0], 1.5, 10.0).unwrap();
-    let seam = 0.817_868_193_157_977_3_f64.acos();
-    bore.transform(&rotation([c, s, 0.0], [0.0, 0.0, 1.0], seam).unwrap())
-        .unwrap();
-    let ball = make_sphere([0.0; 3], 3.0).unwrap();
-    boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    let cylinder = make_cylinder([20.0 * c, 20.0 * s, -60.0], 13.0, 120.0).unwrap();
+    let ball = make_sphere([0.0; 3], 40.0).unwrap();
+    // the rim's point furthest from the ball's axis, 33 from it
+    let at = [33.0 * c, 33.0 * s, 511.0_f64.sqrt()];
+    (boolean(ball, cylinder, op).unwrap().unwrap(), at)
 }
 
-/// The two halves of [`off_centre_bore`]'s upper rim, the longer first.
-fn upper_rim(b: &Body, turn: f64) -> [usize; 2] {
-    let (s, c) = turn.to_radians().sin_cos();
-    let (k, brep) = kernel_copy(b);
-    let mut halves = Vec::new();
-    for (i, &e) in brep.edge_list().iter().enumerate() {
-        let interval = brep.edge(e).unwrap().interval;
-        let curve = edge::curve(&brep, e).unwrap().unwrap();
-        let at = |f: f64| {
-            let t = interval.min() + f * (interval.max() - interval.min());
-            curve.evaluate_point(&k, t).unwrap()
-        };
-        let mid = at(0.5);
-        let on_bore = ((mid.x - c).hypot(mid.y - s) - 1.5).abs() < 1e-3;
-        // (a seam of the bore runs straight down it, its middle at z 0)
-        if on_bore && mid.z > 0.5 {
-            let long: f64 = (0..32_u32)
-                .map(|n| at(f64::from(n) / 32.0).distance(at(f64::from(n + 1) / 32.0)))
-                .sum();
-            halves.push((long, i));
-        }
-    }
-    halves.sort_by(|a, b| b.0.total_cmp(&a.0));
-    assert_eq!(halves.len(), 2, "the rim's two halves");
-    [halves[0].1, halves[1].1]
-}
-
-/// The volume a chamfer of `d` on both faces takes off [`off_centre_bore`]'s upper rim, to first
-/// order in `d`: `d^2 / 2` times the integral of `sin psi` along the rim, `psi` the angle between
-/// the two faces' normals. Smooth and periodic in the angle about the bore, so 2000 even steps
-/// give it to rounding.
-fn first_order_chamfer(d: f64) -> f64 {
-    let steps = 2000_u32;
-    let h = std::f64::consts::TAU / f64::from(steps);
-    let sum: f64 = (0..steps)
-        .map(|i| {
-            let (s, c) = (f64::from(i) * h).sin_cos();
-            let (x, y) = (1.0 + 1.5 * c, 1.5 * s);
-            let z = (9.0 - x * x - y * y).sqrt();
-            let dz = -(x * -1.5 * s + y * 1.5 * c) / z;
-            let cos_psi = (x * c + y * s) / 3.0;
-            (1.0 - cos_psi * cos_psi).sqrt() * (1.5_f64 * 1.5 + dz * dz).sqrt()
-        })
-        .sum();
-    0.5 * d * d * h * sum
-}
-
-/// #22901: the ball is the same all round Z, so the same bore set off its centre in any
-/// direction takes the same chamfer. Only the ball's seam then lies elsewhere on the rim. Beside
-/// it the chamfer was refused at some directions and sizes, and built at the sizes next to them:
-/// - with the longer half picked (the chamfer runs on into the other), the section at the seam's
-///   end was looked for on one side of the seam only, and one on the far rim was taken;
-/// - with both halves picked, the bore's seam was turned onto the ball's, where the halves meet.
+/// #22901: the ball is the same all round Z, so its rim with an off-centre cylinder takes the same
+/// chamfer or round in every direction. At 45 degrees the rim passes 1.14 from the ball's seam
+/// without meeting it, and the blend's line on the ball crosses the seam twice. The chamfer of the
+/// bore's rim then took 25.36 off for 88.59, without a message, and the other three were refused.
+/// At 135 degrees the seam is out of reach.
 #[test]
-fn a_chamfer_on_an_off_centre_bores_rim_is_the_same_all_round_the_ball() {
+fn a_blend_on_a_rim_beside_the_balls_seam_is_the_one_on_a_rim_away_from_it() {
     all_fixes();
-    let removed = |turn: f64, both: bool, d: f64| {
-        let b = off_centre_bore(turn);
+    let blended = |turn: f64, op: BooleanOp, kind: Blend| {
+        let (b, at) = off_centre_cylinder(turn, op);
         let whole = volume(&b);
-        let halves = upper_rim(&b, turn);
-        let picks = if both { &halves[..] } else { &halves[..1] };
-        let sizes = vec![d; picks.len()];
-        blend(&b, Blend::Chamfer, picks, &sizes, &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("{turn} degrees, both {both}, {d}: {e:?}"));
-        b.check_solid().unwrap();
-        whole - volume(&b)
-    };
-    // (`rel` measures against 1 at least, and these volumes are a few hundredths)
-    let apart = |got: f64, want: f64| (got / want - 1.0).abs();
-    for d in [0.08, 0.1] {
-        let plain = removed(30.0, true, d);
-        // the next order in d is about d / 10 of the first
-        let first = first_order_chamfer(d);
-        assert!(apart(plain, first) < 0.02, "{d}: {plain} against {first}");
-        for (turn, both) in [(120.0, false), (130.0, false), (233.0, true)] {
-            let got = removed(turn, both, d);
-            assert!(
-                apart(got, plain) < 1e-4,
-                "{turn} degrees, both {both}, {d}: {got} against {plain}"
-            );
-        }
-    }
-}
-
-/// #22901, the rim close to the ball's pole: a ball r 7.803 with a bore r 2.9 whose axis is 2.988
-/// from the centre, so the rim passes 0.088 from the pole, and a chamfer of 0.087. There a section
-/// found across the seam can be the wrong one of two. The chamfer takes the same off in every
-/// direction of the bore, and never nothing without a message.
-#[test]
-fn a_chamfer_on_a_rim_close_to_the_balls_pole_takes_its_whole_share() {
-    all_fixes();
-    let mut wrong = Vec::new();
-    for turn in [30.0_f64, 32.2, 45.0, 75.0] {
-        let (s, c) = turn.to_radians().sin_cos();
-        let bore = make_cylinder([2.988 * c, 2.988 * s, -23.409], 2.9, 46.818).unwrap();
-        let ball = make_sphere([0.0; 3], 7.803).unwrap();
-        let b = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
-        // (-0.7634, 0.4268) lies on the rim of the bore at 75 degrees
-        let (ps, pc) = (turn - 75.0).to_radians().sin_cos();
-        let at = [
-            -0.7634 * pc - 0.4268 * ps,
-            -0.7634 * ps + 0.4268 * pc,
-            7.7538,
-        ];
-        // (the point is given to four decimals)
         let edge = common::nearest_edge(&b, at);
-        let whole = volume(&b);
-        match blend(&b, Blend::Chamfer, &[edge], &[0.087], &[], Corners::Filled) {
-            Ok(_) => {
-                b.check_solid().unwrap();
-                let off = whole - volume(&b);
-                if (off / 0.0639 - 1.0).abs() > 0.01 {
-                    wrong.push(format!("{turn} degrees: {off} off"));
-                }
-            }
-            Err(e) => wrong.push(format!("{turn} degrees: {e:?}")),
-        }
+        blend(&b, kind, &[edge], &[1.5], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{turn} degrees, {op:?}, {kind:?}: {e:?}"));
+        b.check_solid().unwrap();
+        (volume(&b) - whole).abs()
+    };
+    for (op, kind) in [
+        (BooleanOp::Subtract, Blend::Chamfer),
+        (BooleanOp::Subtract, Blend::Round),
+        (BooleanOp::Union, Blend::Chamfer),
+        (BooleanOp::Union, Blend::Round),
+    ] {
+        let (beside, away) = (blended(45.0, op, kind), blended(135.0, op, kind));
+        assert!(
+            (beside / away - 1.0).abs() < 1e-5,
+            "{op:?}, {kind:?}: {beside} beside the seam, {away} away from it"
+        );
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }

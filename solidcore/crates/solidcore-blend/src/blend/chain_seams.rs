@@ -31,9 +31,10 @@
 //! chain is the notch wall's, at the round's end. So a sphere is taken where its seam meets no
 //! chain edge or vertex, though its other edges may, and turned about its axis into the widest
 //! gap the chain's arcs leave (the notch's). The blend's caller makes that turn only after that
-//! failure, and keeps the pass only where its result is as sound as its input: a closed chain
-//! round a hole through a sphere, turned so, builds an invalid blend (the cone's case above), and
-//! keeps its refusal. Its seam is not put back after the blend ([`seams_back`] puts back
+//! failure, after one of a rail across a seam, or where the blend built but cut the sphere's seam:
+//! a chamfer whose rail crosses the seam twice between two points of a closed rim can build with
+//! most of its band missing (solidcraft#22901). It keeps the pass only where its result is as
+//! sound as its input. Its seam is not put back after the blend ([`seams_back`] puts back
 //! cylinders): back at the old ruling it would cross the round's end again, as
 //! [`crate::blend::seam_pieces`] leaves its turns.
 //!

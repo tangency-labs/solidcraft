@@ -1978,10 +1978,17 @@ fn pass_from_seam(
     if turns.is_empty() && spheres.is_empty() {
         return crate::attempts::run_nested("ops.pass", || pass_on(k, b, p, stopped, &[], None));
     }
-    // the failures a turn answers: a rail across a cylinder's seam (with cylinders to turn), or
+    // the failures a turn answers: a rail across a cylinder's or (#22901) a sphere's seam, or
     // (#25576) a round's end on a sphere across its seam (with spheres to turn)
-    let answered = |e: &Error| {
-        (!turns.is_empty() && seam_crossing(e)) || (!spheres.is_empty() && side_face_across_seam(e))
+    let answered =
+        |e: &Error| seam_crossing(e) || (!spheres.is_empty() && side_face_across_seam(e));
+    // (#22901) a chamfer whose rail crosses a sphere's seam can also build, without most of its
+    // band: seen by the seam, which that band cuts and one clear of it leaves as it was
+    let seams = sphere_seams(k, b, &spheres)?;
+    let as_given = if seams.is_empty() {
+        None
+    } else {
+        Some(PassState::of(k, b, stopped, p.trim)?)
     };
     let (given, note) = (stopped.clone(), crate::session::note());
     let first = crate::attempts::run_nested("ops.pass.before_chain_seam_turns", || {
@@ -1992,6 +1999,27 @@ fn pass_from_seam(
     })?;
     let failed = match &first {
         Err(Refused::Error(e)) if answered(e) => e.clone(),
+        Ok(_) => {
+            let Some(as_given) = as_given else {
+                return Ok(first);
+            };
+            if seams_stand(b, &seams)? {
+                return Ok(first);
+            }
+            let trim = p.trim;
+            let as_made = PassState::of(k, b, stopped, trim)?;
+            as_given.put_back(k, b, stopped, trim);
+            let turned = crate::attempts::run_nested("ops.pass.turning_crossed_sphere_seams", || {
+                pass_turning_seams_sound(k, b, p, stopped, spheres)
+            });
+            match turned {
+                Ok(Ok(made)) => return Ok(Ok(made)),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(Err(_)) | Err(_) => {}
+            }
+            as_made.put_back(k, b, stopped, trim);
+            return Ok(first);
+        }
         _ => return Ok(first),
     };
     *stopped = given;
@@ -2012,6 +2040,86 @@ fn pass_from_seam(
     *stopped = given;
     crate::session::note_back(note);
     Ok(Err(Refused::Error(failed)))
+}
+
+/// A body and what a pass on it leaves behind besides it, as [`kept_or_put_back`] lists them.
+struct PassState {
+    body: Snapshot,
+    stopped: Stopped,
+    note: crate::session::Note,
+    log: Option<BlendFaceLog>,
+    noted: [bool; 3],
+    unmapped: bool,
+}
+
+impl PassState {
+    fn of(k: &Kernel, b: &Brep, stopped: &Stopped, trim: &ConcaveTrim) -> solidcore::Result<Self> {
+        Ok(Self {
+            body: b.snapshot()?,
+            stopped: stopped.clone(),
+            note: crate::session::note(),
+            log: k.blend_face_log.clone(),
+            noted: trim.noted(),
+            unmapped: trim.unmapped_edge.get(),
+        })
+    }
+
+    fn put_back(self, k: &mut Kernel, b: &mut Brep, stopped: &mut Stopped, trim: &ConcaveTrim) {
+        b.restore(self.body);
+        *stopped = self.stopped;
+        crate::session::note_back(self.note);
+        k.blend_face_log = self.log;
+        trim.note_back(self.noted);
+        trim.unmapped_edge.set(self.unmapped);
+    }
+}
+
+/// A seam edge of a sphere, with the ends of its interval (to the bit) and its end vertices.
+type SphereSeam = (EdgeId, [u64; 2], (Option<VertexId>, Option<VertexId>));
+
+/// The seam edges of the spheres `turns` would turn, as they are on `b`.
+///
+/// # Errors
+/// Those of the topology walks and of the seam test.
+fn sphere_seams(
+    k: &Kernel,
+    b: &mut Brep,
+    turns: &[(FaceId, TurnedSeam)],
+) -> solidcore::Result<Vec<SphereSeam>> {
+    let mut seams = Vec::new();
+    for &(f, _) in turns {
+        for e in face4::edges(b, f, None, false, None)? {
+            if edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)? {
+                seams.push((e, interval_bits(b, e)?, edge::start_end_vertices(b, e)?));
+            }
+        }
+    }
+    Ok(seams)
+}
+
+/// Whether each of `seams` is on `b` as [`sphere_seams`] found it: no blend has cut it.
+///
+/// # Errors
+/// Those of the edge lookups.
+fn seams_stand(b: &Brep, seams: &[SphereSeam]) -> solidcore::Result<bool> {
+    for &(e, on, ends) in seams {
+        if !b.edge_list().contains(&e)
+            || interval_bits(b, e)? != on
+            || edge::start_end_vertices(b, e)? != ends
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The ends of `e`'s interval, to the bit.
+///
+/// # Errors
+/// That of the edge lookup.
+fn interval_bits(b: &Brep, e: EdgeId) -> solidcore::Result<[u64; 2]> {
+    let on = b.edge(e)?.interval;
+    Ok([on.min().to_bits(), on.max().to_bits()])
 }
 
 /// What runs on the body once [`pass_turning_sphere_seams_first`] has turned it.

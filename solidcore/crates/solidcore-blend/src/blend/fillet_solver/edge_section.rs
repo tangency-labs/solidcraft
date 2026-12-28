@@ -7,15 +7,15 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::p1::{offset_evaluate_1st, solver_surface_mut, FilletSolverOps, SeamDomain};
+use super::p1::FilletSolverOps;
 use crate::blend::fillet_tangent_rollover::section_seeds;
 use crate::curve::curve::Curve;
 use crate::error::Result;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
-use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
+use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::math::EFF_ZERO;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::Brep;
@@ -85,40 +85,8 @@ pub(crate) fn edge_section(
         }
         *g = drop.result_uv;
     }
-    // Where the solve finds no section in the edge point's plane, it moves the plane and can
-    // settle on a section elsewhere on the same two faces. Where the edge ends at a seam, that is
-    // often because the contact lies just past it: a section in this plane found across the seam
-    // of each closed base ([`SeamDomain::Wrapped`], as the edge's regularity check solves it)
-    // comes before one in a moved plane.
-    let mut moved = None;
-    for seam in [SeamDomain::Extended, SeamDomain::Wrapped] {
-        let Some(section) = solved(ops, k, brep, (point, normal), &domains, guess, seam)? else {
-            continue;
-        };
-        let slot = solver_surface_mut(ops.solver_mut(), 0)?;
-        let (centre, _, _) = offset_evaluate_1st(k, slot, section.uv_pos(SrfIndex::First))?;
-        if (centre - point).dot(normal).abs() <= ops.solver().approx_tol_3d {
-            return Ok(Some(section));
-        }
-        moved = moved.or(Some(section));
-    }
-    Ok(moved)
-}
-
-/// The section `ops` solves in the `plane` (its origin and unit normal) from `guess`, its closed
-/// bases bounded as `seam` says; `None` where the solve does not converge. The solver's own flag
-/// is put back whatever the solve did.
-fn solved(
-    ops: &mut dyn FilletSolverOps,
-    k: &Kernel,
-    brep: &mut Brep,
-    (point, normal): (Point3, Vec3),
-    domains: &[Extent2d; 2],
-    [g0, g1]: [Point2; 2],
-    seam: SeamDomain,
-) -> Result<Option<TsectPnt>> {
+    let [g0, g1] = guess;
     let mut section = TsectPnt::new();
-    let kept = std::mem::replace(&mut ops.solver_mut().seam_domain, seam);
     let found = ops.point_on_plane_solve(
         k,
         Some(brep),
@@ -129,7 +97,6 @@ fn solved(
         g0,
         g1,
         &mut section,
-    );
-    ops.solver_mut().seam_domain = kept;
-    Ok(found?.then_some(section))
+    )?;
+    Ok(found.then_some(section))
 }
