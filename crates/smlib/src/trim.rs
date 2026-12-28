@@ -210,6 +210,13 @@ impl Brep {
         r.map(|b| (b, note))
     }
 
+    /// The edge, by its index in SMLib's order, that [`Brep::extend_sheet`] picks at `point`: the one
+    /// nearest it within `tolerance`, on a sheet of one face the first of equal ones in the face's
+    /// loop order. `None` where it is near none.
+    pub fn extend_pick(&self, point: [f64; 3], tolerance: f64) -> Result<Option<usize>> {
+        core::trim::extend_pick(self.core(), point, tolerance)
+    }
+
     /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its
     /// face when they are extended `distance` together as `how` says, in the order of the points:
     /// the distance, or farther for a face whose trimmed edge moves on to meet its neighbour's at
@@ -240,6 +247,12 @@ impl Brep {
     /// (`SmFace::CalculateAnInternalPoint`).
     pub fn face_points(&self) -> Result<Vec<[f64; 3]>> {
         core::trim::face_points(self.core())
+    }
+
+    /// A point inside face `face` in SMLib's face order: the one [`Self::face_points`] gives it,
+    /// with no other face looked at. `None` for a body with no such face.
+    pub fn face_point(&self, face: usize) -> Result<Option<[f64; 3]>> {
+        core::trim::face_point(self.core(), face)
     }
 
     /// A copy cut along `chains` (each a list of curves meeting end to end) dropped square onto its
