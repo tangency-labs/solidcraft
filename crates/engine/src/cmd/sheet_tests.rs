@@ -18898,7 +18898,10 @@ fn edge_flange_feature_copies_past_their_edge_stop_there_and_say_so() {
     let set_back = json!({"edges": [[50, 40, 1]], "start_setback": "30 mm", "end_setback": "30 mm"});
     let mut s = plate_to_copy_a_flange_on(&PLATE_100_BY_80, set_back, &round);
     let said = run(&mut s, "solid.mirror", mirror.clone())["warning"].as_str().unwrap_or_default().to_string();
-    assert!(said.contains("a copy of F ends with its edge at (35.000, -40.000") && said.contains("5.000 mm short of where the flange"), "{said:?}");
+    assert!(
+        said.contains("a copy of F stops at the end of its edge at (35.000, -40.000") && said.contains("5.000 mm short of where the flange"),
+        "{said:?}"
+    );
     stands_from_to(&mut s, 35.0, 70.0, "rounded past the set-back");
 
     let whole = json!({"edges": [[50, 40, 1]]});

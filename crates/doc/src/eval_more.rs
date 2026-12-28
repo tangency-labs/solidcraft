@@ -2921,15 +2921,13 @@ fn copied_ends(
             };
             if off.abs() > SAME_END {
                 let beside = if off < 0.0 { "short of" } else { "past" };
-                let what = if had.setback > 0.0 { "where the flange it copies ends" } else { "the end of the copied edge" };
-                let note = format!(
-                    "a copy of {} ends with its edge at ({:.3}, {:.3}, {:.3}), {:.3} mm {beside} {what}",
-                    src.name,
-                    at.x,
-                    at.y,
-                    at.z,
-                    off.abs()
-                );
+                let at = format!("({:.3}, {:.3}, {:.3}), {:.3} mm {beside}", at.x, at.y, at.z, off.abs());
+                // Without a set-back the flange follows a rounded corner on past the straight edge.
+                let note = if had.setback > 0.0 {
+                    format!("a copy of {} stops at the end of its edge at {at} where the flange it copies ends", src.name)
+                } else {
+                    format!("the edge a copy of {} is on ends at {at} the end of the copied edge", src.name)
+                };
                 append_warning(warning, note);
             }
             (setback, had.extension)
