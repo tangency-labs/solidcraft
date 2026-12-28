@@ -2478,6 +2478,9 @@ fn pass_on(
         if let Ok(Ok(_)) = step {
             step = corners(&mut s, p.section, p.setbacks);
         }
+        if s.keeps_edges() {
+            PAST_A_RIM.with(|c| c.set(s.rolled_past_a_rim()));
+        }
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
         s.set_end_rim_trim(END_RIMS.with(std::cell::Cell::get) == EndRims::Trimmed);
@@ -4276,6 +4279,7 @@ fn blend_impl(
         }
         _ => false,
     };
+    PAST_A_RIM.with(|c| c.set(false));
     // what the picks name as the blend is asked for: they are indices into the body's lists
     let named = NamedEdge::all(body, order, edges);
     // counted from the start of the try that made the blend
@@ -4332,6 +4336,9 @@ fn blend_impl(
     let made = then_at_end_rims(tried, ends_the_work);
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+    if made.is_ok() && PAST_A_RIM.with(std::cell::Cell::get) {
+        ROUNDS_ROLLED_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
     op.end(&made);
     made
@@ -5533,7 +5540,8 @@ thread_local! {
 }
 
 /// Whether [`with_estimated_sizes`] is running on this thread.
-fn estimated_sizes() -> bool {
+#[must_use]
+pub fn estimated_sizes() -> bool {
     ESTIMATED_SIZES.with(std::cell::Cell::get)
 }
 
@@ -5604,6 +5612,24 @@ thread_local! {
     static FAR_EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many this thread has cut past one it was to keep ([`chamfers_cut_past`]).
     static CHAMFERS_CUT_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Whether the last round this thread's blend ran keeping edges takes material past a far
+    /// edge of its faces all the same ([`FilletSession::rolled_past_a_rim`]).
+    static PAST_A_RIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many rounds this thread has rolled past an edge they were to keep
+    /// ([`rounds_rolled_past`]).
+    static ROUNDS_ROLLED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many blends this thread has made as a lone round asked to keep edges
+/// ([`EdgeOverflow::KeepEdges`]) that took material past a far edge of its faces after all (a
+/// count that only grows): one wider than both of them, most often. A round that fits its
+/// faces, or ends on the far edge, is not counted.
+#[must_use]
+pub fn rounds_rolled_past() -> u64 {
+    ROUNDS_ROLLED_PAST.with(std::cell::Cell::get)
 }
 
 /// How many blends this thread has made as a chamfer of one edge asked to keep edges
@@ -12265,6 +12291,59 @@ fn kernel_carried_face(
         other_turns: None,
         turn: None,
     }
+}
+
+/// A hole near a picked edge ([`open_holes_ordered`]), its faces by index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenHole {
+    /// Its faces: walls, steps and floor.
+    pub faces: Vec<usize>,
+    /// The middle of its opening nearest to the edge.
+    pub at: [f64; 3],
+}
+
+/// The holes near `body`'s edges `picked` that a concave blend of them could cover or be stopped by
+/// ([`solidcore::blend::open_holes::open_holes`]), wherever they come out: the faces and edges indexed
+/// by `order`. `reach`: the blend's radius or larger distance.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the edges or a `reach` not finite, positive and at most
+/// [`MAX_SIZE`]; the kernel's refusals; those of [`Body::copy_with_order`].
+pub fn open_holes_ordered(
+    body: &Body,
+    order: &crate::Order,
+    picked: &[usize],
+    reach: f64,
+) -> Result<Vec<OpenHole>> {
+    if !size_ok(reach) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("open_holes", &copy, |k, b| {
+        let edges: Option<Vec<_>> = picked
+            .iter()
+            .map(|&e| mapped.edges.get(e).copied())
+            .collect();
+        let Some(edges) = edges else {
+            return Ok(Err(Error::Argument));
+        };
+        let found = solidcore::blend::open_holes::open_holes(k, b, &edges, reach)?;
+        Ok(found
+            .iter()
+            .map(|hole| {
+                let faces: Option<Vec<usize>> = hole
+                    .faces
+                    .iter()
+                    .map(|f| mapped.faces.iter().position(|g| g == f))
+                    .collect();
+                Some(OpenHole {
+                    faces: faces?,
+                    at: [hole.at.x, hole.at.y, hole.at.z],
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Exception))
+    })?
 }
 
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
