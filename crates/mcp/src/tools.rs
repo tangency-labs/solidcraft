@@ -199,15 +199,21 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "find_commands",
             "Find commands",
             "Search SolidCraft's commands (sketch, solid, surface, sheet metal, assembly joints, parameters, file, view…) by \
-             words. Returns the best matches, each {id, label, input, types, doc}: `input` is its parameters as a short \
-             signature (`name?` optional, `a|b` the choices, `T[]` a list), `types` spells out each named type once, and \
-             `doc` is the start of its parameter notes (`detail: true` for all of them). Run one with call_command or as a \
-             batch step.",
+             words. Returns the best matches, each {id, label, input, types, doc} (or only `fields` if given): `input` is its \
+             parameters as a short signature (`name?` optional, `a|b` the choices, `T[]` a list), `types` spells out each named \
+             type once, and `doc` is the start of its parameter notes (`detail: true` for all of them). For one known command \
+             id, use `describe_command`. Run one with call_command or as a batch step.",
             object(
                 json!({
                     "query": string("Words to look for in command ids, labels and notes, e.g. \"fillet\", \"sketch circle\", \"revolute joint\""),
                     "limit": {"type": "integer", "minimum": 1, "maximum": crate::find::MAX_LIMIT, "description": "At most this many matches (default 5)"},
                     "detail": {"type": "boolean", "description": "Each match's full parameter notes (default false)"},
+                    "fields": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": crate::find::ALLOWED_FIELDS},
+                        "minItems": 1,
+                        "description": "Fields to keep in each match (default: all present). Allowed: id, label, planned, input, types, doc"
+                    },
                 }),
                 &["query"],
             ),
@@ -332,6 +338,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "source": string("The TypeScript program"),
                     "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back unless someone else changed it meanwhile (rollback_refused); no files written (default false)"},
                     "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
+                    "rollback_on_read_error": {"type": "boolean", "description": "Roll back prior edits when a pure read-only step fails (default true; pass false to keep valid edits after a trailing inspect.* error)"},
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
@@ -1003,7 +1010,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "open",
             "Open a design",
-            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp, or packed as .stpZ or .step.gz: a new design whose bodies come from the file, as an \
+            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp, packed as .stpZ or .step.gz, or a STEP XML assembly .stpx with its part files in its folder: a new design whose bodies come from the file, as an \
              Import base feature in a component named after the file; an assembly's parts become nested components) or a \
              mesh (.3mf/.stl/.obj/.glb/.gltf: mesh bodies in such a component; a glTF file's nodes become nested components and its \
              materials appearances) or a KiCad board (.kicad_pcb, or the project's .kicad_pro: a new design with the board as a solid, its copper, \
@@ -1023,7 +1030,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
             object(
                 open_properties(json!({
-                    "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
+                    "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .stpx, .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
                     "up": {"type": "string", "enum": ["z", "y"], "description": "STEP, glTF and OpenUSD only. z keeps the file's axes; y: the file has Y up, so its bodies are turned to stand Z up. Default: z for STEP, y for glTF, the stage's own up axis for OpenUSD"},
                     "geometry": {"type": "string", "enum": ["meshes", "exact"], "description": "OpenUSD only. meshes (default): its meshes as mesh bodies; exact: its exact B-rep where it has one as B-rep bodies of an Import feature, and only its meshes with no B-rep as mesh bodies"},
                     "new_tab": {"type": "boolean", "description": "Open the file in a tab of its own, after the active one, and show it, even when the active design is empty, so the design that was open stays open. Desktop app only. Default: false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced"},
@@ -1105,6 +1112,7 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
             | "checkpoint"
             | "restore_checkpoint"
             | "save"
+            | "new_design"
     )
 }
 
@@ -1350,52 +1358,69 @@ pub fn call_tool_with(b: &mut dyn Backend, name: &str, args: &Value, opts: Optio
 /// [`Backend`] wrapper injecting a `document` tab selector into design/view control requests.
 struct DocumentScopedBackend<'a> {
     inner: &'a mut dyn Backend,
-    /// The design each request names: the one the call named, or the id it got since.
+    /// The design each request names: the one the call named, or the id it got since. None while
+    /// it is null: the requests act on the design shown.
     document: Value,
     /// What the call named.
     named: Value,
+    /// Whether a reply gave the design another id during the call.
+    moved: bool,
 }
 
-/// Whether command `id` reads a design from a file in the place of the one it runs on, in the same
-/// tab. The design then has another id, which the reply names (`document_id`).
-pub(crate) fn rereads_design(id: &str) -> bool {
-    solidcraft_engine::find_command(id).is_some_and(|spec| matches!(spec.id, "file.revert_saved" | "doc.recover"))
+/// Whether command `id` with `params` puts another design in the place of the one it runs on, in the
+/// same tab. The design there then has another id, which the reply names (`document_id`).
+pub(crate) fn rereads_design(id: &str, params: Option<&Value>) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|spec| match spec.id {
+        "file.revert_saved" | "doc.recover" => true,
+        "file.new" => !command_turns_tab(spec.id, params),
+        _ => false,
+    })
 }
 
 impl DocumentScopedBackend<'_> {
     /// After command `id` was answered with `reply`: what follows names the design by the id it has
     /// now. Going back to a checkpoint made before a revert gives the design its old id again.
-    fn follow(&mut self, id: &str, reply: &Value) {
-        if rereads_design(id) {
-            if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
-                self.document = json!(design);
-            }
-        } else if self.document != self.named
-            && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
+    fn follow(&mut self, id: &str, params: Option<&Value>, reply: &Value) {
+        let restores = solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint");
+        if !restores && !rereads_design(id, params) {
+            return;
+        }
+        if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
+            self.moved |= !restores || self.document != *design;
+            self.document = json!(design);
+        } else if restores
+            && self.document != self.named
+            // An app that doesn't name the design it went back to.
             && self.inner.call("document.revision", json!({"document": self.document})).is_err()
         {
             self.document = self.named.clone();
         }
     }
 
-    /// Say in `result` which id the design has now, when the call left it with another one.
+    /// Say in `result` which id the design has now, when a reply gave it one during the call.
     fn say_design(&self, result: &mut Value, opts: Options) {
-        if self.document == self.named {
+        if !self.moved {
             return;
         }
-        let Some(text) = result.pointer_mut("/content/0/text") else { return };
-        let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { return };
-        if let Some(o) = reply.as_object_mut()
-            && !o.contains_key("document_id")
-        {
-            o.insert("document_id".into(), self.document.clone());
-            *text = json!(opts.json_text(&reply));
+        // A note (an `expect` that did not match) can stand before the reply.
+        let texts = result.get_mut("content").and_then(Value::as_array_mut).into_iter().flatten().filter_map(|c| c.get_mut("text"));
+        for text in texts {
+            let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { continue };
+            let Some(o) = reply.as_object_mut() else { continue };
+            if !o.contains_key("document_id") {
+                o.insert("document_id".into(), self.document.clone());
+                *text = json!(opts.json_text(&reply));
+            }
+            return;
         }
     }
 }
 
 impl Backend for DocumentScopedBackend<'_> {
     fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+        if self.document.is_null() {
+            return self.inner.call(method, params);
+        }
         if matches!(
             method,
             "engine.execute"
@@ -1414,10 +1439,10 @@ impl Backend for DocumentScopedBackend<'_> {
         {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        let command = params.get("command").and_then(Value::as_str).map(str::to_owned);
+        let command = params.get("command").and_then(Value::as_str).map(|id| (id.to_owned(), params.get("params").cloned()));
         let reply = self.inner.call(method, params)?;
-        if let Some(id) = command {
-            self.follow(&id, &reply);
+        if let Some((id, params)) = command {
+            self.follow(&id, params.as_ref(), &reply);
         }
         Ok(reply)
     }
@@ -1426,17 +1451,14 @@ impl Backend for DocumentScopedBackend<'_> {
         if let Some(o) = params.as_object_mut() {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        let commands: Vec<Option<String>> = params["commands"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).map(str::to_owned))
-            .collect();
+        let steps = params["commands"].as_array().cloned().unwrap_or_default();
         let reply = self.inner.call_batch(params)?;
-        if reply["rolled_back"] != true {
-            for (id, result) in commands.iter().zip(reply["results"].as_array().into_iter().flatten()) {
-                if let Some(id) = id.as_deref().filter(|id| rereads_design(id)) {
-                    self.follow(id, result);
+        // Taken back, or run on a copy: the design is the one it was.
+        if reply["rolled_back"] != true && reply["discarded"] != true {
+            for (step, result) in steps.iter().zip(reply["results"].as_array().into_iter().flatten()) {
+                let params = step.get("params");
+                if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
+                    self.follow(id, params, result);
                 }
             }
         }
@@ -1567,7 +1589,7 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone() };
+        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone(), moved: false };
         let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
@@ -2196,6 +2218,22 @@ pub(crate) fn enrich_command_error(command: &str, params: &Value, error: String)
             }
         }
         _ => {}
+    }
+    if error.contains("unknown key ")
+        && !error.contains("has an unknown key ")
+        && !error.contains("valid keys:")
+        && let Some(contract) = solidcraft_engine::find_command(command).and_then(|spec| spec.contract)
+    {
+        let keys = solidcraft_engine::schema::schema_keys(&contract.input_schema().to_value());
+        if !keys.is_empty() {
+            let shown: Vec<&str> = keys.iter().take(20).map(String::as_str).collect();
+            let extra = keys.len().saturating_sub(shown.len());
+            return if extra > 0 {
+                format!("{error}; valid keys: {}, ... (+{extra} more)", shown.join(", "))
+            } else {
+                format!("{error}; valid keys: {}", shown.join(", "))
+            };
+        }
     }
     error
 }
@@ -4266,6 +4304,10 @@ fn batch_run(
     // The kernel's share can only be measured where the commands run: in this process.
     let profile = profile && b.in_process();
     let total = steps.len() as f64;
+    // A step that turns to a design names it for the steps after it: the user can turn to another
+    // one between two steps.
+    let unnamed = a.get("document").is_none_or(Value::is_null);
+    let b = &mut DocumentScopedBackend { inner: b, document: Value::Null, named: Value::Null, moved: false };
     // With `delta`, the design as the last step left it: the next step's "before".
     let mut last: Option<crate::step_delta::Snapshot> = None;
     // With `coalesce_parameters`, each run of plain parameter edits as one edit (#5822); a run
@@ -4328,6 +4370,11 @@ fn batch_run(
             }
             match r {
                 Ok(v) => {
+                    if switches && unnamed && !b.in_process() && !command.is_some_and(|id| rereads_design(id, Some(&params))) {
+                        // Without a name in the reply, the steps go to the design shown.
+                        b.document = v.get("document_id").filter(|id| id.is_string()).cloned().unwrap_or_default();
+                        b.named = b.document.clone();
+                    }
                     if watch.is_none() {
                         // A step with no delta may still change the design (`edit.undo` keeps no
                         // undo step), or switch to another one: the next delta reads it afresh.

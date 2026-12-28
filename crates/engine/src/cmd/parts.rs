@@ -130,7 +130,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("shoulder_screw", "Shoulder screw", "ISO 7379 (similar to)"),
     ("dowel_pin", "Parallel pin (dowel)", "ISO 8734"),
     ("parallel_pin_unhardened", "Parallel pin, unhardened", "ISO 2338"),
-    ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (600/6000/6200/68 series)"),
+    ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (600/6000/6200/68/69 series)"),
     // The woodworking families stand with the metric ones, before the GOST block (which the tests keep last).
     ("wood_screw", "Countersunk wood screw", "DIN 7997"),
     ("tee_nut", "Tee nut (prongs not modeled)", "DIN 1624"),
@@ -701,6 +701,11 @@ const BEARING_RECESS: f64 = 0.2;
 /// ISO 15's wider dimension series of the same bore and outside diameter (table 2 again), 38 up
 /// to 685ZZ and 28 from 686ZZ, as the shielded ones are sold. Elsewhere a shielded bearing has the open one's
 /// envelope.
+///
+/// The 69 series, a little thicker than the 68 at the same bore, comes last. Its sizes are ISO 15's
+/// dimension series 19 (its table 3, diameter series 9), with the chamfer and the land taken as for
+/// the 68 series. Only 692ZZ and 693ZZ are sold wider than the open bearing, at the width of
+/// dimension series 39.
 const BEARINGS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
     ("625", 5.0, 16.0, 5.0, 0.3, 0.3, 1.39),
     ("626", 6.0, 19.0, 6.0, 0.3, 0.3, 1.25),
@@ -743,6 +748,28 @@ const BEARINGS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
     ("687ZZ", 7.0, 14.0, 5.0, 0.15, 0.15, 0.77),
     ("688ZZ", 8.0, 16.0, 5.0, 0.2, 0.2, 0.88),
     ("689ZZ", 9.0, 17.0, 5.0, 0.2, 0.2, 0.88),
+    ("691", 1.0, 4.0, 1.6, 0.1, 0.1, 0.33),
+    ("692", 2.0, 6.0, 2.3, 0.15, 0.15, 0.44),
+    ("693", 3.0, 8.0, 3.0, 0.15, 0.15, 0.55),
+    ("694", 4.0, 11.0, 4.0, 0.15, 0.15, 0.77),
+    ("695", 5.0, 13.0, 4.0, 0.2, 0.2, 0.88),
+    ("696", 6.0, 15.0, 5.0, 0.2, 0.2, 0.99),
+    ("697", 7.0, 17.0, 5.0, 0.3, 0.3, 1.1),
+    ("698", 8.0, 19.0, 6.0, 0.3, 0.3, 1.21),
+    ("699", 9.0, 20.0, 6.0, 0.3, 0.3, 1.21),
+    ("6900", 10.0, 22.0, 6.0, 0.3, 0.3, 1.32),
+    ("6901", 12.0, 24.0, 6.0, 0.3, 0.3, 1.32),
+    ("6902", 15.0, 28.0, 7.0, 0.3, 0.3, 1.43),
+    ("6903", 17.0, 30.0, 7.0, 0.3, 0.3, 1.43),
+    ("6904", 20.0, 37.0, 9.0, 0.3, 0.3, 1.87),
+    ("6905", 25.0, 42.0, 9.0, 0.3, 0.3, 1.87),
+    ("6906", 30.0, 47.0, 9.0, 0.3, 0.3, 1.87),
+    ("6907", 35.0, 55.0, 10.0, 0.6, 0.6, 2.2),
+    ("6908", 40.0, 62.0, 12.0, 0.6, 0.6, 2.42),
+    ("6909", 45.0, 68.0, 12.0, 0.6, 0.6, 2.53),
+    ("6910", 50.0, 72.0, 12.0, 0.6, 0.6, 2.42),
+    ("692ZZ", 2.0, 6.0, 3.0, 0.15, 0.15, 0.44),
+    ("693ZZ", 3.0, 8.0, 4.0, 0.15, 0.15, 0.55),
 ];
 
 /// GOST 7798-70 hex head bolts and GOST 5915-70 hex nuts, both product grade B, with the coarse
@@ -2833,7 +2860,14 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
         let scene = hole_scene(s);
         let found = match countersink_wall_in(scene.as_ref(), at) {
             Ok(Some(found)) => Some(found),
-            _ => hole_wall_in(scene.as_ref(), at)?,
+            _ => match hole_wall_in(scene.as_ref(), at)? {
+                Some(found) => Some(found),
+                // The centre of a hole that something stands in, as `insert` seats the part there.
+                None if super::joints::placement_at(s, at).is_some_and(|path| outward_normal(s, &path, at).is_none()) => {
+                    hole_centred_at(scene.as_ref(), at)?
+                }
+                None => None,
+            },
         };
         let (wall, _) = found.ok_or_else(|| bad(cmd, "the point at `at` is on no hole: give `size`"))?;
         // By `at` a tapped hole sizes a part without a thread of its own by its diameter, as before.
@@ -2972,7 +3006,15 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {
                     let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
                     let flat = outward_normal(s, &path, a);
-                    (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0, face: None, flat_support: None }, path, flat)
+                    // A hole's centre with a bolt through it: the part nearest the point is the bolt,
+                    // and the point lies on no face of it, so the hole round it is the one meant.
+                    let round = if flat.is_none() { hole_centred_at(scene.as_ref(), a)? } else { None };
+                    match round {
+                        Some((wall, path)) => (wall, path, None),
+                        None => {
+                            (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0, face: None, flat_support: None }, path, flat)
+                        }
+                    }
                 }
             };
             add_seat(&mut seats, i, host, wall, SeatOrigin::At(flat));
@@ -3867,6 +3909,41 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
         }
     }
     Ok(None)
+}
+
+/// The hole `a` lies on the axis of, by the rim nearest `a`; where the bores of a stepped hole meet,
+/// the narrowest one, whose rim is the seat a head or a nut rests on. For a pick at the centre of a
+/// hole that something else stands in, where the nearest body is not the one with the hole.
+fn hole_centred_at(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
+    let Some((world, body_paths)) = scene else {
+        return Ok(None);
+    };
+    let mut hits = Vec::new();
+    for (index, b) in world.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let tol = b.display_tol().max(1e-3);
+        if b.body.exact_bounds().is_ok_and(|bb| !bb.inflated(tol + 2.0 * b.body.tolerance()).contains(a)) {
+            continue;
+        }
+        for face in 0..b.body.face_count() {
+            // Its rims are asked for only where `a` is on its axis: that question reads the whole body.
+            let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, .. }) = solidcraft_kernel::face_surface(&b.body, face) else {
+                continue;
+            };
+            if cad_geom::vec_geom::line_point_distance(origin, axis.vec(), a) > 2.0 * tol {
+                continue;
+            }
+            let Some(c) = solidcraft_kernel::cylinder_between_rims(&b.body, face).filter(|c| c.internal) else { continue };
+            let near =
+                cad_geom::cylinder::rim_centred_near(a.into(), c.axis_point.into(), Vec3::from(c.axis).into(), c.radius, [c.start, c.end], tol);
+            if let Some((dist, q)) = near {
+                // (kept with its face: the hole's size is that face's, whichever other wall lies there)
+                let wall = HoleWall { face: Some((index, face)), ..wall_from_cylinder(&b.body, c, Vec3::from(q)) };
+                hits.push((dist, wall, body_paths.get(&b.name).cloned().unwrap_or_default()));
+            }
+        }
+    }
+    hits.sort_by(|(_, a, _), (_, b, _)| a.radius.total_cmp(&b.radius));
+    nearest_hole(hits)
 }
 
 /// The hole of the nearest hits `(distance, wall, path)`, one hole counted once (its open end
@@ -6723,6 +6800,54 @@ mod tests {
             assert_eq!(part_number(&s, &out).as_deref(), name.strip_prefix("Bearing "));
             let (lo, hi) = bbox(&s, name);
             assert!((hi.x - lo.x - 7.0).abs() < 1e-6 && (hi.z - lo.z - width).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-2, "bearing {size}: {got} against {expected}");
+        }
+    }
+
+    /// The thin-section 69 series bearings, 691 to 6910, and the two shielded ones wider than the
+    /// open bearing. The sizes are ISO 15's table for diameter series 9 (bore, outside diameter,
+    /// width, smallest chamfer), and the volumes the profile turned about its axis (Pappus), as for
+    /// the 68 series above.
+    #[test]
+    fn the_69_series_bearings_have_iso_15s_sizes() {
+        for (size, bore, outer, width, chamfer) in [
+            ("691", 1.0, 4.0, 1.6, 0.1),
+            ("692", 2.0, 6.0, 2.3, 0.15),
+            ("693", 3.0, 8.0, 3.0, 0.15),
+            ("694", 4.0, 11.0, 4.0, 0.15),
+            ("695", 5.0, 13.0, 4.0, 0.2),
+            ("696", 6.0, 15.0, 5.0, 0.2),
+            ("697", 7.0, 17.0, 5.0, 0.3),
+            ("698", 8.0, 19.0, 6.0, 0.3),
+            ("699", 9.0, 20.0, 6.0, 0.3),
+            ("6900", 10.0, 22.0, 6.0, 0.3),
+            ("6901", 12.0, 24.0, 6.0, 0.3),
+            ("6902", 15.0, 28.0, 7.0, 0.3),
+            ("6903", 17.0, 30.0, 7.0, 0.3),
+            ("6904", 20.0, 37.0, 9.0, 0.3),
+            ("6905", 25.0, 42.0, 9.0, 0.3),
+            ("6906", 30.0, 47.0, 9.0, 0.3),
+            ("6907", 35.0, 55.0, 10.0, 0.6),
+            ("6908", 40.0, 62.0, 12.0, 0.6),
+            ("6909", 45.0, 68.0, 12.0, 0.6),
+            ("6910", 50.0, 72.0, 12.0, 0.6),
+            ("692ZZ", 2.0, 6.0, 3.0, 0.15),
+            ("693ZZ", 3.0, 8.0, 4.0, 0.15),
+        ] {
+            let row = super::BEARINGS.iter().find(|r| r.0 == size).copied();
+            assert!(row.is_some_and(|r| (r.1, r.2, r.3, r.4, r.5) == (bore, outer, width, chamfer, chamfer)), "{size}: {row:?}");
+        }
+        for (size, name, across, width, expected) in [
+            ("693", "Bearing 693", 8.0, 3.0, 119.1370),
+            ("693zz", "Bearing 693ZZ", 8.0, 4.0, 162.3339),
+            ("6905", "Bearing 6905", 42.0, 9.0, 7831.7894),
+        ] {
+            let mut s = Session::default();
+            let out = run(&mut s, "parts.insert", json!({"family": "bearing", "size": size}));
+            assert_eq!(out["name"], name);
+            let (lo, hi) = bbox(&s, name);
+            assert!((hi.x - lo.x - across).abs() < 1e-6 && (hi.z - lo.z - width).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
             let got = volume(&mut s);
             assert!((got - expected).abs() < 1e-2, "bearing {size}: {got} against {expected}");
         }
