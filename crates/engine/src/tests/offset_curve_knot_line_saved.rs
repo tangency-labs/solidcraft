@@ -22,7 +22,7 @@ fn offsets(s: &Session) -> Vec<Vec<[f64; 3]>> {
 /// How far the end of `wire` at z = 30 lies from `at`.
 fn end_from(wire: &[[f64; 3]], at: [f64; 2]) -> f64 {
     let end = wire.iter().find(|p| (p[2] - 30.0).abs() < 1e-6).expect("an end at z = 30");
-    (end[0] - at[0]).hypot(end[1] - at[1])
+    (end[0] - at[0]).det_hypot(end[1] - at[1])
 }
 
 /// The line 9 or 12 along the wall from the marked one, which stands at 120 degrees: unrolled the
@@ -36,7 +36,8 @@ fn right(distance: f64) -> [f64; 2] {
 /// of radius 20 about z, lofted through five arcs of 160 degrees at z = 0, 10, 20, 30 and 40; the
 /// line `Mark` up it from z = 10 to 30; in the sketch `Off` its offset 9 along the wall; and the wall
 /// inset 3. The geodesic from the line's upper end runs along a knot line of the loft from a rounding
-/// off it, and 0.75.0 ended it 0.00096 off, within the curve's tolerance of 0.01.
+/// off it, and 0.75.0 ended it 0.00096 off, within the curve's tolerance of 0.01 (edited to 12,
+/// 0.00085 off): how far its point lies from [`right`] round the wall.
 ///
 /// Opened, rebuilt, edited and undone the curve ends where 0.75.0 has it for the same edit (the
 /// points are its own), and so does the inset, whose area is `(20 a - 2 d)(40 - 2 d)`, a the 160 degrees.
@@ -69,14 +70,15 @@ fn a_curve_offset_by_0_75_0_stays_and_a_new_one_beside_it_is_right() {
     // on the wall beside the line, 5 round from it
     let face = [-13.974286491331785, 14.308015832329161, 20.0];
     let call = |distance: f64| json!({"face": face, "body": "Wall", "from": {"sketch": "Mark", "curve": "l1"}, "distance": distance});
-    for (distance, end) in [(12.0, twelve), (9.0, nine)] {
+    for (distance, end, off) in [(12.0, twelve, 0.000853055211), (9.0, nine, 0.000959687076)] {
         let mut edit = call(distance);
         edit["link"] = json!("j1");
         run(&mut s, "sketch.edit", json!({"sketch": "Off"}));
         run(&mut s, "surface.offset_curve", edit);
         run(&mut s, "sketch.finish", json!({}));
         is(&mut s, &format!("offset {distance}"), end, 3.0);
-        assert!(end_from(&offsets(&s)[0], right(distance)) > 9e-4, "0.75.0 ended it off the line it should be");
+        let ends_off = end_from(&offsets(&s)[0], right(distance));
+        assert!((ends_off - off).abs() < 1e-8, "offset {distance}: {ends_off} off the line it should be on, not 0.75.0's {off}");
     }
     let saved = |s: &Session| serde_json::to_string(&s.doc.features.iter().find(|f| f.name == "Off").unwrap().kind).unwrap();
     assert!(!saved(&s).contains("meets_knots"), "edited, it is still one of 0.75.0's");
@@ -89,6 +91,6 @@ fn a_curve_offset_by_0_75_0_stays_and_a_new_one_beside_it_is_right() {
     assert_eq!(made.len(), 2);
     assert!(end_from(&made[0], nine) < 1e-8, "the old one beside a new one");
     let at = right(9.0);
-    assert!(made[1].iter().all(|p| (p[0] - at[0]).hypot(p[1] - at[1]) < 1e-6), "{:?}", made[1]);
+    assert!(made[1].iter().all(|p| (p[0] - at[0]).det_hypot(p[1] - at[1]) < 1e-6), "{:?}", made[1]);
     assert_eq!(saved(&s).matches("meets_knots").count(), 1);
 }
