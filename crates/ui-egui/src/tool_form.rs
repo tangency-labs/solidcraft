@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn tool_form_folded_panel_keeps_live_value_until_cancel() {
         let ctx = egui::Context::default();
-        let draw = |value: &mut String, folded| {
+        let draw = |value: &mut String, folded: bool| {
             adapter::show(&ctx, "tool:card:test", None, host::ToolHeader { icon: "", title: "Test" }, host::ToolActions::confirm(true), || {
                 if !folded {
                     adapter::field(&ctx, &mut Field::expr("name", "Name", value, ""), true);
