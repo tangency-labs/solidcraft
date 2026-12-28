@@ -11713,7 +11713,7 @@ fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
     if key == app.viewport.hl_key {
         return;
     }
-    let (hl, follows_view) = build_highlight_with_projection(app, &routes, || proj);
+    let (hl, follows_view) = build_highlight_with_projection(app, &routes, Some(proj));
     drop(routes);
     // The key hashes the view only while the highlight follows it: keep the key of what was built.
     let key = if follows_view == app.viewport.hl_follows_view {
@@ -12209,22 +12209,23 @@ fn patch_edges<'a>(m: &'a solidcraft_engine::geom::Mesh, patch: &'a [usize]) -> 
 /// The highlight scene: origin widget, construction planes, selection and hover.
 #[cfg(test)]
 pub(crate) fn build_highlight(app: &SolveApp) -> GpuScene {
-    build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app)).0
+    build_highlight_with_projection(app, &shown_route_lines(app), None).0
 }
 
 /// [`build_highlight`] for the view drawing now, keeping whether it follows the view for its key
 /// ([`highlight_key`]), as a view's own frame does.
 pub(crate) fn rebuild_highlight(app: &mut SolveApp) -> GpuScene {
-    let (sc, follows_view) = build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app));
+    let (sc, follows_view) = build_highlight_with_projection(app, &shown_route_lines(app), None);
     app.viewport.hl_follows_view = follows_view;
     sc
 }
 
-/// The highlight, and whether it drew dashed axes cut to the view `projection` (so it is built
-/// again when the view moves: the viewport's `hl_follows_view`).
-fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> (GpuScene, bool) {
+/// The highlight, and whether it drew dashed axes cut to the view `projection` (the one drawing
+/// now when `None`), so it is built again when the view moves: the viewport's `hl_follows_view`.
+#[inline(never)]
+fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: Option<Proj>) -> (GpuScene, bool) {
     // Made once, when something drawn follows the view.
-    let projection = std::cell::LazyCell::new(projection);
+    let projection = std::cell::LazyCell::new(|| projection.unwrap_or_else(|| display_proj(app)));
     let mut follows_view = false;
     let began = crate::now_ms();
     let t = Tokens::get();
@@ -15368,6 +15369,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A rim marker of T-spline Fill's Opening: Corner, Straight, Remove.
             } else if crate::tspline_edit::open_menu(app, p) {
                 // The T-spline cage editor: its menu, on the hovered point, line or square.
+            } else if crate::dialogs_assembly::open_part_menu(app, &proj, p) {
+                // A part, or the space beside the parts, while the Joint window is open: hide and show (#40808).
             } else if app.preferences.right_click_confirms {
                 crate::dialogs::right_click(app);
             }

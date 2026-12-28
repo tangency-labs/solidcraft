@@ -1842,6 +1842,161 @@ fn a_notch_past_a_walls_end_at_a_closed_corner_takes_it_to_the_end() {
     }
 }
 
+/// #41519: a channel of T 1.5, R 2, K 0.4 along the open chain (-36, -30), (-36, 0), (36, 0),
+/// (36, -30) of the plane y = 0, 90 long up the y axis, its web's outer face at z = 0. Its section
+/// is flat over 2 · (30 - 3.5) + (72 - 7) = 118 mm and has two quarter bends of 2 to 3.5 mm
+/// ([`CHANNEL`]); flat, each bend is (π/2)(2 + 0.4 · 1.5) mm wide ([`CHANNEL_FLAT`]).
+fn channel() -> Session {
+    let mut s = session();
+    rule(&mut s, "R", 1.5, 0.4, 2.0, 1.5);
+    let section = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": section, "name": "Section"}));
+    run(&mut s, "sketch.line", json!({"points": [[-36, -30], [-36, 0], [36, 0], [36, -30]], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let contour =
+        json!({"type": "contour", "sketch": "Section", "curves": ["l1", "l2", "l3"], "distance": 90, "reverse": true, "body_name": "Plate"});
+    run(&mut s, "sheet.flange", contour);
+    s
+}
+
+/// The area of [`channel`]'s section, mm².
+const CHANNEL: f64 = 118.0 * 1.5 + PI / 2.0 * (3.5 * 3.5 - 2.0 * 2.0);
+
+/// The width of [`channel`]'s flat, mm.
+const CHANNEL_FLAT: f64 = 118.0 + PI * 2.6;
+
+/// Cuts what `draw` sketches on XY through all of [`channel`], both ways.
+fn cut_through(s: &mut Session, name: &str, draw: &str, shape: &Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    run(s, draw, shape.clone());
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": name, "through_all": true, "direction": "symmetric", "operation": "cut", "name": name}));
+}
+
+/// A cut wider than [`channel`], through all of it, from `y0` to `y1`.
+fn trim(s: &mut Session, y0: f64, y1: f64) {
+    cut_through(s, "Trim", "sketch.rectangle.two_point", &json!({"p0": [-50, y0], "p1": [50, y1]}));
+}
+
+/// The area of a disc of radius `r` past a line `d` from its middle.
+fn cap(r: f64, d: f64) -> f64 {
+    r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt()
+}
+
+/// Checks that [`channel`] is `long` mm of itself less openings of `open` mm² in its web, folded,
+/// laid flat and folded again, its flat with `cutouts` holes.
+fn is_channel(s: &mut Session, long: f64, open: f64, cutouts: usize, what: &str) {
+    let folded = CHANNEL * long - 1.5 * open;
+    let flat = CHANNEL_FLAT * long - open;
+    let near = |got: f64, want: f64, how: &str| assert!((got - want).abs() < 1e-6 * want, "{what}, {how}: {got} vs {want}");
+    near(exact_volume(s), folded, "folded");
+    let (material, _, holes, ..) = flat_exact(s);
+    near(material, flat, "the flat pattern");
+    assert_eq!(holes, cutouts, "{what}: holes of the flat pattern");
+    run(s, "sheet.unfold", json!({}));
+    near(exact_volume(s), 1.5 * flat, "unfolded");
+    run(s, "sheet.refold", json!({}));
+    near(exact_volume(s), folded, "folded again");
+}
+
+/// #41519: an opening in [`channel`]'s web, and a cut across the web, both bends and both legs that
+/// takes the first 45 mm, in either order. An opening the cut's edge y = 45 crosses parts the cut's
+/// walls in two, each from the sheet's outline to the opening, and the cut was refused. By hand, what
+/// is left is 45 mm of the section less T times what lies past y = 45 of the opening: nothing of a
+/// circle of radius 5 at y = 25, the cap 7 mm off the middle of one of radius 14 at 38, half of one
+/// at 45, 24 · 5 mm² of a 24 mm square about 38, all of a circle of radius 8 at 70. The flat pattern
+/// loses the same areas, and only the last is a hole of it: the others are notches of its outline.
+#[test]
+fn a_cut_across_a_channel_goes_through_an_opening_in_its_web() {
+    let circle = |y: f64, r: f64| ("sketch.circle.center", json!({"center": [0, y], "radius": r}));
+    let square = ("sketch.rectangle.two_point", json!({"p0": [-12, 26], "p1": [12, 50]}));
+    let cases = [
+        (circle(25.0, 5.0), 0.0, 0),
+        (circle(38.0, 14.0), cap(14.0, 7.0), 0),
+        (circle(45.0, 14.0), 98.0 * PI, 0),
+        (square, 120.0, 0),
+        (circle(70.0, 8.0), 64.0 * PI, 1),
+    ];
+    for ((draw, shape), open, cutouts) in &cases {
+        let mut s = channel();
+        cut_through(&mut s, "Opening", draw, shape);
+        trim(&mut s, -5.0, 45.0);
+        is_channel(&mut s, 45.0, *open, *cutouts, &format!("{shape}, then the trim"));
+        // A later step: a hole of 6 mm through what is left of the web.
+        run(&mut s, "solid.hole", json!({"position": [22, 80, 0], "direction": [0, 0, -1], "diameter": 6, "depth": 3}));
+        is_channel(&mut s, 45.0, open + 9.0 * PI, cutouts + 1, &format!("{shape}, the trim, then a hole"));
+        // The other way round, where the trim leaves the opening something to cut.
+        if *open > 0.0 {
+            let mut s = channel();
+            trim(&mut s, -5.0, 45.0);
+            cut_through(&mut s, "Opening", draw, shape);
+            is_channel(&mut s, 45.0, *open, *cutouts, &format!("the trim, then {shape}"));
+        }
+    }
+}
+
+/// #41519: more than one stretch of a cut's walls between openings. Two circles of radius 6 on the
+/// trim's edge leave a stretch between them on the web alone; a slot 10 wide over the middle of an
+/// opening of radius 14 has four stretches and leaves the channel in two, each with a cap 5 mm off
+/// the middle; a slot from y = 20 to 45 over the lower half of the opening has one side clear of it.
+/// An opening from x = 20 across a bend and 10 mm down the leg, y 30 to 60, keeps the 15 mm past the
+/// trim: 32.5 - 20 mm of the web, the bend and 10 - 3.5 mm of the leg.
+#[test]
+fn a_cut_across_a_channel_goes_through_several_openings_or_one_across_a_bend() {
+    let mut s = channel();
+    for (name, x) in [("Left", -15), ("Right", 15)] {
+        cut_through(&mut s, name, "sketch.circle.center", &json!({"center": [x, 45], "radius": 6}));
+    }
+    trim(&mut s, -5.0, 45.0);
+    is_channel(&mut s, 45.0, 36.0 * PI, 0, "two openings");
+
+    for (y0, y1, open) in [(40.0, 50.0, 2.0 * cap(14.0, 5.0)), (20.0, 45.0, 98.0 * PI)] {
+        let mut s = channel();
+        cut_through(&mut s, "Opening", "sketch.circle.center", &json!({"center": [0, 45], "radius": 14}));
+        trim(&mut s, y0, y1);
+        is_channel(&mut s, 90.0 - (y1 - y0), open, 0, &format!("a slot from {y0} to {y1}"));
+    }
+
+    let mut s = channel();
+    run(&mut s, "solid.box", json!({"corner": [20, 30, -10], "length": 20, "width": 30, "height": 12, "operation": "cut"}));
+    trim(&mut s, -5.0, 45.0);
+    let bend = PI / 4.0 * (3.5 * 3.5 - 2.0 * 2.0);
+    let want = CHANNEL * 45.0 - 15.0 * (1.5 * (12.5 + 6.5) + bend);
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "across a bend: {} vs {want}", exact_volume(&s));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "across a bend, folded again: {} vs {want}", exact_volume(&s));
+}
+
+/// #41519: the far half of an opening a trim runs across is a notch whose edges keep their names: a
+/// later sketch dimensioned from the notch's end at y = 50 holds it as the trim moves from 45 to 40
+/// and back, the notch 24 wide and 5, 10 and 5 deep.
+#[test]
+fn the_notch_a_trim_leaves_of_an_opening_keeps_its_edges_names() {
+    let mut s = channel();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "45 mm"}));
+    cut_through(&mut s, "Opening", "sketch.rectangle.two_point", &json!({"p0": [-12, 26], "p1": [12, 50]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trim"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -5], "p1": [50, 45]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "L + 5 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "vertical", "value": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Trim", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 80, 0]}, "name": "Later"}));
+    let point = run(&mut s, "sketch.point", json!({"point": [0, 20]}))["point"].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": [point, {"edge": [0, 50, 0]}], "value": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (step, long) in [45.0, 40.0, 45.0].into_iter().enumerate() {
+        if step > 0 {
+            run(&mut s, "parameters.change", json!({"changes": {"L": format!("{long} mm")}}));
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{long}: {:?}", s.model.results);
+        assert!(!format!("{:?}", s.model.results).contains("is lost"), "{long}: {:?}", s.model.results);
+        let want = CHANNEL * (90.0 - long) - 1.5 * 24.0 * (50.0 - long);
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{long}: {} vs {want}", exact_volume(&s));
+    }
+}
+
 /// A window through a wall below its top, from x 70 to the next wall's inside face, past the
 /// wall's end where one flange feature closed their corner with the rule's gap: a notch open at
 /// the wall's end, not a hole. It failed at every gap ("a cut-out of the flat lost its piece").
@@ -4278,5 +4433,82 @@ fn a_flange_on_a_flange_on_a_cut_edge_is_whole() {
         );
         let added = volume(&s) - before;
         assert!((added - 611.02).abs() < 0.05, "cut to {cut}: F2 adds {added}");
+    }
+}
+
+/// A plate 80 x 50, `t` thick, with a flange 14 high at `angle` on its edges y = 50 and y = 0,
+/// each set back 4 at both ends with a torn relief: the bends run from x = 4 to x = 76, their ends
+/// on the sides of the strips of plate beside them.
+fn torn_flanges(t: f64, radius: f64, angle: f64) -> Session {
+    let mut s = session();
+    rule(&mut s, "Q", t, 0.44, radius, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    for y in [50, 0] {
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"edges": [[40, y, t]], "height": 14, "angle": angle, "start_setback": 4, "end_setback": 4, "bend_relief_shape": "tear"}),
+        );
+    }
+    s
+}
+
+/// #43023: a second corner cut off a sheet whose bends end at torn reliefs took the whole bend of
+/// the other flange as well, or was refused for it. The first cut leaves a strip of plate beside
+/// its bend's end. What each box takes, by hand: `4.5 x 20` of plate less the part of it the bend
+/// stands in for, with the 4 mm of plate beside the bend, and the last 0.5 mm of bend and flange.
+#[test]
+fn a_cut_leaves_a_bend_standing_at_a_torn_relief() {
+    let cut = |s: &mut Session, corner: [f64; 3], size: [f64; 3]| {
+        run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"}));
+    };
+    for angle in [60.0, 90.0, 120.0_f64] {
+        for (t, radius) in [(1.0, 0.05), (1.0, 0.12), (1.0, 0.5), (1.0, 1.0), (1.0, 1.5), (2.0, 2.0)] {
+            let half = (angle / 2.0).to_radians();
+            // From the plate's edge to the bend, and from the flange's virtual corner to it.
+            let back = (radius + t) * half.det_tan();
+            let ring = half * t * (2.0 * radius + t);
+            // The second cut: through the end of the flange too, or through the plate alone.
+            for (x, flange) in [(75.5, true), (77.0, false)] {
+                let what = format!("{angle} degrees, {t} thick, radius {radius}, from x = {x}");
+                let mut s = torn_flanges(t, radius, angle);
+                let v0 = exact_volume(&s);
+                cut(&mut s, [76.5, 30.0, -5.0], [8.5, 45.0, 30.0]);
+                let v1 = exact_volume(&s);
+                assert!((v0 - v1 - 3.5 * 20.0 * t).abs() < 1e-3, "{what}: the first cut took {}", v0 - v1);
+                cut(&mut s, [x, -25.0, -5.0], [85.0 - x, 45.0, 30.0]);
+                let taken = v1 - exact_volume(&s);
+                let want = if flange { t * (4.5 * (20.0 - back) + 4.0 * back + 0.5 * (14.0 - back)) + 0.5 * ring } else { 3.0 * 20.0 * t };
+                assert!((taken - want).abs() < 1e-3, "{what}: the second cut took {taken} vs {want}");
+            }
+        }
+    }
+}
+
+/// The other way round (#39520 at a torn relief): a box that takes a whole bend and ends where the
+/// bend does takes it, however small the bend's radius: the bend, and as much of the plate beside
+/// it as is there, 8 mm of its length, or 4.5 with one corner cut to x = 76.5 before.
+#[test]
+fn a_cut_that_ends_with_a_bend_at_a_torn_relief_takes_the_bend() {
+    for radius in [0.5, 1.0, 1.5] {
+        for corner in [false, true] {
+            let end = radius + 1.0;
+            let mut s = torn_flanges(1.0, radius, 90.0);
+            if corner {
+                run(&mut s, "solid.box", json!({"corner": [76.5, 30, -5], "length": 8.5, "width": 45, "height": 30, "operation": "cut"}));
+            }
+            let before = exact_volume(&s);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-5, 50.0 - end, -5], "length": 90, "width": end + 5.0, "height": end + 5.0, "operation": "cut"}),
+            );
+            let want = 72.0 * PI / 4.0 * (end * end - radius * radius) + if corner { 4.5 } else { 8.0 } * end;
+            let taken = before - exact_volume(&s);
+            assert!((taken - want).abs() < 1e-3, "radius {radius}, corner {corner}: took {taken} vs {want}");
+        }
     }
 }
