@@ -6705,6 +6705,18 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("target_features").or_insert_with(|| json!(old.participant_features));
     }
+    if !old.edge_features.is_empty()
+        && params.get("edges").is_none()
+        && params.get("edge_features").is_none()
+        && params.get("faces").is_none()
+        && params.get("between_faces").is_none()
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("edge_features").or_insert_with(|| json!(old.edge_features));
+        if !old.edge_filter.is_all() {
+            parameters.entry("edge_filter").or_insert_with(|| json!(old.edge_filter.word()));
+        }
+    }
     let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. })
         && cid == "sheet.flange"
         && params.get("type").and_then(Value::as_str).map_or_else(|| params.get("edges").is_some(), |t| t.eq_ignore_ascii_case("edge"))
@@ -7266,6 +7278,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
+        slot.edge_features = new.edge_features;
+        slot.edge_filter = new.edge_filter;
         slot.face_names = new.face_names;
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;

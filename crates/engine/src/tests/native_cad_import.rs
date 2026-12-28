@@ -349,6 +349,8 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         started_component: 0,
         edge_refs: Vec::new(),
         edge_names: Vec::new(),
+        edge_features: Vec::new(),
+        edge_filter: solidcraft_doc::FeatureEdgeFilter::All,
         face_names: Vec::new(),
         plain_face_names: false,
         piece_face_names: false,

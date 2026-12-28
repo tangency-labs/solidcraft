@@ -10097,3 +10097,95 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
         }
     }
 }
+
+/// `Feature::edge_features` and `Feature::edge_filter` let `solid.fillet` and `solid.chamfer`
+/// dynamically resolve exact B-rep edges owned by upstream features (`all`, `boundary`, `internal`)
+/// so downstream blends track pattern count changes, preserve settings across `timeline.redefine`
+/// and save/reload, and report suppressed/missing upstream features cleanly.
+#[test]
+fn feature_edge_selection_fillet_and_chamfer_track_upstream_features() {
+    use solidcraft_doc::{FeatureEdgeFilter, FeatureId};
+
+    // 1. Fillet edge_filter modes (Boundary = 4 foot edges, Internal = 8 boss edges, All = 12) +
+    //    timeline.redefine + save/reload round-trip.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+        let boss_id = s
+            .execute(
+                "solid.box",
+                &json!({"corner": [10, 10, 10], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Plate"]}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+        let st = s.model.state();
+        assert_eq!(st.feature_edge_picks(boss_id, FeatureEdgeFilter::Boundary, None).unwrap().len(), 4);
+        assert_eq!(st.feature_edge_picks(boss_id, FeatureEdgeFilter::Internal, None).unwrap().len(), 8);
+        assert_eq!(st.feature_edge_picks(boss_id, FeatureEdgeFilter::All, None).unwrap().len(), 12);
+        let faces_before = st.body("Plate").unwrap().body.face_count();
+
+        let fillet_id = s.execute("solid.fillet", &json!({"edge_features": [boss_id], "edge_filter": "boundary", "radius": 1.0})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(s.doc.feature(fillet_id).unwrap().edge_features, vec![FeatureId(boss_id)]);
+        assert_eq!(s.doc.feature(fillet_id).unwrap().edge_filter, FeatureEdgeFilter::Boundary);
+        let faces_after = s.model.state().body("Plate").unwrap().body.face_count();
+        assert_eq!(faces_after, faces_before + 4, "4 boundary foot edges should each add 1 fillet face");
+
+        // `timeline.redefine` changing only radius preserves `edge_features` and `edge_filter`.
+        s.execute("timeline.redefine", &json!({"feature": fillet_id, "command": "solid.fillet", "params": {"radius": 1.5}})).unwrap();
+        assert_eq!(s.doc.feature(fillet_id).unwrap().edge_features, vec![FeatureId(boss_id)]);
+        assert_eq!(s.doc.feature(fillet_id).unwrap().edge_filter, FeatureEdgeFilter::Boundary);
+
+        // Save/reload round-trip preserves `edge_features` and `edge_filter`.
+        let saved = serde_json::to_string(&s.doc).unwrap();
+        let reloaded: solidcraft_doc::Document = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.feature(fillet_id).unwrap().edge_features, vec![FeatureId(boss_id)]);
+        assert_eq!(reloaded.feature(fillet_id).unwrap().edge_filter, FeatureEdgeFilter::Boundary);
+    }
+
+    // 2. Chamfer tracking a patterned Hole: growing pattern count 2 -> 4 dynamically chamfers all
+    //    new holes; suppressing one upstream feature warns and continues; suppressing all errors.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+        let hole_id =
+            s.execute("solid.hole", &json!({"position": [15, 20, 10], "diameter": 6, "through": true, "name": "SeedHole"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        let pat_id = s
+            .execute(
+                "solid.pattern.rectangular",
+                &json!({"features": ["SeedHole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "HolePat"}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+        let faces_before_2 = s.model.state().body("Plate").unwrap().body.face_count();
+        let chamfer_id =
+            s.execute("solid.chamfer", &json!({"edge_features": [hole_id, pat_id], "edge_filter": "boundary", "distance": 0.5})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        let faces_after_2 = s.model.state().body("Plate").unwrap().body.face_count();
+        assert_eq!(faces_after_2, faces_before_2 + 4, "2 through-holes have 4 circular rims");
+
+        // Growing pattern count from 2 -> 4 adds 2 more holes (2 walls + 4 chamfer faces = +6 faces).
+        s.execute("timeline.edit", &json!({"feature": pat_id, "set": {"pattern.count1": 4}})).unwrap();
+        let faces_after_4 = s.model.state().body("Plate").unwrap().body.face_count();
+        assert_eq!(faces_after_4, faces_after_2 + 6, "2 new patterned holes + 4 new chamfered rims");
+
+        // Suppressing the pattern warns and still chamfers SeedHole's 2 rims.
+        s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": true})).unwrap();
+        let res = s.model.result(chamfer_id).unwrap();
+        assert!(res.error.is_none(), "chamfer must still succeed on remaining SeedHole: {:?}", res.error);
+        assert!(res.warning.as_deref().is_some_and(|w| w.contains("HolePat") && w.contains("suppressed")), "warning: {:?}", res.warning);
+
+        // Suppressing SeedHole too leaves 0 edges and reports a clear suppressed error.
+        s.execute("timeline.suppress", &json!({"feature": hole_id, "suppressed": true})).unwrap();
+        let err = s.model.result(chamfer_id).unwrap().error.as_deref().unwrap_or("");
+        assert!(err.contains("suppressed"), "expected suppressed error, got: {err}");
+    }
+}

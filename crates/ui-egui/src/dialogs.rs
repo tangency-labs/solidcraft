@@ -1811,8 +1811,12 @@ impl Dialog {
                 Kind::Revolve { angle: "360 deg".into(), operation: 0, axis: None },
                 vec![SelInput::new("Profile", PROFILES | PLANAR_FACES, true), SelInput::axis("Axis")],
             ),
-            "solid.fillet" => Dialog::new(fillet_kind(&fillet_radius_default(app), false), vec![SelInput::new("Edges", EDGES | FACES, true)]),
-            "solid.chamfer" => Dialog::new(fillet_kind(&length_default(s, "1"), true), vec![SelInput::new("Edges", EDGES | FACES, true)]),
+            "solid.fillet" => {
+                Dialog::new(fillet_kind(&fillet_radius_default(app), false), vec![SelInput::new("Edges", selection::EDGE_FACE_OR_FEATURE, true)])
+            }
+            "solid.chamfer" => {
+                Dialog::new(fillet_kind(&length_default(s, "1"), true), vec![SelInput::new("Edges", selection::EDGE_FACE_OR_FEATURE, true)])
+            }
             "solid.vertex_chamfer" => {
                 let (kind, inputs) = Kind::simple_start(id)?;
                 Dialog::new(crate::length_input::defaults(&s.doc, kind), inputs)
@@ -2433,6 +2437,10 @@ impl Dialog {
                 Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
                 _ => true,
             };
+            let feature_edge_ok = match sel {
+                Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_edges()),
+                _ => true,
+            };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
                     && (as_curve.is_none() || i.accept & CURVES != 0)
@@ -2441,6 +2449,7 @@ impl Dialog {
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (!i.is_axis() || takes_as_axis(s, sel))
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
+                    && (feature_edge_ok || i.accept & EDGES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
@@ -3786,16 +3795,24 @@ impl Dialog {
             };
             *point = source;
         }
-        // A body-or-feature input only takes features that can supply bodies, and while editing a
-        // feature it cannot reference itself or a later timeline feature.
+        // A body-or-feature or edge-or-feature input only takes features that can supply the
+        // requested geometry, and while editing a feature it cannot reference itself or a later
+        // timeline feature.
         if let Sel::Feature { id } = sel
-            && self.active_input().is_some_and(|i| i.accept & BODIES != 0 && i.accept & selection::FEATURES != 0)
+            && let Some(active_inp) = self.active_input()
+            && active_inp.accept & selection::FEATURES != 0
+            && (active_inp.accept & BODIES != 0 || active_inp.accept & EDGES != 0)
         {
-            if let Some(f) = s.doc.feature(id)
-                && !f.kind.can_supply_bodies()
-            {
-                self.error = Some(format!("`{}` produces no bodies", f.name));
-                return;
+            let body_slot = active_inp.accept & BODIES != 0;
+            if let Some(f) = s.doc.feature(id) {
+                if body_slot && !f.kind.can_supply_bodies() {
+                    self.error = Some(format!("`{}` produces no bodies", f.name));
+                    return;
+                }
+                if !body_slot && !f.kind.can_supply_edges() {
+                    self.error = Some(format!("`{}` produces no edges", f.name));
+                    return;
+                }
             }
             if let Some((eid, _)) = self.editing
                 && let (Some(pick_pos), Some(edit_pos)) =
@@ -7333,7 +7350,7 @@ fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
 /// edited feature in the timeline: guidance, not a failure of the design.
 fn feature_pick_refusal(error: &str) -> bool {
-    error.ends_with(" produces no bodies") || error.ends_with(" in the timeline")
+    error.ends_with(" produces no bodies") || error.ends_with(" produces no edges") || error.ends_with(" in the timeline")
 }
 
 /// Project's or Intersect's refusal of a pick the sketch already holds ("already intersected into
@@ -8061,6 +8078,31 @@ fn feature_body_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solidc
     }
 }
 
+fn feature_edge_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solidcraft_ui_intent::form::PickTone) {
+    use solidcraft_engine::doc::FeatureEdgeFilter;
+    use solidcraft_ui_intent::form::PickTone;
+    let st = match d.editing {
+        Some((eid, _)) => s.model.state_before(eid),
+        None => s.model.state(),
+    };
+    let filter = match d.extra.get("edge_filter").and_then(Value::as_str) {
+        Some("boundary") => FeatureEdgeFilter::Boundary,
+        Some("internal") => FeatureEdgeFilter::Internal,
+        _ => FeatureEdgeFilter::All,
+    };
+    let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}"));
+    match s.doc.feature(id) {
+        None => (name, "missing feature".into(), PickTone::Error),
+        Some(f) if f.suppressed => (name, "Feature (suppressed)".into(), PickTone::Warning),
+        Some(_) => {
+            let count = st.feature_edge_picks(id, filter, None).map(|v| v.len()).unwrap_or(0);
+            let unit = if count == 1 { "edge" } else { "edges" };
+            let tone = if count == 0 { PickTone::Warning } else { PickTone::Normal };
+            (name, format!("Feature ({count} {unit})"), tone)
+        }
+    }
+}
+
 /// Structured `(label, detail, tone)` for a row in an expanded picked-item list.
 /// Missing static bodies and deleted features show in `PickTone::Error`, while suppressed or
 /// 0-body features, and a pattern's bodies that are left out for now, show in `PickTone::Warning`
@@ -8077,6 +8119,10 @@ fn selection_row_parts(
     match item {
         Sel::Feature { id } if inp.accept & BODIES != 0 && inp.accept & selection::FEATURES != 0 => {
             let (name, detail, tone) = feature_body_row(s, d, *id);
+            (name, Some(detail), tone)
+        }
+        Sel::Feature { id } if inp.accept & EDGES != 0 && inp.accept & selection::FEATURES != 0 => {
+            let (name, detail, tone) = feature_edge_row(s, d, *id);
             (name, Some(detail), tone)
         }
         Sel::Body { name } if inp.accept & BODIES != 0 => {
@@ -12552,8 +12598,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             } else {
                 edges_by_body(s, sels(d, 0)).into_iter().flat_map(|(_, pts)| pts).map(pt).collect()
             };
+            let edge_features = sel_feature_ids(sels(d, 0));
             if *chamfer {
-                let mut p = with_single_body(json!({"edges": edges, "distance": radius}), sels(d, 0));
+                let mut p = json!({"distance": radius});
+                if !edges.is_empty() {
+                    p["edges"] = Value::Array(edges);
+                }
+                if !edge_features.is_empty() {
+                    p["edge_features"] = json!(edge_features);
+                } else {
+                    p = with_single_body(p, sels(d, 0));
+                }
                 match *ctype {
                     1 => p["distance2"] = json!(distance2),
                     2 => p["angle"] = json!(angle),
@@ -12575,15 +12630,24 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 ("solid.chamfer", p)
             } else {
                 let style = d.extra.get("type").and_then(Value::as_str);
-                let sizes = if style == Some("two_distance") {
-                    json!({"edges": edges, "distance": radius, "distance2": distance2, "flip": flip})
+                let mut sizes = if style == Some("two_distance") {
+                    json!({"distance": radius, "distance2": distance2, "flip": flip})
                 } else {
-                    json!({"edges": edges, "radius": radius})
+                    json!({"radius": radius})
                 };
-                let mut p = with_single_body(sizes, sels(d, 0));
+                if !edges.is_empty() || edge_features.is_empty() {
+                    sizes["edges"] = Value::Array(edges);
+                }
+                let mut p = if edge_features.is_empty() {
+                    with_single_body(sizes, sels(d, 0))
+                } else {
+                    sizes["edge_features"] = json!(edge_features);
+                    sizes
+                };
                 fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 // A face pick stands for edges the command finds itself: no radius per edge then.
                 if p.get("faces").is_none()
+                    && edge_features.is_empty()
                     && let Some(radii) = kept_edge_radii(d, radius, lone_edges, &p["edges"])
                 {
                     p["edge_radii"] = radii;
@@ -14079,7 +14143,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if matches!(d.kind, Kind::Fillet { chamfer: true, .. }) && k == "corner" {
                 continue;
             }
-            if matches!(d.kind, Kind::Fillet { .. }) && (k == KEPT_EDGE_RADII || k == KEPT_START) {
+            if matches!(d.kind, Kind::Fillet { .. })
+                && (k == KEPT_EDGE_RADII || k == KEPT_START || (k == "edge_filter" && !m.contains_key("edge_features")))
+            {
                 continue;
             }
             if k == KEPT_MARGINS {
@@ -14100,7 +14166,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
     }
     // Picks on two or more bodies: one command per body, with that body's edges and its name (#12453).
     let own_faces = d.extra.contains_key("between_faces") || d.extra.get("type").and_then(Value::as_str) == Some("full_round");
-    if matches!(d.kind, Kind::Fillet { .. }) && !own_faces {
+    if matches!(d.kind, Kind::Fillet { .. }) && !own_faces && params.get("edge_features").is_none() {
         let groups = edges_by_body(s, sels(d, 0));
         if groups.len() > 1 {
             if d.editing.is_some() {
@@ -16268,6 +16334,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         input.items.push(sel);
                     }
                 }
+            }
+            if !f.edge_features.is_empty()
+                && let Some(input) = d.inputs.first_mut()
+            {
+                for fid in &f.edge_features {
+                    let sel = Sel::Feature { id: fid.0 };
+                    if !input.items.contains(&sel) {
+                        input.items.push(sel);
+                    }
+                }
+            }
+            if !f.edge_filter.is_all() {
+                d.extra.insert("edge_filter".into(), json!(f.edge_filter.word()));
             }
             // Variable and Spline: the start was at an end of the first edge (with faces alone, the
             // first edge the first face rounds), at its last point with the ends swapped. The saved

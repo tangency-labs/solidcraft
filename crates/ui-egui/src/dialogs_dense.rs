@@ -183,7 +183,7 @@ pub(super) fn fillet_input(inputs: &mut [SelInput], picked: &mut Vec<Sel>, full:
         picked.retain(|p| matches!(p, Sel::Face { .. }));
     } else {
         input.label = "Edges";
-        input.accept = EDGES | FACES;
+        input.accept = selection::EDGE_FACE_OR_FEATURE;
         input.tip = None;
     }
 }
@@ -282,6 +282,7 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
         "swap_ends" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
         "tangent_chain" | "overflow" => extra.get("type").and_then(Value::as_str) != Some("full_round"),
+        "edge_filter" => !between && extra.get("type").and_then(Value::as_str) != Some("full_round"),
         "fit" => constant,
         "corner" => constant && exact,
         "setbacks" => constant && exact && extra.get("corner").and_then(Value::as_str) == Some("g2"),
@@ -1498,6 +1499,16 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut keep_edges = kept_edges;
             let mut sheet_corners = d.sheet_corners && !full_round && !between;
             let mut options = Vec::new();
+            let has_edge_features = !full_round && !between && selection::items(&d.inputs, 0).iter().any(|s| matches!(s, Sel::Feature { .. }));
+            let mut edge_filter_idx = match d.extra.get("edge_filter").and_then(Value::as_str) {
+                Some("boundary") => 1,
+                Some("internal") => 2,
+                _ => 0,
+            };
+            let prev_edge_filter_idx = edge_filter_idx;
+            if has_edge_features {
+                options.push(Field::choice("edge_filter", "Feature Edges", &mut edge_filter_idx, &["All", "Boundary", "Internal"]));
+            }
             if !full_round && !between {
                 options.push(Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")));
                 if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
@@ -1523,6 +1534,19 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     .with_help(tr!("ui.fillet_color_edges_tip")),
             );
             render(host, [Field::section("fillet_options", "Options", true, options)]);
+            if has_edge_features && edge_filter_idx != prev_edge_filter_idx {
+                match edge_filter_idx {
+                    1 => {
+                        d.extra.insert("edge_filter".into(), json!("boundary"));
+                    }
+                    2 => {
+                        d.extra.insert("edge_filter".into(), json!("internal"));
+                    }
+                    _ => {
+                        d.extra.remove("edge_filter");
+                    }
+                }
+            }
             if keep_edges != kept_edges {
                 d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
             }

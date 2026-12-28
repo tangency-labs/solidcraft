@@ -1479,6 +1479,13 @@ pub struct FilletParams {
     /// The edges to round: a point on each, or `{body, index}`.
     #[serde(default)]
     pub edges: Option<EdgeRefs>,
+    /// Upstream features whose live B-rep edges are resolved dynamically on every rebuild,
+    /// filtered by `edge_filter`.
+    #[serde(default)]
+    pub edge_features: Option<super::types::FeatureRefList>,
+    /// Which edges of each feature in `edge_features` to round (`all`, `boundary`, or `internal`).
+    #[serde(default)]
+    pub edge_filter: Option<super::types::FeatureEdgeFilterParam>,
     /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
     /// `type: curvature`, the start radius with `type: variable` or `spline`. Omit for a full round.
     #[serde(default)]
@@ -1548,6 +1555,8 @@ pub struct FilletParams {
 /// A full round takes only its three faces and the usual body and feature settings.
 pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
     "edges",
+    "edge_features",
+    "edge_filter",
     "between_faces",
     "radius",
     "distance",
@@ -1651,14 +1660,26 @@ pub struct SetbackParam {
     pub distance: LengthExpr,
 }
 
+fn chamfer_edges(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["edges"]}, {"required": ["edge_features"]}]));
+}
+
 /// Bevel edges of a body with a flat face: `distance` back from each edge along both faces, or
 /// along the first face with `distance2` along the second, or with the bevel at `angle` from the
 /// first. Giving both `distance2` and `angle` is the handler's to refuse.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = chamfer_edges)]
 pub struct ChamferParams {
     /// The edges to bevel: a point on each, or `{body, index}`.
-    pub edges: EdgeRefs,
+    #[serde(default)]
+    pub edges: Option<EdgeRefs>,
+    /// Upstream features whose live B-rep edges are resolved dynamically on every rebuild,
+    /// filtered by `edge_filter`.
+    #[serde(default)]
+    pub edge_features: Option<super::types::FeatureRefList>,
+    /// Which edges of each feature in `edge_features` to bevel (`all`, `boundary`, or `internal`).
+    #[serde(default)]
+    pub edge_filter: Option<super::types::FeatureEdgeFilterParam>,
     /// How far the bevel cuts back from the edge: along both faces, or along the first face when
     /// `distance2` or `angle` is given. On the rim of a hole or a shaft that a modelled thread
     /// crosses (no `distance2` or `angle`), the bevel cuts the whole rim, and the distance runs

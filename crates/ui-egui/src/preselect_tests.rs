@@ -10449,6 +10449,51 @@ fn feature_body_selection_living_hinge_and_split_dialogs() {
     assert_eq!(reopened_feat_split.inputs[1].items, vec![Sel::Feature { id: sheet_pat }]);
 }
 
+/// Fillet and Chamfer dialogs accept `EDGE_FACE_OR_FEATURE`, refuse non-edge features (such as
+/// sketches), emit `edge_features` + `edge_filter` cleanly, and restore them on Edit.
+#[test]
+fn fillet_and_chamfer_dialogs_wire_feature_edge_selection() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 60, "width": 40, "height": 10, "body_name": "Plate"}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "EdgeSk"}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.box", "params": {"corner": [10, 10, 10], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Plate"], "name": "BossBox"}}
+    ]));
+    let sk_id = app.session.doc.find_feature("EdgeSk").unwrap().id;
+    let boss_id = app.session.doc.find_feature("BossBox").unwrap().id;
+
+    for cmd in ["solid.fillet", "solid.chamfer"] {
+        app.session.selection.clear();
+        app.start(cmd);
+        {
+            let d = app.dialog.as_mut().unwrap();
+            assert_eq!(d.inputs[0].accept, crate::selection::EDGE_FACE_OR_FEATURE, "{cmd}");
+            // Sketch produces no B-rep edges and is refused with guidance.
+            d.pick(&app.session, Sel::Feature { id: sk_id });
+            assert!(d.inputs[0].items.is_empty(), "{cmd} must refuse sketch feature");
+            assert!(d.error.as_deref().is_some_and(|e| e.ends_with(" produces no edges")), "{:?}", d.error);
+            d.error = None;
+            // Boss feature is accepted.
+            d.pick(&app.session, Sel::Feature { id: boss_id });
+            assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: boss_id }]);
+            d.extra.insert("edge_filter".into(), json!("boundary"));
+        }
+        let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].0, cmd);
+        assert_eq!(cmds[0].1["edge_features"], json!([boss_id]));
+        assert_eq!(cmds[0].1["edge_filter"], json!("boundary"));
+        assert!(cmds[0].1.get("edges").is_none(), "feature-only pick must not emit empty edges: {}", cmds[0].1);
+        let feat_id = app.run(&cmds[0].0, cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+        app.dialog = None;
+
+        let reopened = crate::dialogs::for_feature(&app, feat_id, None).unwrap();
+        assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: boss_id }], "{cmd} restore");
+        assert_eq!(reopened.extra.get("edge_filter"), Some(&json!("boundary")), "{cmd} filter restore");
+        app.run("timeline.delete", json!({"feature": feat_id})).unwrap();
+    }
+}
+
 /// #25827: Vertex Chamfer opens its panel with the selected corners and cuts nothing until OK,
 /// by the distance typed there; the finished feature opens in the same panel.
 #[test]

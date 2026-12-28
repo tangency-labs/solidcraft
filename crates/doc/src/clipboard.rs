@@ -816,6 +816,11 @@ impl crate::Feature {
                 fid.0 = mapped;
             }
         }
+        for fid in &mut self.edge_features {
+            if let Some(&mapped) = ids.get(&fid.0) {
+                fid.0 = mapped;
+            }
+        }
         for n in &mut self.body_names {
             mapped_name(n, bodies);
         }

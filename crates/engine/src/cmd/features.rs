@@ -1729,6 +1729,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     );
     let participant_feature_cmd = primitive || matches!(kind, FeatureKind::Hole { .. });
     let participant_features = if participant_feature_cmd { feature_body_refs(s, p, "target_features", UNKNOWN_COMMAND)? } else { Vec::new() };
+    let edge_feature_cmd = matches!(kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. });
+    let edge_features = if edge_feature_cmd { feature_body_refs(s, p, "edge_features", UNKNOWN_COMMAND)? } else { Vec::new() };
+    let edge_filter = if edge_feature_cmd { feature_edge_filter_param(p, UNKNOWN_COMMAND)? } else { solidcraft_doc::FeatureEdgeFilter::All };
     let (participants, key) = match string_list(UNKNOWN_COMMAND, p, "participants")? {
         v if v.is_empty() && primitive => (string_list(UNKNOWN_COMMAND, p, "targets")?, "targets"),
         v => (v, "participants"),
@@ -1804,6 +1807,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.keep_removed = keep_removed;
         f.edge_refs = refs;
         f.edge_names = names;
+        f.edge_features = edge_features;
+        f.edge_filter = edge_filter;
         f.face_names = face_names;
         f.plain_face_names = false;
         f.piece_face_names = one_piece;
@@ -4623,14 +4628,22 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // Keep these picks out of `faces`: older engines that ignore an unknown
     // option must see no selection, or they could round both perimeters.
     let between = p.get("between_faces").is_some();
+    let edge_features = feature_body_refs(s, p, "edge_features", cmd)?;
+    let _edge_filter = feature_edge_filter_param(p, cmd)?;
+    if between && !edge_features.is_empty() {
+        return Err(bad(cmd, "cannot combine `between_faces` with `edge_features`"));
+    }
     let mut faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
-    let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
+    let has_edges_param = p.get("edges").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
+    let face_picked = (!has_edges_param && !faces.is_empty()).then(|| faces_body(s, p, &faces));
     let picks = if between {
         let (picks, supports) = between_face_picks(s, p, cmd)?;
         faces = supports;
         picks
     } else if let Some(picked) = &face_picked {
         EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() }
+    } else if !has_edges_param && !edge_features.is_empty() {
+        EdgePicks { points: Vec::new(), body: str_(p, "body").map(str::to_string), moved: Vec::new() }
     } else {
         edge_points(s, p, cmd)?
     };
@@ -4840,6 +4853,16 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The `edge_filter` a fillet or chamfer asks for (`all`, `boundary`, or `internal`).
+fn feature_edge_filter_param(p: &Value, cmd: &str) -> Result<solidcraft_doc::FeatureEdgeFilter> {
+    match str_(p, "edge_filter").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("all") => Ok(solidcraft_doc::FeatureEdgeFilter::All),
+        Some("boundary") => Ok(solidcraft_doc::FeatureEdgeFilter::Boundary),
+        Some("internal") => Ok(solidcraft_doc::FeatureEdgeFilter::Internal),
+        Some(o) => Err(bad(cmd, format!("unknown edge_filter `{o}` (all, boundary or internal)"))),
+    }
+}
+
 /// The `overflow` a fillet or a chamfer asks for, `None` when it is not given.
 fn overflow_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FilletOverflow>> {
     match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
@@ -4852,7 +4875,14 @@ fn overflow_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FilletO
 
 fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
-    let picks = edge_points(s, p, cmd)?;
+    let edge_features = feature_body_refs(s, p, "edge_features", cmd)?;
+    let _edge_filter = feature_edge_filter_param(p, cmd)?;
+    let has_edges_param = p.get("edges").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
+    let picks = if !has_edges_param && !edge_features.is_empty() {
+        EdgePicks { points: Vec::new(), body: str_(p, "body").map(str::to_string), moved: Vec::new() }
+    } else {
+        edge_points(s, p, cmd)?
+    };
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let (distance2, angle) = (optional_expr(p, "distance2", cmd)?, optional_expr(p, "angle", cmd)?);

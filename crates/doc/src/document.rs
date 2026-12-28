@@ -5216,6 +5216,34 @@ impl FilletCorner {
     }
 }
 
+/// Which edges of an upstream feature [`Feature::edge_features`] resolves to on every rebuild.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureEdgeFilter {
+    /// Every non-seam edge touching any face made by the upstream feature (both boundary and internal).
+    #[default]
+    All,
+    /// Only boundary/intersection edges where a face made by the feature meets a face made by
+    /// another feature (for example the foot of a boss or the rim of a hole or pocket).
+    Boundary,
+    /// Only internal edges between two faces both made by the upstream feature.
+    Internal,
+}
+
+impl FeatureEdgeFilter {
+    pub fn is_all(&self) -> bool {
+        *self == Self::All
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Boundary => "boundary",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 /// How two constant rounds of one radius turn round a sharp, straight, convex side edge square to
 /// both on a plane, such as the rounds along a boss's base at its upright edges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -7427,6 +7455,12 @@ impl FeatureKind {
                 | FeatureKind::FrameMemberTurn { .. }
         )
     }
+
+    /// Whether a feature of this kind can ever create or copy B-rep faces whose edges can be
+    /// referenced dynamically by downstream edge features (`Fillet`, `Chamfer`).
+    pub fn can_supply_edges(&self) -> bool {
+        self.can_supply_bodies()
+    }
 }
 
 macro_rules! define_default_feature_kinds {
@@ -7654,6 +7688,14 @@ pub struct Feature {
     /// Persistent names of the picked edges (resolved first; see `naming`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_names: Vec<String>,
+    /// Upstream features whose live B-rep edges are resolved dynamically on every rebuild
+    /// (`Fillet`, `Chamfer`), filtered by [`Self::edge_filter`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_features: Vec<FeatureId>,
+    /// Which edges of each feature in [`Self::edge_features`] are selected (`all`, `boundary`,
+    /// or `internal`).
+    #[serde(default, skip_serializing_if = "FeatureEdgeFilter::is_all")]
+    pub edge_filter: FeatureEdgeFilter,
     /// Persistent names of the faces at the feature's face points (`FeatureKind::face_points`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub face_names: Vec<String>,
@@ -7877,6 +7919,12 @@ impl Feature {
             }
         }
         ids
+    }
+
+    /// Every upstream feature id referenced dynamically as a B-rep edge input
+    /// (`Feature::edge_features`).
+    pub fn feature_edge_ids(&self) -> Vec<FeatureId> {
+        self.edge_features.clone()
     }
 
     /// The component whose bodies the feature takes part in when its `participants` are a part
@@ -11281,6 +11329,8 @@ impl Document {
             started_component: 0,
             edge_refs: Vec::new(),
             edge_names: Vec::new(),
+            edge_features: Vec::new(),
+            edge_filter: FeatureEdgeFilter::All,
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,

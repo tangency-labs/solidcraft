@@ -2280,7 +2280,7 @@ fn affected_components(
         }
     }
 
-    for fid in f.feature_body_ids() {
+    for fid in f.feature_body_ids().into_iter().chain(f.feature_edge_ids()) {
         if let Some(state) = before_state {
             for name in state.feature_body_names(fid.0) {
                 if let Some(mb) = state.bodies.iter().find(|body| body.name == name) {

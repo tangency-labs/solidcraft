@@ -646,6 +646,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.piece_face_names = false;
             nf.participant_features =
                 f.participant_features.iter().map(|fid| solidcraft_doc::FeatureId(sketches.get(&fid.0).copied().unwrap_or(fid.0))).collect();
+            nf.edge_features = f.edge_features.iter().map(|fid| solidcraft_doc::FeatureId(sketches.get(&fid.0).copied().unwrap_or(fid.0))).collect();
+            nf.edge_filter = f.edge_filter;
             nf.participants = participants;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;

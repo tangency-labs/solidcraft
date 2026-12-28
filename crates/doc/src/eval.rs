@@ -2737,6 +2737,62 @@ impl ModelState {
         out
     }
 
+    /// Exact B-rep edges on live solid/surface bodies belonging to upstream `feature_id` under
+    /// `filter`, optionally scoped to `body_filter`. Returns `(body_index, edge_index, midpoint)`
+    /// triples, skipping mesh bodies, open edges, and seam edges (where both sides lie on one
+    /// face).
+    pub fn feature_edge_picks(
+        &self,
+        feature_id: u64,
+        filter: crate::FeatureEdgeFilter,
+        body_filter: Option<&str>,
+    ) -> Result<Vec<(usize, usize, Vec3)>> {
+        let mut out = Vec::new();
+        for (ti, mb) in self.bodies.iter().enumerate() {
+            if mb.envelope || mb.body.is_mesh() || body_filter.is_some_and(|n| mb.name != n) {
+                continue;
+            }
+            let topology = mb.body.topology();
+            let fnames = crate::naming::face_names(mb);
+            let mut any_face = false;
+            let is_mine: Vec<bool> = (0..topology.face_count())
+                .map(|fi| {
+                    let mine = fnames
+                        .get(fi)
+                        .and_then(|n| crate::persistent_name::FaceName::parse(n).ok())
+                        .and_then(|fnm| fnm.feature())
+                        .is_some_and(|id| id.0 == feature_id);
+                    any_face |= mine;
+                    mine
+                })
+                .collect();
+            if !any_face {
+                continue;
+            }
+            for edge in 0..topology.edge_count() {
+                let adjacent = topology.edge_faces(edge);
+                let Some(&first) = adjacent.first() else { continue };
+                if adjacent.len() < 2 || adjacent.iter().all(|&fi| fi == first) {
+                    continue;
+                }
+                let any_mine = adjacent.iter().any(|&fi| is_mine.get(fi).copied().unwrap_or(false));
+                if !any_mine {
+                    continue;
+                }
+                let all_mine = adjacent.iter().all(|&fi| is_mine.get(fi).copied().unwrap_or(false));
+                let matched = match filter {
+                    crate::FeatureEdgeFilter::All => true,
+                    crate::FeatureEdgeFilter::Boundary => !all_mine,
+                    crate::FeatureEdgeFilter::Internal => all_mine,
+                };
+                if matched && let Some(p) = kernel::edge_middle(&mb.body, edge)? {
+                    out.push((ti, edge, p));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The bodies feature `feature` made or changed, by name, those used up since too
     /// ([`ModelState::feature_body_names`] has only the live ones).
     pub(crate) fn bodies_worked_on(&self, feature: u64) -> Vec<&str> {
@@ -6801,6 +6857,8 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         started_component,
         edge_refs,
         edge_names,
+        edge_features,
+        edge_filter,
         face_names,
         plain_face_names,
         piece_face_names,
@@ -6846,6 +6904,8 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *started_component == b.started_component
         && *edge_refs == b.edge_refs
         && *edge_names == b.edge_names
+        && *edge_features == b.edge_features
+        && *edge_filter == b.edge_filter
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
@@ -9381,6 +9441,11 @@ impl Feature {
                 Some(read)
             }
             FeatureKind::Fillet { edges, faces, body, .. } => {
+                // Dynamic feature-edge references scan live bodies and depend on upstream feature
+                // suppression state, so evaluate without narrow read pruning.
+                if !self.edge_features.is_empty() {
+                    return None;
+                }
                 // A blend whose stored names reference a suppressed upstream feature depends on
                 // whether that feature is suppressed versus deleted, not only on the live bodies.
                 if blend_suppressed_makers_digest(doc, self).is_some() {
@@ -9395,6 +9460,9 @@ impl Feature {
                 }
             }
             FeatureKind::Chamfer { edges, body, .. } => {
+                if !self.edge_features.is_empty() {
+                    return None;
+                }
                 // A blend whose stored names reference a suppressed upstream feature depends on
                 // whether that feature is suppressed versus deleted, not only on the live bodies.
                 if blend_suppressed_makers_digest(doc, self).is_some() {
@@ -21082,6 +21150,9 @@ fn resolve_saved_picks(
     edges: &[crate::Position],
     body: &Option<crate::BodyName>,
 ) -> Result<SavedPicks> {
+    if edges.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let (targets, _, _) = blend_bodies(doc, st, f, body, &crate::plain(edges))?;
     let mut lost = Vec::new();
     let mut found = Vec::new();
@@ -42098,12 +42169,12 @@ fn eval_feature_kind(
                 }
                 _ => None,
             };
-            let (targets, on_several, lost_at_body) = if edges.is_empty() && matches!(&f.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty())
-            {
-                (Vec::new(), Vec::new(), 0)
-            } else {
-                blend_bodies(doc, st, f, body, &crate::plain(edges))?
-            };
+            let (targets, on_several, lost_at_body) =
+                if edges.is_empty() && (!f.edge_features.is_empty() || matches!(&f.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty())) {
+                    (Vec::new(), Vec::new(), 0)
+                } else {
+                    blend_bodies(doc, st, f, body, &crate::plain(edges))?
+                };
             let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
             let mut suppressed_makers: Vec<String> = Vec::new();
             let mut suppressed_count: usize = 0;
@@ -42218,6 +42289,44 @@ fn eval_feature_kind(
                     }
                 }
             }
+            // Dynamic feature-edge picks: resolve exact edges owned by each upstream feature
+            // under `f.edge_filter` on every rebuild so patterned or edited features stay tracked.
+            let mut missing_edge_features = 0usize;
+            for &fid in &f.edge_features {
+                match doc.feature(fid.0) {
+                    None => {
+                        missing_edge_features += 1;
+                        notes.push(format!("feature #{} no longer exists and was skipped", fid.0));
+                    }
+                    Some(src) if src.suppressed => {
+                        suppressed_count += 1;
+                        if !suppressed_makers.contains(&src.name) {
+                            suppressed_makers.push(src.name.clone());
+                        }
+                    }
+                    Some(src) => {
+                        let resolved = st.feature_edge_picks(fid.0, f.edge_filter, body.as_deref())?;
+                        if resolved.is_empty() {
+                            missing_edge_features += 1;
+                            notes.push(format!("feature `{}` has no matching edges and was skipped", src.name));
+                            continue;
+                        }
+                        for (ti, _, p) in resolved {
+                            if each_r.is_some() {
+                                let next = edges.len() + radius_of.len();
+                                radius_of.entry(key(ti, &p)).or_insert((next, r));
+                            }
+                            if let Some((_, old)) = picks.iter_mut().find(|(b, _)| *b == ti) {
+                                if !old.contains(&p) {
+                                    old.push(p);
+                                }
+                            } else {
+                                picks.push((ti, vec![p]));
+                            }
+                        }
+                    }
+                }
+            }
             if each_r.is_some() && unnamed_lost > 0 {
                 return Err(DocError::Invalid(
                     "an edge given its own radius (`edge_radii`) no longer resolves to one edge: each radius needs its edge".into(),
@@ -42227,12 +42336,12 @@ fn eval_feature_kind(
                 notes.push(format!("{lost_at_body} edge reference(s) no longer found and skipped"));
             }
             if picks.is_empty() {
-                if suppressed_count > 0 && unnamed_lost == 0 {
+                if suppressed_count > 0 && unnamed_lost == 0 && missing_edge_features == 0 {
                     let list = suppressed_makers.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
                     let verb = if suppressed_makers.len() == 1 { "is" } else { "are" };
                     return Err(DocError::Invalid(format!("nothing to blend: {list} {verb} suppressed")));
                 }
-                if !edges.is_empty() {
+                if !edges.is_empty() || !f.edge_features.is_empty() {
                     let why = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
                     return Err(DocError::Invalid(format!("none of the selected edges exist any more{why}")));
                 }

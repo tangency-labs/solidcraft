@@ -1115,6 +1115,14 @@ keyword_param!(
     "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option (and as a fillet in a design saved without it rebuilds). Applies to a lone constant round; other fillets roll past. Matching ignores case."
 );
 keyword_param!(
+    /// `solid.fillet` and `solid.chamfer`'s `edge_filter`.
+    FeatureEdgeFilterParam,
+    "edge_filter",
+    &["all", "boundary", "internal"],
+    "all, boundary or internal",
+    "Which edges of each feature in edge_features to blend: all (the default, every non-seam edge touching any face made by the feature), boundary (only edges where a face made by the feature meets a face made by another feature, such as the foot of a boss or the rim of a hole), or internal (only edges between two faces both made by the feature). Matching ignores case."
+);
+keyword_param!(
     /// `solid.fillet`'s `turn`.
     FilletTurnParam,
     "turn",

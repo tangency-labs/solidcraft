@@ -2182,7 +2182,7 @@ fn build_to(
                 }
             }
         }
-        for id in feature.feature_body_ids() {
+        for id in feature.feature_body_ids().into_iter().chain(feature.feature_edge_ids()) {
             if !features.contains_key(&id.0) {
                 notices.push(format!("{} retains external feature reference {id}", feature.name));
             }
