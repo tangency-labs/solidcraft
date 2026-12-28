@@ -499,9 +499,9 @@ fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
 ///
 /// A single face extended by its own distance (`exact`) meets it all along the side
 /// ([`Measure::AllAlong`]), saying where it could not ([`ExtendNote`]); one built long to be
-/// trimmed back, and each of several faces, meets its length at the middle of its side
-/// ([`Measure::AtMiddle`]), with no note but for a side of a face trimmed within its surface, which
-/// moves all along where it can.
+/// trimmed back ([`Measure::ToTarget`]), and each of several faces, meets its length at the
+/// middle of its side ([`Measure::AtMiddle`]), with no note but for a side of a face trimmed within
+/// its surface, which moves all along where it can.
 ///
 /// A side that runs on free past a corner of the face beside it ([`grown`]) is sewn to that face
 /// along its first part, its edge split where the corner lies on it; the part past the corner is
@@ -535,7 +535,7 @@ fn continued(
         }
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
-        let measure = if exact { Measure::AllAlong } else { Measure::AtMiddle };
+        let measure = if exact { Measure::AllAlong } else { Measure::ToTarget };
         let (out, notes, moved) = one_face(body, &past_seams(body, at)?, &[], distance, mode, measure, false)?;
         // the edges the extension moved, not `picked`: at a corner the two can name different ones
         let past = moved.unwrap_or_else(|| picked.iter().map(|(e, _)| *e).collect());
@@ -600,14 +600,15 @@ fn continued(
                 let corners = corners_kept(r, f, edges).map_err(|e| (e.into(), false))?;
                 // measured at the side's middle: the sides then run on as the surfaces' own
                 // parameter lines, where `grown` and the corner solve find them
+                let measure = if exact { Measure::AtMiddle } else { Measure::ToTarget };
                 let extended = |keep_side_splits: bool| match distances.get(&f) {
                     // a face moved on to meet its neighbour at a corner: refused as too far, it is
                     // refused at the distance asked, naming no distance of its own to build at
-                    Some(&d) => one_face(&alone, &points, &corners, d, mode, Measure::AtMiddle, keep_side_splits).map_err(|r| match r {
+                    Some(&d) => one_face(&alone, &points, &corners, d, mode, measure, keep_side_splits).map_err(|r| match r {
                         Refusal::TooFar { at, why, .. } => Refusal::TooFar { at, distance, why, largest: None },
                         r => r,
                     }),
-                    None => one_face(&alone, &points, &corners, distance, mode, Measure::AtMiddle, keep_side_splits),
+                    None => one_face(&alone, &points, &corners, distance, mode, measure, keep_side_splits),
                 };
                 let (longer, said, _) = extended(keep_side_splits).map_err(|e| (e, false))?;
                 // (what is built long is trimmed back: the target sets where it ends)
@@ -1944,7 +1945,8 @@ fn follows_edges() -> bool {
 /// The one face of `body` continued `distance` past each picked edge, as `mode` says, the
 /// distance met where `measure` says ([`Measure::AllAlong`]: every point of the new edge the
 /// distance from the old; [`Measure::AtMiddle`]: at the middle of the side of its surface's box
-/// the edge runs along, for a face that is that whole box), the sides through the points `kept`
+/// the edge runs along, for a face that is that whole box; [`Measure::ToTarget`]: the same, for a
+/// sheet a target then cuts), the sides through the points `kept`
 /// keeping their corners ([`corners_kept`]), and with `keep_side_splits` the split vertices along
 /// its other sides. Several edges asked all along are extended in the order [`in_turn`] chooses, else
 /// as picked. With a note for each edge whose distance, asked all along it, is met at the middle
@@ -4046,6 +4048,67 @@ mod tests {
         assert_eq!(past_seams(&cut, &stay).unwrap(), stay.to_vec());
         let corner = [Vec3::new(10.0, 10.0, 0.0)];
         assert_eq!(past_seams(&square(), &corner).unwrap(), corner.to_vec());
+    }
+
+    /// A tube of radius r cut to z = 22 - m*(x*u + y*v), its slant falling towards (u, v), and
+    /// extended up to a flat plane h = 22 + m*r + 0.3*r above it. The slant averages out round
+    /// the tube, so the area is `integral_0^2pi r*22 dt = 44*pi*r` before and `2*pi*r*h` after,
+    /// whichever way the cut faces. An even band round the rim folds once the slope reaches
+    /// about 0.8; at 0.3 on the wide tube it did not settle; at 0.6 it already built.
+    #[test]
+    fn a_closed_slanted_tube_rim_extends_to_a_plane() {
+        // the pick on the rim and the kept side, on the unit circle: 2 and 1 radians round
+        let (rim, side) = ((-0.416_146_836_5, 0.909_297_426_8), (0.540_302_305_9, 0.841_470_984_8));
+        for (r, m) in [(10.0_f64, 1.0_f64), (10.0, 0.6), (5.0, 1.6), (20.0, 0.8), (20.0, 0.3)] {
+            for (u, v) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+                let case = format!("radius {r}, slope {m} towards ({u}, {v})");
+                let h = 22.0 + m * r + 0.3 * r;
+                let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: r, start: 0.0, sweep: 2.0 * PI }];
+                let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, h + 5.0).unwrap();
+                let slant = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 22.0), Vec3::new(m * u, m * v, 1.0)).unwrap());
+                let cut = crate::trim(&tube, &slant, Vec3::new(r * side.0, r * side.1, 0.22)).unwrap();
+                assert_eq!(cut.face_count(), 1, "{case}");
+                let before = cut.ops_body().unwrap().0.area(1e-8).unwrap();
+                assert!(rel(before, 44.0 * PI * r) < 1e-7, "{case}: {before}");
+                let target = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, h), Vec3::Z).unwrap());
+                let at = [Vec3::new(r * rim.0, r * rim.1, 22.0 - m * r * (rim.0 * u + rim.1 * v))];
+                let out =
+                    extend_surface(&cut, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&target), true)).unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(out.face_count(), 1, "{case}");
+                let form = out.ops_body().unwrap();
+                let (got, want) = (form.0.area(1e-8).unwrap(), 2.0 * PI * r * h);
+                assert!(rel(got, want) < 1e-7, "{case}: {got} vs {want}");
+                let (lo, hi) = form.0.bounds().unwrap();
+                assert!(lo.iter().zip([-r, -r, 0.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{case}: {lo:?}");
+                assert!(hi.iter().zip([r, r, h]).all(|(a, b)| (a - b).abs() < 1e-6), "{case}: {hi:?}");
+            }
+        }
+    }
+
+    /// A tube of radius 10 cut at slope 1, its rim up to a flat plane: by the rules of a design saved by a
+    /// release to 0.76.0 it is refused, as those refused it. The top of the same tube cut square is built
+    /// by them, and as a new one: 2 pi 10 35.
+    #[test]
+    fn a_slanted_rim_goes_up_to_a_plane_only_where_the_design_is_new() {
+        use solidcraft_kernel_api::result_rules::{self, Rule, Rules};
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 40.0).unwrap();
+        let plane = |at: f64, m: f64| SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, at), Vec3::new(m, 0.0, 1.0)).unwrap());
+        let up = |m: f64| {
+            let cut = crate::trim(&tube, &plane(22.0, m), Vec3::new(5.403_023_059, 8.414_709_848, 0.22)).unwrap();
+            let at = [Vec3::new(-4.161_468_365, 9.092_974_268, 22.0 + 4.161_468_365 * m)];
+            extend_surface(&cut, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&plane(35.0, 0.0)), true))
+        };
+        let built = |out: Result<Body>| out.unwrap().ops_body().unwrap().0.area(1e-8).unwrap();
+        for m in [0.0, 1.0] {
+            assert!(rel(built(up(m)), 700.0 * PI) < 1e-7, "{m}");
+        }
+        let none: Rules = [].into_iter().collect();
+        for rules in [none, none.with(Rule::ExtendFollowsEdges)] {
+            let _saved = result_rules::hold(rules);
+            assert!(rel(built(up(0.0)), 700.0 * PI) < 1e-7);
+            assert!(up(1.0).is_err(), "{rules:?}");
+        }
     }
 
     /// The kernel's refusal of `distance` as too far for `why`, naming no length.

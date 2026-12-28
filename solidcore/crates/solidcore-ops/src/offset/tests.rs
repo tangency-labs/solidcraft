@@ -10714,6 +10714,249 @@ fn bent_sheet_facing_its_axis() -> Body {
 /// The sign of the thickness that thickens [`bent_sheet`] towards its bend's axis.
 const BENT_INSIDE: f64 = -1.0;
 
+/// An L of two flats of length `l`, a quarter bend of radius `r`, and width `w`.
+/// Like `bent_sheet`, its normals face away from the bend's axis.
+fn quarter_bent_sheet(l: f64, r: f64, w: f64) -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    extrude(
+        &[
+            Curve::Line {
+                start: [r, 0.0, r + l],
+                end: [r, 0.0, r],
+            },
+            Curve::Arc {
+                center: [0.0, 0.0, r],
+                axis: [0.0, 1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [0.0; 3],
+                end: [-l, 0.0, 0.0],
+            },
+        ],
+        [0.0, 1.0, 0.0],
+        w,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap()
+}
+
+/// #42734: for s = |t|/2 >= R the outer section is two L*s strips and a quarter
+/// annulus pi*((R+s)^2-R^2)/4. The inner section is two L*s strips, minus their
+/// overlap (s-R)^2, plus the quarter disc pi*R^2/4. Their sum, times W, is the
+/// volume. For s < R it is two strips of width 2*s and the quarter annulus
+/// between R-s and R+s. The area also checks that the outer skin stays round.
+#[test]
+fn symmetric_thicken_keeps_the_outer_bend_when_the_inner_bend_collapses() {
+    all_fixes();
+    let (l, w) = (30.0, 20.0);
+    for (r, thickness) in [
+        (2.0, 4.0),
+        (2.0, 5.0),
+        (5.0, 10.0),
+        (5.0, 12.0),
+        // Neighbours below the collapse: both signs already gave the right wall.
+        (2.0, 3.0),
+        (2.0, 3.9),
+        (5.0, 8.0),
+    ] {
+        let s = thickness / 2.0;
+        let outer = r + s;
+        let (section, perimeter) = if s >= r {
+            (
+                4.0 * l * s + PI * outer * outer / 4.0 - (s - r) * (s - r),
+                4.0 * l + 2.0 * r + 2.0 * s + PI * outer / 2.0,
+            )
+        } else {
+            (4.0 * l * s + PI * r * s, 4.0 * l + PI * r + 4.0 * s)
+        };
+        for sign in [-1.0, 1.0] {
+            let sheet = quarter_bent_sheet(l, r, w);
+            thicken(&sheet, sign * thickness, true)
+                .unwrap_or_else(|e| panic!("R={r}, t={sign}*{thickness}: {e:?}"));
+            let got = volume(&sheet);
+            let want = w * section;
+            assert!(
+                rel(got, want) < 1e-9,
+                "R={r}, t={sign}*{thickness}: volume {got} against {want}"
+            );
+            let got_area = sheet.area(1e-8).unwrap();
+            let want_area = 2.0 * section + w * perimeter;
+            assert!(
+                rel(got_area, want_area) < 1e-9,
+                "R={r}, t={sign}*{thickness}: area {got_area} against {want_area}"
+            );
+            assert!(sheet.is_manifold_solid().unwrap());
+            assert_eq!(sheet.to_record().unwrap().0.shells.len(), 1);
+            let report = sheet.check(crate::CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "R={r}, t={sign}*{thickness}: {}",
+                report.text
+            );
+        }
+    }
+}
+
+/// A U channel: 30 mm uprights and a 32 mm floor, two R=2 quarter bends, W=20.
+/// With s=2.5 the straight strips have section 5*(30+32+30). Each bend adds
+/// pi*(2+2.5)^2/4 - (2.5-2)^2, as derived for the L above. Thus
+/// V = 20*(460 + 2*(81*pi/16 - 1/4)) = 9826.172512... mm^3, not 10000. The other thicknesses
+/// follow in the same way, 3 mm with the L's bend for s < R. Swept the other way, the same sheet
+/// faces the insides of its bends instead of away from them, which must not matter.
+#[test]
+fn symmetric_thicken_keeps_both_outer_bends_of_a_channel() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    for (thickness, sign, way) in [3.0, 4.0, 5.0, 6.0, 8.0].into_iter().flat_map(|t| {
+        [
+            (t, 1.0, 1.0),
+            (t, -1.0, 1.0),
+            (t, 1.0, -1.0),
+            (t, -1.0, -1.0),
+        ]
+    }) {
+        let t: f64 = sign * thickness;
+        let sheet = extrude(
+            &[
+                Curve::Line {
+                    start: [-2.0, 0.0, 32.0],
+                    end: [-2.0, 0.0, 2.0],
+                },
+                Curve::Arc {
+                    center: [0.0, 0.0, 2.0],
+                    axis: [0.0, -1.0, 0.0],
+                    reference: [-1.0, 0.0, 0.0],
+                    radius: 2.0,
+                    start: 0.0,
+                    end: PI / 2.0,
+                },
+                Curve::Line {
+                    start: [0.0; 3],
+                    end: [32.0, 0.0, 0.0],
+                },
+                Curve::Arc {
+                    center: [32.0, 0.0, 2.0],
+                    axis: [0.0, -1.0, 0.0],
+                    reference: [0.0, 0.0, -1.0],
+                    radius: 2.0,
+                    start: 0.0,
+                    end: PI / 2.0,
+                },
+                Curve::Line {
+                    start: [34.0, 0.0, 2.0],
+                    end: [34.0, 0.0, 32.0],
+                },
+            ],
+            [0.0, way, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap();
+        thicken(&sheet, t, true).unwrap_or_else(|e| panic!("channel t={t} swept {way}: {e:?}"));
+        let s = thickness / 2.0;
+        let bend = if s < 2.0 {
+            PI * 2.0 * s
+        } else {
+            PI * (2.0 + s) * (2.0 + s) / 4.0 - (s - 2.0) * (s - 2.0)
+        };
+        let want = 20.0 * (92.0 * thickness + 2.0 * bend);
+        let got = volume(&sheet);
+        assert!(
+            rel(got, want) < 1e-9,
+            "channel t={t} swept {way}: {got} against {want}"
+        );
+        assert!(sheet.is_manifold_solid().unwrap());
+        assert_eq!(sheet.to_record().unwrap().0.shells.len(), 1);
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "channel t={t} swept {way}: {}",
+            report.text
+        );
+    }
+}
+
+/// A Z of flats 30, 28 and 30 mm long with quarter bends of radius 2 that turn opposite ways, 20 mm
+/// wide, 5 mm thick: each half-offset loses one of the bends, so neither moved sheet can carry
+/// the wall. Each bend adds what it does in the channel above, whichever way it turns:
+/// V = 20*(5*88 + 2*(81*pi/16 - 1/4)).
+#[test]
+fn symmetric_thicken_keeps_both_outer_bends_of_a_z() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let line = |start, end| Curve::Line { start, end };
+    let bend = |center, axis, reference| Curve::Arc {
+        center,
+        axis,
+        reference,
+        radius: 2.0,
+        start: 0.0,
+        end: PI / 2.0,
+    };
+    for t in [-5.0, 5.0] {
+        let sheet = extrude(
+            &[
+                line([-30.0, 0.0, 0.0], [0.0; 3]),
+                bend([0.0, 0.0, 2.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
+                line([2.0, 0.0, 2.0], [2.0, 0.0, 30.0]),
+                bend([4.0, 0.0, 30.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]),
+                line([4.0, 0.0, 32.0], [34.0, 0.0, 32.0]),
+            ],
+            [0.0, 1.0, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap();
+        thicken(&sheet, t, true).unwrap_or_else(|e| panic!("t={t}: {e:?}"));
+        let want = 20.0 * (440.0 + 2.0 * (81.0 * PI / 16.0 - 0.25));
+        let got = volume(&sheet);
+        assert!(rel(got, want) < 1e-9, "t={t}: {got} against {want}");
+        assert!(sheet.is_manifold_solid().unwrap());
+        assert_eq!(sheet.to_record().unwrap().0.shells.len(), 1);
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t}: {}", report.text);
+    }
+}
+
+/// The unchanged one-sided wall: outside, 2*L*t plus a quarter annulus;
+/// inside and t >= R, 2*L*t minus the strips' overlap plus a quarter disc.
+#[test]
+fn symmetric_thicken_neighbour_one_sided_bends_keep_their_sections() {
+    all_fixes();
+    let (l, w) = (30.0, 20.0);
+    for (r, t) in [(2.0, 4.0), (2.0, 5.0), (5.0, 10.0), (5.0, 12.0)] {
+        for sign in [-1.0, 1.0] {
+            let sheet = quarter_bent_sheet(l, r, w);
+            thicken(&sheet, sign * t, false).unwrap();
+            let section = if sign > 0.0 {
+                2.0 * l * t + PI * ((r + t) * (r + t) - r * r) / 4.0
+            } else {
+                2.0 * l * t - (t - r) * (t - r) + PI * r * r / 4.0
+            };
+            let got = volume(&sheet);
+            let want = w * section;
+            assert!(
+                rel(got, want) < 1e-9,
+                "R={r}, t={sign}*{t}: {got} against {want}"
+            );
+            assert!(sheet.is_manifold_solid().unwrap());
+            assert_eq!(sheet.to_record().unwrap().0.shells.len(), 1);
+            let report = sheet.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "R={r}, t={sign}*{t}: {}", report.text);
+        }
+    }
+}
+
 /// #13704: [`bent_sheet`] thickened towards its bend's axis by the bend's radius R = 2 or
 /// more. The bend's offset is then the cylinder's axis or the cylinder turned inside out,
 /// no face of the solid: the floor's and the wall's offsets meet in a concave edge at
@@ -28648,6 +28891,170 @@ fn a_flat_face_and_its_cut_fillet_move_as_one_only_where_nothing_is_in_the_way()
         part.check_solid().unwrap();
         let (got, want) = (volume(&part), before + if moves { d * flat } else { 0.0 });
         assert!(rel(got, want) < 1e-9, "moved {d}: {got} not {want}");
+    }
+}
+
+/// solidcraft#21873: an M8 x 1.25 rod, 10 long about the z axis, its thread modelled as the
+/// Thread feature cuts it: a groove of the basic profile (ISO 68-1), `P / 4` wide at the root
+/// radius `R = 4 - 5 sqrt(3) / 16 P`, its flanks 30 degrees off the radial, swept from a pitch
+/// before the rod to a pitch past it (out to radius 4.05, where the groove is still narrower
+/// than the pitch). `bored` has a hole of radius 1, three deep, in the rod's top. Not
+/// `threaded` is the rod's core: the cylinder of the root radius, bored the same.
+fn m8_rod(threaded: bool, bored: bool) -> Body {
+    use crate::sweep::{screw_sweep_with, Curve, ScrewSweepOptions, ScrewWalls};
+
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let pitch = 1.25;
+    let root = 4.0 - 5.0 * det::sqrt(3.0) / 16.0 * pitch;
+    let mut rod = make_cylinder([0.0; 3], if threaded { 4.0 } else { root }, 10.0).unwrap();
+    if threaded {
+        let outer = 4.05;
+        let half = |r: f64| pitch / 8.0 + (r - root) / det::sqrt(3.0);
+        let section = [
+            (root, -half(root)),
+            (outer, -half(outer)),
+            (outer, half(outer)),
+            (root, half(root)),
+        ];
+        let at = |(r, z): (f64, f64)| [r, 0.0, z - pitch];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: at(section[i]),
+                end: at(section[(i + 1) % 4]),
+            })
+            .collect();
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: 1e-4,
+            walls: ScrewWalls::Joined,
+        };
+        let groove = screw_sweep_with(
+            &profile,
+            [0.0, 0.0, -pitch],
+            [0.0, 0.0, 1.0],
+            pitch,
+            10.0,
+            &options,
+        )
+        .unwrap();
+        rod = cut(rod, groove);
+    }
+    if bored {
+        rod = cut(rod, make_cylinder([0.0, 0.0, 7.0], 1.0, 4.0).unwrap());
+    }
+    rod
+}
+
+/// solidcraft#21873: a shell of the M8 rod with a wall of 0.875, which uses up its thread:
+/// the ridge is `3/4 P` = 0.9375 wide at the root and each flank moves
+/// `t (sec 30 - tan 30)` = 0.5052 into it. So the cavity is the inset of the rod's core: the
+/// cylinder of radius `R - t` from `t` to `10 - t`, or out to an opened cap, less, in the
+/// bored rod, the hole grown by the wall: radius `1 + t` from `7 - t`, where its floor sinks
+/// to, up to the cavity's top. Closed, with the bottom open and with the top open (in the
+/// bored rod the cap that holds the hole), the test checks the volume removed, the cavity's
+/// two cylinders by their radii and their rim circles by centre and radius, and that the shell
+/// adds to the rod the faces, edges and vertices it adds to the core.
+///
+/// The bored rod was not read as a rod whose thread the wall uses up, its hole's faces being
+/// none of the thread's, and every piece of both flanks was offset.
+#[test]
+fn a_threaded_rod_bored_in_its_end_gets_its_cores_cavity() {
+    use solidcore_record::brep::{Curve, Surface};
+
+    all_fixes();
+    let wall = 0.875;
+    let root = 4.0 - 5.0 * det::sqrt(3.0) / 16.0 * 1.25;
+    let (inner, grown) = (root - wall, 1.0 + wall);
+    // the cavity's ends along the axis, and the cap opened: the face flat at that height
+    let cases = [
+        ("closed", wall, 10.0 - wall, None),
+        ("bottom open", 0.0, 10.0 - wall, Some(0.0)),
+        ("top open", wall, 10.0, Some(10.0)),
+    ];
+    for bored in [false, true] {
+        for (what, low, high, opened) in cases {
+            let case = format!("bored {bored}, {what}");
+            let shelled = |threaded: bool| {
+                let b = m8_rod(threaded, bored);
+                let o = order(&b);
+                let open: Vec<usize> = opened
+                    .iter()
+                    .map(|&z: &f64| {
+                        face(&b, &o, |e| {
+                            (e.min().z - z).abs() < 1e-9 && (e.max().z - z).abs() < 1e-9
+                        })
+                    })
+                    .collect();
+                let (solid, before) = (volume(&b), b.counts().unwrap());
+                shell(&b, &o, &open, -wall)
+                    .unwrap_or_else(|e| panic!("{case}, threaded {threaded}: {e}"));
+                let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+                assert_eq!(failures, 0, "{case}, threaded {threaded}");
+                let after = b.counts().unwrap();
+                let added = [0, 1, 2].map(|i| after[i] as i64 - before[i] as i64);
+                (b, solid, added)
+            };
+            let hole = if bored {
+                PI * grown * grown * (high - (7.0 - wall))
+            } else {
+                0.0
+            };
+            let want = PI * inner * inner * (high - low) - hole;
+            let (core, core_solid, core_added) = shelled(false);
+            assert!(
+                rel(core_solid - volume(&core), want) < 1e-9,
+                "{case}: the core"
+            );
+            let (rod, solid, added) = shelled(true);
+            let removed = solid - volume(&rod);
+            assert!(
+                (removed - want).abs() < 1e-6 * solid,
+                "{case}: {removed}, {want}"
+            );
+            assert_eq!(added, core_added, "{case}");
+            // the cavity's cylinders and their rims, where the closed form puts them (the
+            // record holds the hole's grown wall as a cone of half angle 0)
+            let (record, _) = rod.to_record().unwrap();
+            let radius_of = |surface: &Surface| match surface {
+                Surface::Cylinder { radius, .. } => Some(*radius),
+                Surface::Cone {
+                    radius_at_origin,
+                    half_angle,
+                    ..
+                } if *half_angle == 0.0 => Some(*radius_at_origin),
+                _ => None,
+            };
+            let mut rims = vec![(inner, low), (inner, high)];
+            if bored {
+                rims.extend([(grown, 7.0 - wall), (grown, high)]);
+            }
+            for (radius, z) in rims {
+                assert_eq!(
+                    record
+                        .faces
+                        .iter()
+                        .filter(|f| {
+                            radius_of(&f.surface).is_some_and(|r| (r - radius).abs() < 1e-9)
+                        })
+                        .count(),
+                    1,
+                    "{case}: one cylinder of radius {radius}"
+                );
+                assert!(
+                    record.edges.iter().any(|edge| {
+                        matches!(&edge.curve, Curve::Circle { frame, radius: r }
+                            if (r - radius).abs() < 1e-9
+                                && frame.origin.into_iter().zip([0.0, 0.0, z])
+                                    .all(|(got, want)| (got - want).abs() < 1e-9))
+                    }),
+                    "{case}: no circle of radius {radius} at height {z}"
+                );
+            }
+        }
     }
 }
 

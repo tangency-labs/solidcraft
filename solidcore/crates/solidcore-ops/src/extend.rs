@@ -81,7 +81,8 @@ use solidcore::topology::brep::sheet::{
 use solidcore::topology::brep::side_extend::{extended_side, faces_of};
 use solidcore::topology::brep::trim_extend::corner::{corner_distances, Growth};
 use solidcore::topology::brep::trim_extend::curved::{
-    extend_trim_at_middle_on_surface, extend_trim_keeping_on_surface, Neighbours,
+    extend_closed_cylindrical_rim, extend_trim_at_middle_on_surface,
+    extend_trim_keeping_on_surface, Neighbours,
 };
 use solidcore::topology::brep::trim_extend::turn::room_to_a_turn;
 /// The room a sheet's edges have round their cylinder ([`extend_room_to_a_turn`]).
@@ -135,6 +136,12 @@ pub enum Measure {
     /// by one and sews them again: their sides then run on as the surfaces' own parameter
     /// lines, as it finds where they meet ([`extend_distances_at_corners`]).
     AtMiddle,
+    /// As [`Measure::AtMiddle`], for a sheet grown long only to be cut back to a target, which
+    /// sets the final boundary. A closed planar rim trimmed on a cylinder then grows along its
+    /// rulings instead of by a geodesic offset ([`extend_closed_cylindrical_rim`]), also past
+    /// the distance at which a band of constant width would fold. Not with
+    /// [`Keeping::geodesics_only`]: no release to 0.76.0 did.
+    ToTarget,
 }
 
 /// What a caller may want to say about an extension that built ([`extend_sheet_measured`]).
@@ -649,6 +656,22 @@ fn one_face(
                 return Ok(Err(Error::Unsupported(FLAT_RUN_OFF_OF_A_TRIMMED_EDGE)))
             }
             Err(e) if trimmed_within(&e) => {
+                // A target sets the final boundary. A closed rim can grow along the cylinder's
+                // rulings without the focal limit of a constant-width geodesic offset. Decide
+                // from its geometry, before building: a failure of this construction is kept.
+                // (releases to 0.76.0 moved such a rim by its offset, or refused it)
+                let along = if measure == Measure::ToTarget
+                    && !keep.geodesics_only
+                    && how == Continuity::Natural
+                    && distance > b.tolerance()
+                {
+                    extend_closed_cylindrical_rim(k, b, f, picked, distance).transpose()
+                } else {
+                    None
+                };
+                if let Some(made) = along {
+                    return Ok(curved_trim_finished(k, b, f, picked, made)?.map(plain));
+                }
                 let beside = Neighbours {
                     kept: keep.corners,
                     geodesics_only: keep.geodesics_only,
@@ -663,7 +686,7 @@ fn one_face(
             }
             Err(e) => return Ok(Err(e)),
         };
-        if measure == Measure::AtMiddle || surf.distance_is_uniform(k, grow, how)? {
+        if measure != Measure::AllAlong || surf.distance_is_uniform(k, grow, how)? {
             return Ok(surface_grown(
                 k,
                 b,
@@ -893,7 +916,20 @@ fn curved_trim_grown(
     if distance <= b.tolerance() {
         return Ok(Err(Error::NoEffect));
     }
-    let made = match extend_trim_keeping_on_surface(k, b, f, picked, distance, how, beside) {
+    let grown = extend_trim_keeping_on_surface(k, b, f, picked, distance, how, beside);
+    curved_trim_finished(k, b, f, picked, grown)
+}
+
+/// Carries the source's attributes onto a curved trim's result, with the same typed refusals
+/// for either boundary construction.
+fn curved_trim_finished(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    grown: solidcore::Result<TrimExtension>,
+) -> solidcore::Result<Result<Brep>> {
+    let made = match grown {
         Ok(made) => made,
         Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
         Err(SolidError::NotConverged { .. }) => {
