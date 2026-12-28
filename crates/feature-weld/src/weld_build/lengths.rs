@@ -1687,10 +1687,13 @@ fn pieces(beads: &[Body], cuts: &[Cut]) -> Result<Vec<Body>> {
             left = done.ok_or_else(|| failed.map_or(NOT_CUT, WeldBuildRefusal::NotCut))?;
         }
         let Some(left) = left else { continue };
-        match left.lumps() {
-            Ok(lumps) if !lumps.is_empty() => out.extend(lumps),
-            _ => out.push(left),
-        }
+        let left = match left.lumps() {
+            Ok(lumps) if !lumps.is_empty() => lumps,
+            _ => vec![left],
+        };
+        // (a length of a pass is of the bead the pass is of)
+        super::keep_of_bead(bead, &left);
+        out.extend(left);
     }
     Ok(out)
 }

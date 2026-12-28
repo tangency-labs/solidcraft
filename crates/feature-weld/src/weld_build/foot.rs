@@ -24,24 +24,23 @@
 //! closed course is told ([`WeldNotice::PathCourse`], in the bodies' order), and a weld that has
 //! them is built whole and says so.
 
-use super::distance_within;
 use cad_geom::bezier::SpaceBezier;
-use cad_geom::ring_section::FreeEnd;
 use cad_geom::ring_section::{
-    Bend, Corner, Course, Piece, Place, RingFace, Section, Shape, Side, Toes, Way, between, curves, one_sided, outline as section_outline, placed,
-    section, skin_between,
+    Bend, Corner, Course, FreeEnd, Piece, Place, RingFace, Section, Shape, Side, Toes, Way, between, curves, one_sided, outline as section_outline,
+    placed, room_inside, section, skin_between, stays_clear, stays_out,
 };
 use solidcraft_geom::PlaneGeom as _;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
-use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, FaceSurface, PointClass, SurfSpec, sew_touching_traced};
-use solidcraft_kernel::{boolean, half_space, profiles, union_all};
+use solidcraft_kernel::{
+    Body, BoolOp, EdgeCurveKind, EdgeSpec, FaceSpec, FaceSurface, PointClass, SurfSpec, boolean, half_space, profiles, sew_touching_traced, union_all,
+};
 use solidcraft_weld_curved::{ROOT_STRIPS, slack};
 
 use super::clear::Under;
 use super::{
-    BuiltWeld, FootLoop, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, face_at, face_surface, fillet_corner, foot_loop, joint_faces,
-    on_face, pulled_in, row_not_shown, row_of, to_segment, vadd, vscale, vsub, vunit, walked,
+    BuiltWeld, FootLoop, GAP_SLACK, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, distance_within, dot, face_at, face_surface,
+    fillet_corner, foot_loop, joint_faces, on_face, pulled_in, row_not_shown, row_of, to_segment, vadd, vscale, vsub, vunit, walked,
 };
 use crate::weld::WeldSettings;
 use crate::weld_fillet::{
@@ -109,6 +108,11 @@ struct Foot<'p> {
 }
 
 impl Foot<'_> {
+    /// Whether it runs round the inside of its part, by a rounded corner there: a window's, a tube's.
+    fn hollow(&self) -> bool {
+        self.runs.iter().any(|run| run.bend.is_some_and(|bend| bend.inside))
+    }
+
     /// Whether run `i` is the last of an open row of them.
     fn ends_at(&self, i: usize) -> bool {
         self.open && i + 1 == self.runs.len()
@@ -191,7 +195,8 @@ fn wall_first(size: FilletSize, picks: &[FilletPick], parts: &[(&str, &Body)]) -
 
 /// The beads all around the feet of `picks`' joints ([`super::around_picks`]), one closed body a
 /// foot. `None` for a weld the kernel's bead wraps (upright sides, every leg on the flat face, plain
-/// toes), known from the parts before anything is built, and for one this does not take (an inside
+/// toes; but one that is swept at once, [`upright_around`]), known from the parts before anything is
+/// built, and for one this does not take (an inside
 /// corner, a curved floor) or cannot fit (an upright foot by a sharp edge of the part under it: the
 /// kernel's bead names the size that fits there). Where a leaning foot's bead does not fit, the size
 /// that does is named here.
@@ -206,14 +211,18 @@ pub(super) fn around(
     level: Level,
 ) -> Option<Result<BuiltWeld>> {
     let size = wall_first(size, picks, parts);
-    let feet = feet_of(picks, parts)?;
+    let feet = feet_in(picks, parts)?;
     let ask = asks(size, face, run_out, s.size.get("s").copied());
+    // (round the inside of a window: swept at once, or the kernel's, B35-11)
+    if feet.iter().any(Foot::hollow) {
+        return if run_out.is_none() { upright_around(s, parts, picks, &feet, &ask(1.0), face, level).map(Ok) } else { None };
+    }
     let needs = |foot: &Foot| {
         let flat = Ask { size, bow: 0.0, run_out: None, deep: None };
         leans_away(foot, size) || plan(s, foot, &flat, 0.0, None).is_some_and(|p| !on_floor(foot, &p))
     };
     if run_out.is_none() && !feet.iter().any(needs) {
-        return None;
+        return upright_around(s, parts, picks, &feet, &ask(1.0), face, level).map(Ok);
     }
     let _span = solidcraft_profile::span("weld", "fillet_round_foot");
     let built = all(s, parts, &feet, &ask, face, level);
@@ -224,6 +233,116 @@ pub(super) fn around(
     let leans = |foot: &Foot, n: P3| legs(n, foot.m, size).is_some_and(|(up, [wall, _])| wall * lean(up, n, foot.m) < -LEANS_AWAY);
     let own = feet.iter().any(|foot| foot.runs.iter().flat_map(|run| run.normals).any(|n| leans(foot, n)));
     own.then(|| built.map_err(|why| smaller(s, &feet, size).unwrap_or(why)))
+}
+
+/// The bead all around the one foot of `feet`, its walls upright and its legs on bare metal all the way ([`bare`]): the
+/// kernel's own, but its section swept along each side and turned round each corner at once ([`rounded`]). The kernel
+/// proves each toe piece by piece and unites the corners one by one, a second for a box section, and comes to the same
+/// bead. Told as that one is, its joints numbered as `picks` has them. `None` for any other, the kernel's then (W651).
+/// shortcut: whole, one foot, no penetration; upgrade when lengths or roots round such a foot are seen to be slow.
+fn upright_around(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    picks: &[FilletPick],
+    feet: &[Foot],
+    ask: &Ask,
+    face: FilletFace,
+    level: Level,
+) -> Option<BuiltWeld> {
+    let [foot] = feet else { return None };
+    if foot.open || foot.runs.len() != picks.len() || ask.deep.is_some() || row_of(s, 0.0, false).is_some() {
+        return None;
+    }
+    let skin = plan(s, foot, ask, 0.0, None)?;
+    // the corner after each run: whether it lies between two flat sides
+    let next = |i: usize| &foot.runs[(i + 1) % foot.runs.len()];
+    let flat = |i: usize| foot.runs[i].bend.is_none() && next(i).bend.is_none();
+    let sharp: Vec<(usize, &Corner)> = skin.corners.iter().enumerate().filter_map(|(i, c)| Some((i, c.as_ref()?))).collect();
+    // (a mitre asked beside a rounded side is the kernel's to refuse)
+    let mitred = |corners: &str| fillet_corner(corners) == OutsideCorner::Mitre;
+    let mitre = mitred(&s.corners) || s.corners_at.iter().any(|c| mitred(&c.corners));
+    if (mitre && sharp.iter().any(|(i, _)| !flat(*i))) || !height_fits(foot, ask) || !bare(foot, &sharp, ask) {
+        return None;
+    }
+    let _span = solidcraft_profile::span("weld", "fillet_upright_foot");
+    // each joint picked: its wall, and the floor under it
+    let joint = |pick: &FilletPick| -> Option<FootJoint> {
+        let (_, on) = joint_faces(pick, parts)?;
+        let of = |part: usize| on.iter().find(|x| x.0 == part).map(|x| x.1);
+        let faces = [of(foot.post.0)?, of(foot.floor.0)?];
+        let run = foot.runs.iter().find(|run| run.face == faces[0])?;
+        let at = run.bend.as_ref().map_or_else(|| between(run.ends[0], run.ends[1], 0.5), |bend| bend.root(0.5 * bend.turn).0);
+        Some(FootJoint { lean: 0.0, at, bodies: [0, 1], faces })
+    };
+    let joints = picks.iter().map(joint).collect::<Option<Vec<FootJoint>>>()?;
+    let bead = rounded(foot, &skin, ask)?;
+    let clear = clear_of(foot, &skin, ask);
+    let clear: Vec<bool> = (0..parts.len()).map(|k| clear.contains(&Some(k))).collect();
+    super::keep_clear(std::slice::from_ref(&bead), parts, &clear);
+    let told = foot_told(&asked(s, parts, foot, ask.size, face, level), &joints, 0);
+    let mut notices: Vec<WeldNotice> = told.into_iter().map(WeldNotice::Fillet).collect();
+    let long = |run: &Run| run.bend.as_ref().map_or_else(|| dot(vsub(run.ends[1], run.ends[0]), run.along[0]), |b| b.radius * b.turn.abs());
+    notices.push(WeldNotice::PathLength { length: foot.runs.iter().map(long).sum() });
+    notices.extend(sharp.iter().map(|&(i, c)| WeldNotice::Corner {
+        at: foot.runs[i].ends[1],
+        corners: if c.is_round() { "wrapped" } else { "mitred" },
+        swaps: flat(i),
+        rounds: false,
+    }));
+    Some(BuiltWeld { bodies: vec![bead], notices })
+}
+
+/// Whether the face of `ask` is no higher or deeper than the kernel's bead takes between the upright walls and the floor.
+fn height_fits(foot: &Foot, ask: &Ask) -> bool {
+    let room = || {
+        let toes = toes(foot, foot.runs.first()?.normals[0], ask)?;
+        super::direct::height_room(toes.map(|toe| [toe.x, toe.y, 0.0]), ask.bow > 0.0)
+    };
+    ask.bow == 0.0 || room().is_some_and(|room| ask.bow.abs() <= super::direct::BOUND_SHARE * room)
+}
+
+/// Whether the legs of `ask` lie on bare metal all the way round `foot`: no edge of the floor under them or under the
+/// ridges of its `sharp` corners, and none on its walls lower than the leg up them, but for the edges between two of those.
+/// In a window ([`Foot::hollow`]) none anywhere on the floor in it, all its corners rounded, and room for the legs across
+/// from each other.
+fn bare(foot: &Foot, sharp: &[(usize, &Corner)], ask: &Ask) -> bool {
+    // (a toe may end right on the plate's edge, but not past it)
+    const ROUNDING: f64 = 1e-6;
+    let Some((_, [high, wide])) = foot.runs.first().and_then(|run| legs(run.normals[0], foot.m, ask.size)) else { return false };
+    let toe = |c: &Corner| c.seams[0].first().map_or(0.0, |toe| dot(vsub(*toe, c.root), vsub(*toe, c.root)).sqrt());
+    let wide = sharp.iter().map(|(_, c)| toe(c)).fold(wide, f64::max) - ROUNDING;
+    let high = high - GAP_SLACK;
+    let mut outline: Vec<P3> = course(foot).into_iter().map(|(_, p)| p).collect();
+    outline.pop();
+    let Some(&root) = outline.first() else { return false };
+    let up = |p: P3| dot(vsub(p, root), foot.m);
+    if foot.hollow() {
+        // (a little over the leg: toes that meet across it are the kernel's to refuse)
+        let over = 1.02 * wide;
+        let turns = foot.runs.iter().all(|run| run.bend.is_none_or(|bend| bend.inside && bend.radius > over));
+        if !sharp.is_empty() || !turns || !room_inside(&outline, foot.m, over) {
+            return false;
+        }
+    }
+    // (a curved edge at places close enough together to be it)
+    let along = |body: &Body, e: usize, points: &[Vec3]| -> Option<Vec<P3>> {
+        if matches!(body.edge_curve_kind(e), EdgeCurveKind::Line) {
+            return Some(points.iter().map(|p| arr(*p)).collect());
+        }
+        let curve = body.edge_curve(e)?;
+        let [a, b] = curve.interval();
+        (0..=512).map(|k| curve.point(a + (b - a) * f64::from(k) / 512.0).map(arr)).collect()
+    };
+    let floor = foot.floor.1.edge_faces_and_points();
+    let mut on_floor = floor.iter().enumerate().filter(|(_, (_, points))| points.iter().all(|p| up(arr(*p)).abs() <= TOUCH));
+    let walls: Vec<u32> = foot.runs.iter().map(|run| run.face as u32).collect();
+    let post = foot.post.1.edge_faces_and_points();
+    let mut on_wall = post.iter().enumerate().filter(|(_, (faces, _))| faces.iter().filter(|f| walls.contains(f)).count() == 1);
+    let clear = |line: &[P3]| if foot.hollow() { stays_out(line, &outline, foot.m) } else { stays_clear(line, &outline, foot.m, wide) };
+    on_floor.all(|(e, (_, points))| along(foot.floor.1, e, points).is_some_and(|line| clear(&line)))
+        && on_wall.all(|(e, (_, points))| {
+            along(foot.post.1, e, points).is_some_and(|line| line.iter().all(|p| up(*p) <= TOUCH) || line.iter().all(|p| up(*p) >= high))
+        })
 }
 
 /// The bead all around the feet of `s` whose corners stand on slits up to `slit` wide in the floor: over one a toe
@@ -240,9 +359,14 @@ pub(super) fn over_slits(s: &WeldSettings, parts: &[(&str, &Body)], slit: f64) -
     all(s, parts, &feet, &asks(size, face, None, None), face, super::level(s)).ok()
 }
 
+/// [`feet_in`], round the outside of their parts only.
+fn feet_of<'p>(picks: &[FilletPick], parts: &[(&str, &'p Body)]) -> Option<Vec<Foot<'p>>> {
+    feet_in(picks, parts).filter(|feet| !feet.iter().any(Foot::hollow))
+}
+
 /// The feet `picks`' joints go all around, each once. `None` where a foot is not read ([`read`]) or has
 /// a side that is no joint of the weld.
-fn feet_of<'p>(picks: &[FilletPick], parts: &[(&str, &'p Body)]) -> Option<Vec<Foot<'p>>> {
+fn feet_in<'p>(picks: &[FilletPick], parts: &[(&str, &'p Body)]) -> Option<Vec<Foot<'p>>> {
     let mut feet: Vec<FootLoop> = Vec::new();
     let mut taken = Vec::new();
     // (whichever face comes first: the picks are in the order clicked, the foot's joints wall first)
@@ -628,7 +752,7 @@ fn end_to_end<'p>(picks: &[FilletPick], parts: &[(&str, &'p Body)], ask: &dyn Fn
                 walk.insert(0, (next.side, next.points, pick));
             }
         }
-        let mut foot = read(part, m, walk, parts)?;
+        let mut foot = read(part, m, walk, parts).filter(|foot| !foot.hollow())?;
         stopped |= foot.open && stop_ends(&mut foot, &ask(1.0))?;
         feet.push(foot);
     }
@@ -884,12 +1008,10 @@ fn read<'p>(standing: usize, m: P3, walk: Vec<(usize, Vec<P3>, FilletPick)>, par
             Run { face, ends: [a, b], normals: [n; 2], along: [vunit(vsub(b, a))?; 2], bend: None }
         } else {
             let FaceSurface::Cylinder { origin, axis, radius } = face_surface(post, face)? else { return None };
-            let bend = Bend::through(arr(origin), arr(axis.vec()), radius, m, [a, *points.get(points.len() / 2)?, b])?;
+            let mut bend = Bend::through(arr(origin), arr(axis.vec()), radius, m, [a, *points.get(points.len() / 2)?, b])?;
+            // (in the standing part's bore its wall looks at the axis)
+            bend.inside = dot(bend.first, normal(a)?) < 0.0;
             let (_, first) = bend.root(0.0);
-            // (outside the standing part, not in its bore)
-            if dot(first, normal(a)?) < 0.0 {
-                return None;
-            }
             let way = |t: f64| vunit(vsub(bend.root(bend.turn * (t + 1e-4)).0, bend.root(bend.turn * (t - 1e-4)).0));
             Run { face, ends: [a, b], normals: [first, bend.root(bend.turn).1], along: [way(0.0)?, way(1.0)?], bend: Some(bend) }
         });
@@ -1530,17 +1652,17 @@ fn round(c: &Corner, skin: &mut Vec<Skin>) -> Option<()> {
     Some(())
 }
 
-/// The bead of `plan` round a foot whose walls all stand upright, its toes blended: its section along each
+/// The bead of `plan` round a foot whose walls all stand upright, its toes blended or sharp: its section along each
 /// side and turned round each corner, every face as round as it is, the pieces' ends taken off and the rest
 /// sewn into one body (as [`super::relief`], where a union took longer). `None` for any other foot, and where
 /// the pieces do not close: the bead is then laid in strips, and the user told.
 fn rounded(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Body> {
-    if ask.run_out.is_none() || foot.open || plan.depth > 0.0 {
+    if foot.open || plan.depth > 0.0 {
         return None;
     }
     let (_, sizes) = legs(foot.runs.first()?.normals[0], foot.m, ask.size)?;
     let shape = Shape { bow: ask.bow, run_out: ask.run_out, tip: false };
-    let (count, reach) = (foot.runs.len(), sizes[1] + ask.run_out?);
+    let (count, reach) = (foot.runs.len(), sizes[1] + ask.run_out.unwrap_or(0.0));
     let mitred = |i: usize| plan.corners[i].as_ref().is_some_and(|c| !c.is_round());
     let mut pieces: Vec<Piece> = Vec::new();
     for (i, run) in foot.runs.iter().enumerate() {

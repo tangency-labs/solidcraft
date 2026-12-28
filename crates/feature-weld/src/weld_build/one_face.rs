@@ -9,8 +9,8 @@ use solidcraft_kernel::Body;
 use solidcraft_kernel::api::Vec3;
 
 use super::{
-    OFF_JOINT, Picked, TOUCH, arr, bar_beside, boxes_beyond, crossing, distance, dot, edge_as_faces, face_at, faces_meet, find_joints, joint_face,
-    kept, let_in, on_face, to_segment, vadd, vscale, vsub,
+    NEIGHBOUR_REACH, OFF_JOINT, PICK_SNAP, Picked, TOUCH, arr, bar_beside, box_beyond, boxes_beyond, crossing, distance, dot,
+    edge_as_faces, face_at, faces_meet, find_joints, joint_face, kept, let_in, lies_ahead, nearest_point, on_face, to_segment, vadd, vscale, vsub,
 };
 use crate::weld_joints::{DEFAULT_REACH_MM, JointKind};
 
@@ -34,8 +34,38 @@ pub(super) fn near_the_joint(line: Vec<Picked>, parts: &[(&str, &Body)]) -> Vec<
         |a, found| {
             a.near.insert(again, found);
         },
-        || let_in::by_rims(&line, parts).or_else(|| moved(&line, parts).map(Vec::from)).unwrap_or_else(|| line.clone()),
+        || {
+            let rims = if line.iter().all(|p| at_a_rim(p, parts)) { let_in::by_rims(&line, parts) } else { None };
+            rims.or_else(|| moved(&line, parts).map(Vec::from)).unwrap_or_else(|| line.clone())
+        },
     )
+}
+
+/// Whether [`let_in::by_rims`] can take the face `p`: a part across from the click stands out past an edge the face
+/// shares with a flat one, level with a place just out past it. Asked first, the holes over every part near it are
+/// read with several cuts each. (The ends of a hole a part stands in are flat, each looking the way out of it, to the
+/// kernel's own tilt: far inside the [`TOUCH`] given here over what is asked there.)
+fn at_a_rim(p: &Picked, parts: &[(&str, &Body)]) -> bool {
+    let body = parts[p.part].1;
+    let at = p.at.filter(|_| body.planar_face(p.index).is_some());
+    let Some((v, n)) = at.and_then(|at| on_face(body, p.index, at, PICK_SNAP)) else { return false };
+    let mut past: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    for (index, (faces, _)) in body.edge_faces_and_points().iter().enumerate() {
+        if !faces.contains(&(p.index as u32)) {
+            continue;
+        }
+        for end in faces.iter().map(|&f| f as usize).filter(|&f| f != p.index) {
+            let Some(out) = body.face_plane_normal(end).ok().flatten().map(|n| n.value) else { continue };
+            let Some(rim) = body.closest_to_point(&[], &[index], v).ok().flatten() else { continue };
+            past.push((vadd(rim.to, vscale(out, OFF_JOINT)), out));
+        }
+    }
+    let reach = DEFAULT_REACH_MM + TOUCH;
+    let stands = |other: &Body, (q, out): ([f64; 3], [f64; 3])| {
+        !box_beyond(other, q, reach) && nearest_point(other, q).is_some_and(|(off, w)| off <= reach && dot(vsub(w, q), out).abs() <= 2.0 * TOUCH)
+    };
+    let mut others = parts.iter().enumerate().filter(|&(o, _)| o != p.part).map(|(_, (_, other))| *other);
+    others.any(|other| past.iter().any(|&at| stands(other, at)) && lies_ahead(other, v, n))
 }
 
 fn moved(line: &[Picked], parts: &[(&str, &Body)]) -> Option<[Picked; 2]> {
@@ -129,9 +159,17 @@ fn nearest(
     }
     let body = parts[part].1;
     let edges = body.edge_faces_and_points();
-    let mut found: Vec<(bool, f64, [Picked; 2])> = Vec::new();
-    for o in (0..parts.len()).filter(|&o| o != part && !boxes_beyond(body, parts[o].1, DEFAULT_REACH_MM)) {
+    let mut found: Vec<(usize, bool, f64, [Picked; 2])> = Vec::new();
+    let mut others: Vec<usize> = (0..parts.len()).filter(|&o| o != part && !boxes_beyond(body, parts[o].1, DEFAULT_REACH_MM)).collect();
+    // (the parts by the click first: a joint that touches there is nearer than any with a part farther off)
+    others.sort_by_key(|&o| box_beyond(parts[o].1, at, NEIGHBOUR_REACH));
+    for o in others {
         let other = parts[o].1;
+        // (a joint with this part lies no farther than the reach from it)
+        let touching = found.iter().filter(|(_, gapped, ..)| !gapped).map(|&(_, _, far, _)| far).reduce(f64::min);
+        if touching.is_some_and(|far| box_beyond(other, at, far + DEFAULT_REACH_MM + TOUCH)) {
+            continue;
+        }
         for joint in find_joints([body, other], DEFAULT_REACH_MM).unwrap_or_default() {
             let [Some(mine), Some(theirs)] = [0, 1].map(|k| joint.faces.iter().find(|f| f.part == k).map(|f| f.face)) else { continue };
             let from = if joint.edge.0 == 0 { part } else { o };
@@ -147,7 +185,7 @@ fn nearest(
             let Some((p, _)) = on_face(body, mine, vadd(q, vscale(m, OFF_JOINT)), reach) else { continue };
             let Some((r, _)) = on_face(other, theirs, vadd(q, vscale(n, OFF_JOINT)), reach) else { continue };
             let pair = [(part, mine, p), (o, theirs, r)].map(|(part, index, at)| Picked { part, index, at: Some(at), edge: false });
-            found.push((gap > TOUCH, to_segment(at, joint.path), pair));
+            found.push((o, gap > TOUCH, to_segment(at, joint.path), pair));
         }
         // a curved foot edge (a round post's, a web's on a shell), which that search does not read
         for (index, (of, points)) in edges.iter().enumerate() {
@@ -166,10 +204,12 @@ fn nearest(
                 continue;
             }
             let pair = [(part, mine, p), (o, theirs, r)].map(|(part, index, at)| Picked { part, index, at: Some(at), edge: false });
-            found.push((gap > TOUCH, far(q), pair));
+            found.push((o, gap > TOUCH, far(q), pair));
         }
     }
-    found.into_iter().min_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1))).map(|(.., pair)| pair)
+    // (of two as near, the one with the part listed first)
+    found.sort_by_key(|(o, ..)| *o);
+    found.into_iter().min_by(|x, y| x.1.cmp(&y.1).then(x.2.total_cmp(&y.2))).map(|(.., pair)| pair)
 }
 
 /// The point of the run `path` nearest `at`, clear of the run's ends (where other faces meet it).

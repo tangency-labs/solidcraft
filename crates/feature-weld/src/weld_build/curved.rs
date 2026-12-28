@@ -5,15 +5,19 @@
 //! and named with the reason, never built in triangles.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError};
 
 use cad_geom::about_line::{lean, leaving, less_along, off_line, square_share, turned_to};
 use cad_geom::det::DetMath;
 use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::{self, End};
-use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, KernelError, face_surface, map_on_threads};
-use solidcraft_weld_curved::{Bead, Corner, Cover, Ends, Finish, HOLLOW_LEFT, Joint, Refusal, Sewn, Size, corner, fillet_sewn_ended, slack};
+use solidcraft_kernel::{Body, EdgeCurve, EdgeCurveKind, FaceSurface, KernelError, face_surface, map_on_threads};
+use solidcraft_weld_curved::{
+    Bead, Corner, Cover, Ends, Finish, HOLLOW_LEFT, Joint, Length, Refusal, Sewn, Size, corner, fillet_length_sewn, fillet_sewn_ended, shaped_end,
+    slack,
+};
 
 use super::clear::Under;
 use super::contact::{JointRun, ModelSnapshot, WeldTask, contact_edges, joint_runs, lost_picks, snapshot};
@@ -121,6 +125,16 @@ fn on_round(part: usize, edge: usize, parts: &[(&str, &Body)], leg: f64) -> bool
 /// faces only.
 pub(super) fn chosen(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     by_picks(s, parts) && !fillet_runs_closed(s, parts)
+}
+
+/// What the beads of a weld share about one part.
+#[derive(Default)]
+struct Beside {
+    /// What the part lies under ([`Under::of`]), read the first time a bead's box crosses the part's: no bead comes near
+    /// most parts of a model, and reading one compares each of its faces with all the others.
+    under: OnceLock<Option<Under>>,
+    /// Some bead is not known to be clear of it: the whole weld is asked about it (`out_of_parts`), so no other bead is.
+    left: AtomicBool,
 }
 
 /// One root of a joint, and its bead before the cuts or why it has none.
@@ -708,10 +722,141 @@ fn sew_roots(
     Ok(roots.into_iter().map(|(_, r)| r).collect())
 }
 
+/// What a length of the weld covers of one of a joint's roots ([`Lengths::bead`]): the root's place, whether
+/// its parameter rises the way the length runs, and the stretch, with the length's shaped ends on it.
+pub(super) struct Covered {
+    pub(super) root: usize,
+    pub(super) rises: bool,
+    pub(super) length: Length,
+}
+
+/// A joint as its whole bead is laid along it, for sewing lengths of the weld on their own.
+pub(super) struct Lengths<'a> {
+    parents: Vec<&'a Body>,
+    joint: Arc<JointRead>,
+    /// Each root's ends and size as the whole bead has them there.
+    ends: Vec<Ends>,
+    sizes: Vec<Size>,
+    under: Vec<Beside>,
+    /// Deep penetration: the bead lies in the parts on purpose.
+    fused: bool,
+}
+
+impl<'a> Lengths<'a> {
+    /// The joint of the weld `s`, which has no lengths itself; `None` where another builder lays it.
+    pub(super) fn of(s: &WeldSettings, parts: &[(&str, &'a Body)], task: &WeldTask, curved: bool) -> Option<Self> {
+        let behind = super::round_joint::from_behind(s, parts);
+        let s = behind.as_ref().unwrap_or(s);
+        if !(curved || chosen(s, parts)) {
+            return None;
+        }
+        let joint = joint(s, parts, Some(task))?;
+        let capped = super::curved_sheet_cap(s, parts);
+        let s = capped.as_ref().map_or(s, |(capped, _)| capped);
+        let (size, by_throat) = (size_of(s).ok()?, matches!(fillet_size(s).ok()?, FilletSize::Throat(_)));
+        let parents: Vec<&'a Body> = parts.iter().map(|p| p.1).collect();
+        let ends = ends_of(&parents, &joint.roots, super::end_shapes(s), begin_of(s, parts));
+        // (as `sew_roots` has them)
+        let own = |(r, ends): (&Root, &Ends)| {
+            let legs = if by_throat { legs_along(&parents, r, ends, size.legs[0]) } else { None };
+            legs.filter(|(_, fits)| *fits).map_or(size, |(legs, _)| Size { legs, ..size })
+        };
+        let sizes = joint.roots.iter().zip(&ends).map(own).collect();
+        let under = parents.iter().map(|_| Beside::default()).collect();
+        Some(Lengths { ends, sizes, under, fused: s.size.contains_key("s"), parents, joint })
+    }
+
+    /// Each root's curve, in the roots' order.
+    pub(super) fn curves(&self) -> Vec<Option<EdgeCurve>> {
+        self.joint.roots.iter().map(|r| self.parents.get(r.rest)?.edge_curve(r.edge)).collect()
+    }
+
+    /// The joint of the root `r`, `others` its other parts.
+    fn joint_at<'j>(&'j self, r: &Root, others: &'j [&'j Cover]) -> Option<Joint<'j>> {
+        let (wall, seat) = (*self.parents.get(r.rest)?, *self.parents.get(r.below)?);
+        Some(Joint { wall, wall_face: r.wall, edge: r.edge, seat, seat_face: r.support_face, others })
+    }
+
+    /// How long an end shaped as `end` is with its tip at the parameter `t` of the root `root`, and the share
+    /// of its legs the bead keeps at that tip ([`shaped_end`]).
+    pub(super) fn end(&self, root: usize, t: f64, end: End) -> Option<(f64, f64)> {
+        shaped_end(&self.joint_at(self.joint.roots.get(root)?, &[])?, t, self.sizes.get(root)?.legs, end)
+    }
+
+    /// One length of the weld, along the stretches `run` of its roots, in order, cut off at the other parts as
+    /// the whole bead is; `None` where any of it cannot be made so.
+    pub(super) fn bead(&self, parts: &[(&str, &Body)], run: &[Covered], task: &WeldTask) -> Option<Vec<Body>> {
+        let last = run.len().checked_sub(1)?;
+        // (each length asks anew: what one before it is in doubt about says nothing of this one, W654)
+        self.under.iter().for_each(|beside| beside.left.store(false, Ordering::Relaxed));
+        // whether the length goes on from the start (0) or the end (1) of the root under its `k`-th stretch
+        let goes_on = |k: usize, which: usize, rises: bool| if (which == 1) == rises { k < last } else { k > 0 };
+        let stretches: Vec<(usize, &Covered)> = run.iter().enumerate().collect();
+        let sewn = map_on_threads(&stretches, usize::MAX, |&(k, on)| {
+            let r = self.joint.roots.get(on.root)?;
+            let mut ends = self.ends.get(on.root)?.clone();
+            // (a corner of the standing part the length does not go round is no corner of it)
+            for (which, corner) in ends.corners.iter_mut().enumerate() {
+                if !goes_on(k, which, on.rises) {
+                    *corner = None;
+                }
+            }
+            let others = others(r, &self.joint.covers);
+            let size = *self.sizes.get(on.root)?;
+            let floor = floor_of(&self.parents, r, size.legs[1]);
+            ends.own_edges = floor.is_some();
+            let mut joint = self.joint_at(r, &others)?;
+            if let Some((floor, top)) = &floor {
+                (joint.seat, joint.seat_face) = (floor, *top);
+            }
+            let sewn = fillet_length_sewn(&joint, size, &ends, &on.length).ok()?;
+            let stats = sewn.bead.stats;
+            (stats.length - stats.covered - stats.bare <= 2.0 * TOUCH).then_some(sewn)
+        });
+        let sewn: Vec<Sewn> = sewn.into_iter().map(Option::flatten).collect::<Option<_>>()?;
+        let mut corners: Vec<(Root, Sewn)> = Vec::new();
+        for (on, beads) in run.windows(2).zip(sewn.windows(2)) {
+            let ([on, next], [bead, after]) = (on, beads) else { continue };
+            let which = usize::from(on.rises);
+            let Some(way) = self.ends.get(on.root).and_then(|ends| ends.corners[which]) else { continue };
+            let (r, beyond) = (self.joint.roots.get(on.root)?, self.joint.roots.get(next.root)?);
+            if (r.below, r.support_face) != (beyond.below, beyond.support_face) {
+                return None;
+            }
+            let at = self.parents.get(r.rest)?.edge_curve(r.edge)?.point(on.length.on[which])?;
+            let size = *self.sizes.get(on.root)?;
+            corners.push((*r, corner(self.parents.get(r.below)?, r.support_face, [bead, after], at, &way, size).ok()?));
+        }
+        let beads = run.iter().zip(&sewn).filter_map(|(on, bead)| Some((self.joint.roots.get(on.root)?, bead)));
+        let queue: Vec<(&Root, &Sewn)> = beads.chain(corners.iter().map(|(r, piece)| (r, piece))).collect();
+        let least = self.sizes.iter().flat_map(|size| size.legs).fold(f64::INFINITY, f64::min);
+        let ask = queue.len() > 1 && !self.fused;
+        let cut = map_on_threads(&queue, CUT_AT_ONCE, |(r, bead)| cut_off(r, bead, &self.joint.covers, &self.under, slack(least), ask));
+        if stopped(Some(task)) {
+            return None;
+        }
+        let (mut bodies, mut clear_of) = (Vec::new(), vec![true; parts.len()]);
+        for cut in cut {
+            let (bead, clear) = cut?;
+            if bead.notices.iter().any(|n| n.starts_with("not cut at part")) {
+                return None;
+            }
+            clear_of.iter_mut().zip(clear).for_each(|(all, one)| *all &= one);
+            bodies.extend(bead.bodies);
+        }
+        let bodies = joined(bodies);
+        super::keep_clear(&bodies, parts, &clear_of);
+        let bodies = if self.fused { bodies } else { super::out_of_parts(bodies, parts) };
+        (!bodies.is_empty()).then_some(bodies)
+    }
+}
+
 /// `sewn`, a bead along `root`, cut off at the other parts, and which of the parts (`covers`) nothing of it
-/// lies in: apart from it by their boxes, cut out of it, or proved clear of it but for a dip of `dip`; every
-/// other part is left to `out_of_parts`.
-fn cut_off(root: &Root, sewn: &Sewn, covers: &[Cover], under: &[Option<Under>], dip: f64) -> (Bead, Vec<bool>) {
+/// lies in: apart from it by their boxes, cut out of it, proved clear of it but for a dip of `dip`, or, where
+/// `ask`ed, sharing nothing with it as the kernel says; every other part is left to `out_of_parts`. That one asks
+/// about the whole weld, all its beads joined, on one thread: slow on a joint of many beads (62 on Test_Frame's upper
+/// joint), of which one in doubt was enough. What a weld shares with a part is what its beads do (W654).
+fn cut_off(root: &Root, sewn: &Sewn, covers: &[Cover], beside: &[Beside], dip: f64, ask: bool) -> (Bead, Vec<bool>) {
     let bead = sewn.trimmed(&others(root, covers));
     let mut place = 0;
     let clear = covers
@@ -720,9 +865,19 @@ fn cut_off(root: &Root, sewn: &Sewn, covers: &[Cover], under: &[Option<Under>], 
         .map(|(k, cover)| {
             let (at, other) = (place, cuts(root, k, cover.body.is_mesh()));
             place += usize::from(other);
-            bead.bodies.iter().all(|b| !super::boxes_cross(b, &cover.body))
-                || (other && bead.cut.contains(&at))
-                || sewn.cells().zip(under.get(k).and_then(Option::as_ref)).is_some_and(|(cells, under)| under.clear_of(cells, dip))
+            if bead.bodies.iter().all(|b| !super::boxes_cross(b, &cover.body)) || (other && bead.cut.contains(&at)) {
+                return true;
+            }
+            let Some(beside) = beside.get(k).filter(|beside| !beside.left.load(Ordering::Relaxed)) else { return false };
+            let proved = sewn.cells().is_some_and(|cells| {
+                let under = beside.under.get_or_init(|| Under::of(&cover.body)).as_ref();
+                under.is_some_and(|under| under.clear_of(cells, dip))
+            });
+            let clear = proved || (ask && bead.bodies.iter().all(|b| super::run_into::shares_nothing(b, &cover.body)));
+            if !clear {
+                beside.left.store(true, Ordering::Relaxed);
+            }
+            clear
         })
         .collect();
     (bead, clear)
@@ -736,7 +891,9 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     let pieces = joint.corners.made.iter().map(|(root, piece)| ("a corner", root, piece));
     let mut queue: Vec<(usize, &str, &Root, &Sewn)> = beads.chain(pieces).enumerate().map(|(i, (name, root, sewn))| (i, name, root, sewn)).collect();
     queue.sort_by(|a, b| b.3.bead.stats.length.total_cmp(&a.3.bead.stats.length));
-    let under: Vec<Option<Under>> = parts.iter().map(|p| Under::of(p.1)).collect();
+    let under: Vec<Beside> = parts.iter().map(|_| Beside::default()).collect();
+    // (one bead is the whole weld, asked about as such; a fused one lies in its parts on purpose)
+    let ask = queue.len() > 1 && !s.size.contains_key("s");
     let slack = slack(joint.size.legs[0].min(joint.size.legs[1]));
     let cut = map_on_threads(&queue, CUT_AT_ONCE, |(_, _, root, sewn)| {
         if stopped(task) {
@@ -744,7 +901,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
         }
         // (The kernel's check of each bead is not made here: on Test_Frame's upper joint it was 4
         // to 11 s of work beside 14 to 19 s of cuts, only to name beads that are shown anyway.)
-        Some(cut_off(root, sewn, &joint.joint.covers, &under, slack))
+        Some(cut_off(root, sewn, &joint.joint.covers, &under, slack, ask))
     });
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
         let all = started.elapsed().as_secs_f64();
@@ -833,7 +990,9 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     // (round one standing part: on a frame a root also ends where another part covers it)
     let one = joint.joint.roots.windows(2).all(|w| w[0].rest == w[1].rest);
     if joint.joint.around && one && free > 0 {
-        notices.push(format!("{STAYS_OPEN}, it stops at {free} place(s) where the foot has no corner for a fillet to run on in."));
+        notices.push(format!(
+            "All around: the bead does not close, it stops at {free} place(s) where the foot has no corner for a fillet to run on in."
+        ));
     }
     if !uncut.is_empty() {
         notices.push(format!("Not cut off everywhere at the other parts: {}.", uncut.join(", ")));
@@ -844,6 +1003,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     }
     let mut notices: Vec<WeldNotice> = notices.into_iter().map(WeldNotice::Curved).collect();
     notices.extend(standards_told(s, parts, &joint));
+    notices.extend(thinner_told(s, &joint));
     notices.extend(tubes_told(&parents, &joint.roots));
     if bare > 1.0 {
         notices.push(WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint: 1, stretches: bodies.len(), length: covered }));
@@ -857,6 +1017,17 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
         notices.push(WeldNotice::PenetrationNotAtCorners);
     }
     Ok(BuiltWeld { bodies, notices })
+}
+
+/// The least throat of the beads of `joint` that keep the legs of a right angle where the parts open wider (Q5), where
+/// `s` asks for a throat and it is less.
+fn thinner_told(s: &WeldSettings, joint: &SewnJoint) -> Option<WeldNotice> {
+    let Ok(FilletSize::Throat(asked)) = fillet_size(s) else { return None };
+    let beads = joint.roots.iter().filter_map(|r| Some(r.sewn.as_ref().ok()?.bead.stats));
+    let wide = beads.filter(|stats| stats.open[1] > 90.0 + 1e-6);
+    let (throat, at) = wide.filter_map(|stats| stats.throat).min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let told = crate::weld_fillet::FilletNotice::ThroatThinner { joint: 1, throat, asked, at: super::arr(at) };
+    (asked - throat > super::GAP_SLACK).then_some(WeldNotice::Fillet(told))
 }
 
 /// The angle, throat and face height notices the other fillet builders give, for the beads of `joint`
@@ -936,7 +1107,7 @@ pub(super) fn hollow_notice(open: &[&str]) -> Option<String> {
 /// Whether `bodies`, a union, still have `piece` in them: the middle of its longest edge. (The kernel's
 /// union of the four beads round a branch flush with its run's side came back as one body with one of
 /// them gone, and 27 mm of the joint was bare: B16-1.)
-fn keeps(bodies: &[Body], piece: &Body) -> bool {
+pub(super) fn keeps(bodies: &[Body], piece: &Body) -> bool {
     let edges = (0..piece.edge_count()).filter_map(|i| {
         let curve = piece.edge_curve(i)?;
         let [a, b] = curve.interval();
@@ -950,10 +1121,12 @@ fn keeps(bodies: &[Body], piece: &Body) -> bool {
 }
 
 /// The beads as whole shapes: the ones that touch (one root's bead going on into the next round a
-/// tube, the beads meeting where three parts meet) united into one body, each group at once
+/// tube, the beads meeting where three parts meet) made one body: sewn by the whole ends they share
+/// ([`super::shared_ends`]), else united, each group at once
 /// (item 18: pieces never joined, 3-4 solids at a corner; AlexanderMech, 16 Dec: one clean shape). A
 /// group the kernel cannot unite stays in its pieces, as built.
 pub(super) fn joined(bodies: Vec<Body>) -> Vec<Body> {
+    let _span = solidcraft_profile::span("weld", "beads joined");
     let boxes: Vec<_> = bodies.iter().map(|b| b.exact_bounds().ok()).collect();
     let meet = |i: usize, j: usize| match (&boxes[i], &boxes[j]) {
         (Some(a), Some(b)) => {
@@ -990,6 +1163,9 @@ pub(super) fn joined(bodies: Vec<Body>) -> Vec<Body> {
     let united = map_on_threads(&groups, CUT_AT_ONCE, |pieces| {
         if pieces.len() < 2 {
             return None;
+        }
+        if let Some(whole) = super::shared_ends::joined(pieces) {
+            return Some(whole);
         }
         // boxes that meet without the beads touching come back as lumps of their own
         let lumps = solidcraft_kernel::union_all(&pieces.iter().collect::<Vec<_>>())

@@ -50,8 +50,8 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::{PlaneGeom, Vec2Geom};
 use solidcraft_kernel::profiles;
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, PLANAR_FIT_TOL, PathEnd, PathSeg, SweepOptions, affine, extrude_planar_regions, planar_regions_boolean,
-    plane_section_regions, revolve, sweep_smooth, sweep_with, transform_matrix,
+    Body, BoolOp, KernelError, PLANAR_FIT_TOL, PathEnd, PathSeg, SweepOptions, affine, extrude_planar_regions, map_on_threads,
+    planar_regions_boolean, plane_section_regions, revolve, sweep_smooth, sweep_with, transform_matrix,
 };
 
 use crate::weld_float::FloatRun;
@@ -601,35 +601,67 @@ impl Section {
             }
             room
         };
-        let height = dy / layout.len() as f64;
-        // each bead's layer, section and its ellipse's box (x from, x to, y from, y to)
-        let mut beads: Vec<(usize, Vec<Region2>, [f64; 4])> = Vec::new();
-        for (j, &m) in layout.iter().enumerate() {
-            let (near, far) = (j as f64 * height, (j + 1) as f64 * height);
-            let (ya, yb) = if self.down { (y1 - far, y1 - near) } else { (y0 + near, y0 + far) };
+        let [from, to] = self.levels()?;
+        let height = (to - from) / layout.len() as f64;
+        let lost = || PassRefusal::Invalid("a pass the kernel did not make");
+        // The layers, then the beads, then what the later ones leave of each: none of a lot asks for another of it, so
+        // each lot is worked out side by side (36 passes took some 150 booleans of sections one after another, 2 s), and
+        // the refusal given is the first in the order they are laid.
+        let levels: Vec<[f64; 2]> = (0..layout.len())
+            .map(|j| {
+                let (near, far) = (j as f64 * height, (j + 1) as f64 * height);
+                let [ya, yb] = if self.down { [to - far, to - near] } else { [from + near, from + far] };
+                // (a toe's run-out goes with the layer at its end)
+                [if ya <= from + TOL { y0 } else { ya }, if yb >= to - TOL { y1 } else { yb }]
+            })
+            .collect();
+        let widths = map_on_threads(&levels, 16, |&[ya, yb]| -> Result<[f64; 2]> {
             let slab = rectangle([x0 - 1.0, ya], [x1 + 1.0, yb]);
             let layer = planar_regions_boolean(&self.regions, &[slab], BoolOp::Intersect, TOL)?;
             if layer.is_empty() {
                 return bad("a layer the weld does not reach");
             }
-            let [lx0, lx1] = extent(&layer, Vec2::new(1.0, 0.0))?;
+            extent(&layer, Vec2::new(1.0, 0.0))
+        });
+        // each bead's layer and its ellipse: centre and semi-axes
+        let mut ellipses: Vec<(usize, [f64; 2], [f64; 2])> = Vec::new();
+        let mut refused = None;
+        for (j, ((&m, &[ya, yb]), reach)) in layout.iter().zip(&levels).zip(widths).enumerate() {
+            let [lx0, lx1] = match reach.unwrap_or_else(|| Err(lost())) {
+                Ok(reach) => reach,
+                Err(why) => {
+                    refused = Some(why);
+                    break;
+                }
+            };
             let width = (lx1 - lx0) / f64::from(m);
             for i in 0..m {
                 let (hx, hy) = (SQRT_2 * width / 2.0, SQRT_2 * height / 2.0);
                 let (cx, cy) = (lx0 + (f64::from(i) + 0.5) * width, (ya + yb) / 2.0);
-                let bead = planar_regions_boolean(&room, &[ellipse([cx, cy], [hx, hy])], BoolOp::Intersect, TOL)?;
-                if bead.is_empty() {
-                    return Err(PassRefusal::Covered { number: beads.len() + 1 });
-                }
-                beads.push((j, bead, [cx - hx, cx + hx, cy - hy, cy + hy]));
+                ellipses.push((j, [cx, cy], [hx, hy]));
             }
+        }
+        let laid = map_on_threads(&ellipses, 16, |&(_, c, r)| planar_regions_boolean(&room, &[ellipse(c, r)], BoolOp::Intersect, TOL));
+        // each bead's layer, section and its ellipse's box (x from, x to, y from, y to)
+        let mut beads: Vec<(usize, Vec<Region2>, [f64; 4])> = Vec::with_capacity(ellipses.len());
+        for (&(j, [cx, cy], [hx, hy]), bead) in ellipses.iter().zip(laid) {
+            let bead = bead.ok_or_else(lost)??;
+            if bead.is_empty() {
+                return Err(PassRefusal::Covered { number: beads.len() + 1 });
+            }
+            beads.push((j, bead, [cx - hx, cx + hx, cy - hy, cy + hy]));
+        }
+        // (a layer refused after the beads of the layers before it)
+        if let Some(why) = refused {
+            return Err(why);
         }
         // Each bead less the beads laid after it, so no material is counted twice (the passes add
         // up to the weld). Only beads whose ellipses can meet are cut: in its own layer its
         // neighbour, in the next layer the ones over it.
         let apart = |a: &[f64; 4], b: &[f64; 4]| a[1] <= b[0] || b[1] <= a[0] || a[3] <= b[2] || b[3] <= a[2];
-        let mut sections = Vec::with_capacity(beads.len());
-        for (k, (layer, bead, reach)) in beads.iter().enumerate() {
+        let places: Vec<usize> = (0..beads.len()).collect();
+        let cut = map_on_threads(&places, 16, |&k| -> Result<(usize, Vec<Region2>)> {
+            let (layer, bead, reach) = beads.get(k).ok_or_else(lost)?;
             let mut section = bead.clone();
             for (later_layer, later, later_reach) in beads.iter().skip(k + 1) {
                 if *later_layer > layer + 1 {

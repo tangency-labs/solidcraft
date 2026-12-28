@@ -529,7 +529,9 @@ fn standing(line: &[Picked], [a, b]: [usize; 2], face: usize, n: P3, parts: &[(&
     let facing = |g: usize| flat(under, g).filter(|&m| dot(n, m) < FACING);
     let on_picked = line.iter().filter(|p| p.part == b && !p.edge).find_map(|p| Some((p.at?, facing(p.index)?)));
     let (floor, m) = on_picked.or_else(|| {
-        let mut near: Vec<(f64, P3)> = distances(under, &samples).into_iter().zip(samples.iter().map(|&p| arr(p))).collect();
+        // (a place past the reach of the part's box is past its reach)
+        let close: Vec<Vec3> = samples.iter().copied().filter(|&p| !box_beyond(under, arr(p), DEFAULT_REACH_MM)).collect();
+        let mut near: Vec<(f64, P3)> = distances(under, &close).into_iter().zip(close.iter().map(|&p| arr(p))).collect();
         near.retain(|(d, _)| *d <= DEFAULT_REACH_MM);
         near.sort_by(|x, y| x.0.total_cmp(&y.0));
         near.into_iter().find_map(|(_, p)| Some((nearest_point(under, p)?.1, facing(nearest_face_of(under, p)?.1)?)))

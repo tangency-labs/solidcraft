@@ -1693,6 +1693,70 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// W135: a plate's hole filled with no part under it is drawn without the plug's sign, with words in
+/// the tail; a sheet put under the hole brings the sign back, the symbol saved being the plug's.
+#[test]
+fn a_hole_welded_shut_has_no_plug_sign_on_the_model_until_a_part_lies_under_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let plate = |name: &str, z: f64| json!({"length": 40, "width": 40, "height": 8, "corner": [-20, -20, z], "operation": "new", "body_name": name});
+    h.app.run("solid.box", plate("Plate", 0.0)).unwrap();
+    h.app.run("solid.hole", json!({"position": [0, 0, 8], "direction": [0, 0, -1], "diameter": 12, "targets": ["Plate"]})).unwrap();
+    let state = h.app.session.model.state();
+    let top = state.body("Plate").unwrap().body.face_hits_by_ray([14.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap();
+    let top = top.into_iter().find(|hit| (hit.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let picks = json!({"hole": [{"face": top.point, "body": "Plate", "index": top.face}]});
+    h.app.run("weld.create", json!({"weld_type": "plug", "picks": picks})).unwrap();
+    let caption = |h: &Harness| crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+    let shut = caption(&h);
+    assert!(shut.ends_with("hole welded shut") && !shut.contains('⊓'), "{shut}");
+    h.app.run("solid.box", plate("Under", -8.0)).unwrap();
+    let plug = caption(&h);
+    assert!(plug.contains('⊓') && !plug.contains("hole welded shut"), "{plug}");
+}
+
+/// W628: a plug's hole is read from the parts once and kept. A parameter nothing uses, and its bead made a body
+/// (which fills the hole, and is no part of it), read nothing again and the sign keeps its d12; the hole drilled to
+/// 14 is read again and says d14, a part added far off reads it again to the same, and each undo says what was.
+#[test]
+fn a_plug_s_hole_is_read_again_only_when_a_part_changes_w628() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let plate = |name: &str, x: f64, z: f64| {
+        json!({"length": 40, "width": 40, "height": 8, "corner": [x, -20, z], "operation": "new", "body_name": name})
+    };
+    h.app.run("parameters.add", json!({"name": "d", "expression": "12", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", plate("Plate", -20.0, 0.0)).unwrap();
+    h.app.run("solid.hole", json!({"position": [0, 0, 8], "direction": [0, 0, -1], "diameter": "d", "targets": ["Plate"]})).unwrap();
+    h.app.run("solid.box", plate("Under", -20.0, -8.0)).unwrap();
+    let state = h.app.session.model.state();
+    let top = state.body("Plate").unwrap().body.face_hits_by_ray([14.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap();
+    let top = top.into_iter().find(|hit| (hit.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let picks = json!({"hole": [{"face": top.point, "body": "Plate", "index": top.face}]});
+    h.app.run("weld.create", json!({"weld_type": "plug", "picks": picks})).unwrap();
+    let says = |h: &Harness, size: &str| {
+        let caption = crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+        assert!(caption.contains(size) && caption.contains('⊓'), "{caption}, not {size}");
+        crate::model_weld_symbols::hole_reads()
+    };
+    let reads = says(&h, "d12");
+
+    h.app.run("parameters.add", json!({"name": "k", "expression": "4", "unit": ""})).unwrap();
+    assert_eq!(says(&h, "d12"), reads, "no part changed");
+    h.app.run("weld.to_bodies", json!({})).unwrap();
+    assert_eq!(h.app.session.model.state().bodies.len(), 3, "the bead is a body");
+    assert_eq!(says(&h, "d12"), reads, "a bead made a body is no part");
+
+    h.app.run("parameters.change", json!({"name": "d", "expression": "14"})).unwrap();
+    assert_eq!(says(&h, "d14"), reads + 1, "the plate changed");
+    h.app.run("solid.box", plate("Far", 500.0, 0.0)).unwrap();
+    assert_eq!(says(&h, "d14"), reads + 2, "every part counts");
+    h.app.run("edit.undo", json!({})).unwrap();
+    says(&h, "d14");
+    h.app.run("edit.undo", json!({})).unwrap();
+    says(&h, "d12");
+}
+
 /// A spot weld on a box's top, seen from the front, and its symbol drawn: the harness and the id.
 fn front_spot_weld() -> (Harness, u64) {
     let mut h = Harness::new();

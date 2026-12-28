@@ -21,7 +21,13 @@ type Read = (usize, f64, [Vec3; 2], Vec<[f64; 3]>);
 /// for each joint between parts, in order) and its `pieces`.
 // shortcut: an edge of one part (`Placed::Run`) that runs on under a third part stays whole; upgrade
 // when the kernel takes a line between two faces of one part
-pub(super) fn cut_back(parts: &[&Body], placed: &mut Vec<PlacedJoint>, reads: &mut Vec<Read>, pieces: &mut Vec<(usize, Vec<JointRead>)>, reach: f64) {
+pub(super) fn cut_back(
+    parts: &[&Body],
+    placed: &mut Vec<PlacedJoint>,
+    reads: &mut Vec<Read>,
+    pieces: &mut Vec<(usize, Vec<JointRead>)>,
+    reach: f64,
+) {
     if placed.len() < 2 {
         return;
     }
@@ -121,5 +127,6 @@ fn behind(parts: &[&Body], on: [(usize, usize); 2], p: [f64; 3]) -> bool {
     };
     let (Some(n), Some(m)) = (normal(on[0]), normal(on[1])) else { return false };
     let off = Vec3::from(affine::parallelogram_point(p, n, m, 2.0 * TOUCH, 2.0 * TOUCH));
-    parts.iter().any(|part| matches!(part.classify_point(off), Ok(PointClass::Inside)))
+    let holds = |part: &Body| crate::weld_build::box_holds(part, off.into(), 1e-3);
+    parts.iter().any(|part| holds(part) && matches!(part.classify_point(off), Ok(PointClass::Inside)))
 }

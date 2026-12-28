@@ -42,12 +42,12 @@
 //! round the same corner, with their [`FoundJoint::arc`]); tubes and pipes are not yet, and a mesh
 //! part has no joints.
 
-use crate::weld_build::on_mitre;
 use cad_geom::run;
 use cad_values::Vec3;
 use solidcraft_kernel::{Body, Contact, ContactKind, Result, RunArc, open_stretches_among};
 
 use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_build::{boxes_beyond, on_mitre, pair_once};
 use crate::weld_groove::MARK_HEIGHT;
 use crate::weld_tab_slot::{lid_between_walls, tab_in_slot};
 
@@ -420,7 +420,8 @@ fn welded_round_slot(out: &JointWelds, group: &str, picks: &[WeldPick], parts: [
     // same (W419)
     let on_lid = |k: usize| {
         let shares = |p: &Vec<WeldPick>| {
-            p.len() == picks.len() && p.iter().zip(picks).enumerate().all(|(i, (a, b))| a.body == b.body && (i != k || a.index == b.index))
+            p.len() == picks.len()
+                && p.iter().zip(picks).enumerate().all(|(i, (a, b))| a.body == b.body && (i != k || a.index == b.index))
         };
         out.welds.iter().filter_map(|(_, w)| w.picks.get(group)).any(shares)
             && lid_between_walls(parts[1 - k], parts[k], faces[k].face).ok().flatten().is_some()
@@ -607,6 +608,23 @@ pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
 /// # Errors
 /// As [`find_joints`].
 pub(crate) fn find_sunk_joints(parts: [&Body; 2], reach: f64, depth: f64) -> Result<Vec<FoundJoint>> {
+    // (a depth within the reach asks for nothing more)
+    let asked = (reach.to_bits(), reach.max(depth).to_bits(), u8::from(depth.is_finite()));
+    pair_once(parts, asked, || read_sunk_joints(parts, reach, depth))
+}
+
+/// How much further apart (mm) than a contact search reaches two parts' boxes stand before the kernel is not asked:
+/// far over every tolerance it tells a point on a face or an edge by.
+const BOX_SPARE: f64 = 1.0;
+
+/// Whether no contact within `reach` can lie between `parts`: each is a place on both, no further apart than that,
+/// and their exact boxes stand further apart still. The kernel reads every edge and flat face of both to say so.
+fn out_of_reach([a, b]: [&Body; 2], reach: f64) -> bool {
+    boxes_beyond(a, b, reach + BOX_SPARE)
+}
+
+/// [`find_sunk_joints`] read from the parts.
+fn read_sunk_joints(parts: [&Body; 2], reach: f64, depth: f64) -> Result<Vec<FoundJoint>> {
     let _span = solidcraft_profile::span("weld", "find_joints");
     let mut found = Vec::new();
     if !(reach.is_finite() && reach >= 0.0 && depth.is_finite()) || parts.iter().any(|p| p.is_mesh()) {
@@ -617,6 +635,9 @@ pub(crate) fn find_sunk_joints(parts: [&Body; 2], reach: f64, depth: f64) -> Res
     // The coarser of the two parts' own tolerances.
     let tol = tolerance(&parts);
     let far = reach.max(depth);
+    if out_of_reach(parts, far) {
+        return Ok(found);
+    }
     let mut contacts = parts[0].contacts_with(parts[1], far, tol)?;
     // the corners an opening at the middle of their run hid, after the other corners
     let corners = contacts.iter().take_while(|c| c.kind == ContactKind::InsideCorner).count();
@@ -625,7 +646,7 @@ pub(crate) fn find_sunk_joints(parts: [&Body; 2], reach: f64, depth: f64) -> Res
     if far > reach {
         contacts.retain(|c| c.gap.iter().all(|g| *g <= reach && (*g >= -reach || c.kind == ContactKind::InsideCorner)));
     }
-    for c in contacts {
+    for c in feet_as_made(parts, contacts, tol) {
         let joint = found_joint(c);
         if joint.kind != JointKind::InsideCorner {
             found.push(joint);
@@ -641,6 +662,52 @@ pub(crate) fn find_sunk_joints(parts: [&Body; 2], reach: f64, depth: f64) -> Res
         }
     }
     Ok(without_far_edges(found, tol))
+}
+
+/// `contacts` less the inside corners along an edge that only climbs from a foot's end, each of those feet as long as
+/// its part comes out of the face beside it ([`run::riser`], W673, W886): the riser of a low notch in a web that leans
+/// a little, a corner cut off, the end of a bar lying nearly flat. An end whose foot is not among the contacts (the
+/// long underside of such a bar) stays, as the only joint there.
+fn feet_as_made(parts: [&Body; 2], contacts: Vec<Contact>, tol: f64) -> Vec<Contact> {
+    let mut out: Vec<Option<Contact>> = contacts.iter().copied().map(Some).collect();
+    for (i, c) in contacts.iter().enumerate() {
+        if c.kind != ContactKind::InsideCorner || !run::climbs(c.run, c.gap) {
+            continue;
+        }
+        let [(on, base), (rising, side)] = c.faces;
+        let (Some(on), Some(part)) = (parts.get(on), parts.get(rising)) else {
+            continue;
+        };
+        let Some(spans) = on.planar_face(base).map(|p| -> [[f64; 3]; 2] { [p.x.into(), p.y.into()] }) else {
+            continue;
+        };
+        let edges = part.edge_faces_and_points().into_iter().filter(|(faces, _)| faces.contains(&(side as u32)));
+        let outline: Vec<Vec<[f64; 3]>> = edges.map(|(_, points)| points.into_iter().map(Into::into).collect()).collect();
+        let Some(riser) = run::riser(c.run, c.gap, spans, &outline, tol) else {
+            continue;
+        };
+        let own: Vec<usize> = (0..contacts.len()).filter(|&k| contacts.get(k).is_some_and(|k| k.kind == c.kind && k.faces == c.faces)).collect();
+        let feet: Vec<_> = own.iter().filter_map(|&k| contacts.get(k)).map(|k| (k.run, k.gap)).collect();
+        let foot = run::foot_at(&feet, riser.low, tol).and_then(|k| own.get(k)).copied();
+        if (foot.is_some() || riser.step)
+            && let Some(slot) = out.get_mut(i)
+        {
+            *slot = None;
+        }
+        if riser.step {
+            continue;
+        }
+        let Some(Some(foot)) = foot.and_then(|k| out.get_mut(k)) else {
+            continue;
+        };
+        // (never past the edge of the face it lies over)
+        if let Some((run, gap, at)) = run::foot_out_of_face((foot.run, foot.gap), (c.run, c.gap), spans, &outline, tol)
+            && matches!(on.point_lies_on_face(base, Vec3::from(at), 10.0 * tol), Ok(Some(_)))
+        {
+            (foot.run, foot.gap) = (run, gap);
+        }
+    }
+    out.into_iter().flatten().collect()
 }
 
 /// `found` less the flush joints read between the far edges of two sheets: thinner together than
@@ -725,11 +792,17 @@ fn found_joint(c: Contact) -> FoundJoint {
 /// The inside corners between `parts` whose edge lies no farther than `reach` mm off the face at either
 /// end, whatever stands beside them ([`find_joints`] looks for open space as far off as its reach).
 pub(crate) fn corners_within(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
-    if parts.iter().any(|p| p.is_mesh()) {
+    if parts.iter().any(|p| p.is_mesh()) || out_of_reach(parts, reach) {
         return Ok(Vec::new());
     }
-    let found = parts[0].contacts_with(parts[1], reach, tolerance(&parts))?;
-    Ok(found.into_iter().map(found_joint).filter(|j| j.kind == JointKind::InsideCorner).collect())
+    pair_once(parts, (reach.to_bits(), 0, 2), || {
+        let tol = tolerance(&parts);
+        let mut found = parts[0].contacts_with(parts[1], reach, tol)?;
+        // (and the ones an opening at the middle of their run hid, as [`find_joints`] has them)
+        let hidden = cut_open::corners_cut_open(parts, &found, reach, tol);
+        found.extend(hidden);
+        Ok(found.into_iter().map(found_joint).filter(|j| j.kind == JointKind::InsideCorner).collect())
+    })
 }
 
 /// The joints between every two of `parts`, as placed, no farther apart than `reach` mm

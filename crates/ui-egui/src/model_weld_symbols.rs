@@ -88,6 +88,13 @@ thread_local! {
     /// The welds as last worked out, keyed by the design and the model they were worked out on
     /// (held weakly so that no other takes their place in memory).
     static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// What the plug welds' holes make of their symbols, as last read.
+    static HOLES: RefCell<Holes> = const { RefCell::new((Vec::new(), BTreeMap::new())) };
+    /// How many times a plug weld's hole was read from the parts, for tests.
+    #[cfg(test)]
+    static HOLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The corners of each weld whose sign needs them as last read, by weld id.
+    static CORNERS: RefCell<BTreeMap<u64, Corners>> = const { RefCell::new(BTreeMap::new()) };
     /// Each weld's tie as last found, by weld id, with what it was found from.
     static TIES: RefCell<BTreeMap<u64, Tied>> = const { RefCell::new(BTreeMap::new()) };
     /// How many times the kernel was asked for a tie, for tests.
@@ -131,6 +138,34 @@ fn kept_tie(record: &WeldRecord, parts: &[(&str, &Body)]) -> Option<Option<Tie>>
     TIES.with(|c| c.borrow().get(&record.id).filter(|t| same(t)).map(|t| t.tie))
 }
 
+/// The parts weld `record`'s tie is found from, of `all` the model's: the ones its picks name, so a
+/// change to any other leaves it; where they name fewer than two, every part: a groove picked on one
+/// plate finds the plate beside it among them (its broken arrow line).
+fn tie_parts<'a>(record: &WeldRecord, all: &[(&'a str, &'a Body)]) -> Vec<(&'a str, &'a Body)> {
+    let named: BTreeSet<&str> = record.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).collect();
+    all.iter().filter(|(n, _)| named.len() < 2 || named.contains(n)).copied().collect()
+}
+
+/// Find the ties of `doc`'s welds that are not kept, several at a time: a design just opened has all
+/// of them to find, on the window thread. (One alone, and one the kernel fails on, is [`tie_of`]'s.)
+fn find_ties(doc: &Document, all: &[(&str, &Body)]) {
+    let drawn = |r: &&WeldRecord| !r.symbol_deleted && (r.symbol.is_some() || r.settings.symbol().is_ok());
+    let missing: Vec<_> =
+        doc.welds.iter().filter(drawn).map(|r| (r, tie_parts(r, all))).filter(|(r, parts)| kept_tie(r, parts).is_none()).collect();
+    if missing.len() < 2 {
+        return;
+    }
+    let workers = solidcraft_engine::doc::weld_follow::weld_workers();
+    let found = solidcraft_engine::kernel::map_on_threads(&missing, workers, |(r, parts)| weld_tie(&r.settings, parts));
+    for ((record, parts), tie) in missing.iter().zip(found) {
+        if let Some(Ok(tie)) = tie {
+            #[cfg(test)]
+            TIE_CALLS.with(|c| c.set(c.get() + 1));
+            keep_tie(record, parts, tie);
+        }
+    }
+}
+
 /// Keep `tie`, found for `record` between `parts`.
 fn keep_tie(record: &WeldRecord, parts: &[(&str, &Body)], tie: Option<Tie>) {
     let parts = parts.iter().map(|(n, b)| ((*n).to_owned(), (*b).clone())).collect();
@@ -149,6 +184,56 @@ fn tie_of(record: &WeldRecord, parts: &[(&str, &Body)]) -> Option<Tie> {
     let Ok(tie) = weld_tie(&record.settings, parts) else { return None };
     keep_tie(record, parts, tie);
     tie
+}
+
+/// Whether a plug weld only fills its hole shut: then its symbol has no plug's sign ([`weld::Weld::as_hole_shut`]).
+type HoleSign = bool;
+
+/// The parts every plug weld's hole was read from (held as [`Tied`]'s are), and by weld id the settings it was
+/// read for and what was read.
+type Holes = (Vec<(String, Body)>, BTreeMap<u64, (WeldSettings, HoleSign)>);
+
+/// How many times its throat a fillet's legs are on the arrow side and on the other, after the settings and
+/// the parts it was read from (held as [`Tied`]'s are).
+type Corners = (WeldSettings, Vec<(String, Body)>, [Option<f64>; 2]);
+
+/// What the hole of each plug weld with a symbol makes of that, by weld id. Every part of the model `all` counts,
+/// as one moved in under the hole makes it a plug again (W135), but not beads made bodies, which fill the hole.
+/// Read again only when a part or the weld's settings changed (W628): the kernel is asked for every hole of the
+/// plate, which all its plugs share.
+fn read_holes(app: &SolveApp, all: &[(&str, &Body)]) -> BTreeMap<u64, HoleSign> {
+    use solidcraft_engine::doc::weld_build::{asked_once, plug_parts};
+    let (mut held, mut kept) = HOLES.take();
+    let plugs: Vec<&WeldRecord> = app.session.doc.welds.iter().filter(|r| r.settings.weld_type == "plug" && !r.symbol_deleted).collect();
+    if plugs.is_empty() {
+        return BTreeMap::new();
+    }
+    let beads: BTreeSet<&str> = all.iter().map(|(n, _)| *n).filter(|n| app.session.weld_copied_in(n).is_some()).collect();
+    let parts: Vec<(&str, &Body)> = all.iter().copied().filter(|(n, _)| !beads.contains(n)).collect();
+    let same = held.len() == parts.len() && held.iter().zip(&parts).all(|((name, body), (n, b))| name == n && body.solid_id() == b.solid_id());
+    if !same {
+        held = parts.iter().map(|(n, b)| ((*n).to_owned(), (*b).clone())).collect();
+        kept.clear();
+    }
+    let (mut signs, mut live) = (BTreeMap::new(), BTreeMap::new());
+    asked_once(&parts, || {
+        for record in plugs {
+            let s = &record.settings;
+            let own = plug_parts(s, all, |n| beads.contains(n));
+            // (one picked on a bead made a body reads a part that is not among those held: never kept)
+            let keeps = own.len() == parts.len();
+            let shut = match kept.remove(&record.id) {
+                Some((settings, shut)) if keeps && settings == *s => shut,
+                _ => asked_once(&own, || solidcraft_engine::doc::weld_build::hole_shut(s, &own)),
+            };
+            if keeps {
+                live.insert(record.id, (s.clone(), shut));
+            }
+            signs.insert(record.id, shut);
+        }
+    });
+    HOLES.set((held, live));
+    signs
 }
 
 /// The convention a weld's settings name, as the weld panel draws it: ISO 2553:2019 4.7.1 A's
@@ -170,6 +255,10 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
+    // The parts as they are placed now, every one as the bead build takes them.
+    let parts: Vec<(&str, &Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    find_ties(doc, &parts);
+    let holes = read_holes(app, &parts);
     let shown: Vec<Shown> = doc
         .welds
         .iter()
@@ -177,8 +266,6 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
         .filter(|record| !record.symbol_deleted)
         .filter_map(|record| {
             let symbol = record.symbol.clone().or_else(|| record.settings.symbol().ok())?;
-            // The parts as they are placed now, every one as the bead build takes them.
-            let parts: Vec<(&str, &solidcraft_engine::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
             // a seam on a skin over a web is a stake weld: its own symbol, sized at the faying
             // surface as the parts stand now
             let symbol = if solidcraft_engine::doc::weld_build::seam_is_stake(&record.settings, &parts) {
@@ -190,11 +277,6 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             let symbol = if holes.get(&record.id) == Some(&true) { symbol.as_hole_shut() } else { symbol };
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
-            // The tie is found from the parts its picks name, so a change to any other leaves it;
-            // where they name fewer than two, from every part: a groove picked on one plate finds
-            // the plate beside it among them (its broken arrow line).
-            let named: BTreeSet<&str> = record.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).collect();
-            let read: Vec<(&str, &Body)> = if named.len() < 2 { parts } else { parts.into_iter().filter(|(n, _)| named.contains(n)).collect() };
             // a floating weld (T79) is drawn on its sketch path
             let place = tie_of(record, &tie_parts(record, &parts)).or_else(|| float_tie(&record.settings, &state)).map(stand);
             let spots: Vec<Stand> = spot_ties(&record.settings).into_iter().map(stand).collect();
@@ -217,6 +299,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     // Only the welds still there with a symbol keep their tie.
     let live: BTreeSet<u64> = shown.iter().map(|w| w.id).collect();
     TIES.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
+    CORNERS.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     let shown = Arc::new(shown);
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, shown.clone())));
     shown
@@ -236,6 +319,12 @@ pub(crate) fn tie_calls() -> usize {
     TIE_CALLS.with(std::cell::Cell::get)
 }
 
+/// How many times a plug weld's hole was read from the parts so far on this thread.
+#[cfg(test)]
+pub(crate) fn hole_reads() -> usize {
+    HOLE_READS.with(std::cell::Cell::get)
+}
+
 /// The ids of the welds whose tie is kept.
 #[cfg(test)]
 pub(crate) fn kept_ties() -> Vec<u64> {
@@ -245,6 +334,7 @@ pub(crate) fn kept_ties() -> Vec<u64> {
 /// Forgets every tie and lets go of the parts it was found from: the next pass finds them all again.
 pub(crate) fn forget_ties() {
     TIES.with(|c| c.borrow_mut().clear());
+    HOLES.set(Holes::default());
 }
 
 /// Whether the view draws weld symbols: the root's Annotations folder and its Weld Symbols kind are
@@ -539,3 +629,4 @@ fn format_number(value: f64) -> weld::Result<(String, f64)> {
         format_number(value, 6, &NumberFormat { trailing_zeros: false, ..Default::default() }).map_err(|_| weld::Invalid("invalid dimension"))?;
     Ok((shown.text, shown.value))
 }
+

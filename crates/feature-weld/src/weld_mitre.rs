@@ -135,6 +135,12 @@ pub fn touching_mitre(a: &Body, fa: usize, b: &Body, fb: usize) -> bool {
     mitre_gap(a, fa, b, fb).is_some()
 }
 
+/// Whether `a` and `b` stand too far apart for any face of one to be mitred with one of the other ([`mitre_gap`]): told
+/// by their boxes, which are kept with them, before any face is read.
+pub(crate) fn too_far(a: &Body, b: &Body) -> bool {
+    crate::weld_build::boxes_beyond(a, b, GAP_CAP + 2.0 * TOUCH)
+}
+
 /// How far apart the cut faces of a mitre stand (0 touching): both flat and parallel, facing
 /// each other, at most [`GAP_CAP`] apart, and skins of `a` along the cut leaning off it both ways,
 /// one coming to a sharp edge (the outside seam) and one to a blunt one (the inside seam): a
@@ -145,6 +151,9 @@ pub fn touching_mitre(a: &Body, fa: usize, b: &Body, fb: usize) -> bool {
 /// `None` for anything else. The butt's standard gap limit is the caller's (`within_gap`).
 #[must_use]
 pub fn mitre_gap(a: &Body, fa: usize, b: &Body, fb: usize) -> Option<f64> {
+    if too_far(a, b) {
+        return None;
+    }
     let (na, nb, pa, pb) = (normal(a, fa)?, normal(b, fb)?, a.planar_face(fa)?, b.planar_face(fb)?);
     let gap = dot(sub(arr(pb.origin), arr(pa.origin)), na);
     // (the planes first: every face of every part is asked)
@@ -221,6 +230,26 @@ pub(crate) fn stands_on_face(a: &Body, fa: usize, b: &Body, fb: usize) -> bool {
 /// How large the backing run behind parts that touch is beside the weld it lies behind, across and high (AlexanderMech, 24 Dec).
 /// A flat one is as high as every mark.
 pub(crate) const BACK_SHARE: f64 = 0.75;
+
+/// The face of the backing run behind the weld of face `face` on the mitre `picks`, laid on its seam `inside`: the same
+/// shape at [`BACK_SHARE`] of its size.
+///
+/// # Errors
+/// [`MitreRefusal`], where that seam does not run as one.
+pub fn back_face(face: MitreFace, picks: [(&Body, usize); 2], inside: bool) -> Result<MitreFace> {
+    Ok(match face {
+        MitreFace::Convex { h, w } => MitreFace::Convex { h: BACK_SHARE * h, w: BACK_SHARE * w },
+        MitreFace::Blended { h, w, o } => MitreFace::Blended { h: BACK_SHARE * h, w: BACK_SHARE * w, o: BACK_SHARE * o },
+        MitreFace::Mark { w: Some(w) } => MitreFace::Mark { w: Some(BACK_SHARE * w) },
+        MitreFace::Mark { w: None } => {
+            let (seams, skins) = seam_paths(picks, inside, &[])?;
+            let path = seams.first().ok_or(MitreRefusal::SeamNotOneRun)?;
+            let [(a, _), second] = picks;
+            let front = mark_width(thinner((a, &skins), second, path).unwrap_or(MITRE_TOES / 2.0));
+            MitreFace::Mark { w: Some(BACK_SHARE * front) }
+        }
+    })
+}
 
 /// Whether behind the seams of cut face `fa` of `a` lies the inside of its section: the bore of a hollow one, or
 /// a solid one whose seam runs all the way round.
@@ -925,8 +954,9 @@ fn seam_paths([(a, fa), (b, fb)]: [(&Body, usize); 2], inside: bool, picked: &[[
         let held: Vec<usize> = picked.iter().filter_map(|&q| nearest(q)).collect();
         // and the round between two edges picked: one bead along all three
         let ends = |e: &CutEdge| [e.pts[0], e.pts[e.pts.len() - 1]];
-        let meets =
-            |e: &CutEdge, p: [f64; 3]| edges.iter().any(|o| o.edge != e.edge && held.contains(&o.edge) && ends(o).iter().any(|&q| near(p, q)));
+        let meets = |e: &CutEdge, p: [f64; 3]| {
+            edges.iter().any(|o| o.edge != e.edge && held.contains(&o.edge) && ends(o).iter().any(|&q| near(p, q)))
+        };
         let between = |e: &CutEdge| {
             let [p, q] = ends(e);
             let chord = sub(q, p);

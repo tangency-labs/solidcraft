@@ -17,6 +17,7 @@ use super::edge_break::{Notch, broken, length};
 use super::{TOUCH, arr, cross, dot, on_face, vadd, vscale, vsub, vunit};
 
 /// The circle, or the piece of one, a round part's side and its foot would meet in.
+#[derive(Clone)]
 pub(super) struct Ring {
     centre: [f64; 3],
     axis: [f64; 3],

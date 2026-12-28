@@ -1286,8 +1286,27 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     hold || state.jobs.build.is_some() || waiting || state.jobs.ghosts.is_some()
 }
 
+/// Measures the box of every body in the background: the first weld after a design is opened looks for the parts beside
+/// it among all of them, which took it a second in one of a thousand bodies. Each box is kept with its body, and a
+/// click meanwhile waits for no more than the ones it asks for.
+fn measure_ahead(app: &SolveApp) {
+    let Ok(world) = app.session.world_state() else { return };
+    // (none where there are no threads: the web build measures as it needs them)
+    let workers = std::thread::available_parallelism().map_or(0, |n| (n.get() / 2).clamp(1, 8));
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..workers {
+        let (world, next) = (world.clone(), next.clone());
+        let _ = off_thread(move || {
+            while let Some(part) = world.bodies.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let _ = part.body.exact_bounds();
+            }
+        });
+    }
+}
+
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::SelInput>)> {
     (id == "weld.create").then(|| {
+        measure_ahead(app);
         let mut state = WeldDialog::default();
         state.panel.number = next_number(app);
         // an inch design's panel shows inches, its starting sizes round numbers of them (item 18)

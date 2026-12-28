@@ -115,6 +115,10 @@ mod run_into;
 mod seam_face;
 mod one_face;
 mod one_foot;
+mod sawn;
+mod shared;
+mod shared_ends;
+mod hollow;
 mod open_corner;
 mod seam;
 mod square_seam;
@@ -1662,17 +1666,18 @@ fn shared_volume(a: &Body, b: &Body) -> f64 {
 /// holding more than [`INSIDE_SHARE`] of the bead there is cut ([`run_into`]), and a run cut through
 /// is a bead each side; a bead wholly inside one is dropped.
 fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> Vec<Body> {
+    let _span = solidcraft_profile::span("weld", "beads kept out of the parts");
     let mut pieces = beads;
     for (_, part) in parts {
         let mut next = Vec::with_capacity(pieces.len());
         for piece in pieces {
-            if known_clear(&piece, part) {
-                next.push(piece);
-                continue;
-            }
             // (a bead clear of the part's box shares nothing with it: its volume, an exact
             // integration, is not measured; item 20)
             if !boxes_cross(&piece, part) {
+                next.push(piece);
+                continue;
+            }
+            if known_clear(&piece, part) {
                 next.push(piece);
                 continue;
             }
@@ -1681,7 +1686,9 @@ fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> Vec<Body> {
                 next.push(piece);
                 continue;
             }
-            next.extend(run_into::without(piece, part, parts));
+            let left = run_into::without(piece.clone(), part, parts);
+            keep_of_bead(&piece, &left);
+            next.extend(left);
         }
         pieces = next;
     }
@@ -4171,7 +4178,7 @@ fn beads_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) -> bool
     let Some(far) = not_twice(built, far) else { return false };
     let mut kept = Vec::new();
     for body in far.bodies {
-        let mut left = Some(body);
+        let mut left = Some(body.clone());
         for near in built.bodies.iter().filter(|_| cut) {
             let Some(whole) = left.take() else { break };
             // (beads whose boxes only touch, or stand apart, share nothing to cut)
@@ -4184,6 +4191,7 @@ fn beads_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) -> bool
                 Err(_) => Some(whole),
             };
         }
+        keep_of_bead(&body, left.as_slice());
         kept.extend(left);
     }
     built.bodies.extend(kept);
@@ -4236,12 +4244,27 @@ struct Asked {
     faces: std::collections::HashMap<[u64; 3], Option<(usize, usize, [f64; 3])>>,
     /// A fillet's faces, put at the joint they mean ([`one_face::near_the_joint`]).
     near: std::collections::HashMap<Vec<(usize, usize, Option<[u64; 3]>)>, Vec<Picked>>,
+    /// How a bend lies along another part ([`bends`]).
+    lying: std::collections::HashMap<bends::LyingAsked, Option<bends::Lying>>,
     /// Which of a joint's two faces (part, face) stands on the other ([`one_foot`]).
     standing: std::collections::HashMap<[(usize, usize); 2], [usize; 2]>,
     /// Beads built, each with a part nothing of it lies in ([`keep_clear`]).
     clear: Vec<(Body, Body)>,
     /// The passes laid, each with the number of the bead it is of ([`bead_of`]).
     passes: Vec<(usize, Body)>,
+    /// A part's rounded and chamfered foot edges ([`edge_break`]).
+    notches: std::collections::HashMap<usize, std::rc::Rc<Vec<edge_break::Notch>>>,
+    /// The joints read between two bodies ([`pair_once`]).
+    pairs: Vec<PairRead>,
+    /// A pick's point put on its face or edge ([`picked_as_saved`]): the part, the index, whether an edge, the point.
+    snapped: std::collections::HashMap<(usize, usize, bool, [u64; 3]), [f64; 3]>,
+}
+
+/// The joints read between two bodies, held here so that no other body can be taken for one of them.
+struct PairRead {
+    pair: [Body; 2],
+    asked: (u64, u64, u8),
+    found: Vec<FoundJoint>,
 }
 
 thread_local! {
@@ -4316,6 +4339,27 @@ pub fn welded_to(part: &str, (edge, index): (bool, usize), at: [f64; 3], parts: 
 pub fn asked_once<R>(parts: &[(&str, &Body)], ask: impl FnOnce() -> R) -> R {
     let _asking = Asking::start(parts);
     ask()
+}
+
+/// The joints `read` finds between the bodies `pair`, for the question `asked` (its distances, and which search),
+/// kept while the outermost [`Asked`] is open, whatever parts that is for: the builders, what they tell and the feet
+/// of a joint ask for the same two parts' several times a build. A read that fails is not kept.
+pub(crate) fn pair_once(
+    pair: [&Body; 2],
+    asked: (u64, u64, u8),
+    read: impl FnOnce() -> solidcraft_kernel::Result<Vec<FoundJoint>>,
+) -> solidcraft_kernel::Result<Vec<FoundJoint>> {
+    let same = |one: &&PairRead| one.asked == asked && one.pair.iter().zip(pair).all(|(held, body)| held.same(body));
+    if let Some(found) = ASKED.with(|open| open.borrow().first().and_then(|a| a.pairs.iter().find(same).map(|one| one.found.clone()))) {
+        return Ok(found);
+    }
+    let found = read()?;
+    ASKED.with(|open| {
+        if let Some(a) = open.borrow_mut().first_mut() {
+            a.pairs.push(PairRead { pair: pair.map(Body::clone), asked, found: found.clone() });
+        }
+    });
+    Ok(found)
 }
 
 /// Keeps that nothing of `bodies` lies in those of `parts` that `clear` marks: their builder cut each
@@ -4422,9 +4466,21 @@ fn picked_as_saved(s: &WeldSettings, kind: &str, parts: &[(&str, &Body)]) -> Res
             // the wrong one (item 24: all around a tube laid one side only)
             let on_edge =
                 |q: [f64; 3]| parts[part].1.closest_to_point(&[], &[index], q).ok().flatten().filter(|c| c.distance <= PICK_SNAP).map(|c| c.to);
+            // (some thirty steps of one build read the picks, each a question to the kernel a pick: kept for the build)
+            let snapped = |edge: bool, q: [f64; 3], put: &dyn Fn([f64; 3]) -> Option<[f64; 3]>| {
+                let key = (part, index, edge, q.map(f64::to_bits));
+                kept(
+                    parts,
+                    |a| a.snapped.get(&key).copied(),
+                    |a, found| {
+                        a.snapped.insert(key, found);
+                    },
+                    || put(q).unwrap_or(q),
+                )
+            };
             let at = match (p.edge, p.face) {
-                (Some(q), _) => Some(on_edge(q).unwrap_or(q)),
-                (None, Some(q)) => Some(on_face(q).unwrap_or(q)),
+                (Some(q), _) => Some(snapped(true, q, &on_edge)),
+                (None, Some(q)) => Some(snapped(false, q, &on_face)),
                 (None, None) => None,
             };
             Ok(Picked { part, index, at, edge: p.edge.is_some() })
@@ -4549,7 +4605,9 @@ fn passes_at(
                 tell(notice);
             }
             tell(WeldNotice::PassLayout { layout });
-            Ok(Some(passes.into_iter().map(|p| p.body).collect()))
+            let passes: Vec<Body> = passes.into_iter().map(|p| p.body).collect();
+            keep_passes(&passes);
+            Ok(Some(passes))
         }
         // a layout the user saved is refused in its own words; passes laid by themselves, or ones
         // the kernel does not make, never stop the weld: it is drawn whole, with the notice
@@ -4892,6 +4950,7 @@ fn over_roots(mut passes: Vec<Body>, roots: Vec<Body>) -> Vec<Body> {
         if let Some(one) = one
             && let Some(first) = passes.first_mut()
         {
+            keep_of_bead(first, std::slice::from_ref(&one));
             *first = one;
         } else {
             passes.push(root);
@@ -8133,6 +8192,7 @@ fn fillet_side_built(
             {
                 return Ok((BuiltWeld { bodies, notices: Vec::new() }, None));
             }
+            let inside = loops.concat();
             // (rounder ones swept at once, as round the outside)
             if skipped == 0
                 && second_face.is_none()
@@ -14448,10 +14508,16 @@ fn box_beyond(body: &Body, p: [f64; 3], reach: f64) -> bool {
 
 /// Whether the boxes of `a` and `b` lie farther than `reach` apart along some axis, so the bodies
 /// themselves do too.
-fn boxes_beyond(a: &Body, b: &Body, reach: f64) -> bool {
+pub(crate) fn boxes_beyond(a: &Body, b: &Body, reach: f64) -> bool {
     let (Ok(a), Ok(b)) = (a.exact_bounds(), b.exact_bounds()) else { return false };
     let [a_lo, a_hi, b_lo, b_hi]: [[f64; 3]; 4] = [a.min, a.max, b.min, b.max].map(Into::into);
     (0..3).any(|k| a_lo[k] - b_hi[k] > reach || b_lo[k] - a_hi[k] > reach)
+}
+
+/// Whether `at` lies in the box of `body` or within `reach` of it: elsewhere it is on no face of the body and not in it.
+/// (The box is kept with the body; one it does not give may hold any place.)
+pub(crate) fn box_holds(body: &Body, at: [f64; 3], reach: f64) -> bool {
+    body.exact_bounds().map_or(true, |b| b.inflated(reach).contains(at.into()))
 }
 
 /// The mean distance of `points` from `body`; infinite for none.
@@ -17363,7 +17429,7 @@ fn mitre_of(
             parts
                 .iter()
                 .enumerate()
-                .filter(|&(i, _)| i != p.part && (among.is_empty() || among.contains(&i)))
+                .filter(|&(i, &(_, b))| i != p.part && (among.is_empty() || among.contains(&i)) && !crate::weld_mitre::too_far(a, b))
                 .flat_map(|(i, (_, b))| (0..b.face_count()).filter(move |&g| touching_mitre(a, f, b, g)).map(move |g| (i, g)))
                 // (parts laid on each other are mitred in one plane: the face this cut was cut to meet)
                 .min_by(|x, y| {
@@ -18037,7 +18103,7 @@ fn on_outside_seam(parts: &[(&str, &Body)], p: &Picked) -> bool {
     let Some([f, g]) = body.topology().edge_face_pair(p.index).filter(|_| p.edge) else { return false };
     let meets = |cut: usize| {
         let mut others = parts.iter().enumerate().filter(|(i, _)| *i != p.part).map(|(_, (_, other))| *other);
-        others.any(|other| (0..other.face_count()).any(|k| touching_mitre(body, cut, other, k)))
+        others.any(|other| !crate::weld_mitre::too_far(body, other) && (0..other.face_count()).any(|k| touching_mitre(body, cut, other, k)))
     };
     [(f as usize, g as usize), (g as usize, f as usize)]
         .into_iter()

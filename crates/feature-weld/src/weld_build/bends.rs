@@ -7,16 +7,20 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    Picked, TOUCH, box_beyond, corner_as_faces, cross, distance_within, dot, face_as_faces, face_at, faces_meet, on_face, one_face, to_segment, vadd,
-    vscale, vsub, vunit,
+    Picked, TOUCH, box_beyond, corner_as_faces, cross, distance_within, dot, face_as_faces, face_at, faces_meet, kept, on_face, one_face, to_segment,
+    vadd, vscale, vsub, vunit,
 };
 
 /// Two faces with normals closer than this (a cosine) lie flat against each other, with no corner
 /// between them: the limit `joint_face_read` goes by.
 const FLAT: f64 = 0.9;
 
+/// What [`lying`] is asked: the part and its bend, the click, and the faces the bend may lie on.
+pub(super) type LyingAsked = (usize, usize, [u64; 3], Vec<(usize, usize)>);
+
 /// A bend whose outside lies along a face of another part.
-struct Lying {
+#[derive(Clone)]
+pub(super) struct Lying {
     bend: usize,
     /// The bend's edge that lies there, and how far the click was from it.
     foot: usize,
@@ -51,8 +55,23 @@ fn axis_of(body: &Body, face: usize) -> Option<[f64; 3]> {
 /// How the outside of face `bend` of part `part` lies along another part, nearest the click `near`: by one of its
 /// straight edges on a face that runs on under the bend (one of `on`, any where that is empty). Read at places
 /// along the edge, not at its ends: a tray may be longer than the plate it lies on. `None` for an inner bend or a
-/// round face that does not lie so.
+/// round face that does not lie so. (Several steps of one build ask it of the same click, each up to twelve places along the
+/// bend against every part near: kept for the build.)
 fn lying(part: usize, bend: usize, near: [f64; 3], parts: &[(&str, &Body)], on: &[(usize, usize)]) -> Option<Lying> {
+    let key: LyingAsked = (part, bend, near.map(f64::to_bits), on.to_vec());
+    let again = key.clone();
+    kept(
+        parts,
+        |a| a.lying.get(&key).cloned(),
+        |a, found| {
+            a.lying.insert(again, found);
+        },
+        || lying_read(part, bend, near, parts, on),
+    )
+}
+
+/// [`lying`] read from the parts.
+fn lying_read(part: usize, bend: usize, near: [f64; 3], parts: &[(&str, &Body)], on: &[(usize, usize)]) -> Option<Lying> {
     let body = parts[part].1;
     let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(body, bend) else { return None };
     let (o, ax) = ([origin.x, origin.y, origin.z], [axis.vec().x, axis.vec().y, axis.vec().z]);
@@ -173,9 +192,8 @@ fn below_wall(p: &Picked, line: &[Picked], parts: &[(&str, &Body)]) -> Vec<Lying
     // from the click, before the bend: W473)
     let beside = match one_face::near_the_joint(vec![*p], parts)[..] {
         [_, other] => Some(other),
-        _ => {
-            face_as_faces(p, at, parts).and_then(|[_, q]| face_at(parts, q).map(|(part, index, _)| Picked { part, index, at: Some(q), edge: false }))
-        }
+        _ => face_as_faces(p, at, parts)
+            .and_then(|[_, q]| face_at(parts, q).map(|(part, index, _)| Picked { part, index, at: Some(q), edge: false })),
     };
     if beside.is_some_and(|o| meets(&o)) {
         return Vec::new();

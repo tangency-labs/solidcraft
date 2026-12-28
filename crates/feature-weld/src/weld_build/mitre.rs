@@ -3,7 +3,7 @@
 
 use super::{
     BuiltWeld, Picked, Result, WeldNotice, edge_end_of, edge_seam, end_shapes, groove_name, half_name, mitre_bead, mitre_face, mitre_of,
-    mitre_picked, named, not_twice, picked, touching_mitre, within_gap,
+    mitre_picked, named, picked, touching_mitre, within_gap,
 };
 use crate::weld::WeldSettings;
 use crate::weld_edge::EdgeEnd;
@@ -20,7 +20,12 @@ pub fn on_mitre(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]
         .iter()
         .filter_map(|&(name, index, edge, at)| Some(Picked { part: parts.iter().position(|(n, _)| *n == name)?, index, at: Some(at), edge }))
         .collect();
-    if butt { butt_seam(&read, parts).is_some() || super::leaning::Joint::of(&read, parts).is_some() } else { edge_picked(&read, parts).is_some() }
+    let two = if butt {
+        butt_seam(&read, parts).is_some() || super::leaning::Joint::of(&read, parts).is_some()
+    } else {
+        edge_picked(&read, parts).is_some()
+    };
+    two || super::folded::on_mitre(&read, parts)
 }
 
 /// The mitre an edge weld's picks lie on, and the seam they mean: a flange's edge along the cut, which
@@ -85,7 +90,8 @@ fn knee_from_end(picks: &[Picked], parts: &[(&str, &Body)], among: &[usize]) -> 
         if !p.edge {
             ends.extend(super::faces_beside(b, &named));
         }
-        let others = parts.iter().enumerate().filter(|&(i, _)| i != p.part && (among.is_empty() || among.contains(&i)));
+        let near = |i: usize, a: &Body| i != p.part && (among.is_empty() || among.contains(&i)) && !crate::weld_mitre::too_far(a, b);
+        let others = parts.iter().enumerate().filter(|&(i, &(_, a))| near(i, a));
         others.flat_map(|(i, (_, a))| (0..a.face_count()).map(move |f| (i, *a, f))).find_map(|(i, a, f)| {
             ends.iter().find_map(|&g| {
                 let skins = knee(a, f, b, g)?;
@@ -124,11 +130,14 @@ fn one_part(parts: &[(&str, &Body)], cuts: Cuts) -> bool {
 
 /// The butt weld `s` where its picks lie on a mitre's seam ([`butt_seam`]); `None` for any other.
 pub(super) fn butt_on_seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
-    let (cuts, inside) = butt_seam(&picked(s, "groove", parts).ok()?, parts)?;
+    let groove = picked(s, "groove", parts).ok()?;
+    let (cuts, inside) = butt_seam(&groove, parts)?;
+    // (which side of a box section a stretch of the weld lies on)
+    let on: Vec<[f64; 3]> = groove.iter().filter(|_| s.stretch.is_some()).filter_map(|p| p.at).collect();
     Some(
         within_gap(s, cuts.map(|(part, _)| parts[part].1), groove_name(s))
-            .and_then(|()| sides(s, parts, cuts, inside, &[]))
-            .map(|built| with_root(s, parts, cuts, built)),
+            .and_then(|()| sides(s, parts, cuts, inside, &on))
+            .map(|built| with_root(s, parts, cuts, inside != (s.side == "other"), built)),
     )
 }
 
@@ -143,7 +152,7 @@ pub(super) fn sides(s: &WeldSettings, parts: &[(&str, &Body)], cuts: Cuts, insid
     let [(a, f), _] = cuts;
     if !seam_is_ring(parts[a].1, f) {
         let inside = ended(s, parts, cuts, true, on)?;
-        if let Some(inside) = not_twice(&mut outside, inside) {
+        if let Some(inside) = super::not_twice(&mut outside, inside) {
             outside.bodies.extend(inside.bodies);
             for notice in inside.notices {
                 if !outside.notices.contains(&notice) {
@@ -174,14 +183,29 @@ fn ended(s: &WeldSettings, parts: &[(&str, &Body)], cuts: Cuts, inside: bool, on
 
 /// `built`, the butt weld `s` on the seam `inside` of the mitre between `cuts`, with the backing run asked for on the
 /// back of it, the other seam (W613); or what becomes of the root there, never laid elsewhere (W117).
-pub(super) fn with_root(s: &WeldSettings, parts: &[(&str, &Body)], cuts: Cuts, mut built: BuiltWeld) -> BuiltWeld {
+pub(super) fn with_root(s: &WeldSettings, parts: &[(&str, &Body)], cuts: Cuts, inside: bool, mut built: BuiltWeld) -> BuiltWeld {
     let why = match s.root.as_str() {
         "melt_through" | "backing_run" if cuts.iter().any(|&(part, face)| crate::weld_mitre::back_inside(parts[part].1, face)) => {
             super::NO_MITRE_BACK
         }
         // (as between plates, the other side's weld takes the place of a root)
         "melt_through" | "backing_run" if s.both_sides => super::BOTH_WELDS_THE_BACK,
-        "melt_through" | "backing_run" => super::MITRE_ROOT_NOT_DRAWN,
+        "melt_through" => super::MITRE_ROOT_NOT_DRAWN,
+        "backing_run" => {
+            let picks = cuts.map(|(part, face)| (parts[part].1, face));
+            let face = mitre_face(s).and_then(|front| Ok(crate::weld_mitre::back_face(front, picks, !inside)?));
+            match face.and_then(|face| Ok(super::mitre_told(s, crate::weld_mitre::mitre_weld(picks, face, !inside, &[])?))) {
+                Ok(mut run) => {
+                    // (the weld's path is the one of its first bead)
+                    run.notices.retain(|n| !matches!(n, WeldNotice::PathRun { .. }) && !built.notices.contains(n));
+                    // (across a gap each bead fills it: its metal counts once)
+                    let [(a, f), (b, g)] = picks;
+                    super::beads_added(&mut built, Ok(run), mitre_gap(a, f, b, g).is_some_and(|gap| gap > 1e-3));
+                }
+                Err(why) => built.notices.push(WeldNotice::Curved(format!("The backing run is not drawn: {}", super::in_plain_words(&why)))),
+            }
+            return built;
+        }
         _ => return built,
     };
     built.notices.push(WeldNotice::Curved(why.to_owned()));

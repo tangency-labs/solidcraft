@@ -30,9 +30,9 @@
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
-use crate::bezier::{HPoint, SpaceBezier, bezier_point};
+use crate::bezier::{bezier_point, HPoint, SpaceBezier};
 use crate::det::DetMath;
-use crate::profile::{Seg2Geom as _, binom};
+use crate::profile::{binom, Seg2Geom as _};
 use crate::vector::{add, cross, dot, length, scaled, sub, unit};
 
 type P2 = [f64; 2];
@@ -175,7 +175,10 @@ impl RunOut {
 
     /// The run-out itself: a circle's arc where its two tangents are as long as each other.
     fn curve(&self) -> Seg2 {
-        let (came, goes) = (sub2(self.corner, self.end), sub2(self.leaves, self.corner));
+        let (came, goes) = (
+            sub2(self.corner, self.end),
+            sub2(self.leaves, self.corner),
+        );
         let (one, other) = (length2(came), length2(goes));
         if (one - other).abs() > 1e-9 * one {
             let at = |p: P2| Vec2::new(p[0], p[1]);
@@ -371,36 +374,42 @@ pub fn section(up: P2, legs: P2, shape: &Shape, hit: f64, depth: f64) -> Option<
 }
 
 /// The section between the floor and an upright wall, `legs` up the wall and out on the floor and both
-/// toes run out as `shape` asks, as it is: the lines and arcs [`section`] has nodes on. Its plane as a
-/// [`Piece`]'s, the wall `off` out in it. `None` for toes that do not run out, or do not fit.
+/// toes sharp or run out as `shape` asks, as it is: the lines and arcs [`section`] has nodes on. Its
+/// plane as a [`Piece`]'s, the wall `off` out in it. `None` for toes that do not fit.
 #[must_use]
 pub fn outline(legs: P2, shape: &Shape, off: f64) -> Option<Region2> {
-    let ([high, wide], by) = (legs, shape.run_out?);
+    let [high, wide] = legs;
     let skin = Skin::new([off + wide, 0.0], [off, high], shape.bow)?;
-    let [floor, wall] = skin.run_outs([0.0, 1.0], by)?;
+    let toes = match shape.run_out {
+        Some(by) => Some(skin.run_outs([0.0, 1.0], by)?),
+        None => None,
+    };
+    let [from, to] = match &toes {
+        Some([floor, wall]) => [floor.leaves, wall.leaves],
+        None => [skin.from, skin.to],
+    };
     let line = |a: P2, b: P2| Seg2::Line {
         a: Vec2::new(a[0], a[1]),
         b: Vec2::new(b[0], b[1]),
     };
     let face = if shape.bow == 0.0 {
-        line(floor.leaves, wall.leaves)
+        line(from, to)
     } else {
         let back = shape.bow - skin.radius() * shape.bow.signum();
         let middle = scaled2(add2(skin.from, skin.to), 0.5);
-        arc(
-            add2(middle, scaled2(skin.out, back)),
-            floor.leaves,
-            wall.leaves,
-        )
+        arc(add2(middle, scaled2(skin.out, back)), from, to)
     };
     let root = [off, 0.0];
-    let segs = vec![
-        line(root, floor.end),
-        floor.curve(),
-        face,
-        wall.curve().reversed(),
-        line(wall.end, root),
-    ];
+    let segs = match &toes {
+        Some([floor, wall]) => vec![
+            line(root, floor.end),
+            floor.curve(),
+            face,
+            wall.curve().reversed(),
+            line(wall.end, root),
+        ],
+        None => vec![line(root, from), face, line(to, root)],
+    };
     Some(Region2 {
         outer: Loop2 { segs },
         holes: Vec::new(),
@@ -493,7 +502,7 @@ impl Piece {
         Self::about(at, first, 0.0, turn, up)
     }
 
-    /// Round the rounded corner `bend`. `None` for one that leans.
+    /// Round the rounded corner `bend`, on the side its wall looks to. `None` for one that leans.
     #[must_use]
     pub fn round_bend(bend: &Bend) -> Option<Self> {
         let lean = level(bend.axis, bend.up);
@@ -502,13 +511,19 @@ impl Piece {
         }
         let rise = bend.floor - dot(bend.origin, bend.up);
         let turn = bend.turn * dot(bend.axis, bend.up).signum();
-        Self::about(
+        let mut piece = Self::about(
             add(bend.origin, scaled(bend.up, rise)),
             bend.first,
             bend.radius,
             turn,
             bend.up,
-        )
+        )?;
+        if bend.inside {
+            // the way out leads to the axis, and the wall stands behind it; out × up points the other way too
+            (piece.out, piece.off) = (scaled(piece.out, -1.0), -piece.off);
+            piece.course = Course::Round(turn);
+        }
+        Some(piece)
     }
 
     /// Turned by `turn` about `up` through `at`, from the way out `first`.
@@ -901,7 +916,10 @@ impl Rails {
                 })
                 .collect()
         };
-        let (heel, end) = (rail(p.floor[1], q.floor[1])?, rail(p.floor[0], q.floor[0])?);
+        let (heel, end) = (
+            rail(p.floor[1], q.floor[1])?,
+            rail(p.floor[0], q.floor[0])?,
+        );
         let (knee, tip) = if let Way::Side(_) = way {
             (rail(p.wall[1], q.wall[1])?, rail(p.tip, q.tip)?)
         } else {
@@ -1018,16 +1036,7 @@ impl Rails {
 
     /// The faces those rails span from `p` to `q`.
     fn faces(&self, p: &Place, q: &Place, way: Way) -> Option<Vec<RingFace>> {
-        let Self {
-            root,
-            end,
-            heel,
-            leaves,
-            crown,
-            comes,
-            knee,
-            tip,
-        } = *self;
+        let Self { root, end, heel, leaves, crown, comes, knee, tip } = *self;
         let mut face = vec![leaves, comes];
         if let Some(crown) = crown {
             face.insert(1, crown);
@@ -1336,6 +1345,8 @@ pub struct Bend {
     pub up: P3,
     /// How high along it the floor lies.
     pub floor: f64,
+    /// The wall looks at the axis: a window's rounded corner, not a post's.
+    pub inside: bool,
 }
 
 impl Bend {
@@ -1361,6 +1372,7 @@ impl Bend {
             turn: one + two,
             up,
             floor: dot(a, up),
+            inside: false,
         })
     }
 
@@ -1395,11 +1407,11 @@ impl Bend {
     /// The foot's point `angle` round from its start, and the wall's normal there.
     #[must_use]
     pub fn root(&self, angle: f64) -> (P3, P3) {
-        let normal = turned(self.first, self.axis, angle);
-        let on = add(self.origin, scaled(normal, self.radius));
+        let out = turned(self.first, self.axis, angle);
+        let on = add(self.origin, scaled(out, self.radius));
         (
             add(on, scaled(self.edge(), self.floor - dot(on, self.up))),
-            normal,
+            if self.inside { scaled(out, -1.0) } else { out },
         )
     }
 }
@@ -1441,6 +1453,114 @@ pub fn curves(
             Some(out)
         })
         .collect()
+}
+
+/// Whether the line through `line` keeps out of the strip `by` wide round the closed outline `round`,
+/// a convex one whose last point joins on to its first, both on a flat face of unit normal `up`: all
+/// of it that far out from the outline, or inside it.
+#[must_use]
+pub fn stays_clear(line: &[P3], round: &[P3], up: P3, by: f64) -> bool {
+    let Some(&first) = round.first() else {
+        return false;
+    };
+    let next = round.iter().cycle().skip(1);
+    let sides: Vec<[P3; 2]> = round.iter().zip(next).map(|(a, b)| [*a, *b]).collect();
+    // how far `p` lies to the left of the way from `a` to `b`, times that way's length
+    let left = |[a, b]: [P3; 2], p: P3| dot(cross(sub(b, a), sub(p, a)), up);
+    let way = sides
+        .iter()
+        .map(|side| left(*side, first))
+        .sum::<f64>()
+        .signum();
+    let inside = |p: P3| sides.iter().all(|side| way * left(*side, p) >= 0.0);
+    let near = |p: P3, [a, b]: [P3; 2]| {
+        let on = sub(b, a);
+        let share = dot(sub(p, a), on) / dot(on, on).max(f64::MIN_POSITIVE);
+        let off = sub(p, between(a, b, share.clamp(0.0, 1.0)));
+        dot(off, off) < by * by
+    };
+    line.windows(2).all(|w| {
+        let &[p, q] = w else { return true };
+        if inside(p) && inside(q) {
+            return true;
+        }
+        // (a line lies between the two, or they cross)
+        let past =
+            |on: [P3; 2], points: &[P3], to: f64| points.iter().all(|x| to * left(on, *x) <= 0.0);
+        let apart = sides.iter().any(|side| past(*side, &[p, q], way))
+            || past([p, q], round, 1.0)
+            || past([p, q], round, -1.0);
+        apart
+            && !sides
+                .iter()
+                .any(|side| near(p, *side) || near(q, *side) || near(side[0], [p, q]))
+    })
+}
+
+/// The sides of the closed outline `round`, a convex one whose last point joins on to its first, on a
+/// flat face of unit normal `up`: each with its inside to the left.
+fn sides_left(round: &[P3], up: P3) -> Vec<[P3; 2]> {
+    let Some(&first) = round.first() else {
+        return Vec::new();
+    };
+    let next = round.iter().cycle().skip(1);
+    let sides: Vec<[P3; 2]> = round.iter().zip(next).map(|(a, b)| [*a, *b]).collect();
+    let area: f64 = sides
+        .iter()
+        .map(|[a, b]| dot(cross(sub(*a, first), sub(*b, first)), up))
+        .sum();
+    if area < 0.0 {
+        sides.into_iter().map(|[a, b]| [b, a]).collect()
+    } else {
+        sides
+    }
+}
+
+/// How far `p` lies to the left of the line from `a` to `b`, on a flat face of unit normal `up`.
+fn left_of([a, b]: [P3; 2], p: P3, up: P3) -> Option<f64> {
+    Some(dot(cross(unit(sub(b, a))?, sub(p, a)), up))
+}
+
+/// Whether the line through `line` stays out of the closed outline `round` (as [`stays_clear`] has the
+/// two): it runs beside it at most.
+#[must_use]
+pub fn stays_out(line: &[P3], round: &[P3], up: P3) -> bool {
+    const BESIDE: f64 = 1e-9;
+    let sides = sides_left(round, up);
+    line.windows(2).all(|w| {
+        let &[p, q] = w else { return true };
+        // (all of `points` on one side of a line: `to` 1 its right, -1 its left)
+        let past = |on: [P3; 2], points: &[P3], to: f64| {
+            points
+                .iter()
+                .all(|x| left_of(on, *x, up).is_some_and(|d| to * d <= BESIDE))
+        };
+        sides.iter().any(|side| past(*side, &[p, q], 1.0))
+            || past([p, q], round, 1.0)
+            || past([p, q], round, -1.0)
+    })
+}
+
+/// Whether a strip `by` wide has room all along the inside of the closed outline `round` (as
+/// [`stays_clear`] has it): nowhere does it reach the strip along another side.
+#[must_use]
+pub fn room_inside(round: &[P3], up: P3, by: f64) -> bool {
+    // (round a rounded corner the points stand on an arc, a hair nearer to the side beside theirs)
+    const ON_AN_ARC: f64 = 0.99;
+    let sides = sides_left(round, up);
+    sides.len() > 2
+        && sides.iter().all(|&[a, b]| {
+            let Some(way) = unit(sub(b, a)) else {
+                return false;
+            };
+            let over = scaled(cross(up, way), by);
+            [a, b].into_iter().all(|p| {
+                let toe = add(p, over);
+                sides
+                    .iter()
+                    .all(|side| left_of(*side, toe, up).is_some_and(|d| d >= ON_AN_ARC * by))
+            })
+        })
 }
 
 /// Which of the faces of one closed skin to turn over, so that all look to one side: `loops` are
@@ -1556,6 +1676,31 @@ impl FreeEnd<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Legs of 3√2 along x and z, so 3 high, ending at y = 10: it falls 1 in 1, or from 3 high within 1.5; rounded it ends in a ball of
+    /// 3√2, or in half an ellipsoid 1.5 long.
+    #[test]
+    fn a_free_end_falls_and_rounds_w979zt() {
+        let leg = 18.0_f64.sqrt();
+        let nodes = [[leg, 10.0, 0.0], [0.0, 10.0, leg]];
+        let end = |room: f64| FreeEnd {
+            root: [0.0, 10.0, 0.0],
+            out: [0.0, 1.0, 0.0],
+            nodes: &nodes,
+            room,
+        };
+        let half = 0.5_f64.sqrt();
+        let (into, steeper) = end(20.0).fall().unwrap();
+        assert!(length(sub(into, [-3.0 * half, -3.0, -3.0 * half])) < 1e-12 && !steeper);
+        let (into, steeper) = end(1.5).fall().unwrap();
+        assert!(length(sub(into, [-1.5 * half, -3.0, -1.5 * half])) < 1e-12 && steeper);
+        let (middle, place, shorter) = end(20.0).round().unwrap();
+        assert!(length(sub(middle, [0.0, 10.0 - leg, 0.0])) < 1e-12 && !shorter);
+        assert!((place[0][1] - leg).abs() < 1e-12 && (place[1][0] - 3.0).abs() < 1e-12);
+        let (middle, place, shorter) = end(1.5).round().unwrap();
+        assert!(length(sub(middle, [0.0, 8.5, 0.0])) < 1e-12 && shorter);
+        assert!((place[0][1] - 1.5).abs() < 1e-12 && (place[1][0] - 3.0).abs() < 1e-12);
+    }
 
     const FLAT: Shape = Shape {
         bow: 0.0,
@@ -1716,31 +1861,127 @@ mod tests {
         assert!(got.outer.is_ccw() && got.outer.is_closed(1e-9));
         let moment = got.area() * got.centroid().x;
         assert!((moment - 15.062).abs() < 0.05, "{moment}");
-        let circles =
-            |s: &&Seg2| matches!(s, Seg2::Arc { radius, .. } if (radius - r).abs() < 1e-9);
+        let circles = |s: &&Seg2| matches!(s, Seg2::Arc { radius, .. } if (radius - r).abs() < 1e-9);
         assert_eq!(got.outer.segs.iter().filter(circles).count(), 2);
         // the nodes of the section lie on it, arched too, and off the wall's foot
         for bow in [0.0, 0.5, -0.5] {
             let whole = outline([z, z], &shape(bow), 7.0).unwrap();
             assert!(whole.outer.is_closed(1e-9), "bow {bow}");
-            let nodes = section([0.0, 1.0], [z, z], &shape(bow), 0.0, 0.0)
-                .unwrap()
-                .nodes;
+            let nodes = section([0.0, 1.0], [z, z], &shape(bow), 0.0, 0.0).unwrap().nodes;
             for n in nodes {
                 let p = Vec2::new(n[0] + 7.0, n[1]);
                 let off = |q: Vec2| length2([q.x - p.x, q.y - p.y]);
                 let steps = (0..=4000).map(|k| f64::from(k) / 4000.0);
-                let near = whole
-                    .outer
-                    .segs
-                    .iter()
-                    .flat_map(|s| steps.clone().map(move |t| off(s.point_at(t))));
-                assert!(
-                    near.fold(f64::INFINITY, f64::min) < 2e-3,
-                    "bow {bow}: {n:?}"
-                );
+                let near = whole.outer.segs.iter().flat_map(|s| steps.clone().map(move |t| off(s.point_at(t))));
+                assert!(near.fold(f64::INFINITY, f64::min) < 2e-3, "bow {bow}: {n:?}");
             }
         }
+    }
+
+    /// Sharp toes: legs 6 up and 3 out are 9 mm2 whose centroid lies 3 / 3 out; an arc 1 high over legs
+    /// of 6 adds what is between it and the chord, root 72 long: R = (18 + 1) / 2 = 9.5, R2 asin(c / 2R)
+    /// - c (R - h) / 2 = 5.7192.
+    #[test]
+    fn the_outline_of_a_section_with_sharp_toes_is_exact() {
+        use crate::profile::{Loop2Geom as _, Region2Geom as _};
+        let shape = |bow: f64| Shape {
+            bow,
+            run_out: None,
+            tip: false,
+        };
+        let flat = outline([6.0, 3.0], &shape(0.0), 5.0).unwrap();
+        assert!(flat.outer.is_ccw() && flat.outer.segs.len() == 3);
+        assert!((flat.area() - 9.0).abs() < 1e-9 && (flat.centroid().x - 6.0).abs() < 1e-9);
+        let chord = 72.0_f64.sqrt();
+        let over = 9.5 * 9.5 * (chord / 19.0).det_asin() - chord * 8.5 / 2.0;
+        assert!((over - 5.7192).abs() < 1e-3, "{over}");
+        for (bow, want) in [(1.0, 18.0 + over), (-1.0, 18.0 - over)] {
+            let got = outline([6.0, 6.0], &shape(bow), 0.0).unwrap();
+            assert!(
+                got.outer.is_closed(1e-9) && (got.area() - want).abs() < 1e-6,
+                "{bow}: {}",
+                got.area()
+            );
+        }
+    }
+
+    /// Round a square of 10: a line 3 off one side, one that turns and one that ends 2 root 2 off a
+    /// corner, one through the square with both ends far off, one inside it, and one out of it.
+    #[test]
+    fn a_line_keeps_out_of_the_strip_round_an_outline() {
+        let at = |x: f64, y: f64| [x, y, 4.0];
+        let square = [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)];
+        let mut other_way = square;
+        other_way.reverse();
+        for round in [square, other_way] {
+            let clear = |line: &[P3], by: f64| stays_clear(line, &round, UP, by);
+            let beside = [at(13.0, -20.0), at(13.0, 40.0)];
+            assert!(clear(&beside, 2.9) && !clear(&beside, 3.1));
+            let corner = [at(30.0, 12.0), at(12.0, 12.0), at(12.0, 30.0)];
+            assert!(clear(&corner, 2.8) && !clear(&corner, 2.9));
+            let past = [at(12.0, 12.0), at(20.0, 20.0)];
+            assert!(clear(&past, 2.8) && !clear(&past, 2.9));
+            assert!(!clear(&[at(-50.0, 5.0), at(60.0, 5.0)], 1.0));
+            assert!(clear(&[at(2.0, 2.0), at(8.0, 8.0), at(2.0, 8.0)], 3.0));
+            assert!(!clear(&[at(5.0, 5.0), at(40.0, 5.0)], 3.0));
+        }
+        assert!(!stays_clear(&square, &[], UP, 1.0));
+    }
+
+    /// In a window 10 x 6, its corners r 3 read at 32 steps a quarter as a foot's are: strips 2.9 wide leave
+    /// 0.2 between them, 3.1 wide they cross. With sharp corners there is no room, the strips along two sides
+    /// meet in each. A line past the window or along its side stays out, one through it, into it or inside it
+    /// does not.
+    #[test]
+    fn a_window_has_room_for_a_strip_along_its_sides_and_lines_stay_out_of_it() {
+        let at = |x: f64, y: f64| [x, y, 4.0];
+        let window = [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 6.0), at(0.0, 6.0)];
+        let half = |x: f64, y: f64| {
+            (0..=64).map(move |k| {
+                let turn = std::f64::consts::PI * f64::from(k) / 64.0;
+                add([x, 3.0, 4.0], turned([0.0, y, 0.0], UP, turn))
+            })
+        };
+        let rounded: Vec<P3> = half(2.0, -3.0).chain(half(-2.0, 3.0)).collect();
+        let back: Vec<P3> = rounded.iter().rev().copied().collect();
+        for round in [rounded, back] {
+            assert!(room_inside(&round, UP, 2.9) && !room_inside(&round, UP, 3.1));
+        }
+        let mut other_way = window;
+        other_way.reverse();
+        for round in [window, other_way] {
+            assert!(!room_inside(&round, UP, 1.0));
+            let out = |line: &[P3]| stays_out(line, &round, UP);
+            assert!(out(&[at(-5.0, 0.0), at(15.0, 0.0)]));
+            assert!(out(&[at(14.0, 0.0), at(10.0, 12.0), at(-9.0, 9.0)]));
+            assert!(!out(&[at(-5.0, 3.0), at(15.0, 3.0)]));
+            assert!(!out(&[at(12.0, 3.0), at(9.0, 3.0)]));
+            assert!(!out(&[at(4.0, 2.0), at(6.0, 3.0)]));
+        }
+        assert!(!room_inside(&[], UP, 1.0));
+    }
+
+    /// A window's corner r 8 about the origin, from x to y: the wall looks at the axis, so the section's
+    /// way out does, and the wall stands 8 behind it. It turns the way a post's corner there does, which
+    /// is the other way against its own way out.
+    #[test]
+    fn a_window_s_rounded_corner_is_turned_with_its_wall_behind() {
+        let half = std::f64::consts::FRAC_1_SQRT_2 * 8.0;
+        let points = [[8.0, 0.0, 0.0], [half, half, 0.0], [0.0, 8.0, 0.0]];
+        let post = Bend::through([0.0; 3], UP, 8.0, UP, points).unwrap();
+        let window = Bend {
+            inside: true,
+            ..post
+        };
+        let (at, normal) = window.root(0.0);
+        assert!(far(at, points[0]) < 1e-12 && far(normal, [-1.0, 0.0, 0.0]) < 1e-12);
+        let [outside, piece] = [post, window].map(|bend| Piece::round_bend(&bend).unwrap());
+        assert!(far(piece.out, normal) < 1e-12 && (piece.off + 8.0).abs() < 1e-12);
+        assert_eq!(piece.at, outside.at);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        assert!(matches!(outside.course, Course::Round(a) if (a + quarter).abs() < 1e-12));
+        assert!(matches!(piece.course, Course::Round(a) if (a - quarter).abs() < 1e-12));
+        assert!(piece.ends_at([0.0, 1.0, 0.0]) && piece.ends_at([1.0, 0.0, 0.0]));
     }
 
     /// Sides that turn 90 and 120 degrees, and a rounded corner whose axis points down: each piece
@@ -1755,10 +1996,7 @@ mod tests {
             let piece = Piece::round([1.0, 2.0, 0.0], [out(0.0), out(degrees)], UP).unwrap();
             // positive starts along out x up, here -y
             let turns = |a: f64| (a + degrees.to_radians()).abs() < 1e-12;
-            assert!(
-                matches!(piece.course, Course::Round(a) if turns(a)),
-                "{piece:?}"
-            );
+            assert!(matches!(piece.course, Course::Round(a) if turns(a)), "{piece:?}");
             assert!(piece.ends_at(out(90.0)) && piece.ends_at(out(degrees + 90.0)));
             assert!(!piece.ends_at(UP));
         }
@@ -1772,9 +2010,7 @@ mod tests {
         .unwrap();
         let piece = Piece::round_bend(&bend).unwrap();
         assert!(far(piece.at, [0.0; 3]) < 1e-12 && (piece.off - 6.0).abs() < 1e-12);
-        assert!(
-            matches!(piece.course, Course::Round(a) if (a + std::f64::consts::FRAC_PI_2).abs() < 1e-12)
-        );
+        assert!(matches!(piece.course, Course::Round(a) if (a + std::f64::consts::FRAC_PI_2).abs() < 1e-12));
         let foot = [[0.0; 3], [0.0, 5.0, 0.0]];
         let side = Piece::straight(foot, out(0.0), UP, [None; 2], 3.0).unwrap();
         assert!(far(side.at, [0.0, 5.0, 0.0]) < 1e-12);
@@ -1846,10 +2082,7 @@ mod tests {
             let (side, _) = skin_between(&from, &p, Way::Side(y), UP).unwrap();
             assert_eq!(side.len(), 5);
             assert_eq!(side[2].rows.is_none(), bow == 0.0);
-            let round = side
-                .iter()
-                .flat_map(|f| &f.edges)
-                .filter(|e| e.degree() > 1);
+            let round = side.iter().flat_map(|f| &f.edges).filter(|e| e.degree() > 1);
             assert_eq!(round.count(), if bow == 0.0 { 4 } else { 6 });
         }
     }
@@ -1880,10 +2113,7 @@ mod tests {
             let [x, y, z] = on_patch(skins[0], 0.0, u);
             let (a, b) = (x / 9.8394, y / 6.2426);
             let ellipse = a * a + b * b;
-            assert!(
-                (0.9999..1.3).contains(&ellipse) && z.abs() < 1e-12,
-                "{ellipse}"
-            );
+            assert!((0.9999..1.3).contains(&ellipse) && z.abs() < 1e-12, "{ellipse}");
             assert!(far(on_patch(skins[2], 1.0, u), [top, 0.0, top]) < 1e-9);
             assert!(far(on_patch(skins[0], 1.0, u), on_patch(skins[1], 0.0, u)) < 1e-9);
             assert!(far(on_patch(skins[1], 1.0, u), on_patch(skins[2], 0.0, u)) < 1e-9);

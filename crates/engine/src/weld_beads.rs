@@ -325,11 +325,20 @@ fn touched(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<Model
             if out.contains(&part.name) || picked.contains(part.name.as_str()) || part.body.exact_bounds().is_ok_and(|b| apart(&b, &around, reach)) {
                 continue;
             }
-            let meets = |p: &Vec3| {
-                part.body.face_and_dist_at(*p, reach).is_some()
-                    || part.body.classify_point(*p).is_ok_and(|c| c == solidcraft_kernel::PointClass::Inside)
+            // (a place outside a part's box is on no face of it nor in it; the kernel reads the part once for all the others)
+            let room = part.body.exact_bounds().ok().map(|b| b.inflated(2.0 * reach));
+            let near: Vec<Vec3> = points.iter().copied().filter(|p| room.is_none_or(|b| b.contains(*p))).collect();
+            let on_a_face = part
+                .body
+                .points_within_faces(&near, reach)
+                .map_or_else(|_| near.iter().any(|p| part.body.face_and_dist_at(*p, reach).is_some()), |on| on.contains(&true));
+            let inside = |class: &solidcraft_kernel::PointClass| *class == solidcraft_kernel::PointClass::Inside;
+            // (one place that cannot be told fails them all: then each by itself)
+            let in_it = || match part.body.classify_points(&near) {
+                Ok(classes) => classes.iter().any(inside),
+                Err(_) => near.iter().any(|p| part.body.classify_point(*p).is_ok_and(|class| inside(&class))),
             };
-            if points.iter().any(meets) {
+            if on_a_face || in_it() {
                 out.insert(part.name.clone());
             }
         }

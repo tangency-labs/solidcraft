@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, PointClass, extrude_planar_regions, face_surface};
@@ -27,6 +28,7 @@ const FLUSH: &str = "The bead fills the notch under the chamfer, flush with the 
 const HOLLOW: &str = "The notch under the rounded or chamfered foot edge is not drawn filled.";
 
 /// A foot edge rounded or chamfered along a line, straight or round an axis.
+#[derive(Clone)]
 pub(super) struct Notch {
     /// The round or the chamfer, and whether it is a chamfer.
     pub(super) face: usize,
@@ -85,7 +87,7 @@ fn sharp_part(s: &WeldSettings, line: &[Picked], part: usize, parts: &[(&str, &B
             feet.extend(on.iter().map(|&f| f as usize));
         }
     }
-    let kept: Vec<Notch> = all.into_iter().filter(|n| near(n) || (far && feet.contains(&n.foot))).collect();
+    let kept: Vec<Notch> = all.iter().filter(|n| near(n) || (far && feet.contains(&n.foot))).cloned().collect();
     if kept.is_empty() {
         return None;
     }
@@ -150,6 +152,17 @@ impl Sharp {
         parts.iter().enumerate().map(|(i, &(name, body))| (name, if i == self.part { &self.body } else { body })).collect()
     }
 
+    /// `pick`, of anything on `parts`, on the sharp part where it lies on that one; `None` where the edge or
+    /// face picked is gone there (the round itself).
+    pub(super) fn target(&self, pick: &WeldPick, parts: &[(&str, &Body)]) -> Option<WeldPick> {
+        let (name, body) = parts[self.part];
+        let mut moved = pick.clone();
+        if pick.point.is_none() && pick.body.as_deref() == Some(name) {
+            (moved.index, moved.name) = (Some(place_on(pick, body, &self.body)?), None);
+        }
+        Some(moved)
+    }
+
     /// A pick on the sharp part back on the part itself.
     pub(super) fn back(&self, mut pick: WeldPick, parts: &[(&str, &Body)]) -> WeldPick {
         let (name, body) = parts[self.part];
@@ -176,7 +189,11 @@ impl Sharp {
         for (notch, whole) in &self.notches {
             let run = notch.run();
             for [from, to] in notch.laid(&built.bodies) {
-                let fill = if from <= TOUCH && to >= run - TOUCH { Some(whole.clone()) } else { notch.fill(from, to, parts[self.part].1) };
+                let fill = if from <= TOUCH && to >= run - TOUCH {
+                    Some(whole.clone())
+                } else {
+                    notch.fill(from, to, parts[self.part].1)
+                };
                 match fill {
                     Some(fill) => join(&mut bodies, fill),
                     None => hollow = true,
@@ -377,8 +394,21 @@ fn sharpened(body: &Body, notches: &[Notch]) -> Option<(Body, Vec<Body>)> {
     Some((one, fills))
 }
 
-/// The rounded and chamfered foot edges of part `part` that stand over another part's face.
-fn notches(part: usize, parts: &[(&str, &Body)]) -> Vec<Notch> {
+/// The rounded and chamfered foot edges of part `part` that stand over another part's face, read once while a weld is
+/// asked about and built ([`super::Asked`]): whether it runs closed asks for them each time.
+fn notches(part: usize, parts: &[(&str, &Body)]) -> Rc<Vec<Notch>> {
+    super::kept(
+        parts,
+        |a| a.notches.get(&part).cloned(),
+        |a, found| {
+            a.notches.insert(part, found);
+        },
+        || Rc::new(notches_made(part, parts)),
+    )
+}
+
+/// [`notches`] worked out.
+fn notches_made(part: usize, parts: &[(&str, &Body)]) -> Vec<Notch> {
     let body = parts[part].1;
     // each face's straight edges, with the face across each
     let mut sides: BTreeMap<usize, Vec<(usize, [[f64; 3]; 2])>> = BTreeMap::new();
@@ -446,7 +476,7 @@ fn notch(
 
 /// Whether another part than `part` has a face at `q` looking against `under`, the normal of a face there.
 pub(super) fn seated(parts: &[(&str, &Body)], part: usize, q: [f64; 3], under: [f64; 3]) -> bool {
-    parts.iter().enumerate().filter(|(i, _)| *i != part).any(|(_, (_, other))| {
+    parts.iter().enumerate().filter(|(i, (_, other))| *i != part && super::box_holds(other, q, 2.0 * TOUCH)).any(|(_, (_, other))| {
         let near = other.faces_within(Vec3::from(q), TOUCH).unwrap_or_default();
         near.into_iter().any(|(f, _)| on_face(other, f, q, TOUCH).is_some_and(|(_, m)| dot(m, under) < -SAME_WAY))
     })

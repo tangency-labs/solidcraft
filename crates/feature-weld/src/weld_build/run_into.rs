@@ -4,7 +4,8 @@
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::{Body, BoolOp, PointClass, half_space};
 
-use super::{INSIDE_SHARE, TOUCH, arr, boxes_cross, cross, dot, vadd, vscale, vsub, vunit};
+use super::{INSIDE_SHARE, TOUCH, arr, box_beyond, boxes_cross, cross, dot, vadd, vscale, vsub, vunit};
+use crate::weld_joints::DEFAULT_REACH_MM;
 
 type P3 = [f64; 3];
 
@@ -46,6 +47,13 @@ fn cut_off(bead: &Body, part: &Body) -> Option<Vec<Body>> {
         Ok(None) => Some(Vec::new()),
         Err(_) => by_its_flats(bead, part),
     }
+}
+
+/// Whether `bead` shares nothing at all with `part`, as the kernel says: not where it cannot say.
+/// shortcut: a hair shared counts as sharing, and the whole weld is asked about that part; measure it
+/// against [`INSIDE_SHARE`] here if a timing shows beads left for it.
+pub(super) fn shares_nothing(bead: &Body, part: &Body) -> bool {
+    !boxes_cross(bead, part) || matches!(solidcraft_kernel::boolean(bead, part, BoolOp::Intersect), Ok(None))
 }
 
 fn pieces(body: Body) -> Vec<Body> {
@@ -120,7 +128,8 @@ pub(super) fn split_by_flats(bead: &Body, part: &Body) -> Option<[Vec<Body>; 2]>
     let bounds = bead.exact_bounds().ok()?;
     let (lo, hi) = (arr(bounds.min), arr(bounds.max));
     let edges = part.edge_faces_and_points();
-    let mut cells = vec![bead.clone()];
+    // (every face looked at before the first split: one that is not flat makes the splits for nothing)
+    let mut planes: Vec<(P3, P3)> = Vec::new();
     for f in 0..part.face_count() {
         let own = edges.iter().filter(|(on, _)| on.iter().any(|&g| g as usize == f));
         let rim: Vec<P3> = own.flat_map(|(_, points)| points.iter().map(|p| arr(*p))).collect();
@@ -134,7 +143,10 @@ pub(super) fn split_by_flats(bead: &Body, part: &Body) -> Option<[Vec<Body>; 2]>
             continue;
         }
         let normal = part.face_plane_normal(f).ok()??.value;
-        let at = *rim.first()?;
+        planes.push((*rim.first()?, normal));
+    }
+    let mut cells = vec![bead.clone()];
+    for (at, normal) in planes {
         let mut next = Vec::new();
         for cell in cells {
             next.extend(split(cell, at, normal)?);
@@ -220,7 +232,9 @@ fn rooted(bead: &Body, left: Vec<Body>, cut: &Body, parts: &[(&str, &Body)]) -> 
     // such (its back corner may stand flush with the bead's end, up the wall there); else on any two
     let on = |p: P3, own: bool| {
         let parts = parts.iter().filter(|(_, part)| own || !std::ptr::eq(*part, cut));
-        parts.filter(|(_, part)| part.classify_point(Vec3::from(p)).is_ok_and(|class| class == PointClass::OnBoundary)).count()
+        // (a part whose box is well clear of the point does not have it on its skin: not asked)
+        let near = parts.filter(|(_, part)| !box_beyond(part, p, DEFAULT_REACH_MM));
+        near.filter(|(_, part)| part.classify_point(Vec3::from(p)).is_ok_and(|class| class == PointClass::OnBoundary)).count()
     };
     let lines = |body: &Body| -> Vec<Vec<P3>> {
         let all = body.edge_faces_and_points().into_iter().map(|(_, points)| points.into_iter().map(arr).collect::<Vec<P3>>());
