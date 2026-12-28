@@ -2174,7 +2174,7 @@ fn cos_curve(t: &mut Tr, seq: i64, xf: &Xf, surface: i64) -> R<Vec<Seg>> {
 /// Whether each piece ends where the next one starts, and the last where the first starts,
 /// within `tol`.
 fn runs_round(segs: &[Seg], tol: f64) -> bool {
-    segs.iter().zip(segs.iter().cycle().skip(1)).all(|(s, next)| norm(sub(s.b, next.a)) <= tol)
+    segs.iter().zip(segs.iter().cycle().skip(1)).all(|(s, next)| cad_geom::loop_flatten::within(s.b.into(), next.a.into(), tol))
 }
 
 /// Pieces of a composite curve turned so that each starts where the one before ends, the first
