@@ -874,8 +874,23 @@ impl ModelBody {
     }
 
     /// [`kernel::measure`] of the body (volume, area, centre of mass, box and topology), worked
-    /// out once: snapshots and passed-through copies of this geometry share it.
+    /// out once: snapshots and passed-through copies of this geometry share it. A closed surface
+    /// body whose record holds material the kernel refuses to weigh, as one turned inside out by
+    /// Reverse Normal, is measured as the surface it is: its area, and no volume (#40402).
     pub fn measure(&self) -> kernel::Result<kernel::BodyMeasure> {
+        self.measure_record().or_else(|refused| {
+            if !self.is_closed_sheet() || self.body.is_surface() {
+                return Err(refused);
+            }
+            let surface = self.exchange_body()?;
+            let m = kernel::measure(&surface)?;
+            let _ = self.measured.set((self.body.clone(), m.clone()));
+            Ok(m)
+        })
+    }
+
+    /// [`ModelBody::measure`] of the body's record as it stands.
+    fn measure_record(&self) -> kernel::Result<kernel::BodyMeasure> {
         if let Some((body, m)) = self.measured.get()
             && body.same(&self.body)
         {
