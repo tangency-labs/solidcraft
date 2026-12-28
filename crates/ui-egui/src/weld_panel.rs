@@ -371,6 +371,9 @@ pub struct WeldPanelState {
     /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
     /// Both is greyed (that is a K).
     pub t_one_face: bool,
+    /// A butt weld whose face can only be level, as read from the parts (a tube as wide as the round one it stands on): no
+    /// convex, concave or blended finish is offered.
+    pub level_only: bool,
     /// A point of a sketch is among the picks: "All points of this sketch" is offered.
     pub sketch_points: bool,
     pub process: String,
@@ -552,6 +555,7 @@ impl Default for WeldPanelState {
             no_other_side: None,
             no_way_around: false,
             t_one_face: false,
+            level_only: false,
             sketch_points: false,
             process: "135".into(),
             process_search: String::new(),

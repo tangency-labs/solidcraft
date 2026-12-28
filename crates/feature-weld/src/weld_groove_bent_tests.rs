@@ -354,6 +354,14 @@ fn a_bent_sheet_beveled_on_a_plate_is_filled_along_both_flanges_and_round_the_be
         let volume = got.body.volume_at(1e-9).unwrap();
         assert!((volume - want).abs() <= 1e-6 * want, "side {side}: {volume} != {want}");
         assert!(got.notes().is_empty(), "{:?}", got.notes());
+        // H132, blended 1 high, run out 2: the quarter of an ellipse from 4 + 2 = 6 up the sheet to 1 + 2 + 4/4 = 4 out on the
+        // plate, 24 (1 - pi/4) = 5.150444 mm2 over the flush face, its middle 0.223368 x 4 = 0.893472 off the sheet
+        let blended = FillOptions { face: Contour::ConvexBlended { height: 1.0, overlap: 2.0 }, ..flush() };
+        let got = bent_groove_weld([&s, &p], &blended).unwrap();
+        let want = want + 5.150_444 * (L1 + L2 + FRAC_PI_2 * (R - side * 0.893_472));
+        let volume = got.body.volume_at(1e-9).unwrap();
+        assert!((volume - want).abs() <= 1e-5 * want, "side {side}, blended: {volume} != {want}");
+        assert!(got.notes().is_empty(), "{:?}", got.notes());
         assert_eq!([stem.try_record().unwrap().clone(), plate.try_record().unwrap().clone()], before, "the parts are only read");
     }
 }

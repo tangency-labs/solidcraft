@@ -5935,6 +5935,12 @@ pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'stat
     }
 }
 
+/// Whether a butt weld can have the level face alone, no convex, concave or blended one: round a tube about as wide as the
+/// round one it stands on (H128).
+pub fn butt_face_level_only(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    s.weld_type == "butt" && tube_groove::level_only(s, parts)
+}
+
 /// Whether a butt weld's plates are a T whose stem is cut from one face only (a single bevel, a
 /// J): its bead lies in that cut whichever side the arrow is on (pg2 W2, 14 Dec), and it has no
 /// Both (that is a K, cut from both faces). One plate picked: the other is the part nearest the

@@ -1070,8 +1070,24 @@ fn groove_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> 
         return seams.iter().map(along).collect();
     }
     let mut groove = picked(s, "groove", parts).ok()?;
-    if let Some((slot, _)) = slot_of(parts, &groove) {
-        return Some(rim_pieces(&slot));
+    let (tabs, _) = super::round_groove::butt_slots(parts, &groove);
+    if !tabs.is_empty() {
+        return Some(super::slots::once(&tabs).flat_map(|(slot, _)| rim_pieces(slot)).collect());
+    }
+    // on a mitre's seam, clicked on any of its faces or edges, the bead lies along it
+    if let Some((cuts, _)) = super::mitre::butt_seam(&groove, parts) {
+        let [(part, cut), _] = cuts;
+        return Some(seam_pieces(parts[part].1, cut, super::mitre::first_beads(s, parts, cuts, bodies)));
+    }
+    // on a hollow section's end, a hopper's too, the bead lies along the walls' own edges
+    if let Some((part, toe)) = super::leaning::course(s, &groove, parts) {
+        return Some(toe.into_iter().filter_map(|e| Piece::edge(parts[part].1, e)).collect());
+    }
+    if let Some(toe) = super::tube_groove::course(s, &groove, parts) {
+        return Some(toe.into_iter().filter_map(|(part, e)| Piece::edge(parts[part].1, e)).collect());
+    }
+    if let Some((part, toe)) = super::hollow::course(s, &groove, parts) {
+        return Some(toe.into_iter().filter_map(|e| Piece::edge(parts[part].1, e)).collect());
     }
     // a touching mitre has no groove: its bead lies along the seam
     if let [a, b] = groove[..]

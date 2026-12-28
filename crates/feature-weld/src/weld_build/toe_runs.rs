@@ -4,6 +4,7 @@
 
 use std::f64::consts::TAU;
 
+use cad_geom::blended_curve;
 use cad_geom::profile::Seg2Geom as _;
 use cad_geom::vec_geom::Vec2Geom as _;
 use solidcraft_kernel::api::{Loop2, Region2, Seg2, Vec2};
@@ -14,7 +15,7 @@ use super::WeldNotice;
 pub(crate) type RunOuts = [Option<f64>; 2];
 
 /// The longest run-out that `holds`: `asked`, else in whole tenths of a mm below it.
-pub(super) fn longest(asked: f64, holds: impl Fn(f64) -> bool) -> Option<f64> {
+pub(crate) fn longest(asked: f64, holds: impl Fn(f64) -> bool) -> Option<f64> {
     if holds(asked) {
         return Some(asked);
     }
@@ -94,6 +95,22 @@ fn between(face: Seg2, first: Option<Seg2>, last: Option<Seg2>) -> Option<Seg2> 
         }
         _ => None,
     }
+}
+
+/// Lays one curve over `region` in the place of its face between the groove's edges `toes`, the left and the right one: from
+/// `out` on the right part's skin to `out` on the left one's, along each skin there. `None` where the skins do not turn
+/// towards each other, or the face is not one piece from edge to edge.
+pub(crate) fn laid_over(region: &mut Region2, toes: [Vec2; 2], out: [Vec2; 2], tol: f64) -> Option<()> {
+    let ([left, right], [a, b]) = (toes, out);
+    let over = blended_curve::curve((b, right - b), (a, a - left))?;
+    let segs = &mut region.outer.segs;
+    // (counter-clockwise: the face runs from the right edge to the left one)
+    let (at, from, to) = segs.iter().enumerate().find_map(|(i, s)| {
+        let (from, to) = (s.start(), s.end());
+        (from.dist(right) <= tol && to.dist(left) <= tol).then_some((i, from, to))
+    })?;
+    drop(segs.splice(at..=at, [Seg2::Line { a: from, b }, over, Seg2::Line { a, b: to }]));
+    Some(())
 }
 
 /// What is told of toes run out `runs` where `asked` was asked; `None` where both are as asked.

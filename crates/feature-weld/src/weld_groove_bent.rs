@@ -130,6 +130,8 @@ pub struct BentGrooveWeld {
     pub fill: ChannelFill,
     /// The zone tolerance it was built with.
     zone: f64,
+    /// Its notes that are not the fill's: toes with less room than asked.
+    own: Vec<WeldNote>,
 }
 
 impl BentGrooveWeld {
@@ -566,11 +568,169 @@ pub(crate) fn hollow_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOption
 fn filled(read: &ToeSection, options: &FillOptions) -> Result<ChannelFill> {
     let [left_wall, right_wall] = &read.walls;
     // the depth along y where the second toe is level with the first
-    let level = right_wall.first().is_some_and(|s| ends(s).0.y.abs() <= tol);
-    let fill = match fill_channel(left_wall, right_wall, level.then(|| Vec2::new(0.0, 1.0)), options)? {
-        Ok(fill) => fill,
-        Err(refusal) => return Err(GrooveRefusal::Fill { why: refusal.why, fit: refusal.fit }.into()),
+    let level = right_wall.first().is_some_and(|s| ends(s).0.y.abs() <= read.tol);
+    let normal = level.then(|| Vec2::new(0.0, 1.0));
+    let low = lowest([left_wall, right_wall], normal, options, read.tol);
+    let ([left, right], options) = low.as_ref().map_or(([left_wall.as_slice(), right_wall.as_slice()], options), |low| (low.walls(), &low.options));
+    match fill_channel(left, right, normal, options)? {
+        Ok(mut fill) => {
+            fill.notes.extend(low.and_then(|low| low.told));
+            Ok(fill)
+        }
+        Err(refusal) => Err(GrooveRefusal::Fill { why: refusal.why, fit: refusal.fit }.into()),
+    }
+}
+
+/// The root gap still to be asked of the fill of `read`, `gap` being asked: of a part on a plate that goes on past the groove
+/// its own wall is set that far off the plate here, alone, as a T joint's stem is, so that the weld stays on the plate's face.
+pub(crate) fn opened_on_plate(picks: [&BentPick<'_>; 2], read: &mut ToeSection, gap: Option<f64>) -> Option<f64> {
+    use cad_geom::vec_geom::Vec2Geom as _;
+    let [left, right] = &read.whole;
+    let (Some(asked), Some(l), Some(r), Some(first)) = (gap, left.last(), right.last(), right.first()) else { return gap };
+    let (toe, below) = ends(first);
+    if goes_on(picks, read, toe, below, false).is_none() {
+        return gap;
+    }
+    let by = ends(l).1.dist(ends(r).1) - asked;
+    read.walls = [crate::weld_float::moved(left, Vec2::new(by, 0.0)), right.clone()];
+    None
+}
+
+/// The way the second part's face goes on past the groove at its edge `toe`, from the point `inside` the groove: `None` where
+/// it ends there, or runs on level with the first part's skin. `second`: under the root.
+fn goes_on(picks: [&BentPick<'_>; 2], read: &ToeSection, toe: Vec2, inside: Vec2, second: bool) -> Option<Vec2> {
+    use cad_geom::{blended_curve::turns_in, section_points::way_to};
+    let way = way_to(inside, toe)?;
+    if !(if second { turns_in(-way, -Vec2::X) } else { turns_in(Vec2::X, way) }) {
+        return None;
+    }
+    let (p, y) = cut_frame(picks[0], read.toe.first()?, 0.5, read.across).ok()?;
+    let past = toe + way * MARK_HEIGHT;
+    let there = affine::parallelogram_point(p, read.across, y, past.x, past.y);
+    let on = picks[1].part.closest_to_point(picks[1].faces, &[], there).ok()??;
+    (on.distance <= read.tol).then_some(way)
+}
+
+/// A blended face asked where the second part's face goes on past the groove at an angle to the first one's skin: a plate that
+/// a hollow section or a bent sheet stands on.
+struct PlateCorner {
+    /// Under the root.
+    second: bool,
+    /// The groove's edges there: the first part's, and the plate's.
+    toes: [Vec2; 2],
+    /// The way on along the plate.
+    way: Vec2,
+    height: f64,
+    overlap: f64,
+}
+
+/// The faces `options` asks for that lie in such a corner; none for a depth that ends below the parts' skins.
+fn corners_on_plate(picks: [&BentPick<'_>; 2], read: &ToeSection, options: &FillOptions) -> Vec<PlateCorner> {
+    let [left, right] = &read.walls;
+    let (Some(lf), Some(ll), Some(rf), Some(rl)) = (left.first(), left.last(), right.first(), right.last()) else { return Vec::new() };
+    if lowest([left, right], Some(Vec2::new(0.0, 1.0)), options, read.tol).is_some() {
+        return Vec::new();
+    }
+    let ((toe, below), (above, root)) = (ends(rf), ends(rl));
+    let faces = [(Some(options.face), false, [ends(lf).0, toe], below), (options.second_face, true, [ends(ll).1, root], above)];
+    let corner = |(face, second, toes, inside): (Option<solidcraft_kernel::Contour>, bool, [Vec2; 2], Vec2)| {
+        let Some(solidcraft_kernel::Contour::ConvexBlended { height, overlap }) = face else { return None };
+        // (a groove shut at its root has no face there)
+        if overlap <= read.zone || near(toes[0], toes[1], read.zone) {
+            return None;
+        }
+        Some(PlateCorner { second, toes, way: goes_on(picks, read, toes[1], inside, second)?, height, overlap })
     };
+    faces.into_iter().filter_map(corner).collect()
+}
+
+/// Whether a blended face `options` asks for on the end of a hollow section is one curve from it round to a plate
+/// ([`filled_over`]).
+///
+/// # Errors
+/// As [`hollow_section`]'s.
+pub(crate) fn curves_on_plate(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Result<bool> {
+    let blended = |face: Option<solidcraft_kernel::Contour>| matches!(face, Some(solidcraft_kernel::Contour::ConvexBlended { .. }));
+    if !blended(Some(options.face)) && !blended(options.second_face) {
+        return Ok(false);
+    }
+    Ok(!corners_on_plate(picks, &hollow_section(picks)?, options).is_empty())
+}
+
+/// Where a face ([`PlateCorner::curve`]) is laid: the groove's edges, how far out it reaches from each, and what is told of it.
+type Laid = ([Vec2; 2], [Vec2; 2], Option<String>);
+
+impl PlateCorner {
+    /// The curve's ends, on the first part's skin and on the plate, each as far out as asked or as both have room for all along
+    /// the joint: the parts are whole under it, and it is clear of the first part's other walls. `None` with no room.
+    fn curve(&self, picks: [&BentPick<'_>; 2], read: &ToeSection) -> Option<Laid> {
+        use crate::weld_build::{TOUCH, toe_runs};
+        use cad_geom::vec_geom::Vec2Geom as _;
+        use solidcraft_kernel::{BoolOp, boolean};
+        let ([stem, plate], back) = (self.toes, -Vec2::X);
+        let side = if self.second { -1.0 } else { 1.0 };
+        // (a strip just under the part's skin, `run` long from the groove's edge `from`)
+        let whole = |part: &Body, from: Vec2, way: Vec2, side: f64, run: f64| {
+            let into = way.perp() * side;
+            let at = |along: f64, deep: f64| from + way * along + into * deep;
+            let (near, far) = (read.tol, run - read.tol);
+            let mut corners = [at(near, near), at(far, near), at(far, MARK_HEIGHT), at(near, MARK_HEIGHT)];
+            if side < 0.0 {
+                corners.reverse();
+            }
+            let strip = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+            swept_along(picks[0], read, &strip).is_ok_and(|(strip, ..)| matches!(boolean(&strip, part, BoolOp::Cut), Ok(None)))
+        };
+        let up = toe_runs::longest(self.overlap, |run| whole(picks[0].part, stem, back, side, run))?;
+        let middles: Vec<_> = read.toe.iter().filter_map(|t| cut_frame(picks[0], t, 0.5, read.across).ok()).collect();
+        let clear = |foot: f64| {
+            let over = stem + back * up + back.perp() * (-side * foot);
+            let place = |&(p, y): &([f64; 3], [f64; 3])| v3(affine::parallelogram_point(p, read.across, y, over.x, over.y));
+            let places: Vec<Vec3> = middles.iter().map(place).collect();
+            picks[0].part.nearest_distances(&places).iter().all(|d| *d >= foot - TOUCH)
+        };
+        let foot = cad_geom::blended_curve::foot(self.height, self.overlap, stem.dist(plate));
+        let out = toe_runs::longest(foot, |foot| clear(foot) && whole(picks[1].part, plate, self.way, -side, foot))?;
+        let told = toe_runs::told(self.overlap, [Some(up), Some(out.min(self.overlap))]).and_then(|told| told.text());
+        let (a, b) = (stem + back * up, plate + self.way * out);
+        // (the face runs from the plate to the first part, the one under the root the other way)
+        Some(if self.second { ([plate, stem], [b, a], told) } else { ([stem, plate], [a, b], told) })
+    }
+}
+
+/// The groove `read` filled as `options` asks ([`filled`]), its blended faces beside a plate one curve from the first part
+/// round to the plate, the same all along the sides and round the corners (H132), as on a straight T; plain toes where there is
+/// no room for one. And what the user is told of them.
+fn filled_over(picks: [&BentPick<'_>; 2], read: &ToeSection, options: &FillOptions) -> Result<(ChannelFill, Vec<WeldNote>)> {
+    use solidcraft_kernel::{Contour, FillFailure, FillSide};
+    let (mut under, mut laid, mut notes) = (*options, Vec::new(), Vec::new());
+    for corner in corners_on_plate(picks, read, options) {
+        let (face, told) = match corner.curve(picks, read) {
+            Some((toes, out, told)) => {
+                laid.push((toes, out, corner.second));
+                (Contour::Flat, told)
+            }
+            None => (Contour::Convex { height: corner.height }, Some(crate::weld_build::TOES_PLAIN.to_owned())),
+        };
+        if corner.second {
+            under.second_face = Some(face);
+        } else {
+            under.face = face;
+        }
+        notes.extend(told.map(|text| WeldNote { text, warning: false }));
+    }
+    let mut fill = filled(read, &under)?;
+    for (toes, out, second) in laid {
+        if crate::weld_build::toe_runs::laid_over(&mut fill.region, toes, out, read.tol).is_none() {
+            let side = if second { FillSide::Second } else { FillSide::Face };
+            return Err(GrooveRefusal::Fill { why: FillFailure::BlendedToesOffChord { side }, fit: None }.into());
+        }
+    }
+    Ok((fill, notes))
+}
+
+/// `region`, in the cut of `read`, swept along its toe: the body, the plane it starts in and the path.
+fn swept_along(left: &BentPick<'_>, read: &ToeSection, region: &Region2) -> Result<(Body, Plane, Vec<PathSeg>)> {
     // the sweep starts where `across` × y runs along the path; else from the toe's other end
     let mut path: Vec<(PathSeg, usize)> = read.toe.iter().map(|t| (t.seg, t.outer)).collect();
     // round sharp corners it starts half way along a side, not in a mitre

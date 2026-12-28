@@ -25150,6 +25150,182 @@ fn a_fillet_round_a_tube_on_a_tube_is_one_bead_whatever_is_set_w363() {
     }
 }
 
+/// H127: a groove round a tube 33.7 x 3 that stands off a run 60.3, its end coped 2 mm larger than the run (r 32.15), upright
+/// and leaning 60 degrees: the weld is the tube's wall between the two rounds, ∫ (√(32.15² - y²) - √(30.15² - y²)) dA over the
+/// ring 13.85 to 16.85 = 620.24 mm3, and over sin 60 more leaning (716.19); 1.5 deep the ring 15.35 to 16.85, 327.62. An added
+/// fillet a3 lies over it as round the tube coped to the run itself (958.5, w363). With no opening there is nothing to fill.
+/// A root gap of 1 asked (H128): laid 1 mm lower, 620.24 - pi (16.85² - 13.85²) = 330.90. With its face 1 high, 0.5 hollow,
+/// or blended 1 high and run out 2 mm, the flat weld and what lies between that face and the tube's outside line, summed round
+/// the joint: 788.0, 547.7 and 928.6; convex leaning 909.3.
+#[test]
+fn a_groove_round_a_tube_on_a_round_one_is_filled_h127() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let run = |r: f64| solidcraft_kernel::cylinder([-150.0, 0.0, 0.0].into(), [1.0, 0.0, 0.0].into(), r, 300.0).unwrap();
+    let pipe = cut(&run(30.15), &run(26.15));
+    let tube = |degrees: f64, cope: f64| {
+        let (sin, cos) = degrees.to_radians().det_sin_cos();
+        let bar =
+            |r: f64, by: f64| solidcraft_kernel::cylinder([-by * cos, 0.0, -by * sin].into(), [cos, 0.0, sin].into(), r, 130.0 + 2.0 * by).unwrap();
+        (cut(&cut(&bar(16.85, 0.0), &run(cope)), &bar(13.85, 1.0)), [60.0 * cos, 16.85, 60.0 * sin])
+    };
+    let weld = |(tube, side): &(Body, [f64; 3]), size: &[(&str, f64)], edit: &dyn Fn(&mut WeldSettings)| {
+        let groove = vec![near_face("tube", tube, *side), near_face("run", &pipe, [60.0, 0.0, 30.15])];
+        let s = saved("butt", size, vec![("groove", groove)], |s| {
+            (s.face, s.groove) = ("flat".into(), "bevel".into());
+            edit(s);
+        });
+        build_weld(&s, &[("tube", tube), ("run", &pipe)])
+    };
+    let (upright, leaning) = (tube(90.0, 32.15), tube(60.0, 32.15));
+    let partly = |s: &mut WeldSettings| s.penetration = "partial".into();
+    for (what, tube, size, edit, want) in [
+        ("upright", &upright, [("h", 1.0)], &(|_: &mut WeldSettings| ()) as &dyn Fn(&mut WeldSettings), 620.24),
+        ("leaning", &leaning, [("h", 1.0)], &|_| (), 716.19),
+        ("partly", &upright, [("s", 1.5)], &partly, 327.62),
+        ("a root gap of 1", &upright, [("h", 1.0)], &|s| s.root_gap = Some(1.0), 330.90),
+        ("with a fillet", &upright, [("a", 3.0)], &|s| (s.add_fillet, s.all_around) = (true, true), 620.24 + 958.5),
+    ] {
+        let got = weld(tube, &size, edit).unwrap_or_else(|e| panic!("{what}: {e}"));
+        about(what, &got, want, 5e-3);
+        assert_eq!(got.bodies.len(), 1, "{what}: one bead");
+    }
+    for (tube, face, height, want) in
+        [(&upright, "convex", 1.0, 788.0), (&upright, "concave", 0.5, 547.7), (&upright, "blended", 1.0, 928.6), (&leaning, "convex", 1.0, 909.3)]
+    {
+        let (shape, blend) = if face == "blended" { ("convex", true) } else { (face, false) };
+        let got = weld(tube, &[("h", height)], &|s| (s.face, s.blend_toes) = (shape.into(), blend));
+        let got = got.unwrap_or_else(|e| panic!("{face}: {e}"));
+        assert!(!got.notices.iter().any(|n| n.text().is_some_and(|t| t.contains("drawn flat"))), "{face}: {:?}", got.notices);
+        about(face, &got, want, 5e-3);
+        assert_eq!(got.bodies.len(), 1, "{face}: one bead");
+    }
+    let shut = weld(&tube(90.0, 30.15), &[("h", 1.0)], &|_| ()).err().map(|e| e.to_string());
+    assert!(shut.as_ref().is_some_and(|e| e.contains("no groove to fill")), "{shut:?}");
+}
+
+/// H128: a tube 60.3 x 4 on a round one as wide (r 30.15), its end coped 2 mm larger (r 32.15): the wall between the two rounds,
+/// ∫ (√(32.15² - y²) - √(30.15² - y²)) dA over the ring 26.15 to 30.15 = 2131.8 mm3. Its sides run out where the lower one is
+/// widest, so it has the level face alone; the narrower tube has them all.
+#[test]
+fn a_groove_round_a_tube_as_wide_as_the_round_one_is_filled_h128() {
+    let along = |r: f64| solidcraft_kernel::cylinder([-150.0, 0.0, 0.0].into(), [1.0, 0.0, 0.0].into(), r, 300.0).unwrap();
+    let up = |r: f64, from: f64| solidcraft_kernel::cylinder([0.0, 0.0, from].into(), UP.into(), r, 130.0 - 2.0 * from).unwrap();
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let run = cut(&along(30.15), &along(26.15));
+    for (radius, level) in [(30.15, true), (16.85, false)] {
+        let tube = cut(&cut(&up(radius, 0.0), &along(32.15)), &up(radius - 4.0, -1.0));
+        let groove = vec![near_face("tube", &tube, [radius, 0.0, 80.0]), near_face("run", &run, [100.0, 0.0, 30.15])];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| (s.face, s.groove) = ("flat".into(), "bevel".into()));
+        let parts = [("tube", &tube), ("run", &run)];
+        assert_eq!(super::butt_face_level_only(&s, &parts), level, "{radius}");
+        if level {
+            about("as wide", &build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}")), 2131.8, 5e-3);
+        }
+    }
+}
+
+/// H127: a box section 40 x 40 x 4 that leans 60 degrees on a plate, its end sawn level 2 mm over it: all round the weld is its
+/// wall's level cut, (40² - 32²) / sin 60 = 665.1 mm2, 2 high: 1330.2 mm3; along the leaning wall alone 40 x 4 / sin 60 x 2 =
+/// 369.5; 2 deep all round (40² - 36²) / sin 60 x 2 = 702.1.
+#[test]
+fn a_groove_round_a_leaning_box_section_is_filled_h127() {
+    let (sin, cos) = 60.0_f64.to_radians().det_sin_cos();
+    // (a point `x` across it and `t` along it, in the plane it leans in)
+    let at = |x: f64, t: f64| [-x * sin + t * cos, 0.0, x * cos + t * sin];
+    let bar = |half: f64, ends: [f64; 2]| {
+        let corners = [at(-half, ends[0]), at(half, ends[0]), at(half, ends[1]), at(-half, ends[1])].map(|[x, _, z]| [x, -half, z]);
+        let lines: Vec<Curve> = (0..4).map(|k| Curve::Line { start: corners[k], end: corners[(k + 1) % 4] }).collect();
+        profiles::extrude_curves(&lines, [0.0, 1.0, 0.0], 2.0 * half, true).unwrap()
+    };
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let tube = cut(&cut(&bar(20.0, [-60.0, 150.0]), &bar(16.0, [-61.0, 151.0])), &block([-200.0, -30.0, -100.0], [200.0, 30.0, 2.0]));
+    let plate = block([-100.0, -60.0, -12.0], [100.0, 60.0, 0.0]);
+    let toe = at(-20.0, 60.0);
+    let weld = |around: bool, depth: Option<f64>| {
+        let groove = vec![near_face("tube", &tube, toe), near_face("plate", &plate, [90.0, 0.0, 0.0])];
+        let s = saved("butt", &[depth.map_or(("h", 1.0), |s| ("s", s))], vec![("groove", groove)], |s| {
+            (s.face, s.groove, s.all_around) = ("flat".into(), "bevel".into(), around);
+            s.penetration = if depth.is_some() { "partial" } else { "full" }.into();
+        });
+        build_weld(&s, &[("tube", &tube), ("plate", &plate)]).unwrap_or_else(|e| panic!("{around}, {depth:?}: {e}"))
+    };
+    about("all round", &weld(true, None), 1330.2, 1e-3);
+    about("the leaning wall", &weld(false, None), 369.5, 1e-3);
+    about("2 deep", &weld(true, Some(2.0)), 702.1, 1e-3);
+}
+
+/// H134: a hopper 40 x 40 x 3 at its foot, its walls 10 out over 150 (1 in 15), 2 mm over a plate. Carried on `t` down its half
+/// is 20 - t / 15 outside and 17 - t / 15 inside: 4 x 3 x (37 - 2 t / 15) mm2 there, 884.8 mm3 over the 2; along one wall alone
+/// 3 x 2 x (20 - t / 15), 239.2; two walls upright 4 x (3 x (20 - t / 15) + 51), 886.4. With a face that stands `e` out of the
+/// walls' planes 4 x ((o + e)2 - o2) more at each height, summed: an arc 1 high from 0.05 up the wall to 0.05 out on the plate
+/// 269.141, one 0.5 deep -104.644; blended 1 high, run out 2, from 2 up the wall to 1 + 2 + 2.0044 / 4 = 3.5011 out (x 23.3678)
+/// 508.849. Its foot flat on the plate there is nothing to fill (R10).
+#[test]
+fn a_groove_round_a_hopper_on_a_plate_is_filled_h134() {
+    let (even, one_way) = (hopper([20.0, 20.0], [3.0, 3.0], [10.0, 10.0]), hopper([20.0, 20.0], [3.0, 3.0], [10.0, 0.0]));
+    let weld = |hopper: &Body, gap: f64, (face, height, blended): (&str, f64, bool), around: bool| {
+        let plate = block([-100.0, -100.0, -12.0 - gap], [100.0, 100.0, -gap]);
+        let groove = vec![face_pick_at(hopper, "hopper", [25.0, 0.0, 75.0]), face_pick_at(&plate, "plate", [90.0, 0.0, -gap])];
+        let s = saved("butt", &[("h", height)], vec![("groove", groove)], |s| {
+            (s.face, s.groove, s.all_around, s.blend_toes) = (face.into(), "square".into(), around, blended);
+        });
+        build_weld(&s, &[("hopper", hopper), ("plate", &plate)])
+    };
+    let cases = [
+        ("flat", &even, ("flat", 1.0, false), true, 884.8),
+        ("one wall", &even, ("flat", 1.0, false), false, 239.2),
+        ("two walls upright", &one_way, ("flat", 1.0, false), true, 886.4),
+        ("convex", &even, ("convex", 1.0, false), true, 884.8 + 269.141),
+        ("concave", &even, ("concave", 0.5, false), true, 884.8 - 104.644),
+        ("blended", &even, ("convex", 1.0, true), true, 884.8 + 508.849),
+    ];
+    for (what, hopper, face, around, want) in cases {
+        let got = weld(hopper, 2.0, face, around).unwrap_or_else(|e| panic!("{what}: {e}"));
+        about(what, &got, want, 1e-3);
+        assert_eq!(got.bodies.len(), 1, "{what}");
+        assert!(!got.notices.iter().filter_map(WeldNotice::text).any(|t| t.contains("drawn flat")), "{what}: {:?}", got.notices);
+        if what == "blended" {
+            let bb = got.bodies[0].exact_bounds().unwrap();
+            assert!((bb.max.x - 23.3678).abs() < 1e-3 && (bb.max.z - 1.9956).abs() < 1e-3 && (bb.min.z + 2.0).abs() < 1e-3, "{bb:?}");
+        }
+    }
+    assert!(weld(&even, 0.0, ("convex", 1.0, true), true).is_err(), "its foot lies on the plate: nothing to fill");
+}
+
+/// H134: that hopper of four plates, cut up its corners. All around from one of them is the one weld round all four: 884.8 mm3 in
+/// the 2 mm gap (it was one plate's); the fillet z4 on the plate itself is the one round the hopper of one piece, more than its
+/// 4 x 40 of sides, 4 x 4 x sin(86.186) / 2 = 7.982 mm2 each: 1277.2.
+#[test]
+fn all_around_a_hopper_of_four_plates_is_one_weld_h134() {
+    let whole = hopper([20.0, 20.0], [3.0, 3.0], [10.0, 10.0]);
+    let walls: Vec<Body> = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+        .iter()
+        .map(|[a, b]| {
+            let corners = [[0.0, 0.0], [200.0, -200.0], [200.0, 200.0]].map(|[x, y]: [f64; 2]| [a * x - b * y, b * x + a * y, -10.0]);
+            let lines: Vec<Curve> = (0..3).map(|k| Curve::Line { start: corners[k], end: corners[(k + 1) % 3] }).collect();
+            let wedge = profiles::extrude_curves(&lines, [0.0, 0.0, 1.0], 200.0, true).unwrap();
+            solidcraft_kernel::boolean(&whole, &wedge, BoolOp::Intersect).unwrap().unwrap()
+        })
+        .collect();
+    let on = |gap: f64, pieces: &[Body], kind: &str| {
+        let plate = block([-100.0, -100.0, -12.0 - gap], [100.0, 100.0, -gap]);
+        let mut parts: Vec<(&str, &Body)> = ["a", "b", "c", "d"].into_iter().zip(pieces).collect();
+        parts.push(("plate", &plate));
+        let picks = vec![face_pick_at(&pieces[0], "a", [25.0, 0.0, 75.0]), face_pick_at(&plate, "plate", [90.0, 0.0, -gap])];
+        let (size, group) = if kind == "butt" { (("h", 1.0), "groove") } else { (("z", 4.0), "line") };
+        let s = saved(kind, &[size], vec![(group, picks)], |s| {
+            (s.face, s.all_around, s.size_by_leg) = ("flat".into(), true, kind == "fillet");
+        });
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        assert_eq!(got.bodies.len(), 1, "{kind}: {:?}", got.notices);
+        got
+    };
+    about("the groove", &on(2.0, &walls, "butt"), 884.8, 1e-3);
+    let one = volume_of(&on(0.0, std::slice::from_ref(&whole), "fillet").bodies);
+    assert!(one > 1277.2, "round the hopper of one piece: {one}");
+    about("the fillet", &on(0.0, &walls, "fillet"), one, 3e-3);
+}
+
 /// B16-9: a concave face 1 deep round the square branch is told where it does not fit: at the sides, 124
 /// degrees open, legs of 4 root 2 leave a line of 10.2 between the toes, 20 degrees off the run's skin at the
 /// toe (25.3, less the 5.4 the skin bulges over its chord), so an arc dips at most 5.1 x tan 10 = 0.90 before

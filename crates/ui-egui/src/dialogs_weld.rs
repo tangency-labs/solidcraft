@@ -150,6 +150,11 @@ struct Built {
     no_around: bool,
     /// For a butt weld, whether it joins a T whose stem is cut from one face only.
     t_one_face: bool,
+    /// For a butt weld, whether it can have the level face alone.
+    level_only: bool,
+    /// For a fillet, how many times its throat its equal legs are in its corner, on the arrow side and on
+    /// the other.
+    legs_per_throat: [Option<f64>; 2],
     /// What it was built from: the weld and the model.
     from: (solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>),
 }
@@ -878,20 +883,35 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 let (known, opens) = (state.panel.read_groove, state.editing.is_some() && state.panel.read_groove.is_none());
                 state.jobs.build = Some((
                     key,
-                    off_thread(move || Built {
-                        groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
-                        closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
-                        stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
-                        stake_size: solidcraft_engine::weld_beads::weld_stake_size(&settings, &world),
-                        no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
-                        no_around: solidcraft_engine::weld_beads::weld_no_way_around(&settings, &world),
-                        t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
-                        // (the start its From/To or intermittent lengths chose afresh is saved in
-                        // the settings kept with the preview, for OK to place)
-                        beads: standing
-                            .map_or_else(|| solidcraft_engine::weld_beads::build_weld_preview_for(&task, &mut settings, &world, last.as_deref()), Ok),
-                        task,
-                        from: (settings, world),
+                    off_thread(move || {
+                        let model = world.clone();
+                        solidcraft_engine::weld_beads::asked_once(&model, || Built {
+                            // (what is told of the joint is told of the groove the panel takes)
+                            groove: {
+                                let read = solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world);
+                                if let Some(groove) = read.filter(|groove| !opens && read != known && !flare_named(groove)) {
+                                    settings.groove = groove.to_owned();
+                                }
+                                read
+                            },
+                            closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
+                            round_gap: solidcraft_engine::weld_beads::weld_rings_a_gap(&settings, &world),
+                            legs_per_throat: solidcraft_engine::weld_beads::weld_legs_per_throat(&settings, &world),
+                            stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
+                            stake_size: solidcraft_engine::weld_beads::weld_stake_size(&settings, &world),
+                            no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
+                            no_around: solidcraft_engine::weld_beads::weld_no_way_around(&settings, &world),
+                            t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
+                            level_only: solidcraft_engine::weld_beads::weld_face_level_only(&settings, &world),
+                            // (the start its From/To or intermittent lengths chose afresh is saved in
+                            // the settings kept with the preview, for OK to place)
+                            beads: standing.map_or_else(
+                                || solidcraft_engine::weld_beads::build_weld_preview_for(&task, &mut settings, &world, last.as_deref()),
+                                Ok,
+                            ),
+                            task,
+                            from: (settings, world),
+                        })
                     }),
                 ));
             }
@@ -908,6 +928,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 state.panel.no_other_side = None;
                 state.panel.no_way_around = false;
                 state.panel.t_one_face = false;
+                state.panel.level_only = false;
             }
             Err(why) => show_preview(state, Err(why)),
         }
@@ -997,6 +1018,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             }
             // a T cut from one face: its side offered, Both greyed (that is a K)
             state.panel.t_one_face = built.t_one_face;
+            state.panel.level_only = built.level_only;
             if built.t_one_face {
                 state.panel.both_sides = false;
             }
