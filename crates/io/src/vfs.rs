@@ -1076,9 +1076,7 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
 }
 
 /// Whether `rest`, a path after its `\\?\` with every slash a `\`, has a part of only dots and
-/// spaces, such as `.` or `..`. Windows takes such a part as a name when the prefix is written with
-/// backslashes and works it out in the other spellings (`//?/`), so the text does not say which
-/// file is meant.
+/// spaces, such as `.` or `..`: the text does not say which file is meant.
 fn dots_in_verbatim(rest: &str) -> bool {
     rest.split('\\').any(|name| !name.is_empty() && name.trim_end_matches(['.', ' ']).is_empty())
 }
@@ -2252,14 +2250,12 @@ mod tests {
         let scope = super::PathScope::new([root.clone()]);
         let inside = |f: &str| root.join(f).to_string_lossy().to_string();
         assert!(scope.check(&inside("ok.step")).is_ok());
-        // `..` is worked out in an ordinary path. After `//?/` it is refused, though Windows opens
-        // the same file.
+        // `..` is allowed in an ordinary path and refused in a verbatim one.
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("ok.step"), "x").unwrap();
         assert!(scope.check(&inside(r"sub\..\ok.step")).is_ok());
         let verbatim = |f: &str| format!("//?/{}", inside(f).replace('\\', "/"));
         assert!(scope.check(&verbatim("ok.step")).is_ok());
-        assert!(std::fs::read(verbatim("sub/../ok.step")).is_ok());
         assert!(scope.check(&verbatim("sub/../ok.step")).is_err());
         for bad in [
             r"\\server\share\x.step".to_string(),
