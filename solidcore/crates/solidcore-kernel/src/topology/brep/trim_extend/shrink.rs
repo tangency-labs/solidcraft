@@ -104,9 +104,11 @@ use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
 
 mod crossings;
+mod heights;
 mod one_curve;
 
-use crossings::{crosses, crosses_nothing, folds_from, no_corner, pieces_of, starts_at, MovedLoop};
+use crossings::{crosses, crosses_nothing, folds_from, no_corner, starts_at, MovedLoop};
+use heights::{comes_back, rises_past, swings_away};
 use one_curve::parts_a_curve;
 
 const OP: &str = "topology::brep::trim_extend::shrink_trim";
@@ -998,8 +1000,29 @@ const LOOKED_AT: [f64; 6] = [0.0625, 0.125, 0.25, 0.5, 0.75, 1.0];
 /// parameter `to`: `Some(true)` the way the run moves, `step`, `Some(false)` away from it. The
 /// first of a few points of it, nearest `v` first, off the line across `step` by more than the
 /// tolerance says; where none is (the start of a round, split off short), the way it runs at `to`.
+/// One that these say goes the run's way, but that swings away between them first, bends away
+/// ([`swings_away`]; `along` is the cosine of the angle between `step` and the way it leaves `v`).
 /// `None` for one that runs straight on.
 fn bends_along(
+    k: &Kernel,
+    nb: &Use,
+    before: bool,
+    to: f64,
+    (v, step): (Point3, Vec3),
+    along: f64,
+    tol: f64,
+) -> Result<Option<bool>> {
+    let way = way_along(k, nb, before, to, (v, step), tol)?;
+    if way != Some(true) || is_straight(&nb.curve, tol)? {
+        return Ok(way);
+    }
+    let from = shared_end(nb, before);
+    let away = swings_away(k, &nb.curve, [from, to], (v, step), along, tol)?;
+    Ok(Some(!away))
+}
+
+/// [`bends_along`] by the points read alone.
+fn way_along(
     k: &Kernel,
     nb: &Use,
     before: bool,
@@ -1256,18 +1279,28 @@ fn leaves_from(
 }
 
 /// Whether the edge `u`, passed by the moved edge without meeting it, turns back on its way to its
-/// far end `w`, where the run moves along `step`: part of it lies farther that way than `w`. Read
-/// at the ends of its pieces ([`pieces_of`]).
+/// far end `w`, where the run moves along `step`: part of it lies farther that way than `w`.
+/// Enclosed ([`rises_past`]).
 fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bool> {
-    if is_straight(&u.curve, tol)? {
-        return Ok(false);
-    }
-    for t in pieces_of(k, &u.curve, &u.interval)? {
-        if (u.curve.evaluate_point(k, t)? - w).dot(step) > tol {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(!is_straight(&u.curve, tol)? && rises_past(k, &u.curve, &u.interval, (w, step), tol)?)
+}
+
+/// Whether the edge `u` dips on the way from the corner the walk reaches it at to its parameter
+/// `to` ([`comes_back`]): it goes the way a straight edge on a plane moves, `step`, from the run's
+/// corner `v`, and comes back. The moved edge meets the dip on its way, and what lies past
+/// it would go with the strip, though the edge meets the moved one again farther on. `later`: not
+/// the first edge walked.
+fn dips(
+    k: &Kernel,
+    u: &Use,
+    before: bool,
+    to: f64,
+    from: (Point3, Vec3),
+    later: bool,
+    tol: f64,
+) -> Result<bool> {
+    let start = shared_end(u, before);
+    Ok(!is_straight(&u.curve, tol)? && comes_back(k, &u.curve, [start, to], from, later, tol)?)
 }
 
 /// Where the moved edge `m` at its end `at` (0: the start of the run; 1: its end) meets the loop
@@ -1279,10 +1312,11 @@ fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bo
 /// and the walk goes on); one the moved edge meets is cut there; one passed (shorter than the
 /// distance: a chamfer, a round at the corner, a groove's side) goes. A corner on the moved edge
 /// itself is where the two meet, or is passed ([`leaves_from`]).
-/// `None` where it meets none, or passes an edge that itself turns back (a groove's round bottom:
-/// a far side, which the edge can be moved up to). A corner past a short edge is read by the
-/// chord to the moved edge ([`nearest_on`]), so past half a turn of a curved face it can be
-/// misread; the run's own is read in the surface.
+/// `None` where it meets none, or passes an edge that itself turns back (a groove's round bottom: a
+/// far side, which the edge can be moved up to), or, moved straight on a plane, one that [`dips`]
+/// before the moved edge meets it (not past a corner where it has left the region). A corner past a
+/// short edge is read by the chord to the moved edge ([`nearest_on`]), so past half a turn of a
+/// curved face it can be misread; the run's own is read in the surface.
 ///
 /// # Errors
 ///
@@ -1305,6 +1339,8 @@ fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Resul
     // how long the edges walked are, this one with them: no point of it lies farther along the
     // surface from the moved edge's end than that and the distance the end moved
     let mut length = 0.0;
+    // whether the walk is still beside the region the run moves through
+    let mut beside = true;
     for passed in 0..round.len() {
         let i = if before {
             round.len().saturating_sub(passed.saturating_add(1))
@@ -1369,6 +1405,7 @@ fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Resul
                 };
                 let normal = normal_at(k, &g.surf, &g.dom, w)?;
                 if !opens_to(normal, g.to_left(), arriving, out, way) {
+                    beside = false;
                     step = None;
                 }
             }
@@ -1394,16 +1431,20 @@ fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Resul
             touched,
             g.tol,
         )?;
+        let far = shared_end(u, !before);
+        let to = found.as_ref().map_or(far, |c| c.on_neighbour);
         // a neighbour the run goes on smoothly into is met, or passed, only where it bends the way
         // the run moves: up to the cut, or all of it
         if passed == 0 && along <= SMOOTH {
-            let far = shared_end(u, !before);
-            let to = found.as_ref().map_or(far, |c| c.on_neighbour);
-            if bends_along(k, u, before, to, (v, first), g.tol)? != Some(true) {
+            if bends_along(k, u, before, to, (v, first), along, g.tol)? != Some(true) {
                 return Err(unsupported(
                     "it runs on smoothly into the edge next to it, which never meets the moved edge: pick that edge too",
                 ));
             }
+        }
+        let judged = m.straight && beside && step.is_some();
+        if judged && dips(k, u, before, to, (v, first), passed > 0, g.tol)? {
+            return Ok(None);
         }
         if let Some(c) = found {
             return Ok(Some(RunEnd {

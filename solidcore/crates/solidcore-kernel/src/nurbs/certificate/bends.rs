@@ -22,7 +22,7 @@ use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
-use crate::nurbs::math::gamma;
+use crate::nurbs::math::{gamma, CPoint};
 use crate::offset::construction::bernstein::{
     cross_bounded, deriv_u3_bounded, dot_bounded, mul3_bounded, sub3_bounded, Bernstein2,
     Binomials, Bounded, Bounded3, MAX_DEGREE,
@@ -37,9 +37,9 @@ const TOLD: f64 = 1.0e-8;
 /// The longest stretch that may be passed over, as a fraction of the tolerance ([`turns`]).
 const SHORT: f64 = 1.0e-3;
 
-/// A span an interval reaches into: `H` and `W` over the whole of it, and the stretch of its
-/// parameter, from 0 to 1, that the interval holds.
-type SpanOver = (Bounded3, Bounded, [f64; 2]);
+/// A span an interval reaches into: `H` and `W` over the whole of it, the stretch of its
+/// parameter, from 0 to 1, that the interval holds, and its two knots.
+type SpanOver = (Bounded3, Bounded, [f64; 2], [f64; 2]);
 
 /// `f` over the stretch `[from, to]` of its parameter.
 fn over_stretch(f: &Bounded, [from, to]: [f64; 2]) -> Bounded {
@@ -85,7 +85,7 @@ impl RailSpans {
             let stretch = [(lo - a) / (b - a), (hi - a) / (b - a)];
             let held = |f: &Bernstein2, err: f64| Bounded { f: f.clone(), err };
             let h = [x, y, z].map(|f| held(f, self.err_xyz));
-            out.push((h, held(w, self.err_w), stretch));
+            out.push((h, held(w, self.err_w), stretch, [*a, *b]));
         }
         out
     }
@@ -111,8 +111,9 @@ struct Stretch {
     dn: Bounded3,
     w: Bounded,
     width: f64,
-    /// Whether it starts at the span's (or the interval's) start, and ends at its end.
-    ends: [bool; 2],
+    /// How many of `N`'s first coefficients are 0, and of its last, by the curve's own poles
+    /// ([`still_at`]), not by their size.
+    still: [usize; 2],
     depth: usize,
 }
 
@@ -125,13 +126,13 @@ impl Stretch {
         let ((n0, n1), (dn0, dn1), (w0, w1)) =
             (halves(&self.n), halves(&self.dn), self.w.halves(true));
         let (width, depth) = (0.5 * self.width, self.depth + 1);
-        let [start, end] = self.ends;
-        [(n0, dn0, w0, [start, false]), (n1, dn1, w1, [false, end])].map(|(n, dn, w, ends)| Self {
+        let [start, end] = self.still;
+        [(n0, dn0, w0, [start, 0]), (n1, dn1, w1, [0, end])].map(|(n, dn, w, still)| Self {
             n,
             dn,
             w,
             width,
-            ends,
+            still,
             depth,
         })
     }
@@ -141,10 +142,10 @@ impl Stretch {
     /// bound shows.
     ///
     /// It turns at `axis . (N x N') / |N|^2` in the span's parameter. Where `N` may come to 0 that
-    /// has no bound, and the cone its coefficients lie in is taken: `N` is in it all along. At an
-    /// end of the span the first coefficients may be 0 (within their rounding: two poles in one
-    /// place). Inside the span they may not: `N` could turn about there from one stretch to the
-    /// next (a cusp).
+    /// has no bound, and the cone its coefficients lie in is taken: `N` is in it all along. The
+    /// first and last coefficients known to be 0 (two poles in one place) point nowhere and are left
+    /// out. One that is only within its rounding of 0 may point any way, against the rest too: no
+    /// bound shows.
     fn turning(&self, turn: f64, slowest: f64) -> f64 {
         if slowest > 0.0 {
             return widened([0.0, turn.max(0.0) / slowest * self.width])[1];
@@ -158,26 +159,17 @@ impl Stretch {
                 .zip(z.f.coefficients())
                 .map(|((x, y), z)| Vec3::new(*x, *y, *z))
                 .collect();
-        let still = |c: &&Vec3| c.length() <= 2.0 * err;
-        let [start, end] = self.ends;
-        let from = if start {
-            all.iter().take_while(still).count()
-        } else {
-            0
-        };
-        let past = if end {
-            all.iter().rev().take_while(still).count()
-        } else {
-            0
-        };
-        let moving = all.get(from..all.len() - past).unwrap_or_default();
+        let untold = |c: &Vec3| c.length() <= 2.0 * err;
+        let [from, past] = self.still;
+        let to = all.len().saturating_sub(past);
+        let moving = all.get(from..to).unwrap_or_default();
         let sum = moving.iter().fold(Vec3::ZERO, |sum, c| sum + *c);
         let Some((_, along)) = sum.length_and_unit() else {
             return f64::INFINITY;
         };
         let mut sine = 0.0_f64;
         for c in moving {
-            if still(&c) || c.dot(along) <= err {
+            if untold(c) || c.dot(along) <= err {
                 return f64::INFINITY;
             }
             sine = sine.max((c.cross(along).length() + err) / (c.length() - err));
@@ -245,6 +237,44 @@ impl Stretch {
     }
 }
 
+/// How many of the first coefficients of `N` ([`turns`]) are 0 over the span of `nurb` that starts
+/// at the knot `at`, or (`end`) of the last over the one that ends there, by poles of the curve in
+/// one place, the same numbers: `j` of them where the span's `j + 1` first Bézier poles are one
+/// point, for `H'` and `W'` start with `j` zeros then, and with them `N = H' W - H W'`.
+///
+/// The curve's point at a knot `m`-fold is a combination of `p + 1 - m` poles of its own (`p` the
+/// degree), and the Bézier poles that follow it of those and one more each. So a run of `r` poles
+/// in one place that starts at the first of them gives `r - 1` zeros, where that is at least
+/// `p - m`, and none else.
+fn still_at(nurb: &NurbCurve, at: f64, end: bool) -> usize {
+    let (p, knots, poles) = (nurb.degree(), nurb.knots(), nurb.cpts());
+    let fold = knots.iter().filter(|u| **u == at).count();
+    let Some(first) = knots.iter().position(|u| *u == at) else {
+        return 0;
+    };
+    // the pole the run is counted from: the last before the knot, or the first after it
+    let from = if end {
+        first.checked_sub(1)
+    } else {
+        (first + fold).checked_sub(p + 1)
+    };
+    let Some((from, pole)) = from.and_then(|i| Some((i, poles.get(i)?))) else {
+        return 0;
+    };
+    let same = |c: &&CPoint| c.x == pole.x && c.y == pole.y && c.z == pole.z && c.w == pole.w;
+    let run = if end {
+        poles.iter().take(from + 1).rev().take_while(same).count()
+    } else {
+        poles.iter().skip(from).take_while(same).count()
+    };
+    let zeros = run.saturating_sub(1);
+    if zeros >= p.saturating_sub(fold) {
+        zeros.min(p)
+    } else {
+        0
+    }
+}
+
 /// Whether `nurb` over `interval`, a curve in a plane, anywhere turns counter-clockwise about
 /// `axis` (the plane's unit normal) on a radius of `radius` or less: its offset by `radius` to its
 /// left folds there.
@@ -252,7 +282,7 @@ impl Stretch {
 /// A stretch still not told is passed over where it is no longer than [`SHORT`] of `tol` and turns
 /// so little that the offset runs back in it by no more than `tol` (`radius` times the angle its
 /// tangent turns counter-clockwise at most): the curve stands still in it without turning about,
-/// as at two poles in one place at its end. A corner rounded however small turns by its whole
+/// as at two poles in one place, the same numbers, at its end. A corner rounded however small turns by its whole
 /// angle, and is not. With a `tol` of 0 none is passed over.
 ///
 /// With `N = H' W - H W'`, `C' = N / W^2` and `C' x C'' = N x N' / W^4`, so the curvature about
@@ -284,7 +314,8 @@ pub(crate) fn turns(
         .cpts()
         .first()
         .map_or(Point3::ZERO, |c| Point3::new(c.x, c.y, c.z));
-    for (h, w, stretch) in RailSpans::about(nurb, near)?.within(interval) {
+    for (h, w, stretch, knots) in RailSpans::about(nurb, near)?.within(interval) {
+        let [at, end] = knots;
         k.check_cancelled(OP)?;
         let dh = deriv_u3_bounded(&h);
         // (a polynomial's `W` is 1, and `N` its hodograph)
@@ -305,7 +336,19 @@ pub(crate) fn turns(
             dn: dn.map(|f| over_stretch(&f, stretch)),
             w: over_stretch(&w, stretch),
             width: to - from,
-            ends: [true, true],
+            // (a stretch that starts or ends inside the span starts or ends at no knot)
+            still: [
+                if from > 0.0 {
+                    0
+                } else {
+                    still_at(nurb, at, false)
+                },
+                if to < 1.0 {
+                    0
+                } else {
+                    still_at(nurb, end, true)
+                },
+            ],
             depth: 0,
         }];
         let mut taken = 0;
@@ -397,7 +440,7 @@ pub fn leaves(
     }
     // (taken from the end, the one at the point last)
     let mut pieces = Vec::new();
-    for (h, w, stretch) in spans {
+    for (h, w, stretch, _) in spans {
         k.check_cancelled(OP)?;
         let h = h.map(|f| over_stretch(&f, stretch));
         let w = over_stretch(&w, stretch);
@@ -478,7 +521,6 @@ mod tests {
     use super::*;
     use crate::error::SolidError;
     use crate::kernel::CancelToken;
-    use crate::nurbs::math::CPoint;
 
     /// The Bézier curve on `net` over [0, 1], each point with its weight.
     fn bezier(net: &[([f64; 2], f64)]) -> NurbCurve {
@@ -636,6 +678,64 @@ mod tests {
         let net = [[0.0, 0.0], [0.0, 0.0], [5.0, 0.0], [10.0, 0.0], [15.0, 4.0]];
         assert_eq!(told(&net, Vec3::Z, 1.0), Turns::Never);
         assert_eq!(told(&net, -Vec3::Z, 100.0), Turns::Never);
+    }
+
+    /// The first step, of 5e-16, runs against the rest: the tangent of the curve turns about by
+    /// nearly half a turn, clockwise, where it is within its rounding of 0. That it is not 0 is all
+    /// that is known, so the curve is not proved to turn nowhere, nor run the other way. With the
+    /// step 0 it is straight.
+    #[test]
+    fn a_step_lost_in_the_rounding_is_not_taken_for_none() {
+        for (step, never) in [(-5e-16, false), (0.0, true)] {
+            let net = [[0.0, 0.0], [step, 0.0], [0.5, 5e-9]];
+            let mut back = net;
+            back.reverse();
+            for (net, axis) in [(net, -Vec3::Z), (back, Vec3::Z)] {
+                assert_eq!(told(&net, axis, 1.0) == Turns::Never, never, "{step}");
+            }
+        }
+    }
+
+    /// The zeros known at the knots of cubics: at the ends of the curve one fewer than the poles in
+    /// one place there; at a twofold knot, whose point lies between two poles in one place, one on
+    /// either side; at a threefold one, itself a pole, one on the side with another there; at a
+    /// onefold one, a point of three poles, none for two in one place.
+    #[test]
+    fn poles_in_one_place_stand_still_at_their_knot() {
+        let cubic = |xs: &[f64], fold: usize| {
+            let points = xs.iter().map(|x| CPoint::new(*x, 0.0, 0.0, 1.0)).collect();
+            let knots = [vec![0.0; 4], vec![0.3; fold], vec![1.0; 4]].concat();
+            NurbCurve::new(points, 3, knots).expect("a curve")
+        };
+        let ends = cubic(&[0.0, 0.0, 0.0, 2.0, 4.0, 4.0], 2);
+        assert_eq!(
+            (still_at(&ends, 0.0, false), still_at(&ends, 1.0, true)),
+            (2, 1)
+        );
+        assert_eq!(
+            (still_at(&ends, 0.3, true), still_at(&ends, 0.3, false)),
+            (0, 0)
+        );
+        let twofold = cubic(&[0.0, 0.7, 2.1, 2.1, 3.3, 4.0], 2);
+        let threefold = cubic(&[0.0, 0.7, 2.1, 2.1, 2.7, 3.3, 4.0], 3);
+        for (c, before, after) in [(&twofold, 1, 1), (&threefold, 1, 0)] {
+            assert_eq!(still_at(c, 0.3, true), before);
+            assert_eq!(still_at(c, 0.3, false), after);
+            assert_eq!((still_at(c, 0.0, false), still_at(c, 1.0, true)), (0, 0));
+        }
+        let onefold = cubic(&[0.0, 0.7, 0.7, 3.3, 4.0], 1);
+        assert_eq!(
+            (
+                still_at(&onefold, 0.3, true),
+                still_at(&onefold, 0.3, false)
+            ),
+            (0, 0)
+        );
+        // the straight line that stands still halfway turns nowhere
+        for axis in [Vec3::Z, -Vec3::Z] {
+            let got = turns(&Kernel::default(), &twofold, WHOLE, axis, 100.0, 1e-6);
+            assert_eq!(got.expect("read"), Turns::Never);
+        }
     }
 
     /// A corner of a quarter turn to the left, rounded within 4e-10: a stretch shorter than a
