@@ -37,6 +37,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, host_id: egui::Id, control: Cont
         Content::Disclosure { label, default_open, expanded } => {
             *expanded = ui_kit::section_with_key(ui, host_id, label, default_open, |_| ()).is_some();
         }
+        Content::CheckedDisclosure { label, default_open, checked, expanded } => {
+            *expanded = ui_kit::section_with_check(ui, host_id, label, default_open, checked, |_| ()).is_some();
+        }
         Content::Caption(text) => {
             *control_rect = Some(ui_kit::text(ui, text, ui_kit::Text::Inline).rect);
         }

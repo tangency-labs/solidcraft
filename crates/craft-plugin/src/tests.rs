@@ -950,6 +950,16 @@ fn dialog_layout_annotations_are_checked_at_load() {
         json!({"x-solidcraft-section":"   ","x-solidcraft-section-open":false}),
         "x-solidcraft-section-open"
     ));
+    let check = json!({"type":"boolean","x-solidcraft-section":"Lights","x-solidcraft-section-check":true});
+    assert!(with(json!({"x-solidcraft-sections":"collapsible"}), check.clone()).is_ok());
+    assert!(refused(json!({}), check, "x-solidcraft-section-check"), "only in a collapsible schema");
+    for extra in [
+        json!({"x-solidcraft-section":"Lights","x-solidcraft-section-check":true}),
+        json!({"type":"boolean","x-solidcraft-section":"","x-solidcraft-section-check":true}),
+        json!({"type":"boolean","x-solidcraft-section":"Lights","x-solidcraft-section-check":"yes"}),
+    ] {
+        assert!(refused(json!({"x-solidcraft-sections":"collapsible"}), extra.clone(), "x-solidcraft-section-check"), "{extra}");
+    }
     for source in [json!("missing"), json!("width"), json!(1)] {
         assert!(refused(json!({}), json!({"x-solidcraft-unit-from":source}), "x-solidcraft-unit-from"), "{source}");
     }

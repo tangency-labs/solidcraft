@@ -11,6 +11,10 @@ pub const SECTIONS: &str = "x-solidcraft-sections";
 /// On a property with a non-empty [`SECTION`] when [`SECTIONS`] is `"collapsible"`:
 /// `false` starts that section folded when the dialog opens (`true` by default).
 pub const SECTION_OPEN: &str = "x-solidcraft-section-open";
+/// On a boolean property with a non-empty [`SECTION`] when [`SECTIONS`] is `"collapsible"`:
+/// `true` draws the field as a checkbox in its heading; while it is unticked the section stays
+/// folded.
+pub const SECTION_CHECK: &str = "x-solidcraft-section-check";
 /// On a number property: the sibling choice whose current value is the field's unit suffix.
 pub const UNIT_FROM: &str = "x-solidcraft-unit-from";
 /// On a property: an `https` page the field's help button opens.
@@ -40,6 +44,16 @@ pub(crate) fn validate(schema: &Value, field: &str) -> Result<()> {
                 return Err(invalid(
                     at(SECTION_OPEN),
                     "must be a boolean on a field with a non-empty x-solidcraft-section when x-solidcraft-sections is \"collapsible\"",
+                ));
+            }
+        }
+        if let Some(check) = property.get(SECTION_CHECK) {
+            let heading = property.get(SECTION).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty());
+            let boolean = property.get("type").and_then(Value::as_str) == Some("boolean");
+            if !check.is_boolean() || !collapsible || !heading || !boolean {
+                return Err(invalid(
+                    at(SECTION_CHECK),
+                    "must be a boolean on a boolean field with a non-empty x-solidcraft-section when x-solidcraft-sections is \"collapsible\"",
                 ));
             }
         }
