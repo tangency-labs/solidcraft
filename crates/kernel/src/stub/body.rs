@@ -1410,6 +1410,9 @@ impl Body {
     pub fn point_inside_face(&self, _face: usize) -> Result<Vec3> {
         refused("Body::point_inside_face")
     }
+    pub fn points_inside_faces(&self) -> Result<Vec<Vec3>> {
+        refused("Body::points_inside_faces")
+    }
 
     /// The polylines of face `face`'s edges: none in the stub build.
     #[must_use]
