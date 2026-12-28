@@ -53,7 +53,7 @@ use crate::blend::fillet_solver::p1::{
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{
-    carried_flat_offsets, tangent_rollover_supports, Rollover,
+    carried_flat_offsets, tangent_rollover_supports, CarriedFlat, Rollover,
 };
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
@@ -455,8 +455,8 @@ impl FilletSession<'_> {
                     self.roll_rail_over(k, id, rail, rollover)?;
                 }
             }
-            if let Some((offsets, wedge)) = flat {
-                self.offset_rails_to(k, id, offsets, wedge)?;
+            if let Some(flat) = flat {
+                self.offset_rails_to(k, id, flat)?;
             }
         }
         Ok(())
@@ -700,23 +700,20 @@ impl FilletSession<'_> {
         Ok(())
     }
 
-    /// Solver `id`'s chamfer given the signed `offsets` from the surfaces its two rails run on
-    /// (each rolled or not) and the `wedge` (radians) between them ([`carried_flat_offsets`]):
-    /// each rail's offset surface, in the solver and in its fillet geometries, replaced by one of
-    /// that offset on the same surface, and the solver's radii and chamfer definition set to
-    /// match.
+    /// Solver `id`'s chamfer kept as its own flat ([`carried_flat_offsets`]): each rail's offset
+    /// surface, in the solver and in its fillet geometries, replaced by one of `flat`'s offset on
+    /// the same surface, and the solver's radii and chamfer definition set to match.
     ///
     /// # Errors
     /// A solver with no constant radii or no offset surface on a side (a defect: the rollover
     /// inputs come only from such a solver); those of the offset surfaces and of
     /// [`ChamferDefinition::of_offsets`].
-    fn offset_rails_to(
-        &mut self,
-        k: &Kernel,
-        id: FilletSolverId,
-        offsets: [f64; 2],
-        wedge: f64,
-    ) -> Result<()> {
+    fn offset_rails_to(&mut self, k: &Kernel, id: FilletSolverId, flat: CarriedFlat) -> Result<()> {
+        let CarriedFlat {
+            offsets,
+            into_wedge,
+            wedge,
+        } = flat;
         let offset_by = |own: &OffsetSurface, distance: f64| -> Result<OffsetSurface> {
             let mut surface = OffsetSurface::new(
                 k,
@@ -755,11 +752,11 @@ impl FilletSession<'_> {
                 SM_ERR,
             ));
         };
-        // the radii are lengths, each offset's sign the solver's orientation on its side
+        // the radii are lengths, each offset's sign the solver's orientation on its side; the
+        // definition takes each offset positive towards the other face's foot
         let ([d0, d1], [o0, o1]) = (offsets, solver.solver.orientations);
-        let radii = [d0 * o0, d1 * o1];
-        solver.fillet_radii = radii;
-        solver.solver.chamfer = Some(ChamferDefinition::of_offsets(radii, wedge)?);
+        solver.fillet_radii = [d0 * o0, d1 * o1];
+        solver.solver.chamfer = Some(ChamferDefinition::of_offsets(into_wedge, wedge)?);
         Ok(())
     }
 }

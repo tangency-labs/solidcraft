@@ -30,7 +30,7 @@
 //! | `cylinder_rollover_supports`, `cylinder_section`, `CylinderSection`, `prismatic_profile`, `Profile`, `offset_meet`, `full_span_line` (private) | none (solidcore-native) |
 //! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `RolledBand` (private) | none (solidcore-native) |
 //! | [`rolled_edge_point`] | none (solidcore-native) |
-//! | `carried_flat_offsets` (crate) | none (solidcore-native) |
+//! | `carried_flat_offsets`, `CarriedFlat` (crate) | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
 //! | `planar_section`, `planar_section_of_stretch`, `PlanarSection` (crate) | none (solidcore-native) |
 //! | `straight_stretch`, `section_along` (private) | none (solidcore-native) |
@@ -241,13 +241,24 @@ impl PlanarSection {
     }
 }
 
+/// A chamfer kept as its own flat past a crease ([`carried_flat_offsets`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CarriedFlat {
+    /// The signed offsets from the two faces it runs on, from each one's surface normal as the
+    /// rolled solver keeps them, whose point's feet are where the flat meets those faces.
+    pub offsets: [f64; 2],
+    /// The same offsets, each positive towards the other face's foot (the sign a chamfer's
+    /// definition takes, `ChamferDefinition::of_offsets`): one is negative where the point lies
+    /// outside the wedge, in a sharp corner with one leg much shorter than the other.
+    pub into_wedge: [f64; 2],
+    /// The angle (radians) between the two faces inside the wedge the flat cuts across.
+    pub wedge: f64,
+}
+
 /// A chamfer of signed offsets `offsets` on `faces` along the straight edge `filleted`, both faces
 /// planes, rolled as `rollovers` says onto planes past far edges of its faces, kept as its own
 /// flat: the line through its two contacts on `faces`, each face carried on past its far edge,
-/// run on until it meets each face it lies on once rolled. Its signed offsets from those faces
-/// (from each one's surface normal, as the rolled solver keeps them: turned where
-/// `opposite_normals`), whose point's feet are where the flat meets them, and the angle (radians)
-/// between the two faces inside the wedge the flat cuts across.
+/// run on until it meets each face it lies on once rolled ([`CarriedFlat`]).
 ///
 /// A ball rolled onto a face beyond keeps its offset from that face, and its section there is
 /// another flat; these offsets keep the chamfer's (tangency-labs/solidcraft#42206).
@@ -267,7 +278,7 @@ pub(crate) fn carried_flat_offsets(
     faces: [FaceId; 2],
     offsets: [f64; 2],
     rollovers: &[Option<Rollover>; 2],
-) -> Result<Option<([f64; 2], f64)>> {
+) -> Result<Option<CarriedFlat>> {
     let Some(PlanarSection {
         d,
         m,
@@ -378,14 +389,20 @@ pub(crate) fn carried_flat_offsets(
     if !(s * first > 0.0 && t * second > 0.0) {
         return Ok(None);
     }
-    // the wedge: each normal turned towards that point, the faces meet at pi less their angle
-    let (toward_n, toward_o) = (s.signum(), t.signum());
-    let (n, o) = (
-        (n.0 * toward_n, n.1 * toward_n),
-        (o.0 * toward_o, o.1 * toward_o),
+    // each normal turned into the wedge, towards the other face's foot: the faces meet at pi less
+    // the angle between them. That point lies outside the wedge where one leg is shorter than
+    // the other times the wedge's cosine, so it does not tell the way in
+    let (into_n, into_o) = (
+        dot(n, (q.0 - p.0, q.1 - p.1)).signum(),
+        dot(o, (p.0 - q.0, p.1 - q.1)).signum(),
     );
-    let wedge = det::atan2(cross(n, o).abs(), -dot(n, o));
-    Ok(Some(([s, t], wedge)))
+    let (inward_n, inward_o) = ((n.0 * into_n, n.1 * into_n), (o.0 * into_o, o.1 * into_o));
+    let wedge = det::atan2(cross(inward_n, inward_o).abs(), -dot(inward_n, inward_o));
+    Ok(Some(CarriedFlat {
+        offsets: [s, t],
+        into_wedge: [s * into_n, t * into_o],
+        wedge,
+    }))
 }
 
 /// The section of the constant round of signed offsets `offsets` on `faces` across the middle

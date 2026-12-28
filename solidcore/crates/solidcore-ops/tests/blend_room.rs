@@ -1418,6 +1418,11 @@ fn flat_run_on(pts: &[(f64, f64)], i: usize, a: f64, b: f64) -> f64 {
 ///   and 3.863).
 /// - Short sides on both sides of the edge, each next side turning 0.3 degrees: a corner of 165
 ///   degrees between sides of 3.58 and 3.26, chamfered 4.5, over the height 21.72: 57.06004.
+/// - A sharp corner, 45 degrees, a side of 1.984 and the next side turning 0.3 degrees, chamfered
+///   2.768 along the side and 5.367 along the wall: 5.25395 over the height 6 (it was 5.195). The
+///   side's leg is shorter than the wall's times the corner's cosine (3.795), so the faces'
+///   normals at the flat's feet meet outside the corner and one offset is negative: the wedge
+///   is still the corner's 45 degrees, not its supplement.
 #[test]
 #[allow(clippy::disallowed_methods)] // the closed form the test checks against
 fn an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease() {
@@ -1523,6 +1528,24 @@ fn an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease(
     assert!((exact - 57.060_041).abs() < 1e-5, "{exact}");
     let got = chamfered(&both, 2, 21.72, (4.5, None), [0.0, 1.0, 0.0]);
     assert!((got - exact).abs() < 1e-6, "both: {got}, expected {exact}");
+    // the sharp corner at the origin (corner 1), counter-clockwise; the side is the first face,
+    // along its outward normal
+    let sharp = [
+        (20.0, 0.0),
+        (0.0, 0.0),
+        (1.4029, 1.4029),
+        (9.843636, 9.932494),
+        (3.137607, 35.863009),
+        (-36.0, 0.0),
+        (-12.312725, -33.828934),
+        (31.176915, -18.0),
+    ];
+    let exact = 6.0 * flat_run_on(&sharp, 1, 5.367, 2.768);
+    assert!((exact - 31.523_671).abs() < 1e-6, "{exact}");
+    let side = std::f64::consts::FRAC_1_SQRT_2;
+    let sizes = (2.768, Some(ChamferSecond::Distance(5.367)));
+    let got = chamfered(&sharp, 1, 6.0, sizes, [side, -side, 0.0]);
+    assert!((got - exact).abs() < 1e-6, "sharp: {got}, expected {exact}");
 }
 
 /// A chamfer or round at the foot of a tab flush with the plate's side builds while a boss
