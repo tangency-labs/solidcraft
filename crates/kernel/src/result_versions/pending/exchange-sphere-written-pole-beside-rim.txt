@@ -1,0 +1,1 @@
+exchange: STEP balls with a written pole beside a rim use the same safe sphere seating for separate and attached seams, preserving the ball's volume (#40551)

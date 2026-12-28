@@ -202,7 +202,9 @@ pub(crate) fn drop_items(
     }
     // Crossing the marker rolls the moved features back or forward, in the same step.
     params["active"] = json!(active);
-    let _ = app.run("timeline.move_many", params);
+    // The history after the first feature that moves is rebuilt: off the window thread when that
+    // takes a while (#33072).
+    let _ = app.run_heavy("timeline.move_many", params);
     if let Some(group) = group {
         crate::timeline_folders::set_open(app, group, true);
     }
@@ -2558,6 +2560,36 @@ mod tests {
         assert_eq!(feature_names(&h), vec!["Profile", "Block", "Slot", "Cut"]);
         let status = h.app.status.clone().map(|(text, _, error)| (text, error));
         assert!(status.as_ref().is_some_and(|(text, error)| *error && text.contains("breaks")), "the move was refused: {status:?}");
+    }
+
+    /// The window goes on while a drop in the side History rebuilds what moved: it rebuilt it on
+    /// the window thread, which froze a large design (#33072).
+    #[test]
+    fn dropped_features_are_rebuilt_off_the_window_thread() {
+        let mut h = nested_history();
+        square(&mut h, "Profile", 0.0);
+        extrude(&mut h, "Profile", "Block", "new");
+        square(&mut h, "Pocket", 20.0);
+        extrude(&mut h, "Pocket", "Second", "new");
+        h.settle();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        let block = handle_at("timeline:Block").unwrap();
+        h.step(&json!({"drag": [{"handle": "timeline:Second"}, [block.x, block.y - 15.0]]})).unwrap();
+        h.frames(3);
+        assert!(h.app.computing_since().is_some(), "the move computes beside the window");
+        assert_eq!(feature_names(&h), vec!["Profile", "Block", "Pocket", "Second"], "the history stays as it is meanwhile");
+        drop(release);
+        for _ in 0..500 {
+            if h.app.deferred.is_none() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(feature_names(&h), vec!["Pocket", "Second", "Profile", "Block"]);
+        assert_eq!(h.app.session.model.state().bodies.len(), 2);
     }
 
     #[test]
