@@ -204,6 +204,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             h["hardware"] = json!({"kind": "stud", "thread": "M3", "length": "hole.hardware_length", "part": "stud.m3"});
             h
         }),
+        // A print allowance (#36051) is walked after the inputs a build before it knew.
+        ("hole_allowance", {
+            let mut h = hole(json!({"type": "counterbore", "cb_diameter": "hole.cb_diameter", "cb_depth": "hole.cb_depth"}));
+            h["allowance"] = json!("hole.allowance");
+            h["clearance"] = json!({"size": "M3", "fit": "normal", "head": "ISO 4762", "head_diameter": "hole.cb_diameter"});
+            h
+        }),
         ("thread", json!({"type": "thread", "face": o, "length": "thread.length"})),
         // A clearance (#4087) is walked after the chamfer inputs: names and `dN` parameters go by
         // position, so the inputs a build before it knew keep theirs.
@@ -393,6 +400,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("patch", json!({"type": "patch"})),
         ("stitch", json!({"type": "stitch", "bodies": ["B"], "tolerance": "stitch.tolerance"})),
         ("thicken", json!({"type": "thicken", "bodies": ["B"], "thickness": "thicken.thickness", "operation": "new_body"})),
+        (
+            "thicken_varying",
+            json!({"type": "thicken", "bodies": ["B"], "thickness": "thicken_varying.thickness", "operation": "new_body",
+                "varying": {"at": [1, 1.5, 1.25], "then": [{"at": [2, 2.5, 2.25], "size": "thicken_varying.next"}]}, "places_on": "B"}),
+        ),
         ("surface_extrude", json!({"type": "surface_extrude", "sketch": 1, "extent": extent("surface_extrude")})),
         (
             "surface_revolve",

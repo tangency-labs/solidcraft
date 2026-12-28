@@ -1092,20 +1092,48 @@ pub(crate) fn linked_tool(body: Body, fid: u64, carried: &[String]) -> Traced {
 /// finds the same face, and one to a face the heal removed finds nothing.
 pub(crate) fn linked_tool_from(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>) -> Traced {
     let roles = (0..body.face_count())
-        .map(|k| match source.map_or(Some(k), |s| s.get(k).copied()) {
-            None => Vec::new(),
-            Some(k) => {
-                let numbered = format!("face:{k}");
-                match carried.get(k).filter(|n| !n.is_empty()) {
-                    Some(name) => {
-                        let primary = link_role(fid, name, 0);
-                        let legacy = legacy_link_role(fid, name, 0);
-                        if legacy == primary { vec![primary, numbered] } else { vec![primary, legacy, numbered] }
-                    }
-                    None => vec![numbered],
-                }
+        .map(|k| source.map_or(Some(k), |s| s.get(k).copied()).map_or_else(Vec::new, |k| linked_roles(fid, carried, k)))
+        .collect();
+    Traced::made(body, Some(roles))
+}
+
+/// The roles of face `k` of a linked or imported body: the name it has in the linked design, where
+/// `carried` has one, and its number.
+fn linked_roles(fid: u64, carried: &[String], k: usize) -> Vec<String> {
+    let numbered = format!("face:{k}");
+    match carried.get(k).filter(|n| !n.is_empty()) {
+        Some(name) => {
+            let primary = link_role(fid, name, 0);
+            let legacy = legacy_link_role(fid, name, 0);
+            if legacy == primary { vec![primary, numbered] } else { vec![primary, legacy, numbered] }
+        }
+        None => vec![numbered],
+    }
+}
+
+/// [`linked_tool_from`] for an import whose file lists the body's shells in another order than the
+/// body has them (`numbers`: `solidcraft_kernel::ImportedBody::face_numbers`). Each face keeps its
+/// number in the file, by which a design saved while the body had that order picked it (#42564).
+///
+/// A face of a shell the body has after others the file lists later (a hollow, or a solid loose in
+/// one) is named `within:<number>`, and answers to its number too: pieces of a body are named by
+/// the least of their faces' names ([`order_lumps`]), so the outside keeps the body's name, not
+/// the wall a Shell puts round a hollow the file lists first.
+pub(crate) fn imported_tool(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>, numbers: &[usize]) -> Traced {
+    let mut last = 0;
+    let read: Vec<Vec<String>> = numbers
+        .iter()
+        .map(|&number| {
+            let mut roles = linked_roles(fid, carried, number);
+            if number < last && roles.len() == 1 {
+                roles.insert(0, format!("within:{number}"));
             }
+            last = last.max(number);
+            roles
         })
+        .collect();
+    let roles = (0..body.face_count())
+        .map(|k| source.map_or(Some(k), |s| s.get(k).copied()).and_then(|k| read.get(k).cloned()).unwrap_or_default())
         .collect();
     Traced::made(body, Some(roles))
 }
@@ -1876,12 +1904,19 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// the pieces that hold faces of the body (#37253): the largest keeps the name, then the piece its
 /// record names by one of those faces. The bodies it merges that were kept apart before
 /// ([`kept_apart`]) are that one body: their faces are all its faces, and they count once.
+/// A Split Body chooses that piece itself, before its pieces become bodies ([`kept_split_piece`]):
+/// with `split_chose` the piece holds the body's name already, and only the others are ordered here.
 /// Returns what the session stores in a record still empty: the body's feature and the key of the piece that kept the name, nothing for the
 /// face order (`Some([])`), or `None` when the cut split no body it can say either of.
 /// `origin` is the feature that made them, for naming their faces.
-pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::naming::NamingOrigin>) -> Option<Vec<(u64, String)>> {
+pub(crate) fn order_lumps(
+    bodies: &mut [crate::ModelBody],
+    origin: &Arc<crate::naming::NamingOrigin>,
+    split_chose: bool,
+) -> Option<Vec<(u64, String)>> {
     let mut kept_by = Vec::new();
-    let record = origin.feature.name_kept_by.as_deref().filter(|_| crate::records_kept_piece(&origin.feature));
+    let splits = matches!(origin.feature.kind, crate::FeatureKind::Split { .. });
+    let record = origin.feature.name_kept_by.as_deref().filter(|_| !splits && crate::records_kept_piece(&origin.feature));
     let cuts = crate::names_pieces_by_size(&origin.feature);
     let mut families: Vec<(*const Operand, Vec<usize>)> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
@@ -1897,6 +1932,11 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         }
     }
     let mut families: Vec<Vec<usize>> = families.into_iter().map(|(_, members)| members).collect();
+    if split_chose {
+        for members in &mut families {
+            members.retain(|i| bodies.get(*i).is_some_and(|b| b.feature == origin.feature.id));
+        }
+    }
     if record.is_some() {
         gather_separated(bodies, origin.feature.id, &mut families);
     }
@@ -2046,10 +2086,62 @@ const SAME_SIZE: f64 = 1e-6;
 /// the kernel's exact measure. `None` when a piece is open or the measure fails: then the face
 /// order stands.
 fn largest_piece(bodies: &[crate::ModelBody], keys: &[(PieceKey, usize)], what: &str) -> Option<usize> {
-    let volume = |i: &usize| bodies.get(*i).filter(|b| b.is_closed()).and_then(crate::ModelBody::volume).filter(|v| v.is_finite());
-    let volumes = solidcraft_kernel::guard(what, || Ok(keys.iter().map(|(_, i)| volume(i)).collect::<Option<Vec<f64>>>())).ok().flatten()?;
+    let pieces: Vec<&crate::ModelBody> = keys.iter().map(|(_, i)| bodies.get(*i)).collect::<Option<_>>()?;
+    first_largest(&pieces, what)
+}
+
+/// The place in `pieces` of the first of the largest, as [`largest_piece`] tells it.
+fn first_largest(pieces: &[&crate::ModelBody], what: &str) -> Option<usize> {
+    let volume = |b: &&crate::ModelBody| Some(*b).filter(|b| b.is_closed()).and_then(crate::ModelBody::volume).filter(|v| v.is_finite());
+    let volumes = solidcraft_kernel::guard(what, || Ok(pieces.iter().map(volume).collect::<Option<Vec<f64>>>())).ok().flatten()?;
     let max = volumes.iter().copied().fold(0.0, f64::max);
     volumes.iter().position(|v| max > 0.0 && *v >= max * (1.0 - SAME_SIZE))
+}
+
+/// How a Split Body records a piece by its place among the pieces the tool gives
+/// ([`kept_split_piece`]). No face name has this form.
+const SPLIT_PLACE: &str = "piece:";
+
+/// The piece of `parts`, what Split Body `f` cut `source` into, that keeps the body's name (#39553),
+/// with what [`crate::Feature::name_kept_by`] records of it. The first time it is the largest. From
+/// then on it is the piece the record names, whatever an upstream edit does to the sizes. `None`
+/// leaves the pieces in the tool's order: for a split saved before then, where a piece is open or
+/// can't be measured, and where no piece matches the record. Not asked where a whole solid cuts: the
+/// part inside it keeps the name (#2588).
+///
+/// The tool gives its two sides in a fixed order, so of two pieces the record is the place
+/// (`piece:1`): the halves of a ball have no other difference. Of more, some are pieces of one side
+/// in the kernel's order, which an edit can change. Then it is the least face name the body had that
+/// only this piece holds, as for a join, or else the place. `before` is the model before the split.
+pub(crate) fn kept_split_piece(
+    parts: &[Traced],
+    source: &crate::ModelBody,
+    before: &crate::ModelState,
+    f: &crate::Feature,
+) -> Option<(usize, (u64, String))> {
+    let record = f.name_kept_by.as_deref().filter(|_| parts.len() > 1)?;
+    let own = || -> Vec<std::collections::BTreeSet<String>> {
+        let body = std::collections::BTreeSet::from([source.name.clone()]);
+        parts.iter().map(|p| p.lineage.as_ref().map(|l| l.faces_held(&body, before)).unwrap_or_default()).collect()
+    };
+    if record.is_empty() {
+        let pieces: Vec<crate::ModelBody> = parts.iter().map(|p| source.remade(p.clone())).collect();
+        let at = first_largest(&pieces.iter().collect::<Vec<_>>(), &f.name)?;
+        let face = if parts.len() > 2 { own_face(&own(), at) } else { None };
+        return Some((at, (source.feature, face.unwrap_or_else(|| format!("{SPLIT_PLACE}{at}")))));
+    }
+    // A split cuts one body, so its one entry is that body's, also where another feature than the
+    // recorded one makes the body now: its history was removed, or came in with Break Link.
+    let entry = record.first()?;
+    let at = match entry.1.strip_prefix(SPLIT_PLACE).and_then(|place| place.parse::<usize>().ok()) {
+        Some(place) => Some(place).filter(|place| *place < parts.len()),
+        None => {
+            let own = own();
+            let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(&entry.1)).map(|(at, _)| at);
+            with.next().filter(|_| with.next().is_none())
+        }
+    }?;
+    Some((at, entry.clone()))
 }
 
 /// One family of pieces of a body, as [`order_lumps`] sorts them: the places of the pieces in

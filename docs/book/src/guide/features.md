@@ -57,7 +57,7 @@ does the same.
 
 | Panel | Features |
 |---|---|
-| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
+| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, [stretch](stretch.md), combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
@@ -679,6 +679,11 @@ or with a solid.
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.
 
+The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
+name stays on that piece when a later change of size makes another piece larger, and in a copy of the
+split. When a whole solid cuts, the part inside the solid keeps the name instead, whatever its size.
+Pieces of an open surface have no volume, so there the side of the tool decides.
+
 A solid leaves two pieces: the part inside it, and the rest. The solid itself stays as it was. A
 surface cuts as it is, without being extended, so it must reach all the way through the body.
 To cut with several bodies at once, add the rest under **Other bodies**; each of them must cut
@@ -814,9 +819,11 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   section off.
 - Click a cut face to select it, together with other faces if you like: the view's corner shows
   its area and perimeter when it shows measurements, **Measure** takes it, and **Look At** faces
-  it. Each separate piece of the cut is a cut face of its own. It is not a face of the body, so
-  tools that change faces don't take it, and it is let go when its plane moves or is hidden. Cut
-  faces of mesh bodies can't be selected.
+  it. Each separate piece of the cut is a cut face of its own. Once the pointer was on a cut face,
+  its edges and corners can be clicked too, so **Measure** gives the distance between two points
+  or edges of the cut. None of these belong to the body, so tools that change faces or edges don't
+  take them, and they are let go when their plane moves or is hidden. Cut faces of mesh bodies
+  can't be selected.
 - **Look At** faces a cut squarely from its open side, centred on what the plane cuts, and from
   the other side when asked again. Click the section's row in the browser and press Ctrl+8 or the
   button, or choose it in the row's menu; in the cut face's menu it is **Look At Section**. A

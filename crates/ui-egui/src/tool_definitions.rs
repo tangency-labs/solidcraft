@@ -39,15 +39,30 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { new_body, thickness, depth, fillet, draft, pull, flip, normal, extend, symmetric, .. } => {
-            let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
-            if !*normal {
-                options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
-            }
+        Kind::Rib { new_body, thickness, depth, fillet, draft, pull, flip, direction, vector, extend, symmetric, .. } => {
             let has_draft = !draft.trim().is_empty();
             let joined = !*new_body;
-            vec![
-                Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
+            let mut options = vec![Field::toggle("flip", "Flip", flip)];
+            if *direction < 2 {
+                options.push(Field::toggle("symmetric", "ui.symmetric", symmetric));
+            }
+            if *direction == 0 {
+                options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
+            }
+            let by_vector = *direction == 3;
+            let mut fields = vec![
+                Field::choice("direction", "Direction", direction, &["In plane", "Normal", "ui.rib_direction_axis", "ui.rib_direction_vector"])
+                    .reveals(&["Axis"]),
+            ];
+            if by_vector {
+                let [x, y, z] = vector;
+                fields.extend([
+                    Field::expr("growth_x", "X", x, "").with_quantity(Quantity::Unitless),
+                    Field::expr("growth_y", "Y", y, "").with_quantity(Quantity::Unitless),
+                    Field::expr("growth_z", "Z", z, "").with_quantity(Quantity::Unitless),
+                ]);
+            }
+            fields.extend([
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
                 Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
@@ -57,7 +72,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
                 Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
                 Field::section("feature_options", "Options", true, options),
-            ]
+            ]);
+            fields
         }
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![
             Field::expr("depth", "Depth", depth, ""),
@@ -197,6 +213,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::UrdfExport { .. }
         | Kind::SdfExport(_)
         | Kind::StepExport { .. }
+        | Kind::IgesExport { .. }
         | Kind::ViewDxf { .. }
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }
