@@ -19,6 +19,9 @@ mod members;
 mod said;
 pub(crate) use said::{by_command, refused};
 
+mod last;
+pub mod presets;
+
 #[derive(Clone, Debug, Default)]
 pub struct WeldDialog {
     pub panel: WeldPanelState,
@@ -26,10 +29,19 @@ pub struct WeldDialog {
     pub editing: Option<u64>,
     /// The type was chosen in the panel (or is the edited weld's): clicks no longer choose it.
     pub type_chosen: bool,
+    /// The weld types this panel has shown, each filled in once from the last weld of that type
+    /// ([`last::follow_type`]); none: it opened with a weld's own settings, which stay.
+    last_for: Option<Vec<WeldType>>,
+    /// The fillet sizes filled in that way, as their boxes read: on a sheet they give way to its thickness
+    /// ([`last::sheet_size`]).
+    last_sizes: Vec<String>,
     /// The type the clicks chose last, to see the panel choose another.
     told_type: Option<WeldType>,
     /// The type the last preview was built as: what it said is not said of another type.
     previewed_type: Option<WeldType>,
+    /// Whether the panel differs from the preset chosen, and the settings that was read for
+    /// ([`presets::modified`]).
+    compared: Option<(String, bool)>,
     /// The picks the type was last told from.
     told_from: String,
     /// Every throat and leg it set itself for picked sheets, the last one too: a row not shown can keep an older one.
@@ -1396,6 +1408,12 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             state.told_type = Some(kind);
         }
     }
+    last::follow_type(app, state);
+    if last::sheet_size(app, state, &items) {
+        // the preview and OK wait for the parts to be read
+        d.op_auto.pending = true;
+        return true;
+    }
     // (by the sheets of the shown row's own picks, not of the other welds')
     let own: Vec<Sel> = match state.mixed.rows.get(state.mixed.at) {
         Some(row) => row.0.iter().filter_map(|&i| items.get(i).cloned()).collect(),
@@ -1852,6 +1870,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         measure_ahead(app);
         let mut state = WeldDialog::default();
         state.panel.number = next_number(app);
+        state.last_for = Some(Vec::new());
         // an inch design's panel shows inches, its starting sizes round numbers of them (item 18)
         let doc = &app.session.doc;
         state.panel.design_tail_lines = design_tail_lines(doc);
@@ -2942,10 +2961,19 @@ fn halves_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSet
 /// A Weld panel opened on weld `id`, as Edit Weld opens it.
 fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     let w = app.session.doc.welds.iter().find(|w| w.id == id).cloned()?;
+    let mut d = opened_with(app, &w.settings)?;
+    if let Kind::Weld(state) = &mut d.kind {
+        (state.panel.number, state.editing) = (w.name(), Some(id));
+    }
+    Some(d)
+}
+
+/// A Weld panel opened for a new weld with the settings and the picks of `s`.
+fn opened_with(app: &SolveApp, s: &solidcraft_engine::doc::weld::WeldSettings) -> Option<Dialog> {
     let mut d = Dialog::for_command(app, "weld.create")?;
     let Kind::Weld(state) = &mut d.kind else { return None };
-    let (s, p) = (&w.settings, &mut state.panel);
-    p.number = w.name();
+    state.last_for = None;
+    let p = &mut state.panel;
     // saved lengths are mm; the panel shows them in the design's unit (item 18)
     p.unit = unit_of(&app.session.doc);
     p.design_tail_lines = design_tail_lines(&app.session.doc);
@@ -3849,6 +3877,9 @@ pub(crate) fn place(app: &mut SolveApp, d: &mut Dialog) -> Result<(), String> {
             applied(app, d, true);
             return Err(d.error.clone().unwrap_or_default());
         }
+        if let Kind::Weld(state) = &d.kind {
+            last::remember(app, state);
+        }
         return Ok(());
     }
     // (not in [`request`]: the preview goes on while a box is being typed in)
@@ -3867,6 +3898,7 @@ pub(crate) fn place(app: &mut SolveApp, d: &mut Dialog) -> Result<(), String> {
         let new: Vec<u64> = made.into_iter().filter(|id| !state.made.contains(id)).collect();
         state.made.extend(new);
         state.saved = saved;
+        last::remember(app, state);
     }
     Ok(())
 }

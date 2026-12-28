@@ -253,6 +253,9 @@ macro_rules! unpaged_preferences {
             view_dxf_zero: String = "target".into();
             /// Named, app-wide arrangements of design windows.
             view_window_setups: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            /// Personal weld presets, shared by every design in this profile.
+            /// No page reset discards this user-authored library.
+            weld_presets: crate::dialogs_weld::presets::Library = crate::dialogs_weld::presets::Library::default();
         }
     };
 }

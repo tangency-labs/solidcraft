@@ -1095,6 +1095,8 @@ pub struct SolveApp {
     pub(crate) snaps: dialogs_assembly::SnapMemo,
     /// Each command dialog's options and values as last applied (this session only).
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
+    /// The settings of the last weld of each type, without its place (this session only).
+    pub(crate) last_welds: Vec<solidcraft_engine::doc::weld::WeldSettings>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
     pub(crate) last_fillet_radius: String,
     /// The Flange window's last Profile Sketch choice for a new edge flange, read once from
@@ -1672,6 +1674,7 @@ impl SolveApp {
             dialog: None,
             snaps: Default::default(),
             remembered_commands: Vec::new(),
+            last_welds: Vec::new(),
             last_fillet_radius: String::new(),
             flange_profile_sketch: None,
             params: None,

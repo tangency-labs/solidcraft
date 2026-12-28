@@ -1181,7 +1181,8 @@ A named set of input and interface preferences that can be switched, exported an
 one.
 
 A settings profile holds the Interface, Navigation and Sketch preferences, the interface
-language, keyboard shortcuts, the toolbar and the S box favourites. Settings that belong to one
+language, keyboard shortcuts, the toolbar, the S box favourites and the personal weld presets.
+Settings that belong to one
 computer (the 3D mouse, graphics, units) stay out. It is an app setting, not part of a design.
 
 - **In SolidCraft:** `settings.profile.list`, `settings.profile.save`, `settings.profile.apply`,

@@ -216,6 +216,7 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     let can_export = !app.preferences.personal_sheet_rules.is_empty();
     crate::sheet_rule_library::rows(host, d, &app.session.doc, can_export);
     crate::personal_sheet_rules::rows(host, d, &mut app.preferences.personal_sheet_rules, &app.session.doc);
+    crate::dialogs_weld::presets::rows(app, d, host);
     if matches!(d.kind, Kind::Weld(_)) {
         with_picks(app, d, host, |app, d, host| crate::dialogs_weld::rows(app, d, host));
         return false;

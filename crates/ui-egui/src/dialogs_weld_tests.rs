@@ -1333,11 +1333,8 @@ fn a_seam_over_a_web_opens_as_a_beam_s_stake_weld() {
 fn a_fillet_on_a_solid_that_reads_as_sheet_opens_at_its_thickness() {
     let mut app = app();
     let mut solid = |name: &str, corner: [f64; 3], size: [f64; 3], operation: &str| {
-        app.run(
-            "solid.box",
-            json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":operation,"body_name":name}),
-        )
-        .unwrap();
+        app.run("solid.box", json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":operation,"body_name":name}))
+            .unwrap();
     };
     solid("Thin", [0.0, 0.0, 0.0], [60.0, 40.0, 2.0], "new");
     solid("Thick", [0.0, 100.0, 0.0], [60.0, 40.0, 8.0], "new");
@@ -2791,6 +2788,657 @@ fn weld_new_bead_preserves_settings_and_cancel_does_not_run() {
     assert!(app.session.doc.welds[0].symbol.is_some(), "the engine builds the symbol after evaluating 6 mm");
     assert!(!event(&mut app, &mut d, WeldPanelEvent::Cancel));
     assert_eq!(app.session.doc.welds.len(), 1);
+}
+
+/// W61: a personal preset keeps the panel's weld by name without its place, and fills in a panel in its
+/// type, whose picks stay; the starred ones are listed first; rows that cannot be read are left out, one with
+/// settings of a newer version is kept and refused.
+#[test]
+fn weld_presets_keep_the_settings_and_fill_in_the_panel() {
+    fn panel(d: &mut Dialog) -> &mut WeldPanelState {
+        let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+        &mut state.panel
+    }
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
+    let p = panel(&mut d);
+    (p.size.a, p.wps) = ("5".into(), "WPS-1".into());
+    (p.extent, p.extent_start, p.extent_length) = (true, "5".into(), "20".into());
+    presets::save(&mut app, &d, " Frame ").unwrap();
+    assert_eq!(presets::save(&mut app, &d, "FRAME"), Err("hole_presets.name_exists"));
+    assert_eq!(presets::save(&mut app, &d, "★ Frame"), Err("hole_presets.invalid_name"));
+    let stored = json!(app.preferences.weld_presets);
+    let settings = &stored[0]["settings"];
+    assert_eq!((&stored[0]["name"], &settings["size"]["a"], &settings["wps"]), (&json!("Frame"), &json!(5.0), &json!("WPS-1")));
+    assert_eq!((&settings["picks"], settings.get("extent")), (&json!({}), None));
+    assert!(!presets::modified(&app, &mut d, "Frame"));
+    panel(&mut d).size.a = "6".into();
+    assert!(presets::modified(&app, &mut d, "Frame"));
+
+    // chosen in a panel on another joint: its picks stay, the clicks keep the type, and it welds at a5
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 1);
+    follow_picks(&mut app, &mut d);
+    panel(&mut d).pick_type(WeldType::Tack);
+    presets::choose(&app, &mut d, "Frame").unwrap();
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(state.type_chosen && state.why.is_none(), "{:?}", state.why);
+    assert_eq!((state.panel.weld_type, state.panel.size.a.as_str(), state.panel.extent), (WeldType::Fillet, "5", false));
+    assert!(!presets::modified(&app, &mut d, "Frame"));
+    app.run("weld.create", request(&d).unwrap()).unwrap();
+    let made = &app.session.doc.welds[0].settings;
+    assert_eq!((made.size["a"], made.picks["line"][0].body.as_deref()), (5.0, Some("Web1")));
+
+    // on an edited weld with a pre-heat, a preset without one says so: left unsaid, the weld would keep it
+    let mut d = opened_on(&app, app.session.doc.welds[0].id).unwrap();
+    let hot = solidcraft_engine::doc::weld::WeldTreatment { preheat: Some("100".into()), ..Default::default() };
+    panel(&mut d).set_treatment(Some(&hot));
+    presets::choose(&app, &mut d, "Frame").unwrap();
+    panel(&mut d).editing = true; // (each frame sets it)
+    assert_eq!(request(&d).unwrap().get("treatment"), Some(&Value::Null));
+
+    // a floating groove keeps its angle and gap, though it names no sketch
+    let row = |name: &str, settings: Value| json!({"name": name, "settings": settings});
+    let groove = json!({"weld_type":"butt","size":{"h":1,"t":10},"face":"flat","angle":50.0,"root_gap":2.0,"path":{"sketch":7,"curves":["c1"]}});
+    let rows = json!([
+        row("Groove", groove), {"name": "Bad"}, null, row("groove", json!({})), row("Newer", json!({"weld_type":"fillet","sparks":3})),
+        row("Not a weld", json!({"weld_type":"glue"})),
+    ]);
+    app.preferences.weld_presets = serde_json::from_value(rows).unwrap();
+    presets::star(&mut app.preferences.weld_presets, "Newer");
+    let stored = json!(app.preferences.weld_presets);
+    let names: Vec<_> = stored.as_array().unwrap().iter().map(|row| row["name"].as_str().unwrap()).collect();
+    assert_eq!((names, &stored[0]["settings"]["sparks"]), (vec!["Newer", "Groove", "Not a weld"], &json!(3)));
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    for name in ["Newer", "Not a weld"] {
+        assert_eq!(presets::choose(&app, &mut d, name), Err("weld_presets.unsupported"));
+        assert_eq!(panel(&mut d).size.a, "3.0", "{name}: nothing filled in");
+    }
+    presets::choose(&app, &mut d, "Groove").unwrap();
+    let p = panel(&mut d);
+    assert_eq!((p.weld_type, p.size.t.as_str(), p.float_angle.as_str(), p.root_gap.as_str()), (WeldType::Butt, "10", "50", "2"));
+    // no sketch picked yet: no change of the preset, and it is not written over without its angle and thickness
+    assert!(!presets::modified(&app, &mut d, "Groove"));
+    assert!(presets::overwrite(&mut app, &d, "Groove").is_err());
+    assert_eq!(json!(app.preferences.weld_presets), stored);
+}
+
+/// H87: depths typed along the joint belong to it, as From/To does: a preset chosen after them keeps them, also one of a
+/// weld filled right through, which has no use for them until its penetration is partial again. They were gone, untold.
+#[test]
+fn a_preset_keeps_the_depths_typed_along_the_joint_h87() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.preferences.weld_presets = serde_json::from_value(json!([
+        {"name":"Partial","settings":{"weld_type":"butt","groove":"v","face":"flat","penetration":"partial","size":{"s":4}}},
+        {"name":"Full","settings":{"weld_type":"butt","groove":"v","face":"flat","size":{"h":1}}},
+    ]))
+    .unwrap();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let panel = |d: &Dialog| if let Kind::Weld(state) = &d.kind { state.panel.clone() } else { panic!("the Weld panel") };
+    let typed = vec![["0".to_owned(), "6".to_owned()], ["60".to_owned(), "3".to_owned()]];
+    let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+    state.panel.pick_type(WeldType::Butt);
+    (state.panel.partial_penetration, state.panel.depths) = (true, typed.clone());
+
+    presets::choose(&app, &mut d, "Partial").unwrap();
+    let p = panel(&d);
+    assert_eq!((&p.depths, p.depths_shown(), p.depth_text().as_str()), (&typed, true, "6"), "over the preset's 4");
+    presets::choose(&app, &mut d, "Full").unwrap();
+    let p = panel(&d);
+    assert_eq!((&p.depths, p.depths_shown()), (&typed, false));
+    presets::choose(&app, &mut d, "Partial").unwrap();
+    assert!(panel(&d).depths == typed && panel(&d).depths_shown());
+}
+
+/// AlexanderMech, 24 Dec 2026: a preset of a3 picked by hand is a3 on a 5 mm sheet too, where a remembered a3 of the
+/// same size gives way to the sheet.
+#[test]
+fn a_preset_s_fillet_size_stays_on_a_sheet() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.preferences.remember_dialog_values = true;
+    let sheet = [sheet_of_five(&mut app)];
+    let a3 = json!({"weld_type":"fillet","face":"flat","size":{"a":3}});
+    let id = saved_unplaced(&mut app.session, &a3);
+    let mut placed = WeldDialog { saved: vec![id], ..WeldDialog::default() };
+    placed.panel.size.a = "3".into();
+    last::remember(&mut app, &placed);
+    app.preferences.weld_presets = serde_json::from_value(json!([{"name":"Light","settings":a3}])).unwrap();
+    for (preset, a) in [(false, "3.54"), (true, "3")] {
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+        last::follow_type(&app, state);
+        if preset {
+            presets::choose(&app, &mut d, "Light").unwrap();
+        }
+        let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+        assert!(!last::sheet_size(&app, state, &sheet) && !sheet_fillet_size(&app, state, &sheet), "read at once in tests");
+        assert_eq!(state.panel.size.a, a, "preset {preset}");
+    }
+}
+
+/// Check 4 (24 Dec 2026): a preset saved on a ring on 5 mm sheet keeps neither the ring's All around nor the
+/// sheet's size, and reads as unchanged; on a plate it opens at the panel's own 3.0.
+#[test]
+fn a_preset_leaves_out_what_the_joint_set() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    let sheet = [sheet_of_five(&mut app)];
+    let plate = tee(&mut app, 0);
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+    assert!(!sheet_fillet_size(&app, state, &sheet), "read at once in tests");
+    read_closed(state, true);
+    assert!(state.panel.size.a == "3.54" && state.panel.all_around);
+    presets::save(&mut app, &d, "Ring").unwrap();
+    let stored = json!(app.preferences.weld_presets);
+    assert_eq!((&stored[0]["settings"]["size"], &stored[0]["settings"]["all_around"]), (&json!({}), &json!(false)));
+    assert!(!presets::modified(&app, &mut d, "Ring"));
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    presets::choose(&app, &mut d, "Ring").unwrap();
+    assert!(!presets::modified(&app, &mut d, "Ring"));
+    let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+    assert!(!sheet_fillet_size(&app, state, &plate), "read at once in tests");
+    assert_eq!((state.panel.size.a.as_str(), state.panel.all_around), ("3.0", false));
+}
+
+/// W61: a preset is chosen and pinned in the live Weld panel, and lists with its star from then on.
+#[test]
+fn weld_presets_are_chosen_and_pinned_in_the_panel() {
+    let mut h = crate::scenario::Harness::new();
+    crate::fonts::setup_bundled_fonts(&h.ctx);
+    h.call("ui.resize", json!({"width":1400,"height":1100}));
+    for (name, a) in [("Light", "4"), ("Heavy", "8")] {
+        let mut d = Dialog::for_command(&h.app, "weld.create").unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+        state.panel.size.a = a.into();
+        presets::save(&mut h.app, &d, name).unwrap();
+    }
+    h.app.start("weld.create");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:section:weld_presets.title"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:weld_presets.preset"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:weld_presets.preset:Heavy"}})).unwrap();
+    h.frames(2);
+    let Kind::Weld(state) = &h.app.dialog.as_ref().unwrap().kind else { panic!("the Weld panel") };
+    assert_eq!(state.panel.size.a, "8");
+    h.step(&json!({"click":{"handle":"dialog:weld_presets:star"}})).unwrap();
+    h.frames(2);
+    let stored = json!(h.app.preferences.weld_presets);
+    assert_eq!((&stored[0]["name"], &stored[0]["favourite"]), (&json!("Heavy"), &json!(true)));
+    h.step(&json!({"expect":{"shown":"★ Heavy"}})).unwrap();
+}
+
+/// N7: a chosen preset is written over with the size typed since, renamed in its prompt and deleted after the second question,
+/// each by its button.
+#[test]
+fn a_weld_preset_is_written_over_renamed_and_deleted_by_its_buttons_n7() {
+    let mut h = crate::scenario::Harness::new();
+    crate::fonts::setup_bundled_fonts(&h.ctx);
+    h.call("ui.resize", json!({"width":1400,"height":1100}));
+    let d = Dialog::for_command(&h.app, "weld.create").unwrap();
+    presets::save(&mut h.app, &d, "Light").unwrap();
+    h.app.start("weld.create");
+    h.frames(4);
+    let click = |h: &mut crate::scenario::Harness, handle: &str| {
+        h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+        h.frames(2);
+    };
+    click(&mut h, "dialog:section:weld_presets.title");
+    h.step(&json!({"click":{"handle":"dialog:weld_presets.preset"}})).unwrap();
+    click(&mut h, "dialog:weld_presets.preset:Light");
+    let Kind::Weld(state) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Weld panel") };
+    state.panel.size.a = "6".into();
+    h.frames(2);
+    click(&mut h, "dialog:weld_presets:overwrite");
+    let stored = |h: &crate::scenario::Harness| json!(h.app.preferences.weld_presets);
+    assert_eq!((&stored(&h)[0]["name"], &stored(&h)[0]["settings"]["size"]["a"]), (&json!("Light"), &json!(6.0)));
+
+    click(&mut h, "dialog:weld_presets:rename");
+    let prompt = h.app.dialog.as_mut().unwrap().personal_presets.as_mut().and_then(|own| own.prompt.as_mut()).expect("the name is asked");
+    assert_eq!((prompt.name.as_str(), prompt.renaming), ("Light", true));
+    prompt.name = "Frame".into();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!((&stored(&h)[0]["name"], stored(&h).as_array().map(Vec::len)), (&json!("Frame"), Some(1)));
+    assert!(h.app.dialog.is_some() && h.app.session.doc.welds.is_empty(), "Enter was the prompt's");
+
+    click(&mut h, "dialog:weld_presets:delete");
+    assert_eq!(stored(&h).as_array().map(Vec::len), Some(1), "asked again first");
+    click(&mut h, "dialog:weld_presets:confirm_delete");
+    assert_eq!(stored(&h).as_array().map(Vec::len), Some(0));
+}
+
+/// N7: a preset kept in an inch design, a 0.25, is 6.35 mm: it fills in 0.25 there and 6.35 in a design in mm.
+#[test]
+fn a_weld_preset_kept_in_inches_is_as_long_in_mm_n7() {
+    let mut app = app();
+    app.run("document.units", json!({ "units": "in" })).unwrap();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.size.a = "0.25".into();
+    presets::save(&mut app, &d, "Quarter").unwrap();
+    let kept = json!(app.preferences.weld_presets)[0]["settings"]["size"]["a"].as_f64().unwrap();
+    assert!((kept - 6.35).abs() < 1e-9, "{kept}");
+    for (unit, shown) in [("in", 0.25), ("mm", 6.35)] {
+        app.run("document.units", json!({ "units": unit })).unwrap();
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        presets::choose(&app, &mut d, "Quarter").unwrap();
+        assert!(!presets::modified(&app, &mut d, "Quarter"), "{unit}");
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert!((state.panel.size.a.parse::<f64>().unwrap() - shown).abs() < 1e-6, "{unit}: {}", state.panel.size.a);
+    }
+}
+
+/// A click at a web's foot on a plate 40 wide in front of it for 60 and then 4 for 40.
+fn foot_at_a_step(app: &mut SolveApp) -> Vec<Sel> {
+    for solid in [
+        json!({"length":100,"width":60,"height":12,"corner":[0,-40,-12],"operation":"new","body_name":"Plate"}),
+        json!({"length":41,"width":37,"height":14,"corner":[60,-41,-13],"operation":"cut","targets":["Plate"]}),
+        json!({"length":100,"width":12,"height":60,"corner":[0,0,0],"operation":"new","body_name":"Web"}),
+    ] {
+        app.run("solid.box", solid).unwrap();
+    }
+    let world = app.session.world_state().unwrap();
+    let foot = [30.0, 0.0, 0.0];
+    let (index, _) = world.body("Web").unwrap().body.nearest_edge(foot.into(), 1e-6).unwrap().unwrap();
+    vec![Sel::Edge { body: "Web".into(), index, point: cad_values::Vec3::new(foot[0], foot[1], foot[2]) }]
+}
+
+/// That joint, which makes two welds, and a T clicked with it: the T is the third weld, its row says so and its Edit button shows
+/// it, and OK makes the three with those numbers.
+#[test]
+fn a_joint_after_one_at_a_step_has_the_number_it_gets() {
+    let mut app = app();
+    let mut items = foot_at_a_step(&mut app);
+    items.extend(tee(&mut app, 1));
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = items.clone();
+    follow_picks(&mut app, &mut d);
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert_eq!((state.mixed.rows.len(), state.mixed.at), (2, 0));
+    state.panel.size.a = "5".into();
+    follow_picks(&mut app, &mut d);
+    follow_picks(&mut app, &mut d);
+    let listed = |app: &SolveApp, d: &mut Dialog| {
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        list_rows(app, state, &items);
+        let rows = state.panel.will_create.iter().map(|row| (row.0.split(' ').next().unwrap_or("").to_owned(), row.1));
+        (rows.collect::<Vec<_>>(), row_number(app, state, state.mixed.at))
+    };
+    let rows = |on: [bool; 3]| ["W1", "W2", "W3"].map(str::to_owned).into_iter().zip(on).collect::<Vec<_>>();
+    assert_eq!(listed(&app, &mut d), (rows([true, true, false]), "W1".to_owned()));
+    assert!(event(&mut app, &mut d, WeldPanelEvent::EditRow(2)));
+    assert_eq!(listed(&app, &mut d), (rows([false, false, true]), "W3".to_owned()));
+    assert!(!event(&mut app, &mut d, WeldPanelEvent::Done), "{:?}", d.error);
+    assert_eq!(app.session.doc.welds.iter().map(|w| w.number).collect::<Vec<_>>(), [1, 2, 3]);
+}
+
+/// The T clicked first, so that it is the row shown: the joint beside it has a line for each of its two welds before it is ever shown
+/// (throats of 5 and 4 / sqrt 2 = 2.83), and the panel is as it was. With a throat of 2 it is one weld, one line.
+#[test]
+fn a_joint_at_a_step_not_shown_yet_is_counted_as_its_welds() {
+    for (throat, want) in [("5", vec![("W1", ""), ("W2", "5 mm"), ("W3", "2.83 mm")]), ("2", vec![("W1", ""), ("W2", "")])] {
+        let mut app = app();
+        let foot = foot_at_a_step(&mut app);
+        let mut items = tee(&mut app, 1);
+        items.extend(foot);
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        d.inputs[0].items = items.clone();
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.panel.size.a = throat.into();
+        follow_picks(&mut app, &mut d);
+        let before = request(&d).unwrap();
+        assert!(!count_rows(&app, &mut d), "read in place here");
+        assert_eq!(request(&d).unwrap(), before);
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        assert_eq!((state.mixed.rows.len(), state.mixed.at), (2, 0));
+        list_rows(&app, state, &items);
+        let rows: Vec<&str> = state.panel.will_create.iter().map(|row| row.0.as_str()).collect();
+        let is = |row: &str, (number, size): (&str, &str)| row.starts_with(&format!("{number} ")) && row.contains(&format!(" · {size}"));
+        assert!(rows.len() == want.len() && rows.iter().zip(want).all(|(row, want)| is(row, want)), "{throat}: {rows:?}");
+    }
+}
+
+/// One click there (ruling of 27 Dec), a throat of 5: legs of 7.07 do not fit on the 4, a throat of 4 / sqrt 2 = 2.83 does. "Will
+/// create" has a row for each weld with its size, OK places the beads shown, and "Welds made" lists both. A throat of 2 (legs of
+/// 2.83) fits all along: one weld, no rows.
+#[test]
+fn a_plate_that_steps_back_has_a_row_for_each_weld() {
+    let mut app = app();
+    let items = foot_at_a_step(&mut app);
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = items.clone();
+    follow_picks(&mut app, &mut d);
+    let mut rows = |app: &mut SolveApp, throat: &str| {
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.panel.size.a = throat.into();
+        follow_picks(app, &mut d);
+        follow_picks(app, &mut d);
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        list_rows(app, state, &items);
+        let part = |row: &(String, bool)| (row.0.split(' ').next().unwrap_or("").to_owned(), row.0.split(" · ").nth(1).unwrap_or("").to_owned());
+        state.panel.will_create.iter().map(part).collect::<Vec<_>>()
+    };
+    assert!(rows(&mut app, "2").is_empty(), "it fits all along");
+    assert_eq!(rows(&mut app, "5"), [("W1".to_owned(), "5 mm".to_owned()), ("W2".to_owned(), "2.83 mm".to_owned())]);
+
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    let shown: Vec<usize> = state.jobs.last.as_ref().unwrap().2.beads.iter().map(|bead| bead.solid_id()).collect();
+    let steps = app.session.undo.len();
+    place(&mut app, &mut d).unwrap();
+    let laid: Vec<usize> = app.session.weld_beads().iter().map(|bead| bead.body.solid_id()).collect();
+    assert_eq!((shown.len(), &laid), (2, &shown), "the previewed beads are placed, not built again");
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.made, app.session.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>());
+    assert_eq!((state.made.len(), app.session.undo.len()), (2, steps + 1));
+}
+
+/// N7: with values remembered, a fillet a5 with a WPS made on one joint, then two joints clicked at once: both rows of "Will
+/// create" have its settings, and Done makes both with them. A fillet round a sketched circle is all around by the
+/// circle, and the next one, along a line, is not.
+#[test]
+fn the_rows_after_a_remembered_joint_have_its_settings_n7() {
+    let mut app = app();
+    app.preferences.remember_dialog_values = true;
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    (state.panel.size.a, state.panel.wps) = ("5".into(), "WPS-1".into());
+    place(&mut app, &mut d).unwrap();
+
+    let two: Vec<Sel> = [1, 2].into_iter().flat_map(|n| tee(&mut app, n)).collect();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = two;
+    follow_picks(&mut app, &mut d);
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.mixed.rows.len(), 2);
+    for (k, row) in state.mixed.rows.iter().enumerate() {
+        let own = if k == state.mixed.at { &state.panel } else { &row.1 };
+        assert_eq!((own.size.a.as_str(), own.wps.as_str()), ("5", "WPS-1"), "row {k}");
+    }
+    place(&mut app, &mut d).unwrap();
+    let made: Vec<_> = app.session.doc.welds.iter().map(|w| (w.settings.size["a"], w.settings.wps.as_deref())).collect();
+    assert_eq!(made, [(5.0, Some("WPS-1")); 3]);
+
+    let sketch = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let circle = app.run("sketch.circle.center", json!({"center":[200,0],"radius":20})).unwrap()["curves"][0].clone();
+    let line = app.run("sketch.line", json!({"points":[[300, 0], [340, 0]]})).unwrap()["curves"][0].clone();
+    app.run("sketch.finish", json!({})).unwrap();
+    for (curve, around) in [(circle, true), (line, false)] {
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch, id: curve.as_str().unwrap().to_owned() }];
+        collect_for_type(&mut d);
+        follow_picks(&mut app, &mut d);
+        follow_picks(&mut app, &mut d);
+        place(&mut app, &mut d).unwrap();
+        assert_eq!(app.session.doc.welds.last().unwrap().settings.all_around, around);
+    }
+}
+
+/// W61: Weld Like This opens a new weld with an existing one's settings and no picks: its type,
+/// sizes and placement of tacks are kept, its From/To is not, and it is saved beside the first.
+#[test]
+fn weld_like_this_opens_a_new_weld_with_the_settings_and_no_picks() {
+    let mut app = app();
+    let first = tee_weld(&mut app, 0);
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc);
+    doc.welds[0].settings.size = [("a".to_owned(), 5.0)].into_iter().collect();
+    doc.welds[0].settings.process = Some("141".into());
+    doc.welds[0].settings.extent = Some([5.0, 20.0]);
+    like(&mut app, first);
+    let mut d = app.dialog.take().expect("the Weld panel opens");
+    assert!(d.inputs[0].items.is_empty());
+    d.inputs[0].items = tee(&mut app, 1);
+    // (picks on a sheet do not replace the copied size)
+    let items = d.inputs[0].items.clone();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    sheet_fillet_size(&app, state, &items);
+    assert!(state.editing.is_none() && state.type_chosen);
+    assert_eq!((state.panel.number.as_str(), state.panel.size.a.as_str()), ("W2", "5"));
+    let p = request(&d).unwrap();
+    assert!(p.get("replace").is_none() && p.get("extent").is_none(), "{p}");
+    app.run("weld.create", p).unwrap();
+    let saved: Vec<_> = app.session.doc.welds.iter().map(|w| (w.settings.size["a"], w.settings.process.as_deref(), w.settings.extent)).collect();
+    assert_eq!(saved, [(5.0, Some("141"), Some([5.0, 20.0])), (5.0, Some("141"), None)]);
+    // tacks laid by count: 3 of them, 6 mm long, not the pitch the panel opens with
+    let tacks = saved_unplaced(&mut app.session, &json!({"weld_type":"tack","tack_mode":"count","size":{"l":"6 mm","n":3}}));
+    like(&mut app, tacks);
+    let p = request(app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!((&p["tack_mode"], &p["size"]), (&json!("count"), &json!({"l":"6","n":"3"})), "{p}");
+}
+
+/// W61: with "Remember command dialog values" on, a new weld opens with the settings of the last one of its
+/// type, not its From/To, and takes another type's as that type comes; an edited weld is not the last. Off,
+/// as by default, it opens as ever.
+#[test]
+fn a_new_weld_takes_the_last_settings_of_its_type_when_values_are_remembered() {
+    fn panel(d: &mut Dialog) -> &mut WeldPanelState {
+        let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+        &mut state.panel
+    }
+    let mut app = app();
+    app.preferences.remember_dialog_values = true;
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
+    let p = panel(&mut d);
+    (p.size.a, p.wps) = ("5".into(), "WPS-1".into());
+    (p.extent, p.extent_start, p.extent_length) = (true, "5".into(), "20".into());
+    place(&mut app, &mut d).unwrap();
+    // the same weld edited to a7
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let mut d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    panel(&mut d).size.a = "7".into();
+    place(&mut app, &mut d).unwrap();
+    assert_eq!(app.session.doc.welds[0].settings.size["a"], 7.0);
+    // tacks laid by count, 3 of them 6 mm long
+    let tacks = saved_unplaced(&mut app.session, &json!({"weld_type":"tack","tack_mode":"count","size":{"l":"6 mm","n":3}}));
+    last::remember(&mut app, &WeldDialog { saved: vec![tacks], ..WeldDialog::default() });
+
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    follow_picks(&mut app, &mut d);
+    let p = panel(&mut d);
+    assert_eq!((p.weld_type, p.size.a.as_str(), p.wps.as_str(), p.extent), (WeldType::Fillet, "5", "WPS-1", false));
+    p.size.a = "6".into();
+    p.pick_type(WeldType::Tack);
+    follow_picks(&mut app, &mut d);
+    let asked = request(&d).unwrap();
+    assert_eq!((&asked["tack_mode"], &asked["size"], asked.get("wps")), (&json!("count"), &json!({"l":"6","n":"3"}), None), "{asked}");
+    // back to the fillet: as it was typed in this panel, not the last one again
+    panel(&mut d).pick_type(WeldType::Fillet);
+    follow_picks(&mut app, &mut d);
+    assert_eq!(panel(&mut d).size.a, "6");
+    // the joint picked after is welded with them
+    d.inputs[0].items = tee(&mut app, 1);
+    follow_picks(&mut app, &mut d);
+    let made = app.session.weld_settings(&request(&d).unwrap()).unwrap();
+    assert_eq!((made.size["a"], made.picks["line"].len()), (6.0, 1));
+
+    app.preferences.remember_dialog_values = false;
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    follow_picks(&mut app, &mut d);
+    let p = panel(&mut d);
+    assert_eq!((p.size.a.as_str(), p.wps.as_str()), ("3.0", ""));
+}
+
+/// A 5 mm sheet-metal plate in `app`, one face of it picked.
+fn sheet_of_five(app: &mut SolveApp) -> Sel {
+    app.run("sheet.manage_rules", json!({"name":"S5","thickness":"5 mm","k_factor":0.44,"bend_radius":"5 mm","active":true})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0":[200,0],"p1":[300,60]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sheet.flange", json!({"sketch":"Base"})).unwrap();
+    assert_eq!(app.session.model.state().surface_sheets[0].sheet.thickness, 5.0);
+    let world = app.session.world_state().unwrap();
+    let body = world.bodies.iter().find(|b| b.body.face_count() > 0).unwrap().name.clone();
+    Sel::Face { body, index: 0, point: cad_values::Vec3::new(200.0, 0.0, 0.0) }
+}
+
+/// AlexanderMech, 24 Dec 2026: a remembered a3 gives way to a 5 mm sheet (z 5, a 5/root 2 = 3.54) and stays on an
+/// 8 mm plate; so do remembered legs of 4 and 6. The other last settings are kept, and a size typed is.
+#[test]
+fn a_remembered_fillet_size_gives_way_to_a_sheet_and_stays_on_a_plate() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.preferences.remember_dialog_values = true;
+    let sheet = [sheet_of_five(&mut app)];
+    let plate = tee(&mut app, 0);
+    let equal = (json!({"a":"3 mm"}), ["3", "4.2", "", ""]);
+    let legs = (json!({"z1":"4 mm","z2":"6 mm"}), ["3.0", "4.2", "4", "6"]);
+    for (size, kept) in [equal, legs] {
+        let id = saved_unplaced(&mut app.session, &json!({"weld_type":"fillet","face":"flat","wps":"WPS-1","size":size}));
+        let mut placed = WeldDialog { saved: vec![id], ..WeldDialog::default() };
+        placed.panel.size.a = "3".into();
+        last::remember(&mut app, &placed);
+        let open = |picks: &[Sel], typed: Option<&str>| {
+            let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+            let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+            last::follow_type(&app, state);
+            if let Some(a) = typed {
+                state.panel.size.a = a.into();
+            }
+            assert!(!last::sheet_size(&app, state, picks) && !sheet_fillet_size(&app, state, picks), "read at once in tests");
+            assert_eq!((state.panel.wps.as_str(), state.panel.face), ("WPS-1", Face::Flat));
+            let size = &state.panel.size;
+            [&size.a, &size.z, &size.z1, &size.z2].map(String::clone)
+        };
+        assert_eq!(open(&sheet, None), ["3.54", "5", "", ""]);
+        assert_eq!(open(&plate, None), kept);
+        assert_eq!(open(&sheet, Some("6"))[0], "6", "typed since");
+    }
+    // the last one in a 120 degree corner of that sheet (a 2.5, z 5): sized to the sheet once, the corner's own
+    // throat, the same again, then stays
+    let mut state = WeldDialog::default();
+    (state.panel.size.a, state.panel.size.z) = ("2.5".into(), "5".into());
+    state.last_sizes = last::fillet_sizes(&state.panel);
+    last::sheet_size(&app, &mut state, &sheet);
+    assert_eq!(state.panel.size.a, "3.54");
+    state.panel.leg_per_throat = 2.0;
+    assert!(sheet_leg_in_corner(&mut state));
+    last::sheet_size(&app, &mut state, &sheet);
+    assert_eq!(state.panel.size.a, "2.5");
+}
+
+/// The last weld's own fillet on the other side opens at the sheet's thickness too, each side a 5/root 2 = 3.54.
+#[test]
+fn remembered_fillets_on_both_sides_give_way_to_a_sheet() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.preferences.remember_dialog_values = true;
+    let sheet = [sheet_of_five(&mut app)];
+    let own = json!({"weld_type":"fillet","face":"flat","size":{"a":4}});
+    let weld = json!({"weld_type":"fillet","face":"flat","size":{"a":3},"both_sides":true,"other_side":own});
+    let id = saved_unplaced(&mut app.session, &weld);
+    let mut placed = WeldDialog { saved: vec![id], ..WeldDialog::default() };
+    placed.panel.size.a = "3".into();
+    last::remember(&mut app, &placed);
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+    last::follow_type(&app, state);
+    assert_eq!(state.panel.other.as_ref().expect("its own fillet").size.a, "4");
+    assert!(!last::sheet_size(&app, state, &sheet), "read at once in tests");
+    assert_eq!((state.panel.size.a.as_str(), state.panel.other.as_ref().unwrap().size.a.as_str()), ("3.54", "3.54"));
+}
+
+/// Check 4 (24 Dec 2026): what the panel set from the joint is not carried to the next weld: All around of a
+/// ring, Both of an X, the fillet behind a T cut from one face, a stake weld's laser, the depth and the spot
+/// size of thin sheet. The same settings chosen by the user are.
+#[test]
+fn what_the_joint_set_is_no_setting_of_the_next_weld() {
+    type Set = fn(&mut WeldDialog);
+    type Left = fn(&solidcraft_engine::doc::weld::WeldSettings) -> bool;
+    let app = app();
+    let behind = json!({"weld_type":"fillet","face":"flat","size":{"a":3}});
+    let cases: [(Value, WeldType, Set, Left); 6] = [
+        (json!({"weld_type":"fillet","size":{"a":5},"all_around":true}), WeldType::Fillet, |s| s.panel.closed_run = true, |w| w.all_around),
+        (
+            json!({"weld_type":"butt","groove":"x","size":{"h":1},"both_sides":true}),
+            WeldType::Butt,
+            |s| s.panel.both_by_groove = true,
+            |w| w.both_sides,
+        ),
+        (
+            json!({"weld_type":"butt","groove":"bevel","size":{"h":1},"both_sides":true,"other_side":behind}),
+            WeldType::Butt,
+            |s| s.fillet_behind = true,
+            |w| w.both_sides && w.other_side.is_some(),
+        ),
+        (
+            json!({"weld_type":"seam","size":{"w":3},"process":"52"}),
+            WeldType::Seam,
+            |s| s.beam_proposed = true,
+            |w| w.process.as_deref() == Some("52"),
+        ),
+        // half of a 2 mm sheet
+        (
+            json!({"weld_type":"butt","penetration":"partial","size":{"h":1,"s":1}}),
+            WeldType::Butt,
+            |s| s.panel.depth_opens = 1.0,
+            |w| w.size.contains_key("s"),
+        ),
+        // 5 root t of 1 mm sheets
+        (
+            json!({"weld_type":"spot","size":{"d":5}}),
+            WeldType::Spot,
+            |s| (s.panel.spot_proposed, s.panel.stack_sheets) = (Some("5".into()), Some(2)),
+            |w| w.size.contains_key("d"),
+        ),
+    ];
+    for (weld, kind, set, left) in cases {
+        let settings = app.session.weld_settings(&weld).unwrap();
+        for by_joint in [false, true] {
+            let mut state = WeldDialog::default();
+            state.panel.pick_type(kind);
+            state.panel.partial_penetration = settings.penetration == "partial";
+            (state.panel.size.s, state.panel.size.d) = ("1".into(), "5".into());
+            if by_joint {
+                set(&mut state);
+            }
+            let mut kept = settings.clone();
+            last::own_values(&state, &state.panel, &mut kept, false, None);
+            assert_eq!(left(&kept), !by_joint, "{weld}");
+            if by_joint {
+                // the size left out is the panel's to propose, or the last one the user gave
+                last::complete(&mut kept);
+                kept.validate().unwrap_or_else(|why| panic!("{weld}: {why}"));
+            }
+        }
+    }
+}
+
+/// A fillet size the panel took from a 5 mm sheet (3.54) is not the next weld's on a plate: that opens at the
+/// last size the user gave, a4, and at the panel's own 3.0 where none was given.
+#[test]
+fn a_fillet_size_taken_from_a_sheet_is_not_remembered() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.preferences.remember_dialog_values = true;
+    let sheet = [sheet_of_five(&mut app)];
+    let plate = tee(&mut app, 0);
+    for (given, wanted) in [(None, "3.0"), (Some("4"), "4")] {
+        // a weld on a plate with the size typed, then one on the sheet, then a new one on the plate
+        for typed in given.into_iter().map(Some).chain([None]) {
+            let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+            let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+            last::follow_type(&app, state);
+            let (picks, a): (&[Sel], &str) = if typed.is_some() { (&plate[..], "4") } else { (&sheet[..], "3.54") };
+            assert!(!last::sheet_size(&app, state, picks) && !sheet_fillet_size(&app, state, picks), "read at once in tests");
+            if let Some(typed) = typed {
+                state.panel.size.a = typed.into();
+            }
+            assert_eq!(state.panel.size.a, a);
+            let weld = json!({"weld_type":"fillet","face":"flat","size":{"a":a}});
+            state.saved = vec![saved_unplaced(&mut app.session, &weld)];
+            last::remember(&mut app, state);
+        }
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+        last::follow_type(&app, state);
+        assert!(!last::sheet_size(&app, state, &plate) && !sheet_fillet_size(&app, state, &plate), "read at once in tests");
+        assert_eq!(state.panel.size.a, wanted);
+    }
 }
 
 /// W79: the panel's symbol look is saved with the weld (a colour that is not #RRGGBB refused),

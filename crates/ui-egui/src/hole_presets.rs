@@ -9,7 +9,7 @@ use crate::dialogs::{Dialog, Kind};
 use crate::ui_kit::{self, Text};
 use solidcraft_ui_text::tr_by_id;
 
-const MAX_PRESETS: usize = 64;
+pub(crate) const MAX_PRESETS: usize = 64;
 const MAX_NAME: usize = 96;
 const MAX_EXPRESSION: usize = 512;
 
@@ -104,7 +104,7 @@ fn valid_text(text: &str, max: usize) -> bool {
     text.len() <= max && !text.chars().any(char::is_control)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name == name.trim() && valid_text(name, MAX_NAME)
 }
 

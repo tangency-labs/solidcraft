@@ -50,10 +50,11 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
     // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
     // Navigation preferences; 121 -> 122 because sketch_state_marks ((-) and (+) before sketch
-    // names) is one more portable Sketch preference.
+    // names) is one more portable Sketch preference; 122 -> 123 because weld_presets (the personal
+    // weld presets, #24180) ride along so a company's profile can bring its own.
     assert_eq!(
         keys.len(),
-        122,
+        123,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -170,6 +171,28 @@ fn switching_profiles_applies_every_setting_at_once() {
     assert_eq!(h.app.toolbar_custom.panels.get("DESIGN/SOLID/CREATE"), Some(&vec!["solid.box".to_string()]));
 
     assert!(error(&mut h, "settings.profile.apply", json!({"name": "Desk"})).contains("no settings profile"));
+}
+
+/// Weld presets (#24180 W61) come with a company's profile: a person's first start gets them all, a later
+/// switch adds the ones missing and never changes or takes away the person's own.
+#[test]
+fn a_profile_brings_weld_presets_and_keeps_the_person_s_own() {
+    let presets = |rows: &[(&str, f64)]| {
+        let rows: Vec<Value> = rows.iter().map(|(name, a)| json!({"name":name,"settings":{"weld_type":"fillet","size":{"a":a}}})).collect();
+        serde_json::from_value(json!(rows)).unwrap()
+    };
+    let mut h = Harness::new();
+    h.app.preferences.weld_presets = presets(&[("Frame", 5.0), ("Lug", 8.0)]);
+    run(&mut h, "settings.profile.save", json!({"name": "Company"}));
+
+    h.app.preferences.weld_presets = Default::default();
+    let out = run(&mut h, "settings.profile.apply", json!({"name": "Company"}));
+    assert_eq!(out["skipped"], json!([]), "{out}");
+    assert_eq!(h.app.preferences.weld_presets, presets(&[("Frame", 5.0), ("Lug", 8.0)]));
+
+    h.app.preferences.weld_presets = presets(&[("Mine", 4.0), ("frame", 3.0)]);
+    run(&mut h, "settings.profile.apply", json!({"name": "Company"}));
+    assert_eq!(h.app.preferences.weld_presets, presets(&[("Mine", 4.0), ("frame", 3.0), ("Lug", 8.0)]));
 }
 
 /// The quick-access bar (#10223) travels with the toolbar: a profile captures it, survives its
@@ -940,6 +963,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "viewport_status_details",
         "viewport_status_summary",
         "viewport_theme",
+        "weld_presets",
         "wheel_zoom_speed",
         "zoom_reverse",
         "zoom_stop_at_model",
@@ -959,7 +983,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
     // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
-    assert_eq!(expected.len(), 122);
+    // Test change: one more portable key, weld_presets (the personal weld presets, #24180).
+    assert_eq!(expected.len(), 123);
     assert_eq!(actual, expected);
 }
 
