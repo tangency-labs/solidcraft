@@ -2782,6 +2782,102 @@ fn emboss_on_a_pipe_elbow_raises_only_the_picked_side() {
     }
 }
 
+/// The volume over a sketch rectangle `[x0, x1] x [y0, y1]` (sketch normal +z) between two
+/// heights of a closed face, `top(x, y) - bottom(x, y)`, by the midpoint rule on an n x n grid.
+fn volume_between(x: [f64; 2], y: [f64; 2], n: usize, gap: impl Fn(f64, f64) -> f64) -> f64 {
+    let (dx, dy) = ((x[1] - x[0]) / n as f64, (y[1] - y[0]) / n as f64);
+    (0..n * n).map(|k| gap(x[0] + dx * ((k % n) as f64 + 0.5), y[0] + dy * ((k / n) as f64 + 0.5))).sum::<f64>() * dx * dy
+}
+
+#[test]
+fn emboss_and_deboss_on_a_whole_sphere_or_torus_face_follow_it() {
+    // #23220: a sphere's and a torus's one face closes on itself, so its offset copy is a closed
+    // solid, which thicken takes as it does an open sheet. The profile, projected along the sketch
+    // normal, raises or sinks only the picked side.
+    use solidcraft_kernel::PointClass;
+    use solidcraft_values::Vec3;
+    let d = 0.5;
+    let shell = |r0: f64, r1: f64| move |rho2: f64| (r1 * r1 - rho2).max(0.0).sqrt() - (r0 * r0 - rho2).max(0.0).sqrt();
+    // Sphere r = 20, an 8 x 8 square over its top pole.
+    for (mode, sign) in [("emboss", 1.0), ("deboss", -1.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 20, "body_name": "Ball"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-4, -4], "p1": [4, 4]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = body_volume(&s, "Ball");
+        run(&mut s, "solid.emboss", json!({"sketch": "S", "depth": d, "mode": mode, "face": [0, 0, 20], "targets": ["Ball"]}));
+        let change = (body_volume(&s, "Ball") - before) * sign;
+        let (r0, r1) = if sign > 0.0 { (20.0, 20.0 + d) } else { (20.0 - d, 20.0) };
+        let want = volume_between([-4.0, 4.0], [-4.0, 4.0], 400, |x, y| shell(r0, r1)(x * x + y * y));
+        // Projected along z, the shell is a little thicker than d away from the pole.
+        assert!(rel(change, want) < 1e-3 && change > 64.0 * d && change < 64.0 * d * 1.05, "{mode}: {change} vs {want}");
+        let state = s.model.state();
+        let body = &state.body("Ball").unwrap().body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1, "{mode}");
+        // The top follows the sphere: at the square's corner, halfway through the depth along the
+        // radius is changed, but a flat top at the pole's height would reach past r + d there.
+        // The far side of the ball is untouched.
+        let corner = Vec3::new(3.9, 3.9, 0.0);
+        let at_radius = |r: f64| corner + Vec3::new(0.0, 0.0, (r * r - corner.dot(corner)).sqrt());
+        let points =
+            [at_radius(20.0 + sign * d / 2.0), at_radius(20.0 + d * 1.5), Vec3::new(0.0, 0.0, -20.0 - d / 2.0), Vec3::new(0.0, 0.0, -20.0 + d / 2.0)];
+        let inside = if sign > 0.0 { PointClass::Inside } else { PointClass::Outside };
+        assert_eq!(body.classify_points(&points).unwrap(), [inside, PointClass::Outside, PointClass::Outside, PointClass::Inside], "{mode}");
+    }
+    // Text: "Hello" on the sphere changes about its area times the depth (the same text embossed
+    // on a flat top), a little more as the shell slopes away from the pole.
+    let text = |s: &mut Session, z: f64| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "T"}));
+        run(s, "sketch.text", json!({"text": "Hello", "at": [-8, -2], "height": 5}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let mut flat = Session::default();
+    run(&mut flat, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    text(&mut flat, 10.0);
+    let plate = body_volume(&flat, "Plate");
+    run(&mut flat, "solid.emboss", json!({"sketch": "T", "profiles": "all", "depth": d, "face": [0, 0, 10], "targets": ["Plate"]}));
+    let area_depth = body_volume(&flat, "Plate") - plate;
+    assert!(area_depth > 0.0);
+    for (mode, sign) in [("emboss", 1.0), ("deboss", -1.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 20, "body_name": "Ball"}));
+        text(&mut s, 20.0);
+        let before = body_volume(&s, "Ball");
+        run(&mut s, "solid.emboss", json!({"sketch": "T", "profiles": "all", "depth": d, "mode": mode, "face": [0, 0, 20], "targets": ["Ball"]}));
+        let ratio = (body_volume(&s, "Ball") - before) * sign / area_depth;
+        assert!((1.0..1.12).contains(&ratio), "{mode}: {ratio}");
+        let state = s.model.state();
+        let body = &state.body("Ball").unwrap().body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1, "{mode}");
+    }
+    // Torus 20 / 6, a 6 x 4 rectangle over the top of its tube at x = 20, 1 deep.
+    for (mode, sign) in [("emboss", 1.0), ("deboss", -1.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.torus", json!({"major": 20, "minor": 6, "body_name": "Ring"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 6], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-3, -2], "p1": [3, 2]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = body_volume(&s, "Ring");
+        run(&mut s, "solid.emboss", json!({"sketch": "S", "depth": 1, "mode": mode, "face": [20, 0, 6], "targets": ["Ring"]}));
+        let change = (body_volume(&s, "Ring") - before) * sign;
+        let (r0, r1) = if sign > 0.0 { (6.0, 7.0) } else { (5.0, 6.0) };
+        let want = volume_between([17.0, 23.0], [-2.0, 2.0], 400, |x, y| {
+            let u = (x * x + y * y).sqrt() - 20.0;
+            shell(r0, r1)(u * u)
+        });
+        assert!(rel(change, want) < 1e-3 && change > 24.0, "{mode}: {change} vs {want}");
+        let state = s.model.state();
+        let body = &state.body("Ring").unwrap().body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1, "{mode}");
+        // At x = 22.9 the tube's top is at z = 5.19: the raised or sunk top follows it down.
+        let z = |r: f64| (r * r - 2.9 * 2.9_f64).sqrt();
+        let points = [Vec3::new(22.9, 0.0, z(6.0 + sign * 0.5)), Vec3::new(22.9, 0.0, 6.5), Vec3::new(20.0, 0.0, -6.5)];
+        let inside = if sign > 0.0 { PointClass::Inside } else { PointClass::Outside };
+        assert_eq!(body.classify_points(&points).unwrap(), [inside, PointClass::Outside, PointClass::Outside], "{mode}");
+    }
+}
+
 #[test]
 fn overlapping_text_glyphs_deboss_and_emboss() {
     // #20422: negative letter_spacing crosses curved glyph outlines, leaving vertical self-touching
@@ -11812,9 +11908,13 @@ fn a_bar_across_a_block_with_rounded_corners_loses_no_piece() {
 /// built it at that commit, 3700 mm³ and the piece past the bar gone. It opens as saved.
 ///
 /// Test change (r45): main refuses the cut as having lost a piece. scx builds both, so the piece the
-/// file lacks is said and, since #37589 (pin 1551075095), left out until Undo. The block is 39 x 37 x 5
-/// and the bar 15 wide, from 20 to 35 along it: 20 x 37 x 5 = 3700 stays on one side and 4 x 37 x 5 = 740
-/// on the other, to the corners' 4 decimals.
+/// file lacks is shown and said. Main's rule since #37589, that a body the saved design lacks is left out
+/// until Undo, does not reach it: the rule takes the bodies of a step the saved design has none of, and
+/// those of the step that made a saved body. The saved A is Extrude1's, as the cut keeps its maker; A (1)
+/// is Combine1's, and split off A, which the saved design has. So neither part of the rule lists it, and
+/// A itself is as saved, so nothing is kept that would take the piece with it (behaviour decision 208).
+/// The block is 39 x 37 x 5 and the bar 15 wide, from 20 to 35 along it: 20 x 37 x 5 = 3700 stays on one
+/// side and 4 x 37 x 5 = 740 on the other, to the corners' 4 decimals.
 #[test]
 fn a_cut_saved_without_its_piece_opens_as_saved_and_says_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bar-across-a-block-lost-a-piece-1ec9d702dd.sc");
@@ -11823,9 +11923,7 @@ fn a_cut_saved_without_its_piece_opens_as_saved_and_says_so() {
     let volume = |s: &mut Session| -> f64 { measure(s)["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum() };
     assert!((volume(&mut s) - 3700.01).abs() < 0.01, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("This version also builds A (1) (") && said.contains("which the saved design didn't have"), "{said}");
-    assert!((volume(&mut s) - 3700.01).abs() < 0.01, "still as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.contains("A (1) (739.995 mm³) was not in the design when it was saved"), "{said}");
     assert!((volume(&mut s) - 4440.0).abs() < 0.05, "both pieces: {}", volume(&mut s));
 }
 

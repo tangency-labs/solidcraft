@@ -109,3 +109,39 @@ fn strips_on_edges_the_spline_face_split_saved_by_0_70_0_open_as_saved() {
     strip(&mut s, "rebuilt", "Fin", 30.0 + over_fillet);
     strip(&mut s, "rebuilt", "Stub", 30.0 + over_fillet);
 }
+
+/// tangency-labs/solidcore#3771: `inside-corner-round-0.73.0.sc` is a plate 10 thick with an inside
+/// corner rounded R12.5; in `inside-corner-round-moved-wall-0.73.0.sc` Offset Face then moves the
+/// wall y = 40 out by 1, which makes the round again. 0.73.0 left the round's tolerance on an end
+/// face, so the face's edges were kept at it too, not only the round's four. The kernel's result
+/// version builds both designs again on open, with the plate's own tolerance on the end faces: the
+/// same body, so nothing is said and the design is not changed.
+///
+/// The outline (0, 0), (60.8, 0), (60.8, 44), (30, 40), (0, 40) holds 2493.6, the moved one, whose
+/// corner is at (37.7, 41), 2527.45. Each turns by a, tan a = 4 / 30.8, at the corner, where the
+/// round fills R^2 (tan(a / 2) - a / 2).
+#[test]
+fn an_inside_corner_s_round_saved_by_0_73_0_is_built_again_with_the_plate_s_tolerance() {
+    let a = 4.0_f64.det_atan2(30.8);
+    let round = 10.0 * 12.5 * 12.5 * ((a / 2.0).det_tan() - a / 2.0);
+    for (file, plate) in [("inside-corner-round-0.73.0.sc", 24_936.0), ("inside-corner-round-moved-wall-0.73.0.sc", 25_274.5)] {
+        let want = plate + round;
+        let mut s = opened(file);
+        // the edges at the round's tolerance, four times the plate's 2e-5 (Offset Face alone leaves
+        // the moved wall's edges beside its corners at twice the plate's, with or without a round)
+        let is = |s: &mut Session, when: &str| {
+            let m = run(s, "inspect.measure", json!({}));
+            let b = &m["bodies"][0];
+            assert!((b["volume_mm3"].as_f64().unwrap() - want).abs() < 1e-7, "{file}, {when}: {b} against {want}");
+            assert_eq!((b["faces"].as_u64(), b["edges"].as_u64(), b["vertices"].as_u64()), (Some(8), Some(18), Some(12)), "{file}, {when}: {b}");
+            let body = &s.model.state().bodies[0].body;
+            (0..body.edge_count()).filter(|&e| body.edge_tolerance(e).unwrap() > 6e-5).count()
+        };
+        assert!(is(&mut s, "shown as saved") > 4, "{file}: as 0.73.0 saved it");
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty() && !s.is_dirty(), "{file}, the same plate: {said:?}");
+        assert_eq!(is(&mut s, "built again"), 4, "{file}: the round's own edges");
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(is(&mut s, "computed anew"), 4, "{file}: the round's own edges");
+    }
+}

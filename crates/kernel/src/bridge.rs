@@ -13,12 +13,14 @@
 //!
 //! The support surface's parameter line leaves each station at unit speed in the leave
 //! direction. Its derivatives give the curvature vector and the arc-length derivative of
-//! curvature. Open spline spans supply these derivatives directly, including at corners.
+//! curvature. Open spline spans supply these derivatives directly, including at corners. Where a
+//! face's boundary runs along a knot of its spline, the span on the face's side of it does.
 //! Other supports and interior knots use the five-point stencils on the support.
 
 use scx_curve::Curve;
 use scx_num::vector2d::Point2;
 use scx_nurbs::Approach;
+use scx_nurbs_surface::{NurbsSurface as SplineSurface, ParamAxis};
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 use solidcraft_math::det::DetMath;
@@ -133,12 +135,63 @@ impl SurfaceEval {
     /// surface's own partials (on the pieces that line runs into).
     fn line_derivatives(&self, uv: [f64; 2], [du, dv]: [f64; 2]) -> Option<[Vec3; 3]> {
         let side = |d: f64| if d < 0.0 { Approach::Below } else { Approach::Above };
-        let jet = self.surface.jet::<3>(Point2::new(uv[0], uv[1]), [side(du), side(dv)]);
+        self.line_on(OnSide { uv, side: [side(du), side(dv)] }, [du, dv])
+    }
+
+    /// [`Self::line_derivatives`] on the pieces `at` names.
+    fn line_on(&self, at: OnSide, [du, dv]: [f64; 2]) -> Option<[Vec3; 3]> {
+        let jet = self.surface.jet::<3>(Point2::new(at.uv[0], at.uv[1]), at.side);
         let g = |i: usize, j: usize| jet.get(i, j).map(d3);
         let d1 = g(1, 0)? * du + g(0, 1)? * dv;
         let d2 = g(2, 0)? * (du * du) + g(1, 1)? * (2.0 * du * dv) + g(0, 2)? * (dv * dv);
         let d3v = g(3, 0)? * (du * du * du) + g(2, 1)? * (3.0 * du * du * dv) + g(1, 2)? * (3.0 * du * dv * dv) + g(0, 3)? * (dv * dv * dv);
         [d1, d2, d3v].iter().all(|x| x.is_finite()).then_some([d1, d2, d3v])
+    }
+
+    /// The first partials on the pieces `at` names, where finite.
+    fn tangents_on(&self, at: OnSide) -> Option<(Vec3, Vec3)> {
+        let jet = self.surface.jet::<1>(Point2::new(at.uv[0], at.uv[1]), at.side);
+        let (su, sv) = (d3(jet.get(1, 0)?), d3(jet.get(0, 1)?));
+        (su.is_finite() && sv.is_finite()).then_some((su, sv))
+    }
+
+    /// Where a spline is read on the side of a knot a face keeps (solidcore's `partials_kept`), for
+    /// a face whose boundary runs along the knot at `uv` in the direction `run`, the face on its left
+    /// seen from the natural normal `S_u x S_v`. The spans either side can bend differently, and the
+    /// one past the boundary is no part of the face. A knot that crosses the boundary has the face on
+    /// both sides and tells no side. `along` is the tangent the shape is read along. The ends of a
+    /// direction the spline repeats along are a knot too. `None` where no knot runs along the
+    /// boundary, where `along` runs along the boundary, where the kept span has no tangent plane, and
+    /// on any other surface.
+    fn kept_side(&self, uv: [f64; 2], run: Vec3, along: Vec3) -> Option<OnSide> {
+        /// The sine of the angle within which two tangents run along each other.
+        const PARALLEL: f64 = 1e-4;
+        let scx_surface::Surface::Nurbs(n) = &self.surface else { return None };
+        let (_, su, sv) = self.derivs(uv[0], uv[1])?;
+        let (run, along) = (run.normalized()?, along.normalized()?);
+        let inwards = su.cross(sv).normalized()?.cross(run).dot(along);
+        if inwards.abs() <= PARALLEL {
+            return None;
+        }
+        // The parameter step along the caller's line, turned to run into the face.
+        let into = parameter_step(su, sv, along)?.map(|x| x * inwards.signum());
+        let [ru, rv] = parameter_step(su, sv, run)?;
+        let mut at = OnSide { uv, side: [Approach::Above; 2] };
+        let mut found = false;
+        // The boundary runs along a knot of u where it does not move in u, and the same for v.
+        for (k, axis, moves, step) in [(0, ParamAxis::U, ru * su.len(), into[0]), (1, ParamAxis::V, rv * sv.len(), into[1])] {
+            if moves.abs() > PARALLEL {
+                continue;
+            }
+            let Some(knot) = knot_at(n, axis, *uv.get(k)?, step) else { continue };
+            *at.uv.get_mut(k)? = knot;
+            if step < 0.0 {
+                *at.side.get_mut(k)? = Approach::Below;
+            }
+            found = true;
+        }
+        let (su, sv) = found.then(|| self.tangents_on(at)).flatten()?;
+        parameter_step(su, sv, along).map(|_| at)
     }
 
     /// The parameters of the surface's point nearest `p` (from `hint` where given), where that
@@ -158,6 +211,48 @@ impl SurfaceEval {
     fn domain(&self) -> [(f64, f64); 2] {
         self.range
     }
+}
+
+/// Parameters of a surface, and in each direction which of the two pieces that meet there it is
+/// read on.
+#[derive(Clone, Copy, Debug)]
+struct OnSide {
+    uv: [f64; 2],
+    side: [Approach; 2],
+}
+
+/// The parameter step `[du, dv]` that moves along the tangent `w`: `S_u du + S_v dv = w`. `None`
+/// where the partials `su` and `sv` span no plane.
+fn parameter_step(su: Vec3, sv: Vec3, w: Vec3) -> Option<[f64; 2]> {
+    let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
+    let det = a * c - b * b;
+    let scale = a.max(c);
+    (det > 1e-12 * scale * scale).then(|| {
+        let (p, q) = (w.dot(su), w.dot(sv));
+        [(c * p - b * q) / det, (a * q - b * p) / det]
+    })
+}
+
+/// The knot of `axis` that `t` is at, to the rounding a projection leaves: an interior knot (of
+/// several that close together, the last one the step `into` passes), or where the spline repeats
+/// along `axis` the end of its range that a step `into` runs into the range from. `None` at no knot
+/// and at an open end.
+fn knot_at(n: &SplineSurface<3>, axis: ParamAxis, t: f64, into: f64) -> Option<f64> {
+    /// How far from a knot `t` is still at it, relative to the range's width.
+    const ROUNDING: f64 = 1e-9;
+    /// And in units in the last place of the range's larger bound: where the range starts far
+    /// from 0, its width says nothing of the rounding there.
+    const ROUNDING_ULPS: f64 = 64.0;
+    let (knots, p) = (n.knots(axis), n.degree(axis));
+    let (lo, hi) = (*knots.get(p)?, *knots.get(knots.len().checked_sub(p + 1)?)?);
+    let t = n.home(axis, t, Approach::Above).0;
+    let slack = ROUNDING * (hi - lo).abs() + ROUNDING_ULPS * f64::EPSILON * lo.abs().max(hi.abs());
+    let at = |k: f64| (t - k).abs() <= slack;
+    if at(lo) || at(hi) {
+        return n.period(axis).map(|_| if into < 0.0 { hi } else { lo });
+    }
+    let near = knots.iter().copied().filter(|k| at(*k));
+    if into < 0.0 { near.min_by(f64::total_cmp) } else { near.max_by(f64::total_cmp) }
 }
 
 /// The edges of `body` picked by points on them, chained: each runs on from the last, and the
@@ -626,8 +721,8 @@ impl ChainLine {
         Ok(sum * (1.0 / weight.max(1e-300)))
     }
 
-    /// The line the chain runs along at `station`: its edge curve's first derivative there, either
-    /// way round and of any length.
+    /// The way the edge `station` is on runs there, of any length: its curve's first derivative,
+    /// from the edge's start to its end whichever way the chain runs along it.
     fn tangent(&self, station: &Station) -> Result<Vec3> {
         self.curves
             .get(station.edge)
@@ -635,27 +730,53 @@ impl ChainLine {
             .map(|(_, d1)| d1)
             .ok_or_else(|| KernelError::Failed("bridge: the chain has no direction at a station".into()))
     }
+
+    /// `station` as a point of chain edge `edge`: itself on its own edge, on another edge the end
+    /// of that edge it is at ([`ChainLine::edges_at`]).
+    fn on_edge(&self, station: &Station, edge: usize) -> Option<Station> {
+        if edge == station.edge {
+            return Some(*station);
+        }
+        let (curve, ends) = self.curves.get(edge)?;
+        let off = |t: f64| curve_point(curve, t).map_or(f64::INFINITY, |q| q.dist(station.p));
+        let t = ends.iter().copied().min_by(|a, b| off(*a).total_cmp(&off(*b)))?;
+        Some(Station { p: station.p, edge, t })
+    }
+}
+
+/// Whether the boundary of face `face` runs along its edge `edge` (`Some(true)`) or against it.
+/// `None` unless the face uses the edge just once: a seam has the face on both sides.
+pub(crate) fn boundary_runs_along(body: &Body, face: usize, edge: usize) -> Option<bool> {
+    let f = body.scx().ok()?.face(body.face_id(face).ok()?)?;
+    let id = body.edge_id(edge).ok()?;
+    let mut uses = f.uses().filter(|u| u.edge().id() == id);
+    let first = uses.next()?;
+    uses.next().is_none().then_some(first.sense() == scx_num::frame::Sense::Forward)
 }
 
 /// How a side of a bridge leaves its chain at each station.
 #[derive(Clone, Copy, Debug)]
-enum Leave {
+enum Leave<'a> {
     /// Along the direction, projected into the tangent plane.
     Along(Vec3),
     /// Square to the chain in the tangent plane, on the side the direction points to: the face
     /// carried on past its edge.
     Across(Vec3),
+    /// Along each station's own direction, projected as [`Leave::Along`]'s.
+    Each(&'a [Vec3]),
 }
 
 /// The support surface's frames along `chain` (a chain of edges of `body`'s face `face`), for a
 /// bridge that leaves in direction `leave` (projected into the tangent plane at each station).
+/// Along an edge only this face uses, a knot is read on the side the face keeps. Along an edge it
+/// shares, both faces read a knot alike, so two pieces of one surface agree there.
 pub fn frames(body: &Body, face: usize, chain: &Chain, leave: Vec3, count: usize) -> Result<Vec<Frame>> {
     if !(2..=4097).contains(&count) {
         return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations".into()));
     }
     let line = ChainLine::of(body, chain)?;
     let stations = line.stations(count, 0.0, false)?;
-    frames_on(body, &vec![face; chain.len()], &stations, &line, Leave::Along(leave))
+    frames_on(body, &vec![face; chain.len()], &free_runs(body, face, chain), &stations, &line, Leave::Along(leave))
 }
 
 /// The points of `count` stations along `chain`, as [`frames`] places them: the same walk and the
@@ -668,16 +789,31 @@ pub(crate) fn station_points(body: &Body, chain: &Chain, count: usize) -> Result
     Ok(line.stations(count, 0.0, false)?.into_iter().map(|s| s.p).collect())
 }
 
-/// The frames at `stations` (on `line`), each read on the support face of its own edge (`faces`, faces of `body`, one per chain edge): a
-/// chain may run along the boundaries of several faces, a tube's rim along the halves of its wall.
+/// For each edge of `chain`, how the boundary of face `face` runs along it
+/// ([`boundary_runs_along`]) where only this face uses it, so a knot there is read on the side the
+/// face keeps; `None` along an edge it shares.
+fn free_runs(body: &Body, face: usize, chain: &Chain) -> Vec<Option<bool>> {
+    let free = |e: usize| body.scx().ok().zip(body.edge_id(e).ok()).and_then(|(brep, id)| brep.edge(id)).is_some_and(|x| x.fins().len() == 1);
+    chain.iter().map(|&(e, _)| boundary_runs_along(body, face, e).filter(|_| free(e))).collect()
+}
+
+/// The frames at `stations` (on `line`), each read on the support face of its own edge (`faces`,
+/// faces of `body`, one per chain edge), at a knot on the side that edge's `runs` tells
+/// ([`boundary_runs_along`]): a chain may run along the boundaries of several faces, a tube's rim
+/// along the halves of its wall.
 /// A station on the vertex where two of those faces meet sits at a corner of one face's
 /// parameters, where the shape may not be readable along the leave direction; it is then read on
 /// the other face, which holds the same point.
-fn frames_on(body: &Body, faces: &[usize], stations: &[Station], line: &ChainLine, leave: Leave) -> Result<Vec<Frame>> {
-    let (Leave::Along(direction) | Leave::Across(direction)) = leave;
-    let direction =
-        direction.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
-    let projected = |n: Vec3| -> Result<Vec3> {
+fn frames_on(body: &Body, faces: &[usize], runs: &[Option<bool>], stations: &[Station], line: &ChainLine, leave: Leave<'_>) -> Result<Vec<Frame>> {
+    let unit = |direction: Vec3| {
+        direction.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))
+    };
+    let directions = match leave {
+        Leave::Along(direction) | Leave::Across(direction) => vec![unit(direction)?; stations.len()],
+        Leave::Each(directions) if directions.len() == stations.len() => directions.iter().copied().map(unit).collect::<Result<_>>()?,
+        Leave::Each(_) => return Err(KernelError::Failed("bridge: a station has no leave direction".into())),
+    };
+    let projected = |direction: Vec3, n: Vec3| -> Result<Vec3> {
         (direction - n * direction.dot(n))
             .normalized()
             .ok_or_else(|| KernelError::Invalid("the leave direction is normal to the support surface: it has no tangent plane there".to_string()))
@@ -687,14 +823,14 @@ fn frames_on(body: &Body, faces: &[usize], stations: &[Station], line: &ChainLin
     // another surface).
     let mut supports: Vec<(usize, Support, Walk)> = Vec::new();
     let mut out = Vec::with_capacity(stations.len());
-    'stations: for station in stations {
+    'stations: for (station, &direction) in stations.iter().zip(&directions) {
         let Station { p, edge, .. } = station;
         let tangent = match leave {
-            Leave::Along(_) => None,
+            Leave::Along(_) | Leave::Each(_) => None,
             Leave::Across(_) => Some(line.tangent(station)?),
         };
         let along = |n: Vec3| -> Result<Vec3> {
-            let towards = projected(n)?;
+            let towards = projected(direction, n)?;
             let Some(t) = tangent else { return Ok(towards) };
             let across = n
                 .cross(t)
@@ -718,7 +854,11 @@ fn frames_on(body: &Body, faces: &[usize], stations: &[Station], line: &ChainLin
                 }
             };
             let Some((_, support, walk)) = supports.get_mut(k) else { continue };
-            match support.station(*p, &along, walk, true) {
+            let run = runs.get(e).copied().flatten().and_then(|forward| {
+                let tangent = line.tangent(&line.on_edge(station, e)?).ok()?;
+                Some(if forward { tangent } else { -tangent })
+            });
+            match support.station(*p, &along, run, walk, true) {
                 Ok((frame, _)) => {
                     out.push(frame);
                     continue 'stations;
@@ -759,10 +899,60 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
         let away = |n: Vec3| -> Result<Vec3> {
             tangent.cross(n * outward).normalized().ok_or_else(|| KernelError::Invalid("the boundary runs along the face's normal".to_string()))
         };
-        let (frame, normal) = support.station(*p, &away, &mut walk, shape)?;
+        let (frame, normal) = support.station(*p, &away, Some(*tangent * outward), &mut walk, shape)?;
         out.push((frame, normal * outward));
     }
     Ok(out)
+}
+
+/// How much of a unit direction a tangent plane must hold for its projection to be a direction
+/// there and not the rounding of the points it was read from ([`frames_round`]).
+const SQUARE: f64 = 1e-3;
+
+/// The frames of two closed chains that a surface is built between station by station, `a`'s and
+/// `b`'s (each a body, its face and a chain of that face's edges). Two rims start wherever their
+/// edges do, so neither start decides anything here: `b`'s stations run from its own, `a`'s from
+/// where they pair best with them, the same way round ([`pair_with`]) (at `a`'s own start where
+/// that pairs as closely), and each frame leaves towards its partner, projected into its face's
+/// tangent plane. `None` where that says nothing: either chain is open, or a frame's partner
+/// stands square to its face (within [`SQUARE`]), or beside the face, so no direction in the
+/// tangent plane leads there.
+pub fn frames_round(a: (&Body, usize, &Chain), b: (&Body, usize, &Chain), count: usize) -> Result<Option<[Vec<Frame>; 2]>> {
+    if !(2..=4097).contains(&count) {
+        return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations".into()));
+    }
+    if !(chain_closes(a.0, a.2) && chain_closes(b.0, b.2)) {
+        return Ok(None);
+    }
+    let (line_a, line_b) = (ChainLine::of(a.0, a.2)?, ChainLine::of(b.0, b.2)?);
+    let stations_b = line_b.stations(count, 0.0, false)?;
+    let cost = |stations: &[Station]| -> f64 { stations.iter().zip(&stations_b).map(|(p, q)| p.p.dist(q.p)).sum() };
+    let mut stations_a = pair_with(&stations_b, &line_a, None)?;
+    let least = cost(&stations_a);
+    // The search for the start ends a hair beside a vertex the least lies on: where the chain's
+    // own start pairs as closely, to the rounding of the cost, it is the start (see `pair_with`).
+    let sizes: f64 = stations_a.iter().zip(&stations_b).map(|(p, q)| p.p.len() + q.p.len()).sum();
+    for backwards in [false, true] {
+        let own = line_a.stations(count, 0.0, backwards)?;
+        let c = cost(&own);
+        if c - least <= 8.0 * f64::EPSILON * (c + sizes) {
+            stations_a = own;
+            break;
+        }
+    }
+    let read =
+        |(body, face, chain): (&Body, usize, &Chain), line: &ChainLine, stations: &[Station], partners: &[Station]| -> Result<Option<Vec<Frame>>> {
+            let towards: Vec<Vec3> = stations.iter().zip(partners).map(|(p, q)| q.p - p.p).collect();
+            let frames = match frames_on(body, &vec![face; chain.len()], &free_runs(body, face, chain), stations, line, Leave::Each(&towards)) {
+                Err(e) if crate::surface_extend::halts(&e) || matches!(e, KernelError::Stopped(_)) => return Err(e),
+                Err(_) => return Ok(None),
+                Ok(frames) => frames,
+            };
+            let square = towards.iter().zip(&frames).any(|(&t, f)| crate::axis_geom::is_square_to(t, f.leave, SQUARE * t.len()));
+            Ok((!square).then_some(frames))
+        };
+    let Some(from_a) = read(a, &line_a, &stations_a, &stations_b)? else { return Ok(None) };
+    Ok(read(b, &line_b, &stations_b, &stations_a)?.map(|from_b| [from_a, from_b]))
 }
 
 /// A support surface read at stations: the surface, where its parameters run (a periodic
@@ -806,8 +996,11 @@ impl Support {
     }
 
     /// The frame at `p`, leaving in `leave(n)` (`n` the surface's natural unit normal there), and
-    /// that normal. Without `read_shape`, the frame's shape is left at zero.
-    fn station(&self, p: Vec3, leave: &dyn Fn(Vec3) -> Result<Vec3>, walk: &mut Walk, read_shape: bool) -> Result<(Frame, Vec3)> {
+    /// that normal. `run` is the way the face's boundary runs through `p`, the face on its left
+    /// seen from `n`: where it runs along a knot, the surface is read on the face's side only.
+    /// `None` where the face is not on one side of `p`. Without `read_shape`, the frame's shape is
+    /// left at zero.
+    fn station(&self, p: Vec3, leave: &dyn Fn(Vec3) -> Result<Vec3>, run: Option<Vec3>, walk: &mut Walk, read_shape: bool) -> Result<(Frame, Vec3)> {
         let (surf, [range_u, range_v], tol) = (&self.surf, self.range, self.tol);
         // The station before this one is the hint where it lands close; a chain that wraps the
         // surface (or a periodic one) falls back to a free search.
@@ -817,8 +1010,17 @@ impl Support {
         walk.hint = Some([u, v]);
         let fail = || KernelError::Failed("bridge: the support surface has no point there".into());
         let (_, su, sv) = surf.derivs(u, v).ok_or_else(fail)?;
-        let n = su.cross(sv).normalized().ok_or_else(|| KernelError::Failed("bridge: the support surface has no normal".into()))?;
+        let normal =
+            |su: Vec3, sv: Vec3| su.cross(sv).normalized().ok_or_else(|| KernelError::Failed("bridge: the support surface has no normal".into()));
+        let n = normal(su, sv)?;
         let w = leave(n)?;
+        // At a knot along the boundary, the span the face kept, where it has a frame of its own.
+        let kept = run.and_then(|run| surf.kept_side([u, v], run, w)).and_then(|at| {
+            let (su, sv) = surf.tangents_on(at)?;
+            let n = normal(su, sv).ok()?;
+            Some((at, (su, sv, n, leave(n).ok()?)))
+        });
+        let (su, sv, n, w) = kept.map_or((su, sv, n, w), |(_, own)| own);
         if !read_shape {
             return Ok((Frame { p, leave: w, bend: Vec3::ZERO, bend_change: Vec3::ZERO }, n));
         }
@@ -833,9 +1035,13 @@ impl Support {
         let dv = (a * w.dot(sv) - b * w.dot(su)) / det;
         // At a spline corner the parameter line can run outside the box in both directions.
         // Derivatives of the boundary span still give the shape at exactly the projected UV.
-        if let scx_surface::Surface::Nurbs(_) = surf.surface
-            && let Some([d1, d2, d3]) = surf.line_derivatives([u, v], [du, dv])
-        {
+        // At a knot along the boundary they are those of the span the face kept.
+        let line = match kept {
+            Some((at, _)) => surf.line_on(at, [du, dv]),
+            None if matches!(surf.surface, scx_surface::Surface::Nurbs(_)) => surf.line_derivatives([u, v], [du, dv]),
+            None => None,
+        };
+        if let Some([d1, d2, d3]) = line {
             let (_, bend, bend_change) = shape(d1, d2, d3)?;
             return Ok((Frame { p, leave: w, bend, bend_change }, n));
         }
@@ -1321,11 +1527,16 @@ pub fn blend_between(
     let faces_b = support_faces(b, &chain_b, leave_b, b.size())?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
+    // At a knot along a boundary each side is read on the span its own face kept.
+    let runs = |body: &Body, faces: &[usize], chain: &Chain| -> Vec<Option<bool>> {
+        chain.iter().zip(faces).map(|(&(e, _), &face)| boundary_runs_along(body, face, e)).collect()
+    };
+    let (runs_a, runs_b) = (runs(a, &faces_a, &chain_a), runs(b, &faces_b, &chain_b));
     let through = |samples: usize| -> Result<(Body, f64)> {
         let stations_a = line_a.stations(samples, start_a, backwards_a)?;
         let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
-        let frames_a = frames_on(a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
-        let frames_b = frames_on(b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
+        let frames_a = frames_on(a, &faces_a, &runs_a, &stations_a, &line_a, leave(leave_a))?;
+        let frames_b = frames_on(b, &faces_b, &runs_b, &stations_b, &line_b, leave(leave_b))?;
         let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
         let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
         Ok((made, gap))

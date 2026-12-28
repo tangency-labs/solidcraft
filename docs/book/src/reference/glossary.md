@@ -1245,6 +1245,19 @@ the feature follows its edges when the part changes.
 - **For translators:** an edge of a body, not a construction axis or a reference plane; the
   distance is a length, not a reference value for light or material.
 
+### removed section
+
+The cut face of a cutting line drawn alone, at a place of its own on the drawing sheet.
+
+It keeps the letter of its cutting line and may have a scale of its own. Nothing of the part behind
+the cut is drawn.
+
+- **In SolidCraft:** `drawing.view.section` with `cut_only: "removed"`; the Section View panel's Removed;
+  the drawing's `cut_only_sections` file key.
+- **Don't use:** detached section, moved section.
+- **Elsewhere:** removed section, removed cross-section.
+- **For translators:** "removed" is moved out of the view, not deleted.
+
 ### restore state
 
 The unsuppress mode in which unsuppressing a feature in the 2D Timeline leaves suppressed the
@@ -1271,6 +1284,19 @@ showing the text it showed: the row's revision, or the text typed over it.
 - **Don't use:** revision symbol, revision flag, delta (for this drawing annotation).
 - **Elsewhere:** revision triangle, revision balloon.
 - **For translators:** not a version of the design and not a label in the Browser.
+
+### revolved section
+
+The cut face of a cutting line drawn alone, turned about that line into the view it cuts.
+
+It has a thin outline and no letter, and stays at its cutting line as the view moves and the part
+changes. Nothing of the part behind the cut is drawn.
+
+- **In SolidCraft:** `drawing.view.section` with `cut_only: "revolved"`; the Section View panel's Revolved;
+  the drawing's `cut_only_sections` file key.
+- **Don't use:** rotated section, turned section.
+- **Elsewhere:** revolved section, rotated cross-section.
+- **For translators:** not a section of a Revolve feature, and not a view turned on its sheet.
 
 ### rigid occurrence
 
@@ -1728,6 +1754,8 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | the clearance between two flanges at a sheet corner | *corner gap* | the Gap row in a Flange corner card or the Corner Join dialog |
 | | an open end in the sketch continuity legend | open end | the sketch continuity legend |
 | | the space left between welded frame members | *weld gap* | the Frame Member dialog's Gap rows, `gap` |
+| Allowance | the flat length a bend takes in a flat pattern | *bend allowance* | Sheet Metal Rules › Unfold › Bend Allowance |
+| | how much wider (or narrower) a hole is drilled than its standard size, so a printed part fits | allowance (hole) | the Hole dialog's Allowance row, `ui.hole_allowance`, `solid.hole`'s `allowance` |
 | Clearance | the Clearance command | clearance check | `inspect.clearance` |
 | | a minimum distance field | clearance | the Interference and plastic rules dialogs; `solid.finger_joint` |
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |

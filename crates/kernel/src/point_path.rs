@@ -864,6 +864,59 @@ pub fn sketch_record_curve(plane: &Plane, s: &solidcraft_values::Seg2) -> Option
     out.1.iter().all(|t| t.is_finite()).then_some(out)
 }
 
+/// A whole ellipse drawn on `plane` as the curve in space that is it, on its interval: its centre,
+/// the end of its major axis and its minor radius. `None` where it is none: numbers that are not
+/// finite, or an axis with no length.
+pub fn sketch_record_ellipse(
+    plane: &Plane,
+    center: solidcraft_values::Vec2,
+    major: solidcraft_values::Vec2,
+    minor: f64,
+) -> Option<(Curve, [f64; 2])> {
+    use solidcraft_math::sketch;
+    let axis = sketch::line_direction(center, major)?;
+    let reach = sketch::along(major - center, axis);
+    if ![reach, minor].iter().all(|r| r.is_finite() && *r > 0.0) {
+        return None;
+    }
+    let (o, x) = (sketch::plane_to_world(plane, center), sketch::plane_dir_to_world(plane, axis));
+    let d = |v: Vec3| scx_num::vector3d::Vec3::new(v.x, v.y, v.z);
+    let frame = scx_num::frame::Frame::new(scx_num::vector3d::Point3::new(o.x, o.y, o.z), d(plane.x.cross(plane.y)), d(x))?;
+    let mm = scx_num::units::Length::from_mm;
+    let ellipse = scx_curve::Ellipse::new(frame, mm(reach), mm(minor), scx_num::frame::Sense::Forward).ok()?;
+    Some((Curve::Ellipse(ellipse), [0.0, std::f64::consts::TAU]))
+}
+
+/// A control point spline drawn on `plane` as the curve in space that is it, on its domain: its
+/// degree, its full `knots`, a weight for each point and its control points. All weights alike
+/// make a plain B-spline; others are taken with the largest as 1, which leaves the curve as it is
+/// and keeps the weighted points finite. `None` where the counts do not fit, a weight is not
+/// positive or a number is not finite.
+pub fn sketch_record_spline(
+    plane: &Plane,
+    degree: usize,
+    knots: &[f64],
+    weights: &[f64],
+    points: &[solidcraft_values::Vec2],
+) -> Option<(Curve, [f64; 2])> {
+    let n = points.len();
+    let counts = degree >= 1 && n > degree && weights.len() == n && Some(knots.len()) == n.checked_add(degree)?.checked_add(1);
+    let finite = knots.iter().chain(weights).all(|x| x.is_finite()) && points.iter().all(|p| p.x.is_finite() && p.y.is_finite());
+    if !counts || !finite || weights.iter().any(|w| *w <= 0.0) {
+        return None;
+    }
+    let interval = [*knots.get(degree)?, *knots.get(n)?];
+    if !(interval[0] < interval[1]) {
+        return None;
+    }
+    let world: Vec<[f64; 3]> = points.iter().map(|p| plane.to_world(*p)).map(|q| [q.x, q.y, q.z]).collect();
+    let largest = weights.iter().copied().fold(0.0, f64::max);
+    let own = weights.windows(2).any(|w| matches!(w, [a, b] if a != b)).then(|| weights.iter().map(|w| w / largest).collect());
+    let knots = scx_nurbs::KnotVector::new(degree, knots.to_vec()).ok()?;
+    let curve = scx_nurbs::NurbsCurve::new(knots, world, own).ok()?;
+    Some((Curve::Nurbs(std::sync::Arc::new(curve)), interval))
+}
+
 /// A rational Bézier span in space (a [`PathSeg::Bezier`]): degree 1…[`MAX_BEZIER_DEGREE`],
 /// homogeneous control points `(x·w, y·w, z·w, w)` with positive weights, on 0…1. A drawn 3D
 /// spline's spans are cubics of weight one; an edge's NURBS curve and an ellipse are spans of
@@ -1067,6 +1120,46 @@ mod helix_span_tests {
         let line = solidcraft_values::Seg2::Line { a: solidcraft_values::Vec2::new(0.0, 0.0), b: solidcraft_values::Vec2::new(1.0, 2.0) };
         let (line, over) = sketch_record_curve(&plane, &line).unwrap();
         assert!(projection_folds(&line, over, Vec3::X).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sketch_curve_tests {
+    use super::*;
+    use solidcraft_values::Vec2;
+
+    /// An ellipse and a control point spline of a sketch are the curves they are on its plane (here
+    /// YZ-like: x along world Y, y along world Z), weights carried where they differ.
+    #[test]
+    fn sketch_ellipses_and_splines_become_their_record_curves() {
+        let plane = Plane { origin: Vec3::new(5.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let v = Vec2::new;
+        let at = |c: &Curve, t: f64, want: [f64; 3]| {
+            let p = c.point(t);
+            let off = (p.x - want[0]).abs().max((p.y - want[1]).abs()).max((p.z - want[2]).abs());
+            assert!(off < 1e-12, "{p:?} at {t}, not {want:?}");
+        };
+        let (ellipse, over) = sketch_record_ellipse(&plane, v(1.0, 2.0), v(1.0, 8.0), 3.0).unwrap();
+        assert_eq!(over, [0.0, std::f64::consts::TAU]);
+        at(&ellipse, 0.0, [5.0, 1.0, 8.0]);
+        at(&ellipse, std::f64::consts::FRAC_PI_2, [5.0, -2.0, 2.0]);
+        assert_eq!(sketch_record_ellipse(&plane, v(1.0, 2.0), v(1.0, 2.0), 3.0), None);
+        assert_eq!(sketch_record_ellipse(&plane, v(1.0, 2.0), v(1.0, 8.0), 0.0), None);
+
+        let (knots, points) = ([0.0, 0.0, 0.0, 2.0, 2.0, 2.0], [v(0.0, 0.0), v(1.0, 2.0), v(3.0, 0.0)]);
+        let (flat, over) = sketch_record_spline(&plane, 2, &knots, &[1.0; 3], &points).unwrap();
+        assert_eq!(over, [0.0, 2.0]);
+        assert!(matches!(&flat, Curve::Nurbs(n) if n.weights().is_none() && n.points() == [[5.0, 0.0, 0.0], [5.0, 1.0, 2.0], [5.0, 3.0, 0.0]]));
+        // The same curve whatever the scale of its weights, also where a weight times a coordinate
+        // is past the largest number.
+        for weights in [[1.0, 0.5, 1.0], [2.0, 1.0, 2.0], [1e308, 5e307, 1e308]] {
+            let (weighted, over) = sketch_record_spline(&plane, 2, &knots, &weights, &points).unwrap();
+            assert_eq!(over, [0.0, 2.0]);
+            assert!(matches!(&weighted, Curve::Nurbs(n) if n.weights() == Some(&[1.0, 0.5, 1.0][..])), "{weights:?}");
+        }
+        for (degree, weights) in [(3, vec![1.0; 3]), (2, vec![1.0; 2]), (2, vec![1.0, 0.0, 1.0]), (usize::MAX, vec![1.0; 3])] {
+            assert_eq!(sketch_record_spline(&plane, degree, &knots, &weights, &points), None, "{degree} {weights:?}");
+        }
     }
 }
 

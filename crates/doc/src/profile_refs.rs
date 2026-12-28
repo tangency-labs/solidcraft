@@ -2480,6 +2480,7 @@ mod tests {
             closed: true,
             free_ends: false,
             topology: None,
+            left_out: Vec::new(),
         });
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);

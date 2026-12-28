@@ -7,17 +7,14 @@ fn volumes(s: &mut Session) -> Vec<(String, f64)> {
     m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().to_string(), b["volume_mm3"].as_f64().unwrap())).collect()
 }
 
-/// Whether `op` of `A` and `B` gives `pieces` bodies of `want` mm3 in all, or is refused with the
-/// design left as it was: never another volume without a message.
-fn right_or_refused(s: &mut Session, op: &str, pieces: usize, want: f64) {
+/// Whether `op` of `A` and `B` gives one body of `want` mm3, or is refused with the design left as
+/// it was: never another volume without a message.
+fn right_or_refused(s: &mut Session, op: &str, want: f64) {
     let before = volumes(s);
     let done = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": op}));
     let after = volumes(s);
     match done {
-        Ok(_) => {
-            let total: f64 = after.iter().map(|(_, v)| v).sum();
-            assert!(after.len() == pieces && (total - want).abs() < 1e-5, "{op}: {after:?}, not {want} in {pieces}");
-        }
+        Ok(_) => assert!(after.len() == 1 && (after[0].1 - want).abs() < 1e-5, "{op}: {after:?}, not {want}"),
         Err(e) => {
             assert_eq!(after, before, "{op}: the design is as it was: {e}");
             assert!(e.to_string().contains("a separate piece of one body was put on the wrong side"), "{op}: says what is wrong: {e}");
@@ -30,7 +27,7 @@ fn right_or_refused(s: &mut Session, op: &str, pieces: usize, want: f64) {
 /// the bore's nearest point, and 0.71.0 kept only one of them in the intersection, 207.554 of
 /// 354.256211008 (worked out by integrating the exact sections), without a message.
 ///
-/// Test change (r45): both pieces are there, as two bodies. The box's side at 7.499999829 meets the bore of
+/// Both pieces are there, as two bodies. The box's side at 7.499999829 meets the bore of
 /// 7.5 at 0.0016 mm to either side of its nearest point (the root of 7.5^2 - 7.499999829^2), so
 /// 0.0032 mm part them, far over the resolution of 0.00001 mm.
 #[test]
@@ -47,7 +44,11 @@ fn an_intersection_beside_a_rounded_bore_never_loses_a_piece() {
     run(&mut s, "sketch.line", json!({"points": [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10.092232172290965, "operation": "new", "body_name": "B"}));
-    right_or_refused(&mut s, "intersect", 2, 354.256211008);
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"}));
+    // (#41541) both pieces, one body each
+    let after = volumes(&mut s);
+    let sum: f64 = after.iter().map(|(_, v)| v).sum();
+    assert!(after.len() == 2 && (sum - 354.256211008).abs() < 1e-5, "{after:?}");
 }
 
 /// The same with a bore of radius 12 rounded by 1.541 and a box side 1.5e-7 past its wall. The
@@ -66,7 +67,7 @@ fn a_cut_and_an_intersection_past_a_rounded_bore_never_lose_a_piece() {
         run(&mut s, "sketch.line", json!({"points": [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 11.78622262607983, "operation": "new", "body_name": "B"}));
-        right_or_refused(&mut s, op, 1, want);
+        right_or_refused(&mut s, op, want);
     }
 }
 
@@ -87,8 +88,8 @@ fn a_cut_whose_edges_run_over_each_other_is_not_refused() {
 }
 
 /// `lost-piece-beside-rounded-bore-0.71.0.sc`: the intersection above, saved by the 0.71.0 release
-/// CLI with the one piece it kept. Opened, that is shown and kept, and the rebuild says the step
-/// does not give it any more.
+/// CLI with the one piece it kept. Opened, that is shown and kept, and the rebuild adds the piece
+/// that was lost and says so.
 ///
 /// Test change (r45, behaviour decision 97): scx builds both pieces, so the step does not fail. The saved
 /// piece is kept with the words that it could not be verified, and Undo shows the rebuild, whole.

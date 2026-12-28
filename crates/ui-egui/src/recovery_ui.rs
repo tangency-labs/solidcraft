@@ -729,7 +729,7 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
     let _language = solidcraft_ui_text::scope(language);
     copies.first()?;
     let title = match copies {
-        [one] => tr!("recovery.restore_title_one", name = &crate::i18n::tr_name(one.name), when = &one.when),
+        [one] => tr!("recovery.restore_title_one", name = &crate::i18n::tr_design_name(one.name), when = &one.when),
         _ => tr!("recovery.restore_title").to_string(),
     };
     let mut act = None;
@@ -738,7 +738,7 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
         for (index, c) in copies.iter().enumerate() {
             if copies.len() > 1 {
                 ui_kit::divider(ui, &format!("entry:{index}"));
-                let row = tr!("recovery.restore_row", name = &crate::i18n::tr_name(c.name), when = &c.when);
+                let row = tr!("recovery.restore_row", name = &crate::i18n::tr_design_name(c.name), when = &c.when);
                 ui_kit::text(ui, &row, ui_kit::Text::Report(&format!("row:{index}"), false));
             }
             ui.horizontal(|ui| {

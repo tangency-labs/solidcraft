@@ -5,6 +5,16 @@
 
 use crate::{ExportBody, KernelError, Result, StepHeader};
 
+/// [`iges_export_bodies`] with the curves of sketches beside the bodies.
+///
+/// # Errors
+/// As [`iges_export_bodies`]; the unported refusal for any curve: scx's IGES writer writes bodies
+/// alone (scx PF10918).
+pub fn iges_export_bodies_with_curves(bodies: &[ExportBody], curves: &[crate::CurveSet], header: &StepHeader) -> Result<String> {
+    crate::step_out::no_curves(curves, "an IGES file")?;
+    iges_export_bodies(bodies, header)
+}
+
 /// IGES text (5.3, millimetres) for bodies.
 pub fn iges_export_bodies(bodies: &[ExportBody], header: &StepHeader) -> Result<String> {
     let mut prepared = Vec::with_capacity(bodies.len());

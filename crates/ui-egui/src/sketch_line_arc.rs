@@ -127,7 +127,7 @@ pub(crate) fn chain_point(sketch: &Sketch, id: &str, picked: Vec2) -> Option<Vec
         let (a, b) = curves.split_once('+')?;
         sketch.curve_index(a).is_some() && sketch.curve_index(b).is_some()
     } else {
-        id.starts_with("vertex:")
+        id.starts_with("vertex:") || id.starts_with("sketch:")
     };
     exists.then_some(picked)
 }

@@ -841,6 +841,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             drilled_then_sized: _,
             far: _,
             clearance: _,
+            allowance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -1341,6 +1342,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Read from the evaluation, never an input.
         copied_bodies: _,
         body_name_log: _,
+        param_name_log: _,
         newer_file: _,
         // What opening the design evaluated, for its first evaluation; no input.
         upgrade_evaluation: _,
@@ -1526,6 +1528,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         piece_face_names,
         sheet_by_order,
         old_cap_names,
+        exact_box_pick,
         participants,
         whole_targets,
         whole_faces,
@@ -1568,6 +1571,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *piece_face_names == b.piece_face_names
         && *sheet_by_order == b.sheet_by_order
         && *old_cap_names == b.old_cap_names
+        && *exact_box_pick == b.exact_box_pick
         && *participants == b.participants
         && *whole_targets == b.whole_targets
         && *whole_faces == b.whole_faces

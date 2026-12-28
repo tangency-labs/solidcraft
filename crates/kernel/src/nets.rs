@@ -580,6 +580,10 @@ pub struct EditLimits {
     /// parameter, by the kernel's certified bound: positive and finite.
     pub tolerance: f64,
     pub continuity: Continuity,
+    /// Main's word for whether each edited face keeps its u, v and sense, as it keeps its edges. It
+    /// says nothing here: solidcore turned a face that a sheet's shell uses backward over (its u and
+    /// v swapped) in the edits saved without it; scx keeps every face's directions in every edit.
+    pub keep_directions: bool,
 }
 
 /// A net's degrees and control-point counts along u and v.
@@ -1138,7 +1142,7 @@ mod rebuild_tests {
     }
 
     fn limits(tolerance: f64) -> EditLimits {
-        EditLimits { tolerance, continuity: Continuity::Keep }
+        EditLimits { tolerance, continuity: Continuity::Keep, keep_directions: true }
     }
 
     fn kinds(r: &NetEdited, kind: EdgeEdit) -> Vec<EdgeEdited> {
@@ -1195,7 +1199,7 @@ mod rebuild_tests {
         let sewn = crate::stitch(&[&panel(0.0, wave, wave), &panel(1.0, wave, wave)], 0.0).unwrap();
         let edits = [rebuild(0, [3, 3], [4, 4]), rebuild(1, [3, 3], [4, 4])];
         for continuity in [Continuity::Keep, Continuity::G0] {
-            let (_, r) = edit_nets(&sewn, &edits, &EditLimits { tolerance: 1e-6, continuity }).unwrap();
+            let (_, r) = edit_nets(&sewn, &edits, &EditLimits { tolerance: 1e-6, continuity, keep_directions: true }).unwrap();
             let inner = kinds(&r, EdgeEdit::Inner);
             assert_eq!(inner.len(), 1, "{r:?}");
             let angle = inner[0].angle_after_deg.unwrap();
@@ -1903,12 +1907,13 @@ fn spans_area(surface: &scx_nurbs_surface::NurbsSurface<3>) -> Result<(), NetShe
 
 /// `body` with face `face` displaced in place by the offset field `field` (Edit Face): the same
 /// faces, edges and vertices, a face across a side the field moves following it
-/// (`scx_local::field_face`, scx PF6090).
+/// (`scx_local::field_face`, scx PF6090). The face keeps its u, v and sense whatever
+/// `_keep_directions` says ([`EditLimits::keep_directions`]).
 ///
 /// # Errors
 /// [`NetEditRefused`]: a face the edit does not take (as [`edit_net`]), a field made on another
 /// net ([`NetEditRefused::NetChanged`]), a moved side the faces across it cannot follow.
-pub fn field_face(body: &crate::Body, face: usize, field: &FaceField) -> Result<crate::Body, NetEditRefused> {
+pub fn field_face(body: &crate::Body, face: usize, field: &FaceField, _keep_directions: bool) -> Result<crate::Body, NetEditRefused> {
     let kept = scx_field(field)?;
     let (held, id) = field_target(body, face)?;
     let done = crate::scx::with_cx(|cx| scx_local::field_face(held.brep(), id, &kept, cx)).map_err(|e| field_refused(e, face))?;

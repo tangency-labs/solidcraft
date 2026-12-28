@@ -5882,7 +5882,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let groups = if rows.needs_groups() || want_summary { filter::contents_groups(&s.doc) } else { Default::default() };
     let mut omitted = Omitted::default();
     let st = s.model.state();
-    let sol = joints::solve(&s.doc, &st);
+    // A quiet list leaves the degrees of freedom out: they are not worked out for it either.
+    let quiet = bool_(p, "quiet").unwrap_or(false);
+    let sol = solution(s, &BTreeMap::new(), if quiet { joints::Analysis::Conflicts } else { joints::Analysis::DegreesOfFreedom });
     let vals = active_joint_values(&s.doc);
     let placed = placed_assembly(&s.doc);
     let solved_ids = solved_joints(&placed);

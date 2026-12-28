@@ -484,6 +484,7 @@ fn curve(c: &x::CurveCarrier) -> W<(SolvedCurveGeometry, Param)> {
         }
         C::Polyline { .. } => return Err("a polyline, which scx's writer does not write".into()),
         C::Degenerate { .. } => return Err("a degenerate curve, which scx's writer does not write".into()),
+        C::NurbsWeighted(_) | C::Form(_) => return Err("a curve form that scx's writer does not write".into()),
         C::Placed { .. } => return Err("a placed curve, which scx's writer does not write".into()),
         C::Other { kind } => return Err(format!("a curve CADIR has no kind for ({kind})")),
     })
@@ -546,6 +547,7 @@ fn surface(s: &x::SurfaceCarrier) -> W<SolvedSurfaceGeometry> {
             SolvedSurfaceGeometry::Nurbs(surface)
         }
         S::Extrusion { .. } | S::Revolution { .. } => return Err("a procedural surface out of place".into()),
+        S::NurbsWeighted(_) | S::Defined(_) => return Err("a surface form that scx's writer does not write".into()),
         S::Placed { .. } => return Err("a placed surface, which scx's writer does not write".into()),
         S::Other { kind } => return Err(format!("a surface CADIR has no kind for ({kind})")),
     })
@@ -611,5 +613,6 @@ fn pcurve(c: &x::Pcurve, param: Param) -> W<PcurveGeometry> {
             let knots: Vec<f64> = n.knots.iter().map(|t| param.apply(*t)).collect();
             PcurveGeometry::Nurbs { nurbs: PcurveNurbs::new(n.degree, knots, poles, false).map_err(|e| e.to_string())? }
         }
+        x::Pcurve::NurbsWeighted(_) => return Err("a pcurve form that scx's writer does not write".into()),
     })
 }

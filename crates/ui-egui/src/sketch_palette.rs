@@ -568,8 +568,14 @@ fn redundant_constraints(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<Sel> 
     }
     let sk = &ss.sketch;
     let mut eligible: HashSet<_> = ss.report.redundant.iter().map(String::as_str).collect();
-    for id in sk.groups.iter().flat_map(|g| &g.held).chain(sk.patterns.iter().flat_map(|p| &p.instances).flat_map(|i| &i.constraints)) {
-        eligible.remove(id.as_str());
+    for id in sk
+        .groups
+        .iter()
+        .filter(|g| !g.is_open())
+        .flat_map(|g| sk.group_held_constraint_ids(g))
+        .chain(sk.patterns.iter().flat_map(|p| &p.instances).flat_map(|i| i.constraints.iter().map(String::as_str)))
+    {
+        eligible.remove(id);
     }
     let mut midpoints = HashSet::new();
     let mut shared = HashSet::new();

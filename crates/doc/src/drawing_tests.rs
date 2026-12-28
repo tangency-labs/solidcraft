@@ -1970,6 +1970,92 @@ fn sheet_sketch_edit_solves_and_commits_only_its_own_drawing() {
     assert_eq!(reopened.drawing(id).unwrap().sketches[0].sketch, solved.sketch);
 }
 
+/// A renamed parameter keeps its name in the sketches on the drawings' sheets, inside a longer
+/// expression and in a point's coordinate too (#39397).
+#[test]
+fn renaming_a_parameter_reaches_the_sheet_sketches_that_use_it() {
+    let (mut doc, id) = sheet_edit_design();
+    let d = Arc::make_mut(doc.drawings.iter_mut().find(|d| d.id == id).unwrap());
+    let sketch = &mut Arc::make_mut(&mut d.sketches[0]).sketch;
+    sketch.constraints[0].param = Some("2 * Width - Width_2".into());
+    sketch.points[1].exprs.as_mut().unwrap().x = Some("Width / 4".into());
+    doc.set_param("Width_2", "Width", Some("mm"), None).unwrap();
+    let mut other = (**doc.drawing(id).unwrap()).clone();
+    other.id += 1;
+    other.sketches.clear();
+    other.fills.clear();
+    let other_id = other.id;
+    doc.put_drawing(Arc::new(other));
+    let (before, untouched) = (doc.solve_sheet_sketch(id, 41).unwrap(), doc.drawing(other_id).unwrap().clone());
+
+    // The dimension, the coordinate and the other parameter.
+    assert_eq!(doc.rename_param("Width", "Plate").unwrap(), 3);
+    let kept = &doc.drawing(id).unwrap().sketches[0].sketch;
+    assert_eq!(kept.constraints[0].param.as_deref(), Some("2 * Plate - Width_2"));
+    assert_eq!(kept.points[1].exprs.as_ref().unwrap().x.as_deref(), Some("Plate / 4"));
+    let places = |solved: &SolvedSheetSketch| solved.sketch.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    assert_eq!(places(&doc.solve_sheet_sketch(id, 41).unwrap()), places(&before), "no size changes");
+    assert!(Arc::ptr_eq(doc.drawing(other_id).unwrap(), &untouched), "a drawing without the name is left alone");
+
+    let long = format!("Plate{}", " + 0 mm".repeat(580));
+    let d = Arc::make_mut(doc.drawings.iter_mut().find(|d| d.id == id).unwrap());
+    Arc::make_mut(&mut d.sketches[0]).sketch.constraints[0].param = Some(long);
+    let before = doc.to_json();
+    let why = doc.rename_param("Plate", &"P".repeat(60)).unwrap_err().to_string();
+    assert!(why.contains("longer than 4096"), "{why}");
+    assert_eq!(doc.to_json(), before);
+}
+
+/// A sheet sketch whose parameter is gone opens at its saved sizes and can be edited and repaired,
+/// while a result (an export) still refuses it (#39397).
+#[test]
+fn a_sheet_sketch_with_a_missing_parameter_opens_and_can_be_repaired() {
+    let (mut doc, id) = sheet_edit_design();
+    let corner = doc.solve_sheet_sketch(id, 41).unwrap().sketch.points[1].pos;
+    doc.params.clear();
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<String>>();
+    let strict = doc.solve_sheet_sketch(id, 41).unwrap_err().to_string();
+    assert!(strict.contains("unknown source parameter"), "{strict}");
+    let opened = doc.drawing(id).unwrap().open_sheet_sketch(&doc, 41).unwrap();
+    assert_eq!(opened.missing, names(&["Inset", "Width"]));
+    assert!((sheet_rectangle_size(&opened.sketch).0 - 40.0).abs() < 1e-6);
+    assert_eq!(opened.sketch.points[1].pos, corner);
+    let stored = &doc.drawing(id).unwrap().sketches[0].sketch;
+    assert_eq!((&opened.sketch.constraints, &opened.sketch.points[1].exprs), (&stored.constraints, &stored.points[1].exprs), "no expression is lost");
+
+    // Another dimension changes; the ones without their parameter hold.
+    let (_, edited) = edit_sheet_fixture(&mut doc, id, 41, |sketch| {
+        sketch.constraints.last_mut().unwrap().kind.set_value(25.0);
+        Ok(())
+    })
+    .unwrap();
+    let (width, height) = sheet_rectangle_size(&edited.sketch);
+    assert!((width - 40.0).abs() < 1e-6 && (height - 25.0).abs() < 1e-6, "{width} x {height}");
+    assert_eq!(edited.sketch.constraints[0].param.as_deref(), Some("Width"));
+    // A name it didn't have is still refused.
+    let before = doc.to_json();
+    let new_name = edit_sheet_fixture(&mut doc, id, 41, |sketch| {
+        sketch.constraints[0].param = Some("Wdith".into());
+        Ok(())
+    });
+    assert!(new_name.unwrap_err().to_string().contains("`Wdith`"));
+    assert_eq!(doc.to_json(), before);
+
+    // One at a time: the size, then the point.
+    let (_, repaired) = edit_sheet_fixture(&mut doc, id, 41, |sketch| {
+        sketch.constraints[0].param = Some("50 mm".into());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(repaired.missing, names(&["Inset"]));
+    assert!((sheet_rectangle_size(&repaired.sketch).0 - 50.0).abs() < 1e-6);
+    doc.set_param("Inset", "12", Some("mm"), None).unwrap();
+    let solved = doc.solve_sheet_sketch(id, 41).unwrap();
+    assert!(solved.missing.is_empty());
+    // `Inset + 5 mm`
+    assert!((solved.sketch.points[1].pos.x - 17.0).abs() < 1e-9, "the coordinate follows its parameter again");
+}
+
 #[test]
 fn sheet_sketch_edit_refuses_bad_inputs_and_conflicts_atomically() {
     let (mut doc, id) = sheet_edit_design();
@@ -2784,9 +2870,9 @@ fn a_design_differs_only_in_its_drawings_when_nothing_else_changed() {
 
 /// A new drawing's dates are in ISO 8601's form (#22084), which saves nothing; a format chosen is
 /// saved by name and read back, and a name no format has is refused. A drawing saved before it had a
-/// format (its `format_pending` without this change, or format 1) keeps the order its computer writes
-/// dates in, saves that and reads it back, and its rows' dates are as they were. Nothing else of it
-/// changes, and one that already says its format keeps it.
+/// date format (drawing format 35 without this change in its `format_pending`, or format 1) keeps the
+/// order its computer writes dates in, saves that and reads it back, and its rows' dates are as they
+/// were. Nothing else of it changes, and one that already says its format keeps it.
 #[test]
 fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
     use solidcraft_geom::date::DateFormat;
@@ -2817,9 +2903,10 @@ fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
     assert_ne!(refused(&d, |v| v["dates"] = json!("year_week")), "read");
 
     let mut older = new;
-    let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "drawing-dates").collect();
-    assert_eq!(before.len() + 1, DRAWING.pending_names().len(), "the change is pending");
-    older["format_pending"] = json!(before);
+    // As a build just before the change saved it: format 35, with the other changes of format 36 in
+    // its list, so this one alone runs as it opens.
+    older["format"] = json!(DRAWING.format_string(35));
+    older["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
     let opened = read(&older).unwrap();
     let mut expected = d.clone();
     expected.dates = DateFormat::Computer;

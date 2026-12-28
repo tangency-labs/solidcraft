@@ -1708,8 +1708,8 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
 /// Sew for the explicit Sew command at its requested gap (main #30637): open edges and ends of
 /// different bodies within `tol` of each other are sewn, and nothing further apart
 /// (`scx_stitch::stitch_within`, the pin's stitch at a caller's tolerance; a `tol` that is not
-/// finite and above 0 sews at the resolution, as [`stitch`]). The result's history is over
-/// `bodies`.
+/// finite and above 0 sews at the resolution, as [`stitch`]). A gap wider than [`WIDEST_GAP`]
+/// is refused ([`within_widest_gap`]). The result's history is over `bodies`.
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, Some(tol))
 }
@@ -1781,8 +1781,28 @@ fn stitch_using(bodies: &[&Body], gap: Option<f64>) -> Result<Body> {
         }
     }
     let s = s.map_err(|e| scx_err("stitch", e))?;
+    if gap.is_some() {
+        within_widest_gap(&s.report)?;
+    }
     crate::scx::warned::say_all("stitch", None, &s.done.report.warnings);
     made_body(s.done.body, &s.done.changes, bodies)
+}
+
+/// The widest gap (mm) the Sew command closes, whatever tolerance is asked for: main's #41913, whose
+/// kernel holds an edge joined across half a millimetre at the widest tolerance a body may have (1 mm).
+const WIDEST_GAP: f64 = 0.5;
+
+/// Refuses a stitch that joined ends or edges further apart than [`WIDEST_GAP`], by the distances
+/// scx measured. The message names no size: which of several gaps is meant would be a guess.
+fn within_widest_gap(report: &scx_stitch::StitchReport) -> Result<()> {
+    let edges = report.joined.iter().map(|j| j.gap).chain(report.split.iter().map(|s| s.gap));
+    let mut gaps = edges.chain(report.identified.iter().map(|v| v.spread));
+    if gaps.all(|g| g.mm() <= WIDEST_GAP) {
+        return Ok(());
+    }
+    Err(invalid(
+        "stitch: a gap that would be joined is too wide to close. Move the surfaces closer together, use a smaller tolerance, or fill the gap with a surface first",
+    ))
 }
 
 /// A surface body thickened into a solid: offset along the faces' normals by `thickness`
@@ -4729,6 +4749,132 @@ mod tests {
             assert_eq!(rim_at_seam_end(&body, 1e-8, middle, seam), None);
             let both = edges_picked(&body, &[at, middle]);
             assert!(both.iter().zip([at, middle]).all(|(e, p)| *e == edge_near(&body, p)), "{both:?}");
+        }
+    }
+
+    /// The refusal of a gap too wide to close: what helps, and no size, which would be a guess.
+    #[track_caller]
+    fn assert_too_wide_a_gap(stitched: Result<Body>) {
+        let refused = stitched.unwrap_err().to_string();
+        assert!(refused.contains("too wide to close") && refused.contains("use a smaller tolerance"), "{refused}");
+        assert!(!refused.contains(|c: char| c.is_ascii_digit()), "{refused}");
+    }
+
+    /// #41913: two square sheets, one level and one upright, `gap` above it. Up to half a millimetre
+    /// they are sewn, both areas whole and six edges open. Over it a joined corner would need a
+    /// tolerance above the 1 mm a body may have, so the refusal says the gap is too wide and what
+    /// helps. The upright sheet leaning away (its lower edge 0.2 mm up at one end and 2 mm at the
+    /// other) is refused for its wider end.
+    #[test]
+    fn a_stitch_across_too_wide_a_gap_says_so_and_what_helps() {
+        for side in [100.0, 1000.0] {
+            let slab = box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap();
+            let level = copy_faces(&slab, &[Vec3::new(side / 2.0, side / 2.0, 0.0)]).unwrap();
+            let upright = |gap: f64| {
+                let raised = box_solid(Vec3::new(0.0, 0.0, gap), Vec3::new(side, side, side + gap)).unwrap();
+                copy_faces(&raised, &[Vec3::new(0.0, side / 2.0, gap + side / 2.0)]).unwrap()
+            };
+            for stays_surface in [false, true] {
+                let sewn = |wall: &Body| {
+                    if stays_surface { stitch_as_surface(&[&level, wall], 10.0, true) } else { stitch_at_requested_tolerance(&[&level, wall], 10.0) }
+                };
+                for gap in [0.0, 0.1, 0.4, 0.49] {
+                    let body = sewn(&upright(gap)).unwrap();
+                    assert_eq!((body.face_count(), body.open_edge_count().unwrap()), (2, 6), "{side} {gap}");
+                    assert!(rel(measure(&body).unwrap().area, 2.0 * side * side) < 1e-6, "{side} {gap}");
+                }
+                for gap in [0.50001, 0.501, 1.0, 5.0] {
+                    assert_too_wide_a_gap(sewn(&upright(gap)));
+                }
+            }
+        }
+        let upright = |low: f64, high: f64| {
+            let corners = [(0.0, low), (100.0, high), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| Vec2::new(x, y));
+            let segs = (0..4).map(|k| Seg2::Line { a: corners[k], b: corners[(k + 1) % 4] }).collect();
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+            let slab = crate::extrude(&plane, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 5.0).unwrap().remove(0);
+            copy_faces(&slab, &[Vec3::new(0.0, 50.0, 50.0)]).unwrap()
+        };
+        let slab = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
+        let level = copy_faces(&slab, &[Vec3::new(50.0, 50.0, 0.0)]).unwrap();
+        assert_too_wide_a_gap(stitch_at_requested_tolerance(&[&level, &upright(0.2, 2.0)], 10.0));
+        assert_eq!(stitch_at_requested_tolerance(&[&level, &upright(0.2, 0.4)], 10.0).unwrap().open_edge_count().unwrap(), 6);
+    }
+
+    /// #41913: a round and a square tube with a lid below them. The seam closes on itself, so its
+    /// corners need a wider tolerance than the straight seam's: a lid 0.24 mm below is sewn, the
+    /// tube's top the only rim left open.
+    ///
+    /// Test change: main refuses a lid from 0.3 mm on, as its corners round a closed seam take four
+    /// times the gap as their tolerance. Here the gap itself is judged, the same everywhere: 0.45 mm
+    /// is sewn, and 0.55 mm refused without naming a gap or a limit.
+    #[test]
+    fn a_tube_with_a_lid_too_far_below_it_is_refused_without_a_wrong_size() {
+        let round = |from: f64, to: f64| cylinder(Vec3::new(0.0, 0.0, from), Vec3::Z, 10.0, to - from).unwrap();
+        let square = |from: f64, to: f64| box_solid(Vec3::new(-10.0, -10.0, from), Vec3::new(10.0, 10.0, to)).unwrap();
+        let sides = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y].map(|d| d * 10.0 + Vec3::Z * 10.0);
+        let round_tube = copy_faces(&round(0.0, 20.0), &[sides[0]]).unwrap();
+        let square_tube = copy_faces(&square(0.0, 20.0), &sides).unwrap();
+        for (tube, open) in [(&round_tube, 1), (&square_tube, 4)] {
+            let sewn = |gap: f64| {
+                let below = if open == 1 { round(-gap - 5.0, -gap) } else { square(-gap - 5.0, -gap) };
+                let lid = copy_faces(&below, &[Vec3::new(0.0, 0.0, -gap)]).unwrap();
+                stitch_at_requested_tolerance(&[tube, &lid], 1.0)
+            };
+            assert_eq!(sewn(0.24).unwrap().open_edge_count().unwrap(), open);
+            assert_eq!(sewn(0.45).unwrap().open_edge_count().unwrap(), open);
+            assert_too_wide_a_gap(sewn(0.55));
+        }
+    }
+
+    /// #41872: two upright sheets joined along an edge, the taller one curved, thickened away from
+    /// the corner between them. Over the shorter one's top the taller wall's offset steps from the
+    /// corner to its own end, along an arc: a straight segment there is 0.0007 mm off it. The
+    /// volume is that of the two at the lower height, and the taller wall's strip above:
+    /// `t (r + t / 2) angle` in section. The issue works out 437.885 and 496.421 mm³ for the first
+    /// pair by hand.
+    #[test]
+    fn a_curved_sheet_taller_than_the_one_it_joins_thickens_away_from_the_corner() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        // a wall of `radius` that leaves the corner at the origin along `heading` and turns left
+        // over `angle`, or a straight one `length` long
+        let arc = |heading: f64, radius: f64, angle: f64, height: f64| {
+            let center = Vec2::new(-radius * heading.det_sin(), radius * heading.det_cos());
+            let seg = Seg2::Arc { center, radius, start: heading - FRAC_PI_2, sweep: angle };
+            extrude_sheet(&Plane::XY, &[vec![seg]], 0.0, height).unwrap()
+        };
+        let straight = |heading: f64, length: f64, height: f64| {
+            let end = Vec2::new(length * heading.det_cos(), length * heading.det_sin());
+            extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: end }]], 0.0, height).unwrap()
+        };
+        let volume = |a: &Body, b: &Body, t: f64| {
+            let made = thicken(&stitch_at_requested_tolerance(&[a, b], 0.0).unwrap(), t, false).unwrap();
+            assert!(!made.is_surface() && made.validity().is_empty(), "{:?}", made.validity());
+            measure(&made).unwrap().volume
+        };
+        // the arc of the issue: 53.130 degrees
+        let (heading, angle) = (24_f64.det_atan2(7.0) + FRAC_PI_2, 4_f64.det_atan2(3.0));
+        for t in [0.5, 1.0, 2.0] {
+            let strip = t * (25.0 + 0.5 * t) * angle;
+            let level = volume(&arc(heading, 25.0, angle, 20.0), &straight(-FRAC_PI_2, 20.0, 20.0), t);
+            for height in [20.1, 25.0, 60.0] {
+                let v = volume(&arc(heading, 25.0, angle, height), &straight(-FRAC_PI_2, 20.0, 20.0), t);
+                assert!((v - level - (height - 20.0) * strip).abs() < 1e-6 * v, "{t} {height}: {v}");
+            }
+            if t == 0.5 {
+                assert!((level - 437.885).abs() < 1e-3, "{level}");
+                assert!((level + 5.0 * strip - 496.421).abs() < 1e-3, "{level}");
+            }
+        }
+        // two arcs, the second bending the other way round the corner
+        for radius in [25.0, 100.0] {
+            let second = |height: f64| arc(PI, 40.0, 0.4, height);
+            let first = |height: f64| arc(0.5, radius, 0.3, height);
+            let t = 1.0;
+            let level = volume(&first(20.0), &second(20.0), t);
+            let v = volume(&first(25.0), &second(20.0), t);
+            let strips = [radius - 0.5 * t, radius + 0.5 * t].map(|r| level + 5.0 * t * r * 0.3);
+            assert!(strips.iter().any(|want| (v - want).abs() < 1e-6 * v), "{radius}: {v}, not one of {strips:?}");
         }
     }
 

@@ -191,6 +191,7 @@ impl ProbeBox {
             vertices: (0..8).map(|v| n::Vertex { id: vertex(v), point: self.corner(v), tolerance: Some(TOLERANCE) }).collect(),
             curves: Vec::new(),
             surfaces: Vec::new(),
+            sources: Vec::new(),
         };
         for (e, &[p, q]) in all.iter().enumerate() {
             let (a, b) = (self.corner(p), self.corner(q));

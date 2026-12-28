@@ -1,10 +1,11 @@
-//! The proper frame of something placed with its +z along a direction ([`z_frame`]): main's
+//! A proper frame from two directions ([`frame`]), and the one of something placed with its +z along
+//! a direction ([`z_frame`]): main's
 //! cad-geom `frame::z_frame` (#33934, Insert Part at many poses), carried here on plain
 //! `[x, y, z]` numbers. With a given x the frame is scx's (`Frame::new`: x the hint's part across
 //! z); scx has no shortest turn from +Z, so that part is copied (scx PF6092 decides how scx gives
 //! it).
 
-use crate::vector::{cross, length_and_unit};
+use crate::vector::{cross, length_and_unit, unit};
 use scx_num::frame::Frame;
 use scx_num::vector3d::{Point3, Vec3};
 
@@ -47,6 +48,15 @@ pub fn z_frame(z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3], ZFrame
         return Ok([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]);
     }
     Ok([[1.0 - a * a / k, -a * b / k, -a], [-a * b / k, 1.0 - b * b / k, -b], z])
+}
+
+/// The proper frame `[x, y, z]` whose `x` is along `x` and whose xy-plane holds `xy`; `None`
+/// when `x`, or `x × xy`, has no direction.
+#[must_use]
+pub fn frame(x: [f64; 3], xy: [f64; 3]) -> Option<[[f64; 3]; 3]> {
+    let x = unit(x)?;
+    let z = unit(cross(x, xy))?;
+    Some([x, cross(z, x), z])
 }
 
 /// Two z axes nearer than this (the sine of the angle between them) count as parallel in

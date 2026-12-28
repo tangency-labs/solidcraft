@@ -40,7 +40,8 @@ pub struct ConfigFaceTarget {
     pub body: String,
     pub origin_feature: u64,
     pub name: String,
-    /// Definition-frame point for diagnostics and rendering, never a resolver fallback.
+    /// Definition-frame point for diagnostics and rendering. It finds a face only where another
+    /// build renamed a converted mesh's faces ([`crate::name_lookup::reconverted_face_on`]).
     /// Anchored planes keep their own pick in PlaneRef::Face.at. On a piece target
     /// ([`ConfigFaceTarget::piece`]) it is the pick itself, which tells the picked piece from the
     /// other pieces of the face on the same body (an exact on-face test, never nearness).

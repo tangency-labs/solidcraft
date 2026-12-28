@@ -75,6 +75,17 @@ impl FeatureKind {
         )
     }
 
+    /// The fields of the picks a feature that names no body finds its body by. A patch's `points` are
+    /// not: they only guide its surface.
+    pub const BODY_PICKS: [&'static str; 4] = ["faces", "face", "edges", "position"];
+
+    /// Whether `edited` names no body either and has the same picks to find it by: a saved feature
+    /// edited so stays on the body it was made on ([`crate::Feature::exact_box_pick`]).
+    pub fn finds_body_as(&self, edited: &FeatureKind) -> bool {
+        let (Ok(was), Ok(now)) = (serde_json::to_value(self), serde_json::to_value(edited)) else { return false };
+        now.get("body").is_none_or(serde_json::Value::is_null) && Self::BODY_PICKS.iter().all(|field| was.get(field) == now.get(field))
+    }
+
     /// Read-only view of [`FeatureKind::face_points_mut`].
     pub fn face_points(&self) -> Vec<Vec3> {
         let mut v = Vec::new();

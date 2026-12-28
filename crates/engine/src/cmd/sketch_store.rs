@@ -66,7 +66,7 @@ pub fn read(doc: &Document, id: u64) -> Result<&Sketch> {
 pub(super) fn read_for_command(s: &Session, p: &Value, cmd: &str) -> Result<Sketch> {
     if s.sheet_sketching() {
         let entry = sheet_target(s, p, cmd)?;
-        return Ok(s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?.sketch);
+        return Ok(s.drawing(cmd)?.open_sheet_sketch(&s.doc, entry.sketch)?.sketch);
     }
     Ok(read(&s.doc, target(s, p, cmd)?)?.clone())
 }
@@ -155,7 +155,7 @@ pub(super) fn edit_sheet<T>(
 ) -> Result<(T, Option<crate::schema::frame::SketchSolve>)> {
     let entry = sheet_target(s, p, cmd)?;
     let design = s.doc.clone();
-    let mut candidate = s.drawing(cmd)?.solve_sheet_sketch(&design, entry.sketch)?.sketch;
+    let mut candidate = s.drawing(cmd)?.open_sheet_sketch(&design, entry.sketch)?.sketch;
     let mut source = (*design).clone();
     let guard = super::sketch_group::GroupGuard::new(&candidate);
     let out = change(&mut candidate, &mut source)?;

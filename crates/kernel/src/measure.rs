@@ -45,6 +45,10 @@ pub struct MassMeasure {
     #[serde_as(as = "Arr")]
     pub centroid: Vec3,
     pub bbox: Aabb3,
+    /// The body's [`measure_inertia`], where the integration that gave the volume gave it too.
+    /// `None` says nothing: ask that.
+    #[serde(skip)]
+    pub inertia: Option<Box<[[f64; 3]; 3]>>,
     /// As [`BodyMeasure::measured_by`].
     pub measured_by: &'static str,
     /// As [`BodyMeasure::notes`].
@@ -123,11 +127,16 @@ pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
     let mut scratch = scx_brep::op::Scratch::new();
     let m = scx_mass::mass(brep, &spec, &mut scratch, &mut budget, &stop).map_err(|e| failed(&e))?;
     let i = m.inertia().filter(|_| m.volume > 0.0).ok_or_else(|| crate::KernelError::Failed("the body has no inertia: it has no material".into()))?;
-    let tensor = [[i.xx, i.xy, i.zx], [i.xy, i.yy, i.yz], [i.zx, i.yz, i.zz]];
+    let tensor = tensor_of(&i);
     if !tensor.iter().flatten().all(|x| x.is_finite()) {
         return Err(crate::KernelError::Failed("the body's inertia is not finite".into()));
     }
     Ok(Some(tensor))
+}
+
+/// scx's inertia as the tensor's rows.
+fn tensor_of(i: &scx_mass::Sym3) -> [[f64; 3]; 3] {
+    [[i.xx, i.xy, i.zx], [i.xy, i.yy, i.yz], [i.zx, i.yz, i.zz]]
 }
 
 /// [`measure`]'s volume, area, centre and box alone (for callers that need no topology counts,
@@ -138,8 +147,18 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     let _span = solidcraft_profile::span("kernel", "measure_mass");
     if let Some(mb) = &b.mesh {
         let (mm, bbox) = mb.measure();
-        return Ok(MassMeasure { volume: mm.volume, area: mm.area, centroid: mm.centroid, bbox, measured_by: "mesh", notes: Vec::new() });
+        return Ok(MassMeasure {
+            volume: mm.volume,
+            area: mm.area,
+            centroid: mm.centroid,
+            bbox,
+            inertia: None,
+            measured_by: "mesh",
+            notes: Vec::new(),
+        });
     }
+    // Given only by the call that integrates; the cache keeps the volume, area and centre alone.
+    let mut inertia = None;
     let (volume, area, centroid) = {
         // Held while integrating so callers on other threads wait for this measurement instead of
         // integrating clones of the same body again.
@@ -158,6 +177,8 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
                 .ok_or_else(|| crate::KernelError::Failed("mass properties: a body with no volume or area".into()))?;
             let computed = (m.volume, m.area, Vec3::new(c.x, c.y, c.z));
             *slot = Some(computed);
+            inertia =
+                m.inertia().filter(|_| m.volume > 0.0).map(|i| tensor_of(&i)).filter(|t| t.iter().flatten().all(|x| x.is_finite())).map(Box::new);
             computed
         }
     };
@@ -166,7 +187,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     {
         *vslot = Some(volume);
     }
-    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds()?, measured_by: "scx", notes: Vec::new() })
+    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds()?, inertia, measured_by: "scx", notes: Vec::new() })
 }
 
 /// What a cut from `before` to `after` took (mm³): `before`'s volume less `after`'s, as

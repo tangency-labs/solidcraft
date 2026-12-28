@@ -65,6 +65,7 @@ crates/geom/src/bspline.rs:SplineError seeded 2026-12-18 (c13)
 crates/geom/src/bspline.rs:SplineResult seeded 2026-12-18 (c13)
 crates/geom/src/bspline.rs:basis_bezier seeded 2026-12-18 (c13)
 crates/geom/src/bspline.rs:bernstein seeded 2026-12-18 (c13)
+crates/geom/src/bspline.rs:bezier_chords scx has no equivalent: PF10918
 crates/geom/src/bspline.rs:bezier_point seeded 2026-12-18 (c13)
 crates/geom/src/bspline.rs:bezier_segment seeded 2026-12-18 (c13)
 crates/geom/src/bspline.rs:check_knots seeded 2026-12-18 (c13)
@@ -887,6 +888,7 @@ crates/math/src/affine.rs:line_plane_angle_deg scx has no equivalent: PF10006
 crates/math/src/affine.rs:linear_determinant seeded 2026-12-18 (c13)
 crates/math/src/affine.rs:lines_angle_deg scx has no equivalent: PF10006
 crates/math/src/affine.rs:match_frames scx has no equivalent: PF10006
+crates/math/src/affine.rs:normal_matrix scx has no equivalent: PF10918
 crates/math/src/affine.rs:on_body_tolerance scx has no equivalent: PF10006
 crates/math/src/affine.rs:rotation seeded 2026-12-18 (c13)
 crates/math/src/affine.rs:similarity_preimage seeded 2026-12-18 (c13)
@@ -1091,6 +1093,7 @@ crates/math/src/facing.rs:opposed app-only, no scx row: #37393 is app-only (scx 
 crates/math/src/facing.rs:same_way_round app-only, no scx row: #37393 is app-only (scx ruling, 2026-12-26): whether two walls face the same way
 crates/math/src/frame.rs:PARALLEL_Z scx has no equivalent: PF7808
 crates/math/src/frame.rs:ZFrameRefused scx has no equivalent: PF6092
+crates/math/src/frame.rs:frame scx has no equivalent: PF10918
 crates/math/src/frame.rs:tilt_turns scx has no equivalent: PF7808
 crates/math/src/frame.rs:z_frame scx has no equivalent: PF6092
 crates/math/src/interval.rs:Interval seeded 2026-12-18 (c13)
@@ -1188,6 +1191,7 @@ crates/math/src/loop_lines.rs:loop_circle seeded 2026-12-18 (c13)
 crates/math/src/loop_lines.rs:parallel seeded 2026-12-18 (c13)
 crates/math/src/loop_lines.rs:same_way seeded 2026-12-18 (c13)
 crates/math/src/loop_lines.rs:shared_sides scx has no equivalent: PF7808
+crates/math/src/loop_lines.rs:stood_off_as scx has no equivalent: PF10918
 crates/math/src/loop_lines.rs:straight_runs seeded 2026-12-18 (c13)
 crates/math/src/mass.rs:MeshMassProperties seeded 2026-12-18 (c13)
 crates/math/src/mass.rs:area_and_signed_volume6 scx has no equivalent: PF10448
@@ -1259,6 +1263,7 @@ crates/math/src/plate_samples.rs:PlateSamples seeded 2026-12-18 (c13)
 crates/math/src/plate_samples.rs:plate_samples seeded 2026-12-18 (c13)
 crates/math/src/polyline.rs:point_segment_distance scx has no equivalent: PF10006
 crates/math/src/polyline.rs:segment_side scx has no equivalent: PF10006
+crates/math/src/polyline.rs:smooth_runs scx has no equivalent: PF10918
 crates/math/src/profile.rs:ArcMap seeded 2026-12-18 (c13)
 crates/math/src/profile.rs:ArcMap::rigid seeded 2026-12-18 (c13)
 crates/math/src/profile.rs:ArcMap::turn seeded 2026-12-18 (c13)
@@ -1299,6 +1304,7 @@ crates/math/src/rigid.rs:Rigid3::angle_to seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::frame seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::inverse seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::point seeded 2026-12-18 (c13)
+crates/math/src/rigid.rs:Rigid3::seen_apart scx has no equivalent: PF10918
 crates/math/src/rigid.rs:Rigid3::then seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::vector seeded 2026-12-18 (c13)
 crates/math/src/rigid_match.rs:Placement scx has no equivalent: PF10006
@@ -1323,9 +1329,12 @@ crates/math/src/sketch.rs:DIRECTION_EPS seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:FAR_HALF_MARGIN seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:MIN_POSITIVE seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:along seeded 2026-12-18 (c13)
+crates/math/src/sketch.rs:along_arc scx has no equivalent: PF10918
+crates/math/src/sketch.rs:along_segment scx has no equivalent: PF10918
 crates/math/src/sketch.rs:apart_along seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:apart_for_circle_edge_gap seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:arc_bounds seeded 2026-12-18 (c13)
+crates/math/src/sketch.rs:arc_copy_radius scx has no equivalent: PF10918
 crates/math/src/sketch.rs:bezier_controls seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:casteljau seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:check_arc seeded 2026-12-18 (c13)
@@ -1360,6 +1369,7 @@ crates/math/src/sketch.rs:plane_to_world seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:plane_to_world_weighted seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:plane_turned_over seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:points_over app-only, no scx row: #38815 is app-only (scx ruling, 2026-12-26): test points over a sheet's bend
+crates/math/src/sketch.rs:radius_using_up_line scx has no equivalent: PF10918
 crates/math/src/sketch.rs:runs_along seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:same_closed_arc_circle seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:seg_chords seeded 2026-12-18 (c13)
@@ -1390,6 +1400,13 @@ crates/math/src/split_curve.rs:joined_arcs scx has no equivalent: PF7808
 crates/math/src/split_curve.rs:joined_segments scx has no equivalent: PF7808
 crates/math/src/split_curve.rs:meet scx has no equivalent: PF7808
 crates/math/src/split_curve.rs:runs_on scx has no equivalent: PF7808
+crates/math/src/spread.rs:Spread scx has no equivalent: PF10918
+crates/math/src/spread.rs:Spread::apart scx has no equivalent: PF10918
+crates/math/src/spread.rs:Spread::from_lengths scx has no equivalent: PF10918
+crates/math/src/spread.rs:Spread::lengths scx has no equivalent: PF10918
+crates/math/src/spread.rs:Spread::of_inertia scx has no equivalent: PF10918
+crates/math/src/spread.rs:Spread::radii scx has no equivalent: PF10918
+crates/math/src/spread.rs:Spread::seen_from scx has no equivalent: PF10918
 crates/math/src/stepped_lines.rs:Stretch app-only, no scx row: #38654 is app-only (scx ruling, 2026-12-26): how Midsurface parts the lines of a stepped wall
 crates/math/src/stepped_lines.rs:ahead app-only, no scx row: #38654 is app-only (scx ruling, 2026-12-26): how Midsurface parts the lines of a stepped wall
 crates/math/src/stepped_lines.rs:cut_in_the_way app-only, no scx row: #38654 is app-only (scx ruling, 2026-12-26): how Midsurface parts the lines of a stepped wall

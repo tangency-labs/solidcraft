@@ -1039,7 +1039,25 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
     let seam = crate::build::SEAM_ANGLE;
     let holes = if r_in > 0.0 { vec![Loop2::circle_from(Vec2::ZERO, r_in, seam).reversed()] } else { Vec::new() };
     let region = Region2 { outer: Loop2::circle_from(Vec2::ZERO, r_out, seam), holes };
+    let stopped = || crate::watch::cancelled() || crate::stop::current().is_some_and(|stop| stop.is_stopped());
+    if stopped() {
+        return Err(crate::watch::cancelled_error("ring"));
+    }
+    // The ring is made first, so one the kernel refuses is refused wherever it lies. Only a
+    // conservative solid box can rule out material, never a display mesh.
     let ring = crate::extrude(&plane, &[region], 0.0, a1 - a0)?.pop().ok_or_else(|| crate::KernelError::Failed("ring".into()))?;
+    if !b.is_mesh()
+        && let Ok((bb, _)) = b.conservative_bounds()
+    {
+        let [lo, hi] = solidcraft_math::vec_geom::span_along(bb.min, bb.max, plane.origin, plane.normal());
+        // Leave more than both tolerance zones (including the ring's 2e-5 mm) and projection
+        // roundoff. Close calls, including a touching cap, take the boolean.
+        let scale = bb.min.len() + bb.max.len() + plane.origin.len() + r_out + (a1 - a0);
+        let gap = 4.0 * (b.tolerance().abs() + 2e-5) + 128.0 * f64::EPSILON * scale;
+        if lo.is_finite() && hi.is_finite() && (hi < -gap || lo > a1 - a0 + gap) {
+            return Ok(false);
+        }
+    }
     Ok(crate::boolean(b, &ring, crate::BoolOp::Intersect)?.is_some())
 }
 

@@ -1491,10 +1491,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
 
 /// The label of the closed group of the active sketch that holds the dimension `id`, if any.
 fn holding_group(app: &SolveApp, id: &str) -> Option<String> {
-    app.session
-        .active_sketch
-        .and_then(|s| app.session.doc.sketch(s).ok())
-        .and_then(|sk| sk.groups.iter().find(|b| b.held.iter().any(|h| h == id)).map(crate::sketch_group_tree::label))
+    app.session.active_sketch.and_then(|s| app.session.doc.sketch(s).ok()).and_then(|sk| sk.holding_group(id).map(crate::sketch_group_tree::label))
 }
 
 /// Whether a closed group holds the dimension `id`: it changes only with Edit Group Contents.

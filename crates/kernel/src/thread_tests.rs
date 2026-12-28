@@ -119,8 +119,60 @@ fn material_past_the_ends_of_a_shaft_face() {
     let above = if c.axis.z > 0.0 { (c.end + 1.5, c.end + 2.25) } else { (c.start - 2.25, c.start - 1.5) };
     assert!(crate::material_in_ring(&part, &c, 4.19, 5.0, below).unwrap(), "the collar is past the shaft's bottom end");
     assert!(!crate::material_in_ring(&part, &c, 4.19, 5.0, above).unwrap(), "nothing is past its top end");
+    // Test change: main also reads solidcore's call trace for whether a probe solid was made; here
+    // only the answers are read.
+    let probe = |along| crate::material_in_ring(&part, &c, 4.19, 5.0, along);
+    assert!(probe((above.0, above.0 + 1e-8)).is_err(), "still validate the probe distance");
+    let stop = crate::stop::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| probe(above)).is_err(), "a cancelled clearance check cannot report a free end");
+    let cap = at(35.0);
+    let touching = if c.axis.z > 0.0 { (cap, cap + 1.0) } else { (cap - 1.0, cap) };
+    assert!(!probe(touching).unwrap(), "touching boxes hold no common material");
     // Along the face itself the ring is the shaft's own material.
     assert!(crate::material_in_ring(&part, &c, 4.19, 4.99, (lo + 5.0, lo + 6.0)).unwrap());
+}
+
+/// A stopped ring probe stops before it measures the body: a placed copy's first measure
+/// imports its source, which no stop interrupts, so the stop is checked before the bounds.
+#[test]
+fn a_stopped_ring_probe_measures_nothing_of_the_body() {
+    let k = Vec3::new(0.0, 0.0, 1.0);
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 10.0), k, 5.0, 25.0).unwrap();
+    let c = crate::cylinder_face_at(&shaft, Vec3::new(5.0, 0.0, 20.0)).unwrap();
+    let fresh = cylinder(Vec3::new(0.0, 0.0, 10.0), k, 5.0, 25.0).unwrap();
+    assert!(!fresh.has_cached_exact_bounds(), "a body just made has measured nothing");
+    let above = if c.axis.z > 0.0 { (c.end + 1.5, c.end + 2.25) } else { (c.start - 2.25, c.start - 1.5) };
+    let stop = crate::stop::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| crate::material_in_ring(&fresh, &c, 4.19, 5.0, above)).is_err());
+    assert!(!fresh.has_cached_exact_bounds(), "the stopped probe measured the body");
+    // Not stopped, the probe measures the body and answers from its box.
+    assert!(!crate::material_in_ring(&fresh, &c, 4.19, 5.0, above).unwrap());
+    assert!(fresh.has_cached_exact_bounds());
+}
+
+/// A ring as large as main's sweep refuses (radius 2e9) is answered alike, or refused alike, whether
+/// it is asked past the shaft's free end, where the box shows it misses the shaft, or along the
+/// shaft, where it meets it: never a free end told of a ring that cannot be made.
+///
+/// Test change: main asserts the refusal by solidcore's largest coordinate, which scx does not have.
+#[test]
+fn a_ring_past_the_sweeps_limits_is_refused_past_a_free_end_too() {
+    let k = Vec3::new(0.0, 0.0, 1.0);
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 10.0), k, 5.0, 25.0).unwrap();
+    let c = crate::cylinder_face_at(&shaft, Vec3::new(5.0, 0.0, 20.0)).unwrap();
+    let above = if c.axis.z > 0.0 { (c.end + 3.0, c.end + 4.0) } else { (c.start - 4.0, c.start - 3.0) };
+    let along = (c.start + 5.0, c.start + 6.0);
+    let huge = 2e9;
+    let past = crate::material_in_ring(&shaft, &c, 0.0, huge, above).map_err(|e| e.to_string());
+    let over = crate::material_in_ring(&shaft, &c, 0.0, huge, along).map_err(|e| e.to_string());
+    match (&past, &over) {
+        (Ok(past), Ok(over)) => assert!(!past && *over, "{past} {over}"),
+        _ => assert_eq!(past, over, "refused alike past the free end"),
+    }
+    // Within the limits the free end is still answered from the box.
+    assert!(!crate::material_in_ring(&shaft, &c, 0.0, 1e3, above).unwrap());
 }
 
 /// Picking and measuring a thread face must not request any display tessellation.

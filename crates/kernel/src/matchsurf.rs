@@ -117,14 +117,41 @@ pub fn match_surface_with_warning(
     // here unless a carried run reads it whole.
     let far_edges = if fresh { None } else { Some(side_edges(body, face, &original, far, tol)?) };
     let (mid_near, mid_far) = (chain_mid(&line)?, original.at(far, 0.5)?);
-    let leave = (mid_far - mid_near)
-        .normalized()
-        .filter(|l| l.is_finite())
-        .ok_or_else(|| KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into()))?;
     // Which face of the target the match continues from, and how much of the requested order the
-    // target itself holds along that chain.
-    let candidates = support_faces(target, &chain, &line, leave)?;
-    let supply = supply_order(target, &candidates, &chain, leave)?;
+    // target itself holds along that chain, for a match that leaves the chain's middle towards a
+    // point.
+    let continued = |towards: Vec3| -> Result<(Vec3, Vec<(usize, f64)>, Continuity)> {
+        let leave = (towards - mid_near)
+            .normalized()
+            .filter(|l| l.is_finite())
+            .ok_or_else(|| KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into()))?;
+        let candidates = support_faces(target, &chain, &line, leave)?;
+        let supply = supply_order(target, &candidates, &chain, leave)?;
+        Ok((leave, candidates, supply))
+    };
+    let holds = |found: &(Vec3, Vec<(usize, f64)>, Continuity)| order.conditions() <= found.2.conditions();
+    // The match leaves towards the middle of the side it keeps. A closed rim's middle is only the
+    // point opposite its start, so from one it leaves towards that side's nearest point; where no
+    // one face of the target holds that direction, the kept side's middle decides, as it did for
+    // every rim.
+    let found = if bridge::chain_closes(target, &chain) {
+        let nearest_kept = match body.closest_to_point(&[], &far_pool, mid_near.into()) {
+            Err(e) if stops(&e) => return Err(e),
+            found => found.ok().flatten().map_or(mid_far, |c| c.to.into()),
+        };
+        match continued(nearest_kept) {
+            Err(e) if stops(&e) => return Err(e),
+            Ok(found) if holds(&found) => found,
+            first => match continued(mid_far) {
+                Err(e) if stops(&e) => return Err(e),
+                Ok(found) if holds(&found) => found,
+                _ => first?,
+            },
+        }
+    } else {
+        continued(mid_far)?
+    };
+    let (leave, candidates, supply) = found;
     if order.conditions() > supply.conditions() {
         return Err(KernelError::Invalid(format!(
             "the target's own surfaces part company at the picked edges: they hold only {} there, so a seam cannot hold {}",
@@ -140,16 +167,9 @@ pub fn match_surface_with_warning(
     // turned where its normal at the seam's middle opposes the target's there.
     let target_normal = Patch::of(target, target_face)?.normal_near(mid_near).map(|(t, _)| t);
     let opposes = |m: Vec3| target_normal.is_some_and(|t| m.dot(t) < 0.0);
-    // The stations of the seam: what the target does there along the direction the match leaves
-    // in.
-    let seam = Seam {
-        near_frames: bridge::frames(target, target_face, &chain, leave, STATIONS)?,
-        leave,
-        order,
-        original: &original,
-        mid: mid_near,
-        opposes: &opposes,
-    };
+    // The seam, whose stations read what the target does there along the direction the match
+    // leaves in.
+    let seam = Seam { near: (target, target_face, &chain), leave, order, original: &original, mid: mid_near, opposes: &opposes };
     let at = Kept { body, face, original: &original, far, tol, far_pool: &far_pool, mid_far };
     // Every carried run kept; where one main did not carry cannot be (a stop aside), main's own
     // result, its loss named in the warning: the match is never refused where main built it.
@@ -303,12 +323,13 @@ impl Kept<'_> {
     }
 }
 
-/// What a match builds its surface from, but the kept side: the target's stations along the
-/// picked chain, the direction the match leaves in, the order asked for, the face as it was (the
-/// rebuilt surface stays as close to it as it can), the middle of the picked chain, and whether a
-/// normal there opposes the target's (the rebuilt face then turns, to take the target's sense).
+/// What a match builds its surface from, but the kept side: the picked chain (the target, its face
+/// the match continues from, and the chain), the direction the match leaves in, the order asked
+/// for, the face as it was (the rebuilt surface stays as close to it as it can), the middle of the
+/// picked chain, and whether a normal there opposes the target's (the rebuilt face then turns, to
+/// take the target's sense).
 struct Seam<'a> {
-    near_frames: Vec<Frame>,
+    near: (&'a Body, usize, &'a Chain),
     leave: Vec3,
     order: Continuity,
     original: &'a Patch,
@@ -317,21 +338,34 @@ struct Seam<'a> {
 }
 
 impl Seam<'_> {
-    /// The rebuilt face, a sheet of its own, with the kept side read along `far_edges` (a chain
-    /// of edges of face `far_face` of `far_body`): the bridge station to station from the
-    /// target's chain to that side, its free crowns chosen to stray least from the original
-    /// surface, turned to the target's sense at the seam.
-    fn rebuild(&self, far_body: &Body, far_face: usize, far_edges: &Chain) -> Result<Body> {
-        // What the far boundary does coming back the other way.
+    /// The stations a match is built between, paired one to one: what the target does along the
+    /// picked chain, and what the kept side `far` (a body, its face and a chain of its edges) does
+    /// coming back the other way. Two closed rims pair and leave towards each other wherever they
+    /// start ([`bridge::frames_round`]); otherwise each is read from its own start.
+    fn stations(&self, far: (&Body, usize, &Chain)) -> Result<[Vec<Frame>; 2]> {
+        if let Some(round) = bridge::frames_round(self.near, far, STATIONS)? {
+            return Ok(round);
+        }
+        let (target, target_face, chain) = self.near;
+        let (far_body, far_face, far_edges) = far;
+        let mut near_frames = bridge::frames(target, target_face, chain, self.leave, STATIONS)?;
         let far_frames = bridge::frames(far_body, far_face, far_edges, self.leave * -1.0, STATIONS)?;
         // The two chains are sampled from their own starts: turn one round when that pairs the
         // stations better (a match is built station to station).
-        let mut near_frames = self.near_frames.clone();
         let direct: f64 = near_frames.iter().zip(&far_frames).map(|(a, b)| a.p.dist(b.p)).sum();
         let reversed: f64 = near_frames.iter().zip(far_frames.iter().rev()).map(|(a, b)| a.p.dist(b.p)).sum();
         if reversed < direct {
             near_frames.reverse();
         }
+        Ok([near_frames, far_frames])
+    }
+
+    /// The rebuilt face, a sheet of its own, with the kept side read along `far_edges` (a chain
+    /// of edges of face `far_face` of `far_body`): the bridge station to station from the
+    /// target's chain to that side, its free crowns chosen to stray least from the original
+    /// surface, turned to the target's sense at the seam.
+    fn rebuild(&self, far_body: &Body, far_face: usize, far_edges: &Chain) -> Result<Body> {
+        let [near_frames, far_frames] = self.stations((far_body, far_face, far_edges))?;
         // The crown is the free knob: keep the one whose surface stays closest to the original.
         let mut best: Option<(f64, Body)> = None;
         for crown_near in CROWNS {

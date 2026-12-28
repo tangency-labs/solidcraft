@@ -105,6 +105,17 @@ fn setup(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> 
         RuledMode::Angle { angle, reference } => Rulings::Angle { angle, reference: reference.map(xv) },
         RuledMode::Direction(d) => Rulings::Direction(xv(d)),
     };
+    if let RuledMode::Direction(d) = r.mode {
+        // Only a fixed vector gives a curved edge rulings that all run one way and may lie in its plane.
+        let tol = 1e-6 * (1.0 + body.size() + r.distance.abs());
+        for &(e, _) in &chain {
+            if turns_back(body, e, d, tol)? {
+                return Err(KernelError::Invalid(
+                    "the strip would fold back over itself, however narrow: its edge turns round beside the direction the strip runs in. Use another direction".into(),
+                ));
+            }
+        }
+    }
     let mut strip = RuledStrip::new(r.distance, rulings);
     strip.flip = r.flip;
     strip.corners = match r.corners {
@@ -117,6 +128,68 @@ fn setup(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> 
     };
     strip.handles = handles.iter().map(|h| h.as_ref().map(|pts| pts.iter().map(|p| Point3::new(p.x, p.y, p.z)).collect())).collect();
     Ok((edges, strip))
+}
+
+/// Whether the flat strip on edge `e` with all its rulings along `direction` lies on itself because
+/// its edge turns back by more than `tol` (main's #41874, scx PF10915). The rulings sweep the strip's
+/// plane sideways as the edge runs, one way until the edge runs along them; past that they come
+/// back over the part already swept, whatever the strip's width. `false` too where the edge and
+/// `direction` lie in no one plane within `tol` (such a strip bends with its edge, as a wall does),
+/// and for a direction that is none, which scx refuses itself.
+///
+/// The edge is read in pieces over each of which its sideways speed is proved to keep one sign
+/// (`scx_curve::Curve::enclose_derivs_over`), so that its ends say how far it runs, or to move it
+/// no more than a small part of `tol`: that much of a turn goes unread.
+fn turns_back(body: &Body, e: usize, direction: Vec3, tol: f64) -> Result<bool> {
+    use scx_num::interval::Ivl;
+    use solidcraft_geom::prelude::*;
+    /// Most halvings of the edge's interval: past them a piece is as good as its two ends.
+    const HALVINGS: u32 = 48;
+    /// The part of the tolerance a piece may move sideways unread.
+    const UNREAD: f64 = 1.0 / 64.0;
+    if !(tol.is_finite() && direction.is_finite() && direction.len() > 0.0) {
+        return Ok(false);
+    }
+    let along = direction / direction.len();
+    let (curve, [t0, t1]) = crate::bridge::edge_curve(body, e)?;
+    let unread = |why: &dyn std::fmt::Display| KernelError::Failed(format!("ruled surface: a strip's edge can't be read: {why}"));
+    let over = scx_num::extent1d::Extent1d::new(t0, t1).ok_or_else(|| unread(&"its interval"))?;
+    // An edge within the tolerance of a line has no plane, and doesn't turn back.
+    let Some(plane) = scx_curve::plane_of::plane_of(&[(&curve, over)], tol).map_err(|e| unread(&e))? else { return Ok(false) };
+    let n = plane.normal.as_vec();
+    let normal = Vec3::new(n.x, n.y, n.z);
+    let reach = {
+        let b = curve.enclose_over(t0, t1);
+        Vec3::new(b.x.hi - b.x.lo, b.y.hi - b.y.lo, b.z.hi - b.z.lo).len()
+    };
+    if !(normal.dot(along).abs() * reach <= tol) {
+        return Ok(false);
+    }
+    let side = normal.cross(along);
+    let start = crate::bridge::curve_point(&curve, t0).ok_or_else(|| unread(&"its start"))?;
+    // The farthest the edge has come each way, and whether it has come back from there.
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
+    let (mut rises, mut falls) = (false, false);
+    let mut left = vec![(t0, t1, 0)];
+    while let Some((a, b, depth)) = left.pop() {
+        let v = curve.enclose_derivs_over::<1>(Ivl::new(a, b)).d[0];
+        let speed = v.x * Ivl::from(side.x) + v.y * Ivl::from(side.y) + v.z * Ivl::from(side.z);
+        let one_way = speed.lo >= 0.0 || speed.hi <= 0.0;
+        let still = (b - a) * speed.lo.abs().max(speed.hi.abs()) <= UNREAD * tol;
+        if depth < HALVINGS && !one_way && !still {
+            let mid = f64::midpoint(a, b);
+            left.extend([(mid, b, depth + 1), (a, mid, depth + 1)]);
+            continue;
+        }
+        let end = (crate::bridge::curve_point(&curve, b).ok_or_else(|| unread(&"a point of it"))? - start).dot(side);
+        (low, high) = (low.min(end), high.max(end));
+        rises |= end - low > tol;
+        falls |= high - end > tol;
+        if rises && falls {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The face of `body` nearest `p`.
@@ -455,6 +528,50 @@ mod tests {
         let counts: Vec<usize> = (0..s.face_count()).map(edges).collect();
         assert_eq!(counts.iter().filter(|n| **n == 1).count(), 2, "{counts:?}");
         assert!(counts.iter().all(|n| *n == 1 || *n == 2), "{counts:?}");
+    }
+
+    /// #41874: a strip 5 wide along x off an arc of radius 10 that starts at 0 degrees. To 90 it covers
+    /// 5 times the arc's rise; past that the arc comes down again and the strip lies on itself, which
+    /// a flat face can't be: at any width and either way along x it is refused, with the reason. One
+    /// that leaves the arc's plane does not fold.
+    #[test]
+    fn a_flat_strip_whose_edge_turns_back_is_refused() {
+        let wall = |start: f64, end: f64| {
+            let (start, end) = (start.to_radians(), end.to_radians());
+            let arc = solidcraft_values::Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: end - start };
+            let sheet = crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 10.0).unwrap();
+            let middle = (start + end) / 2.0;
+            (sheet, [Vec3::new(10.0 * middle.det_cos(), 10.0 * middle.det_sin(), 10.0)])
+        };
+        let strip = |(start, end): (f64, f64), direction: Vec3, d: f64| {
+            let (sheet, at) = wall(start, end);
+            ruled_surface(
+                &sheet,
+                &at,
+                &Ruled { distance: d, mode: RuledMode::Direction(direction), flip: false, corners: RuledCorners::Mitre, face: None },
+            )
+        };
+        for (end, rise) in [(60.0, 75f64.sqrt()), (85.0, 9.961946980917455), (89.9, 9.999984769132877)] {
+            let built = strip((0.0, end), Vec3::X, 5.0).unwrap();
+            assert!((area(&built) - 5.0 * rise).abs() < 1e-6, "{end}: {}", area(&built));
+        }
+        for (range, direction, d) in [
+            ((0.0, 95.0), Vec3::X, 5.0),
+            ((0.0, 120.0), Vec3::X, 5.0),
+            ((0.0, 120.0), Vec3::X, 1.0),
+            ((0.0, 120.0), Vec3::X, 25.0),
+            ((0.0, 120.0), Vec3::X * -1.0, 5.0),
+            ((0.0, 170.0), Vec3::X, 5.0),
+            ((0.0, 180.0), Vec3::X, 5.0),
+            ((60.0, 300.0), Vec3::X, 5.0),
+        ] {
+            let e = strip(range, direction, d).expect_err("folds").to_string();
+            assert!(e.contains("fold back over itself"), "{range:?} {direction:?} {d}: {e}");
+        }
+        for direction in [Vec3::Z, Vec3::new(1.0, 0.0, 0.5)] {
+            assert!(strip((0.0, 120.0), direction, 5.0).is_ok(), "{direction:?}");
+        }
+        assert!((area(&strip((0.0, 120.0), Vec3::Z, 5.0).unwrap()) - 5.0 * 10.0 * 120f64.to_radians()).abs() < 1e-6);
     }
 
     /// Hostile settings are refused, never a panic: a zero, negative or non-finite distance, a

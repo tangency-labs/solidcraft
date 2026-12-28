@@ -129,6 +129,7 @@ mod tests {
             vertices: Vec::new(),
             curves: Vec::new(),
             surfaces: Vec::new(),
+            sources: Vec::new(),
         }
     }
 

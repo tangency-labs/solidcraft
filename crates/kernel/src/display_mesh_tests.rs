@@ -4,7 +4,7 @@
 use solidcraft_geom::prelude::*;
 use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use solidcraft_geom::{Mesh, UnitVec3};
 use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -468,5 +468,41 @@ fn one_sampler_for_all_edges_samples_each_as_it_alone_is_sampled() {
     assert_eq!(polylines.len(), alone.len());
     for (i, p) in polylines.iter().enumerate() {
         assert_eq!(*p, alone[i], "edge_polylines, edge {i}");
+    }
+}
+
+/// #41438: a block with a rounded upright corner and a notch through it, whose rounded rim runs
+/// onto the corner, 8, 12 and 40 m wide. The upright round and the one beside it share an arc
+/// they pass at different rates, and from 12 m the arc's line on one of them was more than
+/// 20 mm off its edge, so a fine mesh left that face out. Every face is meshed and no side is
+/// open at the fine and the finest export's chord, and the mesh's volume is the part's own
+/// within the chord times the area.
+#[test]
+fn a_rim_round_onto_a_rounded_corner_meshes_finely_on_large_parts() {
+    // the wall of the notch, the corner's radius and where the rounded corner is there
+    let (wall, corner, small) = (26.0, 15.0, 1.0);
+    let front = |x: f64| corner - (corner * corner - (x - 25.0) * (x - 25.0)).sqrt();
+    // the middle of the notch's inner corner round, along x and from the notch's floor
+    let (mid, off) = (wall - small * (1.0 - FRAC_PI_4.det_cos()), small * (1.0 - FRAC_PI_4.det_cos()));
+    for scale in [200.0, 300.0, 1000.0] {
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z) * scale;
+        let block = crate::box_solid(Vec3::ZERO, at(40.0, 40.0, 120.0)).unwrap();
+        let block = crate::fillet(&block, &[at(40.0, 0.0, 60.0)], corner * scale).unwrap();
+        let notch = crate::box_solid(at(-10.0, -10.0, 30.0), at(wall, 50.0, 90.0)).unwrap();
+        let part = crate::boolean(&block, &notch, crate::BoolOp::Cut).unwrap().unwrap();
+        let part = crate::fillet(&part, &[at(wall, 20.0, 30.0), at(wall, 20.0, 90.0)], small * scale).unwrap();
+        let rim =
+            [at(12.0, 0.0, 30.0), at(mid, front(mid), 30.0 + off), at(wall, front(wall), 60.0), at(mid, front(mid), 90.0 - off), at(12.0, 0.0, 90.0)];
+        let part = crate::fillet(&part, &rim, 3.0 * scale).unwrap();
+        for share in [5e-5, 1e-5] {
+            let chord = part.size() * share;
+            let mesh = part.mesh(&crate::MeshTolerance::chord(chord)).unwrap();
+            let meshed: std::collections::BTreeSet<u32> = mesh.tri_face.iter().copied().collect();
+            assert_eq!(meshed.len(), part.face_count(), "at {scale}, {share}");
+            assert_eq!(open_sides(&mesh, 1e-6 * scale), 0, "at {scale}, {share}");
+            let (volume, measure) = (part.volume_at(0.0).unwrap(), mesh.measure());
+            let within = chord * measure.area;
+            assert!((measure.volume - volume).abs() <= within, "{} for {volume} at {scale}, {share}", measure.volume);
+        }
     }
 }

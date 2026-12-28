@@ -230,6 +230,26 @@ fn a_line_falls_back_per_character_at_the_same_em_on_its_baseline() {
     assert_eq!(runs.iter().map(|r| r.text.len()).sum::<usize>(), "Size \u{30c6}\u{30b9}\u{30c8} 12 A".len());
 }
 
+/// #42133: a symbol the text's font lacks is set in another font alone. The spaces, digits and
+/// marks after it are back in the text's own font, also where the other font has them; only a letter
+/// keeps them in its font.
+#[test]
+fn a_symbol_from_another_font_does_not_keep_the_digits_after_it() {
+    let own_first = |text: &str| {
+        let (runs, fonts) = set_mixed(text, None, "");
+        let own = fonts.iter().find(|f| f.postscript_name.starts_with("Liberation")).map(|f| f.id);
+        runs.into_iter().map(|r| (r.text, Some(r.font) == own)).collect::<Vec<_>>()
+    };
+    let expect = |parts: &[(&str, bool)]| parts.iter().map(|(text, own)| ((*text).to_owned(), *own)).collect::<Vec<_>>();
+    assert_eq!(
+        own_first("\u{2605} 11.00 \u{2605}\u{3012} 6.50"),
+        expect(&[("\u{2605}", false), (" 11.00 ", true), ("\u{2605}\u{3012}", false), (" 6.50", true)])
+    );
+    assert_eq!(own_first("M6 \u{3012} 10"), expect(&[("M6 ", true), ("\u{3012}", false), (" 10", true)]));
+    assert_eq!(own_first("\u{30c6}\u{2605} 12"), expect(&[("\u{30c6}\u{2605} 12", false)]), "a letter leads");
+    assert_eq!(own_first("\u{2605}\u{30c6} 12"), expect(&[("\u{2605}\u{30c6} 12", false)]), "a letter follows the symbol");
+}
+
 /// Fonts of different units per em: the same em on paper.
 #[test]
 fn a_fallback_takes_the_em_of_the_text_font() {

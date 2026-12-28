@@ -358,7 +358,9 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // never fits the view. It adds no undo step either, so the history stays short and the check
     // below placed the world, the last step's shown moves included, before every step: about 50
     // ms a step on a large assembly, most of the time a script playing a study live took.
-    let shows_only = fit_id == "motion.play" && params.get("preview").and_then(Value::as_bool) == Some(true);
+    // Nor does a reading.
+    let shows_only = (fit_id == "motion.play" && params.get("preview").and_then(Value::as_bool) == Some(true))
+        || solidcraft_engine::control_pending::command_reads_only(fit_id);
     // Placement failure does not establish an empty model. Keep its camera and
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
@@ -3157,7 +3159,10 @@ fn execute_background(
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
-    let was_empty = fit_command && history_may_fit && session.world_state().is_ok_and(|world| world.bodies.is_empty());
+    // A reading adds no body, so it never fits the view. A design just opened behind another tab
+    // has a short history and was never placed: its first list placed every part of it here.
+    let adds_bodies = !solidcraft_engine::control_pending::command_reads_only(id);
+    let was_empty = fit_command && adds_bodies && history_may_fit && session.world_state().is_ok_and(|world| world.bodies.is_empty());
 
     let saved_from = if matches!(id, "file.save" | "file.save_as") { session.path.clone() } else { None };
     let t0 = crate::now_ms();
@@ -3412,6 +3417,36 @@ fn script_background(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Runs command `id` on `session` as the design of a background tab.
+    pub(crate) fn run_behind(session: &mut solidcraft_engine::Session, id: &str, params: Value) -> Result<Value, String> {
+        let mut h = crate::scenario::Harness::new();
+        let mut bg = super::BackgroundContext {
+            preferences: &mut h.app.preferences,
+            library_places: &mut h.app.library_places,
+            policy: &h.app.policy,
+            keymap: &h.app.keymap,
+            viewport_dark: false,
+            show_grid: true,
+            view_fov: 45.0,
+            has_gpu: false,
+            help_gpu: None,
+            custom_titlebar: false,
+            persist_design_present: false,
+            open_documents: Vec::new(),
+            shown_document_id: h.app.session.document_id.clone(),
+            start_page: false,
+            open_paths: Vec::new(),
+            inspection_versions: &mut h.app.plugins.inspection_versions,
+            saved_events: Vec::new(),
+            saved_recent_paths: Vec::new(),
+            revoked_plugins: Vec::new(),
+            starred_look: false,
+            read_answers: None,
+        };
+        let (mut cam, mut big, mut sketch_views) = (h.app.cam, false, crate::SketchLastViews::default());
+        super::execute_background(session, &mut cam, &mut big, &mut sketch_views, &mut bg, id, params)
+    }
+
     /// The drag scope is the window's choice: asked of a design in a background tab, it is
     /// refused rather than answered without reaching the window.
     #[test]
@@ -3988,6 +4023,43 @@ pub(crate) mod tests {
         assert_ne!(h.app.session.document_id, original);
         assert!(!h.app.session.is_dirty());
         assert!(h.app.docs.closing.is_none());
+    }
+
+    /// A batch that puts another design in the tab and then fails leaves the design as it was, with
+    /// its own file: the next save goes there, not over the other design's file (#42257).
+    #[test]
+    fn a_batch_taken_back_leaves_the_design_its_file() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-batch-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (own, other, recovery) = (dir.join("a.sc"), dir.join("c.sc"), dir.join("recovery"));
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let mut lost = solidcraft_engine_app::session();
+        lost.execute("solid.box", &boxed).unwrap();
+        lost.execute("file.save_as", &json!({"path": other})).unwrap();
+        lost.execute("solid.box", &boxed).unwrap();
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        let entry = solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id;
+        let held = std::fs::read(&other).unwrap();
+
+        for step in [json!({"command": "file.new", "params": {}}), json!({"command": "doc.recover", "params": {"dir": recovery, "id": entry}})] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            h.app.run("file.save_as", json!({"path": own})).unwrap();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            let failing = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+            let reply = h.call("engine.batch", json!({"commands": [step, failing]}));
+            assert_eq!((&reply["result"]["rolled_back"], &reply["result"]["completed"]), (&json!(true), &json!(1)), "{reply}");
+            assert_eq!((h.app.session.path.as_deref(), h.app.session.is_dirty()), (own.to_str(), true), "{step}");
+            h.app.run("file.save", json!({})).unwrap();
+            assert_eq!(std::fs::read(&other).unwrap(), held, "{step}: the other design's file is as it was");
+            let mut read = solidcraft_engine_app::session();
+            read.execute("doc.open", &json!({"path": own})).unwrap();
+            assert_eq!(read.doc.features.len(), 2, "{step}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #35440: `document.export` and `document.saved` act on a design in a background tab when

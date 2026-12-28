@@ -11151,6 +11151,33 @@ mod glass_tests {
         }
     }
 
+    /// Two bodies' far walls in one plane, seen through a section: the cut takes one body's
+    /// colour, the earlier hatch's, whichever body is drawn first. Skipped without a GPU adapter.
+    #[test]
+    fn a_section_colours_coincident_far_walls_by_hatch_not_drawing_order() {
+        let walls = |order: [u8; 2]| {
+            let mut palette = Palette::with_stable(vec![[40, 80, 220, 255], [220, 40, 40, 255]]);
+            for hatch in [0, 1] {
+                assert!(palette.set_hatch(PaletteIndex(hatch.into()), solidcraft_viewport::hatch::Hatch(hatch)));
+            }
+            let mut sc = GpuScene::with_palette(palette);
+            for hatch in order {
+                for p in [[-9.0, -9.0, -5.0], [0.0, 9.0, -5.0], [9.0, -9.0, -5.0]] {
+                    sc.tri(p, [0.0, 0.0, -1.0], PaletteIndex(hatch.into()));
+                }
+            }
+            sc
+        };
+        let cut = [0.0, 0.0, 1.0, 0.0];
+        let pixel = |order| middle_pixel_cut(walls(order), GpuScene::default(), false, 1, cut);
+        let Some(first) = pixel([0, 1]) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        assert!(first[2] > first[0], "the earlier hatch's body colours the cut: {first:?}");
+        assert_eq!(pixel([1, 0]), Some(first), "drawn the other way round");
+    }
+
     /// Order-independent transparency: the same see-through layers give the same picture in
     /// whichever order they come, the same as sorting them where they share a colour, and close to
     /// it where they do not (the weighted average of their colours, by how much they cover).

@@ -716,6 +716,10 @@ fn font_spans(
     let has = |face: usize, ch: char| faces.get(face).is_some_and(|metrics| metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty());
     let own = |ch: char| if has(0, ch) { Some(0) } else { found.get(&ch).copied() };
     let (mut spans, mut missing): (Vec<(Range<usize>, usize)>, Vec<char>) = (Vec::new(), Vec::new());
+    // On paper, a space, a digit or a mark stays in another font only after a letter in it, not
+    // after a lone symbol the text's font lacks (`⌴`, `↧`, #42133). A sketch's text keeps the
+    // outlines it had.
+    let mut after_letter = !require_all;
     for (at, ch) in line.char_indices() {
         let current = spans.last().map(|(_, face)| *face);
         let face = match unicode_bidi::bidi_class(ch) {
@@ -753,7 +757,7 @@ fn font_spans(
                 Some(_) => None,
             },
             BN => current.filter(|face| *face != 0 || has(0, ch)).or_else(|| own(ch)),
-            _ => current.filter(|face| has(*face, ch)).or_else(|| own(ch)),
+            _ => current.filter(|face| (*face == 0 || after_letter) && has(*face, ch)).or_else(|| own(ch)),
         };
         let face = match face {
             Some(face) => face,
@@ -763,6 +767,9 @@ fn font_spans(
                 continue;
             }
         };
+        if require_all {
+            after_letter = matches!(unicode_bidi::bidi_class(ch), L | R | AL) || after_letter && current == Some(face);
+        }
         match spans.last_mut() {
             Some((span, last)) if *last == face && span.end == at => span.end = at + ch.len_utf8(),
             _ => spans.push((at..at + ch.len_utf8(), face)),
@@ -2042,8 +2049,7 @@ mod tests {
         }
         ob.finish();
         let first = ob.loops[0][0];
-        let region =
-            solidcraft_values::Region2 { outer: solidcraft_values::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
+        let region = solidcraft_values::Region2 { outer: solidcraft_values::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
         let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_values::Plane::XY, &[region], 0.0, 2.0).unwrap();
         let check = solidcraft_kernel::failing_check(&body).unwrap();
         assert!(check.passed(), "{check:?}");

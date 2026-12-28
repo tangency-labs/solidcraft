@@ -89,6 +89,36 @@ pub struct StepExport {
     pub face_ids: Vec<Vec<u64>>,
 }
 
+/// One curve of a [`CurveSet`], in mm in the frame of the part it is written with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetCurve {
+    /// Its name in the file: its id in the sketch, so a reader can match it to the curve it was.
+    pub name: String,
+    /// The curve.
+    pub curve: scx_curve::Curve,
+    /// The part of its parameter that is drawn, from its start to its end.
+    pub interval: [f64; 2],
+}
+
+/// A named set of curves an export writes beside the bodies of a part: one sketch's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CurveSet {
+    /// The set's name in the file: the sketch's.
+    pub name: String,
+    /// Its curves, in the sketch's order.
+    pub curves: Vec<SetCurve>,
+}
+
+/// Refuses an export that would write curves: scx's writers write bodies alone (scx PF10918), and a
+/// file without the curves asked for would lack them with nothing said. Sets without a curve
+/// write nothing and are no refusal.
+pub(crate) fn no_curves(sets: &[CurveSet], what: &str) -> Result<()> {
+    if sets.iter().all(|s| s.curves.is_empty()) {
+        return Ok(());
+    }
+    Err(crate::scx::gaps::unported(crate::scx::gaps::Gap::Helper, format!("writing a sketch's curves to {what}")).into())
+}
+
 /// The FILE_NAME preprocessor version of a STEP file SolidCraft writes: the reader knows our own
 /// files by it.
 pub(crate) const PREPROCESSOR: &str = "SolidCraft";
@@ -203,6 +233,18 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
     crate::scx::with_cx(|cx| sw::write(&parts, root, &opts, cx)).map(written_text).map_err(kernel_error)
 }
 
+/// [`step_export_products`] with curves: `curves` holds each product's sets, in the product's
+/// coordinates and in the order of `products`.
+///
+/// # Errors
+/// As [`step_export_products`]; the unported refusal for any curve ([`no_curves`]).
+pub fn step_export_products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &StepHeader) -> Result<String> {
+    for sets in curves {
+        no_curves(sets, "a STEP file")?;
+    }
+    step_export_products(products, root, header)
+}
+
 /// STEP text for bodies of one part, named after the file.
 pub fn step_export_bodies(bodies: &[ExportBody], header: &StepHeader) -> Result<String> {
     step_export_bodies_with_face_ids(bodies, header).map(|written| written.text)
@@ -264,6 +306,22 @@ pub fn step_export_bodies_with_pmi(
         face_ids.push(out);
     }
     Ok(StepExport { text, face_ids })
+}
+
+/// [`step_export_bodies_with_pmi`] with the sets `curves` beside the bodies, in the coordinates of
+/// the bodies.
+///
+/// # Errors
+/// As [`step_export_bodies_with_pmi`]; the unported refusal for any curve ([`no_curves`]).
+pub fn step_export_bodies_with_curves(
+    bodies: &[ExportBody],
+    curves: &[CurveSet],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    pmi: &crate::step_pmi::StepPmi,
+) -> Result<StepExport> {
+    no_curves(curves, "a STEP file")?;
+    step_export_bodies_with_pmi(bodies, header, face_name, pmi)
 }
 
 /// The file's text, its `not certified` lines kept for the export to report

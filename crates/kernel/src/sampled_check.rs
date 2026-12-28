@@ -233,6 +233,7 @@ impl SampledCheck {
             | Owed::BallsCover
             | Owed::BallNotEnclosed
             | Owed::BlendNet
+            | Owed::RidgeWingNet
             | Owed::FoldUnproved
             | Owed::OffChainOverflowJudged
             | Owed::CreaseTrim

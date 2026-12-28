@@ -849,6 +849,7 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         closed: false,
         free_ends: false,
         topology: None,
+        left_out: Vec::new(),
     });
     sk.refresh_offsets().unwrap();
 
@@ -1081,6 +1082,7 @@ fn halves_of_a_projected_circle_an_offset_follows_stay_halves() {
         closed: true,
         free_ends: false,
         topology: None,
+        left_out: Vec::new(),
     });
     sk.refresh_offsets().unwrap();
 
@@ -2463,6 +2465,7 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
         closed: false,
         free_ends: false,
         topology: None,
+        left_out: Vec::new(),
     });
     osk.refresh_offsets().unwrap();
     let l1 = vec![LinkGeom::Line(Vec2::new(4.0, 10.0), Vec2::new(0.0, 10.0)), LinkGeom::Line(Vec2::new(20.0, 0.0), Vec2::new(24.0, 0.0))];

@@ -65,6 +65,7 @@ pub mod simplify;
 pub mod sketch;
 pub mod space_section;
 pub mod split_curve;
+pub mod spread;
 pub mod stepped_lines;
 pub mod symmetry;
 pub mod tangent_chain;

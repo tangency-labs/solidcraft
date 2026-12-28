@@ -212,7 +212,10 @@ pub(crate) fn features(doc: &Document, state: &ModelState, bodies: &[Body]) -> V
                 }
                 DocKind::Torus { center, operation: op, .. } => FeatureKind::Torus { operation: operation(*op), center: at(center) },
                 DocKind::Hole { position, direction: d, .. } => {
-                    FeatureKind::Hole { position: point(**position), direction: axis_of(d), diameter: length("Diameter"), depth: length("Depth") }
+                    // As drilled: with its allowance, a bolt given as a text parameter at the size it
+                    // comes to (#36051). The inputs keep the size without it.
+                    let diameter = doc.hole_drilled_with(f, &vals).map(|h| Mm(h.diameter));
+                    FeatureKind::Hole { position: point(**position), direction: axis_of(d), diameter, depth: length("Depth") }
                 }
                 DocKind::Combine { target, tools, operation: op, .. } => {
                     FeatureKind::Combine { operation: operation(*op), target: BodyName(target.to_string()), tools: names(&plain(tools)) }

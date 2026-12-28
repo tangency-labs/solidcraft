@@ -504,7 +504,14 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
                         let ids: Vec<String> = match range.split_once("..") {
                             Some((a, b)) => {
                                 let pre: String = a.chars().take_while(|c| !c.is_ascii_digit()).collect();
-                                let (lo, hi) = (a[pre.len()..].parse::<u32>().unwrap_or(1), b.trim_start_matches(pre.as_str()).parse::<u32>().unwrap_or(0));
+                                let (lo, hi) = match (a[pre.len()..].parse::<u32>(), b.strip_prefix(pre.as_str()).unwrap_or(b).parse::<u32>()) {
+                                    (Ok(lo), Ok(hi)) if lo <= hi => (lo, hi),
+                                    _ => return Err(format!("recipe: hole positions_from point range `{range}` is not like p1..p6")),
+                                };
+                                // A range this long is a mistake, not a pattern; it would ask for gigabytes.
+                                if hi - lo >= 10_000_000 {
+                                    return Err(format!("recipe: hole positions_from point range `{range}` names more than 10000000 points"));
+                                }
                                 (lo..=hi).map(|k| format!("{pre}{k}")).collect()
                             }
                             None => range.split(',').map(str::to_string).collect(),

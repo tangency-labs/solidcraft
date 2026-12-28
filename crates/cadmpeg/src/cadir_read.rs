@@ -376,6 +376,7 @@ pub(crate) fn model_of(cad: &CadIr) -> (x::Model, Vec<Failure>) {
             .collect(),
         curves,
         surfaces,
+        sources: Vec::new(),
     };
     (model, unstated)
 }

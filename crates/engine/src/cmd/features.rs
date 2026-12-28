@@ -2,6 +2,8 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
+use solidcraft_doc::hole_clearance::clearance_size_name;
+pub use solidcraft_doc::hole_clearance::{clearance_diameter, clearance_sizes};
 use solidcraft_doc::{
     AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PlaneRef,
     PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
@@ -396,8 +398,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
             "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
-            "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
-            "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
+            "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\", or a text parameter or words expression that comes to one, which the hole follows while its diameter is the table's, with fit?: close|normal|loose (ISO 273); ",
+            "allowance?: length expr (default none; may be negative: added to the diameter the hole has without it, the given one, the clearance's or the thread's drill, so one parameter can make every hole a printer's allowance larger while it stays an M3 clearance or tapped hole; a recess `head` sizes grows by it too, one given keeps its size; not with modeled); ",
+            "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value; not with a clearance given as a text parameter, which the recess would not follow); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
             "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
@@ -1545,6 +1548,9 @@ pub(super) fn in_design_units(s: &Session, kind: &mut FeatureKind) {
         for (_, e, k) in kind.inputs_mut() {
             *e = s.doc.with_design_unit(e, k).into();
         }
+        // A clearance hole's record of its fields' texts (#36051), lengths all, as they are.
+        let lengths: Vec<String> = kind.hole_record_texts_mut().map(|e| s.doc.with_design_unit(e, solidcraft_doc::expr::Kind::Length)).collect();
+        kind.hole_record_texts_mut().zip(lengths).for_each(|(e, new)| *e = new);
     }
 }
 
@@ -1685,13 +1691,17 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         // A patch on edges, a boundary surface through edges and an extension find them again by
         // name when a change before them moves them (#33103, #37145).
         FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } | FeatureKind::SurfaceExtend { .. } => {
-            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
+            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind, false))
         }
         _ => (Vec::new(), Vec::new()),
     };
     // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
     // the edit window never moves it by sending its saved points back (#31498).
     let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+        // A patch whose loop is sent as it was saved keeps that loop (#41739).
+        Some(old) if matches!(kind, FeatureKind::Patch { .. }) => {
+            solidcraft_doc::patch_names_kept(&s.doc, &s.model.state(), s.active_component, old, &kind, names)
+        }
         Some(old) => super::edit::sheet_pick_names(old, &kind, names),
         None => names,
     };
@@ -1828,6 +1838,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.face_names = face_names;
         f.plain_face_names = false;
         f.piece_face_names = one_piece;
+        f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -2202,6 +2213,47 @@ fn show_volume(v: f64) -> String {
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
 
+/// A piece an edit splits off later (a step moved, a value changed) is made of what its body was,
+/// as a piece of the step that first split it is: it takes the body's physical material and
+/// appearance, unless it has its own. `before` is the model and `doc` the design before the edit;
+/// a step the edit itself added has given its pieces theirs already. True when something was given.
+pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_doc::ModelState, doc: &solidcraft_doc::Document) -> bool {
+    let state = s.model.state();
+    let count = |st: &solidcraft_doc::ModelState| {
+        let mut n = std::collections::HashMap::<String, usize>::new();
+        for from in st.bodies.iter().filter_map(|b| b.split_from.clone()) {
+            *n.entry(from).or_default() += 1;
+        }
+        n
+    };
+    // Only the marker moved, or a step was suppressed or turned on: nothing was edited, and a piece
+    // that comes back keeps what was chosen for it.
+    let same_steps =
+        doc.features.len() == s.doc.features.len() && doc.features.iter().zip(&s.doc.features).all(|(a, b)| a.id == b.id && a.kind == b.kind);
+    let toggled = doc.marker != s.doc.marker || doc.features.iter().zip(&s.doc.features).any(|(a, b)| a.suppressed != b.suppressed);
+    if same_steps && toggled && doc.params == s.doc.params {
+        return false;
+    }
+    let had = count(before);
+    let now = count(&state);
+    if now.is_empty() {
+        return false;
+    }
+    let names: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    let pieces: Vec<(String, String)> = state
+        .bodies
+        .iter()
+        .filter_map(|b| b.split_from.clone().map(|from| (b, from)))
+        .filter(|(b, _)| !names.contains(b.name.as_str()) && doc.feature(b.feature).is_some())
+        // A renamed piece is new by name only: the body has no more pieces than it had.
+        .filter(|(_, from)| now.get(from) > had.get(from))
+        .map(|(b, from)| (b.name.clone(), from))
+        .collect();
+    let design = s.doc.clone();
+    carry_looks(s, &pieces);
+    !std::sync::Arc::ptr_eq(&design, &s.doc)
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was. A piece that
 /// already has its own (kept under its name from before) keeps it.
@@ -2209,9 +2261,19 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
+    // A cell of the active configuration says what the piece is made of, Default and none included.
+    let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {
+        doc.configs.active.is_some() && doc.configs.columns.contains(&column)
+    };
+    let takes_material = |doc: &solidcraft_doc::Document, piece: &str| {
+        !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
+    };
+    let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
+        !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
+    };
     let needs = |piece: &str, from: &str| {
-        (!s.doc.materials.contains_key(piece) && inherited_material(&s.doc, from).is_some())
-            || (!s.doc.appearances.bodies.contains_key(piece) && s.doc.appearances.bodies.contains_key(from))
+        (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
+            || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
     };
     if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
@@ -2219,7 +2281,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     }
     let doc = s.doc_mut();
     for (piece, from) in pieces {
-        if !doc.materials.contains_key(piece)
+        if takes_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
         {
             doc.materials.insert(piece.clone(), material);
@@ -2227,7 +2289,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         if let Some(tint) = doc.identification_body(from) {
             doc.identification.bodies.entry(piece.clone()).or_insert(tint);
         }
-        if !doc.appearances.bodies.contains_key(piece)
+        if takes_look(doc, piece)
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
         {
             doc.appearances.bodies.insert(piece.clone(), look);
@@ -8851,77 +8913,8 @@ pub(super) fn brief(text: &str) -> String {
     }
 }
 
-/// ISO 273's clearance holes for metric bolts: (size, close, normal, loose fit), M1.6 to M64.
-fn clearance_table() -> &'static [(f64, f64, f64, f64)] {
-    const TABLE: [(f64, f64, f64, f64); 30] = [
-        (1.6, 1.7, 1.8, 2.0),
-        (2.0, 2.2, 2.4, 2.6),
-        (2.5, 2.7, 2.9, 3.1),
-        (3.0, 3.2, 3.4, 3.6),
-        (3.5, 3.7, 3.9, 4.2),
-        (4.0, 4.3, 4.5, 4.8),
-        (4.5, 4.8, 5.0, 5.3),
-        (5.0, 5.3, 5.5, 5.8),
-        (6.0, 6.4, 6.6, 7.0),
-        (8.0, 8.4, 9.0, 10.0),
-        (10.0, 10.5, 11.0, 12.0),
-        (12.0, 13.0, 13.5, 14.5),
-        (14.0, 15.0, 15.5, 16.5),
-        (16.0, 17.0, 17.5, 18.5),
-        (18.0, 19.0, 20.0, 21.0),
-        (20.0, 21.0, 22.0, 24.0),
-        (22.0, 23.0, 24.0, 26.0),
-        (24.0, 25.0, 26.0, 28.0),
-        (27.0, 28.0, 30.0, 32.0),
-        (30.0, 31.0, 33.0, 35.0),
-        (33.0, 34.0, 36.0, 38.0),
-        (36.0, 37.0, 39.0, 42.0),
-        (39.0, 40.0, 42.0, 45.0),
-        (42.0, 43.0, 45.0, 48.0),
-        (45.0, 46.0, 48.0, 52.0),
-        (48.0, 50.0, 52.0, 56.0),
-        (52.0, 54.0, 56.0, 62.0),
-        (56.0, 58.0, 62.0, 66.0),
-        (60.0, 62.0, 66.0, 70.0),
-        (64.0, 66.0, 70.0, 74.0),
-    ];
-    &TABLE
-}
-
-/// The bolt sizes [`clearance_diameter`] knows, as `clearance` takes them (`M1.6` to `M64`), for a
-/// size list in a dialog.
-pub fn clearance_sizes() -> Vec<String> {
-    clearance_table().iter().map(|r| format!("M{}", r.0)).collect()
-}
-
-/// The clearance table's row for a metric bolt size (`M4`, `m4`, `4` or `M4x0.7`). None outside it.
-fn clearance_row(size: &str) -> Option<&'static (f64, f64, f64, f64)> {
-    let t = size.trim().trim_start_matches(['M', 'm']);
-    let d: f64 = t.split(['x', 'X']).next()?.trim().parse().ok()?;
-    clearance_table().iter().find(|r| (r.0 - d).abs() < 1e-9)
-}
-
-/// A bolt size as the clearance table lists it ([`clearance_sizes`]: `M4`), for any way
-/// `clearance` takes it. None outside the table.
-fn clearance_size_name(size: &str) -> Option<String> {
-    clearance_row(size).map(|r| format!("M{}", r.0))
-}
-
-/// ISO 273 clearance hole diameter (mm) for a metric bolt size (`M4`, or `M4x0.7` with the pitch)
-/// and a fit: `close`, `normal` or `loose` (`fine`, `medium`, `coarse` are older names). `None` for
-/// a size or fit outside the table.
-pub fn clearance_diameter(size: &str, fit: &str) -> Option<f64> {
-    let row = clearance_row(size)?;
-    match fit {
-        "close" | "fine" => Some(row.1),
-        "normal" | "medium" => Some(row.2),
-        "loose" | "coarse" => Some(row.3),
-        _ => None,
-    }
-}
-
 /// `head_gap`'s default: the room left each side of a cap screw's head and below it, in mm.
-const HEAD_GAP_MM: f64 = 0.5;
+pub const HEAD_GAP_MM: f64 = 0.5;
 
 /// The counterbore `head` makes for a cap screw of `size` (`M4`) with the default `head_gap`:
 /// its diameter and depth in mm, as the Hole dialog shows them before the command runs. `None`
@@ -8953,8 +8946,9 @@ enum HeadRecess {
 /// `head_gap` (default 0.5 mm) added each side and below. A countersunk head (ISO 10642) gets a
 /// 90° countersink `head_gap` wider than its dk each side, so the head sits that far below the
 /// face. A gap that names parameters is kept as an expression, so the recess follows them.
-/// `None` without `head`.
-fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> {
+/// `None` without `head`. `bolt` is the bolt size `clearance` comes to now; `follows`, the text
+/// parameter or words expression it was given as (#36051), if it was.
+fn head_recess(s: &Session, cmd: &str, p: &Value, bolt: Option<&str>, follows: Option<&str>) -> Result<Option<HeadRecess>> {
     let head = match p.get("head") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(h)) => h.trim(),
@@ -8962,7 +8956,17 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
             return Err(bad(cmd, "`head` must be a text: `ISO 4762` (socket head), `ISO 7380-1` (button head) or `ISO 10642` (countersunk head)"));
         }
     };
-    let size = str_(p, "clearance").ok_or_else(|| bad(cmd, "`head` needs `clearance`, the screw size the head belongs to (e.g. \"M4\")"))?;
+    let size = bolt.ok_or_else(|| bad(cmd, "`head` needs `clearance`, the screw size the head belongs to (e.g. \"M4\")"))?;
+    // The recess is sized once, for the bolt as it is now: a hole that follows a text parameter
+    // (#36051) would leave it at the old bolt's head.
+    if let Some(given) = follows {
+        return Err(bad(
+            cmd,
+            format!(
+                "`head` sizes the recess for the bolt as it is now ({size}), and it would not follow `{given}`: give the bolt size written out, or leave out `head` and give the recess's own sizes"
+            ),
+        ));
+    }
     let countersunk = super::parts::countersunk_head(head, size).transpose().map_err(|e| bad(cmd, e))?;
     let (dk, k) = match countersunk {
         Some(dk) => (dk, 0.0),
@@ -9299,9 +9303,25 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // thread comes to on every rebuild; a drill given, or a literal size's, stays as saved.
     let auto_thread_diameter =
         expr(p, "diameter").is_none() && str_(p, "clearance").is_none() && thread.as_deref().is_some_and(|t| solidcraft_doc::read_thread(t).is_err());
+    // A bolt size given as a text parameter or words expression (#36051), as `thread` takes one:
+    // the size it comes to now, and the hole follows it when its diameter is the table's. One
+    // written out (or one that comes to nothing) is the size as written.
+    let given_bolt = str_(p, "clearance").map(str::trim);
+    let follows = given_bolt.filter(|c| !solidcraft_doc::hole_clearance::is_written_size(c));
+    let bolt = match (given_bolt, follows) {
+        (Some(_), Some(c)) => match s.doc.hole_bolt_size(c, &s.doc.param_values().0) {
+            Ok(now) => Some(now).filter(|now| now != c),
+            // No parameter's name nor an expression that comes to a size: the size as written, as
+            // before (`M5x16mm` is M5, as the table reads it).
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    let follows = follows.filter(|_| bolt.is_some());
+    let bolt = bolt.as_deref().or(given_bolt);
     // A blank `clearance` with no thread beside it sizes nothing: the size is missing.
-    let clearance = str_(p, "clearance").filter(|c| !c.trim().is_empty() || tapped.is_some());
-    let diameter = match (expr(p, "diameter"), &tapped, clearance) {
+    let sized_by = bolt.filter(|c| !c.is_empty() || tapped.is_some());
+    let diameter = match (expr(p, "diameter"), &tapped, sized_by) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -9360,7 +9380,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, v) => return Err(bad(cmd, format!("`head_clearance` {}", expr_problem(v)))),
     };
     // A counterbore or countersink sized to the screw's head: `head` with `clearance`.
-    let head = head_recess(s, cmd, p)?;
+    let head = head_recess(s, cmd, p, bolt, follows.filter(|_| tapped.is_none()))?;
     let head_type = match &head {
         Some(HeadRecess::Counterbore(..)) => Some("counterbore"),
         Some(HeadRecess::Countersink(_)) => Some("countersink"),
@@ -9435,15 +9455,46 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => {}
     }
     let far = hole_far_seat(s, cmd, p, &kind)?;
+    // A print allowance on the diameter (#36051): a length, negative to drill smaller, kept as
+    // given so the hole follows its parameters. A recess sized to the screw's head grows by it
+    // too; one whose diameter is given keeps it. A modelled thread sets its own wall: none there.
+    let allowance = match p.get("allowance") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        Some(_) => Some(req_expr(cmd, p, "allowance")?),
+    };
+    if let Some(a) = &allowance {
+        if thread.is_some() && modeled {
+            return Err(bad(cmd, solidcraft_doc::HOLE_ALLOWANCE_MODELLED));
+        }
+        check_expr(s, a, Kind::Length, cmd, "allowance")?;
+    }
+    // The recess diameter the screw's head gave, none of it given (#36051): the record a recess,
+    // near or far (`far: "same"`), grows by the allowance from while its diameter is still it.
+    let given = |k: &str| !matches!(p.get(k), None | Some(Value::Null));
+    let head_diameter = match (&head, &kind) {
+        (Some(HeadRecess::Counterbore(..)), solidcraft_doc::HoleKind::Counterbore { cb_diameter: w, .. }) if !given("cb_diameter") => Some(w),
+        (Some(HeadRecess::Countersink(_)), solidcraft_doc::HoleKind::Countersink { cs_diameter: w, .. }) if !given("cs_diameter") => Some(w),
+        _ => None,
+    }
+    .map(|w| w.as_str().to_string());
+    let far_head_diameter = head_diameter.clone().filter(|_| far.is_some() && p.get("far").and_then(Value::as_str) == Some("same"));
     // What a clearance hole was sized from, kept so that an edit can size it again for another bolt
     // (#17948): a size and fit the table has (a diameter given with them is the hole's own), and
     // the head its recess was sized to.
-    // A tapped hole is the thread's, whatever it was drilled to: it has none. The head is kept even
-    // when the recess's sizes were all given, so Edit Hole shows the head they were typed over.
-    let clearance = str_(p, "clearance").filter(|_| tapped.is_none()).and_then(|size| {
+    // A tapped hole is the thread's, whatever it was drilled to: it has none, but for a recess its
+    // screw's head sized, which grows by the allowance as a clearance hole's does. The head is kept
+    // even when the recess's sizes were all given, so Edit Hole shows the head they were typed over.
+    // A bolt given as a text parameter is kept as given, with the diameter the table gave: the
+    // hole follows it while its diameter is that text, and a diameter given is its own (#36051).
+    let clearance = bolt.filter(|_| tapped.is_none() || head_diameter.is_some()).and_then(|size| {
         let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
         clearance_diameter(size, &fit)?;
-        let size = clearance_size_name(size)?;
+        let table_diameter = follows.filter(|_| expr(p, "diameter").is_none() && tapped.is_none()).map(|_| diameter.as_str().to_string());
+        let size = match follows.filter(|_| tapped.is_none()) {
+            Some(given) => given.to_string(),
+            None => clearance_size_name(size)?,
+        };
         // The fit by the name the Hole window lists it under.
         let fit = match fit.as_str() {
             "fine" => "close".to_string(),
@@ -9452,7 +9503,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             _ => fit,
         };
         let head = head.as_ref().and_then(|_| str_(p, "head")).and_then(super::parts::head_standard).map(str::to_string);
-        Some(solidcraft_doc::HoleClearance { size, fit, head })
+        Some(solidcraft_doc::HoleClearance { size, fit, head, table_diameter, head_diameter, far_head_diameter })
     });
     // A point, or a construction plane or point the hole follows (#8527), found by name.
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face to drill to")?;
@@ -9562,6 +9613,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             hardware,
             far,
             clearance,
+            allowance,
         },
     )?;
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {

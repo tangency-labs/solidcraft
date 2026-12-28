@@ -1549,6 +1549,143 @@ pub fn mutual_trim_noted_telling(
     }
 }
 
+/// What an earlier cut left of the surface `sheet` (`part`, or `sheet` itself where none has been
+/// made), cut by `tool` as [`mutual_trim_noted_telling`] cuts it, keeping what `keep` says: one step
+/// of a trim of several surfaces, each cut by every other in turn (main's #41914). `sheet` is asked
+/// whether it reaches the tool, not `part`: where it does, a part the tool passes by stays as it is,
+/// as the cut runs through what is already gone, less its pieces on the other side of the tool than
+/// the one point to keep. Where it does not, `part` and the tool are trimmed as two surfaces are
+/// (`keep_tool` is what the tool keeps), and the first `bool` says so: `part` may then be extended
+/// past an earlier cut. The others say of `part` and of `tool` whether a side was left as it was,
+/// and the places are those where the result hangs on a side that was read and not proved
+/// ([`UnprovedSide::of_first`]: `part`). The result's history is over `[part]`.
+pub fn mutual_trim_part_telling(
+    part: &Body,
+    sheet: &Body,
+    tool: &Body,
+    keep: TrimKeep,
+    keep_tool: TrimKeep,
+    extend: bool,
+) -> Result<(Body, bool, [bool; 2], Vec<UnprovedSide>)> {
+    for x in [part, sheet, tool] {
+        x.require_brep("trim")?;
+        if !x.is_surface() {
+            return Err(KernelError::Invalid("a mutual trim takes surfaces, not solids".into()));
+        }
+    }
+    check_keep(&keep)?;
+    let on_tool = SplitTool::Face { body: tool, face: 0 };
+    let one = on_one_surface(tool);
+    let mut unproved = Vec::new();
+    if part.face_count() == 1 && tool.face_count() == 1 {
+        match relation(part, &on_tool, "first", &mut unproved)? {
+            Relation::Crosses(cut) => {
+                let cut = cut.keep(part, &on_tool, keep, "first", &mut unproved)?;
+                return Ok((cut, false, [false; 2], unproved));
+            }
+            Relation::Ends => return Ok((whole(part), false, [false; 2], unproved)),
+            Relation::Short => {}
+        }
+    } else {
+        match meet(part, tool, one, keep, "first", &mut unproved)? {
+            Meet::Cut(cut) => return Ok((*cut, false, [false; 2], unproved)),
+            Meet::Ends => return Ok((whole(part), false, [false; 2], unproved)),
+            Meet::Reaches | Meet::Short => {}
+        }
+    }
+    if !matches!(miss(sheet, tool, one)?, Miss::None) {
+        let (cut, _, left, unproved) = mutual_trim_noted_telling(part, tool, keep, keep_tool, extend)?;
+        // The tool's own result is not given here, so what only that hangs on is not told.
+        return Ok((cut, true, left, unproved.into_iter().filter(|u| u.of_first).collect()));
+    }
+    let dropped = match (one, keep) {
+        (true, TrimKeep::Side(p)) => dropped_of(&side_kept(sheet, part, &on_tool, p)?)?,
+        _ => Vec::new(),
+    };
+    let left = if dropped.is_empty() { whole(part) } else { crate::surfaces::faces_taken_away(part, &dropped)? };
+    Ok((left, false, [false; 2], unproved))
+}
+
+/// The surfaces `a` and `b`, the one that stops short of the other extended to meet it as
+/// [`mutual_trim_noted_telling`] extends it (what `keep_a` and `keep_b` keep only says what that
+/// trim makes of the other one), and neither cut: `None` for one that needs no extending, or can't
+/// be extended. Also says of each whether a side was left as it was. The histories are over `[a]`
+/// and `[b]`.
+pub fn extended_to_meet(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep) -> Result<([Option<Body>; 2], [bool; 2])> {
+    use crate::watch::stopped;
+    let none = ([None, None], [false; 2]);
+    let (of_a, of_b) = match (miss(a, b, on_one_surface(b)), miss(b, a, on_one_surface(a))) {
+        (Ok(of_a), Ok(of_b)) => (of_a, of_b),
+        (Err(e), _) | (_, Err(e)) if stopped() => return Err(e),
+        // How they meet can't be told: the cuts say why.
+        _ => return Ok(none),
+    };
+    let short = |own: Miss, other: Miss| own == Miss::Short || (own == Miss::Beside && other == Miss::None);
+    let (a_short, b_short) = (short(of_a, of_b), short(of_b, of_a));
+    if !a_short && !b_short {
+        return Ok(none);
+    }
+    // An extended surface is returned as extended, not cut, so no side it hangs on is unproved.
+    match mutual_trim_noted_telling(a, b, keep_a, keep_b, true) {
+        Ok((ta, tb, left, _)) => Ok(([a_short.then_some(ta), b_short.then_some(tb)], left)),
+        Err(e) if stopped() => Err(e),
+        Err(_) => Ok(none),
+    }
+}
+
+/// Whether a surface misses another ([`miss`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Miss {
+    /// It is cut by the other, or touches it.
+    None,
+    /// It stops short of it.
+    Short,
+    /// It reaches the surface of the other's nearest face, but not the other itself, which stops
+    /// short of it ([`Meet::Reaches`]).
+    Beside,
+}
+
+/// Whether `x` misses `other`, as [`meet`] judges it but with nothing cut or kept: by the
+/// surface of `other`, extended, where it lies on one (`one`), else by `other`'s faces as they are.
+fn miss(x: &Body, other: &Body, one: bool) -> Result<Miss> {
+    // Only whether they meet is asked, so what a cut would leave unproved is not told.
+    let asked = &mut Vec::new();
+    if one {
+        return Ok(match face_meet(x, &SplitTool::Face { body: other, face: 0 }, false, "first", asked)? {
+            FaceMeet::Short => Miss::Short,
+            FaceMeet::Split(_) | FaceMeet::Ends => Miss::None,
+        });
+    }
+    let mut nearest: Option<(f64, usize)> = None;
+    for (face, (gap, _)) in gaps(x, other)?.into_iter().enumerate() {
+        if nearest.is_none_or(|(d, _)| gap < d) {
+            nearest = Some((gap, face));
+        }
+    }
+    let (gap, face) = nearest.ok_or_else(unmeasured)?;
+    if gap <= touch_of(x) {
+        return Ok(Miss::None);
+    }
+    Ok(match face_meet(x, &SplitTool::Face { body: other, face }, true, "first", asked)? {
+        FaceMeet::Short => Miss::Short,
+        FaceMeet::Split(_) | FaceMeet::Ends => Miss::Beside,
+    })
+}
+
+/// For each face of `sheet`, its exact distance from `x`, and the point of `x` nearest it.
+fn gaps(x: &Body, sheet: &Body) -> Result<Vec<(f64, Vec3)>> {
+    let own: Vec<usize> = (0..x.face_count()).collect();
+    let mut gaps = Vec::with_capacity(sheet.face_count());
+    for face in 0..sheet.face_count() {
+        let c = crate::distance::faces_closest(x, &own, sheet, &[face])?.ok_or_else(unmeasured)?;
+        if !c.distance.is_finite() {
+            return Err(unmeasured());
+        }
+        gaps.push((c.distance, c.from));
+    }
+    Ok(gaps)
+}
+
 /// What became of the sides of a surface other than the one nearest the other surface
 /// ([`reach`]).
 #[derive(Clone, Copy, Default)]
@@ -1705,15 +1842,7 @@ fn sheet_meet(x: &Body, sheet: &Body, keep: TrimKeep, name: &str) -> Result<Meet
     if let Ok(cut) = sheet_trim(x, sheet, keep)? {
         return Ok(Meet::Cut(Box::new(cut)));
     }
-    let own: Vec<usize> = (0..x.face_count()).collect();
-    let mut gaps = Vec::with_capacity(sheet.face_count());
-    for face in 0..sheet.face_count() {
-        let c = crate::distance::faces_closest(x, &own, sheet, &[face])?.ok_or_else(unmeasured)?;
-        if !c.distance.is_finite() {
-            return Err(unmeasured());
-        }
-        gaps.push((c.distance, c.from));
-    }
+    let gaps = gaps(x, sheet)?;
     let touch = touch_of(x);
     let rim = boundary(x)?;
     let mut nearest: Option<(f64, usize)> = None;
@@ -3414,6 +3543,45 @@ mod tests {
             whole = [whole[0] + area(&s), whole[1] + area(&p)];
         }
         assert!(rel(whole[0], 10000.0 * series) < 1e-6 && rel(whole[1], 6400.0) < 1e-6, "{whole:?}");
+    }
+
+    /// A sheet cut by several others in turn (#41914). A V over (-10, 10), (0, 0), (10, 10), 10
+    /// high, cut along y = 5 and x = 1: the first leaves the tops of both legs, 5√2 long each, the
+    /// second crosses the right leg at (1, 1), below them. A point on the left top keeps that top
+    /// alone, whichever cut is first: the second passes by what the first left, whose right top
+    /// lies on its other side.
+    #[test]
+    fn a_part_the_next_sheet_passes_by_keeps_its_side_of_it() {
+        let mutual_trim_part = |part: &Body, sheet: &Body, tool: &Body, keep: TrimKeep, keep_tool: TrimKeep| {
+            let (cut, apart, left, unproved) = mutual_trim_part_telling(part, sheet, tool, keep, keep_tool, false)?;
+            assert!(unproved.is_empty(), "{unproved:?}");
+            Ok::<_, KernelError>((cut, apart, left))
+        };
+        let legs = [[-10.0, 10.0], [0.0, 0.0], [10.0, 10.0]].map(|[x, y]| Vec2::new(x, y));
+        let chain = legs.windows(2).map(|p| Seg2::Line { a: p[0], b: p[1] }).collect();
+        let v = extrude_sheet(&Plane::XY, &[chain], 0.0, 10.0).unwrap();
+        let across = rect(&Plane { origin: Vec3::new(0.0, 5.0, 0.0), x: Vec3::X, y: Vec3::Z }, -20.0, 0.0, 20.0, 10.0);
+        let along = rect(&Plane { origin: Vec3::new(1.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z }, -20.0, 0.0, 20.0, 10.0);
+        let keep = TrimKeep::Side(Vec3::new(-8.0, 8.0, 5.0));
+        let whatever = TrimKeep::Side(Vec3::new(15.0, 15.0, 5.0));
+        for tools in [[&across, &along], [&along, &across]] {
+            let mut part = v.clone();
+            for tool in tools {
+                let (cut, apart, _) = mutual_trim_part(&part, &v, tool, keep, whatever).unwrap();
+                assert!(!apart, "the V reaches both");
+                part = cut;
+            }
+            let want = 50.0 * 2.0_f64.sqrt();
+            assert!((area(&part) - want).abs() < 1e-9 * want && part.face_count() == 1, "{}", area(&part));
+            assert_eq!(part.history().unwrap().faces.len(), 1);
+        }
+        // The part left of y = 5 lies on one side of x = 1: a point on the other keeps nothing.
+        let (tops, ..) = mutual_trim_part(&v, &v, &across, TrimKeep::Regions(&[Vec3::new(-8.0, 8.0, 5.0)]), whatever).unwrap();
+        assert!(mutual_trim_part(&tops, &v, &along, TrimKeep::Side(Vec3::new(8.0, 8.0, 5.0)), whatever).is_err());
+        // A sheet the V itself doesn't reach is refused, not passed by.
+        let far = rect(&Plane { origin: Vec3::new(0.0, 30.0, 0.0), x: Vec3::X, y: Vec3::Z }, -20.0, 0.0, 20.0, 10.0);
+        let e = mutual_trim_part(&tops, &v, &far, keep, whatever).unwrap_err().to_string();
+        assert_eq!(e, "invalid input: the first surface does not reach the other one: extend it to meet");
     }
 
     /// Four strips, 1 high, on the polyline (-1, 0) (0, 1) (-1, 2) (0, 3) (2, 4), its x times

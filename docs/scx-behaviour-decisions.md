@@ -1766,8 +1766,15 @@ Each entry says:
 - **Tests:** engine `a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone`.
 
 ### 208. A body the saved design lacks is left out on opening, as main does it (main #37589, #39791)
-- **Before:** where this version's rebuild made a body the saved design did not have (a piece a cut leaves, a second solid a join no longer loses), the design opened with that body shown and a message.
+- **Before:** where this version's rebuild made a body the saved design did not have (a second solid a join no longer loses), the design opened with that body shown and a message.
 - **Now:** the design opens with the bodies it was saved with. The new body is left out by one Remove feature after the step that makes it, the message names it and the step, and Undo shows it. The same goes for a copy a configuration or a folder suppresses: the rebuilt body it stands for is not shown a second time.
-- **Why:** a saved design opens as it was saved (decisions 97 and 180); this was the one case that did not.
+- **Not covered, as in main:** a piece split off a body the saved design has, where another step made that body. A cut's new piece belongs to the cut, and the body it was cut from to the step that first made it (Extrude1), so the rule does not list it. Where that body is as it was saved, the piece is shown, as before, and the message says that it was not in the design when it was saved. Where that body is kept as saved, the piece goes with it until Undo.
+- **Why:** a saved design opens as it was saved (decisions 97 and 180). The one case above is left as main has it.
 - **Decided:** this port, 2026-12-28, taking main's rule.
-- **Tests:** engine `a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened`, `a_cut_saved_without_its_piece_opens_as_saved_and_says_so`; main's in `cmd/open_kept_tests.rs`.
+- **Tests:** engine `a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened` (left out), `a_cut_saved_without_its_piece_opens_as_saved_and_says_so` (shown and said); main's in `cmd/open_kept_tests.rs`.
+
+### 209. A linked STEP assembly opens without the records that can't be read (main #41648)
+- **SolidCraft on solidcore:** refuses the whole parent file when one of its assembly records can't be read.
+- **Now:** the rest of the assembly opens, and a warning gives how many records were left out and what was wrong with the first.
+- **Why:** an ordinary STEP import does the same here: it leaves out what it can't read and says so.
+- **Decided:** this port, 2026-12-28.
