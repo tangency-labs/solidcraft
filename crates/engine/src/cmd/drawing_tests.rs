@@ -1111,10 +1111,11 @@ fn a_sections_cut_outline_draws_only_with_its_own_weight() {
         "drawing.view.section",
         json!({"parent": top["view"], "line": {"kind": "full", "points": [[-10, 30], [110, 30]], "arrows": "left"}, "place": {"at": [270, 220]}}),
     );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
     let closed_at = |s: &mut Session, width: f64| -> usize {
         let reply = run(s, "drawing.scene", json!({"sheet": sheet}));
         let groups = reply["scene"]["groups"].as_array().unwrap().clone();
-        let view = groups.iter().find(|group| group["kind"] == "view" && group["object"] == section["view"]).unwrap().clone();
+        let view = groups.iter().find(|group| group["kind"] == "view" && group["object"] == id).unwrap().clone();
         view["items"].as_array().unwrap().iter().filter(|item| item["closed"] == true && item["width_mm"].as_f64() == Some(width)).count()
     };
     assert_eq!(closed_at(&mut s, 1.0), 0, "no outline without a weight");
