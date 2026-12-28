@@ -1964,17 +1964,7 @@ pub(crate) fn tubes_told(parts: &[&Body], roots: &[([(usize, usize); 2], [f64; 2
 /// takes the throat below it ([`concavity`]). None refuses.
 fn angle_notices(weld: &FilletWeld, size: Size, face: BeadFace, angles: &[JointAngle], notices: &mut Vec<FilletNotice>) {
     angles_told(angles, notices);
-    let heights = match face {
-        BeadFace::Arc(s) => vec![(s, None)],
-        BeadFace::Halves([first, second]) => vec![(first, Some(1)), (second, Some(2))],
-    };
-    for (height, half) in heights.into_iter().filter(|&(h, _)| h > 0.0) {
-        for &JointAngle { angle, joint, .. } in angles {
-            convexity(weld, built_width(size, face, angle), height, half, joint, notices);
-        }
-        notices.dedup();
-        toes(weld, size, face, (height, half), angles, notices);
-    }
+    crowns((weld.family, weld.level), size, face, angles, notices);
     let concave = match face {
         BeadFace::Arc(s) => s < 0.0,
         BeadFace::Halves(halves) => halves.iter().any(|&s| s < 0.0),
@@ -1987,6 +1977,38 @@ fn angle_notices(weld: &FilletWeld, size: Size, face: BeadFace, angles: &[JointA
             }
         }
     }
+}
+
+/// [`angle_notices`]' of a convex face, or of each convex half of one, at the `level` of a weld's standard.
+fn crowns(standard: (Family, Level), size: Size, face: BeadFace, angles: &[JointAngle], notices: &mut Vec<FilletNotice>) {
+    let heights = match face {
+        BeadFace::Arc(s) => vec![(s, None)],
+        BeadFace::Halves([first, second]) => vec![(first, Some(1)), (second, Some(2))],
+    };
+    for (height, half) in heights.into_iter().filter(|&(h, _)| h > 0.0) {
+        for &JointAngle { angle, joint, .. } in angles {
+            convexity(standard, built_width(size, face, angle), height, half, joint, notices);
+        }
+        notices.dedup();
+        toes(standard, size, face, (height, half), angles, notices);
+    }
+}
+
+/// [`crowns`] of a bead laid across a gap ([`crate::weld_fillet_apart`]), as joint 1: its faces `angle` (radians)
+/// apart, `legs` as laid and a face, or two halves on them in their order, as laid.
+pub(crate) fn crown_told(standard: (Family, Level), legs: [f64; 2], faces: &[FilletFace], angle: f64) -> Vec<FilletNotice> {
+    let sagitta = |face: &FilletFace| match *face {
+        FilletFace::Flat => 0.0,
+        FilletFace::Convex { height } => height,
+        FilletFace::Concave { depth } => -depth,
+    };
+    let face = match faces {
+        [first, second] => BeadFace::Halves([sagitta(first), sagitta(second)]),
+        _ => BeadFace::Arc(faces.first().map_or(0.0, sagitta)),
+    };
+    let mut notices = Vec::new();
+    crowns(standard, Size::Legs(legs), face, &[JointAngle { angle, range: [angle; 2], joint: 1, tee: false, beta: None }], &mut notices);
+    notices
 }
 
 /// Whether the bead `run` of `part` lies in a T joint ([`is_tee`]), read at the middle of its edge
@@ -2289,8 +2311,8 @@ fn built_width(size: Size, face: BeadFace, angle: f64) -> f64 {
 
 /// The notice for a convex face (or its half `half`) of `height` past the standard for a face
 /// `width` wide on joint `joint`.
-fn convexity(weld: &FilletWeld, width: f64, height: f64, half: Option<u8>, joint: usize, notices: &mut Vec<FilletNotice>) {
-    let (limit, source) = convexity_limit(weld.family, weld.level, width);
+fn convexity((family, level): (Family, Level), width: f64, height: f64, half: Option<u8>, joint: usize, notices: &mut Vec<FilletNotice>) {
+    let (limit, source) = convexity_limit(family, level, width);
     if height > limit {
         notices.push(FilletNotice::ConvexityPastStandard { joint, height, limit, source, half });
     }
@@ -2298,8 +2320,15 @@ fn convexity(weld: &FilletWeld, width: f64, height: f64, half: Option<u8>, joint
 
 /// The notice, once a joint, for a convex face (or its half) of `height` that leaves a part at less than
 /// the angle the weld's level asks at the toe ([`toe_limit`]), read where the joint's faces are closest.
-fn toes(weld: &FilletWeld, size: Size, face: BeadFace, (height, half): (f64, Option<u8>), angles: &[JointAngle], notices: &mut Vec<FilletNotice>) {
-    let Some((least, source)) = toe_limit(weld.family, weld.level) else { return };
+fn toes(
+    (family, level): (Family, Level),
+    size: Size,
+    face: BeadFace,
+    (height, half): (f64, Option<u8>),
+    angles: &[JointAngle],
+    notices: &mut Vec<FilletNotice>,
+) {
+    let Some((least, source)) = toe_limit(family, level) else { return };
     for &JointAngle { range, joint, .. } in angles {
         let Some((legs, _)) = bead::legs_and_throat(size, range[0], face) else { continue };
         let share = if half.is_some() { 0.5 } else { 1.0 };
@@ -2327,7 +2356,7 @@ fn toes(weld: &FilletWeld, size: Size, face: BeadFace, (height, half): (f64, Opt
 
 /// The least angle (degrees) between a fillet weld's face and a part at the toe, and its source: ISO
 /// 5817:2023 Table 1 no. 1.12 (505, fillet welds): 110 at level B, 100 at C, 90 at D. A whole arc is lowered
-/// to keep the 90 where it is laid, a half of its own is not. ISO 10042:2018 Table 1 has no such row, and AWS
+/// to keep the 90 where it is laid, a half on parts too, a floating weld's half is not. ISO 10042:2018 Table 1 has no such row, and AWS
 /// documents take none.
 fn toe_limit(family: Family, level: Level) -> Option<(f64, &'static str)> {
     match (family, level) {
@@ -2816,6 +2845,7 @@ mod tests {
             row: None,
             start: None,
             start_at: None,
+            way: None,
             ends: [End::Square; 2],
             corner: OutsideCorner::Wrap.into(),
             family: Family::Iso,

@@ -212,10 +212,8 @@ pub struct WeldPick {
     /// picks are named the first time the weld follows its parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Where a weld's place (a spot's or stud's point, a seam's corner) sits on its flat face: its
-    /// distance in from two straight edges of the face, found again by their names, so a face that
-    /// slides in its own plane takes the place along (`solidcraft_doc::weld_follow`). Set the first time
-    /// the weld follows its parts; older designs and places on curved faces have none.
+    /// Where the click sits on its part, so that it goes with it (`solidcraft_doc::weld_follow`). Set when the
+    /// weld is made; older designs have it for the places of spots, studs and seams on flat faces alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_edges: Option<FromEdges>,
     /// The id a spot weld's point has in the system it came from (#24180), kept for good: on the
@@ -253,14 +251,71 @@ impl std::fmt::Display for PickSource {
         }
     }
 }
-/// A place's distances in from two straight edges of its face ([`WeldPick::from_edges`]).
+/// A circle that a click on something round is kept by ([`FromEdges::round`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FromCircle {
+    /// The persistent name of the edge it is.
+    pub edge: String,
+    /// Its centre, and the point 1 mm from there along its axis, in the part's own frame.
+    pub axis: [[f64; 3]; 2],
+}
+/// Where a click sits on its part ([`WeldPick::from_edges`]): its place in the part's own frame, and on a flat face
+/// or a straight edge its distances from what bounds it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct FromEdges {
-    /// The two edges' persistent names.
-    pub edges: [String; 2],
-    /// How far in from each, square to it, mm.
-    pub inward: [f64; 2],
+    /// A face's, or those of the flat face a fixed point lies on: the persistent names of two straight edges of it.
+    /// None on a curved face.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<String>,
+    /// How far in from each of them, square to it, mm; a straight edge's: how far along it from its start and
+    /// from its end.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inward: Vec<f64>,
+    /// How long each of `edges` was, mm.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lengths: Vec<f64>,
+    /// The place in the part's own frame, which a move or a turn of the part carries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    /// A fixed point's: the part it goes with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// The persistent name of the corner a fixed point is, or of the face it lies on; an edge's: of its start; a
+    /// face's clicked for a fillet: of its edge that the weld runs along, which a later cut may leave in several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// An edge's: the one other part it touches there, whose joint the click means; one's clicked beside its joint, and a
+    /// face's picked alone for a fillet: the part it is welded to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beside: Option<String>,
+    /// How far from its joint with `beside` such a click was, mm: a part joined into another is known again
+    /// by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub away: Option<f64>,
+    /// On a round edge or face, a post's foot or a pipe's side: the circle nearest the click, then the one at the other end
+    /// of that face. They take it along where the part is drawn or aligned elsewhere, which `at` does not know of.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub round: Vec<FromCircle>,
+}
+impl FromEdges {
+    /// Whether it can say where a click on a face (`face`) or a fixed point (`point`) sits, else one on an edge.
+    fn valid(&self, face: bool, point: bool) -> bool {
+        let named = |n: &String| !n.is_empty() && n.len() <= MAX_NAME_LEN;
+        let measured = |v: &f64| v.is_finite() && v.abs() < 1e9;
+        let edges = match self.edges.len() {
+            0 => self.lengths.is_empty() && (self.inward.is_empty() || (self.inward.len() == 2 && !face && !point)),
+            2 => (face || point) && self.inward.len() == 2 && matches!(self.lengths.len(), 0 | 2),
+            _ => false,
+        };
+        edges
+            && self.part.is_some() == point
+            && self.edges.iter().chain(&self.part).chain(&self.on).chain(&self.beside).all(named)
+            && self.round.len() <= 2
+            && self.round.iter().all(|c| named(&c.edge) && c.axis.iter().flatten().all(measured))
+            && self.inward.iter().chain(&self.lengths).chain(self.at.iter().flatten()).chain(&self.away).all(measured)
+    }
 }
 impl WeldPick {
     pub fn validate(&self) -> Result<(), String> {
@@ -272,11 +327,9 @@ impl WeldPick {
             return Err("a pick's name must be 1 byte to 1 MiB long".into());
         }
         if let Some(from) = &self.from_edges
-            && (from.edges.iter().any(|n| n.is_empty() || n.len() > MAX_NAME_LEN)
-                || from.inward.iter().any(|v| !v.is_finite() || v.abs() >= 1e9)
-                || self.face.is_none())
+            && !from.valid(self.face.is_some(), self.point.is_some())
         {
-            return Err("a place's edges need names 1 byte to 1 MiB long, finite distances and a face point".into());
+            return Err("a place's edges need names 1 byte to 1 MiB long, finite distances and a point on a face, an edge or a part".into());
         }
         if let Some(source) = &self.source {
             source.validate()?;
@@ -1185,6 +1238,25 @@ pub struct WeldRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub symbol_deleted: bool,
 }
+/// How far a weld's review is (T283): the user's own mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeldReview {
+    Draft,
+    Checked,
+    Approved,
+}
+impl WeldReview {
+    pub const ALL: [WeldReview; 3] = [Self::Draft, Self::Checked, Self::Approved];
+    /// Its name as saved and in lists.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Checked => "checked",
+            Self::Approved => "approved",
+        }
+    }
+}
 /// A weld converted to bodies (#24180 W78): `feature`, a base feature, holds a copy of one of the
 /// beads of weld `weld`. While that feature builds, the weld's own beads are not drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1209,6 +1281,7 @@ struct WrittenRecord {
     #[serde(default)]
     symbol_deleted: bool,
 }
+
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
     fn try_from(r: WrittenRecord) -> Result<Self, String> {

@@ -11,11 +11,11 @@ use solidcraft_kernel::{Body, BoolOp};
 
 use super::{
     BuiltWeld, GAP_SLACK, OFF_JOINT, PICK_SNAP, Picked, TOUCH, WeldNotice, arr, build_weld, cross, crossing, dot, face_at, fillet_joints,
-    find_joints, holds, merged, on_face, picked, row_of, to_segment, vadd, vscale, vsub, vunit,
+    find_joints, holds, merged, on_face, picked, picked_as_saved, row_of, to_segment, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletNotice, FilletPick};
-use crate::weld_joints::{DEFAULT_REACH_MM, JointKind, max_gap};
+use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, max_gap};
 
 /// The cosine from which two faces look the same way.
 pub(super) const SAME_WAY: f64 = 0.999;
@@ -260,7 +260,7 @@ fn onto(s: &WeldSettings, from: &[(&str, &Body)], one: &Body) -> Option<WeldSett
 
 /// The union of `a` and `b`; `None` where the kernel makes none. The last ones are kept: a preview builds
 /// the weld again at every change, and an open editor knows its parts by the bodies themselves.
-fn united(a: &Body, b: &Body) -> Option<Body> {
+pub(super) fn united(a: &Body, b: &Body) -> Option<Body> {
     type Union = (Body, Body, Body);
     thread_local!(static MADE: RefCell<Vec<Union>> = const { RefCell::new(Vec::new()) });
     if let Some(one) = MADE.with_borrow(|made| made.iter().find(|(x, y, _)| x.same(a) && y.same(b)).map(|(_, _, one)| one.clone())) {
@@ -436,9 +436,25 @@ fn stretches_read(parts: &[(&str, &Body)], p: &Picked, pair: [[f64; 3]; 2]) -> O
             if gap > TOUCH && (0..parts.len()).any(|k| k != i && k != p.part && holds(parts[k].1, middle)) {
                 continue;
             }
-            let Some((on_wall, n)) = on_face(body, wall, vadd(middle, vscale(up, OFF_JOINT)), 2.0 * OFF_JOINT) else { continue };
-            let Some(out) = vunit(vsub(n, vscale(up, dot(n, up)))) else { continue };
-            let Some((on_floor, m)) = on_face(other, floor.face, vadd(middle, vscale(out, OFF_JOINT)), gap + OFF_JOINT) else { continue };
+            // a place on the wall and one on the floor beside the joint at `q`, and the floor's normal
+            let read = |q: [f64; 3]| {
+                let (on_wall, n) = on_face(body, wall, vadd(q, vscale(up, OFF_JOINT)), 2.0 * OFF_JOINT)?;
+                let out = vunit(vsub(n, vscale(up, dot(n, up))))?;
+                let (on_floor, m) = on_face(other, floor.face, vadd(q, vscale(out, OFF_JOINT)), gap + OFF_JOINT)?;
+                Some((on_wall, on_floor, m))
+            };
+            // (where no third part stands: a rib against the wall there has its own faces read, and the joint picked
+            // counts as a second one that nobody picked, W647)
+            let named = |&(on_wall, on_floor, _): &([f64; 3], [f64; 3], [f64; 3])| {
+                let on = |q: [f64; 3], part: usize, face: usize| face_at(parts, q).is_some_and(|(a, f, _)| (a, f) == (part, face));
+                on(on_wall, p.part, wall) && on(on_floor, i, floor.face)
+            };
+            let Some(first) = read(middle) else { continue };
+            let elsewhere = || {
+                let places = [0.25, 0.75, 0.125, 0.375, 0.625, 0.875];
+                places.into_iter().filter_map(|t| read(super::openings::between(joint.path, t))).find(named)
+            };
+            let (on_wall, on_floor, m) = if named(&first) { first } else { elsewhere().unwrap_or(first) };
             if dot(m, up) < SAME_WAY {
                 continue;
             }
@@ -505,6 +521,35 @@ pub(super) fn over_gaps(parts: &[(&str, &Body)], p: &Picked) -> Vec<[Picked; 2]>
     stretches(parts, p, pair).into_iter().filter(|t| t.gap > TOUCH && !t.covered).map(|t| t.pair).collect()
 }
 
+/// The stretches ([`stretches`]) of the foot edge of a flat wall at its joint `pair` (the wall's point first), where a
+/// groove or a split right across the part under it cuts that part's face in pieces: the wall means each of them, as
+/// its foot edge does (AlexanderMech, 22 Dec 2026: one click on a whole web over a slot in its plate, "Both stretches").
+/// `None` where that face is whole.
+fn over_pieces(parts: &[(&str, &Body)], pair: [[f64; 3]; 2]) -> Option<Vec<Stretch>> {
+    let ((part, wall, _), (under, floor, up)) = (face_at(parts, pair[0])?, face_at(parts, pair[1])?);
+    if part == under || !in_pieces(parts[under].1, floor, up, &pair[1..]) {
+        return None;
+    }
+    let joints = find_joints([parts[part].1, parts[under].1], DEFAULT_REACH_MM).ok()?;
+    let own = |j: &&FoundJoint| {
+        let [on, rising] = j.faces;
+        let here = j.kind == JointKind::InsideCorner && j.arc.is_none() && j.edge.0 == 0;
+        here && (on.part, on.face, rising.face) == (1, floor, wall) && j.gap.iter().all(|gap| *gap >= -TOUCH)
+    };
+    let off = |j: &FoundJoint| to_segment(pair[0], j.path);
+    let nearest = joints.iter().filter(own).min_by(|x, y| off(x).total_cmp(&off(y)))?;
+    let foot = Picked { part, index: nearest.edge.1, at: Some(super::openings::between(nearest.path, 0.5)), edge: true };
+    let mut all = stretches(parts, &foot, pair);
+    all.retain(|t| t.pair[1].part == under);
+    Some(all)
+}
+
+/// The joints of each of `sides`, round a foot and its wall first, on every piece of the face under it.
+pub(super) fn on_each_piece<'a>(parts: &[(&str, &Body)], sides: impl IntoIterator<Item = &'a FilletPick>) -> Vec<FilletPick> {
+    let under = |side: &FilletPick| if let FilletPick::Faces(pair) = side { over_pieces(parts, *pair).unwrap_or_default() } else { Vec::new() };
+    sides.into_iter().flat_map(under).filter_map(|t| Some(FilletPick::Faces([t.pair[0].at?, t.pair[1].at?]))).collect()
+}
+
 /// The joint the edge `p` was clicked at, where another part stands there.
 fn clicked(parts: &[(&str, &Body)], p: &Picked) -> Option<[[f64; 3]; 2]> {
     if !p.edge {
@@ -527,8 +572,17 @@ pub(super) fn told(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltW
     let limit = max_gap(s, None);
     let bridged = |gap: f64| gap <= TOUCH || limit.is_none_or(|limit| gap <= limit.mm + GAP_SLACK);
     for (k, p) in line.iter().enumerate() {
-        let Some(pair) = clicked(parts, p) else { continue };
-        let all = stretches(parts, p, pair);
+        // (a wall clicked alone over a face in pieces: as by its foot edge)
+        let all = if p.edge {
+            let Some(pair) = clicked(parts, p) else { continue };
+            stretches(parts, p, pair)
+        } else if k == 0 && picked_as_saved(s, "line", parts).is_ok_and(|saved| saved.len() == 1) {
+            let joints = fillet_joints(&line, parts).0;
+            let Some(FilletPick::Faces(pair)) = joints.first() else { continue };
+            over_pieces(parts, *pair).unwrap_or_default()
+        } else {
+            continue;
+        };
         let laid: Vec<(f64, f64)> = all.iter().filter(|t| !t.covered && bridged(t.gap)).map(|t| (t.along[0], t.along[1])).collect();
         let short = laid.len() < all.len();
         let runs = merged(laid);

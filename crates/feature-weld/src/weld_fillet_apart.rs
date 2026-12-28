@@ -33,7 +33,8 @@
 //! Planar faces and straight joints only (curved ones follow the foot blend, #22031, #22284).
 //! The throat for the ISO limit is read as at 90° (legs / √2). A gap that changes
 //! along the joint gives one section, its legs grown by the largest gap (the notice names both
-//! ends). Along several joints, a corner is wrapped only where the part's corner edge lies square
+//! ends); where it grows past the standard's limit the bead stops there, in an ISO document at the
+//! size asked. Along several joints, a corner is wrapped only where the part's corner edge lies square
 //! to both beads (a box's corner, a tab's); a slanted one is left open. Spans are not built here.
 
 use crate::weld_build::in_halves;
@@ -42,16 +43,16 @@ use cad_geom::det::DetMath;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{
-    Body, BoolOp, FillFailure, FillOptions, KernelError, affine, boolean, datum, extrude_planar_regions, face_edge_indices, fill_channel, half_space,
-    levels_along_direction, profiles, revolve_whole, union_all,
+    Body, BoolOp, Contour, FillFailure, FillOptions, KernelError, affine, boolean, datum, extrude_planar_regions, face_edge_indices, fill_channel,
+    half_space, levels_along_direction, profiles, revolve_whole, union_all,
 };
 
 use crate::weld::WeldSettings;
-use crate::weld_build::GAP_SLACK;
+use crate::weld_build::{GAP_SLACK, plate_edge};
 use crate::weld_float::{FloatRefusal, prism_ended};
 use crate::weld_groove::{ALLOWANCE, MARK_HEIGHT};
 use crate::weld_joints::{FoundJoint, JointKind, PartFace};
-use crate::weld_tolerance::{Band, Deviation, Joint, Level, Sizes};
+use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes};
 
 /// What [`fillet_weld_between`] tells the user about a weld that built (Q135).
 #[derive(Debug, Clone, PartialEq, thiserror::Error, serde::Serialize, serde::Deserialize)]
@@ -76,6 +77,35 @@ pub enum FilletNotice {
     /// built on the rest, `kept` long in all (WW6).
     #[error("a part is cut away under the bead over {cut:.1} mm of the joint: built on the rest, {kept:.1} mm")]
     CutAway { cut: f64, kept: f64 },
+    /// The gap grows along the joint (`length`) to `gap`, past the limit `limit` of `standard`: the bead stops
+    /// there and leaves `bare` of it without one. `kept`: at the size asked, not grown by the gap.
+    #[error(
+        "{bare:.1} mm of the joint's {length:.1} mm carries no bead: the gap grows there to {gap:.2} mm, \
+         past the {limit:.2} mm {standard} allows"
+    )]
+    StopsAtLimit {
+        bare: f64,
+        length: f64,
+        gap: f64,
+        limit: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        standard: crate::weld_build::Fixed,
+        kept: bool,
+    },
+    /// A joint's gap `gap`, past the silent band `band` of `standard`, asks for legs of `asked`, but its bead runs
+    /// round a corner into one that stops at the limit and keeps the size asked: it has that one's `legs`.
+    #[error(
+        "the parts stand up to {gap:.2} mm apart along one joint, past the {band:.2} mm {standard} allows: legs of {asked:.2} mm, but laid with \
+         {legs:.2} mm as its bead runs round a corner into one that stops"
+    )]
+    SizeHeld {
+        gap: f64,
+        band: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        standard: crate::weld_build::Fixed,
+        asked: f64,
+        legs: f64,
+    },
     /// A half's own face, too high or too deep for its half, is laid as far as it fits, in these words.
     #[error("{0}")]
     HalfLowered(String),
@@ -92,7 +122,8 @@ pub enum FilletRefusal {
     #[error("gap {gap:.2} mm is past {standard} ({limit:.2}): close it by {by:.2} mm", by = .gap - .limit)]
     GapPastStandard { gap: f64, limit: f64, standard: &'static str },
     /// The gap grows along the weld (`length`) from `smallest` to `gap`, and is past the standard's
-    /// limit from `within` on, measured from the end where the parts are closest (B14-9).
+    /// limit from `within` on, measured from the end where the parts are closest (B14-9): too near that
+    /// end for a bead.
     #[error(
         "the gap grows from {smallest:.2} to {gap:.2} mm along the weld, past {standard} ({limit:.2}) from {within:.1} mm on \
          (of {length:.1} mm, from the end where the parts are closest): close it by {by:.2} mm, or end the weld there (From/To)",
@@ -174,7 +205,7 @@ pub fn fillet_weld_between_shaped(
     ends: [End; 2],
 ) -> Result<FilletBetween> {
     let b = bead(parts, joint, legs, options, halves, settings, level, None, true, ends)?;
-    Ok(FilletBetween { body: b.body, legs: b.legs, notices: b.notices })
+    Ok(FilletBetween { body: b.body, legs: b.legs, notices: b.notices, crown: b.crown.into_iter().map(|n| (0, n)).collect() })
 }
 
 /// The equal legs whose throat at a square corner is that of `legs`: what a standard's bands are read at.
@@ -192,9 +223,10 @@ fn shape_refused(e: FloatRefusal) -> FilletRefusal {
 
 /// The fillet weld of `legs` along several inside corners `joints` found between the same two
 /// `parts` (a tab's four sides on the plate it goes through), as one body: each joint's bead as
-/// [`fillet_weld_between`] builds it, each joint's gap refused past the standard's limit by its
+/// [`fillet_weld_between`] builds it, each joint's gap judged at the standard's limit by its
 /// own, all of one size (the legs grown by the largest gap of them all past one silent band, the
-/// tightest of the joints'), and where two beads meet at an outside corner of the part they
+/// tightest of the joints'; beside one that stops at an ISO limit each by its own gap,
+/// [`beside_a_stop`]), and where two beads meet at an outside corner of the part they
 /// lie against, the corner wrapped (2 beads wrap round): the one bead's section turned about
 /// that part's corner edge to the other's face. Beads that meet otherwise (an inside corner of
 /// that part) only join. Nothing writes to a part.
@@ -231,39 +263,98 @@ pub fn fillet_weld_between_joints_shaped(
     ends: [End; 2],
 ) -> Result<FilletBetween> {
     let zone = profiles::zone_tolerance().map_err(|e| KernelError::Failed(format!("zone tolerance: {e}")))?;
-    let widest = joints.iter().flat_map(|j| j.gap).fold(0.0, f64::max);
+    let mut widest = 0.0_f64;
     // one silent band for the whole weld, so every bead grows alike: the tightest of the joints'
     let mut silent = f64::INFINITY;
+    let mut own = Vec::new();
     for j in joints {
         let [gap, _] = bands(parts, j, even(legs), settings, level, zone)?;
         silent = silent.min(gap.silent);
+        // (a bead reaches no further than the limit, [`within_limit`])
+        let most = j.gap[0].max(j.gap[1]);
+        let limit = gap.refused_past.filter(|limit| most > limit + GAP_SLACK);
+        let reached = limit.unwrap_or(most);
+        widest = widest.max(reached);
+        own.push(OwnGap {
+            size: Group { widest: reached, silent: gap.silent },
+            stops: limit.is_some() && !grows(settings, true),
+            standard: gap.source,
+        });
     }
-    let group = Group { widest, silent };
-    let lay = |shapes: &[[End; 2]]| -> Result<Vec<Bead>> {
-        joints.iter().zip(shapes).map(|(j, &own)| bead(parts, j, legs, options, halves, settings, level, Some(group), false, own)).collect()
+    let lay = |sizes: &[Group], shapes: &[[End; 2]]| -> Result<Vec<Bead>> {
+        let each = joints.iter().zip(sizes).zip(shapes);
+        each.map(|((j, &size), &own)| bead(parts, j, legs, options, halves, settings, level, Some(size), false, own)).collect()
     };
-    let mut beads = lay(&vec![[End::Square; 2]; joints.len()])?;
-    if ends != [End::Square; 2] {
-        beads = lay(&free_ends(&beads, ends, zone))?;
+    let square = vec![[End::Square; 2]; joints.len()];
+    let mut sizes = vec![Group { widest, silent }; joints.len()];
+    let mut held = Vec::new();
+    if own.iter().any(|gap| gap.stops) {
+        let as_asked = vec![Group { widest, silent: f64::INFINITY }; joints.len()];
+        (sizes, held) = beside_a_stop(&lay(&as_asked, &square)?, &own, legs[0].max(legs[1]), zone)?;
     }
+    let mut beads = lay(&sizes, &square)?;
+    if ends != [End::Square; 2] {
+        beads = lay(&sizes, &free_ends(&beads, ends, zone))?;
+    }
+    let crown = beads.iter().enumerate().flat_map(|(k, bead)| bead.crown.iter().map(move |n| (k, n.clone()))).collect();
+    // the kernel joins a ring's beads in one order and refuses them in another (B7-9): begun at the next
+    // bead where it does
+    let mut joined = one_body(&beads, zone)?;
+    for _ in 1..beads.len() {
+        if joined.is_some() {
+            break;
+        }
+        beads.rotate_left(1);
+        joined = one_body(&beads, zone)?;
+    }
+    let body = joined.ok_or(FilletRefusal::Invalid("the beads round the corners do not join into one: weld the sides one by one"))?;
     let Some(first) = beads.first() else {
         return Err(FilletRefusal::Invalid("a fillet between two parts needs a joint"));
     };
-    let mut wraps = Vec::new();
-    for (i, a) in beads.iter().enumerate() {
-        for b in beads.iter().skip(i + 1) {
-            wraps.extend(wrap(a, b, zone)?);
-        }
-    }
-    let all: Vec<&Body> = beads.iter().map(|b| &b.body).chain(wraps.iter()).collect();
-    let body = if let [one] = all.as_slice() { (*one).clone() } else { union_all(&all)? };
     let mut notices: Vec<FilletNotice> = Vec::new();
-    for n in beads.iter().flat_map(|b| b.notices.iter()) {
+    for n in beads.iter().flat_map(|b| b.notices.iter()).chain(&held) {
         if !notices.contains(n) {
             notices.push(n.clone());
         }
     }
-    Ok(FilletBetween { body, legs: first.legs, notices })
+    Ok(FilletBetween { body, legs: first.legs, notices, crown })
+}
+
+/// One joint's own gap in a weld of several: as far as its bead reaches, past its own silent band, and whether that
+/// bead stops at an ISO limit and so keeps the size asked.
+struct OwnGap {
+    size: Group,
+    stops: bool,
+    standard: &'static str,
+}
+
+/// The size of each of `beads`, laid at the size asked with legs of `legs`, where one of their joints stops at an ISO limit
+/// ([`OwnGap`]): what its own gap asks for. Beads wrapped round a corner into each other have one section: as wide as the
+/// widest gap of them asks, or as asked where one of them stops, with what is told of the others.
+fn beside_a_stop(beads: &[Bead], own: &[OwnGap], legs: f64, zone: f64) -> Result<(Vec<Group>, Vec<FilletNotice>)> {
+    // the beads wrapped into each other, named by the first of them
+    let mut run: Vec<usize> = (0..beads.len()).collect();
+    for (i, a) in beads.iter().enumerate() {
+        for (k, b) in beads.iter().enumerate().skip(i + 1) {
+            if !wrap(a, b, zone)?.is_empty() {
+                let (one, other) = (run[i].min(run[k]), run[i].max(run[k]));
+                run.iter_mut().filter(|r| **r == other).for_each(|r| *r = one);
+            }
+        }
+    }
+    let (mut sizes, mut held) = (Vec::new(), Vec::new());
+    for (r, gap) in run.iter().zip(own) {
+        let mates: Vec<&OwnGap> = run.iter().zip(own).filter(|(other, _)| *other == r).map(|(_, own)| own).collect();
+        let widest = mates.iter().map(|own| own.size.widest).fold(0.0, f64::max);
+        let silent = mates.iter().map(|own| own.size.silent).fold(f64::INFINITY, f64::min);
+        let kept = mates.iter().any(|own| own.stops);
+        sizes.push(Group { widest, silent: if kept { f64::INFINITY } else { silent } });
+        let Group { widest: most, silent: band } = gap.size;
+        if kept && !gap.stops && most > band.max(zone) + GAP_SLACK {
+            held.push(FilletNotice::SizeHeld { gap: most, band, standard: gap.standard, asked: legs + most, legs });
+        }
+    }
+    Ok((sizes, held))
 }
 
 /// The end shapes of `beads`: square where one ends at another's end, else `ends`, the first free end
@@ -433,7 +524,41 @@ fn bands(parts: [&Body; 2], joint: &FoundJoint, legs: f64, settings: &WeldSettin
     Ok([band(Deviation::Gap), band(Deviation::Overlap)])
 }
 
-/// One joint's bead. Its own gap is refused past the standard's limit; with a `group`, the legs
+/// `joint` up to where its gap reaches the limit of `band`, with what the user is told; `None` where all of it
+/// is within the limit. `kept`: the bead keeps the size asked there. Refused where the gap is past the limit all
+/// along, where no more than the longest of `legs` is left (as beside a notch, [`stretches`]), and where legs
+/// that do not grow would end under the rising part.
+///
+/// The bead stops at the limit, the rest is told (AlexanderMech, 22 Dec 2026).
+fn within_limit(joint: &FoundJoint, band: &Band, legs: [f64; 2], kept: bool) -> Result<Option<(FoundJoint, FilletNotice)>> {
+    let ([a, b], [g0, g1]) = (joint.path, joint.gap);
+    let (smallest, own) = (g0.min(g1), g0.max(g1));
+    let Some(limit) = band.refused_past.filter(|limit| own > limit + GAP_SLACK) else { return Ok(None) };
+    let standard = band.source;
+    if smallest > limit {
+        return Err(FilletRefusal::GapPastStandard { gap: own, limit, standard });
+    }
+    let o = [0.0; 3];
+    let along = affine::directed_unit(affine::parallelogram_point(b, a, o, -1.0, 0.0)).ok_or(FilletRefusal::Invalid("a joint of no length"))?;
+    let length = affine::distance_along(a, along, b);
+    // the gap runs evenly from one end to the other
+    let share = (limit - smallest) / (own - smallest);
+    let within = length * share;
+    if within <= legs[0].max(legs[1]) || (kept && limit >= even(legs)) {
+        let smallest = if smallest.abs() <= GAP_SLACK { 0.0 } else { smallest };
+        return Err(FilletRefusal::GapGrowsPast { smallest, gap: own, limit, standard, within, length });
+    }
+    let (path, gap) = if g0 <= g1 {
+        ([a, affine::parallelogram_point(o, a, b, 1.0 - share, share)], [g0, limit])
+    } else {
+        ([affine::parallelogram_point(o, b, a, 1.0 - share, share), b], [limit, g1])
+    };
+    let told = FilletNotice::StopsAtLimit { bare: length - within, length, gap: own, limit, standard, kept };
+    Ok(Some((FoundJoint { path, gap, ..joint.clone() }, told)))
+}
+
+/// One joint's bead. Where its own gap grows past the standard's limit it stops ([`within_limit`]),
+/// and past it all along it is refused; with a `group`, the legs
 /// grow by the group's widest gap past the group's silent band (so all its beads come out one
 /// size), else by its own past its own band. With `trim`, a part cut away under a leg along only
 /// part of the joint (a notch under the bead's end, WW6) leaves the bead on the rest
@@ -462,28 +587,20 @@ fn bead(
     // the legs on the joint's faces, in their order
     let asked = joint.faces.map(|face| legs[face.part]);
     let o = [0.0; 3];
-    let [g0, g1] = joint.gap;
-    let (smallest, own) = (g0.min(g1), g0.max(g1));
 
     // the root gap and an overlap, by the weld's standard
     let [gap, overlap] = bands(parts, joint, even(legs), settings, level, zone)?;
     let mut notices = Vec::new();
     let mut size = asked;
     // the standard's limit holds whatever silent band the user set, judged by the joint's own gap
-    if let Some(limit) = gap.refused_past
-        && own > limit + GAP_SLACK
-    {
-        // one end within it: the gap runs evenly from one end to the other
-        if smallest <= limit {
-            let run = affine::parallelogram_point(joint.path[1], joint.path[0], o, -1.0, 0.0);
-            let length = affine::distance_along(o, run, run).sqrt();
-            let within = length * (limit - smallest) / (own - smallest);
-            let smallest = if smallest.abs() <= GAP_SLACK { 0.0 } else { smallest };
-            return Err(FilletRefusal::GapGrowsPast { smallest, gap: own, limit, standard: gap.source, within, length });
-        }
-        return Err(FilletRefusal::GapPastStandard { gap: own, limit, standard: gap.source });
-    }
-    let g = group.unwrap_or(Group { widest: own, silent: gap.silent });
+    let keeps = !grows(settings, true);
+    let (cut_short, stop) = within_limit(joint, &gap, legs, keeps)?.unzip();
+    let joint = cut_short.as_ref().unwrap_or(joint);
+    let [g0, g1] = joint.gap;
+    let (smallest, own) = (g0.min(g1), g0.max(g1));
+    // (one that stops at an ISO limit keeps the size asked, its stretches beside a notch too)
+    let kept = (keeps && stop.is_some()).then_some(Group { widest: own, silent: f64::INFINITY });
+    let g = group.or(kept).unwrap_or(Group { widest: own, silent: gap.silent });
     if g.widest > g.silent.max(zone) + GAP_SLACK {
         size = asked.map(|leg| leg + g.widest);
         // (of two unequal legs the longer one is told)
@@ -493,6 +610,7 @@ fn bead(
     if -smallest > overlap.silent.max(zone) {
         notices.push(FilletNotice::Overlap { by: -smallest });
     }
+    notices.extend(stop.clone());
 
     let (c, rise) = root_line(joint, [n, m], zone)?;
     let d = affine::directed_unit(affine::parallelogram_point(c[1], c[0], o, -1.0, 0.0)).ok_or(FilletRefusal::Invalid("a joint of no length"))?;
@@ -521,21 +639,66 @@ fn bead(
     let web_ends = face_ends(web, rising.face, m, joint.path, affine::parallelogram_point(o, up, o, z2 + run, 0.0), zone)?;
     // the rising part stands on the other face: its slab is kept above that face's plane
     // (`before`: how far up the leg from C its slab starts)
+    // the leg on a plate follows the plate's own edge where its toe would pass it, square ends and one face
+    let own = match options.face {
+        Contour::Flat => Some(FilletFace::Flat),
+        Contour::Convex { height } => Some(FilletFace::Convex { height }),
+        _ => None,
+    };
+    let own = own.filter(|_| halves.is_none() && ends == [End::Square; 2] && !direct::stands(base, on.face, m, [c[0], d]));
+    let out = affine::parallelogram_point(o, x, o, away, 0.0);
+    let follow = own.and_then(|face| plate_edge::straight(&parts, (base, on.face, n), [c[0], d, up, out], [0.0, length], [z2, z1], face));
+    // (one that cannot be sewn: as without it)
+    let follow = follow.and_then(|follow| follow.bead(None));
     for (part, body, from, before, toe, leg, inward, above, trims) in [
         (0, base, Vec2::new(0.0, 0.0), 0.0, past(on_base, z1), z1 + run, into(n), None, base_ends.as_slice()),
         (1, web, web_from, start, past(on_web, z2), z2 - start + run, into(m), Some(web_from.y), web_ends.as_slice()),
     ] {
+        if part == 0 && follow.is_some() {
+            continue;
+        }
         if leg - run <= 0.0 {
             return Err(FilletRefusal::LegPastFace { part, legs: size[part], fits: None });
         }
         if let Some((reach, [cut_from, cut_to])) = whole_under(body, &frame, d, length, [from, toe], leg, inward, above, trims, zone)? {
+            // an opening under the toe that leaves the joint whole: the bead runs on over it, and the user is told
+            // where. Not a leg off its face all along, nor where the face's own shape takes it off, or a side of the
+            // plate that the bead is not cut along
+            let toe_at = direct::TOE_ASKED * (size[part] + run);
+            let (way, face, other, foot) =
+                if part == 0 { (affine::parallelogram_point(o, x, o, away, 0.0), on.face, m, c[0]) } else { (up, rising.face, n, joint.path[0]) };
+            let all = [0.0, length];
+            let rests = || {
+                let toe = affine::parallelogram_point(o, way, o, toe_at, 0.0);
+                let narrow = || plate_edge::narrows(&parts, (body, face), [foot, d, way], all, toe_at - before);
+                let shape = || direct::runs_off(body, face, other, [foot, d, way], all, toe_at - before) || narrow();
+                let off = || shape() || (trims.is_empty() && direct::leans_in(body, face, [foot, d, way], all, toe_at - before));
+                direct::rests(body, [c[0], d, toe], all, &[all], off) == Some(true)
+            };
+            if reach > MARK_HEIGHT && rests() {
+                continue;
+            }
             // the part cut away under the leg along only part of the joint (WW6: a notch under
             // the bead's end, refused whole as "legs up to 0.00 mm fit"): the bead on the rest.
-            // Only where it is cut away at the root, so the joint itself stops there; a slot under
-            // the leg's toe away from the root leaves the joint whole, and is refused as before
+            // Only where it is cut away at the root, so the joint itself stops there
             if trim && reach <= MARK_HEIGHT && cut_to - cut_from < length - zone {
-                return stretches(parts, joint, length, [cut_from, cut_to], legs, options, halves, settings, level, ends);
+                let mut rest = stretches(parts, joint, length, [cut_from, cut_to], legs, options, halves, settings, level, kept, ends)?;
+                rest.notices.extend(stop);
+                return Ok(rest);
             }
+            // (past a notch in it the face reaches on to its own edge, or a wall's low nose)
+            let edge = direct::own_edge(body, face, [c[0], d, way], all, before + TOUCH).unwrap_or(0.0);
+            let nose = direct::nose(body, face, other, [foot, d, way], all, toe_at - before).map_or(f64::INFINITY, |nose| before + nose);
+            let far = edge.min(nose);
+            let own = direct::runs_off(body, face, other, [foot, d, way], all, toe_at - before)
+                || plate_edge::narrows(&parts, (body, face), [foot, d, way], all, toe_at - before);
+            let reach = if own {
+                far - before
+            } else if far < size[part] + run {
+                reach.max(far - before)
+            } else {
+                reach
+            };
             if run > 0.0 && reach >= leg - run {
                 return Err(FilletRefusal::Invalid("the weld's blended toe runs past the end of its face: a smaller overlap or leg fits"));
             }
@@ -550,7 +713,7 @@ fn bead(
     // the fill takes its walls left and right of the chord from toe to toe, the corner below it:
     // the toe whose turn to the other toe has C on its right goes first
     let corner = Vec2::new(0.0, 0.0);
-    let turn = (on_base.x - on_web.x) * (corner.y - on_web.y) - (on_base.y - on_web.y) * (corner.x - on_web.x);
+    let turn = cad_geom::section_path::cross2(on_web, on_base, corner);
     let (left, right) = if turn < 0.0 { (on_web, on_base) } else { (on_base, on_web) };
     let fill = match fill_channel(&[Seg2::Line { a: left, b: corner }], &[Seg2::Line { a: right, b: corner }], None, options)? {
         Ok(fill) => fill,
@@ -558,6 +721,12 @@ fn bead(
     };
     let angle = cad_geom::vector::clamped_acos(away * in_frame(up).x);
     let mut region = fill.region;
+    let face = match options.face {
+        Contour::Convex { height } => FilletFace::Convex { height },
+        // (a dip is no crown)
+        _ => FilletFace::Flat,
+    };
+    let (mut faced, mut face) = (size, vec![face]);
     if let Some((first, faces)) = halves {
         // (judged at the legs laid, grown by the gap)
         let mut sides = [(on_base, z1), (on_web, z2)];
@@ -565,7 +734,8 @@ fn bead(
             sides.reverse();
         }
         let [(p, a), (q, b)] = sides;
-        let (laid, _, told) = in_halves(&region, [p, q], [a, b], angle, faces);
+        let (laid, faces, told) = in_halves(&region, [p, q], [a, b], angle, faces);
+        (faced, face) = ([a, b], faces.to_vec());
         notices.extend(told.into_iter().map(FilletNotice::HalfLowered));
         region = laid.ok_or(FilletRefusal::Invalid("a face on each half that runs past the bead's toes: make them lower"))?;
     }
@@ -581,13 +751,14 @@ fn bead(
     }
     // shortcut: a corner wrap turns the untrimmed section; trim the wrap too if a trimmed bead
     // ever meets another at an outside corner
-    Ok(Bead { body, legs: z1.max(z2), notices, faces: joint.faces, normals: [n, m], ends: c, axes: [frame.x, frame.y], section: region })
+    let axes = [frame.x, frame.y];
+    Ok(Bead { body, legs: z1.max(z2), notices, crown, faces: joint.faces, normals: [n, m], ends: c, axes, section: region })
 }
 
 /// The bead of `joint` (`length` long) on the stretches either side of `cut` (mm along it from
 /// its start), where a part is cut away under a leg, each as [`bead`] builds it untrimmed, as one
 /// body; a stretch no longer than the legs is left out. Refused as a leg past its face where no
-/// stretch is left. Each stretch has both `ends`, as a fillet's on parts that touch.
+/// stretch is left. Each stretch has both `ends`, as a fillet's on parts that touch, and `group`'s size.
 #[allow(clippy::too_many_arguments)]
 fn stretches(
     parts: [&Body; 2],
@@ -599,6 +770,7 @@ fn stretches(
     halves: Option<(usize, [FilletFace; 2])>,
     settings: &WeldSettings,
     level: Level,
+    group: Option<Group>,
     ends: [End; 2],
 ) -> Result<Bead> {
     let longest = legs[0].max(legs[1]);
@@ -616,7 +788,7 @@ fn stretches(
         }
         let ((p, gp), (q, gq)) = (at(from), at(to));
         let piece = FoundJoint { path: [p, q], gap: [gp, gq], ..joint.clone() };
-        beads.push(bead(parts, &piece, legs, options, halves, settings, level, None, false, ends)?);
+        beads.push(bead(parts, &piece, legs, options, halves, settings, level, group, false, ends)?);
     }
     let kept: f64 = [cut_from, length - cut_to].into_iter().filter(|s| *s > longest).sum();
     let Some(first) = beads.first() else {
@@ -723,12 +895,12 @@ fn whole_under(
     // a part ending in an edge sharper than square (a brace mitred in plan) is a wedge at the
     // joint's end: the slab stops its own depth short of each end, reading wedges down to 45°
     // (a joint shorter than that keeps the middle half of its length)
-    let (dx, dy) = (toe.x - from.x, toe.y - from.y);
+    let step = toe - from;
     if leg <= 2.0 * gap || length <= 2.0 * gap {
         return Ok(None);
     }
     let short = (gap + MARK_HEIGHT).min(length / 4.0).max(gap);
-    let at = |s: f64, depth: f64| Vec2::new(from.x + dx * s + inward.x * depth, from.y + dy * s + inward.y * depth);
+    let at = |s: f64, depth: f64| from + step * s + inward * depth;
     let (a, b) = (gap / leg, 1.0 - gap / leg);
     // where the slab's start may stand at `depth`: `gap` above the other face's plane
     let start = |depth: f64| match above {
@@ -742,7 +914,7 @@ fn whole_under(
     }
     let mut corners = [at(near, gap), at(b, gap), at(b, MARK_HEIGHT), at(deep, MARK_HEIGHT)];
     // counter-clockwise
-    if dx * inward.y - dy * inward.x < 0.0 {
+    if cad_geom::section_path::cross2(Vec2::ZERO, step, inward) < 0.0 {
         corners.reverse();
     }
     let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
@@ -755,7 +927,7 @@ fn whole_under(
     // where the part is first missing: the nearest of what is left, measured up the leg
     let (x, y): ([f64; 3], [f64; 3]) = (frame.x.into(), frame.y.into());
     let at = affine::parallelogram_point(frame.origin.into(), x, y, from.x, from.y);
-    let up = affine::parallelogram_point([0.0; 3], x, y, dx / leg, dy / leg);
+    let up = affine::parallelogram_point([0.0; 3], x, y, step.x / leg, step.y / leg);
     let [nearest, _] = levels_along_direction(&left, Vec3::from(at), Vec3::from(up))?;
     // where along the joint: the whole of it where that cannot be read
     let cut = match levels_along_direction(&left, frame.origin, Vec3::from(along)) {
@@ -797,3 +969,18 @@ fn thickness(body: &Body, face: usize, n: [f64; 3], joint: &FoundJoint, zone: f6
 #[cfg(test)]
 #[path = "weld_fillet_apart_tests.rs"]
 mod tests;
+
+fn one_body(beads: &[Bead], zone: f64) -> Result<Option<Body>> {
+    let mut wraps = Vec::new();
+    for (i, a) in beads.iter().enumerate() {
+        for b in beads.iter().skip(i + 1) {
+            wraps.extend(wrap(a, b, zone)?);
+        }
+    }
+    let all: Vec<&Body> = beads.iter().map(|b| &b.body).chain(wraps.iter()).collect();
+    match all[..] {
+        [] => Err(FilletRefusal::Invalid("a fillet between two parts needs a joint")),
+        [one] => Ok(Some(one.clone())),
+        _ => Ok(union_all(&all).ok()),
+    }
+}

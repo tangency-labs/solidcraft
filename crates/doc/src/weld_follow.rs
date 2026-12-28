@@ -15,12 +15,17 @@
 //! notice until its picks are made again (Q24); the caller keeps that shape, this module builds
 //! nothing for it.
 
+mod halves;
+mod kept;
+mod pieces;
+pub use kept::tie_points;
+
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
 use solidcraft_feature_weld::edge_place::{self, FaceEdge};
 
-use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
+use crate::name_lookup::{edge_pieces, faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::weld::{FromEdges, WeldPick, WeldSettings};
@@ -51,12 +56,11 @@ pub enum WeldStatus {
     /// A face it was picked on is split into pieces, and its name finds them all: why, the part,
     /// and the pieces (faces of that part), offered to pick from and never taken by themselves.
     /// Like a lost weld, it keeps its last good shape until it is picked again. (A fillet goes on over the
-    /// pieces its joint runs along instead.)
+    /// pieces its joint runs along instead, and any weld over a flat face split with no metal taken.)
     Ambiguous { why: String, part: String, faces: Vec<usize> },
     /// Its picks' names are all found, but it does not build there: the builder's refusal.
     Failed(String),
-    /// A part, face or edge it was picked on, or a part it finds by contact
-    /// ([`left_out_contact`]), is made by a feature the design leaves out now
+    /// A part, face or edge it was picked on is made by a feature the design leaves out now
     /// (suppressed, or rolled back): why. It comes back when the feature does; like a lost weld,
     /// it keeps its last good shape and builds nothing ([`follow_document`]).
     Suppressed(String),
@@ -280,8 +284,10 @@ fn left_out_by(pick: &WeldPick, out: &BTreeMap<u64, (&Feature, &'static str)>, p
     if out.is_empty() {
         return None;
     }
-    let gone = pick.body.as_deref().filter(|part| !parts.iter().any(|b| b.name == *part));
-    let maker = gone.and_then(|part| Some((part, out.values().find(|(f, _)| f.body_names.iter().any(|n| n == part))?)));
+    // (its part, or the one it goes with or was clicked at: W660)
+    let with = pick.from_edges.as_ref().map_or([None, None], |from| [from.part.as_deref(), from.beside.as_deref()]);
+    let mut gone = [pick.body.as_deref()].into_iter().chain(with).flatten().filter(|part| !parts.iter().any(|b| b.name == *part));
+    let maker = gone.find_map(|part| Some((part, out.values().find(|(f, _)| f.body_names.iter().any(|n| n == part))?)));
     if let Some((part, (f, why))) = maker {
         return Some(format!("part `{part}` is made by `{}`, which is {why}", f.name));
     }
@@ -301,7 +307,7 @@ fn left_out_by(pick: &WeldPick, out: &BTreeMap<u64, (&Feature, &'static str)>, p
 ///
 /// # Errors
 /// [`WeldStatus::Lost`] when a part it names is not among `parts` or a name finds no face or edge;
-/// [`WeldStatus::Ambiguous`] when a face's name finds the pieces it was split into.
+/// [`WeldStatus::Ambiguous`] when a face's name finds pieces of it that stand apart.
 pub fn follow_picks(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<WeldSettings, WeldStatus> {
     follow_picks_from(settings, parts).map_err(|(status, _)| status)
 }
@@ -358,10 +364,14 @@ fn follow_picks_dropping(
         let alone = drop && picks.len() > 1 && own;
         let mut kept = Vec::with_capacity(picks.len());
         let mut first = None;
-        for mut pick in std::mem::take(picks) {
+        for (mut pick, found) in on_pieces(&kind_of, kind, places, std::mem::take(picks), parts) {
+            if found {
+                kept.push(pick);
+                continue;
+            }
             let saved = pick.clone();
             match follow_pick(&mut pick, places, parts) {
-                Ok(()) => kept.push(pick),
+                Ok(_) => kept.push(pick),
                 Err(WeldStatus::Lost(why)) if alone => {
                     lost.push(why.clone());
                     if first.is_none() {
@@ -382,6 +392,18 @@ fn follow_picks_dropping(
     Ok((now, lost))
 }
 
+/// `picks`, the group `kind` of a weld of type `weld_type`, each where its part has taken its click since
+/// ([`kept::carried`]), and on the pieces their edges and faces are in where no metal was taken (`true`: found already);
+/// a start or a backing face is one face. A fillet's picks and `places` stay to be found one by one.
+fn on_pieces(weld_type: &str, kind: &str, places: bool, picks: Vec<WeldPick>, parts: &[&ModelBody]) -> Vec<(WeldPick, bool)> {
+    let picks: Vec<WeldPick> = picks.into_iter().map(|pick| kept::carried(pick, parts)).collect();
+    if places || (weld_type == "fillet" && kind == "line") {
+        picks.into_iter().map(|pick| (pick, false)).collect()
+    } else {
+        pieces::split(picks, parts, matches!(kind, "start" | "backing"))
+    }
+}
+
 /// The picks of `settings` without a name (a weld just placed, which weld.create saves named so a
 /// later move or edit of its parts finds them, SY20; a start its intermittent lengths chose
 /// afresh, T345) named from `parts` as they are now, as [`follow_pick`] names a pick saved before
@@ -394,6 +416,7 @@ pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
         for pick in picks.iter_mut().filter(|p| p.name.is_none()) {
             let mut named = pick.clone();
             if follow_pick(&mut named, places, parts).is_ok() {
+                kept::keep_partner_of_edge(&mut named, &settings.weld_type, kind, parts);
                 *pick = named;
             }
         }
@@ -411,13 +434,23 @@ pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
 /// point is kept where the builder takes it as on its face (within [`TOUCH`]); else a place
 /// moves to the nearest point of the face, so the places keep their layout, and a pick that only
 /// says which face moves to the middle of the face's roomiest part, clear of its edges, so it
-/// cannot read as the face beside it.
-fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result<(), WeldStatus> {
-    // a fixed point names nothing; a pick without its part or index is refused by the builder
-    let (None, Some(part_name), Some(index)) = (pick.point, pick.body.as_deref(), pick.index) else {
-        return Ok(());
+/// cannot read as the face beside it. A pick that keeps where it was clicked (W660) stays at that place of its
+/// face or edge, and so at its own joint of several: `true` where that place was cut off since, and the nearest one
+/// is taken.
+fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result<bool, WeldStatus> {
+    if pick.point.is_some() {
+        return kept::follow_point(pick, parts);
+    }
+    // a pick without its part or index is refused by the builder
+    let (Some(part_name), Some(index)) = (pick.body.as_deref(), pick.index) else {
+        return Ok(false);
     };
-    let part = parts.iter().find(|b| b.name == part_name).ok_or_else(|| WeldStatus::Lost(format!("part `{part_name}` is gone")))?;
+    let fresh = pick.name.is_none();
+    let part = parts.iter().copied().find(|b| b.name == part_name).ok_or_else(|| WeldStatus::Lost(format!("part `{part_name}` is gone")))?;
+    // (of a part cut in two since, the half that has it: W643)
+    let part = halves::home(pick, place, part, parts).unwrap_or(part);
+    let part_name = part.name.as_str();
+    pick.body = Some(part_name.to_owned());
     let what = if pick.edge.is_some() { "edge" } else { "face" };
     if pick.name.is_none() {
         // a pick saved before names: named from its part at its index, then followed as any other
@@ -433,25 +466,44 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
         }
         if name.is_empty() {
             // nothing to find it by: left as it was saved
-            return Ok(());
+            return Ok(false);
         }
         pick.name = Some(name.clone());
+        halves::name_half(pick, parts);
     }
     let Some(name) = pick.name.clone() else {
-        return Ok(());
+        return Ok(false);
     };
     if let Some(at) = pick.edge {
-        let hit = locate_edge(part, &name, Vec3::from(at))
-            .map_err(|why| WeldStatus::Lost(format!("edge `{name}` of part `{part_name}` is gone: {why}")))?;
+        let hit = locate_edge(part, &name, Vec3::from(at)).map_err(|why| {
+            let cut = kept::gone_from_pieces(part, &edge_pieces(part, &name), pick, parts);
+            WeldStatus::Lost(cut.unwrap_or_else(|| format!("edge `{name}` of part `{part_name}` is gone: {why}")))
+        })?;
         pick.index = Some(hit.edge);
-        pick.edge = Some([hit.point.x, hit.point.y, hit.point.z]);
-        return Ok(());
+        let clicked = pick.from_edges.as_ref().filter(|from| from.at.is_some());
+        let (mut now, cut) = clicked.and_then(|from| kept::along(part, hit.edge, from, Vec3::from(at))).unwrap_or((hit.point, false));
+        now = kept::own_place(part, (true, hit.edge), now, clicked, parts).map_err(WeldStatus::Lost)?.unwrap_or(now);
+        pick.edge = Some([now.x, now.y, now.z]);
+        if fresh {
+            pick.from_edges = kept::click(part, pick, hit.edge, parts);
+        }
+        return Ok(cut);
     }
     // a face pick without a point is looked for from where its face was
     let near = pick.face.map(Vec3::from).or_else(|| face_spot(part, index).map(|s| s.point)).unwrap_or(Vec3::ZERO);
-    let Some(hit) = locate_on(part, &name, near) else {
+    // (a place, a spot's, goes on on the piece it lies on of a face split since)
+    let whole = locate_on(part, &name, near).map(|hit| (vec![hit.face], hit.point));
+    let hit = whole.or_else(|| {
+        let pieces = if place { pieces::split_face(part, &name, near)? } else { return None };
+        let point = nearest_on(part, *pieces.first()?, near)?;
+        Some((pieces, point))
+    });
+    let Some((faces, point)) = hit else {
         // the face split into pieces: each is offered, none is taken (jyviko, #15130)
         let faces = faces_with_stem(part, &name);
+        if let Some(why) = kept::gone_from_pieces(part, &faces, pick, parts) {
+            return Err(WeldStatus::Lost(why));
+        }
         return Err(if faces.len() > 1 {
             WeldStatus::Ambiguous {
                 why: format!("face `{name}` of part `{part_name}` is split into {} pieces", faces.len()),
@@ -462,30 +514,51 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
             WeldStatus::Lost(format!("face `{name}` of part `{part_name}` is gone"))
         });
     };
-    pick.index = Some(hit.face);
+    let Some(&nearest) = faces.first() else { return Ok(false) };
+    pick.index = Some(nearest);
     let Some(saved) = pick.face else {
-        return Ok(());
+        return Ok(false);
     };
     let at = Vec3::from(saved);
     // a place kept by its two edges goes where they put it now, so a face that slides in its own
     // plane takes it along
-    let by_edges = if place { pick.from_edges.as_ref().and_then(|from| placed_from(part, hit.face, from, at)) } else { None };
-    let now = match by_edges {
+    let by_edges = if place { pick.from_edges.as_ref().and_then(|from| placed_from(part, &faces, from, at)) } else { None };
+    // any other click stays with the parts beside it as its face grows, and goes with a face drawn elsewhere
+    let clicked = pick.from_edges.as_ref().filter(|from| from.at.is_some());
+    let at = match clicked.filter(|_| !place).and_then(|from| by_two_edges(part, &faces, from, at, false)) {
+        Some(p) if !edge_place::same_place([p.x, p.y, p.z], saved) => p,
+        // (on something round: W728)
+        _ => clicked.and_then(|from| kept::by_circles(part, from, at)).unwrap_or(at),
+    };
+    let mut cut = false;
+    let face = by_edges.map_or(nearest, |(f, _)| f);
+    pick.index = Some(face);
+    let now = match by_edges.map(|(_, p)| p) {
         Some(p) if edge_place::same_place([p.x, p.y, p.z], saved) => at,
         Some(p) => p,
         // else kept only where the builder takes it as on the face: the lookup's own tolerance
         // grows with the part (1e-3 of its size), the builder's does not
-        None if on_face(part, hit.face, at) => at,
-        None if place => nearest_on(part, hit.face, at).unwrap_or(hit.point),
-        None => inside(part, hit.face).unwrap_or(hit.point),
+        None if on_face(part, face, at) => at,
+        None if clicked.is_some() => {
+            cut = kept::aside(part, face, at);
+            let there = if cut && !place { pieces::on_piece(part, face, at) } else { nearest_on(part, face, at) };
+            there.unwrap_or(point)
+        }
+        None if place => nearest_on(part, face, at).unwrap_or(point),
+        None => inside(part, face).unwrap_or(point),
     };
+    // (picked alone, it stays at the part it was welded to: W660b)
+    let own = kept::own_place(part, (false, face), now, pick.from_edges.as_ref(), parts).map_err(WeldStatus::Lost)?;
+    let now = own.unwrap_or(now);
     pick.face = Some([now.x, now.y, now.z]);
-    // a place not kept by its edges yet (the first time, or one of them is gone) is kept by the
-    // two nearest straight edges of its face from now on; a curved face has none
-    if place && by_edges.is_none() {
-        pick.from_edges = from_edges_at(part, hit.face, now);
+    // a click is kept from the first time on; a place not kept by its edges yet, or by one that is gone, by the
+    // two nearest straight edges of its face from now on; a curved face has none (and on a split face
+    // the split line could be one: its own edges stay)
+    let anew = |from: &FromEdges| from.at.is_none() || !from.edges.is_empty();
+    if faces.len() == 1 && (fresh || (place && by_edges.is_none() && pick.from_edges.as_ref().is_none_or(anew))) {
+        pick.from_edges = kept::click(part, pick, face, parts);
     }
-    Ok(())
+    Ok(cut)
 }
 
 /// Whether face `face` of `part` is flat: a plane, or a spline the kernel finds flat at the face's
@@ -509,17 +582,39 @@ fn face_edge(part: &ModelBody, edge: usize, face: usize) -> Option<FaceEdge> {
     Some(FaceEdge { origin: [origin.x, origin.y, origin.z], inward })
 }
 
-/// Where `from` puts a place on face `face` of `part` now: its two edges found by name near `at`,
-/// the place their distances give, if it lies on the face (a flat one).
-fn placed_from(part: &ModelBody, face: usize, from: &FromEdges, at: Vec3) -> Option<Vec3> {
-    if !flat(part, face) {
+/// Where `from` puts a place on `faces` of `part` now, its face or the pieces that one is split in: its two
+/// edges found by name near `at`, the place their distances give, and the face it lies on (a flat one).
+fn placed_from(part: &ModelBody, faces: &[usize], from: &FromEdges, at: Vec3) -> Option<(usize, Vec3)> {
+    let p = by_two_edges(part, faces, from, at, true)?;
+    faces.iter().find(|&&f| on_face(part, f, p)).map(|&f| (f, p))
+}
+
+/// The place on the plane of `faces` of `part` that `from`'s two edges give a click now at `at`: always as far in from
+/// them as it was (`always`), else as [`edge_place::kept_along`] has it, each way.
+fn by_two_edges(part: &ModelBody, faces: &[usize], from: &FromEdges, at: Vec3, always: bool) -> Option<Vec3> {
+    if !faces.iter().all(|&f| flat(part, f)) {
         return None;
     }
-    let [a, b] = &from.edges;
-    let a = face_edge(part, locate_edge(part, a, at).ok()?.edge, face)?;
-    let b = face_edge(part, locate_edge(part, b, at).ok()?.edge, face)?;
-    let p = Vec3::from(edge_place::place(a, b, from.inward)?);
-    on_face(part, face, p).then_some(p)
+    let edge = |name: &str| {
+        let edges = match locate_edge(part, name, at) {
+            Ok(hit) => vec![hit.edge],
+            // (cut by the split as well: its pieces lie in one line)
+            Err(_) if faces.len() > 1 => edge_pieces(part, name),
+            Err(_) => Vec::new(),
+        };
+        edges.into_iter().find_map(|e| faces.iter().find_map(|&f| Some((e, face_edge(part, e, f)?))))
+    };
+    let ([a, b], &[in_a, in_b]) = (from.edges.as_slice(), from.inward.as_slice()) else { return None };
+    let ((edge_a, a), (edge_b, b)) = (edge(a)?, edge(b)?);
+    let mut inward = [in_a, in_b];
+    if let (false, &[long_a, long_b]) = (always, from.lengths.as_slice()) {
+        // how far the face reaches in from one of them is how long the other one is
+        inward = [(a, in_a, edge_b, long_b), (b, in_b, edge_a, long_a)].map(|(side, kept, across, was)| {
+            let long = kept::edge_length(part, across).unwrap_or(was);
+            edge_place::kept_along([kept, was - kept], edge_place::distance_in(side, [at.x, at.y, at.z]), long)
+        });
+    }
+    edge_place::place(a, b, inward).map(Vec3::from)
 }
 
 /// The two nearest straight edges of face `face` of `part` to `p` that are not parallel, and
@@ -552,7 +647,8 @@ fn from_edges_at(part: &ModelBody, face: usize, p: Vec3) -> Option<FromEdges> {
     if !edge_place::same_place(back, at) {
         return None;
     }
-    Some(FromEdges { edges: [names.get(ea)?.clone(), names.get(eb)?.clone()], inward })
+    let lengths = [ea, eb].into_iter().map(|e| kept::edge_length(part, e)).collect::<Option<Vec<_>>>().unwrap_or_default();
+    Some(FromEdges { edges: vec![names.get(ea)?.clone(), names.get(eb)?.clone()], inward: inward.to_vec(), lengths, ..FromEdges::default() })
 }
 
 /// Whether `pick`'s saved point lies on edge or face `index` of `part`, within what the builder

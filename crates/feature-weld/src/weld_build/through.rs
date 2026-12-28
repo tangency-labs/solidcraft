@@ -23,6 +23,9 @@ type P3 = [f64; 3];
 const PAST: f64 = 2.0 * TOUCH;
 /// Two ends of a rim's edges this near are one (mm).
 const SAME: f64 = 1e-3;
+/// How the notice of a bead along every wall that is no closed ring starts: lengths laid on such beads are
+/// laid all the way ([`super::lengths`]).
+pub(super) const EACH_WALL: &str = "a bead along each wall";
 
 /// The corner between a side of the part that goes in and the face it comes out of.
 #[derive(Clone, Copy)]
@@ -47,6 +50,8 @@ enum Through {
     Opening(Vec<Corner>),
     /// A plate between walls, at the wall picked.
     Baffle(Corner),
+    /// A lid slid over the part, the end of each of its walls picked, and how many of them stand too far off.
+    Skirts(Box<WeldSettings>, usize),
 }
 
 /// The parts as the builder takes them.
@@ -72,12 +77,28 @@ pub(super) fn fillet(
                 let (asked, bare) = walls_round(s, parts, at)?;
                 Some(build_touching(&asked, parts, task, curved).map(|(mut built, _)| {
                     if bare > 0 {
-                        built.notices.push(WeldNotice::AroundSidesFlush { sides: bare });
+                        let why = format!("{EACH_WALL}; {bare} side(s) of the plate have no wall beside them, a corner cut off");
+                        built.notices.push(WeldNotice::AroundNotBuilt { why });
                     }
                     built
                 }))
             };
             return sides(s, || round(&at), || behind(&at, parts).and_then(|at| round(&at)));
+        }
+        Through::Skirts(asked, apart) => {
+            let round = || {
+                Some(build_touching(&asked, parts, task, curved).map(|(mut built, _)| {
+                    if apart > 0 || !rings(&built.bodies) {
+                        let mut why = format!("{EACH_WALL}, the corners between them open");
+                        if apart > 0 {
+                            why += &format!("; {apart} wall(s) left out, further off than a fillet bridges");
+                        }
+                        built.notices.push(WeldNotice::AroundNotBuilt { why });
+                    }
+                    built
+                }))
+            };
+            return sides(s, round, || None);
         }
         Through::Opening(corners) => corners,
     };
@@ -125,6 +146,7 @@ fn sides(
 pub(super) fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Option<&'static str>> {
     match read(&WeldSettings { both_sides: true, ..s.clone() }, parts)? {
         Through::Baffle(at) => Some(behind(&at, parts).is_none().then_some(NO_FAR_CORNER)),
+        Through::Skirts(..) => Some(Some(NO_FAR_CORNER)),
         Through::Opening(corners) => {
             let level = level(s, parts, &corners)?;
             if s.all_around || corners.len() > 1 {

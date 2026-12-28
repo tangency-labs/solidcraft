@@ -254,6 +254,49 @@ fn leaning(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<bool> {
     Some(feet.iter().any(|foot| rounded(foot) && sided(foot, size)) && feet.iter().all(fits))
 }
 
+/// Whether the fillet `s` goes all around an upright foot with a leg that ends on a rounded edge this builder's skin
+/// does not come down on, its corners all rounded: run straight on under the flat face it misses the rounding (a 5 beside 2 mm of flat and an
+/// edge of r8, B17-6). The kernel's bead round corners takes no toe on a rounding either (`NoToeAtLeg`), so the ring is
+/// the curved builder's (W647).
+pub(super) fn misses_the_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    round_missed(s, parts).unwrap_or(false)
+}
+
+fn round_missed(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<bool> {
+    if !s.all_around && !super::fillet_picks_closed(s, parts) {
+        return None;
+    }
+    let (face, None) = super::fillet_faces(s) else { return None };
+    let size = super::fillet_size(s).ok()?;
+    let picks = super::around_feet(s, parts).filter(|feet| !feet.open)?.picks;
+    let mut over = false;
+    for pick in &picks {
+        // (a rounded corner's legs lie between those of the sides beside it)
+        let (_, on) = joint_faces(pick, parts)?;
+        if on.iter().all(|&(part, side, _)| parts[part].1.planar_face(side).is_some()) {
+            over |= super::over_round::ends_on_one(pick, parts, size, face)?;
+        }
+    }
+    // (that builder has the first leg up the wall, whichever part was clicked first)
+    if !over || wall_first(size, &picks, parts) != size {
+        return None;
+    }
+    let feet = feet_of(&picks, parts)?;
+    // (nor round a sharp corner: that builder's piece there stands on one face, and the legs beside it lie on two)
+    let sharp = |foot: &Foot| {
+        let out = |n: P3| vunit(vsub(n, vscale(foot.m, dot(n, foot.m))));
+        let next = foot.runs.iter().cycle().skip(1);
+        foot.runs.iter().zip(next).any(|(p, q)| out(p.normals[1]).zip(out(q.normals[0])).is_none_or(|(a, b)| dot(a, b) < 1.0 - 1e-6))
+    };
+    if feet.iter().any(|foot| leans_away(foot, size) || sharp(foot)) {
+        return None;
+    }
+    let ask = asks(size, face, None, None);
+    let shares = if ask(1.0).bow == 0.0 { &SHARES[..1] } else { &SHARES[..] };
+    let fits = |foot: &Foot| shares.iter().any(|&k| fitted(s, foot, &ask(k)).is_some());
+    Some(!feet.iter().all(fits))
+}
+
 /// The refusal naming the size that fits round all of `feet`, a flat bead's, for the weld to be laid
 /// at (as the kernel's bead names it), of unequal legs the longer one's. `None` where the size asked
 /// fits, and where none does.
@@ -802,6 +845,36 @@ fn on_floor(foot: &Foot, plan: &Plan) -> bool {
     toes_on(foot, plan, 0.98, foot.near)
 }
 
+/// Whether the bead of `plan`, not run on under the floor, can run on where its toe is off the floor: the floor lies
+/// beside the foot all round, and each straight side's toe rests on it somewhere. Over a notch, a hole or past a corner
+/// cut off the floor the size stays, and the user is told where, read off the bead itself round the corners too
+/// ([`super::toe_openings`]); the size that fits is for a side whose toe is off all along (AlexanderMech, 24 Dec).
+fn rests(foot: &Foot, plan: &Plan) -> bool {
+    const PLACES: u32 = 32;
+    let floor = foot.floor.1;
+    let out = |n: P3| vunit(vsub(n, vscale(foot.m, dot(n, foot.m))));
+    foot.runs.iter().zip(&plan.ends).all(|(run, [a, b])| {
+        if let Some(bend) = &run.bend {
+            let beside = |k: u32| {
+                let (at, n) = bend.root(bend.turn * f64::from(k) / 8.0);
+                Some(Vec3::from(vadd(at, vscale(out(n)?, super::direct::BESIDE))))
+            };
+            return (0..=8).map(beside).collect::<Option<Vec<Vec3>>>().is_some_and(|points| on_faces(floor, &points));
+        }
+        let (Some(from), Some(to), Some(way)) = (a.nodes.first(), b.nodes.first(), out(run.normals[0])) else { return false };
+        let toe = |k: u32| {
+            let t = 0.02 + 0.96 * f64::from(k) / f64::from(PLACES);
+            between(between(a.root, b.root, t), between(*from, *to, t), 0.98)
+        };
+        let long = dot(vsub(run.ends[1], run.ends[0]), run.along[0]);
+        let (on, wide) = ([run.ends[0], run.along[0], way], dot(vsub(*from, a.root), way));
+        // (nor along a floor whose own edge runs in under the toe at a slant: the size that fits there)
+        !super::direct::slants(floor, foot.floor_face, on, [0.0, long], super::direct::TOE_ASKED * wide)
+            && super::direct::lies_beside(floor, on, long)
+            && super::direct::some_touch(floor, &(0..=PLACES).map(toe).collect::<Vec<P3>>())
+    })
+}
+
 /// Whether the places `share` of the way out to every toe of `plan` lie `within` that far of the floor's faces.
 fn toes_on(foot: &Foot, plan: &Plan, share: f64, within: f64) -> bool {
     let toe = |(root, nodes): &(P3, Vec<P3>)| Some(Vec3::from(between(*root, *nodes.first()?, share)));
@@ -1200,6 +1273,7 @@ fn asked<'p>(s: &WeldSettings, parts: &[(&str, &'p Body)], foot: &Foot, size: Fi
         row: None,
         start: None,
         start_at: None,
+        way: None,
         ends: [End::Square; 2],
         corner: OutsideCorners::from(OutsideCorner::Wrap),
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),

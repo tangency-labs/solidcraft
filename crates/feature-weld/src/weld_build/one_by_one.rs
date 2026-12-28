@@ -9,6 +9,7 @@ use super::{
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletRefusal};
+use crate::weld_joints::DEFAULT_REACH_MM;
 use solidcraft_kernel::Body;
 
 /// The fillet `s` as built in one go, `whole`, with the joints it left out added, each built on its own at
@@ -167,47 +168,102 @@ fn number(notice: &mut WeldNotice, at: usize) {
 
 /// Whether the corner of the flat faces `pair` of two parts, both among the picked `faces`, is only where a
 /// third part picked stands, on the two of them: a gusset between floor and wall, picked by its side, the
-/// floor and the wall. The corner runs on past it on both sides, and its own two run past neither. The picks
+/// floor and the wall. The corner runs on past it on both sides, and its own two run past neither; or it stands
+/// level with the corner's end, and the floor and the wall both go on past it ([`outgrow`]). The picks
 /// then mean the gusset's two joints, not the floor's with the wall (AlexanderMech, 22 Dec 2026). Not the third
-/// plate at the end of a box corner, nor two ribs crossing on a floor: there all three joints are meant.
+/// plate at the end of a box corner, as wide as the floor or as high as the wall or standing against a fourth part picked, nor two ribs crossing on a floor: there all three joints are meant.
 pub(super) fn past_a_gusset(faces: &[(&Picked, [f64; 3])], pair: [usize; 2], meets: impl Fn(usize, usize) -> bool, parts: &[(&str, &Body)]) -> bool {
     let [Some(&(a, _)), Some(&(b, _))] = pair.map(|i| faces.get(i)) else { return false };
-    // (parts whose boxes stand apart touch nowhere: a frame's many faces are not read for each two of them)
-    let beside = |p: &Picked, q: &Picked| parts.get(p.part).zip(parts.get(q.part)).is_some_and(|(p, q)| !boxes_beyond(p.1, q.1, TOUCH));
-    a.part != b.part
-        && beside(a, b)
-        && faces.iter().enumerate().any(|(k, &(p, _))| {
-            p.part != a.part
-                && p.part != b.part
-                && beside(p, a)
-                && beside(p, b)
-                && runs_past([a, b], p, parts)
-                && meets(pair[0], k)
-                && meets(pair[1], k)
-                && !runs_past([a, p], b, parts)
-                && !runs_past([b, p], a, parts)
-        })
+    beside(a, b, parts) && (0..faces.len()).any(|k| behind(faces, pair, k, &meets, parts).is_some())
+}
+
+/// Whether the corner of the faces `pair` is left out for the part of face `k`, a gusset in it ([`past_a_gusset`]), and
+/// whether the user is told so: not of a plain gusset in the middle, which is what he picked.
+fn behind(faces: &[(&Picked, [f64; 3])], pair: [usize; 2], k: usize, meets: &impl Fn(usize, usize) -> bool, parts: &[(&str, &Body)]) -> Option<bool> {
+    let [&(a, _), &(b, _), &(p, _)] = [faces.get(pair[0])?, faces.get(pair[1])?, faces.get(k)?];
+    let level = gusset([a, b], p, parts)?;
+    if !(meets(pair[0], k) && meets(pair[1], k)) {
+        return None;
+    }
+    // (from its wall up to a fourth part picked: level with the end the end wall of a box, lower than its sides; in the
+    // middle a box's divider, or a stiffener between two flanges)
+    let walled = faces.iter().enumerate().any(|(m, &(q, _))| {
+        ![a.part, b.part].contains(&q.part) && ends_at(p, q, parts) && [a, b].iter().all(|of| before(q, of, parts)) && meets(k, m)
+    });
+    if level && walled { None } else { Some(level || walled) }
+}
+
+/// Whether the part of `p` ends at the part of the flat face `q`, on its face or lapping over its end: a rib on `p` has
+/// `p` going on behind it.
+fn ends_at(p: &Picked, q: &Picked, parts: &[(&str, &Body)]) -> bool {
+    let reach = |of: &Picked| outward(q, parts).and_then(|way| reach(of, None, way, parts));
+    p.part != q.part && reach(p).zip(reach(q)).is_some_and(|(p, q)| p[0] >= q[0] - TOUCH)
+}
+
+/// Whether any of the flat face `q` lies before the flat face `of`: not the base under a pad picked as the floor.
+fn before(q: &Picked, of: &Picked, parts: &[(&str, &Body)]) -> bool {
+    let reach = |p: &Picked| outward(of, parts).and_then(|way| reach(p, Some(p.index), way, parts));
+    reach(q).zip(reach(of)).is_some_and(|(q, of)| q[1] > of[1] + TOUCH)
+}
+
+/// Whether two faces are of two parts near enough for a corner: ones whose boxes stand further apart than a gap a
+/// fillet bridges make none (a frame's many faces are not read for each two of them).
+fn beside(p: &Picked, q: &Picked, parts: &[(&str, &Body)]) -> bool {
+    p.part != q.part && parts.get(p.part).zip(parts.get(q.part)).is_some_and(|(p, q)| !boxes_beyond(p.1, q.1, DEFAULT_REACH_MM))
+}
+
+/// Whether the part of `p` stands as a gusset in the corner of the faces `a` and `b` ([`past_a_gusset`]): `Some(true)`
+/// where it is level with the corner's end.
+fn gusset([a, b]: [&Picked; 2], p: &Picked, parts: &[(&str, &Body)]) -> Option<bool> {
+    if !beside(p, a, parts) || !beside(p, b, parts) {
+        return None;
+    }
+    let on = runs_on([a, b], p, parts);
+    let level = on != [true; 2];
+    if !on.contains(&true) || (level && !outgrow([a, b], p, parts)) || runs_past([a, p], b, parts) || runs_past([b, p], a, parts) {
+        return None;
+    }
+    Some(level)
 }
 
 /// Whether the corner of the flat faces `pair` runs on past the part of `other` at both of its ends.
-fn runs_past([a, b]: [&Picked; 2], other: &Picked, parts: &[(&str, &Body)]) -> bool {
-    let normal = |p: &Picked| parts.get(p.part)?.1.face_plane_normal(p.index).ok().flatten().map(|n| n.value);
-    let Some(way) = normal(a).zip(normal(b)).and_then(|(n, m)| vunit(cross(n, m))) else { return false };
-    // how far the face `of` of a part, or all of it, reaches along the corner
-    let reach = |part: usize, of: Option<usize>| -> Option<[f64; 2]> {
-        let mut ends: Option<[f64; 2]> = None;
-        for (faces, points) in parts.get(part)?.1.edge_faces_and_points().iter() {
-            if of.is_none_or(|f| faces.contains(&(f as u32))) {
-                for v in points {
-                    let t = dot(arr(*v), way);
-                    ends = Some(ends.map_or([t, t], |[lo, hi]| [lo.min(t), hi.max(t)]));
-                }
+fn runs_past(pair: [&Picked; 2], other: &Picked, parts: &[(&str, &Body)]) -> bool {
+    runs_on(pair, other, parts) == [true; 2]
+}
+
+/// At which of its two ends the corner of the flat faces `pair` runs on past the part of `other`.
+fn runs_on([a, b]: [&Picked; 2], other: &Picked, parts: &[(&str, &Body)]) -> [bool; 2] {
+    let Some(way) = outward(a, parts).zip(outward(b, parts)).and_then(|(n, m)| vunit(cross(n, m))) else { return [false; 2] };
+    let reach = |p: &Picked, of: Option<usize>| reach(p, of, way, parts);
+    let (Some(one), Some(two), Some(past)) = (reach(a, Some(a.index)), reach(b, Some(b.index)), reach(other, None)) else {
+        return [false; 2];
+    };
+    [past[0] > one[0].max(two[0]) + TOUCH, past[1] < one[1].min(two[1]) - TOUCH]
+}
+
+/// Whether each of the flat faces `pair` goes on past the part of `other`, away from the corner of the two.
+fn outgrow([a, b]: [&Picked; 2], other: &Picked, parts: &[(&str, &Body)]) -> bool {
+    [(a, b), (b, a)].into_iter().all(|(on, from)| {
+        let ends = outward(from, parts).and_then(|way| Some((reach(on, Some(on.index), way, parts)?, reach(other, None, way, parts)?)));
+        ends.is_some_and(|(on, other)| on[1] > other[1] + TOUCH)
+    })
+}
+
+/// The outward normal of the flat face `p`.
+fn outward(p: &Picked, parts: &[(&str, &Body)]) -> Option<[f64; 3]> {
+    parts.get(p.part)?.1.face_plane_normal(p.index).ok().flatten().map(|n| n.value)
+}
+
+/// How far the face `of` of the part of `p`, or all of that part, reaches along the unit vector `way`.
+fn reach(p: &Picked, of: Option<usize>, way: [f64; 3], parts: &[(&str, &Body)]) -> Option<[f64; 2]> {
+    let mut ends: Option<[f64; 2]> = None;
+    for (faces, points) in parts.get(p.part)?.1.edge_faces_and_points().iter() {
+        if of.is_none_or(|f| faces.contains(&(f as u32))) {
+            for v in points {
+                let t = solidcraft_kernel::affine::distance_along([0.0; 3], way, arr(*v));
+                ends = Some(ends.map_or([t, t], |[lo, hi]| [lo.min(t), hi.max(t)]));
             }
         }
-        ends
-    };
-    let (Some(one), Some(two), Some(past)) = (reach(a.part, Some(a.index)), reach(b.part, Some(b.index)), reach(other.part, None)) else {
-        return false;
-    };
-    past[0] > one[0].max(two[0]) + TOUCH && past[1] < one[1].min(two[1]) - TOUCH
+    }
+    ends
 }

@@ -4576,7 +4576,10 @@ fn all_around_a_baffle_in_a_duct_runs_along_every_wall_w345() {
             assert!((v - want).abs() < 2e-3 * want, "{what}, both {both}: {v} for {want}, {:?}", got.notices);
             let low = got.bodies.iter().map(|b| b.exact_bounds().unwrap().min.z).fold(f64::INFINITY, f64::min);
             assert!((low - if both { -6.0 } else { 0.0 }).abs() < 1e-3, "{what}, both {both}: down to {low}");
-            assert_eq!(got.notices.iter().any(|n| matches!(n, WeldNotice::AroundSidesFlush { .. })), bare > 0, "{what}: {:?}", got.notices);
+            // (a corner cut off is no side flush with an edge, W492)
+            let told = |n: &WeldNotice| matches!(n, WeldNotice::AroundNotBuilt { why } if why.contains("2 side(s) of the plate have no wall"));
+            assert_eq!(got.notices.iter().any(told), bare > 0, "{what}: {:?}", got.notices);
+            assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::AroundSidesFlush { .. })), "{what}: {:?}", got.notices);
         }
     }
 }
@@ -6941,6 +6944,42 @@ fn all_around_a_post_nearly_flush_with_its_plate_keeps_its_size_w469() {
         assert!((v - want).abs() < 1e-3 * want, "side {y}: {v} against {want}, {:?}", got.notices);
         assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { .. })), "{:?}", got.notices);
         assert!(got.notices.iter().any(|n| matches!(n, WeldNotice::AroundSidesFlush { sides: 1 })), "{:?}", got.notices);
+    }
+}
+
+/// W339 (B17-6): FT08's tubes at a5 (legs 7.07), past what the foot's own builder fits over the round: the
+/// curved builder's closed bead at the size asked, not one side of four. Sections by hand: 25 mm² on the
+/// flat, 21.2 over the round; two sides of 28 mm each, four turns about r6 of their mean: 3810 mm³.
+/// W647: a flat face of throat a runs a + 6/√2 past the round's centre (2 out, 8 down): 7.24 for a 3, which
+/// comes down on the round of 8, and 9.24 for a 5, which misses it. That one is the curved builder's.
+#[test]
+fn all_around_a_tube_on_its_rounded_run_closes_at_a5_w339() {
+    let [post, run] = branch_on_rounded_run();
+    let parts = [("post", &post), ("run", &run)];
+    let q = [0.0, 20.0, 0.0];
+    let edge = post.nearest_edge(q.into(), 1e-2).unwrap().unwrap().0;
+    let (wall, floor) = ([0.0, 20.0, 40.0], [-40.0, 20.0, 0.0]);
+    let faces = vec![face("post", face_at(&post, [-1.0, 0.0, 0.0], wall), wall), face("run", face_at(&run, UP, floor), floor)];
+    for line in [vec![edge_pick("post", edge, q)], faces] {
+        let curved = |a: f64| {
+            let s = saved("fillet", &[("a", a)], vec![("line", line.clone())], |s| (s.face, s.all_around) = ("flat".into(), true));
+            super::curved::chosen(&s, &parts)
+        };
+        assert!(!curved(3.0) && curved(5.0), "a 3 and a 5: {:?}", [curved(3.0), curved(5.0)]);
+    }
+    // a bar with sharp corners there is not that builder's, which leaves such corners open: one closed bead, smaller
+    let bar = block([0.0, 0.0, 0.0], [40.0, 40.0, 70.0]);
+    let sharp = [("post", &bar), ("run", &run)];
+    let line = vec![edge_pick("post", bar.nearest_edge(q.into(), 1e-2).unwrap().unwrap().0, q)];
+    let s = saved("fillet", &[("a", 5.0)], vec![("line", line)], |s| (s.face, s.all_around) = ("flat".into(), true));
+    assert!(!super::curved::chosen(&s, &sharp), "sharp corners");
+    let got = build_weld(&s, &sharp).unwrap_or_else(|e| panic!("sharp corners: {e}"));
+    assert_eq!(got.bodies.len(), 1, "sharp corners: {:?}", got.notices);
+    let got = round_the_feet("a5", &parts, &[("post", [0.0, 20.0, 0.0])], &[("a", 5.0)], |_| {});
+    assert_eq!(got.bodies.len(), 1, "{:?}", got.notices);
+    about("a5", &got, 3810.0, 0.015);
+    for q in [[20.0, -1.5, 1.0], [20.0, 41.5, 1.0], [-1.5, 20.0, 1.0], [41.5, 20.0, 1.0]] {
+        assert!(holds(&got, q), "open at {q:?}");
     }
 }
 

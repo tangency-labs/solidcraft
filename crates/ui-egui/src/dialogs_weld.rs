@@ -496,6 +496,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.no_path = built.notices.contains(&solidcraft_engine::doc::weld_build::WeldNotice::NoPath);
             state.panel.keep_what_a_fill_has();
             state.panel.path_run = built.path_run;
+            state.panel.fit_typed_count();
             state.panel.path_course = built.path_course;
             state.panel.section_runs = built.sections;
             state.panel.no_corners = !built.beads.is_empty() && built.corners.is_empty();
@@ -512,8 +513,8 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.path_run = None;
             state.panel.path_course.clear();
             state.panel.section_runs.clear();
+            // (whether the joint has corners is kept as last read: a refusal tells nothing of it)
             state.panel.preview_corners.clear();
-            state.panel.no_corners = false;
             (Vec::new(), None)
         }
     };
@@ -963,12 +964,39 @@ pub(crate) fn tell_news(app: &mut SolveApp) {
 fn takes_places(kind: WeldType) -> bool {
     matches!(kind, WeldType::Spot | WeldType::Stud)
 }
+/// The picks `items` of an open Weld panel's fillet after a click `picked` on a face picked already: another
+/// foot of the joint is a pick more, the same foot is taken out (W501). A click on the floor picked beside
+/// another face chooses no foot: it takes the floor out. None for any other click, which the input takes as usual.
+pub(crate) fn foot_clicked(s: &solidcraft_engine::Session, kind: &Kind, items: &[Sel], picked: &[Sel]) -> Option<Vec<Sel>> {
+    let (Kind::Weld(state), [Sel::Face { body, index, point }]) = (kind, picked) else { return None };
+    if state.panel.weld_type != WeldType::Fillet || state.size_from.is_some() {
+        return None;
+    }
+    let on_face = |sel: &Sel| match sel {
+        Sel::Face { body: on, index: face, point } if (on, face) == (body, index) => Some([point.x, point.y, point.z]),
+        _ => None,
+    };
+    if !items.iter().any(|sel| on_face(sel).is_some()) {
+        return None;
+    }
+    let world = s.world_state().ok()?;
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let click = [point.x, point.y, point.z];
+    let alone = items.iter().all(|sel| on_face(sel).is_some());
+    let same = |at: [f64; 3]| solidcraft_engine::doc::weld_build::one_foot_clicked(&parts, body, *index, [at, click], alone);
+    let mut left: Vec<Sel> =
+        solidcraft_engine::doc::weld_build::asked_once(&parts, || items.iter().filter(|sel| !on_face(sel).is_some_and(same)).cloned().collect());
+    if left.len() == items.len() {
+        left.extend(picked.iter().cloned());
+    }
+    Some(left)
+}
 
 /// How the view's clicks are collected for the weld type the panel shows now: places on a face
 /// ([`takes_places`]), or picks that a second click on the same face or edge takes out again
 /// ([`crate::selection::SelInput::toggle`]). Run each time the panel is drawn, so the input never
 /// stays in the mode of the type before; places picked on one face for that type are then one
-/// pick of the face, its first.
+/// pick of the face, its first. A fillet's clicks on two feet under one face stay ([`foot_clicked`]).
 fn collect_for_type(d: &mut Dialog) {
     let Kind::Weld(state) = &d.kind else { return };
     let places = takes_places(state.panel.weld_type);
@@ -1075,6 +1103,15 @@ fn sketched(sel: &Sel) -> Option<u64> {
         Sel::Profile { sketch, .. } => Some(*sketch),
         _ => sketch_curve(sel).map(|(sketch, _)| sketch),
     }
+}
+
+/// A sketch curve picked, by its kind, number and sketch as Select Other names it ("Line 3 · Sketch1"),
+/// not by its id. `None` for any other pick, or a curve that is gone.
+fn curve_name(app: &SolveApp, sel: &Sel) -> Option<String> {
+    let (sketch, id) = sketch_curve(sel)?;
+    let world = crate::open_meshing::session_world(&app.session);
+    let curve = crate::select_other::curve_label(&world.sketch(sketch)?.sketch, id);
+    Some(format!("{curve} · {}", app.session.doc.feature(sketch)?.name))
 }
 
 /// A sketch curve picked in the view, with its sketch: a floating weld's path (T79).
@@ -1778,7 +1815,14 @@ fn list_made(app: &SolveApp, state: &mut WeldDialog) {
 /// picks, and whether it is the one the panel shows; then each pick left out with why. For the welds of one joint
 /// beside a plate that steps back each one's size, the panel's settings being those of all.
 fn list_rows(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
-    let named = |taken: &[usize]| taken.iter().filter_map(|&i| items.get(i).and_then(chip)).collect::<Vec<_>>().join(", ");
+    // (the pick list too: [`chips`], which writes it, has no sketches to look in)
+    for (row, sel) in state.panel.pick_list().iter_mut().zip(items.iter().filter(|sel| chip(sel).is_some())) {
+        if let Some(name) = curve_name(app, sel) {
+            *row = name;
+        }
+    }
+    let name = |sel: &Sel| curve_name(app, sel).or_else(|| chip(sel));
+    let named = |taken: &[usize]| taken.iter().filter_map(|&i| items.get(i).and_then(name)).collect::<Vec<_>>().join(", ");
     let rows: Vec<(String, bool)> = state
         .mixed
         .rows
@@ -1810,7 +1854,7 @@ fn arm_size_up_to(app: &mut SolveApp, d: &mut Dialog) {
     }
     state.size_from = Some(count);
     state.panel.size_target_active = true;
-    app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false);
+    app.set_status(tr!(app, "ui.weld.size_up_to.pick").to_string(), false);
 }
 
 /// The fillet's size measured once (T355) up to the pick made since Size up to's box was

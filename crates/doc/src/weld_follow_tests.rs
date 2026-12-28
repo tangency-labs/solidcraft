@@ -576,7 +576,7 @@ fn a_spot_on_a_curved_face_keeps_no_edges() {
     let followed = follow_picks(&s, &parts(&st)).unwrap();
     let spot = &followed.picks["point"][0];
     assert!(spot.name.is_some() && near(spot.face.unwrap(), p), "{spot:?}");
-    assert_eq!(spot.from_edges, None);
+    assert!(spot.from_edges.as_ref().is_some_and(|from| from.edges.is_empty() && from.at.is_some()), "{spot:?}");
 }
 
 #[test]

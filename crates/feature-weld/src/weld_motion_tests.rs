@@ -283,6 +283,7 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
             if there { [&web, &base].map(|b| Body::from_record(moved_body(b).try_record().unwrap().clone()).unwrap()) } else { [web, base] };
         let weld = FilletWeld {
             part: &web,
+            way: None,
             others: vec![&base],
             picks: vec![
                 FilletPick::Faces([at([-4.0, 0.0, 20.0], there), at([-15.0, 0.0, 8.0], there)]),
@@ -300,6 +301,7 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
             concavity: None,
+            convexity: None,
             second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]
@@ -318,6 +320,7 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
             if there { [&rod, &plate].map(|b| Body::from_record(moved_body(b).try_record().unwrap().clone()).unwrap()) } else { [rod, plate] };
         let weld = FilletWeld {
             part: &rod,
+            way: None,
             others: vec![&plate],
             picks: vec![FilletPick::Faces([at([10.0, 0.0, 20.0], there), at([20.0, 0.0, 8.0], there)])],
             size: FilletSize::Legs([4.0, 4.0]),
@@ -332,6 +335,7 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
             concavity: None,
+            convexity: None,
             second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]
@@ -351,6 +355,7 @@ fn a_fillet_weld_follows_its_part() {
         let tee = if there { moved_body(&tee) } else { tee };
         let weld = FilletWeld {
             part: &tee,
+            way: None,
             others: Vec::new(),
             picks: vec![FilletPick::Edge(at([-4.0, 0.0, 8.0], there)), FilletPick::Faces([at([4.0, 0.0, 20.0], there), at([15.0, 0.0, 8.0], there)])],
             size: FilletSize::Throat(4.0),
@@ -365,6 +370,7 @@ fn a_fillet_weld_follows_its_part() {
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
             concavity: None,
+            convexity: None,
             second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]

@@ -3656,6 +3656,8 @@ impl Dialog {
                 crate::dialogs_surface::tidy_split_tool(&mut inp.items);
             }
             inp.multi = crate::dialogs_surface::split_tool_takes_several(s, &inp.items);
+        } else if let Some(items) = crate::dialogs_weld::foot_clicked(s, &self.kind, &inp.items, &picked) {
+            inp.items = items;
         } else {
             inp.toggle(picked);
         }

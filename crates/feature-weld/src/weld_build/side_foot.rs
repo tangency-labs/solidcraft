@@ -159,7 +159,7 @@ pub(super) fn left_out_on_a_curved_seat(s: &WeldSettings, parts: &[(&str, &Body)
 /// The part and its face that the face picked as `p` stands on at `q`, a point of one of its edges: a face of it there
 /// makes a corner with that face, both running on past `q` on the open side (not a rod's end flush with the
 /// plate it goes through, nor two rods end to end).
-fn seat(p: &Picked, q: [f64; 3], parts: &[(&str, &Body)]) -> Option<(usize, usize)> {
+pub(super) fn seat(p: &Picked, q: [f64; 3], parts: &[(&str, &Body)]) -> Option<(usize, usize)> {
     let body = parts[p.part].1;
     let (_, n) = on_face(body, p.index, q, TOUCH)?;
     let runs_on = |body: &Body, face: usize, way: [f64; 3]| {

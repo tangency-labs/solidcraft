@@ -139,7 +139,25 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
             foot_off(s.all_around, &line, &now).or_else(|| loose_bar(&line, &now)).or_else(|| end_in_bore(&line, &now))
         };
         let Some(open) = open else { break };
-        let thickness = open.pair.iter().filter_map(|&i| plate_thickness(now[i].1)).reduce(f64::min);
+        let thick = |of: &[usize]| of.iter().filter_map(|&i| plate_thickness(now[i].1)).reduce(f64::min);
+        let reach = max_gap(s, thick(&open.pair))?.mm + GAP_SLACK;
+        // (all around, a part clicked by itself stands on all that is under its foot: the one floor [`picked`] puts beside the
+        // click is not the user's choice, and hid the other level from a box section, W809)
+        let clicked: Vec<Picked> = if s.all_around {
+            let saved = super::picked_as_saved(&asked, "line", &now).ok()?;
+            line.iter().filter(|p| saved.iter().any(|own| own.part == p.part)).copied().collect()
+        } else {
+            line.clone()
+        };
+        let mut open = with_feet(over_steps(open, &clicked, reach, &now), &clicked, reach, &now);
+        // (nor is a part moved whole whose other foot was carried on to its own floor before this one: it would leave that floor)
+        let before = pairs.iter().any(|pair: &[usize; 2]| pair[0] == open.pair[0]);
+        if let By::Foot { whole, .. } = &mut open.by {
+            *whole &= !before;
+        }
+        let mut of = open.pair.to_vec();
+        of.extend(open.higher().iter().map(|(part, _)| *part));
+        let thickness = thick(&of);
         let limit = max_gap(s, thickness)?;
         let [least, most] = open.gap;
         if most > limit.mm + GAP_SLACK {

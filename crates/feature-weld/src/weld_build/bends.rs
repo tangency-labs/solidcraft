@@ -7,8 +7,8 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    Picked, TOUCH, box_beyond, corner_as_faces, cross, distance_within, dot, face_as_faces, face_at, faces_meet, on_face, to_segment, vadd, vscale,
-    vsub, vunit,
+    Picked, TOUCH, box_beyond, corner_as_faces, cross, distance_within, dot, face_as_faces, face_at, faces_meet, on_face, one_face, to_segment, vadd,
+    vscale, vsub, vunit,
 };
 
 /// Two faces with normals closer than this (a cosine) lie flat against each other, with no corner
@@ -169,8 +169,14 @@ fn below_wall(p: &Picked, line: &[Picked], parts: &[(&str, &Body)]) -> Vec<Lying
     if !across.is_empty() {
         return if across.into_iter().any(meets) { Vec::new() } else { bends };
     }
-    let beside =
-        face_as_faces(p, at, parts).and_then(|[_, q]| face_at(parts, q).map(|(part, index, _)| Picked { part, index, at: Some(q), edge: false }));
+    // (read as [`super::picked`] reads the click, so the bead lies where the symbol points: a shelf on the wall, far
+    // from the click, before the bend: W473)
+    let beside = match one_face::near_the_joint(vec![*p], parts)[..] {
+        [_, other] => Some(other),
+        _ => {
+            face_as_faces(p, at, parts).and_then(|[_, q]| face_at(parts, q).map(|(part, index, _)| Picked { part, index, at: Some(q), edge: false }))
+        }
+    };
     if beside.is_some_and(|o| meets(&o)) {
         return Vec::new();
     }
@@ -202,4 +208,54 @@ pub(super) fn feet(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Vec<(usiz
         }
     }
     swapped.then_some(out)
+}
+
+/// A bend (its part, its face) and the ends of its edge that lies on another part.
+pub(super) type Heel = ((usize, usize), [[f64; 3]; 2]);
+
+/// The heels under the walls clicked in `line` whose bend a cutout leaves in several (SM26): the ones meant, nearest
+/// each click or picked themselves, and the others (W536: one click, one foot). None for a wall with one heel.
+pub(super) fn heels_clicked(line: &[Picked], parts: &[(&str, &Body)]) -> [Vec<Heel>; 2] {
+    let edges = |part: usize| parts[part].1.edge_faces_and_points();
+    let (mut own, mut others): (Vec<Heel>, Vec<Heel>) = (Vec::new(), Vec::new());
+    for p in line.iter().filter(|p| !p.edge) {
+        let mut heels: Vec<(f64, Heel)> = below_wall(p, line, parts)
+            .iter()
+            .filter_map(|l| {
+                let edges = edges(p.part);
+                let (_, points) = edges.get(l.foot)?;
+                Some((l.off, ((p.part, l.bend), [point(*points.first()?), point(*points.last()?)])))
+            })
+            .collect();
+        heels.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut left: Vec<Heel> = heels.into_iter().map(|(_, heel)| heel).collect();
+        if left.len() < 2 {
+            continue;
+        }
+        // (one bend in several faces, end to end, is one heel)
+        let mut foot = vec![left.remove(0)];
+        let runs_on = |a: &Heel, b: &Heel| a.1.iter().any(|&u| b.1.iter().any(|&v| to_segment(u, [v, v]) <= TOUCH));
+        while let Some(next) = left.iter().position(|heel| foot.iter().any(|of| runs_on(heel, of))) {
+            foot.push(left.remove(next));
+        }
+        own.extend(foot);
+        others.extend(left);
+    }
+    let picked = |&((part, bend), _): &Heel| {
+        line.iter()
+            .filter(|p| p.part == part)
+            .any(|p| if p.edge { edges(part).get(p.index).is_some_and(|(faces, _)| faces.contains(&(bend as u32))) } else { p.index == bend })
+    };
+    let (meant, mut others): (Vec<Heel>, Vec<Heel>) = others.into_iter().partition(picked);
+    own.extend(meant);
+    others.retain(|heel| !own.contains(heel));
+    [own, others].map(|heels| {
+        let mut once: Vec<Heel> = Vec::new();
+        for heel in heels {
+            if !once.contains(&heel) {
+                once.push(heel);
+            }
+        }
+        once
+    })
 }

@@ -234,7 +234,7 @@ fn laid(s: &WeldSettings, notices: &[WeldNotice]) -> bool {
     // (a From/To alone tells where it runs; a row, its lengths)
     let told = if s.spans.is_some() { rows > 0 } else { runs > 0 };
     // all around asked and only the picked side laid
-    let apart = s.all_around && count(|n| matches!(n, WeldNotice::AroundNotBuilt { .. })) > 0;
+    let apart = s.all_around && count(|n| matches!(n, WeldNotice::AroundNotBuilt { why } if !why.starts_with(super::through::EACH_WALL))) > 0;
     told && !apart
 }
 
@@ -1066,21 +1066,22 @@ impl Cut {
 /// The cut where a length of the course `on` (among `paths`) starts, or ends (`end`), `s` along it,
 /// and where that is: at a corner the bead fills from the inside, a square cut nearer it than the
 /// bead is wide would run along the bead's next side, so the length ends in the corner's mitre
-/// there. No cut where there is no bead.
+/// there; and so it does right at a corner where the square cut, just past it, has no bead (a flat fill
+/// round a tab ends at its slot's rim, W570). No cut where there is no bead.
 fn cut_at(bodies: &[Body], paths: &[Path], on: usize, s: f64, end: bool) -> Result<(f64, Option<Cut>)> {
     let path = paths.get(on).ok_or(NOT_CUT)?;
     let away = |way: [f64; 3]| if end { way } else { vscale(way, -1.0) };
     let mut place = s;
     let mut out = away(path.way(s, !end).ok_or(NOT_CUT)?);
     let mut found = across(bodies, path.at(s), out)?;
-    if let Some(wide) = found.as_ref().and_then(|(_, f)| f.first()).map(Across::wide)
-        && let Some(&corner) = path.corners.iter().min_by(|a, b| path.apart(**a, s).total_cmp(&path.apart(**b, s)))
-        && path.apart(corner, s) <= wide
+    let wide = found.as_ref().and_then(|(_, f)| f.first()).map(Across::wide);
+    if let Some(&corner) = path.corners.iter().min_by(|a, b| path.apart(**a, s).total_cmp(&path.apart(**b, s)))
+        && path.apart(corner, s) <= wide.unwrap_or(KERF)
         && let (Some(came), Some(goes)) = (path.way(corner, false), path.way(corner, true))
         && let Some(mitre) = vunit(vadd(came, goes))
         && let Some((plane, other)) = across(bodies, path.at(corner), away(mitre))?
         && let Some(narrow) = other.first().map(Across::wide)
-        && narrow < 0.8 * wide
+        && wide.is_none_or(|wide| narrow < 0.8 * wide)
         && path.apart(corner, s) <= narrow
     {
         place = corner;

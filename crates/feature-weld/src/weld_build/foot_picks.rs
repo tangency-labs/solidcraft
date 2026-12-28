@@ -5,9 +5,10 @@
 use solidcraft_kernel::{Body, curve_chain_of_edges, edge_middle};
 use solidcraft_weld_curved::Cover;
 
+use super::heels::face_picks;
 use super::{
-    DEFAULT_REACH_MM, OFF_JOINT, Picked, TOUCH, arr, boxes_beyond, distance_within, dot, fillet_joints, holds, joint_faces, on_face, picked, vadd,
-    vscale, vsub,
+    DEFAULT_REACH_MM, OFF_JOINT, Picked, TOUCH, arr, boxes_beyond, distance_within, dot, far_pick, fillet_joints, holds, joint_faces, on_face,
+    picked, vadd, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
 
@@ -25,7 +26,8 @@ pub fn chain_face_picks(s: &mut WeldSettings, parts: &[(&str, &Body)]) {
         return;
     }
     let (mut foot, mut led, mut kept) = (Vec::new(), Vec::new(), Vec::new());
-    for joint in fillet_joints(&faces, parts).0 {
+    let (joints, unread) = fillet_joints(&faces, parts);
+    for joint in joints {
         // (a joint not read here: every pick stays as clicked)
         let Some((_, on)) = joint_faces(&joint, parts) else { return };
         let on = on.map(|(part, face, _)| (part, face));
@@ -42,8 +44,13 @@ pub fn chain_face_picks(s: &mut WeldSettings, parts: &[(&str, &Body)]) {
     let edges: Option<Vec<WeldPick>> = foot.into_iter().map(|(part, edge)| edge_pick(parts[part], edge)).collect();
     let Some(edges) = edges.filter(|edges| !edges.is_empty()) else { return };
     let Some(group) = s.picks.get_mut("line") else { return };
+    // (every face has its edges: one that only led to its joint, a pad's top, names nothing beside them, W473)
+    let all = kept.is_empty() && unread == 0;
     // (a face that names another joint too, one with no chain, stays for that one)
     group.retain(|p| {
+        if all {
+            return p.face.is_none();
+        }
         let at = parts.iter().position(|(name, _)| p.body.as_deref() == Some(*name)).zip(p.index);
         p.face.is_none() || at.is_none_or(|at| !led.contains(&at) || kept.contains(&at))
     });
@@ -52,6 +59,31 @@ pub fn chain_face_picks(s: &mut WeldSettings, parts: &[(&str, &Body)]) {
             group.push(edge);
         }
     }
+}
+
+/// The fillets `welds`, their picks where the parts are now, as one weld with the first one's settings along the joints of
+/// all. Where they do not lie on one side alike it is one on the arrow side, a joint behind a standing part picked by its
+/// two faces: so its bead turns every corner two of them meet at (one weld on both sides lays two beads, each along the
+/// joints of its own side alone). A joint with nothing behind it is left out there.
+pub fn on_one_side(welds: &[WeldSettings], parts: &[(&str, &Body)]) -> Option<WeldSettings> {
+    let first = welds.first()?;
+    let alike = welds.iter().all(|s| !s.both_sides && s.side == first.side);
+    let mut line: Vec<WeldPick> = Vec::new();
+    for s in welds {
+        if alike || s.both_sides || s.side != "other" {
+            line.extend(s.picks.get("line").into_iter().flatten().cloned());
+        }
+        if !alike && (s.both_sides || s.side == "other") {
+            let behind: Vec<_> = fillet_joints(&picked(s, "line", parts).ok()?, parts).0.iter().filter_map(|joint| far_pick(joint, parts)).collect();
+            line.extend(face_picks(&behind, parts)?);
+        }
+    }
+    let mut one = first.clone();
+    if !alike {
+        (one.both_sides, one.side) = (false, WeldSettings::default().side);
+    }
+    one.picks.insert("line".to_owned(), line);
+    Some(one)
 }
 
 /// Of `chain`, the edge clicked on part `own` and the ones it runs on into, those a fillet can be laid along, each with a

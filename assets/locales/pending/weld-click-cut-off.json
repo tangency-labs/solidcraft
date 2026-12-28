@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.weld.notice.click_cut_off": "{count} of the places clicked for this weld are no longer on their part, which was cut or has another shape now: the weld uses the nearest place on it. Check it."
+  },
+  "ar": {
+    "ui.weld.notice.click_cut_off": "{count} من المواضع المحددة لهذا اللحام لم تعد على جزئها الذي قُطع أو تغيّر شكله: يستخدم اللحام أقرب موضع عليه. تحقّق منه."
+  },
+  "he": {
+    "ui.weld.notice.click_cut_off": "{count} מהמקומות שנבחרו לריתוך זה כבר אינם על החלק שלהם, שנחתך או שצורתו השתנתה: הריתוך משתמש במקום הקרוב ביותר עליו. יש לבדוק אותו."
+  },
+  "ja": {
+    "ui.weld.notice.click_cut_off": "この溶接でクリックした位置のうち {count} か所は、部品が切り取られたか形状が変わったため、部品上にありません。部品上の最も近い位置を使います。確認してください。"
+  },
+  "vi": {
+    "ui.weld.notice.click_cut_off": "{count} vị trí đã chọn cho mối hàn này không còn nằm trên chi tiết, vì chi tiết đã bị cắt hoặc đổi hình dạng: mối hàn dùng vị trí gần nhất trên đó. Hãy kiểm tra."
+  },
+  "zh": {
+    "ui.weld.notice.click_cut_off": "此焊缝所点选的 {count} 个位置已不在零件上（零件被切除或形状已改变）：焊缝改用零件上最近的位置。请检查。"
+  }
+}

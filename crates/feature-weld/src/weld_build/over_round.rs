@@ -153,6 +153,23 @@ impl Rounded {
     }
 }
 
+/// Whether a leg `leg` long along the joint `pick` ends where one of its faces starts to round off: a kernel's
+/// refusal naming that leg names no end of the part.
+pub(super) fn starts_at(pick: &FilletPick, parts: &[(&str, &Body)], leg: f64) -> bool {
+    Rounded::of(pick, parts).is_some_and(|joint| joint.lines.iter().any(|line| (line.flat - leg).abs() <= END_FIT))
+}
+
+/// Whether a leg of `size` along the straight corner `pick` ends on a rounding beside one of its faces. `None` where
+/// the bead is not laid as asked: a leg has no room, or the face between them does not clear the rounding.
+pub(super) fn ends_on_one(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<bool> {
+    if leg_room(pick, parts, size, face).is_some_and(|room| room.asked - room.fits > TOUCH) {
+        return None;
+    }
+    let Some(joint) = Rounded::of(pick, parts) else { return Some(false) };
+    joint.ends(size, face)?;
+    Some(joint.lines.iter().zip(joint.legs(size, face)).any(|(line, leg)| leg > line.flat))
+}
+
 /// The rounding that face `face` (its place in `body` and its normal) runs on into square to the joint
 /// through `root` along `along`, all along it from `from` to `to`: how far up `way` it starts, its radius
 /// and its turn.

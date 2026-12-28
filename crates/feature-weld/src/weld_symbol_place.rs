@@ -346,6 +346,10 @@ fn mid_gap(mut joint: FoundJoint, from: [f64; 3], to: [f64; 3]) -> FoundJoint {
 /// # Errors
 /// The kernel's failure reading a face or an edge while finding the joint.
 pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
+    // (a face split since it was picked is the one it was)
+    if let Some(tie) = crate::weld_build::asked_whole(settings, parts, weld_tie) {
+        return tie;
+    }
     let Some(mut tie) = joint_tie(settings, parts)? else {
         return Ok(None);
     };

@@ -55,7 +55,9 @@ pub fn by_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let edges: Vec<&Picked> = line.iter().filter(|p| p.edge).collect();
     let curved_edge =
         edges.iter().any(|&p| kind(p).is_some_and(|k| !matches!(k, EdgeCurveKind::Line | EdgeCurveKind::Polyline | EdgeCurveKind::Circle { .. })));
-    let arcs_only = !edges.is_empty() && edges.iter().all(|&p| kind(p).is_some_and(|k| matches!(k, EdgeCurveKind::Circle { .. })));
+    // (not a bend's foot picked with a wall beside it: straight and round, as their foot edges are, W437)
+    let walled = line.iter().any(|f| !f.edge && edges.iter().any(|e| e.part == f.part));
+    let arcs_only = !walled && !edges.is_empty() && edges.iter().all(|&p| kind(p).is_some_and(|k| matches!(k, EdgeCurveKind::Circle { .. })));
     let round = |p: &&Picked| !p.edge && parts.get(p.part).is_some_and(|(_, body)| body.planar_face(p.index).is_none());
     let curved_faces: Vec<usize> = line.iter().filter(round).map(|p| p.part).collect();
     let round_on_round = curved_faces.windows(2).any(|w| matches!(w, [a, b] if a != b));
@@ -874,6 +876,7 @@ fn standards_told(s: &WeldSettings, parts: &[(&str, &Body)], joint: &SewnJoint) 
         row: None,
         start: None,
         start_at: None,
+        way: None,
         ends: [End::Square; 2],
         corner: OutsideCorners::from(OutsideCorner::Wrap),
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),

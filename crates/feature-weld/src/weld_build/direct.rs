@@ -628,6 +628,7 @@ pub(super) fn told(
         row: None,
         start: None,
         start_at: None,
+        way: None,
         ends: [End::Square; 2],
         corner: OutsideCorners::from(OutsideCorner::Wrap),
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),

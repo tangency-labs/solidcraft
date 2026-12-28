@@ -94,6 +94,21 @@ pub(super) fn at_the_joint(on: On, parts: &[(&str, &Body)]) -> Option<[P3; 2]> {
     })
 }
 
+/// The corner behind a round wall whose rim is clicked where the other part ends flush with it or short of it: of the two
+/// points `pair` naming that joint the one beside the rim lies in the air, on none of the faces `on` (W673).
+/// shortcut: round walls; upgrade when the other side of a flat wall flush with its plate's edge is asked for by that edge.
+pub(super) fn past_the_rim(pair: [P3; 2], on: [Option<(usize, usize, P3)>; 2], parts: &[(&str, &Body)]) -> Option<[P3; 2]> {
+    let ((part, wall, n), beside) = match on {
+        [Some(wall), None] => (wall, pair[1]),
+        [None, Some(wall)] => (wall, pair[0]),
+        _ => return None,
+    };
+    if parts[part].1.planar_face(wall).is_some() {
+        return None;
+    }
+    behind_a_bare_edge(vsub(beside, vscale(n, OFF_JOINT)), parts)
+}
+
 /// The corner behind a wall whose foot edge, picked at `q`, has none of its own: flush with the other
 /// part's rim, or past it (a flange no wider than its pipe).
 pub(super) fn behind_a_bare_edge(q: P3, parts: &[(&str, &Body)]) -> Option<[P3; 2]> {

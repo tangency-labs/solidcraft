@@ -99,6 +99,26 @@ fn an_overlap_is_found_as_deep_as_asked_and_a_gap_keeps_its_reach_w525() {
     assert!(find_sunk_joints([&base, &standing(8.0)], DEFAULT_REACH_MM, 8.5).unwrap().is_empty());
 }
 
+/// W673: a bar 20 wide and 10 thick, leaning 45 degrees and cut square, sunk until its heel is level with the base: the foot
+/// edge of each side is 10 long and climbs 10 sin 45 = 7.071 along it. It is the side's joint, no riser of a notch.
+#[test]
+fn a_leaning_bar_cut_square_keeps_the_joints_of_its_sides_w673() {
+    let deep = 50.0_f64.sqrt();
+    let base = cuboid([-40.0, -40.0, -20.0], [40.0, 40.0, 0.0]);
+    let upright = cuboid([-10.0, 0.0, -deep], [10.0, 10.0, 60.0]);
+    let m = affine::rotation([0.0, 0.0, -deep], [1.0, 0.0, 0.0], 45f64.to_radians()).unwrap();
+    let bar = transform_matrix(&upright, m).unwrap();
+    let joints = find_sunk_joints([&base, &bar], DEFAULT_REACH_MM, 7.5).unwrap();
+    let side = |j: &&FoundJoint| (j.path[0][0] - j.path[1][0]).abs() < 1e-6 && j.path[0][0].abs() > 9.0;
+    let sides: Vec<&FoundJoint> = joints.iter().filter(side).collect();
+    assert_eq!(sides.len(), 2, "{joints:?}");
+    for j in sides {
+        close(length(j), 10.0);
+        close(j.gap[0].min(j.gap[1]), -deep);
+        close(j.gap[0].max(j.gap[1]), 0.0);
+    }
+}
+
 #[test]
 fn a_lap_joint_has_two_inside_corners_and_two_flush_sides() {
     let lower = cuboid([0.0, 0.0, 0.0], [60.0, 40.0, 3.0]);

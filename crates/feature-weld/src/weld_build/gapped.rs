@@ -4,8 +4,8 @@
 //! to the others', cut back where they fill.
 
 use super::{
-    BuiltWeld, GAP_SLACK, Picked, TOUCH, WeldNotice, as_face_picks, beside, boxes_beyond, fillet_joined, fillet_joints, find_joints, joint_faces,
-    joint_picks, names_joint, nearest, other_side_added, picked,
+    BuiltWeld, GAP_SLACK, Picked, TOUCH, WeldNotice, as_face_picks, beside, boxes_beyond, fillet_joined, fillet_joints, find_joints, in_order_of,
+    joint_faces, joint_picks, names_joint, nearest, one_by_one, other_side_added, picked,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, no_edge_between};
@@ -26,21 +26,7 @@ pub(super) fn found(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<Fi
     if picks.len() < 2 && line.len() < 3 && lower.is_empty() {
         return None;
     }
-    let limit = max_gap(s, None);
-    let across = |pair: &[Picked; 2]| -> Option<FoundJoint> {
-        let [a, b] = pair;
-        let bodies = [parts.get(a.part)?.1, parts.get(b.part)?.1];
-        // (faces that touch along an edge of one are no gap: known without the kernel's joints)
-        if a.part == b.part || boxes_beyond(bodies[0], bodies[1], DEFAULT_REACH_MM) || !no_edge_between(bodies, [a.index, b.index]) {
-            return None;
-        }
-        let joints = find_joints(bodies, DEFAULT_REACH_MM).ok()?;
-        let joint = nearest(&joints, Some(JointKind::InsideCorner), pair, a.part).filter(|j| names_joint(j, pair, a.part))?;
-        let gap = joint.gap.into_iter().fold(0.0, f64::max);
-        // (one that grows past the limit along the joint is the gap builder's to refuse, with the place)
-        let least = joint.gap.into_iter().fold(gap, f64::min);
-        (gap > TOUCH && limit.is_none_or(|limit| least <= limit.mm + GAP_SLACK)).then(|| joint.clone())
-    };
+    let across = |pair: &[Picked; 2]| across(s, pair, parts);
     let key = |[a, b]: &[Picked; 2]| {
         let mut key = [(a.part, a.index), (b.part, b.index)];
         key.sort_unstable();
@@ -55,25 +41,56 @@ pub(super) fn found(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<Fi
             None => touching.push(*pick),
         }
     }
+    // (unequal legs: z1 on the same part as along the first joint, not on the face clicked first, B15-1)
+    let in_order = |pair: [Picked; 2]| {
+        let (Some(first), [Some(p), Some(q)]) = (picks.first(), pair.map(|face| face.at)) else { return pair };
+        let mut pick = FilletPick::Faces([p, q]);
+        in_order_of(first, &mut pick, parts);
+        if pick == FilletPick::Faces([p, q]) { pair } else { [pair[1], pair[0]] }
+    };
     // two faces picked that meet across a gap, each at another joint too: any two faces picked that make
     // a corner are a joint, as where they touch
     let faces: Vec<&Picked> = line.iter().filter(|p| !p.edge && p.at.is_some()).collect();
+    // (nor the floor and the wall behind a gusset picked with them, as where those touch, W437)
+    let named = seen.clone();
+    let read: Vec<(&Picked, [f64; 3])> = faces.iter().filter_map(|&p| Some((p, p.at?))).collect();
+    let meets = |i: usize, j: usize| {
+        let pair = [*faces[i], *faces[j]];
+        named.contains(&key(&pair)) || across(&pair).is_some()
+    };
     for (i, &a) in faces.iter().enumerate() {
-        for &b in faces.iter().skip(i + 1) {
-            let pair = [*a, *b];
+        for (j, &b) in faces.iter().enumerate().skip(i + 1) {
+            let pair = in_order([*a, *b]);
             if !seen.contains(&key(&pair)) {
                 seen.push(key(&pair));
-                gapped.extend(across(&pair).map(|joint| (pair, joint)));
+                let joint = across(&pair).filter(|_| !one_by_one::past_a_gusset(&read, [i, j], meets, parts));
+                gapped.extend(joint.map(|joint| (pair, joint)));
             }
         }
     }
-    for pair in lower {
+    for pair in lower.into_iter().map(in_order) {
         if !seen.contains(&key(&pair)) {
             seen.push(key(&pair));
             gapped.extend(across(&pair).map(|joint| (pair, joint)));
         }
     }
     (!touching.is_empty() && !gapped.is_empty()).then_some((touching, gapped))
+}
+
+/// The joint across a gap between the two faces `pair`, where the fillet `s` may bridge it.
+pub(super) fn across(s: &WeldSettings, pair: &[Picked; 2], parts: &[(&str, &Body)]) -> Option<FoundJoint> {
+    let [a, b] = pair;
+    let bodies = [parts.get(a.part)?.1, parts.get(b.part)?.1];
+    // (faces that touch along an edge of one are no gap: known without the kernel's joints)
+    if a.part == b.part || boxes_beyond(bodies[0], bodies[1], DEFAULT_REACH_MM) || !no_edge_between(bodies, [a.index, b.index]) {
+        return None;
+    }
+    let joints = find_joints(bodies, DEFAULT_REACH_MM).ok()?;
+    let joint = nearest(&joints, Some(JointKind::InsideCorner), pair, a.part).filter(|j| names_joint(j, pair, a.part))?;
+    let gap = joint.gap.into_iter().fold(0.0, f64::max);
+    // (one that grows past the limit along the joint is the gap builder's, whose bead stops there)
+    let least = joint.gap.into_iter().fold(gap, f64::min);
+    (gap > TOUCH && max_gap(s, None).is_none_or(|limit| least <= limit.mm + GAP_SLACK)).then(|| joint.clone())
 }
 
 /// The fillet `s` as the weld of its joints that touch, and one of each joint across a gap; `None`

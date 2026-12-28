@@ -2,10 +2,10 @@
 //! mouse hole, #24180 W19): one path, openings and all. Lengths are laid along it and then cut to the
 //! stretches (B14-6), so the bead stops at an opening and restarts past it, as a whole weld's does.
 
-use solidcraft_kernel::affine;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::{self, Chain, End, JointRead};
 use solidcraft_kernel::points::point_distance;
+use solidcraft_kernel::{Body, affine};
 
 use super::{FilletNotice, FilletRefusal, Result, Stretches, ends_of};
 use crate::weld_build::TOUCH;
@@ -15,6 +15,11 @@ use crate::weld_joints::FoundJoint;
 const OVER_OPENING: FilletRefusal = FilletRefusal::Invalid(
     "no length of the weld lies on its joint, each lies over an opening in it (a hole, cope or notch): move the weld's start, or make it longer",
 );
+
+/// Whether lengths are refused because each lies over an opening ([`told`]).
+pub(crate) fn over_opening(why: &FilletRefusal) -> bool {
+    *why == OVER_OPENING
+}
 
 /// A joint a row is laid on: its ends, its length, and points along it from its start.
 type Joint = ([Vec3; 2], f64, Vec<[f64; 3]>);
@@ -28,7 +33,7 @@ pub(super) fn far(p: [f64; 3], q: [f64; 3]) -> f64 {
 }
 
 /// The place `t` (0 to 1) of the way from `a` to `b`.
-pub(super) fn between([a, b]: [[f64; 3]; 2], t: f64) -> [f64; 3] {
+pub(crate) fn between([a, b]: [[f64; 3]; 2], t: f64) -> [f64; 3] {
     affine::parallelogram_point(a, affine::translated_point(b, a.map(|v| -v)), [0.0; 3], t, 0.0)
 }
 
@@ -54,6 +59,31 @@ fn along(pieces: &[JointRead], line: [[f64; 3]; 2], reach: f64) -> Vec<(usize, b
     }
     found.sort_by(|x, y| x.0.total_cmp(&y.0));
     found.into_iter().map(|(_, i, back)| (i, back)).collect()
+}
+
+/// `pieces` by the straight line they lie on, in order along it, those that meet end to end made one: an
+/// opening is left between each two of a line.
+pub(crate) fn lines(pieces: &[JointRead]) -> Vec<Vec<[[f64; 3]; 2]>> {
+    let mut taken = vec![false; pieces.len()];
+    let mut out = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        if taken[i] {
+            continue;
+        }
+        let mut line: Vec<[[f64; 3]; 2]> = Vec::new();
+        for (k, back) in along(pieces, piece.ends, TOUCH) {
+            taken[k] = true;
+            let [from, to] = turned(&pieces[k], back).ends;
+            match line.last_mut() {
+                Some(last) if far(last[1], from) <= TOUCH => last[1] = to,
+                _ => line.push([from, to]),
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// `piece` the way the line runs that it runs against (`back`).

@@ -33,6 +33,21 @@ pub fn same_place(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9)
 }
 
+/// How far along a place lies now that was `ends` from the two ends of what it is on, which is `long` now; `now`
+/// is where it would lie had it only moved with its part. A part made longer or shorter leaves the parts
+/// beside it where they are, so a place between the two its ends give stays; else all of it is drawn
+/// elsewhere, and the place goes with its nearer end.
+pub fn kept_along(ends: [f64; 2], now: f64, long: f64) -> f64 {
+    let (first, last) = (ends[0], long - ends[1]);
+    if now >= first.min(last) - 1e-9 && now <= first.max(last) + 1e-9 {
+        now
+    } else if ends[0] <= ends[1] {
+        first
+    } else {
+        last
+    }
+}
+
 /// Whether `a` and `b` can place a point between them: not parallel.
 pub fn crossing(a: FaceEdge, b: FaceEdge) -> bool {
     dot(a.inward, b.inward).abs() < PARALLEL
@@ -88,6 +103,22 @@ mod tests {
         let p = [4.0, 3.0, 0.0];
         let d = [distance_in(a, p), distance_in(b, p)];
         assert!(place(a, b, d).is_some_and(|q| near(q, p)));
+    }
+
+    #[test]
+    fn a_place_along_a_bar_stays_as_the_bar_grows_and_goes_as_it_is_drawn_elsewhere_w660() {
+        // 700 along a bar of 1000: 300 from its far end
+        let ends = [700.0, 300.0];
+        // as it was; 400 longer or 200 shorter at its far end; 100 longer at both ends (800 from its start)
+        assert_eq!(kept_along(ends, 700.0, 1000.0), 700.0);
+        assert_eq!(kept_along(ends, 700.0, 1400.0), 700.0);
+        assert_eq!(kept_along(ends, 700.0, 800.0), 700.0);
+        assert_eq!(kept_along(ends, 800.0, 1200.0), 800.0);
+        // the same bar drawn 500 on (its old place is 200 along it) or 1000 on: 700 along it again
+        assert_eq!(kept_along(ends, 200.0, 1000.0), 700.0);
+        assert_eq!(kept_along(ends, -300.0, 1000.0), 700.0);
+        // drawn 2000 on and 400 longer: 300 from the end it was nearer to
+        assert_eq!(kept_along(ends, -1300.0, 1400.0), 1100.0);
     }
 
     #[test]
