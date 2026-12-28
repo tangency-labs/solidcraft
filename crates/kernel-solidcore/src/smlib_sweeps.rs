@@ -3227,7 +3227,15 @@ mod imp {
     /// and lined up), `first` the index of the section given first (its cap is the start cap),
     /// every piece a curve of its own: the loft of pieces given without their drawn curves.
     pub(crate) fn loft(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false, Default::default())
+        loft_through(
+            sections,
+            first,
+            &loft_section_curves(sections, false)?,
+            loft_degree(sections.len()),
+            PLAIN_ENDS,
+            false,
+            matched_turns(Default::default()),
+        )
     }
 
     /// [`loft`] where the pieces' [`Piece::joins_previous`] are the sections' matched runs of one
@@ -3246,7 +3254,13 @@ mod imp {
         options: solidcore_ops::sweep::LoftOptions,
     ) -> Result<Body> {
         let (curves, degree) = joined_skin(sections)?;
-        loft_through(sections, first, &curves, degree, (leaves, ends), connected, options)
+        loft_through(sections, first, &curves, degree, (leaves, ends), connected, matched_turns(options))
+    }
+
+    /// `options` for sections matched here: one whose plane turns from the one before keeps the
+    /// start it was matched with.
+    fn matched_turns(options: solidcore_ops::sweep::LoftOptions) -> solidcore_ops::sweep::LoftOptions {
+        solidcore_ops::sweep::LoftOptions { turns_matched: true, ..options }
     }
 
     /// The curves [`loft_joined`] skins `sections` through, and the degree across them.
@@ -3277,7 +3291,15 @@ mod imp {
     /// what a loft through joined pieces is measured against.
     #[cfg(test)]
     pub(crate) fn loft_piece_by_piece(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false, Default::default())
+        loft_through(
+            sections,
+            first,
+            &loft_section_curves(sections, false)?,
+            loft_degree(sections.len()),
+            PLAIN_ENDS,
+            false,
+            matched_turns(Default::default()),
+        )
     }
 
     /// Whether a curve [`loft_joined`] gives the skin for `sections` has a control polygon that
@@ -3293,11 +3315,11 @@ mod imp {
     /// against the skin without them (`solidcore_ops::sweep::loft_leaving`, #16528); its refusal
     /// of an end names the end as the app gave it (`first` says whether the loft runs last
     /// section first). With `connected` (the sections' pairing pinned by connectors) the skin
-    /// keeps each section's start where a section's plane turns from the one before, as with
-    /// `leaves`; without, it moves that start to the one nearest the section before, as it
-    /// always did. With `ends` not both free (#20545; `leaves` then at their default and no
-    /// connectors), solidcore's skin square to the end sections' planes, cubic across them, or
-    /// quartic for an end fixing three derivatives (`solidcore_ops::sweep::loft_with_ends`).
+    /// keeps every section's start, as with `leaves`; without, `options` say what becomes of the
+    /// start of a section whose plane turns from the one before. With `ends` not both free
+    /// (#20545; `leaves` then at their default and no connectors), solidcore's skin square to the
+    /// end sections' planes, cubic across them, or quartic for an end fixing three derivatives
+    /// (`solidcore_ops::sweep::loft_with_ends`).
     /// `options` say how the sections are spaced and, in the plain skin, whether each full circle
     /// is lined up with the circle before; the other skins keep every start as it is.
     ///
@@ -3808,20 +3830,22 @@ mod imp {
     /// [`loft_sections_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (#15860):
     /// polylines through every section on to the apex, `fit` as [`loft_to_point_with_rails`]
     /// takes it. The sections are matched already (one piece each per wall); the first is the
-    /// base, the start cap, and each wall comes from the base segment it stands on.
+    /// base, the start cap, and each wall comes from the base segment it stands on. `point_first`
+    /// as [`crate::loft_sections_to_point`] takes it.
     pub(crate) fn loft_sections_to_point_with_rails(
         sections: &[(Plane, Vec<Piece>)],
         apex: Vec3,
         rails: &[Vec<Vec3>],
         fit: crate::RailFit,
         runs: bool,
+        point_first: bool,
     ) -> Result<Body> {
         check_rail_count(rails.len())?;
         let Some((plane, pieces)) = sections.first() else { return Err(KernelError::Invalid("loft to a point: no section".into())) };
         // with `runs`, each run of one drawn curve is one curve, so one wall, as in the railed
         // loft between two sections (#34991 review)
         let secs = rail_sections(sections, runs)?;
-        let (rows, along) = crate::loft_rails::railed_sections_to_point(&secs, apex, rails, fit)?;
+        let (rows, along) = crate::loft_rails::railed_sections_to_point(&secs, apex, rails, fit, point_first)?;
         let rows: Vec<Vec<Curve>> = rows.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
         let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
         let body = body_of(brep, "loft to a point")?;
