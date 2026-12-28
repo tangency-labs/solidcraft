@@ -13,7 +13,7 @@ use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
 use solidcraft_kernel::api::topology::TopoLoop;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, name_or_id_values, num, str_};
+use crate::params::{bad, bool_, name_or_id_values, num, str_, string_list_or_default};
 use crate::schema::edit::{
     BlendTarget, BrokenFeature, ConvertBlendParams, ConvertBlendResult, FeatureInfo, FeatureInput, INSPECT_FEATURES_ALONE, InspectFeatures,
     Inspected, ListedFeature, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
@@ -6040,15 +6040,23 @@ fn given_group_name(p: &serde_json::Map<String, Value>, line: &str) -> Option<St
     named.and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
 }
 
-/// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
-/// A feature that makes one body and is redefined with a new `body_name` renames that body as
-/// `body.rename` does first, so what names it (a sketch on its face, a later cut's target)
-/// follows it (#31602). A rename `body.rename` refuses is left to the redefinition as before.
+/// The names `params` ask a feature's bodies to have, in the order it makes them: `body_name`, then
+/// `body_names`. A blank one asks for none.
+fn asked_body_names(params: &Value) -> Vec<String> {
+    let first = params.get("body_name").and_then(Value::as_str).map(str::to_string);
+    first.into_iter().chain(string_list_or_default(params, "body_names")).map(|n| n.trim().to_string()).collect()
+}
+
+/// A feature that makes one body and is redefined with a new name for it renames that body as
+/// `body.rename` does first, so what names it (a sketch on its face, a later cut's target, its
+/// material) follows it (#31602), and so do the selection and whether it is hidden (#42755). A
+/// rename `body.rename` refuses is left to the redefinition as before.
 fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) -> Result<()> {
-    let Some(name) = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
+    let Some(name) = asked_body_names(params).into_iter().next().filter(|n| !n.is_empty()) else {
         return Ok(());
     };
-    let Some(f) = s.doc.feature(id) else {
+    let name = name.as_str();
+    let Some(f) = s.doc.feature(id).cloned() else {
         return Ok(());
     };
     if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
@@ -6071,6 +6079,12 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
         let before = s.doc.clone();
         if super::browser::rename_one(s, cmd, body, name, false).is_err() {
             s.doc = before;
+        } else if super::features::copy_sources_of(s, Some(id), &f.kind).is_some() {
+            // What was set on a copy stays where the model shows the copy the design names.
+            s.refresh_from(&before, false);
+        } else {
+            let renamed = BTreeMap::from([(body.clone(), name.to_string())]);
+            s.follow_body_renames_batch(&before, &s.model.state(), &renamed);
         }
     }
     Ok(())
@@ -6130,7 +6144,20 @@ fn keep_saved_values(old: &FeatureKind, new: &mut FeatureKind, kept: &Value) -> 
     Ok(())
 }
 
+/// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
+    // The selection follows a renamed body, and goes back when the edit is refused: the session
+    // puts back the rest.
+    let selection = s.selection.clone();
+    let done = redefine_feature(s, p);
+    if done.is_err() {
+        s.selection = selection;
+    }
+    done
+}
+
+/// [`redefine`]'s work.
+fn redefine_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let cid = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;

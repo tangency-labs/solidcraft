@@ -8233,3 +8233,86 @@ fn timeline_edit_names_the_refused_field_and_points_to_redefine() {
     let def = run(&mut s, "timeline.inspect", json!({"feature": "TROUS_D4_x6"}))["definition"].clone();
     assert!(def["to_ref"].is_object(), "{def}");
 }
+
+/// A sketch `Feet` of three rectangles 20 mm wide at x = 0, 40 and 80, and `F`, the extrude of the
+/// ones `picks` names by their x.
+fn feet(picks: &[i64], names: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Feet"}));
+    for x in [0, 40, 80] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 20]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let mut params = foot_params(picks, names);
+    params["name"] = json!("F");
+    run(&mut s, "solid.extrude", params);
+    s
+}
+
+/// The parameters of [`feet`]'s extrude: `picks`, and what `more` adds.
+fn foot_params(picks: &[i64], more: Value) -> Value {
+    let at: Vec<Value> = picks.iter().map(|x| json!({"point": [x + 10, 10]})).collect();
+    let mut params = json!({"sketch": "Feet", "distance": 10, "profiles": at, "operation": "new"});
+    for (key, value) in more.as_object().unwrap() {
+        params[key.as_str()] = value.clone();
+    }
+    params
+}
+
+fn edit_feet(s: &mut Session, picks: &[i64], more: Value) -> Value {
+    run(s, "timeline.redefine", json!({"feature": "F", "command": "solid.extrude", "params": foot_params(picks, more)}))
+}
+
+/// Every body by name, with where it starts in x and its material.
+fn made_of(s: &Session) -> Vec<(String, i64, String)> {
+    let state = s.model.state();
+    let row = |b: &solidcraft_doc::ModelBody| {
+        (b.name.clone(), b.body.exact_bounds().unwrap().min.x.round() as i64, s.doc.body_material(&b.name).to_string())
+    };
+    state.bodies.iter().map(row).collect()
+}
+
+fn rows(want: &[(&str, i64, &str)]) -> Vec<(String, i64, String)> {
+    want.iter().map(|(name, x, material)| (name.to_string(), *x, material.to_string())).collect()
+}
+
+/// #42755: a body its feature's edit renames keeps its material, stays hidden and stays selected,
+/// however the edit gives the name. A refused edit leaves the selection as it was.
+#[test]
+fn a_body_renamed_in_its_feature_stays_as_it_was_shown() {
+    for names in [json!({"body_name": "Pad"}), json!({"body_names": ["Pad"]})] {
+        let mut s = feet(&[0], json!({"body_name": "Foot"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+        run(&mut s, "browser.visibility", json!({"items": ["Foot"], "visible": false}));
+        run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "Foot"}]}));
+        let selected = s.selection.clone();
+        let mut refused = foot_params(&[0], names.clone());
+        refused["distance"] = json!("no_such_parameter");
+        let edit = json!({"feature": "F", "command": "solid.extrude", "params": refused});
+        assert!(s.execute("timeline.redefine", &edit).is_err());
+        assert_eq!((&s.selection, &s.visibility.hidden_bodies), (&selected, &vec!["Foot".to_string()]), "{names}");
+
+        let undo = s.undo.len();
+        edit_feet(&mut s, &[0], names.clone());
+        assert_eq!(made_of(&s), rows(&[("Pad", 0, "Steel")]), "{names}");
+        assert_eq!(s.visibility.hidden_bodies, ["Pad"], "{names}");
+        assert_eq!(s.selection.iter().filter_map(Sel::body_name).collect::<Vec<_>>(), ["Pad"], "{names}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(made_of(&s), rows(&[("Foot", 0, "Steel")]), "{names}");
+        assert_eq!(s.visibility.hidden_bodies, ["Foot"], "{names}");
+    }
+}
+
+/// #42755: the one copy a Mirror makes keeps the material set on it through an edit that renames it.
+#[test]
+fn a_mirrored_body_renamed_in_its_feature_keeps_its_material() {
+    let mut s = feet(&[40], json!({"body_name": "Foot"}));
+    let mirror = |name: &str| json!({"bodies": ["Foot"], "plane": "YZ", "body_name": name});
+    let mut made = mirror("Twin");
+    made["name"] = json!("M");
+    run(&mut s, "solid.mirror", made);
+    run(&mut s, "material.assign", json!({"bodies": ["Twin"], "material": "Brass"}));
+    run(&mut s, "timeline.redefine", json!({"feature": "M", "command": "solid.mirror", "params": mirror("Other foot")}));
+    assert_eq!(made_of(&s), rows(&[("Foot", 40, "Default"), ("Other foot", -60, "Brass")]));
+}
