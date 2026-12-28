@@ -878,28 +878,56 @@ impl WeldMetals {
     }
 }
 /// The names a converted bead does not take: every text saved in the design `s` is of, read without
-/// the spaces around it, and the hidden bodies. A design keeps body names in many places (a feature
-/// not built now, a material, a look, a weld's picks, an intended contact, a Browser group), and a
-/// body that takes a name kept in one of them gets what was meant for another body. Reading them
-/// all needs no list of those places; a text that is no body's name only costs a number.
+/// the spaces around it, what the view hides, locks or fades included. A design keeps body names
+/// in many places (a feature not built now, a material, a look, a weld's picks, an intended
+/// contact, a Browser group), and a body that takes a name kept in one of them gets what was meant
+/// for another body. Reading them all needs no list of those places; a text that is no body's name
+/// only costs a number.
 fn names_in_design(s: &Session) -> serde_json::Result<std::collections::HashSet<String>> {
-    fn read(value: Value, held: &mut std::collections::HashSet<String>) {
-        match value {
-            Value::String(text) => {
-                held.insert(text.trim().to_string());
-            }
-            Value::Array(items) => items.into_iter().for_each(|item| read(item, held)),
-            Value::Object(fields) => fields.into_iter().for_each(|(key, value)| {
-                held.insert(key.trim().to_string());
-                read(value, held);
-            }),
-            _ => {}
-        }
-    }
+    let mut texts = SavedTexts::default();
+    serde_json::to_writer(&mut texts, &*s.doc)?;
+    // (a session holds its design's visibility itself)
+    serde_json::to_writer(&mut texts, &s.visibility)?;
     // (the identification colours are saved by feature, not under the names they are kept by here)
-    let mut held = s.visibility.hidden_bodies.iter().chain(s.doc.identification.bodies.keys()).cloned().collect();
-    read(serde_json::to_value(&*s.doc)?, &mut held);
-    Ok(held)
+    texts.held.extend(s.doc.identification.bodies.keys().cloned());
+    Ok(texts.held)
+}
+/// Takes JSON as it is written and keeps its texts alone, so a design's meshes and imported files
+/// pass through without a copy of them. A text over [`Self::LONGEST`] bytes is no body's name.
+#[derive(Default)]
+struct SavedTexts {
+    held: std::collections::HashSet<String>,
+    /// The text being written, with its quotes; empty between texts.
+    text: Vec<u8>,
+    escaped: bool,
+}
+impl SavedTexts {
+    const LONGEST: usize = 4096;
+}
+impl std::io::Write for SavedTexts {
+    fn write(&mut self, json: &[u8]) -> std::io::Result<usize> {
+        for &byte in json {
+            if self.text.is_empty() && byte != b'"' {
+                continue;
+            }
+            let ends = byte == b'"' && !self.escaped && !self.text.is_empty();
+            self.escaped = byte == b'\\' && !self.escaped;
+            if self.text.len() <= Self::LONGEST || ends {
+                self.text.push(byte);
+            }
+            if ends {
+                if self.text.len() <= Self::LONGEST {
+                    let text: String = serde_json::from_slice(&self.text)?;
+                    self.held.insert(text.trim().to_string());
+                }
+                self.text.clear();
+            }
+        }
+        Ok(json.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 /// W78: the beads of welds as ordinary bodies, a base feature each holding a copy; one undo step.
 /// The welds stay, their own beads not drawn while the bodies are there
@@ -914,7 +942,8 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     // (a design just opened can hold the numbers its expressions gave before its last change)
     scratch.follow_weld_expressions();
-    let world = scratch.world_state()?;
+    // (the parts where they are shown now, also while a motion is previewed, which a copy leaves out)
+    let world = s.world_state()?;
     // builds what is still shown by a stand-in, so the bodies are the beads themselves
     let _ = scratch.with_weld_beads(world.clone());
     let already = scratch.converted_welds();

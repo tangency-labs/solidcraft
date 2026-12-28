@@ -885,7 +885,10 @@ mod weld_tests {
         s.doc_mut().assembly.intended_contacts.push(serde_json::from_value(contact).unwrap());
         s.visibility.hidden_bodies.push(format!("{name} (16)"));
         s.doc_mut().features[at].requested_kept_names = vec![format!("{name} (17)")];
-        assert_eq!(first(&mut s), format!("{name} (18)"));
+        s.visibility.locked_bodies.push(format!("{name} (18)"));
+        // and one written with an escape in the file, beside a text with quotes in it
+        s.doc_mut().materials.insert(format!("\t{name} (19)"), "a \"b\\".into());
+        assert_eq!(first(&mut s), format!("{name} (20)"));
         // refused, the design stays as it was, also a density its expression would change now
         let mut s = welded();
         s.execute("parameters.add", &json!({"name":"rho","expression":"7850"})).unwrap();
