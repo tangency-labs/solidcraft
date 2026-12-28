@@ -138,7 +138,7 @@ fn a_loose_strip_in_a_surface_offset_saved_by_0_76_0_says_it_came_out_differentl
         assert_eq!(b["kernel"]["faces"].as_u64(), Some(faces), "{when}: {b}");
         assert!((b["area_mm2"].as_f64().unwrap() - area).abs() < 1e-3, "{when}: {b}");
     };
-    let (sin, cos) = (10f64.to_radians().sin(), 10f64.to_radians().cos());
+    let (sin, cos) = (0.173_648_177_666_930_35_f64, 0.984_807_753_012_208_f64); // of 10 degrees
     let top = (10.0 * cos - 3.0) / sin;
     let right = 80.0 * (10.0 - 3.0 * (1.0 + sin) / cos + (top - 3.0) / cos);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-offset-loose-strip-0.76.0.sc");
