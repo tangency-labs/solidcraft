@@ -283,6 +283,9 @@ pub struct WeldPanelState {
     /// The length of the weld's path (mm), as its preview's builder tells it; none before a
     /// preview, or where the builder does not tell it.
     pub path_length: Option<f64>,
+    /// A count was typed before the path's length was known: the gap is fitted to it once it is
+    /// ([`WeldPanelState::fit_typed_count`]).
+    pub fit_when_told: bool,
     /// The weld previewed runs along no path (a relief filled): From/To and Intermittent mean
     /// nothing on it and are not shown (W126).
     pub no_path: bool,
@@ -343,6 +346,9 @@ pub struct WeldPanelState {
     /// A stake weld's width at the faying surface, as read from the parts: the size its symbol
     /// carries (ISO 2553:2019 5.13). None for any other weld, or no width yet.
     pub stake_size: Option<f64>,
+    /// A plug weld only fills its hole shut, as read from the parts (none lies under it): its symbol
+    /// is drawn without the plug's sign (W135).
+    pub hole_shut: bool,
     /// Why the parts give this weld no other side, as read from them (a fillet with no corner
     /// behind its standing part, an edge weld all around): the side is not offered then (W116).
     pub no_other_side: Option<&'static str>,
@@ -351,7 +357,7 @@ pub struct WeldPanelState {
     pub no_way_around: bool,
     /// A butt weld joins a T whose stem is cut from one face only, as read from the parts: its
     /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
-    /// Both is greyed (that is a K).
+    /// Both is that bead and a fillet of its own behind the stem ([`Self::other`]).
     pub t_one_face: bool,
     /// A point of a sketch is among the picks: "All points of this sketch" is offered.
     pub sketch_points: bool,
@@ -489,6 +495,7 @@ impl Default for WeldPanelState {
             extent_start: "0".into(),
             extent_length: "100".into(),
             path_length: None,
+            fit_when_told: false,
             no_path: false,
             path_run: None,
             path_course: Vec::new(),
@@ -515,6 +522,7 @@ impl Default for WeldPanelState {
             round_gap: false,
             stake: false,
             stake_size: None,
+            hole_shut: false,
             no_other_side: None,
             no_way_around: false,
             t_one_face: false,
@@ -893,9 +901,18 @@ impl WeldPanelState {
         Some((count, length, f64::from(count - 1) + half))
     }
 
+    /// Fit the gap to a count typed before a preview had told the path's length, once one has
+    /// (B11-U7). A count no one typed here, a saved weld's, keeps its gap.
+    pub fn fit_typed_count(&mut self) {
+        if self.fit_when_told && self.path_length.is_some() {
+            self.fit_spans();
+        }
+    }
+
     /// Make the gap between the intermittent lengths small enough for the count typed, where it is
     /// too wide for the path: as many are built as are asked for.
     pub fn fit_spans(&mut self) {
+        self.fit_when_told = self.path_length.is_none();
         let (Some((_, length, pitches)), Some(room), Some(pitch)) = (self.spans_counted(), self.spans_room(), self.span_pitch_value()) else {
             return;
         };

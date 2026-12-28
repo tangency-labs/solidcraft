@@ -14,7 +14,7 @@
 //! shortcut: round a leaning foot a run-out is still laid in flat strips, and told ([`IN_STRIPS`]); upgrade when a face sewn from its outline can be round both ways (`SurfSpec` has none).
 //!
 //! Some of a foot's edges picked, meeting at such a corner (a channel cut at a slant, #24180 W133):
-//! the same bead along them, its two free ends square ([`along`]).
+//! the same bead along them, its two free ends square, tapered or rounded ([`along`], [`ended`]).
 //!
 //! Its From/To and intermittent lengths are laid by whoever lays them on a bead's path: each foot's
 //! closed course is told ([`WeldNotice::PathCourse`], in the bodies' order), and a weld that has
@@ -267,7 +267,6 @@ pub(super) const STOPS_SHORT: &str = "The bead stops short of the joint's end, w
 /// cut at a slant ends at a free end (a channel, W133), where the bead stops with the wall and the
 /// user is told. Known from the parts before anything is built. `None` for any other picks, no two of
 /// them round a corner, and where it does not fit.
-/// shortcut: plain toes; upgrade when blended ones are asked for along part of a leaning foot.
 pub(super) fn along(
     s: &WeldSettings,
     parts: &[(&str, &Body)],
@@ -310,7 +309,7 @@ pub(super) fn along(
             }
         }
         let mut foot = read(part, m, walk, parts)?;
-        stopped |= foot.open && stop_ends(&mut foot, ask(1.0).size)?;
+        stopped |= foot.open && stop_ends(&mut foot, &ask(1.0))?;
         feet.push(foot);
     }
     if feet.iter().all(|f| f.runs.len() < 2) {
@@ -411,7 +410,7 @@ fn rising(body: &Body, wall: usize, ends: [P3; 2]) -> [Option<P3>; 2] {
 /// Stops each free end of the open `foot` where a leg would run off a wall cut at a slant
 /// ([`slanted`]), as [`super::cut_back_fillet`] a prism's; whether one was moved. `None` where a leg
 /// runs off at the end of any other wall, or no place near the end holds both legs.
-fn stop_ends(foot: &mut Foot, size: FilletSize) -> Option<bool> {
+fn stop_ends(foot: &mut Foot, ask: &Ask) -> Option<bool> {
     let on = |body: &Body, p: P3| body.face_within(p.into(), TOUCH).ok().flatten().is_some();
     let last = foot.runs.len().checked_sub(1)?;
     let mut moved = false;
@@ -421,7 +420,8 @@ fn stop_ends(foot: &mut Foot, size: FilletSize) -> Option<bool> {
             continue;
         }
         let (n, [a, b], way) = (run.normals[e], run.ends, run.along[0]);
-        let (up, [wall, wide]) = legs(n, foot.m, size)?;
+        let (up, own) = legs(n, foot.m, ask.size)?;
+        let [wall, wide] = own.map(|leg| leg + ask.run_out.unwrap_or(0.0));
         let out = vunit(vsub(n, vscale(foot.m, dot(n, foot.m))))?;
         let length = dot(vsub(b, a), way);
         let holds = |t: f64| {

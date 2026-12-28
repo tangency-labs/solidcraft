@@ -789,8 +789,8 @@ pub(crate) fn prism_ended(frame: &Plane, region: &Region2, out: Vec2, [from, to]
 
 /// How far a section reaches, for its ends' shapes.
 struct EndShape {
-    /// The way out of the joint in the section's plane (unit): between a fillet's legs, square to
-    /// a cap's plates.
+    /// The way out of the joint in the section's plane (unit): square to the line between a
+    /// fillet's toes, square to a cap's plates.
     out: Vec2,
     /// The section's lowest and highest along `out`.
     low: f64,
@@ -802,9 +802,13 @@ struct EndShape {
 impl EndShape {
     fn of(section: &FloatSection, region: &Region2) -> Result<Self> {
         let out = match *section {
-            FloatSection::Fillet { angle, flip_side, flip_up, .. } => {
+            FloatSection::Fillet { legs: [z1, z2], angle, flip_side, flip_up } => {
                 let (side, lift) = (if flip_side { -1.0 } else { 1.0 }, if flip_up { -1.0 } else { 1.0 });
-                Vec2::new(side * (angle / 2.0).det_cos(), lift * (angle / 2.0).det_sin())
+                // (halfway between the legs only where they are alike: along that line the longer
+                // leg's toe stands higher than the bead does, and its taper came out too long)
+                let (sin, cos) = angle.det_sin_cos();
+                let square = Vec2::new(side * z2 * sin, lift * (z1 - z2 * cos));
+                square * (1.0 / square.x.det_hypot(square.y))
             }
             FloatSection::Groove { depth_normal, .. } => depth_normal.unwrap_or(Vec2::new(0.0, 1.0)),
         };
@@ -982,16 +986,21 @@ pub fn float_tacks(path: &[PathSeg], up: [f64; 3], spans: &[[f64; 2]], radius: f
     }
     let (path, _) = lines_and_arcs(path)?;
     let axis = |v: Vec3, k: f64| [v.x * k, v.y * k, v.z * k, 0.0];
+    let _repeats = crate::weld_repeat::Repeats::start();
     let mut out = Vec::with_capacity(spans.len());
     for &[a, b] in spans {
         let middle = (a + b) / 2.0;
         let (p, along) = station(&path, middle)?;
         let [t, n] = affine::orthonormal_axes(along.into(), up_at(&path, up, middle, false)?)?;
         let (t, n): (Vec3, Vec3) = (t.into(), n.into());
-        let place = [axis(t, (b - a) / 2.0), axis(left_of(t, n)?, radius), axis(n, radius), [p.x, p.y, p.z, 1.0]];
-        let ball = profiles::ball([0.0; 3], 1.0, Some(&place))?;
-        let plane = Plane::from_normal(p, n).ok_or(FloatRefusal::Invalid("a sketch plane the kernel cannot make"))?;
-        out.push(half_space(&ball, &plane, true)?.0.ok_or(FloatRefusal::Invalid("a tack with nothing on the sketch's side"))?);
+        let left = left_of(t, n)?;
+        let at = crate::weld_repeat::frame([t.into(), left.into(), n.into()], p.into());
+        out.push(crate::weld_repeat::body("floating tack", &[b - a, radius], &at, || {
+            let place = [axis(t, (b - a) / 2.0), axis(left, radius), axis(n, radius), [p.x, p.y, p.z, 1.0]];
+            let ball = profiles::ball([0.0; 3], 1.0, Some(&place))?;
+            let plane = Plane::from_normal(p, n).ok_or(FloatRefusal::Invalid("a sketch plane the kernel cannot make"))?;
+            half_space(&ball, &plane, true)?.0.ok_or(FloatRefusal::Invalid("a tack with nothing on the sketch's side"))
+        })?);
     }
     Ok(out)
 }

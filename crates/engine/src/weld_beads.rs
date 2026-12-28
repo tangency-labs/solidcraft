@@ -946,7 +946,7 @@ fn keep_rebuilt(
     }
     let region = region(&weld.settings, model, &beads);
     let course = course(&weld.settings, model);
-    held.keep(
+    held.built.insert(
         weld.id,
         Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, notices, course, region, failed, seen: Vec::new(), touches },
     );
@@ -970,20 +970,16 @@ impl Drop for Building {
 fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model: &Arc<ModelState>, stale: &[Stale]) -> bool {
     let (shared, world, model) = (shared.clone(), world.clone(), model.clone());
     let stale = stale.to_vec();
-    let all = move || {
-        let done = Building(shared);
-        // (as many turns as welds: one whose build breaks off takes no thread from the others)
-        let turns: Vec<usize> = (0..stale.len()).collect();
-        let next = Mutex::new(stale.into_iter());
-        let work = |_: &usize| {
-            for weld in std::iter::from_fn(|| next.lock().ok()?.next()) {
+    std::thread::Builder::new()
+        .name("weld-beads".into())
+        .spawn(move || {
+            let done = Building(shared);
+            for weld in stale {
                 let beads = build_named(&weld.settings, &world, &weld.name);
                 // the beads' boxes measured here, kept in the bodies, not under the lock the window
                 // thread waits on ([`region`])
                 for bead in beads.0.iter().flatten() {
                     let _ = bead.body.exact_bounds();
-                    // (and the mesh they are drawn from, which the window thread made)
-                    bead.make_drawn();
                 }
                 // (nor the parts they touch: a long chain's edges against every part near it, W121)
                 let touches = touched(&weld.settings, &model, &beads.0);
@@ -991,10 +987,8 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
                 keep_rebuilt(&mut held, weld, beads, touches, &model);
                 held.shown = None;
             }
-        };
-        solidcraft_kernel::for_each_on_threads(&turns, solidcraft_doc::weld_follow::weld_workers(), work);
-    };
-    solidcraft_kernel::kernel_thread("weld-beads").spawn(all).is_ok()
+        })
+        .is_ok()
 }
 
 impl Session {
@@ -1017,7 +1011,7 @@ impl Session {
             if held.standard.is_some() {
                 paint(&mut beads, &weld.settings, held.standard);
             }
-            held.keep(
+            held.built.insert(
                 id,
                 Built { model, settings: weld.settings.clone(), name, beads, notices, course, region, failed: None, seen: Vec::new(), touches },
             );
@@ -1304,13 +1298,7 @@ impl Session {
         let Ok(mut held) = self.weld_beads.lock() else { return world };
         let held = &mut *held;
         let standard = held.standard;
-        let gone = |id: &u64| converted.contains(id) || !self.doc.welds.iter().any(|w| w.id == *id);
-        let gone: Vec<u64> = held.built.keys().copied().filter(gone).collect();
-        for id in gone {
-            if let Some(old) = held.built.remove(&id) {
-                held.set_aside(id, old);
-            }
-        }
+        held.built.retain(|id, _| !converted.contains(id) && self.doc.welds.iter().any(|w| w.id == *id));
         // beads are current while the world they were built on is unchanged where they are (the
         // view may draw a copy of it, an opened design's picture: no reason to build them again);
         // the world, not the model, since a weld reads its parts where they are placed
@@ -1351,16 +1339,6 @@ impl Session {
                     }
                     now
                 });
-                // undone to the weld as it was, or its parts to where they were: the beads it had
-                let had = |(id, b): &(u64, Built)| *id == weld.id && b.settings == weld.settings && b.name == name && untouched(b, &model);
-                if !current && let Some(k) = held.before.iter().position(had) {
-                    let (id, mut old) = held.before.remove(k);
-                    paint(&mut old.beads, &old.settings, standard);
-                    held.early.remove(&id);
-                    held.keep(id, old);
-                    rebuilt = true;
-                    return None;
-                }
                 let kept = held.built.get(&weld.id).filter(|b| b.settings == weld.settings && b.name == name);
                 // a weldment moved as one carries its beads, built again only when a part changed
                 if !current && let Some(carried) = kept.and_then(|b| carry(b, &model, standard)) {
@@ -1379,10 +1357,8 @@ impl Session {
                 held.building = true;
             } else {
                 rebuilt = true;
-                let build = |weld: &Stale| build_named(&weld.settings, &world, &weld.name);
-                let built = solidcraft_kernel::map_on_threads(&stale, solidcraft_doc::weld_follow::weld_workers(), build);
-                for (weld, beads) in stale.into_iter().zip(built) {
-                    let beads = beads.unwrap_or_else(|| (Err("its build broke off".into()), Arc::from([])));
+                for weld in stale {
+                    let beads = build_named(&weld.settings, &world, &weld.name);
                     let touches = touched(&weld.settings, &model, &beads.0);
                     keep_rebuilt(held, weld, beads, touches, &model);
                 }

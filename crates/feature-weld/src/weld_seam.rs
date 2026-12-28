@@ -79,9 +79,10 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, thicken};
 
+use crate::weld_repeat;
 use crate::weld_spot::{
-    MARKS, MarkTop, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotZone, apart_on_curved, check_sheets, crossed_sheets, positive,
-    reach as sheet_reach, spot_site, spot_site_as_found, spot_site_curved, stack_reach,
+    MARKS, MarkTop, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotZone, apart_on_curved, check_sheets, crossed_sheets,
+    positive, reach as sheet_reach, spot_site, spot_site_as_found, spot_site_curved, stack_reach,
 };
 
 /// Why a seam is refused.
@@ -305,38 +306,54 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
             }
         }
     };
+    // the marks are prisms along n, the same on both faces, and the same for every length of a seam of
+    // one length: built once for the path and the look as read in the frame at the path's start
+    let _repeats = weld_repeat::Repeats::start();
+    let Some(way) = laid.first().map(|piece| piece.tangents().0) else {
+        return bad("a seam with no path");
+    };
+    let axes = [way, affine::apply_point(&quarter, way), n];
+    let mut path: Vec<f64> = laid.iter().flat_map(|piece| piece.numbers(seam.start, axes)).collect();
+    path.push(if let SeamLook::Spots { pitch } = seam.look { pitch } else { 0.0 });
+    path.extend(radii);
     let mut pieces = Vec::new();
-    let sides = [(SpotSide::Upper, t_u, 1.0), (SpotSide::Lower, -first, -1.0)];
-    for (side, level, sense) in sides.into_iter().filter(|_| marks) {
-        let lift = scale(n, level);
-        let up = scale(n, sense);
-        let mut solids = Vec::new();
-        for &r in radii.iter().take(if edge_drawn { 3 } else { 2 }) {
-            let bodies =
-                loops(r, lift)?.iter().map(|outline| profiles::extrude_curves(outline, up, h, true)).collect::<std::result::Result<Vec<_>, _>>()?;
-            solids.push(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?);
-        }
-        let mut solids = solids.into_iter();
-        let (Some(core), Some(band)) = (solids.next(), solids.next()) else {
-            return bad("a seam zone not built");
-        };
-        let band_only = less(&band, &core)?;
-        pieces.push(SpotPiece { body: core, zone: SpotZone::Core, side });
-        pieces.push(SpotPiece { body: band_only, zone: SpotZone::Band, side });
-        if let Some(edge) = solids.next() {
-            pieces.push(SpotPiece { body: less(&edge, &band)?, zone: SpotZone::Edge, side });
-        }
+    for (side, base) in [(SpotSide::Upper, t_u), (SpotSide::Lower, -first - h)].into_iter().filter(|_| marks) {
+        let lift = scale(n, base);
+        let made = weld_repeat::pieces("seam marks", &path, &weld_repeat::frame(axes, add(seam.start, lift)), || {
+            let mut solids = Vec::new();
+            for &r in radii.iter().take(if edge_drawn { 3 } else { 2 }) {
+                let bodies = loops(r, lift)?
+                    .iter()
+                    .map(|outline| profiles::extrude_curves(outline, n, h, true))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                solids.push(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?);
+            }
+            let mut solids = solids.into_iter();
+            let (Some(core), Some(band)) = (solids.next(), solids.next()) else {
+                return bad("a seam zone not built");
+            };
+            let band_only = less(&band, &core)?;
+            let mut made = vec![SpotPiece { body: core, zone: SpotZone::Core, side }, SpotPiece { body: band_only, zone: SpotZone::Band, side }];
+            if let Some(edge) = solids.next() {
+                made.push(SpotPiece { body: less(&edge, &band)?, zone: SpotZone::Edge, side });
+            }
+            Ok(made)
+        })?;
+        pieces.extend(made.into_iter().map(|piece| SpotPiece { side, ..piece }));
     }
     if let Some(depths) = depths {
-        let lens = Lens { n, quarter, a: radii[1], depths };
-        let bodies = match seam.look {
-            SeamLook::Band => lens.along(&laid, &notices)?,
-            SeamLook::Spots { pitch } => {
-                let [_, x] = affine::orthonormal_axes(n, [1.0, 0.0, 0.0])?;
-                stations(&laid, pitch, tol)?.into_iter().map(|q| lens.turned(q, x, n, TAU)).collect::<Result<Vec<_>>>()?
-            }
-        };
-        let body = solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?;
+        path.extend(depths);
+        let body = weld_repeat::body("seam nugget", &path, &weld_repeat::frame(axes, seam.start), || {
+            let lens = Lens { n, quarter, a: radii[1], depths };
+            let bodies = match seam.look {
+                SeamLook::Band => lens.along(&laid, &notices)?,
+                SeamLook::Spots { pitch } => {
+                    let [_, x] = affine::orthonormal_axes(n, [1.0, 0.0, 0.0])?;
+                    stations(&laid, pitch, tol)?.into_iter().map(|q| lens.turned(q, x, n, TAU)).collect::<Result<Vec<_>>>()?
+                }
+            };
+            Ok::<_, SeamRefusal>(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?)
+        })?;
         pieces.push(SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through });
     }
     Ok(Seam { pieces, notices })
@@ -489,6 +506,11 @@ pub fn site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path:
             return Err(SeamRefusal::JointOnOtherFaces { joint });
         }
     }
+    on_joints(sheets, first, start, path, width, widest)
+}
+
+/// [`site`] once every joint is a spot site on the same faces as the start's, `first`.
+fn on_joints(sheets: &[&Body], first: SpotSite, start: [f64; 3], path: &[SeamPiece], width: f64, widest: f64) -> Result<SeamSite> {
     let tol = profiles::zone_tolerance()?;
     let n = first.normal;
     let laid = lay(start, path, n, tol)?;
@@ -753,7 +775,8 @@ fn flat_as_found(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], 
     }
     if notices.is_empty() {
         // nothing off: the strict site, its room measured to the faces' edges
-        return Ok(SeamFound { site: seam_site(sheets, picked, face, start, path, width)?, notices, gaps: Vec::new() });
+        let site = on_joints(sheets, first.site, start, path, width, MARKS.edge * width / 2.0)?;
+        return Ok(SeamFound { site, notices, gaps: Vec::new() });
     }
     let edge = MARKS.edge * width / 2.0;
     for (i, piece) in laid.iter().enumerate() {
@@ -885,31 +908,36 @@ fn marks_on_faces(sheets: &[&Body], site: &SeamSite, width: f64) -> Result<Seam>
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
         return bad("fewer than two sheets");
     };
+    // the columns run through the whole stack: the same for both faces
+    let widest = column(&laid, u, &quarter, radii[2] + h, reach)?;
+    let (mut columns, mut inner) = (Vec::new(), 0.0);
+    for (zone, outer) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().zip(radii) {
+        // an edge zone held to the band's width (no room past it) is not drawn
+        if outer - inner >= tol {
+            columns.push((zone, column(&laid, u, &quarter, outer, reach)?));
+            inner = outer;
+        }
+    }
     let mut pieces = Vec::new();
     for (side, s, face) in [(SpotSide::Upper, upper, upper.far), (SpotSide::Lower, lower, lower.near)] {
         let Some(&b) = sheets.get(s.sheet) else {
             return bad("a sheet of the site not in the list");
         };
         let sheet = face_sheet(b, face, tol)?;
-        let Some(patch) = solidcraft_kernel::boolean(&sheet, &column(&laid, u, &quarter, radii[2] + h, reach)?, BoolOp::Intersect)? else {
+        let Some(patch) = solidcraft_kernel::boolean(&sheet, &widest, BoolOp::Intersect)? else {
             return bad("a seam's part of a face that came out empty");
         };
         let mut rest = thicken(&patch, h, false)?;
-        let (mut inside, mut inner): (Option<Body>, f64) = (None, 0.0);
-        for (zone, outer) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().zip(radii) {
-            // an edge zone held to the band's width (no room past it) is not drawn
-            if outer - inner < tol {
-                continue;
+        let mut inside: Option<&Body> = None;
+        for (zone, col) in &columns {
+            if let Some(within) = inside {
+                rest = less(&rest, within)?;
             }
-            if let Some(col) = inside.take() {
-                rest = less(&rest, &col)?;
-            }
-            let col = column(&laid, u, &quarter, outer, reach)?;
-            let Some(body) = solidcraft_kernel::boolean(&rest, &col, BoolOp::Intersect)? else {
+            let Some(body) = solidcraft_kernel::boolean(&rest, col, BoolOp::Intersect)? else {
                 return bad("a seam mark zone that came out empty");
             };
-            pieces.push(SpotPiece { body, zone, side });
-            (inside, inner) = (Some(col), outer);
+            pieces.push(SpotPiece { body, zone: *zone, side });
+            inside = Some(col);
         }
     }
     Ok(Seam { pieces, notices })
@@ -987,7 +1015,7 @@ fn under(sheet: &Body, column: &Body, u: [f64; 3]) -> Result<Under> {
         };
         // a point inside the edge: its middle polyline point, or a straight edge's middle
         let mid = match along[..] {
-            [a, b] => (a + b) / 2.0,
+            [a, b] => solidcraft_kernel::api::record::Vec3::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0),
             [] | [_] => continue,
             _ => along[along.len() / 2],
         };
@@ -1097,6 +1125,16 @@ impl Laid {
         match *self {
             Self::Line { t, .. } => (t, t),
             Self::Arc { t, .. } => (t[0], t[1]),
+        }
+    }
+
+    /// The piece as read in the frame of the unit `axes` at `start`: its end, and an arc's centre and
+    /// its turn about its axis.
+    fn numbers(&self, start: [f64; 3], axes: [[f64; 3]; 3]) -> Vec<f64> {
+        let read = |v: [f64; 3]| axes.map(|axis| dot(axis, v));
+        match *self {
+            Self::Line { b, .. } => read(sub(b, start)).to_vec(),
+            Self::Arc { b, c, axis, sweep, .. } => [read(sub(b, start)), read(sub(c, start)), read(scale(axis, sweep))].concat(),
         }
     }
 

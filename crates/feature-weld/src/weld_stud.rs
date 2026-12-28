@@ -32,7 +32,7 @@
 //! it similar to the short-cycle process, for studs of 3 to 10 mm.
 
 use cad_geom::det::DetMath;
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::Vec3;
 use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Surface};
@@ -41,6 +41,7 @@ use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, KernelError, affine};
 
 use crate::weld::WeldSettings;
+use crate::weld_repeat;
 use crate::weld_seam::{add, scale};
 use crate::weld_spot::positive;
 use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
@@ -188,7 +189,15 @@ pub fn stud_weld(weld: &StudWeld) -> Result<Body> {
         return bad("a stud so large that it passes the model's size limit");
     }
     let [a, u] = affine::orthonormal_axes(weld.axis, [1.0, 0.0, 0.0]).or_else(|_| affine::orthonormal_axes(weld.axis, [0.0, 1.0, 0.0]))?;
-    let p = |rho: f64, z: f64| add(add(weld.at, scale(u, rho)), scale(a, z));
+    let v = affine::apply_point(&affine::rotation([0.0; 3], a, FRAC_PI_2)?, u);
+    // (a row of studs is one collar moved)
+    weld_repeat::body("stud collar", &[r, ro, h], &weld_repeat::frame([u, v, a], weld.at), || collar_body(weld.at, [a, u], [r, ro, h]))
+}
+
+/// The collar from radius `r` out to `ro` and `h` high about the unit axis `a` at `at`, its profile
+/// drawn along the unit `u` square to it.
+fn collar_body(at: [f64; 3], [a, u]: [[f64; 3]; 2], [r, ro, h]: [f64; 3]) -> Result<Body> {
+    let p = |rho: f64, z: f64| add(add(at, scale(u, rho)), scale(a, z));
     // the arc's middle: the circle through the toe and the top, centred on the face (meeting it
     // square) where the collar is narrower than high, else on the stud's side line
     let w = ro - r;
@@ -205,7 +214,7 @@ pub fn stud_weld(weld: &StudWeld) -> Result<Body> {
     let mut profile = vec![line(p(r, 0.0), p(ro, 0.0))];
     profile.extend(profiles::curve_pieces(&arc, [0.0, 1.0])?);
     profile.push(line(p(r, h), p(r, 0.0)));
-    Ok(profiles::revolve_curves(&profile, weld.at, a, TAU, true, None)?)
+    Ok(profiles::revolve_curves(&profile, at, a, TAU, true, None)?)
 }
 
 /// The stud weld on the stud whose foot is circular edge `edge` of `stud`, standing on record face

@@ -99,6 +99,23 @@ fn a_band_along_a_line_has_round_ends_on_both_faces() {
     }
 }
 
+/// A second length of the same seam, a quarter turned and 30 along, is the first moved: every zone's
+/// closed-form area by its height, its box round its own path (y from 30 to 50, the edge zone past it).
+#[test]
+fn a_second_length_of_a_seam_is_the_first_moved() {
+    let alone = seam_weld(&band(vec![to(0.0, 20.0)])).unwrap();
+    let _repeats = weld_repeat::Repeats::start();
+    seam_weld(&band(vec![to(20.0, 0.0)])).unwrap();
+    let got = seam_weld(&SeamWeld { start: [0.0, 30.0, 0.0], ..band(vec![to(0.0, 50.0)]) }).unwrap();
+    zones_are(&got, |r| smooth(r, 20.0), "a second length");
+    for piece in got.pieces.iter().filter(|p| p.zone == SpotZone::Edge) {
+        assert_eq!(piece.body.face_count(), alone.pieces[2].body.face_count(), "{:?}", piece.side);
+        let bb = piece.body.exact_bounds().unwrap();
+        let off = [bb.min.x + R[2], bb.max.x - R[2], bb.min.y - 30.0 + R[2], bb.max.y - 50.0 - R[2]];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{bb:?}");
+    }
+}
+
 /// A line and an arc of radius 10 a quarter turn on, turning left and turning right: smooth, so
 /// no notice, and each zone the strip of the path's whole length with round ends.
 #[test]

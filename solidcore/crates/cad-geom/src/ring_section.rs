@@ -23,7 +23,8 @@
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, scaled, sub, unit};
+use crate::profile::Seg2Geom as _;
+use crate::vector::{add, cross, dot, length, scaled, sub, unit};
 
 type P2 = [f64; 2];
 type P3 = [f64; 3];
@@ -943,6 +944,63 @@ pub fn one_sided(loops: &[Vec<[P3; 3]>]) -> Option<Vec<bool>> {
         }
     }
     over.into_iter().collect()
+}
+
+/// A free end of a bead with this section: where its corner ends, the unit way `out` of the bead there, the nodes of its skin from toe
+/// to toe, and how much of the bead a shaped end may take.
+pub struct FreeEnd<'a> {
+    /// The end of the corner between the two parts.
+    pub root: P3,
+    /// The way on past it, unit.
+    pub out: P3,
+    /// The skin's nodes there.
+    pub nodes: &'a [P3],
+    /// The longest a shaped end may be.
+    pub room: f64,
+}
+
+impl FreeEnd<'_> {
+    /// The unit way the bead stands out of its corner, square to the line from toe to toe.
+    fn raised(&self) -> Option<P3> {
+        let (first, last) = (self.nodes.first()?, self.nodes.last()?);
+        let way = unit(cross(self.out, sub(*last, *first)))?;
+        Some(if dot(way, sub(*first, self.root)) < 0.0 {
+            scaled(way, -1.0)
+        } else {
+            way
+        })
+    }
+
+    /// The way into what is left of the bead where it falls to its corner over as much length as it stands high there: the plane through
+    /// the corner's end and square to it is the fall. And whether it is steeper for want of room.
+    #[must_use]
+    pub fn fall(&self) -> Option<(P3, bool)> {
+        let raised = self.raised()?;
+        let stands = self.nodes.iter().map(|p| dot(sub(*p, self.root), raised));
+        let high = stands.fold(0.0, f64::max);
+        let long = high.min(self.room);
+        let into = scaled(add(scaled(self.out, high), scaled(raised, long)), -1.0);
+        (long > 0.0).then_some((into, high > self.room))
+    }
+
+    /// The half ellipsoid that ends the bead rounded, as long as its toes lie from the corner: its middle on the corner, and the placement
+    /// of a ball of 1 as it. And whether it is shorter for want of room.
+    #[must_use]
+    pub fn round(&self) -> Option<(P3, [[f64; 4]; 4], bool)> {
+        let raised = self.raised()?;
+        let off = self.nodes.iter().map(|p| length(sub(*p, self.root)));
+        let reach = off.fold(0.0, f64::max);
+        let long = reach.min(self.room);
+        let middle = add(self.root, scaled(self.out, -long));
+        let axis = |v: P3, k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
+        let place = [
+            axis(self.out, long),
+            axis(raised, reach),
+            axis(cross(self.out, raised), reach),
+            [middle[0], middle[1], middle[2], 1.0],
+        ];
+        (long > 0.0).then_some((middle, place, reach > self.room))
+    }
 }
 
 #[cfg(test)]

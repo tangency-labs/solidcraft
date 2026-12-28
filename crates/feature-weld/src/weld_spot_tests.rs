@@ -858,6 +858,56 @@ fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
     close(volume(&inside[0].body), lens(52.5) - lens(50.0), "dome ball");
 }
 
+/// Spots on one pair of rolled sheets (R 100 to 102 and 102 to 104) are one spot moved round and along
+/// them: every look's second spot, at another angle and height, is the one built there on its own, and
+/// lies there (the marks' box at its place). A plane and a cylinder tell by themselves that a face is
+/// single-valued, as its footprint does; past an eighth of a turn, and on a tube met twice, they do not.
+#[test]
+fn a_second_spot_on_rolled_sheets_is_the_first_one_moved() {
+    let (inner, outer) = (shell(100.0, 102.0, 0.5), shell(102.0, 104.0, 0.5));
+    let both: &[&Body] = &[&inner, &outer];
+    let place = |angle: f64, z: f64| {
+        let out = [angle.det_cos(), angle.det_sin(), 0.0];
+        let (face, p) = first_hit(&outer, [120.0 * out[0], 120.0 * out[1], z], out.map(|v| -v));
+        spot_site_curved(both, 1, face, p, D).unwrap()
+    };
+    let (first, second) = (place(0.15, -5.0), place(0.32, 6.0));
+    for look in SpotLook::ALL {
+        let alone = spot_weld_on(both, &second, D, look.style()).unwrap();
+        let _repeats = weld_repeat::Repeats::start();
+        spot_weld_on(both, &first, D, look.style()).unwrap();
+        let moved = spot_weld_on(both, &second, D, look.style()).unwrap();
+        assert_eq!(moved.len(), alone.len(), "{look:?}");
+        for (m, a) in moved.iter().zip(&alone) {
+            assert_eq!((m.zone, m.side, m.body.face_count()), (a.zone, a.side, a.body.face_count()), "{look:?}");
+            let (vm, va) = (volume(&m.body), volume(&a.body));
+            assert!((vm - va).abs() <= 1e-5 * va, "{look:?}: {vm} against {va}");
+            let ((ml, mh), (al, ah)) = (extent(&m.body), extent(&a.body));
+            assert!((ml - al).abs() < 1e-4 && (mh - ah).abs() < 1e-4, "{look:?}: {ml}..{mh} against {al}..{ah}");
+        }
+    }
+
+    let tol = profiles::zone_tolerance().unwrap();
+    let told = |b: &Body, face: usize, at: [f64; 3], u: [f64; 3], r: f64| told_by_surface(b, face, at, u, r, tol).unwrap();
+    for s in &first.sheets {
+        for face in [s.near, s.far] {
+            let hit = both[s.sheet].face_hits_by_ray(along(first.at, first.normal, -10.0), first.normal).unwrap();
+            let at = hit.iter().find(|h| h.face == face).unwrap().point;
+            assert!(told(both[s.sheet], face, at, first.normal, D / 2.0));
+            assert!(single_valued(&face_sheet(both[s.sheet], face, tol).unwrap(), at, first.normal, D / 2.0).unwrap());
+        }
+    }
+    let flat = sheet(0.0, 1.5);
+    let top = face_at(&flat, [0.0, 0.0, 1.5]);
+    assert!(told(&flat, top, [0.0, 0.0, 1.5], [0.0, 0.0, -1.0], 2.5));
+    let tube = shell(8.0, 10.0, TAU);
+    let (face, p) = first_hit(&tube, [12.0, 16.0, 0.0], [-0.6, -0.8, 0.0]);
+    assert!(!told(&tube, face, p, [-0.6, -0.8, 0.0], 1.0), "the line meets the tube's far side too");
+    let into = affine::directed_unit([-120.0, -10.0, 0.0]).unwrap();
+    let (face, p) = first_hit(&outer, [120.0, 10.0, 0.0], into);
+    assert!(told(&outer, face, p, into, 70.0) && !told(&outer, face, p, into, 75.0), "R 104 / sqrt 2 is 73.5");
+}
+
 /// A footprint's column runs only along the face sheet's box ([`span`]), not the sheets' boxes
 /// summed: on the dome (line tilted off every axis) and inside a small pipe (R 2, line in the XY
 /// plane), every face the spot crosses has the footprint that a column 1000 each way cuts, at the

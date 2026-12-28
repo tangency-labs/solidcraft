@@ -421,7 +421,7 @@ mod tests {
         assert!(alone["why"].as_str().is_some_and(|why| why.contains("joins nothing")), "{alone}");
     }
     /// W83: a built weld's notices reach weld.status in the builder's words: a spot on two sheets
-    /// 0.15 mm apart builds and says the sheet before the lower one ends 0.15 mm short of it.
+    /// 0.15 mm apart (past 0.2 it is refused) builds and says the sheet before the lower one ends 0.15 mm short of it.
     #[test]
     fn weld_status_tells_a_built_welds_notices() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
@@ -1760,7 +1760,8 @@ pub struct WeldStatusEntry {
     /// and the rest is built; angle_outside_standard / angle_outside_preparation: joint `joint`'s
     /// faces meet at `degrees`, outside `least` to `most` of `source`, built all the same;
     /// row_past_joint: `built` of the `saved` intermittent lengths fit on joint `joint`, `length`
-    /// mm long; around_ends_flush: all around a foot flush with its part's ends, a bead along each
+    /// mm long; extent_past_end: From/To runs past the end of its path, `length` mm long, and the
+    /// weld ends there; around_ends_flush: all around a foot flush with its part's ends, a bead along each
     /// side only; around_sides_flush: all around a foot with `sides` sides that have no corner, the
     /// bead round the others; around_not_built: the bead all around does not build (`why`), beads on
     /// the sides that do; convex_built_flat: a convex face the kernel cannot prove on the joint, built flat;

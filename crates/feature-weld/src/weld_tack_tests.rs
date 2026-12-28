@@ -166,6 +166,45 @@ fn a_tack_turned_in_one_step_is_the_dome_cut_by_the_planes_and_parts() {
     }
 }
 
+/// Tacks of one length along a joint are one tack moved, along a line and round a ring: each is the one
+/// built there on its own. Round a rod cut off flat at y = 3 the first and the last tack (their middles
+/// half a radian from the ring's ends, at y = 4.8) reach that flat, 1.8 off, where the rod does not run on
+/// alike: they are built from what is there, with more room than the middle one has.
+#[test]
+fn tacks_after_the_first_are_the_first_one_moved() {
+    let (plate, stem, path) = tee(8.0);
+    let tee_joint = TackJoint { path, faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))] };
+    let base = bx([-40.0, -40.0, -8.0], [40.0, 40.0, 0.0]);
+    let rod = cylinder(Vec3::from([0.0, 0.0, 0.0]), Vec3::from([0.0, 0.0, 1.0]), 10.0, 30.0).unwrap();
+    // (turned a quarter back: the rod's own seam, 35 degrees round it, lies under no tack. It splits the wall
+    // it crosses in two faces, and a moved tack brings that line along)
+    let rod = solidcraft_kernel::transform_matrix(&rod, affine::rotation([0.0; 3], [0.0, 0.0, 1.0], -FRAC_PI_2).unwrap()).unwrap();
+    let flat = Plane::from_normal([0.0, 3.0, 0.0].into(), [0.0, 1.0, 0.0]).unwrap();
+    let cut = half_space(&rod, &flat, true).unwrap().0.unwrap();
+    let ring = |rod| TackJoint {
+        path: vec![Curve::Arc { center: [0.0; 3], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: 10.0, start: 0.0, end: PI }],
+        faces: [(&base, face_at(&base, [30.0, 30.0, 0.0])), (rod, face_at(rod, [0.0, 10.0, 15.0]))],
+    };
+    let tol = profiles::zone_tolerance().unwrap();
+    for (joint, length, whole) in [(tee_joint, L, true), (ring(&rod), 10.0, true), (ring(&cut), 10.0, false)] {
+        let tacks = tack_weld(&joint, &TackPlacement::Count { count: 3, length }).unwrap();
+        let path = Path::new(&joint.path, tol).unwrap();
+        for (i, b) in tacks.bodies.iter().enumerate() {
+            let s = length / 2.0 + i as f64 * (path.length - length) / 2.0;
+            // (nothing is kept outside `tack_weld`: this one is built)
+            let alone = dome(&joint, &path, i, s, length, RADIUS, tol, true).unwrap().0;
+            assert!((vol(b) - vol(&alone)).abs() <= 1e-5 * vol(&alone), "tack {i}: {} against {}", vol(b), vol(&alone));
+            assert_eq!(b.face_count(), alone.face_count(), "tack {i}");
+            let (got, want) = (b.exact_bounds().unwrap(), alone.exact_bounds().unwrap());
+            for (g, w) in [(got.min, want.min), (got.max, want.max)] {
+                assert!([g.x - w.x, g.y - w.y, g.z - w.z].iter().all(|d| d.abs() <= 1e-4), "tack {i}: {got:?} against {want:?}");
+            }
+        }
+        let [first, middle, _] = [0, 1, 2].map(|i| vol(&tacks.bodies[i]));
+        assert_eq!((first - middle).abs() <= 1e-5 * middle, whole, "{first} and {middle}");
+    }
+}
+
 /// A bevelled plate lies behind its bevel's plane though its box does not: read by its vertices.
 #[test]
 fn a_bevelled_plate_lies_behind_its_bevel_by_its_vertices() {

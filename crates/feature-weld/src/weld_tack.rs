@@ -59,9 +59,12 @@ use cad_values::Plane;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane as Frame, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, SectionNearest, affine, half_space, intersect_prism, revolve};
+use solidcraft_kernel::{
+    Body, BoolOp, FaceSurface, KernelError, PointClass, SectionNearest, affine, face_surface, half_space, intersect_prism, revolve,
+};
 
 use crate::weld_joints::FoundJoint;
+use crate::weld_repeat;
 use crate::weld_seam::{add, len, scale, sub};
 
 /// The radius of a tack's section, whatever its length (12 Dec: changing the length does not change
@@ -239,6 +242,12 @@ impl Path {
             return Ok(false);
         };
         Ok(len(sub(point(first, 0.0)?.0, point(last, *length)?.0)) <= tol)
+    }
+
+    /// The piece of the path `s` along it lies on.
+    fn piece(&self, s: f64) -> Option<&Curve> {
+        let i = self.pieces.iter().rposition(|(start, _, _)| *start <= s).unwrap_or(0);
+        self.pieces.get(i).map(|(_, curve, _)| curve)
     }
 
     /// The point `s` along the path and the path's unit tangent there.
@@ -480,8 +489,118 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
     // and square to that
     let [t, into] = affine::orthonormal_axes(t, add(normals[0], normals[1]))?;
     let side = affine::apply_point(&affine::rotation([0.0; 3], t, -FRAC_PI_2)?, into);
-    let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
     let flat = [joint.faces[0].0.face_plane_normal(joint.faces[0].1)?.is_some(), joint.faces[1].0.face_plane_normal(joint.faces[1].1)?.is_some()];
+    let at = Station { p, t, into, side, feet, normals, flat };
+    let cuts = reaching(joint, &at, tol);
+    let build = || domed(&at, &cuts, i, length, r, tol, quick);
+    let body = match at.sizes(path.piece(s), &cuts, on, [length, r, gap], tol) {
+        Some(sizes) => weld_repeat::body("tack", &sizes, &weld_repeat::frame([t, into, side], p), build)?,
+        None => build()?,
+    };
+    Ok((body, gap))
+}
+
+/// Where a tack lies: its middle `p`, the joint's unit tangent `t` there, the way `into` the corner and
+/// `side` square to both, and of each face the point nearest the other, the outward normal there and
+/// whether it is flat.
+#[derive(Clone, Copy)]
+struct Station {
+    p: [f64; 3],
+    t: [f64; 3],
+    into: [f64; 3],
+    side: [f64; 3],
+    feet: [[f64; 3]; 2],
+    normals: [[f64; 3]; 2],
+    flat: [bool; 2],
+}
+
+impl Station {
+    /// Every number the tack's body comes from ([`domed`]) as read in its own frame: its `length`,
+    /// radius and gap, the faces it lies between, and the parts cut from it (`cuts`) by their faces
+    /// within its reach, where those run on alike along the joint's piece `curve` (`on`: the joint's
+    /// point there). `None` where one does not: that tack is the only one of its shape.
+    fn sizes(&self, curve: Option<&Curve>, cuts: &[&Body], on: [f64; 3], [length, r, gap]: [f64; 3], tol: f64) -> Option<Vec<f64>> {
+        let read = |v: [f64; 3]| [self.t, self.into, self.side].map(|axis| affine::distance_along([0.0; 3], axis, v));
+        let mut sizes = vec![length, r, gap];
+        for k in 0..2 {
+            sizes.extend(read(self.normals[k]));
+            sizes.extend(read(sub(self.feet[k], self.p)));
+            sizes.push(f64::from(u8::from(self.flat[k])));
+        }
+        if cuts.is_empty() {
+            return Some(sizes);
+        }
+        let curve = curve?;
+        sizes.extend(read(sub(on, self.p)));
+        for &part in cuts {
+            let near = part.faces_within(self.p.into(), r.max(length / 2.0) + tol).ok()?;
+            if near.is_empty() || !near.iter().all(|&(face, _)| runs_along(part, face, curve, tol)) {
+                return None;
+            }
+            // (a part by its address: the joint holds it where it is)
+            sizes.extend([std::ptr::from_ref(part) as usize as f64, near.len() as f64]);
+            sizes.extend(near.iter().map(|&(face, _)| face as f64));
+        }
+        Some(sizes)
+    }
+}
+
+/// Whether the surface of record face `face` of `part` is the same all along `curve`: along a line a
+/// plane it lies in or a cylinder about it; round an arc a plane square to its axis, or a cylinder or
+/// cone about that axis.
+fn runs_along(part: &Body, face: usize, curve: &Curve, tol: f64) -> bool {
+    let (way, centre) = match *curve {
+        Curve::Line { start, end } => (sub(end, start), None),
+        Curve::Arc { center, axis, .. } => (axis, Some(center)),
+        Curve::Nurbs { .. } => return false,
+    };
+    let Some(way) = affine::directed_unit(way) else { return false };
+    let dot = |v: [f64; 3]| affine::distance_along([0.0; 3], way, v);
+    let along = |v: [f64; 3]| dot(v).abs() >= 1.0 - SQUARE;
+    // `q` on the arc's axis
+    let on_axis = |q: [f64; 3]| {
+        centre.is_none_or(|c| {
+            let off = sub(q, c);
+            len(sub(off, scale(way, dot(off)))) <= tol
+        })
+    };
+    match face_surface(part, face) {
+        Some(FaceSurface::Plane { normal, .. }) => {
+            let n: [f64; 3] = normal.vec().into();
+            if centre.is_some() { along(n) } else { dot(n).abs() <= SQUARE }
+        }
+        Some(FaceSurface::Cylinder { origin, axis, .. }) => along(axis.vec().into()) && on_axis(origin.into()),
+        Some(FaceSurface::Cone { apex, axis, .. }) => centre.is_some() && along(axis.vec().into()) && on_axis(apex.into()),
+        _ => false,
+    }
+}
+
+/// The parts of `joint` a tack at `at` can reach into. The dome lies on the outer side of each flat
+/// face's plane: a part lying wholly behind the plane of one of its joint faces cannot reach into it,
+/// and is not cut (the cut across its face lying in the dome's side was the slow one). Its box first; a
+/// box sticks out past a sloping face (a groove's bevel), so then a part of flat faces only by its
+/// vertices, where such a part reaches farthest along any direction.
+fn reaching<'a>(joint: &TackJoint<'a>, at: &Station, tol: f64) -> Vec<&'a Body> {
+    let [(a, _), (b, _)] = joint.faces;
+    let behind = |part: &Body| {
+        let Ok(bounds) = part.exact_bounds() else { return false };
+        let (lo, hi) = ([bounds.min.x, bounds.min.y, bounds.min.z], [bounds.max.x, bounds.max.y, bounds.max.z]);
+        let planes: Vec<_> = (0..2).filter(|&k| at.flat[k] && std::ptr::eq(joint.faces[k].0, part)).map(|k| (at.feet[k], at.normals[k])).collect();
+        let by_box = planes.iter().any(|&(on, n)| {
+            // the box's corner farthest along the normal
+            let corner = [0, 1, 2].map(|c| if n[c] >= 0.0 { hi[c] } else { lo[c] });
+            affine::distance_along(on, n, corner) <= tol
+        });
+        by_box || (!planes.is_empty() && vertices_behind(part, &planes, tol))
+    };
+    let parts = if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] };
+    parts.into_iter().filter(|part| !behind(part)).collect()
+}
+
+/// [`dome`]'s body at `at`, less the parts `cuts`.
+fn domed(at: &Station, cuts: &[&Body], i: usize, length: f64, r: f64, tol: f64, quick: bool) -> Result<Body> {
+    let Station { p, t, into, side, feet, normals, flat } = *at;
+    let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
     // both flat planes hold the joint's line through `p`: no gap, or flush faces in one plane
     // across a gap
     let on_planes = (0..2).all(|k| affine::distance_along(feet[k], normals[k], p).abs() <= tol);
@@ -527,27 +646,7 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
             body
         }
     };
-    let (a, b) = (joint.faces[0].0, joint.faces[1].0);
-    // the dome lies on the outer side of each flat face's plane: a part lying wholly behind the
-    // plane of one of its joint faces cannot reach into it, and is not cut (the cut across its
-    // face lying in the dome's side was the slow one). Its box first; a box sticks out past a
-    // sloping face (a groove's bevel), so then a part of flat faces only by its vertices, where
-    // such a part reaches farthest along any direction
-    let behind = |part: &Body| {
-        let Ok(bounds) = part.exact_bounds() else { return false };
-        let (lo, hi) = ([bounds.min.x, bounds.min.y, bounds.min.z], [bounds.max.x, bounds.max.y, bounds.max.z]);
-        let planes: Vec<_> = (0..2).filter(|&k| flat[k] && std::ptr::eq(joint.faces[k].0, part)).map(|k| (feet[k], normals[k])).collect();
-        let by_box = planes.iter().any(|&(on, n)| {
-            // the box's corner farthest along the normal
-            let corner = [0, 1, 2].map(|c| if n[c] >= 0.0 { hi[c] } else { lo[c] });
-            affine::distance_along(on, n, corner) <= tol
-        });
-        by_box || (!planes.is_empty() && vertices_behind(part, &planes, tol))
-    };
-    for part in if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] } {
-        if behind(part) {
-            continue;
-        }
+    for part in cuts {
         body = solidcraft_kernel::boolean(&body, part, BoolOp::Cut)?.ok_or(TackRefusal::Buried { tack: i })?;
     }
     let lumps = body.lumps()?;
@@ -563,7 +662,7 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
         }
         body = kept.ok_or(TackRefusal::Buried { tack: i })?;
     }
-    Ok((body, gap))
+    Ok(body)
 }
 
 /// Whether `part`, all of whose faces are flat, lies within `tol` behind one of `planes` (a point
@@ -602,8 +701,8 @@ fn clip_to_half_plane(section: &[[f64; 2]], normal: [f64; 2], on: [f64; 2]) -> V
     out
 }
 
-/// How far from square to the joint (the cosine) a face's normal may be for [`wedge`] and [`dome`]'s prism.
-const SQUARE: f64 = 1e-9;
+/// How far from square to the joint (the cosine) a face's normal may be for [`wedge`] and [`domed`]'s prism.
+pub(crate) const SQUARE: f64 = 1e-9;
 
 /// [`dome`]'s ellipsoid centred at `p` (`half` along the unit `t`, `r` across) kept on the outer
 /// side of the two flat faces' planes, built in one turn: both its radii across are `r`, so it is

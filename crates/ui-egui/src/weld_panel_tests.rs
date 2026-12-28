@@ -845,6 +845,28 @@ fn weld_intermittent_count_fits_the_path_and_a_gap_gives_the_pitch() {
     assert!(state.staggered_shown());
 }
 
+/// B11-U7: a count typed before the first preview has told the path's length is fitted when it does:
+/// 5 lengths of 10 on 120 leave 70 for 4 gaps, 17.5 each, not the 30 the box opens with. A saved
+/// weld's count, typed by no one now, keeps its gap.
+#[test]
+fn a_count_typed_before_the_first_preview_is_fitted_when_it_comes_w335() {
+    let new = || WeldPanelState { spans: true, span_count: "5".into(), ..Default::default() };
+    let mut typed = new();
+    typed.fit_spans();
+    typed.fit_typed_count();
+    assert_eq!(typed.span_gap, "30", "no path yet");
+    typed.path_length = Some(120.0);
+    typed.fit_typed_count();
+    assert_eq!((typed.span_gap.as_str(), typed.spans_short()), ("17.5", None));
+    typed.span_gap = "30".into();
+    typed.fit_typed_count();
+    assert_eq!(typed.span_gap, "30", "a gap typed since is the user's");
+    let mut opened = new();
+    opened.path_length = Some(120.0);
+    opened.fit_typed_count();
+    assert_eq!(opened.span_gap, "30", "a saved weld's");
+}
+
 #[test]
 fn weld_symbol_settings_change_painted_geometry_or_labels() {
     let baseline = WeldPanelState::default();

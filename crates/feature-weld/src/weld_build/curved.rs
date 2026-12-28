@@ -13,7 +13,7 @@ use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::{self, End};
 use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, KernelError, face_surface, map_on_threads};
-use solidcraft_weld_curved::{Corner, Cover, Ends, Finish, HOLLOW_LEFT, Joint, Refusal, Sewn, Size, corner, fillet_sewn_ended, slack};
+use solidcraft_weld_curved::{Bead, Corner, Cover, Ends, Finish, HOLLOW_LEFT, Joint, Refusal, Sewn, Size, corner, fillet_sewn_ended, slack};
 
 use super::clear::Under;
 use super::contact::{JointRun, ModelSnapshot, WeldTask, contact_edges, joint_runs, lost_picks, snapshot};
@@ -670,6 +670,155 @@ fn sew_roots(
     Ok(roots.into_iter().map(|(_, r)| r).collect())
 }
 
+/// `sewn`, a bead along `root`, cut off at the other parts, and which of the parts (`covers`) nothing of it
+/// lies in: apart from it by their boxes, cut out of it, or proved clear of it but for a dip of `dip`; every
+/// other part is left to `out_of_parts`.
+fn cut_off(root: &Root, sewn: &Sewn, covers: &[Cover], under: &[Option<Under>], dip: f64) -> (Bead, Vec<bool>) {
+    let bead = sewn.trimmed(&others(root, covers));
+    let mut place = 0;
+    let clear = covers
+        .iter()
+        .enumerate()
+        .map(|(k, cover)| {
+            let (at, other) = (place, cuts(root, k, cover.body.is_mesh()));
+            place += usize::from(other);
+            bead.bodies.iter().all(|b| !super::boxes_cross(b, &cover.body))
+                || (other && bead.cut.contains(&at))
+                || sewn.cells().zip(under.get(k).and_then(Option::as_ref)).is_some_and(|(cells, under)| under.clear_of(cells, dip))
+        })
+        .collect();
+    (bead, clear)
+}
+
+/// The weld of `joint`: every root's bead cut off at the other parts, and what was left out.
+pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<JointRead>, task: Option<&WeldTask>) -> Result<BuiltWeld> {
+    let joint = sewn(s, parts, joint, task)?;
+    let started = web_time::Instant::now();
+    let beads = joint.roots.iter().filter_map(|r| Some((r.name.as_str(), &r.root, r.sewn.as_ref().ok()?)));
+    let pieces = joint.corners.made.iter().map(|(root, piece)| ("a corner", root, piece));
+    let mut queue: Vec<(usize, &str, &Root, &Sewn)> = beads.chain(pieces).enumerate().map(|(i, (name, root, sewn))| (i, name, root, sewn)).collect();
+    queue.sort_by(|a, b| b.3.bead.stats.length.total_cmp(&a.3.bead.stats.length));
+    let under: Vec<Option<Under>> = parts.iter().map(|p| Under::of(p.1)).collect();
+    let slack = slack(joint.size.legs[0].min(joint.size.legs[1]));
+    let cut = map_on_threads(&queue, CUT_AT_ONCE, |(_, _, root, sewn)| {
+        if stopped(task) {
+            return None;
+        }
+        // (The kernel's check of each bead is not made here: on Test_Frame's upper joint it was 4
+        // to 11 s of work beside 14 to 19 s of cuts, only to name beads that are shown anyway.)
+        Some(cut_off(root, sewn, &joint.joint.covers, &under, slack))
+    });
+    if std::env::var_os("PG_FRAME_TRACE").is_some() {
+        let all = started.elapsed().as_secs_f64();
+        let each = || cut.iter().flatten().flatten().map(|(bead, _)| bead.stats.trim);
+        solidcraft_geom::note!(
+            "WAIT   in that: cut in {all:.3} s; {:.3} s of cuts on all threads together, the slowest {:.3} s",
+            each().sum::<f64>(),
+            each().fold(0.0, f64::max)
+        );
+    }
+    if stopped(task) {
+        return Err(superseded());
+    }
+    let mut beads: Vec<_> = queue.into_iter().zip(cut).collect();
+    beads.sort_by_key(|((i, ..), _)| *i);
+
+    let (mut bodies, mut uncut): (Vec<Body>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut left_in_hollow = false;
+    let mut clear_of = vec![true; parts.len()];
+    for ((_, name, _, sewn), cut) in beads {
+        let Some((bead, clear)) = cut.flatten() else {
+            // the cut stopped: the bead as it was shown
+            clear_of.fill(false);
+            uncut.push(name.to_owned());
+            bodies.extend(sewn.bead.bodies.iter().cloned());
+            continue;
+        };
+        if let Some(why) = bead.notices.iter().find(|n| n.starts_with("not cut at part")) {
+            uncut.push(format!("{name} ({why})"));
+        }
+        left_in_hollow |= bead.notices.iter().any(|n| n.starts_with(HOLLOW_LEFT));
+        clear_of.iter_mut().zip(clear).for_each(|(all, one)| *all &= one);
+        bodies.extend(bead.bodies);
+    }
+    let joining = web_time::Instant::now();
+    let bodies = joined(bodies);
+    super::keep_clear(&bodies, parts, &clear_of);
+    if std::env::var_os("PG_FRAME_TRACE").is_some() {
+        solidcraft_geom::note!("WAIT   in that: joined into {} bodies in {:.3} s", bodies.len(), joining.elapsed().as_secs_f64());
+    }
+    let mut notices = refusals(&joint.roots);
+    let short: Vec<&str> = joint.roots.iter().filter(|r| r.short && r.sewn.is_ok()).map(|r| r.name.as_str()).collect();
+    if !short.is_empty() {
+        notices.push(format!(
+            "The throat is smaller than asked along {}: the faces open wider than 90° there, and the longer legs it needs do not fit on them.",
+            short.join(", ")
+        ));
+    }
+    if s.blend_toes {
+        notices.push("Blended toes are not built on this curved joint: the bead is laid with plain toes.".to_owned());
+    }
+    if !joint.joint.lost.is_empty() {
+        notices.push(format!("No bead along {}: there is no inside corner between two parts there for a fillet.", joint.joint.lost.join(", ")));
+    }
+    if joint.corners.open > 0 {
+        notices.push(format!("The bead is open at {} corner(s) of the standing part: {}.", joint.corners.open, joint.corners.why));
+    }
+    if bodies.is_empty() {
+        let why = notices.first().map_or("no root of the joint carries a bead", String::as_str);
+        return Err(KernelError::Failed(format!("no curved bead was built: {why}")).into());
+    }
+    let (length, covered) =
+        joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()).fold((0.0, 0.0), |(l, c), s| (l + s.bead.stats.length, c + s.bead.stats.covered));
+    // (an opening under the root, B14-7: told as the other fillets tell it, below)
+    let bare: f64 = joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()).map(|s| s.bead.stats.bare).sum();
+    if length - covered - bare > 1.0 {
+        notices.push(format!(
+            "{:.0} mm of the {length:.0} mm of root under these beads carries none (a gap in a bead, or a stretch that was not built).",
+            length - covered - bare
+        ));
+    }
+    let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
+    // (where the faces open wide a face as deep as asked would lie in a part: drawn as deep as fits, B16-9)
+    if let Finish::Concave { depth } = joint.size.finish {
+        let dip = joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()?.bead.stats.dip).fold(depth, f64::min).max(0.0);
+        if depth - dip > TOUCH {
+            notices.push(format!(
+                "A concave face {depth:.2} mm deep does not fit all along this joint: where it fits least it is laid {dip:.2} mm deep, the most that stays clear of the parts."
+            ));
+        }
+    }
+    let free = ends_of(&parents, &joint.joint.roots, joint.ends, joint.begin).iter().flat_map(|ends| ends.shapes).flatten().count();
+    if joint.ends != [End::Square; 2] && free == 0 {
+        notices.push(NO_ENDS.to_owned());
+    }
+    // (round one standing part: on a frame a root also ends where another part covers it)
+    let one = joint.joint.roots.windows(2).all(|w| w[0].rest == w[1].rest);
+    if joint.joint.around && one && free > 0 {
+        notices.push(format!(
+            "All around: the bead does not close, it stops at {free} place(s) where the foot has no corner for a fillet to run on in."
+        ));
+    }
+    if !uncut.is_empty() {
+        notices.push(format!("Not cut off everywhere at the other parts: {}.", uncut.join(", ")));
+    }
+    if left_in_hollow {
+        let open: Vec<&str> = joint.joint.covers.iter().zip(parts).filter(|(cover, _)| cover.left_open()).map(|(_, part)| part.0).collect();
+        notices.extend(hollow_notice(&open));
+    }
+    let mut notices: Vec<WeldNotice> = notices.into_iter().map(WeldNotice::Curved).collect();
+    notices.extend(standards_told(s, parts, &joint));
+    notices.extend(tubes_told(&parents, &joint.roots));
+    if bare > 1.0 {
+        notices.push(WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint: 1, stretches: bodies.len(), length: covered }));
+    }
+    // shortcut: no penetration under a curved bead; upgrade with a root swept along with its section
+    if s.size.contains_key("s") {
+        notices.push(WeldNotice::PenetrationNotDrawn);
+    }
+    Ok(BuiltWeld { bodies, notices })
+}
+
 /// The angle, throat and face height notices the other fillet builders give, for the beads of `joint`
 /// (B43-7): one joint, its faces' angle read at nine places along each root, but where a third part
 /// covers the root. A tube on a tube's own notices (its zones, its diameters' ratio) and the advice on a
@@ -733,135 +882,6 @@ fn standards_told(s: &WeldSettings, parts: &[(&str, &Body)], joint: &SewnJoint) 
         second: None,
     };
     roots_told(&weld, &roots).into_iter().map(WeldNotice::Fillet).collect()
-}
-
-/// The weld of `joint`: every root's bead cut off at the other parts, and what was left out.
-pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<JointRead>, task: Option<&WeldTask>) -> Result<BuiltWeld> {
-    let joint = sewn(s, parts, joint, task)?;
-    let started = web_time::Instant::now();
-    let beads = joint.roots.iter().filter_map(|r| Some((r.name.as_str(), &r.root, r.sewn.as_ref().ok()?)));
-    let pieces = joint.corners.made.iter().map(|(root, piece)| ("a corner", root, piece));
-    let mut queue: Vec<(usize, &str, &Root, &Sewn)> = beads.chain(pieces).enumerate().map(|(i, (name, root, sewn))| (i, name, root, sewn)).collect();
-    queue.sort_by(|a, b| b.3.bead.stats.length.total_cmp(&a.3.bead.stats.length));
-    let under: Vec<Option<Under>> = parts.iter().map(|p| Under::of(p.1)).collect();
-    let slack = slack(joint.size.legs[0].min(joint.size.legs[1]));
-    let cut = map_on_threads(&queue, CUT_AT_ONCE, |(_, _, root, sewn)| {
-        if stopped(task) {
-            return None;
-        }
-        let covers = &joint.joint.covers;
-        let bead = sewn.trimmed(&others(root, covers));
-        // which parts nothing of it lies in: apart from it by their boxes, cut out of it, or proved
-        // clear of it; every other part is left to `out_of_parts`
-        let mut place = 0;
-        let clear: Option<Vec<bool>> = covers
-            .iter()
-            .enumerate()
-            .map(|(k, cover)| {
-                let (at, other) = (place, cuts(root, k, cover.body.is_mesh()));
-                place += usize::from(other);
-                let clear = bead.bodies.iter().all(|b| !super::boxes_cross(b, &cover.body))
-                    || (other && bead.cut.contains(&at))
-                    || sewn.cells().zip(under.get(k)?.as_ref()).is_some_and(|(cells, under)| under.clear_of(cells, slack));
-                Some(clear)
-            })
-            .collect();
-        // (The kernel's check of each bead is not made here: on Test_Frame's upper joint it was 4
-        // to 11 s of work beside 14 to 19 s of cuts, only to name beads that are shown anyway.)
-        Some((bead, clear?))
-    });
-    if std::env::var_os("PG_FRAME_TRACE").is_some() {
-        let all = started.elapsed().as_secs_f64();
-        let each = || cut.iter().flatten().flatten().map(|(bead, _)| bead.stats.trim);
-        solidcraft_geom::note!(
-            "WAIT   in that: cut in {all:.3} s; {:.3} s of cuts on all threads together, the slowest {:.3} s",
-            each().sum::<f64>(),
-            each().fold(0.0, f64::max)
-        );
-    }
-    if stopped(task) {
-        return Err(superseded());
-    }
-    let mut beads: Vec<_> = queue.into_iter().zip(cut).collect();
-    beads.sort_by_key(|((i, ..), _)| *i);
-
-    let (mut bodies, mut uncut): (Vec<Body>, Vec<String>) = (Vec::new(), Vec::new());
-    let mut left_in_hollow = false;
-    let mut clear_of = vec![true; parts.len()];
-    for ((_, name, _, sewn), cut) in beads {
-        let Some((bead, clear)) = cut.flatten() else {
-            // the cut stopped: the bead as it was shown
-            clear_of.fill(false);
-            uncut.push(name.to_owned());
-            bodies.extend(sewn.bead.bodies.iter().cloned());
-            continue;
-        };
-        if let Some(why) = bead.notices.iter().find(|n| n.starts_with("not cut at part")) {
-            uncut.push(format!("{name} ({why})"));
-        }
-        left_in_hollow |= bead.notices.iter().any(|n| n.starts_with(HOLLOW_LEFT));
-        clear_of.iter_mut().zip(clear).for_each(|(all, one)| *all &= one);
-        bodies.extend(bead.bodies);
-    }
-    let joining = web_time::Instant::now();
-    let bodies = joined(bodies);
-    super::keep_clear(&bodies, parts, &clear_of);
-    if std::env::var_os("PG_FRAME_TRACE").is_some() {
-        solidcraft_geom::note!("WAIT   in that: joined into {} bodies in {:.3} s", bodies.len(), joining.elapsed().as_secs_f64());
-    }
-    let mut notices = refusals(&joint.roots);
-    if s.blend_toes {
-        notices.push("Blended toes are not built on this curved joint: the bead is laid with plain toes.".to_owned());
-    }
-    if !joint.joint.lost.is_empty() {
-        notices.push(format!("No bead along {}: there is no inside corner between two parts there for a fillet.", joint.joint.lost.join(", ")));
-    }
-    if joint.corners.open > 0 {
-        notices.push(format!("The bead is open at {} corner(s) of the standing part: {}.", joint.corners.open, joint.corners.why));
-    }
-    if bodies.is_empty() {
-        let why = notices.first().map_or("no root of the joint carries a bead", String::as_str);
-        return Err(KernelError::Failed(format!("no curved bead was built: {why}")).into());
-    }
-    let (length, covered) =
-        joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()).fold((0.0, 0.0), |(l, c), s| (l + s.bead.stats.length, c + s.bead.stats.covered));
-    // (an opening under the root, B14-7: told as the other fillets tell it, below)
-    let bare: f64 = joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()).map(|s| s.bead.stats.bare).sum();
-    if length - covered - bare > 1.0 {
-        notices.push(format!(
-            "{:.0} mm of the {length:.0} mm of root under these beads carries none (a gap in a bead, or a stretch that was not built).",
-            length - covered - bare
-        ));
-    }
-    let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
-    let free = ends_of(&parents, &joint.joint.roots, joint.ends, joint.begin).iter().flat_map(|ends| ends.shapes).flatten().count();
-    if joint.ends != [End::Square; 2] && free == 0 {
-        notices.push("This weld runs all the way round: it has no ends to taper or round.".to_owned());
-    }
-    // (round one standing part: on a frame a root also ends where another part covers it)
-    let one = joint.joint.roots.windows(2).all(|w| w[0].rest == w[1].rest);
-    if joint.joint.around && one && free > 0 {
-        notices.push(format!(
-            "All around: the bead does not close, it stops at {free} place(s) where the foot has no corner for a fillet to run on in."
-        ));
-    }
-    if !uncut.is_empty() {
-        notices.push(format!("Not cut off everywhere at the other parts: {}.", uncut.join(", ")));
-    }
-    if left_in_hollow {
-        let open: Vec<&str> = joint.joint.covers.iter().zip(parts).filter(|(cover, _)| cover.left_open()).map(|(_, part)| part.0).collect();
-        notices.extend(hollow_notice(&open));
-    }
-    let mut notices: Vec<WeldNotice> = notices.into_iter().map(WeldNotice::Curved).collect();
-    notices.extend(standards_told(s, parts, &joint));
-    if bare > 1.0 {
-        notices.push(WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint: 1, stretches: bodies.len(), length: covered }));
-    }
-    // shortcut: no penetration under a curved bead; upgrade with a root swept along with its section
-    if s.size.contains_key("s") {
-        notices.push(WeldNotice::PenetrationNotDrawn);
-    }
-    Ok(BuiltWeld { bodies, notices })
 }
 
 /// The one line told where beads run into the hollow of parts (`open`, by name) that could not be

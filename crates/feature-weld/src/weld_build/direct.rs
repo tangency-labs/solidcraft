@@ -282,6 +282,151 @@ pub(crate) fn lengths_ended(
     solidcraft_kernel::ops::join_pieces(pieces).ok()?
 }
 
+/// [`straight_lengths`] round the ring where a round part stands square on a flat face (`on`: the
+/// two faces, the first leg's first): one body, a piece of the whole ring's bead for each of `spans`,
+/// fractions of the closed path `points` from its start; two that touch over that start are one.
+/// `None` where the faces make no such ring, `points` do not run round it, two lengths touch
+/// elsewhere, or a leg is not proved on its face all the way round.
+pub(crate) fn ring_lengths(
+    parts: &[&Body],
+    on: [(usize, usize); 2],
+    size: FilletSize,
+    face: FilletFace,
+    points: &[[f64; 3]],
+    spans: &[[f64; 2]],
+) -> Option<Body> {
+    use super::{on_face, ring_joint, straight_section};
+    use std::f64::consts::TAU;
+    let _span = solidcraft_profile::span("weld", "ring_lengths");
+    let named: Vec<(&str, &Body)> = parts.iter().map(|&b| ("", b)).collect();
+    let (&start, &next) = (points.first()?, points.get(1)?);
+    let read = |(part, f): (usize, usize)| on_face(parts.get(part)?, f, start, TOUCH);
+    let [(p, n), (q, m)] = [read(on[0])?, read(on[1])?];
+    let ring = ring_joint([p, q], [(on[0].0, on[0].1, n), (on[1].0, on[1].1, m)], &named)?;
+    // (a throat's legs as the whole ring has them, longer where the face dips; and room for a bead on
+    // a hole's wall, clear of the axis)
+    let (dip, high) = match face {
+        FilletFace::Flat => (0.0, 0.0),
+        FilletFace::Convex { height } => (0.0, height),
+        FilletFace::Concave { depth } => (depth, 0.0),
+    };
+    let legs = match size {
+        FilletSize::Legs(legs) => legs,
+        FilletSize::Throat(a) => [(a + dip) * std::f64::consts::SQRT_2; 2],
+    };
+    let (across, up) = (legs[ring.flat], legs[1 - ring.flat]);
+    if (ring.out < 0.0 && across + high >= ring.radius) || !ring_held(parts, on, &ring, [across, up]) {
+        return None;
+    }
+    // where round the ring each point of the path is, and which way the path runs
+    let place = |p: [f64; 3]| {
+        let v = vsub(p, ring.centre);
+        (dot(v, ring.y), dot(v, ring.z), dot(v, ring.n))
+    };
+    let off = |&p: &[f64; 3]| {
+        let (y, z, high) = place(p);
+        ((y * y + z * z).sqrt() - ring.radius).abs().max(high.abs()) > TOUCH
+    };
+    let angle = |p: [f64; 3]| {
+        let (y, z, _) = place(p);
+        z.det_atan2(y)
+    };
+    let from = angle(start);
+    let step = (angle(next) - from).det_sin();
+    if points.iter().any(off) || step.abs() <= 1e-9 {
+        return None;
+    }
+    let mut spans = spans.to_vec();
+    spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    if spans.len() > 1
+        && let (Some(&[first, to]), Some(&[_, end])) = (spans.first(), spans.last())
+        && first <= 1e-9
+        && end >= 1.0 - 1e-9
+    {
+        spans.remove(0);
+        spans.last_mut()?[1] = 1.0 + to;
+    }
+    let around = TAU * ring.radius;
+    let (&[first, one_end], &[_, end]) = (spans.first()?, spans.last()?);
+    let whole = spans.len() == 1 && one_end - first >= 1.0 - 1e-9;
+    let apart = |gap: f64| gap * around >= TOUCH;
+    if spans.iter().any(|[a, b]| (b - a) * around <= HAIR)
+        || !spans.windows(2).all(|w| apart(w[1][0] - w[0][1]))
+        || !(whole || apart(first + 1.0 - end))
+    {
+        return None;
+    }
+    let turns = |t: f64| from + step.signum() * t * TAU;
+    let runs: Vec<[f64; 2]> = spans.iter().map(|&[a, b]| if step > 0.0 { [turns(a), turns(b)] } else { [turns(b), turns(a)] }).collect();
+    let toes = [Vec2::new(0.0, ring.radius + ring.out * across), Vec2::new(up, ring.radius)];
+    let region = straight_section(Vec2::new(0.0, ring.radius), toes, face, None)?;
+    turned(&ring, &region, &runs, [0.1 * up, ring.radius + ring.out * 0.1 * across])
+}
+
+/// Whether a bead round `ring` with legs `across` the flat face and `up` the round one can be laid on its faces
+/// `on`, as [`leg_held`]: both lie beside the joint all the way round, nothing stands where the legs lie, and
+/// each toe rests on its face ([`rests_round`]). Not sampled.
+fn ring_held(parts: &[&Body], on: [(usize, usize); 2], ring: &Ring, [across, up]: [f64; 2]) -> bool {
+    let place = |p: Vec3| {
+        let v = vsub(arr(p), ring.centre);
+        let high = dot(v, ring.n);
+        (vsub(v, vscale(ring.n, high)), high)
+    };
+    let far = |v: [f64; 3]| dot(v, v).sqrt();
+    // the nearest to the axis and the farthest from it a straight piece of an edge comes
+    let from_axis = |a: Vec3, b: Vec3| {
+        let (a, b) = (place(a).0, place(b).0);
+        let d = vsub(b, a);
+        let t = if dot(d, d) > 0.0 { (-dot(a, d) / dot(d, d)).clamp(0.0, 1.0) } else { 0.0 };
+        [far(vadd(a, vscale(d, t))), far(a).max(far(b))]
+    };
+    let heights = |a: Vec3, b: Vec3| {
+        let (a, b) = (place(a).1, place(b).1);
+        [a.min(b), a.max(b)]
+    };
+    let on_foot = |p: &Vec3| {
+        let (v, high) = place(*p);
+        (far(v) - ring.radius).abs() <= TOUCH && high.abs() <= TOUCH
+    };
+    // (the middles of the pieces of an edge of face `i` that enter the band)
+    let entering = |i: usize, [lo, hi]: [f64; 2]| -> Vec<Vec3> {
+        let (body, face) = (parts[on[i].0], on[i].1 as u32);
+        // (`Body::edge_faces_and_points` runs its lines this close to a curved edge)
+        let chord = (body.size() * 1e-3).max(1e-4);
+        // (a round face's own seam has it on both sides, and the foot is where the legs start)
+        let edges = body.edge_faces_and_points();
+        let own = edges
+            .iter()
+            .enumerate()
+            .filter(|(_, (faces, points))| faces.contains(&face) && faces.iter().any(|&f| f != face) && !points.iter().all(on_foot));
+        own.filter_map(|(e, (_, points))| {
+            let grown = if matches!(body.edge_curve_kind(e), EdgeCurveKind::Line) { 0.0 } else { chord };
+            points.windows(2).find_map(|w| {
+                let &[a, b] = w else { return None };
+                let [near, away] = if i == ring.flat { from_axis(a, b) } else { heights(a, b) };
+                (near < hi - HAIR + grown && away > lo + HAIR - grown).then_some((a + b) * 0.5)
+            })
+        })
+        .collect()
+    };
+    let round = 1 - ring.flat;
+    let beside = |far: f64| if ring.out > 0.0 { [ring.radius, ring.radius + far] } else { [ring.radius - far, ring.radius] };
+    if !entering(ring.flat, beside(BESIDE)).is_empty() || !entering(round, [0.0, BESIDE]).is_empty() {
+        return false;
+    }
+    let body = |i: usize| parts[on[i].0];
+    let way_out = |p: Vec3| vunit(place(p).0).map_or(ring.n, |out| vscale(out, ring.out));
+    let open = entering(ring.flat, beside(across)).into_iter().all(|p| open_over(body(ring.flat), arr(p), ring.n))
+        && entering(round, [0.0, up]).into_iter().all(|p| open_over(body(round), arr(p), way_out(p)));
+    let whole = [[0.0, std::f64::consts::TAU]];
+    let (centre, n, y) = (ring.centre, ring.n, ring.y);
+    let toes = [
+        (ring.flat, Track::OnFlat { centre, n, y, radius: ring.radius + ring.out * TOE_ASKED * across }),
+        (round, Track::OnWall { centre, n, y, radius: ring.radius, up: TOE_ASKED * up }),
+    ];
+    open && toes.iter().all(|(i, line)| rests_round(body(*i), line, ring.radius, &whole) == Some(true))
+}
+
 /// What [`crate::weld_fillet::fillet_weld`] tells of one joint, for a bead made directly.
 pub(super) struct Told {
     /// Its angle and size notices, but a concave face's short throat, which the direct build tells

@@ -93,6 +93,22 @@ fn a_collar_is_its_profile_revolved() {
     close(volume(&body), collar_volume(10.0, collar), 1e-7, "flat collar volume");
 }
 
+/// A row of studs is one collar moved: the second's volume is the closed form, its box round its own
+/// place and axis (a stud along x, its collar standing from x = 50).
+#[test]
+fn a_second_stud_s_collar_is_the_first_moved() {
+    let _repeats = weld_repeat::Repeats::start();
+    let collar = StudCollar { outer: 14.0, height: 3.0 };
+    let build = |at: [f64; 3], axis: [f64; 3]| stud_weld(&StudWeld { at, axis, diameter: 10.0, collar }).unwrap();
+    let first = build([0.0; 3], [0.0, 0.0, 1.0]);
+    let second = build([50.0, 5.0, 0.0], [1.0, 0.0, 0.0]);
+    assert_eq!(second.face_count(), first.face_count());
+    close(volume(&second), collar_volume(10.0, collar), 1e-6, "the moved collar");
+    let bb = second.exact_bounds().unwrap();
+    let off = [bb.min.x - 50.0, bb.max.x - 53.0, bb.min.y + 2.0, bb.max.y - 12.0, bb.min.z + 7.0, bb.max.z - 7.0];
+    assert!(off.iter().all(|d| d.abs() < 1e-6), "{bb:?}");
+}
+
 #[test]
 fn a_collar_no_wider_than_the_stud_is_refused() {
     let w = StudWeld { at: [0.0; 3], axis: [0.0, 0.0, 1.0], diameter: 10.0, collar: StudCollar { outer: 10.0, height: 1.0 } };

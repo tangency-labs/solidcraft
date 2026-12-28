@@ -520,6 +520,10 @@ pub struct WeldSettings {
     /// (Q181). Left out of the file when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub flip_up: bool,
+    /// The design's butt and edge welds beside a fillet, which it runs on over where they lie flush in
+    /// their parts (B42-1). Given by the app for each build, read from the design as it is; never saved.
+    #[serde(skip)]
+    pub over: Vec<WeldSettings>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -588,6 +592,7 @@ impl Default for WeldSettings {
             root_face: None,
             root_radius: None,
             flip_up: false,
+            over: Vec::new(),
         }
     }
 }

@@ -7452,24 +7452,29 @@ fn lengths_of_a_straight_fillet_are_prisms_with_every_face_w202() {
     }
 }
 
-/// W202: a length is made as a prism only where its legs are proved on their faces: a notch 2 wide
-/// in the base's edge that comes to 3 mm from the web (legs 5) stops the length over it, and not the
-/// one beside it. Sampled at its ends and its middle, the length over it would pass.
+/// B11-8: lengths round a rod are pieces of its whole ring's bead, not beads of the kernel's (2 to 14 s
+/// for four). 4 lengths of 20 at 45 round a rod of radius 30, legs 5: the triangle of 12.5 mm² has its
+/// middle 30 + 5/3 from the axis, and a length turns 20/30 rad, so the four are 12.5 · 31.667 ·
+/// 0.66667 · 4 = 1055.556 mm³. Each starts and ends where the weld says it does.
 #[test]
-fn a_length_over_a_notch_under_its_toe_is_left_to_the_kernel_w202() {
-    let [web, base] = web_on_base(false);
-    let notch = block([-31.0, -13.0, -1.0], [-7.0, -11.0, 9.0]);
-    let base = solidcraft_kernel::boolean(&base, &notch, BoolOp::Cut).unwrap().unwrap();
-    let on = [(0, face_at(&web, [1.0, 0.0, 0.0], [-4.0, 0.0, 20.0])), (1, face_at(&base, UP, [-15.0, 0.0, 8.0]))];
-    let made = |from: f64, to: f64| {
-        let line = [[-4.0, from, 8.0], [-4.0, to, 8.0]];
-        super::direct::straight_lengths(
-            &[&web, &base],
-            on,
-            crate::weld_fillet::FilletSize::Legs([5.0; 2]),
-            crate::weld_fillet::FilletFace::Flat,
-            &[line],
-        )
+fn lengths_round_a_rod_are_pieces_of_its_ring_w335() {
+    let rod = solidcraft_kernel::cylinder([0.0, 0.0, 8.0].into(), UP.into(), 30.0, 40.0).unwrap();
+    let plate = block([-75.0, -75.0, 0.0], [75.0, 75.0, 8.0]);
+    let side = rod.face_hits_by_ray([60.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [50.0, 0.0, 8.0];
+    let line = vec![face("rod", side.face, side.point), face("plate", face_at(&plate, UP, top), top)];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 4, length_mm: 20.0, pitch_mm: 45.0 }));
+    });
+    let got = build_weld(&s, &[("rod", &rod), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+    let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    assert!((volume - 1055.556).abs() < 1e-2, "{volume}");
+    let row = got.notices.iter().find_map(|n| if let WeldNotice::Sections { sections, .. } = n { Some(sections.clone()) } else { None }).unwrap();
+    assert_eq!(row.len(), 4, "{row:?}");
+    // 1 out from the rod and 1 up, a hundredth of a radian inside each length's ends and past them
+    let held = |angle: f64| {
+        let p = [31.0 * angle.det_cos(), 31.0 * angle.det_sin(), 9.0];
+        got.bodies.iter().any(|b| matches!(b.classify_point(p.into()), Ok(solidcraft_kernel::PointClass::Inside)))
     };
     assert!(made(-19.0, -9.0).is_none(), "over the notch");
     let beside = made(0.0, 10.0).unwrap().volume_at(1e-9).unwrap();
@@ -8509,14 +8514,7 @@ fn a_fillet_s_from_to_covers_its_stretch_from_the_saved_start() {
     let past = build_weld(&settings(-20.0, [30.0, 20.0]), &parts).unwrap_or_else(|e| panic!("{e}"));
     assert!(near2(reach_along(&past.bodies, 1), [10.0, 20.0]), "{:?}", reach_along(&past.bodies, 1));
     assert!(
-        matches!(
-            past.notices.as_slice(),
-            [
-                WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { built: 1, saved: 1, .. }),
-                WeldNotice::PathLength { .. },
-                WeldNotice::PathRun { .. }
-            ]
-        ),
+        matches!(past.notices.as_slice(), [WeldNotice::ExtentPastEnd { .. }, WeldNotice::PathLength { .. }, WeldNotice::PathRun { .. }]),
         "{:?}",
         past.notices
     );

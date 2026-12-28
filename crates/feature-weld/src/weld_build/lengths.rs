@@ -9,8 +9,10 @@
 //! length, as large as the bead's own section there: it cannot reach the bead where the course
 //! passes by again. What then lies along the lengths is kept.
 //!
-//! shortcut: the ends cut here are square; upgrade when tapered or rounded ends are asked for on a
-//! curved bead's lengths.
+//! The ends cut here are square. A length with tapered or rounded ends on a joint the curved builder
+//! lays is sewn on its own instead ([`shaped`]).
+//! shortcut: any other builder's bead cut here keeps square ends, told; upgrade when that builder shapes
+//! the ends of a part of its path.
 
 use std::sync::{Arc, PoisonError};
 
@@ -42,7 +44,7 @@ const CORNER: f64 = 0.984_807_753_012_208;
 /// The turn (its cosine, 5 degrees) up to which an edge runs on into the next.
 pub(super) const RUNS_ON: f64 = 0.996_194_698_091_745_5;
 /// How near a bead an edge of a part lies along it (mm).
-const ALONG: f64 = 0.2;
+pub(super) const ALONG: f64 = 0.2;
 /// How many points of a course the Weld panel is given.
 const TOLD: u32 = 144;
 
@@ -99,13 +101,35 @@ fn whole(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: boo
         return Ok(kept);
     }
     let (built, _) = build_as_set(s, parts, Some(task), curved)?;
-    let paths = paths(s, parts, task, curved, &built);
+    let mut paths = paths(s, parts, task, curved, &built);
+    if let Some(path) = paths.first_mut().filter(|path| path.closed)
+        && let Some(same) = as_with_plain_toes(s, parts, task, curved, path)
+    {
+        *path = same;
+    }
     let made = Arc::new(Whole { settings: s.clone(), model: snapshot(parts), bodies: built.bodies, notices: built.notices, paths });
     let mut held = task.edit.whole.lock().unwrap_or_else(PoisonError::into_inner);
     // (two: a fillet's two sides are two welds here)
     held.truncate(1);
     held.insert(0, made.clone());
     Ok(made)
+}
+
+/// The closed course `path` of the fillet `s`, whose toes are blended, begun at the place and run the way round that the
+/// builder of plain toes has on the same joint, which lays its lengths itself: a From/To stays where it is when the toes
+/// are blended (W126). `None` where that is the same builder, or lays none there.
+fn as_with_plain_toes(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool, path: &Path) -> Option<Path> {
+    // (round a foot with corners both are laid by the foot's own builder)
+    if s.weld_type != "fillet" || !s.blend_toes || (s.all_around && !fillet_runs_closed(s, parts)) {
+        return None;
+    }
+    let plain = WeldSettings { blend_toes: false, overlap: None, extent: Some([0.0, path.length() / 4.0]), ..s.clone() };
+    let (built, _) = build_as_set(&plain, parts, Some(task), curved).ok()?;
+    let points = built.notices.iter().find_map(|n| if let WeldNotice::PathCourse { points } = n { Some(points) } else { None })?;
+    let (from, on) = (points.first()?.1, points.get(points.len() / 4)?.1);
+    let (off, at) = path.place(from);
+    // (each reads the round in steps of its own: a hundredth of the way round is still the same course)
+    (off.sqrt() <= 0.01 * path.length()).then(|| path.begun_at(at).same_way(Some([from, on])))
 }
 
 /// The weld `s` as set, its lengths laid along its path whatever its builder: by that builder where
@@ -222,10 +246,20 @@ fn cut_from_start(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, cu
     let start = if s.picks.contains_key("start") {
         None
     } else {
-        // (both sides: the arrow side's)
-        let both = s.weld_type == "fillet" && s.both_sides;
-        let near = if both { WeldSettings { both_sides: false, side: "arrow".to_owned(), ..s.clone() } } else { s.clone() };
-        whole(&whole_of(&near), parts, task, curved)?.paths.first().and_then(|path| new_start(s, parts, path))
+        let of = |one: &WeldSettings| -> Result<Option<WeldPick>> {
+            Ok(whole(&whole_of(one), parts, task, curved)?.paths.first().and_then(|path| new_start(s, parts, path)))
+        };
+        // (both sides, and the other side alone where the arrow side builds: the arrow side's, B11-7)
+        let arrow = || of(&WeldSettings { both_sides: false, side: "arrow".to_owned(), ..s.clone() });
+        let other = s.side == "other" && !s.all_around && !fillet_runs_closed(s, parts);
+        match (s.weld_type == "fillet", s.both_sides) {
+            (true, true) => arrow()?,
+            (true, false) if other => match arrow() {
+                Ok(Some(start)) => Some(start),
+                _ => of(s)?,
+            },
+            _ => of(s)?,
+        }
     };
     Ok((cut(&starting_at(s, start.as_ref()), parts, task, curved)?, start))
 }
@@ -292,8 +326,10 @@ pub(super) fn bends(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) 
         && groove_pieces(s, parts, bodies).is_some_and(|pieces| chained(pieces).iter().any(|p| !p.straight()))
 }
 
-/// An edge or a run of a course: points along it, each with how far along it is (mm).
-struct Piece(Vec<(f64, [f64; 3])>);
+/// An edge or a run of a course: points along it, each with how far along it is (mm). Of a fillet's joint, the edge it was read
+/// from too, as its part and its place there.
+#[derive(Clone)]
+struct Piece(Vec<(f64, [f64; 3])>, Option<(usize, usize)>);
 
 impl Piece {
     /// Through `points`, `length` long.
@@ -312,7 +348,7 @@ impl Piece {
             return None;
         }
         // (read off points on the curve, a hair shorter than it is)
-        Some(Self(out.into_iter().map(|(s, p)| (s * length / run, p)).collect()))
+        Some(Self(out.into_iter().map(|(s, p)| (s * length / run, p)).collect(), None))
     }
 
     fn line(a: [f64; 3], b: [f64; 3]) -> Option<Self> {
@@ -350,7 +386,7 @@ impl Piece {
 
     fn reversed(&self) -> Self {
         let length = self.length();
-        Self(self.0.iter().rev().map(|&(s, p)| (length - s, p)).collect())
+        Self(self.0.iter().rev().map(|&(s, p)| (length - s, p)).collect(), self.1)
     }
 
     /// `next`, which starts where this ends, added to it.
@@ -509,7 +545,27 @@ impl Path {
         let points = self.points.iter().rev().map(|&(s, p)| (length - s, p)).collect();
         // (a closed course's corner at its start stays there)
         let corners = self.corners.iter().map(|&c| if self.closed && c <= 0.0 { 0.0 } else { length - c }).collect();
-        Self { points, corners, closed: self.closed }
+        let open = self.open.iter().map(|&[from, to]| [length - to, length - from]).collect();
+        Self { points, corners, closed: self.closed, open }
+    }
+
+    /// It, a closed one, from the place `s` along it.
+    fn begun_at(&self, s: f64) -> Self {
+        let length = self.length();
+        if self.apart(s, 0.0) <= TOUCH {
+            return self.clone();
+        }
+        let at = self.at(s);
+        let mut points = vec![(0.0, at)];
+        points.extend(self.points.iter().filter(|p| p.0 > s + 1e-9).map(|&(t, p)| (t - s, p)));
+        points.extend(self.points.iter().skip(1).filter(|p| p.0 < s - 1e-9).map(|&(t, p)| (t + length - s, p)));
+        points.push((length, at));
+        let on = |&[from, to]: &[f64; 2]| {
+            let start = (from - s).rem_euclid(length);
+            [start, start + to - from]
+        };
+        let open = self.open.iter().map(on).collect();
+        Self::through(points).map_or_else(|| self.clone(), |path| Self { open, ..path })
     }
 
     /// It from where the weld's saved start is (`start`: the body its pick is on, and the pick), else
@@ -517,15 +573,7 @@ impl Path {
     fn started_at(&self, start: Option<(&Body, &Picked)>, first: Option<[f64; 3]>) -> Self {
         let length = self.length();
         if self.closed {
-            let Some(s) = start.and_then(|(_, p)| p.at).map(|p| self.place(p).1).filter(|&s| self.apart(s, 0.0) > TOUCH) else {
-                return self.clone();
-            };
-            let at = self.at(s);
-            let mut points = vec![(0.0, at)];
-            points.extend(self.points.iter().filter(|p| p.0 > s + 1e-9).map(|&(t, p)| (t - s, p)));
-            points.extend(self.points.iter().skip(1).filter(|p| p.0 < s - 1e-9).map(|&(t, p)| (t + length - s, p)));
-            points.push((length, at));
-            return Self::through(points).unwrap_or_else(|| self.clone());
+            return start.and_then(|(_, p)| p.at).map_or_else(|| self.clone(), |p| self.begun_at(self.place(p).1));
         }
         let ends = [self.at(0.0), self.at(length)];
         if let Some((body, p)) = start {
@@ -541,6 +589,14 @@ impl Path {
             Some(p) if far(p, ends[1]) + TOUCH < far(p, ends[0]) => self.reversed(),
             _ => self.clone(),
         }
+    }
+
+    /// It, a closed one, the way round that leads from the first place of `way` to the second by the shorter of the two.
+    fn same_way(self, way: Option<[[f64; 3]; 2]>) -> Self {
+        let Some([a, b]) = way.filter(|_| self.closed) else { return self };
+        let length = self.length();
+        let on = (self.place(b).1 - self.place(a).1).rem_euclid(length);
+        if on > 0.5 * length { self.reversed() } else { self }
     }
 
     /// What the Weld panel's From/To arrows stand on: its two ends where it is straight, else
@@ -595,6 +651,9 @@ fn paths(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: boo
     chained(pieces)
 }
 
+fn other_side_lost(built: &BuiltWeld) -> bool {
+    built.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. }))
+}
 /// The point of the weld's first pick.
 fn first_pick(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<[f64; 3]> {
     ["line", "groove", "area"].into_iter().find_map(|kind| picked(s, kind, parts).ok()?.iter().find_map(|p| p.at))
@@ -611,7 +670,7 @@ fn lengthwise(bodies: &[Body]) -> Vec<Body> {
 }
 
 /// How near the nearest of `bodies` lies to `p`, 0 inside one.
-fn off_bead(bodies: &[Body], p: [f64; 3]) -> f64 {
+pub(super) fn off_bead(bodies: &[Body], p: [f64; 3]) -> f64 {
     let one = |b: &Body| {
         let off = distance_within(b, p, ALONG);
         if off > ALONG && off.is_finite() && matches!(b.classify_point(p.into()), Ok(PointClass::Inside)) { 0.0 } else { off }
@@ -625,10 +684,11 @@ fn on_bead(bodies: &[Body], piece: &Piece, some: bool) -> bool {
     if some { piece.between().into_iter().any(along) } else { piece.between().into_iter().all(along) }
 }
 
-/// Adds record edge `edge` of `body` to `out`, but not one that lies on a piece already there: two
+/// Adds record edge `edge` of part `part` to `out`, but not one that lies on a piece already there: two
 /// parts that meet along the same line each have an edge on it.
-fn add_edge(out: &mut Vec<Piece>, body: &Body, edge: usize) {
-    let Some(piece) = Piece::edge(body, edge) else { return };
+fn add_edge(out: &mut Vec<Piece>, parts: &[(&str, &Body)], part: usize, edge: usize) {
+    let Some(piece) = parts.get(part).and_then(|(_, body)| Piece::edge(body, edge)) else { return };
+    let piece = Piece(piece.0, Some((part, edge)));
     let twin = |p: &Piece| {
         let (q, new) = (p.between(), piece.between());
         far(q[1], new[1]) <= TOUCH && (far(q[0], new[0]) <= TOUCH || far(q[0], new[2]) <= TOUCH)
@@ -647,9 +707,7 @@ fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curve
         && let Some(joint) = curved::joint(s, parts, Some(task))
     {
         for root in &joint.roots {
-            if let Some((_, body)) = parts.get(root.rest) {
-                add_edge(&mut out, body, root.edge);
-            }
+            add_edge(&mut out, parts, root.rest, root.edge);
         }
         out.retain(|p| on_bead(bodies, p, true));
         return out;
@@ -668,9 +726,11 @@ fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curve
     };
     let around = s.all_around && !fillet_picks_closed(s, parts);
     for edge in groups.iter().filter_map(|group| contact_edges(group, parts, around, true)).flatten() {
-        if let Some((_, body)) = parts.get(edge.part) {
-            add_edge(&mut out, body, edge.edge);
-        }
+        add_edge(&mut out, parts, edge.part, edge.edge);
+    }
+    // (and the joints across a gap beside them)
+    if s.side != "other" {
+        out.extend(super::gapped::found(s, parts).iter().flat_map(|f| &f.1).filter_map(|(_, joint)| Piece::joint(joint)));
     }
     out.retain(|p| on_bead(bodies, p, true));
     if !out.is_empty() {
@@ -691,7 +751,7 @@ fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curve
     }
     if out.is_empty() {
         for p in line.iter().filter(|p| p.edge) {
-            add_edge(&mut out, parts[p.part].1, p.index);
+            add_edge(&mut out, parts, p.part, p.index);
         }
     }
     out.retain(|p| on_bead(bodies, p, true));
@@ -750,7 +810,7 @@ fn seam_pieces(body: &Body, face: usize, bodies: &[Body]) -> Vec<Piece> {
 /// arrow side ([`toe_pieces`]), read as the groove was. `None` for picks that name no two plates.
 fn groove_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> Option<Vec<Piece>> {
     let mut groove = picked(s, "groove", parts).ok()?;
-    if let Some((slot, _)) = super::round_groove::butt_slot(parts, &groove) {
+    if let Some((slot, _)) = slot_of(parts, &groove) {
         return Some(rim_pieces(&slot));
     }
     // a touching mitre has no groove: its bead lies along the seam
@@ -811,7 +871,7 @@ fn cap_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> Vec
     let mut out: Vec<Piece> = joints.iter().filter_map(Piece::joint).filter(|p| on_bead(bodies, p, true)).collect();
     if out.is_empty() {
         for p in line.iter().filter(|p| p.edge) {
-            add_edge(&mut out, parts[p.part].1, p.index);
+            add_edge(&mut out, parts, p.part, p.index);
         }
         out.retain(|p| on_bead(bodies, p, true));
     }
@@ -1022,9 +1082,6 @@ fn share_along(piece: &Body, paths: &[Path], spans: &[(usize, [f64; 2])], cuts: 
     if out + within > 0.0 { within / (out + within) } else { 0.0 }
 }
 
-/// The beads `bodies` of the weld `s`, built whole and running along `paths`, cut to its lengths;
-/// `notices` what their builder told. `shift` and `second` as [`row_of`]'s; `from`: where the arrow
-/// side's lengths start, for the other side's.
 fn lay(
     s: &WeldSettings,
     parts: &[(&str, &Body)],

@@ -551,6 +551,12 @@ fn stands_in(t: &Body, b: &Body, bottom_loop: &[usize], up: [f64; 3], at: [f64; 
     if (0..3).any(|i| lo[i] >= to[i] || hi[i] <= from[i]) {
         return Ok(false);
     }
+    // the hole's middle inside both: the part stands in it, told without cutting the two (one that
+    // reaches below the plate; a plug weld made a body does not, and is told by the cut below: W140)
+    let middle: [f64; 3] = std::array::from_fn(|i| f64::midpoint(from[i], to[i]));
+    if low < -tol && [&prism, b].iter().all(|body| matches!(body.classify_point(v3(middle)), Ok(PointClass::Inside))) {
+        return Ok(true);
+    }
     let common = solidcraft_kernel::boolean(&prism, b, BoolOp::Intersect).ok().flatten();
     let shares = common.is_some_and(|c| c.volume_at(1e-9).unwrap_or(0.0) > tol);
     // (a part no deeper than the plate that leaves nothing of the hole, a plug weld made a body, is

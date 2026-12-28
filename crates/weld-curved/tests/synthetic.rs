@@ -11,7 +11,9 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, PointClass};
-use solidcraft_weld_curved::{Bead, Cover, Ends, Finish, Joint, Refusal, Size, fillet, fillet_sewn_ended};
+use solidcraft_weld_curved::{
+    Bead, Cover, EndShape, Ends, Finish, Joint, Length, Refusal, Size, fillet, fillet_length_sewn, fillet_sewn_ended, shaped_end,
+};
 
 /// Where the joints stand: as far from the origin as Test_Frame's upper joint.
 const AT: Vec3 = Vec3::new(212.0, -137.5, 418.25);
@@ -268,6 +270,35 @@ fn free_ends_are_tapered_and_rounded() {
             fillet_sewn_ended(&joint, Size { legs: [4.0, 4.0], finish: Finish::Flat }, &Ends::both(end)).unwrap_or_else(|e| panic!("{end:?}: {e}"));
         let total = sound(&format!("web with {end:?} ends"), &[Ok(sewn.bead)]);
         assert!((total - 8.0 * length).abs() < 1.0, "{end:?}: {total} mm3, not {}", 8.0 * length);
+    }
+
+    // W463: 30 mm of it from 5 mm on, square, and tapered: both ends reach to its middle, 15 of their 18 mm;
+    // and the last 10 mm of a tapered end whose tip lies 8 mm back on a root before this one
+    let joint = Joint { wall: &web, wall_face, edge, seat: &plate, seat_face, others: &[] };
+    let size = Size { legs: [4.0, 4.0], finish: Finish::Flat };
+    let curve = web.edge_curve(edge).expect("the edge's curve");
+    let [a, b] = curve.interval();
+    let t = |mm: f64| a + (b - a) * mm / 40.0;
+    let (long, least) = shaped_end(&joint, t(5.0), size.legs, End::Taper).expect("a tapered end");
+    assert!((long - 18.0).abs() < 1e-9 && (least - floor).abs() < 1e-9, "{long} mm, {least} at the tip");
+    let taper = |tip: Vec3, until: f64, reach: f64| Some(EndShape { end: End::Taper, tip, until: t(until), reach, floor });
+    let point = |mm: f64| curve.point(t(mm)).expect("a point of the edge");
+    let before = point(0.0) + (point(0.0) - point(8.0));
+    let mean = floor * floor + 4.0 * floor * rest / PI + 0.5 * rest * rest;
+    // the same over the share from u = 8/18 to 1: the sine's mean there, and its square's
+    let (u, q) = (8.0 / 18.0, PI / 2.0);
+    let sine = cad_geom::det::cos(u * q) / q / (1.0 - u);
+    let square = 0.5 * (1.0 + cad_geom::det::sin(2.0 * u * q) / (2.0 * q) / (1.0 - u));
+    let late = floor * floor + 2.0 * floor * rest * sine + rest * rest * square;
+    for (label, on, shapes, length) in [
+        ("30 mm, square", [5.0, 35.0], [None, None], 30.0),
+        ("30 mm, tapered", [5.0, 35.0], [taper(point(5.0), 20.0, 15.0), taper(point(35.0), 20.0, 15.0)], 30.0 * mean),
+        ("10 mm of a taper", [0.0, 10.0], [taper(before, 10.0, 18.0), None], 10.0 * late),
+    ] {
+        let length_of = Length { on: on.map(t), shapes };
+        let sewn = fillet_length_sewn(&joint, size, &Ends::both(End::Square), &length_of).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let total = sound(label, &[Ok(sewn.bead)]);
+        assert!((total - 8.0 * length).abs() < 1.0, "{label}: {total} mm3, not {}", 8.0 * length);
     }
 }
 

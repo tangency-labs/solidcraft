@@ -586,6 +586,12 @@ pub fn shaped_end(joint: &Joint<'_>, t: f64, legs: [f64; 2], end: End) -> Option
     section::shaped_end(&wall, &seat, curve.point(t)?, curve.tangent(t)?, legs, end)
 }
 
+/// One length of the bead [`fillet_sewn_ended`] sews with `ends`: the same bead there, but for the length's
+/// own ends.
+pub fn fillet_length_sewn(joint: &Joint<'_>, size: Size, ends: &Ends, length: &Length) -> Result<Sewn, Refusal> {
+    sewn_along(joint, size, ends, Some(length))
+}
+
 /// [`fillet_sewn`] with its ends as `ends` say: a tapered one four and a half legs long, a rounded
 /// one 1.4, each shorter where the root is. Where the joint runs out to flush the bead keeps its
 /// width to its end, and a square end stops short of the flat. A root that closes has no ends.
@@ -704,12 +710,7 @@ fn sewn_as(joint: &Joint<'_>, size: Size, ends: &Ends, only: Option<&Length>) ->
     // stand proud there, which one strip cannot: the root is then read again in strips.
     let n = ((length / COARSE).ceil() as usize).clamp(16, 400);
     tracer.bare = tracer.open_under([a, b], n);
-    // (measured along the root: a ring's parameter does not run evenly)
-    let long = |&[from, to]: &[f64; 2]| -> f64 {
-        let along: Vec<Vec3> = (0..=64).filter_map(|k| tracer.curve.point(from + (to - from) * f64::from(k) / 64.0)).collect();
-        along.windows(2).map(|w| (w[1] - w[0]).len()).sum()
-    };
-    stats.bare = tracer.bare.iter().map(long).sum();
+    stats.bare = tracer.bare.iter().map(|[from, to]| (to - from) * tracer.pace).sum();
     // Past an end the bead runs on from, as many more sections as take it RUN_ON times its
     // larger leg further, and no further than the root's last direction can stand for the root
     // itself round a cylinder (three quarters of its radius).

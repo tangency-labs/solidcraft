@@ -33,7 +33,8 @@ use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, KernelError, affine};
 
-use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, SeamSite, add, corners, lay, scale, site};
+use crate::weld_repeat;
+use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, SeamSite, add, corners, lay, scale, site, sub};
 use crate::weld_spot::{SpotPiece, SpotSide, SpotZone, check_sheets, positive};
 
 /// Why a fusion weld is refused.
@@ -142,6 +143,29 @@ struct Sizes {
 /// refuses; [`FusionRefusal::ArcTighterThanSeam`] for an arc tighter than the weld. The errors of
 /// the ops calls otherwise.
 pub fn fusion_weld(weld: &FusionWeld) -> Result<Fusion> {
+    let Some((at, end)) = straight(weld) else { return built(weld) };
+    let tapered = f64::from(u8::from(weld.shape == FusionShape::Tapered));
+    let sizes = [&weld.thicknesses[..], &end, &[weld.width, weld.depth, tapered]].concat();
+    // (a spot or a straight run turns no corner: nothing to tell)
+    Ok(Fusion { pieces: weld_repeat::pieces("fusion", &sizes, &at, || built(weld).map(|f| f.pieces))?, notices: Vec::new() })
+}
+
+/// The frame of a spot, or of a seam of one straight piece (at its start, x along it, z the normal),
+/// and the seam's end in it: what [`fusion_weld`]'s bodies depend on besides the sizes. `None` for any
+/// other path.
+fn straight(weld: &FusionWeld) -> Option<(affine::Matrix, [f64; 3])> {
+    let way = match weld.path[..] {
+        [] => [0.0; 3],
+        [SeamPiece::Line { to }] => sub(to, weld.start),
+        _ => return None,
+    };
+    let [n, x] = affine::orthonormal_axes(weld.normal, if weld.path.is_empty() { [1.0, 0.0, 0.0] } else { way }).ok()?;
+    let axes = [x, affine::apply_point(&affine::rotation([0.0; 3], n, FRAC_PI_2).ok()?, x), n];
+    Some((weld_repeat::frame(axes, weld.start), axes.map(|axis| affine::distance_along([0.0; 3], axis, way))))
+}
+
+/// [`fusion_weld`], every body built.
+fn built(weld: &FusionWeld) -> Result<Fusion> {
     let (t1, t2) = check_sheets(&weld.thicknesses)
         .map_err(|_| FusionRefusal::Invalid("fewer than two sheets, or a thickness that is not finite and positive"))?;
     if weld.thicknesses.len() != 2 {

@@ -46,6 +46,34 @@ fn to(x: f64, y: f64) -> SeamPiece {
     SeamPiece::Line { to: [x, y, 0.0] }
 }
 
+/// A second spot, and a second length of the same seam turned a quarter, are the first moved: the zone
+/// of a straight spot is the cylinder of radius 0.35 w from the top face to half way into the second
+/// sheet, at its own place.
+#[test]
+fn a_second_fusion_weld_of_the_same_sizes_is_the_first_moved() {
+    let _repeats = weld_repeat::Repeats::start();
+    let first = weld(vec![], FusionShape::Straight, 0.5);
+    let (r, deep) = (0.35 * W, T1 + 0.5 * T2);
+    let mut faces = Vec::new();
+    for start in [first.start, [40.0, -7.0, 0.0]] {
+        let got = fusion_weld(&FusionWeld { start, ..first.clone() }).unwrap();
+        let zone = &got.pieces.iter().find(|p| p.zone == SpotZone::Inside).unwrap().body;
+        close(volume(zone), PI * r * r * deep, "zone");
+        faces.push(zone.face_count());
+        let (lo, hi) = bounds(zone);
+        assert!((0..2).all(|k| (lo[k] + r - start[k]).abs() < 1e-6 && (hi[k] - r - start[k]).abs() < 1e-6), "{lo:?} {hi:?} at {start:?}");
+    }
+    assert_eq!(faces[0], faces[1]);
+    let along = |to: [f64; 3]| fusion_weld(&weld(vec![SeamPiece::Line { to }], FusionShape::Tapered, 0.5)).unwrap();
+    let (x, y) = (along([12.0, 0.0, 0.0]), along([0.0, 12.0, 0.0]));
+    for (a, b) in x.pieces.iter().zip(&y.pieces) {
+        close(volume(&b.body), volume(&a.body), "a length turned");
+        assert_eq!(a.body.face_count(), b.body.face_count());
+        let ((al, ah), (bl, bh)) = (bounds(&a.body), bounds(&b.body));
+        assert!((ah[0] - bh[1]).abs() < 1e-6 && (al[0] - bl[1]).abs() < 1e-6 && (ah[2] - bh[2]).abs() < 1e-6, "{al:?} {ah:?} {bl:?} {bh:?}");
+    }
+}
+
 /// A sphere's cap `2a` across and `h` high.
 fn cap(a: f64, h: f64) -> f64 {
     PI * h * (3.0 * a * a + h * h) / 6.0

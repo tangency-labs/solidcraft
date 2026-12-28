@@ -299,6 +299,28 @@ fn a_length_of_a_path_and_shaped_ends_build_as_on_parts() {
     assert!((ends - none).abs() < 1e-9, "a closed path has no ends");
 }
 
+/// A taper is as long as the bead is high with unequal legs too (B10-7): legs 6 and 10 at a right
+/// angle stand h = 60 / √136 = 5.145 high, not the 7.07 their longer toe reaches halfway between
+/// the legs. The section shrinks to its root evenly over h, so an end loses 2/3 · A · h, with
+/// h = 2 A / c and c the line between the toes; whichever way the section is flipped, and at 60°.
+#[test]
+fn a_taper_on_unequal_legs_is_as_long_as_the_bead_is_high() {
+    let straight = lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0)]);
+    for (legs, degrees, flip_side, flip_up) in
+        [([6.0, 10.0], 90.0_f64, false, false), ([10.0, 6.0], 90.0, true, false), ([6.0, 10.0], 90.0, false, true), ([6.0, 10.0], 60.0, false, false)]
+    {
+        let angle = degrees.to_radians();
+        let section = FloatSection::Fillet { legs, angle, flip_side, flip_up };
+        let got = float_weld_ended(&straight, UP, &section, &flat(), [End::Taper; 2]).unwrap();
+        let what = format!("{legs:?} at {degrees}, flipped {flip_side} {flip_up}");
+        assert_eq!(got.welds.len(), 1, "{what}");
+        check(&got.welds[0], &what);
+        let area = 0.5 * legs[0] * legs[1] * angle.det_sin();
+        let across = (legs[0] * legs[0] + legs[1] * legs[1] - 2.0 * legs[0] * legs[1] * angle.det_cos()).sqrt();
+        close(volume(&got.welds[0]), area * 40.0 - 2.0 * (2.0 / 3.0) * area * (2.0 * area / across), &what);
+    }
+}
+
 /// A floating edge weld's cap 6 wide melted 2 into the edges, flat: 12 mm² along 100. Tacks 10
 /// long at 10..20 and 50..60: half ellipsoids ½ · 4/3 π · 5 · r² with r a tack's radius, each valid,
 /// standing on the sketch (none of them below it). A layer 2 thick on a 10 mm square, run either

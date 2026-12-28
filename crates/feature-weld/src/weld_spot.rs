@@ -92,16 +92,20 @@
 //! proved, [`SpotRefusal::FaceNotSingleValued`] with no diameter that fits. A ball only for two
 //! sheets: in a stack every faying face has its own nugget, which no look draws.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::api::FaceHit;
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, Members, PointClass, affine, boolean, cylinder, offset_surface, point_closest, segment_closest,
-    split_body_by_sheet_where_it_cuts, thicken,
+    Body, BoolOp, CommonAxis, FaceSurface, KernelError, Members, PointClass, affine, boolean, common_axis, cylinder, face_surface, offset_surface,
+    point_closest, segment_closest, split_body_by_sheet_where_it_cuts, thicken,
 };
+
+use crate::weld_repeat;
+use crate::weld_seam::{len, sub};
+use crate::weld_tack::SQUARE;
 
 /// Why a spot is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -580,6 +584,31 @@ impl Layout {
         }
     }
 
+    /// Every number [`curved_pieces`] reads of the layout.
+    fn numbers(&self) -> Vec<f64> {
+        let mut out = vec![self.t_u, self.t_l, self.ball.unwrap_or(0.0)];
+        out.extend(self.zones.unwrap_or_default());
+        out.extend(match self.top {
+            None => [0.0; 3],
+            Some(Top::Flat(h)) => [1.0, h, 0.0],
+            Some(Top::Dish { rim, middle }) => [2.0, rim, middle],
+        });
+        out.extend(self.marks_on.map(|on| f64::from(u8::from(on))));
+        let (r, ends) = self.pin.unwrap_or_default();
+        out.push(r);
+        out.extend(ends.map(|c| c.unwrap_or(0.0)));
+        out
+    }
+
+    /// The widest footprint [`curved_pieces`] cuts from a face, its margins past the pin, the ball and
+    /// the marks included.
+    fn widest(&self) -> f64 {
+        let edge = self.zones.map_or(0.0, |z| z[2]);
+        let high = if let Some(Top::Flat(h)) = self.top { h } else { 0.0 };
+        let inside = self.ball.unwrap_or(0.0).max(self.pin.map_or(0.0, |p| p.0));
+        (edge + high).max(1.1 * edge.max(inside))
+    }
+
     /// Every length the spot builds with: its pieces' radii, heights, widths and depths.
     fn lengths(&self) -> Vec<f64> {
         let mut out = vec![self.t_l, self.thinnest];
@@ -641,23 +670,36 @@ fn placement(at: [f64; 3], normal: [f64; 3]) -> Result<affine::Matrix> {
 /// where `tilted` is given, made on the local `z = 0` and moved by it onto the tilted face.
 fn local_pieces(layout: &Layout, tol: f64, place: &affine::Matrix, tilted: Option<&affine::Matrix>) -> Result<Vec<SpotPiece>> {
     let (t_u, t_l) = (layout.t_u, layout.t_l);
+    // (the marks of the second face are the first's, moved, also where one spot is built alone)
+    let _repeats = weld_repeat::Repeats::start();
     let mut pieces = Vec::new();
     let inside = |body| SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through };
     if let Some(r) = layout.ball {
-        let mut ball = profiles::ball([0.0, 0.0, layout.ball_at], r, Some(place))?;
-        // held between the two outer faces, flush where it reaches them (guide SP16, SP02)
-        if r > t_u - layout.ball_at || r > t_l + layout.ball_at {
-            let (at, n) = (affine::apply_point(place, [0.0; 3]), [place[2][0], place[2][1], place[2][2]]);
-            ball = boolean(&ball, &column(at, n, 2.0 * r, [-t_l, t_u])?, BoolOp::Intersect)?
-                .ok_or(SpotRefusal::Invalid("a spot ball that came out empty between the outer faces"))?;
-        }
+        let ball = weld_repeat::body("spot ball", &[r, layout.ball_at, t_u, t_l], place, || {
+            let ball = profiles::ball([0.0, 0.0, layout.ball_at], r, Some(place))?;
+            // held between the two outer faces, flush where it reaches them (guide SP16, SP02)
+            if r > t_u - layout.ball_at || r > t_l + layout.ball_at {
+                let (at, n) = (affine::apply_point(place, [0.0; 3]), [place[2][0], place[2][1], place[2][2]]);
+                return boolean(&ball, &column(at, n, 2.0 * r, [-t_l, t_u])?, BoolOp::Intersect)?
+                    .ok_or(SpotRefusal::Invalid("a spot ball that came out empty between the outer faces"));
+            }
+            Ok(ball)
+        })?;
         pieces.push(inside(ball));
     }
     if let Some((r, [upper, lower])) = layout.pin {
-        pieces.push(inside(pin(r, t_u, t_l, upper, lower, tol, place)?));
+        let sizes = [r, t_u, t_l, upper.unwrap_or(0.0), lower.unwrap_or(0.0)];
+        pieces.push(inside(weld_repeat::body("spot pin", &sizes, place, || pin(r, t_u, t_l, upper, lower, tol, place))?));
     }
     if let (Some(zones), Some(top)) = (layout.zones, layout.top) {
         let _zones_span = solidcraft_profile::span("weld", "spot_zones");
+        let radii = [0.0, zones[0], zones[1], zones[2]];
+        // a zone is one body whatever face of whatever sheet it lies on: standing on z = 0 of its own
+        // frame, which is laid on the face
+        let (h, dish, shape) = match top {
+            Top::Flat(h) => (h, None, [h, 0.0, 0.0]),
+            Top::Dish { rim, middle } => (rim, Some(Dish::of(0.0, 1.0, zones[2], rim, middle, &radii, tol)?), [rim, middle, zones[2]]),
+        };
         let upper = tilted.map_or((t_u, place), |m| (0.0, m));
         for ((side, (face, place), sense), on) in
             [(SpotSide::Upper, upper, 1.0), (SpotSide::Lower, (-t_l, place), -1.0)].into_iter().zip(layout.marks_on)
@@ -665,34 +707,38 @@ fn local_pieces(layout: &Layout, tol: f64, place: &affine::Matrix, tilted: Optio
             if !on {
                 continue;
             }
-            let radii = [0.0, zones[0], zones[1], zones[2]];
-            let (h, dish) = match top {
-                Top::Flat(h) => (h, None),
-                Top::Dish { rim, middle } => (rim, Some(Dish::of(face, sense, zones[2], rim, middle, &radii, tol)?)),
-            };
+            let at = standing(place, face, sense);
             for (i, zone) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().enumerate() {
                 let (inner, outer) = (radii[i], radii[i + 1]);
                 // an edge zone held to the band's width (no room past it) is not drawn
                 if outer <= inner {
                     continue;
                 }
-                let mut curves = vec![line((inner, face), (outer, face))];
-                match &dish {
-                    Some(dish) => {
-                        curves.push(line((outer, face), (outer, dish.heights[i + 1])));
-                        curves.extend(profiles::curve_pieces(&dish.arc, [dish.at[i], dish.at[i + 1]])?);
-                        curves.push(line((inner, dish.heights[i]), (inner, face)));
+                let body = weld_repeat::body("spot mark", &[inner, outer, shape[0], shape[1], shape[2]], &at, || {
+                    let mut curves = vec![line((inner, 0.0), (outer, 0.0))];
+                    match &dish {
+                        Some(dish) => {
+                            curves.push(line((outer, 0.0), (outer, dish.heights[i + 1])));
+                            curves.extend(profiles::curve_pieces(&dish.arc, [dish.at[i], dish.at[i + 1]])?);
+                            curves.push(line((inner, dish.heights[i]), (inner, 0.0)));
+                        }
+                        None => curves.extend([line((outer, 0.0), (outer, h)), line((outer, h), (inner, h)), line((inner, h), (inner, 0.0))]),
                     }
-                    None => {
-                        let z = face + sense * h;
-                        curves.extend([line((outer, face), (outer, z)), line((outer, z), (inner, z)), line((inner, z), (inner, face))]);
-                    }
-                }
-                pieces.push(SpotPiece { body: revolve(&curves, place)?, zone, side });
+                    revolve(&curves, &at)
+                })?;
+                pieces.push(SpotPiece { body, zone, side });
             }
         }
     }
     Ok(pieces)
+}
+
+/// The frame of marks on the face at height `face` of the frame `place`: standing up along its z
+/// (`sense` 1), or turned half a turn about its x to stand down (-1).
+fn standing(place: &affine::Matrix, face: f64, sense: f64) -> affine::Matrix {
+    let [u, w, n, at] = *place;
+    let turned = |v: [f64; 4]| v.map(|c| sense * c);
+    [u, turned(w), turned(n), std::array::from_fn(|k| at[k] + face * n[k])]
 }
 
 /// A dished top on one face: the arc of its sphere through the rim and the middle, in the profile
@@ -1065,6 +1111,10 @@ pub fn spot_site_curved(sheets: &[&Body], picked: usize, face: usize, point: [f6
                     tightest = Some((c.distance, sheet, hit.face));
                 }
             }
+            // a flat or a round face says so itself; the footprint of any other is cut to prove it
+            if told_by_surface(b, hit.face, hit.point, normal, r, tol)? {
+                continue;
+            }
             let face_sheet = face_sheet(b, hit.face, tol)?;
             if !single_valued(&face_sheet, hit.point, normal, r)? {
                 folded = folded.or(Some((sheet, hit.face)));
@@ -1176,6 +1226,35 @@ fn footprint(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<Option<B
     Ok(boolean(sheet, &column(at, u, r, span(sheet, at, u, r)?)?, BoolOp::Intersect)?)
 }
 
+/// Whether face `face` of `b` is single-valued within `r` of the line through `at`, a point on it,
+/// along unit `u` by its surface alone, as [`single_valued`] proves it from the face's footprint: a
+/// plane, or a cylinder that the line runs straight out from the axis of and meets once, its normals
+/// within an eighth of a turn of the line (nearer the quarter turn the kernel's proof decides). The
+/// caller checks the face's edges, as for [`single_valued`]. False where the surface does not say.
+fn told_by_surface(b: &Body, face: usize, at: [f64; 3], u: [f64; 3], r: f64, tol: f64) -> Result<bool> {
+    let lean = |v: [f64; 3]| affine::distance_along([0.0; 3], u, v).abs();
+    match face_surface(b, face) {
+        Some(FaceSurface::Plane { normal, .. }) => Ok(lean(normal.vec().into()) >= FRAC_1_SQRT_2),
+        Some(FaceSurface::Cylinder { origin, axis, radius }) => {
+            let (origin, axis): ([f64; 3], [f64; 3]) = (origin.into(), axis.vec().into());
+            // the axis' point level with `at`, which the line passes through
+            let middle = along(origin, axis, affine::distance_along(origin, axis, at));
+            let on_line = along(at, u, affine::distance_along(at, u, middle));
+            if r > FRAC_1_SQRT_2 * radius || lean(axis) > SQUARE || len(sub(middle, on_line)) > tol {
+                return Ok(false);
+            }
+            // (a tube's far side lies two radii off)
+            for way in [u, u.map(|v| -v)] {
+                if b.face_hits_by_ray(at, way)?.iter().any(|h| h.face == face && h.distance > radius) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Whether the face sheet `sheet` is proved single-valued within `r` of the line through `at`
 /// along `u` (module docs): one piece there, every face of it with its normals proved within a
 /// quarter turn of the line, all the same way. The caller has checked that the face's edges lie
@@ -1219,6 +1298,46 @@ pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: Spo
         return spot_weld(&spot);
     }
     let (layout, tol) = checked_layout(&spot)?;
+    let build = || curved_pieces(sheets, site, diameter, &layout, tol);
+    match rolled_frame(sheets, site)?.filter(|_| site.room >= layout.widest()) {
+        Some((at, mut sizes)) => {
+            sizes.extend(layout.numbers());
+            weld_repeat::pieces("spot on rolled sheets", &sizes, &at, build)
+        }
+        None => build(),
+    }
+}
+
+/// The frame of a spot at `site` on rolled sheets, every face it crosses a cylinder about one axis:
+/// x along that axis, z along the spot's line. On the same faces, with room round it for what its look
+/// cuts from them, a spot comes out the same in this frame wherever it is; the numbers name the faces.
+/// `None` on any other sheets.
+fn rolled_frame(sheets: &[&Body], site: &SpotSite) -> Result<Option<(affine::Matrix, Vec<f64>)>> {
+    let (mut faces, mut names) = (Vec::new(), Vec::new());
+    for s in &site.sheets {
+        let Some(&b) = sheets.get(s.sheet) else {
+            return bad("a sheet of the site not in the list");
+        };
+        // (a sheet by its address: the weld being built holds the parts where they are)
+        names.push(std::ptr::from_ref(b) as usize as f64);
+        for face in [s.near, s.far] {
+            if !matches!(face_surface(b, face), Some(FaceSurface::Cylinder { .. })) {
+                return Ok(None);
+            }
+            faces.push((b, face));
+            names.push(face as f64);
+        }
+    }
+    let Ok(CommonAxis::About { axis, .. }) = common_axis(&faces) else {
+        return Ok(None);
+    };
+    let [n, x] = affine::orthonormal_axes(site.normal, axis)?;
+    let y = affine::apply_point(&affine::rotation([0.0; 3], n, FRAC_PI_2)?, x);
+    Ok(Some((weld_repeat::frame([x, y, n], site.at), names)))
+}
+
+/// [`spot_weld_on`]'s bodies on sheets that are not all flat and square to the spot's line.
+fn curved_pieces(sheets: &[&Body], site: &SpotSite, diameter: f64, layout: &Layout, tol: f64) -> Result<Vec<SpotPiece>> {
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
         return bad("fewer than two sheets");
     };

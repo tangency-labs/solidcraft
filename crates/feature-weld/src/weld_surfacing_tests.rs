@@ -61,6 +61,21 @@ fn a_layer_on_a_flat_face_with_each_kind_of_edge() {
     assert_eq!(part.try_record().unwrap(), &before, "part changed");
 }
 
+/// Three square layers of 1 mm on the block's 40 x 25 top: each a slab of its own, 1000 mm3 and six
+/// faces, one on the other.
+#[test]
+fn three_square_layers_are_three_slabs_one_on_the_other() {
+    let got = surfacing(&block(), &[TOP], None, &style(1.0, 3, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
+    assert_eq!(got.layers.len(), 3);
+    for (k, layer) in got.layers.iter().enumerate() {
+        close(volume(layer), 1000.0, 1e-6, "a layer");
+        assert_eq!(layer.face_count(), 6, "layer {k}");
+        let bb = layer.exact_bounds().unwrap();
+        let low = TOP[2] + k as f64;
+        assert!((bb.min.z - low).abs() < 1e-6 && (bb.max.z - low - 1.0).abs() < 1e-6, "layer {k}: {bb:?}");
+    }
+}
+
 #[test]
 fn two_layers_are_two_bodies() {
     let part = block();
