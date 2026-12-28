@@ -199,6 +199,36 @@ pub(super) fn join(
     }))
 }
 
+/// Checks an unfilled result before it replaces the input. An opening across the cap's
+/// contact with a rail can prevent the piece's hidden faces from closing. The round then
+/// needs a trimmed piece; returning the one-flat cap alone silently loses material.
+/// An opening wholly between the flats, such as a duct below the cap, does not cross this
+/// junction and retains its existing construction.
+///
+/// # Errors
+/// A classification failure; a typed refusal when a needed foot beside retained support
+/// was not built at an opening across the cap's contact with its rail.
+pub(super) fn check_unfilled(original: &Body, rounded: &Body, fills: &[FillToMitre]) -> Result<()> {
+    for fill in fills {
+        let p = fill.inside;
+        if rounded.classify_point([p.x, p.y, p.z])? != PointClass::Outside {
+            continue;
+        }
+        let p = fill.support_contact;
+        if original.classify_point([p.x, p.y, p.z])? == PointClass::Outside {
+            continue;
+        }
+        let p = fill.cap_contact;
+        if original.classify_point([p.x, p.y, p.z])? == PointClass::Outside {
+            return Err(Error::Refused {
+                operation: CALL,
+                reason: "an opening crosses the round's cap at a contact rail and its foot between the two flats was not built",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Marks the faces of `piece` at the places `hidden`, which its join must leave nothing of.
 fn hide(piece: &Body, hidden: &[usize]) -> Result<()> {
     with_body(CALL, piece, |_, b| {

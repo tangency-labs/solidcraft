@@ -4694,9 +4694,11 @@ fn blend_impl_tried(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
             }
-            // the rounds as they were made
+            // An unfilled round may stand only when it has not lost a required foot at an
+            // opening across the cap's contact with its rail.
             Ok(None) | Err(_) => {
                 crate::session::failure_back(failed);
+                fill_to_mitre::check_unfilled(given, body, &planned.fills)?;
                 blended.clone()
             }
         };

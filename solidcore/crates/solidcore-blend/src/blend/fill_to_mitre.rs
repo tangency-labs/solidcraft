@@ -56,6 +56,13 @@ pub struct FillToMitre {
     pub between: Prism,
     /// A point inside the piece: open air where the round ended on the other flat.
     pub inside: Point3,
+    /// The perpendicular projection of `inside` onto the supporting wall. Retained material
+    /// here distinguishes a missing foot from a witness deliberately removed by an opening.
+    pub support_contact: Point3,
+    /// Where that other flat meets the contact rail on this piece's wall. If this point is
+    /// outside the original solid, an opening crosses the cap at the rail: omitting a needed
+    /// piece cannot be accepted as an end on an uninterrupted flat.
+    pub cap_contact: Point3,
     /// A point of the flat the piece ends on, and its unit normal.
     pub end: [Vec3; 2],
     /// The same of the wall that runs on down to that flat, where the two flats meet past the
@@ -526,11 +533,20 @@ fn piece(section: Section, own: Wall, other: Wall, tol: f64) -> Option<FillToMit
     };
     let spot = foot + own.normal * (0.5 * clear);
     let inside = spot + out * (0.5 * (reach(over, out, spot) + reach(under, out, spot)));
-    let ok = far > 0.0 && height.is_finite() && half.is_finite() && inside.is_finite();
+    let support_contact = inside - own.normal * (0.5 * clear);
+    let cap_contact = own_at + out * reach(under, out, own_at);
+    let ok = far > 0.0
+        && height.is_finite()
+        && half.is_finite()
+        && inside.is_finite()
+        && support_contact.is_finite()
+        && cap_contact.is_finite();
     ok.then_some(FillToMitre {
         section,
         between,
         inside,
+        support_contact,
+        cap_contact,
         end: [over.at, over.normal],
         wall,
     })

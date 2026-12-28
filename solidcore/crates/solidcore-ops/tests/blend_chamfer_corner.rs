@@ -4590,3 +4590,153 @@ fn an_inside_corner_round_keeps_a_slot_above_unlike_feet() {
 fn a_turned_mirrored_inside_corner_round_keeps_a_slot_above_unlike_feet() {
     check_slotted_corner_round(true, true);
 }
+
+/// The 34-by-34-by-11 block loses its positive 25-by-25 quadrant and has 0.9 and 0.6
+/// foot chamfers. Its radius-2.4 round has section
+/// `D = {0 <= y <= r, 0 <= x <= r - sqrt(r^2 - (r-y)^2)}`.
+/// Thus `A = r^2 (1-pi/4)` and `M = integral_D y dA = r^3 (5/6-pi/4)`.
+/// The foot is `min(0.9+y, 0.6+x)`. With `d = 0.3`, its addition over the first
+/// plane's `(11-0.9) A - M`, including the tetrahedron behind the edge, is
+/// `r^3 (1/2-sqrt(2)/3) + d A/2 + r d^2/2 + d^3/12 - I`, where
+/// `I = integral_0^d (d-t) sqrt(r^2/2-t^2/4) dt`.
+/// Put `a = r/sqrt(2)`, `b = sqrt(a^2-d^2/4)`: integration gives
+/// `I = d (d b/2 + a^2 asin(d/(2a))) - 4 (a^3-b^3)/3`.
+/// The pocket's continued opening removes `2 integral_2^r X(y) dy`, namely
+/// `2 [r u - (u sqrt(r^2-u^2) + r^2 asin(u/r))/2]`, with `u = r-2`.
+/// These are plane/cylinder integrals, independent of a measured result and of floor height.
+fn pocketed_corner_round_volume() -> f64 {
+    let (r, d) = (2.4_f64, 0.3_f64);
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let area = r * r * (1.0 - quarter);
+    let moment = r.powi(3) * (5.0 / 6.0 - quarter);
+    let a = r / 2.0_f64.sqrt();
+    let b = (a * a - d * d / 4.0).sqrt();
+    let integral =
+        d * (d * b / 2.0 + a * a * (d / (2.0 * a)).asin()) - 4.0 * (a.powi(3) - b.powi(3)) / 3.0;
+    let foot = r.powi(3) * (0.5 - 2.0_f64.sqrt() / 3.0)
+        + d * area / 2.0
+        + r * d * d / 2.0
+        + d.powi(3) / 12.0
+        - integral;
+    let u = r - 2.0;
+    let pocket = 2.0 * (r * u - (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0);
+    10.1 * area - moment + foot - pocket
+}
+
+/// The cap/contact junction is at 0.9+2.4=3.3 on x=0 and 0.6+2.4=3.0 on y=0.
+/// Floors 0.08 above it are the working neighbor; floors 0.08 and 0.7 below it expose
+/// the one-flat cap's junction with the rail. The actual two-flat foot is below 1.5:
+/// its highest point is at `y = 2.25-sqrt(2.8575)`, `z = 0.9+y < 1.5`.
+/// All pockets therefore lie above the completed foot, rather than through it like the duct.
+/// Before rounding the volume is `5841 - 12.5(0.9^2+0.6^2)
+/// - (0.9*0.6^2/2-0.6^3/6) - 4*2.4*2 = 5807.049`.
+/// Below the junction, an unfilled round must be refused with its input untouched.
+/// Without the guard, a smaller successful round fails the refusal assertion. Both tests
+/// pair these regressions with the above-junction neighbor's derived volume.
+fn check_pocket_crossing_round_foot(mirror_and_turn: bool) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, PointClass, Turn};
+
+    all_fixes();
+    for swapped in [false, true] {
+        let junction = if swapped { 3.0 } else { 3.3 };
+        for gap in [0.08_f64, -0.08, -0.7] {
+            let floor = junction + gap;
+            let mut b = boolean(
+                make_box([-9.0, -9.0, 0.0], [34.0, 34.0, 11.0]).unwrap(),
+                make_box([0.0, 0.0, -1.0], [26.0, 26.0, 13.0]).unwrap(),
+                BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            for (at, distance) in [([12.0, 0.0, 0.0], 0.9), ([0.0, 12.0, 0.0], 0.6)] {
+                blend(
+                    &b,
+                    Blend::Chamfer,
+                    &[edge_at(&b, at)],
+                    &[distance],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap();
+            }
+            let (corner, size) = if swapped {
+                ([2.0, -4.0, floor], [2.4, 4.0, 2.0])
+            } else {
+                ([-4.0, 2.0, floor], [4.0, 2.4, 2.0])
+            };
+            b = boolean(b, make_box(corner, size).unwrap(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let map = |p: [f64; 3]| {
+                if mirror_and_turn {
+                    [-p[1], p[0], 11.0 - p[2]]
+                } else {
+                    p
+                }
+            };
+            if mirror_and_turn {
+                // Exchange x/y, then turn about y. The row-vector matrix also reverses z.
+                b.transform(&[
+                    [0.0, 1.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 0.0, 11.0, 1.0],
+                ])
+                .unwrap();
+            }
+            let before = b.volume(1e-12).unwrap();
+            assert!((before - 5807.049).abs() < 1e-6, "{before}");
+            let record = b.to_record().unwrap().0;
+            let made = blend_with(
+                &b,
+                Blend::Round,
+                &[edge_at(&b, map([0.0, 0.0, 6.0]))],
+                &[2.4],
+                &[],
+                Corners::Filled,
+                BlendOptions {
+                    turn: Turn::Auto,
+                    ..BlendOptions::default()
+                },
+            );
+            if gap < 0.0 {
+                assert!(
+                    made.is_err(),
+                    "swapped={swapped} turned={mirror_and_turn} floor={floor}: {made:?}"
+                );
+                assert_eq!(b.to_record().unwrap().0, record);
+                continue;
+            }
+            made.unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{report}");
+            let added = b.volume(1e-12).unwrap() - before;
+            let want = pocketed_corner_round_volume();
+            assert!((added - want).abs() < 1e-6, "{added} vs {want}");
+            let in_pocket = if swapped {
+                [2.2, 0.005, floor + 1.0]
+            } else {
+                [0.005, 2.2, floor + 1.0]
+            };
+            assert_eq!(
+                b.classify_point(map(in_pocket)).unwrap(),
+                PointClass::Outside
+            );
+        }
+    }
+}
+
+/// A pocket just above the cap contact keeps the full foot; crossing pockets cannot silently
+/// drop it. The pocket is checked in each wall, exchanging the roles of the foot planes.
+#[test]
+fn a_pocket_crossing_a_round_s_cap_contact_cannot_silently_drop_its_foot() {
+    check_pocket_crossing_round_foot(false);
+}
+
+/// Reflection and a half-turn exchange the support planes and reverse the upright direction.
+/// The same refusal and the same above-junction volume must survive both changes.
+#[test]
+fn a_turned_mirrored_pocket_cannot_silently_drop_a_round_s_foot() {
+    check_pocket_crossing_round_foot(true);
+}
