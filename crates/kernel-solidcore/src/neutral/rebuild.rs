@@ -723,7 +723,7 @@ fn seed(foot: &model::Pcurve, support: &SupportRecord, on: Option<&Surface>) -> 
     let (n, weighted) = foot_points(foot)?;
     let flat = stored(n.points.iter().map(|p| [p[0], p[1], 0.0]).collect(), n.weights.as_deref(), weighted, 1.0)?;
     let own = of(n.degree, n.knots.clone(), flat, n.weights.clone());
-    let (Some(on), SupportRecord::Nurbs { form, .. }) = (on, support) else { return Ok(own) };
+    let (Some(on), SupportRecord::Nurbs { form: net, .. }) = (on, support) else { return Ok(own) };
     if matches!(on, Surface::Plane { .. }) {
         // A plane's form has the plane's own parameters ([`on_analytic`]).
         return Ok(own);
@@ -742,7 +742,7 @@ fn seed(foot: &model::Pcurve, support: &SupportRecord, on: Option<&Surface>) -> 
         .map_err(|_| lost())
     };
     let curve = eval(&own)?;
-    let (on, form) = (SurfaceEval::new(on).map_err(|_| lost())?, SurfaceEval::new(&spline(form)).map_err(|_| lost())?);
+    let (on, form) = (SurfaceEval::new(on).map_err(|_| lost())?, SurfaceEval::new(&spline(net)).map_err(|_| lost())?);
     // One parameter for each control point: the mean of the knots it lies over.
     let p = own.degree as usize;
     let at: Vec<f64> = (0..own.points.len()).map(|i| own.knots.iter().skip(i + 1).take(p).sum::<f64>() / f64::from(own.degree)).collect();
@@ -754,6 +754,15 @@ fn seed(foot: &model::Pcurve, support: &SupportRecord, on: Option<&Surface>) -> 
         let q = form.project(p, near, 1e-9 * size).ok_or_else(lost)?;
         near = Some(q);
         want.push(q);
+    }
+    // A foot that starts on the seam of a support closed on itself may have been followed from the
+    // seam's other side, a whole turn off the form: it is brought back over it.
+    for (i, knots) in [&net.u_knots, &net.v_knots].into_iter().enumerate() {
+        let (Some(first), Some(last)) = (knots.first(), knots.last()) else { return Err(lost()) };
+        let (lo, hi) = want.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (q[i].min(lo), q[i].max(hi)));
+        let turn = last - first;
+        let off = turn * ((0.5 * (first + last) - 0.5 * (lo + hi)) / turn).round();
+        want.iter_mut().for_each(|q| q[i] += off);
     }
     // The spline over the foot's own knots, which are the kernel's stations, through those
     // points: each control point moved by what its own is short of, again and again. The kernel

@@ -16,7 +16,7 @@ use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::neutral::definition::{AskedSize, Defined, Fullness, Section, Size, SmoothOrder, Stations, SurfaceDefinition};
 use solidcraft_kernel_api::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral as model};
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
+use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel_services::brep::form;
 
 use super::{from_neutral, to_neutral};
@@ -746,6 +746,61 @@ fn a_round_of_varying_radius_crosses_by_its_law() {
     on_net("great circles", &read, read.record().faces.iter().position(net).unwrap(), LINEAR, off_balls);
 }
 
+/// Where `f` is least between `lo` and `hi`, and what it is there: the best of evenly spaced
+/// places, then closed in on.
+fn least(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> (f64, f64) {
+    let step = (hi - lo) / 24.0;
+    let near = (0..=24).map(|i| lo + step * f64::from(i)).min_by(|a, b| f(*a).total_cmp(&f(*b))).unwrap();
+    let (mut a, mut b) = ((near - step).max(lo), (near + step).min(hi));
+    for _ in 0..60 {
+        let (c, d) = (a + 0.382 * (b - a), b - 0.382 * (b - a));
+        if f(c) < f(d) { b = d } else { a = c }
+    }
+    let at = 0.5 * (a + b);
+    (at, f(at))
+}
+
+#[test]
+fn a_varying_round_has_its_laws_radius_at_the_spines_own_parameter() {
+    // The arch's curved upper rim, whose parameter does not run evenly along its length, from 0.3
+    // at x = 0 to 0.6 at x = 6.
+    let body = crate::fillet_variable(&arch(), v(3.0, 7.0, 5.0), v(0.0, 4.0, 5.0), 0.3, 0.6).unwrap();
+    let (given, back) = by_definition("a rim from 0.3 to 0.6", &body, None, None);
+    let stated = stated(&given, held(&body)[0]);
+    let SurfaceDefinition::Blend(b) = &stated.definition else { panic!("a round") };
+    let Size::Law(law) = &b.size else { panic!("{:?}", b.size) };
+    assert!(law.weights.is_none(), "{law:?}");
+    let radius = Curve::Spline { knots: law.knots.clone(), points: law.values.iter().map(|r| [*r, 0.0, 0.0]).collect() };
+    let radius = CurveEval::new(&radius).unwrap();
+    let spine = given.model.curves.iter().find(|c| Some(&c.id) == b.spine.as_ref()).unwrap();
+    let ends = match &spine.carrier {
+        model::CurveCarrier::Nurbs(n) | model::CurveCarrier::NurbsWeighted(n) => [n.knots[0], n.knots[n.knots.len() - 1]],
+        other => panic!("{other:?}"),
+    };
+    // The ball at t: the law's radius there, in from the wall and down from the top at the rim's
+    // point there.
+    let ball = |t: f64| {
+        let (e, r) = (curve_at(&spine.carrier, t), radius.point(t).unwrap().x);
+        assert!(off_arch(e).abs().max((e.z - 5.0).abs()) <= LINEAR || !(0.0..=6.0).contains(&e.x), "the spine at {t} is {e:?}");
+        let slope = 2.0 - 2.0 * e.x / 3.0;
+        let long = 1.0_f64.det_hypot(slope);
+        (v(e.x + r * slope / long, e.y - r / long, e.z - r), r)
+    };
+    let near = stated.claim.bound.unwrap();
+    // The round is the envelope of those balls: the nearest to any point of it just touches it.
+    lie_within("a rim from 0.3 to 0.6", &back.body, near, |p| {
+        let gap = |t: f64| {
+            let (c, r) = ball(t);
+            (p - c).len() - r
+        };
+        let (t, off) = least(gap, ends[0], ends[1]);
+        let rim = 1e-6 * (ends[1] - ends[0]);
+        // Past the wall's ends the net runs on over the wall carried on, which is no parabola.
+        let on_the_wall = (0.0..=6.0).contains(&curve_at(&spine.carrier, t).x);
+        if t - ends[0] < rim || ends[1] - t < rim || !on_the_wall { f64::NAN } else { off }
+    });
+}
+
 #[test]
 fn a_curved_rims_round_and_chamfer_cross() {
     // The arch's upper rim, rounded by half a millimetre: a ball of that radius stands half in
@@ -896,6 +951,52 @@ fn a_g2_round_crosses_by_its_order_and_fullness() {
     assert_eq!(b.section, Section::Smooth { order: SmoothOrder::G2, fullness: Fullness::EqualArea });
     let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 4.0).unwrap();
     by_definition("a rim's G2 round", &crate::fillet_g2(&rod, &[v(5.0, 0.0, 4.0)], 1.0).unwrap(), None, None);
+}
+
+/// `body` with its edge nearest `at` rounded by `radius` with sections of `order`, each as full as
+/// the ball's circle. The product asks for no order above G2, so solidcore is asked itself.
+fn smooth(body: &Body, at: Vec3, radius: f64, order: u32) -> Body {
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
+    use solidcore::query::api_queries::edge_closest_point;
+    let (made, _) = solidcore_ops::Body::from_record(body.record(), true).unwrap();
+    solidcore_ops::session::with_body("a smooth round", &made, |k, b| {
+        let p = solidcore::math::Point3::new(at.x, at.y, at.z);
+        let mut nearest = (f64::INFINITY, None);
+        for &e in b.edge_list() {
+            let d = edge_closest_point(k, b, e, p)?.closest.distance;
+            if d < nearest.0 {
+                nearest = (d, Some(e));
+            }
+        }
+        fillet_edges(k, b, &[nearest.1.unwrap()], radius, 2, order, GN_THUMBWEIGHT_EQUAL_AREA)
+    })
+    .unwrap();
+    Body::from_record(made.to_record().unwrap().0).unwrap()
+}
+
+#[test]
+fn g3_and_g4_rounds_cross_by_their_order() {
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 4.0).unwrap();
+    for (order, says) in [(3, SmoothOrder::G3), (4, SmoothOrder::G4)] {
+        let what = format!("a round of order {order}");
+        // At a square corner each section takes the area the ball's circle would: (1 - π/4) r².
+        let round = smooth(&block(), v(10.0, 5.0, 4.0), 1.0, order);
+        let (given, _) = by_definition(&what, &round, Some(400.0 - 10.0 * (1.0 - PI / 4.0)), None);
+        let SurfaceDefinition::Blend(b) = &stated(&given, held(&round)[0]).definition else { panic!("a round") };
+        assert_eq!(b.section, Section::Smooth { order: says, fullness: Fullness::EqualArea }, "{what}");
+        by_definition(&format!("a rim's round of order {order}"), &smooth(&rod, v(5.0, 0.0, 4.0), 1.0, order), None, None);
+        // A net of this order is not one of another.
+        let mut other = given.clone();
+        for s in &mut other.model.surfaces {
+            if let model::SurfaceCarrier::Defined(d) = &mut s.carrier
+                && let SurfaceDefinition::Blend(b) = &mut d.definition
+            {
+                b.section = Section::Smooth { order: SmoothOrder::G2, fullness: Fullness::EqualArea };
+            }
+        }
+        falls_to_its_net(&what, &other, "not proved");
+    }
 }
 
 #[test]
@@ -1052,8 +1153,9 @@ fn stated_and_read(what: &str, label: &Surface, net: &Surface) -> (Defined, Surf
 
 #[test]
 fn a_round_on_a_round_is_stated_and_read_with_the_first_as_its_support() {
-    // The kernel leaves a round on a round it makes on its net alone, so none of its bodies has
-    // one by its definition: the record's own is made here, one round standing on another.
+    // The first round here varies, and the kernel leaves a round on one of those on its net alone:
+    // the record's own is made here, one round standing on another. One the kernel makes is in
+    // [`a_round_whose_support_is_a_round_is_proved_and_crosses`].
     let (inner, inner_net) = procedural(&varied());
     let (mut outer, net) = procedural(&crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap());
     let first = ProceduralBlendRecord { definition: inner, net: net_record(&inner_net) };
@@ -1098,17 +1200,345 @@ fn rounds_that_run_onto_rounds_cross() {
     // A bore's mouth in a rod, by sizes held along a spine that is neither line nor circle.
     let bored = bored();
     let mouth = [v(24.0_f64.sqrt(), 1.0, 2.0)];
-    by_definition("a bore's round", &crate::fillet(&bored, &mouth, 0.25).unwrap(), None, None);
+    let round = crate::fillet(&bored, &mouth, 0.25).unwrap();
+    let (given, back) = by_definition("a bore's round", &round, None, None);
+    // Its ball stands a quarter in from the rod's wall and a quarter out from the bore's: no
+    // torus, the bore's axis crossing the rod's, but a pipe about the curve its centre runs on.
+    let centre = |turn: f64| {
+        let (y, z) = (1.25 * turn.det_cos(), 2.0 + 1.25 * turn.det_sin());
+        v((4.75 * 4.75 - y * y).sqrt(), y, z)
+    };
+    let turn = |p: Vec3| (p.z - 2.0).det_atan2(p.y);
+    let fit = |given: &NeutralBody, body: &Body| stated(given, held(body)[0]).claim.bound.unwrap();
+    lie_within("a bore's round", &back.body, fit(&given, &round), |p| off_pipe(p, turn(p), centre, 0.25));
     let cut = crate::chamfer(&bored, &mouth, 0.25).unwrap();
-    let (given, _) = by_definition("a bore's chamfer", &cut, None, None);
+    let (given, back) = by_definition("a bore's chamfer", &cut, None, None);
+    // Its section at a turn about the bore: a centre as far off both walls, so far that each foot
+    // is a quarter along its tangent plane from where the two planes meet. That quarter is the
+    // offset times √((1 - q) / (1 + q)), q the cosine between the ways to the feet.
+    let feet = |turn: f64| {
+        let to_bore = v(0.0, -turn.det_cos(), -turn.det_sin());
+        let mut off = 0.25;
+        let mut ends = [Vec3::ZERO; 2];
+        for _ in 0..60 {
+            let (y, z) = ((1.0 + off) * turn.det_cos(), 2.0 + (1.0 + off) * turn.det_sin());
+            let c = v(((5.0 - off) * (5.0 - off) - y * y).sqrt(), y, z);
+            let to_rod = v(c.x, c.y, 0.0).normalized().unwrap();
+            let q = to_rod.dot(to_bore);
+            ends = [c + to_rod * off, c + to_bore * off];
+            off = 0.25 * ((1.0 + q) / (1.0 - q)).sqrt();
+        }
+        ends
+    };
+    lie_within("a bore's chamfer", &back.body, fit(&given, &cut), |p| {
+        let off = |t: f64| {
+            let [a, b] = feet(t);
+            let along = (b - a).normalized().unwrap();
+            (p - a - along * (p - a).dot(along)).len()
+        };
+        least(off, turn(p) - 0.4, turn(p) + 0.4).1
+    });
     let SurfaceDefinition::Blend(b) = &stated(&given, held(&cut)[0]).definition else { panic!("a chamfer") };
     assert_eq!(b.size, Size::Setbacks([0.25; 2]), "its feet hold the setbacks along the mouth");
 }
 
-/// `given` with each support that is a net of a plane or a cylinder stated as that surface, its
-/// foot in the surface's own parameters, as a kernel that holds its supports so writes them; and
-/// how many of each.
-fn on_analytic_supports(given: &NeutralBody) -> (NeutralBody, [usize; 2]) {
+/// How far `p` is off the skin of a pipe of radius `r` about the curve `centre`, near its place
+/// `at`.
+fn off_pipe(p: Vec3, at: f64, centre: impl Fn(f64) -> Vec3, r: f64) -> f64 {
+    least(|t| (p - centre(t)).len(), at - 0.4, at + 0.4).1 - r
+}
+
+/// A body bored beside its axis, the edge of the bore's mouth picked, and what the bore comes
+/// through: its name and the surface.
+struct Mouth {
+    kind: &'static str,
+    carrier: Option<model::SurfaceCarrier>,
+    bored: Body,
+    pick: Vec3,
+    /// The bore's axis runs up z through this place, at this radius.
+    axis: [f64; 2],
+    bore: f64,
+    size: f64,
+    /// Where a ball's centre so far in from the surface is over a place (x, y).
+    under: fn(f64, f64, f64) -> f64,
+}
+
+fn mouths() -> [Mouth; 3] {
+    let frame = model::Frame { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0] };
+    let bore = |body: &Body, [x, y]: [f64; 2], r: f64| {
+        let tool = cylinder(v(x, y, -10.0), v(0.0, 0.0, 1.0), r, 20.0).unwrap();
+        boolean(body, &tool, BoolOp::Cut).unwrap().unwrap()
+    };
+    [
+        // 3 ρ + 2 y = 6 about y, 1.33 out at y = 1.
+        Mouth {
+            kind: "cone",
+            carrier: None,
+            bored: bore(&cone(), [0.0, 1.0], 0.3),
+            pick: v(0.3, 1.0, (16.0_f64 / 9.0 - 0.09).sqrt()),
+            axis: [0.0, 1.0],
+            bore: 0.3,
+            size: 0.1,
+            under: |x, y, r| {
+                let out = (6.0 - 2.0 * y - r * 13.0_f64.sqrt()) / 3.0;
+                (out * out - x * x).sqrt()
+            },
+        },
+        Mouth {
+            kind: "sphere",
+            carrier: Some(model::SurfaceCarrier::Sphere { frame, radius: 5.0 }),
+            bored: bore(&crate::sphere(v(0.0, 0.0, 0.0), 5.0).unwrap(), [0.0, 2.0], 1.0),
+            pick: v(1.0, 2.0, 20.0_f64.sqrt()),
+            axis: [0.0, 2.0],
+            bore: 1.0,
+            size: 0.25,
+            under: |x, y, r| ((5.0 - r) * (5.0 - r) - x * x - y * y).sqrt(),
+        },
+        Mouth {
+            kind: "torus",
+            carrier: Some(model::SurfaceCarrier::Torus { frame, major: 5.0, minor: 2.0 }),
+            bored: bore(&crate::torus(v(0.0, 0.0, 0.0), 5.0, 2.0).unwrap(), [0.0, 5.5], 0.75),
+            pick: v(0.75, 5.5, (4.0 - (0.75_f64.det_hypot(5.5) - 5.0) * (0.75_f64.det_hypot(5.5) - 5.0)).sqrt()),
+            axis: [0.0, 5.5],
+            bore: 0.75,
+            size: 0.2,
+            under: |x, y, r| {
+                let out = x.det_hypot(y) - 5.0;
+                ((2.0 - r) * (2.0 - r) - out * out).sqrt()
+            },
+        },
+    ]
+}
+
+#[test]
+fn rounds_and_chamfers_against_a_cone_a_sphere_and_a_torus_cross() {
+    for m in mouths() {
+        let (what, on) = (format!("a round against a {}", m.kind), |b: &Defined| {
+            let SurfaceDefinition::Blend(b) = &b.definition else { panic!("a round") };
+            b.supports.iter().filter_map(|s| s.stated_kind.clone()).collect::<Vec<_>>()
+        });
+        let round = crate::fillet(&m.bored, &[m.pick], m.size).unwrap();
+        let (given, back) = by_definition(&what, &round, None, None);
+        let d = stated(&given, held(&round)[0]);
+        assert!(on(d).iter().any(|k| k == m.kind), "{what}: {:?}", on(d));
+        // The ball stands its radius in from the surface and out from the bore.
+        let centre = |t: f64| {
+            let r = m.bore + m.size;
+            let (x, y) = (m.axis[0] + r * t.det_cos(), m.axis[1] + r * t.det_sin());
+            v(x, y, (m.under)(x, y, m.size))
+        };
+        let turn = |p: Vec3| (p.y - m.axis[1]).det_atan2(p.x - m.axis[0]);
+        lie_within(&what, &back.body, d.claim.bound.unwrap(), |p| off_pipe(p, turn(p), centre, m.size));
+        // The surface stated as itself, and the bore as its cylinder, whose foot goes once round it
+        // from seam to seam.
+        let known: Vec<_> = m.carrier.iter().map(|c| (m.kind, c.clone())).collect();
+        let (given, [_, curved]) = on_analytic_supports(&given, &known);
+        assert!(curved >= 2, "{what}: {curved} curved supports");
+        let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(back.not_kept.is_empty(), "{what}, on it as itself: {:?}", back.not_kept);
+        assert_eq!(held(&back.body).len(), held(&round).len(), "{what}");
+        let what = format!("a chamfer against a {}", m.kind);
+        let cut = crate::chamfer(&m.bored, &[m.pick], m.size).unwrap();
+        let (given, _) = by_definition(&what, &cut, None, None);
+        let d = stated(&given, held(&cut)[0]);
+        assert!(on(d).iter().any(|k| k == m.kind), "{what}: {:?}", on(d));
+    }
+}
+
+/// The arch under a sloping top, z = 4 - 0.2 (x - 3) - 0.1 (y - 4).
+fn sloped() -> Body {
+    let n = v(0.2, 0.1, 1.0).normalized().unwrap();
+    let x = v(1.0, 0.0, -0.2).normalized().unwrap();
+    let top = Plane { origin: v(3.0, 4.0, 4.0), x, y: n.cross(x) };
+    let q = |x: f64, y: f64| Vec2::new(x, y);
+    let sheet = Region2 { outer: Loop2::polygon(&[q(-20.0, -20.0), q(20.0, -20.0), q(20.0, 20.0), q(-20.0, 20.0)]), holes: Vec::new() };
+    let over = crate::extrude(&top, &[sheet], 0.0, 10.0).unwrap().pop().unwrap();
+    boolean(&arch(), &over, BoolOp::Cut).unwrap().unwrap()
+}
+
+/// The place at `x` and `r` off the line a ball of radius 0.5 runs along [`sloped`]'s curved rim,
+/// the way to it `f` of the way from the wall's normal to the top's.
+fn about_the_rim(x: f64, r: f64, f: f64) -> Vec3 {
+    let up = v(0.2, 0.1, 1.0).normalized().unwrap();
+    let mut foot = x;
+    let mut p = Vec3::ZERO;
+    for _ in 0..60 {
+        // The ball touches the wall over `foot`: half in from there, and half under the top.
+        let wall = v(2.0 * foot / 3.0 - 2.0, 1.0, 0.0).normalized().unwrap();
+        let c = v(foot, 4.0 + foot * (6.0 - foot) / 3.0, 0.0) - wall * 0.5;
+        let z = 4.0 - (0.5 + (c - v(3.0, 4.0, 0.0)).dot(up)) / up.z;
+        p = v(c.x, c.y, z) + (wall * (1.0 - f) + up * f).normalized().unwrap() * r;
+        foot += x - p.x;
+    }
+    p
+}
+
+#[test]
+fn a_round_whose_support_is_a_round_is_proved_and_crosses() {
+    // The sloping rim rounded by 0.5, the part cut square across at x = 2, and the cut's edges
+    // with the wall, that round and the top rounded by 0.2: the middle one rolls on the first round.
+    let rim = crate::fillet(&sloped(), &[v(3.0, 7.0, 3.7)], 0.5).unwrap();
+    let away = box_solid(v(-1.0, -1.0, -1.0), v(2.0, 9.0, 9.0)).unwrap();
+    let part = boolean(&rim, &away, BoolOp::Cut).unwrap().unwrap();
+    let picks = [v(2.0, 20.0 / 3.0, 1.5), about_the_rim(2.0, 0.5, 0.5), v(2.0, 3.0, 4.3)];
+    let body = crate::fillet(&part, &picks, 0.2).unwrap();
+    let (given, back) = by_definition("a round on a round", &body, None, None);
+    let on_a_round = |f: usize| {
+        let SurfaceDefinition::Blend(b) = &stated(&given, f).definition else { return false };
+        let carrier = |id: &str| &given.model.surfaces.iter().find(|s| s.id == id).unwrap().carrier;
+        b.supports.iter().any(|s| matches!(carrier(&s.surface), model::SurfaceCarrier::Defined(_)))
+    };
+    let outer: Vec<usize> = held(&body).into_iter().filter(|f| on_a_round(*f)).collect();
+    let [f] = outer[..] else { panic!("{outer:?} stand on a round, of {:?}", held(&body)) };
+    // Its ball's centre is 0.2 in from the cut and 0.3 off the first ball's line.
+    let to = back.faces.iter().find(|(from, _)| *from == f as u64).unwrap().1 as usize;
+    on_net("a round on a round", &back.body, to, stated(&given, f).claim.bound.unwrap(), |p| {
+        let (at, d) = least(|f| (p - about_the_rim(2.2, 0.3, f)).len(), 0.0, 1.0);
+        // Past its ends the ball leaves the first round.
+        if !(1e-6..=1.0 - 1e-6).contains(&at) { f64::NAN } else { d - 0.2 }
+    });
+}
+
+/// `c` at `t`, on the model's own parameters.
+fn curve_at(c: &model::CurveCarrier, t: f64) -> Vec3 {
+    let round = |f: &model::Frame, a: f64, b: f64| {
+        let (o, x, axis) = (Vec3::from(f.origin), Vec3::from(f.x), Vec3::from(f.axis));
+        o + x * (a * t.det_cos()) + axis.cross(x) * (b * t.det_sin())
+    };
+    let spline = |n: &model::NurbsCurve, weighted: bool| {
+        let curve = match &n.weights {
+            None => Curve::Spline { knots: n.knots.clone(), points: n.points.clone() },
+            Some(w) => {
+                let homogeneous = n.points.iter().zip(w).map(|(p, w)| {
+                    let k = if weighted { 1.0 } else { *w };
+                    [p[0] * k, p[1] * k, p[2] * k, *w]
+                });
+                Curve::RationalSpline { knots: n.knots.clone(), homogeneous: homogeneous.collect() }
+            }
+        };
+        CurveEval::new(&curve).unwrap().point(t).unwrap()
+    };
+    match c {
+        model::CurveCarrier::Line { origin, direction } => Vec3::from(*origin) + Vec3::from(*direction) * t,
+        model::CurveCarrier::Circle { frame, radius } => round(frame, *radius, *radius),
+        model::CurveCarrier::Ellipse { frame, major, minor } => round(frame, *major, *minor),
+        model::CurveCarrier::Nurbs(n) => spline(n, false),
+        model::CurveCarrier::NurbsWeighted(n) => spline(n, true),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `c` at `t` on a plane or a net.
+fn pcurve_at(c: &model::Pcurve, t: f64) -> [f64; 2] {
+    let round = |centre: [f64; 2], x: [f64; 2], a: f64, b: f64, sense: model::Sense| {
+        let turn = if sense == model::Sense::Forward { 1.0 } else { -1.0 };
+        let (c, s) = (a * t.det_cos(), turn * b * t.det_sin());
+        [centre[0] + c * x[0] - s * x[1], centre[1] + c * x[1] + s * x[0]]
+    };
+    let spline = |n: &model::NurbsPcurve, weighted: bool| {
+        let points = n.points.iter().map(|p| [p[0], p[1], 0.0]).collect();
+        let flat = model::NurbsCurve { degree: n.degree, knots: n.knots.clone(), points, weights: n.weights.clone(), periodic: false };
+        let p = curve_at(&if weighted { model::CurveCarrier::NurbsWeighted(flat) } else { model::CurveCarrier::Nurbs(flat) }, t);
+        [p.x, p.y]
+    };
+    match c {
+        model::Pcurve::Circle { centre, x, radius, sense } => round(*centre, *x, *radius, *radius, *sense),
+        model::Pcurve::Ellipse { centre, x, major, minor, sense } => round(*centre, *x, *major, *minor, *sense),
+        model::Pcurve::Nurbs(n) => spline(n, false),
+        model::Pcurve::NurbsWeighted(n) => spline(n, true),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A net of the model as the record's surface.
+fn as_spline(net: &model::NurbsSurface, weighted: bool) -> Surface {
+    let rows = net.points.iter().enumerate().map(|(i, row)| {
+        row.iter()
+            .enumerate()
+            .map(|(j, p)| {
+                let w = net.weights.as_ref().map_or(1.0, |w| w[i][j]);
+                let k = if weighted { 1.0 } else { w };
+                [p[0] * k, p[1] * k, p[2] * k, w]
+            })
+            .collect()
+    });
+    Surface::RationalSpline { u_knots: net.u_knots.clone(), v_knots: net.v_knots.clone(), homogeneous: rows.collect() }
+}
+
+#[test]
+fn an_edge_on_a_plain_curve_has_its_interval_and_pcurves_on_that_curves_parameter() {
+    // A circle's angle is not the parameter of its net, but at its ends and middles: one paired
+    // with the other's interval or pcurve is off the edge between them.
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 4.0).unwrap();
+    let corner = [v(10.0, 5.0, 4.0), v(5.0, 10.0, 4.0), v(10.0, 10.0, 2.0)];
+    let (mut on_nets, mut checked) = (0, 0);
+    for (what, body) in [
+        ("a rim's round", rounded_rod().0),
+        ("a rim's G2 round", crate::fillet_g2(&rod, &[v(5.0, 0.0, 4.0)], 1.0).unwrap()),
+        ("a rim's chamfer", crate::chamfer(&rod, &[v(5.0, 0.0, 4.0)], 1.0).unwrap()),
+        ("a rounded corner", crate::fillet(&block(), &corner, 1.0).unwrap()),
+        ("an arch's round", crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap()),
+        ("a varying round", varied()),
+        ("a bored rod", bored()),
+        ("a coil", coil()),
+    ] {
+        let given = to_neutral(&body).unwrap();
+        let m = &given.model;
+        for (e, edge) in m.edges.iter().enumerate() {
+            let model::EdgeCarrier::Bounded { curve, interval } = &edge.carrier else { panic!("{what}: {edge:?}") };
+            let curve = &m.curves.iter().find(|c| c.id == *curve).unwrap().carrier;
+            assert!(!matches!(curve, model::CurveCarrier::Form(_)), "{what}: edge {e} on a form");
+            if !matches!(curve, model::CurveCarrier::Line { .. } | model::CurveCarrier::Circle { .. } | model::CurveCarrier::Ellipse { .. }) {
+                continue;
+            }
+            let of = given.edges.iter().find(|(_, id)| *id == edge.id).unwrap().0;
+            on_nets += usize::from(body.record().edges[of as usize].nurbs.is_some());
+            let near = LINEAR + edge.tolerance.unwrap_or(0.0);
+            let vertex = |id: &str| Vec3::from(m.vertices.iter().find(|x| x.id == id).unwrap().point);
+            for (t, id) in interval.iter().zip([&edge.start, &edge.end]) {
+                let off = (curve_at(curve, *t) - vertex(id)).len();
+                assert!(off <= near, "{what}: edge {e} at {t} is {off} off its vertex");
+            }
+            for c in m.coedges.iter().filter(|c| c.edge == edge.id) {
+                let Some(pcurve) = &c.pcurve else { continue };
+                let face = &m.loops.iter().find(|l| l.id == c.owner_loop).unwrap().face;
+                let face = m.faces.iter().find(|f| f.id == *face).unwrap();
+                let surface = &m.surfaces.iter().find(|s| s.id == face.surface).unwrap().carrier;
+                let net = match surface {
+                    model::SurfaceCarrier::Plane { .. } => None,
+                    model::SurfaceCarrier::Nurbs(n) => Some(as_spline(n, false)),
+                    model::SurfaceCarrier::NurbsWeighted(n) => Some(as_spline(n, true)),
+                    model::SurfaceCarrier::Defined(d) => Some(as_spline(&d.net, d.weighted)),
+                    other => panic!("{what}: a pcurve on {other:?}"),
+                };
+                let net = net.map(|n| SurfaceEval::new(&n).unwrap());
+                let near = near + face.tolerance.unwrap_or(0.0);
+                for i in 0..=16 {
+                    let t = interval[0] + (interval[1] - interval[0]) * f64::from(i) / 16.0;
+                    let uv = pcurve_at(pcurve, t);
+                    let on = match (&net, surface) {
+                        (Some(net), _) => net.point(uv).unwrap(),
+                        (None, model::SurfaceCarrier::Plane { frame }) => {
+                            let (o, x, axis) = (Vec3::from(frame.origin), Vec3::from(frame.x), Vec3::from(frame.axis));
+                            o + x * uv[0] + axis.cross(x) * uv[1]
+                        }
+                        _ => unreachable!(),
+                    };
+                    let off = (on - curve_at(curve, t)).len();
+                    assert!(off <= near, "{what}: edge {e} in face {} at {t} is {off} off", face.id);
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(on_nets > 0 && checked > 0, "{on_nets} edges held on nets, {checked} places of pcurves");
+}
+
+/// `given` with each support that is a net of a plane, a cylinder or a cone stated as that
+/// surface, and each of a kind in `known` as the one given there, its foot in the surface's own
+/// parameters, as a kernel that holds its supports so writes them; and how many are planes and
+/// how many curved.
+fn on_analytic_supports(given: &NeutralBody, known: &[(&str, model::SurfaceCarrier)]) -> (NeutralBody, [usize; 2]) {
     let mut out = given.clone();
     let (mut made, mut count) = (Vec::new(), [0; 2]);
     for s in &mut out.model.surfaces {
@@ -1130,22 +1560,16 @@ fn on_analytic_supports(given: &NeutralBody) -> (NeutralBody, [usize; 2]) {
                         frame: model::Frame { origin: [p.x, p.y, p.z], axis: [axis.x, axis.y, axis.z], x: [x.x, x.y, x.z] },
                     }
                 }
-                (Some("cylinder"), Some(is)) => find(&is.surface),
+                (Some("cylinder" | "cone"), Some(is)) => find(&is.surface),
+                (Some(kind), _) => match known.iter().find(|(k, _)| *k == kind) {
+                    Some((_, carrier)) => carrier.clone(),
+                    None => continue,
+                },
                 _ => continue,
             };
             let flat = |f: &model::Frame| (Vec3::from(f.origin), Vec3::from(f.x), Vec3::from(f.axis).cross(Vec3::from(f.x)), Vec3::from(f.axis));
             // The net's own surface and the foot on it, evaluated as the record evaluates them.
-            let rows = net.points.iter().enumerate().map(|(i, row)| {
-                row.iter()
-                    .enumerate()
-                    .map(|(j, p)| {
-                        let w = net.weights.as_ref().map_or(1.0, |w| w[i][j]);
-                        let k = if weighted { 1.0 } else { w };
-                        [p[0] * k, p[1] * k, p[2] * k, w]
-                    })
-                    .collect()
-            });
-            let form = Surface::RationalSpline { u_knots: net.u_knots.clone(), v_knots: net.v_knots.clone(), homogeneous: rows.collect() };
+            let form = as_spline(&net, weighted);
             let form = SurfaceEval::new(&form).unwrap();
             let Some(model::Pcurve::Nurbs(foot)) = &support.foot else { panic!("{:?}", support.foot) };
             let mut last = 0.0;
@@ -1162,22 +1586,52 @@ fn on_analytic_supports(given: &NeutralBody) -> (NeutralBody, [usize; 2]) {
                             let (o, x, y, _) = flat(frame);
                             [(p - o).dot(x), (p - o).dot(y)]
                         }
-                        model::SurfaceCarrier::Cylinder { frame, .. } => {
+                        model::SurfaceCarrier::Cylinder { frame, .. }
+                        | model::SurfaceCarrier::Cone { frame, .. }
+                        | model::SurfaceCarrier::Sphere { frame, .. }
+                        | model::SurfaceCarrier::Torus { frame, .. } => {
                             let (o, x, y, z) = flat(frame);
+                            let (across, up) = ((p - o).dot(x).det_hypot((p - o).dot(y)), (p - o).dot(z));
                             let turn = (p - o).dot(y).det_atan2((p - o).dot(x));
                             last = turn + 2.0 * PI * ((last - turn) / (2.0 * PI)).round();
-                            [last, (p - o).dot(z)]
+                            let second = match &carrier {
+                                model::SurfaceCarrier::Sphere { .. } => up.det_atan2(across),
+                                model::SurfaceCarrier::Torus { major, .. } => up.det_atan2(across - major),
+                                _ => up,
+                            };
+                            [last, second]
                         }
                         other => panic!("{other:?}"),
                     }
                 })
                 .collect();
-            count[usize::from(matches!(carrier, model::SurfaceCarrier::Cylinder { .. }))] += 1;
+            // A net may run the other way than the surface it is, whose normal is out.
+            let middle = [&net.u_knots, &net.v_knots].map(|k| 0.5 * (k[0] + k[k.len() - 1]));
+            let (p, su, sv) = form.derivs(middle[0], middle[1]).unwrap();
+            let inward = match &carrier {
+                model::SurfaceCarrier::Plane { .. } => false,
+                model::SurfaceCarrier::Cylinder { frame, .. }
+                | model::SurfaceCarrier::Cone { frame, .. }
+                | model::SurfaceCarrier::Sphere { frame, .. }
+                | model::SurfaceCarrier::Torus { frame, .. } => {
+                    let (o, _, _, z) = flat(frame);
+                    let across = (p - o) - z * (p - o).dot(z);
+                    let from = match &carrier {
+                        model::SurfaceCarrier::Sphere { .. } => o,
+                        model::SurfaceCarrier::Torus { major, .. } => o + across.normalized().unwrap() * *major,
+                        _ => p - across,
+                    };
+                    su.cross(sv).dot(p - from) < 0.0
+                }
+                other => panic!("{other:?}"),
+            };
+            let turned = |s: model::Sense| if s == model::Sense::Forward { model::Sense::Reversed } else { model::Sense::Forward };
+            count[usize::from(!matches!(carrier, model::SurfaceCarrier::Plane { .. }))] += 1;
             let id = format!("{} analytic {i}", s.id);
             made.push(model::Surface { id: id.clone(), carrier });
             *support = model::definition::Support {
                 surface: id,
-                side: support.side,
+                side: if inward { support.side.map(turned) } else { support.side },
                 foot: Some(model::Pcurve::Nurbs(model::NurbsPcurve { points, ..foot.clone() })),
                 stated_kind: None,
                 stands_for: None,
@@ -1197,7 +1651,7 @@ fn supports_stated_as_the_surfaces_they_are_are_read() {
         ("a G2 round on a round", crate::fillet_g2(&tall, &[v(10.0, 5.0, 4.0)], 0.5).unwrap(), 0),
         ("a bore's round", crate::fillet(&bored(), &[v(24.0_f64.sqrt(), 1.0, 2.0)], 0.25).unwrap(), 1),
     ] {
-        let (given, [planes, cylinders]) = on_analytic_supports(&to_neutral(&body).unwrap());
+        let (given, [planes, cylinders]) = on_analytic_supports(&to_neutral(&body).unwrap(), &[]);
         assert!(planes + cylinders > 0 && cylinders >= wants, "{what}: {planes} planes, {cylinders} cylinders");
         let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(back.not_kept.is_empty(), "{what}: {:?}", back.not_kept);
