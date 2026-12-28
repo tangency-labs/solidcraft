@@ -6,11 +6,46 @@
     "file_dialog.stop": "Stop waiting",
     "file_dialog.waiting": "Waiting for the file dialog"
   },
+  "ar": {
+    "file_dialog.given_up": "لم يعد SolidCraft ينتظر مربع حوار الملفات. إذا كان لا يزال مفتوحًا فأغلقه: لن يكون لأي اختيار فيه أي أثر الآن.",
+    "file_dialog.hint": "لا يُنفَّذ أي أمر قبل الرد عليه. إذا اختفى، فأوقف الانتظار.",
+    "file_dialog.name": "مربع حوار الملفات",
+    "file_dialog.stop": "إيقاف الانتظار",
+    "file_dialog.waiting": "في انتظار مربع حوار الملفات"
+  },
   "de": {
     "file_dialog.given_up": "SolidCraft wartet nicht mehr auf den Dateidialog. Falls er noch offen ist, schließen Sie ihn: Eine Auswahl dort bewirkt nichts mehr.",
     "file_dialog.hint": "Bis er beantwortet ist, läuft kein Befehl. Ist er verschwunden, beenden Sie das Warten.",
     "file_dialog.name": "Dateidialog",
     "file_dialog.stop": "Nicht mehr warten",
     "file_dialog.waiting": "Wartet auf den Dateidialog"
+  },
+  "he": {
+    "file_dialog.given_up": "SolidCraft כבר לא ממתין לתיבת הדו-שיח של הקבצים. אם היא עדיין פתוחה, יש לסגור אותה: לבחירה בה אין עוד השפעה.",
+    "file_dialog.hint": "שום פקודה לא תפעל עד שתתקבל בה תשובה. אם היא נעלמה, יש להפסיק את ההמתנה.",
+    "file_dialog.name": "תיבת דו-שיח של קבצים",
+    "file_dialog.stop": "הפסקת ההמתנה",
+    "file_dialog.waiting": "ממתין לתיבת הדו-שיח של הקבצים"
+  },
+  "ja": {
+    "file_dialog.given_up": "SolidCraft はファイルダイアログの待機をやめました。まだ開いている場合は閉じてください。そこで選択しても、もう何も起こりません。",
+    "file_dialog.hint": "応答があるまでコマンドは実行されません。ダイアログが消えている場合は、待機をやめてください。",
+    "file_dialog.name": "ファイルダイアログ",
+    "file_dialog.stop": "待機をやめる",
+    "file_dialog.waiting": "ファイルダイアログの応答を待っています"
+  },
+  "vi": {
+    "file_dialog.given_up": "SolidCraft không còn chờ hộp thoại tệp nữa. Nếu hộp thoại vẫn mở, hãy đóng lại: lựa chọn trong đó giờ không còn tác dụng.",
+    "file_dialog.hint": "Không lệnh nào chạy cho đến khi hộp thoại được trả lời. Nếu hộp thoại đã biến mất, hãy dừng chờ.",
+    "file_dialog.name": "Hộp thoại tệp",
+    "file_dialog.stop": "Dừng chờ",
+    "file_dialog.waiting": "Đang chờ hộp thoại tệp"
+  },
+  "zh": {
+    "file_dialog.given_up": "SolidCraft 不再等待文件对话框。如果它仍然打开，请将其关闭：现在在其中进行选择不会有任何作用。",
+    "file_dialog.hint": "在对话框得到响应之前，不会运行任何命令。如果它已消失，请停止等待。",
+    "file_dialog.name": "文件对话框",
+    "file_dialog.stop": "停止等待",
+    "file_dialog.waiting": "正在等待文件对话框"
   }
 }
