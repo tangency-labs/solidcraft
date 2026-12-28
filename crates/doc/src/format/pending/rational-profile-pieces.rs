@@ -4,6 +4,10 @@
 //! `F5:side:s1#6|F5:top`, a sketch on `F5:side:s1#6`). The one wall has no place for a pick on a
 //! piece's own edge or plane, so this step marks every such spline an older design saved
 //! `chords`, which draws it the old way: the walls, their names and what was built on them stay.
+//! It marks every curve a link owns too, whatever it was saved as: the saved curve can be older than
+//! its source, which may since have had other weights, or none, or have been a line for a time, and
+//! gives the chord walls the picks name as soon as its weights differ (again). The mark changes
+//! nothing until then.
 //! A curve drawn, projected or imported from now on saves no mark.
 //!
 //! A profile region a design saves (a sheet recess's or pocket's region, a converted sheet's
@@ -15,8 +19,8 @@
 //! rest; it does not know the mark and draws every such spline in chords.
 use serde_json::Value;
 
-/// Every curve the step marks has its weights saved.
-pub const EACH_FEATURE: &[&str] = &["weights"];
+/// Every curve the step marks has its weights saved or names its link.
+pub const EACH_FEATURE: &[&str] = &["weights", "\"link\""];
 
 pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(Value::Array(features)) = v.get_mut("features") else {
@@ -35,10 +39,14 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
     Ok(())
 }
 
-/// Whether a saved curve is a spline that older versions read another way: its weights differ and
-/// its degree isn't 2. (Every span of it may be a conic raised in degree, which older versions had
-/// exact pieces for too: a marked one is still read so.)
+/// Whether a saved curve is one that older versions read another way, or that its link can make so:
+/// it is linked, or a spline whose weights differ and whose degree isn't 2. (Every span of it may
+/// be a conic raised in degree, which older versions had exact pieces for too: a marked one is
+/// still read so.)
 fn drawn_in_chords(curve: &Value) -> bool {
+    if curve.get("link").is_some_and(|link| !link.is_null()) {
+        return true;
+    }
     let weights = curve.get("nurbs").and_then(|n| n.get("weights")).and_then(Value::as_array);
     curve.get("type").and_then(Value::as_str) == Some("spline")
         && curve.get("degree").and_then(Value::as_u64) != Some(2)
@@ -49,8 +57,8 @@ fn drawn_in_chords(curve: &Value) -> bool {
 mod tests {
     use serde_json::{Value, json};
 
-    /// Only a spline whose weights differ, at a degree other than 2, is marked, whether a link
-    /// owns it or not.
+    /// A spline whose weights differ, at a degree other than 2, is marked, and so is every curve a
+    /// link owns, as its source may have had such weights or get them.
     #[test]
     fn saved_weighted_splines_keep_their_chords() {
         let spline = |degree: u64, weights: Value| {
@@ -59,6 +67,10 @@ mod tests {
         };
         let mut linked = spline(3, json!([1.0, 2.0, 2.5, 1.0]));
         linked["link"] = json!("j1");
+        let by_link = |mut curve: Value| {
+            curve["link"] = json!("j2");
+            curve
+        };
         let curves = [
             (spline(3, json!([1.0, 2.0, 2.5, 1.0])), true),
             (linked, true),
@@ -68,6 +80,10 @@ mod tests {
             (json!({"id": "s2", "type": "spline", "pts": [0, 1, 2, 3], "control": true, "degree": 3}), false),
             (json!({"id": "s3", "type": "spline", "pts": [0, 1, 2, 3], "control": true, "degree": 3, "nurbs": {"knots": [0.0, 1.0]}}), false),
             (json!({"id": "l1", "type": "line", "a": 0, "b": 1}), false),
+            (json!({"id": "l2", "type": "line", "a": 0, "b": 1, "link": null}), false),
+            (by_link(spline(3, json!([2.0, 2.0, 2.0, 2.0]))), true),
+            (by_link(json!({"id": "s4", "type": "spline", "pts": [0, 1, 2, 3], "control": true, "degree": 3})), true),
+            (by_link(json!({"id": "s5", "type": "line", "a": 0, "b": 1})), true),
         ];
         let saved: Vec<Value> = curves.iter().map(|(c, _)| c.clone()).collect();
         let mut v = json!({"features": [{"type": "sketch", "sketch": {"curves": saved}}, {"type": "sketch", "sketch": {}}, {"type": "extrude"}]});

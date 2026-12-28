@@ -174,6 +174,66 @@ fn picks_on_chord_walls_come_back_when_the_weights_were_equal_for_a_time() {
     is(&mut s, "weighted again", &SAVED);
 }
 
+/// `linked-weights-gone-for-a-time-<release>.sc`, saved by the 0.75.0 and by the 0.76.0 release CLI
+/// (the review): three sheets of one face on a net, cubic along the curve of [`under_chords`], each
+/// with an edge projected into a sketch, that closed by a line and extruded 10, and the top edge of
+/// the curve's twelfth chord wall rounded by 0.2. Then each net was edited and its sketch saved once
+/// more, so that sketch no longer holds the weights:
+/// - Evened: weights 1, so the file has a cubic without weights, one wall, and a round that fails;
+/// - Straightened: a straight net too, so the file has a line `s1`, and no solid;
+/// - Restored: weights 1 for a time, and the net as it was when the design was saved, so nothing
+///   fails in it, though its sketch still holds the cubic without weights.
+///
+/// With their nets as they were, both releases find every round again: each solid has its 24 chord
+/// walls, its line's, two ends, the round and the two ends of the walls beside it that it leaves,
+/// 30 faces as before, and the volume is that under 24 chords less the round's (1 - π/4) 0.2² times the
+/// chord's length, near 1.2: 3717.2565.
+#[test]
+fn chord_wall_picks_come_back_where_the_saved_sketch_has_no_weights() {
+    let net = |dy: f64| {
+        let row = |x: f64, y: f64| json!([[x, y + dy, 0], [x, y + dy, -10]]);
+        json!({"control_points": [row(0.0, 0.0), row(10.0, 14.0), row(25.0, 18.0), row(40.0, 0.0)], "degree": {"u": 3, "v": 1},
+            "weights": [[1, 1], [2, 2], [2.5, 2.5], [1, 1]], "knots": {"u": [0, 0, 0, 0, 1, 1, 1, 1], "v": [0, 0, 1, 1]}})
+    };
+    let is = |s: &mut Session, when: &str, names: &[&str]| {
+        let m = run(s, "inspect.measure", json!({}));
+        for name in names {
+            let b = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == *name).unwrap_or_else(|| panic!("{when}: no {name}: {m}"));
+            assert_eq!((b["faces"].as_u64(), b["edges"].as_u64()), (Some(30), Some(82)), "{when}: {name}");
+            let got = b["volume_mm3"].as_f64().unwrap();
+            assert!(rel(got, 3717.256452135958) < 1e-9 && got < under_chords(24) && under_chords(24) - got < 0.011, "{when}: {name} {got}");
+        }
+    };
+    let failing =
+        |s: &Session| -> Vec<String> { s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect() };
+    for release in ["0.75.0", "0.76.0"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/linked-weights-gone-for-a-time-{release}.sc"));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty() && !s.is_dirty(), "{release}: nothing came out differently: {said:?}");
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(failing(&s).len(), 3, "{release}, as saved: {:?}", failing(&s));
+        is(&mut s, &format!("{release}, as saved"), &["Restored"]);
+
+        run(&mut s, "timeline.edit", json!({"feature": "Wall Evened", "set": {"net": net(0.0)}}));
+        run(&mut s, "timeline.edit", json!({"feature": "Wall Straightened", "set": {"net": net(50.0)}}));
+        assert!(failing(&s).is_empty(), "{release}: every pick is found again: {:?}", failing(&s));
+        let all = ["Evened", "Straightened", "Restored"];
+        is(&mut s, &format!("{release}, weighted again"), &all);
+
+        let dir = tempfile::tempdir().unwrap();
+        let again = dir.path().join("again.sc");
+        run(&mut s, "file.save", json!({"path": again}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": again}));
+        s.settle_recheck(true);
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert!(failing(&s).is_empty(), "{release}, saved by this build: {:?}", failing(&s));
+        is(&mut s, &format!("{release}, saved by this build"), &all);
+    }
+}
+
 /// In the same saved design, the same face projected now is the exact curve: one curved wall, and
 /// the volume of the solid it is projected from (which 4000 chords come within 1e-6 of). Copies of
 /// the saved curve, pasted, patterned and mirrored, are drawn as the saved one is.
