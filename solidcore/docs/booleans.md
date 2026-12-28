@@ -455,6 +455,12 @@ intersected, and makes no curve, edge definition or vertex definition for such a
 (`topology_intersector/coincident_strip.rs`, `crossing_inside_coincident_pair`; test
 `solidcore/tests/wr_614_coincident_strip_crossing.rs`). The rule is for planes only and the default.
 
+A flat wall that leaves a round one at a shared corner edge by a tiny angle s touches it again
+`2 r s` further on, never deeper in it than `r s² / 2`. Within the tolerance that second contact is no
+event either, and it is dropped once the strip between it and the edge is proved to lie within the
+tolerance of the round wall (`Wall::holds`, `topology_intersector/curved_strip.rs`; test
+`a_sliver_of_a_face_beside_a_round_wall_is_pressed_past_its_rim`).
+
 Two decisions it relies on are made once, before intersecting, for line edges. A vertex of one
 operand within the intersection tolerance of a line edge of the other, off its ends and off its line
 by more than rounding (a near miss), is an event there: the edge is split at the vertex's drop and
@@ -1593,8 +1599,17 @@ What the port does today:
   its contact tolerance as one touching point at the chord's midpoint, unless the whole circle
   lies within that tolerance of the line. `Ellipse::intersect_with_line` (`curve/ellipse/p2.rs`)
   moves that point to an end of the arc or the line that lies on the stretch between the two
-  crossings, so an arc that starts on the line there touches it at its start. The two sites
-  above that pass `contact_tol_3d` for circles pass it when one of the two is a line: an edge
+  crossings, so an arc that starts on the line there touches it at its start. A line's end
+  counts only where the arc passes within the stretch's band of it (`touch_at_an_end`). A bar's
+  side face meets a ball a hair larger than the bar's corners in a circle that its upright edge
+  lies just inside: the surface intersection cuts the circle where it crosses that edge, 0.004
+  above the bar's bottom corner for a ball 1e-6 mm past it, and the arc from that crossing up the
+  face has its start there, the one point it shares with the edge. The edge's own end, the bottom
+  corner, also lies on the stretch and is nearer its middle, but lies off that arc: the touch went
+  there, the arc's drop found no point of it, and the arc ended inside the face, beside the edge it
+  starts on. The side faces were not split, and an Intersect kept the whole bar or was refused.
+  The two sites above that pass `contact_tol_3d` for circles pass it when one of the two is a
+  line: an edge
   against a face's intersection curve
   (`curve/ellipse/p2.rs` through `intersect/curve_class/p9.rs`), and the curve/surface
   classifier's line against an osculating circle where an edge meets a face
