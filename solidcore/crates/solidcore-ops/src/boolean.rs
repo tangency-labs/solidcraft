@@ -16,31 +16,38 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use solidcore::boolean::apart::{union_if_apart, Apart};
+use solidcore::boolean::apart::{same_volume, union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, sized_tolerances, CoarserTolerance,
+    matched_tolerances, matched_tolerances_or_without_planes, sized_tolerances, CoarserTolerance,
+    WithoutPlanes,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{
+    brep_zone_tol_3d, skin_reach_3d, well_off_tol3d, zone_tol3d, SmallTopoType,
+};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
-use solidcore::surface::surface::SurfaceKind;
+use solidcore::surface::sphere::BallTurn;
+use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::api_files::rebuild_native;
+use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
 };
 use solidcore::topology::brep::p4::shrink_folded_faces;
+use solidcore::topology::brep::p5::transform;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
@@ -50,10 +57,13 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{
-    finish_under, finish_under_or_keep, make_box, Body, Contract, Expect, Outward, Proof,
+    finish_under, finish_under_or_keep, level2, make_box, Body, Contract, Expect, Outward, Proof,
 };
 use crate::measure::{locate_points_with_tolerances, Located};
-use crate::session::{failed_so_far, failure_back, read_locked, run_on, run_taking, BallReading};
+use crate::session::{
+    failed_so_far, failure_back, later_try, read_locked, run_on, run_taking, trying_again,
+    BallReading,
+};
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
 mod touching;
@@ -196,6 +206,36 @@ fn read_balls(b: &mut Brep, reading: BallReading) -> KernelResult<()> {
     Ok(())
 }
 
+/// A copy of `ball` turned about its centre by `turn`, for [`crate::session::settling_turned_balls`]:
+/// the same body in the same place, its faces and edges in the same order with the attributes they
+/// carry, only its poles and its seam elsewhere. `None` where `ball` is not one whole ball, a solid
+/// whose only face is spherical.
+///
+/// # Errors
+/// Those of [`Body::copy`]; the kernel's status.
+pub fn turned_ball(ball: &Body, turn: BallTurn) -> Result<Option<Body>> {
+    // (a body of more faces is not copied to find that out)
+    if ball.lock().face_list().len() != 1 {
+        return Ok(None);
+    }
+    let copy = ball.copy()?;
+    let turned = crate::session::with_body("turned_ball", &copy, |k, b| {
+        let &[face] = b.face_list() else {
+            return Ok(false);
+        };
+        let placement = match b.face(face)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Sphere(ball)) => ball.turn_about_centre(turn),
+            _ => return Ok(false),
+        };
+        if !is_manifold_solid(b)? {
+            return Ok(false);
+        }
+        transform(k, b, &placement, None, false)?;
+        Ok(true)
+    })?;
+    Ok(turned.then_some(copy))
+}
+
 /// `done` with its body's spheres read as every other body's are.
 fn balls_put_back(mut done: Done) -> KernelResult<Done> {
     if let Done::Body(b, _) = &mut done {
@@ -233,7 +273,11 @@ fn has_wall_within(body: &Body, at: [f64; 3], reach: f64) -> Result<bool> {
     let side = reach;
     let before = failed_so_far();
     let held = make_box(at.map(|x| x - side / 2.0), [side; 3])
-        .and_then(|cube| boolean(body.copy()?, cube, BooleanOp::Intersect))
+        // (a question about an answer, not an operation: it is not tried again)
+        .and_then(|cube| {
+            let body = body.copy()?;
+            trying_again(|| boolean(body, cube, BooleanOp::Intersect))
+        })
         .and_then(|part| part.map_or(Ok(0.0), |p| Ok(p.mass_properties(1e-6)?.volume)));
     match held {
         Ok(volume) => {
@@ -266,14 +310,56 @@ pub fn refuting_point(
     points: &[[f64; 3]],
     reach: f64,
 ) -> Result<Option<[f64; 3]>> {
+    let told = told_at(a, b, op, result, points)?;
+    for (point, told) in points.iter().zip(told) {
+        let Some((known, _)) = told.filter(|(known, found)| known != found) else {
+            continue;
+        };
+        if let (Some(result), true, PointLocation::OnBoundary) = (result, reach > 0.0, known) {
+            if has_wall_within(result, *point, reach)? {
+                continue;
+            }
+        }
+        return Ok(Some(*point));
+    }
+    Ok(None)
+}
+
+/// Whether every one of `points` shows that `result` is right there, as [`refuting_point`] tells it:
+/// `false` too where one shows nothing (tangency-labs/solidcraft#41551, review).
+///
+/// # Errors
+/// Those of [`Body::locate_points`].
+pub fn right_at_every_point(
+    a: &Body,
+    b: &Body,
+    op: BooleanOp,
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+) -> Result<bool> {
+    let told = told_at(a, b, op, result, points)?;
+    Ok(told
+        .iter()
+        .all(|t| t.is_some_and(|(known, found)| known == found)))
+}
+
+/// Where each of `points` is in `a` op `b` by the two alone, and where it is in `result`: `None` for
+/// one that shows nothing ([`refuting_point`]).
+fn told_at(
+    a: &Body,
+    b: &Body,
+    op: BooleanOp,
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+) -> Result<Vec<Option<(PointLocation, PointLocation)>>> {
     if points.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
     let in_result = result.map(|r| r.locate_points(points)).transpose()?;
-    for (i, point) in points.iter().enumerate() {
+    let at = |i: usize| {
         let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
-            continue;
+            return None;
         };
         // whether the result has material where each of the two does or does not
         let made = |in_a: bool, in_b: bool| match op {
@@ -290,7 +376,7 @@ pub fn refuting_point(
             (Some(in_a), None) if matches!(of_b, PointLocation::OnBoundary) => {
                 [made(in_a, true), made(in_a, false)]
             }
-            _ => continue,
+            _ => return None,
         };
         let known = match sides {
             [true, true] => PointLocation::Inside,
@@ -298,22 +384,15 @@ pub fn refuting_point(
             _ => PointLocation::OnBoundary,
         };
         let found = match &in_result {
-            None => &PointLocation::Outside,
+            None => PointLocation::Outside,
             Some(located) => match located.get(i) {
-                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => continue,
-                Some(Ok(found)) => found,
+                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => return None,
+                Some(Ok(found)) => *found,
             },
         };
-        if *found != known {
-            if let (Some(result), true, PointLocation::OnBoundary) = (result, reach > 0.0, &known) {
-                if has_wall_within(result, *point, reach)? {
-                    continue;
-                }
-            }
-            return Ok(Some(*point));
-        }
-    }
-    Ok(None)
+        Some((known, found))
+    };
+    Ok((0..points.len()).map(at).collect())
 }
 
 /// Whether a body has material at a point located in it: `None` on its boundary, or where that is
@@ -374,42 +453,20 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
             read_balls(&mut cb, balls)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
-        matched_tolerances(k, &mut ca, &mut cb)?;
-        let primary_orig_slots = ca
-            .faces()
-            .ids()
-            .next_back()
-            .map_or(0, |f| f.index().saturating_add(1));
-        let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let coarser = CoarserTolerance::of([&ca, &cb]);
-        let held = if op == BooleanOp::Union {
-            Held::of(k, &[&ca, &cb], expect)?
-        } else {
-            Held::default()
-        };
-        let res = if op == BooleanOp::Union {
-            sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
-        } else {
-            sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
-        };
-        let done = finish_or_refute_empty(
-            k,
-            res,
-            witnesses,
-            expect,
-            contract,
-            primary_orig_slots,
-            coarser,
-        )
-        .and_then(|d| held.refute(k, d));
-        let done = match op {
-            BooleanOp::Union => misplaced_as_refusal(done),
-            _ => done,
-        };
-        let done = done.and_then(|d| match held.operands.as_slice() {
-            [a, b] => other_order(k, d, a, b, expect),
-            _ => Ok(d),
-        });
+        let without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
+        let mut done = matched_pair(k, ca, cb, op, expect, contract);
+        // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its body
+        // is not sound: once more without it. Only a sound body with every piece is taken. Not
+        // inside a later try of another kind, or the tries would multiply.
+        if let Some(without) = without_planes {
+            if expect.solid() && !later_try() && refused_or_unsound(k, &mut done)? {
+                match without_the_gap(k, without, op, expect) {
+                    Ok(Some(body)) => done = Ok(body),
+                    Err(stop) if stop.is_cancelled() => return Err(stop),
+                    Ok(None) | Err(_) => {}
+                }
+            }
+        }
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -433,6 +490,152 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
         (d, _) => d?,
     };
     result(d, Ok(None))
+}
+
+/// Whether the kernel ran `done` to its end and refused the shape, or gave a body its own check
+/// fails: not where it was stopped, or could not certify what it found.
+///
+/// # Errors
+/// The kernel's from the check of the body, a cancellation among them.
+fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelResult<bool> {
+    Ok(match done {
+        Ok(Done::Body(b, _)) => level2(k, b)?.is_some_and(|check| !check.is_valid()),
+        Ok(Done::Refused(_)) => true,
+        Ok(Done::Empty) => false,
+        Err(e) => !e.is_unported_or_cancelled() && !e.root_cause().is_not_certified(),
+    })
+}
+
+/// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes
+/// tightened them, where that gives a body that is proved and passes the check
+/// [`refused_or_unsound`] makes of the first one, and that has every piece of the operands
+/// ([`has_every_piece`]); else `None`. The refusal before it says the bodies meet, and at the wider
+/// tolerance the boolean can miss a wedge that starts a hair inside the tool.
+///
+/// # Errors
+/// The kernel's, from the matching, the boolean and the checks.
+fn without_the_gap(
+    k: &mut Kernel,
+    operands: WithoutPlanes,
+    op: BooleanOp,
+    expect: Expect,
+) -> KernelResult<Option<Done>> {
+    let (a, b) = operands.matched(k)?;
+    let (first, second) = (brep_copy(k, &a)?, brep_copy(k, &b)?);
+    let mut done = matched_pair(k, a, b, op, expect, Contract::Proved);
+    if refused_or_unsound(k, &mut done)? {
+        return Ok(None);
+    }
+    Ok(match done? {
+        Done::Body(body, outward) if has_every_piece(k, &body, &first, &second, op)? => {
+            Some(Done::Body(body, outward))
+        }
+        Done::Body(..) | Done::Empty | Done::Refused(_) => None,
+    })
+}
+
+/// Whether `result` is `a` op `b` wherever the operands' boundaries are asked
+/// ([`boundary_points`]). A point of one operand's boundary clear of the other's, by more than a
+/// skin, lies on the result's boundary or on one side of it, and which one is settled by the side
+/// of the other operand it lies on: a piece the boolean missed, whatever else it took, leaves some
+/// on the wrong side. A point that cannot be made or located proves nothing, and the answer is no.
+///
+/// # Errors
+/// A cancellation or a spent work budget.
+fn has_every_piece(
+    k: &Kernel,
+    result: &Brep,
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+) -> KernelResult<bool> {
+    let zone = |b: &Brep| brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let skin = skin_reach_3d(zone(a).max(zone(b)));
+    for (of, other, tool) in [(a, b, false), (b, a, true)] {
+        let points = match boundary_points(k, of, other, skin_reach_3d(skin)) {
+            Ok(points) => points,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let points: Vec<([f64; 3], f64)> = points.iter().map(|p| ([p.x, p.y, p.z], skin)).collect();
+        let sides = locate_points_with_tolerances(k, other, &points);
+        let found = locate_points_with_tolerances(k, result, &points);
+        for (side, found) in sides.into_iter().zip(found) {
+            let within = match side {
+                // the two boundaries meet here: no side to go by
+                Ok(Located::OnBoundary) => continue,
+                Ok(Located::InRegion {
+                    material: Some(within),
+                    ..
+                }) => within,
+                Ok(Located::InRegion { material: None, .. }) | Err(_) => return Ok(false),
+            };
+            // whether the result keeps this part of the boundary, and else the side it lies on
+            let (kept, buried) = match op {
+                BooleanOp::Union => (!within, true),
+                BooleanOp::Intersect => (within, false),
+                BooleanOp::Subtract => (within == tool, false),
+            };
+            let right = match found {
+                // also where the result's own tolerance, wider than the operands', reaches a point
+                // that lies a hair off it
+                Ok(Located::OnBoundary) => true,
+                Ok(Located::InRegion { material, .. }) => !kept && material == Some(buried),
+                Err(_) => false,
+            };
+            if !right {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// `a` op `b` of operands whose tolerances are matched, with [`boolean_with`]'s checks of the
+/// result.
+fn matched_pair(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    op: BooleanOp,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<Done> {
+    let primary_orig_slots = a
+        .faces()
+        .ids()
+        .next_back()
+        .map_or(0, |f| f.index().saturating_add(1));
+    let witnesses = Witnesses::of(k, &a, &b, op, expect)?;
+    let coarser = CoarserTolerance::of([&a, &b]);
+    let held = if op == BooleanOp::Union {
+        Held::of(k, &[&a, &b], expect)?
+    } else {
+        Held::default()
+    };
+    let res = if op == BooleanOp::Union {
+        sm::boolean_union_constrained(k, a, b).map(|body| (body, None))
+    } else {
+        sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(op))
+    };
+    let done = finish_or_refute_empty(
+        k,
+        res,
+        witnesses,
+        expect,
+        contract,
+        primary_orig_slots,
+        coarser,
+    )
+    .and_then(|d| held.refute(k, d));
+    let done = match op {
+        BooleanOp::Union => misplaced_as_refusal(done),
+        _ => done,
+    };
+    done.and_then(|d| match held.operands.as_slice() {
+        [a, b] => other_order(k, d, a, b, expect),
+        _ => Ok(d),
+    })
 }
 
 /// Union copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
@@ -472,24 +675,10 @@ fn union_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
             // a piece that ends a rounding from the other operand's face (#29354).
             let cb = read_locked(b, |b| brep_copy(k, b))?;
             let ca = read_locked(a, |a| brep_copy(k, a))?;
-            let (held, again) = match union_pair_held(k, cb, ca, expect, Contract::Proved) {
-                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                    return Err(e)
-                }
-                Ok((held, again @ Done::Body(..))) => (held, again),
-                _ => return first,
+            return match union_other_way_round(k, cb, ca, expect, leaks)? {
+                Some(again) => Ok(again),
+                None => first,
             };
-            // A piece of an operand can also be left out in this order, and the rest is still a
-            // closed solid: a wave's crest past a box's face went, with no vertex of the plate on
-            // it. So the whole boundary of both operands is asked, not their vertices alone.
-            if let (true, Done::Body(r, _)) = (leaks, &again) {
-                let whole = held.holds_all(k, r)?;
-                k.check_cancelled("SmApiBoolean")?;
-                if !whole {
-                    return first;
-                }
-            }
-            return Ok(again);
         }
         let Err(original) = first else {
             return first.and_then(|done| {
@@ -561,6 +750,90 @@ fn union_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
         }
     })?;
     result(d, Ok(None))
+}
+
+/// The union of copies of two bodies whose [`boolean`] was refused for leaving one of the solids
+/// open to the outside ([`BooleanFailure::SolidLeaks`]), then in reverse order: `None` unless the
+/// operands are solids and that gives a proved solid that holds their whole boundaries. The union
+/// in the order given is what [`boolean`] just tried, in as much time again, so it is made only
+/// where that placed a face by a rule only [`boolean`] has (`by_rule`). Where it then fails in the
+/// radial search at a shared edge, the reverse is judged as in [`union_copies`], and tried by the
+/// rule too. Never with rebuilt operands, as there: a join refused at once is not to be refused
+/// after ten times as long (tangency-labs/solidcraft#42255).
+///
+/// # Errors
+/// The cancellation, the session running out of fuel, and those of copying the bodies.
+pub fn union_after_leak(a: &Body, b: &Body, by_rule: bool) -> Result<Option<Body>> {
+    let inputs = [("a", a), ("b", b)];
+    if inputs.iter().any(|(_, body)| body.is_poisoned()) {
+        return Err(Error::Internal(
+            "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
+        ));
+    }
+    let d = run_on("SmApiBoolean", &inputs, |k| {
+        let ca = read_locked(a, |a| brep_copy(k, a))?;
+        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
+        let expect = expect_of(k, &mut operands, Contract::Closed)?;
+        let [(mut ca, _), (mut cb, _)] = operands;
+        let mut radial = false;
+        if by_rule {
+            match union_pair(k, ca, cb, expect, Contract::Closed) {
+                done @ (Ok(Done::Body(..))
+                | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => return done,
+                Ok(Done::Empty | Done::Refused(_)) => {}
+                Err(e) => radial = radial_sector_failure(&e),
+            }
+            ca = read_locked(a, |a| brep_copy(k, a))?;
+            cb = read_locked(b, |b| brep_copy(k, b))?;
+        }
+        if !expect.solid() {
+            return Ok(Done::Empty);
+        }
+        if let Some(done) = union_other_way_round(k, cb, ca, expect, !radial)? {
+            return Ok(done);
+        }
+        if !radial {
+            return Ok(Done::Empty);
+        }
+        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let ca = read_locked(a, |a| brep_copy(k, a))?;
+        match union_pair_constrained(k, cb, ca, expect, Contract::Proved) {
+            done @ (Ok(Done::Body(..))
+            | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
+            Ok(Done::Empty | Done::Refused(_)) | Err(_) => Ok(Done::Empty),
+        }
+    })?;
+    result(d, Ok(None))
+}
+
+/// The union of copies of two solids in the order given, the reverse of the one refused: the body
+/// it gives where that is a proved solid, `None` where it is not. After a refusal for a leak
+/// (`whole`) also `None` where that body lacks a piece of an operand's boundary.
+///
+/// A piece of an operand can be left out in this order too, and the rest is still a closed solid:
+/// a wave's crest past a box's face went, with no vertex of the plate on it. So the whole boundary
+/// of both operands is asked, not their vertices alone.
+fn union_other_way_round(
+    k: &mut Kernel,
+    b: Brep,
+    a: Brep,
+    expect: Expect,
+    whole: bool,
+) -> KernelResult<Option<Done>> {
+    let (held, again) = match union_pair_held(k, b, a, expect, Contract::Proved) {
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => return Err(e),
+        Ok((held, again @ Done::Body(..))) => (held, again),
+        _ => return Ok(None),
+    };
+    if let (true, Done::Body(r, _)) = (whole, &again) {
+        let holds = held.holds_all(k, r)?;
+        k.check_cancelled("SmApiBoolean")?;
+        if !holds {
+            return Ok(None);
+        }
+    }
+    Ok(Some(again))
 }
 
 fn radial_sector_failure(error: &SolidError) -> bool {
@@ -921,7 +1194,7 @@ fn finish_or_refute_empty(
             }
             Ok(match witnesses.piece_lost(k, &b)? {
                 Some(at) => Done::Refused(Error::PieceLost { at }),
-                None => Done::Body(Box::new(b), outward),
+                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward)),
             })
         }
         Err((Error::Empty, _)) => {
@@ -1000,11 +1273,15 @@ fn probe_not_solid_operands(
     Ok(None)
 }
 
-/// One operand's vertices (point and 3D zone tolerance) paired with a copy of the other
+/// One operand's boundary points ([`held_points`]) paired with a copy of the other
 /// operand, which the boolean consumes, and the side of it (material or void) on which a
-/// vertex proves the result is not empty.
+/// point proves the result is not empty.
 struct WitnessCheck {
     points: Vec<([f64; 3], f64)>,
+    /// How many faces, edges and vertices the operand has ([`counts`]).
+    counts: [usize; 3],
+    /// How many shells it has.
+    shells: usize,
     against: Brep,
     material: bool,
 }
@@ -1027,7 +1304,9 @@ impl Witnesses {
         let mut held = Vec::new();
         for &(from, against, material) in pairs {
             held.push(WitnessCheck {
-                points: vertices(k, from)?,
+                points: held_points(k, from)?,
+                counts: counts(from),
+                shells: from.shells().ids().count(),
                 against: against.clone_for_trial_keeping_definitions()?,
                 material,
             });
@@ -1121,13 +1400,74 @@ impl Witnesses {
         }
         Done::Empty
     }
+
+    /// Not upstream (#37969): `done` as it is, or [`Error::IntersectionKeptOutside`] for an
+    /// intersection that came back as a whole operand though part of that operand lies outside
+    /// the other: a point of its boundary in the other's void is in no intersection. An
+    /// intersection of the operands was missed, and every face of one was taken for inside
+    /// (two cylinders overlapping by a hair, the tube and ball of #35905). Only a result with at
+    /// least as many faces, edges and vertices as the operand (more where a wall came back
+    /// split), and as many shells, can be it whole, so others cost nothing. Nor is a result
+    /// with another volume than the operand's it whole ([`hold_the_same`]): the kernel can read a
+    /// point behind a wall of a very small body as outside it, and a right answer there keeps
+    /// that point (a cube held against a tiny tube's chamfer).
+    fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
+        let Done::Body(result, outward) = done else {
+            return done;
+        };
+        let of_result = counts(&result);
+        for (n, check) in self.0.iter().enumerate().filter(|(_, c)| {
+            c.material
+                && c.shells == result.shells().ids().count()
+                && c.counts.iter().zip(of_result).all(|(&of, r)| r >= of)
+        }) {
+            // Well outside only: an operand that comes out by about its tolerance can be within
+            // that of the right result.
+            let wide: Vec<([f64; 3], f64)> = check
+                .points
+                .iter()
+                .map(|&(p, tol)| (p, well_off_tol3d(tol)))
+                .collect();
+            let outside: Vec<(Point3, f64)> = check
+                .points
+                .iter()
+                .zip(locate_points_with_tolerances(k, &check.against, &wide))
+                .filter(|(_, l)| {
+                    matches!(
+                        l,
+                        Ok(Located::InRegion {
+                            material: Some(false),
+                            ..
+                        })
+                    )
+                })
+                .map(|(&(p, tol), _)| (p.into(), tol))
+                .collect();
+            // Kept is a point on a face of the result: a right result can have as many faces,
+            // edges and vertices as the operand (a ring round a chamfered end), and none of the
+            // operand's points outside the other. A read that fails is no evidence.
+            if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
+                // (the operand itself is what the other check is held against)
+                let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
+                if operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against)) {
+                    continue;
+                }
+                if let Some((at, _)) = outside.get(i) {
+                    return Done::Refused(Error::IntersectionKeptOutside {
+                        at: [at.x, at.y, at.z],
+                    });
+                }
+            }
+        }
+        Done::Body(result, outward)
+    }
 }
 
 /// Not upstream (#35905): the vertices of a union's solid operands, and the middles of their
 /// closed edges (#37969), which its result must hold.
 /// A vertex lies on its operand's boundary, so it lies in the union's material or on its
 /// boundary, never in its void: where the result locates one in a void region past the
-/// vertex's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
+/// point's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
 /// has lost material of that operand, and an intersection of the operands was missed (a tube
 /// whose end lay on a ball came back as the ball alone). Such a result is refused, never
 /// returned. Empty for operands that are not all solids.
@@ -1140,7 +1480,8 @@ impl Witnesses {
 /// own walls came back whole, its volume the operands' less their common part to 1e-11 mm^3,
 /// with the seam vertex of two of the pocket's walls located in the result's void, over 1.2 mm
 /// from any face (#20515's run-on of a round across an arched pocket). A lost operand keeps
-/// vertices clear of the other operand, as the tube's far end was.
+/// points clear of the other operand, as the tube's far end was; a cylinder whose seam, with
+/// both its vertices, lies on the other operand keeps the far side of its rims (#37969).
 ///
 /// Nor does a vertex alone prove a loss where it lies outside the result by no more than a skin
 /// ([`skin_reach_3d`]). The boolean takes a wall that parts from another by so little as lying on
@@ -1167,7 +1508,7 @@ impl Held {
         Ok(held)
     }
 
-    /// Whether the vertex `at` (tolerance `tol`) of operand `of` lies on another operand's
+    /// Whether the point `at` (tolerance `tol`) of operand `of` lies on another operand's
     /// boundary.
     fn on_another(&self, k: &Kernel, at: [f64; 3], tol: f64, of: usize) -> bool {
         self.operands.iter().enumerate().any(|(j, b)| {
@@ -1222,9 +1563,10 @@ impl Held {
         Ok(true)
     }
 
-    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a vertex of an
-    /// operand, clear of the other operands' boundaries, in its void, unless that vertex is
-    /// [`Held::in_doubt`] and the result [`Held::holds_all`].
+    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a point of an
+    /// operand, clear of the other operands' boundaries, on nothing but faces with void on both
+    /// sides (#37969: a whole cylinder kept so, with the volume of the other), or in its void,
+    /// unless that point is [`Held::in_doubt`] and the result [`Held::holds_all`].
     ///
     /// # Errors
     /// Those of [`Held::holds_all`].
@@ -1235,19 +1577,23 @@ impl Held {
         let points: Vec<([f64; 3], f64)> =
             self.points.iter().map(|&(p, tol, _)| (p, tol)).collect();
         let located = locate_points_with_tolerances(k, &result, &points);
+        let at: Vec<_> = points.iter().map(|&(p, tol)| (p.into(), tol)).collect();
+        // a read that fails is no evidence
+        let hollow = sm::held_between_voids_only(k, &result, &at).unwrap_or_default();
         let mut doubted = None;
-        for (&(at, tol, of), l) in self.points.iter().zip(located) {
-            let in_void = matches!(
-                l,
+        for (i, (&(at, tol, of), l)) in self.points.iter().zip(located).enumerate() {
+            let between_voids = match l {
                 Ok(Located::InRegion {
                     material: Some(false),
                     ..
-                })
-            );
-            if !in_void || self.on_another(k, at, tol, of) {
+                }) => false,
+                Ok(Located::OnBoundary) if hollow.get(i) == Some(&true) => true,
+                _ => continue,
+            };
+            if self.on_another(k, at, tol, of) {
                 continue;
             }
-            if !Self::in_doubt(k, &result, at, tol) {
+            if between_voids || !Self::in_doubt(k, &result, at, tol) {
                 return Ok(Done::Refused(Error::UnionLostMaterial { at }));
             }
             doubted = doubted.or(Some(at));
@@ -1261,8 +1607,8 @@ impl Held {
     }
 }
 
-/// The points of `b`'s boundary that [`Held`] looks for, each with its zone tolerance: its
-/// vertices, and the middle of each closed edge. A cylinder has only its seam's two
+/// The points of `b`'s boundary that [`Held`] and [`Witnesses`] look for, each with its zone
+/// tolerance: its vertices, and the middle of each closed edge. A cylinder has only its seam's two
 /// vertices, and where those lie on the other operand nothing else would tell that the cylinder
 /// was lost (#37969).
 fn held_points(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
@@ -1628,6 +1974,19 @@ fn boolean2d_as_given(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
     result(d, Ok(None))
 }
 
+/// Not upstream (#37969): whether `a` and `b` hold the same volume ([`same_volume`]). `true`
+/// where that cannot be told.
+fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> bool {
+    let of = |b: &Brep| {
+        let mut b = b.clone_for_trial_keeping_definitions()?;
+        brep_volume_default(k, &mut b, 1e-6)
+    };
+    match (of(a), of(b)) {
+        (Ok(a), Ok(b)) => same_volume(a, b),
+        _ => true,
+    }
+}
+
 /// The topology counts an imprint can change: faces, edges, vertices.
 fn counts(b: &Brep) -> [usize; 3] {
     [
@@ -1975,6 +2334,14 @@ mod tests {
             refuted(BooleanOp::Subtract, Some(&a), &[on_both, both]),
             Some(both)
         );
+        // #41551: a point that shows nothing does not show that a result is right either
+        let right = |result: Option<&Body>, points: &[[f64; 3]]| {
+            right_at_every_point(&a, &b, BooleanOp::Intersect, result, points).unwrap()
+        };
+        let made = boolean(a.copy().unwrap(), b.copy().unwrap(), BooleanOp::Intersect).unwrap();
+        assert!(right(made.as_ref(), &[inside, clear, both]));
+        assert!(!right(made.as_ref(), &[inside, on_both]));
+        assert!(!right(None, &[clear, inside]));
     }
 
     /// tangency-labs/solidcraft#39348: the start face of two joined cubes, moved in by a hundredth, is
@@ -2526,6 +2893,33 @@ mod tests {
             );
         }
         assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#37439: two posts on a plate and a bar through both. A result made with a bar that
+    /// stops short of the second post lacks a piece, though the first post's is there; the right one
+    /// lacks none.
+    #[test]
+    fn a_result_that_lacks_one_of_two_pieces_is_told_from_the_right_one() {
+        all_fixes();
+        let posts = || {
+            let plate = make_box([0.0; 3], [10.0, 4.0, 2.0]).unwrap();
+            [1.0, 7.0].into_iter().fold(plate, |part, x| {
+                let post = make_box([x, 1.0, 2.0], [2.0, 2.0, 5.0]).unwrap();
+                boolean(part, post, BooleanOp::Union).unwrap().unwrap()
+            })
+        };
+        let bar = |length: f64| make_box([0.5, 0.5, 4.0], [length, 3.0, 1.0]).unwrap();
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect, BooleanOp::Union] {
+            for (length, whole) in [(9.0, true), (4.0, false)] {
+                let result = boolean(posts(), bar(length), op).unwrap().unwrap();
+                let (part, tool) = (posts(), bar(9.0));
+                let has = session::run("has_every_piece", |k| {
+                    let (r, a, b) = (result.lock(), part.lock(), tool.lock());
+                    Ok(Some(has_every_piece(k, &r, &a, &b, op)?))
+                });
+                assert_eq!(has.unwrap(), Some(whole), "{op:?}, a bar of {length}");
+            }
+        }
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.

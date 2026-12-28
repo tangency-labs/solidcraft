@@ -63,12 +63,17 @@ next command if a move wasn't captured. **Ground** fixes an occurrence in place,
 A joint solve that moves a part drops the part's move not captured, so the part is shown where
 its joints put it; an exploded view stays shown.
 
-The design's first part is grounded when it is made: the first occurrence placed directly in the
-design by **New Component**, **Create Components from Bodies** or an import. Parts made after it,
-standard parts and copies made with Paste or Paste New start free, so do parts made inside other
-components. Any number of parts may be grounded, or none; opening a design never grounds
-anything. A grounded part refuses Move until it is ungrounded, and `component.create` takes
-`grounded: true` or `false` to choose for itself.
+The first occurrence placed directly in the design starts grounded with **New Component**,
+**Create Components from Bodies**, **Insert Design** or an import. Later occurrences, parts
+inside other components, standard parts and copies made with **Paste** or **Paste New** start free.
+
+If you drag a saved SolidCraft design from the **Parts library**, even the first occurrence
+starts free. To fix a base plate in place, right-click its occurrence in the Browser and choose
+**Placement › Ground**. This grounds only the occurrence you chose.
+
+You can ground any number of parts or leave them all free. Opening a design leaves grounding
+unchanged. Unground a part before using **Move**. In scripts, `component.create` accepts
+`grounded: true` or `false`.
 
 **Assemble mode: drag and spin parts into place.** Parts move loosely only in Assemble mode, so an
 assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**: the
@@ -345,6 +350,43 @@ says whether it is meant to be there (`intent`): `unintended`, or `intended:` an
 Combine takes both bodies, a screw sits in its tapped hole, or the pair was declared with a reason
 (`exclude_pairs: [["Bush", "Housing", "press fit"]]`, kept for the session).
 
+**Reviewing clashes over time.** An assembly is checked many times while it is being designed. The
+design can keep what you decided about each clash, so the next check only has to show what is
+different. There is no window for this yet; it works from commands, scripts and agents.
+
+```json
+{"command": "assembly.clash_review.set", "params": {"a": "Clash", "b": "Plate", "state": "accepted", "reason": "press fit"}}
+{"command": "assembly.clash_review.save_check", "params": {"clearance": 0.5}}
+{"command": "inspect.clearance", "params": {"review": true}}
+```
+
+`set` decides on a pair: `accepted` (the two are meant to meet), `to_fix` or `open`. Accepted is the
+same as **Mark intended**, so contacts marked before are accepted ones. As there, each side is a body
+or an occurrence, which means every body in it; a decision for the two bodies counts over one for an
+occurrence they are in. `save_check` checks the whole design and saves what it finds. With
+`review: true` the check says of each pair what became of it since:
+
+| State | Meaning |
+|---|---|
+| `new` | Not in the saved check, and nothing decided |
+| `changed` | Another volume, gap or place than the one decided on (or saved, when nothing was decided) |
+| `open`, `to_fix`, `accepted` | As it was, with this decision; `open` also when nothing was decided |
+| `fixed` | In the saved check, and measured clear now, or one of the two bodies is gone |
+| `not_checked` | In the saved check, and not measured by this one, with the reason |
+
+A pair is changed when the volume or gap differs by more than 1 % (and by more than the check's
+`min_volume` or `tolerance`), when the overlap is at another place of one of the bodies, or when the
+bodies moved against each other, both by more than 0.1 mm. So a cube that slides 5 mm along a plate
+is changed although it shares the same volume, and so is a bar turned in its frame until it hits the
+other two sides, while two parts that move together, or a shaft that turns in its bearing, are not.
+A changed pair keeps its decision and reason in view, and stays changed, also when the check is
+saved again, until you decide on it again.
+
+The check only reads. `set` and `save_check` are one undo step each. A renamed body keeps its
+decision, and so does each copy of a part. A body that is suppressed or whose feature fails, a
+check of other bodies or with a smaller clearance, or one that could not finish never makes a pair
+`fixed`. `assembly.clash_review.list` lists every decision.
+
 In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
 unchecked pairs on the clipboard, with volume, distance and location in millimetres.
 
@@ -448,13 +490,17 @@ default), `z` with `axis` also turns one of its axes, and `joints` names the onl
 move (the other joints of a closed loop they are in follow). The answer says whether it
 `reached` the point and how close it got (`error_mm`, `error_deg`), and when it falls short,
 the limits it rests on (`stopped_by_limit`) or the loop that stopped it (`stopped_by_loop`).
+A joint value that an expression sets stays where the expression puts it: the answer names the
+joint and the expression (`stopped_by_expression`), and a drag says so in the status line. Change
+the parameter to move it, or drive the joint, which drops the expression.
 With contact sets on, the joints stop where two parts of a set touch (`stopped_by_contact`), and
 those that leave both parts where they are go on toward the point.
 
 The solver places what it reaches from the root and from grounded components. A chain of joints
 that is joined to nothing grounded holds one of its own parts where the design has it and places
 the rest from that, so its parts sit on their joints either way; driving one of its joints still
-moves nothing.
+moves nothing. A part joined to the component it sits in never pushes that component away: the
+outer one is held.
 The drive says so: `joint.drive` answers `moved: false` with a `reason` and the `unconnected`
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under
@@ -656,8 +702,10 @@ component, and **Update Links** follows them as well. A design with mesh bodies 
 linked yet. The link is stored relative to the assembly's folder once the assembly is saved.
 For scripts, `translate: [x,y,z]` places the design's origin in millimetres from the destination
 parent's origin (the active component unless `parent` is supplied). It defaults to `[0,0,0]`.
-With `reuse: true`, insertion reuses the existing linked component but uses the same coordinates;
-it does not inherit another occurrence's position or rotation. For example, inserts at
+The **Parts library** uses `reuse: true` for saved designs. Even the first occurrence starts free.
+SolidCraft reuses a link only when the file, configuration and parameter overrides match.
+The new occurrence uses the coordinates you give it. It does not inherit another occurrence's
+position or rotation. For example, inserts at
 `[20,0,0]` and `[40,0,0]` place the two origins at 20 and 40 mm, even when the second reuses the link.
 After the part file changes, **Update Links** (`component.update_links`) reads it again.
 An assembly that opens, or whose tab comes back to the front, does that by itself for the parts whose files
@@ -740,7 +788,12 @@ the assembly; links inside the linked design are broken the same way, so nothing
 When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
-is not brought in (it would add its components a second time; the reply's notices say so). One
+is not brought in (it would add its components a second time; the reply's notices say so, and that
+any configuration table stays in the linked file). A
+[configuration table](https://github.com/tangency-labs/solidcraft/blob/main/docs/configurations.md) of the linked design comes in too when the
+assembly has none, with the link's row active. The reply's notices name anything that could not
+be carried over (folder, placement and weld suppression columns, for one), or, when the assembly has a
+table already, the rows that stay behind in the linked file. One
 undo step. `component.links` lists the links, whether their files are found, and whether they changed since
 the assembly last read them (`changed`). When a file can't be reached it also gives a
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
@@ -758,7 +811,9 @@ To send a design with everything it links, use **File → Package…** (`file.pa
 saves a copy as one plain `.sc`: every linked design, and every design those link, comes in as a
 component with its own history, as **Break Link** brings it, the links are cut and the rebuild
 cache is left out (the file rebuilds when it opens), so the file is small. Imported bodies stay,
-since they are the source. The open design, its file and its linked files are not changed, and
+since they are the source. A design has one configuration table: the package keeps its own, or
+takes that of the first linked design that has one, and the reply's notices name the rows of the
+others. The open design, its file and its linked files are not changed, and
 Package refuses to write over the design's own file or a file it links. A linked design that
 can't be read keeps the bodies it last read, without history, and the reply's `not_included`
 (the status line in the app) names it. With **Keep history** off (`keep_history: false`) the
