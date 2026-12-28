@@ -48488,6 +48488,67 @@ fn an_inside_edge_rounds_past_a_leftover_vertex_on_the_next_edge() {
     }
 }
 
+/// The windows of the test below, where the rounds do not all face away from each other. A right
+/// edge at x = 24 beside the seam at x = 25 removes that test's `right`, an edge whose round
+/// stays on the front its `left`, and the bands do not meet:
+/// * Corners rounded on both sides (seams at 15 and 25), the window [19,24]: only the right round
+///   rolls, the left one's contact is at 16. The window [16,24]: both roll, by symmetry alike.
+/// * Two windows, [8,18] and [28,44], in a 60 mm block with one seam at 45: only the last edge
+///   rolls. The bands are [5,8], [18,21], [25,28], and [44,47.5].
+#[test]
+fn window_lips_round_together_whichever_of_them_roll_over_a_seam() {
+    rig_fixes();
+    fn integral(r: f64, u: f64) -> f64 {
+        0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r))
+    }
+    let stays = 80.0 * 9.0 * (1.0 - PI / 4.0);
+    let c = 15.0 - 140.0_f64.sqrt();
+    let rolls =
+        80.0 * (3.5 * c - integral(3.0, 0.5) + integral(3.0, -3.0) - 37.5 + integral(15.0, 2.5));
+    for (width, both_corners, windows, removed) in [
+        (40.0, true, vec![[19.0, 24.0]], stays + rolls),
+        (40.0, true, vec![[16.0, 24.0]], 2.0 * rolls),
+        (
+            60.0,
+            false,
+            vec![[8.0, 18.0], [28.0, 44.0]],
+            3.0 * stays + rolls,
+        ),
+    ] {
+        let mut body = make_box([0.0; 3], [width, 40.0, 120.0]).unwrap();
+        for x in if both_corners {
+            vec![0.0, width]
+        } else {
+            vec![width]
+        } {
+            let edge = edge_at(&body, [x, 0.0, 60.0]);
+            blend(&body, Blend::Round, &[edge], &[15.0], &[], Corners::Filled).unwrap();
+        }
+        for [from, to] in &windows {
+            let window = make_box([*from, -10.0, 20.0], [to - from, 20.0, 80.0]).unwrap();
+            body =
+                solidcore_ops::boolean::boolean(body, window, solidcore_ops::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+        }
+        let before = volume(&body);
+        let edges: Vec<_> = windows
+            .iter()
+            .flatten()
+            .map(|&x| edge_at(&body, [x, 0.0, 60.0]))
+            .collect();
+        blend(&body, Blend::Round, &edges, &[3.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{windows:?}: {e}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{windows:?}: {report}");
+        let got = before - volume(&body);
+        assert!(
+            (got - removed).abs() < 1e-3,
+            "{windows:?}: {got} vs {removed}"
+        );
+    }
+}
+
 /// The front of a 40 x 40 x 120 block stays flat to x = 25 after its upright
 /// corner is rounded R15. The window is [8,24] x [0,10] x [20,100]. At R3:
 /// * The left removal is 80 * 3^2 * (1 - pi/4), a quarter-square spandrel.
