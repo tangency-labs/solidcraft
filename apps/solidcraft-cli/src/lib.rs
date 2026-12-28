@@ -47,6 +47,12 @@ mod bench_agent;
 mod bench_assistant;
 mod check;
 mod crashes;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(dead_code)]
+#[path = "../evaluation_source.rs"]
+mod evaluation_source_script;
+#[cfg(test)]
+mod evaluation_source_tests;
 mod fuzz;
 // The kernel rig's cases and the STEP oracle run and trace the kernel's own calls: a build with no
 // kernel (`kernel-stub`) has none to run, and answers both commands with that.
@@ -379,6 +385,9 @@ pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
 pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 /// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
+/// The digest of the source that computes models, `"unknown"` when it could not be hashed
+/// (evaluation_source.rs).
+pub const EVALUATION_SOURCE: &str = env!("SOLIDCRAFT_EVALUATION_SOURCE");
 
 /// A program's arguments as text, or why one can't be: an argument that is not valid Unicode (a
 /// file name in an older encoding on Linux, a lone UTF-16 surrogate on Windows) is refused, where
@@ -399,6 +408,7 @@ pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
+    solidcraft_engine::io::set_evaluation_source(EVALUATION_SOURCE);
     let mut args: Vec<String> = match text_arguments(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(e) => {
@@ -1025,8 +1035,8 @@ fn print_import_check_warnings(path: &str, s: &Session) -> bool {
     warned
 }
 
-/// Run `script`, read from `path`, on `s`. At the warn level each step's `param_warnings` go to
-/// stderr as the step completes, even when a later step fails (stdout stays the caller's).
+/// Run `script`, read from `path`, on `s`. Each step's warnings go to stderr as the step
+/// completes (its `param_warnings` at the warn level), even when a later step fails (stdout stays the caller's).
 fn run_script_warning(s: &mut Session, path: &str, script: &Value) -> Result<Vec<Value>, String> {
     run_script_noting(s, path, script, &mut Vec::new())
 }
@@ -1056,7 +1066,7 @@ fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec
     }
     let result = s
         .run_script_each(script, &mut |step, r| {
-            print_param_warnings(path, step, r);
+            print_step_warnings(path, step, r);
             note_lost_references(r, lost);
         })
         .map_err(|e| e.to_string());
@@ -1083,10 +1093,23 @@ fn note_lost_references(r: &Value, lost: &mut Vec<String>) {
     }
 }
 
-/// Step `step`'s `param_warnings` and plugin warnings on stderr, one per line, named after the script at `path`.
-fn print_param_warnings(path: &str, step: usize, r: &Value) {
+/// Step `step`'s warnings on stderr, one per line, named after the script at `path`: its
+/// `param_warnings`, what the command itself warns of (`warning`, `warnings`: a point on two
+/// touching parts and the one that was changed, #40867; a feature that a changed parameter gives a
+/// warning, by its name), and a plugin's.
+fn print_step_warnings(path: &str, step: usize, r: &Value) {
     for w in r.get("param_warnings").and_then(Value::as_array).into_iter().flatten() {
         solidcraft_engine::note!("{path}: step {}: {}", step + 1, w.as_str().unwrap_or_default());
+    }
+    let own = r.get("warnings").and_then(Value::as_array).into_iter().flatten().chain(r.get("warning"));
+    for w in own {
+        // `parameters.change` lists each feature it gives a warning as `{feature, warning}`.
+        let feature = w.get("feature").and_then(Value::as_str);
+        let text = w.as_str().or_else(|| feature.and(w.get("warning")).and_then(Value::as_str)).unwrap_or_default();
+        if !text.is_empty() {
+            let of = feature.map(|name| format!("{name}: ")).unwrap_or_default();
+            solidcraft_engine::note!("{path}: step {}: warning: {of}{text}", step + 1);
+        }
     }
     for m in r.get("messages").and_then(Value::as_array).into_iter().flatten() {
         let level = m.get("level").and_then(Value::as_str).unwrap_or("info");
@@ -1391,7 +1414,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
         let run = s
             .run_script_kept(&v, timings.then_some(profile), &mut |step, r| {
-                print_param_warnings(script, step, r);
+                print_step_warnings(script, step, r);
                 note_lost_references(r, &mut lost);
             })
             .map_err(|e| e.to_string());
@@ -2216,6 +2239,9 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
     let mut text = solidcraft_exchange::to_json(&snapshot).map_err(|e| e.to_string())?;
     text.push('\n');
     solidcraft_engine::io::write_atomic(std::path::Path::new(out), text.as_bytes(), false).map_err(|e| format!("{out}: {e}"))?;
+    for warning in &snapshot.warnings {
+        solidcraft_engine::note!("{path}: warning: {warning}");
+    }
     let faces: usize = snapshot.bodies.iter().map(|b| b.faces.len()).sum();
     let triangles: usize = snapshot.bodies.iter().flat_map(|b| &b.faces).map(|f| f.triangles.len()).sum();
     solidcraft_engine::note!("{out}: {} bodies, {faces} faces, {triangles} triangles", snapshot.bodies.len());
@@ -3264,6 +3290,7 @@ mod tests {
     /// does, instead of evaluating its timeline again; the design is the one saved.
     #[test]
     fn a_design_saved_with_its_model_is_opened_without_evaluating() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
         #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
@@ -3300,6 +3327,7 @@ mod tests {
     /// `doc.open` can take that evaluation without changing the source file (#29965).
     #[test]
     fn a_design_without_a_model_reuses_the_cli_rebuild() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
@@ -3365,7 +3393,7 @@ mod tests {
         let s = super::load(&packed.0.to_string_lossy()).unwrap();
         let volume = solidcraft_engine::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
         assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
-        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpx", "holds STEP data as XML")] {
+        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpxZ", "holds STEP data as XML")] {
             let unread = file(ending);
             std::fs::write(&unread.0, &archive).unwrap();
             let said = super::load(&unread.0.to_string_lossy()).err().unwrap();
@@ -3418,6 +3446,7 @@ mod tests {
     /// the design they save does not rebuild in full every time it opens.
     #[test]
     fn a_design_saved_after_a_step_insert_waits_for_its_check_and_keeps_its_model() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         let step = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.step", std::process::id())));
         let design = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT)));
         // A cached import would come back checked: this insert must make its own check.
