@@ -441,6 +441,35 @@ mod tests {
     }
 
     #[test]
+    fn uncertainty_names_are_indeterminate_when_a_duplicate_id_can_hide_a_context() {
+        use crate::step::uncertainty::check;
+
+        let context = "#100=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('a','',(#4,#5));";
+        let other = "#100=REPRESENTATION_CONTEXT('a','');";
+        let read = |records: &str| {
+            let text = format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('{}'));ENDSEC;DATA;{MM}\
+                 #4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#1,'d','');\
+                 #5=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#2,'d','');\
+                 {records}ENDSEC;END-ISO-10303-21;",
+                crate::step::protocol::Ap242Edition::Fourth.schema()
+            );
+            check(&p21::parse(&text).unwrap())
+        };
+        assert!(read(other).is_empty());
+        assert!(read(context)[0].detail.contains("failed: context #100"));
+        let hidden = read(&format!("{other}{context}"));
+        assert_eq!(hidden, read(&format!("{context}{other}")));
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].context, None);
+        assert!(
+            hidden[0]
+                .detail
+                .contains("indeterminate: duplicate entity id #100")
+        );
+    }
+
+    #[test]
     fn uncertainty_names_need_resolved_records_and_a_known_edition() {
         use crate::step::uncertainty::check;
         let mut ex = parse(&format!(

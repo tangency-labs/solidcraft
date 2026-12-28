@@ -61,6 +61,10 @@ pub fn check_uncertainty(text: &str, expected: crate::Ap242Edition) -> crate::Re
     if !notes.is_empty() {
         return Err(KernelError::Failed(notes.into_iter().map(|note| note.detail).collect::<Vec<_>>().join("\n")));
     }
+    // The last reading callback can cancel after the parser's last poll.
+    if watch.is_some_and(|w| w.cancelled()) {
+        return Err(crate::watch::cancelled_error("STEP uncertainty check"));
+    }
     Ok(())
 }
 

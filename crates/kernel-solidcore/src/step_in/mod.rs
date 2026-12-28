@@ -1011,12 +1011,15 @@ impl Reader {
         let mut owners: HashMap<u64, BTreeSet<u64>> = findings.iter().filter_map(|f| f.context).map(|id| (id, BTreeSet::new())).collect();
         for (&rep, (items, context)) in &self.reps {
             let Some(bodies) = context.and_then(|id| owners.get_mut(&id)) else { continue };
-            for &item in items {
+            if bodies.len() > 1 {
+                continue;
+            }
+            // A single surface model can plan both a solid and a sheet.
+            let direct = items.iter().copied().filter(|&item| self.ex.get(item).is_some_and(|e| body_item(rep, e.name())));
+            for piece in direct.flat_map(|item| solidcore_step::topology::items(&self.ex, item)) {
+                bodies.insert(piece);
                 if bodies.len() > 1 {
                     break;
-                }
-                if self.ex.get(item).is_some_and(|e| body_item(rep, e.name())) {
-                    bodies.insert(item);
                 }
             }
         }
