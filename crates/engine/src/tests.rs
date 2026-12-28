@@ -938,6 +938,22 @@ mod weld_tests {
             }
         }
     }
+    /// A material a newer version saved, deleted here, leaves what this version could not read of it
+    /// to no other: the one made for a weld takes another name.
+    #[test]
+    fn converting_a_weld_takes_no_deleted_material_of_a_newer_version() {
+        let mut s = Session::default();
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"density":7850}));
+        s.execute("weld.create", &weld).unwrap();
+        let mut file = serde_json::to_value(&s.doc).unwrap();
+        file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        file["user_materials"] = json!([{"name":"Weld metal","density":2.7,"future_property":42}]);
+        let mut s = Session::new(solidcraft_doc::format::read(&file.to_string()).unwrap());
+        s.doc_mut().user_materials.clear();
+        let made = s.execute("weld.to_bodies", &json!({})).unwrap();
+        assert_eq!(made["converted"][0]["material"], "Weld metal (2)");
+        assert!(!s.doc.to_json().contains("future_property"));
+    }
     /// The material made for a weld's density is shared only while it is that and nothing else, and
     /// its name is new to the design: no other body's mass changes with it.
     #[test]

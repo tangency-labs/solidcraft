@@ -187,7 +187,13 @@ impl NewerFile {
                     found(name);
                     kept(x, found);
                 }),
-                Kept::Items(l) => l.iter().for_each(|(_, x)| kept(x, found)),
+                Kept::Items(l) => l.iter().for_each(|(of, x)| {
+                    // (what an element of that name lost goes to a new one that takes its name)
+                    if let Anchor::Name(name) = of {
+                        found(name);
+                    }
+                    kept(x, found);
+                }),
             }
         }
         if let Some(k) = &self.kept {

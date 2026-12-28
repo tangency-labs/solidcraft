@@ -21,15 +21,15 @@ fn dropped_fields_are_named_and_put_back() {
 /// Every text kept back is told, a field's name too: a record can stand under a name the user gave.
 #[test]
 fn every_text_kept_back_is_told() {
-    let file = json!({"name": "A", "items": [{"id": 1, "size": 2, "by": {"Box 1": ["red"]}}], "extra": {"Box 2": {"x": 1}}});
+    let file = json!({"name": "A", "items": [{"id": 1, "size": 2, "by": {"Box 1": ["red"]}}], "named": [{"name": "Box 6", "new": 1}], "extra": {"Box 2": {"x": 1}}});
     let mut said = NewerFile::new("App", &newer());
-    said.compare(&file, &json!({"name": "A", "items": [{"id": 1, "size": 2}]}), "placeholder", &[]);
+    said.compare(&file, &json!({"name": "A", "items": [{"id": 1, "size": 2}], "named": [{"name": "Box 6"}]}), "placeholder", &[]);
     said.keep_section("looks", json!({"Box 3": "blue"}), None, "unread");
     said.keep_element("saved", json!({"of": "Box 4"}), "one".into());
     said.keep_record("parts", 0, json!({"id": 5, "Box 5": 1}), "one".into());
     let mut texts = Vec::new();
     said.texts(&mut |text| texts.push(text.to_string()));
-    for text in ["Box 1", "red", "Box 2", "Box 3", "blue", "Box 4", "Box 5"] {
+    for text in ["Box 1", "red", "Box 2", "Box 3", "blue", "Box 4", "Box 5", "Box 6"] {
         assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
     }
 }
