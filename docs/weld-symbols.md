@@ -60,8 +60,8 @@ modifies the semantic record. No drawing-wide default or silent standard convers
 A model plug weld's AWS symbol shows the diameter of its hole to the left of the sign, where
 every hole the weld fills is one straight round hole of the same diameter. The diameter is
 told by the build of the weld's bead and is not part of the saved record, so it follows the
-hole when the bead is built again. The arrow of a symbol with a diameter points at a hole
-the bead fills. A saved symbol with a size of its own shows that size; editing that weld in
+hole when the bead is built again. The arrow stays where the weld was picked, as for every
+plug weld. A saved symbol with a size of its own shows that size; editing that weld in
 the Weld panel replaces its symbol. A weld converted to bodies has no bead and shows no
 diameter. Slots, countersunk, counterbored and slanting holes, and a hole filled through
 several plates, show no size. Depth of filling, countersink angle and pitch are not drawn,

@@ -217,28 +217,13 @@ fn middle_piece(path: &[[f64; 3]]) -> Option<[[f64; 3]; 2]> {
     })
 }
 
-/// Where the arrow of a plug weld with `beads` in round holes stands: on the wall of a hole they
-/// fill, at the point nearest where the weld was picked. None with no such wall or no saved point.
-pub fn plug_tie<'a>(settings: &WeldSettings, beads: impl IntoIterator<Item = &'a Body>) -> Option<Tie> {
-    let [picked, _] = saved_tie(settings)?.run;
-    let on_wall = |bead: &Body| {
-        let walls: Vec<usize> = (0..bead.face_count()).filter(|&f| solidcraft_kernel::exact_cylinder_face(bead, f).is_some()).collect();
-        if walls.is_empty() { None } else { bead.closest_to_point(&walls, &[], picked).ok().flatten() }
-    };
-    let on = beads.into_iter().filter_map(on_wall).min_by(|a, b| a.distance.total_cmp(&b.distance))?.to;
-    Tie::new([on, on], UP)
-}
-
-/// The point a weld saved, as a tie: a fixed point's, else its first pick's.
-fn saved_tie(settings: &WeldSettings) -> Option<Tie> {
-    let point = settings.picks.get(POINT_GROUP).into_iter().flatten().find_map(saved_point);
-    let other = || settings.picks.iter().filter(|(group, _)| group.as_str() != POINT_GROUP).flat_map(|(_, p)| p).find_map(saved_point);
-    point.or_else(other).and_then(|p| Tie::new([p, p], UP))
-}
-
 /// [`weld_tie`] without the prepared member.
 fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
-    let saved = || saved_tie(settings);
+    let saved = || {
+        let point = settings.picks.get(POINT_GROUP).into_iter().flatten().find_map(saved_point);
+        let other = || settings.picks.iter().filter(|(group, _)| group.as_str() != POINT_GROUP).flat_map(|(_, p)| p).find_map(saved_point);
+        point.or_else(other).and_then(|p| Tie::new([p, p], UP))
+    };
     if settings.weld_type == "seam"
         && let Some((path, up)) = seam_run(settings, parts)
         && let Some(run) = middle_piece(&path)
