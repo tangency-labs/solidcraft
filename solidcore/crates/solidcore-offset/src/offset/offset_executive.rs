@@ -30,6 +30,7 @@ mod face;
 mod foot_corner;
 mod isolated;
 mod left_recess;
+mod lost_bores;
 mod meeting_index;
 mod merge;
 mod normal_sweep;

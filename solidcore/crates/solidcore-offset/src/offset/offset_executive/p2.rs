@@ -2634,6 +2634,9 @@ impl OffsetExecutive {
         // each side's walls in its own point (`split_moved_face_pinches`). The input here is
         // the local operation's own copy, which the built faces replace
         if self.operation() == OffsetOperation::LocalOperation {
+            if self.join_parted_corners() {
+                self.join_faces_parted_at_moved_corners(kernel, original, notifications)?;
+            }
             self.split_moved_face_pinches(kernel, original)?;
         }
         // Not upstream (solidcraft#29963): the bands of revolution whose inset is empty
@@ -3072,6 +3075,11 @@ impl OffsetExecutive {
             // the edges that run past a step wall's corner or a gap segment's end (after
             // WR-531's caps below, in the fork's order)
             self.reconstruct_periodic_boundaries(kernel, original, notifications)?;
+            // (not upstream, solidcraft#40879) the ends of a flat's part that closed to no width
+            let mut offset = present(self.take_offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+            let status = self.squeeze_untrimmed_ends(kernel, original, &mut offset, notifications);
+            self.set_offset_brep(offset);
+            status?;
             let gap_ends = self.close_loop_gaps(kernel, original, notifications)?;
 
             // Not upstream (WR-531; the fork's tangency-labs/smlib@d5dadaa): a vertex where
@@ -3478,6 +3486,26 @@ impl OffsetExecutive {
                         Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error()
                     );
                 }
+            }
+            // (not upstream, solidcraft#40635) The look above allows for the wall in sharp corners,
+            // where a hollow can be lost too, as between bosses that all but touch. So every shell
+            // is also asked where no wall reaches, however far it runs on.
+            if manifold_ok
+                && self.shell_cavity
+                && self.inset()
+                && self.operation() == OffsetOperation::SolidOffset
+                && brep_is_manifold_solid(original)?
+                && super::cavity::hollow_lost_beside_a_wall(
+                    kernel,
+                    original,
+                    self.shell_faces(),
+                    self.offset_distance().abs(),
+                    self.approximation_tol_3d(),
+                    &result,
+                )?
+            {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
             }
             let _ = self.take_offset_brep();
             Ok(result)
@@ -3963,7 +3991,7 @@ impl OffsetExecutive {
         status
     }
 
-    fn squeeze_collapsed_end_edge_in(
+    pub(super) fn squeeze_collapsed_end_edge_in(
         &mut self,
         kernel: &mut Kernel,
         offset: &mut Brep,
@@ -4044,6 +4072,237 @@ impl OffsetExecutive {
             );
         }
         Ok(())
+    }
+
+    /// (not upstream, solidcraft#23150) In a local operation, at each corner a moved face
+    /// takes into itself where two other faces on one plane meet only at that corner's
+    /// vertex, those two made one and the vertex split
+    /// ([`crate::topology::brep::vertex_fans::join_faces_at_corner`]): a boss whose corners
+    /// lie on the rim of the face it stands on leaves that face in separate pieces, and a
+    /// side moved in runs them together. The offset copies each face's attributes from the
+    /// caller's stores, which hold them from before the join, so the face kept takes the
+    /// other's there too.
+    ///
+    /// # Errors
+    ///
+    /// Those of the corner's readings, of the join and of the attributes' merge.
+    fn join_faces_parted_at_moved_corners(
+        &mut self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let mut corners: Vec<(FaceId, VertexId)> = Vec::new();
+        for &f in &self.local_faces {
+            if !self.moved_faces.contains(&f) {
+                continue;
+            }
+            for v in crate::topology::face::p4::vertices(original, f, None, false, None)? {
+                if !corners.iter().any(|&(_, w)| w == v) {
+                    corners.push((f, v));
+                }
+            }
+        }
+        for (moved, v) in corners {
+            kernel.check_cancelled(OP_EXTENDED)?;
+            let Some((keep, gone)) = self.faces_parted_at(kernel, original, moved, v)? else {
+                continue;
+            };
+            self.note_parted_corner();
+            let point = crate::topology::vertex::point(original, v)?;
+            if !crate::topology::brep::vertex_fans::join_faces_at_corner(
+                kernel, original, v, keep, gone,
+            )? {
+                continue;
+            }
+            self.note_parted_point(point);
+            let of = |f| Some((notifications.original_key_of)(EntityRef::Face(f)));
+            crate::geom::a_object::notify(
+                &mut *notifications.attributes,
+                None,
+                NotifyOperation::MergeInBrep,
+                crate::topology::brep::p2::brep_ref(original),
+                of(keep),
+                of(gone),
+                None,
+            )?;
+            if let Some(i) = self.local_faces.iter().position(|&f| f == gone) {
+                // the two lists run side by side: the same place goes from both
+                if i < self.local_surfaces.len() {
+                    let mut stays = (0usize..).map(|at| at != i);
+                    self.local_faces.retain(|_| stays.next().unwrap_or(true));
+                    let mut stays = (0usize..).map(|at| at != i);
+                    self.local_surfaces.retain(|_| stays.next().unwrap_or(true));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A reading made only to find the corners to join: `None` where it has no answer there
+    /// (a face without a normal at its vertex, as at a pole), which leaves the vertex to the
+    /// rest of the operation. A cancelled or unavailable reading is still the operation's.
+    fn answered<T>(reading: Result<T>) -> Result<Option<T>> {
+        match reading {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Whether the local operation moves face `f` into itself at its vertex `v` (the point of
+    /// its new surface nearest the vertex lies behind it): `f`'s outward unit normal there and
+    /// the length of the move where it does.
+    fn inward_at(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        f: FaceId,
+        v: VertexId,
+    ) -> Result<Option<(Vec3, f64)>> {
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::DropPointOptions;
+        let Some(surface) = self
+            .local_faces
+            .iter()
+            .position(|&g| g == f)
+            .and_then(|i| self.local_surfaces.get(i))
+        else {
+            return Ok(None);
+        };
+        let Some(outer) = face::outer_faceuse(original, f)? else {
+            return Ok(None);
+        };
+        let p = crate::topology::vertex::point(original, v)?;
+        let domain = surface.natural_uv_domain_if_built();
+        let options = DropPointOptions::default();
+        let Some(dropped) =
+            Self::answered(surface.drop_point::<NoObject>(kernel, p, &domain, &options))?
+        else {
+            return Ok(None);
+        };
+        if !dropped.success {
+            return Ok(None);
+        }
+        let Some(point) = Self::answered(surface.evaluate_point(kernel, dropped.result_uv))? else {
+            return Ok(None);
+        };
+        let shift = point - p;
+        let Some(normal) = Self::answered(crate::query::api_queries::face_normal_at_vertex(
+            kernel, original, v, f, outer,
+        ))?
+        else {
+            return Ok(None);
+        };
+        let normal = normal.value;
+        let tolerance = original.vertex(v)?.tolerance;
+        Ok((shift.dot(normal) < -tolerance).then(|| (normal, shift.length())))
+    }
+
+    /// The two faces [`Self::join_faces_parted_at_moved_corners`] joins at vertex `v` of the
+    /// moved face `moved`, the one to keep first: going round the vertex, `keep` across one of
+    /// `moved`'s edges there, `side` across the other and `gone` across `side`'s other edge.
+    /// Both kept faces are planes (the surface kind: the one discarded is not measured
+    /// against the one kept), on one plane and facing one way, share no edge at the
+    /// vertex, and have beyond their other edges there one and the same face, which stays where
+    /// it is (the rim both end on: with two different faces there the vertex parts without a
+    /// join, and the two faces keep an edge between them); and
+    /// `side`'s edge with `gone` runs from the vertex back behind `moved`, so the corner moved
+    /// in slides along it.
+    fn faces_parted_at(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        moved: FaceId,
+        v: VertexId,
+    ) -> Result<Option<(FaceId, FaceId)>> {
+        let Some((normal, reach)) = self.inward_at(kernel, original, moved, v)? else {
+            return Ok(None);
+        };
+        // the edges at the vertex between two faces (a seam, in one face, parts none)
+        let mut edges = Vec::new();
+        for e in crate::topology::vertex::edges(original, v, None)? {
+            match *crate::topology::edge::faces(original, e, None)?.as_slice() {
+                [_] => {}
+                [a, c] => edges.push((e, [a, c])),
+                _ => return Ok(None),
+            }
+        }
+        // the face across edge `e` from `f`, where `e` is one of `f`'s
+        let across = |f: FaceId, [a, c]: [FaceId; 2]| {
+            if a == f {
+                Some(c)
+            } else {
+                (c == f).then_some(a)
+            }
+        };
+        // the other edge of `f` at the vertex than the one it shares with `not`
+        let beyond = |f: FaceId, not: FaceId| {
+            edges
+                .iter()
+                .find_map(|&(e, faces)| across(f, faces).filter(|&g| g != not).map(|g| (e, g)))
+        };
+        let stays = |f: FaceId| !self.moved_faces.contains(&f);
+        for &(_, faces) in &edges {
+            let Some(keep) = across(moved, faces) else {
+                continue;
+            };
+            let Some((_, side)) = beyond(moved, keep) else {
+                continue;
+            };
+            let Some((along, gone)) = beyond(side, moved) else {
+                continue;
+            };
+            if gone == keep || gone == moved || side == keep || !stays(keep) || !stays(gone) {
+                continue;
+            }
+            let adjacent = edges
+                .iter()
+                .any(|&(_, faces)| across(keep, faces) == Some(gone));
+            let (Some((_, x)), Some((_, y))) = (beyond(keep, moved), beyond(gone, side)) else {
+                continue;
+            };
+            if adjacent || x != y || x == side || y == keep || !stays(x) {
+                continue;
+            }
+            let (s, t) = crate::topology::edge::start_end_vertices(original, along)?;
+            let Some(far) = [s, t].into_iter().flatten().find(|&w| w != v) else {
+                continue;
+            };
+            let from = crate::topology::vertex::point(original, v)?;
+            let to = crate::topology::vertex::point(original, far)?;
+            let tolerance = original.vertex(v)?.tolerance;
+            if (to - from).dot(normal) >= -tolerance {
+                continue;
+            }
+            // one plane (both through the vertex) facing one way, to the move's own reach
+            let mut normals = Vec::new();
+            for f in [keep, gone] {
+                let flat = matches!(
+                    face::surface(original, f)?.map(crate::surface::surface::Surface::kind),
+                    Some(crate::surface::surface::SurfaceKind::Plane(_))
+                );
+                let Some(outer) = face::outer_faceuse(original, f)? else {
+                    break;
+                };
+                if flat {
+                    normals.extend(Self::answered(
+                        crate::query::api_queries::face_normal_at_vertex(
+                            kernel, original, v, f, outer,
+                        ),
+                    )?);
+                }
+            }
+            let [one, other] = normals.as_slice() else {
+                continue;
+            };
+            if (one.value - other.value).length() * reach
+                <= tolerance + (one.bound + other.bound) * reach
+            {
+                return Ok(Some((keep, gone)));
+            }
+        }
+        Ok(None)
     }
 
     /// (not upstream, solidcraft#18301) In a local operation, the vertices where a moved
@@ -6191,6 +6450,10 @@ pub struct SimpleShell {
 /// ball's zone was taken as only touching it is made again with that face cut
 /// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
 ///
+/// (not upstream, solidcraft#40879) An inward shell refused with a part of a flat's inset left in
+/// that has no width, between an open face and a side that moves up to it, is made again without
+/// that part ([`crate::kernel::ClosedLedges`]), and kept on the same two terms.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6203,6 +6466,7 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.closed_ledges.leave_out(false);
     // (a shell with no face open is refused past the upright rounds either way)
     if options.offset.extend_convex_edges && !faces.is_empty() {
         let mut seams = SeamReport::default();
@@ -6218,11 +6482,21 @@ pub fn shell_brep_simple_reporting(
             return Ok(SimpleShell { shell, seams });
         }
     }
-    shell_rounding_parted_edges(kernel, original, options, faces)
+    kernel.closed_ledges.leave_out(false);
+    let first = shell_rounding_parted_edges(kernel, original, options, faces);
+    let met = kernel.closed_ledges.leave_out(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.closed_ledges.leave_out(true);
+    let again = shell_rounding_parted_edges(kernel, original, options, faces);
+    kernel.closed_ledges.leave_out(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
 }
 
-/// [`shell_brep_simple_reporting`]'s inward shell, its foot corners taken as the kernel says: with
-/// the inside edges its insets part along left open, then closed with a round.
+/// [`shell_brep_simple_reporting`]'s inward shell, with the flats that close beside an open face
+/// taken as the kernel says: with sharp corners, then with the round along its parted edges.
 fn shell_rounding_parted_edges(
     kernel: &mut Kernel,
     original: &Brep,
@@ -6914,6 +7188,13 @@ fn run_shell_offset_closing(
         let rim_triangles = triangles && !open.is_empty();
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
+        // (not upstream, solidcraft#41917) a hole that parts the opening's plane, whose wall
+        // the cavity lost where it came to the wall of the body's side
+        if let Some(cavity) =
+            super::lost_bores::cavity(kernel, &source, &open, options, rim_triangles, gaps)?
+        {
+            return super::isolated::adopt(cavity, notifications);
+        }
         (was_clipped || joined || sharpened || seams || triangles || again).then_some((
             source,
             open,
