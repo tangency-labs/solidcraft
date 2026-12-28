@@ -7,7 +7,7 @@
   "ar": {
     "forms.prototype.cage_only": "القفص فقط",
     "forms.prototype.cage_only_help": "يرسم أوجه قفص التحكم مسطّحة بدل السطح الأملس، كما تُختار.",
-    "forms.prototype.cage_only_needs_cage": "يتطلب ضبط التحرير على القفص."
+    "forms.prototype.cage_only_needs_cage": "يتطلب ضبط «تحرير» على «القفص»."
   },
   "he": {
     "forms.prototype.cage_only": "כלוב בלבד",

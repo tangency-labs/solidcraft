@@ -111,9 +111,10 @@ use core::cell::OnceCell;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::query::QueryFailure;
-use crate::error::{native_failure, EntityRef, Result, SolidError};
+use crate::error::{ignored, native_failure, EntityRef, Result, SolidError};
 use crate::geom::attribute::{Attribute, AttributeValue, Behavior};
-use crate::geom::extent3d::Extent3d;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::{Extent3d, LineHit};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
@@ -982,6 +983,114 @@ fn classify_rays(cylinders: &[(Point3, Vec3, f64)], point: Point3, tol: f64) -> 
     clean.into_iter().chain(grazing).collect()
 }
 
+/// The most pieces of one edge [`passes_edge`] looks at: a ray that runs along an edge meets the
+/// boxes of all its pieces.
+const EDGE_PASS_MAX_PIECES: usize = 256;
+
+/// The edges of `b` with the box of each one's curve ([`Curve::certified_bounding_box`]), read
+/// once for a query ([`BrepQuery::point_3d_classify`] keeps them). An edge without a curve, or
+/// whose curve has no such box, is left out.
+///
+/// # Errors
+///
+/// Those of reading `b`'s edges; the kernel's unported and cancelled statuses.
+fn edge_boxes(k: &Kernel, b: &Brep) -> Result<Vec<(crate::topology::EdgeId, Extent3d)>> {
+    let mut boxes = Vec::new();
+    for e in bp1::edges(b, None)? {
+        let record = b.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            continue;
+        };
+        let bbox = ignored(curve.certified_bounding_box(k, &record.interval))?.flatten();
+        boxes.extend(bbox.map(|bbox| (e, bbox)));
+    }
+    Ok(boxes)
+}
+
+/// Whether the ray from `point` along the unit `direction` passes an edge of `boxes`
+/// ([`edge_boxes`]) before `reach`, where it meets the body ([`passes_edge`]).
+///
+/// # Errors
+///
+/// Those of [`passes_edge`].
+fn passes_an_edge(
+    k: &Kernel,
+    b: &Brep,
+    boxes: &[(crate::topology::EdgeId, Extent3d)],
+    point: Point3,
+    direction: Vec3,
+    reach: f64,
+) -> Result<bool> {
+    for (e, bbox) in boxes {
+        if passes_edge(k, b, *e, *bbox, point, direction, reach)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the ray from `point` along the unit `direction` passes edge `e` of `b`, its curve in
+/// `bbox`, within the edge's tolerance and short of `reach`, the distance at which the ray meets
+/// the body (not upstream). The faces of an edge meet only within its tolerance, so a ray that
+/// close to it can slip between them and meet neither, and what it meets farther on says nothing
+/// of where `point` lies (solidcraft#29727). A ray that meets the body in that very place, or
+/// starts there, has not passed it. The edge is halved down to pieces a few tolerances long whose
+/// boxes, grown by the tolerance, the ray meets.
+///
+/// # Errors
+///
+/// Those of reading the edge; the kernel's unported and cancelled statuses.
+fn passes_edge(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    bbox: Extent3d,
+    point: Point3,
+    direction: Vec3,
+    reach: f64,
+) -> Result<bool> {
+    let record = b.edge(e)?;
+    let Some(curve) = record.curve.as_ref() else {
+        return Ok(false);
+    };
+    let tolerance = record.tolerance;
+    let mut pending = vec![(record.interval, bbox)];
+    let mut looked = 0;
+    while let Some((interval, bbox)) = pending.pop() {
+        let mut zone = bbox;
+        zone.expand_absolute(tolerance);
+        let (enter, exit) = match ignored(zone.intersect_line(point, direction))? {
+            Some(LineHit::Through { enter, exit }) => (enter, exit),
+            Some(LineHit::Touch { t }) => (t, t),
+            Some(LineHit::Miss) | None => continue,
+        };
+        // (behind the start, or past where the ray meets the body)
+        if exit < 0.0 || enter > reach {
+            continue;
+        }
+        if bbox.size().length() <= 4.0 * tolerance {
+            if enter > 0.0 && enter + zone.size().length() < reach {
+                return Ok(true);
+            }
+            continue;
+        }
+        looked += 1;
+        if looked > EDGE_PASS_MAX_PIECES {
+            return Ok(true);
+        }
+        let middle = interval.evaluate(0.5);
+        for half in [
+            Extent1d::from_min_max(interval.min(), middle),
+            Extent1d::from_min_max(middle, interval.max()),
+        ] {
+            if let Some(bbox) = ignored(curve.certified_bounding_box(k, &half))?.flatten() {
+                pending.push((half, bbox));
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// A ray (not upstream): a finite origin and a unit direction, so a distance along it is its
 /// parameter. Made only by [`Ray::new`], which refuses what is no ray.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1595,6 +1704,9 @@ pub struct BrepQuery<'a> {
     /// The body's cylinders ([`body_cylinders`]), read at the first classification that fires
     /// rays and kept for the next (not upstream).
     cylinders: OnceCell<Vec<(Point3, Vec3, f64)>>,
+    /// The body's edges with their curves' boxes ([`edge_boxes`]), read and kept as `cylinders`
+    /// is (not upstream).
+    edge_boxes: OnceCell<Vec<(crate::topology::EdgeId, Extent3d)>>,
 }
 
 impl core::fmt::Debug for BrepQuery<'_> {
@@ -1645,6 +1757,7 @@ impl<'a> BrepQuery<'a> {
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
             cylinders: OnceCell::new(),
+            edge_boxes: OnceCell::new(),
         }
     }
 
@@ -1665,6 +1778,7 @@ impl<'a> BrepQuery<'a> {
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
             cylinders: OnceCell::new(),
+            edge_boxes: OnceCell::new(),
         }
     }
 
@@ -1956,8 +2070,9 @@ impl<'a> BrepQuery<'a> {
     /// there is one. Otherwise the region: the only one when there is one, else the
     /// region a ray fire ([`bp2::ray_fire`]) from the point finds along `+x` (then `-x`
     /// when that fails), then `+y`/`-y`, then `+z`/`-z` while none was found. A ray whose
-    /// hit is on one face alone, on that face's boundary within tolerance, is passed over for
-    /// the next, and its region answers only where no other ray does. The ray
+    /// hit is on one face alone, on that face's boundary within tolerance, or that passes an edge
+    /// within its tolerance before its hit, is passed over for the next, and its region answers
+    /// only where no other ray does. The ray
     /// fires may make missing UV trim curves on `b` (upstream's `const` method makes them
     /// too); a caller holding the B-rep shared classifies on a copy.
     ///
@@ -2094,6 +2209,12 @@ impl<'a> BrepQuery<'a> {
             self.cylinders.get_or_init(|| c)
         };
         let rays = classify_rays(cylinders, point, point_zone_tol_3d);
+        let edges = if let Some(edges) = self.edge_boxes.get() {
+            edges
+        } else {
+            let edges = edge_boxes(k, target.shared())?;
+            self.edge_boxes.get_or_init(|| edges)
+        };
         // the region a ray finds, and whether its hit is certain; `None` where the ray fails
         let mut fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, bool)>> {
             let b = target.mutable()?;
@@ -2131,6 +2252,10 @@ impl<'a> BrepQuery<'a> {
                 }
                 _ => true,
             };
+            // the distance to what the ray meets, without end where it meets nothing
+            let reach = hit.object().map_or(f64::INFINITY, |_| hit.pre_snap_param());
+            let certain =
+                certain && !passes_an_edge(k, target.shared(), edges, point, direction, reach)?;
             Ok(Some((fired.region, certain)))
         };
         // Not upstream (solidcraft#36483): a face takes hits a tolerance beyond its edges, so a
@@ -2138,6 +2263,8 @@ impl<'a> BrepQuery<'a> {
         // face, and the side of that face says nothing certain about the start. The next ray is
         // fired, and the first such answer is kept for a point no ray settles. A hit that two
         // faces share is an edge or a vertex by now, and classified by it.
+        // A ray that passes an edge before its hit is no more certain (solidcraft#29727): it can
+        // slip between the edge's faces, and miss the body's boundary there.
         let mut region = None;
         let mut uncertain = None;
         for (forward, backward) in rays {

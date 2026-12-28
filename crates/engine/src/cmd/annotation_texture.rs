@@ -117,7 +117,8 @@ pub(super) fn texture_reply(s: &Session, annotations: &Annotations, id: u64) -> 
     Ok(ItemResult {
         kind: "texture".into(),
         id: id.into(),
-        plane: plane.id,
+        plane: Some(plane.id),
+        sketch: None,
         component: plane.component,
         record: json(texture)?,
         text: texture.indication.text().ok(),
