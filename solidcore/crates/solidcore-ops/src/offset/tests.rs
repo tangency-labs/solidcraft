@@ -29480,6 +29480,149 @@ fn a_flat_face_and_its_cut_fillet_move_as_one_only_where_nothing_is_in_the_way()
     }
 }
 
+/// Two ribs on a plate, rounded only at their positive-y feet, with a slot between their ends
+/// (solidcraft#42196). Write the plate dimensions as `L,W,u`, rib half-width as `b`, rib top as
+/// `H`, round radius as `r`, rib intervals as `[a,c],[d,f]`, and slot as `[p,q] x [-s,s]`, from
+/// `t` upwards. The surviving full rib lengths total `R=(p-a)+(f-q)`, and the clipped ends
+/// total `E=(c-p)+(q-d)`. A full foot adds `A=r*r*(1-pi/4)` of section. The ends retain only
+/// the tail beyond the slot: with `v=b+r-s`, integrating `r-sqrt(r*r-y*y)` from 0 to `v` gives
+/// `T=r*v-(v*sqrt(r*r-v*v)+r*r*asin(v/r))/2`. Thus
+/// `V(u)=L*W*u-(q-p)*2*s*(u-t)+R*2*b*(H-u)+R*A+E*T`.
+///
+/// The report's rows give `V(3.892)=3220.8092854094` and `V(12.899)=120597.64726196` mm³.
+/// Each tail cap has a vertical edge between the plate and the round, both endpoints moving:
+/// the planner rejected it instead of moving both ends. Turning the part preserves that edge.
+/// The wider-slot neighbour (`s=b+r`) removes those caps and already moves correctly; its
+/// volume is `3195.9577120956` mm³. It must keep working with the same planner.
+#[test]
+#[allow(clippy::disallowed_methods, clippy::too_many_lines)] // derived oracle and paired routes
+fn a_raised_plate_takes_both_clipped_rib_feet_and_their_end_edges_along() {
+    use solidcore::offset::offset_faces::slide_out_with_fillets;
+
+    #[derive(Clone, Copy)]
+    struct Part {
+        plate: [f64; 2],
+        height: f64,
+        top: f64,
+        half_rib: f64,
+        radius: f64,
+        ribs: [[f64; 2]; 2],
+        slot: [f64; 2],
+        floor: f64,
+        rise: f64,
+        pick: [f64; 2],
+    }
+    let small = Part {
+        plate: [30.0, 27.0],
+        height: 3.693,
+        top: 8.671,
+        half_rib: 1.336,
+        radius: 0.997,
+        ribs: [[-10.5, -4.5], [3.0, 9.0]],
+        slot: [-5.1, 3.6],
+        floor: 1.508,
+        rise: 0.199,
+        pick: [-14.7, -13.2],
+    };
+    let large = Part {
+        plate: [100.0, 90.0],
+        height: 12.192,
+        top: 30.019,
+        half_rib: 5.8945,
+        radius: 3.536,
+        ribs: [[-35.0, -15.0], [10.0, 30.0]],
+        slot: [-17.0, 12.0],
+        floor: 6.158,
+        rise: 0.707,
+        pick: [-49.0, -44.0],
+    };
+    all_fixes();
+    let join = |a, b, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    for (p, turned, s) in [
+        (small, false, small.half_rib + small.radius),
+        (small, false, 1.735),
+        (small, true, 1.735),
+        (large, false, 7.309),
+    ] {
+        let [length, width] = p.plate;
+        let [[a, c], [d, f]] = p.ribs;
+        let [lo, hi] = p.slot;
+        let (b, r) = (p.half_rib, p.radius);
+        let place = |[x, y, z]: [f64; 3]| if turned { [z, y, -x] } else { [x, y, z] };
+        let build = |u| {
+            let corner = [-0.5 * length, -0.5 * width, 0.0];
+            let mut body = make_box(corner, [length, width, u]).unwrap();
+            for [from, to] in p.ribs {
+                let rib = make_box([from, -b, 0.0], [to - from, 2.0 * b, p.top]).unwrap();
+                body = join(body, rib, crate::BooleanOp::Union);
+            }
+            let feet = [[0.5 * (a + c), b, u], [0.5 * (d + f), b, u]];
+            let edges = feet.map(|at| edge_at(&body, at));
+            blend(&body, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+            let slot = make_box([lo, -s, p.floor], [hi - lo, 2.0 * s, length]).unwrap();
+            let body = join(body, slot, crate::BooleanOp::Subtract);
+            if turned {
+                body.transform(&[
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+            }
+            body
+        };
+        let v = b + r - s;
+        let full = r * r * (1.0 - PI / 4.0);
+        let tail = r * v - 0.5 * (v * (r * r - v * v).sqrt() + r * r * det::asin(v / r));
+        let rib_length = lo - a + f - hi;
+        let tail_length = c - lo + hi - d;
+        let want = |u| {
+            length * width * u - (hi - lo) * 2.0 * s * (u - p.floor)
+                + rib_length * 2.0 * b * (p.top - u)
+                + rib_length * full
+                + tail_length * tail
+        };
+        let faces = if v == 0.0 { 21 } else { 23 };
+        let check = |body: &Body, u| {
+            body.check_solid().unwrap();
+            let (got, expected) = (volume(body), want(u));
+            assert!(
+                rel(got, expected) < 1e-9,
+                "{length}, {s}, turned {turned}: {got} vs {expected}"
+            );
+            assert_eq!(body.counts().unwrap()[0], faces);
+        };
+        let raised = p.height + p.rise;
+        check(&build(raised), raised);
+        // Directly pins the planner, then the same Closed contract used by the app.
+        // The direct call must fail before this fix even if another route could mask it.
+        for direct in [true, false] {
+            let body = build(p.height);
+            check(&body, p.height);
+            let o = order(&body);
+            let face = through(&body, &o, place([p.pick[0], p.pick[1], p.height]));
+            let by = place([0.0, 0.0, p.rise]);
+            let moved = if direct {
+                session::with_body("SlideOutWithFillets", &body, |k, b| {
+                    slide_out_with_fillets(k, b, o.faces[face], Point3::from_array(by))
+                })
+                .unwrap()
+            } else {
+                let motion = Motion {
+                    translate: by,
+                    origin: [0.0; 3],
+                    axis: place([0.0, 0.0, 1.0]),
+                    angle: 0.0,
+                };
+                transform_face_with(&body, &o, face, motion, Contract::Closed).unwrap()
+            };
+            assert!(moved, "{length}, {s}, turned {turned}, direct {direct}");
+            check(&body, raised);
+        }
+    }
+}
+
 /// solidcraft#21873: an M8 x 1.25 rod, 10 long about the z axis, its thread modelled as the
 /// Thread feature cuts it: a groove of the basic profile (ISO 68-1), `P / 4` wide at the root
 /// radius `R = 4 - 5 sqrt(3) / 16 P`, its flanks 30 degrees off the radial, swept from a pitch
