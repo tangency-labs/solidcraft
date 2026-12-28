@@ -1636,6 +1636,74 @@ fn a_part_that_asks_for_a_taken_name_stays_where_it_was_moved_to() {
     assert!(!s.doc.body_offsets.contains_key("B"), "the name given up keeps no place");
 }
 
+/// #38132 review: each part stands where it did whatever name an edit gives it, or gives another part.
+/// The first part's new name took the mesh's place along, which the parts with none of their own lie at;
+/// one asked for a name twice lost the second part's; a cleared name lost its own.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn parts_stand_where_they_did_whatever_names_an_edit_gives_them() {
+    let at = |x: f64| solidcraft_doc::rigid(Vec3::new(x, 3., 0.), Vec3::ZERO, Vec3::Z, 0.);
+    let edits = [
+        json!(["A", "Mesh (2)", "Mesh (3)"]),
+        json!(["Mesh (2)", "Mesh (2)", "Mesh (3)"]),
+        json!(["Mesh (3)", "Mesh (2)", "Mesh"]),
+        json!(["Mesh (2)", "Mesh", ""]),
+        json!(["A", "", "Mesh"]),
+    ];
+    for names in edits {
+        for suppressed in [false, true] {
+            let mut s = mesh_of_blocks(3);
+            run(&mut s, "component.create", json!({"name":"Beside"}));
+            run(&mut s, "component.activate", json!({"component":"root"}));
+            s.doc_mut().body_offsets.insert("Mesh".into(), at(7.));
+            s.refresh();
+            run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+            let id = s.doc.features.last().unwrap().id;
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","Mesh (2)","Mesh (3)"]}}));
+            s.doc_mut().body_offsets.insert("Mesh (2)".into(), at(100.));
+            s.refresh();
+            if suppressed {
+                run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+            }
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names": names}}));
+            if suppressed {
+                run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+            }
+            for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+                assert_no_errors(s);
+                let world = s.world_state().unwrap();
+                let parts = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| &b.name);
+                let low = |name: &String| world.bodies.iter().find(|b| b.definition_name() == *name).unwrap().mesh().bounds().min.x.round();
+                assert_eq!(parts.map(low).collect::<Vec<_>>(), [7., 130., 67.], "{names}, suppressed {suppressed}: {:?}", body_names(s));
+            }
+        }
+    }
+}
+
+/// #38132 review: the file a mesh came from is called as one of its parts. That names no body, so the
+/// mesh renamed while the conversion is not built still takes its part along.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_file_called_as_a_part_does_not_keep_the_part_from_its_new_name() {
+    let mut s = mesh_of_blocks(2);
+    let import = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::MeshImport { .. })).unwrap().id;
+    let Some(FeatureKind::MeshImport { file, .. }) = s.doc_mut().feature_mut(import).map(|f| &mut f.kind) else { panic!("the import") };
+    *file = "Mesh (2).stl".into();
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    for (part, material) in [("Mesh", "Steel"), ("Mesh (2)", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "body.rename", json!({"body":"Mesh","name":"Mesh (2)"}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    let parts: Vec<&String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| &b.name).collect();
+    let of = |part: &&String| s.doc.materials.get(*part).map(String::as_str);
+    assert_eq!(parts.iter().map(of).collect::<Vec<_>>(), [Some("Steel"), Some("Aluminum")], "{parts:?}");
+}
+
 /// #38132 review: the edit that adds a part is left to be evaluated later, and the command that
 /// evaluates it fails. The added part stays, with the first one's looks: it had none.
 #[test]

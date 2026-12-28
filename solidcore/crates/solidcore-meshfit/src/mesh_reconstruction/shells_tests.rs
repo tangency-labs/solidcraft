@@ -300,6 +300,46 @@ fn a_hollow_near_the_corner_of_another_part_stays_in_its_own() {
     }
 }
 
+/// A hollow that meets the part round it in one corner only is that part's: a tetrahedron from the
+/// corner of a large box through the wall of a small one in it. It was refused, as its first corner was
+/// asked for the side it is on, and that lies on the large box's surface. Beside it, one that stops
+/// short of the corner, and one that sticks out of both.
+#[test]
+fn a_hollow_that_touches_its_part_in_a_corner_is_that_parts() {
+    for (tip, held) in [(-5., true), (-4.9, true), (-6., false)] {
+        let mut mesh = boxes(&[
+            ([0., 0., 0.], [10., 10., 10.], false),
+            ([-5., -5., -5.], [20., 20., 20.], false),
+        ]);
+        let tip = [tip; 3];
+        let (a, b, c) = ([6., 2., 2.], [2., 6., 2.], [2., 2., 6.]);
+        for facet in [[tip, b, a], [tip, c, b], [tip, a, c], [a, b, c]] {
+            let n = mesh.positions.len() as u32;
+            mesh.positions.extend(facet.map(Vec3::from));
+            mesh.triangles.push([n, n + 1, n + 2]);
+        }
+        let own: Vec<usize> = (mesh.triangles.len() - 4..mesh.triangles.len()).collect();
+        if volume(&mesh, &own) > 0. {
+            for i in own {
+                mesh.triangles[i].swap(1, 2);
+            }
+        }
+        for mesh in [&mesh, &rounded_apart(&mesh)] {
+            let parts = parts_of(mesh);
+            if !held {
+                assert!(parts.is_err(), "a hollow out of both boxes");
+                continue;
+            }
+            let shells: Vec<usize> = parts
+                .unwrap()
+                .iter()
+                .map(|part| part.shells.len())
+                .collect();
+            assert_eq!(shells, [1, 2], "from {tip:?}");
+        }
+    }
+}
+
 /// A mesh written inside out, every facet the wrong way round, reads as the one it was made from.
 #[test]
 fn a_mesh_written_inside_out_reads_the_same() {

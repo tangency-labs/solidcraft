@@ -896,7 +896,7 @@ fn winds(mesh: &TriMesh, shell: Option<&Vec<usize>>, at: Vec3) -> Result<bool> {
 /// A point inside the closed shell of a hollow, away from its surface: from the middle of one of
 /// its largest facets, half the way across. A corner would not do, as a hollow may touch the wall
 /// round it there. `None` where the way across is not found behind any of [`MIDDLE_TRIES`] facets.
-fn middle(k: &Kernel, mesh: &TriMesh, shell: &[usize]) -> Result<Option<Vec3>> {
+pub(super) fn middle(k: &Kernel, mesh: &TriMesh, shell: &[usize]) -> Result<Option<Vec3>> {
     let mut facets: Vec<(f64, usize, [Vec3; 3])> = shell
         .iter()
         .filter_map(|&i| {

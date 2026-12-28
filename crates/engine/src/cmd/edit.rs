@@ -3797,17 +3797,17 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let note = note.or_else(|| moved_onto_its_rails(s, id, on_its_rails));
         return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), note, param_warnings: Vec::new() });
     }
-    let mut unplaced = Vec::new();
+    let mut places = Vec::new();
     if converts && set.get("body_names").is_some() {
         if converted_before.is_empty() {
             super::features::name_cleared_parts(s, id, &f.body_names);
         }
         // Before it is built: where a part stands is read by its name.
         let before = if converted_before.is_empty() { &f.body_names } else { &converted_before };
-        unplaced = super::features::carry_places_to_renamed_parts(s, id, before);
+        places = super::features::carry_places_to_renamed_parts(s, id, before);
     }
     s.refresh();
-    super::features::place_parts_named_otherwise(s, id, &unplaced);
+    super::features::place_parts_as_before(s, id, &places);
     // The edits of its run before it are evaluated with it: one of them failing fails the run.
     if let Some(e) = s.take_deferred_edit_error() {
         return Err(EngineError::Other(e));

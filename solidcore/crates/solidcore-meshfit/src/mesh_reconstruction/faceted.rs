@@ -265,7 +265,14 @@ pub(super) fn check_crossings(
             continue;
         }
         // Whether another solid holds it: the side it is on where the two meet says so, or else
-        // the side of its first corner.
+        // the side of a point inside it, of a solid larger than it. A corner of it would not do: it
+        // can be the one point where the two touch, on that solid's surface (#38132 review).
+        let own = triangles.get(cavity).map_or(&[][..], Vec::as_slice);
+        let place = match super::shells::middle(k, mesh, own)? {
+            Some(place) => place,
+            None => first_corner(mesh, triangles, cavity)?,
+        };
+        let size = |shell: usize| volumes.get(shell).map_or(0., |v| v.abs());
         let mut holding = BTreeSet::new();
         for &o in outer {
             k.check_cancelled("reconstruct mesh")?;
@@ -273,7 +280,7 @@ pub(super) fn check_crossings(
                 !beside.outside
             } else {
                 let shell = triangles.get(o).map_or(&[][..], Vec::as_slice);
-                winding(mesh, shell, first_corner(mesh, triangles, cavity)?)?.abs() > 0.5
+                size(o) > size(cavity) && winding(mesh, shell, place)?.abs() > 0.5
             };
             if holds {
                 holding.insert(o);

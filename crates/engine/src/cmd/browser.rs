@@ -4039,13 +4039,14 @@ fn apply_body_renames(
                 taken.extend(bodies.iter().map(|b| b.0.clone()));
             }
         }
-        // As the feature's JSON writes the name: a quote or a backslash in it is escaped there.
+        // As the feature's JSON writes the name: a quote or a backslash in it is escaped there. An import
+        // names no body of the design, but its file can be called as one (#38132 review).
         copies_named_elsewhere = follows
             .iter()
             .map(|(old, _, derived)| {
                 let quoted =
                     serde_json::to_string(derived).map(|json| json.trim_end_matches('"').to_string()).unwrap_or_else(|_| format!("\"{derived}"));
-                s.doc.features.iter().any(|f| {
+                s.doc.features.iter().filter(|f| !matches!(f.kind, FeatureKind::MeshImport { .. } | FeatureKind::Import { .. })).any(|f| {
                     !matches!(&f.kind, FeatureKind::Pattern { bodies, .. } if !bodies.is_empty() && bodies.iter().all(|b| b.0 == *old))
                         && (f.participants.iter().any(|b| b.starts_with(derived.as_str()))
                             || serde_json::to_string(&f.kind).is_ok_and(|json| json.contains(&quoted)))

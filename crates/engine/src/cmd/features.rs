@@ -8839,62 +8839,118 @@ pub(super) fn name_cleared_parts(s: &mut Session, id: u64, before: &[String]) {
     }
 }
 
+/// Where a part of a mesh conversion stood before an edit of the names: its number, the name it had, and
+/// the place kept for it, its own or that of the mesh it replaces.
+pub(super) struct PartPlace {
+    part: usize,
+    name: String,
+    place: Option<solidcraft_doc::Mat>,
+}
+
 /// The parts of the mesh conversion `id` that an edit gives other names than they had as `before`
 /// stay where they were moved to: a design of an earlier version keeps that by the body's name. All
-/// are read before any is written, as two names can be exchanged. A name another body has is left
-/// alone: the part gets another one once it is built, and those parts are returned, each by its number
-/// with the name its place is kept under, for [`place_parts_named_otherwise`].
-pub(super) fn carry_places_to_renamed_parts(s: &mut Session, id: u64, before: &[String]) -> Vec<(usize, String)> {
+/// are read before any is written, as two names can be exchanged, and are returned for
+/// [`place_parts_as_before`]: a part that asked for a name another has gets its own once it is built. A
+/// name another body has is left alone.
+///
+/// The place of the mesh a conversion replaces stays kept under the mesh's name, unless a part takes
+/// that name: the parts with no place of their own lie there (#38132 review).
+pub(super) fn carry_places_to_renamed_parts(s: &mut Session, id: u64, before: &[String]) -> Vec<PartPlace> {
     if s.doc.body_offsets.is_empty() {
         return Vec::new();
     }
     let Some(f) = s.doc.feature(id) else { return Vec::new() };
-    let FeatureKind::MeshConvert { body, .. } = &f.kind else { return Vec::new() };
-    let first = |i: usize, name: &String| f.body_names.iter().position(|other| other == name) == Some(i);
+    let FeatureKind::MeshConvert { body, keep_mesh, .. } = &f.kind else { return Vec::new() };
+    let names = f.body_names.clone();
+    let first = |i: usize, name: &String| names.iter().position(|other| other == name) == Some(i);
     let elsewhere = |name: &String| {
         s.model.state().bodies.iter().any(|b| b.feature != id && b.name == *name)
             || (*name != body.0 && s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
     };
-    let asked = before.iter().zip(&f.body_names).enumerate();
-    let asked = asked.filter(|(_, (old, new))| old != new && !old.is_empty() && !new.is_empty() && !elsewhere(old));
-    let (free, taken): (Vec<_>, Vec<_>) = asked.partition(|(i, (_, new))| first(*i, new) && !elsewhere(new));
-    let left = taken.into_iter().filter(|(_, (old, _))| s.doc.body_offsets.contains_key(*old)).map(|(i, (old, _))| (i, old.clone())).collect();
-    let renamed: Vec<(String, String)> = free.into_iter().map(|(_, (old, new))| (old.clone(), new.clone())).collect();
-    if renamed.is_empty() {
-        return left;
+    let offsets = &s.doc.body_offsets;
+    let mesh = (!*keep_mesh).then(|| body.0.clone());
+    let mesh_place = mesh.as_ref().and_then(|mesh| offsets.get(mesh)).copied();
+    let asked = before.iter().enumerate().filter(|(_, old)| !old.is_empty() && !elsewhere(old));
+    let places: Vec<PartPlace> =
+        asked.map(|(part, old)| PartPlace { part, name: old.clone(), place: offsets.get(old).copied().or(mesh_place) }).collect();
+    let asks = |p: &PartPlace| names.get(p.part).filter(|new| !new.is_empty()).cloned();
+    let mut goes: Vec<(String, String, Option<solidcraft_doc::Mat>)> = Vec::new();
+    for p in &places {
+        if let Some(new) = asks(p).filter(|new| first(p.part, new) && !elsewhere(new)) {
+            goes.push((p.name.clone(), new, p.place));
+        }
+    }
+    if goes.iter().all(|(old, new, _)| old == new) {
+        return places;
+    }
+    // A part that is not built and asks for an earlier one's name comes back with a number after it, and
+    // its place would be lost by then.
+    if converted_parts(s, id).is_empty() {
+        for p in &places {
+            let Some(asked) = asks(p).filter(|new| !first(p.part, new)) else { continue };
+            let start = solidcraft_doc::part_name_start(&asked);
+            let free =
+                |name: &String| !names.contains(name) && !goes.iter().any(|(_, taken, _)| taken == name) && !named_elsewhere(s, id, &body.0, name);
+            if let Some(name) = (2_u32..).map(|n| format!("{start} ({n})")).find(free) {
+                goes.push((p.name.clone(), name, p.place));
+            }
+        }
     }
     let offsets = &mut s.doc_mut().body_offsets;
-    let places: Vec<_> = renamed.iter().map(|(old, _)| offsets.remove(old)).collect();
-    for ((_, new), place) in renamed.into_iter().zip(places) {
+    for (old, _, _) in goes.iter().filter(|(old, ..)| mesh.as_ref() != Some(old)) {
+        offsets.remove(old);
+    }
+    for (_, new, place) in goes {
         match place {
             Some(place) => offsets.insert(new, place),
             None => offsets.remove(&new),
         };
     }
-    left
+    places
 }
 
-/// The parts of the built mesh conversion `id` that asked for a name another body has go back to where
-/// they were moved to: `left` gives each one's number and the name its place is kept under, which goes
-/// to the name it was given instead. A place kept under that one already stays. The design is evaluated
-/// again only where a place moved.
-pub(super) fn place_parts_named_otherwise(s: &mut Session, id: u64, left: &[(usize, String)]) {
-    if left.is_empty() {
-        return;
-    }
+/// The parts of the built mesh conversion `id` stand where they did before an edit of the names
+/// (`places`), whatever name each was given: one that asked for a name another part or another body has
+/// gets a numbered one, and one whose name was cleared gets the default. A name given up keeps no place.
+/// The design is evaluated again only where a part would stand elsewhere.
+pub(super) fn place_parts_as_before(s: &mut Session, id: u64, places: &[PartPlace]) {
     let parts = converted_parts(s, id);
-    let given = left.iter().filter_map(|(i, old)| Some((old, parts.get(*i)?)));
-    let moves: Vec<_> = given.filter(|(old, new)| !parts.contains(old) && !s.doc.body_offsets.contains_key(*new)).collect();
-    if moves.is_empty() {
+    if places.is_empty() || parts.is_empty() {
         return;
     }
-    let offsets = &mut s.doc_mut().body_offsets;
-    for (old, new) in moves {
-        if let Some(place) = offsets.remove(old) {
-            offsets.insert(new.clone(), place);
+    let mesh = s.doc.feature(id).and_then(|f| match &f.kind {
+        FeatureKind::MeshConvert { body, keep_mesh: false, .. } => Some(body.0.clone()),
+        _ => None,
+    });
+    let mut offsets = s.doc.body_offsets.clone();
+    let of_mesh = mesh.as_ref().and_then(|mesh| offsets.get(mesh)).copied();
+    let built: Vec<(&PartPlace, &String)> = places.iter().filter_map(|p| Some((p, parts.get(p.part)?))).collect();
+    // Where the place kept under the mesh's name changes, no part may be left to lie by it.
+    let mesh_moves = built.iter().any(|(p, new)| mesh.as_ref() == Some(new) && of_mesh != p.place);
+    let mut moved = false;
+    for (p, new) in &built {
+        let own = offsets.get(*new).copied();
+        if own.or(of_mesh) == p.place && !(mesh_moves && own.is_none()) {
+            continue;
+        }
+        moved = true;
+        match p.place {
+            Some(place) => offsets.insert((*new).clone(), place),
+            None if of_mesh.is_some() => offsets.insert((*new).clone(), solidcraft_doc::IDENTITY),
+            None => offsets.remove(*new),
+        };
+    }
+    for (p, _) in &built {
+        if !parts.contains(&p.name) && mesh.as_ref() != Some(&p.name) {
+            offsets.remove(&p.name);
         }
     }
-    s.refresh();
+    if offsets != s.doc.body_offsets {
+        s.doc_mut().body_offsets = offsets;
+    }
+    if moved {
+        s.refresh();
+    }
 }
 
 /// Names that an edit gave to other parts than before (two exchanged, or each moved on by one) take
