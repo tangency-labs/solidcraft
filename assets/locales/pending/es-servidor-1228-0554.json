@@ -1,0 +1,24 @@
+{
+  "es": {
+    "cmd.sketch_line_segment_kind": "Alternar línea y arco",
+    "move.zero_fields": "Poner los campos a cero",
+    "move.zero_fields_hint": "Mantiene la vista previa y el pivote en su sitio. Empieza el siguiente movimiento y giro desde cero. Usa números sin parámetros.",
+    "move.zero_fields_parameter": "Tras poner los campos a cero, introduce solo números. Para usar un parámetro, empieza un movimiento aparte.",
+    "prefs.browser_open_to_pick": "Abrir las filas hasta lo seleccionado en la vista",
+    "sketch.pattern_released": "Se liberó la matriz del boceto: sus copias son ahora geometría normal y ya no siguen su cantidad ni su separación.",
+    "ui.extrude_extent_tip": "Determina dónde termina la extrusión.",
+    "ui.extrude_location_tip": "Coloca la pared respecto a las curvas seleccionadas.",
+    "ui.extrude_outside_tip": "Define cuánto se extiende la pared por fuera del perfil.",
+    "ui.extrude_reverse_tip": "Invierte la dirección de la extrusión o intercambia los dos lados.",
+    "ui.extrude_taper_tip": "Define la inclinación de las paredes laterales en grados.",
+    "ui.extrude_thin_tip": "Crea una pared a lo largo de las curvas seleccionadas o de los bordes del perfil.",
+    "ui.extrude_wall_tip": "Define el espesor de la pared, o el espesor interior cuando los dos lados tienen valores distintos.",
+    "ui.line_arc_direction_hint": "Arco: desde una línea, deja el último punto hacia delante para un arco tangente, o hacia un lado para uno perpendicular. Vuelve sobre el punto para elegir otra vez",
+    "ui.line_arc_square": "Arco perpendicular",
+    "ui.line_draw": "Dibujar",
+    "ui.line_draw_none": "Nada que alternar: la herramienta Línea necesita «El arco empieza según el puntero» activado, un segmento dibujado y ningún valor escrito",
+    "ui.line_draw_tip": "La herramienta sigue con líneas o arcos hasta que alternes, y una cadena nueva empieza con líneas. Puedes asignar una tecla a Alternar línea y arco en Atajos de teclado: elige una tecla de función, o una combinación con Ctrl/Cmd o Alt/Option, ya que un solo carácter se escribe en el cuadro de valor",
+    "ui.palette_line_arc_by_direction": "El arco empieza según el puntero",
+    "ui.palette_line_arc_by_direction_tip": "Un arco empieza según la dirección en que el puntero sale del último punto: hacia delante es tangente a la última línea, hacia un lado es perpendicular a ella"
+  }
+}
