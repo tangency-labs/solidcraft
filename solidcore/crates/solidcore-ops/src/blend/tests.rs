@@ -748,10 +748,13 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
 /// #41948: a chamfer that runs onto a round notes its width, and where that attempt is refused
 /// afterwards, the retry that builds in full must not be reported with the refused one's width.
 /// The part is an L 10 long whose 3 mm strip ends in a round of 2, so 1 mm of flat is left and a
-/// chamfer of 1.5 runs onto the round. The first attempt chamfers a copy so and is refused; the
-/// second builds without a chamfer. An attempt that builds keeps its width.
+/// chamfer of 1.5 runs onto the round. The first attempt chamfers a copy so, and also half the rim
+/// of a leaning hole, whose wedge runs from 60 to 120 degrees and so asks for the retry, and is
+/// refused; the second builds without a chamfer. An attempt that builds keeps its width.
 #[test]
 fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
     let find_edge = |body: &Body, q: Vec3| -> usize {
         measure_body("find_strip_edge", body, |k, b| {
             for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
@@ -777,6 +780,20 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
         let copy = part.copy()?;
         blend(&copy, Blend::Chamfer, &[foot], &[1.5], &[], Corners::Filled)
     };
+    let block = crate::make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+    let hole = crate::make_cylinder([0.0, 20.0, -30.0], 8.0, 60.0).unwrap();
+    let (s, c) = (0.5, 0.75f64.sqrt());
+    let leaning = [
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    hole.transform(&leaning).unwrap();
+    let holed = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let leaning_rim = find_edge(&holed, Vec3::new(0.0, 12.0, 0.0));
     let _ = take_narrow_rim_chamfer();
 
     let runs = std::cell::Cell::new(0);
@@ -786,7 +803,16 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
         || {
             runs.set(runs.get() + 1);
             if runs.get() == 1 {
-                rolled()?;
+                blend(
+                    &holed,
+                    Blend::Chamfer,
+                    &[leaning_rim],
+                    &[1.0],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap();
+                rolled().unwrap();
                 return Err(Error::Argument);
             }
             Ok(())
