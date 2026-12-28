@@ -160,8 +160,13 @@ pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
     set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
 }
 
-/// Open the rows of the placements down to the one at `path`, itself included.
+/// Open the rows of the placements down to the one at `path`, itself included, and the groups they are in.
 pub(crate) fn open_placements(app: &mut SolveApp, path: &[u64]) {
+    let mut groups = Vec::new();
+    open_component_group_ancestors(app, path, rows_start_open(app), &mut groups);
+    for (key, start_open) in groups {
+        set_open(app, &key, start_open, true);
+    }
     for depth in 1..=path.len() {
         set_open(app, &occurrence_key(&path[..depth]), true, true);
     }
@@ -2076,7 +2081,12 @@ impl Lit {
                 // A picked face, edge or vertex lights the feature it belongs to (see
                 // `browser::features`), not the whole body as if the body were selected; its body
                 // keeps a faint bar. The origin's vertex belongs to no body.
-                Sel::Face { body, .. } | Sel::CutFace { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
+                Sel::Face { body, .. }
+                | Sel::CutFace { body, .. }
+                | Sel::CutEdge { body, .. }
+                | Sel::CutVertex { body, .. }
+                | Sel::Edge { body, .. }
+                | Sel::Vertex { body, .. } => {
                     if !body.is_empty() {
                         holding.insert(Thing::Body(body.clone()));
                     }
@@ -2113,9 +2123,14 @@ impl Lit {
             selected.insert(thing);
         }
         let hovered = match &app.viewport.hover {
-            Some(Hit::Face { body, .. } | Hit::CutFace { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => {
-                Some(Thing::Body(body.clone()))
-            }
+            Some(
+                Hit::Face { body, .. }
+                | Hit::CutFace { body, .. }
+                | Hit::CutEdge { body, .. }
+                | Hit::CutVertex { body, .. }
+                | Hit::Edge { body, .. }
+                | Hit::Vertex { body, .. },
+            ) => Some(Thing::Body(body.clone())),
             Some(
                 Hit::SketchPoint { sketch, .. }
                 | Hit::PlacedSketchPoint { sketch, .. }
