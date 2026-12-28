@@ -37,6 +37,7 @@ mod drawing_table_paper;
 pub mod drawing_view;
 pub mod easyprint;
 mod edit_start;
+pub mod export_name;
 mod failure_codes;
 pub mod forms_prototype;
 pub mod frames;

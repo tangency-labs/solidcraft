@@ -129,6 +129,7 @@ pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
 mod export_curves;
+mod export_parts;
 mod export_stamp;
 mod extrude_component;
 mod face;
@@ -1145,6 +1146,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(face_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
     v.extend(split_files::COMMANDS.iter());
+    v.extend(export_parts::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
     v.extend(drawing_auto_mark::COMMANDS.iter());

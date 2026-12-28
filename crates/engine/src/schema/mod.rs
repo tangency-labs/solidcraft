@@ -114,6 +114,7 @@ pub mod edit;
 pub mod edit_face;
 pub mod end_cap;
 pub mod end_plate;
+pub mod export_parts;
 pub mod export_stamp;
 pub mod face_dxf;
 pub mod face_edits;

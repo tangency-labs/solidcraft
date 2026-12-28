@@ -5762,7 +5762,7 @@ fn make_export_folder(path: &str) -> Result<()> {
 }
 
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
-fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
     let _span = solidcraft_profile::span("export", "write_file");
     refuse_cancelled_export()?;
     make_export_folder(path)?;
@@ -5780,7 +5780,7 @@ fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
 
 /// An export cancelled while its files were made writes none of them: the reply says it was
 /// cancelled, and nothing is left at the paths it was given.
-fn refuse_cancelled_export() -> Result<()> {
+pub(super) fn refuse_cancelled_export() -> Result<()> {
     if solidcraft_doc::progress::cancelled() {
         return Err(EngineError::Cancelled("export".into()));
     }
@@ -5795,7 +5795,7 @@ fn refuse_cancelled_export() -> Result<()> {
 /// way. With the setting off (the default) nothing is proved and the bodies are written as
 /// built, as other CAD programs write theirs; a check on request (`diagnostics.validation` with
 /// `prove`) still proves them.
-fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
+pub(super) fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
     if !s.doc.certify_geometry {
         return Ok(Vec::new());
     }
