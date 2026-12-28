@@ -2804,7 +2804,7 @@ impl CameraRest {
 /// each shown body's screen-space error from its box on screen, or from the part of a long heavy
 /// body the view shows ([`crate::display_lod::seen`]), refinements planned off the UI thread and
 /// swapped in when ready. Keeps repainting while refinements are being planned.
-fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
+fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, paint: Rect) {
     #[cfg(test)]
     if app.viewport.suspend_refinement {
         return;
@@ -2820,7 +2820,7 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let wait = app.viewport.lod_rest.wait(camera, crate::now_ms());
     if wait > 0.0 {
         // But nothing is drawn coarser than chosen meanwhile.
-        leave_coarser_rests(app, proj, q);
+        leave_coarser_rests(app, proj, paint, q);
         ctx.request_repaint_after(std::time::Duration::from_millis(wait as u64 + 5));
         return;
     }
@@ -2828,6 +2828,11 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     scene_key(app).hash(&mut h);
     camera.hash(&mut h);
+    for edge in [paint.left(), paint.top(), paint.right(), paint.bottom()] {
+        edge.to_bits().hash(&mut h);
+    }
+    let moved = joint_motions::moved_bodies(app);
+    moved.hash(&mut h);
     let view = h.finish();
     // While refinements are being planned, the view standing still: only collect finished ones.
     if view == app.viewport.lod_view {
@@ -2847,17 +2852,22 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let st = crate::open_meshing::shown_world(app);
     let ppp = f64::from(app.viewport.pixels_per_point());
     let lens = crate::display_lod::Lens::new(&proj.cam, f64::from(proj.rect.height()) * ppp);
-    let volume = crate::display_lod::Lens::volume(&proj.cam, f64::from(proj.rect.width() / proj.rect.height().max(1.0)));
+    let volume = crate::display_lod::Lens::volume_painted(&proj.cam, proj.rect, paint);
     let bounds = body_bounds(app, &st);
     let known = lod_bodies(app, &st, &bounds);
+    let moved: std::collections::HashSet<usize> = moved.into_iter().collect();
     let mut candidates = Vec::new();
     let mut edge_steps = Vec::new();
-    for ((b, (_, bx)), &(id, refined)) in st.bodies.iter().zip(bounds.iter()).zip(known.bodies.iter()) {
+    for (i, ((b, (_, bx)), &(id, refined))) in st.bodies.iter().zip(bounds.iter()).zip(known.bodies.iter()).enumerate() {
         if !refined {
             continue;
         }
         let shown = app.body_drawn(&b.name) && !app.preview.effective_replaced().contains(&b.name);
-        let LodView { err_px, seen, .. } = lod_view(proj, (&lens, &volume, ppp), q, b, bx, shown);
+        let LodView { mut err_px, mut seen, .. } = lod_view(proj, (&lens, &volume, ppp, paint), q, b, bx, shown);
+        // Drawn moved from the place this looks at: the chosen level, not a plan of a part.
+        if seen.1.is_some() && moved.contains(&i) {
+            (err_px, seen) = (0.0, (0.0, None));
+        }
         candidates.push(crate::display_lod::Candidate { body: b, id, err_px, seen, triangles: None });
         // Its edges' tolerance, from the nearest it can come to the eye as the view orbits: on or
         // off the screen alike, so orbiting needs no new edges (#16265 measured them).
@@ -2893,10 +2903,10 @@ struct LodView {
 }
 
 /// The view `proj` of the body `b` with the box `bx`, seen through the lens with its volume and the
-/// pixels per point; `shown`: it is drawn at all.
+/// pixels per point, in the picture painted over `paint`; `shown`: it is drawn at all.
 fn lod_view(
     proj: &Proj,
-    (lens, volume, ppp): (&crate::display_lod::Lens, &cad_geom::view_part::ViewVolume, f64),
+    (lens, volume, ppp, paint): (&crate::display_lod::Lens, &cad_geom::view_part::ViewVolume, f64, Rect),
     q: solidcraft_engine::doc::display_quality::DisplayQuality,
     b: &solidcraft_engine::doc::ModelBody,
     bx: &solidcraft_engine::geom::Aabb3,
@@ -2904,36 +2914,46 @@ fn lod_view(
 ) -> LodView {
     let on_picture = screen_box(proj, bx, 0.0).filter(|_| shown);
     let on_screen = match on_picture {
-        Some(r) => r.intersects(proj.rect).then(|| f64::from(r.width().max(r.height())) * ppp),
+        Some(r) => r.intersects(paint).then(|| f64::from(r.width().max(r.height())) * ppp),
         // A corner behind the eye: the view is inside or right by the box.
         None => (shown && proj.cam.fov > 0.0 && lens.in_front(bx)).then_some(f64::INFINITY),
     };
     let err_px = crate::display_lod::error_px(q, b.body.size(), bx, on_screen, lens);
-    let whole = on_picture.is_some_and(|r| proj.rect.contains_rect(r));
+    let whole = on_picture.is_some_and(|r| paint.contains_rect(r));
     let seen = if whole { (err_px, None) } else { crate::display_lod::seen(b, bx, q, err_px, lens, volume) };
     LodView { in_picture: on_screen.is_some(), err_px, seen }
 }
 
 /// While the camera moves nothing is planned, and each body keeps its step, but for one whose rest is
 /// coarser than the chosen level: once the view shows more of it than its box holds, it is drawn at
-/// the chosen level. Costs nothing while no body has such a rest.
-pub(crate) fn leave_coarser_rests(app: &mut SolveApp, proj: &Proj, q: solidcraft_engine::doc::display_quality::DisplayQuality) {
+/// the chosen level. So is one that a drag draws moved on the GPU, whose box stays where the drag
+/// began (#42225 review). `paint` is all the picture covers, which may be more than the view's own
+/// rectangle. Costs nothing while no body has such a rest.
+pub(crate) fn leave_coarser_rests(app: &mut SolveApp, proj: &Proj, paint: Rect, q: solidcraft_engine::doc::display_quality::DisplayQuality) {
     let coarser = app.viewport.lod.lock().map(|l| l.coarser_rests(q)).unwrap_or_default();
     if coarser.is_empty() {
         return;
     }
-    let st = crate::open_meshing::shown_world(app);
+    // The bodies the picture is drawn from, and which of them it draws moved.
+    let drag_layer::DrawnFrom { world: st, boxes: bounds, moved } = drag_layer::drawn_from(app).unwrap_or_else(|| {
+        let world = crate::open_meshing::shown_world(app);
+        let boxes = body_bounds(app, &world);
+        drag_layer::DrawnFrom { world, boxes, moved: joint_motions::moved_bodies(app).into_iter().collect() }
+    });
     let ppp = f64::from(app.viewport.pixels_per_point());
     let lens = crate::display_lod::Lens::new(&proj.cam, f64::from(proj.rect.height()) * ppp);
-    let volume = crate::display_lod::Lens::volume(&proj.cam, f64::from(proj.rect.width() / proj.rect.height().max(1.0)));
-    let bounds = body_bounds(app, &st);
+    let volume = crate::display_lod::Lens::volume_painted(&proj.cam, proj.rect, paint);
     let known = lod_bodies(app, &st, &bounds);
     let mut views = Vec::with_capacity(coarser.len());
-    for ((b, (_, bx)), (id, _)) in st.bodies.iter().zip(bounds.iter()).zip(&known.bodies) {
+    for (i, ((b, (_, bx)), (id, _))) in st.bodies.iter().zip(bounds.iter()).zip(&known.bodies).enumerate() {
         if !coarser.contains(id) || !app.body_drawn(&b.name) {
             continue;
         }
-        let view = lod_view(proj, (&lens, &volume, ppp), q, b, bx, true);
+        if moved.contains(&i) {
+            views.push((*id, None));
+            continue;
+        }
+        let view = lod_view(proj, (&lens, &volume, ppp, paint), q, b, bx, true);
         if view.in_picture {
             views.push((*id, view.seen.1));
         }
@@ -2941,6 +2961,7 @@ pub(crate) fn leave_coarser_rests(app: &mut SolveApp, proj: &Proj, q: solidcraft
     if app.viewport.lod.lock().is_ok_and(|mut l| l.leave_coarser_rests(q, &views)) {
         // The step is chosen again once the camera rests, also where it was chosen last.
         app.viewport.lod_view = 0;
+        drag_layer::refinement_changed(app);
     }
 }
 
@@ -14159,7 +14180,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A drag drawn as a layer keeps the refinements it began with.
     if !layered {
         let _ = follow_body_rename(app);
-        update_refinement(app, ui.ctx(), &proj);
+        update_refinement(app, ui.ctx(), &proj, paint.union(rect));
+    } else {
+        // All but the plans of a part, which are for the view and the place the drag began in.
+        let q = crate::prefs::drawn_quality(app);
+        leave_coarser_rests(app, &proj, paint.union(rect), q);
     }
     // Levels of detail being made: keep frames coming to draw them when they are.
     if cfg!(target_arch = "wasm32") && !layered && !occlusion {

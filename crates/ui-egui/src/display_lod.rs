@@ -163,6 +163,17 @@ impl Lens {
         let half_height = if cam.fov > 0.0 { None } else { Some(cam.half_height()) };
         ViewVolume::of_picture(cam.eye(), [right, up, back], cam.fov, half_height, aspect)
     }
+
+    /// The space a picture painted over `paint` shows of `cam`'s view framed in `frame`, which it may
+    /// run past to any side (the focused view of a tiled window). The view stays in the middle of the
+    /// volume, so where the picture runs past one side only, the volume holds as much on the other too.
+    pub fn volume_painted(cam: &solidcraft_viewport::Camera, frame: egui::Rect, paint: egui::Rect) -> ViewVolume {
+        let (w, h) = (f64::from(frame.width().max(1.0)), f64::from(frame.height().max(1.0)));
+        let past = |before: f32, after: f32| f64::from(before.max(after).max(0.0));
+        let x = past(frame.left() - paint.left(), paint.right() - frame.right());
+        let y = past(frame.top() - paint.top(), paint.bottom() - frame.bottom());
+        Lens::volume(cam, w / h).widened([1.0 + 2.0 * x / w, 1.0 + 2.0 * y / h])
+    }
 }
 
 /// The screen-space error (physical pixels) of drawing a body of `size` at `q` and its box's
@@ -728,6 +739,14 @@ impl Lod {
         }
         ok
     }
+
+    /// Draw `b` as if a plan finer in the box round `part` alone, with a Normal rest, had been made.
+    #[cfg(test)]
+    pub fn force_part(&mut self, b: &ModelBody, part: &Aabb3) {
+        let near = GridBox::around(part).map(|focus| Part { focus, rest: DisplayQuality::Normal });
+        self.shown.insert(body_id(b).0, Step { k: 1, near });
+        self.generation += 1;
+    }
 }
 
 /// Microseconds spent planning refinements (all threads).
@@ -1264,16 +1283,44 @@ mod tests {
         assert_eq!(lod.step(b), 2, "refined in part");
         *app.viewport.lod.lock().unwrap() = lod;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 1000.0));
-        let mut look = |cam: Camera| {
+        let mut look = |cam: Camera, paint: egui::Rect| {
             app.cam = cam;
             let proj = crate::viewport::projection(&app, rect);
-            crate::viewport::leave_coarser_rests(&mut app, &proj, q);
+            crate::viewport::leave_coarser_rests(&mut app, &proj, paint, q);
             app.viewport.lod.lock().unwrap().step(b)
         };
-        assert_eq!(look(at_the_rod(220.0, 30.0, 0.6)), 2, "inside the box");
+        assert_eq!(look(at_the_rod(220.0, 30.0, 0.6), rect), 2, "inside the box");
         let aside = Camera { target: Vec3::new(1000.0, -10.0, 220.0), ..at_the_rod(220.0, 30.0, 0.6) };
-        assert_eq!(look(aside), 2, "out of the picture");
-        assert_eq!(look(at_the_rod(500.0, 30.0, 0.6)), 0, "off the box");
+        assert_eq!(look(aside, rect), 2, "out of the picture");
+        assert_eq!(look(at_the_rod(500.0, 30.0, 0.6), rect), 0, "off the box");
+        // The view in the box again, painted far past its frame: the picture shows more than the box holds.
+        let part = Aabb3 { min: Vec3::new(-10.0, -10.0, 200.0), max: Vec3::new(10.0, 10.0, 240.0) };
+        app.viewport.lod.lock().unwrap().force_part(b, &part);
+        let mut look = |paint: egui::Rect| {
+            app.cam = at_the_rod(220.0, 30.0, 0.6);
+            let proj = crate::viewport::projection(&app, rect);
+            crate::viewport::leave_coarser_rests(&mut app, &proj, paint, q);
+            app.viewport.lod.lock().unwrap().step(b)
+        };
+        assert_eq!(look(rect), 1, "inside the box");
+        let past = egui::Rect::from_min_max(egui::pos2(0.0, -20_000.0), egui::pos2(1500.0, 1000.0));
+        assert_eq!(look(past), 0, "off the box beside the frame");
+    }
+
+    /// A picture that runs past its frame shows as much more to a side as it runs past it: 300 points
+    /// past the left of a frame of 1500 x 1000, and 100 past its bottom.
+    #[test]
+    fn a_picture_painted_past_its_frame_shows_what_lies_there() {
+        let cam = at_the_rod(200.0, 30.0, 0.6);
+        let frame = egui::Rect::from_min_max(egui::pos2(300.0, 0.0), egui::pos2(1800.0, 1000.0));
+        assert_eq!(Lens::volume_painted(&cam, frame, frame), Lens::volume(&cam, 1.5), "nothing past it");
+        let paint = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1800.0, 1100.0));
+        // 750 + 300 of 750 points to the sides, 500 + 100 of 500 up and down.
+        let by_hand = Lens::volume(&cam, 1.5).widened([1.4, 1.2]);
+        let part = |v: &ViewVolume| v.part_of(&ROD).expect("the rod is seen").bounds;
+        let (got, want) = (part(&Lens::volume_painted(&cam, frame, paint)), part(&by_hand));
+        assert!((got.min - want.min).len() < 1e-6 && (got.max - want.max).len() < 1e-6, "{got:?}, not {want:?}");
+        assert!(got.max.z - got.min.z > 1.1 * (part(&Lens::volume(&cam, 1.5)).max.z - part(&Lens::volume(&cam, 1.5)).min.z), "{got:?}");
     }
 
     /// Without threads (the web app) a heavy body is asked for whole wherever the view shows it, so a

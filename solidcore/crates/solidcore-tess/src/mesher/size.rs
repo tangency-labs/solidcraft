@@ -63,6 +63,22 @@ impl Turn {
     }
 }
 
+/// The turns a facet in the box of a finer plan is held to: the finer rules' own, and the one that
+/// holds outside, which may ask for more where one of the two has the smaller angle and the other lets
+/// a facet sag less.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Turns {
+    own: Turn,
+    outside: Option<Turn>,
+}
+
+impl Turns {
+    /// Whether either must have a facet that turns `angle` and sags `sag` divided.
+    pub(crate) fn exceeds(&self, angle: f64, sag: f64) -> bool {
+        self.own.exceeds(angle, sag) || self.outside.is_some_and(|t| t.exceeds(angle, sag))
+    }
+}
+
 /// The chord tolerance, the longest side and the facet angle of one body.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rules {
@@ -166,7 +182,7 @@ pub(crate) trait ChordAt: Copy {
     /// The facet angle the finished triangle `t` is held to, `None` where the lines and points it is
     /// made of hold it already: all but what reaches into the box of a plan with a finer angle there,
     /// whose lines may be those of the rest of the face.
-    fn turn_over(self, t: [Vec3; 3]) -> Option<Turn>;
+    fn turn_over(self, t: [Vec3; 3]) -> Option<Turns>;
     /// Whether the triangle `t` is held to a finer tolerance than the lines it is made from may be:
     /// it reaches into the box of a plan finer there. Those lines were then not checked for a bend
     /// that crosses its own chord, which the middle of a side does not show.
@@ -186,7 +202,7 @@ impl ChordAt for f64 {
     fn over(self, _: [Vec3; 3]) -> f64 {
         self
     }
-    fn turn_over(self, _: [Vec3; 3]) -> Option<Turn> {
+    fn turn_over(self, _: [Vec3; 3]) -> Option<Turns> {
         None
     }
     fn finer_than_lines(self, _: [Vec3; 3]) -> bool {
@@ -210,12 +226,15 @@ impl ChordAt for &Rules {
     fn finer_than_lines(self, t: [Vec3; 3]) -> bool {
         Rules::over(self, t).focus.is_some_and(|outside| self.tol < outside.tol)
     }
-    fn turn_over(self, t: [Vec3; 3]) -> Option<Turn> {
+    fn turn_over(self, t: [Vec3; 3]) -> Option<Turns> {
         let own = Rules::over(self, t);
         let (focus, turn) = (own.focus?, own.turn?);
         // The same angle divides more facets where it lets them sag less. (Asked for the same angle
         // and sag everywhere, the plan is the one without a box, to the bit.)
-        focus.turn.is_none_or(|outside| turn.angle < outside.angle || (turn.angle <= outside.angle && turn.floor < outside.floor)).then_some(turn)
+        focus
+            .turn
+            .is_none_or(|outside| turn.angle < outside.angle || turn.floor < outside.floor)
+            .then_some(Turns { own: turn, outside: focus.turn })
     }
 }
 
@@ -334,9 +353,33 @@ mod tests {
         for (near, outside, divides) in [((0.2, 0.01), (0.4, 0.01), true), ((0.4, 0.01), (0.4, 0.1), true), ((0.4, 0.1), (0.4, 0.1), false)] {
             let turn = |(angle, floor)| Some(Turn { angle, floor });
             let rules = Rules { tol: 0.01, max_len: 10.0, turn: turn(near), focus: Some(Focus { within, tol: 0.1, turn: turn(outside) }) };
-            let got = (&rules).turn_over(at(0.0)).map(|t| (t.angle, t.floor));
+            let got = (&rules).turn_over(at(0.0)).map(|t| (t.own.angle, t.own.floor));
             assert_eq!(got, divides.then_some(near), "{near:?} in {outside:?}");
             assert!((&rules).turn_over(at(50.0)).is_none(), "outside the box");
+        }
+    }
+
+    /// With the smaller angle on one side of the box and the smaller sag on the other, a facet in the
+    /// box is divided where either rule says so (#42225 review): the finer rules alone would let one
+    /// stand that is divided without a box. Facets of 45 and 15 degrees that sag 0.05 mm.
+    #[test]
+    fn crossed_turns_both_hold_near_the_view() {
+        let t = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.0, 0.1, 0.0)];
+        let within = cad_geom::Aabb3 { min: Vec3::new(-1.0, -1.0, -1.0).into(), max: Vec3::new(1.0, 1.0, 1.0).into() };
+        let (forty_five, fifteen) = (45f64.to_radians(), 15f64.to_radians());
+        let (wide, narrow) = (30f64.to_radians(), 10f64.to_radians());
+        for (near, outside, divided) in [
+            // Fine: 30 degrees from 0.01 mm. Outside: 10 degrees from 0.1 mm.
+            ((wide, 0.01), (narrow, 0.1), [true, false]),
+            // Fine: 10 degrees from 0.1 mm. Outside: 30 degrees from 0.01 mm.
+            ((narrow, 0.1), (wide, 0.01), [true, false]),
+            // Fine: 30 degrees from 0.01 mm. Outside: 10 degrees from 0.04 mm.
+            ((wide, 0.01), (narrow, 0.04), [true, true]),
+        ] {
+            let turn = |(angle, floor)| Some(Turn { angle, floor });
+            let rules = Rules { tol: 0.01, max_len: 10.0, turn: turn(near), focus: Some(Focus { within, tol: 0.1, turn: turn(outside) }) };
+            let turns = (&rules).turn_over(t).expect("held to a turn");
+            assert_eq!([forty_five, fifteen].map(|a| turns.exceeds(a, 0.05)), divided, "{near:?} in {outside:?}");
         }
     }
 
