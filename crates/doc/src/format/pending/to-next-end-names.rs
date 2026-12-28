@@ -9,6 +9,8 @@
 
 use serde_json::Value;
 
+pub const EACH_FEATURE: &[&str] = &["to_next"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(Value::Array(features)) = v.get_mut("features") else {
         return Ok(());

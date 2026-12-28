@@ -1972,24 +1972,39 @@ fn an_extrude_to_next_keeps_its_face_history_beside_a_moved_component() {
     let mut s = scene(("solid.box", json!({"length": 30, "width": 30, "height": 5, "corner": [5, -50, 50], "body_name": "Lid"})));
     run(&mut s, "solid.extrude", json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post"}));
     check(&mut s, "Post", 6, 4000.0, [10.0, 10.0, 40.0]);
-    // A design saved while such an extrude had no exact history opens with it built as it was, so
-    // what it picked on the end, here curved, is found again (`format/pending/to-next-end-names.rs`).
-    // The post ends on a ball of radius 30 about z = 80; its end is pushed 1 mm.
-    let mut s = scene(("solid.sphere", json!({"center": [20, -40, 80], "diameter": 60, "body_name": "Ball"})));
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post", "name": "Up"}));
+}
+
+/// `extrude-to-next-moved-ball-offset-0.69.2.sc`, saved by the SolidCraft 0.69.2 release: a new
+/// 20 x 10 post goes up To Next from z = 30 to a ball of radius 30 about z = 80, in a component
+/// moved 50 mm, and its curved end is pushed 1 mm. That release guessed the names of the post's
+/// faces, so the push holds a guessed name. The design opens with the post named as it was
+/// (`format/pending/to-next-end-names.rs`), and the push finds its face when everything rebuilds.
+#[test]
+fn a_face_offset_on_an_extrude_to_next_saved_by_0_69_2_still_finds_its_curved_end() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-to-next-moved-ball-offset-0.69.2.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let check = |s: &Session, want: f64, when: &str| {
+        assert_eq!(error(s, "Push"), None, "{when}");
+        let v = volume_of(s, "Post");
+        assert!((v - want).abs() < 1e-5, "{when}: {v}, want {want}");
+        let up = id(s, "Up");
+        let named = names(s, "Post");
+        assert!(named.iter().any(|(n, exact)| !exact && n.starts_with(&format!("F{up}:"))), "{when}: {named:?}");
+    };
+    // What 0.69.2 measured.
+    let saved = 4346.561063566277;
+    check(&s, saved, "opened");
+    // The ball 1 mm higher makes the post 1 mm longer, 200 mm³. The push may ask to check its
+    // face, found by a guessed name, as it did in 0.69.2.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other", "translate": [0, 0, 1]}));
+    check(&s, saved + 200.0, "ball moved up");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other", "translate": [0, 0, -1]}));
+    check(&s, saved, "ball moved back");
     let up = id(&s, "Up");
-    let solidcraft_doc::FeatureKind::Extrude { extent, .. } = &mut s.doc_mut().feature_mut(up).unwrap().kind else { panic!("extrude") };
-    extent.to_next_guessed_ends = true;
-    s.refresh();
-    let named = names(&s, "Post");
-    assert!(named.iter().all(|(n, exact)| !exact && n.starts_with(&format!("F{up}:"))), "{named:?}");
-    run(&mut s, "solid.offset_face", json!({"faces": [[20, 10, 50]], "distance": 1, "body": "Post", "name": "Push"}));
-    let pushed = volume_of(&s, "Post");
-    let mut edit = json!({"feature": up, "command": "solid.extrude"});
-    edit["params"] = json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post"});
-    run(&mut s, "timeline.redefine", edit);
-    assert_eq!((error(&s, "Push"), warning(&s, "Push")), (None, None));
-    assert!((volume_of(&s, "Post") - pushed).abs() < 1e-6, "an edit of the extrude keeps it");
+    let params = json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post"});
+    run(&mut s, "timeline.redefine", json!({"feature": up, "command": "solid.extrude", "params": params}));
+    check(&s, saved, "extrude edited");
 }
 
 /// A fillet replaces the edge between two faces with a face of its own, named after that edge: the
