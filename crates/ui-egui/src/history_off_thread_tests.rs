@@ -4272,6 +4272,22 @@ fn a_cancelled_paste_new_changes_nothing() {
     assert_eq!(h.app.session.doc.features.len(), 2 * doc.features.len(), "{:?}", status(&h));
 }
 
+/// The window waits for the first of several copies alone, however quick each one is: waited for
+/// one after another, they hold it for as long as all of them take.
+#[test]
+fn many_small_copies_do_not_hold_the_window_one_after_another() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!(component_names(&h).len(), before + 1, "the first is in, the second computes");
+    assert!(h.app.computing_since().is_some());
+    assert_eq!(h.app.apply_off_thread, Some(Duration::from_secs(60)), "what is run next is waited for as before");
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before + 2);
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1".into(), false)));
+}
+
 /// One of two copies cancelled by its own row is not said to be pasted: only the other one is.
 #[test]
 fn a_paste_new_says_only_the_copies_that_landed() {

@@ -66,16 +66,23 @@ fn start(app: &mut SolveApp, id: &str, asked: Vec<(u64, Value)>, what: What, int
     forget_dropped(app);
     let waiting = asked.iter().map(|(serial, _)| *serial).collect();
     app.pastes.push(Paste { waiting, what, into, made: Vec::new(), notices: Vec::new(), group: None });
+    // The window waits a moment for the first copy alone. A small part is done within that moment, and
+    // waited for one after another, 240 of them held the window for 11 s.
+    let wait = app.apply_off_thread;
+    let mut whole = true;
     for (serial, params) in asked {
         let result = app.run_heavy_as(id, params, serial);
+        app.apply_off_thread = wait.map(|_| std::time::Duration::ZERO);
         if !app.heavy_waiting(serial) {
             finished(app, serial, &result);
             if result.is_err() {
-                return false;
+                whole = false;
+                break;
             }
         }
     }
-    true
+    app.apply_off_thread = wait;
+    whole
 }
 
 /// Which paste the operation `serial` belongs to.
