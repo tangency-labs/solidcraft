@@ -16773,7 +16773,7 @@ fn absorb_sheet_cuts(
             }
             _ => true,
         };
-        let (mut sk, built) = match absorbed {
+        let (mut sk, built, note) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) if same => *read,
             crate::sheet_surface_cuts::Absorbed::OnSavedBody => {
                 if let Some(sk) = after.surface_sheets.get_mut(i) {
@@ -16800,6 +16800,9 @@ fn absorb_sheet_cuts(
                 continue;
             }
         };
+        if let Some(note) = note {
+            append_warning(warning, note);
+        }
         // Read back, the sheet and its holes are the body's again.
         sk.scaled = None;
         // The sheet remembers where the cut's letters went.
