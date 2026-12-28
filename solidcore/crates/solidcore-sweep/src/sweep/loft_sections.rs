@@ -340,35 +340,6 @@ fn cross3(a: Vec3, b: Vec3) -> Vec3 {
     )
 }
 
-fn unit3(a: Vec3) -> Option<Vec3> {
-    let l = dot3(a, a).sqrt();
-    (l > 1e-300 && l.is_finite()).then(|| a * (1.0 / l))
-}
-
-/// A unit vector perpendicular to `n`.
-fn any_perp(n: Vec3) -> Vec3 {
-    let other = if n.x.abs() < 0.9 {
-        Vec3::new(1.0, 0.0, 0.0)
-    } else {
-        Vec3::new(0.0, 1.0, 0.0)
-    };
-    unit3(cross3(n, other)).unwrap_or(Vec3::new(1.0, 0.0, 0.0))
-}
-
-/// `axis` (perpendicular to the unit normal `from`) carried onto the plane of the unit normal
-/// `to` by the least rotation taking `from` onto `to`.
-fn carried(axis: Vec3, from: Vec3, to: Vec3) -> Vec3 {
-    let k = cross3(from, to);
-    let (sin, cos) = (dot3(k, k).sqrt(), dot3(from, to));
-    let turned = match unit3(k) {
-        Some(k) if sin > 1e-12 => {
-            axis * cos + cross3(k, axis) * sin + k * (dot3(k, axis) * (1.0 - cos))
-        }
-        _ => axis,
-    };
-    unit3(turned - to * dot3(to, turned)).unwrap_or_else(|| any_perp(to))
-}
-
 // --- Segments ------------------------------------------------------------------------------
 
 /// The one homogeneous Bézier span of a curved segment.
@@ -4068,7 +4039,7 @@ fn match_runs(
             before.is_some_and(|c| crate::geom::plane_height::faces_back(normal, c, pn, middle));
         before = Some(middle);
         let n = if back { pn * -1.0 } else { pn };
-        axis = carried(axis, normal, n);
+        axis = crate::geom::plane_height::carry_section_axis(axis, normal, n);
         normal = n;
         let side = cross3(n, axis);
         // A vertex is soft where its segment comes from the curve of the one before and carries
