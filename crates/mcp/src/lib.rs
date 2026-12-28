@@ -114,6 +114,7 @@ static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::
 pub fn scratch_dir() -> Option<PathBuf> {
     SCRATCH_DIR
         .get_or_init(|| {
+            use solidcraft_engine::recovery::SCRATCH_PREFIX;
             let b = std::fs::DirBuilder::new();
             #[cfg(unix)]
             let mut b = b;
@@ -121,7 +122,7 @@ pub fn scratch_dir() -> Option<PathBuf> {
             std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
             let made = (0..16u32).find_map(|i| {
-                let d = vfs::temp_dir().join(format!("solidcraft-mcp-{}-{:x}", std::process::id(), seed.wrapping_add(i)));
+                let d = vfs::temp_dir().join(format!("{SCRATCH_PREFIX}{}-{:x}", std::process::id(), seed.wrapping_add(i)));
                 b.create(&d).ok().map(|()| d)
             });
             if let Some(d) = &made {

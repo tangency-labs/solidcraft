@@ -487,6 +487,15 @@ fn leads_elsewhere(given: &std::path::Path, now: &std::path::Path) -> bool {
     given.to_str().is_some_and(|g| g.starts_with(r"\\?\")) && (on_share(given) || on_share(now)) && one_share_spelling(given.to_path_buf()) != now
 }
 
+/// Whether `given`, a folder as it was typed or picked, leads by a link to `now` on a network share,
+/// `root` being where the drive `given` starts at resolves to. A mapped drive is on its share itself,
+/// so a folder on it leads there as it should; a link on another drive says nothing of a share.
+fn links_to_a_share(given: &std::path::Path, root: Option<&std::path::Path>, now: &std::path::Path) -> bool {
+    let share = |p: &std::path::Path| p.to_str().and_then(share_of).map(|(server, share, _)| (folded(&server), folded(&share)));
+    let there = share(now);
+    there.is_some() && share(given).is_none() && root.and_then(share) != there
+}
+
 /// The name of a server or a share with its letters' case taken off, as Windows compares such names:
 /// letter by letter. A letter with no single partner in the other case stays as it is (`İ`, the
 /// Kelvin sign): two names a server tells apart must never be one here.
@@ -739,16 +748,15 @@ impl PathScope {
 
     /// The scope of an agent: the folders `own`, which the program chose itself, and those a person
     /// `named`. Only a named one opens the network share it is on: a recovery folder on a share is no
-    /// word of the user's about that share, and stays out of reach there.
+    /// word of the user's about that share, and stays out of reach there. A named folder that leads to
+    /// a share it does not say, by a link or because it has moved since another program resolved it,
+    /// is left out: that is not the folder the person meant.
     pub fn of_agent(own: impl IntoIterator<Item = std::path::PathBuf>, named: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
-        PathScope::new(own).and_named(PathScope::new(named))
-    }
-
-    /// [`PathScope::of_agent`] for a request of another program, which resolved the folders in
-    /// `named` when the person named them. One that leads to another network folder by now is left
-    /// out: that is not the folder the person meant.
-    pub fn of_request(own: impl IntoIterator<Item = std::path::PathBuf>, named: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
-        PathScope::new(own).and_named(PathScope::resolving(named, |given, now| cfg!(windows) && leads_elsewhere(given, now)).0)
+        let elsewhere = |given: &std::path::Path, now: &std::path::Path| {
+            let root = || given.ancestors().last().and_then(canonical);
+            cfg!(windows) && (leads_elsewhere(given, now) || links_to_a_share(given, root().as_deref(), now))
+        };
+        PathScope::new(own).and_named(PathScope::resolving(named, elsewhere).0)
     }
 
     /// This scope's folders as the program's own, and those of `named` as they are.
@@ -775,7 +783,8 @@ impl PathScope {
         for r in roots {
             match one_spelling(&r) {
                 Ok(now) if elsewhere(&r, &now) => {
-                    out.rejected.push(RejectedRoot { path: r, reason: "it leads to another network folder than when it was named".into() });
+                    out.rejected
+                        .push(RejectedRoot { path: r, reason: "it leads to a network folder it does not name: name that folder itself".into() });
                 }
                 Ok(c) => {
                     if !out.roots.contains(&c) {
@@ -2473,6 +2482,20 @@ mod tests {
         assert!(!moved(r"\\?\C:\work", r"\\?\C:\moved"));
         // Given as typed, not resolved: a mapped drive leads to its share, as it should.
         assert!(!moved(r"Z:\jobs", r"\\?\UNC\nas\cad\jobs"));
+    }
+
+    /// A folder is picked once and resolved with every request, so a link put in its place later must
+    /// not open a share nobody named. A mapped drive (`Z:\` is the share) does what it says, unless a
+    /// link on it leads to another share.
+    #[test]
+    fn a_link_on_a_drive_opens_no_share() {
+        let links = |given: &str, root: &str, now: &str| super::links_to_a_share(given.as_ref(), Some(root.as_ref()), now.as_ref());
+        assert!(links(r"C:\approved", r"\\?\C:\", r"\\?\UNC\nas\private"));
+        assert!(!links(r"C:\approved", r"\\?\C:\", r"\\?\D:\approved"));
+        assert!(!links(r"Z:\jobs", r"\\?\UNC\NAS\cad\", r"\\?\UNC\nas\cad\jobs"));
+        assert!(links(r"Z:\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\other\cad\jobs"));
+        assert!(!links(r"\\nas\cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\nas\cad\jobs"), "named by its share");
+        assert!(super::links_to_a_share(r"C:\approved".as_ref(), None, r"\\?\UNC\nas\private".as_ref()), "a drive that is gone");
     }
 
     /// Only Windows has shares in its paths: elsewhere a folder whose name starts with a backslash

@@ -26,17 +26,27 @@ pub fn assistant_dir() -> PathBuf {
     data_dir().map(|d| d.join("agent-chat").join("work")).unwrap_or_else(|| std::env::temp_dir().join("solidcraft-agent-chat"))
 }
 
-/// The folders an agent was given, those the app adds itself first ([`assistant_dir`], given with
-/// every message of the Assistant) and those a person named second: only a named one opens the network
-/// share it is on (`vfs::PathScope::of_agent`).
+/// The folders an agent was given, those the program adds itself first ([`assistant_dir`], given with
+/// every message of the Assistant, and the recovery and scratch folders, which MCP servers up to
+/// 0.75 sent along with the named ones) and those a person named second: only a named one opens the
+/// network share it is on (`vfs::PathScope::of_agent`).
 pub fn own_and_named(given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    own_apart(&assistant_dir(), given)
+    let own: Vec<PathBuf> = std::iter::once(assistant_dir()).chain(default_dir()).collect();
+    own_apart(&own, &solidcraft_io::vfs::temp_dir(), given)
 }
 
-fn own_apart(own: &Path, given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    // A bridge sends it resolved.
-    let resolved = std::fs::canonicalize(own).ok();
-    given.into_iter().partition(|p| p == own || resolved.is_some() && std::fs::canonicalize(p).ok() == resolved)
+/// How the name of an MCP server's scratch folder starts, in the system's temporary folder.
+pub const SCRATCH_PREFIX: &str = "solidcraft-mcp-";
+
+fn own_apart(own: &[PathBuf], temp: &Path, given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    // A bridge sends them resolved.
+    let resolved = |p: &Path| std::fs::canonicalize(p).ok();
+    let known: Vec<PathBuf> = own.iter().filter_map(|p| resolved(p)).collect();
+    let temp = resolved(temp);
+    let scratch = |p: &Path| {
+        p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(SCRATCH_PREFIX)) && temp.is_some() && p.parent().and_then(resolved) == temp
+    };
+    given.into_iter().partition(|p| own.contains(p) || resolved(p).is_some_and(|r| known.contains(&r) || scratch(&r)))
 }
 
 /// The recovery folder: `SOLIDCRAFT_RECOVERY_DIR`, else the platform's per-user data folder.
@@ -999,11 +1009,17 @@ mod tests {
         }
         let resolved = fs::canonicalize(&work).unwrap();
         let missing = d.join("not there");
-        let (own, named) = own_apart(&work, [jobs.clone(), work.clone(), resolved.clone(), missing.clone()]);
+        let (own, named) = own_apart(&[work.clone()], &d, [jobs.clone(), work.clone(), resolved.clone(), missing.clone()]);
         assert_eq!((own, named), (vec![work.clone(), resolved], vec![jobs, missing.clone()]));
         // One that is not there yet is told by its name, and is not any other that is missing.
-        let (own, named) = own_apart(&d.join("later"), [missing.clone(), d.join("later")]);
+        let (own, named) = own_apart(&[d.join("later")], &d, [missing.clone(), d.join("later")]);
         assert_eq!((own, named), (vec![d.join("later")], vec![missing]));
+        // A server's scratch folder is the program's own in the temporary folder, and only there.
+        let (scratch, elsewhere) = (d.join("solidcraft-mcp-12-a"), jobs.join("solidcraft-mcp-12-a"));
+        for folder in [&scratch, &elsewhere] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        assert_eq!(own_apart(&[], &d, [scratch.clone(), elsewhere.clone()]), (vec![scratch], vec![elsewhere]));
         let _ = fs::remove_dir_all(&d);
     }
 
