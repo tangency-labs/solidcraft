@@ -880,9 +880,23 @@ fn plan_with_floor(
     }) {
         return Ok(None);
     }
-    // the planes the floor meets that are not walls, holding every edge behind them
+    // the planes the floor meets that are not walls, holding every edge behind them: those an edge
+    // ends on, and those the whole floor lies behind. The floor runs on past any other, the side of
+    // a tab or a notch beside the edge, and so may the chamfer.
     let mut ends: Vec<Outside> = Vec::new();
-    for e in crate::topology::face::p4::edges(b, floor, None, false, None)? {
+    let around = crate::topology::face::p4::edges(b, floor, None, false, None)?;
+    let mut outline = Vec::with_capacity(5 * around.len());
+    for &e in &around {
+        let Some(on_floor) = edge::edgeuse_of_face(b, e, Some(floor))? else {
+            continue;
+        };
+        let interval = b.edge(e)?.interval;
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let at = evaluate_binormal(k, b, on_floor, interval.evaluate(t), false, &opts)?;
+            outline.push(at.point);
+        }
+    }
+    for e in around {
         if edges.contains(&e) {
             continue;
         }
@@ -900,7 +914,9 @@ fn plan_with_floor(
         let p = evaluate_binormal(k, b, uo, t, false, &opts)?.point;
         let plane = implicit_of(k, b, o)?.and_then(|a| Outside::of(a, p, n));
         if let Some(end @ Outside::Plane { .. }) = plane {
-            if points.iter().all(|q| end.depth(*q) >= -1e3 * tol)
+            let behind = |q: &Point3| end.depth(*q) >= -1e3 * tol;
+            if points.iter().all(behind)
+                && (points.iter().any(|q| end.depth(*q) <= 1e3 * tol) || outline.iter().all(behind))
                 && !ends.iter().any(|x| x.same(&end, tol))
             {
                 ends.push(end);

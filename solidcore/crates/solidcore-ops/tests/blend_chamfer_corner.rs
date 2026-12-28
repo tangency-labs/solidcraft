@@ -22,8 +22,9 @@ use solidcore::Brep;
 use solidcore_ops::session;
 use solidcore_ops::sweep::{extrude, loft_to_point, revolve, Curve, DraftCorner};
 use solidcore_ops::{
-    blend, blend_ordered, blend_with, chamfer_sides_facing, make_box, shell, Blend, BlendOptions,
-    Body, ChamferCorner, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order,
+    blend, blend_ordered, blend_with, chamfer_sides_facing, fill_past_rim_ordered, make_box, shell,
+    Blend, BlendOptions, Body, ChamferCorner, ChamferSecond, CheckLevel, Corners, Error, FitKind,
+    Order, RimBound,
 };
 
 /// The record's edge indices (the order `blend_ordered` reads) of the edges from `a` to `b`, each
@@ -4246,4 +4247,53 @@ fn a_chamfer_as_wide_as_its_wall_ends_beside_a_tab_that_carries_the_wall_on() {
         );
     }
     assert!(block_with_tabs_chamfered(&[below(3.0, 11.0)], 11.5).is_err());
+}
+
+/// A chamfer that fills past a wall's rim is built on the body with its walls carried on in a box,
+/// cut back to the planes the chamfer ends on. The top of a tab low on one of the edge's faces is
+/// none: that face, and the chamfer on it, go on past it. The chamfer was cut off there.
+#[test]
+fn a_tab_beside_the_edge_does_not_end_a_chamfer_past_a_rim() {
+    all_fixes();
+    let part = |low: [f64; 3], high: [f64; 3]| {
+        make_box(low, [0, 1, 2].map(|i: usize| high[i] - low[i])).unwrap()
+    };
+    let mut block = part([0.0; 3], [16.0, 5.0, 15.0]);
+    for (low, high) in [
+        ([0.0; 3], [5.0, 10.0, 15.0]),
+        // a tab at the wall's end, from half a millimetre above the edge to one
+        ([0.0, 5.5, 15.0], [5.0, 6.0, 17.5]),
+    ] {
+        let union = solidcore_ops::BooleanOp::Union;
+        block = solidcore_ops::boolean::boolean(block, part(low, high), union)
+            .unwrap()
+            .unwrap();
+    }
+    let (order, picked) = edges(&block, &[([5.0, 5.0, 0.0], [5.0, 5.0, 15.0])]);
+    let plan = fill_past_rim_ordered(&block, &order, &picked, 5.0)
+        .unwrap()
+        .unwrap();
+    let mut planes: Vec<[f64; 3]> = plan
+        .ends
+        .iter()
+        .map(|end| match *end {
+            RimBound::Prism { origin, x, y, .. } => {
+                let normal = [
+                    x[1] * y[2] - x[2] * y[1],
+                    x[2] * y[0] - x[0] * y[2],
+                    x[0] * y[1] - x[1] * y[0],
+                ];
+                [0, 1, 2].map(|i: usize| (origin[i] * normal[i]).round())
+            }
+            RimBound::Cylinder { .. } => panic!("{end:?}"),
+        })
+        .collect();
+    planes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // the edge's two ends and the wall's top
+    assert_eq!(
+        planes,
+        [[0.0; 3], [0.0, 0.0, 15.0], [0.0, 10.0, 0.0]],
+        "{:?}",
+        plan.ends
+    );
 }
