@@ -3247,8 +3247,24 @@ pub fn two_pnts_intersection(
         let uv22 = solution_uv(&solutions, index22);
 
         // add dropped endPoints to SurfacePoint arrays
-        surface1_points.push(uv12);
-        surface2_points.push(uv22);
+        surface1_points = ends_on_one_pass(
+            k,
+            surf1,
+            &domain1,
+            [start_pnt, end_pnt],
+            [uv11, uv12],
+            tol_3d,
+        )?
+        .to_vec();
+        surface2_points = ends_on_one_pass(
+            k,
+            surf2,
+            &domain2,
+            [start_pnt, end_pnt],
+            [uv21, uv22],
+            tol_3d,
+        )?
+        .to_vec();
     }
 
     // SER(pDirection->Unitize()): a zero direction is stored as (0,0,1) before the
@@ -3275,6 +3291,79 @@ pub fn two_pnts_intersection(
             Some(angle_tol),
         )
         .map(Some)
+}
+
+/// Not upstream (solidcraft#41697): the UV points on `surface` of a trace's start and end
+/// (`points`), found as `picked`, on one pass of the surface where it passes a point more than
+/// once without being closed. A round is built on past both ends of its edge, and along the edge
+/// of a face that closes on itself it runs round again. Where that face closes in a sharp corner
+/// the round ends there, and it passes the corner's point a second time, a whole turn along
+/// itself and equally near: which of the two a search by the point alone returns is its
+/// rounding's, so it changed with the part's place. The two ends of one trace lie on one pass.
+///
+/// Each point is searched for again beside the other's place, in each direction of the surface,
+/// where the surface there is nearer the point than the other point is. A place found within
+/// `tol` of the point is taken where it is less than half as far from the other's in that
+/// direction, and no farther in the other one. `picked` stands otherwise, and on a surface
+/// closed over `domain`, whose two places of a point are its seam's (the trace's direction
+/// chooses there).
+///
+/// # Errors
+/// Those of the closure tests, the drops and the evaluations.
+fn ends_on_one_pass(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    points: [Point3; 2],
+    picked: [Point2; 2],
+    tol: f64,
+) -> Result<[Point2; 2]> {
+    if is_closed(k, surface, domain, SurfParamType::U)?
+        || is_closed(k, surface, domain, SurfParamType::V)?
+    {
+        return Ok(picked);
+    }
+    let [start, end] = points;
+    let [start_uv, end_uv] = picked;
+    let between = start.distance(end);
+    // the place of `p` beside `to`, where `from` is on another pass than `to`
+    let beside = |p: Point3, from: Point2, to: Point2| -> Result<Option<Point2>> {
+        for along_u in [true, false] {
+            let guess = if along_u {
+                Point2::new(to.x, from.y)
+            } else {
+                Point2::new(from.x, to.y)
+            };
+            if guess == from || surface.evaluate_point(k, guess)?.distance(p) > between {
+                continue;
+            }
+            let options = DropPointOptions {
+                guess_uv: Some(guess),
+                ..DropPointOptions::default()
+            };
+            let found = surface.drop_point::<NoObject>(k, p, domain, &options)?;
+            if !found.success || found.gap > tol {
+                continue;
+            }
+            let (was, now) = (from - to, found.result_uv - to);
+            let (along, across) = if along_u {
+                ((was.x, now.x), (was.y, now.y))
+            } else {
+                ((was.y, now.y), (was.x, now.x))
+            };
+            if along.1.abs() < 0.5 * along.0.abs() && across.1.abs() <= across.0.abs() + EFF_ZERO {
+                return Ok(Some(found.result_uv));
+            }
+        }
+        Ok(None)
+    };
+    if let Some(start_uv) = beside(start, start_uv, end_uv)? {
+        return Ok([start_uv, end_uv]);
+    }
+    if let Some(end_uv) = beside(end, end_uv, start_uv)? {
+        return Ok([start_uv, end_uv]);
+    }
+    Ok(picked)
 }
 
 /// `DropVectors(uv, TRUE, TRUE, 1, &direction, &uv_dir)`.
