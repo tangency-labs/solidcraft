@@ -9594,6 +9594,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         }
         if let Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) = &mut d.kind {
             f.start_next(&app.session.doc);
+            // The window keeps its last pose while a pick is missing: that of the joint just made
+            // is no preview of the next one.
+            app.preview.clear();
         }
         for input in &mut d.inputs {
             input.items.clear();

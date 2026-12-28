@@ -2800,6 +2800,8 @@ fn apply_makes_a_joint_and_the_window_waits_for_the_next_pair() {
     assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
     let d = h.app.dialog.as_ref().expect("Apply keeps the window open");
     assert!(d.inputs.iter().all(|i| i.items.is_empty()) && d.active == 0, "the next joint starts with no picks");
+    assert!(!h.app.preview.active, "the preview of the joint just made is gone");
+    assert_eq!(h.app.preview.error, None, "nothing is wrong before the next pick");
     let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("still the Joint window") };
     assert_eq!((f.kind, f.capture_position), (1, false), "the type and the options stay");
     assert_eq!((f.name.as_str(), f.flip, f.angle.as_str(), f.limits[0].0), ("", false, "0 deg", false), "the last pair's own values do not");
