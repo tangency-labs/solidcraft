@@ -2913,7 +2913,7 @@ fn moved_and_split(early: bool) -> (Document, u64, u64) {
     let part = doc.add_component(Some("Part"), 0).unwrap();
     let mut up = crate::IDENTITY;
     up[3][2] = 100.0;
-    add_in(&mut doc, 0, "Transfer", json!({"type": "body_transfer", "bodies": ["Block"], "from": 0, "to": part, "transform": up}));
+    add_in(&mut doc, part, "Transfer", json!({"type": "body_transfer", "bodies": ["Block"], "from": 0, "to": part, "transform": up}));
     let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 120], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
     add_in(&mut doc, part, "Split", json!({"type": "split", "body": "Block", "plane": plane}));
     let split = doc.find_feature("Split").unwrap().id;
