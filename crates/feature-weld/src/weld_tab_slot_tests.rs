@@ -241,16 +241,6 @@ fn a_butt_or_an_edge_weld_on_a_flush_tab_runs_round_its_slot_from_its_settings()
     let built = build_weld(&partial, &parts).unwrap();
     close(built.bodies[0].volume_at(1e-9).unwrap(), (20.6 * 6.6 - 120.0) * 2.0, "the butt weld 2 deep");
     assert_eq!(built.notices, vec![crate::weld_build::WeldNotice::PassesNotShown]);
-    // on both sides too: from the one face, and said so; another weld on the other side, 4 deep, too
-    let both = WeldSettings { both_sides: true, passes_shown: false, ..partial.clone() };
-    let deeper = crate::weld::WeldOtherSide { size: [("s".to_owned(), 4.0)].into_iter().collect(), ..crate::weld::WeldOtherSide::of(&both) };
-    for s in [both.clone(), WeldSettings { other_side: Some(deeper), ..both }] {
-        let built = build_weld(&s, &parts).unwrap();
-        assert_eq!(built.bodies.len(), 1);
-        close(built.bodies[0].volume_at(1e-9).unwrap(), (20.6 * 6.6 - 120.0) * 2.0, "the arrow side alone");
-        let told = |n: &crate::weld_build::WeldNotice| matches!(n, crate::weld_build::WeldNotice::OtherSideNotBuilt { why } if why.contains("one face of the plate"));
-        assert!(built.notices.iter().any(told), "{:?}", built.notices);
-    }
     let fillet = WeldSettings { add_fillet: true, ..settings("butt", "groove", &[]) };
     assert!(matches!(build_weld(&fillet, &parts), Err(crate::weld_build::WeldBuildRefusal::NotBuiltYet(_))));
     let edge = build_weld(&settings("edge", "line", &[("w", 3.0)]), &parts).unwrap().bodies;

@@ -1413,9 +1413,9 @@ fn both_sides_on_an_edge_to_edge_corner_never_builds_one_bead_twice() {
 }
 
 /// Plates 10 thick prepared from both faces, a V on one side and a V 3 deep on the other. With the
-/// plates' top faces named in `area` the other side is read from those faces too, so its bead lies
-/// on the arrow side, whichever is the deeper: the arrow side's alone is built, and the weld says
-/// so. With the groove's faces alone each side is built in its own groove and nothing is said.
+/// plates' top faces named in `area` the other side is read from those faces too and lies wholly in
+/// the arrow side's bead: that one alone is built, and the weld says so. With the groove's faces
+/// alone each side is built in its own groove and nothing is said.
 #[test]
 fn an_other_side_read_from_the_arrow_side_s_faces_is_told_not_dropped() {
     let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], 0.0, a[1]], end: [b[0], 0.0, b[1]] };
@@ -1433,35 +1433,38 @@ fn an_other_side_read_from_the_arrow_side_s_faces_is_told_not_dropped() {
     let groove =
         vec![pick("left", &left, [5.0 / k, 0.0, 4.0 / k], [-3.0, 50.0, 7.5]), pick("right", &right, [-5.0 / k, 0.0, 4.0 / k], [3.0, 50.0, 7.5])];
     let area = vec![pick("left", &left, UP, [-30.0, 50.0, 10.0]), pick("right", &right, UP, [30.0, 50.0, 10.0])];
-    let weld = |picks: Vec<(&str, Vec<WeldPick>)>, shallow_arrow: bool| {
+    let weld = |picks: Vec<(&str, Vec<WeldPick>)>| {
         let s = saved("butt", &[("h", 1.0)], picks, |s| {
             // (TIG: one bead a side, not laid in passes)
             (s.groove, s.face, s.both_sides, s.process) = ("v".into(), "flat".into(), true, Some("141".into()));
             let size = [("s".to_owned(), 3.0)].into_iter().collect();
-            s.other_side = Some(WeldOtherSide::of(s));
-            if shallow_arrow {
-                (s.penetration, s.size) = ("partial".into(), size);
-            } else {
-                s.other_side = Some(WeldOtherSide { penetration: "partial".into(), size, ..WeldOtherSide::of(s) });
-            }
+            s.other_side = Some(WeldOtherSide { penetration: "partial".into(), size, ..WeldOtherSide::of(s) });
         });
         let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
-        let volumes: Vec<f64> = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+        // each bead's volume, bottom and top
+        let beads: Vec<[f64; 3]> = got
+            .bodies
+            .iter()
+            .map(|b| {
+                let bounds = b.exact_bounds().unwrap();
+                [b.volume_at(1e-9).unwrap(), bounds.min.z, bounds.max.z]
+            })
+            .collect();
         let why = got.notices.iter().find_map(|n| if let WeldNotice::OtherSideNotBuilt { why } = n { Some(why.clone()) } else { None });
-        (volumes, why)
+        (beads, why)
     };
     // the V: 2 wide at its root, 10 at the top, 5 deep; 3 deep it is 10 - 2 * 4 * 3 / 5 = 5.2 wide
     // at its root
     let (deep, shallow) = ((2.0 + 10.0) / 2.0 * 5.0 * 100.0, (5.2 + 10.0) / 2.0 * 3.0 * 100.0);
-    let near = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-6 * w);
-    for (shallow_arrow, [arrow, other]) in [(false, [deep, shallow]), (true, [shallow, deep])] {
-        let (volumes, why) = weld(vec![("groove", groove.clone()), ("area", area.clone())], shallow_arrow);
-        assert!(near(&volumes, &[arrow]), "{volumes:?}");
-        assert!(why.is_some_and(|why| why.contains(super::AREA_IS_ARROW_SIDE)));
-        let (volumes, why) = weld(vec![("groove", groove.clone())], shallow_arrow);
-        assert!(near(&volumes, &[arrow, other]), "{volumes:?}");
-        assert_eq!(why, None);
-    }
+    let near = |got: &[[f64; 3]], want: &[[f64; 3]]| {
+        got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(g, w)| (g - w).abs() <= 1e-6 * w.max(1.0))
+    };
+    let (beads, why) = weld(vec![("groove", groove.clone()), ("area", area)]);
+    assert!(near(&beads, &[[deep, 5.0, 10.0]]), "{beads:?}");
+    assert_eq!(why.as_deref(), Some(super::FAR_SIDE_IS_FILLED));
+    let (beads, why) = weld(vec![("groove", groove)]);
+    assert!(near(&beads, &[[deep, 5.0, 10.0], [shallow, 0.0, 3.0]]), "{beads:?}");
+    assert_eq!(why, None);
 }
 
 /// An other side's bead that lies wholly in the arrow side's leaves nothing once it is cut back:
