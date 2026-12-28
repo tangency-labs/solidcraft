@@ -369,7 +369,7 @@ fn a_flawed_import_is_kept_when_the_rebuild_reads_its_file_again() {
         assert_eq!(open.matches(from).count(), 1, "{from}");
         open = open.replace(from, to);
     }
-    let mut s = inserted(dir.path(), &open);
+    let (mut s, _) = inserted(dir.path(), &open);
     let design = dir.path().join("open.sc");
     s.execute("file.save", &json!({"path": design})).unwrap();
     let mut reopened = crate::session();

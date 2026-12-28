@@ -1092,7 +1092,6 @@ crates/engine/src/cmd/sketch_spatial_move.rs:matrices vector_fn=3
 crates/engine/src/cmd/sketch_support.rs:endless dot=1,normalized=1
 crates/engine/src/cmd/sketch_support.rs:hits_for components=3,cross=2,dot=1,normalized=2
 crates/engine/src/cmd/sketch_support.rs:roots components=1
-crates/engine/src/cmd/socket_reach.rs:socket_reach vector_fn=1
 crates/engine/src/cmd/socket_reach.rs:space vector_fn=1
 crates/engine/src/cmd/surface.rs:midsurface_input length=3
 crates/engine/src/cmd/surface_analysis.rs:overhang_report vector_fn=1
@@ -1369,6 +1368,7 @@ crates/feature-fabrication/src/ops/finger_joint.rs:planar_face_areas cross=1
 crates/feature-fabrication/src/ops/finger_joint.rs:solid_box components=3
 crates/feature-fabrication/src/overhang.rs:Cut::angle cross=1,dot=1
 crates/feature-fabrication/src/overhang.rs:Sample::qualified angle=1,dot=1
+crates/feature-fabrication/src/overhang.rs:cone_roundoff vector_fn=1
 crates/feature-fabrication/src/overhang.rs:non_qualifying_may_cross components=3
 crates/feature-fabrication/src/overhang.rs:report_body normalized=1
 crates/feature-fabrication/src/overhang.rs:report_face angle=1,cross=2,dot=1
@@ -1411,6 +1411,7 @@ crates/feature-forms/src/cage_symmetry/pairing.rs:Search::best distance=1
 crates/feature-forms/src/cage_symmetry/settling.rs:folded angle=4,components=2,distance=2,dot=1
 crates/feature-forms/src/cage_symmetry/settling.rs:settled distance=1
 crates/feature-forms/src/fitting.rs:Fit::continued_quad_patches components=2
+crates/feature-forms/src/fitting.rs:Net::limit_rows unit=3
 crates/feature-forms/src/fitting.rs:sample_grids components=11
 crates/feature-forms/src/hierarchy.rs:Hierarchy::subdivide components=3
 crates/feature-forms/src/hierarchy.rs:Hierarchy::tags_at components=6
@@ -2602,6 +2603,9 @@ crates/kernel-probe/src/lib.rs:sub components=3
 crates/kernel-probe/src/lib.rs:unit components=5,sqrt=1
 crates/kernel/services/src/form_cage.rs:on_one_line components=3,length=4
 crates/kernel/services/src/form_fit.rs:star_tangents components=3
+crates/kernel/services/src/form_offset.rs:bound_aims dot=2
+crates/kernel/services/src/form_offset.rs:face_areas cross=1
+crates/kernel/services/src/form_offset.rs:offset_aims dot=1,unit=1
 crates/kernel/services/src/mesh_levels.rs:Level::smoothed cross=1,dot=2,triangles=5,unit=2
 crates/kernel/services/src/mesh_levels.rs:cross components=9
 crates/kernel/services/src/mesh_levels.rs:dot components=5
@@ -2654,9 +2658,11 @@ crates/kernel/src/body.rs:Body::ray_bounds_entry normalized=1
 crates/kernel/src/body.rs:Body::ray_meeting normalized=1
 crates/kernel/src/body.rs:Body::refined_face_pick dot=1,normalized=1
 crates/kernel/src/body.rs:Body::retained_bytes triangles=1
+crates/kernel/src/body.rs:Body::touching_faces cross=1,dot=1
 crates/kernel/src/body.rs:Body::transformed_sources components=15,cross=1,dot=1
 crates/kernel/src/body.rs:Body::transformed_split_lines components=18
 crates/kernel/src/body.rs:placed_mesh components=18
+crates/kernel/src/body.rs:points_across cross=1,triangles=1
 crates/kernel/src/boundary.rs:check_input normalized=1
 crates/kernel/src/box_pose.rs:aabb_straddles_plane vector_fn=1
 crates/kernel/src/box_pose.rs:canonical_pose_matrix cross=1,dot=2
@@ -2678,6 +2684,7 @@ crates/kernel/src/build.rs:PathSeg::end normalized=1
 crates/kernel/src/build.rs:PathSeg::flat cross=5,dot=5,length=2,normalized=3,sqrt=1
 crates/kernel/src/build.rs:PathSeg::points_after_start normalized=1
 crates/kernel/src/build.rs:PathSeg::tangents cross=2,normalized=8
+crates/kernel/src/build.rs:PathSeg::with_plane_crossings dot=1
 crates/kernel/src/build.rs:arc_corners cross=1,dot=1
 crates/kernel/src/build.rs:canonical_revolve_axis cross=1,dot=3,normalized=2
 crates/kernel/src/build.rs:continues_straight cross=1,dot=1
@@ -2745,6 +2752,25 @@ crates/kernel/src/fair.rs:Net::energy_gradient components=1,dot=1
 crates/kernel/src/fair.rs:Net::fair solve=1
 crates/kernel/src/fair.rs:Net::system components=1
 crates/kernel/src/fair.rs:dist dot=1
+crates/kernel/src/feature_simplify.rs:FaceChains::assemble cross=2,dot=1
+crates/kernel/src/feature_simplify.rs:FaceChains::face_normal cross=1
+crates/kernel/src/feature_simplify.rs:FaceChains::is_planar dot=1
+crates/kernel/src/feature_simplify.rs:FaceChains::new triangles=3
+crates/kernel/src/feature_simplify.rs:FaceChains::rebuild_planar components=2,cross=2,dot=3,unit=2
+crates/kernel/src/feature_simplify.rs:FaceChains::rebuild_ruled_wall cross=4,dot=4
+crates/kernel/src/feature_simplify.rs:add components=3
+crates/kernel/src/feature_simplify.rs:cross components=9
+crates/kernel/src/feature_simplify.rs:dot components=5
+crates/kernel/src/feature_simplify.rs:inside components=6
+crates/kernel/src/feature_simplify.rs:loops_clear components=11
+crates/kernel/src/feature_simplify.rs:norm dot=1
+crates/kernel/src/feature_simplify.rs:orient components=7
+crates/kernel/src/feature_simplify.rs:point_segment dot=2
+crates/kernel/src/feature_simplify.rs:point_segment_2d components=7
+crates/kernel/src/feature_simplify.rs:ring_area components=3
+crates/kernel/src/feature_simplify.rs:sub components=3
+crates/kernel/src/feature_simplify.rs:thin_mesh_to_fit components=6,cross=1,triangles=3,unit=1
+crates/kernel/src/feature_simplify.rs:triangle_distance cross=2,dot=2,unit=1
 crates/kernel/src/flat_region.rs:farthest_off cross=1,dot=1,normalized=1
 crates/kernel/src/flat_region.rs:in_plane components=2,dot=2,normalized=1
 crates/kernel/src/flat_region.rs:plane_of cross=2,dot=1,normalized=1
@@ -2786,10 +2812,12 @@ crates/kernel/src/loft_blend.rs:section_positions normalized=1
 crates/kernel/src/loft_blend.rs:third_derivative components=1,dot=6
 crates/kernel/src/loft_centerline.rs:piece normalized=1
 crates/kernel/src/loft_rails.rs:arc_nurbs dot=1,normalized=1
+crates/kernel/src/loft_rails.rs:passes dot=1
 crates/kernel/src/loft_rails.rs:path_seg_nurbs normalized=1
 crates/kernel/src/loft_shape.rs:frame_of cross=1
+crates/kernel/src/loft_shape.rs:off_section dot=2
 crates/kernel/src/loft_shape.rs:rail_curve dot=2
-crates/kernel/src/loft_shape.rs:rail_off_section dot=3
+crates/kernel/src/loft_shape.rs:rail_off_section dot=1
 crates/kernel/src/loft_shape.rs:sections_size components=3
 crates/kernel/src/loft_shape.rs:segment_of normalized=1
 crates/kernel/src/matchsurf.rs:Patch::normal_near cross=1,normalized=1
@@ -3059,6 +3087,7 @@ crates/kernel/src/surface_untrim.rs:face_point components=4
 crates/kernel/src/surfaces.rs:faced dot=1
 crates/kernel/src/surfaces.rs:legacy_loft_sides cross=1
 crates/kernel/src/surfaces.rs:legacy_revolve_sides components=12,sqrt=2
+crates/kernel/src/surfaces.rs:missing_part cross=1,triangles=1
 crates/kernel/src/surfaces.rs:morph_surface normalized=1
 crates/kernel/src/surfaces.rs:rails_space dot=1,normalized=4
 crates/kernel/src/surfaces.rs:revolved_sheet cross=2,dot=3,normalized=3
@@ -3247,6 +3276,7 @@ crates/math/src/plane_geom.rs:cut_station vector_fn=1
 crates/math/src/plane_geom.rs:face_onto_plane cross=1,dot=5,normalized=2
 crates/math/src/plane_geom.rs:flush_gap dot=1,normalized=1
 crates/math/src/plane_geom.rs:gap_to_plane dot=1
+crates/math/src/plane_geom.rs:gaps_beside_segment cross=1,dot=1,vector_fn=1
 crates/math/src/plane_geom.rs:height_above components=5
 crates/math/src/plane_geom.rs:lowest_point dot=1
 crates/math/src/plane_geom.rs:lowest_point_in_box dot=1
@@ -3303,6 +3333,7 @@ crates/math/src/sketch.rs:circle_edge_gap_opening dot=1
 crates/math/src/sketch.rs:closed_arc_circle components=5
 crates/math/src/sketch.rs:corner_at_width dot=2
 crates/math/src/sketch.rs:cross3 components=9
+crates/math/src/sketch.rs:crossing_along dot=2
 crates/math/src/sketch.rs:edge_dir normalized=1
 crates/math/src/sketch.rs:end_passed dot=1
 crates/math/src/sketch.rs:extent_along dot=1
@@ -3315,6 +3346,7 @@ crates/math/src/sketch.rs:line_meets_circle components=6
 crates/math/src/sketch.rs:line_touches_circle components=6
 crates/math/src/sketch.rs:loop_corners_onto_lines cross=1,dot=2,normalized=1
 crates/math/src/sketch.rs:loop_ends_onto_line cross=1,dot=1
+crates/math/src/sketch.rs:loop_with_lines_moved cross=1,dot=2,normalized=2
 crates/math/src/sketch.rs:on_far_half dot=1
 crates/math/src/sketch.rs:outline_bends components=9
 crates/math/src/sketch.rs:outline_turns components=6
@@ -3324,6 +3356,7 @@ crates/math/src/sketch.rs:plane_to_world components=3
 crates/math/src/sketch.rs:points_over components=4
 crates/math/src/sketch.rs:runs_along components=3
 crates/math/src/sketch.rs:seg_with_end_at components=2
+crates/math/src/sketch.rs:side_lines dot=1
 crates/math/src/sketch.rs:turns_back_or_vanishes dot=1
 crates/math/src/sketch.rs:width_across dot=1
 crates/math/src/space_section.rs:points_on_one_line dot=1
