@@ -457,7 +457,8 @@ fn a_chamfer_on_a_rim_close_to_the_balls_pole_takes_its_whole_share() {
             -0.7634 * ps + 0.4268 * pc,
             7.7538,
         ];
-        let edge = edge_at(&b, at);
+        // (the point is given to four decimals)
+        let edge = common::nearest_edge(&b, at);
         let whole = volume(&b);
         match blend(&b, Blend::Chamfer, &[edge], &[0.087], &[], Corners::Filled) {
             Ok(_) => {
