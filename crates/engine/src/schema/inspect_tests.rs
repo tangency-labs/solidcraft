@@ -16,7 +16,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DescribeParams>(), &["command"]);
-    assert_keys(input_schema_for::<BodyListParams>(), &["body"]);
+    assert_keys(input_schema_for::<BodyListParams>(), &["at", "body"]);
     assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "face", "points"]);
     assert_keys(input_schema_for::<DistanceToBodyParams>(), &["body", "points"]);
     assert_keys(input_schema_for::<ModelThreadsParams>(), &[]);
