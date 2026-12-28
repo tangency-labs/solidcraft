@@ -20,12 +20,8 @@ use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::distance::Members;
-use crate::surfaces::{SEWN_ACROSS, SpaceLoftSection, lofted_sheet_space, sheet_of, space_loft_section_closed};
+use crate::surfaces::{ENDS_APART, SEWN_ACROSS, SpaceLoftSection, ends_meet, lofted_sheet_space, sheet_of, space_loft_section_closed};
 use crate::{KernelError, Result, record};
-
-/// How far apart (mm) the two ends must stay: ten times the finest tolerance a body has, as far
-/// as faces are sewn across.
-const ENDS_APART: f64 = 1e-5;
 
 /// At how many planes between each two sections, and before the first and past the last as far as
 /// the solid reaches there, it is cut to see that its walls and ends do not cross; fewer where it
@@ -76,7 +72,8 @@ fn solid_through(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous
         return Err(KernelError::Invalid(format!("loft section {} is not closed: a solid loft takes closed loops", k + 1)));
     }
     // No rails: the fit says nothing. Closed sections: nor does how open halves are matched.
-    let (walls, numbers) = lofted_sheet_space(sections, Some(joins), &[], crate::RailFit::Scale, true, homogeneous_spacing, false)?;
+    // Between loops about one plane there is a ring, and no volume: refused by the last argument.
+    let (walls, numbers) = lofted_sheet_space(sections, Some(joins), &[], crate::RailFit::Scale, true, homogeneous_spacing, false, false)?;
     let [first, last] = ends_of(&walls, sections)?;
     let (start, start_off) = closed_end(&walls, &first, 1)?;
     let (end, end_off) = closed_end(&walls, &last, sections.len())?;
@@ -84,10 +81,7 @@ fn solid_through(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous
     let last = sections.len().saturating_sub(1);
     let loose = [(0, start_off), (last, end_off)].into_iter().filter_map(|(k, off)| Some((k, off?))).collect();
     if meet(&caps)? {
-        return Err(KernelError::Invalid(format!(
-            "the loft's two ends, over sections 1 and {}, meet or pass through each other: move the sections apart",
-            sections.len()
-        )));
+        return Err(ends_meet(sections.len()));
     }
     kept_apart(&walls, &caps)?;
     let solid = sewn(walls, caps)?;

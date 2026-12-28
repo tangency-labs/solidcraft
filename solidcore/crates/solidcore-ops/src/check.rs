@@ -258,8 +258,38 @@ impl Body {
     /// # Errors
     /// Those of the session's call on the body.
     pub fn first_crossing(&self, order: &Order) -> Result<Option<Crossing>> {
+        self.crossing_by(
+            order,
+            solidcore::topology::brep::validation::crossing::first_crossing,
+        )
+    }
+
+    /// [`Body::first_crossing`] of every face, a sheet's too
+    /// ([`solidcore::topology::brep::validation::crossing::first_crossing_of_any_face`]): of a sheet
+    /// body, whose faces bound no solid, [`Body::first_crossing`] tells nothing.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body.
+    pub fn first_sheet_crossing(&self, order: &Order) -> Result<Option<Crossing>> {
+        self.crossing_by(
+            order,
+            solidcore::topology::brep::validation::crossing::first_crossing_of_any_face,
+        )
+    }
+
+    /// The crossing `find` finds first, in the indices of the record `order` is of.
+    fn crossing_by(
+        &self,
+        order: &Order,
+        find: fn(
+            &solidcore::Kernel,
+            &Brep,
+        ) -> solidcore::Result<
+            Option<solidcore::topology::brep::validation::crossing::Crossing>,
+        >,
+    ) -> Result<Option<Crossing>> {
         read_body("crossing faces", self, |k, b| {
-            let found = solidcore::topology::brep::validation::crossing::first_crossing(k, b)?;
+            let found = find(k, b)?;
             Ok(found.map(|c| Crossing {
                 edge: order.edges.iter().position(|e| *e == c.edge),
                 face: order.faces.iter().position(|f| *f == c.face),

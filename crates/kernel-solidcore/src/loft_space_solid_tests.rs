@@ -166,11 +166,33 @@ fn a_loft_that_would_pass_through_itself_is_refused() {
     let refusal = |sections: &[SpaceLoftSection]| loft(sections).map(|(b, _)| measure(&b).unwrap().volume).unwrap_err();
     let near = refusal(&[quad(10.0, 0.0, 2.0, 0, false), quad(10.0, 1.0, -2.0, 0, false)]);
     assert!(matches!(&near, KernelError::Invalid(m) if m.contains("sections 1 and 2, meet or pass through each other")), "{near:?}");
+    // The walls alone say it too, and with a section between the two that cross.
+    let walls = |sections: &[SpaceLoftSection]| crate::loft_sheet_space_with_rails(sections, &[], crate::RailFit::Scale).map(|_| ()).unwrap_err();
+    for (sections, which) in [
+        (vec![quad(10.0, 0.0, 2.0, 0, false), quad(10.0, 1.0, -2.0, 0, false)], "sections 1 and 2, meet"),
+        (vec![quad(10.0, 1.0, -2.0, 0, false), quad(10.0, 0.0, 2.0, 0, false)], "sections 1 and 2, meet"),
+        (vec![quad(10.0, 0.0, 2.0, 0, false), square(10.0, 40.0), quad(10.0, 1.0, -2.0, 0, false)], "sections 1 and 3, meet"),
+    ] {
+        for said in [walls(&sections), refusal(&sections)] {
+            assert!(matches!(&said, KernelError::Invalid(m) if m.contains(which)), "{which}: {said:?}");
+        }
+    }
     let back = refusal(&[quad(10.0, 0.0, 2.0, 0, false), square(10.0, 30.0), square(14.0, 10.0)]);
     assert!(matches!(&back, KernelError::Failed(m) if m.contains("would pass through itself")), "{back:?}");
     let open = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 30.0), Vec3::new(9.0, 0.0, 31.0)])] });
     let open = refusal(&[quad(10.0, 0.0, 2.0, 0, false), open]);
     assert!(matches!(&open, KernelError::Invalid(m) if m.contains("section 2 is not closed")), "{open:?}");
+}
+
+/// Ends that come near each other but do not cross are made: bent alike 1 apart, and bent by 2 one way
+/// and the other 4.1 apart, 0.1 at two corners. 20 × 20 seen from above, so 400 times the distance.
+#[test]
+fn ends_that_pass_near_each_other_without_crossing_are_lofted() {
+    for (z, a) in [(1.0, 2.0), (4.1, -2.0)] {
+        let (b, _) = loft(&[quad(10.0, 0.0, 2.0, 0, false), quad(10.0, z, a, 0, false)]).unwrap_or_else(|e| panic!("{z}: {e}"));
+        let v = solid(&b, 6, 12, "near ends");
+        assert!(close(v, 400.0 * z, 1e-6), "{z}: {v}");
+    }
 }
 
 /// An end that passes through the walls outside the sections' planes: from a 40 × 40 square of
@@ -219,12 +241,23 @@ fn a_stopped_look_for_a_crossing_is_a_stop() {
     }
 }
 
+/// Bent loops about one mean plane bound a ring and no volume: a solid loft refuses them, where
+/// a surface loft makes the band between them (#33031).
+#[test]
+fn a_solid_loft_between_bent_loops_about_one_plane_is_refused() {
+    let sections = [quad(10.0, 0.0, 2.0, 0, false), quad(20.0, 0.0, 2.0, 0, false)];
+    let e = loft(&sections).unwrap_err();
+    assert!(matches!(&e, KernelError::Invalid(why) if why.contains("no volume between them")), "{e:?}");
+    let band = crate::loft_sheet_space_with_rails(&sections, &[], crate::RailFit::Scale).unwrap();
+    assert_eq!((band.is_surface(), band.face_count()), (true, 4));
+}
+
 /// A loft stopped while its walls are made, or at any later step, says it was stopped, not that it
 /// can't be made: the walls alone too, which Surface Loft makes the same way.
 #[test]
 fn a_loft_stopped_at_any_step_is_a_stop() {
     let sections = [quad(10.0, 0.0, 2.0, 0, false), quad(10.0, 30.0, 2.0, 0, false)];
-    let walls = || crate::surfaces::lofted_sheet_space(&sections, None, &[], crate::RailFit::Scale, true, false, false).map(|_| ());
+    let walls = || crate::surfaces::lofted_sheet_space(&sections, None, &[], crate::RailFit::Scale, true, false, false, false).map(|_| ());
     let (answer, spent) = solidcraft_smlib::stop::within_polls(1, walls);
     assert!(spent && matches!(answer, Err(KernelError::Stopped(_))), "the walls: {answer:?}");
     let mut stops = 0;

@@ -188,6 +188,7 @@ const ANSWERING: &[&str] = &[
     "write",
     "try_clone",
     "transformed",
+    "turned_ball",
     "volume",
     "counts",
     "boolean",
@@ -261,7 +262,9 @@ const ANSWERING: &[&str] = &[
     "trim_by_dropped_curves",
     "trim_faces_by_curves",
     "stitch",
+    "stitch_sheets",
     "stitch_at_requested_tolerance",
+    "stitch_sheets_at_requested_tolerance",
     "stitch_uncovered",
     "stitch_imported",
     "sheet_from_net",
@@ -388,6 +391,9 @@ fn every_entry_point_answers() {
     says("read", Brep::read(&path, false));
     says("try_clone", a.try_clone());
     says("transformed", a.transformed(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
+    says("turned_ball", a.turned_ball(solidcore_ops::session::BallTurn::First));
+    let ball = says("make_sphere", Brep::make_sphere([0.0; 3], 5.0));
+    assert!(ball.and_then(|ball| says("turned_ball", ball.turned_ball(solidcore_ops::session::BallTurn::Second))).flatten().is_some());
     says("volume", a.volume(1e-6));
     says("counts", a.counts());
     says("boolean", a.boolean(&t, BooleanOp::Union));
@@ -485,7 +491,9 @@ fn every_entry_point_answers() {
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_sheets", sheet.stitch_sheets(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
+    says("stitch_sheets_at_requested_tolerance", sheet.stitch_sheets_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("stitch_imported", sheet.stitch_imported(0.1));
     says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
