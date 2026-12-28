@@ -182,6 +182,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "model.faces",
     "model.select",
     "plugin.inspect",
+    // Reads and parses a DXF or SolidCraft file from disk, which can be large.
+    "frame.profile_file.inspect",
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
     "inspect.measure",

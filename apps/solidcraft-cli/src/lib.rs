@@ -2235,6 +2235,9 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
     let mut text = solidcraft_exchange::to_json(&snapshot).map_err(|e| e.to_string())?;
     text.push('\n');
     solidcraft_engine::io::write_atomic(std::path::Path::new(out), text.as_bytes(), false).map_err(|e| format!("{out}: {e}"))?;
+    for warning in &snapshot.warnings {
+        solidcraft_engine::note!("{path}: warning: {warning}");
+    }
     let faces: usize = snapshot.bodies.iter().map(|b| b.faces.len()).sum();
     let triangles: usize = snapshot.bodies.iter().flat_map(|b| &b.faces).map(|f| f.triangles.len()).sum();
     solidcraft_engine::note!("{out}: {} bodies, {faces} faces, {triangles} triangles", snapshot.bodies.len());
