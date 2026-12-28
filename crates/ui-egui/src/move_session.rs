@@ -304,7 +304,7 @@ fn submit(app: &mut SolveApp, source: Source, candidate: Candidate, done: bool) 
     };
     let mut t = app.move_session.active.take().ok_or("missing Move capture")?;
     let mut dialog = app.dialog.take();
-    let (basis, initial) = (t.basis, t.initial);
+    let (basis, initial) = (t.basis, t.initial.clone());
     let result = t.edit.with_draft(&mut dialog, |edit| {
         let outcome = edit.handle(HostInstance::default(), intent, |draft, writes| {
             let d = draft.as_mut().ok_or("missing Move draft")?;

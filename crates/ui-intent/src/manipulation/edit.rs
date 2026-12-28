@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Millimetres and radians, with accumulated turns left unwrapped.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Candidate {
     Surface(super::surface::Location),
@@ -255,6 +255,22 @@ impl<D: Clone> EditSession<D> {
         intent: Intent,
         reduce: impl FnOnce(&mut D, &[(NodeId, ValueData)]) -> Result<(), String>,
     ) -> Result<Outcome, Rejection> {
+        self.handle_with_surface(host, intent, |draft, writes, location| {
+            if location.is_some_and(|location| location.attachment.is_some()) {
+                return Err("surface attachment requires owner validation".into());
+            }
+            reduce(draft, writes)
+        })
+    }
+
+    /// Surface owners validate the complete location on the isolated draft
+    /// before applying any field writes.
+    pub fn handle_with_surface(
+        &mut self,
+        host: HostInstance,
+        intent: Intent,
+        reduce: impl FnOnce(&mut D, &[(NodeId, ValueData)], Option<&super::surface::Location>) -> Result<(), String>,
+    ) -> Result<Outcome, Rejection> {
         let stale = || Rejection::Stale(Box::new(intent.clone()));
         if intent.instance != self.instance || self.active.as_ref().is_some_and(|active| active.host != host) {
             return Err(stale());
@@ -298,8 +314,10 @@ impl<D: Clone> EditSession<D> {
                             (Motion::Translate { offsets: [a, b], .. }, Candidate::Translate([u, v])) => {
                                 vec![(a.clone(), ValueData::Length(u)), (b.clone(), ValueData::Length(v))]
                             }
-                            (Motion::Surface(surface), Candidate::Surface(location)) if surface.accepts(location) => {
-                                surface_writes(surface, location)
+                            (Motion::Surface(surface), Candidate::Surface(location)) if surface.accepts(&location) => {
+                                let writes = surface_writes(surface, &location);
+                                return self
+                                    .submit(host, Some(capture), intent.phase, &writes, |draft, writes| reduce(draft, writes, Some(&location)));
                             }
                             _ => return self.reject_candidate(host, intent.phase, "wrong candidate type for operation".into()),
                         };
@@ -334,7 +352,7 @@ impl<D: Clone> EditSession<D> {
             _ => return Err(Rejection::Invalid),
         };
 
-        self.submit(host, capture, intent.phase, &writes, reduce)
+        self.submit(host, capture, intent.phase, &writes, |draft, writes| reduce(draft, writes, None))
     }
 
     /// Stage exact Surface fields together. The owner supplies the latest
@@ -345,7 +363,7 @@ impl<D: Clone> EditSession<D> {
         intent: Intent,
         operation: &NodeId,
         current: super::surface::Location,
-        reduce: impl FnOnce(&mut D, &[(NodeId, ValueData)]) -> Result<(), String>,
+        reduce: impl FnOnce(&mut D, &[(NodeId, ValueData)], &super::surface::Location) -> Result<(), String>,
     ) -> Result<Outcome, Rejection> {
         let stale = || Rejection::Stale(Box::new(intent.clone()));
         if intent.instance != self.instance
@@ -363,8 +381,9 @@ impl<D: Clone> EditSession<D> {
             (Act::Activate, Phase::Commit) if intent.node == cancel => self.disconnect(host).then(wake).ok_or_else(stale),
             (Act::Activate, Phase::Commit) if intent.node == accept => {
                 let Some(Active { source: Source::Surface { location, .. }, .. }) = &self.active else { return Err(stale()) };
-                let writes = surface_writes(surface, *location);
-                self.submit(host, None, Phase::Commit, &writes, reduce)
+                let location = location.clone();
+                let writes = surface_writes(surface, &location);
+                self.submit(host, None, Phase::Commit, &writes, |draft, writes| reduce(draft, writes, &location))
             }
             (Act::Activate, Phase::Commit) => Err(stale()),
             (Act::SetAt { revision, value }, phase) if *revision == self.attempt_revision() => {
@@ -381,7 +400,7 @@ impl<D: Clone> EditSession<D> {
                     return self.disconnect(host).then(wake).ok_or_else(stale);
                 }
                 let mut next = match &self.active {
-                    Some(Active { source: Source::Surface { location, .. }, .. }) => *location,
+                    Some(Active { source: Source::Surface { location, .. }, .. }) => location.clone(),
                     _ if self.revision < u64::MAX => current,
                     _ => return Err(stale()),
                 };
@@ -398,7 +417,7 @@ impl<D: Clone> EditSession<D> {
                     }
                     _ => return Err(Rejection::Invalid),
                 }
-                if !surface.accepts(next) {
+                if !surface.accepts(&next) {
                     return Err(Rejection::Invalid);
                 }
                 if let Some(Active { source: Source::Surface { location, edited, .. }, .. }) = &mut self.active {
@@ -418,7 +437,7 @@ impl<D: Clone> EditSession<D> {
 
     pub fn staged_surface(&self) -> Option<(&NodeId, super::surface::Location)> {
         let Source::Surface { operation, location, .. } = &self.active.as_ref()?.source else { return None };
-        Some((operation, *location))
+        Some((operation, location.clone()))
     }
 
     /// Route the two fallback fields and their accept/cancel actions here.
@@ -602,7 +621,7 @@ impl<D: Clone> EditSession<D> {
     }
 }
 
-fn surface_writes(surface: &super::surface::Motion, location: super::surface::Location) -> Vec<(NodeId, ValueData)> {
+fn surface_writes(surface: &super::surface::Motion, location: &super::surface::Location) -> Vec<(NodeId, ValueData)> {
     let mut writes = vec![(surface.binding.support.clone(), ValueData::Choice(vec![location.support.to_string()]))];
     writes.extend(surface.binding.coordinates.iter().cloned().zip(location.point_mm.map(ValueData::Length)));
     writes

@@ -1392,7 +1392,7 @@ fn surface_canvas_negotiates_and_edits_one_support_and_point() {
     let revision = picker.revision;
     assert_eq!(revision, 3);
 
-    let initial = surface::Location { support: 0, point_mm: [0.; 3] };
+    let initial = surface::Location { support: 0, point_mm: [0.; 3], attachment: None };
     let expected = vec![
         (binding.support.clone(), ValueData::Choice(vec!["1".into()])),
         (binding.coordinates[0].clone(), ValueData::Length(5.)),
@@ -1410,9 +1410,17 @@ fn surface_canvas_negotiates_and_edits_one_support_and_point() {
     let send = |edit: Edit| edit.intent(epoch.clone(), canvas.id.clone()).unwrap();
     let begin = send(Edit::Begin { operation: op_id.clone(), capture });
     spatial.handle(host, begin.clone(), reduce).unwrap();
-    let location = surface::Location { support: 1, point_mm: [5., 0., 0.] };
-    let update = send(Edit::Update { capture, sequence: 1, value: Candidate::Surface(location) });
-    spatial.handle(host, update.clone(), reduce).unwrap();
+    let location = surface::Location { support: 1, point_mm: [5., 0., 0.], attachment: None };
+    let attachment = surface::sketch_point_attachment(42, "corner").unwrap();
+    assert_eq!(surface::sketch_point_reference(&attachment), Some((42, "corner")));
+    let snapped = surface::Location { attachment: Some(attachment.clone()), ..location.clone() };
+    let update = send(Edit::Update { capture, sequence: 1, value: Candidate::Surface(snapped) });
+    spatial
+        .handle_with_surface(host, update.clone(), |draft, writes, location| {
+            assert_eq!(location.and_then(|value| value.attachment.as_ref()), Some(&attachment));
+            reduce(draft, writes)
+        })
+        .unwrap();
     assert_eq!(spatial.draft(), &expected);
     spatial.handle(host, send(Edit::Cancel { capture }), reduce).unwrap();
     assert!(spatial.draft().is_empty());
@@ -1428,28 +1436,29 @@ fn surface_canvas_negotiates_and_edits_one_support_and_point() {
     let pick = set(expected[0].clone(), Phase::Commit, revision);
     let sibling_cancel = set(expected[1].clone(), Phase::Cancel, revision);
     let picker_cancel = set(expected[0].clone(), Phase::Cancel, revision);
-    exact.handle_surface(host, pick.clone(), &op_id, initial, reduce).unwrap();
-    stale(exact.handle_surface(host, sibling_cancel, &op_id, initial, reduce));
-    assert_eq!(exact.staged_surface(), Some((&op_id, surface::Location { support: 1, ..initial })));
-    exact.handle_surface(host, picker_cancel.clone(), &op_id, initial, reduce).unwrap();
+    let reduce_exact = |draft: &mut Vec<_>, writes: &[_], _: &surface::Location| reduce(draft, writes);
+    exact.handle_surface(host, pick.clone(), &op_id, initial.clone(), reduce_exact).unwrap();
+    stale(exact.handle_surface(host, sibling_cancel, &op_id, initial.clone(), reduce_exact));
+    assert_eq!(exact.staged_surface(), Some((&op_id, surface::Location { support: 1, ..initial.clone() })));
+    exact.handle_surface(host, picker_cancel.clone(), &op_id, initial.clone(), reduce_exact).unwrap();
     assert!(exact.staged_surface().is_none());
-    stale(exact.handle_surface(host, pick, &op_id, initial, reduce));
+    stale(exact.handle_surface(host, pick, &op_id, initial.clone(), reduce_exact));
 
     let retry = exact.attempt_revision();
-    exact.handle_surface(host, set(expected[1].clone(), Phase::Commit, retry), &op_id, initial, reduce).unwrap();
-    stale(exact.handle_surface(host, picker_cancel, &op_id, initial, reduce));
+    exact.handle_surface(host, set(expected[1].clone(), Phase::Commit, retry), &op_id, initial.clone(), reduce_exact).unwrap();
+    stale(exact.handle_surface(host, picker_cancel, &op_id, initial.clone(), reduce_exact));
     let [_, cancel] = binding.actions(retry).unwrap();
-    exact.handle_surface(host, accept(cancel.clone()), &op_id, initial, reduce).unwrap();
+    exact.handle_surface(host, accept(cancel.clone()), &op_id, initial.clone(), reduce_exact).unwrap();
     assert!(exact.staged_surface().is_none());
 
     let retry = exact.attempt_revision();
     for field in expected.iter().take(2).cloned() {
-        exact.handle_surface(host, set(field, Phase::Commit, retry), &op_id, initial, reduce).unwrap();
+        exact.handle_surface(host, set(field, Phase::Commit, retry), &op_id, initial.clone(), reduce_exact).unwrap();
         assert!(exact.draft().is_empty());
     }
-    stale(exact.handle_surface(host, accept(cancel), &op_id, initial, reduce));
+    stale(exact.handle_surface(host, accept(cancel), &op_id, initial.clone(), reduce_exact));
     let [submit, _] = binding.actions(retry).unwrap();
-    exact.handle_surface(host, accept(submit), &op_id, initial, reduce).unwrap();
+    exact.handle_surface(host, accept(submit), &op_id, initial, reduce_exact).unwrap();
     assert_eq!(exact.draft(), spatial.draft());
     assert_eq!(exact.draft(), &expected);
 }

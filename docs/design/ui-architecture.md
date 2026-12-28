@@ -178,11 +178,16 @@ Modes without heading or editable span omit those values.
 
 Manipulation canvas version 2 adds the closed Surface motion. Its binding
 names the accessible support choice and three length fields. One candidate
-names a capture-relative support and absolute point. Zero selects the
+names a capture-relative support, absolute point and optional attachment ID. Zero selects the
 starting support. The following entries index the declared transition list.
 The owner rechecks model revision and exact geometry before applying the
-coupled write. A ray first selects a declared face, then applies the named
-attachment and tests the destination trim. Carry an existing tangent with
+coupled write. A ray first selects a declared face. Each sample can take the
+current sketch-point snap and must test it against that face's trim. A
+snap on a shared edge can carry its identity across the crossing. An invalid
+snap cannot become a free placement. Moving off the snap or using free input
+produces an unattached sample. The owner resolves the candidate's attachment
+ID in the current model before accepting it. Cancel restores the captured
+draft and attachment. Carry an existing tangent with
 the shared shortest-rotation transport across support normals. An ambiguous
 half-turn requires an explicit new heading. Turn and Span use their own
 bindings where the tool exposes those operations.

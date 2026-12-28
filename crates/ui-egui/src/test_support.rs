@@ -398,7 +398,7 @@ pub(crate) mod replay {
                     let events = vec![
                         post(Edit::Begin { operation: operation.clone(), capture }),
                         post(Edit::Update { capture, sequence: 1, value: middle }),
-                        post(Edit::Update { capture, sequence: 2, value }),
+                        post(Edit::Update { capture, sequence: 2, value: value.clone() }),
                     ];
                     (events, post(if cancel { Edit::Cancel { capture } } else { Edit::Commit { capture, sequence: 3, value } }))
                 }
@@ -433,7 +433,7 @@ pub(crate) mod replay {
                 for cancel in [true, false] {
                     app.dialog.clone_from(&original);
                     let session = open(app);
-                    let (events, finish) = session.script(source, version, &operation, end, cancel);
+                    let (events, finish) = session.script(source, version, &operation, end.clone(), cancel);
                     for event in events {
                         session.sink.post(event).unwrap();
                         if !batched {

@@ -3,7 +3,7 @@
 use solidcraft_kernel::Body;
 use solidcraft_kernel::query::Query;
 use solidcraft_ui_intent::NodeId;
-use solidcraft_ui_intent::manipulation::surface::{Heading, Placement, Recipe, Revision, Support};
+use solidcraft_ui_intent::manipulation::surface::{Heading, Location, Motion, Placement, Recipe, Revision, Support};
 
 use crate::{ResolveError, Sample, Triple};
 
@@ -109,15 +109,28 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// A ray identifies the nearest declared support before applying the
-    /// persistent attachment. A point entry explicitly names its support.
-    pub fn location(
+    /// Resolve the starting location or exact entry with the declared attachment.
+    pub fn location(&self, motion: &Motion, sample: Sample, selected: Option<u16>) -> Result<Location, ResolveError> {
+        let attachment = self.attachment.as_ref().map(|(id, point)| (id, *point));
+        if attachment.map(|(id, _)| id) != motion.recipe.attachment.as_ref() {
+            return Err(ResolveError::InvalidOperation);
+        }
+        self.sample_location(motion, sample, selected, attachment)
+    }
+
+    /// Resolve the ray against the declared supports before applying this
+    /// sample's snap. An absent snap represents ordinary free placement.
+    pub fn drag_location(&self, motion: &Motion, ray: Sample, snap: Option<(&NodeId, Triple)>) -> Result<Location, ResolveError> {
+        self.sample_location(motion, ray, None, snap)
+    }
+
+    fn sample_location(
         &self,
-        motion: &solidcraft_ui_intent::manipulation::surface::Motion,
+        motion: &Motion,
         sample: Sample,
         selected: Option<u16>,
-    ) -> Result<solidcraft_ui_intent::manipulation::surface::Location, ResolveError> {
-        use solidcraft_ui_intent::manipulation::surface::Location;
+        attachment: Option<(&NodeId, Triple)>,
+    ) -> Result<Location, ResolveError> {
         if !motion.is_valid() || self.revision != motion.recipe.revision || !sample.is_finite() {
             return Err(ResolveError::InvalidOperation);
         }
@@ -127,7 +140,7 @@ impl Scene {
                 let direction = cad_geom::affine::directed_unit(direction).ok_or(ResolveError::Unavailable)?;
                 (0..=motion.transitions.len() as u16)
                     .filter_map(|index| {
-                        let hit = self.evaluate(motion, index, sample, false).ok()?;
+                        let hit = self.evaluate(motion, index, sample, None).ok()?;
                         let distance = cad_geom::affine::distance_along(origin, direction, hit.point_mm);
                         distance.is_finite().then_some((index, distance))
                     })
@@ -137,52 +150,53 @@ impl Scene {
             }
             _ => return Err(ResolveError::InvalidOperation),
         };
-        let point_mm = self.evaluate(motion, index, sample, true)?.point_mm;
-        Ok(Location { support: index, point_mm })
+        let placement = self.evaluate(motion, index, sample, attachment)?;
+        Ok(Location { support: index, point_mm: placement.point_mm, attachment: placement.attachment })
     }
     /// Re-evaluate the exact sample at the owner boundary. When a tangent is
     /// supplied, carry it from the capture's starting point and normal.
+    /// Resolve the candidate's attachment from the current model in the
+    /// scene's coordinate system.
     pub fn placement(
         &self,
-        motion: &solidcraft_ui_intent::manipulation::surface::Motion,
-        candidate: solidcraft_ui_intent::manipulation::surface::Location,
+        motion: &Motion,
+        candidate: &Location,
         tangent: Option<(Triple, Triple)>,
+        attachment_point: impl FnOnce(&NodeId) -> Option<Triple>,
     ) -> Result<(Placement, Option<Triple>), ResolveError> {
-        if !motion.is_valid() || !motion.accepts(candidate) {
+        if !motion.is_valid() || !motion.accepts(candidate) || self.revision != motion.recipe.revision {
             return Err(ResolveError::InvalidOperation);
         }
-        let placement = self.evaluate(motion, candidate.support, Sample::Point(candidate.point_mm), true)?;
+        let attachment =
+            candidate.attachment.as_ref().map(|id| attachment_point(id).map(|point| (id, point)).ok_or(ResolveError::InvalidSnap)).transpose()?;
+        let placement = self.evaluate(motion, candidate.support, Sample::Point(candidate.point_mm), attachment)?;
+        if attachment.is_some() {
+            let face = self.face(candidate.support)?;
+            let distance = cad_geom::vector::box_far_distance(placement.point_mm, placement.point_mm, candidate.point_mm);
+            if !distance.is_finite() || distance > Query::of(&face.body).tolerance() {
+                return Err(ResolveError::InvalidSnap);
+            }
+        }
         let along = tangent
             .map(|(point, along)| {
-                let from = self.evaluate(motion, 0, Sample::Point(point), true)?;
+                let from = self.evaluate(motion, 0, Sample::Point(point), None)?;
                 transport(along, from.normal, placement.normal)
             })
             .transpose()?;
         Ok((placement, along))
     }
 
-    fn evaluate(
-        &self,
-        motion: &solidcraft_ui_intent::manipulation::surface::Motion,
-        index: u16,
-        sample: Sample,
-        attach: bool,
-    ) -> Result<Placement, ResolveError> {
+    fn evaluate(&self, motion: &Motion, index: u16, sample: Sample, attachment: Option<(&NodeId, Triple)>) -> Result<Placement, ResolveError> {
         let support = motion.support(index).ok_or(ResolveError::InvalidOperation)?;
-        let face = self.faces.get(usize::from(index)).and_then(Option::as_ref).ok_or(ResolveError::Unavailable)?;
-        let attachment = self.attachment.as_ref().map(|(id, point)| (id, *point));
-        let evaluated = EvaluatedFace {
-            revision: &self.revision,
-            support: &face.support,
-            body: &face.body,
-            face: face.index,
-            attachment: if attach { attachment } else { None },
-        };
+        let face = self.face(index)?;
+        let evaluated = EvaluatedFace { revision: &self.revision, support: &face.support, body: &face.body, face: face.index, attachment };
         let mut recipe = motion.recipe.clone();
         recipe.support = support.clone();
-        if !attach {
-            recipe.attachment = None;
-        }
+        recipe.attachment = attachment.map(|(id, _)| id.clone());
         resolve(&recipe, &evaluated, sample, self.heading, self.span_mm)
+    }
+
+    fn face(&self, index: u16) -> Result<&Face, ResolveError> {
+        self.faces.get(usize::from(index)).and_then(Option::as_ref).ok_or(ResolveError::Unavailable)
     }
 }

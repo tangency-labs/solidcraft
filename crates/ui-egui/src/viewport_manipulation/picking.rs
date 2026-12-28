@@ -46,6 +46,32 @@ impl Index {
 }
 
 impl Drag {
+    /// Use the common sketch-point picker, retaining the exact model reference.
+    pub(super) fn surface_snap(
+        &self,
+        index: &Index,
+        app: &SolveApp,
+        point: Pos2,
+    ) -> Result<Option<(solidcraft_ui_intent::NodeId, [f64; 3])>, String> {
+        if !app.preferences.snap_points || !self.proj.rect.contains(point) {
+            return Ok(None);
+        }
+        if index.proj.rect != self.proj.rect || index.proj.vp != self.proj.vp || index.proj.cam != self.proj.cam {
+            return Err("surface snap view changed".into());
+        }
+        for hit in viewport::pick_3d(app, &self.proj, point) {
+            let (sketch, id) = match hit {
+                viewport::Hit::SketchPoint { sketch, id, .. } | viewport::Hit::SketchPoint3d { sketch, id, .. } => (sketch, id),
+                _ => continue,
+            };
+            let attachment = solidcraft_ui_intent::manipulation::surface::sketch_point_attachment(sketch, &id).map_err(|e| e.to_string())?;
+            let state = crate::open_meshing::session_world(&app.session);
+            let at = solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, &id).ok_or("surface snap point is stale")?;
+            return Ok(Some((attachment, at.into())));
+        }
+        Ok(None)
+    }
+
     /// Consume the current hover pass. Never keep a snap across samples.
     /// The resolver projects the actual 3D point in the captured operation's
     /// frame, preserving grab offset. A screen ray through it would lose depth.

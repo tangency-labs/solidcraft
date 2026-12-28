@@ -167,7 +167,7 @@ impl Index {
                     }
                     let [a, b, c] = &surface.binding.coordinates;
                     let (x, revision) = field(a)?;
-                    (Candidate::Surface(Location { support: 0, point_mm: [x, field(b)?.0, field(c)?.0] }), revision)
+                    (Candidate::Surface(Location { support: 0, point_mm: [x, field(b)?.0, field(c)?.0], attachment: None }), revision)
                 }
                 Motion::Span { length, .. } => {
                     let (n, r) = field(length)?;
@@ -184,7 +184,7 @@ impl Index {
             };
             // The authored endpoint can be behind the eye while the
             // displayed endpoint (e.g. half of a total span) is visible.
-            let mark = if matches!(op.motion, Motion::Surface(_)) { None } else { project(&self.proj, op, initial, None) };
+            let mark = if matches!(op.motion, Motion::Surface(_)) { None } else { project(&self.proj, op, initial.clone(), None) };
             let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
             self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, surface: None, span: None, turn: None, mark });
         }
@@ -197,12 +197,12 @@ impl Index {
         let target = self.targets.iter_mut().find(|t| t.key == *key).ok_or("missing target")?;
         let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
         let Motion::Surface(surface) = &op.motion else { return Err("expected surface") };
-        let Candidate::Surface(initial) = target.initial else { return Err("missing location") };
+        let Candidate::Surface(initial) = &target.initial else { return Err("missing location") };
         let current = scene.location(surface, Sample::Point(initial.point_mm), Some(initial.support)).map_err(|e| e.to_string())?;
-        if current.support != initial.support || !surface.accepts(current) {
+        if current.support != initial.support || !surface.accepts(&current) {
             return Err("invalid current support".into());
         }
-        target.initial = Candidate::Surface(current);
+        target.initial = Candidate::Surface(current.clone());
         target.surface = Some(scene);
         target.mark = project(&self.proj, op, Candidate::Surface(current), None);
         Ok(())
@@ -242,7 +242,7 @@ impl Index {
         if !matches!(op.motion, Motion::Turn { .. }) {
             return Err("expected turn".into());
         }
-        target.mark = project(&self.proj, op, target.initial, Some(zero));
+        target.mark = project(&self.proj, op, target.initial.clone(), Some(zero));
         target.mark.as_ref().ok_or("projection unavailable")?;
         target.turn = Some(zero);
         Ok(())
@@ -322,7 +322,7 @@ impl Index {
         let start = mark.grip().ok_or("grip unavailable")?;
         // An extended short arrow snaps its tip to the pointer as soon as
         // the drag begins. A stem press preserves its distance to the tip.
-        let grab = match (&target.span, &operation.motion, target.initial) {
+        let grab = match (&target.span, &operation.motion, target.initial.clone()) {
             (Some(span), Motion::Span { direction, .. }, Candidate::Span(n)) if mark.hit(press.point, press.precision) => {
                 let axis = affine::directed_unit(*direction).ok_or("invalid span direction")?;
                 Sample::Point(affine::translated_point(operation.datum.origin_mm, vector::scaled(axis, span.map.display(n).ok_or("invalid span")?)))
@@ -331,7 +331,7 @@ impl Index {
         };
         let resolver = match &target.surface {
             Some(scene) => DragResolver::Surface { scene: Arc::clone(scene), offset: start - press.point },
-            None => DragResolver::Linear(Resolver::begin(&target.set, &key.operation, target.initial, grab).map_err(|e| e.to_string())?),
+            None => DragResolver::Linear(Resolver::begin(&target.set, &key.operation, target.initial.clone(), grab).map_err(|e| e.to_string())?),
         };
         let capture = Capture { id: serial, revision: target.revision };
         key.send(sink, Edit::Begin { operation: key.operation.clone(), capture })?;
@@ -346,7 +346,7 @@ impl Index {
             zero: target.turn,
             sequence: 0,
             mark: mark.clone(),
-            last: target.initial,
+            last: target.initial.clone(),
             operation,
             start,
             active: true,
@@ -440,12 +440,14 @@ impl Drag {
             if commit {
                 return Err(solidcraft_manipulation::ResolveError::Unavailable.to_string());
             }
-            return Ok(self.last);
+            return Ok(self.last.clone());
         }
         let value = if let (DragResolver::Surface { scene, offset }, Motion::Surface(surface)) = (&self.resolver, &self.operation.motion) {
-            match scene.location(surface, sample(&self.proj, point + *offset), None) {
-                Ok(location) if surface.accepts(location) => Candidate::Surface(location),
-                Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit => return Ok(self.last),
+            let at = point + *offset;
+            let snap = hover.map(|app| self.surface_snap(index, app, at)).transpose()?.flatten();
+            match scene.drag_location(surface, sample(&self.proj, at), snap.as_ref().map(|(id, point)| (id, *point))) {
+                Ok(location) if surface.accepts(&location) => Candidate::Surface(location),
+                Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit => return Ok(self.last.clone()),
                 Err(error) => return Err(error.to_string()),
                 Ok(_) => return Err("invalid surface candidate".into()),
             }
@@ -457,15 +459,15 @@ impl Drag {
                     // On the axis there is no angle. Keep the last published
                     // value and capture, without creating an edit or sequence.
                     Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit && matches!(self.operation.motion, Motion::Turn { .. }) => {
-                        return Ok(self.last);
+                        return Ok(self.last.clone());
                     }
                     Err(error) => return Err(error.to_string()),
                 },
             }
         };
-        let display = match (&self.span, value) {
-            (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(n).ok_or("invalid span")?),
-            _ => value,
+        let display = match (&self.span, &value) {
+            (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(*n).ok_or("invalid span")?),
+            _ => value.clone(),
         };
         let Some(mark) = project(&self.proj, &self.operation, display, self.zero).filter(|m| m.grip().is_some()) else {
             self.stop()?;
@@ -473,9 +475,12 @@ impl Drag {
         };
         let sequence = self.sequence.checked_add(1).ok_or("sequence overflow")?;
         let capture = self.capture;
-        self.key.send(&self.sink, if commit { Edit::Commit { capture, sequence, value } } else { Edit::Update { capture, sequence, value } })?;
+        self.key.send(
+            &self.sink,
+            if commit { Edit::Commit { capture, sequence, value: value.clone() } } else { Edit::Update { capture, sequence, value: value.clone() } },
+        )?;
         self.active = !commit;
-        self.last = value;
+        self.last = value.clone();
         self.mark = mark;
         self.sequence = sequence;
         Ok(value)
