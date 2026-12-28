@@ -17,7 +17,11 @@ use super::*;
 use crate::params::name_or_id_values;
 
 pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
-    rolled_back::on_whole_design(s, "component.move_features", |whole| move_in_whole_design(whole, p))
+    let shifted = |before: &Session, after: &Session| {
+        let errors = before.model.results.iter().map(|r| (r.id, r.error.is_some())).collect();
+        displaced_body(before, after, &errors).map(|name| format!("the body {name}"))
+    };
+    rolled_back::on_whole_design(s, "component.move_features", |whole| move_in_whole_design(whole, p), shifted)
 }
 
 fn move_in_whole_design(s: &mut Session, p: &Value) -> Result<Value> {

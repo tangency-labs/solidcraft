@@ -2452,3 +2452,84 @@ fn later_features_follow_a_body_moved_at_the_marker() {
         assert_eq!(component_of(&s, "Bar"), dest["component"].as_u64().unwrap(), "{what}");
     }
 }
+
+/// #40902: components a later Capture Position moves. Nothing may jump at the marker or in the
+/// finished design: such a move is refused, and one into a parent no step moves is made.
+#[test]
+fn a_move_at_the_marker_never_shifts_what_a_later_capture_position_moves() {
+    let frames = |s: &Session| {
+        let mut frames: Vec<(u64, [f64; 16])> = s
+            .doc
+            .placements_as_designed()
+            .into_iter()
+            .filter_map(|(_, path, frame)| {
+                let mut flat = [0.0; 16];
+                frame.iter().flatten().zip(&mut flat).for_each(|(v, at)| *at = (v * 1e6).round() / 1e6 + 0.0);
+                path.last().map(|id| (*id, flat))
+            })
+            .collect();
+        frames.sort_by_key(|(id, _)| *id);
+        frames
+    };
+    // Turned and Plain stand from the start, Turned at 90 degrees; a box in Part, one in the design;
+    // then one component is moved by a Capture Position.
+    let design = |later: &str| {
+        let mut s = Session::default();
+        let mut made = |name: &str| run(&mut s, "component.create", json!({"name": name, "activate": false}));
+        let (part, turned, plain) = (made("Part"), made("Turned"), made("Plain"));
+        let turn = json!({"occurrence": turned["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "solid.box", json!({"length": 4, "width": 3, "height": 2, "body_name": "Loose", "name": "LooseBox"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Held", "name": "HeldBox"}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["Held"], "component": part["component"]}));
+        let marker = s.doc.features.len();
+        let moved = match later {
+            "Part" => &part,
+            "Turned" => &turned,
+            _ => &plain,
+        };
+        run(&mut s, "occurrence.move", json!({"occurrence": moved["occurrence"], "translate": [10, 0, 0], "capture": false, "move_grounded": true}));
+        run(&mut s, "component.capture_position", json!({}));
+        assert!(matches!(s.doc.features.last().unwrap().kind, FeatureKind::CapturePosition { .. }));
+        let finished = frames(&s);
+        run(&mut s, "timeline.roll_to", json!({"position": marker}));
+        assert_ne!(frames(&s), finished, "{later} stands elsewhere at the marker");
+        (s, [part, turned, plain], finished)
+    };
+    // What a later step moves, the command, where to, and where it would shift (nowhere: it moves).
+    for (later, command, to, shifts) in [
+        ("Part", "occurrence.reparent", 1, Some("finished design")),
+        ("Part", "browser.reparent", 1, Some("finished design")),
+        ("Part", "occurrence.reparent", 2, None),
+        ("Turned", "occurrence.reparent", 1, Some("history marker")),
+        ("Turned", "occurrence.reparent", 2, None),
+        ("Turned", "component.move_features", 1, Some("history marker")),
+        ("Turned", "browser.reparent features", 1, Some("history marker")),
+        ("Turned", "component.move_features", 2, None),
+        ("Plain", "component.move_features", 1, None),
+    ] {
+        let (mut s, made, finished) = design(later);
+        let (dest, at_marker, before, steps) = (&made[to]["component"], frames(&s), s.doc.to_json(), s.undo.len());
+        let (id, params) = match command {
+            "occurrence.reparent" => (command, json!({"occurrence": made[0]["occurrence"], "parent": dest})),
+            "browser.reparent" => (command, json!({"occurrences": [made[0]["occurrence"]], "component": dest})),
+            "component.move_features" => (command, json!({"features": ["LooseBox"], "component": dest})),
+            _ => ("browser.reparent", json!({"features": ["LooseBox"], "component": dest})),
+        };
+        let what = format!("{later} moves later, {command} to {to}");
+        match (s.execute(id, &params), shifts) {
+            (Err(e), Some(place)) => {
+                let e = e.to_string();
+                assert!(e.contains("moving would shift") && e.contains(place), "{what}: {e}");
+                assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps), "{what}");
+            }
+            (Ok(_), None) => {
+                assert_eq!(frames(&s), at_marker, "{what}");
+                assert_eq!(s.undo.len(), steps + 1, "{what}");
+                run(&mut s, "timeline.roll_to_end", json!({}));
+                assert_eq!(frames(&s), finished, "{what}");
+            }
+            (got, _) => panic!("{what}: {got:?}"),
+        }
+    }
+}

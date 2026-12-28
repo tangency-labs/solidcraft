@@ -31,14 +31,33 @@ fn whole_design(s: &Session) -> Session {
 }
 
 /// `change` made on the whole design when the timeline is rolled back, with the marker put back
-/// after it. One undo step, and a refusal changes nothing.
-pub(super) fn on_whole_design(s: &mut Session, cmd: &str, change: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+/// after it. What it moves must stay where it is both at the marker and in the finished design,
+/// whose components may stand elsewhere (a later Capture Position moves them): `shifted` names what
+/// the second session shows elsewhere than the first. One undo step, and a refusal changes nothing.
+pub(super) fn on_whole_design(
+    s: &mut Session,
+    cmd: &str,
+    change: impl FnOnce(&mut Session) -> Result<Value>,
+    shifted: impl Fn(&Session, &Session) -> Option<String>,
+) -> Result<Value> {
     let Some(marker) = rolled_back(s) else { return change(s) };
     refuse_open_sketch(s, cmd)?;
+    let finished = whole_design(s);
     let mut whole = whole_design(s);
     let reply = change(&mut whole)?;
+    if let Some(name) = shifted(&finished, &whole) {
+        return Err(bad(cmd, format!("moving would shift {name} in the finished design: a later step moves its component or the one it goes into")));
+    }
     whole.doc_mut().marker = Some(marker);
     whole.refresh();
+    if let Some(name) = shifted(s, &whole) {
+        return Err(bad(
+            cmd,
+            format!(
+                "moving would shift {name} at the history marker: a later step moves its component or the one it goes into; roll the timeline to the end first"
+            ),
+        ));
+    }
     whole.undo.clear();
     s.accept_computed(whole)?;
     Ok(reply)
