@@ -207,6 +207,15 @@ def test_changes_reports_a_hole_moved_inside_a_body(d):
     assert "~ Plate" in d.changes() and "centre of mass" in d.changes(), d.changes()
 
 
+def test_changes_compares_centres_of_mass_before_rounding_them():
+    def body(x):
+        return {"P": {"volume": 1, "bbox": [[0, 0, 0], [1, 1, 1]], "faces": 7, "part": None, "com": [x, 0.0, 0.0]}}
+
+    # The same to four decimals, yet moved; and apart by no more than a rebuild's noise.
+    assert "centre of mass" in sc._session._summary(body(500.000384845), body(500.000376991))
+    assert sc._session._summary(body(500.0), body(500.0 + 1e-10)).startswith("no geometry changed")
+
+
 def test_find_lists_ids_with_their_parameters():
     found = sc.find("solid.box")
     assert found.splitlines()[0].startswith("solid.box (Box): length, width, height")
