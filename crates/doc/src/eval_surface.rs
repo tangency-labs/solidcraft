@@ -1753,7 +1753,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
             let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
             let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
-            let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
+            let (made, kept_apart, cross) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &faces)?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                 let picks = if *chain { smooth_chain(mb, &faces) } else { faces.clone() };
@@ -1766,11 +1766,28 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                 }
                 let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
-                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart))
+                // Joined, two faces that share no corner can still move through each other: said,
+                // and built as it always was (#40106). Moved apart, faces may cross as asked.
+                let cross = if d != 0.0 && corners == kernel::OffsetCorners::Extended {
+                    match kernel::offsets_that_cross(&mb.body, &moved) {
+                        Ok(cross) => cross.map(|c| offsets_cross(&c, &mb.name)),
+                        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                        Err(e) => {
+                            log::warn!("Surface Offset `{}`: its faces could not be compared for crossing each other: {e}", f.name);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart, cross))
             })?;
             // faces extended corners could not join move apart: never silently (#32027)
             for note in kept_apart {
                 append_warning(warning, format!("Offset: {note}"));
+            }
+            if let Some(cross) = cross {
+                append_warning(warning, format!("Offset: {cross}"));
             }
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
@@ -2301,12 +2318,18 @@ fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
 
 /// Points on the edges picked at `picks`, where the edges are now (#33103). A pick whose edge
 /// was named when it was picked (`names`, one a pick, empty for none) is that edge wherever a
-/// change before the feature has moved it: the pick itself while it still lies on the edge, else
-/// the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
+/// change before the feature has moved it: the pick itself while it still lies on the edge and
+/// off its ends, else the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
 /// point it was, and the edge nearest that, as before names were kept.
 fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) -> Vec<Vec3> {
-    let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::naming::find_edge(b, name, at).ok());
+    let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::name_lookup::locate_edge_off_corners(b, name, at).ok());
     picks.iter().enumerate().map(|(i, p)| names.get(i).filter(|n| !n.is_empty()).and_then(|n| now(n, p.0)).unwrap_or(p.0)).collect()
+}
+
+/// The picks of an extension of `sheet`, the model before it, where their edges are now
+/// (`names`, its `Feature::edge_names`), as evaluating it finds them: what its Edit window shows.
+pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[crate::Position]) -> Vec<crate::Position> {
+    followed(&[sheet], names, picks).into_iter().map(crate::Position).collect()
 }
 
 /// The names of the edges of `bodies` picked at `picks`, one a pick: empty for a pick that lies
@@ -2720,7 +2743,7 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
     }
     let rounded = match round(&sewn.body, &picks, true) {
         Ok(rounded) => rounded,
-        Err(e) if stopped(&e) => return Err(e),
+        Err(e) if stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(e) => {
             // The code of the blend as it is, before the try below fails with its own.
             let code = match &e {
@@ -2983,7 +3006,7 @@ fn round_to_faces(
     // they do not meet along whole edges.
     let rounded = match round_the_seam(&sewn, round) {
         Ok(rounded) => rounded,
-        Err(e) if whole || stopped(&e) => return Err(e),
+        Err(e) if whole || stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
     };
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
@@ -3823,6 +3846,9 @@ const MAX_CHAIN_CURVES: usize = 1000;
 /// stations, and a section with more corners than stations loses detail.
 const BLEND_STATIONS: usize = 41;
 
+/// All of a chain, as the shares of its length a part lies between.
+const WHOLE: [f64; 2] = [0.0, 1.0];
+
 /// The sketch curves `ids` (free-form ones exactly where they can be) grouped into chains of segments that meet end to end, each oriented
 /// to run one way. Curves are joined greedily at their free ends: where three meet, one of them
 /// starts a chain of its own.
@@ -4109,7 +4135,7 @@ fn loft_blend(
     /// space, or a body's edge chain.
     enum Piece {
         Points(Vec<cad_values::Vec3>),
-        Body(String, Vec<cad_values::Vec3>),
+        Body(Box<kernel::Body>, Vec<cad_values::Vec3>),
     }
     let mut pieces = Vec::with_capacity(sections.len());
     let mut centres = Vec::with_capacity(sections.len());
@@ -4120,7 +4146,11 @@ fn loft_blend(
             }
             let n = sec.edges.len() as f64;
             centres.push(sec.edges.iter().fold(cad_values::Vec3::ZERO, |a, p| a + **p) * (1.0 / n));
-            pieces.push(Piece::Body(name.to_string(), crate::plain(&sec.edges)));
+            // The edges are taken where their body is shown, as a sweep's path edges are: the
+            // model as seen from this feature's component (a body is kept in its own frame).
+            let shown = crate::eval::state_in_frame(doc, st, f.component)?;
+            let b = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body.clone();
+            pieces.push(Piece::Body(Box::new(b), crate::plain(&sec.edges)));
             continue;
         }
         let raw = loft_section_sketch(doc, st, sec)?;
@@ -4146,37 +4176,38 @@ fn loft_blend(
     // Each section leaves towards the one after it; the last one leaves back into the blend.
     let stations = BLEND_STATIONS;
     let last = pieces.len().saturating_sub(1);
-    let mut frames: Vec<Vec<kernel::Frame>> = Vec::with_capacity(pieces.len());
-    for (i, piece) in pieces.iter().enumerate() {
+    // Only an end held past G0 leaves through a body's face; the others are held by position alone.
+    let held = |i: usize| {
+        let end = if i == 0 { continuity.first() } else { continuity.last().filter(|_| i == last) };
+        end.is_some_and(|g| *g != kernel::Continuity::G0)
+    };
+    // The frames of section `i` on each of the parts of it, a part running between two shares of
+    // its length.
+    let section = |i: usize, centres: &[Vec3], through_face: bool, parts: &[[f64; 2]]| -> Result<Vec<Vec<kernel::Frame>>> {
         let (from, to) = if i < last { (i, i + 1) } else { (last, last.saturating_sub(1)) };
         let leave = match (centres.get(from), centres.get(to)) {
             (Some(a), Some(b)) => *b - *a,
             _ => cad_values::Vec3::ZERO,
         };
-        match piece {
-            Piece::Body(name, edges) => {
-                // The edges are taken where their body is shown, as a sweep's path edges are: the
-                // model as seen from this feature's component (a body is kept in its own frame).
-                let shown = crate::eval::state_in_frame(doc, st, f.component)?;
-                let b = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body.clone();
-                // Only an end held past G0 leaves through the body's face; the others are held by
-                // position alone.
-                let end = if i == 0 {
-                    continuity.first()
-                } else if i == last {
-                    continuity.last()
-                } else {
-                    None
-                };
-                frames.push(if end.is_some_and(|g| *g != kernel::Continuity::G0) {
-                    kernel::loft_blend::section_frames(&b, edges, leave, stations)?
-                } else {
-                    kernel::loft_blend::section_positions(&b, edges, leave, stations)?
-                });
-            }
-            Piece::Points(pts) => frames.push(point_frames(pts, leave, stations)?),
+        Ok(match pieces.get(i) {
+            Some(Piece::Body(b, edges)) if through_face => kernel::loft_blend::section_frames_in_parts(b, edges, leave, stations, parts)?,
+            Some(Piece::Body(b, edges)) => kernel::loft_blend::section_positions_in_parts(b, edges, leave, stations, parts)?,
+            Some(Piece::Points(pts)) => parts.iter().map(|part| point_frames(pts, leave, stations, *part)).collect::<Result<_>>()?,
+            None => Vec::new(),
+        })
+    };
+    // Where the chain of an end held past G0 passes from one of its body's faces to the next: the
+    // loft is made in strips there, one along each face (#41717).
+    let breaks = |i: usize| -> Result<Vec<f64>> {
+        match pieces.get(i) {
+            Some(Piece::Body(b, edges)) if held(i) => Ok(kernel::loft_blend::face_breaks(b, edges)?),
+            _ => Ok(Vec::new()),
         }
-    }
+    };
+    let (first_breaks, last_breaks) = (breaks(0)?, breaks(last)?);
+    let in_strips = !(first_breaks.is_empty() && last_breaks.is_empty());
+    let mut frames: Vec<Vec<kernel::Frame>> =
+        (0..pieces.len()).map(|i| Ok(section(i, &centres, held(i) && !in_strips, &[WHOLE])?.pop().unwrap_or_default())).collect::<Result<_>>()?;
     // A body's edge chain and a 3D sketch chain run the way their edges or curves are listed
     // and joined, not the way a planar section is drawn, so each open section is turned to run
     // the way the section before it does, as the plain loft turns its open sections. A closed
@@ -4193,12 +4224,33 @@ fn loft_blend(
         }
         Err(e) => return Err(DocError::Invalid(e.to_string())),
     };
-    for (these, turn) in frames.iter_mut().zip(turns) {
-        if turn {
-            these.reverse();
+    let body = if in_strips {
+        // The way from one section to the next, between the middles of their evenly spaced
+        // stations: the middle of a section's picks or of a curve's points lies towards where there
+        // are more of them, and a loft straight on from the faces would leave at a slant.
+        let centres: Vec<Vec3> = frames.iter().map(|s| cad_geom::vector::mean_point(s.iter().map(|f| f.p.into())).into()).collect();
+        let turned: Vec<bool> = (0..pieces.len()).map(|i| turns.get(i).copied().unwrap_or(false)).collect();
+        let mut strips: Vec<Vec<Vec<kernel::Frame>>> = Vec::new();
+        for (i, (parts, turn)) in kernel::loft_blend::strip_parts([&first_breaks, &last_breaks], &turned).iter().zip(&turned).enumerate() {
+            for (j, mut part) in section(i, &centres, held(i), parts)?.into_iter().enumerate() {
+                if *turn {
+                    part.reverse();
+                }
+                match strips.get_mut(j) {
+                    Some(strip) => strip.push(part),
+                    None => strips.push(vec![part]),
+                }
+            }
         }
-    }
-    let body = kernel::loft_blend(&frames, continuity, crown, stations)?;
+        kernel::loft_blend_strips(&strips, continuity, crown, stations)?
+    } else {
+        for (these, turn) in frames.iter_mut().zip(turns) {
+            if turn {
+                these.reverse();
+            }
+        }
+        kernel::loft_blend(&frames, continuity, crown, stations)?
+    };
     let name = new_name(st, f, 0);
     st.bodies.push(ModelBody::new(name, body, f.id));
     Ok(())
@@ -4424,15 +4476,29 @@ fn space_connector_points(
 }
 
 /// The frames of a chain given by its points in space, at `stations` stations of even arc
-/// length (solidcore's `point_frames`): a sketch has no face behind it, so the surface leaves
+/// length on the part of it `between` two shares of its length (solidcore's `point_frames`): a sketch has no face behind it, so the surface leaves
 /// along the run with no curvature to repeat there.
-fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel::Frame>> {
+fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize, between: [f64; 2]) -> Result<Vec<kernel::Frame>> {
     let pts: Vec<[f64; 3]> = pts.iter().map(|&p| p.into()).collect();
-    let frames = solidcraft_kernel::sections::point_frames(&pts, leave.into(), stations).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let frames = solidcraft_kernel::sections::point_frames(&pts, leave.into(), stations, between).map_err(|e| DocError::Invalid(e.to_string()))?;
     Ok(frames
         .into_iter()
         .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
         .collect())
+}
+
+/// What Surface Offset says of two faces of `body` it moved through each other (#40106), numbered
+/// as [`crate::face_numbers`] numbers them, with a place on the crossing to a thousandth of a mm.
+fn offsets_cross(c: &kernel::OffsetsCross, body: &str) -> String {
+    // Without a minus sign on a value that rounds to zero.
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    format!(
+        "the offsets of {} of `{body}` cross each other at [{}, {}, {}] and are not trimmed there: a shorter distance keeps them apart",
+        crate::face_numbers::faces(&c.faces),
+        mm(c.at.x),
+        mm(c.at.y),
+        mm(c.at.z)
+    )
 }
 
 /// The other sheets kept in the frame of the sheet `of` (in its component, moved as it is), which
@@ -4573,6 +4639,17 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// #40106: two offsets that cross are named by the numbers a person reads and the indices a
+    /// script takes, with the body and the place.
+    #[test]
+    fn offsets_that_cross_are_named_with_the_place() {
+        let c = kernel::OffsetsCross { faces: [0, 2], at: Vec3::new(-0.0001, 40.31139, 5.0) };
+        assert_eq!(
+            offsets_cross(&c, "P"),
+            "the offsets of faces 1, 3 (indices 0, 2) of `P` cross each other at [0, 40.311, 5] and are not trimmed there: a shorter distance keeps them apart"
+        );
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.
@@ -4865,5 +4942,42 @@ mod tests {
             sketch.add_line_pts(corners[i], corners[(i + 1) % 3], Some(id)).unwrap();
         }
         assert_eq!(smooth(&solved(&sketch), None, &["first", "second", "third"]), 0);
+    }
+
+    /// #41737: `round_the_seam` tries `with_seam_ends_apart` (which skips whole-body reference
+    /// checks) only when the blend failed to fit, never when the whole-body check refused the
+    /// input as invalid (such as a two-distance chamfer whose reference swaps sides along a seam).
+    #[test]
+    fn round_the_seam_does_not_bypass_invalid_refusal_via_seam_ends_apart() {
+        let rect = |u0: f64, v0: f64, u1: f64, v1: f64| Region2 {
+            outer: cad_values::Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]),
+            holes: Vec::new(),
+        };
+        let floor = kernel::patch_region(&Plane::XY, &rect(-10.0, -5.0, 30.0, 5.0)).unwrap();
+        let wall = kernel::patch_region(&Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, &rect(0.0, 0.0, 20.0, 10.0)).unwrap();
+        let (tf, tw) = kernel::mutual_trim(
+            &floor,
+            &wall,
+            kernel::TrimKeep::Side(Vec3::new(10.0, 3.0, 0.0)),
+            kernel::TrimKeep::Side(Vec3::new(10.0, 0.0, 5.0)),
+            false,
+        )
+        .unwrap();
+        let sewn = kernel::stitch(&[&tf, &tw], 0.0).unwrap();
+        // Confirm `seam_ends_set_apart` would actually split this sewn body if reached.
+        assert!(kernel::seam_ends_set_apart(&sewn).unwrap().is_some());
+        let traced = Traced::unnamed(sewn);
+        let called_apart = std::cell::Cell::new(false);
+        let refuse_whole = |body: &kernel::Body, _seams: &[Vec<Vec3>], whole: bool| {
+            if whole {
+                Err(DocError::Invalid("reference swaps sides".into()))
+            } else {
+                called_apart.set(true);
+                Ok(body.clone())
+            }
+        };
+        let err = round_the_seam(&traced, &refuse_whole).unwrap_err();
+        assert!(!called_apart.get(), "with_seam_ends_apart must not run on DocError::Invalid");
+        assert!(matches!(err, DocError::Invalid(ref why) if why == "reference swaps sides"), "{err:?}");
     }
 }
