@@ -542,7 +542,7 @@ fn write_container(
         // Extra reference fields are added after serializing existing fields.
         let step_blob = replacements.get("step_blob").cloned();
         let records_blob = replacements.get("records_blob").cloned();
-        let mut value = replace(feature, replacements).map_err(invalid)?;
+        let mut value = replace(feature.as_saved().as_ref(), replacements).map_err(invalid)?;
         for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
             if let Some(blob) = blob {
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
@@ -7767,6 +7767,25 @@ mod tests {
         // A design written before sections could be saved opens with none.
         let old = Document::new("Old");
         assert!(crate::read_design(&crate::write_design(&old).unwrap()).unwrap().saved_sections.is_empty());
+    }
+
+    /// A Remove that opening a design added stays marked through a save, also once the bodies it
+    /// takes away changed after the open: its mark is saved with the bodies it has then (#38071).
+    #[test]
+    fn a_remove_the_open_added_stays_marked_through_saves_with_the_bodies_it_has_then() {
+        let mut doc = Document::new("Kept");
+        let id = doc.add_remove_for_open(vec!["Block".into()], "Remove Block").unwrap();
+        for more in [None, Some("Block (2)")] {
+            if let (Some(name), Some(FeatureKind::Remove { bodies, .. })) = (more, doc.feature_mut(id).map(|f| &mut f.kind)) {
+                bodies.push(name.into());
+            }
+            for bytes in [write_design_container(&doc).unwrap(), crate::write_design(&doc).unwrap()] {
+                let opened = crate::read_design(&bytes).unwrap();
+                assert!(opened.features[0].added_by_open.is_some(), "{more:?}: {:?}", opened.features[0]);
+                assert_eq!(opened, doc);
+            }
+            doc = crate::read_design(&write_design_container(&doc).unwrap()).unwrap();
+        }
     }
 
     #[test]

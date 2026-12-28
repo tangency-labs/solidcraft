@@ -398,6 +398,7 @@ fn face_unchecked(
                 orientation,
             })
             .collect(),
+        run_on: Vec::new(),
         tol: TOL,
     };
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
@@ -759,6 +760,9 @@ fn a_narrowing_half_cone_s_ruling_is_pulled_back_round_it() {
     assert!((a - want).abs() < 1e-5 * want, "{a} against {want}");
     // carried on to the top circle by one new edge; the bottom one crossed
     assert_eq!(out.added.len(), 1, "{:?}", out.added);
+    // that edge is the moved ruling's, not a neighbour's
+    let carried: Vec<_> = out.added.iter().map(|a| (e, *a)).collect();
+    assert_eq!(out.run_on, carried);
 }
 
 /// A stop during the search for the longest (the kernel's fuel run out after the first
@@ -1016,6 +1020,10 @@ fn a_hole_of_an_arc_and_its_chord() {
         assert!((a - (400.0 - want)).abs() < 1e-6, "{at:?} by {d}: {a}");
         assert_eq!(added, more, "{at:?} by {d}");
     }
+    // the two edges added carry the arc on, not the diameter that moved
+    let e = edges_at(&k, &s.0, &chord);
+    let out = shrink_trim(&mut k, &s.0, s.1, &e, 2.0).unwrap();
+    assert_eq!((out.added.len(), out.run_on.len()), (2, 0));
 }
 
 /// The same half disc, both edges moved 3 in: the arc (radius 2) tops out at y = 12, below the
@@ -1250,6 +1258,67 @@ fn a_re_entrant_corner_s_neighbour_is_carried_on() {
     }
 }
 
+/// A side that ends on its neighbour, both ways round. The L's edge y = 10 grown 3 slides up the
+/// column's side x = 10, which gets shorter: 300 + 30 = 330; pulled back 3 the side is as long as
+/// it was, 300. Pulled back 2 first, 280, and grown 2, the same. Six edges each time.
+#[test]
+fn an_edge_that_ends_on_a_side_moves_out_and_back() {
+    let mut k = Kernel::default();
+    let s = l_sheet(&mut k, 10.0, vec![], 10.0, 10.0);
+    let e = edge_at(&k, &s.0, [15.0, 10.0, 0.0]);
+    for d in [3.0, -2.0] {
+        let mut by = |b: &Brep, f: FaceId, e: EdgeId, d: f64| {
+            if d > 0.0 {
+                extend_trim(&mut k, b, f, e, d)
+            } else {
+                shrink_trim(&mut k, b, f, &[e], -d)
+            }
+            .unwrap_or_else(|e| panic!("by {d}: {e:?}"))
+        };
+        let mut out = by(&s.0, s.1, e, d);
+        let new = out.edges.iter().find(|(old, _)| *old == e).unwrap().1;
+        let mut back = by(&out.brep, out.face, new, -d);
+        for (made, want) in [(&mut out, 300.0 + 10.0 * d), (&mut back, 300.0)] {
+            let a = area(&k, &mut made.brep, made.face);
+            assert!((a - want).abs() < 1e-8, "{d}: {a} not {want}");
+            assert_eq!(made.brep.edge_list().len(), 6, "{d}");
+        }
+    }
+}
+
+/// A side that curves into the face: the arc of radius 42.5 about (20, -37.5) from (0, 0) over
+/// (20, 5) to (40, 0), under y = 25. With a = asin(8/17), half its turn, 1000 is less the segment
+/// a 42.5^2 - 750. Grown d it is the arc of radius 42.5 - d, short of the sides x = 0 and x = 40,
+/// and runs on along its end tangents, 8 d / 15 long, to (0, -17 d / 15): a (85 d - d^2) +
+/// 8 d^2 / 15 more. Those two edges are the arc's, and the three grown 3 and pulled back 2
+/// together are the arc grown 1.
+#[test]
+fn a_side_that_curves_in_grown_then_pulled_back_is_grown_by_the_rest() {
+    let mut k = Kernel::default();
+    let (r, turn) = (42.5, det::asin(8.0 / 17.0));
+    let half = turn * 180.0 / PI;
+    let outline = vec![
+        arc(20.0, -37.5, r, 90.0 - half, 90.0 + half),
+        flat([40.0, 0.0], [40.0, 25.0]),
+        flat([40.0, 25.0], [0.0, 25.0]),
+        flat([0.0, 25.0], [0.0, 0.0]),
+    ];
+    let (b, f) = holed(&mut k, outline, vec![]);
+    let grown_by =
+        |d: f64| 1750.0 - turn * r * r + turn * (2.0 * r * d - d * d) + 8.0 * d * d / 15.0;
+    let e = edge_at(&k, &b, [20.0, 5.0, 0.0]);
+    let mut out = extend_trim(&mut k, &b, f, e, 3.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - grown_by(3.0)).abs() < 1e-6, "{a}");
+    assert_eq!(out.run_on.len(), 2);
+    // the moved arc ends at (24/17, -45/17), its run-on at (0, -3.4)
+    let (x, y) = (12.0 / 17.0, -0.5 * (3.4 + 45.0 / 17.0));
+    let s = (out.brep, out.face);
+    let (a, added) = moved(&mut k, &s, &[[20.0, 2.0], [x, y], [40.0 - x, y]], -2.0);
+    assert!((a - grown_by(1.0)).abs() < 1e-6, "{a}");
+    assert_eq!(added, 0);
+}
+
 /// The L's edge y = 10 pulled back 10 reaches the far side y = 0 of its foot, 25 passes it: the side
 /// x = 10 carried on down to it would leave the face there. Refused, the longest 10, not a
 /// column 10 wide down to y = -15. The same with the L's left side bowed out to (-1, 0) below
@@ -1430,6 +1499,7 @@ fn a_hole_in_a_cylinder_moves_along_it() {
                 orientation,
             })
             .collect(),
+        run_on: Vec::new(),
         tol: TOL,
     };
     let f = build_into(&mut k, &mut b, g).unwrap().face;
@@ -1576,6 +1646,37 @@ fn a_side_pulled_back_into_and_past_a_split_round_is_cut() {
     }
 }
 
+/// The square with its two lower corners rounded by radius 3, 400 - 18 (1 - pi/4) = 382 + 4.5 pi.
+/// Its side y = 0 (x 3 to 17) grown 2 ends square to itself at the rounds, 14 by 2 = 28 more.
+/// Pulled back 2 again it passes those two square sides and meets each round where it starts: the
+/// sheet it was, six edges.
+#[test]
+fn a_side_between_rounds_grown_then_pulled_back_is_the_sheet_again() {
+    let mut k = Kernel::default();
+    let outline = [
+        flat([3.0, 0.0], [17.0, 0.0]),
+        arc(17.0, 3.0, 3.0, 270.0, 360.0),
+        flat([20.0, 3.0], [20.0, 20.0]),
+        flat([20.0, 20.0], [0.0, 20.0]),
+        flat([0.0, 20.0], [0.0, 3.0]),
+        arc(3.0, 3.0, 3.0, 180.0, 270.0),
+    ];
+    let (b, f) = holed(&mut k, outline.to_vec(), vec![]);
+    let e = edge_at(&k, &b, [10.0, 0.0, 0.0]);
+    let mut out = extend_trim(&mut k, &b, f, e, 2.0).unwrap();
+    let whole = 382.0 + 4.5 * PI;
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - whole - 28.0).abs() < 1e-8, "{a}");
+    let moved = edge_at(&k, &out.brep, [10.0, -2.0, 0.0]);
+    let mut back = shrink_trim(&mut k, &out.brep, out.face, &[moved], 2.0).unwrap();
+    let a = area(&k, &mut back.brep, back.face);
+    assert!((a - whole).abs() < 1e-8, "{a} not {whole}");
+    let r = bounds(&back.brep);
+    assert!(near(r, [0.0, 0.0, 20.0, 20.0]), "{r:?}");
+    assert_eq!(back.brep.edge_list().len(), 6);
+    assert!(back.added.is_empty());
+}
+
 /// The edge y = 10 (x 20 to 10) runs smoothly into (10 - 10t, 10 - 2t^2 + 10t^3), which dips to
 /// 0.012 below y = 10 and then rises to (0, 18): 100 + 100 + 10 (10/4 - 2/3). Pulled back 0.01 it
 /// meets the dip at t = 0.1, (9, 9.99), and takes 0.1 + 10 (0.001 + 0.001/4 - 0.002/3) away;
@@ -1687,7 +1788,7 @@ fn a_slanted_end_of_a_tall_half_tube_is_pulled_back() {
         let whole = area(&k, &mut b, f);
         let e = edge_at(&k, &b, [0.0, r, 403.0 * s]);
         let mut out = shrink_trim(&mut k, &b, f, &[e], s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
-        assert_eq!(out.added.len(), 2, "{s}");
+        assert_eq!((out.added.len(), out.run_on.len()), (2, 2), "{s}");
         let lost = (whole - area(&k, &mut out.brep, out.face)) / (s * s);
         // (0.0085 is what the two corrections come to; the edge is good to a tenth of the
         // tolerance, over the 0.3 it is long at 1/100 of the size)

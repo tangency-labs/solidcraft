@@ -329,6 +329,7 @@ fn a_whole_cylinder_s_hole_is_kept_or_refuses_the_rim() {
                 orientation,
             })
             .collect(),
+        run_on: Vec::new(),
         tol: TOL,
     };
     let f = build_into(&mut k, &mut b, g).unwrap().face;

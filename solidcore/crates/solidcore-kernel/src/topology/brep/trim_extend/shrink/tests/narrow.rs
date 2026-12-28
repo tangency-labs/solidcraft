@@ -528,6 +528,7 @@ pub(super) fn with_hole(
                 orientation,
             })
             .collect(),
+        run_on: Vec::new(),
         tol: TOL,
     };
     let built = build_into(k, &mut b, g).unwrap();

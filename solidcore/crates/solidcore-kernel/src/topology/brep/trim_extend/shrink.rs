@@ -367,9 +367,11 @@ fn all_runs(
     way: Way,
     proof: Proof,
 ) -> Result<std::result::Result<TrimExtension, TooFar>> {
-    // each original edge and the edge it is now, and the edges added so far
+    // each original edge and the edge it is now, the edges added so far, and those of them that
+    // carry a moved edge on, each after the original one
     let mut now: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
     let mut added: Vec<EdgeId> = Vec::new();
+    let mut run_on: Vec<(EdgeId, EdgeId)> = Vec::new();
     let mut made: Option<TrimExtension> = None;
     for run in runs {
         let step = match &made {
@@ -390,6 +392,15 @@ fn all_runs(
             }) => return Ok(Err((refusal, distance.filter(|_| made.is_none())))),
             Err(e) => return Err(e),
         };
+        // (the step names the picked edges as they were by then)
+        let carried: Vec<(EdgeId, EdgeId)> = step
+            .run_on
+            .iter()
+            .filter_map(|(cur, c)| {
+                let e = run.iter().find(|e| now.get(*e).unwrap_or(*e) == cur)?;
+                Some((*e, *c))
+            })
+            .collect();
         let map: BTreeMap<EdgeId, EdgeId> = step.edges.iter().copied().collect();
         if made.is_none() {
             now = map;
@@ -399,8 +410,13 @@ fn all_runs(
                 .filter_map(|(o, c)| map.get(&c).map(|n| (o, *n)))
                 .collect();
             added = added.iter().filter_map(|c| map.get(c).copied()).collect();
+            run_on = run_on
+                .iter()
+                .filter_map(|(o, c)| map.get(c).map(|n| (*o, *n)))
+                .collect();
         }
         added.extend(step.added.iter().copied());
+        run_on.extend(carried);
         made = Some(step);
     }
     let Some(last) = made else {
@@ -411,6 +427,7 @@ fn all_runs(
         face: last.face,
         edges: now.into_iter().collect(),
         added,
+        run_on,
     }))
 }
 
@@ -1524,6 +1541,9 @@ fn joint_by(
     Ok((Some(met), Vec::new()))
 }
 
+/// A piece of a moved run: the picked edge it is, or carries on past its end, and its curve.
+type Piece = (EdgeId, NewCurve);
+
 /// The moved edge `m` between its corners `start` and `end`, as the loop runs: the pieces it is
 /// carried on by and itself, `None` where its corners come the wrong way round along it (the
 /// edges next to it meet each other before the distance). Its corners are one point only where it
@@ -1535,8 +1555,9 @@ fn between(
     end: MovedEnd,
     closes: bool,
     tol: f64,
-) -> Result<Option<Vec<NewCurve>>> {
-    let from = Some(m.picked.edge);
+) -> Result<Option<Vec<Piece>>> {
+    let edge = m.picked.edge;
+    let from = Some(edge);
     let chord = end.point - start.point;
     if m.straight {
         // along the run (the long line's parameters are not the edge's)
@@ -1545,7 +1566,7 @@ fn between(
         }
         let mut c = segment(start.point, end.point)?;
         c.from = from;
-        return Ok(Some(vec![c]));
+        return Ok(Some(vec![(edge, c)]));
     }
     let [(_, t0), (_, t1)] = m.ends;
     let (a, z) = (start.on.unwrap_or(t0), end.on.unwrap_or(t1));
@@ -1565,7 +1586,7 @@ fn between(
     if straight && !closes {
         let mut c = segment(start.point, end.point)?;
         c.from = from;
-        return Ok(Some(vec![c]));
+        return Ok(Some(vec![(edge, c)]));
     }
     let mut out = Vec::new();
     if let Some(added) = start.added {
@@ -1592,7 +1613,7 @@ fn between(
             orientation: OrientType::Same,
         });
     }
-    Ok(Some(out))
+    Ok(Some(out.into_iter().map(|c| (edge, c)).collect()))
 }
 
 /// A neighbour's new end: the corner and how the neighbour gets there.
@@ -1742,18 +1763,18 @@ fn seam_met(
     k: &Kernel,
     round: &[Use],
     uses: &[(usize, usize)],
-    rim: &[NewCurve],
+    rim: &[Piece],
     tol: f64,
 ) -> Result<Option<SeamCut>> {
     let corners = rim
         .iter()
-        .map(|c| starts_at(k, c))
+        .map(|(_, c)| starts_at(k, c))
         .collect::<Result<Vec<Point3>>>()?;
     for &(i, j) in uses.iter().rev() {
         let Some(u) = round.get(i) else { continue };
         let near = shared_end(u, false);
         let mut found: Vec<SeamCut> = Vec::new();
-        for (piece, c) in rim.iter().enumerate() {
+        for (piece, (_, c)) in rim.iter().enumerate() {
             for (point, on_seam, on) in meetings(k, &u.curve, &c.curve, tol)? {
                 // a corner that lies on the seam is met there, not at a parameter within the
                 // tolerance of it (below)
@@ -1847,7 +1868,7 @@ fn joined(k: &Kernel, a: &NewCurve, b: &NewCurve, from: Option<EdgeId>) -> Resul
 /// first or last, the part on the other side of the first corner, where the seam no longer is, is
 /// joined to the piece it runs on into smoothly there, so the run keeps its edges; any other
 /// part is an edge added, the longer the old edge.
-fn started_at(k: &Kernel, rim: Vec<NewCurve>, cut: &SeamCut) -> Result<Vec<NewCurve>> {
+fn started_at(k: &Kernel, rim: Vec<Piece>, cut: &SeamCut) -> Result<Vec<Piece>> {
     // round from the piece crossed: it, the ones after it, and from the old first corner on the
     // ones before it
     let (mut earlier, mut later) = (Vec::new(), Vec::new());
@@ -1863,10 +1884,10 @@ fn started_at(k: &Kernel, rim: Vec<NewCurve>, cut: &SeamCut) -> Result<Vec<NewCu
         return Ok(later);
     };
     let mut later = later.into_iter();
-    let Some(crossed) = later.next() else {
+    let Some((of, crossed)) = later.next() else {
         return Err(SolidError::invalid_input(OP, "the rim crossed"));
     };
-    let mut later: Vec<NewCurve> = later.collect();
+    let mut later: Vec<Piece> = later.collect();
     let ivl = crossed.curve.natural_interval();
     let same = crossed.orientation == OrientType::Same;
     let part = |from_t: f64, to_t: f64| -> Result<NewCurve> {
@@ -1892,44 +1913,44 @@ fn started_at(k: &Kernel, rim: Vec<NewCurve>, cut: &SeamCut) -> Result<Vec<NewCu
         };
     if earlier.is_empty() && later.is_empty() {
         let from = crossed.from;
-        return Ok(vec![joined(k, &tail, &head, from)?]);
+        return Ok(vec![(of, joined(k, &tail, &head, from)?)]);
     }
     if earlier.is_empty() {
         // the first crossed: its head now follows the last
-        if let Some(last) = later.pop() {
+        if let Some((its, last)) = later.pop() {
             if smooth(&last, &head)? {
                 let from = last.from;
-                let mut out = vec![tail];
+                let mut out = vec![(of, tail)];
                 out.append(&mut later);
-                out.push(joined(k, &last, &head, from)?);
+                out.push((its, joined(k, &last, &head, from)?));
                 return Ok(out);
             }
-            later.push(last);
+            later.push((its, last));
         }
     } else if later.is_empty() {
         // the last crossed: its tail now comes before the first
         let mut others = earlier.into_iter();
-        let Some(first) = others.next() else {
+        let Some((its, first)) = others.next() else {
             return Err(SolidError::invalid_input(OP, "the rim crossed"));
         };
         if smooth(&tail, &first)? {
             let from = first.from;
-            let mut out = vec![joined(k, &tail, &first, from)?];
+            let mut out = vec![(its, joined(k, &tail, &first, from)?)];
             out.extend(others);
-            out.push(head);
+            out.push((of, head));
             return Ok(out);
         }
-        earlier = std::iter::once(first).chain(others).collect();
+        earlier = std::iter::once((its, first)).chain(others).collect();
     }
     if (t - ivl.min() > ivl.max() - t) == same {
         tail.from = None;
     } else {
         head.from = None;
     }
-    let mut out = vec![tail];
+    let mut out = vec![(of, tail)];
     out.append(&mut later);
     out.append(&mut earlier);
-    out.push(head);
+    out.push((of, head));
     Ok(out)
 }
 
@@ -1962,7 +1983,7 @@ fn round_a_seam(
     let (end, start) = joint(k, g, last, first)?;
     ends.push(end);
     let starts = std::iter::once(start).chain(later);
-    let mut rim: Vec<NewCurve> = Vec::new();
+    let mut rim: Vec<Piece> = Vec::new();
     for ((m, start), end) in run.into_iter().zip(starts).zip(ends) {
         rim.extend(between(k, m, start, end, alone, g.tol)?.ok_or_else(past)?);
     }
@@ -1985,14 +2006,30 @@ fn round_a_seam(
     let new_end = || Some((cut.point, NeighbourEnd::Cut(cut.on_seam)));
     let left = kept(k, b, None, new_end(), g.tol)?.ok_or_else(past)?;
     curves.extend(left.into_iter().map(|c| (c, false)));
-    let rim = started_at(k, rim, &cut)?;
-    curves.extend(rim.into_iter().map(|c| (c, true)));
+    let mut run_on = Vec::new();
+    take_run(&mut curves, &mut run_on, started_at(k, rim, &cut)?);
     let left = kept(k, a, new_end(), None, g.tol)?.ok_or_else(past)?;
     curves.extend(left.into_iter().map(|c| (c, false)));
     Ok(MovedLoop {
         curves,
+        run_on,
         pinch: Some(cut.point),
     })
+}
+
+/// The run's `pieces` after the loop's `curves` so far, those that carry a moved edge on noted in
+/// `run_on` ([`MovedLoop::run_on`]).
+fn take_run(
+    curves: &mut Vec<(NewCurve, bool)>,
+    run_on: &mut Vec<(EdgeId, usize)>,
+    pieces: Vec<Piece>,
+) {
+    for (of, c) in pieces {
+        if c.from.is_none() {
+            run_on.push((of, curves.len()));
+        }
+        curves.push((c, true));
+    }
 }
 
 /// The loop with its run of picked uses `at` to `at + m` moved (module docs).
@@ -2028,6 +2065,7 @@ fn moved_loop(k: &Kernel, g: &Ground, uses: &[Use], at: usize, m: usize) -> Resu
                 },
                 true,
             )],
+            run_on: Vec::new(),
             pinch: None,
         });
     }
@@ -2133,12 +2171,17 @@ fn moved_loop(k: &Kernel, g: &Ground, uses: &[Use], at: usize, m: usize) -> Resu
         }
     }
     let alone = run.len() == 1;
+    let mut run_on = Vec::new();
     for ((m, start), end) in run.into_iter().zip(starts).zip(ends) {
         let made = between(k, m, start, end, alone && pinch.is_some(), g.tol)?.ok_or_else(past)?;
-        out.extend(made.into_iter().map(|c| (c, true)));
+        take_run(&mut out, &mut run_on, made);
     }
     out.extend(after);
-    Ok(MovedLoop { curves: out, pinch })
+    Ok(MovedLoop {
+        curves: out,
+        run_on,
+        pinch,
+    })
 }
 
 /// Refuses, as past the far side, the moved hole `curves` where it holds one of `points` (one of
@@ -2179,6 +2222,7 @@ fn holds_none(
             domain: g.dom,
             counts: vec![turned.len()],
             curves: turned,
+            run_on: Vec::new(),
             tol: g.tol,
         },
     )?;
@@ -2284,7 +2328,11 @@ fn once(
         .flat_map(|(_, l)| l)
         .collect();
     crosses_nothing(k, &new_loop, &others, tol)?;
-    let new_loop = new_loop.curves;
+    let MovedLoop {
+        curves: new_loop,
+        run_on: carrying,
+        ..
+    } = new_loop;
     // a point of each other loop: one the moved loop passes whole without crossing lies outside
     // the face's new outline, or in the grown hole
     let points = loops
@@ -2300,8 +2348,11 @@ fn once(
     let mut new_loop = Some(new_loop);
     let mut counts = Vec::new();
     let mut curves: Vec<NewCurve> = Vec::new();
+    let mut run_on: Vec<(EdgeId, usize)> = Vec::new();
     for (l, uses) in loops.into_iter().enumerate() {
         if l == own {
+            let before = curves.len();
+            run_on.extend(carrying.iter().map(|(of, at)| (*of, before + at)));
             let moved = new_loop.take().unwrap_or_default();
             counts.push(moved.len());
             curves.extend(moved.into_iter().map(|(c, _)| c));
@@ -2316,7 +2367,12 @@ fn once(
     }
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(tol);
-    let Built { face, edges, added } = build_into(
+    let Built {
+        face,
+        edges,
+        added,
+        run_on,
+    } = build_into(
         k,
         &mut nb,
         Grown {
@@ -2324,6 +2380,7 @@ fn once(
             domain: g.dom,
             counts,
             curves,
+            run_on,
             tol,
         },
     )?;
@@ -2352,6 +2409,7 @@ fn once(
         face,
         edges,
         added,
+        run_on,
     })
 }
 

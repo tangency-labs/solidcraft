@@ -1384,6 +1384,10 @@ pub struct SolidLoftParams {
     #[serde(default, deserialize_with = "loft_leave", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_leave_schema")]
     pub leave: Option<Value>,
+    /// Start each full circle where it was drawn from, so circles drawn from different angles
+    /// twist the walls. By default a circle on a parallel plane starts in line with the one before.
+    #[serde(default)]
+    pub keep_circle_starts: Option<bool>,
     /// How the loft meets the straight extrusion of each end section. The default g0 meets it,
     /// g1 matches the tangent plane, g2 also the curvature and g3 also its rate of change.
     /// Use g0 with rails, an apex, a centerline, connectors or a change to an end's angle or strength.

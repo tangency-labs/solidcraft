@@ -13,6 +13,11 @@
 //! Each coefficient carries the bound on its rounding ([`Bern`]). Not counted: the plane's axes,
 //! square to one another and to its normal to a few roundings, which turn the curvature by as
 //! small a part of itself.
+//!
+//! [`crate::nurbs::certificate::turns_within`] asks the same of a growth's distance, and takes
+//! a curve it cannot tell for one that folds. Here the distance the fold starts at is named, to a
+//! ten millionth part, so the bend is told that near it: `G` is one polynomial, not bounds on
+//! the turn and the speed apart, which close on it only as the piece's width.
 
 use super::{binom, bspline_pieces, projected, Bern, MAX_DEPTH, MAX_NODES};
 use crate::curve::curve::p2::{Curve, CurveKind};
