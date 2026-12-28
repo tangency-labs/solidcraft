@@ -988,6 +988,13 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
     }
 
     let p = params(app, d)?;
+    // A locked body stays, as its menu and Delete have it; a copy leaves it where it is.
+    if d.editing.is_none() && p.get("copy").is_none() {
+        let bodies = names(&p);
+        if let Some(name) = app.session.locked_on_any_placement(bodies.iter().map(String::as_str)).iter().min() {
+            return Err(tr!("move.locked_body", name = name));
+        }
+    }
     let mut out = Vec::new();
     if !places.is_empty() {
         let m = transform(app, &p)?;

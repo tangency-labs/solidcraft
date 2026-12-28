@@ -1,0 +1,20 @@
+{
+  "en": {
+    "move.locked_body": "{name} is locked and can't be moved. Unlock it first, or tick Create Copy."
+  },
+  "ar": {
+    "move.locked_body": "{name} مقفل ولا يمكن نقله. ألغِ قفله أولاً، أو حدد إنشاء نسخة."
+  },
+  "he": {
+    "move.locked_body": "{name} נעול ואי אפשר להזיז אותו. בטלו את הנעילה קודם, או סמנו יצירת עותק."
+  },
+  "ja": {
+    "move.locked_body": "{name}はロックされているため移動できません。先にロックを解除するか、「コピーを作成」にチェックを入れてください。"
+  },
+  "vi": {
+    "move.locked_body": "{name} đang bị khóa nên không thể di chuyển. Hãy mở khóa trước, hoặc chọn Tạo bản sao."
+  },
+  "zh": {
+    "move.locked_body": "{name}已锁定，无法移动。请先解锁，或勾选“创建副本”。"
+  }
+}

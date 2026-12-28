@@ -2366,6 +2366,23 @@ fn woken_points_of_a_hidden_body_sleep() {
     assert!(crate::snap_wake::shown(&h.app).is_empty(), "{:?}", h.app.viewport.woken);
 }
 
+/// A locked body picked before Move opens is not moved by it, as its menu has it; a copy is made.
+#[test]
+fn move_refuses_a_locked_body_and_copies_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    h.app.session.visibility.locked_bodies.push("Body1".into());
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+    let Kind::Move { x, .. } = &mut d.kind else { panic!("move") };
+    *x = "30".into();
+    let refused = commands(&h.app, &d).expect_err("a locked body stays");
+    assert!(refused.contains("Body1"), "{refused}");
+    d.extra.insert("copy".into(), json!(true));
+    assert_eq!(commands(&h.app, &d).unwrap()[0].0, "solid.move");
+}
+
 /// Move's points don't take a sketch line, but hovering one wakes its middle, which they take.
 #[test]
 fn a_sketch_line_wakes_its_middle_for_move() {
