@@ -105,6 +105,12 @@ macro_rules! unpaged_preferences {
             /// with `entry`), newest first, by qualified id. No page reset discards them.
             #[serde(deserialize_with = "strings_that_read")]
             library_recent: std::collections::VecDeque<String> = Default::default();
+            /// In the Line tool, the way the pointer leaves the chain's last point says how an arc
+            /// starts there: tangent to the last line, or square to it (#41399). It also offers a
+            /// switch between lines and arcs. A mode of the Line tool, set in the Sketch Palette
+            /// while it runs and kept for the next time; no Preferences page shows or resets it. Off
+            /// (the default): every arc of the chain is tangent, as before.
+            line_arc_by_direction: bool = false;
             /// My Library: the folder new libraries are saved to, listed right after the built-in library.
             /// Empty where there is no data folder (the browser): then there is no My Library.
             my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
@@ -210,6 +216,9 @@ macro_rules! unpaged_preferences {
             slicer_copy_overwrite: bool = false;
             /// The line about sending again replacing the slicer's file has been shown.
             slicer_resend_hint_seen: bool = false;
+            /// Send to Slicer: each body of a 3MF sent as an object of its own, not a placed component's
+            /// bodies as one (#35939); the Send window's choice, kept for the next send.
+            slicer_separate_objects: bool = false;
             /// The 3D mice read through smed (`smed V:P`) that are done taking over what was saved for them
             /// read directly (`space_mouse::adopt_direct_settings`): they have a calibration or button jobs of
             /// their own, carried over or set before, so a later reset of those stays a reset. Kept when settings

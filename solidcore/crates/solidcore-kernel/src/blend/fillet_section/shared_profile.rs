@@ -111,6 +111,22 @@ pub struct SharedProfile {
 
 /// The system's first three equations from `V1 - V2` as `d` and the unknowns `x`.
 impl SharedProfile {
+    /// Writes every field into `d`.
+    pub(crate) fn content(&self, d: &mut crate::geom::content::Digest) {
+        let Self {
+            across: [a, b],
+            at: [first, second],
+            slope,
+            shift,
+            scale,
+        } = self;
+        d.f64s(a);
+        d.f64s(b);
+        d.usize(*first);
+        d.usize(*second);
+        d.f64s(&[*slope, *shift, *scale]);
+    }
+
     /// `V1 - V2` across the plane's normal, and the parameters' equality, at a point.
     pub(crate) fn close<T: GnScalar>(&self, d: [T; 3], x: &[T; 4]) -> [T; 3] {
         let [a, b] = self.across.map(|e| dot(&d, e));
