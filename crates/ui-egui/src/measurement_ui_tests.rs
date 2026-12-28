@@ -473,6 +473,7 @@ fn hovering_an_offset_row_draws_only_that_offset() {
 /// STL outlines are real distances even though they are not B-rep operands.
 #[test]
 fn measure_imported_stl_edges_and_vertices_from_viewport_clicks() {
+    let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.set_origin_shown(false);
