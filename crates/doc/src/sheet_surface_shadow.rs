@@ -1681,6 +1681,7 @@ mod tests {
     use cad_values::{Loop2, Region2, Vec2, Vec3};
     use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
     use solidcraft_kernel::api::eval::RecordEval as _;
+    use std::collections::BTreeSet;
 
     use super::{Edge, Folded, Kind, Reader, Slab, components, reached, shadow, within};
     use crate::DocError;
