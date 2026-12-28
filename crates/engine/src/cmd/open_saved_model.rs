@@ -1632,19 +1632,19 @@ fn building_now(
             // saved outputs only if that step also built when saved (#41946).
             let later = model.results.get(at + 1..end)?;
             for b in now.clone() {
-                // A step that fails now (or now leaves a partial piece after removing
-                // the whole piece when saved) still consumed this piece if it built
-                // then, the saved state has no body from this maker under that name
-                // (even if a later independent box reused the name), and the step
-                // worked on it.
+                // A step may fail now, or leave part of a piece it used up when
+                // saved. If a box reused the name, only steps before that box
+                // could have worked on the piece. Use timeline order, not ids.
+                let owner = then.body(&b.name).map(|body| body.feature);
                 let took = |s: &solidcraft_doc::FeatureResult| {
                     built.contains(&s.id)
-                        && then.body(&b.name).is_none_or(|v| v.feature != r.id)
+                        && owner != Some(r.id)
                         && (opened.feature(s.id).is_some_and(|f| works_on(&f.kind, &model.state_before(s.id)).contains(&b.name))
                             || (s.error.is_none() && changed_between(&model.state_before(s.id), &s.state).contains(&b.name)))
                 };
                 let consumed = later
                     .iter()
+                    .take_while(|s| Some(s.id) != owner)
                     .filter(|s| !s.skipped)
                     .find(|s| took(s) || (s.error.is_none() && s.state.body(&b.name).is_none_or(|v| v.feature != r.id)));
                 if consumed.is_some_and(|s| built.contains(&s.id)) {
@@ -2181,6 +2181,30 @@ fn keep_bodies(
     // saved body. Neither is a reason to remove a piece we are showing as rebuilt.
     let shown = |name: &str| now_built.iter().any(|step| step.bodies.contains(name));
     unsaved.retain(|b| !shown(&b.name));
+    // A new piece can take a local body's name. Later steps by name then
+    // work on the piece instead. Match the saved body to its own maker's
+    // output so Keep replaces only that output, under its free name (#41946).
+    let mut aligned = std::borrow::Cow::Borrowed(saved_state);
+    for name in now_built.iter().flat_map(|step| &step.extra) {
+        let Some((body, ..)) = changes.iter().find(|(b, ..)| b.name == *name) else { continue };
+        let Some(other) = rebuilt.bodies.iter().find(|b| b.feature == body.feature) else { continue };
+        if linked_component(&before.doc, body).is_none()
+            && saved_state.body(&other.name).is_none()
+            && displaced_name(&other.name, saved_state, &rebuilt) == Some(name.as_str())
+            && let Some(saved) = aligned.to_mut().bodies.iter_mut().find(|b| b.name == *name)
+        {
+            saved.name.clone_from(&other.name);
+        }
+    }
+    if let std::borrow::Cow::Owned(state) = &aligned {
+        changes.retain(|(body, ..)| state.body(&body.name).is_some());
+        for body in state.bodies.iter().filter(|b| saved_state.body(&b.name).is_none()) {
+            if let Some(why) = difference(body, rebuilt.body(&body.name)) {
+                changes.push((body, Some(why), true));
+            }
+        }
+    }
+    let saved_state = aligned.as_ref();
     // Each with the first step that reached it: the saved bodies gone, those shown as rebuilt, and those that stay.
     let mut with_step: Vec<[Vec<String>; 3]> = now_built.iter().map(|_| Default::default()).collect();
     let mut candidates: Vec<(&ModelBody, String, bool, Frozen, std::collections::BTreeSet<String>)> = Vec::new();

@@ -2995,3 +2995,81 @@ fn open_saved_model_thinned_cut_leaving_partial_piece_is_not_reported_as_extra_s
     let said = super::open_saved_model::keep_saved_model(&mut s, &saved).join(" ");
     assert!(!said.contains("makes more bodies"), "{said}");
 }
+
+/// #41946. The saved box and a new piece of the link both want B (2).
+/// A later step on that name now reaches the piece instead of the box.
+fn check_displaced_box(command: &str, args: Value, expected: &[(i64, [i64; 3])]) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = block_to_split(dir.path(), true);
+    notch_and_split(&mut s, &[20], 2);
+    let cube = json!({"body_name": "B (2)", "operation": "new", "corner": [100, 0, 0], "length": 10, "width": 10, "height": 10});
+    s.execute("solid.box", &cube).unwrap();
+    s.execute(command, &args).unwrap();
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    for feature in saved.records["features"].as_array_mut().unwrap() {
+        feature.as_object_mut().unwrap().remove("results");
+    }
+    notch_height(&mut s, 5);
+    let mut linked = placed(&mut s);
+    linked.retain(|(_, _, p)| p[0] < 100_000);
+    assert_eq!(linked.len(), 3);
+    assert!(linked.iter().any(|(name, _, p)| name == "B (2)" && p[0] == 30_000));
+    let thinned = final_state_only(&saved);
+    let mut older = final_state_only(&saved);
+    for state in older.records["states"].as_array_mut().unwrap() {
+        state.as_object_mut().unwrap().remove("feature_bodies");
+    }
+    for (format, model) in [("all", saved), ("thinned", thinned), ("older", older)] {
+        let path = with_stale_model(dir.path(), "assembly.sc", &s.doc, &model);
+        for (mut opened, said) in opened_both_ways(&path) {
+            let shown = placed(&mut opened);
+            let mut exact = linked.clone();
+            if args["targets"] == json!(["B", "B (2)"]) {
+                // Depending on the import reused, named_target refuses the
+                // ambiguous cut or it leaves both 20 × 5 mm pieces 9 mm wide.
+                let size = if said.contains("is ambiguous") { 1_000_000 } else { 900_000 };
+                exact = vec![("B".into(), size, [0, 0, 0]), ("B (1)".into(), 2_500_000, [0, 0, 5_000]), ("B (2)".into(), size, [30_000, 0, 0])];
+            }
+            assert!(exact.iter().all(|body| shown.contains(body)), "{format}: {shown:?} {said}");
+            assert_eq!(shown.len(), exact.len() + expected.len(), "{format}: {shown:?} {said}");
+            let mut boxes: Vec<_> = shown.iter().filter(|(_, _, p)| p[0] >= 100_000).map(|(_, v, p)| (*v, *p)).collect();
+            boxes.sort();
+            assert_eq!(boxes, expected, "{format}: {said}");
+            // Reusing the import can change the number of the fallback BodyN.
+            let name = &shown.iter().find(|(name, ..)| name.starts_with("Body")).unwrap().0;
+            if command == "solid.move" {
+                let bounds = solidcraft_kernel::measure(&opened.model.state().body(name).unwrap().body).unwrap().bbox;
+                assert!((bounds.min.y - 30.0).abs() < 1e-6 && (bounds.max.y - 40.0).abs() < 1e-6, "{format}: {bounds:?}");
+            }
+            assert!(said.contains(&format!("{name} was saved as B (2)")) && said.contains(&format!("{name} Saved Model")), "{format}: {said}");
+            assert!(said.contains("Parting makes more bodies than when this design was saved, including B (2)"), "{format}: {said}");
+            assert_eq!(opened.undo.len(), 1, "{format}: {said}");
+            opened.execute("edit.undo", &json!({})).unwrap();
+            exact.push((name.clone(), 1_000_000, [100_000, 0, 0]));
+            assert_eq!(placed(&mut opened), exact, "{format}: {said}");
+        }
+    }
+}
+
+#[test]
+fn open_saved_model_keeps_displaced_box_move() {
+    check_displaced_box("solid.move", json!({"bodies": ["B (2)"], "translate": [0, 30, 0]}), &[(1_000_000, [100_000, 30_000, 0])]);
+}
+
+#[test]
+fn open_saved_model_keeps_displaced_box_fillet() {
+    // One 10 mm edge loses 10 × (1 - π/4) mm³.
+    check_displaced_box("solid.fillet", json!({"body": "B (2)", "edges": [[110, 5, 10]], "radius": 1}), &[(997_854, [100_000, 0, 0])]);
+}
+
+#[test]
+fn open_saved_model_keeps_displaced_box_slot() {
+    let slot = json!({"operation": "cut", "targets": ["B (2)"], "corner": [104, 0, 0], "length": 1, "width": 10, "height": 10});
+    check_displaced_box("solid.box", slot, &[(400_000, [100_000, 0, 0]), (500_000, [105_000, 0, 0])]);
+}
+
+#[test]
+fn open_saved_model_keeps_displaced_box_cut_across_both_bodies() {
+    let cut = json!({"operation": "cut", "targets": ["B", "B (2)"], "corner": [0, 9, 0], "length": 110, "width": 1, "height": 10});
+    check_displaced_box("solid.box", cut, &[(900_000, [100_000, 0, 0])]);
+}
