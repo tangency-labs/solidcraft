@@ -11,9 +11,10 @@
 //!   squarely at its middle: along the surface's parameter lines, each as far as that step takes it.
 //!
 //! A neighbour of an edge that moves with a side is carried on as any other is, along the parameter
-//! line it runs along, else along its geodesic. Where that geodesic does not come to the side (round
-//! the outside of a torus one leaning from the meridians turns back before the inside), it keeps the
-//! angle it leaves the surface's parameter lines at ([`at_the_angle`]), and comes to every side.
+//! line it runs along, else along its geodesic, up to the side and no farther ([`way_to`]): where it
+//! comes to the side is the corner. Where that geodesic does not come to the side (round the outside
+//! of a torus one leaning from the meridians turns back before the inside), it keeps the angle it
+//! leaves the surface's parameter lines at ([`at_the_angle`]), and comes to every side.
 
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{at_constant_angle, GeodesicError, Shoot, Side};
@@ -265,34 +266,78 @@ pub(super) fn moved_line(
     })
 }
 
-/// How much farther than the line it comes to, by the parameter across it, a curve is carried on so
-/// that the two cross ([`at_the_angle`]).
-const PAST: f64 = 0.25;
+/// The way from a corner to a side's line that its neighbour is carried on to.
+pub(super) struct WayTo {
+    /// The box of the surface up to the line: a geodesic on it ends where it comes to the line.
+    pub(super) dom: Extent2d,
+    /// The parameter held along the line, and what it is there.
+    held: SurfParamType,
+    to: f64,
+}
 
-/// The curve the neighbour of corner `c` is carried on by to a line of `on` (over `dom`) along which
-/// `held` is constant and on which `p` lies, where its geodesic does not come to it: at the angle it
-/// has at the corner to the lines that cross that one ([`at_constant_angle`]), a little past it. With
-/// how fast it runs at the corner. `None` for a neighbour that does not leave towards the line, and
-/// where the surface ends or lies along the way first.
+/// The way from corner `c` to the line of `on` (over `dom`) along which `held` is constant and on
+/// which `p` lies, a side of `base_box`. `None` where the corner is on the line.
+///
+/// The neighbour is followed to the line and no farther: past it the surface is not the face's, and
+/// may be singular (a continued row's speed can fall to nothing just past the distance asked).
+pub(super) fn way_to(
+    k: &Kernel,
+    on: &Surface,
+    dom: &Extent2d,
+    base_box: &Extent2d,
+    c: &ends::Corner<'_>,
+    (held, p): (SurfParamType, Point3),
+) -> Result<Option<WayTo>> {
+    let (from, _) = foot(k, on, dom, c.at)?;
+    let (near, _) = foot(k, on, dom, p)?;
+    let u = held == SurfParamType::U;
+    let (from, near, sides) = if u {
+        (from.x, near.x, base_box.u_interval())
+    } else {
+        (from.y, near.y, base_box.v_interval())
+    };
+    // the side itself, not as near as a point is dropped
+    let to = if (sides.min() - near).abs() < (sides.max() - near).abs() {
+        sides.min()
+    } else {
+        sides.max()
+    };
+    let (mut lo, mut hi) = (dom.min(), dom.max());
+    let (low, high) = if u {
+        (&mut lo.x, &mut hi.x)
+    } else {
+        (&mut lo.y, &mut hi.y)
+    };
+    if from < to {
+        *high = to;
+    } else if from > to {
+        *low = to;
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(WayTo {
+        dom: Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y),
+        held,
+        to,
+    }))
+}
+
+/// The curve the neighbour of corner `c` is carried on by to a side's line of `on` (over `dom`),
+/// `way` there, where its geodesic does not come to it: at the angle it has at the corner to the lines
+/// that cross that one ([`at_constant_angle`]), ending on it. With how fast it runs at the corner.
+/// `None` for a neighbour that does not leave towards the line, and where the surface ends or lies
+/// along the way first.
 pub(super) fn at_the_angle(
     k: &Kernel,
     on: &Surface,
     dom: &Extent2d,
     c: &ends::Corner<'_>,
-    (held, p): (SurfParamType, Point3),
+    way: &WayTo,
     tol: f64,
 ) -> Result<Option<(Curve, f64)>> {
-    let (from, _) = foot(k, on, dom, c.at)?;
-    let (to, _) = foot(k, on, dom, p)?;
-    let (from, to, span) = if held == SurfParamType::U {
-        (from.x, to.x, dom.u_interval())
-    } else {
-        (from.y, to.y, dom.v_interval())
-    };
-    let past = (to + PAST * (to - from)).clamp(span.min(), span.max());
     let stop = 0.1 * tol;
     let made = Shoot::new(k, on, dom, None, 1.0, Side::Left, stop)
-        .and_then(|shoot| at_constant_angle(&shoot, c.at, c.carried, held, past, stop))
+        .and_then(|shoot| at_constant_angle(&shoot, c.at, c.carried, way.held, way.to, stop))
         .map_err(GeodesicError::into_solid_error);
     let Some(made) = native_failure(made)?.filter(|made| made.worst <= stop) else {
         return Ok(None);

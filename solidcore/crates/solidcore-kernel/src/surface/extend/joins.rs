@@ -208,7 +208,7 @@ mod tests {
             .is_none());
 
         // rows 0 to 6: the one on the crease is row 3
-        let mut points = net.cpts().to_vec();
+        let mut points = net.cpts();
         for c in &mut points[3] {
             c.z += 1.0;
         }

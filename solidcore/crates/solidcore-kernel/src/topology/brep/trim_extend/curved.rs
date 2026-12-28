@@ -1964,6 +1964,23 @@ fn settled(
     }
 }
 
+/// The corner where a neighbour carried on along all of `carry`, a curve run from its corner, ends on
+/// `moved`, the moved edge's whole line; `None` where it does not end within the tolerance of it.
+fn ending_on(k: &Kernel, carry: &Carry, moved: &Curve, tol: f64) -> Result<Option<Corner>> {
+    let end = carry.curve.natural_interval().max();
+    if carry.run(end) <= tol {
+        return Ok(None);
+    }
+    let p = carry.curve.evaluate_point(k, end)?;
+    let over = moved.natural_interval();
+    let on = moved.drop_point(k, &over, p, None, tol, None, SolverOperation::Minimize)?;
+    if !(on.success && on.distance <= tol) {
+        return Ok(None);
+    }
+    let along = carry.up_to(k, end)?;
+    Ok(Some(Corner::carried(p, Some(on.parameter), along, None)))
+}
+
 /// The refusal of a neighbour that, carried on, never meets the moved edge.
 fn never() -> SolidError {
     unsupported("a neighbouring edge carried along its tangent never meets the moved edge")
@@ -2511,20 +2528,24 @@ fn trimmed(
             }
             *way = Way::Geodesic;
         }
-        let by_geodesic = || -> Result<Option<Corner>> {
+        let Some(held) = held else {
             let on_way = geodesic(k, on, &dom, lines, c.at, c.carried, reach, tol)?;
             let carry = Carry::geodesic(on_way);
-            corner(k, on, &dom, lines, c.at, &carry, tip, reach, as_read, tol)
+            return corner(k, on, &dom, lines, c.at, &carry, tip, reach, as_read, tol);
         };
-        let Some(held) = held else {
-            return by_geodesic();
+        // to a side's line: the neighbour ends where it comes to it, along its geodesic or, where that
+        // does not come to it, at the angle it has at the corner
+        let Some(to) = middle::way_to(k, on, &dom, base_box, c, (held, tip.end))? else {
+            return Ok(None);
         };
-        // to a side's line the neighbour has a second way, where its geodesic makes no corner
-        if let Some(met) = native_failure(by_geodesic())?.flatten() {
-            return Ok(Some(met));
+        let on_way = geodesic(k, on, &to.dom, lines, c.at, c.carried, reach, tol);
+        if let Some(on_way) = native_failure(on_way)? {
+            let met = ending_on(k, &Carry::geodesic(on_way), tip.moved, tol)?;
+            if met.is_some() {
+                return Ok(met);
+            }
         }
-        let to = (held, tip.end);
-        let Some((curve, speed)) = middle::at_the_angle(k, on, &dom, c, to, tol)? else {
+        let Some((curve, speed)) = middle::at_the_angle(k, on, &dom, c, &to, tol)? else {
             return Ok(None);
         };
         let carry = Carry {
@@ -2533,7 +2554,7 @@ fn trimmed(
             rate: speed,
             line: false,
         };
-        corner(k, on, &dom, lines, c.at, &carry, tip, reach, as_read, tol)
+        ending_on(k, &carry, tip.moved, tol)
     };
     // the corners in the loop's order along the moved edge
     let in_order =
