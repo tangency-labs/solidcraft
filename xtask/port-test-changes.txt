@@ -188,6 +188,7 @@ crates/engine/src/cmd/surface.rs::a_large_patch_saved_by_0_64_0_is_made_again_an
 crates/engine/src/cmd/surface.rs::extend_at_the_middle_only_says_why_the_offset_is_too_far unknown scx's reason is the true one (ruling 2026-12-23): 20 mm towards a centre 10 mm away folds over itself
 crates/engine/src/cmd/surface.rs::extend_both_sloping_tops_of_two_whole_box_flat_walls D124 each top moves exactly the 5 typed, so the walls end at different heights and the crease has a step
 crates/engine/src/cmd/surface.rs::extend_refuses_a_face_that_must_move_on_with_a_second_pick D124 no edge moves on past the 5 typed, so nothing refuses; areas and step derived
+crates/engine/src/cmd/surface.rs::patch_continuity_and_points_cap_a_tube unknown the cap's height was read off a coarse display mesh; its face passes through the point to scx's resolution
 crates/engine/src/cmd/surface_analysis.rs::a_plate_with_a_hole_is_as_thick_at_every_angle unknown 233 is the number of points of solidcore's display mesh; every angle measures the same points
 crates/engine/src/cmd/surface_boundary_tests.rs::a_network_of_curves_that_run_past_saved_by_0_71_0_opens_live D180 the kept body stays, one undo step from the rebuilt one
 crates/engine/src/kernel_case_tests.rs::wall PF5383 the refused fillet was the two top edges of a 30 x 2 x 10 wall at R1.5, which rule B builds as the two...
