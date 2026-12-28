@@ -35,7 +35,7 @@ use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, Ext
 use crate::{EngineError, Result, Session};
 
 #[path = "component_extract_references.rs"]
-mod references;
+pub(in crate::cmd) mod references;
 
 const CMD: &str = "component.extract";
 
@@ -1679,7 +1679,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     {
         let state = s.model.state();
         let now = state.bodies.iter().filter(|b| b.feature == id).collect();
-        references::follow_faces(s, &references::BuiltAnew::new(&was, &before.world, now));
+        references::follow_faces(s, &references::InPlace::new(&was, &before.world, now));
     }
     let mut warnings = sf.warnings;
     warnings.extend(before.check(s, CMD, &sc.name, HistoryChange::Removed)?);
@@ -2246,7 +2246,7 @@ fn history_brought_in(
     {
         let (world, state) = (s.world_state().map_err(text)?, next.model.state());
         let now = state.bodies.iter().filter(|b| ids.contains(&b.feature)).collect();
-        references::follow_faces(&mut next, &references::BuiltAnew::new(old_bodies.iter().copied(), &world, now));
+        references::follow_faces(&mut next, &references::InPlace::new(old_bodies.iter().copied(), &world, now));
     }
     next.refresh();
     rename_kept_pieces(&mut next, s, &ids);
