@@ -1625,9 +1625,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     };
     let has = |f: fn(&Sel) -> bool| sel.iter().any(f);
     let mut v = Vec::new();
-    if let Some((_, label)) = &app.last_command {
+    if let Some((id, label)) = &app.last_command {
         let key = crate::keymap::display_for(app, "edit.repeat").unwrap_or_default();
-        v.push(act("ui.repeat", &format!("Repeat {label}"), "redo").key(&key).on(app.repeat_refusal().is_none()));
+        let command_label = app.tr_command(id, label);
+        let text = tr!(app, "ui.repeat_command", command = command_label);
+        v.push(act("ui.repeat", &text, "redo").key(&key).on(app.repeat_refusal().is_none()));
         v.push(Item::sep());
     }
     // Everything under the cursor, for what lies beneath something else.
@@ -5158,6 +5160,27 @@ mod tests {
         with_plugins(&mut h, &[("few", entries(3)), ("more", entries(1))]);
         let rows = added(&h);
         assert_eq!((rows.len(), rows[1].children.len()), (2, 4), "a separator and one flyout");
+    }
+
+    #[test]
+    fn repeat_item_translates_the_command_and_template() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.last_command = Some(("solid.fillet".into(), "Fillet".into()));
+        {
+            let _german = solidcraft_ui_text::scope("de");
+            h.app.preferences.language = "de".into();
+            let menu = items(&h.app, &Target::Viewport);
+            let repeat = menu.iter().find(|i| i.id == "ui.repeat").expect("Repeat item");
+            assert_eq!(repeat.label, "Wiederholen: Verrunden");
+        }
+        {
+            let _english = solidcraft_ui_text::scope("en");
+            h.app.preferences.language = "en".into();
+            let menu = items(&h.app, &Target::Viewport);
+            let repeat = menu.iter().find(|i| i.id == "ui.repeat").expect("Repeat item");
+            assert_eq!(repeat.label, "Repeat Fillet");
+        }
     }
 
     /// #28152: Show/Hide on a construction row changes only the plane when a body has its name,
