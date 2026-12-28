@@ -501,7 +501,9 @@ the corner is taken out for the inset, the two cylinders mated across it, and th
 from its apex on the axis down to the floor's inset is put back into the result
 (`tube_pinch/corners.rs`, as at a rounded outset's pinched rims). It is done only where no other
 face's inset can reach that piece, and the result is kept only where no wall measured in it is
-under d. A shell with no face open is still refused past r (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
+under d. With no face open the hollow is a cavity of its own: the pieces are put back into the
+cavity's region (`topology/brep/p3.rs`, `opening_region`), and the mitres, nearer than d until they
+are cut off at the apex, are not taken for excess faces (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
 `solidcore-ops/src/offset/tests.rs`).
 
 A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
