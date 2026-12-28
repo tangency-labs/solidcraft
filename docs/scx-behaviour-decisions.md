@@ -1811,7 +1811,7 @@ Each entry says:
 - **Why:** there is no steady order to match. scx keeps its own where solidcore's follows rounding (scx's D28, PF11367, closed on that finding).
 - **Tests:** engine `a_path_picked_where_edges_meet_is_the_edge_0_73_0_takes`.
 
-### 214. A pick saved on a round of one face is the whole round, however many faces it has here
+### 215. A pick saved on a round of one face is the whole round, however many faces it has here
 - **The case:** a radius that varies along a closed rim gave one face on solidcore. scx makes three of it: two halves and a piece of a ball of 0.0031 mm2 at the rim's start. How many faces a round has is scx's choice and can change (PF11398).
 - **Before (the port):** the ball's piece kept the round's plain name, since nothing around told it apart, so a copy of the round saved under that name became that piece, without a word.
 - **Now:** where a pick is saved under the round's own name, but its point lies nearer to another face of the same round, it was made on the round as a whole. Offset Surface, Offset Face, Delete Face, Shell and Draft take every face of the round; a feature that needs one place takes the face the point is nearest to.

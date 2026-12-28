@@ -4705,7 +4705,7 @@ pub(crate) fn whole_split_face_points(
 
 /// The faces a round or chamfer is made of, for a pick saved under the round's own name `name`
 /// (`F2:blend(F1:side|F1:top)`) that lies nearest to one that does not have that name: the pick was
-/// made where the round was one face, so it stands for all of them (decision 214). How many faces
+/// made where the round was one face, so it stands for all of them (decision 215). How many faces
 /// a round has is the kernel's choice (a varying radius on a closed rim can take a piece of a ball
 /// at its start), and the face nothing around tells apart keeps the round's name, however small it
 /// is. The faces must follow on one another: a round that a cut parted is not one any more. The
