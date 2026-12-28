@@ -399,6 +399,15 @@ core; the shell's outer operand keeps the thread. The scope is a rod of one sing
 a coordinate direction that runs from one flat cap to the other. A thread on part of a rod or on a
 larger body, or a wall that leaves some of the ridge, takes the ordinary offset.
 
+The rod may hold other faces, such as a socket, slots or a bore in an end. None of them may lie
+beside a flank, and each must lie inside the root land's cylinder, which is proved on the face's
+control hulls (`consumed.rs`, `within_cylinder`). The ridge then stands on the core's side only.
+Its inset is empty whatever the core holds, since only its own flanks bound it. So the core is the
+body cut by the root land's cylinder, which keeps those faces as they are (`thread_core.rs`,
+`cut_core`; `a_threaded_rod_bored_in_its_end_gets_its_cores_cavity`,
+`solidcore-ops/src/offset/tests.rs`). A face that reaches the root, or a cut that leaves no
+manifold solid, leaves the body to the ordinary offset.
+
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
 [6]), for the shapes below.

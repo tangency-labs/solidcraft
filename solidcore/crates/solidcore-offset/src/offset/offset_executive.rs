@@ -13,7 +13,7 @@ pub(in crate::offset) mod attributes;
 mod breakthrough;
 mod brick;
 pub mod by_shell;
-mod cancel;
+pub(in crate::offset) mod cancel;
 pub(in crate::offset) mod cavity;
 pub(in crate::offset) mod clip;
 pub mod closed_thicken;
