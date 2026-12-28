@@ -2856,7 +2856,7 @@ fn leaving_nothing<T>(
 /// How far from the other operand's boundary a point has to lie to show that a piece was put on
 /// the wrong side of a cut whose intersection loop is closed. A sliver thinner than this, left on
 /// one side or the other, is within what a boolean's tolerances leave open, and is no fault.
-const LOST_PIECE_DEPTH: f64 = 5e-4;
+pub const LOST_PIECE_DEPTH: f64 = 5e-4;
 
 /// A class the clear edges of a face set refute ([`clear_edges_disagree`]).
 struct Refuted {
