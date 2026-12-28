@@ -104,13 +104,46 @@ class ResultsDiff(unittest.TestCase):
         b, h = self.dirs({"a": BUILT}, {"a": {"values": {"volume": [2.0]}, "ints": {"status": [0]}}})
         prs = [
             {"number": 1, "title": "speed", "url": "u1", "body": "Faster."},
-            {"number": 2, "title": "fillet", "url": "u2", "body": "Results change: yes\n"},
+            {"number": 2, "title": "fillet", "url": "u2", "body": "Results change: yes, `u.x/a`\n"},
         ]
         failed, text = r.issue_text(b, h, prs)
         self.assertFalse(failed)
         self.assertIn("u.x/a: values.volume: [1.0] -> [2.0]", text)
-        self.assertIn("[#2](u2) fillet: declares `Results change: yes`", text)
-        self.assertIn("[#1](u1) speed: declares no results change", text)
+        self.assertIn("[2](u2) `fillet`: declares `Results change: yes`", text)
+        self.assertIn("[1](u1) `speed`: declares no results change", text)
+
+    def test_nightly_a_note_covers_its_own_family_only(self):
+        b, h = self.dirs({"a": BUILT}, {"a": {"values": {"volume": [2.0]}, "ints": {"status": [0]}}})
+        other = {"number": 1, "title": "t", "url": "u", "body": "Results change: yes"}
+        failed, text = r.issue_text(b, h, [other])
+        self.assertTrue(failed, "somebody else's line covers nothing it does not name")
+        self.assertIn("moved and declared by no pull request: 1\n  u.x/a", text)
+        note = {**other, "files": ["crates/kernel/src/result_versions/pending/blend-foot.txt"]}
+        self.assertTrue(r.covers(note, "blend.fillet_corner_p3/gen0001"))
+        self.assertFalse(r.covers(note, "boolean.x/gen0001"))
+        self.assertFalse(r.covers(note, "intersect.x/gen0001"))
+
+    def test_nightly_a_long_list_still_fits_in_a_comment(self):
+        b, h = self.dirs({"a": BUILT}, {"a": {"error": "nl_error"}})
+        prs = [{"number": n, "title": "t" * 200, "url": "https://github.com/o/r/pull/1", "body": ""} for n in range(400)]
+        failed, text = r.issue_text(b, h, prs)
+        self.assertTrue(failed)
+        self.assertLess(len(text), 56_000)
+        self.assertIn("u.x/a", text)
+        self.assertIn("Cut here", text)
+        self.assertNotIn("//github.com/", text, "no back-reference on every pull request")
+
+    def test_a_body_names_a_unit_or_case_only_with_its_line(self):
+        def says(body):
+            return r.covers({"body": body}, "intersect.drop_p1/gen0011")
+        self.assertTrue(says("Results change: yes, intersect.drop_p1/gen0011."))
+        self.assertTrue(says("**Results change:** only here\n\n`intersect.drop_p1` moves"))
+        self.assertFalse(says("Results change: yes, `intersect.drop_p1/gen0012`"))
+        self.assertFalse(says("Results change: yes, `gen0011` of another unit"))
+        self.assertFalse(says("Results change: yes, `intersect.drop_p12`"))
+        self.assertFalse(says("Results change: no. I ran intersect.drop_p1/gen0011"))
+        self.assertTrue(r.covers({"body": "Results change: yes. Moved: `sweep5-letter_g-e1-r1.0`"},
+                                 "blend.x/sweep5-letter_g-e1-r1.0"))
 
     def test_nightly_an_undeclared_move_fails_and_nothing_moved_writes_no_issue(self):
         b, h = self.dirs({"a": BUILT}, {"a": {"values": {"volume": [2.0]}, "ints": {"status": [0]}}})

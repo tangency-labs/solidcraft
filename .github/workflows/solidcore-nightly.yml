@@ -141,9 +141,16 @@ jobs:
                 done \
               | sed -nE 's/^Merge (pull request )?#([0-9]+).*/\2/p; t; s/.*\(#([0-9]+)\)$/\1/p' \
               | sort -un > "$RUNNER_TEMP/prs.txt" || true
-            while read -r n; do
-              gh api "repos/$GITHUB_REPOSITORY/pulls/$n" --jq '{number, title, url: .html_url, body: (.body // "")}'
-            done < "$RUNNER_TEMP/prs.txt" | jq -s . > "$RUNNER_TEMP/prs.json"
+            # Their bodies and files, 40 to a call: a result note among the files declares its family.
+            xargs -r -n 40 < "$RUNNER_TEMP/prs.txt" | while read -r numbers; do
+              fields=""
+              for n in $numbers; do
+                fields+=" p$n: pullRequest(number: $n) { number title url body files(first: 100) { nodes { path } } }"
+              done
+              gh api graphql -F owner='{owner}' -F name='{repo}' \
+                -f query="query(\$owner: String!, \$name: String!) { repository(owner: \$owner, name: \$name) { $fields } }" \
+                --jq '.data.repository[] | {number, title, url, body, files: [.files.nodes[].path]}'
+            done | jq -s . > "$RUNNER_TEMP/prs.json"
             python3 -I scripts/ci/results_diff.py base head --prs "$RUNNER_TEMP/prs.json" \
               --issue "$RUNNER_TEMP/issue.md" --summary "$GITHUB_STEP_SUMMARY" || failed=1
           fi

@@ -26,12 +26,15 @@ What counts, and why:
   recorded `status` array that was all zero and no longer is): valid input never becomes a
   refusal. A PR may make it on purpose, naming each case on its own body line
   `New refusal: <unit>/<case>: <why>`.
-* Any other moved, added or removed case: expected when a PR declared it with the line
-  `Results change: yes`, otherwise a failure.
+* Any other moved, added or removed case: expected when a PR declared it, otherwise a failure.
+  One body (`--body`) declares its moves with the line `Results change: yes`. In the nightly a PR
+  covers only what it names: the units of the family of a result note it adds
+  (`result_versions/pending/<family>-*.txt`), and with a `Results change:` line the units and
+  cases its body names. So nobody's note hides another PR's move.
 * A case refused before that builds now is never a failure: it is listed as fixed.
 
 `--body FILE` reads one PR body. `--prs FILE` reads the day's merged pull requests that touched
-solidcore/ (a JSON list of {number, title, url, body}); their bodies declare together, and
+solidcore/ (a JSON list of {number, title, url, body, files}), and
 `--issue FILE` writes the issue text (rows and those PRs) when anything moved. Without either,
 moves and refusals are reported, not failed. Cases that break (a panic or a harness error) fail
 the goldens binary itself before this runs.
@@ -49,6 +52,8 @@ import sys
 from dataclasses import dataclass, field
 
 MAX_LISTED = 40
+# GitHub refuses a comment over 65,536 characters; the workflow adds a few lines of its own.
+MAX_TEXT = 55_000
 
 
 def load(path: str) -> dict[str, dict]:
@@ -203,7 +208,32 @@ def declared(body: str) -> tuple[bool, set[str]]:
     return yes, refusals
 
 
-def run(base_dir: str, head_dir: str, body: str | None) -> tuple[bool, list[str]]:
+NOTE = re.compile(r"(?:^|/)result_versions/pending/([a-z]+)-[^/]*\.txt$")
+# The result family of each group of units that runs whole operations. The others (intersections,
+# topology, surfaces) are shared by every family, so only their own name declares them.
+FAMILY = {"blend": "blend", "boolean": "boolean", "offset": "offset", "primitive": "make", "sweep": "make"}
+
+
+def note_families(pr: dict) -> set[str]:
+    """The families of the result notes a pull request adds."""
+    return {m[1] for f in pr.get("files") or [] if (m := NOTE.search(f))}
+
+
+def covers(pr: dict, name: str) -> bool:
+    """Whether a pull request declares the move of `<unit>/<case>`."""
+    unit, case = name.split("/", 1)
+    if FAMILY.get(unit.split(".")[0]) in note_families(pr):
+        return True
+    body = pr.get("body") or ""
+    if not re.search(r"^\W*Results change:(?!\s*(?:no|none)\b)", body, re.MULTILINE | re.IGNORECASE):
+        return False
+    # `gen0012` and `mat0064` are names in many units: those count only with their unit.
+    words = [name, unit] + ([] if re.fullmatch(r"[a-z]+\d+", case) else [case])
+    return any(re.search(rf"(?<![\w.]){re.escape(w)}(?![\w/]|\.\w)", body) for w in words)
+
+
+def run(base_dir: str, head_dir: str, body: str | None, prs: list[dict] | None = None) -> tuple[bool, list[str]]:
+    """Whether the moves fail, and the report's lines. With `prs`, each declares only its own."""
     rep = compare(base_dir, head_dir)
     out: list[str] = []
     failed = False
@@ -238,7 +268,17 @@ def run(base_dir: str, head_dir: str, body: str | None) -> tuple[bool, list[str]
     section("cases added", rep.added)
     section("cases removed", rep.removed)
     section("refused before, built now", rep.fixed)
-    if moves and body is not None and not yes:
+    if prs is not None:
+        loose = [n for n in moves if not any(covers(p, n) for p in prs)]
+        section("moved and declared by no pull request", loose)
+        if loose:
+            failed = True
+            out.append(
+                "FAIL: no pull request declares these moves, by a result note of their family or by "
+                "naming them. Find the change that made them: they are right and get declared, or "
+                "they are a regression."
+            )
+    elif moves and body is not None and not yes:
         failed = True
         out.append(
             "FAIL: results moved and the PR body does not say `Results change: yes`. A change that "
@@ -255,7 +295,7 @@ def run(base_dir: str, head_dir: str, body: str | None) -> tuple[bool, list[str]
 def issue_text(base_dir: str, head_dir: str, prs: list[dict]) -> tuple[bool, str | None]:
     """The nightly check: whether it fails, and the issue text (None when nothing moved)."""
     body = "\n".join(p.get("body") or "" for p in prs)
-    failed, lines = run(base_dir, head_dir, body)
+    failed, lines = run(base_dir, head_dir, body, prs)
     rep = compare(base_dir, head_dir)
     if not (rep.new_refusals or rep.new_unsound or rep.moved or rep.added or rep.removed or rep.fixed):
         return failed, None
@@ -272,10 +312,17 @@ def issue_text(base_dir: str, head_dir: str, prs: list[dict]) -> tuple[bool, str
         out.append("None: nothing merged explains a move, so every move is unexpected.")
     for p in prs:
         yes, named = declared(p.get("body") or "")
+        notes = note_families(p)
         says = "declares `Results change: yes`" if yes else "declares no results change"
+        if notes:
+            says += ", result notes: " + ", ".join(sorted(notes))
         if named:
             says += ", new refusals: " + ", ".join(sorted(named))
-        out.append(f"- [#{p['number']}]({p['url']}) {p['title']}: {says}")
+        # Through redirect.github.com and with the title as code, so that a night with 150 pull
+        # requests leaves no "mentioned" entry on each of them and on the issues in their titles.
+        url = p["url"].replace("https://github.com/", "https://redirect.github.com/")
+        title = p["title"].replace("`", "'")
+        out.append(f"- [{p['number']}]({url}) `{title}`: {says}")
     out.append("")
     out.append(
         "Declared moves are expected. Anything else is a regression to fix or to explain on the "
@@ -283,7 +330,10 @@ def issue_text(base_dir: str, head_dir: str, prs: list[dict]) -> tuple[bool, str
         if failed
         else "Every move was declared by a PR above, so this is expected."
     )
-    return failed, "\n".join(out) + "\n"
+    text = "\n".join(out) + "\n"
+    if len(text) > MAX_TEXT:
+        text = text[: text.rfind("\n", 0, MAX_TEXT)] + "\n\nCut here: too long for one comment. The run's artifact has every file.\n"
+    return failed, text
 
 
 def prune_known(d: str) -> int:

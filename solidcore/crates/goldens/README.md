@@ -23,9 +23,11 @@ with the truth and soundness checks, and compares the results with the night bef
   a refusal. A change that means it names each case on its own PR body line,
   `New refusal: <unit>/<case>: <why>`.
 * **Fails unless a PR declared it:** any other moved, added or removed case. The PRs merged that
-  day that touched `solidcore/` declare together: a body line `Results change: yes`, with the
-  cases, why the new results are right and, for geometry, pictures. A speed-up or a refactor
-  says nothing and must move nothing.
+  day that touched `solidcore/` each declare only their own: a result note
+  (`result_versions/pending/<family>-*.txt`) covers the units of its family (`blend`, `boolean`,
+  `offset`, and `make` for `primitive` and `sweep`); a body line `Results change: yes` covers the
+  units and cases the body names, with why the new results are right and, for geometry,
+  pictures. A speed-up or a refactor says nothing and must move nothing.
 * A case refused before that builds now never fails: it is listed as fixed.
 * Any move at all opens the issue "SolidCore nightly: results moved", or comments on it while
   it is open, with the changed rows and the day's pull requests, so a move is traced to the PR
