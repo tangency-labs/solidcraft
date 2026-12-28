@@ -1,0 +1,1 @@
+offset: rounds made while offsetting or shelling keep smoothly joined rounds together where a square cut would part them wrongly (#42252)
