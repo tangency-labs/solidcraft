@@ -247,7 +247,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                     let rect = egui::Rect::from_center_size(egui::pos2(chip.rect.right() - size / 2.0, chip.rect.center().y), egui::vec2(size, size));
                     let button = ui_kit::icon_button_at(ui, rect, "close", clear_tip);
                     crate::scenario::publish_handle(handles[1], button.rect.center());
-                    *clear = button.clicked();
+                    *clear = super::geometry_pick::cleared(&button, &chip);
                 }
             });
         }
