@@ -10,7 +10,7 @@
 //! its other sides, as long as those cuts are parallel to the move too.
 //!
 //! So the flat and the fillets beside it move as one, their edges and vertices with them; each
-//! edge that runs from a moved vertex along the move is drawn to the vertex's new place; and the
+//! edge that runs from moved vertices along the move is drawn to their new places; and the
 //! walls those edges bound are continued where they grow. That is the part as modelled when
 //! nothing else is in the way: every other face near the space the moved faces sweep must be a
 //! wall parallel to the move ([`clear`]). Then the space swept is all empty: from a point of the
@@ -56,7 +56,7 @@ struct Slide {
     points: Vec<(VertexId, Vec3)>,
     /// The moved edges, each with its moved curve and its interval on it.
     moved: Vec<(EdgeId, Curve, Extent1d)>,
-    /// The edges drawn along the move to a moved vertex, each with its new line.
+    /// The edges drawn along the move to moved vertices, each with its new line.
     drawn: Vec<(EdgeId, Curve)>,
     /// The moved faces with their moved surfaces, and the walls beside them with theirs.
     surfaces: Vec<(FaceId, Surface)>,
@@ -251,7 +251,8 @@ fn clear(
 
 /// The new geometry of the faces `moving` moved `reach` along the unit vector `along`, and of the
 /// edges and walls that follow them, or `None` where an edge from a moved vertex is no straight
-/// line along the move, would end at or past its other end, or runs between two moved vertices.
+/// line along the move or would end at or past its other end. Each endpoint follows its own
+/// membership in the moved vertices, including an edge between two of them on unmoved walls.
 fn planned(
     k: &Kernel,
     b: &Brep,
@@ -302,15 +303,13 @@ fn planned(
             return Ok(None);
         };
         let starts = vertices.contains(&start);
-        if starts == vertices.contains(&end) || !curve.is_linear(k, tol, false)?.linear {
+        let ends = vertices.contains(&end);
+        if (!starts && !ends) || !curve.is_linear(k, tol, false)?.linear {
             return Ok(None);
         }
         let (from, to) = (vertex::point(b, start)?, vertex::point(b, end)?);
-        let (new_from, new_to) = if starts {
-            (from + by, to)
-        } else {
-            (from, to + by)
-        };
+        let new_from = if starts { from + by } else { from };
+        let new_to = if ends { to + by } else { to };
         let (old, new) = (to - from, new_to - new_from);
         let (length, new_length) = (old.length(), new.length());
         // how far the edge stands off the move's direction over its own length
@@ -325,7 +324,10 @@ fn planned(
         let line = BSplineCurve::create_line_segment(3, new_from, new_to)?;
         drawn.push((e, Curve::from(line)));
         let faces = edge::faces(b, e, None)?;
-        if new_length > length {
+        // A cut can leave a wall between the flat and its fillet with every vertex moving.
+        // Its side edge then translates without growing, but its surface's finite domain
+        // still has to reach the translated boundary (as do the walls beside that edge).
+        if (starts && ends) || new_length > length {
             growing.extend(faces.iter().copied());
         }
         beside.extend(faces);
