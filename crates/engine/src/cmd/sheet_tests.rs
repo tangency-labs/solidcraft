@@ -2016,6 +2016,39 @@ fn a_saved_contour_flange_keeps_its_side_and_what_is_built_on_it() {
     }
 }
 
+/// A saved contour flange whose arc has room for the metal on the side it was picked for only is
+/// edited on that side (#42731): the edit tried it on the other, and was refused.
+#[test]
+fn a_saved_contour_flange_is_edited_on_the_side_it_keeps() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "thickness": "2.5 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    let h = 2.0 / 2f64.sqrt();
+    run(&mut s, "sketch.arc.three_point", json!({"start": [30, 0], "through": [30.0 + h, 2.0 - h], "end": [32, 2], "id": "a1"}));
+    run(&mut s, "sketch.line", json!({"points": [[32, 2], [32, 30]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let flange =
+        |curves: [&str; 3], distance: &str, flip: bool| json!({"type": "contour", "sketch": 1, "curves": curves, "distance": distance, "flip": flip});
+    // As drawn, 2.5 mm of metal has no room inside the 2 mm arc.
+    let error = s.execute("sheet.flange", &flange(["l1", "a1", "l2"], "30", true)).unwrap_err().to_string();
+    assert!(error.contains("no larger than the sheet is thick"), "{error}");
+    run(&mut s, "sheet.flange", flange(["l1", "a1", "l2"], "30", false));
+    let wide = volume(&mut s);
+    // The same part, saved with its lines picked from the other end and flipped.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let feature = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    let id = feature["id"].clone();
+    feature["curves"] = json!(["l2", "a1", "l1"]);
+    feature["flip"] = json!(true);
+    feature["as_picked"] = json!(true);
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(rel(volume(&mut s), wide) < 1e-9, "{} for {wide}", volume(&mut s));
+    let params = flange(["l2", "a1", "l1"], "60", true);
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "sheet.flange", "params": params}));
+    assert!(rel(volume(&mut s), 2.0 * wide) < 1e-9, "{} for twice {wide}", volume(&mut s));
+}
+
 /// A path flange makes the flanges its path's lines draw, each line one flange as long as the
 /// line and each corner one bend: the same part as the edge flange with further bends, in one
 /// feature and one body.

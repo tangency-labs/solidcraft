@@ -2854,7 +2854,7 @@ fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Val
 
 /// A contour flange saved with its metal on the side its curves were picked for keeps that side
 /// through an edit that leaves its curves as they are (#42731). Picked anew, it runs as a new one does.
-fn keep_contour_side(old: &FeatureKind, new: &mut FeatureKind) {
+pub(super) fn keep_contour_side(old: &FeatureKind, new: &mut FeatureKind) {
     if let FeatureKind::SheetContour { sketch, curves, as_picked, .. } = new {
         *as_picked = matches!(old, FeatureKind::SheetContour { sketch: from, curves: was, as_picked: true, .. } if from == sketch && was == curves);
     }

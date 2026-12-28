@@ -754,22 +754,23 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(_) => return Err(bad(cmd, "`symmetric` must be a boolean")),
             };
             let rule = rule_param(s, p, cmd)?;
-            add_feature(
-                s,
-                p,
-                FeatureKind::SheetContour {
-                    sketch: SketchId(sketch),
-                    curves,
-                    distance,
-                    radius,
-                    rule,
-                    orientation,
-                    symmetric,
-                    flip: bool_(p, "flip").unwrap_or(false),
-                    reverse: bool_(p, "reverse").unwrap_or(false),
-                    as_picked: false,
-                },
-            )
+            let mut kind = FeatureKind::SheetContour {
+                sketch: SketchId(sketch),
+                curves,
+                distance,
+                radius,
+                rule,
+                orientation,
+                symmetric,
+                flip: bool_(p, "flip").unwrap_or(false),
+                reverse: bool_(p, "reverse").unwrap_or(false),
+                as_picked: false,
+            };
+            // An edit tries the flange on the side it keeps: the other may have no room for it.
+            if let Some(old) = s.redefining.and_then(|id| s.doc.feature(id)) {
+                super::edit::keep_contour_side(&old.kind, &mut kind);
+            }
+            add_feature(s, p, kind)
         }
         FlangeType::Edge => {
             let edges = flange_edges(s, p, cmd)?;
