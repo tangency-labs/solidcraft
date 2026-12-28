@@ -6650,6 +6650,31 @@ mod tests {
         assert_eq!(s.doc.features.len(), features);
     }
 
+    /// To Object at a spline face 10 wide, as wide as one wall (#42540): the cubic (x, z) = (0, −15)
+    /// (10/3, −16) (20/3, −14) (10, −15), at −15 in the mean and falling by 0.3 at its end. One wall over it
+    /// is 150; one joined to it over x 10…20 meets the face's surface, extended, at 15 + 0.3 × 5 = 16.5: 315;
+    /// and one apart over x 30…40 at 15 + 0.3 × 25 = 22.5: 375.
+    #[test]
+    fn surface_extrude_to_a_spline_face_as_wide_as_one_wall_reaches_it_with_the_others() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "C"}));
+        let third = 10.0 / 3.0;
+        let points = [[0.0, 15.0], [third, 16.0], [2.0 * third, 14.0], [10.0, 15.0]];
+        run(&mut s, "sketch.spline.control_knots", json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": ["s1"], "distance": 10, "direction": "symmetric", "body_name": "Lid"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["over"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]], "ids": ["beside"]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [40, 0]], "ids": ["apart"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (name, curves, want) in [("One", vec!["over"], 150.0), ("Joined", vec!["over", "beside"], 315.0), ("Two", vec!["over", "apart"], 375.0)] {
+            // on the face at x = 2: 15 + 3 × 0.2 × 0.8² − 3 × 0.2² × 0.8 = 15.288
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": curves, "to": [2, 2, -15.288], "body_name": name}));
+            assert!((area(&s, name) - want).abs() < want * 1e-6, "{name}: {}", area(&s, name));
+        }
+    }
+
     /// To Next (#16537): each wall runs on until it first meets a body, any face of a solid or
     /// surface body as it is, with no pick. The expected values are worked out by hand from the
     /// shapes, not taken from a run.
@@ -8440,6 +8465,24 @@ mod tests {
         assert!((area(&s, "Tube") - saved).abs() < 1e-9 * whole, "kept as saved");
         run(&mut s, "edit.undo", json!({}));
         let got = area(&s, "Tube");
+        assert!((got - whole).abs() < 2e-3 * whole, "{got} vs {whole}");
+    }
+
+    /// #37535: `surface-sweep-crossing-0.71.0.sc`, a circle of radius 1 swept by SolidCraft 0.71.0
+    /// along 20 up y, a sharp corner, 5 along x, three quarters of a turn of radius 3 and 13 up,
+    /// crossing itself 2 from the corner, lost walls to that corner's mitre. It opens showing what
+    /// it saved; the rebuild has every wall, says so, and Undo shows it: 2π × (20 + 5 + 4.5π + 13).
+    #[test]
+    fn a_surface_sweep_crossing_itself_saved_by_0_71_without_walls_rebuilds_once() {
+        let mut s = opened_0_62_0("surface-sweep-crossing-0.71.0.sc");
+        let saved = area(&s, "T");
+        let whole = std::f64::consts::TAU * (38.0 + 4.5 * std::f64::consts::PI);
+        assert!(saved < 0.9 * whole, "shown as saved: {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("T came out differently"), "{said}");
+        assert!((area(&s, "T") - saved).abs() < 1e-9 * whole, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        let got = area(&s, "T");
         assert!((got - whole).abs() < 2e-3 * whole, "{got} vs {whole}");
     }
 
@@ -16162,6 +16205,40 @@ mod tests {
         assert!((area(&s, "Floor") - 270.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Floor"));
         run(&mut s, "edit.undo", json!({}));
         assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "the rebuilt L: {}", area(&s, "Floor"));
+    }
+
+    /// `extend-up-to-spline-wall-on-rim-0.75.0.sc` (#42540): a U-shaped sheet, its right leg to y = 60,
+    /// whose left leg, 10 wide, is extended from y = 30 up to a spline wall at y = 45 exactly as wide.
+    /// SolidCraft 0.75.0 cut 75 mm² off the right leg too: 1300 + 150 - 75 = 1375. It opens showing that
+    /// and says that the sheet came out differently; the rebuild leaves the right leg whole, 1450.
+    #[test]
+    fn an_extend_saved_by_0_75_that_cut_the_other_leg_rebuilds_with_it_whole() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-up-to-spline-wall-on-rim-0.75.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((area(&s, "U") - 1375.0).abs() < 1e-6, "shown as saved: {}", area(&s, "U"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("U came out differently"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "U") - 1450.0).abs() < 1e-6, "rebuilt: {}", area(&s, "U"));
+    }
+
+    /// `trim-spline-tool-on-rim-0.75.0.sc` (#42540): a U-shaped sheet of 1000 mm² whose left leg, 10
+    /// wide, is crossed at y = 15 by a spline wall exactly as wide, keeping the base. SolidCraft 0.75.0
+    /// continued the wall across the right leg and cut 75 mm² off that too: 1000 - 150 - 75 = 775. It
+    /// opens showing that and says that the sheet came out differently; the rebuild cuts the left leg
+    /// alone, 850.
+    #[test]
+    fn a_trim_saved_by_0_75_that_cut_the_other_leg_too_rebuilds_with_it_whole() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trim-spline-tool-on-rim-0.75.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((area(&s, "U") - 775.0).abs() < 1e-6, "shown as saved: {}", area(&s, "U"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("U came out differently"), "{said}");
+        assert!((area(&s, "U") - 775.0).abs() < 1e-6, "kept as saved: {}", area(&s, "U"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "U") - 850.0).abs() < 1e-6, "rebuilt: {}", area(&s, "U"));
     }
 
     /// `mutual-trim-bent-0.70.0.sc` (#37815): the sheet (x, z) = (−6, 2) (0, 8) (5, 1.5),
