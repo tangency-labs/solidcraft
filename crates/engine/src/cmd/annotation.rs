@@ -38,7 +38,7 @@ use crate::{EngineError, Result, Session};
 
 #[path = "annotation_import.rs"]
 mod import;
-pub(super) use import::add_step_pmi;
+pub(super) use import::{add_step_pmi, settle_step_pmi};
 
 const PLANE_ADD: &str = "annotation.plane.add";
 const PLANE_EDIT: &str = "annotation.plane.edit";

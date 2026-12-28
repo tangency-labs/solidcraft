@@ -1,0 +1,1 @@
+blend: the edge two rounds share is trimmed on the second round within its tolerance
