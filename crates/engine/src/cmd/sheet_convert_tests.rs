@@ -3025,3 +3025,55 @@ fn a_converted_sheet_saved_by_0_66_0_rebuilds_with_its_panels_keyed_by_face_name
         assert!((volume(&mut s) - 15285.929).abs() < 0.01, "{file:?}: {}", volume(&mut s));
     }
 }
+
+/// #42684: builds up to 0.51.2 named the rims of a converted sheet's walls by where each lies to its
+/// bend (`F3:far:<wall>`, `F3:end0:<wall>`); later builds name each by the edge of the body it was.
+/// `converted-sheet-rims-0.51.2.json` has the designs 0.51.2 saved of one tray (100 mm long) with a
+/// flange, a hem, a fillet, a sketch or a projection on such a rim, or on what was made there, also
+/// where a wall has a slanted rim or a notch, and the volume 0.51.2 gives each, as saved and made 20
+/// mm longer. Each opens as it was: nothing fails, every projected point is where it was saved and
+/// the volumes are the same, and so once more after this build has saved it.
+#[test]
+fn designs_saved_by_0_51_2_find_the_rims_of_their_converted_sheets() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/fixtures/converted-sheet-rims-0.51.2.json")).unwrap();
+    assert_eq!(cases.len(), 23);
+    let failed = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    let mut wrong = Vec::new();
+    for case in &cases {
+        let name = case["case"].as_str().unwrap();
+        let mut json = case["design"].to_string();
+        for opened in ["as 0.51.2 saved it", "saved again"] {
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&json).unwrap());
+            if !failed(&s).is_empty() {
+                wrong.push(format!("{name}, {opened}: {:?}", failed(&s)));
+                continue;
+            }
+            let (got, want) = (volume(&mut s), case["volume"].as_f64().unwrap());
+            if (got - want).abs() > 1e-3 {
+                wrong.push(format!("{name}, {opened}: {got} mm3, not {want}"));
+            }
+            let state = s.model.state();
+            for saved in case["design"]["features"].as_array().unwrap().iter().filter(|f| f["type"] == "sketch") {
+                let sketch = serde_json::to_value(&state.sketch(saved["id"].as_u64().unwrap()).unwrap().sketch).unwrap();
+                let points = |sketch: &Value| -> Vec<(String, [f64; 2])> {
+                    let list = sketch["points"].as_array().cloned().unwrap_or_default();
+                    list.iter().map(|p| (p["id"].to_string(), [0, 1].map(|k| p["pos"][k].as_f64().unwrap()))).collect()
+                };
+                let (was, now) = (points(&saved["sketch"]), points(&sketch));
+                let same = was.len() == now.len()
+                    && was.iter().zip(&now).all(|((a, p), (b, q))| a == b && (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6);
+                if !same || sketch["links"].as_array().is_some_and(|l| l.iter().any(|l| l["lost"] == true)) {
+                    wrong.push(format!("{name}, {opened}: {was:?} is now {now:?}, {}", sketch["links"]));
+                }
+            }
+            json = s.doc.to_json();
+            let Some(want) = case["longer"].as_f64() else { continue };
+            run(&mut s, "timeline.edit", json!({"feature": 1, "set": {"length": "120"}}));
+            let got = volume(&mut s);
+            if !failed(&s).is_empty() || (got - want).abs() > 1e-3 {
+                wrong.push(format!("{name}, {opened}, 20 mm longer: {got} mm3, not {want}: {:?}", failed(&s)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
