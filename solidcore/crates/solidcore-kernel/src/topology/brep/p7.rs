@@ -1574,6 +1574,15 @@ fn seam_partner_at(
     Ok(false)
 }
 
+/// Whether a loop's `curve` is made no edge: it is a point, or shorter than the zone tolerance.
+fn makes_no_edge(k: &Kernel, curve: &Curve, zone_tol: f64) -> Result<bool> {
+    let is_degen = ignored(curve.is_degenerate(k, EFF_ZERO, None))?.unwrap_or(false);
+    let approx_len = curve
+        .approximate_length(k, &curve.natural_interval(), 5, false)?
+        .0;
+    Ok(is_degen || approx_len < zone_tol)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn make_face_with_curves_transfer_impl(
     k: &mut Kernel,
@@ -1776,6 +1785,18 @@ fn make_face_with_curves_transfer_impl(
     }
 
     let at_apart = |p: Point3| apart.iter().any(|q| q.distance(p) <= 2.0 * zone_tol);
+    // whether one of `slots` still makes an edge; without one the curve before them closes
+    // the loop
+    let later_edge = |k: &Kernel, curves: &[Option<Curve>], slots: std::ops::Range<usize>| {
+        for slot in slots.filter(|slot| !vertex_slots.contains(slot)) {
+            if let Some(Some(curve)) = curves.get(slot) {
+                if !makes_no_edge(k, curve, zone_tol)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Result::Ok(false)
+    };
     // make the wire edges and vertices of every loop
     let mut sorted_loops: Vec<usize> = Vec::new();
     let mut edges: Vec<EdgeId> = Vec::new();
@@ -1802,9 +1823,7 @@ fn make_face_with_curves_transfer_impl(
                 continue;
             };
             let ivl = curve.natural_interval();
-            let is_degen = ignored(curve.is_degenerate(k, EFF_ZERO, None))?.unwrap_or(false);
-            let approx_len = curve.approximate_length(k, &ivl, 5, false)?.0;
-            if is_degen || approx_len < zone_tol {
+            if makes_no_edge(k, &curve, zone_tol)? {
                 degenerate += 1;
                 continue;
             }
@@ -1886,7 +1905,10 @@ fn make_face_with_curves_transfer_impl(
                     index: 0,
                     distance: 0.0,
                 }
-            } else if jj + 1 < n && at_apart(end_pt) && start_pt.distance(end_pt) > 2.0 * zone_tol {
+            } else if at_apart(end_pt)
+                && start_pt.distance(end_pt) > 2.0 * zone_tol
+                && later_edge(k, &curves_3d, curve_total + jj + 1..curve_total + n)?
+            {
                 // (not upstream) another pass of the loop through the point: its own vertex
                 VertexMatch {
                     found: false,
@@ -3607,6 +3629,74 @@ mod tests {
         let (owners, edges, vertices) = build(&[]);
         assert_eq!((edges, vertices), (4, 4));
         assert!(owners.iter().all(Option::is_some), "{owners:?}");
+    }
+
+    /// A triangle whose first corner is a point kept apart, with a last slot that makes no edge
+    /// (no curve, or one a ten-millionth long): the third side closes the loop at the first
+    /// corner's vertex. It used to end at a second vertex there and leave the loop open.
+    #[test]
+    fn a_loop_closes_at_a_point_kept_apart_when_its_last_slot_makes_no_edge() {
+        let line = |p: (f64, f64), q: (f64, f64)| {
+            Curve::from(
+                BSplineCurve::create_line_segment(
+                    3,
+                    Vec3::new(p.0, p.1, 0.0),
+                    Vec3::new(q.0, q.1, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        for last in [None, Some(line((0.0, 0.0), (1e-7, 0.0)))] {
+            for apart in [&[][..], &[Point3::new(0.0, 0.0, 0.0)][..]] {
+                let mut k = Kernel::default();
+                let mut b = Brep::new();
+                let region = b
+                    .add_region_record(Region {
+                        in_brep: true,
+                        ..Region::default()
+                    })
+                    .unwrap();
+                b.set_infinite_region(Some(region));
+                let mut owners = Vec::new();
+                let mut records = crate::topology::topology::NotifyRecords::new();
+                let mut attributes = AttributeStore::default();
+                let mut env = ed::NotifyEnv {
+                    records: &mut records,
+                    attributes: &mut attributes,
+                    context: None,
+                    key_of: &key_of,
+                };
+                let last = last.as_ref().map(|c| c.clone_for_evaluation().unwrap());
+                make_face_with_curve_owners_at_vertices(
+                    &mut k,
+                    &mut b,
+                    Some(region),
+                    FaceCurvesInput {
+                        loops: vec![4],
+                        curves_3d: Some(vec![
+                            Some(line((0.0, 0.0), (1.0, 0.0))),
+                            Some(line((1.0, 0.0), (1.0, 1.0))),
+                            Some(line((1.0, 1.0), (0.0, 0.0))),
+                            last,
+                        ]),
+                        orientations: vec![OrientType::Same; 4],
+                        ..FaceCurvesInput::default()
+                    },
+                    plane(),
+                    &dom(),
+                    OrientType::Same,
+                    None,
+                    &face_ref,
+                    &[],
+                    false,
+                    apart,
+                    &mut owners,
+                    &mut env,
+                )
+                .unwrap();
+                assert_eq!((b.edges().len(), b.vertices().len()), (3, 3), "{apart:?}");
+            }
+        }
     }
 
     /// The unit square again, its first side on the parameters -0.03 to 0.67 and ending 3e-5
