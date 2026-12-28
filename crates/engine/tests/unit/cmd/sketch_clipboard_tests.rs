@@ -630,6 +630,25 @@ fn copy_paste_keeps_a_line_equal_to_an_external_arc() {
     assert!(sk.constraints.iter().any(|c| c.kind == ConstraintKind::EqualLineArc { a, b }));
 }
 
+#[test]
+fn paste_skips_equal_when_the_external_arc_became_a_circle() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 0], "through": [25, 5], "end": [30, 0]}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": "l1", "b": "a1"}));
+    run(&mut s, "sketch.cut", json!({"entities": ["l1"]}));
+
+    // As when rebuilding a projection, keep the external curve's id.
+    let sk = std::sync::Arc::make_mut(&mut s.doc).sketch_mut(s.active_sketch.unwrap()).unwrap();
+    let arc = sk.curve_index("a1").unwrap();
+    let CurveKind::Arc { c, .. } = sk.curves[arc].kind else { panic!("expected an arc") };
+    sk.curves[arc].kind = CurveKind::Circle { c, r: 5.0 };
+    let pasted = run(&mut s, "sketch.paste", json!({"translate": [0, 10]}));
+    assert_eq!(strs(&pasted["curves"]).len(), 1);
+    assert_eq!(pasted["constraints"], json!([]));
+}
+
 /// `sketch.cut` + `sketch.paste` in the same sketch keeps external `Equal` constraints when the
 /// referenced curve still exists, and drops them cleanly when that curve was deleted.
 #[test]

@@ -92,7 +92,7 @@ pub struct ClipConstraint {
 
 /// An `Equal` constraint between a clipboard curve and an uncopied curve left behind in
 /// [`SketchClip::source_sketch`]. Re-attached on paste back into that sketch while the external
-/// curve still exists by id; dropped on paste into another sketch or design.
+/// curve still exists by id and supports the same constraint; dropped on paste into another sketch or design.
 #[derive(Clone, Debug)]
 pub struct ClipExternalEqual {
     /// Index into [`SketchClip::curves`] for the copied curve.
@@ -101,6 +101,8 @@ pub struct ClipExternalEqual {
     pub external_id: String,
     /// `true` when the external curve was `a` in `Equal { a, b }`, `false` when it was `b`.
     pub external_first: bool,
+    /// Keep length along an arc distinct from ordinary Equal even if the external curve changes.
+    pub line_arc: bool,
 }
 
 /// A group whose members were all copied: a paste makes a new group of their copies.
@@ -271,14 +273,19 @@ fn shown(s: &Session, id: u64) -> Result<Cow<'_, Sketch>> {
     Ok(if solved && !same_curves { Cow::Owned(sk) } else { Cow::Borrowed(stored) })
 }
 
-fn external_equal(cmap: &BTreeMap<usize, usize>, sk: &Sketch, a: usize, b: usize) -> Option<ClipExternalEqual> {
+fn external_equal(cmap: &BTreeMap<usize, usize>, sk: &Sketch, kind: &ConstraintKind) -> Option<ClipExternalEqual> {
+    let (a, b, line_arc) = match *kind {
+        ConstraintKind::Equal { a, b } => (a, b, false),
+        ConstraintKind::EqualLineArc { a, b } => (a, b, true),
+        _ => return None,
+    };
     let (copied, ext_idx, external_first) = match (cmap.get(&a).copied(), cmap.get(&b).copied()) {
         (Some(copied), None) => (copied, b, false),
         (None, Some(copied)) => (copied, a, true),
         _ => return None,
     };
     let external_id = sk.curves.get(ext_idx)?.id.clone();
-    Some(ClipExternalEqual { copied, external_id, external_first })
+    Some(ClipExternalEqual { copied, external_id, external_first, line_arc })
 }
 
 /// The clipboard copy of the entities `ids` of sketch `id` (`sk`, in `doc`), and what it holds.
@@ -445,10 +452,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
                     return Err(bad(cmd, format!("cannot copy a group holding constraint `{}` on a text outline", c.id)));
                 }
             }
-            if !whole
-                && let ConstraintKind::Equal { a, b } | ConstraintKind::EqualLineArc { a, b } = c.kind
-                && let Some(eq) = external_equal(&cmap, sk, a, b)
-            {
+            if !whole && let Some(eq) = external_equal(&cmap, sk, &c.kind) {
                 clip.external_equals.push(eq);
             }
             continue;
@@ -832,8 +836,12 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             let Some(&copied_idx) = made.get(eq.copied) else { continue };
             let Some(ext_idx) = sk.curve_index(&eq.external_id) else { continue };
             let (a, b) = if eq.external_first { (ext_idx, copied_idx) } else { (copied_idx, ext_idx) };
-            let kind = super::sketch::equal_line_arc(sk, a, b).unwrap_or(ConstraintKind::Equal { a, b });
-            cons.push(sk.add_constraint(kind, None)?);
+            let kind = if eq.line_arc { ConstraintKind::EqualLineArc { a, b } } else { ConstraintKind::Equal { a, b } };
+            // A rebuilt projection can keep an arc's id when it becomes a full circle.
+            match sk.add_constraint(kind, None) {
+                Err(solidcraft_sketch::SketchError::WrongKind(..)) => continue,
+                result => cons.push(result?),
+            }
         }
     }
     let mut curve_ids: Vec<String> = made.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();

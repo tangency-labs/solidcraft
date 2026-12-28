@@ -482,6 +482,24 @@ fn circles_tangent_equal_concentric() {
     assert!(sk.center(c3).unwrap().dist(sk.center(c2).unwrap()) < 1e-7);
 }
 
+#[test]
+fn equal_to_an_arc_opens_a_collapsed_line() {
+    for length in [0.0, 0.001] {
+        let mut sk = Sketch::new();
+        let a = sk.add_line(v(0.0, 10.0), v(length, 10.0), None, None, None).unwrap();
+        let b = sk.add_arc(Vec2::ZERO, v(5.0, 0.0), v(-5.0, 0.0), [Some(0), None, None], None).unwrap();
+        sk.curves[b].fixed = true;
+        sk.add_constraint(ConstraintKind::EqualLineArc { a, b }, None).unwrap();
+        let report = solve(&mut sk);
+        assert!(report.ok(), "{report:?}");
+        let (p, q) = sk.curves[a].kind.ends().unwrap();
+        assert!((sk.points[p].pos.dist(sk.points[q].pos) - 5.0 * PI).abs() < 1e-6);
+        if length > 0.0 {
+            assert!((sk.points[p].pos.y - sk.points[q].pos.y).abs() < 1e-6);
+        }
+    }
+}
+
 /// #37699: the free end starts within a derivative step of the start, on either side.
 /// With radius 5 the line calls for a quarter turn or three quarters of a turn.
 #[test]

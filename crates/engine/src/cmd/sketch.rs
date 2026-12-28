@@ -5245,7 +5245,7 @@ fn c_equal(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A line and an arc compare lengths (#37699). Store the line first regardless of pick order.
-pub(super) fn equal_line_arc(sk: &Sketch, a: usize, b: usize) -> Option<ConstraintKind> {
+fn equal_line_arc(sk: &Sketch, a: usize, b: usize) -> Option<ConstraintKind> {
     match (&sk.curves.get(a)?.kind, &sk.curves.get(b)?.kind) {
         (CurveKind::Line { .. }, CurveKind::Arc { .. }) => Some(ConstraintKind::EqualLineArc { a, b }),
         (CurveKind::Arc { .. }, CurveKind::Line { .. }) => Some(ConstraintKind::EqualLineArc { a: b, b: a }),

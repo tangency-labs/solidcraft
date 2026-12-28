@@ -939,6 +939,10 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
     use ConstraintKind::*;
     #[cfg(test)]
     crate::tests::count_constraint_check();
+    let length_residual = |l, value: f64| {
+        let (a, b) = s.line(l);
+        a.dist(b) - value
+    };
     match *k {
         PatternPoint { p, q, center, angle, mut offset, directions } => {
             for (l, distance) in directions.into_iter().flatten() {
@@ -1063,10 +1067,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                 out.push(s.round(a).1 - s.round(b).1);
             }
         }
-        EqualLineArc { a, b } => {
-            let (p, q) = s.line(a);
-            out.push(p.dist(q) - s.arc_length(b));
-        }
+        EqualLineArc { a, b } => out.push(length_residual(a, s.arc_length(b))),
         Concentric { a, b } => {
             let d = s.round(a).0 - s.round(b).0;
             out.extend([d.x, d.y]);
@@ -1145,10 +1146,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             let (a, b) = s.line(l);
             out.extend([b.x - a.x, b.y - a.y]);
         }
-        Length { l, value } => {
-            let (a, b) = s.line(l);
-            out.push(a.dist(b) - value);
-        }
+        Length { l, value } => out.push(length_residual(l, value)),
         LineAngle { l, value } => {
             let (a, b) = s.line(l);
             // A dimension with no typed length must not satisfy its angle by collapsing
@@ -1730,30 +1728,33 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
 /// A positive distance edited from zero needs an opening direction: central differences
 /// of its magnitude cancel at coincidence. Use a unit radial subgradient there, or the
 /// signed line normal. Once separated, ordinary central differences apply again.
-fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
+fn distance_opening_slope(s: &State, b: &Block, v: usize, numerical: f64) -> Option<f64> {
     let point = |p: usize, gradient: Vec2| match s.lay.pvar.get(p).copied().flatten() {
         Some(first) if v == first => gradient.x,
         Some(first) if v == first + 1 => gradient.y,
         _ => 0.0,
     };
+    let radial = |p, q| {
+        let d = s.p(q) - s.p(p);
+        if d.len() > TOL {
+            return None;
+        }
+        // Unequal nonzero components avoid symmetry with axes and 45-degree guides.
+        let direction = d.normalized().unwrap_or(Vec2::new(0.6, 0.8));
+        Some(point(q, direction) - point(p, direction))
+    };
+    let line = |l: usize| match s.sk.curves.get(l)?.kind {
+        CurveKind::Line { a, b } => radial(a, b),
+        _ => None,
+    };
     match b {
-        // A line's length is the distance between its two ends.
-        Block::User(_, k) if matches!(**k, ConstraintKind::Distance { value, .. } | ConstraintKind::Length { value, .. } if value > TOL) => {
-            let (p, q) = match **k {
-                ConstraintKind::Distance { p, q, .. } => (p, q),
-                ConstraintKind::Length { l, .. } => match s.sk.curves.get(l).map(|c| &c.kind) {
-                    Some(CurveKind::Line { a, b }) => (*a, *b),
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            let d = s.p(q) - s.p(p);
-            if d.len() > TOL {
-                return None;
-            }
-            // Unequal nonzero components avoid symmetry with axes and 45-degree guides.
-            let direction = d.normalized().unwrap_or(Vec2::new(0.6, 0.8));
-            Some(point(q, direction) - point(p, direction))
+        Block::User(_, ConstraintKind::Distance { p, q, value }) if *value > TOL => radial(*p, *q),
+        Block::User(_, ConstraintKind::Length { l, value }) if *value > TOL => line(*l),
+        Block::User(_, ConstraintKind::EqualLineArc { a, b }) => {
+            // Only the collapsed line loses its slope. Keep the arc's numerical
+            // contribution, including when the line and arc share a point.
+            let opening = line(*a)?;
+            (s.arc_length(*b) > TOL).then_some(numerical + opening)
         }
         // The same for a horizontal or vertical distance: the magnitude has no slope where the
         // two points line up, so open towards `q` being past `p` along the axis.
@@ -1918,7 +1919,6 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
         let rows = base.len();
         for &v in vars {
             let Some(x0) = x.get(v).copied() else { continue };
-            let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
             let h = direction_difference_step(&State { sk, lay, x }, b, v, x0);
             if let Some(xv) = x.get_mut(v) {
                 *xv = x0 + h;
@@ -1935,7 +1935,7 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
             }
             for k in 0..rows {
                 let d = difference_quotient(b, k, &base, &plus, &minus, h);
-                j.set(row + k, v, if k == 0 { opening.unwrap_or(d) } else { d });
+                j.set(row + k, v, if k == 0 { distance_opening_slope(&State { sk, lay, x }, b, v, d).unwrap_or(d) } else { d });
             }
         }
         row += rows;
@@ -1981,7 +1981,6 @@ fn local_system(
         for &v in vars {
             let Some(c) = col.get(v).copied().filter(|c| *c < ncols) else { continue };
             let Some(x0) = x.get(v).copied() else { continue };
-            let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
             let h = direction_difference_step(&State { sk, lay, x }, b, v, x0);
             if let Some(xv) = x.get_mut(v) {
                 *xv = x0 + h;
@@ -1998,7 +1997,7 @@ fn local_system(
             }
             for k in 0..rows {
                 let d = difference_quotient(b, k, &base, &plus, &minus, h);
-                j.set(row + k, c, if k == 0 { opening.unwrap_or(d) } else { d });
+                j.set(row + k, c, if k == 0 { distance_opening_slope(&State { sk, lay, x }, b, v, d).unwrap_or(d) } else { d });
             }
         }
         row += rows;
@@ -2083,7 +2082,6 @@ impl SparseSystem {
                 self.jac.resize(rows * m, 0.0);
                 for (i, &(v, _)) in cols.vars.iter().enumerate() {
                     let Some(x0) = x.get(v).copied() else { continue };
-                    let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
                     let h = direction_difference_step(&State { sk, lay, x }, b, v, x0);
                     if let Some(xv) = x.get_mut(v) {
                         *xv = x0 + h;
@@ -2101,7 +2099,7 @@ impl SparseSystem {
                     for k in 0..rows {
                         let d = difference_quotient(b, k, &base, &plus, &minus, h);
                         if let Some(slot) = self.jac.get_mut(k * m + i) {
-                            *slot = if k == 0 { opening.unwrap_or(d) } else { d };
+                            *slot = if k == 0 { distance_opening_slope(&State { sk, lay, x }, b, v, d).unwrap_or(d) } else { d };
                         }
                     }
                 }
