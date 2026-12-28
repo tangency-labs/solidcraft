@@ -403,8 +403,8 @@ fn unequal_blends(
         }
         (Some(SolverObject::ConstantDistance(a)), Some(SolverObject::ConstantDistance(b)))
             if cliff_join
-                && a.solver.station_setbacks().is_none()
-                && b.solver.station_setbacks().is_none() =>
+                && a.solver.station_size().is_none()
+                && b.solver.station_size().is_none() =>
         {
             ([a.distance(); 2], [b.distance(); 2], FitKind::Chord)
         }
@@ -1397,7 +1397,7 @@ impl FilletCorner {
             let Some(side_eu) = find_side_edgeuse(target, eu1_, only)? else {
                 continue;
             };
-            if crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
+            if crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
                 k,
                 target,
                 side_eu,

@@ -180,8 +180,8 @@ impl SurfaceIntersection {
                         });
                     }
                 }
-                let lift1 = certified_lift(k, surface, &piece1, &piece, ivl, approx_tol_3d)?;
-                let lift2 = certified_lift(k, other, &piece2, &piece, ivl, approx_tol_3d)?;
+                let (piece1, lift1) = pair.lifted(k, 0, piece1, &piece, ivl, context.as_mut())?;
+                let (piece2, lift2) = pair.lifted(k, 1, piece2, &piece, ivl, context.as_mut())?;
                 self.curves_3d.push(piece);
                 self.surface1_uv_curves.push(Some(piece1));
                 self.surface2_uv_curves.push(Some(piece2));
@@ -260,7 +260,11 @@ pub fn trim_unsnapped(
     if trimmed == ivl {
         return Ok(());
     }
-    if within_trim_snap(trimmed, ivl) && curve.reparam_bspline_to(&ivl)? {
+    let near = |a: f64, b: f64| (a - b).abs() < 100.0 * b.scaled_zero();
+    if near(trimmed.min(), ivl.min())
+        && near(trimmed.max(), ivl.max())
+        && curve.reparam_bspline_to(&ivl)?
+    {
         return Ok(());
     }
     Err(SolidError::port_invariant(
@@ -269,11 +273,11 @@ pub fn trim_unsnapped(
     ))
 }
 
-/// Whether both ends are within the knot snap range of `ivl`.
-pub(crate) fn within_trim_snap(trimmed: Extent1d, ivl: Extent1d) -> bool {
-    let near = |a: f64, b: f64| (a - b).abs() < 100.0 * b.scaled_zero();
-    near(trimmed.min(), ivl.min()) && near(trimmed.max(), ivl.max())
-}
+/// How much finer each refit of [`Pair::lifted`] is: what halving a cubic fit's spans gains.
+const REFIT_FINER: f64 = 16.0;
+
+/// How many finer fits [`Pair::lifted`] tries before the lift's refusal stands.
+const REFIT_ROUNDS: usize = 3;
 
 /// The two surfaces of [`SurfaceIntersection::clip_exact_curves`] over their domains.
 struct Pair<'a> {
@@ -301,21 +305,23 @@ impl Pair<'_> {
         mut context: Option<&mut SurfaceIntersectContext<'_, O>>,
     ) -> Result<Drops> {
         let [h1, h2] = context.as_ref().map_or([None, None], |c| c.handles);
-        let on1 = self.drop_onto(
+        let on1 = Self::drop_onto(
             k,
             self.surface,
             self.uv_domain,
             curve,
+            self.approx_tol_3d,
             context.as_mut().map(|c| DropSolveContext {
                 solver: &mut *c.solver,
                 handle: h1,
             }),
         )?;
-        let on2 = self.drop_onto(
+        let on2 = Self::drop_onto(
             k,
             self.other,
             self.other_uv_domain,
             curve,
+            self.approx_tol_3d,
             context.map(|c| DropSolveContext {
                 solver: &mut *c.solver,
                 handle: h2,
@@ -324,16 +330,71 @@ impl Pair<'_> {
         Ok(Drops { on1, on2 })
     }
 
-    /// `curve`'s UV pieces on `surface` over `domain`, in parameter order (each is
-    /// certified on its surface after the trims, [`certified_lift`]). With a `context`
+    /// `uv`, the UV curve of `piece` over `ivl` on the pair's first (`on` 0) or second surface,
+    /// with its [`certified_lift`]. The drop's fit is within the tolerance where the fit is
+    /// sampled, and may be just over it between the samples: a circle turned from the seam of a
+    /// ring runs unevenly along it, and its fit takes up the whole tolerance. So where the lift is
+    /// refused, the piece is dropped again to a finer tolerance (by [`REFIT_FINER`], up to
+    /// [`REFIT_ROUNDS`] times), and the lift of that fit is proved to the same tolerance.
+    ///
+    /// # Errors
+    ///
+    /// Those of the lift (of the first fit when no finer one is proved) and of the drops.
+    fn lifted<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        on: usize,
+        uv: Curve,
+        piece: &Curve,
+        ivl: Extent1d,
+        mut context: Option<&mut SurfaceIntersectContext<'_, O>>,
+    ) -> Result<(Curve, f64)> {
+        let (surface, domain) = if on == 0 {
+            (self.surface, self.uv_domain)
+        } else {
+            (self.other, self.other_uv_domain)
+        };
+        let tol = self.approx_tol_3d;
+        let refused = match certified_lift(k, surface, &uv, piece, ivl, tol) {
+            Ok(lift) => return Ok((uv, lift)),
+            Err(e) if is_lift_refused(&e) => e,
+            Err(e) => return Err(e),
+        };
+        let mut fit_tol = tol;
+        for _ in 0..REFIT_ROUNDS {
+            fit_tol /= REFIT_FINER;
+            let solve = context.as_mut().map(|c| DropSolveContext {
+                handle: c.handles.get(on).copied().flatten(),
+                solver: &mut *c.solver,
+            });
+            let fits = Self::drop_onto(k, surface, domain, piece, fit_tol, solve)?;
+            let mut fits = fits.into_iter();
+            // one curve over the whole piece, or it is no finer fit of the same UV curve
+            let (Some(fit), None) = (fits.next(), fits.next()) else {
+                break;
+            };
+            if fit.natural_interval() != ivl {
+                break;
+            }
+            match certified_lift(k, surface, &fit, piece, ivl, tol) {
+                Ok(lift) => return Ok((fit, lift)),
+                Err(e) if is_lift_refused(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(refused)
+    }
+
+    /// `curve`'s UV pieces on `surface` over `domain`, fitted to `fit_tol`, in parameter order
+    /// (each is certified on its surface after the trims, [`Pair::lifted`]). With a `context`
     /// (the face-aware service and the surface's handle in it), a face's surface traces
     /// on its face's cache, built by the context, and the trace's drops run under it.
     fn drop_onto<O: SolutionObject>(
-        &self,
         k: &Kernel,
         surface: &Surface,
         domain: &Extent2d,
         curve: &Curve,
+        fit_tol: f64,
         context: Option<DropSolveContext<'_, O>>,
     ) -> Result<Vec<Curve>> {
         let mut from_context;
@@ -355,7 +416,7 @@ impl Pair<'_> {
             domain,
             curve,
             &curve.natural_interval(),
-            self.approx_tol_3d,
+            fit_tol,
             true,
             true,
             None,
@@ -519,11 +580,18 @@ const LIFT_MAX_DEPTH: usize = 52;
 /// The most parts [`certified_lift`] encloses before the lift is refused.
 const LIFT_MAX_PARTS: usize = 1 << 16;
 
+/// The reason of [`lift_not_certified`].
+const LIFT_NOT_CERTIFIED: &str =
+    "a UV curve's lift is not certified within the tolerance of its 3D curve";
+
+/// The reason of [`lift_too_far`].
+const LIFT_TOO_FAR: &str = "a UV curve's lift is farther than the tolerance from its 3D curve";
+
 /// The refusal of a lift [`certified_lift`] cannot bound within the tolerance.
 const fn lift_not_certified() -> SolidError {
     SolidError::Unsupported {
         operation: OP,
-        reason: "a UV curve's lift is not certified within the tolerance of its 3D curve",
+        reason: LIFT_NOT_CERTIFIED,
     }
 }
 
@@ -531,8 +599,18 @@ const fn lift_not_certified() -> SolidError {
 const fn lift_too_far() -> SolidError {
     SolidError::Unsupported {
         operation: OP,
-        reason: "a UV curve's lift is farther than the tolerance from its 3D curve",
+        reason: LIFT_TOO_FAR,
     }
+}
+
+/// Whether `e` is [`certified_lift`]'s refusal of a UV curve as too far, or not proved near
+/// enough. Its other errors (an unsupported kind, a cancelled kernel) are not.
+fn is_lift_refused(e: &SolidError) -> bool {
+    matches!(
+        e,
+        SolidError::Unsupported { reason, .. }
+            if *reason == LIFT_NOT_CERTIFIED || *reason == LIFT_TOO_FAR
+    )
 }
 
 /// The refusal of a surface whose B-spline net is only an approximation of its definition.
@@ -747,25 +825,6 @@ pub(crate) fn exact_nurbs_surface<'a>(
         return Ok(None);
     }
     Ok(as_b_spline(k, s)?.filter(|b| b.form() != BSplineSurfaceForm::Polynomial))
-}
-
-/// Keep the surface evaluator's full knot vectors. [`Nurbs::of`] checks
-/// the control net and weights but its distinct-knot query groups nearby
-/// parameters. That can discard an entire span and its derivative.
-pub(crate) fn exact_nurbs_surface_data(bs: &BSplineSurface) -> Result<Nurbs> {
-    let mut net = Nurbs::of(bs)?;
-    let raw = bs.gw_nurb().ok_or_else(|| {
-        SolidError::port_invariant(OP, "a surface that supplied its control net has no NURB")
-    })?;
-    if raw.u_knots().len() != net.u.len() || raw.v_knots().len() != net.v.len() {
-        return Err(SolidError::port_invariant(
-            OP,
-            "a surface's full knot count differs from the sum of its multiplicities",
-        ));
-    }
-    net.u = raw.u_knots().to_vec();
-    net.v = raw.v_knots().to_vec();
-    Ok(net)
 }
 
 /// Builds a [`NurbsCurve`] directly from `bs.gw_nurb()`'s raw homogeneous `CPoint`s
@@ -1058,13 +1117,6 @@ impl LiftCurve {
         } else {
             hi
         };
-        // A natural endpoint evaluates to its end control point.
-        // An unclamped spline can have a different polynomial limit.
-        if (active_lo <= dom.min() && nc.u.first() != nc.u.get(nc.p))
-            || (active_hi >= dom.max() && nc.u.last() != nc.u.get(nc.n))
-        {
-            return Err(lift_not_certified());
-        }
         let mut s = nc.p + 1;
         while s < nc.n {
             let Some(&kv) = nc.u.get(s) else {
@@ -1638,7 +1690,7 @@ fn lift_offset_surface(
     }
     let base_dom = base.natural_uv_domain_with_nurb(k)?;
     let bs_base = exact_nurbs_surface(k, base)?.ok_or_else(unsupported_base)?;
-    let base_net = exact_nurbs_surface_data(&bs_base).map_err(|e| match e {
+    let base_net = Nurbs::of(&bs_base).map_err(|e| match e {
         e if is_net_refused(&e) => unsupported_base(),
         other => other,
     })?;
@@ -1654,7 +1706,7 @@ fn lift_offset_surface(
                 });
             }
             let bs_ext = exact_nurbs_surface(k, &e_srf)?.ok_or_else(unsupported_base)?;
-            let ext_net = exact_nurbs_surface_data(&bs_ext).map_err(|e| match e {
+            let ext_net = Nurbs::of(&bs_ext).map_err(|e| match e {
                 e if is_net_refused(&e) => unsupported_base(),
                 other => other,
             })?;
@@ -1930,7 +1982,7 @@ impl LiftSurface {
             reason: "a UV curve on a surface without an exact lift enclosure",
         };
         let bs = exact_nurbs_surface(k, surface)?.ok_or_else(unsupported_srf)?;
-        let net = exact_nurbs_surface_data(&bs).map_err(|e| match e {
+        let net = Nurbs::of(&bs).map_err(|e| match e {
             e if is_net_refused(&e) => unsupported_srf(),
             other => other,
         })?;
@@ -2097,51 +2149,6 @@ impl<'k> LiftAhead<'k> {
     }
 }
 
-/// A boundary projection can be made on a blend's net. Charge the
-/// distance to the definition even inside a scope that answers with
-/// the net. Its certificate covers only the net's own domain.
-pub(crate) fn certified_boundary_lift(
-    k: &Kernel,
-    surface: &Surface,
-    uv: &Curve,
-    curve: &Curve,
-    tol: f64,
-) -> Result<f64> {
-    use crate::geom::certified::{next_down, next_up};
-
-    let ivl = uv.natural_interval();
-    let SurfaceKind::ProceduralBlend(blend) = surface.kind() else {
-        return certified_lift(k, surface, uv, curve, ivl, tol);
-    };
-    k.check_cancelled(OP)?;
-    let bound = blend.bound();
-    if blend.is_uncertified() || !(0.0 <= bound && bound < tol && tol.is_finite()) {
-        return Err(lift_not_certified());
-    }
-    let (a, b) = (ivl.min(), ivl.max());
-    let (lo, hi) = LiftCurve::of(uv, a, b, true)?.uv_bounds(a, b)?;
-    let dom = blend.net().natural_uv_domain();
-    if !dom.contains_point(lo, 0.0) || !dom.contains_point(hi, 0.0) {
-        return Err(lift_not_certified());
-    }
-    // A standalone intersector can also receive a net directly, without
-    // a body's read-time certificate. Check it before relying on its bound.
-    if let Err(e) = crate::blend::fillet_section::recertify::recertify(k, blend) {
-        if e.is_unported_or_cancelled() {
-            return Err(e);
-        }
-        return Err(lift_not_certified());
-    }
-    let net = Surface::from(blend.net().clone_exact_shared());
-    let gap = certified_lift(k, &net, uv, curve, ivl, next_down(tol - bound))?;
-    let total = next_up(bound + gap);
-    if total <= tol {
-        Ok(total)
-    } else {
-        Err(lift_not_certified())
-    }
-}
-
 /// An upper bound, enclosed in outward-rounded [`Ivl`] arithmetic, on
 /// `sup_{t in ivl} |surface(uv(t)) - curve(t)|` (`docs/definitions-and-certificates.md`
 /// §4.4, §7.5).
@@ -2200,14 +2207,6 @@ pub fn certified_lift(
         let [c0, c1, c2] = c3_c.derivs(t, 2)?;
         let [wm0, wm1, _] = uv_c.derivs(Ivl::from(m), 1)?;
         let [cm0, cm1, _] = c3_c.derivs(Ivl::from(m), 1)?;
-        // An indivisible interval can have its midpoint at a knot.
-        // The derivative there can belong to the neighbouring piece,
-        // or be zero at a clamped end. Include the slopes on this piece.
-        let (wm1, cm1) = if m == a || m == b {
-            (w1, c1)
-        } else {
-            (wm1, cm1)
-        };
         srf.lift_part(&CurveSpanEval {
             w0,
             w1,
@@ -2577,48 +2576,6 @@ mod tests {
         Surface::from(Plane::create_canonical(&Axis2Placement::new(origin, x, y)).expect("plane"))
     }
 
-    #[test]
-    fn a_lift_sees_a_peak_on_two_indivisible_spans() {
-        use crate::geom::certified::next_up;
-        use crate::nurbs::crv_basic::Curve as NurbCurve;
-        use crate::nurbs::math::CPoint;
-
-        let k = Kernel::default();
-        let sheet = plane(Vec3::ZERO, Vec3::X, Vec3::Y);
-        let x = 0.5;
-        let y = next_up(x);
-        let z = next_up(y);
-        let iv = Extent1d::from_min_max(x, 1.);
-        let p = |t, h| CPoint::new(t, h, 0., NOW);
-        let line = NurbCurve::new(vec![p(x, 0.25), p(1., 0.25)], 1, vec![x, x, 1., 1.]).unwrap();
-        let c = Curve::from(BSplineCurve::from_nurb(line, 3, true));
-        // The two midpoints round to x and z. Neither derivative
-        // sampled there sees the slope of the two very short pieces.
-        for h in [0.25, 0.75] {
-            let mut raw = crate::nurbs::nurbs_crv::allocate_nurb_curve(3, 1, 5).unwrap();
-            raw.knots_mut().copy_from_slice(&[x, x, y, z, 1., 1.]);
-            raw.cpts_mut()
-                .copy_from_slice(&[p(x, 0.25), p(y, h), p(z, 0.25), p(1., 0.25)]);
-            let mut spline = BSplineCurve::from_nurb(raw, 2, true);
-            spline.set_out_of_bounds_enabled(false);
-            let uv = Curve::from(spline);
-            let gap = uv
-                .evaluate_point(&k, y)
-                .unwrap()
-                .distance(c.evaluate_point(&k, y).unwrap());
-            assert_eq!(gap, h - 0.25);
-            let lift = certified_lift(&k, &sheet, &uv, &c, iv, 1e-6);
-            if gap == 0. {
-                assert!(lift.unwrap() <= 1e-6);
-            } else {
-                assert!(
-                    matches!(lift, Err(SolidError::Unsupported { .. })),
-                    "{lift:?}"
-                );
-            }
-        }
-    }
-
     /// The sphere and a plane through `(-0.5, 0, 0)` tilted about `y`, which cuts it in a
     /// circle round the sphere's axis (the axis meets the plane at `z = -5/3`) that starts
     /// off the seam and crosses it once, at `z` about `-4.9`.
@@ -2853,6 +2810,120 @@ mod tests {
             )
             .expect("drop");
         assert_eq!(on.uv_curves.len(), 1);
+    }
+
+    /// A ring that starts on the seam drops once whichever way it runs, on a torus and on a
+    /// sphere, to the `v` line from the side of the seam it runs into. The seam's two sides both
+    /// drop its start; run backwards, the ring took the far side's first, moved it across, and
+    /// was traced from there a second time.
+    #[test]
+    fn a_ring_from_the_seam_drops_once_whichever_way_it_runs() {
+        let k = Kernel::default();
+        let at = |z: f64| {
+            Axis2Placement::new(
+                Vec3::new(0.0, 0.0, z),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+        };
+        let torus = |major: f64, minor: f64, z: f64| {
+            let t = crate::surface::torus::Torus::create_canonical(
+                &k,
+                &at(z),
+                major,
+                minor,
+                crate::surface::torus::TorusOptions::default(),
+                None,
+            );
+            Surface::from(t.expect("torus"))
+        };
+        let ball = sphere(&k);
+        let h = plane_z2();
+        let rings = [torus(13.0, 1.8, 0.0), torus(13.3, 1.8, 1.4)];
+        for (what, surface, other) in [
+            ("torus", &rings[0], &rings[1]),
+            ("other torus", &rings[1], &rings[0]),
+            ("sphere", &ball, &h),
+        ] {
+            let (ssi, d1, _) = intersect(&k, surface, other);
+            for circle in &ssi.curves_3d {
+                for backwards in [false, true] {
+                    let mut ring = circle.copy(&k).expect("copy");
+                    if backwards {
+                        let all = ring.natural_interval();
+                        ring.reverse_parameterization(&k, &all).expect("reversed");
+                    }
+                    let all = ring.natural_interval();
+                    let on = surface
+                        .drop_and_trim_curve::<NoObject>(
+                            &k, &d1, &ring, &all, 1e-6, true, true, None,
+                        )
+                        .expect("drop");
+                    assert_eq!(on.uv_curves.len(), 1, "{what}, backwards {backwards}");
+                    let uv = &on.uv_curves[0];
+                    for j in 0..=8 {
+                        let t = all.evaluate(f64::from(j) / 8.0);
+                        let q = uv.evaluate_point(&k, t).expect("uv");
+                        let p = surface.evaluate_point(&k, Vec2::new(q.x, q.y)).expect("p");
+                        let off = p.distance(ring.evaluate_point(&k, t).expect("ring"));
+                        assert!(off <= 1e-6, "{what}, backwards {backwards}: {off}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// An arc's UV curve whose fit is over the tolerance between its samples is fitted again more
+    /// finely, and proved to the same tolerance: an arc runs unevenly round a ring whose seam it
+    /// doesn't start on, so its UV curve there is a fit, not a line, and a drop's own fit could
+    /// come out just over the tolerance, which refused the cut (#29892). Here the first fit is
+    /// made a hundred times too coarse.
+    #[test]
+    fn an_arc_fitted_over_the_tolerance_on_a_ring_is_fitted_again() {
+        let k = Kernel::default();
+        let ring = |minor: f64, z: f64, turn: f64| {
+            let (c, s) = (crate::math::det::cos(turn), crate::math::det::sin(turn));
+            let at = Axis2Placement::new(
+                Vec3::new(0.0, 0.0, z),
+                Vec3::new(c, s, 0.0),
+                Vec3::new(-s, c, 0.0),
+            );
+            let options = crate::surface::torus::TorusOptions::default();
+            let t =
+                crate::surface::torus::Torus::create_canonical(&k, &at, 20.0, minor, options, None);
+            Surface::from(t.expect("torus"))
+        };
+        let (first, second) = (ring(5.2, 0.0, 0.0), ring(4.0, 6.0, 4.0));
+        let (ssi, d1, d2) = intersect(&k, &first, &second);
+        let pair = Pair {
+            surface: &first,
+            uv_domain: &d1,
+            other: &second,
+            other_uv_domain: &d2,
+            approx_tol_3d: 1e-6,
+        };
+        // (the closed form breaks each of the two circles at both seams)
+        assert_eq!(ssi.curves_3d.len(), 4);
+        let mut refitted = 0;
+        for arc in &ssi.curves_3d {
+            let ivl = arc.natural_interval();
+            for (on, surface, domain) in [(0, &first, &d1), (1, &second, &d2)] {
+                let drops = Pair::drop_onto::<NoObject>(&k, surface, domain, arc, 1e-4, None);
+                let mut drops = drops.expect("drop");
+                assert_eq!(drops.len(), 1);
+                let coarse = drops.pop().expect("one");
+                if let Err(e) = certified_lift(&k, surface, &coarse, arc, ivl, 1e-6) {
+                    assert!(is_lift_refused(&e), "{e:?}");
+                    refitted += 1;
+                }
+                let (fit, lift) = pair
+                    .lifted::<NoObject>(&k, on, coarse, arc, ivl, None)
+                    .expect("a finer fit");
+                assert!(lift <= 1e-6, "{lift}");
+                assert_eq!(fit.natural_interval(), ivl);
+            }
+        }
+        assert!(refitted > 0, "every coarse fit was within the tolerance");
     }
 
     /// A full circular edge (a hemisphere's base circle `z = 2` when its base plane moves

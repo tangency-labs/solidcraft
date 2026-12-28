@@ -1,0 +1,393 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b11": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b14": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b16": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b18": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b8": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 8.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 20.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "revolve",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "angle": 6.283185307179586,
+        "cap": true,
+        "direction": [
+          -0.0,
+          -0.0,
+          -1.0
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "profile": [
+          {
+            "line": {
+              "end": [
+                13.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                10.0,
+                0.0,
+                3.0
+              ],
+              "start": [
+                13.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                3.0
+              ],
+              "start": [
+                10.0,
+                0.0,
+                3.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                3.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b7"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 4.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 2.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                -1.0,
+                0.0,
+                3.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b14",
+        "b8"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b15"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b16",
+        "b11"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b17"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b18"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b20"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b20"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b23"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 7
+            },
+            {
+              "at": [],
+              "index": 8
+            },
+            {
+              "at": [],
+              "index": 6
+            },
+            {
+              "at": [],
+              "index": 5
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          0.3,
+          0.3,
+          0.3,
+          0.3
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "18424-rim-round-across-a-pocket-wall-closing-its-ledge-r0-3",
+  "expected": {
+    "body_count": 1,
+    "method": "V0 = 8131.2991649 mm3: pi 20^2 8, less the frustum pi 399, the bore above the countersink 200 pi, and the pocket's lune 2 (100 pi - 200 acos(1/20) + sqrt(399)/2). In the section through the axis (s out from the rim's cylinder, y down from the ledge, the cone y = s) the ledge's round r takes the corner outside the ball about (k, r), k = r (1 + sqrt 2), and the bore's round the corner outside the ball about (r, -r (sqrt 2 - 1)). The ledge's round is kept within the pocket's cylinder and the bore's outside it, so each height h(s) of a section is taken over the angle of the circle of radius 10 + s that lies within, or outside, the pocket's cylinder, a(s) = 2 acos(((10 + s)^2 - 99) / (2 (10 + s))): V = int (10 + s) a(s) h(s) ds, or with 2 pi - a(s), by quadrature to 12 digits. Ledge's round 2.7396031, bore's 0.0635794: V0 - 2.8031825 = 8128.4959824. The bore's round cut square at the crossings instead would take 0.00070 less and stays outside the band of +-0.0001; a refusal leaves no body.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#18424"
+    ],
+    "volume_mm3": [
+      8128.4958824,
+      8128.4960824
+    ],
+    "what": "A plate R20, z 0 to 8, bored from below: a 45 degree countersink from R13 at z = 0 to R10 at z = 3, a bore R10 on up to z = 5, and beside the bore a pocket R10 from z = 3 to 5 with its axis at x = -1. The pocket's floor is a ledge at z = 3, the lune between the bore's circle and the pocket's, which closes to a point at each crossing of the two, (-0.5, +-9.98749, 3), where they cross 2 asin(1/20) = 5.73 degrees off tangent. The countersink's top rim is one circle R10 at z = 3: on the pocket's side the ledge's edge (45 degrees of material between ledge and cone), on the other the bore's (135 degrees between the bore's wall and the cone). The whole rim is rounded at R0.3 (the pick at (-10, 0, 3) with its tangent chain). It was refused: the ledge narrows to a point where the rim touches the pocket's wall, 'so no fillet of any size fits there'. The right result is a step at each crossing: the ledge's round keeps its radius, stops on the pocket's wall carried on down and dies out at the crossing; the bore's round ends there as a round of the bore's edge alone does, at this radius run on past the crossing until it runs out on the same wall."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 28,
+      "faces": 13,
+      "vertices": 18
+    }
+  },
+  "result": [
+    {
+      "body": "Plate",
+      "made": "b23"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 3758.9444754633078,
+      "body_count": 1,
+      "edges": 26,
+      "faces": 12,
+      "vertices": 17,
+      "volume_mm3": 8128.495982447944
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#18424"
+  ],
+  "traced_ops": [
+    "extrude",
+    "revolve",
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "boolean_tagged",
+    "boolean_tagged",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "A plate R20, z 0 to 8, bored from below: a 45 degree countersink from R13 at z = 0 to R10 at z = 3, a bore R10 on up to z = 5, and beside the bore a pocket R10 from z = 3 to 5 with its axis at x = -1. The pocket's floor is a ledge at z = 3, the lune between the bore's circle and the pocket's, which closes to a point at each crossing of the two, (-0.5, +-9.98749, 3), where they cross 2 asin(1/20) = 5.73 degrees off tangent. The countersink's top rim is one circle R10 at z = 3: on the pocket's side the ledge's edge (45 degrees of material between ledge and cone), on the other the bore's (135 degrees between the bore's wall and the cone). The whole rim is rounded at R0.3 (the pick at (-10, 0, 3) with its tangent chain). It was refused: the ledge narrows to a point where the rim touches the pocket's wall, 'so no fillet of any size fits there'. The right result is a step at each crossing: the ledge's round keeps its radius, stops on the pocket's wall carried on down and dies out at the crossing; the bore's round ends there as a round of the bore's edge alone does, at this radius run on past the crossing until it runs out on the same wall.",
+  "why_not": [],
+  "records": "18424-rim-round-across-a-pocket-wall-closing-its-ledge-r0-3.bodies.json.gz"
+}
