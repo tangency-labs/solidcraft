@@ -14752,7 +14752,7 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
             solidcraft_engine::doc::profile_selection_indices_lenient(ss, sel).map(|(found, _)| found).unwrap_or_default()
         }
-        ProfileSel::Curves { loops, sides, holes } => loops
+        ProfileSel::Curves { loops, sides, holes, beside } => loops
             .iter()
             .enumerate()
             .flat_map(|(k, l)| {
@@ -14762,7 +14762,8 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
                 let holes = if holes.len() == loops.len() { holes.get(k).cloned().into_iter().collect() } else { Vec::new() };
                 // A loop no region has exactly any more shows what the feature builds from it (#29098),
                 // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
-                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides, holes }) {
+                let pick = ProfileSel::Curves { loops: vec![l.clone()], sides, holes, beside: beside.clone() };
+                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &pick) {
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),
                 }
