@@ -140,6 +140,25 @@ fn an_equal_chamfer_past_the_middle_of_a_flat_on_a_shaft_is_built_at_the_size_as
     }
 }
 
+/// #43287: a thin slice, x below -14.174 of a cylinder of radius 17.83 and 5.01 high, its upright edge
+/// chamfered by 16.325. 226.237052 of it is cut off, and 43.876271 stays at the slice's other end; it
+/// came out the other way round. By hand, the slice is a segment of the circle, and the chamfer takes
+/// the triangle between its two ends and the edge and the sliver past that, as above.
+#[test]
+fn an_equal_chamfer_past_the_middle_of_a_thin_slice_leaves_its_other_end() {
+    let (r, c, height, size) = (17.83f64, 14.174f64, 5.01, 16.325);
+    let y = (r * r - c * c).sqrt();
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": height, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [-c, -50, -1], "length": 100, "width": 100, "height": 8, "operation": "cut"}));
+    let slice = volume(&mut s);
+    assert!((slice - 270.113_323_719).abs() < 1e-6, "{slice}");
+    run(&mut s, "solid.chamfer", json!({"edges": [[-c, y, 0.5 * height]], "distance": size}));
+    let left = volume(&mut s);
+    assert!((left - 43.876_271_417).abs() < 1e-6, "{left}");
+    assert!((slice - left - height * equal_chamfer_takes(r, c, size)).abs() < 1e-6, "{left}");
+}
+
 /// A round of 0.2 on such a chamfer's edge on the flat is kept when the chamfer grows past the middle
 /// of the flat and shrinks again: the chamfer's face is the chamfer's, however it was made.
 #[test]
