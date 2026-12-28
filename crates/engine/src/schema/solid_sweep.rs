@@ -15,7 +15,7 @@ pub enum SolidSweepMotionParam {
     Path,
     /// In a straight line.
     Slide,
-    /// About an axis, short of a whole turn.
+    /// About an axis, a whole turn at most.
     Turn,
     /// About an axis while rising along it.
     Screw,

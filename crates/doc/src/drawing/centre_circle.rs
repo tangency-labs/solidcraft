@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use cad_geom::circle_points::{first_off_circle, line_ends, spread_three};
+use cad_geom::circle_points::{common_depth, first_off_circle, line_ends, spread_three};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
@@ -12,7 +12,7 @@ use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_kernel::planar;
 
 use super::by_id::Record;
-use super::dimension::{Lookup, ModelEdge, Status, check_edge};
+use super::dimension::{Lookup, ModelEdge, Status, check_edge, check_text};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -22,6 +22,9 @@ pub const MAX_CENTRE_CIRCLES: usize = 10_000;
 pub const MIN_CIRCLE_HOLES: usize = 3;
 /// The most holes one pitch circle goes through.
 pub const MAX_CIRCLE_HOLES: usize = 1024;
+/// The text a new pitch circle dimension starts with unless the drawing sets its own: the
+/// measured diameter (or radius), then PCD, the pitch circle diameter.
+pub const DEFAULT_PITCH_TEXT: &str = "{value} PCD";
 
 /// A centre line circle through the centres of `holes`, each a circular rim edge, in `view`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,7 +63,7 @@ pub struct Resolved {
 }
 
 impl Document {
-    /// Finds each hole face-on, as a centre mark does, then the one circle through their centres
+    /// Finds each hole face-on, then the one circle through their centres
     /// in the view's plane. Never a best fit: a centre off the circle by more than the bodies'
     /// tolerance leaves it unmeasurable, naming that hole.
     pub fn resolve_centre_circles(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
@@ -93,18 +96,39 @@ pub enum HoleFit {
 }
 
 impl Document {
-    /// How the centres of `holes`, each found face-on in `view` as a pitch circle finds them, lie
-    /// ([`HoleFit`]). `None` when the view or a hole isn't found so.
+    /// How the centres of `holes` lie in `view` ([`HoleFit`]). A line can also join projected
+    /// arc centres, but a pitch circle needs face-on holes. `None` for an unresolved pick.
     pub fn hole_centres_fit(&self, model: &Model, drawing: &Drawing, view: u64, holes: &[ModelEdge]) -> Option<HoleFit> {
         let basis = drawing.resolve_view(view).ok()?.basis;
-        let found = find_holes(&mut Lookup::new(self, model), holes, &basis).ok()?;
+        let mut lookup = Lookup::new(self, model);
+        let Ok(found) = find_holes(&mut lookup, holes, &basis) else {
+            // A third mark on the line extends it. An off-line pick still needs a real pitch circle.
+            let mut flat = Vec::with_capacity(holes.len());
+            let mut tol = 0.0_f64;
+            for edge in holes {
+                let mark = lookup.mark_circle(edge, &basis).ok()?;
+                flat.push(basis.to_local(mark.centre));
+                tol = tol.max(lookup.tolerance(edge).ok()?);
+            }
+            if spread_three(&flat, tol).is_some() {
+                return None;
+            }
+            return line_picks(&flat);
+        };
         let flat: Vec<Vec2> = found.holes.iter().map(|(centre, _)| basis.to_local(*centre)).collect();
         Some(match circle_through(&flat, found.tol) {
             Ok(_) => HoleFit::Circle,
-            Err(Off::Line) => line_ends(&flat).map_or(HoleFit::Neither, HoleFit::Line),
+            Err(Off::Line) => line_picks(&flat).unwrap_or(HoleFit::Neither),
             Err(Off::Circle(..)) => HoleFit::Neither,
         })
     }
+}
+
+/// The farthest points can both name the last pick when every centre coincides.
+/// Send two distinct picks in their original order so line resolution can report why.
+fn line_picks(flat: &[Vec2]) -> Option<HoleFit> {
+    let [a, b] = line_ends(flat)?;
+    Some(HoleFit::Line(if a == b && flat.len() >= 2 { [0, 1] } else { [a, b] }))
 }
 
 /// Holes found face-on in a view's plane.
@@ -117,7 +141,7 @@ struct Found {
     tol: f64,
 }
 
-/// Finds each of `holes` face-on in the plane `basis`, as a centre mark does.
+/// Finds each of `holes` face-on in the plane `basis` for a pitch circle.
 fn find_holes(lookup: &mut Lookup<'_>, holes: &[ModelEdge], basis: &Plane) -> std::result::Result<Found, Status> {
     let mut found = Found { holes: Vec::with_capacity(holes.len()), exact: true, tol: 0.0 };
     for edge in holes {
@@ -140,6 +164,30 @@ fn resolve(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std
         )),
     })?;
     Ok((Circle { centre: basis.to_world(centre), radius_mm, holes }, exact))
+}
+
+/// The pitch circle as a radial dimension reads a whole circle ([`Lookup::whole_arc`]): its radius,
+/// its centre then its start, middle and end (the start and end meet, the middle is opposite them),
+/// and whether every hole was found exactly.
+pub(super) fn whole_circle(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
+    let (found, exact) = resolve(lookup, circle, basis)?;
+    let (centre, radius) = (basis.to_local(found.centre), found.radius_mm);
+    let rim = |side: f64| basis.to_world(centre + Vec2::new(side * radius, 0.0));
+    Ok((radius, [found.centre, rim(1.0), rim(-1.0), rim(1.0)], exact))
+}
+
+/// The pitch circle's centre as a point of the part, for a distance from it, whether it is one,
+/// and whether every hole was found exactly. Found in the view's plane, it is carried out to its
+/// holes' depth when every hole lies at one depth (a bolt circle on one face); holes at different
+/// depths have no one centre on the part, so the plane's is given, met only on paper.
+pub(super) fn centre_on_part(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std::result::Result<(Vec3, bool, bool), Status> {
+    let (found, exact) = resolve(lookup, circle, basis)?;
+    let normal = basis.normal();
+    let holes: Vec<Vec3> = found.holes.iter().map(|(at, _)| *at).collect();
+    Ok(match common_depth(found.centre, normal, &holes, solidcraft_geom::LINEAR_TOL) {
+        Some(depth) => (found.centre + normal * depth, true, exact),
+        None => (found.centre, false, exact),
+    })
 }
 
 /// Why points have no one circle through them.
@@ -182,6 +230,23 @@ impl Drawing {
 
     pub fn centre_circle_index(&self, id: u64) -> Option<usize> {
         self.centre_circles.index_of(id)
+    }
+
+    /// The text a new pitch circle dimension starts with: the drawing's own, else
+    /// [`DEFAULT_PITCH_TEXT`].
+    pub fn pitch_text(&self) -> &str {
+        self.pitch_text.as_deref().unwrap_or(DEFAULT_PITCH_TEXT)
+    }
+
+    /// Sets the text a new pitch circle dimension starts with; the default is saved as none, so
+    /// the drawing saves as one that never set it. Dimensions placed before keep their own text.
+    pub fn set_pitch_text(&mut self, text: &str) {
+        self.pitch_text = (text != DEFAULT_PITCH_TEXT).then(|| text.to_owned());
+    }
+
+    pub(super) fn check_pitch_text(&self) -> Result<()> {
+        let Some(text) = &self.pitch_text else { return Ok(()) };
+        check_text(text, "the text of a new pitch circle dimension")
     }
 
     pub(super) fn check_centre_circles(&self) -> Result<()> {

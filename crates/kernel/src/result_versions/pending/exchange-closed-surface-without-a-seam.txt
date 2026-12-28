@@ -1,1 +1,0 @@
-exchange: a ball, a ring or a revolved ellipse written without a seam is read as the surface less its holes beside a hole's round wall, and a ball between several rims (#34324)

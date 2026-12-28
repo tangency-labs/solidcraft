@@ -43,7 +43,14 @@ fn units_schemas_and_the_key_check_agree() {
 
 #[test]
 fn units_strict_keeps_todays_errors() {
-    assert_strict_keeps_todays_errors(&[("document.units", json!({})), ("document.units", json!({"units": "furlong"}))]);
+    assert_strict_keeps_todays_errors(&[
+        ("document.units", json!({})),
+        ("document.units", json!({"units": "furlong"})),
+        ("document.units", json!({"units": "MM"})),
+        ("document.units", json!({"units": null})),
+        ("document.units", json!({"units": 5})),
+        ("document.units", json!({"units": ["in"]})),
+    ]);
 }
 
 /// A change that keeps a parameter's value with the old unit, one that keeps none, and the same
@@ -174,7 +181,7 @@ fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BrowserOrderParams>(), &["component", "folder", "order"]);
     assert_keys(
         input_schema_for::<BrowserVisibilityParams>(),
-        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "unisolate", "visible"],
+        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "routes", "tree_folders", "unisolate", "visible"],
     );
     assert_keys(input_schema_for::<BrowserFoldParams>(), &["component", "folder", "group", "path"]);
 }
@@ -343,10 +350,12 @@ fn the_visibility_reply_type_matches_the_design_s() {
         hidden_occurrences: vec![vec![1, 2]],
         hidden_origin: vec!["X".into()],
         hidden_sketches: vec![4],
+        hidden_sketch_copies: [(5, [vec![3, 4]].into())].into(),
         shown_sketches: vec![5],
         hidden_joints: vec![6],
         hidden_weld_symbols: vec![10],
         hidden_joint_origins: vec!["Mount".into()],
+        hidden_routes: vec![9],
         origin_hidden: Some(true),
         shown_component_origins: vec![vec![3]],
         hidden_profiles: vec![7],
@@ -620,13 +629,26 @@ fn the_check_reads_each_key_as_the_handler_does() {
         issues("view.apply", json!({"camera": cam(json!({"up": "z"}))})),
         ["camera `up` is not supported: the up axis comes from the design settings"]
     );
+    assert_eq!(issues("view.apply", json!({"camera": cam(json!({"eye": "metadata", "position": [1, 2, 3]}))})), none);
+    // Or by the point it looks from.
+    assert_eq!(issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0]}})), none);
+    assert_eq!(issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0], "up": [0, 0, 1], "fov": 0.5}})), none);
+    assert_eq!(issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0], "roll": 0.3}})), none);
+    assert_eq!(
+        issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0], "pitch": 0.3}})),
+        ["camera `pitch` is not read with `eye`: the eye and the target give the direction and the distance"]
+    );
+    assert_eq!(
+        issues("view.apply", json!({"camera": {"position": [80, -80, 60], "target": [0, 0, 0]}})),
+        ["camera `position` is not read: give the point the camera looks from as `eye`, with `target`"]
+    );
     assert_eq!(issues("view.apply", json!({"camera": cam(json!({"roll": "x"}))})), ["camera `roll` must be a finite number in radians"]);
     assert_eq!(issues("view.apply", json!({"camera": cam(json!({"pitch": 2}))})), ["camera `pitch` must be within ±π/2 radians (±90°)"]);
     assert_eq!(issues("view.apply", json!({"camera": cam(json!({"distance": 0}))})), ["the camera must be finite with a positive distance"]);
     for fov in [-1.0, std::f64::consts::PI, 4.0] {
         assert_eq!(
             issues("view.apply", json!({"camera": cam(json!({ "fov": fov }))})),
-            ["camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"],
+            [format!("camera `fov` is {fov}, but must be a number from 0 up to, but not including, π radians (0 is orthographic)")],
             "fov {fov}"
         );
     }
