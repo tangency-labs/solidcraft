@@ -3220,6 +3220,32 @@ fn a_point_its_cut_tubes_spoil_is_built_all_the_same() {
     }
 }
 
+/// A later frame's tube running into an offset tube at the very corner of one that stops there ends at it, or says why
+/// not: it never runs on through it.
+#[test]
+fn a_later_tube_never_runs_through_an_offset_tube() {
+    let mut s = Session::default();
+    let square = json!({"kind": "rect_tube", "width": 60, "height": 60, "wall": 3, "outer_radius": 0});
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+    for (id, a, b) in [
+        ("a", [0.0, 0.0], [400.0, 0.0]),
+        ("p0", [400.0, 0.0], [746.41, 200.0]),
+        ("p1", [400.0, 0.0], [117.157, 282.843]),
+        ("p2", [400.0, 0.0], [600.0, 346.41]),
+    ] {
+        run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let groups = json!([{"lines": ["a"], "offset": [-60, 0]}, {"lines": ["p0", "p1", "p2"]}]);
+    run(&mut s, "frame.member", json!({"sketch": "F", "profile": square, "corner": "auto", "groups": groups}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "G"}));
+    run(&mut s, "sketch.line", json!({"points": [[430, 0], [217.868, -212.132]], "ids": ["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "G", "profile": square, "corner": "auto", "fit_ends": true}));
+    let over = overlap_all(&mut s);
+    assert!(over.abs() < 1e-3, "overlap {over}");
+}
+
 /// Where a rail offset both ways leaves a strip of each post beside it, the strips keep the weld gap between them.
 #[test]
 fn two_posts_beside_an_offset_tube_keep_the_weld_gap() {

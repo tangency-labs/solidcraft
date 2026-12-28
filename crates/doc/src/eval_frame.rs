@@ -593,17 +593,23 @@ enum Cutter {
 const MIN_OVERLAP: f64 = 1e-6;
 
 /// Whether two bodies overlap, `ba` and `bb` their boxes: boxes sharing a volume first, then exact (the kernel's
-/// intersection, of more than [`MIN_OVERLAP`]), never a mesh.
-fn overlapping(a: &kernel::Body, ba: &solidcraft_geom::Aabb3, b: &kernel::Body, bb: &solidcraft_geom::Aabb3) -> bool {
+/// intersection, of more than [`MIN_OVERLAP`]), never a mesh. An error where the kernel can't intersect them.
+fn overlapping(a: &kernel::Body, ba: &solidcraft_geom::Aabb3, b: &kernel::Body, bb: &solidcraft_geom::Aabb3) -> Result<bool> {
     let both = ba.intersection(bb);
     let size = both.max - both.min;
     // Written as `!(… > …)`, so a box that isn't finite shares nothing.
     if !(size.x > 1e-6 && size.y > 1e-6 && size.z > 1e-6) {
-        return false;
+        return Ok(false);
     }
-    // ponytail: a pair the kernel can't intersect or measure is left overlapping, as the frame built before; report it
-    // if one turns up.
-    matches!(kernel::boolean(a, b, BoolOp::Intersect), Ok(Some(c)) if kernel::measure_mass(&c).is_ok_and(|m| m.volume > MIN_OVERLAP))
+    let shared = kernel::boolean(a, b, BoolOp::Intersect)?;
+    Ok(shared.is_some_and(|c| kernel::measure_mass(&c).is_ok_and(|m| m.volume > MIN_OVERLAP)))
+}
+
+/// `r`, or `left` where the kernel refused it, which leaves an overlap as the frame built before. While an end is built
+/// out less ([`SHORTENED`]) the refusal stands, so the frame is built with its ends out through instead ([`evaluate`]).
+// ponytail: under the lengths from before an overlap the kernel can't tell or cut is still left; report it if one shows.
+fn passed_over<T>(r: Result<T>, left: T) -> Result<T> {
+    if SHORTENED.get() && !BUILT_THROUGH.get() { r } else { Ok(r.unwrap_or(left)) }
 }
 
 /// A tube's line and how far its tube reaches from it (mm): its section's farthest point from the line, plus how far
@@ -697,7 +703,8 @@ fn resolve_overlaps(
             if earlier.reach.get(e).is_some_and(|&r| apart(own(i), r)) {
                 continue;
             }
-            if earlier_bounds.get(e).copied().flatten().is_some_and(|be| overlapping(&t.body, &bi, &tool.body, &be)) {
+            let Some(be) = earlier_bounds.get(e).copied().flatten() else { continue };
+            if passed_over(overlapping(&t.body, &bi, &tool.body, &be), false)? {
                 slot.push(Cutter::Earlier(e));
             }
         }
@@ -712,7 +719,7 @@ fn resolve_overlaps(
                 continue;
             }
             let (Some((ti, bi)), Some((tj, bj))) = (body(i), body(j)) else { continue };
-            if !overlapping(&ti.body, &bi, &tj.body, &bj) {
+            if !passed_over(overlapping(&ti.body, &bi, &tj.body, &bj), false)? {
                 continue;
             }
             let mut flip = false;
@@ -766,7 +773,8 @@ fn resolve_overlaps(
                     Ok(Some(cut)) => Traced::step(cut, &[&piece, cutting]),
                     // Nothing left: the piece lies wholly inside the tool.
                     Ok(None) => continue,
-                    Err(_) => {
+                    Err(e) => {
+                        passed_over(Err(e.into()), ())?;
                         next.push((start, piece));
                         continue;
                     }
@@ -2216,7 +2224,7 @@ fn fit_members(
     let failed = |m: usize| members.iter().zip(&fitted).any(|(&k, r)| k == m && !matches!(r, Some(Ok(_))));
     let overlap = |a: usize, b: usize| {
         let (Some(a), Some(b)) = (body_of(a), body_of(b)) else { return false };
-        matches!((a.body.exact_bounds(), b.body.exact_bounds()), (Ok(p), Ok(q)) if overlapping(&a.body, &p, &b.body, &q))
+        matches!((a.body.exact_bounds(), b.body.exact_bounds()), (Ok(p), Ok(q)) if overlapping(&a.body, &p, &b.body, &q).unwrap_or(true))
     };
     let spoils = |&p: &usize| {
         let there = || cut_tools.get(p).into_iter().flatten().filter_map(|c| fits.get(c.place));
