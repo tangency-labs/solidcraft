@@ -508,6 +508,7 @@ fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) ->
         }
         if has_offset {
             let _ = sk.refresh_offsets();
+            sk.drop_offset_leftovers();
         }
         updated.push((id, sk));
     }
