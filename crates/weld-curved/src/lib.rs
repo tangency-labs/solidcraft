@@ -19,6 +19,7 @@ mod stock;
 mod surf;
 
 use cad_geom::det::DetMath;
+use cad_geom::vector::clamped_acos;
 use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
@@ -132,9 +133,8 @@ impl Hull {
         let boxed = p.x > self.lo.x && p.x < self.hi.x && p.y > self.lo.y && p.y < self.hi.y && p.z > self.lo.z && p.z < self.hi.z;
         boxed
             && self.round.is_none_or(|(origin, along, radius, [from, to])| {
-                let v = p - origin;
-                let h = v.dot(along);
-                h > from && h < to && (v - along * h).len() < radius
+                let h = lean(p - origin, along);
+                h > from && h < to && off_line(p, origin, along).len() < radius
             })
     }
 }
@@ -266,9 +266,8 @@ fn hull_of(surfs: &[Option<Surf>], points: &[Vec3]) -> Option<Hull> {
     let round = own_axis(surfs).map(|(_, along, origin)| {
         let (mut far, mut from, mut to) = (0.0_f64, f64::INFINITY, f64::NEG_INFINITY);
         for p in points {
-            let v = *p - origin;
-            let h = v.dot(along);
-            far = far.max((v - along * h).len());
+            let h = lean(*p - origin, along);
+            far = far.max(off_line(*p, origin, along).len());
             from = from.min(h);
             to = to.max(h);
         }
@@ -296,11 +295,7 @@ fn own_axis(surfs: &[Option<Surf>]) -> Option<(f64, Vec3, Vec3)> {
 fn closed(part: &Part<'_>, surfs: &[Option<Surf>]) -> Result<Body, String> {
     let body = part.body;
     let Some((radius, along, origin)) = own_axis(surfs) else { return Ok(body.clone()) };
-    let mut bore: Vec<usize> = surfs
-        .iter()
-        .enumerate()
-        .filter_map(|(f, s)| matches!(s, Some(Surf::Cylinder { axis, out, .. }) if *out < 0.0 && axis.cross(along).len() < 1e-6).then_some(f))
-        .collect();
+    let mut bore: Vec<usize> = surfs.iter().enumerate().filter_map(|(f, s)| s.is_some_and(|s| s.bored_along(along, 1e-6)).then_some(f)).collect();
     if bore.is_empty() {
         return Ok(body.clone());
     }
@@ -311,8 +306,7 @@ fn closed(part: &Part<'_>, surfs: &[Option<Surf>]) -> Result<Body, String> {
         for rim in &part.face(f).rims {
             let (Some(g), Some(p)) = (rim.other, rim.middle()) else { continue };
             let Some(Some(beyond)) = surfs.get(g) else { continue };
-            let smooth = surf.normal(p).zip(beyond.normal(p)).is_some_and(|(a, b)| a.dot(b) >= SMOOTH);
-            if smooth && !bore.contains(&g) {
+            if surf.carries_on(beyond, p, SMOOTH) && !bore.contains(&g) {
                 bore.push(g);
             }
         }
@@ -321,14 +315,14 @@ fn closed(part: &Part<'_>, surfs: &[Option<Surf>]) -> Result<Body, String> {
         // A round tube whose bore will not heal over: the bar of its outer skin, as long as the
         // skin's faces reach along the axis. (It runs on past a coped end, into the parts the
         // tube is coped to: no bead is laid there.)
-        let on_axis = |o: Vec3, axis: Vec3| axis.cross(along).len() < 1e-6 && (o - origin).cross(along).len() < 1e-6;
-        let round = bore.iter().all(|&f| matches!(surfs.get(f), Some(Some(Surf::Cylinder { origin: o, axis, .. })) if on_axis(*o, *axis)));
+        let on_axis = |s: &Surf| s.about(origin, along, 1e-6);
+        let round = bore.iter().all(|&f| surfs.get(f).is_some_and(|s| s.as_ref().is_some_and(on_axis)));
         let mut reach = [f64::INFINITY, f64::NEG_INFINITY];
         for (f, s) in surfs.iter().enumerate() {
-            let Some(Surf::Cylinder { origin: o, axis, radius: r, out }) = s else { continue };
-            if *out > 0.0 && (r - radius).abs() < 1e-6 && on_axis(*o, *axis) {
+            let Some(skin @ Surf::Cylinder { radius: r, out, .. }) = s else { continue };
+            if *out > 0.0 && (r - radius).abs() < 1e-6 && on_axis(skin) {
                 for p in part.face(f).rims.iter().flat_map(|rim| rim.points()) {
-                    let h = (*p - origin).dot(along);
+                    let h = lean(*p - origin, along);
                     reach = [reach[0].min(h), reach[1].max(h)];
                 }
             }
@@ -1033,18 +1027,8 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
             continue;
         }
         // How far the root turns, or swings round the cylinder under either leg, whichever is more.
-        let swing = |part: &Part<'_>, face: usize| match part.face(face).surf {
-            Some(Surf::Cylinder { origin, axis, .. }) => {
-                let radial = |p: Vec3| (p - origin) - axis * (p - origin).dot(axis);
-                match (radial(here.r).normalized(), radial(next.r).normalized()) {
-                    (Some(u), Some(v)) => u.dot(v).clamp(-1.0, 1.0).det_acos(),
-                    _ => 0.0,
-                }
-            }
-            _ => 0.0,
-        };
-        turned +=
-            here.tan.dot(next.tan).clamp(-1.0, 1.0).det_acos().max(swing(&tracer.wall, tracer.wall_face)).max(swing(&tracer.seat, tracer.seat_face));
+        let swing = |part: &Part<'_>, face: usize| part.face(face).surf.map_or(0.0, |surf| surf.swing(here.r, next.r));
+        turned += clamped_acos(lean(here.tan, next.tan)).max(swing(&tracer.wall, tracer.wall_face)).max(swing(&tracer.seat, tracer.seat_face));
         if turned > MOST_TURN {
             segments.push(Segment { first, last: next.clone(), turn: turned });
             (first, turned) = (next.clone(), 0.0);
@@ -1142,18 +1126,21 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
                 faces.push(shell::stock_face(&surf, edges, (p + q) * 0.5).ok_or(Refusal::Layout("a leg's face has no area"))?);
             }
         }
-        // The bead's face, in strips.
-        for q in 0..f.mid.face.len().saturating_sub(1) {
-            let (ra, rb) = (f.mid.face_rail(q), f.mid.face_rail(q + 1));
-            let (Some(a), Some(b), Some(&da), Some(&db), Some(&pa), Some(&pb)) =
-                (f.chains.get(ra), f.chains.get(rb), f.mid_rates.get(ra), f.mid_rates.get(rb), f.mid.face.get(q), f.mid.face.get(q + 1))
-            else {
-                return Err(Refusal::Layout("a strip's curve is missing"));
-            };
-            let probe = (pa + pb) * 0.5;
-            let normal = ((da + db) * 0.5).cross(pb - pa).normalized().ok_or(Refusal::Layout("a strip of no width"))?;
-            let outward = if normal.dot(probe - f.mid.r) < 0.0 { -normal } else { normal };
-            faces.push(shell::strip(a, b, probe, outward).ok_or(Refusal::Layout("a strip has no area"))?);
+        // The bead's face, in strips, and a penetration's root; each with a point on its inner side.
+        let between = (f.mid.wall.toe() + f.mid.seat.toe()) * 0.5;
+        for (points, inner, root) in [(&f.mid.face, f.mid.r, false), (&f.mid.root, between, true)] {
+            let rail = |q: usize| if root { f.mid.root_rail(q) } else { f.mid.face_rail(q) };
+            for q in 0..points.len().saturating_sub(1) {
+                let (ra, rb) = (rail(q), rail(q + 1));
+                let (Some(a), Some(b), Some(&da), Some(&db), Some(&pa), Some(&pb)) =
+                    (f.chains.get(ra), f.chains.get(rb), f.mid_rates.get(ra), f.mid_rates.get(rb), points.get(q), points.get(q + 1))
+                else {
+                    return Err(Refusal::Layout("a strip's curve is missing"));
+                };
+                let probe = (pa + pb) * 0.5;
+                let outward = normal_towards((da + db) * 0.5, pb - pa, probe - inner).ok_or(Refusal::Layout("a strip of no width"))?;
+                faces.push(shell::strip(a, b, probe, outward).ok_or(Refusal::Layout("a strip has no area"))?);
+            }
         }
     }
     if !ring {
@@ -1310,8 +1297,8 @@ fn fit_segment(tracer: &Tracer<'_>, segment: &Segment, eps: f64, tol: f64) -> Re
                 let back = along.windows(3).enumerate().find_map(|(j, w)| {
                     let &[a, b, c] = w else { return None };
                     let (u, v) = (b - a, c - b);
-                    (u.len() > 1e-9 && v.len() > 1e-9 && u.dot(v) < 0.0)
-                        .then(|| (j, b, u.len(), v.len(), (u.dot(v) / (u.len() * v.len())).clamp(-1.0, 1.0).det_acos().to_degrees()))
+                    (u.len() > 1e-9 && v.len() > 1e-9 && lean(u, v) < 0.0)
+                        .then(|| (j, b, u.len(), v.len(), clamped_acos(lean(u, v) / (u.len() * v.len())).to_degrees()))
                 });
                 if let Some((j, at, before, after, turn)) = back
                     && notes.len() < MOST_NOTES

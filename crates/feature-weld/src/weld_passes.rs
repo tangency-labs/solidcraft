@@ -355,11 +355,11 @@ impl Section {
     /// the kernel's errors otherwise.
     pub fn ring(weld: &Body, plane: &Plane, origin: Vec2, axis: Vec2, out: Vec2) -> Result<Self> {
         let unit = |v: Vec2| {
-            let len = (v.x * v.x + v.y * v.y).sqrt();
-            (len > 1e-9).then(|| Vec2::new(v.x / len, v.y / len))
+            let len = v.length();
+            (len > 1e-9).then(|| v / len)
         };
         let (Some(axis), Some(out)) = (unit(axis), unit(out)) else { return bad("a ring with an axis or a side of no length") };
-        let from = origin.x * out.x + origin.y * out.y;
+        let from = cad_geom::section_points::leaning(origin, out);
         let regions: Vec<Region2> = plane_section_regions(weld, plane, 1e-6)?
             .into_iter()
             .filter(|r| affine::region_extent_along(r, out, 1e-9).is_some_and(|(lo, _)| lo >= from - 1e-6))

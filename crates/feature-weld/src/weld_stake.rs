@@ -498,7 +498,7 @@ fn snapped_joints(
             Laid::Line { a, b, t, length } => {
                 let (p, q) = (flat(moved(a, t)), flat(moved(b, t)));
                 let k = reach / length;
-                Seg2::Line { a: Vec2::new(p.x - (q.x - p.x) * k, p.y - (q.y - p.y) * k), b: Vec2::new(q.x + (q.x - p.x) * k, q.y + (q.y - p.y) * k) }
+                Seg2::Line { a: p - (q - p) * k, b: q + (q - p) * k }
             }
             Laid::Arc { c, .. } => Seg2::Arc { center: flat(c), radius: moved_radius(p, normal, by, tol)?, start: 0.0, sweep: TAU },
         })
@@ -509,7 +509,7 @@ fn snapped_joints(
             continue;
         };
         let near = flat(near);
-        let far = |p: Vec2| (p.x - near.x).abs().max((p.y - near.y).abs());
+        let far = |p: Vec2| cad_geom::section_points::square_gap(p, near);
         let met =
             develop::crossings(&[moved_piece(before)?], &[moved_piece(after)?]).into_iter().map(|c| c.4).min_by(|p, q| far(*p).total_cmp(&far(*q)));
         let Some(met) = met else {

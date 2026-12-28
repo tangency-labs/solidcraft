@@ -3,7 +3,11 @@
 //! bead's face between the toes. A leg that crosses onto the next face of its part is in pieces,
 //! one to a face; at a sharp edge of its part it ends.
 
+use cad_geom::about_line::{arc_under, lean, less_along, off_line};
 use cad_geom::det::DetMath;
+use cad_geom::round_form::flat_rows;
+use cad_geom::stock_surf::{leftward, meet, sides, strips_turn};
+use cad_geom::vector::clamped_acos;
 use std::cell::{Cell, RefCell};
 
 use solidcraft_geom::prelude::*;
@@ -49,10 +53,16 @@ const EVEN: usize = 3;
 const SPARE: f64 = 0.02;
 /// The most faces one leg crosses.
 const MAX_PIECES: usize = 6;
+/// The most rows a leg is laid in on a ball, a cone or a ring ([`rows_on`]): 5 mm on one bent as tight
+/// as 5 mm takes 8.
+const MOST_ROWS: usize = 12;
 /// How far (mm) past a sharp edge of its face a leg is looked at for another part there...
 const BEYOND: f64 = 0.05;
 /// ...on its face's own surface carried on, and this far (mm) under it.
 const INTO: f64 = 0.02;
+/// How far past such an edge an opening is looked for besides (mm): of one whose corner the leg clips [`BEYOND`] may lie past
+/// its other side.
+const CLIPPED: f64 = 0.002;
 /// How far (mm) along the bead's face from a toe the two points are that tell whether the bead
 /// lies in another part there.
 const NEAR_TOE: f64 = 0.05;
@@ -65,7 +75,7 @@ pub(crate) const NARROWS: f64 = 0.75 * std::f64::consts::PI;
 /// A joint that opens wider than this (radians, 165 degrees) at a root's end has taken half the
 /// bead's width away already: an end there is out to flush ([`Tracer::end_as`]).
 const ALL_BUT_FLUSH: f64 = 165.0 / 180.0 * std::f64::consts::PI;
-/// How many legs long a tapered end and a rounded one are (Alexander's choice from pictures, 16 Dec
+/// How many legs long a tapered end and a rounded one are (AlexanderMech's choice from pictures, 16 Dec
 /// 2026: D4 and B4).
 const TAPER_LEGS: f64 = 4.5;
 const ROUND_LEGS: f64 = 1.4;
@@ -105,6 +115,29 @@ fn end_share(end: End, u: f64, floor: f64) -> f64 {
         }
         _ => 1.0,
     }
+}
+
+/// How long (mm) a tapered or rounded end of a bead with these legs is, where the root has room for it.
+fn end_long(end: End, legs: [f64; 2]) -> f64 {
+    let times = if end == End::Taper { TAPER_LEGS } else { ROUND_LEGS };
+    times * legs[0].max(legs[1])
+}
+
+/// The share of its legs a shaped end keeps at its tip, where the joint opens to `open` and the lesser leg
+/// would be `leg`: the tip's throat stays over [`THIN`], however wide the joint opens; at a flush end, where
+/// it has none, the face stands proud.
+fn tip_share(open: f64, leg: f64, flush: bool) -> f64 {
+    let least = if flush { FLUSH_TIP } else { TIP.max(1.2 * THIN / (0.5 * open).det_cos()) };
+    (least / leg).clamp(if flush { 0.0 } else { END_FLOOR }, 1.0)
+}
+
+/// How long (mm) an end shaped as `end` is on the root's point `r`, whose direction is `tan`, and the share
+/// of its legs the bead keeps at its tip there. `None` where the faces cannot be told apart or are all but
+/// flush: such an end is [`Tracer::end_as`]'s.
+pub(crate) fn shaped_end(wall: &Surf, seat: &Surf, r: Vec3, tan: Vec3, legs: [f64; 2], end: End) -> Option<(f64, f64)> {
+    let (_, _, up, along) = sides(wall, seat, r, tan)?;
+    let open = lean(up, along).clamp(-1.0, 1.0).det_acos();
+    (open <= ALL_BUT_FLUSH).then(|| (end_long(end, legs), tip_share(open, legs[0].min(legs[1]) * open_share(open), false)))
 }
 
 /// How much prouder than asked the face is made at each of the sections read along a root, from
@@ -148,7 +181,7 @@ fn through(values: &[f64], x: f64) -> f64 {
 pub(crate) enum Flaw {
     /// The root has no point or direction here.
     NoPoint,
-    /// The named face is no plane or cylinder.
+    /// The named face has a form no leg is laid on.
     Surface(&'static str),
     /// The root lies this far (mm) off its seat.
     OffSeat(f64),
@@ -171,7 +204,7 @@ impl std::fmt::Display for Flaw {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Flaw::NoPoint => write!(f, "the root has no direction there"),
-            Flaw::Surface(which) => write!(f, "the {which} face is not a plane or a cylinder"),
+            Flaw::Surface(which) => write!(f, "the {which} face is not flat, round, conical, a ball's or an elbow's"),
             Flaw::OffSeat(gap) => write!(f, "the root lies {gap:.3} mm off its seat (more than {OFF_SEAT} mm)"),
             Flaw::Flat(open) => write!(f, "the two faces open to {open:.1} degrees, too flat on each other for a fillet's two sides"),
             Flaw::NoLeg(which) => write!(f, "the {which} leg finds no face to lie on"),
@@ -228,6 +261,9 @@ pub(crate) struct Section {
     pub seat: Leg,
     /// The bead's face from the wall toe (`face[0]`) to the seat toe, one more point than strips.
     pub face: Vec<Vec3>,
+    /// The root of a penetration, which the bead then ends at in the legs' place, from the wall toe to the
+    /// seat toe ([`ROOT_STRIPS`]); empty for a bead that ends at its legs.
+    pub root: Vec<Vec3>,
     /// The angle the two faces open to at the root (radians).
     pub open: f64,
     /// Whether the section lies past an end of the root, where the bead runs on into another
@@ -240,22 +276,31 @@ pub(crate) struct Section {
     pub on: usize,
     /// How much (mm) prouder than asked the face stands to stay clear of the parts.
     pub prouder: f64,
+    /// How far (mm) the middle of the face stands proud of the line between the toes, below 0 where it dips.
+    pub sag: f64,
 }
 
 impl Section {
+    /// The throat (mm) the legs leave here: from the root to the line between the toes, less what the face dips.
+    pub(crate) fn throat(&self) -> f64 {
+        let (wall, seat) = (self.wall.toe(), self.seat.toe());
+        cad_geom::vec_geom::line_point_distance(wall, seat - wall, self.r) + self.sag.min(0.0)
+    }
+
     pub(crate) fn sig(&self) -> Sig {
         Sig(self.wall.faces.clone(), self.wall.exits.clone(), self.seat.faces.clone(), self.seat.exits.clone(), self.beyond, self.shaped, self.on)
     }
 
     /// Every point of the section a curve runs through along the bead, in one order for all
     /// sections of one [`Sig`]: the root, the wall leg's points after it, the seat leg's, then the
-    /// face's points between the toes.
+    /// face's points between the toes and those of a penetration's root.
     pub(crate) fn rails(&self) -> Vec<Vec3> {
         let mut out = Vec::with_capacity(self.wall.pts.len() + self.seat.pts.len() + self.face.len());
         out.push(self.r);
         out.extend(self.wall.pts.iter().skip(1));
         out.extend(self.seat.pts.iter().skip(1));
         out.extend(self.face.iter().skip(1).take(self.face.len().saturating_sub(2)));
+        out.extend(self.root.iter().skip(1).take(self.root.len().saturating_sub(2)));
         out
     }
 
@@ -293,6 +338,7 @@ impl Section {
             0 => "the root".to_string(),
             k if k <= wall => format!("the wall leg's point {k} of {wall}"),
             k if k <= wall + seat => format!("the seat leg's point {} of {seat}", k - wall),
+            k if k > wall + seat + self.face.len().saturating_sub(2) => "a point of the penetration's root".to_string(),
             k => format!("the face's point {} of {}", k - wall - seat, self.face.len().saturating_sub(1)),
         }
     }
@@ -316,6 +362,17 @@ impl Section {
             wall + seat
         } else {
             wall + seat + q
+        }
+    }
+
+    /// The rail of the point `q` of a penetration's root (0 the wall toe, the last the seat toe).
+    pub(crate) fn root_rail(&self, q: usize) -> usize {
+        if q == 0 {
+            self.face_rail(0)
+        } else if q + 1 >= self.root.len() {
+            self.face_rail(self.face.len())
+        } else {
+            self.wall.faces.len() + self.seat.faces.len() + self.face.len().saturating_sub(2) + q
         }
     }
 }
@@ -349,16 +406,38 @@ pub(crate) fn profile(w: Vec3, s: Vec3, m: Vec3, sag: f64, strips: usize) -> Vec
         .collect()
 }
 
+/// Whether the half of a face with this sagitta is made flat, in one strip.
+pub(crate) fn is_flat(sag: f64) -> bool {
+    sag.abs() <= 1e-6
+}
+
+/// [`profile`] of a face of two halves ([`Finish::Halves`]), `strips + 1` points: an arc from the
+/// wall's toe `w` to the middle between the toes and one from there to `s`, that middle raised
+/// `lift` along `m`. `keeps`: the share left here of a depth and of a height.
+pub(crate) fn halves(w: Vec3, s: Vec3, m: Vec3, sags: [f64; 2], keeps: [f64; 2], lift: f64, strips: usize) -> Vec<Vec3> {
+    let n = match sags.map(is_flat) {
+        [true, _] => 1,
+        [_, true] => strips.saturating_sub(1),
+        _ => strips / 2,
+    }
+    .max(1);
+    let middle = (w + s) * 0.5 + m * lift;
+    let half = |a: Vec3, b: Vec3, sag: f64, n: usize| {
+        let long = (b - a).len();
+        let out = cad_geom::about_line::less_along(m, (b - a) / long.max(1e-9), 1.0).unwrap_or(m);
+        let sag = sag * if sag < 0.0 { keeps[0] } else { keeps[1] };
+        profile(a, b, out, sag.max(-0.45 * long).min(0.45 * long), n)
+    };
+    let mut points = half(w, middle, sags[0], n);
+    points.pop();
+    points.extend(half(middle, s, sags[1], strips.saturating_sub(n).max(1)));
+    points
+}
+
 /// How far (radians) the bead's face `face` (as [`profile`] gives it) turns from toe to toe. Its
 /// strips turn evenly, so its first and last strips differ by one strip's share less.
 pub(crate) fn turn(face: &[Vec3]) -> f64 {
-    let n = face.len().saturating_sub(1);
-    if n < 2 {
-        return 0.0;
-    }
-    let way = |k: usize| (*face.get(k + 1)? - *face.get(k)?).normalized();
-    let between = way(0).zip(way(n - 1)).map_or(0.0, |(a, b)| a.dot(b).clamp(-1.0, 1.0).det_acos());
-    between * n as f64 / (n - 1) as f64
+    strips_turn(face)
 }
 
 /// The way out of a joint that the bead's face stands along: `out` (the two faces' normals at the
@@ -371,35 +450,21 @@ pub(crate) fn turn(face: &[Vec3]) -> f64 {
 /// end there is no plane: round 9 lost the whole of roots 50 and 58 to that (their far ends 1.4
 /// to 2.9e-6 mm off flat, where the sewing takes 1e-6).
 fn way_out(out: Vec3, tan: Vec3, c: Vec3) -> Option<Vec3> {
-    let in_plane = out - tan * out.dot(tan);
-    (in_plane - c * in_plane.dot(c)).normalized()
+    less_along(off_line(out, Vec3::ZERO, tan), c, 1.0)
 }
 
-/// The point of both surfaces in the plane through `r` square to `tan`, nearest `r`: where the
-/// root is to the last digit, whatever the model's edge is off by.
-fn meet(a: &Surf, b: &Surf, r: Vec3, tan: Vec3) -> Option<Vec3> {
-    let mut x = r;
-    for _ in 0..6 {
-        let f = [a.off(x), b.off(x), (x - r).dot(tan)];
-        if f.iter().all(|v| v.abs() < 1e-13) {
-            break;
-        }
-        let (na, nb) = (a.normal(x)?, b.normal(x)?);
-        let det = na.dot(nb.cross(tan));
-        if det.abs() < 1e-9 {
-            return None;
-        }
-        x -= (nb.cross(tan) * f[0] + tan.cross(na) * f[1] + na.cross(nb) * f[2]) / det;
-    }
-    x.is_finite().then_some(x)
-}
-
-/// The normals of the two faces at `r`, and the ways the two legs run from there: each along its
-/// own face square to the root's direction `tan`, away from the other face.
-fn sides(wall: &Surf, seat: &Surf, r: Vec3, tan: Vec3) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
-    let (nw, ns) = (wall.normal(r)?, seat.normal(r)?);
-    let away = |n: Vec3, other: Vec3| n.cross(tan).normalized().map(|d| if d.dot(other) < 0.0 { -d } else { d });
-    Some((nw, ns, away(nw, ns)?, away(ns, nw)?))
+/// The rows a leg of `leg` mm is laid in on the ball, cone or ring `face` of `part`, along the points
+/// `root`: as many as keep each of them within [`crate::slack`] of the face, and of the one beside it the
+/// leg may run on to. One on any other face.
+pub(crate) fn rows_on(part: &Part<'_>, face: usize, root: &[Vec3], leg: f64) -> usize {
+    let data = part.face(face);
+    let Some(Surf::Round { form, .. }) = data.surf else { return 1 };
+    let beside = data.rims.iter().filter(|rim| root.iter().any(|p| !rim.far(*p, leg))).filter_map(|rim| match part.face(rim.other?).surf? {
+        Surf::Round { form, .. } => Some(form.tightest(rim.middle()?)),
+        _ => None,
+    });
+    let tightest = root.iter().map(|p| form.tightest(*p)).chain(beside).fold(f64::INFINITY, f64::min);
+    flat_rows(tightest, leg, crate::slack(leg)).min(MOST_ROWS)
 }
 
 /// What reads the sections of one root.
@@ -412,7 +477,11 @@ pub(crate) struct Tracer<'a> {
     pub seat_face: usize,
     /// The wall leg's size and the seat leg's.
     pub legs: [f64; 2],
+    /// The rows each of the two is laid in where it lies on a ball, a cone or a ring ([`rows_on`]).
+    pub rows: [usize; 2],
     pub finish: Finish,
+    /// The throat with penetration, where the bead is fused past its legs.
+    pub deep: Option<f64>,
     /// Strips across the bead's face.
     pub strips: Cell<usize>,
     /// Sections read so far.
@@ -487,16 +556,17 @@ pub(crate) struct Over<'a> {
 
 /// A tapered or rounded end of a bead.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct EndShape {
-    end: End,
-    /// The root's point at the tip, and its parameter where the shape is done.
-    tip: Vec3,
-    until: f64,
+pub struct EndShape {
+    pub end: End,
+    /// The root's point at the tip, and its parameter where the shape is done. (The tip of a length may
+    /// lie on the root before this one: the shape then runs on over both.)
+    pub tip: Vec3,
+    pub until: f64,
     /// How far (mm) that is from the tip. Measured in space: along a curved edge the parameter
     /// runs unevenly, and made one end of a bead three times as long as the other.
-    reach: f64,
+    pub reach: f64,
     /// The share of its legs the bead keeps at the tip.
-    floor: f64,
+    pub floor: f64,
 }
 
 impl<'a> Tracer<'a> {
@@ -510,11 +580,12 @@ impl<'a> Tracer<'a> {
         let Some(own) = self.seat.face(self.seat_face).surf else { return };
         let [a, b] = self.span;
         let along: Vec<Vec3> = (0..=8).filter_map(|k| self.curve.point(a + (b - a) * f64::from(k) / 8.0)).map(|p| own.onto(p)).collect();
-        for &(k, face) in seats {
+        let beside = self.beside();
+        for &(k, face) in seats.iter().chain(beside.iter().filter(|seat| !seats.contains(seat))) {
             let Some(cover) = self.others.get(k) else { continue };
             let part = Part::new(&cover.body);
             let Some(surf) = part.face(face).surf else { continue };
-            let flush = |p: &Vec3| surf.off(*p).abs() <= FLUSH && own.normal(*p).zip(surf.normal(*p)).is_some_and(|(m, n)| m.dot(n) >= SMOOTH);
+            let flush = |p: &Vec3| surf.off(*p).abs() <= FLUSH && own.carries_on(&surf, *p, SMOOTH);
             if along.iter().all(flush) {
                 let on = self.lies_on(&part, face);
                 self.over.push(Over { part, face, on });
@@ -523,6 +594,33 @@ impl<'a> Tracer<'a> {
         if !self.over.is_empty() {
             self.on_seat = self.lies_on(&self.seat, self.seat_face);
         }
+    }
+
+    /// The other parts (their places among the joint's others, and their faces) under the root where it
+    /// runs on past its own seat: one edge of a branch over two pipes that touch. Its seat leg, laid on
+    /// the first pipe's surface carried on, was cut off at that pipe's end (B46-6).
+    pub(crate) fn beside(&self) -> Vec<(usize, usize)> {
+        const STEPS: u32 = 32;
+        let [a, b] = self.span;
+        let points: Vec<Vec3> = (0..=STEPS)
+            .filter_map(|k| self.curve.point(a + (b - a) * f64::from(k) / f64::from(STEPS)))
+            .filter(|p| self.others.iter().any(|other| other.boxed(*p)))
+            .collect();
+        let mut out = Vec::new();
+        if points.is_empty() {
+            return out;
+        }
+        let on = self.seat.body.points_within_faces(&points, OFF_SEAT).unwrap_or_default();
+        for (p, _) in points.into_iter().zip(on).filter(|(_, on)| !on) {
+            for (k, other) in self.others.iter().enumerate().filter(|(_, other)| other.boxed(p)) {
+                if let Some(face) = other.body.face_within(p, OFF_SEAT).ok().flatten()
+                    && !out.contains(&(k, face))
+                {
+                    out.push((k, face));
+                }
+            }
+        }
+        out
     }
 
     /// The stretches of the root (its parameter) that lie on `face` itself, not only on its
@@ -565,6 +663,8 @@ impl<'a> Tracer<'a> {
     /// seat and the parts it may lie over, at its toe.
     fn seat_leg(&self, t: f64, r: Vec3, tan: Vec3, toward: Vec3, z: f64) -> Result<(usize, Leg), Flaw> {
         let mut best: Option<(usize, Leg, Surf)> = None;
+        // (the leg on the part the root lies on, cut off at that part's edge with nothing past it)
+        let mut cut_off: Option<(usize, Leg)> = None;
         if !self.over.is_empty() {
             let seats =
                 std::iter::once((&self.seat, self.seat_face, &self.on_seat)).chain(self.over.iter().map(|over| (&over.part, over.face, &over.on)));
@@ -586,8 +686,8 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
-        match best {
-            Some((k, leg, _)) => Ok((k, leg)),
+        match best.map(|(k, leg, _)| (k, leg)).or(cut_off) {
+            Some(found) => Ok(found),
             None => Ok((0, self.leg(&self.seat, self.seat_face, None, "seat", r, tan, toward, z)?)),
         }
     }
@@ -620,8 +720,8 @@ impl<'a> Tracer<'a> {
     /// Whether a leg that crosses `rim` of `face` at `p` the way `heading` comes onto the face
     /// there. The kernel says once for an edge on which side of it the face lies.
     fn leads_onto(&self, part: &Part<'_>, data: &Face, face: usize, rim: &Rim, p: Vec3, heading: Vec3) -> bool {
-        let left = |p: Vec3| data.surf?.normal(p)?.cross(rim.along(p)?).normalized();
-        let Some(side) = left(p).map(|left| heading.dot(left) / heading.len().max(1e-12)).filter(|side| side.abs() > 1e-3) else { return false };
+        let left = |p: Vec3| data.surf?.left_of(p, rim.along(p)?);
+        let Some(side) = left(p).map(|left| lean(heading, left) / heading.len().max(1e-12)).filter(|side| side.abs() > 1e-3) else { return false };
         let known = data.left.borrow().get(&rim.edge).copied();
         let lies_left = known.unwrap_or_else(|| {
             let beside = rim.middle().and_then(|m| Some(m + left(m)? * PROBE));
@@ -865,26 +965,22 @@ impl<'a> Tracer<'a> {
 
     /// The end with its tip at the parameter `from` tapered or rounded, no further in than `limit`.
     fn end_shape(&self, from: f64, end: End, limit: f64, flush: bool) -> Option<EndShape> {
-        let legs = if end == End::Taper { TAPER_LEGS } else { ROUND_LEGS };
-        let long = legs * self.legs[0].max(self.legs[1]);
+        let long = end_long(end, self.legs);
         let tip = self.curve.point(from)?;
         let far = |t: f64| self.curve.point(t).map(|p| (p - tip).len());
         let until = Self::first(from, limit, |t| far(t).is_some_and(|d| d >= long));
         let reach = far(until).filter(|d| *d > THIN)?;
         // (a hair in: right at a flush end the two sides cannot be told)
         let open = self.opening(from + (limit - from) * 0.01)?;
-        // The tip's throat stays over THIN, however wide the joint opens; at a flush end, where it
-        // has none, the face stands proud.
-        let least = if flush { FLUSH_TIP } else { TIP.max(1.2 * THIN / (0.5 * open).det_cos()) };
         let leg = self.legs[0].min(self.legs[1]) * self.whole_share(open);
-        Some(EndShape { end, tip, until, reach, floor: (least / leg).clamp(if flush { 0.0 } else { END_FLOOR }, 1.0) })
+        Some(EndShape { end, tip, until, reach, floor: tip_share(open, leg, flush) })
     }
 
     /// The angle (radians) the two faces open to at the root's parameter `t`.
     fn opening(&self, t: f64) -> Option<f64> {
         let (r, tan, _) = self.guide(t)?;
         let (_, _, dw, ds) = sides(&self.wall.face(self.wall_face).surf?, &self.seat.face(self.seat_face).surf?, r, tan)?;
-        Some(dw.dot(ds).clamp(-1.0, 1.0).det_acos())
+        Some(clamped_acos(lean(dw, ds)))
     }
 
     /// The root's parameters at `n` steps from `t0` to `t1`, a stretch in the shaped end `shaped` or
@@ -977,6 +1073,8 @@ impl<'a> Tracer<'a> {
     /// The section at the root's parameter `t`.
     pub(crate) fn section(&self, t: f64) -> Result<Section, Flaw> {
         self.count.set(self.count.get() + 1);
+        let over = |which: usize| self.openings.borrow().iter().any(|&([from, to], leg)| leg == which && t > from && t < to);
+        self.running.set([over(0), over(1)]);
         let Some((at, tan, beyond)) = self.guide(t) else { return Err(Flaw::NoPoint) };
         let wall_surf = self.wall.face(self.wall_face).surf.ok_or(Flaw::Surface("wall"))?;
         let seat_surf = self.seat.face(self.seat_face).surf.ok_or(Flaw::Surface("seat"))?;
@@ -988,8 +1086,8 @@ impl<'a> Tracer<'a> {
         }
         let sides = |r: Vec3| sides(&wall_surf, &seat_surf, r, tan);
         let (nw, ns, dw, ds) = sides(at).ok_or(Flaw::NoPoint)?;
-        let open = dw.dot(ds).clamp(-1.0, 1.0).det_acos();
-        if dw.dot(ns) < SIDE || ds.dot(nw) < SIDE {
+        let open = clamped_acos(lean(dw, ds));
+        if lean(dw, ns) < SIDE || lean(ds, nw) < SIDE {
             return Err(Flaw::Flat(open.to_degrees()));
         }
         let r = meet(&wall_surf, &seat_surf, at, tan).ok_or(Flaw::Flat(open.to_degrees()))?;
@@ -1020,8 +1118,15 @@ impl<'a> Tracer<'a> {
             .borrow()
             .as_ref()
             .map_or(0.0, |([from, to], values)| through(values, (t - from) / (to - from) * values.len().saturating_sub(1) as f64));
-        let (face, prouder) = self.face(r, tan, &wall, (self.seat_of(on), &seat), [share, share * dome], evened)?;
-        Ok(Section { t, r, tan, wall, seat, face, open, beyond, shaped, on, prouder })
+        let (face, [prouder, sag]) = self.face(r, tan, &wall, (self.seat_of(on), &seat), [share, share * dome], evened)?;
+        let root = match self.deep {
+            // (from the face, a dipped one's lowest point, and as small as the bead is in its shaped ends)
+            Some(deep) => less_along(nw + ns, tan, 1.0)
+                .and_then(|out| arc_under(wall.toe(), seat.toe(), r, out, deep * share + (-sag).max(0.0), ROOT_STRIPS))
+                .ok_or(Flaw::NoPoint)?,
+            None => Vec::new(),
+        };
+        Ok(Section { t, r, tan, wall, seat, face, root, open, beyond, shaped, on, prouder, sag })
     }
 
     /// One leg from the root `r` along `toward`, of size `z`, on the faces of `part` from `first`.
@@ -1046,6 +1151,19 @@ impl<'a> Tracer<'a> {
             let surf = data.surf.ok_or(Flaw::Surface(which))?;
             let cut = surf.cut(from, r, tan, heading).ok_or(Flaw::NoLeg(which))?;
             let tiny = cut.step(ON_RIM);
+            // The leg over this face to the travel `to`, where it is at `end`: in one piece, or in
+            // rows, as many in every section.
+            let rows = if surf.round() { self.rows[usize::from(which == "seat")] } else { 1 };
+            let lay = |leg: &mut Leg, to: f64, end: Vec3, exit: Option<usize>| {
+                for k in 1..rows {
+                    leg.pts.push(cut.at(to * k as f64 / rows as f64));
+                    leg.faces.push(face);
+                    leg.exits.push(None);
+                }
+                leg.pts.push(end);
+                leg.faces.push(face);
+                leg.exits.push(exit);
+            };
             // The first rim the leg crosses on this face, and whether it starts on one.
             let mut exit: Option<(f64, usize, Vec3)> = None;
             let mut on_rim: Option<usize> = None;
@@ -1075,11 +1193,7 @@ impl<'a> Tracer<'a> {
                 // edge (its answer costs a quarter of a millisecond, and a root that runs along
                 // a rim asks at every section); after that the side says it.
                 let set_off = cut.rate(0.0);
-                let side = surf
-                    .normal(from)
-                    .zip(rim.along(from))
-                    .map(|(n, along)| set_off.dot(n.cross(along)) / set_off.len().max(1e-12))
-                    .filter(|side| side.abs() > 1e-3);
+                let side = surf.normal(from).zip(rim.along(from)).map(|(n, along)| leftward(set_off, n, along)).filter(|side| side.abs() > 1e-3);
                 let known = side
                     .and_then(|side| data.starts.borrow().get(&rim.edge).map(|&(was, stayed)| if (side > 0.0) == was { stayed } else { !stayed }));
                 let stays = known.unwrap_or_else(|| {
@@ -1094,19 +1208,18 @@ impl<'a> Tracer<'a> {
                 }
             }
             if let Some(s) = cut.chord(r, z, exit.map_or(f64::INFINITY, |(s, ..)| s)) {
-                leg.pts.push(cut.at(s));
-                leg.faces.push(face);
-                leg.exits.push(None);
+                lay(&mut leg, s, cut.at(s), None);
                 return Ok(leg);
             }
             let Some((s, i, x)) = exit else { return Err(Flaw::NoLeg(which)) };
             let Some(rim) = data.rims.get(i) else { return Err(Flaw::NoLeg(which)) };
             // Across the rim the leg goes on where the next face carries on smoothly; at a sharp
-            // edge of the part (or a face that is no plane or cylinder) it ends there.
+            // edge of the part (or a face with none of `Surf`'s forms) it ends there. (From a flat
+            // or round face it does not go on over a ball or a ring, as before those were read.)
             let x = surf.onto(x);
             let next = rim.other.and_then(|f| {
                 let beyond = part.face(f).surf?;
-                (surf.normal(x)?.dot(beyond.normal(x)?) >= SMOOTH).then_some((f, beyond))
+                ((surf.round() || !beyond.round()) && surf.carries_on(&beyond, x, SMOOTH)).then_some((f, beyond))
             });
             // A sharp edge with another part beyond it does not end the leg: the next cope of a
             // tube that sits on two parts, or a seat that ends flush against the next rail. The
@@ -1118,21 +1231,25 @@ impl<'a> Tracer<'a> {
                 && let Some(n) = surf.normal(x)
             {
                 let on = cut.at(s + cut.step(BEYOND));
-                if self.lies_beyond(&data, rim.edge, on, on - n * INTO) {
-                    leg.pts.push(cut.at(toe));
-                    leg.faces.push(face);
-                    leg.exits.push(None);
+                // (or an opening the bead runs on over: nothing of the part itself past the edge, a hair past it where the
+                // leg only clips a corner of the opening)
+                let opening = || {
+                    self.running.get()[usize::from(which == "seat")]
+                        && [BEYOND, CLIPPED]
+                            .iter()
+                            .any(|&past| matches!(part.body.classify_point(cut.at(s + cut.step(past)) - n * INTO), Ok(PointClass::Outside)))
+                };
+                if self.lies_beyond(&data, rim.edge, on, on - n * INTO) || opening() {
+                    lay(&mut leg, toe, cut.at(toe), None);
                     return Ok(leg);
                 }
             }
-            leg.faces.push(face);
-            leg.exits.push(Some(rim.edge));
             let Some((next, beyond)) = next else {
-                leg.pts.push(x);
+                lay(&mut leg, s, x, Some(rim.edge));
                 return Ok(leg);
             };
             let x = beyond.onto(x);
-            leg.pts.push(x);
+            lay(&mut leg, s, x, Some(rim.edge));
             (face, from, heading, skip) = (next, x, cut.rate(s), Some(rim.edge));
         }
         Err(Flaw::NoLeg(which))
@@ -1162,7 +1279,8 @@ impl<'a> Tracer<'a> {
 
     /// The bead's face between the two toes, in the section through `r` square to `tan`: as
     /// asked and `evened` (mm) prouder, or as near it as stays out of the parts; and how much
-    /// prouder than asked that is. `dips`, `stands`: what
+    /// prouder than asked that is, and how far its middle then stands off the line between the toes.
+    /// `dips`, `stands`: what
     /// the face keeps here of the depth it dips by or the height it stands proud.
     fn face(
         &self,
@@ -1172,7 +1290,7 @@ impl<'a> Tracer<'a> {
         (seat_part, seat): (&Part<'_>, &Leg),
         [dips, stands]: [f64; 2],
         evened: f64,
-    ) -> Result<(Vec<Vec3>, f64), Flaw> {
+    ) -> Result<(Vec<Vec3>, [f64; 2]), Flaw> {
         let (w, s) = (wall.toe(), seat.toe());
         for (leg, which, toe) in [(wall, "wall", w), (seat, "seat", s)] {
             let long = (toe - r).len();
@@ -1188,22 +1306,22 @@ impl<'a> Tracer<'a> {
         let c = chord / long;
         let surfs = |part: &Part<'_>, leg: &Leg| -> Option<Vec<Surf>> { leg.faces.iter().map(|&f| part.face(f).surf).collect() };
         let (Some(wall_surfs), Some(seat_surfs)) = (surfs(&self.wall, wall), surfs(seat_part, seat)) else { return Err(Flaw::NoPoint) };
-        let v = (w + s) * 0.5 - r;
-        let rise = v - c * v.dot(c);
+        let middle = (w + s) * 0.5;
+        let rise = off_line(middle, r, c);
         // The way out of the joint, square to the line between the toes: between the two faces'
         // own ways out at the root. Not the way from the root to that line: where a leg runs
         // round a corner its toe drops behind the root, the line between the toes passes under
         // the root, and that way points into the parts.
         let out =
             wall_surfs.first().and_then(|x| x.normal(r)).zip(seat_surfs.first().and_then(|x| x.normal(r))).and_then(|(a, b)| way_out(a + b, tan, c));
-        let Some(m) = out.or_else(|| rise.normalized()) else { return Err(Flaw::Thin(0.0)) };
+        let Some(m) = out.or_else(|| less_along(middle - r, c, 1.0)) else { return Err(Flaw::Thin(0.0)) };
         // How far the line between the toes stands out of the root: nothing, or less, where
         // the toes have dropped behind it. There no flat or concave face is to be had, and the
         // face stands proud, as it does over any round that comes through it. (Up to round 8
         // such a place got no bead at all, "the bead would be thin": 5 mm of tube 16's concave
-        // bead over rail 10's corner, the gap Alexander marked in every round's pictures, and
+        // bead over rail 10's corner, the gap AlexanderMech marked in every round's pictures, and
         // 13 mm of tube 18's.)
-        let throat = rise.dot(m);
+        let throat = lean(rise, m);
         let low = throat < THIN;
         let asked = match self.finish {
             Finish::Flat => 0.0,
@@ -1211,6 +1329,8 @@ impl<'a> Tracer<'a> {
             // a turn.
             Finish::Concave { depth } => -(depth * dips).max(0.0).min(0.9 * throat.max(0.0)).min((throat - THIN).max(0.0)).min(0.45 * long),
             Finish::Convex { height } => (height * stands).max(0.0).min(0.45 * long),
+            // (what a sag adds to its halves, below)
+            Finish::Halves(_) => 0.0,
         };
         let (Some(nw), Some(ns)) = (wall_surfs.last().and_then(|x| x.normal(w)), seat_surfs.last().and_then(|x| x.normal(s))) else {
             return Err(Flaw::NoPoint);
@@ -1223,17 +1343,27 @@ impl<'a> Tracer<'a> {
                 leg.pts.windows(2).zip(surfs).min_by(|(a, _), (b, _)| p.dist_to_segment(a[0], a[1]).total_cmp(&p.dist_to_segment(b[0], b[1])));
             nearest.is_some_and(|(_, surf)| surf.off(p) < need)
         };
+        // (between two straight legs of which an edge of the part cuts one short the line between the toes leaves the other
+        // part as flat as that leg is short: the thin end of the bead, no film round a bend. Made to stand prouder it hung
+        // out over the edge, 0.05 mm past a plate's side: W740)
+        let straight = |leg: &Leg, surfs: &[Surf]| matches!(surfs, [one] if one.off((r + leg.toe()) * 0.5).abs() <= FLUSH);
+        let runs_out =
+            (wall.short() || seat.short()) && straight(wall, &wall_surfs) && straight(seat, &seat_surfs) && !matches!(self.finish, Finish::Halves(_));
         // The face must leave each part at its toe, and stand the weld tolerance off both parts
         // two millimetres and more from its toes, tapering to them: a face that only just
         // clears a part is a film on it there.
         let clear = |sag: f64| -> Option<Vec<Vec3>> {
-            let pts = profile(w, s, m, sag, self.strips.get());
+            let pts = match self.finish {
+                Finish::Halves(sags) => halves(w, s, m, sags, [dips, stands], sag, self.strips.get()),
+                _ => profile(w, s, m, sag, self.strips.get()),
+            };
             let (from_w, from_s) = (*pts.get(1)? - w, *pts.get(pts.len().checked_sub(2)?)? - s);
-            if from_w.dot(nw) < TURN_OUT * from_w.len() || from_s.dot(ns) < TURN_OUT * from_s.len() {
+            let share = if runs_out && sag >= 0.0 { 0.0 } else { 1.0 };
+            if lean(from_w, nw) < share * TURN_OUT * from_w.len() || lean(from_s, ns) < share * TURN_OUT * from_s.len() {
                 return None;
             }
             let inside = pts.iter().skip(1).take(pts.len().saturating_sub(2)).any(|&p| {
-                let need = THIN * (0.5 * (p - w).len().min((p - s).len())).min(1.0);
+                let need = share * THIN * (0.5 * (p - w).len().min((p - s).len())).min(1.0);
                 under(wall, &wall_surfs, p, need) || under(seat, &seat_surfs, p, need)
             });
             (!inside).then_some(pts)
@@ -1242,7 +1372,7 @@ impl<'a> Tracer<'a> {
         if (!low || evened > 0.0)
             && let Some(pts) = clear(want)
         {
-            return Ok((pts, want - asked));
+            return Ok((pts, [want - asked, want]));
         }
         // The face as asked would cut into a part: a concave face dipping below the base
         // material, or any face across a round that bulges through it (a leg down a tube's
@@ -1266,7 +1396,7 @@ impl<'a> Tracer<'a> {
                 None => cuts = mid,
             }
         }
-        Ok((best, stays - asked))
+        Ok((best, [stays - asked, stays]))
     }
 }
 

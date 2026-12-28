@@ -1124,7 +1124,7 @@ fn largest_that(size: f64, mut works: impl FnMut(f64) -> Result<bool>) -> Result
 /// sides together, and `d` more.
 pub fn reach(b: &Body, d: f64) -> Result<f64> {
     let bb = b.exact_bounds()?;
-    Ok((bb.max.x - bb.min.x) + (bb.max.y - bb.min.y) + (bb.max.z - bb.min.z) + d)
+    Ok(cad_geom::space_points::sides(bb.min, bb.max) + d)
 }
 
 /// A length past which the line from any point among `bodies`, both ways, leaves every one of

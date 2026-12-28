@@ -8,7 +8,9 @@
 //! rims. A point too near a rim to tell, and any part with another kind of face, is the kernel's
 //! to answer.
 
+use cad_geom::about_line::{lean, off_line};
 use cad_geom::det::DetMath;
+use cad_geom::space_points::{slanting, spoke};
 use std::sync::OnceLock;
 
 use solidcraft_geom::Vec3Geom as _;
@@ -119,12 +121,12 @@ fn read(body: &Body) -> Option<Read> {
 fn foot(surface: &FaceSurface, p: Vec3) -> Option<(f64, Vec3)> {
     match surface {
         FaceSurface::Plane { normal, point } => {
-            let off = (p - *point).dot(normal.vec());
+            let off = lean(p - *point, normal.vec());
             Some((off.abs(), p - normal.vec() * off))
         }
         FaceSurface::Cylinder { origin, axis, radius } => {
             let v = p - *origin;
-            let along = axis.vec() * v.dot(axis.vec());
+            let along = axis.vec() * lean(v, axis.vec());
             let out = v - along;
             let far = out.len();
             // (on the axis every side is as near, and none nearer than the radius)
@@ -141,23 +143,19 @@ impl Face {
         // line will do (a slanting one meets few corners), on a cylinder one along its axis.
         let (round, ahead, side) = match &self.surface {
             FaceSurface::Plane { normal, .. } => {
-                let n = normal.vec();
-                let seed = if n.x.abs() < 0.8 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-                let u = n.cross(seed).normalized()?;
-                let ahead = u * 0.743_1 + n.cross(u) * 0.669_2;
-                (None, ahead, n.cross(ahead))
+                let [ahead, side] = slanting(normal.vec(), [0.743_1, 0.669_2])?;
+                (None, ahead, side)
             }
             FaceSurface::Cylinder { origin, axis, .. } => {
                 let (o, a) = (*origin, axis.vec());
-                let v = p - o;
-                let out = (v - a * v.dot(a)).normalized()?;
-                (Some((o, out)), a, a.cross(out))
+                let [out, side] = spoke(off_line(p, o, a), a)?;
+                (Some((o, out)), a, side)
             }
             _ => return None,
         };
         let place = |q: Vec3| match round {
-            None => ((q - p).dot(side), (q - p).dot(ahead)),
-            Some((o, out)) => ((q - o).dot(side).det_atan2((q - o).dot(out)), (q - p).dot(ahead)),
+            None => (lean(q - p, side), lean(q - p, ahead)),
+            Some((o, out)) => (lean(q - o, side).det_atan2(lean(q - o, out)), lean(q - p, ahead)),
         };
         let mut inside = false;
         for rim in &self.rims {

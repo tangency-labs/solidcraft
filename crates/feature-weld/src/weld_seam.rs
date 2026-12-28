@@ -987,7 +987,7 @@ fn under(sheet: &Body, column: &Body, u: [f64; 3]) -> Result<Under> {
         };
         // a point inside the edge: its middle polyline point, or a straight edge's middle
         let mid = match along[..] {
-            [a, b] => solidcraft_kernel::api::record::Vec3::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0),
+            [a, b] => (a + b) / 2.0,
             [] | [_] => continue,
             _ => along[along.len() / 2],
         };

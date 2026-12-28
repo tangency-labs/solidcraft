@@ -35,6 +35,8 @@
 //! through the plate (with none, a flat mark round the tab), the edge weld caps it on top.
 
 use cad_geom::det::DetMath;
+use cad_geom::section_points::counter_clockwise;
+use cad_geom::turned_wall::{Rim, TurnedWall, circles};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
@@ -2153,16 +2155,6 @@ fn crossing(a: &[[f64; 2]], b: &[[f64; 2]]) -> Vec<[f64; 2]> {
     a.iter().flat_map(|x| b.iter().map(move |y| [x[0].max(y[0]), x[1].min(y[1])])).filter(|[lo, hi]| hi - lo > 1e-6).collect()
 }
 
-/// `points` turned counter-clockwise.
-fn counter_clockwise(mut points: Vec<Vec2>) -> Vec<Vec2> {
-    let n = points.len();
-    let area: f64 = (0..n).map(|i| points[i].x * points[(i + 1) % n].y - points[(i + 1) % n].x * points[i].y).sum();
-    if area < 0.0 {
-        points.reverse();
-    }
-    points
-}
-
 /// The outer outline of flat face `face`, its edges' exact points chained into one closed loop
 /// (`edges` as [`Body::edge_faces_and_points`] gives them): of several loops, the longest.
 /// shortcut: a hole in the face is not kept; upgrade when a wall's end with a hole is welded.
@@ -2766,7 +2758,7 @@ const FAR_SIDE_IS_ARROW_SIDE: &str = "the other side found here is the arrow sid
 fn not_twice(built: &mut BuiltWeld, far: BuiltWeld) -> Option<BuiltWeld> {
     let same = |a: &Body, b: &Body| {
         let (Ok(x), Ok(y)) = (a.exact_bounds(), b.exact_bounds()) else { return false };
-        let close = |p: Vec3, q: Vec3| (p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && (p.z - q.z).abs() < 1e-6;
+        let close = |p: Vec3, q: Vec3| cad_geom::space_points::nearer(p, q, 1e-6);
         close(x.min, y.min)
             && close(x.max, y.max)
             && matches!((a.volume_at(1e-9), b.volume_at(1e-9)), (Some(u), Some(v)) if (u - v).abs() <= 1e-6 * u.abs().max(v.abs()).max(1.0))
@@ -4011,7 +4003,7 @@ fn seam_band(sheet: &Body, face: usize, [a, b]: [[f64; 3]; 2], w: f64) -> Option
     };
     // a face that sags under the chord would need its band in facets: none, the exact build shows it
     let (first, middle, last) = (foot_at(0.0)?, foot_at(length / 2.0)?, foot_at(length)?);
-    if (middle.y - (first.y + last.y) / 2.0).abs() > STAND_IN_SAG {
+    if (middle - (first + last) / 2.0).y.abs() > STAND_IN_SAG {
         return None;
     }
     // the band's side (foot along, then its top back: counter-clockwise), swept `w` across
@@ -6031,7 +6023,7 @@ fn straight_section(root: Vec2, toes: [Vec2; 2], face: FilletFace, run_out: Opti
     if matches!(face, FilletFace::Flat) && run_out.is_none() {
         let mut corners = [root, toes[0], toes[1]];
         // counter-clockwise
-        let area = (corners[1].x - corners[0].x) * (corners[2].y - corners[0].y) - (corners[2].x - corners[0].x) * (corners[1].y - corners[0].y);
+        let area = cad_geom::section_path::cross2(corners[0], corners[1], corners[2]);
         if area < 0.0 {
             corners.swap(1, 2);
         }
@@ -6053,7 +6045,7 @@ pub(crate) fn faced_section(root: Vec2, toes: [Vec2; 2], walls: [Vec<Seg2>; 2], 
     };
     // the fill takes its walls left and right of the chord from toe to toe, the root below it:
     // the toe whose turn to the other toe has the root on its right goes first
-    let turn = (toes[1].x - toes[0].x) * (root.y - toes[0].y) - (toes[1].y - toes[0].y) * (root.x - toes[0].x);
+    let turn = cad_geom::section_path::cross2(toes[0], toes[1], root);
     let [first, second] = walls;
     let (left, right) = if turn < 0.0 { (first, second) } else { (second, first) };
     let options = FillOptions { run_out, face: contour, second_face: None, depth: None };
@@ -8098,7 +8090,7 @@ fn smooth_run(body: &Body, seed: usize, along: &[usize]) -> Vec<usize> {
             }
             let Some(&p) = pts.get(pts.len() / 2) else { continue };
             let (Ok(Some(n)), Ok(Some(m))) = (body.face_normal_at(f, p), body.face_normal_at(g, p)) else { continue };
-            if n.x * m.x + n.y * m.y + n.z * m.z > SMOOTH_JOIN {
+            if dot(arr(n), arr(m)) > SMOOTH_JOIN {
                 run.push(g);
             }
         }
@@ -8138,7 +8130,7 @@ fn bent_end(body: &Body, groove: &[usize], outer: &[usize]) -> Option<(Vec<usize
     let o = body.planar_face(seed)?.origin;
     let in_plane = |g: usize| {
         body.face_plane_normal(g).ok().flatten().is_some_and(|m| dot(m.value, n) > 1.0 - 1e-9)
-            && body.planar_face(g).is_some_and(|p| dot([p.origin.x - o.x, p.origin.y - o.y, p.origin.z - o.z], n).abs() < 1e-6)
+            && body.planar_face(g).is_some_and(|p| dot(arr(p.origin - o), n).abs() < 1e-6)
     };
     let mut ends = vec![seed];
     let mut sides = vec![outer];

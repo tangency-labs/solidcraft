@@ -66,6 +66,7 @@
 //! ends are both cut at an angle gives no section.
 
 use cad_geom::det::DetMath;
+pub(crate) use cad_geom::section_points::near;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
@@ -1473,7 +1474,7 @@ fn step(left: &[Seg2], right: &[Seg2], tol: f64) -> Option<f64> {
         return None;
     };
     let touch = a.y.min(b.y).max(p.y.min(q.y)) <= a.y.max(b.y).min(p.y.max(q.y)) + tol;
-    ([b, p, q].iter().all(|v| (v.x - a.x).abs() <= tol) && touch).then_some(p.y - a.y)
+    ([*b, *p, *q].iter().all(|v| (*v - *a).x.abs() <= tol) && touch).then_some((*p - *a).y)
 }
 
 /// How thick `pick`'s part is under the point `at` of its outer face (in the frame's plane): how far
@@ -1908,7 +1909,7 @@ impl FaceRead {
 /// and apart from `q` along it.
 fn lerp([p, q]: [End; 2], along: f64) -> Vec2 {
     let k = (along - p.0) / (q.0 - p.0);
-    Vec2::new(p.1.x + (q.1.x - p.1.x) * k, p.1.y + (q.1.y - p.1.y) * k)
+    p.1 + (q.1 - p.1) * k
 }
 
 /// The edges of a face (`lines`: each with its two ends, in order along the joint) that run along
@@ -2083,10 +2084,6 @@ pub(crate) fn ends(s: &Seg2) -> (Vec2, Vec2) {
         Seg2::Line { a, b } => (a, b),
         _ => (Vec2::new(f64::NAN, f64::NAN), Vec2::new(f64::NAN, f64::NAN)),
     }
-}
-
-pub(crate) fn near(p: Vec2, q: Vec2, tol: f64) -> bool {
-    (p.x - q.x).abs() <= tol && (p.y - q.y).abs() <= tol
 }
 
 /// Whether two reads of a face's ends are the same line or arc, either way round.

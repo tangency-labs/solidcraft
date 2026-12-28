@@ -1140,15 +1140,7 @@ fn corner(region: &Region2, at: Vec3, t: Vec3, up: Vec3, next: Vec3, zone: f64) 
         return Ok(Corner::Straight);
     }
     let far = 10.0 * most + 10.0;
-    let half = Region2 {
-        outer: Loop2::polygon(&[
-            Vec2::new(-far * a.x, -far * a.y),
-            Vec2::new(far * a.x, far * a.y),
-            Vec2::new(far * (a.x + forward.x), far * (a.y + forward.y)),
-            Vec2::new(far * (forward.x - a.x), far * (forward.y - a.y)),
-        ]),
-        holes: Vec::new(),
-    };
+    let half = Region2 { outer: Loop2::polygon(&[a * -far, a * far, (a + forward) * far, (forward - a) * far]), holes: Vec::new() };
     let ahead = planar_regions_boolean(std::slice::from_ref(region), &[half], BoolOp::Intersect, zone.clamp(1e-9, 1.0))?;
     let mut fill = Vec::new();
     for part in &ahead {
@@ -1226,7 +1218,7 @@ fn united(bodies: &[Body]) -> Result<Body> {
 }
 
 fn len(v: Vec3) -> f64 {
-    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+    v.len()
 }
 
 #[cfg(test)]

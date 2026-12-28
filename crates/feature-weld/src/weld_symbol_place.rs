@@ -359,7 +359,7 @@ fn prepared_toward(settings: &WeldSettings, parts: &[(&str, &Body)], tie: &Tie) 
     let [cut, other] = crate::weld_build::prepared_part_of(settings, parts)?;
     let middle = |i: usize| {
         let b = parts.get(i)?.1.exact_bounds().ok()?;
-        Some([(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0])
+        Some(<[f64; 3]>::from((b.min + b.max) / 2.0))
     };
     let to = middle(cut)?;
     let across = if tie.run[0] == tie.run[1] {

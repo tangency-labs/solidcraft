@@ -234,8 +234,7 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
         let (Some(left), Some(right), Some(root)) = (walls[0].first(), walls[1].first(), walls[0].last()) else {
             return Err(GrooveRefusal::Invalid("a wall with no line or arc").into());
         };
-        let x = (ends(right).0.y - ends(left).0.y).signum();
-        let y = (ends(left).0.x - ends(root).1.x).signum();
+        let [x, y] = cad_geom::section_points::quarter_turn_signs(ends(left).0, ends(right).0, ends(root).1);
         for s in walls.iter_mut().flatten() {
             *s = swapped(s, x, y).ok_or(GrooveRefusal::Invalid("an arc of the section the kernel cannot place"))?;
         }
@@ -267,7 +266,7 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
         && apart(left_wall, right_wall, tol).is_some_and(|g| g <= zone)
     {
         let (toe, root) = (ends(first).0, ends(last).1);
-        let width = Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness: toe.y - root.y, step: 0.0 }.mark_width();
+        let width = Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness: cad_geom::section_points::drop_to(toe, root), step: 0.0 }.mark_width();
         let corners = [
             Vec2::new(toe.x - width / 2.0, toe.y),
             Vec2::new(toe.x + width / 2.0, toe.y),
@@ -371,7 +370,7 @@ pub(crate) fn seg(piece: &AxialPiece, at: &impl Fn([f64; 3]) -> Vec2) -> Option<
         AxialPiece::Line { start, end } => Some(Seg2::Line { a: at(start), b: at(end) }),
         AxialPiece::Arc { centre, start, end } => {
             let (c, s, e) = (at(centre), at(start), at(end));
-            let radius = ((s.x - c.x) * (s.x - c.x) + (s.y - c.y) * (s.y - c.y)).sqrt();
+            let radius = cad_geom::vec_geom::Vec2Geom::length(s - c);
             let start = affine::counterclockwise_sweep(c, Vec2::new(c.x + 1.0, c.y), s)?;
             let sweep = affine::counterclockwise_sweep(c, s, e)?;
             Some(Seg2::Arc { center: c, radius, start, sweep })
