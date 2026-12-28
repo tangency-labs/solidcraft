@@ -364,13 +364,17 @@ impl NameCache {
     }
 }
 
-/// The saved point belongs to the message. Only a proven successor can be lit.
+/// Keep the same named corner at its saved point. Only verified history can move it.
 /// In particular, a legacy entry containing coordinates alone is historical.
 fn current_vertex(session: &Session, entry: &Entry) -> Option<Sel> {
     let [Sel::Vertex { body, point }] = entry.sels.as_slice() else { return None };
     let [name] = entry.names.as_slice() else { return None };
     let state = session.world_state().ok()?;
-    let hit = crate::doc::naming::locate_vertex(state.body(body)?, name, *point).ok()?;
+    let model = state.body(body)?;
+    if crate::doc::naming::vertex_has_name_at(model, name, *point) {
+        return entry.sels.first().cloned();
+    }
+    let hit = crate::doc::naming::locate_vertex(model, name, *point).ok()?;
     hit.verified.then(|| Sel::Vertex { body: body.clone(), point: hit.point })
 }
 

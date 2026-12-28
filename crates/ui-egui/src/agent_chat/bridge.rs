@@ -528,10 +528,10 @@ fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan:
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
     if matches!(plan, Plan::Start) {
-        start_turn_with_on(chat, session, target_tab, text, false, at, Vec::new(), None, None, None);
+        start_turn_with_on(chat, session, target_tab, text.into(), false, at, Vec::new(), None, None, None);
     } else {
         let request = typed_request(&text);
-        chat.queued = Some((text, false, at, Vec::new(), request));
+        chat.queued = Some((text.into(), false, at, Vec::new(), request));
     }
     at
 }
@@ -1311,7 +1311,7 @@ mod tests {
         let held = send_to(&mut app, &ctx, None, "when ready").expect("held");
         assert_eq!(held["status"], "waiting_for_agent", "{held}");
         assert!(probe.calls().is_empty());
-        assert!(matches!(&app.agent_chat.queued, Some((text, ..)) if text == "when ready"));
+        assert!(matches!(&app.agent_chat.queued, Some((prompt, ..)) if prompt.words == "when ready"));
         let error = send_to(&mut app, &ctx, None, "another").expect_err("one message waits already");
         assert!(error.contains("already waits"), "{error}");
         // Stop takes the waiting prompt back: nothing runs when the agent is ready.
