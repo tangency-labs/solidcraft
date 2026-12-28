@@ -185,7 +185,8 @@ pub(crate) const EDGE_GAP_MARGIN: f64 = 1.5;
 /// (`Assembly::raise_edges`): the kernel holds a trim's distance from its edge within the zone,
 /// half the tolerance (a pcurve is accepted within half its edge's tolerance,
 /// [`pcurve::SURFACE_GAP_MARGIN`]; a trim the kernel attaches raises its edge to at least twice
-/// its proved distance, `trim_raise_distance`), and a proved bound needs no margin over it.
+/// its proved distance, `trim_raise_distance`), and a proved bound needs no margin over it but
+/// [`PROVED_GAP_ROOM`].
 pub(crate) const PROVED_GAP_FACTOR: f64 = 2.0;
 /// The scale, as a fraction of what an edge already holds, below which a tighter proof of its
 /// pcurve gap changes nothing ([`GapFace::same_parameter_gap`]'s `floor`: a hundredth of the
@@ -193,6 +194,12 @@ pub(crate) const PROVED_GAP_FACTOR: f64 = 2.0;
 /// stop that far above the gap, so a raised tolerance may be up to 2 % of that allowance above
 /// twice the gap.
 pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
+/// The room an edge's zone is given over its proved pcurve gap, in mm, for the rounding of a moved
+/// copy (tangency-labs/solidcraft#42762). A copy's coordinates are rounded anew and the check
+/// proves its gap from them: a zone of just the gap as read then failed by the last digits. That
+/// rounding grows with the coordinates, not with the gap, so the room is a length: copies moved
+/// up to 20 m needed under 1e-10 mm, whether their gap was 0.01 or 0.0001 mm.
+pub(crate) const PROVED_GAP_ROOM: f64 = 1e-9;
 /// The most an edge's tolerance is given over the body's where the kernel proves its pcurve
 /// gap: the record check refuses an edge whose tolerance passes `LARGE_SMALL_SIZE_RATIO` times
 /// the body's (`SmBrep` Test #59; #29195's `knot_line_slab.step`, a body of 1e-7 mm whose
@@ -1110,7 +1117,7 @@ impl<'t> Assembly<'t> {
                         off_form = off_form.max(s.dist(p));
                     }
                 }
-                self.cover_edge(e, gap, pcurve::SURFACE_GAP_MARGIN)?;
+                self.cover_edge(e, gap, pcurve::SURFACE_GAP_MARGIN * gap)?;
                 self.off_a_face = self.off_a_face.max(gap);
                 let allowance = (pcurve::SURFACE_GAP_MARGIN * off_form).min(self.tol);
                 if let Some(x) = self.edges.get_mut(e as usize) {
@@ -1165,26 +1172,26 @@ impl<'t> Assembly<'t> {
         };
         let edges: Vec<u32> = uses.iter().map(|u| u.edge).collect();
         for (e, gap) in edges.into_iter().zip(gaps) {
-            self.cover_edge(e, gap, pcurve::SURFACE_GAP_MARGIN)?;
+            self.cover_edge(e, gap, pcurve::SURFACE_GAP_MARGIN * gap)?;
         }
         Ok(())
     }
 
-    /// Edge `e`'s tolerance covers `gap` with `margin`: refused if far off.
-    fn cover_edge(&mut self, e: u32, gap: f64, margin: f64) -> R<()> {
+    /// Edge `e`'s tolerance is at least `cover`, what its `gap` needs: refused if far off.
+    fn cover_edge(&mut self, e: u32, gap: f64, cover: f64) -> R<()> {
         let Some(x) = self.edges.get_mut(e as usize) else { return Err("edge reference".into()) };
         // A real gap must be covered even when it is smaller than the file's uncertainty.
-        x.pcurve_tolerance = x.pcurve_tolerance.max(margin * gap);
+        x.pcurve_tolerance = x.pcurve_tolerance.max(cover);
         if let Some(largest) = self.raised_edges.get_mut(&e) {
             *largest = largest.max(gap);
         }
-        if margin * gap <= x.tolerance {
+        if cover <= x.tolerance {
             return Ok(());
         }
-        if !(margin * gap <= MAX_TOLERANCE) {
+        if !(cover <= MAX_TOLERANCE) {
             return Err(format!("an edge lies {gap} mm off the face's surface"));
         }
-        x.tolerance = margin * gap;
+        x.tolerance = cover;
         let (tolerance, ends) = (x.tolerance, x.vertices);
         self.raised_edges.entry(e).or_insert(gap);
         // A vertex's tolerance covers every edge that meets it, as in any tolerant record.
@@ -1283,7 +1290,8 @@ impl<'t> Assembly<'t> {
     /// tolerance (a proved gap within [`GAP_PROOF_FLOOR`] of the zone may raise it by that much).
     /// Where the kernel proves the gap over the whole edge
     /// ([`GapFace::same_parameter_gap`], #17740) the tolerance covers the bound
-    /// [`PROVED_GAP_FACTOR`] times, with no margin: the bound holds between any two parameters.
+    /// [`PROVED_GAP_FACTOR`] times, with no margin but [`PROVED_GAP_ROOM`]: the bound holds between
+    /// any two parameters.
     /// Elsewhere (a face whose trims the kernel builds itself, a pair it has no exact data for, a
     /// gap it does not enclose or one whose cover would pass [`MAX_TOLERANCE`] or
     /// [`EDGE_GROWTH_RATIO`] times the body's tolerance) the gap is measured at
@@ -1326,16 +1334,22 @@ impl<'t> Assembly<'t> {
                 // the bound: a line's adds its segment's slack after the kernel's cutoff, so it
                 // may come back just past it, and is measured then, as a gap past it is.
                 let held = tolerance.min(edge.pcurve_tolerance);
-                let asked = proving
-                    .as_ref()
-                    .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, most / PROVED_GAP_FACTOR]));
+                let asked = proving.as_ref().map(|f| {
+                    f.same_parameter_gap(
+                        curve,
+                        [t0, t1],
+                        c,
+                        GAP_PROOF_FLOOR * held,
+                        [0.5 * held - PROVED_GAP_ROOM, most / PROVED_GAP_FACTOR - PROVED_GAP_ROOM],
+                    )
+                });
                 let proved = match asked {
-                    Some(Ok(Some(bound))) if PROVED_GAP_FACTOR * bound <= most => Some(bound),
+                    Some(Ok(Some(bound))) if PROVED_GAP_FACTOR * (bound + PROVED_GAP_ROOM) <= most => Some(bound),
                     Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
                     _ => None,
                 };
-                let (gap, margin) = match proved {
-                    Some(bound) => (bound, PROVED_GAP_FACTOR),
+                let (gap, cover) = match proved {
+                    Some(bound) => (bound, PROVED_GAP_FACTOR * (bound + PROVED_GAP_ROOM)),
                     None => {
                         let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
                         let mut gap = 0.0f64;
@@ -1355,7 +1369,7 @@ impl<'t> Assembly<'t> {
                             // Past what SMLib takes with the full margin: the most it takes, as before.
                             EDGE_GAP_MARGIN
                         };
-                        (gap, margin)
+                        (gap, margin * gap)
                     }
                 };
                 // The note names edges that lie off their faces' surfaces: found so by
@@ -1370,7 +1384,7 @@ impl<'t> Assembly<'t> {
                 // mm off when fitted to 2e-5, the pcurve the export wrote within 5.8e-6 of it).
                 let made_slack = !producers && gap <= PROVED_GAP_FACTOR * self.pcurve_tolerance();
                 let noted = self.raised_edges.contains_key(&e) || (!made_slack && EDGE_GAP_MARGIN * gap > tolerance);
-                self.cover_edge(e, gap, margin)?;
+                self.cover_edge(e, gap, cover)?;
                 if !noted {
                     self.raised_edges.remove(&e);
                 } else if !measured {
