@@ -4630,9 +4630,10 @@ fn pocketed_corner_round_volume() -> f64 {
 /// All pockets therefore lie above the completed foot, rather than through it like the duct.
 /// Before rounding the volume is `5841 - 12.5(0.9^2+0.6^2)
 /// - (0.9*0.6^2/2-0.6^3/6) - 4*2.4*2 = 5807.049`.
-/// Below the junction, an unfilled round must be refused with its input untouched.
-/// Without the guard, a smaller successful round fails the refusal assertion. Both tests
-/// pair these regressions with the above-junction neighbor's derived volume.
+/// Below the junction, a pocket across the x=0 wall takes away the rail the foot hangs on, so
+/// the unfilled round must be refused with its input untouched; a smaller successful round
+/// fails that assertion. Across the y=0 wall the rail that carries the foot stays whole, and
+/// the round must build complete, with the same derived volume as above the junction.
 fn check_pocket_crossing_round_foot(mirror_and_turn: bool) {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{BooleanOp, PointClass, Turn};
@@ -4700,7 +4701,7 @@ fn check_pocket_crossing_round_foot(mirror_and_turn: bool) {
                     ..BlendOptions::default()
                 },
             );
-            if gap < 0.0 {
+            if gap < 0.0 && !swapped {
                 assert!(
                     made.is_err(),
                     "swapped={swapped} turned={mirror_and_turn} floor={floor}: {made:?}"
