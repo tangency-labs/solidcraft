@@ -27,6 +27,90 @@ use solidcore_record::brep::{Brep as Record, Surface};
 const DOWN: [f64; 3] = [0.0, 0.0, -1.0];
 const TOL: f64 = 1e-6;
 
+/// The R3 foot round consumed the 2 mm shoulder. In the meridian its centre is
+/// (13,sqrt(8)): the circle of radius 3 meets the collar at (12,0) and is tangent
+/// to the shaft at (10,sqrt(8)). Removing it restores the two sharp cylinders.
+#[test]
+fn removing_a_round_that_consumed_its_shoulder_restores_the_sharp_step() {
+    let q = det::sqrt(8.0);
+    let angle = det::acos(1.0 / 3.0);
+    let profile = [
+        line([0.0, 0.0, -10.0], [12.0, 0.0, -10.0]),
+        line([12.0, 0.0, -10.0], [12.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [13.0, 0.0, q],
+            axis: [0.0, 1.0, 0.0],
+            reference: [-1.0, 0.0, 0.0],
+            radius: 3.0,
+            start: -angle,
+            end: 0.0,
+        },
+        line([10.0, 0.0, q], [10.0, 0.0, 25.0]),
+        line([10.0, 0.0, 25.0], [0.0, 0.0, 25.0]),
+        line([0.0, 0.0, 25.0], [0.0, 0.0, -10.0]),
+    ];
+    for turn in [2.0 * PI, PI] {
+        let body =
+            solidcore_ops::sweep::revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap();
+        let (record, order) = body.to_record().unwrap();
+        let round = record
+            .faces
+            .iter()
+            .position(|f| matches!(f.surface, Surface::Torus { .. }))
+            .unwrap_or_else(|| panic!("the analytic foot torus"));
+        let removed = solidcore_ops::trim::remove_ring_groove(&body, &order, &[round]).unwrap();
+        if turn == PI {
+            assert!(
+                removed.is_none(),
+                "a partial torus is no complete foot round"
+            );
+            assert_eq!(
+                body.to_record().unwrap().0,
+                record,
+                "the refused pick leaves the input alone"
+            );
+            continue;
+        }
+        let shaft = body
+            .face_at(&order, [10.0, 0.0, 20.0], TOL)
+            .unwrap()
+            .unwrap();
+        let collar = body
+            .face_at(&order, [12.0, 0.0, -5.0], TOL)
+            .unwrap()
+            .unwrap();
+        let (healed, history) =
+            removed.unwrap_or_else(|| panic!("the consumed shoulder can be restored"));
+        let (_, healed_order) = healed.to_record().unwrap();
+        for (source, point) in [(shaft, [10.0, 0.0, 20.0]), (collar, [12.0, 0.0, -5.0])] {
+            let carried: Vec<_> = history
+                .faces
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.origins == [FaceOrigin::Face(source)])
+                .collect();
+            assert_eq!(carried.len(), 1, "one retained cylinder for {source}");
+            assert_eq!(
+                healed.face_at(&healed_order, point, TOL).unwrap(),
+                Some(carried[0].0)
+            );
+        }
+        assert!(
+            history
+                .faces
+                .iter()
+                .any(|f| f.change == Change::Generated && f.origins.is_empty()),
+            "the new shoulder has no old fillet identity"
+        );
+        let report = healed.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        assert!(healed.is_manifold_solid().unwrap());
+        // Collar pi*12²*10 plus shaft pi*10²*25; no tooth cuts in this kernel case.
+        let expected = PI * (12.0 * 12.0 * 10.0 + 10.0 * 10.0 * 25.0);
+        assert!(rel(healed.volume(1e-10).unwrap(), expected) < 1e-9);
+    }
+}
+
 fn line(a: [f64; 3], b: [f64; 3]) -> Curve {
     Curve::Line { start: a, end: b }
 }

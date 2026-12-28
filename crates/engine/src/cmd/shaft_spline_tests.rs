@@ -803,11 +803,15 @@ fn foot_spline(radius: f64) -> Value {
 
 /// The finished blank less six millimetres of the ring outside the spline's outline.
 fn foot_spline_plain_volume() -> f64 {
+    foot_spline_plain_volume_at(10.0)
+}
+
+fn foot_spline_plain_volume_at(radius: f64) -> f64 {
     let n = SplineNumbers {
         form: SplineForm::Straight,
         teeth: 6,
         length: 6.0,
-        major_diameter: Some(20.0),
+        major_diameter: Some(2.0 * radius),
         minor_diameter: Some(17.0),
         tooth_width: Some(5.0),
         side_clearance: Some(0.05),
@@ -816,13 +820,26 @@ fn foot_spline_plain_volume() -> f64 {
         with_shaft: true,
         ..Default::default()
     };
-    // Collar pi*12²*10 plus shaft pi*10²*25, less (pi*10² - tooth area)*6.
-    PI * 12.0 * 12.0 * 10.0 + PI * 10.0 * 10.0 * 25.0 - (PI * 10.0 * 10.0 - shaft_area(&n)) * 6.0
+    // Collar pi*12²*10 plus shaft pi*R²*25, less (pi*R² - tooth area)*6.
+    PI * 12.0 * 12.0 * 10.0 + PI * radius * radius * 25.0 - (PI * radius * radius - shaft_area(&n)) * 6.0
+}
+
+/// The foot's generating circle has centre (R+b,q). If R+b exceeds the collar
+/// radius C, the round meets its outside at (C,0), so q²=b²-(R+b-C)²;
+/// otherwise q=b. Its profile above the collar is r(z)=R+b-sqrt(b²-(z-q)²).
+/// Integrate pi*(r(z)²-R²) from 0 to q. The square-root integral is
+/// (q*sqrt(b²-q²)+b²*asin(q/b))/2, giving this closed form.
+fn foot_fillet_volume(radius: f64, fillet: f64, collar: f64) -> (f64, f64) {
+    let over = (radius + fillet - collar).max(0.0);
+    let q = (fillet * fillet - over * over).sqrt();
+    let integral = q * (fillet * fillet - q * q).max(0.0).sqrt() + fillet * fillet * (q / fillet).det_asin();
+    let extra = PI * ((2.0 * radius * fillet + 2.0 * fillet * fillet) * q - q * q * q / 3.0 - (radius + fillet) * integral);
+    (q, extra)
 }
 
 #[test]
 fn a_spline_carries_the_foot_fillet_when_the_shaft_is_turned_down_or_built_up() {
-    // P42683: both directions, and a fillet within and beyond the collar's 2 mm ledge.
+    // Both directions, and a fillet within and beyond the collar's 2 mm ledge.
     // In the 1 mm case the old step's excess is derived by Pappus, not measured:
     // the 0.15 mm annulus of height 1 contributes 2*pi*10.075*0.15*1;
     // the translated fillet section (area 1 - pi/4) contributes (1 - pi/4)*2*pi*0.15.
@@ -833,7 +850,8 @@ fn a_spline_carries_the_foot_fillet_when_the_shaft_is_turned_down_or_built_up() 
         let mut reference = shaft_on_collar(10.0, Some(("solid.fillet", fillet)));
         run(&mut reference, CMD, foot_spline(10.0));
         assert!(notes(&reference).is_empty(), "{fillet}: {:?}", notes(&reference));
-        let want = volume(&mut reference, "Shaft");
+        let want = foot_spline_plain_volume() + foot_fillet_volume(10.0, fillet, 12.0).1;
+        assert_close("a shaft drawn at the finished diameter", volume(&mut reference, "Shaft"), want);
         if fillet == 1.0 {
             // With R=10 and b=1, the foot's radial excess at z in [0,b] is
             // s=b-sqrt(b²-(z-b)²). Integrating pi*(2*R*s+s²) gives
@@ -841,7 +859,11 @@ fn a_spline_carries_the_foot_fillet_when_the_shaft_is_turned_down_or_built_up() 
             let extra = 2.0 * PI * 10.0 * (1.0 - PI / 4.0) + PI * (5.0 / 3.0 - PI / 2.0);
             assert_close("the 20 mm reference with a 1 mm foot fillet", want, foot_spline_plain_volume() + extra);
         }
-        // The issue's rounded reference volumes are 12,142.0094 and 12,229.6445 mm³.
+        // For b=3 the shoulder is consumed: q=sqrt(9-(13-12)²)=sqrt(8).
+        // The integral above adds 101.4201579914 mm³, not the full quarter-torus
+        // at q=3. For b=1 it adds 13.7850166218 mm³.
+        let rounded = if fillet == 1.0 { 12_142.0094 } else { 12_229.6445 };
+        assert!((want - rounded).abs() < 0.00005, "{fillet}: hand value {want}");
         for radius in [10.15, 9.9] {
             let mut s = shaft_on_collar(radius, Some(("solid.fillet", fillet)));
             run(&mut s, CMD, foot_spline(radius));
@@ -886,6 +908,110 @@ fn a_saved_spline_without_the_boolean_family_is_made_again() {
         let kept = older.up_to_first_changed(&doc).unwrap();
         assert!(kept.records["features"][at - 1].get("state").is_some() && kept.records["features"][at].get("state").is_none());
         assert_eq!(Model::adopt(&doc, &kept).unwrap().last_recomputed, 1, "only the spline is made again");
+    }
+}
+
+#[test]
+fn a_spline_that_rebuilds_its_foot_records_the_blend_family() {
+    use solidcraft_doc::{Model, SavedModel};
+    use solidcraft_kernel::result_versions::{Family, version};
+    let mut s = shaft_on_collar(10.15, Some(("solid.fillet", 3.0)));
+    run(&mut s, CMD, foot_spline(10.15));
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let at = doc.features.len() - 1;
+    // A fresh evaluation after the first one can reuse the tooth cuts, but the
+    // three-step foot rebuild runs its blend and records that family every time.
+    for _ in 0..2 {
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+        let saved = model.saved(&doc).unwrap();
+        let tag = &saved.records["features"][at]["results"];
+        assert_eq!(tag["boolean"], json!(version(Family::Boolean)));
+        assert_eq!(tag["blend"], json!(version(Family::Blend)));
+        let adopted = Model::adopt(&doc, &saved).unwrap();
+        assert_eq!(adopted.last_recomputed, 0);
+        assert_eq!(adopted.saved(&doc).unwrap().records["features"][at]["results"], *tag);
+        let mut older = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        older.records["features"][at]["results"]["blend"] = json!(version(Family::Blend) + 1);
+        assert!(Model::adopt(&doc, &older).unwrap().results[at].results.is_none(), "the saved blend tag no longer holds");
+        let kept = older.up_to_first_changed(&doc).unwrap();
+        assert!(kept.records["features"][at - 1].get("state").is_some());
+        assert!(kept.records["features"][at].get("state").is_none());
+        let rebuilt = Model::adopt(&doc, &kept).unwrap();
+        assert_eq!(rebuilt.last_recomputed, 1);
+        assert_eq!(rebuilt.saved(&doc).unwrap().records["features"][at]["results"]["blend"], json!(version(Family::Blend)));
+    }
+}
+
+#[test]
+fn a_rebuilt_foot_keeps_its_face_colour_and_a_later_features_pick_through_edits_and_opening() {
+    use solidcraft_doc::{Document, Model, naming};
+    use solidcraft_kernel::FaceSurface;
+    use solidcraft_kernel::result_versions::Family;
+    let mut s = shaft_on_collar(11.5, Some(("solid.fillet", 1.0)));
+    let shaft_feature = s.doc.features[1].id;
+    let before = s.model.state();
+    let body = before.body("Shaft").unwrap();
+    let names = naming::face_names(body);
+    let fillet = (0..body.body.face_count())
+        .find(|&f| matches!(solidcraft_kernel::face_surface(&body.body, f), Some(FaceSurface::Torus { minor, .. }) if (minor - 1.0).abs() < 1e-9))
+        .unwrap();
+    let name = names[fillet].clone();
+    let supports: Vec<String> = (0..body.body.face_count())
+        .filter(|&f| matches!(solidcraft_kernel::face_surface(&body.body, f), Some(FaceSurface::Cylinder { .. })))
+        .map(|f| names[f].clone())
+        .collect();
+    run(&mut s, "appearance.assign", json!({"body": "Shaft", "faces": [name.clone()], "color": "#cc3300"}));
+    let spline = feature_of(&run(&mut s, CMD, foot_spline(11.5)));
+    // Picking by the name must still find the original fillet after it was removed
+    // and rebuilt. Delete Face is also a later feature that really uses that pick.
+    let later = feature_of(&run(&mut s, "face.delete", json!({"body": "Shaft", "faces": [name.clone()], "heal": true, "grow": false})));
+    let check = |s: &mut Session| {
+        assert!(notes(s).is_empty(), "{:?}", notes(s));
+        assert_eq!(s.doc.feature(later).unwrap().face_names, [name.clone()]);
+        let state = s.model.state_before(later);
+        let body = state.body("Shaft").unwrap();
+        let names = naming::face_names(body);
+        let matches: Vec<_> = names.iter().enumerate().filter(|(_, n)| n.as_str() == name).collect();
+        assert_eq!(matches.len(), 1, "{names:?}");
+        let face = matches[0].0;
+        assert!(naming::face_name_exact(body, face), "the old name comes from history");
+        assert!(s.doc.face_colors(body).iter().any(|(i, look)| *i == face && look.color == [204, 51, 0]));
+        assert!(supports.iter().all(|n| names.iter().any(|now| stem(now) == stem(n))), "{names:?}");
+        assert_close(
+            "the rebuilt foot",
+            solidcraft_kernel::measure(&body.body).unwrap().volume,
+            foot_spline_plain_volume() + foot_fillet_volume(10.0, 1.0, 12.0).1,
+        );
+        assert_close("the later feature removes that fillet", volume(s, "Shaft"), foot_spline_plain_volume());
+        assert!(s.model.result(spline).unwrap().warning.is_none());
+    };
+    // At radius 11.5 the 1 mm round consumes the 0.5 mm shoulder: route two.
+    // At 10.15 and 9.9 it fits on its shoulder and the first route carries it.
+    for radius in [11.5, 10.15, 9.9, 11.5] {
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": shaft_feature, "command": "solid.cylinder", "params": {
+                "radius": radius, "height": 26, "base": [0, 0, -1], "operation": "join", "targets": ["Shaft"]
+            }}),
+        );
+        check(&mut s);
+        assert_eq!(
+            s.model.result(spline).unwrap().results.unwrap().has(Family::Blend),
+            radius == 11.5,
+            "the shaft edit changes between the whole-face move and the explicit blend rebuild",
+        );
+        let saved = s.model.saved(&s.doc).unwrap();
+        let doc = Document::from_json(&s.doc.to_json()).unwrap();
+        let model = Model::adopt(&doc, &saved).unwrap();
+        let mut reopened = Session::new(doc);
+        reopened.model = model;
+        check(&mut reopened);
+        // Rebuilding from the design alone must preserve the same names too.
+        let mut rebuilt = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        check(&mut rebuilt);
     }
 }
 
@@ -936,15 +1062,26 @@ fn a_spline_sizing_a_filleted_foot_keeps_the_free_end_chamfer_size() {
 }
 
 #[test]
-fn a_spline_refuses_when_sizing_removes_the_shoulder_its_foot_fillet_needs() {
-    let mut s = shaft_on_collar(10.15, Some(("solid.fillet", 1.0)));
-    let before = volume(&mut s, "Shaft");
-    // A 24 mm shaft and 24 mm collar have no shoulder edge on which to put the 1 mm
-    // inside fillet back. Keeping the old fillet below a new step is not a sized shaft.
-    let words = refused(&mut s, with(foot_spline(10.15), json!({"major_diameter": 24})));
-    assert!(words.contains("fillet or chamfer could not follow"), "{words}");
-    assert!(words.contains("24 mm"), "{words}");
-    assert_close("the refused resize leaves the shaft whole", volume(&mut s, "Shaft"), before);
+fn a_spline_keeps_building_when_its_foot_fillet_has_no_shoulder_at_the_new_diameter() {
+    // Neither a 24 mm shaft on a 24 mm collar nor a 26 mm shaft above it has
+    // a shoulder for an inside round. The former route resizes only above the old
+    // tangent height q=1. Below it the old foot remains: add its excess E(S,b,C)
+    // and the difference pi*(S²-R²)*q to the final plain spline's volume.
+    for radius in [12.0, 13.0] {
+        let mut s = shaft_on_collar(10.15, Some(("solid.fillet", 1.0)));
+        let (q, extra) = foot_fillet_volume(10.15, 1.0, 12.0);
+        let want = foot_spline_plain_volume_at(radius) + extra + PI * (10.15 * 10.15 - radius * radius) * q;
+        run(&mut s, CMD, with(foot_spline(10.15), json!({"major_diameter": 2.0 * radius})));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", notes(&s));
+        let warnings = notes(&s);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("a small step stays at the shaft's foot"), "{warnings:?}");
+        assert!(warnings[0].contains("fillet or chamfer could not follow"), "{warnings:?}");
+        assert_close("the former sizing route", volume(&mut s, "Shaft"), want);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(notes(&reopened), warnings);
+        assert_close("the step after reopening", volume(&mut reopened, "Shaft"), want);
+    }
 }
 
 /// A hole across the shaft, a keyway and a flat, all clear of the 20 mm the teeth of [`straight`] take from the top
