@@ -1,1 +1,0 @@
-blend: a round's edge that runs up to its end along a side of a face's surface a hair short of that end is found on the surface continued past the side, so a curvature round along the start wall of a shelled ring builds (#41032)
