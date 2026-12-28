@@ -402,6 +402,296 @@ fn column_widths(ui: &Ui, columns: &[Column<'_>], available: f32, fitted: bool) 
     widths
 }
 
+/// Visual options for a hierarchical section band inside [`Table::tree_group`].
+pub struct TreeBand<'a> {
+    pub key: &'a str,
+    pub label: &'a str,
+    pub count: usize,
+    /// Whether to display the rounded count pill beside the group label.
+    pub show_count: bool,
+    pub depth: usize,
+    /// For each ancestor level `0..depth`, whether a sibling or descendant band continues below.
+    pub continuing_levels: &'a [bool],
+    pub icon: &'a str,
+    pub colour_bar: Option<egui::Color32>,
+    pub preserve_case: bool,
+    pub trailing_width: f32,
+    pub tip: Option<&'a str>,
+}
+
+/// Lifecycle state of a hierarchical tree row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TreeRowState {
+    /// A saved/persisted hierarchy item (defaults to [`TreeConnectorStyle::Solid`]).
+    #[default]
+    Committed,
+    /// An uncommitted inline draft item (defaults to [`TreeConnectorStyle::Dotted`]).
+    Draft,
+}
+
+/// Stroke style for a tree row's own vertical stem and horizontal connector arm.
+/// Ancestor continuation lines (`0..depth`) always remain solid because ancestors are committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeConnectorStyle {
+    /// Standard committed connector (`1.25 pt`, `form_dim` at 58% alpha).
+    Solid,
+    /// Crisp DPI-snapped short dashes for draft rows (`1.25 pt`, `form_dim` at 52% alpha).
+    Dotted,
+    /// Lighter solid connector (`1.0 pt`, `form_dim` at 32% alpha) for subdued drafts or comparison.
+    SubduedSolid,
+}
+
+/// Shared horizontal geometry tokens for hierarchical tree bands and tree rows.
+///
+/// Both [`Table::tree_group`] and [`paint_tree_connector`] / [`tree_row_layout`] derive their X
+/// positions from this single source of truth so a group's disclosure chevron and its children's
+/// vertical trunk align to `0.0 pt` at every depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TreeMetrics {
+    /// Horizontal offset from `table_left` to the depth-0 disclosure chevron / trunk center (`18.0 pt`).
+    pub origin_offset: f32,
+    /// Horizontal indentation added per nesting level (`14.0 pt`).
+    pub indent_step: f32,
+    /// Length of the horizontal branch arm from `branch_x` to `connector_end_x` (`8.0 pt`).
+    pub connector_arm: f32,
+    /// Gap between `connector_end_x` and `content_left` when no leading control slot is present (`8.0 pt`).
+    pub content_gap: f32,
+    /// Gap before and after an optional leading control slot (`4.0 pt`).
+    pub leading_gap: f32,
+    /// Maximum visual indentation depth before flattening (`6`).
+    pub max_visual_depth: usize,
+}
+
+impl TreeMetrics {
+    /// Derive tree geometry metrics from the active theme [`Tokens`].
+    pub fn from_tokens(t: &Tokens) -> Self {
+        Self {
+            origin_offset: t.space_16 + t.space_2,
+            indent_step: t.space_14,
+            connector_arm: t.space_8,
+            content_gap: t.space_8,
+            leading_gap: t.space_4,
+            max_visual_depth: 6,
+        }
+    }
+
+    /// Convenience helper using [`Tokens::get`].
+    pub fn current() -> Self {
+        Self::from_tokens(&Tokens::get())
+    }
+
+    /// Nesting depth clamped to `self.max_visual_depth`.
+    pub fn visual_depth(&self, depth: usize) -> usize {
+        depth.min(self.max_visual_depth)
+    }
+
+    /// X coordinate of the depth-0 tree trunk for a table starting at `table_left`.
+    pub fn origin_x(&self, table_left: f32) -> f32 {
+        table_left + self.origin_offset
+    }
+
+    /// X coordinate of the disclosure chevron (for a band at `depth`) and vertical branch trunk
+    /// (for direct child rows of that band).
+    pub fn branch_x(&self, table_left: f32, depth: usize) -> f32 {
+        table_left + self.origin_offset + self.visual_depth(depth) as f32 * self.indent_step
+    }
+
+    /// X coordinate where the horizontal connector arm terminates for a row at `depth`.
+    pub fn connector_end_x(&self, table_left: f32, depth: usize) -> f32 {
+        self.branch_x(table_left, depth) + self.connector_arm
+    }
+
+    /// Compute the deterministic horizontal geometry of one tree row.
+    pub fn layout_row(&self, table_left: f32, row_rect: egui::Rect, spec: &TreeRowSpec<'_>) -> TreeRowLayout {
+        let origin_x = self.origin_x(table_left);
+        let branch_x = self.branch_x(table_left, spec.depth);
+        let connector_end_x = self.connector_end_x(table_left, spec.depth);
+        let leading_slot = spec.leading_slot_width.map(dimension).filter(|w| *w > 0.0);
+        let (leading_control_rect, content_left) = match leading_slot {
+            Some(slot_w) => {
+                let slot_left = connector_end_x + self.leading_gap;
+                let slot_h = slot_w.min(row_rect.height().max(0.0));
+                let rect = egui::Rect::from_center_size(egui::pos2(slot_left + slot_w * 0.5, row_rect.center().y), vec2(slot_w, slot_h));
+                (Some(rect), rect.right() + self.leading_gap)
+            }
+            None => (None, connector_end_x + self.content_gap),
+        };
+        let available_content_width =
+            if row_rect.right().is_finite() && content_left.is_finite() { (row_rect.right() - content_left).max(0.0) } else { 0.0 };
+        TreeRowLayout {
+            origin_x,
+            branch_x,
+            connector_end_x,
+            leading_control_rect,
+            content_left,
+            available_content_width,
+            draft_editor_left: content_left,
+        }
+    }
+}
+
+/// Computed horizontal geometry for one hierarchical tree row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TreeRowLayout {
+    /// X coordinate of the depth-0 tree trunk (`table_left + origin_offset`).
+    pub origin_x: f32,
+    /// X coordinate of this row's vertical stem (`origin_x + visual_depth * indent_step`).
+    pub branch_x: f32,
+    /// X coordinate where this row's horizontal connector arm ends (`branch_x + connector_arm`).
+    pub connector_end_x: f32,
+    /// Optional fixed slot for a leading control between the connector arm and row content.
+    /// Position and width remain invariant across hover, selection, and active states.
+    pub leading_control_rect: Option<egui::Rect>,
+    /// X coordinate where primary row content (label or cell widget) starts.
+    pub content_left: f32,
+    /// Remaining width from `content_left` to `row_rect.right()`, clamped to `>= 0.0`.
+    pub available_content_width: f32,
+    /// X coordinate where an inline draft editor begins (aligned with `content_left`).
+    pub draft_editor_left: f32,
+}
+
+/// Structural and visual specification for one hierarchical tree row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TreeRowSpec<'a> {
+    /// Nesting depth (`0` for direct children of a top-level band; clamped at `max_visual_depth`).
+    pub depth: usize,
+    /// For each ancestor level `0..depth`, whether a later sibling or descendant continues below.
+    pub ancestor_continuing: &'a [bool],
+    /// Whether this row is the last direct sibling under its parent branch (`└─` unless `has_child_below`).
+    pub is_last_child: bool,
+    /// Whether a nested child group or branch continues immediately below this row's trunk (`├─`).
+    pub has_child_below: bool,
+    /// Committed vs uncommitted inline draft lifecycle state.
+    pub state: TreeRowState,
+    /// Optional explicit override for this row's connector stroke style.
+    /// Defaults to [`TreeConnectorStyle::Solid`] for committed rows and [`TreeConnectorStyle::Dotted`] for draft rows.
+    pub connector_style: Option<TreeConnectorStyle>,
+    /// Optional fixed width for a leading control (e.g., star toggle or status badge) between the
+    /// connector arm and primary content. Omit (`None`) for the direct `8.0 pt` connector-to-content gap.
+    pub leading_slot_width: Option<f32>,
+}
+
+impl Default for TreeRowSpec<'_> {
+    fn default() -> Self {
+        Self {
+            depth: 0,
+            ancestor_continuing: &[],
+            is_last_child: false,
+            has_child_below: false,
+            state: TreeRowState::Committed,
+            connector_style: None,
+            leading_slot_width: None,
+        }
+    }
+}
+
+impl TreeRowSpec<'_> {
+    /// Effective connector style for this row's own stem and horizontal arm.
+    pub fn resolved_connector_style(&self) -> TreeConnectorStyle {
+        self.connector_style.unwrap_or(match self.state {
+            TreeRowState::Committed => TreeConnectorStyle::Solid,
+            TreeRowState::Draft => TreeConnectorStyle::Dotted,
+        })
+    }
+}
+
+/// Compute horizontal tree geometry for a row using the active theme's [`TreeMetrics`].
+pub fn tree_row_layout(table_left: f32, row_rect: egui::Rect, spec: &TreeRowSpec<'_>) -> TreeRowLayout {
+    TreeMetrics::from_tokens(&Tokens::get()).layout_row(table_left, row_rect, spec)
+}
+
+const DRAFT_DASH: f32 = 2.0;
+const DRAFT_GAP: f32 = 2.5;
+const DRAFT_STEP: f32 = DRAFT_DASH + DRAFT_GAP;
+
+fn paint_dotted_vline(painter: &egui::Painter, x: f32, y_start: f32, y_end: f32, stroke: egui::Stroke) {
+    if !(x.is_finite() && y_start.is_finite() && y_end.is_finite() && y_end > y_start) {
+        return;
+    }
+    let mut y = y_start;
+    for _ in 0..256 {
+        if y >= y_end {
+            break;
+        }
+        let seg_end = (y + DRAFT_DASH).min(y_end);
+        if seg_end > y + 0.25 {
+            painter.line_segment([egui::pos2(x, y), egui::pos2(x, seg_end)], stroke);
+        }
+        y += DRAFT_STEP;
+    }
+}
+
+fn paint_dotted_hline(painter: &egui::Painter, x_start: f32, x_end: f32, y: f32, stroke: egui::Stroke) {
+    if !(y.is_finite() && x_start.is_finite() && x_end.is_finite() && x_end > x_start) {
+        return;
+    }
+    let mut x = x_start;
+    for _ in 0..128 {
+        if x >= x_end {
+            break;
+        }
+        let seg_end = (x + DRAFT_DASH).min(x_end);
+        if seg_end > x + 0.25 {
+            painter.line_segment([egui::pos2(x, y), egui::pos2(seg_end, y)], stroke);
+        }
+        x += DRAFT_STEP;
+    }
+}
+
+/// Paint DPI-snapped tree connectors (`│`, `├─`, `└─`, or draft dotted/subdued variants) for one
+/// tree row, strictly clipped to `row_rect`, and return its computed [`TreeRowLayout`].
+///
+/// Ancestor continuation lines (`0..depth`) always paint solid because ancestor branches are committed.
+pub fn paint_tree_connector(ui: &Ui, table_left: f32, row_rect: egui::Rect, spec: &TreeRowSpec<'_>) -> TreeRowLayout {
+    let t = Tokens::get();
+    let metrics = TreeMetrics::from_tokens(&t);
+    let layout = metrics.layout_row(table_left, row_rect, spec);
+    if !(table_left.is_finite() && row_rect.is_finite() && row_rect.is_positive()) {
+        return layout;
+    }
+    let clip = ui.clip_rect().intersect(row_rect);
+    if !clip.is_positive() {
+        return layout;
+    }
+    let painter = ui.painter().with_clip_rect(clip);
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
+    let snap = |v: f32| ((v * ppp).floor() + 0.5) / ppp;
+    let top = row_rect.top();
+    let bottom = row_rect.bottom();
+    let mid_y = snap(row_rect.center().y).clamp(top, bottom);
+    let visual_depth = metrics.visual_depth(spec.depth);
+    let solid_stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.58));
+
+    // Ancestor continuation trunks (`0..visual_depth`) always stay solid.
+    for level in 0..visual_depth {
+        if spec.ancestor_continuing.get(level).copied().unwrap_or(false) {
+            let gx = snap(metrics.branch_x(table_left, level));
+            painter.vline(gx, top..=bottom, solid_stroke);
+        }
+    }
+
+    let trunk_x = snap(layout.branch_x);
+    let continues_down = !spec.is_last_child || spec.has_child_below;
+    let stem_end_y = if continues_down { bottom } else { mid_y };
+    match spec.resolved_connector_style() {
+        TreeConnectorStyle::Solid => {
+            painter.vline(trunk_x, top..=stem_end_y, solid_stroke);
+            painter.hline(trunk_x..=layout.connector_end_x, mid_y, solid_stroke);
+        }
+        TreeConnectorStyle::Dotted => {
+            let dotted_stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.52));
+            paint_dotted_vline(&painter, trunk_x, top, stem_end_y, dotted_stroke);
+            paint_dotted_hline(&painter, trunk_x, layout.connector_end_x, mid_y, dotted_stroke);
+        }
+        TreeConnectorStyle::SubduedSolid => {
+            let subdued_stroke = egui::Stroke::new(1.0, t.form_dim.gamma_multiply(0.32));
+            painter.vline(trunk_x, top..=stem_end_y, subdued_stroke);
+            painter.hline(trunk_x..=layout.connector_end_x, mid_y, subdued_stroke);
+        }
+    }
+    layout
+}
+
 impl<'a> Table<'a> {
     /// An embedded grid keeps its former header and divider targets as aliases of this
     /// table's one shared header. Aliases do not create additional widgets.
@@ -785,6 +1075,129 @@ impl<'a> Table<'a> {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
+    /// Height of one standard group header band (also used by compact `tree_group`).
+    fn group_height(&self) -> f32 {
+        let t = Tokens::get();
+        if self.is_compact() { (row_height() - t.space_6).max(t.space_16 + t.space_4) } else { row_height() - t.space_2 }
+    }
+
+    /// Hierarchical band header with indented disclosure chevron, subtle tree guide lines,
+    /// optional folder/namespace icon and accent bar, and a right-pinned trailing action strip
+    /// excluded from the collapse-toggle hit area so inline buttons never toggle the group.
+    pub fn tree_group(&mut self, ui: &mut Ui, band: TreeBand<'_>, open: &mut bool, trailing: impl FnOnce(&mut Ui)) -> Response {
+        self.finish_selection();
+        self.previous_row = None;
+        self.group_has_rows |= band.count > 0;
+        let t = Tokens::get();
+        let group_height = if self.is_compact() { self.group_height() } else { row_height() + t.space_4 };
+        let (rect, _) = ui.allocate_exact_size(vec2(self.width(), group_height), egui::Sense::hover());
+        let visible_right = (rect.left() + self.scroll_x + self.view_width).min(rect.right());
+        let trail_w = band.trailing_width.max(0.0).min((visible_right - rect.left() - t.space_24).max(0.0));
+        let trail_left = (visible_right - trail_w - t.space_4).max(rect.left());
+        let toggle_rect = egui::Rect::from_min_max(rect.min, egui::pos2(trail_left, rect.bottom()));
+        let mut response = ui.interact(toggle_rect, ui.scope_id().with((&self.id, "group", band.key)), egui::Sense::click_and_drag());
+        if response.clicked() {
+            *open = !*open;
+            response.mark_changed();
+        }
+        self.background(ui.painter(), super::CardSurface(t).band(rect, false));
+        if self.has_groups {
+            self.rule(ui, rect);
+        }
+        self.rule(ui, rect.translate(vec2(0.0, rect.height())));
+        self.has_groups = true;
+
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+        if let Some(colour) = band.colour_bar {
+            let bar =
+                egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, rect.top() + t.space_2), vec2(3.0, (rect.height() - t.space_4).max(4.0)));
+            let bar_radius = if t.radius_sm == 0 { 0 } else { (t.radius_sm / 4).max(1) };
+            painter.rect_filled(bar, bar_radius, colour);
+        }
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let snap = |v: f32| ((v * ppp).floor() + 0.5) / ppp;
+        let metrics = TreeMetrics::from_tokens(&t);
+        let visual_depth = metrics.visual_depth(band.depth);
+        let chevron_x = metrics.branch_x(rect.left(), band.depth);
+        let guide_stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.58));
+        for level in 0..visual_depth {
+            let gx = snap(metrics.branch_x(rect.left(), level));
+            let continues = band.continuing_levels.get(level).copied().unwrap_or(false);
+            if level + 1 == visual_depth {
+                let cy = snap(rect.center().y);
+                let end_y = if continues { rect.bottom() } else { cy };
+                let tick_end = (chevron_x - t.space_6 - 1.0).max(gx);
+                painter.vline(gx, rect.top()..=end_y, guide_stroke);
+                painter.hline(gx..=tick_end, cy, guide_stroke);
+            } else if continues {
+                painter.vline(gx, rect.y_range(), guide_stroke);
+            }
+        }
+        let icon_rect = egui::Rect::from_center_size(egui::pos2(chevron_x, rect.center().y), vec2(t.space_12, t.space_12));
+        super::disclosure(&painter, icon_rect.center(), *open, t.form_dim);
+        let mut left = icon_rect.right() + t.space_4;
+        if !band.icon.is_empty() {
+            let folder = egui::Rect::from_center_size(egui::pos2(left + t.space_8, rect.center().y), vec2(t.space_14, t.space_14));
+            crate::icons::paint_icon(&painter, folder, band.icon, f32::from(t.icon.a()) / 255.0);
+            left = folder.right() + t.space_6;
+        }
+        let format = if band.preserve_case {
+            egui::TextFormat::simple(crate::type_face::semibold(t.font_label), t.form_ink)
+        } else {
+            let mut f = egui::TextFormat::simple(crate::type_face::bold(t.font_small), t.form_dim);
+            f.extra_letter_spacing = t.font_small * t.font_section_tracking;
+            f
+        };
+        let text = if band.preserve_case { band.label.to_owned() } else { band.label.to_uppercase() };
+        let mut job = egui::text::LayoutJob::single_section(text, format);
+        let count_ink = crate::layout::ink_on(&t, t.selected_bg, t.form_dim, 4.5);
+        let count_galley =
+            band.show_count.then(|| painter.layout_no_wrap(band.count.to_string(), crate::type_face::semibold(t.font_small), count_ink));
+        let count_reserve = count_galley.as_ref().map_or(0.0, |g| g.size().x + t.space_12 + t.space_8);
+        job.wrap.max_width = (trail_left - t.space_8 - count_reserve - left).max(0.0);
+        job.wrap.max_rows = 1;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let label_width = galley.size().x;
+        let rise = egui::galley_cap_ink_rise(&painter, &galley);
+        let label_y = ((rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
+        painter.galley(egui::pos2(left, label_y), galley, t.form_ink);
+        if let Some(count_galley) = count_galley {
+            let count_width = count_galley.size().x + t.space_12;
+            let pill_h = t.space_16 + t.space_2;
+            let pill =
+                egui::Rect::from_min_size(egui::pos2(left + label_width + t.space_8, rect.center().y - pill_h * 0.5), vec2(count_width, pill_h));
+            if pill.right() <= trail_left {
+                let pill_radius = if t.radius_xl == 0 { 0 } else { (pill_h * 0.5).round() as u8 };
+                painter.rect_filled(pill, pill_radius, t.selected_bg);
+                painter.galley(crate::text::centred_in(&painter, &count_galley, pill.center()), count_galley, count_ink);
+            }
+        }
+        if response.has_focus() {
+            painter.add(super::CardSurface(t).focus(rect.shrink2(vec2(t.space_4, t.space_2 * 0.5)), t.radius_md));
+        }
+        if trail_w > 0.0 {
+            let trail_rect = egui::Rect::from_min_max(egui::pos2(trail_left, rect.top()), egui::pos2(visible_right - t.space_4, rect.bottom()));
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt((&self.id, "group_trail", band.key))
+                    .max_rect(trail_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(trail_rect));
+                    ui.spacing_mut().item_spacing.x = t.space_2;
+                    trailing(ui);
+                },
+            );
+        }
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), *open, band.label));
+        ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(*open));
+        let id = format!("dialog:table:{}:group:{}", self.id, band.key);
+        solidcraft_ui_registry::publish_rect(&id, rect);
+        solidcraft_ui_registry::publish_handle(&id, toggle_rect.center());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if let Some(tip) = band.tip { response.backing_on_hover_text(tip) } else { response }
+    }
+
     fn background(&mut self, painter: &egui::Painter, shape: egui::Shape) {
         if self.cell_selection.is_some() {
             self.cell_background.shapes.push(shape);
@@ -821,6 +1234,104 @@ impl<'a> Table<'a> {
     /// that can grow (a resizable panel) can grow by this much to show every column.
     pub fn overflow(&self) -> f32 {
         (self.width() - self.view_width).max(0.0)
+    }
+
+    /// Measured logical widths of each column in this table.
+    pub fn column_widths(&self) -> &[f32] {
+        &self.widths
+    }
+
+    /// A hierarchical tree item row using [`TreeMetrics`] for exact chevron-to-trunk alignment,
+    /// connector painting (solid for committed rows, dotted/subdued for draft rows), unified
+    /// selection block with accent bar, hover highlight, calm draft tint, optional leading-control
+    /// slot reservation, and content positioned at [`TreeRowLayout::content_left`].
+    pub fn tree_item_row(
+        &mut self,
+        ui: &mut Ui,
+        id_salt: impl std::hash::Hash + std::fmt::Debug,
+        spec: &TreeRowSpec<'_>,
+        selected: bool,
+        add_content: impl FnOnce(&mut Ui, &TreeRowLayout),
+    ) -> Response {
+        let t = Tokens::get();
+        let (allocation, _) = ui.allocate_exact_size(vec2(self.width(), self.row_height()), egui::Sense::hover());
+        let table_left = allocation.left();
+        let rect = allocation.shrink2(vec2(t.space_4, 0.0));
+        let row_id = ui.scope_id().with((&self.id, "tree_row", id_salt));
+        let response = ui.interact(rect, row_id, egui::Sense::click());
+        let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
+        let adjacent = self.previous_row.is_some_and(|(previous, _)| (previous.bottom() - rect.top()).abs() <= egui::emath::GUI_ROUNDING);
+        if !selected || !adjacent {
+            self.finish_selection();
+        }
+        if let Some((_, was_selected)) = self.previous_row
+            && adjacent
+            && !(selected && was_selected)
+        {
+            self.rule(ui, rect);
+        }
+        self.previous_row = Some((rect, selected));
+        if selected {
+            if let Some(selection) = &mut self.selection {
+                selection.rect = selection.rect.union(rect);
+                selection.hovered |= hovered;
+            } else {
+                self.selection = Some(SelectionPaint {
+                    rect,
+                    slot: ui.painter().add(egui::Shape::Noop),
+                    bar_slot: ui.painter().add(egui::Shape::Noop),
+                    painter: ui.painter().clone(),
+                    hovered,
+                });
+            }
+        } else if spec.state == TreeRowState::Draft {
+            let draft_fill = if hovered { t.hover } else { t.selected_bg.gamma_multiply(0.35) };
+            self.background(ui.painter(), egui::Shape::rect_filled(rect, t.radius_md, draft_fill));
+        } else if hovered {
+            self.background(ui.painter(), egui::Shape::rect_filled(rect, t.radius_md, t.hover));
+        }
+        let layout = paint_tree_connector(ui, table_left, rect, spec);
+        let content_right = (rect.right() - t.space_8).max(layout.content_left);
+        let content_rect = egui::Rect::from_min_max(egui::pos2(layout.content_left, rect.top()), egui::pos2(content_right, rect.bottom()));
+        let mut stack = egui::UiStackInfo::default().with_tag(CELL_SELECTION);
+        let compact = self.is_compact();
+        if compact {
+            stack = stack.with_tag(COMPACT_TABLE);
+        }
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt(("tree_row_content", row_id))
+                .max_rect(content_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center))
+                .ui_stack_info(stack),
+            |ui| {
+                // Keep the full row rect unclipped so callers may also render an optional leading
+                // control inside `layout.leading_control_rect` to the left of `content_left`.
+                ui.set_clip_rect(ui.clip_rect().intersect(rect));
+                let focus = solidcraft_theme::TabAccent::number_focus_color(ui);
+                let visuals = ui.visuals_mut();
+                visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, t.control_border.lerp_to_gamma(t.form_dim, 0.35));
+                visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, focus);
+                visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5, focus);
+                for state in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
+                    state.corner_radius = t.control_radius.into();
+                    state.expansion = 0.0;
+                }
+                ui.spacing_mut().text_edit_width = content_rect.width();
+                if compact {
+                    ui.spacing_mut().interact_size.y = compact_cell_control_height();
+                    ui.spacing_mut().button_padding = vec2(t.space_6, t.space_2);
+                }
+                add_content(ui, &layout);
+            },
+        );
+        self.rows = self.rows.saturating_add(1);
+        ui.advance_cursor_after_rect(allocation);
+        if response.has_focus() {
+            ui.painter().add(super::CardSurface(t).focus(rect, t.radius_md));
+        }
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, ""));
+        response
     }
 
     /// A selectable row with independently interactive cells and actions.

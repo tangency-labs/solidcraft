@@ -327,6 +327,8 @@ mod prefs_appearance_themes_tests;
 mod prefs_navigation_tests;
 #[cfg(test)]
 mod slider_tests;
+#[cfg(test)]
+mod tree_hierarchy_tests;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "test_support_tests.rs"]
 pub mod test_support;
