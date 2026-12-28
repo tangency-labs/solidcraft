@@ -6365,8 +6365,6 @@ fn blend_routes(
     in_turn: InTurn,
     split: SplitEnds,
 ) -> Result<Blended> {
-    // what the picks, indices into the body's lists where there is no `order`, are read against
-    let edits = body.edits_now();
     let turn = options.turn;
     let one_size = sizes.len() == 1;
     // an index repeated is refused here, before any early construction (the threaded rim's
@@ -6399,6 +6397,12 @@ fn blend_routes(
                 .unwrap_or(0.0)
         })
         .collect();
+    // where picks by place end, for the last try below to know them again
+    let picked_ends = if order.is_none() && in_turn == InTurn::No && edges.len() >= 2 {
+        taken_whole::picked_ends(body, edges).ok().flatten()
+    } else {
+        None
+    };
     if in_turn == InTurn::No
         && corners == Corners::Filled
         && setbacks.is_empty()
@@ -7911,13 +7915,17 @@ fn blend_routes(
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
+                && (order.is_some() || picked_ends.is_some())
                 && !ends_the_work(&refused) =>
         {
             let too_large = matches!(refused, Error::TooLarge { .. } | Error::NoRoom);
             let note = crate::session::note();
             let failed = crate::session::failed_so_far();
             match crate::attempts::run_opt("ops.blend.taken_whole_at_open_limit", || {
-                let asked = taken_whole::OpenLimitAsked { too_large, edits };
+                let asked = taken_whole::OpenLimitAsked {
+                    too_large,
+                    ends: picked_ends.as_ref(),
+                };
                 taken_whole::at_open_limit(body, order, kind, edges, &each, options, asked)
             }) {
                 Ok(Some(made)) => Ok(Blended {

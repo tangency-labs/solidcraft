@@ -44,12 +44,13 @@ use solidcore::blend::open_limit::{open_limit, OpenLimit};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
+use solidcore::Vec3;
 
 use super::{
     blend_expect, blend_impl_in, done, Blend, BlendOptions, Blended, ChamferCorner, Contract,
     Corners, EdgeOverflow, Expect, InTurn, LeftWithout, SplitEnds,
 };
-use crate::session::with_body;
+use crate::session::{read_body, with_body};
 use crate::{Body, BooleanOp, Error, Result};
 
 /// The attribute id of the faces each blend alone made, carried through the intersections;
@@ -84,26 +85,48 @@ pub(super) fn at_limit_apart(
 }
 
 /// Whether [`apart`] also takes blends with an end where no other picked edge meets them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenEnds {
+#[derive(Clone, Copy, PartialEq)]
+enum OpenEnds<'a> {
     /// No: each end is a mitre of two, at a convex corner.
     No,
     /// Yes. The blend ends there as it does alone, on whatever stands there: the rib's end face, or
     /// the wall it runs into. The size is the limit of a face taken whole with a side left sharp, or
     /// near it.
-    Yes(OpenLimitAsked),
+    Yes(OpenLimitAsked<'a>),
+}
+
+/// The two ends of each picked edge.
+pub(super) type PickedEnds = Vec<(Vec3, Vec3)>;
+
+/// Where the edges at the places `edges` of `body`'s own list end; `None` where one is not there or
+/// has no ends.
+pub(super) fn picked_ends(body: &Body, edges: &[usize]) -> Result<Option<PickedEnds>> {
+    read_body("taken_whole_picked_ends", body, |_, b| {
+        let mut ends = Vec::new();
+        for &i in edges {
+            let Some(&e) = b.edge_list().get(i) else {
+                return Ok(None);
+            };
+            let vertices = edge::vertices(b, e, None)?;
+            let &[Some(from), Some(to)] = vertices.as_slice() else {
+                return Ok(None);
+            };
+            ends.push((vertex::point(b, from)?, vertex::point(b, to)?));
+        }
+        Ok(Some(ends))
+    })
 }
 
 /// What [`at_open_limit`] is told of the refusal it comes after.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct OpenLimitAsked {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct OpenLimitAsked<'a> {
     /// The blends were refused for their size, which says what to change unless they are at the
     /// limit itself.
     pub(super) too_large: bool,
-    /// How many times the body had been open to change when the refused call began
-    /// ([`Body::edits_now`]): picks that are indices into the body's own lists name those edges, and
-    /// no others that a call in between may have put there.
-    pub(super) edits: u64,
+    /// Where the picks ended when the refused call began ([`picked_ends`]), `None` where an `order`
+    /// names them. Picks by place could name other edges after an edit in between. Only straight
+    /// edges are taken, and a straight edge is the same one where its ends are.
+    pub(super) ends: Option<&'a PickedEnds>,
 }
 
 /// [`at_limit_apart`] for blends that take a face whole though some of its sides stay sharp
@@ -111,8 +134,7 @@ pub(super) struct OpenLimitAsked {
 /// half its width. The executive sizes no such face, so its limit is read off the face here
 /// ([`open_limit`]). A round within the tolerance of the limit is built at it, as
 /// [`at_limit_apart`]'s caller asks for one. `None` too where no such face is at its limit, and where
-/// `edges` are indices without an `order` and the body was changed since they were first read
-/// ([`OpenLimitAsked::edits`]): the refusal stands.
+/// the picks are other edges than those refused ([`OpenLimitAsked::ends`]): the refusal stands.
 ///
 /// # Errors
 /// As [`at_limit_apart`].
@@ -123,7 +145,7 @@ pub(super) fn at_open_limit(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
-    asked: OpenLimitAsked,
+    asked: OpenLimitAsked<'_>,
 ) -> Result<Option<Vec<usize>>> {
     let open = OpenEnds::Yes(asked);
     apart(body, order, kind, edges, each, options, open)
@@ -165,7 +187,7 @@ fn apart(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
-    open: OpenEnds,
+    open: OpenEnds<'_>,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -185,10 +207,12 @@ fn apart(
     };
     let size = match open {
         OpenEnds::No => size,
-        OpenEnds::Yes(OpenLimitAsked { edits, .. }) if order.is_none() && edits != seen => {
-            return Ok(None);
-        }
-        OpenEnds::Yes(OpenLimitAsked { too_large, .. }) => {
+        OpenEnds::Yes(OpenLimitAsked { too_large, ends }) => {
+            if let Some(ends) = ends {
+                if picked_ends(&snapshot, edges)?.as_ref() != Some(ends) {
+                    return Ok(None);
+                }
+            }
             let order = copied_order.as_ref();
             match open_size(&snapshot, order, kind, edges, size, too_large)? {
                 Some(size) => size,
@@ -475,57 +499,63 @@ fn finished(body: &Body, expect: Expect, contract: Contract) -> Result<Option<Ve
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
-    use solidcore::math::Vec3;
-    use solidcore::topology::primitives;
+    use solidcore::primitive::api_primitives as primitives;
     use solidcore::Kernel;
 
     /// A rib 15 x 2 x 10, its two long top edges and one at an end chamfered at half its width.
-    /// Picked by their places in the body's own list, they are taken only on the body the refused
-    /// call read them on: after an edit in between the same places may be other edges'.
+    /// Picked by their places in the body's own list, they are taken only while those places hold
+    /// the edges the refused call was asked for: not on a rib that another call moved in between.
     #[test]
     fn picks_by_place_are_left_after_an_edit_in_between() {
-        let rib = || {
+        let rib_at = |x: f64| {
             let mut k = Kernel::default();
-            Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 15.0, 2.0, 10.0).unwrap())
+            let corner = Vec3::new(x, 0.0, 0.0);
+            Body::from_kernel(primitives::create_box(&mut k, corner, 15.0, 2.0, 10.0).unwrap())
         };
-        // the ends of each edge
-        let picked = |body: &Body| -> Vec<usize> {
-            with_body("the rib's edges", body, |_, b| {
-                let mut picked = Vec::new();
-                for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
-                    let mut middle = Vec3::ZERO;
-                    for v in edge::vertices(b, e, None)?.into_iter().flatten() {
-                        let p = vertex::point(b, v)?;
-                        middle = middle + Vec3::new(p.x, p.y, p.z) * 0.5;
-                    }
-                    let along = (middle.x - 7.5).abs() < 1e-9;
-                    let at_end = (middle.x - 15.0).abs() < 1e-9 && (middle.y - 1.0).abs() < 1e-9;
-                    if (middle.z - 10.0).abs() < 1e-9 && (along || at_end) {
-                        picked.push(i);
-                    }
-                }
-                Ok(picked)
-            })
+        let body = rib_at(0.0);
+        let count = read_body("the rib's edges", &body, |_, b| {
+            Ok(Some(b.edge_list().len()))
+        })
+        .unwrap();
+        let all: Vec<usize> = (0..count.unwrap()).collect();
+        let mut edges = Vec::new();
+        for (i, (from, to)) in picked_ends(&body, &all)
             .unwrap()
-        };
-        let chamfered = |body: &Body, edges: &[usize], edits: u64| {
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            let on_top = from.z > 9.0 && to.z > 9.0;
+            let at_the_near_end = from.x < 1.0 && to.x < 1.0;
+            if on_top && !at_the_near_end {
+                edges.push(i);
+            }
+        }
+        assert_eq!(edges.len(), 3);
+        let ends = picked_ends(&body, &edges).unwrap().unwrap();
+        let chamfered = |body: &Body| {
             let asked = OpenLimitAsked {
                 too_large: true,
-                edits,
+                ends: Some(&ends),
             };
             let options = BlendOptions::default();
-            at_open_limit(body, None, Blend::Chamfer, edges, &[1.0; 3], options, asked).unwrap()
+            at_open_limit(
+                body,
+                None,
+                Blend::Chamfer,
+                &edges,
+                &[1.0; 3],
+                options,
+                asked,
+            )
+            .unwrap()
         };
-        let body = rib();
-        let edges = picked(&body);
-        assert_eq!(edges.len(), 3);
-        let before = body.edits_now();
-        let edited: Result<()> = with_body("the edit in between", &body, |_, _| Ok(()));
-        edited.unwrap();
-        assert!(chamfered(&body, &edges, before).is_none());
-        assert!((body.volume(1e-12).unwrap() - 300.0).abs() < 1e-9);
-        assert!(chamfered(&body, &edges, body.edits_now()).is_some());
+        let moved = rib_at(1.0);
+        assert!(chamfered(&moved).is_none());
+        assert!((moved.volume(1e-12).unwrap() - 300.0).abs() < 1e-9);
+        assert!(chamfered(&body).is_some());
         // 300, less two bevels of 1 / 2 x 15 and the end's, but for the corners they share
         let left = 300.0 - 15.0 - 1.0 / 3.0;
         assert!((body.volume(1e-12).unwrap() - left).abs() < 1e-9);
