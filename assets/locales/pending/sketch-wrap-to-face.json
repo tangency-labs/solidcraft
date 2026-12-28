@@ -1,0 +1,7 @@
+{
+  "en": {
+    "cmd.sketch.wrap_to_face": "Wrap to Face",
+    "ui.sketch_link_source.wrapped": "Wrapped sketch on {body}",
+    "ui.sketch_link_source.wrapped_named": "Wrapped sketch"
+  }
+}

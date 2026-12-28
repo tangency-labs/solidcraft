@@ -596,7 +596,7 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
                 *sketch = *new;
             }
         }
-        LinkSource::OnSurface { sketch, body, .. } => {
+        LinkSource::OnSurface { sketch, body, .. } | LinkSource::WrappedOnFace { sketch, body, .. } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }

@@ -228,6 +228,7 @@ pub mod sketch_pierce;
 pub mod sketch_project;
 pub mod sketch_session;
 pub mod sketch_shapes;
+pub mod sketch_wrap;
 pub mod slicers;
 pub mod socket_reach;
 pub mod solid_sweep;

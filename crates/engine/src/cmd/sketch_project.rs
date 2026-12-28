@@ -546,6 +546,7 @@ fn projection_body(s: &Session, id: u64, src: &LinkSource, name: &str, path: Opt
             | LinkSource::Face { at, .. }
             | LinkSource::Vertex { at, .. }
             | LinkSource::OnSurface { at, .. }
+            | LinkSource::WrappedOnFace { at, .. }
             | LinkSource::Iso { at, .. } => *at,
             _ => return Ok(found),
         };
@@ -557,7 +558,9 @@ fn projection_body(s: &Session, id: u64, src: &LinkSource, name: &str, path: Opt
             let reach = solidcraft_doc::pick_reach(b);
             match src {
                 LinkSource::Edge { .. } => solidcraft_kernel::comb_edge_near(&b.body, point).ok().flatten().is_some_and(|(d, _)| d <= reach),
-                LinkSource::Face { .. } | LinkSource::OnSurface { .. } | LinkSource::Iso { .. } => b.body.face_at(point, reach).is_some(),
+                LinkSource::Face { .. } | LinkSource::OnSurface { .. } | LinkSource::WrappedOnFace { .. } | LinkSource::Iso { .. } => {
+                    b.body.face_at(point, reach).is_some()
+                }
                 LinkSource::Vertex { .. } => solidcraft_doc::naming::vertex_index_at(b, point).is_some(),
                 _ => false,
             }
@@ -797,6 +800,7 @@ fn link_source_needs_params(src: &LinkSource) -> bool {
             | LinkSource::OnSurface { .. }
             | LinkSource::Iso { .. }
             | LinkSource::Helix { .. }
+            | LinkSource::WrappedOnFace { .. }
             | LinkSource::Spun { .. }
             | LinkSource::Origin
     )
@@ -968,6 +972,7 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
         | LinkSource::OnSurface { body, .. }
         | LinkSource::Iso { body, .. }
         | LinkSource::Helix { body, .. }
+        | LinkSource::WrappedOnFace { body, .. }
         | LinkSource::Spun { body, .. } => {
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);
@@ -1873,12 +1878,13 @@ pub(super) fn relink<T>(
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
         let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
+        let kept = sk.kept_wire_ids(link, &r.source, r.wires.len());
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.sketch_placements = sketch_placements;
         }
         sk.set_link_lost(link, false);
-        sk.set_link_wires(link, &r.wires)?;
+        sk.set_link_wires_as(link, &r.wires, kept)?;
         sk.set_link_wire_curves(link, &r.exact)?;
         let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D

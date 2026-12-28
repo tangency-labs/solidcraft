@@ -39,6 +39,10 @@ mod order;
 #[path = "project_pierce.rs"]
 mod pierce;
 
+#[path = "project_wrap.rs"]
+mod wrap;
+pub use wrap::{FaceWrap, wrap_on_face};
+
 #[path = "project_sampled.rs"]
 mod sampled;
 pub use pierce::pierced_curve;
@@ -67,7 +71,10 @@ pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet
             return Err(DocError::Invalid("too many nested sketch projection references".into()));
         }
         match source {
-            LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } | LinkSource::OnSurface { sketch, .. } => {
+            LinkSource::SketchCurve { sketch, .. }
+            | LinkSource::SketchPoint { sketch, .. }
+            | LinkSource::OnSurface { sketch, .. }
+            | LinkSource::WrappedOnFace { sketch, .. } => {
                 sketches.insert(*sketch);
             }
             LinkSource::Intersection { a, b } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
@@ -273,6 +280,9 @@ pub struct Resolved {
     /// A projection onto a face continued past the face's edge stopped short of the curve's end
     /// where the face's surface could not be continued further. Computed metadata only.
     pub cut_at_edge: bool,
+    /// What a rebuild says of the geometry (a wrapped outline that lies on itself). Computed
+    /// metadata only.
+    pub notes: Vec<String>,
 }
 
 impl Default for Resolved {
@@ -290,6 +300,7 @@ impl Default for Resolved {
             edge_names: Vec::new(),
             scan_fit: false,
             cut_at_edge: false,
+            notes: Vec::new(),
         }
     }
 }
@@ -1091,6 +1102,7 @@ fn resolve_uncached(
     let mut vertex_index = None;
     let mut edge_names = Vec::new();
     let mut cut_at_edge = false;
+    let mut notes = Vec::new();
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
@@ -1390,6 +1402,11 @@ fn resolve_uncached(
             (wires, exact) = joined_wires(vec![(made.curve, made.interval)], size * 1e-6)?;
             Vec::new()
         }
+        LinkSource::WrappedOnFace { .. } => {
+            let wrap = wrap_on_face(st, src)?;
+            (source, wires, exact, notes) = (wrap.source, wrap.wires, wrap.exact, wrap.notes);
+            Vec::new()
+        }
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
             source = found;
@@ -1487,6 +1504,7 @@ fn resolve_uncached(
         edge_names,
         scan_fit: used_scan_fit,
         cut_at_edge,
+        notes,
     })
 }
 
@@ -2133,6 +2151,19 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
                         }
                         from_it
                     }
+                    // Each wrapped chain runs the way of the curve it started from: only those of
+                    // the turned curve turn with it.
+                    LinkSource::WrappedOnFace { sketch, made: chains, .. } => {
+                        for (w, chain) in reader.link_wires(&link.id).into_iter().zip(chains) {
+                            if let (Some(wire), Some(first)) = (reader.wires.get(w), chain.first())
+                                && is_source(*sketch, first)
+                                && turned.insert((feature.id, wire.id.clone()))
+                            {
+                                pending.push((feature.id, wire.id.clone()));
+                            }
+                        }
+                        false
+                    }
                     _ => false,
                 };
                 if !follows {
@@ -2160,6 +2191,32 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
     }
 }
 
+/// The B-rep face nearest `at`, of the body named or of any solid or surface body: the body, the
+/// face and the body's size. `what` is what is put on it, for the refusal of a mesh body.
+fn round_face<'a>(st: &'a ModelState, body: &str, at: Vec3, what: &str) -> Result<(&'a crate::ModelBody, usize, f64)> {
+    let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
+    let mut best: Option<(f64, &crate::ModelBody, usize)> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && (body.is_empty() || b.name == body)) {
+        if let Some((d, f)) = b.body.nearest_face(at)
+            && best.is_none_or(|(bd, _, _)| d < bd)
+        {
+            best = Some((d, b, f));
+        }
+    }
+    let (d, target, face) = best.ok_or_else(|| {
+        if st.bodies.iter().any(|b| b.name == body && b.body.is_mesh()) {
+            DocError::Invalid(format!("{what} needs a face of a solid or surface body, not a mesh"))
+        } else {
+            lost("the face")
+        }
+    })?;
+    let size = target.body.size().max(1e-9);
+    if d > size * 0.25 {
+        return Err(lost("the face"));
+    }
+    Ok((target, face, size))
+}
+
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
 /// moved onto it, the body named), the size of the face's body, the placement solved for the
 /// helix ([`cad_geom::helix::place_helix`]) and its exact curve on its interval. The face is
@@ -2176,26 +2233,7 @@ pub fn helix_on_face(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f
         return Err(DocError::Invalid("not a helix".into()));
     };
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
-    // The B-rep face nearest the point, of the named body or of any solid or surface body.
-    let mut best: Option<(f64, &crate::ModelBody, usize)> = None;
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && (body.is_empty() || b.name == *body)) {
-        if let Some((d, f)) = b.body.nearest_face(*at)
-            && best.is_none_or(|(bd, _, _)| d < bd)
-        {
-            best = Some((d, b, f));
-        }
-    }
-    let (d, target, face) = best.ok_or_else(|| {
-        if st.bodies.iter().any(|b| b.name == *body && b.body.is_mesh()) {
-            DocError::Invalid("a helix needs a face of a solid or surface body, not a mesh".into())
-        } else {
-            lost("the face")
-        }
-    })?;
-    let size = target.body.size().max(1e-9);
-    if d > size * 0.25 {
-        return Err(lost("the face"));
-    }
+    let (target, face, size) = round_face(st, body, *at, "a helix")?;
     let surface = match crate::kernel::face_surface(&target.body, face) {
         Some(crate::kernel::FaceSurface::Cylinder { origin, axis, radius }) => RoundSurface::cylinder(origin.into(), axis.vec().into(), radius),
         Some(crate::kernel::FaceSurface::Cone { apex, axis, half_angle }) => RoundSurface::cone(apex.into(), axis.vec().into(), half_angle),
@@ -3665,6 +3703,7 @@ pub fn resolve_face_indices(
         edge_names,
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
         cut_at_edge: false,
+        notes: Vec::new(),
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
@@ -4497,6 +4536,7 @@ pub(crate) fn refresh_sketch_links_with(
                     in_plane_motion(&seen, now, sketch_plane)
                 });
                 let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
+                    let kept = sk.kept_wire_ids(&l.id, &r.source, r.wires.len());
                     // Retain the arc's saved pick.
                     if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
@@ -4511,7 +4551,7 @@ pub(crate) fn refresh_sketch_links_with(
                     {
                         link.read_planes = unturned_planes(doc, sketch_id);
                     }
-                    if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
+                    if let Err(e) = sk.set_link_wires_as(&l.id, &r.wires, kept).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
                         warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                     }
                     let mut geom = saved_arc.clone().map_or_else(|| r.geom.clone(), |arc| vec![arc]);
@@ -4578,6 +4618,7 @@ pub(crate) fn refresh_sketch_links_with(
                             sk.recapture_group_text(&l.id);
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
+                        warn.extend(r.notes.iter().map(|note| format!("{}: {note}", l.source.describe_with(&|id| doc.feature_label(id)))));
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {

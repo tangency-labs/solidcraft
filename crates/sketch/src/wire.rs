@@ -41,6 +41,7 @@ impl WireSpace {
                 | LinkSource::Intersection { .. }
                 | LinkSource::Iso { .. }
                 | LinkSource::Helix { .. }
+                | LinkSource::WrappedOnFace { .. }
                 | LinkSource::FaceOffset { .. },
             ) => Self::Component,
             _ => Self::World,
@@ -507,20 +508,58 @@ impl Sketch {
         Ok(id)
     }
 
+    /// The ids the wires of link `id` keep when it is read again as `now`, one for each wire to
+    /// come: in order, or for a wrapped sketch by the sketch curves each wire comes from, so an
+    /// outline taken away leaves the others their ids. An outline drawn since then is named after the
+    /// curve it starts from, so it is the same wire whatever is drawn after it. None: a new wire.
+    pub fn kept_wire_ids(&self, id: &str, now: &LinkSource, count: usize) -> Vec<Option<String>> {
+        let mut old: Vec<Option<String>> = self.link_wires(id).iter().map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
+        if let (Some(LinkSource::WrappedOnFace { made: was, .. }), LinkSource::WrappedOnFace { made, .. }) = (self.link(id).map(|l| &l.source), now)
+            && was.len() == old.len()
+            && made.len() == count
+        {
+            let mut kept = vec![None; count];
+            // The wires with the same curves first, then those that share some.
+            for whole in [true, false] {
+                for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
+                    let same = |then: &Vec<String>| if whole { then == curves } else { then.iter().any(|c| curves.contains(c)) };
+                    if let Some((_, taken)) = was.iter().zip(&mut old).find(|(then, id)| id.is_some() && same(then)) {
+                        *slot = taken.take();
+                    }
+                }
+            }
+            for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
+                *slot = curves.first().map(|first| format!("{id}_{first}")).filter(|name| !self.id_taken(name));
+            }
+            return kept;
+        }
+        old.resize(count, None);
+        old
+    }
+
     /// Replace a link's wires (ids are kept in order; extra wires get new ids).
     pub fn set_link_wires(&mut self, id: &str, wires: &[Vec<Vec3>]) -> Result<()> {
+        let mut kept: Vec<Option<String>> = self.link_wires(id).iter().map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
+        kept.resize(wires.len(), None);
+        self.set_link_wires_as(id, wires, kept)
+    }
+
+    /// Replace a link's wires, each with the id `kept` gives it ([`Self::kept_wire_ids`]), or a new
+    /// one.
+    pub fn set_link_wires_as(&mut self, id: &str, wires: &[Vec<Vec3>], kept: Vec<Option<String>>) -> Result<()> {
         if self.link(id).is_none() {
             return Err(SketchError::Unknown(id.into()));
         }
         let ws = clean_wires(wires)?;
         self.wire_budget(Some(id), ws.len(), ws.iter().map(Vec::len).sum())?;
-        let old: Vec<String> = self.link_wires(id).iter().filter_map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
+        // A new id is none that is kept: the wires that keep theirs are still there to see.
+        let ids = ws
+            .iter()
+            .zip(kept.into_iter().chain(std::iter::repeat(None)))
+            .map(|(pts, kept)| kept.map_or_else(|| self.fresh(if pts.len() == 1 { "q" } else { "w" }), Ok))
+            .collect::<Result<Vec<String>>>()?;
         self.wires.retain(|w| w.link.as_deref() != Some(id));
-        for (k, pts) in ws.into_iter().enumerate() {
-            let wid = match old.get(k) {
-                Some(o) => o.clone(),
-                None => self.fresh(if pts.len() == 1 { "q" } else { "w" })?,
-            };
+        for (wid, pts) in ids.into_iter().zip(ws) {
             self.wires.push(Wire {
                 id: wid,
                 pts,

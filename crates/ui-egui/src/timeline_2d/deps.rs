@@ -773,6 +773,12 @@ fn collect_link_source_prereqs(
         LinkSource::ConstructionPlane { feature } => {
             prereqs.insert(*feature);
         }
+        LinkSource::WrappedOnFace { sketch, body, .. } => {
+            prereqs.insert(*sketch);
+            if let Some(&id) = body_producers.get(body.as_str()) {
+                prereqs.insert(id);
+            }
+        }
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
         | LinkSource::Body { body }

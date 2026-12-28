@@ -69,6 +69,24 @@ pub struct PickedSide {
     pub at: Vec3,
 }
 
+/// Where a [`LinkSource::WrappedOnFace`] lays its flat sketch on the face. Only the command that
+/// makes or edits the link writes it: a rebuild reads it, so the sketch does not wander as the face
+/// changes and changes back.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WrapPlace {
+    /// The point `from` lies at: the point of the face's cylinder or cone nearest this one.
+    pub anchor: Vec3,
+    /// The point of the flat sketch that lies there.
+    pub from: Vec2,
+    /// The turn of the sketch's x axis from the way round the face, in degrees, counter-clockwise as
+    /// the sketch is read.
+    #[serde(default)]
+    pub angle: f64,
+    /// Read from the face's other side: a mirror image from this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip: bool,
+}
+
 /// What a [`LinkSource::Helix`] is given besides where it starts and ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -217,6 +235,21 @@ pub enum LinkSource {
     /// A helix wound on the cylinder or cone face through `at`, about its axis: where it starts
     /// and ends, its turns or pitch and which way it winds are `helix`'s. A 3D curve.
     Helix { body: String, at: Vec3, helix: Box<HelixSpec> },
+    /// The flat curves of a sketch wrapped round the cylinder or cone face through `at` at their
+    /// true size, as `place` lays them: 3D curves, one for each chain of curves that meet end to
+    /// end. `curves` lists them; none listed: every curve that is not construction, those drawn
+    /// later too. `made` is the sketch curves each 3D curve came from when it was last made, by which
+    /// it keeps its id.
+    WrappedOnFace {
+        sketch: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        curves: Vec<String>,
+        body: String,
+        at: Vec3,
+        place: Box<WrapPlace>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        made: Vec<Vec<String>>,
+    },
     /// The curve on the face through `at` lying `distance` mm from `from` measured along the face,
     /// on the side of `from` that `at` is on: `from` is an `Edge` of that face or a `SketchCurve`
     /// lying on it. Fitted within `tolerance` mm (none: [`FACE_OFFSET_TOLERANCE`]). 3D curves.
@@ -349,6 +382,7 @@ impl LinkSource {
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
             LinkSource::Helix { body, .. } => of_body("helix", body),
+            LinkSource::WrappedOnFace { body, .. } => of_body("wrapped sketch", body),
             LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
             LinkSource::Text { text, .. } => format!("text \"{}\"", text.chars().take(20).collect::<String>()),
         }
@@ -364,6 +398,7 @@ impl LinkSource {
             | LinkSource::OnSurface { body, .. }
             | LinkSource::Iso { body, .. }
             | LinkSource::Helix { body, .. }
+            | LinkSource::WrappedOnFace { body, .. }
             | LinkSource::Spun { body, .. }
             | LinkSource::ViewEdge { body, .. } => vec![body.as_str()],
             LinkSource::Intersection { a, b } => {

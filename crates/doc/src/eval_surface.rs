@@ -3920,34 +3920,53 @@ const WHOLE: [f64; 2] = [0.0, 1.0];
 /// to run one way. Curves are joined greedily at their free ends: where three meet, one of them
 /// starts a chain of its own.
 pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<Seg2>>> {
-    if ids.len() > MAX_CHAIN_CURVES {
-        return Err(DocError::Invalid(format!("at most {MAX_CHAIN_CURVES} curves")));
+    Ok(named_curve_chains(ss, ids, MAX_CHAIN_CURVES)?.into_iter().map(|c| c.segs).collect())
+}
+
+/// A chain of sketch curves that meet end to end ([`named_curve_chains`]).
+pub(crate) struct CurveChain {
+    /// The curves it is made of; the first is the one it started from, whose way it runs.
+    pub ids: Vec<String>,
+    pub segs: Vec<Seg2>,
+    /// Whether it ends where it starts.
+    pub closed: bool,
+}
+
+/// [`curve_chains`] of at most `most` curves, each chain with the curves it is made of.
+pub(crate) fn named_curve_chains(ss: &SolvedSketch, ids: &[String], most: usize) -> Result<Vec<CurveChain>> {
+    if ids.len() > most {
+        return Err(DocError::Invalid(format!("at most {most} curves")));
     }
-    let mut pieces: std::collections::VecDeque<Vec<Seg2>> = ids
+    let mut pieces: std::collections::VecDeque<(String, Vec<Seg2>)> = ids
         .iter()
         .map(|id| {
             let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
-            Ok(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
+            Ok((id.clone(), ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci))))
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
-        .filter(|p| !p.is_empty())
+        .filter(|(_, p)| !p.is_empty())
         .collect();
     let reversed = |p: Vec<Seg2>| -> Vec<Seg2> { p.iter().rev().map(Seg2::reversed).collect() };
     let near = chain_ends_meet;
     let mut chains = Vec::new();
-    while let Some(mut chain) = pieces.pop_front() {
+    while let Some((id, mut chain)) = pieces.pop_front() {
+        let mut made_of = vec![id];
+        let mut closed = false;
         while let (Some(head), Some(tail)) = (chain.first().map(Seg2::start), chain.last().map(Seg2::end)) {
             if near(head, tail) {
+                closed = true;
                 break;
             }
             let ends = |p: &Vec<Seg2>| p.first().map(Seg2::start).zip(p.last().map(Seg2::end));
-            let Some(i) = pieces.iter().position(|p| ends(p).is_some_and(|(s, e)| near(s, tail) || near(e, tail) || near(s, head) || near(e, head)))
+            let Some(i) =
+                pieces.iter().position(|(_, p)| ends(p).is_some_and(|(s, e)| near(s, tail) || near(e, tail) || near(s, head) || near(e, head)))
             else {
                 break;
             };
-            let Some(p) = pieces.remove(i) else { break };
+            let Some((id, p)) = pieces.remove(i) else { break };
             let Some((s, e)) = ends(&p) else { continue };
+            made_of.push(id);
             if near(s, tail) {
                 chain.extend(p);
             } else if near(e, tail) {
@@ -3958,7 +3977,7 @@ pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<
                 chain = reversed(p).into_iter().chain(chain).collect();
             }
         }
-        chains.push(chain);
+        chains.push(CurveChain { ids: made_of, segs: chain, closed });
     }
     Ok(chains)
 }

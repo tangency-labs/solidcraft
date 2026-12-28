@@ -314,6 +314,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here), ("direction", HereDir)],
         // A helix's face and its start and end points (`{point}`; an `{angle}` stays as it is).
         "sketch.helix" => &[("face", Here), ("start", Here), ("end", Here)],
+        "sketch.wrap_to_face" => &[("face", Here), ("anchor", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
         "surface.offset_curve" => &[("face", Here), ("from", Here)],
         // A fastener's `at` picks locate host occurrences and feed joint.create in world

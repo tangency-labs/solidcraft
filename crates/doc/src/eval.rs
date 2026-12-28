@@ -8535,7 +8535,7 @@ impl PlacementReads {
                     self.sketch(doc, *sketch);
                 }
             }
-            L::OnSurface { sketch, body, .. } => {
+            L::OnSurface { sketch, body, .. } | L::WrappedOnFace { sketch, body, .. } => {
                 if pinned_sketches.contains(sketch) {
                     if doc.sketch(*sketch).is_ok_and(|sk| sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World)) {
                         self.components.insert(0);
@@ -9141,7 +9141,7 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
             read.sketches.push(*sketch);
             Some(())
         }
-        L::OnSurface { sketch, body: b, .. } => {
+        L::OnSurface { sketch, body: b, .. } | L::WrappedOnFace { sketch, body: b, .. } => {
             read.sketches.push(*sketch);
             body(b, read)
         }
@@ -38095,6 +38095,7 @@ mod surface;
 pub use surface::boundary_notice;
 pub use surface::extend_picks_now;
 pub use surface::refined_symmetric_uses_half_walls;
+pub(crate) use surface::{CurveChain, named_curve_chains};
 pub use surface::{patch_names_kept, surface_edge_names};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;

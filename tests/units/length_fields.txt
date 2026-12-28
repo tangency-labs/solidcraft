@@ -1268,6 +1268,9 @@ sketch.transform .translate Move2
 sketch.trim .at<SketchPickPoint> Point2
 sketch.trim .at<SketchPickPoint> Point3
 sketch.trim.path .points[] Point2
+sketch.wrap_to_face .anchor Point3
+sketch.wrap_to_face .face Point3
+sketch.wrap_to_face .from Point2
 solid.align .from_face Point3
 solid.align .from_plane<Plane>.origin PointExpr3
 solid.align .from_plane<Plane>.origin<PointExpr3>.x LengthExpr
