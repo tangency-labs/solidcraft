@@ -96,6 +96,26 @@ fn a_tolerance_or_width_not_finite_and_positive_is_refused() {
     }
 }
 
+/// Two rings round one axis, apart: the inner one stands 0..10 and the outer one 0..5, so every
+/// sample the containment test took at a piece's centre lay level with the outer ring's top or
+/// bottom (whose untrimmed plane runs through the hole) or in the hole of an annular face, and
+/// neither ring was proved outside the other. The centres of a piece's quarters decide it.
+#[test]
+fn nested_rings_level_with_each_other_do_not_meet() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp};
+    all_fixes();
+    let ring = |r0: f64, r1: f64, h: f64| {
+        let outer = make_cylinder([0.0, 0.0, 0.0], r1, h).unwrap();
+        let hole = make_cylinder([0.0, 0.0, -1.0], r0, h + 2.0).unwrap();
+        boolean(outer, hole, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let inner = ring(20.0, 25.0, 10.0);
+    let outer = ring(60.0, 62.0, 5.0);
+    assert!(!inner.meets(&outer, 0.035).unwrap());
+    assert!(!outer.meets(&inner, 0.035).unwrap());
+}
+
 #[test]
 fn a_pin_inside_a_through_bore_only_meets_the_ring_within_reach() {
     use solidcore_ops::{boolean::boolean, make_cylinder, BooleanOp};
