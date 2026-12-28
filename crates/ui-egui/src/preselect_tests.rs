@@ -4188,7 +4188,7 @@ fn match_surface_dialog_takes_sketch_curves() {
     let (_, tangent) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!(tangent["target"]["surface"], json!("Slant"), "{tangent}");
     assert!(tangent["target"].get("surface_face").is_none(), "{tangent}");
-    d.inputs[1].items = vec![crate::dialogs::face_sel(&app.session, Vec3::new(30.0, 10.0, -5.0)).unwrap()];
+    d.inputs[1].items = vec![crate::dialogs::face_sel(&app.session, Vec3::new(30.0, 10.0, 5.0)).unwrap()];
     let (_, on_face) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!(on_face["target"]["surface"], json!("Slant"), "{on_face}");
     assert!(on_face["target"]["surface_face"].is_array(), "{on_face}");
@@ -4208,9 +4208,10 @@ fn match_surface_dialog_takes_sketch_curves() {
         // Edges in place of the curves: the order is one a body's edges take, not the curves' g0.
         let mut edges = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
         edges.inputs[1].items = vec![Sel::Body { name: "Slant".into() }];
-        edges.inputs[2].items = vec![crate::dialogs::edge_sel(&app.session, Vec3::new(35.0, 10.0, -10.0)).unwrap()];
+        edges.inputs[2].items = vec![crate::dialogs::edge_sel(&app.session, Vec3::new(35.0, 10.0, 10.0)).unwrap()];
         let (_, to_edges) = apply_commands(&app, &edges).unwrap().remove(0);
-        assert_eq!((&to_edges["target"], &to_edges["order"]), (&json!("Slant"), &json!("g2")), "{to_edges}");
+        let p = &to_edges["params"];
+        assert_eq!((&p["target"], &p["order"]), (&json!("Slant"), &json!("g2")), "{to_edges}");
         let (command, again) = apply_commands(&app, &d).unwrap().remove(0);
         app.session.execute(&command, &again).unwrap();
         assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind, "{params}");
