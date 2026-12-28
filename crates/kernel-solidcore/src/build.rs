@@ -5,6 +5,7 @@
 use cad_geom::det::DetMath;
 use cad_geom::loop_corner::{arc_between, circles_cross, moved_corner, opening_corner};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::ArcMap;
 use solidcraft_geom::prelude::*;
 
 pub use solidcore_ops::prism::symmetric_offset_probe_points;
@@ -107,9 +108,7 @@ pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
 }
 
 fn extrude_with(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<Vec<Body>> {
-    extrusion_plans(plane, regions, start, end, one_curve, |x| {
-        crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None)
-    })
+    extrusion_plans(plane, regions, start, end, one_curve, |x| x.build(plane))
 }
 
 /// One region of an extrusion as the kernel sweeps it: its pieces (lines continuing one another
@@ -120,6 +119,35 @@ pub(crate) struct ExtrusionPlan<'a> {
     pub region: &'a Region2,
     pub from: f64,
     pub distance: f64,
+}
+
+impl ExtrusionPlan<'_> {
+    pub(crate) fn build(&self, plane: &Plane) -> Result<Body> {
+        crate::smlib_sweeps::extrude(plane, &self.pieces, Some(self.region), self.from, self.distance, 1.0, None)
+    }
+
+    /// Whether the sweep [`Self::build`] makes keeps to the numbers the kernel's sweep takes:
+    /// its distance under the sweep's largest coordinate, and every point of the profile, at the
+    /// sweep's start and at its end, and every arc's radius and start angle, within the limits
+    /// its curves are checked against (`solidcore_ops::sweep::MAX_COORD`). A plan outside them
+    /// is refused when it is built; a caller that answers without building it (a probe whose
+    /// box shows it misses a body) builds it instead, for that refusal.
+    pub(crate) fn within_sweep_limits(&self, plane: &Plane) -> bool {
+        let most = solidcore_ops::sweep::MAX_COORD;
+        let coordinate_ok = |p: Vec3| [p.x, p.y, p.z].iter().all(|x| x.is_finite() && x.abs() <= most);
+        let ends = [plane.offset(self.from), plane.offset(self.from + self.distance)];
+        let at = |q: Vec2| ends.iter().all(|end| coordinate_ok(end.to_world(q)));
+        let seg_ok = |s: &Seg2| match *s {
+            Seg2::Line { a, b } => at(a) && at(b),
+            Seg2::Arc { center, radius, start, .. } => at(center) && radius < most && start.abs() <= 1e6,
+            Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].into_iter().all(at),
+            Seg2::Conic { a, apex, b, .. } => [a, apex, b].into_iter().all(at),
+            Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).copied().all(at),
+        };
+        self.distance.is_finite()
+            && self.distance < most
+            && std::iter::once(&self.region.outer).chain(&self.region.holes).flat_map(|l| &l.segs).all(seg_ok)
+    }
 }
 
 /// What an extrusion refuses before it looks at its regions: the plane's frame, its offsets and
@@ -509,6 +537,10 @@ pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
     let s = hi - lo;
     if !(s.x > 1e-6 && s.y > 1e-6 && s.z > 1e-6 && s.is_finite() && s.len() < 1e7) {
         return Err(KernelError::Invalid("box needs a positive size in x, y and z".into()));
+    }
+    // Within the kernel's tolerance (1e-5 mm) two opposite sides are one: no box is left.
+    if s.x.min(s.y).min(s.z) <= 1e-5 {
+        return Err(KernelError::Invalid("the box is too thin: each side must be longer than 0.00001 mm".into()));
     }
     let r = Region2 {
         outer: Loop2::polygon(&[Vec2::new(lo.x, lo.y), Vec2::new(hi.x, lo.y), Vec2::new(hi.x, hi.y), Vec2::new(lo.x, hi.y)]),
@@ -1289,7 +1321,7 @@ pub fn planar_face_record(plane: &Plane, r: &Region2) -> Result<solidcore_record
         .iter()
         .zip(pcurves)
         .map(|(ids, pcs)| rec::Loop::Edges {
-            edges: ids.iter().zip(pcs).map(|(&edge, pcurve)| rec::OrientedEdge { edge, forward: true, pcurve }).collect(),
+            edges: ids.iter().zip(pcs).map(|(&edge, pcurve)| rec::OrientedEdge { edge, forward: true, pcurve: pcurve.into() }).collect(),
         })
         .collect();
     let pad = tolerance * 10.0;
@@ -1424,6 +1456,16 @@ fn refuse_shape_unjoined(joins: LoftJoins, shape: &LoftShape) -> Result<()> {
     Ok(())
 }
 
+/// How solidcore skins a loft of `shape`: how its sections are spaced, and whether each full circle
+/// is lined up with the circle before.
+fn skin_options(shape: &LoftShape) -> solidcore_ops::sweep::LoftOptions {
+    solidcore_ops::sweep::LoftOptions {
+        align_circle_seams: shape.align_circle_seams,
+        homogeneous_spacing: shape.homogeneous_spacing,
+        ..Default::default()
+    }
+}
+
 fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_with_rails");
     refuse_shape_unjoined(joins, shape)?;
@@ -1439,7 +1481,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
                 loft_shape::leaves(shape, first != 0)?,
                 loft_shape::ends(shape, first != 0)?,
                 !shape.connectors.is_empty(),
-                shape.homogeneous_spacing,
+                skin_options(shape),
             )
         } else {
             crate::smlib_sweeps::loft(&pieces, first)
@@ -1464,10 +1506,10 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
     let runs = joins.is_some();
     let mut pieces = loft_pieces_of(&loops);
-    let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
+    let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
     if all.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
-        all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
+        all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
     }
     // Ends above g0 leave their sections square (or along the walls' draft), as without rails:
     // solidcore conditions them on the skin through the sections and the rails' stations, so
@@ -1606,16 +1648,7 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
         return Err(KernelError::Invalid("matching loft sections would create too many segments".into()));
     }
     let ends = loft_shape::ends(shape, reversed)?;
-    smlib_loft_regions_by(
-        &outlines,
-        &planes,
-        &numbered,
-        reversed,
-        false,
-        joins,
-        (loft_shape::leaves(shape, reversed)?, ends),
-        shape.homogeneous_spacing,
-    )
+    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, (loft_shape::leaves(shape, reversed)?, ends), skin_options(shape))
 }
 
 /// [`loft_regions`] through SMLib's skin, which lofts a section's loops (its outline, then its
@@ -1625,8 +1658,8 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
 /// Every loop is re-split ([`resplit_numbered_loops`]) when `resplit`; `joins` as [`LoftJoins`]
 /// says. The matched loops can have more segments than [`MAX_SEGS`] a section, or than the smlib wrapper's
 /// `MAX_CURVES` in all, where the re-split ones (the largest section's count of each loop) do not: those are
-/// re-split. `leaves` are the ends as the loft is built, `homogeneous_spacing` how its sections
-/// are spaced ([`LoftShape`]).
+/// re-split. `leaves` are the ends as the loft is built and `options` how it is skinned
+/// ([`skin_options`]).
 #[allow(clippy::too_many_arguments)]
 fn smlib_loft_regions_by(
     outlines: &[(Plane, NumberedLoop)],
@@ -1636,7 +1669,7 @@ fn smlib_loft_regions_by(
     resplit: bool,
     joins: LoftJoins,
     (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
-    homogeneous_spacing: bool,
+    options: solidcore_ops::sweep::LoftOptions,
 ) -> Result<Body> {
     let mut sections: Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)> =
         loft_pieces_of(&loft_numbered_runs(outlines, reversed, resplit, joins, Pins::default())?);
@@ -1666,17 +1699,107 @@ fn smlib_loft_regions_by(
         && (sections.iter().any(|(_, pieces)| pieces.len() > MAX_SEGS)
             || sections.iter().map(|(_, pieces)| pieces.len()).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES)
     {
-        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, (leaves, ends), homogeneous_spacing);
+        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, (leaves, ends), options);
     }
     let first = if reversed { sections.len().saturating_sub(1) } else { 0 };
     if joins.is_some() {
-        crate::smlib_sweeps::loft_joined(&sections, first, leaves, ends, false, homogeneous_spacing)
+        crate::smlib_sweeps::loft_joined(&sections, first, leaves, ends, false, options)
     } else {
         crate::smlib_sweeps::loft(&sections, first)
     }
 }
 
+/// The order a loft's closed sections are taken in, and which of them share a plane.
+struct LoftOrder {
+    /// The last section given comes first.
+    reversed: bool,
+    /// The first two neighbours in one plane, by the place of the first.
+    level: Option<usize>,
+    /// All of them are in one plane.
+    all_level: bool,
+}
+
+/// Whether a solid loft takes its `sections` last first ([`loft_order`]). Two neighbours in one
+/// plane span no volume between them: a loft through them used to build a flat, zero-volume body
+/// and report success, and is refused.
 pub(crate) fn loft_reversed(sections: &[(Plane, Loop2)]) -> Result<bool> {
+    let order = loft_order(sections)?;
+    match order.level {
+        Some(i) => Err(KernelError::Invalid(format!("loft sections {} and {} lie in the same plane (no volume between them)", i + 1, i + 2))),
+        None => Ok(order.reversed),
+    }
+}
+
+/// [`loft_reversed`] of a sheet loft with free ends and no rails (#33031): sections all in one
+/// plane ([`all_in_one_plane`]) bound a ring, where nothing says which comes first but the order
+/// given. The matcher winds each section as the one before by the step between them, which says
+/// nothing there, so the `sections` are given in the first one's axes, the same curves piece for
+/// piece. Two neighbours in one plane with another section off it are refused, as for a solid.
+fn sheet_loft_reversed(sections: &mut [(Plane, Loop2)]) -> Result<bool> {
+    if !all_in_one_plane(sections) {
+        return loft_reversed(sections);
+    }
+    if let Some(((first, _), rest)) = sections.split_first_mut() {
+        for (plane, l) in rest {
+            let to = Plane { origin: plane.origin, x: first.x, y: first.y };
+            *l = placed_in(l, plane, &to);
+            *plane = to;
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a loft takes its closed `sections` last first. With `ring` (a sheet with free ends and no
+/// rails, [`crate::loft_shape::makes_ring`]) sections all in one plane are taken as given, once each
+/// is known to lie inside the next or to hold it ([`refuse_unless_nested`], [`sheet_loft_reversed`]);
+/// else two neighbours in one plane are refused ([`loft_reversed`]). What the loft is built by, and
+/// what its handles are shown by.
+pub(crate) fn closed_loft_reversed(sections: &mut [(Plane, Loop2)], ring: bool) -> Result<bool> {
+    if !ring {
+        return loft_reversed(sections);
+    }
+    refuse_unless_nested(sections)?;
+    sheet_loft_reversed(sections)
+}
+
+/// The loop `l` drawn on `own`, in the coordinates of `to`, the same plane.
+fn placed_in(l: &Loop2, own: &Plane, to: &Plane) -> Loop2 {
+    let place = |p: Vec2| to.to_local(own.to_world(p));
+    let arcs = ArcMap::rigid(place);
+    Loop2 { segs: l.segs.iter().map(|s| s.mapped(place, arcs)).collect() }
+}
+
+/// How far apart (mm) the outlines of a sheet loft in one plane must be: what a 3D sketch's loops
+/// are flat to and its curves meet to. Nearer, they touch.
+const RING_GAP: f64 = 1e-5;
+
+/// Refuses closed sections of a sheet loft that all lie in one plane (#33031; a 3D section's its
+/// mean plane) unless each lies strictly inside the next, or each holds the next
+/// ([`solidcore_ops::prism::loop_nesting`]). The rings between nested outlines lie side by side,
+/// so a sheet can cover them once; between outlines that cross, touch, lie beside each other or
+/// grow and then shrink it lies over itself or has no width somewhere.
+fn refuse_unless_nested(sections: &[(Plane, Loop2)]) -> Result<()> {
+    use solidcore_ops::prism::Nesting;
+    let Some((first, _)) = sections.first().filter(|_| all_in_one_plane(sections)) else { return Ok(()) };
+    let loops: Vec<Loop2> = sections.iter().map(|(plane, l)| placed_in(l, plane, first)).collect();
+    let refused = |why: String| {
+        KernelError::Invalid(format!("the closed loft sections lie in one plane, so each must lie inside the next, or each hold the next: {why}"))
+    };
+    match solidcore_ops::prism::loop_nesting(&loops, RING_GAP) {
+        Some(Nesting::Nested) => Ok(()),
+        Some(Nesting::Meets(i)) => Err(refused(format!("sections {} and {} cross, touch or lie beside each other", i + 1, i + 2))),
+        Some(Nesting::InsideBoth(i)) => Err(refused(format!("section {} lies inside both section {i} and section {}", i + 1, i + 2))),
+        Some(Nesting::HoldsBoth(i)) => Err(refused(format!("sections {i} and {} both lie inside section {}", i + 2, i + 1))),
+        None => Err(refused("it could not be decided whether they do".into())),
+    }
+}
+
+/// Whether a loft's closed sections all lie in one plane, a 3D section's its mean plane.
+pub(crate) fn all_in_one_plane(sections: &[(Plane, Loop2)]) -> bool {
+    loft_order(sections).is_ok_and(|order| order.all_level)
+}
+
+fn loft_order(sections: &[(Plane, Loop2)]) -> Result<LoftOrder> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(KernelError::Invalid("a loft needs 2…50 sections".into()));
     }
@@ -1690,22 +1813,18 @@ pub(crate) fn loft_reversed(sections: &[(Plane, Loop2)]) -> Result<bool> {
     // loft touches the body along an edge: an internal panic, or "shell not oriented and
     // closed").
     let centre = |(p, l): &(Plane, Loop2)| p.to_world(l.centroid());
-    // Two consecutive sections in one plane span no volume between them: a loft through them
-    // used to build a flat, zero-volume body and report success.
-    for (i, w) in sections.windows(2).enumerate() {
-        let (a, b) = (&w[0], &w[1]);
+    let in_one_plane = |a: &(Plane, Loop2), b: &(Plane, Loop2)| {
         let n = a.0.normal();
         let size = (centre(a) - a.0.origin).len().max((centre(b) - b.0.origin).len()).max(1.0);
         let parallel = n.cross(b.0.normal()).len() < 1e-9;
         let in_plane = (centre(b) - centre(a)).dot(n).abs() < 1e-9 * size;
-        if parallel && in_plane {
-            return Err(KernelError::Invalid(format!("loft sections {} and {} lie in the same plane (no volume between them)", i + 1, i + 2)));
-        }
-    }
+        parallel && in_plane
+    };
+    let level: Vec<bool> = sections.windows(2).map(|w| matches!(w, [a, b] if in_one_plane(a, b))).collect();
     let (Some(first), Some(last)) = (sections.first(), sections.last()) else { return Err(KernelError::Invalid("no sections".into())) };
     let step = centre(last) - centre(first);
     let big = [step.x, step.y, step.z].into_iter().max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
-    Ok(big < 0.0)
+    Ok(LoftOrder { reversed: big < 0.0, level: level.iter().position(|l| *l), all_level: level.iter().all(|l| *l) })
 }
 
 /// The loft's sections as the walls are built through them: in canonical order (`reversed`
