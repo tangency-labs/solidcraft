@@ -94,6 +94,10 @@ is not known exactly (a loft's sides, a coil's or pipe's generated profile, a ho
 named the old way, from geometry, and its names are marked **unverified** (`model.faces` reports
 `exact: false`). A reference that resolves through an unverified name while its stored point no
 longer lies on the face says so: `face ... was found by geometry, not exact history; check it`.
+A Surface Extrude, Revolve or Sweep names a wall swept from a spline, an ellipse or a conic after
+that curve (`F<feature>:side:<curve>`), as it names a line's. One saved before it did
+(`Feature::free_form_side_history`) still names that wall from geometry: after the face of another
+body it lies on, where it lies on one, else by its place, as later features' stored names mean.
 
 ## How a reference finds its face again
 

@@ -7819,6 +7819,14 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// A Surface Extrude, Revolve or Sweep names a wall swept from a spline, an ellipse or a conic
+    /// after that curve, from history (`F<feature>:side:<curve>`), as it names a line's or an
+    /// arc's, so a sketch on a flat face of a sheet thickened from it keeps that face. Set on such
+    /// a feature when it is made; one without it (saved before then) names that wall from geometry,
+    /// as older builds did: after the face of another body it lies on, where it lies on one, else
+    /// by its place (`F<feature>:face:<k>`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free_form_side_history: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -11420,6 +11428,7 @@ impl Document {
             section_face_order: false,
             sheet_walls: Vec::new(),
             plate_face_history: false,
+            free_form_side_history: false,
             closed_surface_models,
             pattern_names_in_order: false,
             pattern_names_by_place: false,

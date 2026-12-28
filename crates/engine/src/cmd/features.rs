@@ -1806,6 +1806,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
+    // A Surface Extrude, Revolve or Sweep made now names a wall swept from a spline, an ellipse or
+    // a conic after that curve, from history (#42980).
+    let free_form_side_history =
+        matches!(kind, FeatureKind::SurfaceExtrude { .. } | FeatureKind::SurfaceRevolve { .. } | FeatureKind::SurfaceSweep { .. });
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
@@ -1815,6 +1819,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.section_face_order = section_face_order;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
+        f.free_form_side_history = free_form_side_history;
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
         f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
         f.participants = participants;

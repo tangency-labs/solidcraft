@@ -1210,7 +1210,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     Err(_) => walls(&regions, &corners)?,
                 };
                 let chains: Vec<Vec<Seg2>> = regions.into_iter().flat_map(|r| std::iter::once(r.outer).chain(r.holes)).map(|lp| lp.segs).collect();
-                push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
+                push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains, free_form: f.free_form_side_history }.tool(body));
                 return Ok(());
             }
             let chains = sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?;
@@ -1224,7 +1224,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     sheet_walls(&ss, &chains, a + off, b + off, *whole_curves)?
                 }
             };
-            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
+            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains, free_form: f.free_form_side_history }.tool(body));
             Ok(())
         }
         FeatureKind::SurfaceRevolve {
@@ -1275,7 +1275,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             } else {
                 kernel::revolve_sheet_legacy_sides(&ss.plane, &chains, o, d, start, sweep)?
             };
-            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
+            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains, free_form: f.free_form_side_history }.tool(body));
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
@@ -1368,7 +1368,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                     sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
                 })?;
-                let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
+                let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains, free_form: f.free_form_side_history }.tool(body);
                 push_sheet(st, f, traced);
                 stays_a_surface(st, *stays_surface && *edge_path_stays);
                 return Ok(());
@@ -1414,7 +1414,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     })?
                 }
             };
-            let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
+            let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains, free_form: f.free_form_side_history }.tool(body);
             push_sheet(st, f, traced);
             stays_a_surface(st, *stays_surface);
             Ok(())

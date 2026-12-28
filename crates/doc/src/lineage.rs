@@ -705,6 +705,10 @@ impl<'a> ProfileRoles<'a> {
 pub(crate) struct ChainRoles<'a> {
     pub sketch: &'a SolvedSketch,
     pub chains: &'a [Vec<cad_values::Seg2>],
+    /// Whether a segment that is a span of a spline, an ellipse or a conic is named after that
+    /// curve too, as a line's or an arc's is (`Feature::free_form_side_history`). Without it such
+    /// a wall has no role, and is named from geometry, as builds before named it.
+    pub free_form: bool,
 }
 
 impl ChainRoles<'_> {
@@ -724,7 +728,10 @@ impl ChainRoles<'_> {
                 let mut roles: Vec<String> = Vec::new();
                 for origin in &face.origins {
                     let role = match *origin {
-                        FaceOrigin::Profile { segment } => segments.get(segment).and_then(|s| curves.find_along(s)).map(|id| format!("side:{id}")),
+                        FaceOrigin::Profile { segment } => segments
+                            .get(segment)
+                            .and_then(|s| curves.find_along(s).or_else(|| if self.free_form { curves.find_free_form(s) } else { None }))
+                            .map(|id| format!("side:{id}")),
                         _ => None,
                     };
                     match role {
