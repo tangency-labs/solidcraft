@@ -439,10 +439,12 @@ pub struct WeldSettings {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub corners: String,
     /// Corners turned on their own, against `corners` (pg2 W2); "Wrap all corners" clears them.
-    /// shortcut: kept by point, so a part that moves leaves them behind (the corners then turn
-    /// as `corners`); follow them as picks are followed if that bites.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corners_at: Vec<CornerAt>,
+    /// Where each of `corners_at` sits on a part, in the same order, so that it goes with it as a fixed point does
+    /// ([`FromEdges`]). Left out of the file when empty, as in older designs, whose corners stay where they were.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub corners_from: Vec<FromEdges>,
     /// For each pick (the groups by name, `start` left out) the side of its corner between bends that a butt weld lies on in
     /// the cutout there (with full penetration: was clicked on), one of [`CORNER_SIDES`], empty for a pick on none: as clicked when the
     /// weld was made or its picks were changed, so it stays there when the part moves or changes. A corner lies on the
@@ -585,6 +587,17 @@ pub struct WeldSettings {
     /// (Q181). Left out of the file when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub flip_up: bool,
+    /// The joint is welded from its other side too, by a weld of its own: set on both halves of such a weld
+    /// ([`Self::sides_apart`]) for each build; never saved.
+    #[serde(skip)]
+    pub far_welded: bool,
+    /// Two places on the arrow side's path, in the order its lengths run: the other side of a butt weld or a fillet round
+    /// a tube runs the same way. Set for each build; never saved.
+    #[serde(skip)]
+    pub near_way: Option<[[f64; 3]; 2]>,
+    /// The same of every path of the arrow side, for a fillet round several tubes. Set for each build; never saved.
+    #[serde(skip)]
+    pub near_ways: Option<Vec<crate::weld_fillet::PathWay>>,
     /// The design's butt and edge welds beside a fillet, which it runs on over where they lie flush in
     /// their parts (B42-1). Given by the app for each build, read from the design as it is; never saved.
     #[serde(skip)]
@@ -616,6 +629,7 @@ impl Default for WeldSettings {
             wrap_corners: false,
             corners: String::new(),
             corners_at: Vec::new(),
+            corners_from: Vec::new(),
             corner_sides: Vec::new(),
             merge_crossing: true,
             different_halves: false,
@@ -658,6 +672,9 @@ impl Default for WeldSettings {
             root_face: None,
             root_radius: None,
             flip_up: false,
+            far_welded: false,
+            near_way: None,
+            near_ways: None,
             over: Vec::new(),
         }
     }
@@ -716,7 +733,14 @@ impl WeldSettings {
         }
         arrow.all_around = false;
         other.all_around = false;
+        (arrow.far_welded, other.far_welded) = (true, true);
         Some((arrow, other))
+    }
+
+    /// Whether this is a butt weld on both sides whose lengths are staggered: each side is laid as a weld of its own
+    /// ([`Self::sides_alone`]), the other one's half a pitch on.
+    pub(crate) fn staggered_butt(&self) -> bool {
+        self.weld_type == "butt" && self.both_sides && self.staggered && self.spans.is_some() && self.other_side.is_none()
     }
 
     /// The symbol's tail: process, `tack` for a tack weld, quality level, position, filler, the
@@ -992,6 +1016,8 @@ impl WeldSettings {
         if !(self.corners.is_empty() || CORNERS.contains(&self.corners.as_str()))
             || self.corners_at.len() > MAX_PICKS
             || self.corners_at.iter().any(|c| !CORNERS.contains(&c.corners.as_str()) || !c.at.iter().all(|v| v.is_finite()))
+            || self.corners_from.len() > MAX_PICKS
+            || !self.corners_from.iter().all(|from| from.valid(false, true))
         {
             return Err("unknown corner shape".into());
         }
@@ -1101,6 +1127,9 @@ impl WeldSettings {
             if !valid {
                 return Err("tack sizes must match its mode; n must be a positive integer".into());
             }
+        }
+        if self.weld_type == "surfacing" && self.size.get("n").is_some_and(|n| n.fract() != 0. || *n > MAX_LAYERS) {
+            return Err(format!("n, the layers of a surfacing weld, must be a whole number, {MAX_LAYERS} at most"));
         }
         if !self.passes.is_empty() {
             if !["fillet", "butt", "edge", "plug", "surfacing"].contains(&self.weld_type.as_str()) {
@@ -1287,7 +1316,6 @@ struct WrittenRecord {
     #[serde(default)]
     symbol_deleted: bool,
 }
-
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
     fn try_from(r: WrittenRecord) -> Result<Self, String> {
@@ -1336,6 +1364,10 @@ pub fn source_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Opt
 /// two intermittent welds of different lengths (they may interleave), nor a weld with no picks
 /// (a symbol only).
 pub fn place_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Option<&'a WeldRecord> {
+    places_taken(welds, settings).into_iter().next()
+}
+/// Every weld that [`place_taken`] finds.
+pub fn places_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Vec<&'a WeldRecord> {
     // each pick by its part and face or edge; a place on it (a spot's, a stud's, a tack's point)
     // and a pick on no part by where it is too (to 0.001 mm); a plug's face too, where the click
     // says which of the plate's holes (pg-guide-s2 PL16)
@@ -1356,7 +1388,7 @@ pub fn place_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Opti
     };
     let wanted = place(settings);
     if wanted.is_empty() {
-        return None;
+        return Vec::new();
     }
     let sides = |s: &WeldSettings| match (s.both_sides, s.side == "other") {
         (true, _) => [true, true],
@@ -1374,7 +1406,17 @@ pub fn place_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Opti
         }
         _ => true,
     };
-    welds.iter().find(|weld| {
+    // the parts that the picks of `s` on the edge or face `p` is on are welded to, where every one says so
+    let beside = |s: &WeldSettings, group: &str, p: &WeldPick| -> Option<BTreeSet<String>> {
+        let same = |q: &&WeldPick| (&q.body, q.index, q.edge.is_some()) == (&p.body, p.index, p.edge.is_some());
+        s.picks.get(group)?.iter().filter(same).map(|q| q.from_edges.as_ref()?.beside.clone()).collect()
+    };
+    // the same edge or face, but at another bearer: a weld of its own (W728)
+    let elsewhere = |w: &WeldSettings| {
+        let mut picks = settings.picks.iter().filter(|(group, _)| group.as_str() != "start").flat_map(|(g, picks)| picks.iter().map(move |p| (g, p)));
+        picks.any(|(g, p)| matches!((beside(settings, g, p), beside(w, g, p)), (Some(a), Some(b)) if a.is_disjoint(&b)))
+    };
+    let there = welds.iter().filter(|weld| {
         let w = &weld.settings;
         let theirs = sides(w);
         w.weld_type == settings.weld_type
@@ -1382,7 +1424,9 @@ pub fn place_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Opti
             && (w.spans.is_none() || settings.spans.is_none() || w.spans == settings.spans)
             && overlap(w)
             && place(w) == wanted
-    })
+            && !elsewhere(w)
+    });
+    there.collect()
 }
 /// The number a new weld gets: one past the highest; None past the limit.
 pub fn next_number(welds: &[WeldRecord]) -> Option<u32> {

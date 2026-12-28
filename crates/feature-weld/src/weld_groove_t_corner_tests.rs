@@ -83,6 +83,49 @@ fn a_beveled_t_joint_is_filled_flush_with_the_stem_along_the_stem_only() {
     assert_eq!(after, before);
 }
 
+/// W534: a depth fills the lowest part of a T's or a corner's groove, as between plates (AlexanderMech, 22 Dec
+/// 2026), measured across the stem (ISO 2553:2019 Table 6 No. 1.2) or square to the line between the toes.
+/// By hand, over 120:
+/// - a stem 10 thick cut right through at 45°, 1 off its plate, 3 deep: from its far side x = 10 back to
+///   x = 7 the opening grows from 1 to 4, 3 · (1 + 4) / 2 = 7.5;
+/// - an outside corner's triangle with legs 8, 3 deep: the triangle with legs 3 at its root, 4.5;
+/// - the 135° corner's 16 mm², 4√2 deep, filled half as deep: a quarter of it, 4.
+#[test]
+fn a_depth_at_a_t_or_corner_joint_fills_the_bottom_of_its_groove_w534() {
+    let (through, _, _) = t_joint(0.0);
+    let stem = plate(&[(10.0, 1.0), (10.0, 60.0), (0.0, 60.0), (0.0, 11.0)]);
+    let lying = plate(&[(-40.0, 0.0), (-40.0, -8.0), (0.0, -8.0), (0.0, 0.0)]);
+    let upright = plate(&[(0.0, -48.0), (8.0, -48.0), (8.0, 0.0), (0.0, -8.0)]);
+    let sloped = plate(&[(0.0, -8.0), (28.0, -36.0), (32.0, -32.0), (4.0, -4.0)]);
+    let (top, bevel) = (facing(&through, UP), facing(&stem, unit(-1.0, -1.0)));
+    let (end, cut, slant) = (facing(&lying, RIGHT), facing(&upright, unit(-1.0, 1.0)), facing(&sloped, unit(-1.0, 1.0)));
+    let (t, s) = (picked(&through, &top, UP), picked(&stem, &bevel, [-1.0, 0.0, 0.0]));
+    let (l, u, d) = (picked(&lying, &end, UP), picked(&upright, &cut, RIGHT), picked(&sloped, &slant, unit(1.0, 1.0)));
+    let half = 8.0_f64.sqrt();
+    for (name, [p, q], depth, area, lo, hi) in [
+        ("T", [&s, &t], 3.0, 7.5, [7.0, 0.0], [10.0, 4.0]),
+        ("corner", [&l, &u], 3.0, 4.5, [0.0, -8.0], [3.0, -5.0]),
+        ("135°", [&l, &d], half, 4.0, [0.0, -8.0], [2.0, -4.0]),
+    ] {
+        for picks in [[p, q], [q, p]] {
+            let got = groove_weld_to_part_end(picks, &FillOptions { depth: Some(depth), ..flat() }).unwrap();
+            let volume = got.body.volume_at(1e-9).unwrap();
+            assert!((volume - 120.0 * area).abs() <= 1e-6 * volume, "{name}: {volume} != {}", 120.0 * area);
+            let (from, to) = bounds(&got.body);
+            let mut ends = [from[0], from[1], to[0], to[1]].into_iter().zip([lo[0], lo[1], hi[0], hi[1]]);
+            assert!(ends.all(|(a, b)| (a - b).abs() < 1e-6), "{name}: {from:?} {to:?}");
+        }
+    }
+    // blended toes have no part beside them there: an arc 0.5 high over the 4 between sharp toes, of radius
+    // (2² + 0.5²) / (2 · 0.5) = 4.25, told
+    let blended = FillOptions { face: Contour::ConvexBlended { height: 0.5, overlap: 1.0 }, depth: Some(3.0), ..flat() };
+    let got = groove_weld_to_part_end([&s, &t], &blended).unwrap();
+    let crest = 4.25 * 4.25 * (3.75_f64 / 4.25).det_acos() - 3.75 * 2.0;
+    let volume = got.body.volume_at(1e-9).unwrap();
+    assert!((volume - 120.0 * (7.5 + crest)).abs() <= 1e-6 * volume, "{volume} != {}", 120.0 * (7.5 + crest));
+    assert!(got.notes().iter().any(|n| n.text.contains("sharp toes")), "{:?}", got.notes());
+}
+
 /// brett19's point 2 on #22504: a corner of 135° (an octagonal frame's), the second outer face
 /// at 45° to both of the frame's axes. A lying plate 8 thick, its square end at x = 0, and a plate
 /// 4√2 thick running down at 45° from it, its square end from (4, -4) down to the lying plate's
@@ -181,13 +224,30 @@ fn a_fillet_leg_off_its_face_or_a_fillet_off_a_t_joint_is_refused() {
     assert_eq!(off([&s, &t], 4.0, 50.0), GrooveRefusal::LegPastFace { part: JointPart::Right });
     assert_eq!(off([&t, &s], 4.0, 50.0), GrooveRefusal::LegPastFace { part: JointPart::Left });
     assert_eq!(off([&s, &t], 70.0, 4.0), GrooveRefusal::LegPastFace { part: JointPart::Left });
-    // a depth, a leg of no length, and a butt joint
-    let deep = FillOptions { run_out: None, depth: Some(2.0), ..flat() };
-    assert!(matches!(groove_fillet_weld([&s, &t], &deep, legs(4.0, 4.0)), Err(GrooveRefusal::Invalid(_))));
+    // a leg of no length, and a butt joint
     assert!(matches!(off([&s, &t], 0.0, 4.0), GrooveRefusal::Invalid(_)));
     let (parts, faces) = y_groove();
     let butt = groove_fillet_weld([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], &flat(), legs(4.0, 4.0));
     assert!(matches!(butt, Err(GrooveRefusal::Invalid(_))), "{butt:?}");
+}
+
+/// W642: a fillet over a T's groove lies on the groove's face, so whatever depth is asked the groove, 6 deep
+/// across the stem, is filled whole under it: 6 · 6 / 2 = 18 and the fillet's 4 · 4 / 2 = 8 along 120. Less than
+/// the 6 is told, more is told as without a fillet, just the 6 is as asked.
+#[test]
+fn a_fillet_over_a_groove_fills_it_whole_whatever_depth_is_asked_w642() {
+    let (through, stem, bevel) = t_joint(0.0);
+    let top = facing(&through, UP);
+    let [t, s] = t_picks(&through, &stem, &top, &bevel);
+    for (depth, told) in [(3.0, Some("deeper than the 3.00 mm asked")), (6.0, None), (8.0, Some("deeper than the groove (6.00 mm)"))] {
+        for picks in [[&s, &t], [&t, &s]] {
+            let got = groove_fillet_weld(picks, &FillOptions { depth: Some(depth), ..flat() }, legs(4.0, 4.0)).unwrap();
+            let volume = got.body.volume_at(1e-9).unwrap();
+            assert!((volume - 120.0 * 26.0).abs() <= 1e-6 * volume, "{depth} deep: {volume}");
+            let notes = got.notes();
+            assert!(notes.len() == usize::from(told.is_some()) && notes.iter().all(|n| told.is_some_and(|told| n.text.contains(told))), "{notes:?}");
+        }
+    }
 }
 
 /// brett19's point 4 on #22504: a square-ended stem standing on the plate, its end picked as its

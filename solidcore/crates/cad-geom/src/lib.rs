@@ -43,6 +43,7 @@ pub mod endpoint_incidence;
 pub mod exact;
 pub mod extrude;
 pub mod fair_chain;
+pub mod fold;
 pub mod forms;
 pub mod frame;
 pub mod hash;

@@ -16,8 +16,8 @@ fn fillet(size: f64) -> WeldSide {
 }
 
 /// A groove's root gap inside its sign, on one side of the line only, and its included angle
-/// outside it on both (ISO 2553:2019 6.2, 6.3): a double V of 50 and 60 degrees, 2 apart. A
-/// gap of nothing is left off, and neither is taken by a fillet.
+/// outside it on both (ISO 2553:2019 6.2, 6.3): a double V of 50 and 60 degrees, 2.04 apart, the gap as
+/// given (W549: it was 2). A gap of nothing is left off, and neither is taken by a fillet.
 #[test]
 fn a_groove_sign_carries_its_root_gap_and_included_angles() {
     let v = WeldSide { kind: Kind::SingleVButt, size: None, length_mm: None, ..fillet(5.0) };
@@ -25,13 +25,13 @@ fn a_groove_sign_carries_its_root_gap_and_included_angles() {
     n.mark_groove(Some(2.04), [Some(50.0), Some(60.0)]);
     for c in [Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
         let d = draw(&n, c);
-        assert_eq!(label(&d, TextRole::Gap(Side::Arrow)).text, "2");
+        assert_eq!(label(&d, TextRole::Gap(Side::Arrow)).text, "2.04");
         assert!(!d.text.iter().any(|t| t.role == TextRole::Gap(Side::Other)), "on one side only");
         let (arrow, other) = (label(&d, TextRole::Angle(Side::Arrow)), label(&d, TextRole::Angle(Side::Other)));
         assert_eq!((arrow.text.as_str(), other.text.as_str()), ("50°", "60°"));
         assert!(arrow.baseline.y < label(&d, TextRole::Gap(Side::Arrow)).baseline.y && other.baseline.y > 0.0, "outside the sign");
     }
-    assert!(n.text().unwrap().contains("root gap=2 mm, included angle=50 degrees"));
+    assert!(n.text().unwrap().contains("root gap=2.04 mm, included angle=50 degrees"));
     n.mark_groove(Some(0.0), [None, None]);
     assert!(n.arrow_side.as_ref().is_some_and(|s| s.gap_mm.is_none() && s.angle_deg.is_none()));
     let mut f = Weld { arrow_side: Some(fillet(5.0)), other_side: None, all_round: false, field: false, tail: None };

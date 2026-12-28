@@ -75,6 +75,11 @@ use solidcraft_kernel::{
     extrude_planar_regions, fill_channel, fill_margin, loft_regions, profiles, straight_direction,
 };
 
+mod toes;
+
+mod off_flat;
+pub(crate) use off_flat::off_flat_note;
+
 /// Which of the two parts of a joint something is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum JointPart {
@@ -866,8 +871,8 @@ pub struct TFillet {
 /// toe (Q101). Nothing writes to a part.
 ///
 /// # Errors
-/// [`GrooveRefusal::Invalid`] for a joint that is not a T joint, a depth (the groove is filled
-/// whole), or a leg that is not finite and longer than the zone tolerance;
+/// [`GrooveRefusal::Invalid`] for a joint that is not a T joint, or a leg that is not finite and
+/// longer than the zone tolerance (a depth is no refusal: [`depth_under_fillet`]);
 /// [`GrooveRefusal::LegPastFace`] where a leg ends off its part's outer face;
 /// [`GrooveRefusal::NoGrooveUnderFillet`] where the stem's toe is on the through part's face;
 /// [`GrooveRefusal::Fill`] for a face the fillet cannot take, with the size that builds;
@@ -875,9 +880,6 @@ pub struct TFillet {
 /// otherwise as [`groove_weld`].
 pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fillet: TFillet) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
-    if options.depth.is_some() {
-        return Err(GrooveRefusal::Invalid("a fillet over a groove fills the groove whole: no depth"));
-    }
     let legs = [fillet.stem, fillet.through];
     if !legs.iter().all(|&l| l.is_finite() && l > zone) {
         return Err(GrooveRefusal::Invalid("a fillet's legs must be finite and longer than the zone tolerance"));
@@ -899,9 +901,27 @@ pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fi
         return Err(GrooveRefusal::GrooveFaceNotStraight { part, face });
     }
     let piece = Piece { frame: &joint.frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
-    let fill = fillet_fill(picks, parts, walls, &piece, options, fillet)?;
+    let moved = fillet.gap.map(|gap| t_or_corner_at_gap(picks, &joint, walls, gap, &piece)).transpose()?;
+    let walls = moved.as_ref().unwrap_or(walls);
+    let plain = FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None };
+    let deep = if options.depth.is_some() { fill_of(&walls[0], &walls[1], None, &plain)?.filled_depth } else { 0.0 };
+    let (fill, told) = fillet_fill(picks, parts, walls, &piece, &FillOptions { depth: None, ..*options }, fillet)?;
+    let told: Vec<WeldNote> = told.into_iter().chain(depth_under_fillet(options.depth, deep, zone * ALLOWANCE)).collect();
     let body = extrude_planar_regions(&joint.frame, std::slice::from_ref(&fill.region), piece.along[0], piece.along[1])?;
-    Ok(GrooveWeld { body, frame: joint.frame, fill, zone, along: Some(piece.along), own: Vec::new() })
+    Ok(GrooveWeld { body, frame: joint.frame, fill, zone, along: Some(piece.along), own: told.into_iter().collect(), root: None })
+}
+
+/// What the user is told of a depth `asked` for a T joint's groove `deep` deep with a fillet over it. The fillet
+/// lies on the groove's face, so the groove is filled whole under it, however deep it was asked: over one
+/// filled only at its root the fillet would lie on nothing. `None` where no depth is asked, or just the groove's.
+pub(crate) fn depth_under_fillet(asked: Option<f64>, deep: f64, tol: f64) -> Option<WeldNote> {
+    let asked = asked.filter(|asked| (asked - deep).abs() > tol)?;
+    // (told as without a fillet)
+    if asked > deep {
+        return Some(weld_note(&FillNote::DeeperThanChannel { asked, channel: deep }, tol));
+    }
+    let text = format!("the added fillet lies on the groove's face, so the groove is filled whole under it, deeper than the {asked:.2} mm asked");
+    Some(WeldNote { text, warning: false })
 }
 
 /// A backing strip under a groove (T50): the strip and its face that the groove's root lies on,
@@ -918,17 +938,18 @@ pub struct Backing<'a> {
 /// The weld of a groove on a backing strip (T50): as [`groove_weld`], the root filled through to
 /// the strip's face, which must be flat, face the groove, lie under both parts' roots (at both ends
 /// too, where a groove face drifts) and be whole under the gap between them all along the joint. The weld stops at the strip's face: it is not fused into it (a
-/// shortcut: the strip's fusion zone is not modelled). Nothing writes to a part or the strip.
+/// shortcut: the strip's fusion zone is not modelled). A depth less than the groove's fills its lowest
+/// part, from the strip up ([`lowest`]). Nothing writes to a part or the strip.
 ///
 /// # Errors
-/// [`GrooveRefusal::Invalid`] for a depth or a second face (the groove is filled whole from the
-/// strip), a face the strip does not have, or a T joint (no root on a strip);
+/// [`GrooveRefusal::Invalid`] for a second face (the strip lies there), a face the strip does not
+/// have, or a T joint (no root on a strip);
 /// [`GrooveRefusal::BackingNotUnderRoot`] where a root is off the strip's face, the face is not
 /// whole under the gap, faces away from the groove or is not flat; otherwise as [`groove_weld`].
 pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions, backing: Backing<'_>) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
-    if options.depth.is_some() || options.second_face.is_some() {
-        return Err(GrooveRefusal::Invalid("a groove on a backing strip is filled whole from the strip: no depth or second face"));
+    if options.second_face.is_some() {
+        return Err(GrooveRefusal::Invalid("a groove on a backing strip is filled from the strip up: no second face"));
     }
     if backing.face >= backing.part.topology().face_count() {
         return Err(GrooveRefusal::Invalid("a backing face the strip does not have"));
@@ -1743,7 +1764,8 @@ fn build(
         // space is clear of both parts all over (CodeRabbit on #22504); undersides with another
         // step between them (plates of two thicknesses) get none
         let half = under.mark_width() / 2.0;
-        let flat = flat_under(picks[0], left_root, -half, &piece)? && flat_under(picks[1], right_root, half, &piece)?;
+        let level = |under: Option<f64>| under.is_some_and(|rise| rise.abs() <= tol);
+        let flat = level(flat_under(picks[0], left_root, -half, &piece)?) && level(flat_under(picks[1], right_root, half, &piece)?);
         let clear = flat && clear_under(picks[0], &under, &piece)? && clear_under(picks[1], &Seam { at: right_root, ..under }, &piece)?;
         let other = clear.then_some(under);
         let mut notes = Vec::new();
@@ -1959,12 +1981,31 @@ fn lap(left: &[Seg2], right: &[Seg2], zone: f64) -> Option<f64> {
 /// apart the first two faces a ray down along `-y` from 1 mm above meets are, the first its outer
 /// face. `None` where the ray does not meet the outer face first, or meets no second face.
 fn thickness_below(pick: &GroovePick<'_>, at: Vec2, piece: &Piece<'_>) -> Result<Option<f64>> {
+    Ok(underside_below(pick, at, piece)?.map(|(thickness, ..)| thickness))
+}
+
+/// [`thickness_below`], with the face the second hit is on and the point it is at.
+fn underside_below(pick: &GroovePick<'_>, at: Vec2, piece: &Piece<'_>) -> Result<Option<(f64, usize, [f64; 3])>> {
     let down = point(piece.frame.y).map(|v| -v);
     let hits = pick.part.face_hits_by_ray(piece.in_space(Vec2::new(at.x, at.y + 1.0)), down)?;
     Ok(match hits.as_slice() {
-        [top, under, ..] if top.face == pick.outer => Some(under.distance - top.distance),
+        [top, under, ..] if top.face == pick.outer => Some((under.distance - top.distance, under.face, under.point)),
         _ => None,
     })
+}
+
+/// How thick `pick`'s part is `into` along the frame's `x` from its groove's `toe`, and the level its underside
+/// there has at the root, at `x`: that of a plate a little off flat ([`off_flat`]) leans on the way from the one
+/// to the other. `None` as [`thickness_below`].
+fn underside_at_root(pick: &GroovePick<'_>, toe: Vec2, into: f64, x: f64, piece: &Piece<'_>) -> Result<Option<(f64, f64)>> {
+    let Some((thickness, face, under)) = underside_below(pick, Vec2::new(toe.x + into, toe.y), piece)? else {
+        return Ok(None);
+    };
+    let down = point(piece.frame.y).map(|v| -v);
+    let flat = pick.part.face_plane_normal(face)?.filter(|n| solidcraft_kernel::angle_between_deg(n.value, down) <= off_flat::silent(None));
+    let above = piece.in_space(Vec2::new(x, toe.y));
+    let depth = flat.and_then(|n| solidcraft_kernel::lines::line_plane_crossing(above, down, under, n.value));
+    Ok(Some((thickness, toe.y - depth.unwrap_or(thickness))))
 }
 
 /// The ISO 5817:2023 level B limit on linear misalignment between plates (Table 1, item 3.1, no.
@@ -1997,12 +2038,13 @@ fn misalignment(offset: f64, thickness: [f64; 2], tol: f64) -> Option<WeldNote> 
     })
 }
 
-/// Whether `pick`'s part has a flat underside at `root` beside it, `side` along the frame's `x`
-/// (negative for the left part, positive for the right): the first face a ray up along `y` from
-/// [`MARK_HEIGHT`] below meets is a plane facing `-y` at the root's level, so the default mark
-/// lies on it there. shortcut: one point on each side, in the piece's middle; the mark's space
-/// all over is [`clear_under`]'s.
-fn flat_under(pick: &GroovePick<'_>, root: Vec2, side: f64, piece: &Piece<'_>) -> Result<bool> {
+/// How far above the root's level `pick`'s part has a flat underside beside `root`, `side` along the
+/// frame's `x` (negative for the left part, positive for the right), so that the default mark lies on
+/// it there: the first face a ray up along `y` from [`MARK_HEIGHT`] below meets is a plane facing `-y`
+/// at the root's level (0), or off level by no more than a butt joint's weld tolerance ([`off_flat`]).
+/// `None` for no such underside. shortcut: one point on each side, in the piece's middle; the mark's
+/// space all over is [`clear_under`]'s.
+fn flat_under(pick: &GroovePick<'_>, root: Vec2, side: f64, piece: &Piece<'_>) -> Result<Option<f64>> {
     let tol = piece.zone * ALLOWANCE;
     let y = point(piece.frame.y);
     let at = Vec2::new(root.x + side, root.y);
@@ -2010,13 +2052,16 @@ fn flat_under(pick: &GroovePick<'_>, root: Vec2, side: f64, piece: &Piece<'_>) -
     let Some(hit) = hits.first() else {
         return Ok(None);
     };
-    if (hit.distance - MARK_HEIGHT).abs() > tol {
-        return Ok(false);
-    }
-    let down = pick.part.face_plane_normal(hit.face)?.is_some_and(|n| affine::distance_along([0.0; 3], y, n.value) < 0.0);
+    let rise = hit.distance - MARK_HEIGHT;
+    let Some(n) = pick.part.face_plane_normal(hit.face)? else { return Ok(None) };
     let [ax, ay, az] = piece.in_space(at);
-    let level = pick.part.face_square_level(hit.face, piece.frame.y, Vec3::new(ax, ay, az))?;
-    Ok(down && level.is_some_and(|l| l.level.abs() <= tol.max(l.tolerance)))
+    if let Some(l) = pick.part.face_square_level(hit.face, piece.frame.y, Vec3::new(ax, ay, az))? {
+        let down = affine::distance_along([0.0; 3], y, n.value) < 0.0;
+        return Ok((down && rise.abs() <= tol && l.level.abs() <= tol.max(l.tolerance)).then_some(0.0));
+    }
+    // (up to half a mark's width beside the root such an underside is off by less than a bead's accuracy)
+    let lean = solidcraft_kernel::angle_between_deg(n.value, y.map(|v| -v));
+    Ok((lean <= off_flat::silent(None) && rise.abs() <= crate::weld_tolerance::ACCURACY).then_some(rise))
 }
 
 /// A joint (or a stretch of one) with no groove modelled ([`GrooveRefusal::NoGroove`]).

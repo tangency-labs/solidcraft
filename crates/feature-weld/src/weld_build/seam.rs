@@ -8,11 +8,16 @@ use solidcraft_kernel::ops::join_pieces;
 use super::beside::place_on;
 use super::{DEFAULT_REACH_MM, Picked, TOUCH, dot, picked, to_segment, two_largest, vadd, vscale, vsub, vunit};
 use crate::weld::WeldSettings;
+use crate::weld_fillet_apart::FilletNotice;
+use crate::weld_tolerance::{AWS_SHEET_CORNER_MAX, Deviation, Family, Joint, Sizes};
 
 type P3 = [f64; 3];
 
 /// Faces looking at each other within 20° are two ends of a slit, no walls round a corner (cos 20°).
 pub(super) const FACING: f64 = 0.939_692_620_785_908_4;
+
+/// The most a groove's bevel leans to the root face beside it (cos 60°), as a rolled sheet's end to its skin.
+const LEAN: f64 = 0.5;
 
 /// A straight edge: its index, a point on it, its unit direction and its stretch along that from
 /// the part's origin.
@@ -408,6 +413,26 @@ pub(super) fn wall_end(body: &Body, face: usize, n: P3, wide: f64, at: P3) -> bo
     // middle, SM11. A side's stops at the sheet's other side)
     let from_middle = || crate::weld_plug::inner_point(body, face).is_some_and(|q| behind(q).is_none_or(|(deep, _)| deep));
     behind(p).is_none_or(|(deep, across)| deep || (!across && from_middle()))
+}
+
+/// Whether the flat `ends` of one part are a groove's: of each, itself or a face it leans to is a root face, and
+/// the two look at each other across the root gap (a V or a bevel cut on a rolled sheet's seam).
+pub(super) fn grooved(body: &Body, edges: &[(Vec<u32>, Vec<solidcraft_kernel::api::Vec3>)], ends: [usize; 2]) -> bool {
+    let of_face = |face: usize| edges.iter().filter(move |(fs, _)| fs.contains(&(face as u32)));
+    // (the end is among the faces of its own edges)
+    let faces = |end: usize| -> Vec<(usize, P3)> {
+        let Some(n) = normal(body, end) else { return Vec::new() };
+        let beside = of_face(end).flat_map(|(fs, _)| fs.iter().map(|&f| f as usize));
+        beside.filter_map(|f| Some((f, normal(body, f)?))).filter(|&(_, m)| dot(m, n) > LEAN).collect()
+    };
+    let level = |face: usize, n: P3| of_face(face).flat_map(|(_, ps)| ps).map(|p| dot([p.x, p.y, p.z], n)).fold(f64::INFINITY, f64::min);
+    let [a, b] = ends.map(faces);
+    a.iter().any(|&(f, n)| {
+        b.iter().any(|&(g, m)| {
+            let gap = level(g, n) - level(f, n);
+            dot(n, m) < -FACING && gap > 0.0 && gap <= DEFAULT_REACH_MM
+        })
+    })
 }
 
 /// Whether flat faces `a` and `b` meet in an edge at least `length` long along `d`: one metal all

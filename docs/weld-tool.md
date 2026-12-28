@@ -96,6 +96,10 @@ Butt `groove` is `square`, `v` (default), `bevel`, `u`, `j`, `y`, `hy`, `x`
 or `k`. In the cutout of a corner between bends a `partial` weld lies on the side
 clicked; that side is saved with it (`corner_sides`: `inside`, `outside`, or
 `middle` where the picks tell neither), so it stays there when the part moves.
+A second one from the other side builds where both together are no deeper than
+the sheet. A `full` weld saves its side as well. Where an open seam runs up from
+the corner between its walls the side clicked does not count: a `partial` weld
+fills the corner from the inside, its root, as it does the seam.
 Only square and V have supported symbols; other grooves save a null
 symbol and show a hint. `penetration` is `full` (default, omit `s`) or `partial`
 (requires `s`). `root` is `as_welded` (default), `melt_through`, `backing_run`,

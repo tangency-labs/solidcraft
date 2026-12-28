@@ -65,6 +65,7 @@ fn runs_along(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     matches!(s.weld_type.as_str(), "fillet" | "butt" | "edge" | "seam")
         && s.path.is_none()
         && s.sides_apart().is_none()
+        && !s.staggered_butt()
         && !(s.weld_type == "fillet" && picked(s, "line", parts).is_ok_and(|line| super::crossing::crossing(&line, parts).is_some()))
 }
 

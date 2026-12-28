@@ -25,9 +25,12 @@ pub struct WeldDialog {
     previewed_type: Option<WeldType>,
     /// The picks the type was last told from.
     told_from: String,
-    /// The fillet size the panel last set itself (its default, then the picked sheets'
-    /// thickness, W111) with the picks it was set for: a size the user typed differs, and stays.
-    auto_size: Option<(String, String)>,
+    /// Every throat and leg it set itself for picked sheets, the last one too: a row not shown can keep an older one.
+    sizes_set: Vec<[String; 2]>,
+    /// The picks a partial butt weld's depth was last set for ([`partial_depth`]).
+    depth_for: Option<String>,
+    /// The parts picked last and the thinnest sheet among them ([`thinnest_sheet`]).
+    sheet_seen: Option<(Vec<String>, Option<f64>)>,
     /// The request the preview was last built for.
     previewed: String,
     /// The bead the panel would place, drawn in the view while it is open.
@@ -592,9 +595,10 @@ fn sheet_fillet_size(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) -> b
     // both boxes, so switching between throat and leg keeps the sheet's size (W391)
     let shown = |p: &WeldPanelState| format!("{} {}", p.size.a, p.size.z);
     let key = format!("{items:?}");
-    let (last_key, last) = state.auto_size.get_or_insert_with(|| (String::new(), shown(&state.panel))).clone();
-    if key == last_key || shown(&state.panel) != last {
-        return;
+    let size = shown(&state.panel);
+    let (last_key, last) = state.panel.auto_size.get_or_insert_with(|| (String::new(), size.clone())).clone();
+    if key == last_key || size != last {
+        return false;
     }
     let Some(thickness) = thinnest_sheet(app, state, items) else { return true };
     // (the new picks' corner is read with their first beads: [`sheet_leg_in_corner`])
@@ -676,19 +680,37 @@ fn thinnest_sheet(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) -> Opti
         let (mut known, mut solids) = (None::<f64>, Vec::new());
         for b in picked.iter().filter_map(|name| world.body(name)) {
             let name = b.source_name.as_deref().unwrap_or(&b.name);
-            model.surface_sheets.iter().find(|s| s.body == name).map(|s| s.sheet.thickness)
-        })
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .reduce(f64::min);
-    let Some(t) = thickness else {
-        state.auto_size = Some((key, last));
-        return;
-    };
-    let places = if state.panel.unit.1 > 1.0 { 4 } else { 2 };
-    let text = |mm: f64| format!("{:.places$}", mm / state.panel.unit.1).trim_end_matches('0').trim_end_matches('.').to_owned();
-    let (a, z) = (text(t / std::f64::consts::SQRT_2), text(t));
-    (state.panel.size.a, state.panel.size.z) = (a, z);
-    state.auto_size = Some((key, shown(&state.panel)));
+            match model.surface_sheets.iter().find(|s| s.body == name).map(|s| s.sheet.thickness) {
+                Some(t) if t.is_finite() && t > 0.0 => known = Some(known.map_or(t, |k| k.min(t))),
+                Some(_) => {}
+                None => solids.push(b.name.clone()),
+            }
+        }
+        if solids.is_empty() {
+            state.jobs.thickness = None;
+            state.sheet_seen = Some((picked, known));
+            return Some(known);
+        }
+        let legs = state.panel.mm(&state.panel.size.a).unwrap_or(0.0) * std::f64::consts::SQRT_2;
+        let read = move || solids.iter().filter_map(|name| sheet_solid(world.body(name)?, legs)).chain(known).reduce(f64::min);
+        state.jobs.thickness = Some((picked.clone(), off_thread(read)));
+    }
+    let read = state.jobs.thickness.as_ref().and_then(|(_, slot)| take(slot))?;
+    state.jobs.thickness = None;
+    state.sheet_seen = Some((picked, read));
+    Some(read)
+}
+
+/// The thickness of a solid that reads as sheet (read from STEP, or modelled), as Recognize measures it:
+/// one thickness all over, and either bent out of a flat sheet, or thinner than the `legs` every fillet
+/// opens with, which no part needs longer than it is thick. A thick plate, a tube of thick wall and a
+/// machined part are no sheet.
+fn sheet_solid(b: &ModelBody, legs: f64) -> Option<f64> {
+    if b.is_surface() {
+        return None;
+    }
+    let read = solidcraft_engine::doc::measure_sheet_body(b, None, &[], &solidcraft_engine::doc::IDENTITY).ok()?;
+    (read.folded || read.thickness < legs).then_some(read.thickness)
 }
 
 /// As the picks change: the type they mean, unless one was chosen in the panel (before or after
@@ -1430,7 +1452,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // spots left out (pg2-4)
         "sections":(((p.spans && p.extent_built()) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p)),
         "both_sides":both_sides,
-        // staggered: a fillet's intermittent lengths on both sides only (6b)
+        // staggered: a fillet's, an edge or a butt weld's intermittent lengths on both sides only (6b)
         "staggered":p.staggered_shown() && p.staggered,
         "sharp_mitre":p.sharp_mitre,
         // the choice of the weld type shown (an edge weld's, a fillet's): no other weld takes it

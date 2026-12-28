@@ -14,6 +14,7 @@ use crate::{Result, Session};
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
+use solidcraft_doc::weld_build::CornerMeet;
 use solidcraft_doc::weld_symbol_place::Placement;
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
@@ -225,6 +226,42 @@ pub(crate) fn has_place(settings: &WeldSettings) -> bool {
     settings.picks.values().any(|group| !group.is_empty()) || settings.path.is_some()
 }
 
+/// The weld that already lies where `settings` would on `state` ([`solidcraft_doc::weld::place_taken`]). In a corner between
+/// bends that is told by the skin of the sheet each lies level with, not by the faces picked, and how they lie there.
+fn place_taken<'a>(s: &'a Session, settings: &WeldSettings, state: &solidcraft_doc::ModelState) -> Option<(&'a WeldRecord, Option<CornerMeet>)> {
+    let picked = solidcraft_doc::weld::places_taken(&s.doc.welds, settings);
+    let bodies: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
+    let parts: Vec<(&str, _)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let meet = |weld: &WeldRecord| {
+        // (only a weld in such a corner has a side saved)
+        if settings.corner_sides.is_empty() || weld.settings.corner_sides.is_empty() {
+            return None;
+        }
+        let there = solidcraft_doc::weld_follow::follow_picks(&weld.settings, &bodies).ok()?;
+        solidcraft_doc::weld_build::corners_meet(settings, &there, &parts)
+    };
+    // (one face clicked at two feet of a fillet's joint: a weld each, W512)
+    let other_foot = |weld: &WeldRecord| {
+        let whole = |s: &WeldSettings| s.all_around || s.extent.is_some() || s.spans.is_some();
+        if settings.weld_type != "fillet" || whole(settings) || whole(&weld.settings) {
+            return false;
+        }
+        let Ok(there) = solidcraft_doc::weld_follow::follow_picks(&weld.settings, &bodies) else { return false };
+        settings.picks.get("line").into_iter().flatten().any(|p| {
+            let (Some(body), Some(index), Some(at)) = (&p.body, p.index, p.face) else { return false };
+            let on = |q: &&WeldPick| q.face.is_some() && (&q.body, q.index) == (&p.body, p.index);
+            let alone = [settings, &there].iter().all(|s| s.picks.values().flatten().all(|q| on(&q)));
+            let theirs: Vec<[f64; 3]> = there.picks.get("line").into_iter().flatten().filter(on).filter_map(|q| q.face).collect();
+            !theirs.is_empty() && theirs.iter().all(|&q| !solidcraft_doc::weld_build::one_foot_clicked(&parts, body, index, [q, at], alone))
+        })
+    };
+    s.doc.welds.iter().find_map(|weld| match meet(weld) {
+        Some(CornerMeet::Apart) => None,
+        None => (picked.iter().any(|w| w.id == weld.id) && !other_foot(weld)).then_some((weld, None)),
+        how => Some((weld, how)),
+    })
+}
+
 fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
     const CMD: &str = "weld.create";
     // Validate saved references against exact topology, never the display mesh.
@@ -277,6 +314,7 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     let stands = replace.filter(|&old| s.weld_stands(old, &settings, &state));
     if let Some(saved) = stands.and_then(|old| s.doc.welds.iter().find(|w| w.id == old)) {
         settings.picks = saved.settings.picks.clone();
+        settings.corners_from = saved.settings.corners_from.clone();
     } else {
         // Tangent Chain on a pick by command, as the Weld panel's picks bring it (FO44)
         solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &state);
@@ -315,6 +353,7 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         // web left its unnamed edge pick "not where it was picked", lost)
         let parts: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
         solidcraft_doc::weld_follow::name_new_picks(&mut settings, &parts);
+        settings.over.clear();
     }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
@@ -339,7 +378,11 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         return Err(bad(CMD, format!("the source id {source} is already on a point of weld {}", weld.name())));
     }
     // two welds in exactly the same place (pg2-1 #4): the one there is edited instead
-    if let Some(weld) = solidcraft_doc::weld::place_taken(&s.doc.welds, &settings) {
+    if let Some((weld, how)) = place_taken(s, &settings, &state) {
+        if how == Some(CornerMeet::TooDeep) {
+            let name = weld.name();
+            return Err(bad(CMD, format!("weld {name} lies here from the other side: both together are deeper than the sheet is thick")));
+        }
         return Err(bad(CMD, format!("weld {} is already here, on the same side: edit it instead", weld.name())));
     }
     let number = solidcraft_doc::weld::next_number(&s.doc.welds).ok_or_else(|| bad(CMD, "too many weld numbers"))?;
@@ -415,6 +458,9 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
         doc.welds.iter().zip(&held).filter(|(_, h)| h.is_none()).map(|(w, _)| (w.id, w.settings.clone())).collect();
     let mut rest = doc.clone();
     rest.welds.retain(|w| saved.iter().any(|(id, _)| *id == w.id));
+    for w in &mut rest.welds {
+        w.settings.over = s.seams_beside(&w.settings, None, &state);
+    }
     let mut followed = follow_document(&mut rest, &state).into_iter();
     let mut all = Vec::with_capacity(doc.welds.len());
     for (w, held) in doc.welds.iter().zip(held) {
@@ -466,7 +512,7 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                     if let Some(alone) = notices.iter().find(|n| matches!(n, solidcraft_doc::weld_build::WeldNotice::SpotJoinsNothing { .. })) {
                         (entry.status, entry.why) = (WeldStatusKind::Failed, alone.text());
                     }
-                    entry.notices = notices.iter().map(ToString::to_string).filter(|t| !t.is_empty()).collect();
+                    entry.notices = solidcraft_doc::weld_build::in_words(&notices);
                     entry.notes = notices
                         .iter()
                         .filter_map(solidcraft_doc::weld_build::WeldNotice::told)

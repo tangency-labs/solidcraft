@@ -2565,6 +2565,280 @@ fn a_relief_corner_is_filled_whole_by_any_of_its_edges_or_with_the_seam_w355() {
     about("two corners", &got, 2.0 * flush, 0.003);
 }
 
+/// W611: a butt weld with partial penetration in a corner's cutout with no seam over it lies level with the skin on the side clicked
+/// (AlexanderMech, 24 Dec: "depends where you click"; under an open seam always from the root, 26 Dec, W962h). It filled the whole corner, 402.67 mm3, without a word. By hand on
+/// SM10's corner (sheet 4, bends 5 inside and 9 outside), 2 deep: inside 2 (7³ - 5³) / 3 = 145.33, outside
+/// 2 (9³ - 7³) / 3 = 257.33, a crown of 0.5 there 294.39 (the bow of the F2 test, integrated). Both 1 deep 60.67 and
+/// 144.67; both 2 deep meet, all of it. The cutout 5 past the bends: 5 more of each bend's quarter ring and 5 x 5 x 2 of
+/// the base; under walls over the bends, clicked on either side, 2 up from the root: a layer of 2 √2, 236.51 + 284.98 + 70.71 flush, less
+/// 2/3 x 7.83 x 7.83² / 2 = 159.92 outside its flat face and 10/3 x 5² / 2 = 41.67 more inside, 473.94.
+/// Returns turned out (sheet 2, 0.14 clear) clicked in the middle of the sheet: 1 deep on the walls' inside, the
+/// bends' outside, 2 (4.14 x 7π/4 - 37/3) = 20.855, told. The side saved with the weld goes before its points, which the
+/// part may have left since, in a mirrored part too. 4 deep, clicked inside: the crown stands on the outside, 37.052, told.
+#[test]
+fn a_partial_butt_weld_in_a_corner_s_cutout_lies_on_the_side_clicked_w611() {
+    type Edit = fn(&mut WeldSettings);
+    let op = |a: &Body, b: &Body, op: BoolOp| solidcraft_kernel::boolean(a, b, op).unwrap().unwrap();
+    let asked = |tray: &Body, line: &[[f64; 3]], size: &[(&str, f64)], edit: Edit| {
+        let line = line.iter().map(|&p| face("tray", tray.nearest_face(p.into()).unwrap().1, p)).collect();
+        saved("butt", size, vec![("groove", line)], |s| {
+            (s.face, s.penetration) = ("flat".into(), "partial".into());
+            edit(s);
+        })
+    };
+    let told = |got: &super::BuiltWeld, words: &str| got.notices.iter().any(|n| n.text().is_some_and(|t| t.contains(words)));
+    let weld = |what: &str, tray: &Body, line: &[[f64; 3]], size: &[(&str, f64)], edit: Edit| {
+        let got = build_weld(&asked(tray, line, size, edit), &[("tray", tray)]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(!got.notices.contains(&WeldNotice::CornerFaceFlush), "{what}: {:?}", got.notices);
+        got
+    };
+    let bend = |side: bool, wall: f64| bend_to_a_corner(side, [9.0, 9.0, 9.0], [1.0, 1.0], [5.0, 9.0], TAU / 4.0, [0.0, wall], 0.0);
+    let folded = |wall: f64| op(&op(&block([9.0, 9.0, 0.0], [49.0, 49.0, 4.0]), &bend(false, wall), BoolOp::Union), &bend(true, wall), BoolOp::Union);
+    let tray = folded(0.0);
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    // halfway round the ends of both bends, `r` from their axes: 5 the inner skin, 9 the outer one
+    let on = |r: f64| 9.0 - r * c;
+    let (front, side) = (|r: f64| [9.0, on(r), on(r)], |r: f64| [on(r), 9.0, on(r)]);
+    let deep = [("s", 2.0)];
+    let (inside, outside, whole) = (145.333, 257.333, 402.667);
+    let other: Edit = |s| s.side = "other".into();
+    let cases: [(&str, Vec<[f64; 3]>, Edit, f64, f64); 8] = [
+        ("inside", vec![front(5.5), side(5.5)], |_| {}, inside, 2.0),
+        ("outside", vec![front(8.5), side(8.5)], |_| {}, outside, 0.0),
+        ("one end, inside", vec![front(6.0)], |_| {}, inside, 2.0),
+        ("one end, outside", vec![side(8.0)], |_| {}, outside, 0.0),
+        ("inside first", vec![front(5.5), side(8.5)], |_| {}, inside, 2.0),
+        ("outside first", vec![side(8.5), front(5.5)], |_| {}, outside, 0.0),
+        ("inside, Other side", vec![front(5.5), side(5.5)], other, outside, 0.0),
+        ("outside, Other side", vec![front(8.5), side(8.5)], other, inside, 2.0),
+    ];
+    for (what, line, edit, want, low) in cases {
+        let got = weld(what, &tray, &line, &deep, edit);
+        assert_eq!(got.bodies.len(), 1, "{what}: {:?}", got.notices);
+        about(what, &got, want, 0.001);
+        let r = got.bodies[0].exact_bounds().unwrap();
+        assert!([r.min.x, r.min.y, r.min.z].iter().all(|at| (at - low).abs() < 1e-3), "{what}: {r:?}");
+        assert!(!told(&got, "do not tell") && !told(&got, "right through"), "{what}: {:?}", got.notices);
+        // the symbol points from the side clicked, whichever side the weld is on
+        let s = asked(&tray, &line, &deep, edit);
+        let tie = crate::weld_symbol_place::weld_tie(&s, &[("tray", &tray)]).unwrap().unwrap();
+        let out = if line[0].iter().any(|&x| x < on(7.0) - 1e-9) { -1.0 } else { 1.0 };
+        assert!(tie.side[2] * out > 0.5, "{what}: from {:?}", tie.side);
+        let symbol = s.symbol().unwrap();
+        let sides = (symbol.arrow_side.is_some(), symbol.other_side.is_some());
+        assert_eq!(sides, if what.ends_with("Other side") { (false, true) } else { (true, false) }, "{what}");
+    }
+    // saved: that side, and the arrow from it, though the point lies nearer to the other skin now
+    let mirrored = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let mirrored = solidcraft_kernel::transform_matrix(&tray, mirrored).unwrap();
+    let flipped = |[x, y, z]: [f64; 3]| [-x, y, z];
+    let kept_in: Edit = |s| s.corner_sides = vec!["inside".into()];
+    let kept_out: Edit = |s| s.corner_sides = vec!["outside".into()];
+    let kept_in_other: Edit = |s| (s.corner_sides, s.side) = (vec!["inside".into()], "other".into());
+    for (what, body, at, edit, want, up) in [
+        ("saved inside", &tray, front(8.5), kept_in, inside, 1.0),
+        ("saved outside", &tray, side(5.5), kept_out, outside, -1.0),
+        ("saved inside, Other side", &tray, front(8.5), kept_in_other, outside, 1.0),
+        ("saved inside, mirrored", &mirrored, flipped(front(8.5)), kept_in, inside, 1.0),
+        ("saved outside, mirrored", &mirrored, flipped(front(5.5)), kept_out, outside, -1.0),
+    ] {
+        about(what, &weld(what, body, &[at], &deep, edit), want, 0.001);
+        let tie = crate::weld_symbol_place::weld_tie(&asked(body, &[at], &deep, edit), &[("tray", body)]).unwrap().unwrap();
+        assert!(tie.side[2] * up > 0.5, "{what}: from {:?}", tie.side);
+    }
+    // what is saved: as clicked, and in an edit as it was until clicked anew
+    let parts = [("tray", &tray)];
+    let picked = |line: &[[f64; 3]]| asked(&tray, line, &deep, |_| {});
+    assert_eq!(super::corner_sides(&picked(&[front(5.5)]), &parts), ["inside"]);
+    assert_eq!(super::corner_sides(&picked(&[side(8.5), front(5.5)]), &parts), ["outside", "inside"]);
+    let full: Edit = |s| (s.penetration, s.face) = ("full".into(), "convex".into());
+    assert_eq!(super::corner_sides(&asked(&tray, &[front(5.5)], &[("h", 0.5)], full), &parts), ["inside"]);
+    assert!(super::corner_sides(&asked(&tray, &[front(5.5)], &[("a", 3.0)], |s| s.weld_type = "fillet".into()), &parts).is_empty());
+    let was = [asked(&tray, &[front(8.5)], &deep, kept_in)];
+    let edited = |line: &[[f64; 3]]| super::corner_sides_kept(&picked(line), &was, &parts);
+    assert_eq!(edited(&[front(8.5)]), ["inside"]);
+    assert_eq!(edited(&[front(8.4)]), ["outside"]);
+    assert_eq!(edited(&[front(8.5), side(8.5)]), ["outside", "outside"]);
+
+    // the bends' ends one face each with their walls' ends, 31 high: a move has put both points up on the walls, nearer
+    // to the outside. The side saved stays, in an edit too; one end clicked anew sets it for both. (Under the seam it lies at the root)
+    let root = 236.505;
+    let strip = folded(31.0);
+    let up = [[9.0, 1.8, 30.0], [1.8, 9.0, 30.0]];
+    let kept_both: Edit = |s| s.corner_sides = vec!["inside".into(), "inside".into()];
+    about("up on the walls", &weld("up on the walls", &strip, &up, &deep, kept_both), root, 0.001);
+    let was = [asked(&strip, &up, &deep, kept_both)];
+    let edited = |line: &[[f64; 3]]| super::corner_sides_kept(&asked(&strip, line, &[("s", 2.5)], |_| {}), &was, &[("tray", &strip)]);
+    assert_eq!(edited(&up), ["inside", "inside"]);
+    assert_eq!(edited(&[up[0], side(8.5)]), ["outside", "outside"]);
+
+    // two corners in one weld, the tray and its mirror image beyond x 49: each on the side of its own pick
+    let beyond = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [98.0, 0.0, 0.0, 1.0]];
+    let long = op(&tray, &solidcraft_kernel::transform_matrix(&tray, beyond).unwrap(), BoolOp::Union);
+    let there = |[x, y, z]: [f64; 3]| [98.0 - x, y, z];
+    let in_and_out: Edit = |s| s.corner_sides = vec!["inside".into(), "outside".into()];
+    let clicked = [front(5.5), there(front(8.5))];
+    assert_eq!(super::corner_sides(&asked(&long, &clicked, &deep, |_| {}), &[("tray", &long)]), ["inside", "outside"]);
+    for (what, line, edit) in [("two corners", clicked, (|_| {}) as Edit), ("two corners, saved", [front(8.5), there(front(5.5))], in_and_out)] {
+        let got = weld(what, &long, &line, &deep, edit);
+        let laid: Vec<f64> = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+        assert!(laid.len() == 2 && (laid[0] - inside).abs() < 0.2 && (laid[1] - outside).abs() < 0.3, "{what}: {laid:?}");
+    }
+    // the outer corner picked first, and both points of the inner one up on its walls: both from the root, the first under the seam's
+    // flat face, 159.92 less outside and 41.67 more inside
+    let tall = op(&strip, &solidcraft_kernel::transform_matrix(&strip, beyond).unwrap(), BoolOp::Union);
+    let words: Edit = |s| s.corner_sides = vec!["outside".into(), "inside".into(), "inside".into()];
+    let got = weld("one up on the walls", &tall, &[there(front(8.5)), up[0], up[1]], &deep, words);
+    let laid: Vec<f64> = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+    assert!(laid.len() == 2 && (laid[0] - 118.253).abs() < 0.3 && (laid[1] - root).abs() < 0.3, "one up on the walls: {laid:?}");
+
+    // two welds in one corner (w611b): beside each other from both skins, 2 and 2 of 4; not from one skin, by whichever
+    // end or by Other side, nor 2 and 2.5; full penetration takes all of it. With the walls' seam picked by both: not told here
+    let meet = |a: &WeldSettings, b: &WeldSettings| super::corners_meet(a, b, &parts);
+    let (low, high) = (picked(&[front(5.5)]), picked(&[side(8.5)]));
+    for (what, a, b, want) in [
+        ("both skins", &low, &high, Some(super::CornerMeet::Apart)),
+        ("one skin", &low, &picked(&[side(5.5)]), Some(super::CornerMeet::SameSkin)),
+        ("one skin by Other side", &low, &asked(&tray, &[side(8.5)], &deep, other), Some(super::CornerMeet::SameSkin)),
+        ("2 and 2.5 deep", &low, &asked(&tray, &[side(8.5)], &[("s", 2.5)], |_| {}), Some(super::CornerMeet::TooDeep)),
+        ("full", &high, &asked(&tray, &[front(5.5)], &[("h", 0.5)], full), Some(super::CornerMeet::SameSkin)),
+    ] {
+        assert_eq!(meet(a, b), want, "{what}");
+        assert_eq!(meet(b, a), want, "{what}, the other way round");
+    }
+    let full_other: Edit = |s| (s.penetration, s.face, s.side) = ("full".into(), "convex".into(), "other".into());
+    // full penetration: a crown stands on the outside; asked on the inside, by the click or by Other side, that is told
+    for (what, at, edit, inside_told) in [
+        ("full, clicked inside", front(5.5), full, true),
+        ("full, clicked outside", front(8.5), full, false),
+        ("full, Other side of the inside", front(5.5), full_other, false),
+    ] {
+        let got = weld(what, &tray, &[at], &[("h", 0.5)], edit);
+        about(what, &got, whole + 37.052, 0.003);
+        assert_eq!(told(&got, "a raised or hollow face is laid on its outside only"), inside_told, "{what}: {:?}", got.notices);
+        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "{what}: {:?}", got.notices);
+    }
+
+    let out = [front(8.5), side(8.5)];
+    about("a crown", &weld("a crown", &tray, &out, &[("s", 2.0), ("h", 0.5)], |s| s.face = "convex".into()), 294.385, 0.003);
+    let flat = weld("a crown inside", &tray, &[front(5.5), side(5.5)], &[("s", 2.0), ("h", 0.5)], |s| s.face = "convex".into());
+    about("a crown inside", &flat, inside, 0.001);
+    assert!(told(&flat, "On the inside of this corner the weld is drawn flat"), "{:?}", flat.notices);
+    let all = weld("4 deep", &tray, &out, &[("s", 4.0)], |_| {});
+    about("4 deep", &all, whole, 0.001);
+    assert!(told(&all, "goes right through"), "{:?}", all.notices);
+
+    for (what, line, inner) in [("4 deep, a crown, inside", [front(5.5), side(5.5)], true), ("4 deep, a crown, outside", out, false)] {
+        let got = weld(what, &tray, &line, &[("s", 4.0), ("h", 0.5)], |s| s.face = "convex".into());
+        about(what, &got, whole + 37.052, 0.003);
+        assert_eq!(told(&got, "a raised or hollow face is laid on its outside only"), inner, "{what}: {:?}", got.notices);
+    }
+
+    let both = weld("both, 1 deep", &tray, &out, &[("s", 1.0)], |s| s.both_sides = true);
+    let laid: Vec<f64> = both.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+    assert!(laid.len() == 2 && (laid[0] - 144.667).abs() < 0.2 && (laid[1] - 60.667).abs() < 0.1, "the side clicked first: {laid:?}");
+    let met = weld("both, 2 deep", &tray, &out, &deep, |s| s.both_sides = true);
+    about("both, 2 deep", &met, whole, 0.001);
+    assert!(met.bodies.len() == 1 && told(&met, "Both sides 2.00 mm deep meet"), "{:?}", met.notices);
+
+    // the cutout's own wall in the base, x 14, half a millimetre under one skin and the other
+    let wide = op(&folded(10.0), &block([-1.0; 3], [14.0, 14.0, 9.0]), BoolOp::Cut);
+    for (what, z) in [("its wall, inside", 3.5), ("its wall, outside", 0.5)] {
+        let got = weld(what, &wide, &[[14.0, 11.5, z]], &deep, |_| {});
+        about(what, &got, 473.94, 0.002);
+        assert!(holds(&got, [12.0, 12.0, 3.5]) && !holds(&got, [12.0, 12.0, 0.5]), "{what}: the upper part of the base");
+    }
+
+    let arm = |side: bool| {
+        let at = if side { [-2.0, 0.0, 36.0] } else { [0.0, -2.0, 36.0] };
+        bend_to_a_corner(side, at, [-1.0, -1.0], [2.0, 4.0], TAU / 4.0, [6.0, 10.0], 2.14)
+    };
+    let returns = op(&op(&block([0.0, 0.0, 24.0], [40.0, 40.0, 26.0]), &arm(false), BoolOp::Union), &arm(true), BoolOp::Union);
+    let at = |x: f64, r: f64| [x, r * c - 2.0, 36.0 + r * c];
+    let line = [at(2.14, 3.0), [3.0 * c - 2.0, 2.14, 36.0 + 3.0 * c]];
+    let got = weld("returns turned out", &returns, &line, &[("s", 1.0)], |_| {});
+    about("returns turned out", &got, 20.855, 0.002);
+    assert!(holds(&got, at(2.0, 3.5)) && !holds(&got, at(2.0, 2.5)), "on the bends' outside, the walls' inside");
+    assert!(told(&got, "level with its inside"), "{:?}", got.notices);
+    assert_eq!(super::corner_sides(&asked(&returns, &line, &[("s", 1.0)], |_| {}), &[("tray", &returns)]), ["middle", "middle"]);
+}
+
+/// W962h, "Always from inside" (AlexanderMech, 26 Dec 2026): partial penetration on SM10's folded corner and the seam up from it (sheet 4, bends 5
+/// and 9, walls that end 4.14 from the sharp corner, 31 high) fills both from the root, wherever it is clicked, alone or together. 2 deep:
+/// the walls' inner edges stand 0.14 √2 apart, so up the seam 2 (0.14 √2 + 2) x 31 = 136.28 mm3, as w566. That is a layer 2 √2 thick on the
+/// walls' ends; round the bends that layer flush, 2 (7.8284³ - 5³) / 3 = 236.505, less 2/3 x 7.8284 x 2.9684² / 2 = 22.993 outside the flat
+/// face, and 0.033 more inside: 213.55, together 349.82. A crown or a dip of 0.5 over the 4.198 wide face is 1.415 mm2: 401.07 and
+/// 298.57 (`fix-scripts/w962h/nums.py`). 3 deep is past the outer edges, 4 / √2 = 2.83 up: all of it, 616.64, told.
+#[test]
+fn a_partial_weld_on_a_corner_and_its_seam_fills_both_from_the_root_w962h() {
+    let op = |a: &Body, b: &Body, op: BoolOp| solidcraft_kernel::boolean(a, b, op).unwrap().unwrap();
+    let bend = |side: bool| bend_to_a_corner(side, [9.0, 9.0, 9.0], [1.0, 1.0], [5.0, 9.0], TAU / 4.0, [0.0, 0.0], 0.0);
+    let floor = op(&op(&block([9.0, 9.0, 0.0], [49.0, 49.0, 4.0]), &bend(false), BoolOp::Union), &bend(true), BoolOp::Union);
+    let tray = op(&floor, &block([4.14, 0.0, 9.0], [49.0, 4.0, 40.0]), BoolOp::Union);
+    let tray = op(&tray, &block([0.0, 4.14, 9.0], [4.0, 49.0, 40.0]), BoolOp::Union);
+    let parts = [("tray", &tray)];
+    // halfway round the bends' ends, `r` from their axes: by their inside, and by their outside
+    let ends = |r: f64| {
+        let k = 9.0 - r * std::f64::consts::FRAC_1_SQRT_2;
+        vec![[9.0, k, k], [k, 9.0, k]]
+    };
+    let rip = || vec![[4.14, 2.0, 25.0], [2.0, 4.14, 25.0]];
+    let asked = |picks: &[[f64; 3]], deep: f64, h: Option<f64>, shape: &str| {
+        let line = picks.iter().map(|&p| face("tray", tray.nearest_face(p.into()).unwrap().1, p)).collect();
+        let size: Vec<(&str, f64)> = [("s", deep)].into_iter().chain(h.map(|h| ("h", h))).collect();
+        saved("butt", &size, vec![("groove", line)], |s| (s.face, s.penetration) = (shape.into(), "partial".into()))
+    };
+    let told = |got: &super::BuiltWeld, words: &str| got.notices.iter().any(|n| n.text().is_some_and(|t| t.contains(words)));
+    for (what, picks, h, shape, want) in [
+        ("the corner, inside", ends(5.5), None, "flat", 213.545),
+        ("the corner, outside", ends(8.5), None, "flat", 213.545),
+        ("one end, outside", ends(8.5)[..1].to_vec(), None, "flat", 213.545),
+        ("the seam", rip(), None, "flat", 136.275),
+        ("both, inside", [ends(5.5), rip()].concat(), None, "flat", 349.821),
+        ("both, outside", [ends(8.5), rip()].concat(), None, "flat", 349.821),
+        ("the seam first", [rip(), ends(8.5)].concat(), None, "flat", 349.821),
+        ("both, a crown", [ends(8.5), rip()].concat(), Some(0.5), "convex", 401.074),
+        ("both, a dip", [ends(8.5), rip()].concat(), Some(0.5), "concave", 298.568),
+    ] {
+        let s = asked(&picks, 2.0, h, shape);
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(got.bodies.len(), 1, "{what}: one body, {:?}", got.notices);
+        about(what, &got, want, 0.003);
+        assert!(!told(&got, "a face of its own") && !told(&got, "right through") && !told(&got, "drawn flat"), "{what}: {:?}", got.notices);
+        assert!(super::clicked_from(&s, &parts).is_none(), "{what}: the symbol's arrow does not go by the click");
+        assert!(super::shared_volume(&got.bodies[0], &tray) < 1e-3, "{what}: runs into its part");
+    }
+    // the seam's section goes on round the bends with no step: its flat face 12.6884 / √2 out from the crossing at z 9
+    let both = build_weld(&asked(&[ends(8.5), rip()].concat(), 2.0, None, "flat"), &parts).unwrap();
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let out = |z: f64| 20.0 + 9.0 / c - both.bodies[0].face_hits_by_ray([0.01 - 20.0 * c, -0.01 - 20.0 * c, z], [c, c, 0.0]).unwrap()[0].distance;
+    assert!((out(9.01) - 12.6884 * c).abs() < 6e-3 && (out(8.99) - out(9.01)).abs() < 2e-3, "{} over the join, {} under", out(9.01), out(8.99));
+
+    let all = build_weld(&asked(&[ends(5.5), rip()].concat(), 3.0, None, "flat"), &parts).unwrap();
+    about("3 deep", &all, 616.64, 0.003);
+    assert!(told(&all, "right through"), "{:?}", all.notices);
+    // a crown higher than leaves the walls' ends, and blended toes: told
+    let high = build_weld(&asked(&[ends(5.5), rip()].concat(), 2.0, Some(1.0), "convex"), &parts).unwrap();
+    let lowered = |n: &WeldNotice| matches!(n, WeldNotice::FaceHeightReduced { height, .. } if (height - 0.827).abs() < 1e-3);
+    assert!(high.notices.iter().any(lowered), "{:?}", high.notices);
+    // the side saved, Other side and Both change nothing; the last two are told
+    for (what, edit) in [("saved outside", 0), ("Other side", 1), ("Both", 2)] {
+        let mut s = asked(&ends(5.5), 2.0, None, "flat");
+        match edit {
+            0 => s.corner_sides = vec!["outside".into()],
+            1 => s.side = "other".into(),
+            _ => s.both_sides = true,
+        }
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what}: {e}"));
+        about(what, &got, 213.545, 0.003);
+        let once = got.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. }));
+        assert_eq!((got.bodies.len(), once), (1, edit > 0), "{what}: {:?}", got.notices);
+    }
+    // so a second weld from the other side is there already
+    let (one, two) = (asked(&ends(5.5), 2.0, None, "flat"), asked(&ends(8.5), 2.0, None, "flat"));
+    assert_eq!(super::corners_meet(&one, &two, &parts), Some(super::CornerMeet::SameSkin));
+}
+
 /// W112, one wall of the cutout: the same corner cut by a round hole 16 wide about (7, 7), whose one
 /// wall is the end of both bends: picked alone, 402.67, twice what it takes of a bend (225.93) and 90.41 of
 /// the base (integrated), 944.93 mm3. Lengths saved on it are told as not laid, not as a fillet's own (B2-7).
@@ -3823,6 +4097,77 @@ fn an_edge_weld_on_two_notched_corners_of_one_part_fills_both() {
     let mut xs: Vec<f64> = beads.iter().map(|b| b.exact_bounds().unwrap()).map(|r| (r.min.x + r.max.x) / 2.0).collect();
     xs.sort_by(f64::total_cmp);
     assert!((xs[0] - 1.07).abs() < 1e-3 && (xs[1] - 58.93).abs() < 1e-3, "the two corners: {xs:?}");
+}
+
+/// W683: the same tray, its right wall a sheet of its own, 1 mm off the base, and its front wall ending 3 mm short of that
+/// one's inside (x 55 and 58), wider than an edge weld fills between two sheets of 2 (in one folded part it is filled all
+/// the same, W112): the left corner is filled as it is alone, and the right one told, not both refused.
+#[test]
+fn a_corner_too_wide_keeps_no_other_corner_open_w683() {
+    let union = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
+    let base = block([0.0, 0.0, 0.0], [57.0, 60.0, 2.0]);
+    let front = block([2.14, 0.0, 2.0], [55.0, 2.0, 40.0]);
+    let left = block([0.0, 2.14, 2.0], [2.0, 60.0, 40.0]);
+    let right = block([58.0, 2.14, 2.0], [60.0, 60.0, 40.0]);
+    let tray = solidcraft_kernel::ops::join_pieces(vec![union(union(base, front), left), right]).unwrap().unwrap();
+    let on_face = |p: [f64; 3]| face("tray", tray.nearest_face(p.into()).unwrap().1, p);
+    let near = vec![on_face([2.14, 1.0, 20.0]), on_face([1.0, 2.14, 20.0])];
+    let wide = vec![on_face([55.0, 1.0, 20.0]), on_face([59.0, 2.14, 20.0])];
+    let weld = |picks: Vec<WeldPick>| build_weld(&saved("edge", &[], vec![("line", picks)], |w| w.face = "flat".into()), &[("tray", &tray)]);
+    let alone = volume_of(&weld(near.clone()).unwrap().bodies);
+    let refused = weld(wide.clone()).err();
+    assert!(matches!(refused, Some(WeldBuildRefusal::NotchTooWide { gap, .. }) if (gap - 3.0).abs() < 1e-6), "3 mm between sheets of 2: {refused:?}");
+    for picks in [[near.clone(), wide.clone()].concat(), [wide, near].concat()] {
+        let got = weld(picks).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got.bodies.len(), 1);
+        assert!((volume_of(&got.bodies) - alone).abs() < 1e-6 * alone);
+        assert!(got.notices.iter().filter_map(WeldNotice::text).any(|t| t.contains("left out")), "{:?}", got.notices);
+    }
+}
+
+/// W683: a duct rolled from 1.5 mm sheet, 150 long, bore r 98.5, its one end stepped out over the other for 20 mm
+/// (0.2 round r 100), 0.1 between the layers. Legs 1.5 along the outer end, on the skin r 100: from the root 1.5
+/// up the end and an arc of 0.015 along the skin, the triangle 1.5 x 100 sin 0.015 / 2 = 1.124958 less the arc's
+/// segment 5000 (0.015 - sin 0.015) = 0.002812: 1.122146 mm2, 168.322 mm3. Along the inner end, in the duct, on
+/// the skin r 100.1: 1.124958 and the segment 0.002810 more: 1.127768 mm2, 169.165 mm3. It was refused by any pick.
+#[test]
+fn a_fillet_along_a_rolled_duct_s_own_lap_w683() {
+    use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
+    let at = |r: f64, t: f64| Vec2::new(r * t.det_cos(), r * t.det_sin());
+    let arc = |radius: f64, from: f64, to: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start: from, sweep: to - from };
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let end = TAU + 0.2;
+    let segs = vec![
+        arc(100.0, 0.0, 5.6),
+        line(at(100.0, 5.6), at(101.6, 5.6)),
+        arc(101.6, 5.6, end),
+        line(at(101.6, end), at(100.1, end)),
+        arc(100.1, end, 5.7),
+        line(at(100.1, 5.7), at(98.5, 5.7)),
+        arc(98.5, 5.7, 0.0),
+        line(at(98.5, 0.0), at(100.0, 0.0)),
+    ];
+    let duct = solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, 150.0).unwrap();
+    let p = |r: f64, t: f64| [at(r, t).x, at(r, t).y, 60.0];
+    let on = |p: [f64; 3]| face("duct", duct.nearest_face(p.into()).unwrap().1, p);
+    let (outer, skin) = (on(p(100.85, 0.2)), on(p(100.0, 0.22)));
+    let top = edge_pick("duct", duct.nearest_edge(p(101.6, 0.2).into(), 1e-3).unwrap().unwrap().0, p(101.6, 0.2));
+    let inner = on(p(99.25, 0.0));
+    let (outside, inside) = (168.322, 169.165);
+    let weld = |picks: Vec<WeldPick>, side: &str, both: bool| {
+        let s = saved("fillet", &[("z", 1.5)], vec![("line", picks)], |s| (s.face, s.side, s.both_sides) = ("flat".into(), side.into(), both));
+        build_weld(&s, &[("duct", &duct)]).unwrap_or_else(|e| panic!("{side}, both {both}: {e}"))
+    };
+    for picks in [vec![outer.clone()], vec![top], vec![skin.clone()], vec![outer.clone(), skin.clone()], vec![skin, outer.clone()]] {
+        let got = weld(picks, "arrow", false);
+        assert_eq!(got.bodies.len(), 1);
+        about("the outer end", &got, outside, 1e-3);
+    }
+    let s = saved("fillet", &[("z", 1.5)], vec![("line", vec![outer.clone()])], |_| {});
+    assert_eq!(super::no_other_side(&s, &[("duct", &duct)]), None);
+    about("the inner end", &weld(vec![inner], "arrow", false), inside, 1e-3);
+    about("the other side", &weld(vec![outer.clone()], "other", false), inside, 1e-3);
+    about("both sides", &weld(vec![outer], "arrow", true), outside + inside, 1e-3);
 }
 
 /// SM13 (B8) as in the guide: the notched seam up a corner and, at the rim, the mitre between the
@@ -6921,7 +7266,7 @@ fn both_sides_on_an_edge_to_edge_corner_never_builds_one_bead_twice() {
     let upright = block([0.0, 70.0, 10.0], [120.0, 80.0, 70.0]);
     let q = [60.0, 70.0, 10.0];
     let edge = upright.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0;
-    let s = saved("fillet", &[("a", 5.0)], vec![("line", vec![edge_pick("upright", edge, q)])], |s| s.both_sides = true);
+    let s = saved("fillet", &[("a", 5.0)], vec![("line", vec![edge_pick("upright", edge, q)])], |s| (s.face, s.both_sides) = ("flat".into(), true));
     let weld = build_weld(&s, &[("upright", &upright), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
     let boxes: Vec<[f64; 6]> =
         weld.bodies.iter().map(|b| b.exact_bounds().unwrap()).map(|bb| [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z]).collect();
@@ -10272,6 +10617,14 @@ fn a_butt_weld_round_two_tubes_on_a_backing_ring_builds_the_v_backingringpipe() 
     let plain = volume_of(&built(&weld("as_welded"), &[("left", &left), ("right", &right)]));
     let backed = volume_of(&built(&weld("backing_permanent"), &[("left", &left), ("right", &right), ("ring", &ring)]));
     assert!((backed - plain).abs() <= 1e-6 * plain, "{backed} != {plain}");
+    // W642: 3 deep, the lowest 3 of the wall's 8, from the ring at 40 up to 43, 1 up the bevels at 30°
+    let up = 1.0 + 30.0_f64.to_radians().det_tan();
+    let lowest = turned_volume(&[(40.0, -1.0), (42.0, -1.0), (43.0, -up), (43.0, up), (42.0, 1.0), (40.0, 1.0)]);
+    let deep = saved("butt", &[("h", 1.0), ("s", 3.0)], vec![("groove", vec![face("left", cone, bevel)])], |s| {
+        (s.face, s.root, s.penetration) = ("flat".into(), "backing_permanent".into(), "partial".into());
+    });
+    let volume = volume_of(&built(&deep, &[("left", &left), ("right", &right), ("ring", &ring)]));
+    assert!((volume - lowest).abs() <= 1e-3 * lowest, "3 deep on the ring: {volume} != {lowest}");
 }
 
 /// WW4 (weld test guide, workflows): a pipe butted square to an elbow (a torus, turned about the
@@ -11163,7 +11516,7 @@ fn butt_plates_offset_misaligned_keep_both_seam_marks() {
     let build = |dy: f64| {
         let [left, right] = [block([-40.0, -8.0, 0.0], [0.0, 0.0, 120.0]), block([0.0, -8.0 + dy, 0.0], [40.0, dy, 120.0])];
         let w = [0.0, -4.0, 60.0];
-        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("left", face_at(&left, [1.0, 0.0, 0.0], w), w)])], |_| {});
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("left", face_at(&left, [1.0, 0.0, 0.0], w), w)])], |s| s.face = "flat".into());
         built(&s, &[("left", &left), ("right", &right)])
     };
     let flush = volume(&build(0.0));
@@ -18234,6 +18587,28 @@ fn an_edge_weld_s_depth_lies_s_deep_in_the_plates() {
     assert!((r.min.z + 2.0).abs() < 1e-6 && (r.max.z - 1.0).abs() < 1e-6, "z {} to {}", r.min.z, r.max.z);
 }
 
+/// W729: ISO 9692-1:2004 Table 1 ref. 1.2.2 gives square edges welded from one side a gap of 1 mm up to 15 mm thick. Plates
+/// 60 long, 15 thick and 0.5 apart: 0.5 x 15 x 60 = 450 mm3, nothing told of it; 20 thick: 600, laid and told. 2 apart is
+/// refused, as it was.
+#[test]
+fn a_square_gap_in_plates_past_the_standard_s_15_mm_is_laid_and_told_w729() {
+    for (thick, gap, told) in [(15.0, 0.5, false), (20.0, 0.5, true), (20.0, 2.0, true)] {
+        let (a, b) = (block([-40.0, 0.0, -thick], [0.0, 60.0, 0.0]), block([gap, 0.0, -thick], [gap + 40.0, 60.0, 0.0]));
+        let groove = vec![face_pick_at(&a, "a", [0.0, 30.0, -5.0]), face_pick_at(&b, "b", [gap, 30.0, -5.0])];
+        let s = saved("butt", &[], vec![("groove", groove)], |s| (s.groove, s.face) = ("square".into(), "flat".into()));
+        match build_weld(&s, &[("a", &a), ("b", &b)]) {
+            Ok(got) => {
+                assert!(gap <= 1.0, "{gap} apart is past the 1 mm");
+                about("filled", &got, gap * thick * 60.0, 1e-3);
+                let says = got.notices.iter().filter_map(WeldNotice::text).any(|t| t.contains("only up to 15 mm thick"));
+                assert_eq!(says, told, "{thick} thick: {:?}", got.notices);
+            }
+            Err(WeldBuildRefusal::TooFarApart { max, .. }) => assert!(gap > 1.0 && max == 1.0, "{thick} thick, {gap} apart"),
+            Err(e) => panic!("{thick} thick, {gap} apart: {e}"),
+        }
+    }
+}
+
 /// The widest gaps of [`crate::weld_joints::max_gap`]: by groove, side, backing strip and the
 /// thinner plate's thickness, the larger of ISO 9692-1:2004 Tables 1 and 2 and AWS D1.1:2000
 /// Figure 3.4; a fillet's from its standard at level D (ISO 5817 row 3.2: 1 + 0.3 a for a = 3).
@@ -18252,6 +18627,8 @@ fn each_weld_s_widest_gap_comes_from_its_standard() {
     assert_eq!(gap(&groove("square"), Some(2.0)), Some(2.0));
     assert_eq!(gap(&groove("square"), Some(6.0)), Some(8.0));
     assert_eq!(gap(&groove("square"), Some(10.0)), Some(1.0));
+    // (W729: ref. 1.2.2 ends at 15 mm; its widest gap stays past that, told by the weld)
+    assert_eq!([15.0, 15.5, 60.0].map(|t| gap(&groove("square"), Some(t))), [Some(1.0); 3]);
     assert_eq!(gap(&|s| (s.groove, s.both_sides) = ("square".into(), true), Some(6.0)), Some(5.0));
     assert_eq!(gap(&groove("k"), None), Some(5.0));
     // double-U and double-J (W12): AWS D1.1:2000 Figure 3.4 B-U7, B-U9, R up to 1/8 in, +1/16 as fitted
@@ -21743,7 +22120,7 @@ fn no_seam_mark_under_the_root_where_a_rib_covers_it_ribmark() {
     let (a, b) = (block([-60.0, 0.0, 0.0], [0.0, 120.0, 8.0]), block([0.0, 0.0, 0.0], [60.0, 120.0, 8.0]));
     let rib = block([-4.0, 0.0, -30.0], [4.0, 120.0, 0.0]);
     let seam = edge_where(&a, |q| q[0].abs() < 1e-9 && (q[2] - 8.0).abs() < 1e-9);
-    let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![edge_pick("a", seam, [0.0, 60.0, 8.0])])], |_| ());
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![edge_pick("a", seam, [0.0, 60.0, 8.0])])], |s| s.face = "flat".into());
     assert_eq!(built(&s, &[("a", &a), ("b", &b)]).len(), 2, "both marks");
     let beads = built(&s, &[("a", &a), ("b", &b), ("rib", &rib)]);
     assert_eq!(beads.len(), 1, "the top mark only");

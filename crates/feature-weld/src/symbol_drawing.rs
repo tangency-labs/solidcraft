@@ -330,11 +330,12 @@ impl Weld {
     }
 
     /// Write a groove's root gap and included angles ([the arrow side's, the other side's]; the
-    /// other side takes the arrow side's where it has none) on its groove signs, each to a tenth.
-    /// A gap or angle that rounds to nothing is left off, as is every sign that is no groove's.
+    /// other side takes the arrow side's where it has none) on its groove signs: the gap as given, for a
+    /// tenth of a millimetre is not the inches typed (W549), the angles to a tenth. A gap or angle that
+    /// rounds to nothing is left off, as is every sign that is no groove's.
     pub fn mark_groove(&mut self, gap_mm: Option<f64>, angles_deg: [Option<f64>; 2]) {
         let tenth = |v: Option<f64>| v.map(|v| (v * 10.0).round() / 10.0).filter(|v| v.is_finite() && *v >= MIN_ANGLE_DEG);
-        let (gap, [arrow, other]) = (tenth(gap_mm), angles_deg.map(tenth));
+        let (gap, [arrow, other]) = (tenth(gap_mm).and(gap_mm), angles_deg.map(tenth));
         for (side, angle) in [(&mut self.arrow_side, arrow), (&mut self.other_side, other.or(arrow))] {
             if let Some(side) = side.as_mut().filter(|s| s.kind.is_butt()) {
                 (side.gap_mm, side.angle_deg) = (gap, angle);

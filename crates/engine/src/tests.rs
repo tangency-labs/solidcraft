@@ -404,6 +404,95 @@ mod weld_tests {
         let r = s.execute("weld.status", &json!({})).unwrap();
         assert!(!r["welds"][0]["why"].as_str().unwrap_or_default().contains("unfolded"), "{r}");
     }
+    /// The corner of a tray of 4 mm sheet with square bends 5 inside and 9 outside that end at x 9 and at y 9, no metal
+    /// between them, and no walls over them: under walls with an open seam a partial weld goes by its root, not by the click (W962h).
+    fn bent_corner() -> Session {
+        let mut s = Session::default();
+        let mut run = |id: &str, p: Value| {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        };
+        run("solid.box", json!({"corner":[9,9,0],"length":40,"width":40,"height":4,"operation":"new","body_name":"Tray"}));
+        // each bend's quarter ring about (9, 9), square to its axis
+        for (name, origin, x_dir, y_dir) in [("Front", [9, 0, 0], [0, 1, 0], [0, 0, 1]), ("Side", [0, 9, 0], [0, 0, 1], [1, 0, 0])] {
+            run("sketch.create", json!({"plane":{"origin":origin,"x_dir":x_dir,"y_dir":y_dir},"name":name}));
+            run("sketch.arc.center_point", json!({"center":[9,9],"start":[0,9],"end":[9,0]}));
+            run("sketch.arc.center_point", json!({"center":[9,9],"start":[4,9],"end":[9,4]}));
+            run("sketch.line", json!({"points":[[0,9],[4,9]]}));
+            run("sketch.line", json!({"points":[[9,4],[9,0]]}));
+            run("sketch.finish", json!({}));
+            run("solid.extrude", json!({"sketch":name,"distance":40,"operation":"join","targets":["Tray"]}));
+        }
+        s
+    }
+    /// weld.create's parameters for a butt weld in the cutout of [`bent_corner`]'s `part`, clicked on the end of its front
+    /// bend at `x`, `r` from the bend's axis at y and z `axis`; `extra` keys are added.
+    fn in_the_corner(s: &Session, part: &str, [x, axis, r]: [f64; 3], extra: Value) -> Value {
+        let k = axis - r * std::f64::consts::FRAC_1_SQRT_2;
+        let (_, index) = s.world_state().unwrap().body(part).unwrap().body.nearest_face([x, k, k].into()).unwrap();
+        let mut p = json!({"weld_type":"butt","groove":"v","penetration":"partial","face":"flat","size":{"s":2},
+            "picks":{"groove":[{"body":part,"index":index,"face":[x, k, k]}]}});
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        p
+    }
+    /// The volume of every bead drawn.
+    fn beads_laid(s: &Session) -> Vec<f64> {
+        let world = s.world_state().unwrap();
+        let shown = s.with_weld_beads(world.clone());
+        shown.bodies[world.bodies.len()..].iter().map(|b| b.body.volume_at(1e-9).unwrap()).collect()
+    }
+    fn are_laid(s: &Session, want: &[f64], what: &str) {
+        let got = beads_laid(s);
+        assert!(
+            got.len() == want.len() && got.iter().zip(want).all(|(got, want)| (got - want).abs() < 0.001 * want),
+            "{what}: {got:?}, not {want:?}"
+        );
+    }
+    /// w611b: two welds in one corner of 4 mm sheet, 2 deep from the inside (145.33 mm3) and 2 deep from the outside
+    /// (257.33): both are laid. A second one on either skin, by the click or by Other side, is there already; 3 and 2 deep
+    /// would run into each other.
+    #[test]
+    fn a_second_weld_on_the_other_skin_of_a_bent_corner_builds_w611b() {
+        let mut s = bent_corner();
+        let (inside, outside) = ([9.0, 9.0, 5.5], [9.0, 9.0, 8.5]);
+        for at in [inside, outside] {
+            let p = in_the_corner(&s, "Tray", at, json!({}));
+            s.execute("weld.create", &p).unwrap_or_else(|e| panic!("{at:?}: {e}"));
+        }
+        are_laid(&s, &[145.333, 257.333], "both skins");
+        for (at, extra) in
+            [(inside, json!({})), (outside, json!({})), (outside, json!({"side":"other"})), (inside, json!({"penetration":"full","size":{"h":1}}))]
+        {
+            let p = in_the_corner(&s, "Tray", at, extra);
+            let why = s.execute("weld.create", &p).unwrap_err().to_string();
+            assert!(why.contains("is already here"), "{p}: {why}");
+        }
+        let mut s = bent_corner();
+        let p = in_the_corner(&s, "Tray", inside, json!({"size":{"s":3}}));
+        s.execute("weld.create", &p).unwrap();
+        let p = in_the_corner(&s, "Tray", outside, json!({}));
+        let why = s.execute("weld.create", &p).unwrap_err().to_string();
+        assert!(why.contains("deeper than the sheet is thick") && s.doc.welds.len() == 1, "{why}");
+    }
+    /// w611b: on a copy a pattern made of the corner, the side clicked stays as the copy moves with the pattern's spacing.
+    #[test]
+    fn a_partial_weld_on_a_pattern_s_copy_of_a_bent_corner_stays_on_the_side_clicked_w611b() {
+        for (side, r, want) in [("inside", 5.5, 145.333), ("outside", 8.5, 257.333)] {
+            let mut s = bent_corner();
+            s.execute("parameters.add", &json!({"name":"Gap","expression":"100 mm"})).unwrap();
+            s.execute("solid.pattern.rectangular", &json!({"bodies":["Tray"],"dir1":[1,0,0],"count1":2,"spacing1":"Gap"})).unwrap();
+            let copy = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|name| name != "Tray").unwrap();
+            let p = in_the_corner(&s, &copy, [109.0, 9.0, r], json!({}));
+            s.execute("weld.create", &p).unwrap();
+            are_laid(&s, &[want], side);
+            for gap in ["130 mm", "70 mm"] {
+                s.execute("parameters.change", &json!({"name":"Gap","expression":gap})).unwrap();
+                are_laid(&s, &[want], &format!("{side}, {gap} apart"));
+                assert_eq!(s.doc.welds[0].settings.corner_sides, [side], "{gap}");
+            }
+        }
+    }
     /// A plate and a stem standing on it (x -50..50, foot edge on y = -4), a fillet picked by that
     /// edge, as weld.create takes it.
     fn stem_on_plate_welded() -> Session {

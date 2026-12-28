@@ -32,8 +32,12 @@ use solidcraft_kernel::{
 };
 
 use crate::weld_groove::{
-    ALLOWANCE, GroovePick, GrooveRefusal, JointPart, MARK_HEIGHT, Seam, WeldNote, apart, chain, ends, near, reversed, weld_note, zone_tolerance,
+    ALLOWANCE, Chain, DRIFT, GroovePick, GrooveRefusal, JointPart, MARK_HEIGHT, Seam, TFillet, WeldNote, apart, chain, ends, fill_from_root, lowest,
+    near, reversed, run_section, stem_first, walls_at_gap, wedge_fill, weld_note, zone_tolerance,
 };
+use crate::weld_groove_broken::{Axis, Broken, Cuts};
+use crate::weld_mitre::RUN_OUT_LIFT;
+use crate::weld_tolerance::butt_gap_past;
 
 /// Why a groove round an axis is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -134,7 +138,10 @@ impl RevolvedGrooveWeld {
 /// [`GrooveRefusal::Fill`]
 /// with the size that builds. The errors of the kernel calls otherwise.
 pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<RevolvedGrooveWeld> {
-    let filled = revolved_groove_fill(picks, options)?;
+    let mut filled = revolved_groove_fill(picks, options)?;
+    if let Some((why, _)) = filled.broken.take() {
+        return Err(why);
+    }
     Ok(RevolvedGrooveWeld { body: filled.turned()?, section: filled.section, turn: filled.turn, fill: filled.fill, zone: filled.zone })
 }
 
@@ -145,6 +152,14 @@ pub(crate) struct RevolvedFill {
     pub turn: Vec2,
     pub fill: ChannelFill,
     zone: f64,
+    /// Where the left and the right wall start at the parts' outer faces, and where they end.
+    toe: [Vec2; 2],
+    root: [Vec2; 2],
+    /// How the parts' faces on the side welded leave the seam, where their ends touch.
+    pub fold: Fold,
+    /// Where holes or notches interrupt the groove: why it does not run all the way round, and what they
+    /// leave of it. The fill and what is turned from it are whole ([`crate::weld_groove_broken`]).
+    pub broken: Option<(RevolvedRefusal, Broken)>,
 }
 
 impl RevolvedFill {
@@ -350,16 +365,30 @@ fn fill_round(
             return Err(RevolvedRefusal::FaceNotProved { part, face });
         }
     };
-    let toes = [toe(picks[0], chains[0].toe())?, toe(picks[1], chains[1].toe())?];
-    // x along the axis from the left part's toe to the right one's, y out through the left toe
-    let axis = if affine::distance_along(origin, axis, toes[0]) <= affine::distance_along(origin, axis, toes[1]) { axis } else { axis.map(|v| -v) };
+    let left_toe = toe(picks[0], chains.first().map_or(&[][..], Chain::toe))?;
+    let through_on = if through { face_surface(picks[1].part, picks[1].outer) } else { None };
+    let toes = [
+        left_toe,
+        match (chains.get(1), through_on) {
+            (Some(right), _) => toe(picks[1], right.toe())?,
+            (None, Some(FaceSurface::Plane { point, .. })) => [point.x, point.y, point.z],
+            _ => left_toe,
+        },
+    ];
+    let zone = zone_tolerance()?;
+    let tol = zone * ALLOWANCE;
+    // x along the axis from the left part's toe to the right one's, y out through the left toe; where the two touch, from
+    // the side the left part's outer face runs on to (W681)
+    let along = toes.map(|toe| affine::distance_along(origin, axis, toe));
+    let ends_of_left = picks[0].part.face_boundary_ends(&[picks[0].outer], axis.into()).ok().flatten();
+    let runs_on = ends_of_left.map_or(0.0, |ends| ends.map(|p| affine::distance_along(origin, axis, p.into()) - along[0]).iter().sum::<f64>());
+    let left_ahead = if (along[0] - along[1]).abs() <= tol && runs_on.abs() > tol { runs_on > 0.0 } else { along[0] > along[1] };
+    let axis = if left_ahead { axis.map(|v| -v) } else { axis };
     let out = [toes[0][0] - origin[0], toes[0][1] - origin[1], toes[0][2] - origin[2]];
     let [_, radial] = affine::frame_axes(axis, out)?;
     let v = |[a, b, c]: [f64; 3]| Vec3::new(a, b, c);
     let section = Plane { origin: v(origin), x: v(axis), y: v(radial) };
     let at = |p: [f64; 3]| Vec2::new(affine::distance_along(origin, axis, p), affine::distance_along(origin, radial, p));
-    let zone = zone_tolerance()?;
-    let tol = zone * ALLOWANCE;
     // every edge of each groove face (seams aside, which are no rim) an arc about the axis, the
     // arcs of each circle a whole turn: a rim split where a hole's and a chamfer's seams lie
     // apart (the guide's BR11 ring plate) is still all round; a hole or a cut in the face is
@@ -433,6 +462,9 @@ fn fill_round(
             if !across || turns.iter().any(|(c, sum)| *sum < TAU - bridged.max(tol) / c.y.max(tol)) {
                 refused.get_or_insert(RevolvedRefusal::NotAllRound { part, face });
             }
+            cut.faces.extend(pieces);
+            cut.rims.extend(turns.iter().map(|&(c, _)| (c, bridged)));
+            circles.push(turns.into_iter().map(|(at, _)| at).chain(strayed.filter(|_| circles.is_empty())).collect());
         }
         let Some(toe) = round.or(strayed) else {
             return Err(GrooveRefusal::Invalid("a chain with no toe edge").into());
@@ -549,13 +581,7 @@ fn fill_round(
     } else if let (Some(first), Some(last), true) = (left_wall.first(), left_wall.last(), shut) {
         let (toe, root) = (ends(first).0, ends(last).1);
         let width = Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness: cad_geom::section_points::drop_to(toe, root), step: 0.0 }.mark_width();
-        let corners = [
-            Vec2::new(toe.x - width / 2.0, toe.y),
-            Vec2::new(toe.x + width / 2.0, toe.y),
-            Vec2::new(toe.x + width / 2.0, toe.y + MARK_HEIGHT),
-            Vec2::new(toe.x - width / 2.0, toe.y + MARK_HEIGHT),
-        ];
-        let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+        let region = Region2 { outer: Loop2::polygon(&fold.strip(width / 2.0, MARK_HEIGHT)), holes: Vec::new() };
         ChannelFill { region, channel_depth: 0.0, filled_depth: 0.0, through: false, notes: Vec::new() }
     } else {
         // (a depth from the bottom up)
@@ -793,7 +819,7 @@ fn toe(pick: &GroovePick<'_>, toe: &[usize]) -> Result<[f64; 3]> {
 /// (`y` and `z` square to it and each other, the section's radial and normal), within `tol`: where
 /// its centre stands along the axis and its radius, and the angle it turns. `None` for any other
 /// edge.
-fn ring(body: &Body, edge: usize, origin: [f64; 3], [x, y, z]: [[f64; 3]; 3], tol: f64) -> Option<(Vec2, f64)> {
+pub(crate) fn ring(body: &Body, edge: usize, origin: [f64; 3], [x, y, z]: [[f64; 3]; 3], tol: f64) -> Option<(Vec2, f64)> {
     let circle = edge_circle(body, edge)?;
     let (centre, normal) = ([circle.center.x, circle.center.y, circle.center.z], [circle.axis.x, circle.axis.y, circle.axis.z]);
     let on_axis = [y, z].into_iter().all(|d| affine::distance_along(origin, d, centre).abs() <= tol);

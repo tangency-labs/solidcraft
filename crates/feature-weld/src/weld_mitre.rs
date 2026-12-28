@@ -152,8 +152,14 @@ pub fn mitre_gap(a: &Body, fa: usize, b: &Body, fb: usize) -> Option<f64> {
         return None;
     }
     let edges = cut_edges(a, fa, na);
-    let leans = |sharp: bool| edges.iter().any(|e| if sharp { e.lean < -OBLIQUE } else { e.lean > OBLIQUE });
-    let mitre = dot(na, nb) < -1.0 + 1e-6 && gap > -TOUCH && gap <= GAP_CAP && leans(true) && leans(false);
+    // (the round end of a cone, a reducer's, leans too: no mitre, but a joint round an axis, W681)
+    let turned = |e: &CutEdge| {
+        use solidcraft_kernel::FaceSurface::{Cone, Sphere, Torus};
+        solidcraft_kernel::edge_circle(a, e.edge).is_some()
+            && matches!(solidcraft_kernel::face_surface(a, e.skin), Some(Cone { .. } | Sphere { .. } | Torus { .. }))
+    };
+    let leans = |sharp: bool| edges.iter().any(|e| (if sharp { e.lean < -OBLIQUE } else { e.lean > OBLIQUE }) && !turned(e));
+    let mitre = leans(true) && leans(false);
     (mitre && (corner_by(a, fa, b, fb) || corner_by(b, fb, a, fa))).then_some(gap.max(0.0))
 }
 

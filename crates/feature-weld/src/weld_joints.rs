@@ -111,6 +111,9 @@ pub fn max_gap(settings: &WeldSettings, thickness: Option<f64>) -> Option<GapLim
     }
 }
 
+/// The thickest plates (mm) ISO 9692-1:2004 Table 1 gives a square preparation a gap in, welded from one side (ref. 1.2.2).
+pub(crate) const SQUARE_UP_TO_MM: f64 = 15.0;
+
 /// The widest root gap for a full penetration groove `groove` (an X or a K is welded from both
 /// sides), on a backing strip or spacer (`backing`), between plates the thinner of which is
 /// `thickness`: the larger of ISO 9692-1:2004 Tables 1 and 2 (ISO/FDIS 9692-2:2023 Table 1 where
@@ -150,7 +153,10 @@ fn butt_gap(groove: &str, both_sides: bool, backing: bool, thickness: Option<f64
             Some(t) if t <= 3.0 => g(t, "ISO 9692-1:2004, Table 1, ref. 1.2.1 (b ≈ t)"),
             Some(t) if t <= 8.0 => g(8.0, "ISO 9692-1:2004, Table 1, ref. 1.2.2"),
             Some(t) if backing && t <= 12.0 => g((t / 2.0).min(5.0), "ISO/FDIS 9692-2:2023, Table 1, ref. 1.1 (b ≤ t/2, at most 5)"),
-            Some(_) => g(1.0, "ISO 9692-1:2004, Table 1, ref. 1.2.2 (over 8 mm thick)"),
+            Some(t) if t <= SQUARE_UP_TO_MM => g(1.0, "ISO 9692-1:2004, Table 1, ref. 1.2.2 (over 8, to 15 mm thick)"),
+            // (no row gives a gap there, an electron beam's refs. 1.2.3 and 1.2.4 neither: the thick plates' own
+            // stays, and the builder tells it)
+            Some(_) => g(1.0, "ISO 9692-1:2004, Table 1, ref. 1.2.2 (which ends at 15 mm thick)"),
             None => g(8.0, "ISO 9692-1:2004, Table 1, ref. 1.2.2"),
         },
         "v" => g(4.0, "ISO 9692-1:2004, Table 1, ref. 1.3"),

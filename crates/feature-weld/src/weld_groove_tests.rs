@@ -1185,6 +1185,101 @@ fn square_ends_touching_with_a_step_are_no_groove_their_mark_following_it() {
     }
 }
 
+/// Two plates 8 thick, their square ends 1 apart at the top, the right one turned up by `degrees` about that
+/// end's top edge: the plates, each one's end, and the way the right one's top looks.
+fn right_turned_up(degrees: f64) -> ([Body; 2], [Vec<usize>; 2], [f64; 3]) {
+    let (s, c) = (degrees.to_radians().det_sin(), degrees.to_radians().det_cos());
+    let at = |along: f64, down: f64| (0.5 + along * c + down * s, along * s - down * c);
+    let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-0.5, -8.0), (-0.5, 0.0)]);
+    let right = plate(&[at(0.0, 0.0), at(0.0, 8.0), at(39.5, 8.0), at(39.5, 0.0)]);
+    let faces = [facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-c, -s, 0.0])];
+    ([left, right], faces, [-s, c, 0.0])
+}
+
+/// W30: plates off flat by less than ISO 13920:2023's class B (45' where the shorter reaches 400 mm at most) are
+/// welded as level ones. The right one turned up by 0.5°, its root lies 8 sin 0.5° = 0.0698 farther out and at
+/// 8 cos 0.5° = 7.9997 deep: the gap as modelled is the four-sided section -0.5 to 0.5 at the top, -0.5 to 0.5698
+/// at the root, 8.27910 mm² by 120 = 993.4916 mm³; at a root gap of 2 asked each end moves 0.46509 out:
+/// 1886.4548 mm³. The flat run on its back is as wide as the thinner plate is deep and 0.2 high along both
+/// undersides: 7.99970 x 0.2 x 120 = 191.9927 mm³. Blended toes build. Turned by 2° they meet
+/// at an angle, as a corner's do (H123): their roots lie 1.27921 apart, and at 2 asked each plate goes back 0.3606
+/// along its own top, 14.88036 mm² by 120 = 1785.6436 mm³.
+#[test]
+fn plates_a_little_off_flat_are_welded_as_level_ones_w30flat() {
+    let (parts, faces, up) = right_turned_up(0.5);
+    let picks = [pick(&parts[0], &faces[0]), pick_up(&parts[1], &faces[1], up)];
+    let picks = [&picks[0], &picks[1]];
+    let holds = |what: &str, body: &Body, want: f64| {
+        let volume = body.volume_at(1e-9).unwrap();
+        assert!((volume - want).abs() < 1e-3, "{what}: {volume} not {want}");
+    };
+    let plain = groove_weld(picks, &flat()).unwrap();
+    holds("as modelled", &plain.body, 993.4916);
+    holds("its backing run", &plain.back_run(picks, false, None).unwrap().expect("a run under both plates"), 191.9927);
+    let asked = |picks| groove_weld_to_part_end_at_gap(picks, &flat(), Some(2.0), false);
+    holds("at a root gap of 2", &asked(picks).unwrap().body, 1886.4548);
+    let blended = FillOptions { face: Contour::ConvexBlended { height: 0.5, overlap: 2.0 }, ..flat() };
+    assert!(groove_weld(picks, &blended).unwrap().body.volume_at(1e-9).unwrap() > 993.5);
+    let (parts, faces, up) = right_turned_up(2.0);
+    let picks = [pick(&parts[0], &faces[0]), pick_up(&parts[1], &faces[1], up)];
+    holds("turned by 2°, at a root gap of 2", &asked([&picks[0], &picks[1]]).unwrap().body, 1785.6436);
+}
+
+/// W30: a V of 45° bevels in plates 8 thick, the right one falling away by 0.5° about its root. Touching there, the
+/// flat run on the back is laid under both: each root was put into its outline, one point twice, and the kernel
+/// refused the weld. The groove is 128 cos 0.5° / 2 = 63.99756 mm² by 120 = 7679.7076 mm³; the run 8 wide and 0.2
+/// high along both undersides, 192 mm³. 17 apart at the root is refused as between level plates, by a limit that is
+/// named: twice the thinner side, 8 cos 0.5° - 8 sin 0.5° = 7.93 deep.
+#[test]
+fn a_shut_v_between_plates_a_little_off_flat_has_its_backing_run_w30flat() {
+    let (s, c) = (0.5f64.to_radians().det_sin(), 0.5f64.to_radians().det_cos());
+    let half = 0.5f64.sqrt();
+    let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (0.0, -8.0), (-8.0, 0.0)]);
+    let left_faces = facing(&left, [half, half, 0.0]);
+    let right = |gap: f64| {
+        let at = |x: f64, y: f64| (gap + x * c + y * s, -8.0 - x * s + y * c);
+        let body = plate(&[at(0.0, 0.0), at(40.0, 0.0), at(40.0, 8.0), at(8.0, 8.0)]);
+        let faces = facing(&body, [(s - c) * half, (s + c) * half, 0.0]);
+        (body, faces)
+    };
+    let (shut, faces) = right(0.0);
+    let (left, shut) = (pick(&left, &left_faces), pick_up(&shut, &faces, [s, c, 0.0]));
+    let weld = groove_weld([&left, &shut], &flat()).unwrap();
+    let run = weld.back_run([&left, &shut], true, None).unwrap().expect("a run under both plates");
+    for (what, body, want) in [("the groove", &weld.body, 7679.7076), ("its backing run", &run, 192.0)] {
+        let volume = body.volume_at(1e-9).unwrap();
+        assert!((volume - want).abs() < 1e-3, "{what}: {volume} not {want}");
+    }
+    let (wide, faces) = right(17.0);
+    let refused = groove_weld([&left, &pick_up(&wide, &faces, [s, c, 0.0])], &flat()).unwrap_err();
+    assert!(matches!(refused, GrooveRefusal::RootOpeningPastLimit { .. }), "{refused:?}");
+    assert!(refused.to_string().contains("15.86 mm") && refused.to_string().contains("AWS D1.1:2025 7.21.4.2"), "{refused}");
+}
+
+/// W632: that V with the right plate RISING about its root: its underside was read 9 out from the root, 0.07 higher
+/// than the root's, and the weld was built with no run on its back. The groove is 64 cos a mm² by 120; the run 8 wide
+/// and 0.2 high along both undersides, 192 mm³.
+#[test]
+fn a_shut_v_whose_plate_rises_a_little_has_its_backing_run_w632() {
+    let half = 0.5f64.sqrt();
+    let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (0.0, -8.0), (-8.0, 0.0)]);
+    let left_faces = facing(&left, [half, half, 0.0]);
+    let left = pick(&left, &left_faces);
+    for degrees in [0.5f64, 0.7] {
+        let (s, c) = (degrees.to_radians().det_sin(), degrees.to_radians().det_cos());
+        let at = |x: f64, y: f64| (x * c - y * s, -8.0 + x * s + y * c);
+        let right = plate(&[at(0.0, 0.0), at(40.0, 0.0), at(40.0, 8.0), at(8.0, 8.0)]);
+        let faces = facing(&right, [(-s - c) * half, (c - s) * half, 0.0]);
+        let right = pick_up(&right, &faces, [-s, c, 0.0]);
+        let weld = groove_weld([&left, &right], &flat()).unwrap();
+        let run = weld.back_run([&left, &right], true, None).unwrap().expect("a run under both plates");
+        for (what, body, want) in [("the groove", &weld.body, 7680.0 * c), ("its backing run", &run, 192.0)] {
+            let volume = body.volume_at(1e-9).unwrap();
+            assert!((volume - want).abs() < 1e-3, "{what} at {degrees}°: {volume} not {want}");
+        }
+    }
+}
+
 /// CodeRabbit on #24129: square ends on one line that do not touch (the right plate 1 mm above
 /// the left one's top) are apart, not a step: no groove is not what they get.
 #[test]
@@ -1328,8 +1423,27 @@ fn a_groove_on_a_backing_strip_is_filled_through_to_it() {
     assert!(inside <= 1e-6 * want, "{inside}");
 }
 
+/// W642: a depth on a strip fills the lowest part of the groove, from the strip up, as in every groove open
+/// right through (AlexanderMech, 22 Dec 2026): 3 deep the gap's 4 · 3 and the two bevels' 3 · 3 tan 30° halves, over
+/// 120, from y = -8 to -5. A depth past the plates' 8 fills it whole, told.
+#[test]
+fn a_depth_on_a_backing_strip_fills_the_groove_from_the_strip_up_w642() {
+    let (parts, faces) = v_on_backing();
+    let (bar, face) = strip(-15.0, 15.0, 120.0);
+    let slope = 30.0_f64.to_radians().det_tan();
+    for (depth, deep) in [(3.0, 3.0), (10.0, 8.0)] {
+        let got = on_backing(&parts, &faces, Backing { part: &bar, face }, &FillOptions { depth: Some(depth), ..flat() }).unwrap();
+        let volume = got.body.volume_at(1e-9).unwrap();
+        let want = 120.0 * (4.0 * deep + deep * deep * slope);
+        assert!((volume - want).abs() <= 1e-6 * want, "{depth} deep: {volume} != {want}");
+        let (lo, hi) = bounds(&got.body);
+        assert!((lo[1] + 8.0).abs() < 1e-6 && (hi[1] - (deep - 8.0)).abs() < 1e-6, "{depth} deep: {lo:?} {hi:?}");
+        assert_eq!(got.notes().iter().any(|n| n.text.contains("filled through")), depth > 8.0, "{:?}", got.notes());
+    }
+}
+
 /// A strip narrower than the gap, shorter than the joint, or picked by its face away from the
-/// plates is not under the root; a depth or a T joint is no groove on a strip.
+/// plates is not under the root; a second face or a face the strip does not have is refused.
 #[test]
 fn a_backing_strip_not_under_the_root_is_refused() {
     let (parts, faces) = v_on_backing();
@@ -1342,8 +1456,8 @@ fn a_backing_strip_not_under_the_root_is_refused() {
         assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face });
     }
     let backing = Backing { part: &wide.0, face: wide.1 };
-    let deep = FillOptions { run_out: None, depth: Some(4.0), ..flat() };
-    assert!(matches!(on_backing(&parts, &faces, backing, &deep), Err(GrooveRefusal::Invalid(_))));
+    let second = FillOptions { second_face: Some(Contour::Flat), ..flat() };
+    assert!(matches!(on_backing(&parts, &faces, backing, &second), Err(GrooveRefusal::Invalid(_))));
     assert!(matches!(on_backing(&parts, &faces, Backing { face: 999, ..backing }, &flat()), Err(GrooveRefusal::Invalid(_))));
 }
 

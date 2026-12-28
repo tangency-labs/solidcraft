@@ -1126,6 +1126,13 @@ pub struct WeldCreateParams {
     /// Corners turned on their own, each by its point. Omitted: every corner as `corners`.
     #[serde(default)]
     pub corners_at: Option<Vec<WeldCornerAtParams>>,
+    /// A butt weld in the cutout of a corner between bends: the side of the sheet that partial penetration lies
+    /// on, inside or outside, for each pick (the groups in alphabetical order; "" for a pick on no corner; the first of a
+    /// corner's picks counts), or one for all of them. (middle: as a pick that tells neither, the inside.) Omitted: the
+    /// side clicked, with replace as saved until clicked anew. `side` other lays it on the other one. Not read under an
+    /// open seam between the walls: there the corner is filled from its root, the inside.
+    #[serde(default)]
+    pub corner_sides: Option<Vec<String>>,
     /// merge crossing. Default: true.
     #[serde(default)]
     pub merge_crossing: Option<bool>,

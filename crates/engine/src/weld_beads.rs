@@ -400,6 +400,9 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
 /// The path a weld's texture runs along, for a weld whose bead is several bodies and lengths of one
 /// run: a seam's. None for the others, whose beads tell it themselves ([`strips`]).
 fn run_of(settings: &WeldSettings, model: &ModelState) -> Option<cad_geom::strip::Course> {
+    if settings.weld_type != "seam" {
+        return None;
+    }
     let parts: Vec<(&str, &Body)> = model.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     let (path, up, half) = if settings.weld_type == "seam" {
         let (path, up) = solidcraft_doc::weld_build::seam_run(settings, &parts)?;
@@ -1340,6 +1343,16 @@ impl Session {
                     }
                     now
                 });
+                // undone to the weld as it was, or its parts to where they were: the beads it had
+                let had = |(id, b): &(u64, Built)| *id == weld.id && b.settings == weld.settings && b.name == name && self.stands_as_built(b, &model);
+                if !current && let Some(k) = held.before.iter().position(had) {
+                    let (id, mut old) = held.before.remove(k);
+                    paint(&mut old.beads, &old.settings, standard);
+                    held.early.remove(&id);
+                    held.keep(id, old);
+                    rebuilt = true;
+                    return None;
+                }
                 let kept = held.built.get(&weld.id).filter(|b| b.settings == weld.settings && b.name == name);
                 // a weldment moved as one carries its beads, built again only when a part changed
                 if !current && let Some(carried) = kept.and_then(|b| carry(b, &model, standard)) {
