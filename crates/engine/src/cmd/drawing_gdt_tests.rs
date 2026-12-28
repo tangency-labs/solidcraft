@@ -4384,3 +4384,25 @@ fn annotation_check_coverage_keeps_the_judges_reasons() {
     assert_eq!(outcome(size, "shape_mismatch")["finding"], reply["findings"][0]["why"]);
     assert_eq!(outcome(size, "not_a_size"), "evaluated");
 }
+
+#[test]
+fn annotation_check_coverage_tracks_a_picked_plane_and_uncaptured_moves() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Plate"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[100,0,0]}));
+    let path = json!([copy["occurrence"]]);
+    let face = json!({"point":[140,10,5],"path":path});
+    run(&mut s, "annotation.plane.add", json!({"on":{"face":face}}));
+    let before = run(&mut s, "annotation.check", json!({"coverage":true}));
+    let row = &before["coverage"]["rows"][0];
+    assert_eq!(row["key"]["kind"], "plane");
+    assert_eq!(row["key"]["occurrence"], path);
+    let saved = s.doc.to_json();
+    run(&mut s, "occurrence.move", json!({"occurrence":copy["occurrence"],"translate":[5,0,0],"capture":false}));
+    assert_eq!(s.doc.to_json(), saved);
+    let after = run(&mut s, "annotation.check", json!({"coverage":true}));
+    let diff = run(&mut s, "annotation.check.compare", json!({"before":before["coverage"],"after":after["coverage"]}));
+    assert_eq!(diff["incompatible"], json!(["different design fingerprints"]));
+}

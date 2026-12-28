@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_geom::gdt::Standard;
 
 use super::annotation::{json, standard_of};
@@ -86,7 +86,10 @@ impl Recorder {
     pub(super) fn plane(&mut self, s: &Session, plane: &AnnotationPlane, status: Option<CheckKind>) -> Result<()> {
         let key = CoverageKey {
             component: plane.component,
-            occurrence: vec![],
+            occurrence: match &plane.on {
+                PlaneSource::Face { face, .. } => face.path.clone(),
+                PlaneSource::Plane { .. } => vec![],
+            },
             plane: Some(plane.id),
             sketch: None,
             kind: "plane".into(),
@@ -232,9 +235,17 @@ impl Recorder {
         if self.rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
             return Err(bad(CHECK, "ambiguous coverage key in this design"));
         }
+        // The size rules also read the placements shown by placed_candidate. An
+        // uncaptured move changes that input without changing the saved document.
+        let mut design = Sha256::new();
+        design.update(s.doc.to_json_checked()?);
+        if !s.pending_moves.is_empty() {
+            design.update(b"\0");
+            design.update(serde_json::to_vec(&s.pending_moves)?);
+        }
         Ok(CoverageReport {
             format: FORMAT,
-            design_sha256: digest(s.doc.to_json_checked()?),
+            design_sha256: format!("{:x}", design.finalize()),
             scope: component.map_or_else(|| "all".into(), |id| format!("component:{id}")),
             checker_version: env!("CARGO_PKG_VERSION").into(),
             standards,

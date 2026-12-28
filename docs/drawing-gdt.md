@@ -114,9 +114,11 @@ objects as `before` and `after` to `annotation.check.compare`. It reads neither
 the current model nor external files. Omitting `coverage` leaves the usual reply
 unchanged. Neither report certifies a design or contains supplier inspection results.
 
-Format 1 records the SHA-256 of the design's checked JSON, the component scope,
+Format 1 records a SHA-256 design fingerprint, the component scope,
 the standard and edition per component, the checker version and a revision per
-rule. A different fingerprint, scope, standard, edition or unsupported format
+rule. The fingerprint covers the checked design JSON and any pending placement
+changes the checker sees, even before a move is captured.
+A different fingerprint, scope, standard, edition or unsupported format
 gives reasons in `incompatible` and no comparisons. Even an unrelated document
 edit can change the fingerprint. This comparison is for checker changes only.
 
