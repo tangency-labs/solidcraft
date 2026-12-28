@@ -406,7 +406,8 @@ fn taper_inputs<'a>(s: &mut Session, changes: impl Iterator<Item = (&'a str, &'a
     Ok(())
 }
 
-fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
+/// Whether a sketch dimension displays its driving parameter as a diameter ratio.
+pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
     doc.features.iter().any(|feature| {
         let FeatureKind::Sketch { sketch, .. } = &feature.kind else { return false };
         !sketch.diametral_tapers.is_empty()

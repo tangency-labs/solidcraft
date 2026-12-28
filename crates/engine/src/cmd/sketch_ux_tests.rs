@@ -3472,6 +3472,44 @@ fn a_shared_angle_becomes_a_taper_only_outside_a_closed_group() {
 }
 
 #[test]
+fn a_paste_follows_a_shared_angle_converted_to_or_from_a_taper_since_copy() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]], "construction": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, -5]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "text_at": [60, -2], "value": "slope = 5 deg"}));
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2"]}));
+    run(&mut s, "parameters.change", json!({"name": "slope", "expression": "1:10"}));
+    let pasted = run(&mut s, "sketch.paste", json!({"translate": [0, 30]}));
+    assert!(sketch(&s).diametral_tapers.contains(pasted["constraints"][0].as_str().unwrap()));
+    // Positive 1:10 must give +5 mm per 100 mm along the copied reference, even if it rotated.
+    let axis = pt(&s, "l3.end") - pt(&s, "l3.start");
+    let profile = pt(&s, "l4.end") - pt(&s, "l4.start");
+    let rise = axis.x * profile.y - axis.y * profile.x;
+    let run_length = axis.x * profile.x + axis.y * profile.y;
+    assert!((rise / run_length - 0.05).abs() < 1e-6);
+
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2"]}));
+    run(&mut s, "parameters.change", json!({"name": "slope", "expression": "5 deg"}));
+    run(&mut s, "sketch.paste", json!({"translate": [0, 60]}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
+}
+
+#[test]
+fn diameter_tapers_accept_decimal_commas_on_either_side() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]], "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
+    let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "1:2,5"}));
+    assert!((pt(&s, "l1.end").y - 20.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": angle["param"], "expression": "-0,5:2,5"}));
+    assert!((pt(&s, "l1.end").y + 10.0).abs() < 1e-6);
+    let expr = &s.doc.param(angle["param"].as_str().unwrap()).unwrap().expr;
+    assert_eq!(solidcraft_doc::expr::diametral_taper_ratio(expr).as_deref(), Some("-0,5:2,5"));
+    assert!(s.execute("parameters.change", &json!({"name": angle["param"], "expression": "1:2,5,6"})).is_err());
+}
+
+#[test]
 fn invalid_diametral_taper_leaves_the_sketch_unchanged() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]]}));

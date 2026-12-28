@@ -4877,6 +4877,23 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
 }
 
 #[test]
+fn create_variable_keeps_the_diameter_taper_label() {
+    let mut h = line([20., 1.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1","x"],"value":"1:10"})).unwrap();
+    h.settle();
+    crate::dim_view::edit_param(&h.app, "d1");
+    h.settle();
+    type_value(&mut h, "slope");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dim:create_variable"}})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param("slope").unwrap().expr, "atan2((1) / 2; (10))");
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper 1:10")));
+}
+
+#[test]
 fn a_diameter_taper_is_drawn_and_edited_as_a_ratio() {
     let mut h = line([20., 20.]);
     h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;

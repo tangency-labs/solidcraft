@@ -1749,7 +1749,15 @@ fn dimension_value_or_definition(
     }
     if let Some(p) = source.param(param) {
         let length = solidcraft_engine::doc::expr::unit_info(&p.unit).is_some_and(|(k, _)| k == solidcraft_engine::doc::expr::Kind::Length);
-        let expr = if length { crate::length_input::stored(source, &p.expr) } else { p.expr.clone() };
+        let expr = if length {
+            crate::length_input::stored(source, &p.expr)
+        } else if let Some(ratio) = diametral_taper_ratio(&p.expr)
+            && solidcraft_engine::cmd::is_taper_dimension(source, param)
+        {
+            ratio
+        } else {
+            p.expr.clone()
+        };
         format!("{name} = {expr}")
     } else {
         measured.map_or_else(|| typed.to_string(), |expr| format!("{name} = {expr}"))

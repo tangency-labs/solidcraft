@@ -1131,8 +1131,17 @@ pub fn diametral_taper_expression(text: &str) -> Option<String> {
     }
     let (diameter, run) = text.split_once(':')?;
     let (diameter, run) = (diameter.trim().replace('−', "-"), run.trim());
-    let change = diameter.parse::<f64>().ok()?;
-    let length = run.parse::<f64>().ok()?;
+    let number = |text: &str| {
+        if text.contains(',') {
+            // Use the lexer's decimal comma rules, including a leading comma but not a trailing one.
+            is_bare_number(text).then_some(())?;
+            text.replace(',', ".").parse::<f64>().ok()
+        } else {
+            text.parse::<f64>().ok()
+        }
+    };
+    let change = number(&diameter)?;
+    let length = number(run)?;
     let slope = (change / 2.0) / length;
     if !length.is_finite() || length <= 0.0 || !slope.is_finite() || slope == 0.0 {
         return None;
