@@ -483,7 +483,11 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let active_occurrence_path = s.active_occurrence_path.take();
     let repair = bool_(p, "repair").unwrap_or(false);
     let keep_mesh = !bool_(p, "replace_source").unwrap_or(true);
-    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, keep_mesh, parts_apart: false });
+    let result = add_feature(
+        s,
+        p,
+        FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, keep_mesh, named_by_inputs: true, parts_apart: false },
+    );
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     result
