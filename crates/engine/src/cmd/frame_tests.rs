@@ -12752,6 +12752,69 @@ fn end_plate_on_both_tube_ends_defaults_to_section_plus_twenty() {
     assert_eq!(*direction, solidcraft_doc::end_cap::Direction::Inward);
 }
 
+/// Paste every feature of `s` moved by 500 along y: each
+/// body is where the original's is, 500 further, and the paste reports no error.
+fn paste_all_beside(s: &mut Session) {
+    let before = bodies(s);
+    let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    run(s, "timeline.copy", json!({"features": features}));
+    let pasted = run(s, "timeline.paste", json!({"translate": [0, 500, 0]}));
+    assert!(pasted["errors"].as_array().unwrap().is_empty(), "{pasted}");
+    let after = bodies(s);
+    assert_eq!(after.len(), 2 * before.len(), "{after:?}");
+    for b in &before {
+        let shifted = |p: [f64; 3]| [p[0], p[1] + 500.0, p[2]];
+        assert!(
+            after.iter().any(|c| c.0 != b.0 && rel(c.1, b.1) < 1e-9 && near3(c.2, shifted(b.2)) && near3(c.3, shifted(b.3))),
+            "no copy of {b:?} in {after:?}"
+        );
+    }
+}
+
+/// A frame part pasted with the members it is on goes on the pasted members (#43329).
+#[test]
+fn a_pasted_end_plate_cap_and_mounting_plate_go_on_the_pasted_member() {
+    let top = |s: &Session| face_pick(s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    for direction in ["inward", "outward"] {
+        let mut s = capped_post(tube());
+        let faces = json!([top(&s)]);
+        run(&mut s, "frame.end_plate", json!({"faces": faces, "direction": direction}));
+        paste_all_beside(&mut s);
+        let mut s = capped_post(tube());
+        let faces = json!([top(&s)]);
+        run(&mut s, "frame.end_cap", json!({"faces": faces, "thickness": 6, "direction": direction}));
+        paste_all_beside(&mut s);
+    }
+    let mut s = plate_post();
+    let p = rectangular_plate(&s, true);
+    run(&mut s, "frame.plate", p);
+    paste_all_beside(&mut s);
+}
+
+#[test]
+fn a_pasted_gusset_goes_between_the_pasted_supports() {
+    let mut s = gusset_joint();
+    let p = gusset_args(&s);
+    run(&mut s, "frame.gusset", p);
+    paste_all_beside(&mut s);
+}
+
+/// A pasted end plate names the pasted member, not the original's.
+#[test]
+fn a_pasted_end_plate_names_its_own_member() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top], "direction": "outward"}));
+    let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    run(&mut s, "timeline.copy", json!({"features": features}));
+    run(&mut s, "timeline.paste", json!({"translate": [0, 500, 0]}));
+    let f = s.doc.features.last().unwrap();
+    let solidcraft_doc::FeatureKind::FrameEndPlate { ends, .. } = &f.kind else { panic!("{}", f.name) };
+    let anchor = crate::cmd::sketch::face::anchor(&ends[0].plane).unwrap();
+    assert!(!features.contains(&anchor.target.origin_feature) && !features.contains(&ends[0].member.feature.0), "{anchor:?}");
+    assert_ne!(anchor.target.body, "Post");
+}
+
 #[test]
 fn ends_of_another_profile_are_left_out_with_the_reason() {
     let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));

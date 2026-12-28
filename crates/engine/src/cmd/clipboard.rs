@@ -595,6 +595,20 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
+        // So are the ends that end caps and end plates close, a gusset's two supports and the face
+        // a mounting plate lies on: the copy goes on the pasted members.
+        let (what, planes): (&str, Vec<&mut PlaneRef>) = match &mut kind {
+            FeatureKind::FrameEndCap { ends, .. } => ("end cap", ends.iter_mut().map(|end| &mut end.plane).collect()),
+            FeatureKind::FrameEndPlate { ends, .. } => ("end plate", ends.iter_mut().map(|end| &mut end.plane).collect()),
+            FeatureKind::FrameGusset { supports, .. } => ("gusset", supports.iter_mut().map(|support| &mut support.plane).collect()),
+            FeatureKind::FramePlate { plane, .. } => ("mounting plate", vec![plane]),
+            _ => ("", Vec::new()),
+        };
+        for plane in planes {
+            if let Some(anchor) = super::sketch::face::anchor_mut(plane) {
+                anchors.apply(anchor, what, &mut notices)?;
+            }
+        }
         // So are a joint plate's faces, one per joint: the copy sits on the pasted members.
         if let FeatureKind::FrameJointPlate { joints, .. } = &mut kind {
             for joint in joints {
