@@ -15,9 +15,9 @@ fn loops_of(face: &Face) -> Vec<TopoLoop> {
     face.loops.iter().map(read).collect()
 }
 
-fn points_of(record: &Brep, loops: &[TopoLoop]) -> Vec<Vec3> {
+fn points_of(record: &Brep, loops: &[TopoLoop]) -> Vec<Option<Vec3>> {
     let point = |l: &TopoLoop| match l {
-        TopoLoop::Vertex(v) => record.vertices.get(*v as usize).map(|v| Vec3::from(v.point)),
+        TopoLoop::Vertex(v) => Some(record.vertices.get(*v as usize).map(|v| Vec3::from(v.point))),
         TopoLoop::Edges(_) => None,
     };
     loops.iter().filter_map(point).collect()

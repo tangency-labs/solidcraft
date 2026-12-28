@@ -248,8 +248,8 @@ struct Side {
     /// Whether its shell uses the face along the natural normal of `surface`; `None` for a face in
     /// no shell, or whose side cannot be read.
     forward: Option<bool>,
-    /// The points of its loops of one vertex, in loop order.
-    points: Vec<Vec3>,
+    /// The point of each of its loops of one vertex, in loop order; `None` where it cannot be read.
+    points: Vec<Option<Vec3>>,
 }
 
 /// A straight edge between two faces.
@@ -290,7 +290,7 @@ impl Shape {
                 let points = loops
                     .iter()
                     .filter_map(|l| match l {
-                        TopoLoop::Vertex(v) => body.vertex_point(*v as usize),
+                        TopoLoop::Vertex(v) => Some(body.vertex_point(*v as usize)),
                         TopoLoop::Edges(_) => None,
                     })
                     .collect();
@@ -375,7 +375,7 @@ fn invalid(reason: &'static str) -> Refused {
 
 /// The sampled points of a face's boundary: the samples of its loops' edges and the points of its
 /// vertex loops (`points`, in loop order).
-fn boundary(loops: &[TopoLoop], points: &[Vec3], samples: &[Vec<Vec3>]) -> Vec<Vec3> {
+fn boundary(loops: &[TopoLoop], points: &[Option<Vec3>], samples: &[Vec<Vec3>]) -> Vec<Vec3> {
     let mut out = Vec::new();
     let mut points = points.iter();
     for l in loops {
@@ -387,7 +387,7 @@ fn boundary(loops: &[TopoLoop], points: &[Vec3], samples: &[Vec<Vec3>]) -> Vec<V
                     }
                 }
             }
-            TopoLoop::Vertex(_) => out.extend(points.next().copied().filter(|p| p.is_finite())),
+            TopoLoop::Vertex(_) => out.extend(points.next().copied().flatten().filter(|p| p.is_finite())),
         }
     }
     out

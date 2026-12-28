@@ -3491,7 +3491,11 @@ impl Body {
     /// `query`'s answer, checked as [`Body::require_brep_query`] checks before it and again
     /// after it: a held body whose record a fallback read made and failed is refused with why,
     /// not answered from the empty record that stood in.
-    pub(crate) fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a mesh body; [`KernelError::Failed`] for a held body whose
+    /// record was made and failed; `query`'s own.
+    pub fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
         self.require_brep_query(what)?;
         let answer = query()?;
         self.record_failed(what)?;
