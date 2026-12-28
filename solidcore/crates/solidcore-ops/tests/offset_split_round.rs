@@ -188,6 +188,83 @@ const B: RearMove = RearMove {
     pick: [29.171999999999997, 36.44, 10.952],
 };
 
+fn front_round(case: RearMove) -> Body {
+    common::all_fixes();
+    let [length, _, height] = case.size;
+    let b = make_box([0.0; 3], case.size).unwrap();
+    let edge = common::edge_at(&b, [length / 2.0, 0.0, height]);
+    let start = common::vertex_at(&b, [0.0, 0.0, height]);
+    let knots = [0.0, 0.0, case.at, 1.0, 1.0];
+    fillet_variable(&b, edge, start, 1, &knots, &case.radii).unwrap();
+    b
+}
+
+/// Before a pick or a second round can build any missing trims, each piece must
+/// follow its own arc at the arc's parameter. Checking only the ends misses both
+/// a swapped pair and a straight UV line run at the wrong speed.
+#[test]
+fn the_front_round_keeps_both_section_trims_before_a_pick() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::{edge, edgeuse::p1::uv_trim_curve, topology_traverser::face_edges};
+    use solidcore_ops::session::with_body;
+
+    // Observe the live uses. Reading an SMB copy checks trims and can raise tolerances.
+    let body = front_round(B);
+    let mut before = Vec::new();
+    with_body("section trims before pick", &body, |k, b| {
+        let zone = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                matches!(
+                    b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::BallPatch(_)
+                )
+            })
+            .unwrap();
+        let arcs = face_edges(b, zone)?;
+        assert_eq!(arcs.len(), 2);
+        for e in arcs {
+            let faces = edge::faces(b, e, None)?;
+            assert_eq!(faces.len(), 2);
+            let piece = faces.into_iter().find(|&f| f != zone).unwrap();
+            let round = b.face(piece)?.surface.as_ref().unwrap();
+            let eu = edge::edgeuse_of_face(b, e, Some(piece))?.unwrap();
+            let (trim, holder) = uv_trim_curve(b, eu)?;
+            let trim = trim.unwrap();
+            assert_eq!(holder, Some(eu));
+            let arc = b.edge(e)?;
+            before.push((e, arc.tolerance));
+            // At 7/16 the cubic Hermite fit on [3/8, 1/2] misses by about 0.000129 mm.
+            // At 7/8 the two arcs themselves are more than 0.00032 mm apart.
+            for s in [7.0 / 16.0, 7.0 / 8.0] {
+                let t = arc.interval.evaluate(s);
+                let p = arc.curve.as_ref().unwrap().evaluate_point(k, t)?;
+                let uv = trim.evaluate_point(k, t)?;
+                let q = round.evaluate_point(k, solidcore::Point2::new(uv.x, uv.y))?;
+                // The same budget as attaching the trim, which doubles its distance.
+                assert!(
+                    2.0 * p.distance(q) <= arc.tolerance,
+                    "{e:?} at {t}: {p:?} vs {q:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let picked = pick::faces(&body, &[B.pick], 1e-3).unwrap().unwrap();
+    assert_eq!(picked.len(), 1);
+    with_body("section tolerances after pick", &body, |_, b| {
+        for (e, tolerance) in before {
+            assert_eq!(b.edge(e)?.tolerance, tolerance, "{e:?}");
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// A single round adds one face, three edges and two vertices to the box. A peak
 /// splits both rails and adds a crease. At a dip two arcs take the crease's place,
 /// with the corner ball between them. The rear round, if present, adds another
@@ -195,13 +272,8 @@ const B: RearMove = RearMove {
 fn move_rear(case: RearMove, distance: f64, front_counts: [usize; 3]) {
     use solidcore_ops::{blend, Blend, Corners};
 
-    common::all_fixes();
     let [length, width, height] = case.size;
-    let b = make_box([0.0; 3], case.size).unwrap();
-    let edge = common::edge_at(&b, [length / 2.0, 0.0, height]);
-    let start = common::vertex_at(&b, [0.0, 0.0, height]);
-    let knots = [0.0, 0.0, case.at, 1.0, 1.0];
-    fillet_variable(&b, edge, start, 1, &knots, &case.radii).unwrap();
+    let b = front_round(case);
     assert_eq!(b.counts().unwrap(), front_counts, "front round");
     let [faces, edges, vertices] = front_counts;
     let expected = if let Some(r) = case.rear {

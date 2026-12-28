@@ -47,7 +47,9 @@
 //! it pass (`split_at_rail_creases`): a round it takes whole stays whole, as does one the split
 //! cannot take. Not the fork's
 //! (#22021): a dip's zone is made through its circles' points taken onto the corner ball's
-//! sphere, so that it lies on the sphere its definition names. Not the fork's
+//! sphere, so that it lies on the sphere its definition names. Where the stitch keeps
+//! the zone's arc, [`attach_dip_trim`] gives its neighbouring piece the corresponding
+//! section trim at the arc's own parameter. Not the fork's
 //! (tangency-labs/solidcraft#29652): a round past its faces (a cliff overflow) whose law dips or
 //! peaks is split and built the same way on the intermediate body, before the trim at the creases
 //! ([`FilletSession::build_law_corners_in_sheet`]): the trim then cuts the exact round, and may
@@ -706,7 +708,7 @@ impl FilletSession<'_> {
             .into_iter()
             .filter(|f| !stayed.contains(f))
             .collect();
-        let of = faces_of_pieces(k, target, after.into_iter(), kept)?;
+        let mut of = faces_of_pieces(k, target, after.into_iter(), kept)?;
         for (&f, kind) in of.iter().zip(kinds) {
             if let Some(kind) = kind {
                 self.mark_blend_face(k, key_of(EntityRef::Face(f)).key, kind)?;
@@ -903,7 +905,7 @@ impl FilletSession<'_> {
             // corner ball's patch, as the session marks the faces it made before the merge
             let zone_key = key_of(EntityRef::Face(zone_face)).key;
             self.mark_blend_face(k, zone_key, BlendFaceKind::Corner(CornerKind::Ball))?;
-            zones.push(zone_face);
+            zones.push((zone_face, before, after));
             stitch.push(zone_face);
         }
 
@@ -972,13 +974,106 @@ impl FilletSession<'_> {
                 .ok_or_else(|| not_found(i, LawCornerSearch::CornerEdge))?;
             edge::set_tolerance(target, crossing, tol, true, true)?;
         }
-        for &zone in &zones {
+        for (zone, before, after) in zones {
             for e in face_edges(target, zone)? {
                 edge::set_tolerance(target, e, tol, true, true)?;
+                // The same two sections used to make the zone above.
+                attach_dip_trim(k, target, e, before, true)?;
+                attach_dip_trim(k, target, e, after, false)?;
             }
+            of.push(zone);
         }
-        Ok(of.into_iter().chain(zones).collect())
+        Ok(of)
     }
+}
+
+/// The stitch can keep the sphere zone's arc and discard the piece's trim. The two
+/// rational quadratics trace the same touch circle at different speeds: multiplying
+/// weight i by r^i changes the parameter to r t / (1 - t + r t). Fitting that map on
+/// demand can cost most of the edge's tolerance, which attachment then doubles.
+///
+/// Use the piece's own end section where [`crate::eval::pcurve::boundary_iso`] proves
+/// the stored trim against the whole arc. Add the net's distance to the definition,
+/// rounded up. Where that proof cannot cover the trim without growing the edge,
+/// leave its construction to the ordinary drop.
+fn attach_dip_trim(k: &Kernel, b: &mut Brep, e: EdgeId, piece: FaceId, before: bool) -> Result<()> {
+    use crate::curve::from_parameters::{record_of, uv_trim};
+    use crate::eval::pcurve::boundary_iso;
+    use crate::geom::certified::sum_bounds;
+    use crate::surface::face_surface::spline_record;
+    use crate::topology::edgeuse::p1::{set_uv_trim_curve, uv_trim_curve, UvTrimCurveArg};
+
+    let Some(eu) = edge::edgeuse_of_face(b, e, Some(piece))? else {
+        return Ok(());
+    };
+    if uv_trim_curve(b, eu)?.0.is_some() {
+        return Ok(());
+    }
+    let face = b.face(piece)?;
+    let Some(SurfaceKind::ProceduralBlend(blend)) = face.surface.as_ref().map(Surface::kind) else {
+        return Ok(());
+    };
+    let edge = b.edge(e)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(());
+    };
+    if blend.is_uncertified() || !matches!(curve.kind(), CurveKind::BSpline(_)) {
+        return Ok(());
+    }
+    // The section is at u-max before the dip and u-min after it. Orienting
+    // the body can swap u and v. boundary_iso numbers the two v ends first.
+    let domain = blend.net().natural_uv_domain();
+    let (side, section) = if blend.definition().swapped {
+        let v = if before {
+            domain.v_max()
+        } else {
+            domain.v_min()
+        };
+        (
+            usize::from(before),
+            Extent2d::from_bounds(domain.u_min(), v, domain.u_max(), v),
+        )
+    } else {
+        let u = if before {
+            domain.u_max()
+        } else {
+            domain.u_min()
+        };
+        (
+            2 + usize::from(before),
+            Extent2d::from_bounds(u, domain.v_min(), u, domain.v_max()),
+        )
+    };
+    if !section.is_contained_by(&face.uv_domain, 0.0) {
+        return Ok(());
+    }
+    // boundary_iso accepts an affine map first if it fits its cap. Reserve the
+    // net's error there, so that a line too far from the definition cannot
+    // displace the rational map that would fit.
+    let budget = 0.5 * edge.tolerance;
+    let (cap, _) = sum_bounds(budget, -blend.bound());
+    if !cap.is_finite() || cap <= 0.0 {
+        return Ok(());
+    }
+    let net = spline_record(blend.net())?;
+    let arc = record_of(k, curve, &edge.interval)?;
+    let range = [edge.interval.min(), edge.interval.max()];
+    let Ok(Some(iso)) = boundary_iso(&net, &arc.curve, range, cap) else {
+        return Ok(());
+    };
+    let (_, distance) = sum_bounds(iso.gap, blend.bound());
+    if iso.side == side && distance <= budget {
+        let trim = uv_trim(&iso.pcurve, &edge.interval, [1.0; 2])?;
+        set_uv_trim_curve(
+            b,
+            eu,
+            UvTrimCurveArg::New(Box::new(trim)),
+            distance,
+            true,
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 /// `sm_PieceOfFace` (the fork's 7babe17) for each of `faces`, as `BuildLawCorners` maps
