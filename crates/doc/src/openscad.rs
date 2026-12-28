@@ -932,7 +932,7 @@ impl Writer<'_> {
     /// The loop of placements that turn about one axis by whole steps.
     fn ring(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<String> {
         let Some(PatternKind::Circular { origin, axis, count, .. }) = pattern else { return None };
-        let (axis, step) = csg::turn_about(mats.first()?, axis.0.into())?;
+        let (axis, step) = csg::turn_about(mats.first()?, axis.0)?;
         let at = super::point(vals, origin).ok()?;
         let turned = |n: usize| crate::rigid(Vec3::ZERO, at, axis, step * n as f64);
         if !mats.iter().enumerate().all(|(i, m)| csg::same_placement(m, &turned(i + 1))) {
