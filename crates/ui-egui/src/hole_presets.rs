@@ -58,7 +58,16 @@ struct ThreadOptions {
 
 impl Default for ThreadOptions {
     fn default() -> Self {
-        Self { handedness: "right".into(), full_length: true, depth: None, modeled: false, ease_out: None, drill: None, class: None, unknown: BTreeMap::new() }
+        Self {
+            handedness: "right".into(),
+            full_length: true,
+            depth: None,
+            modeled: false,
+            ease_out: None,
+            drill: None,
+            class: None,
+            unknown: BTreeMap::new(),
+        }
     }
 }
 
