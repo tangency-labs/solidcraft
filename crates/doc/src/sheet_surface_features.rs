@@ -1359,6 +1359,7 @@ impl SurfaceSheet {
             if matches!(at(1)?, Seg2::Line { .. }) {
                 return None;
             }
+            let along = |p: Vec2| Some((p - end).dot(d));
             let mut deepest = end;
             for m in 1..n {
                 let s = at(m)?;
@@ -1369,17 +1370,17 @@ impl SurfaceSheet {
                 // the edge, and the outline would be followed round all of it to the line on its
                 // far side.
                 if matches!(s, Seg2::Arc { .. }) && depth(s.point_at(0.5)) < -1e-9 {
-                    return Some((deepest - end).dot(d));
+                    return along(deepest);
                 }
                 let hit = meets(s).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
-                    return Some((p - end).dot(d));
+                    return along(p);
                 }
                 // However shallow its slant, a line that runs into the panel is followed to the
                 // bend's start; one that runs along the edge (to 1e-7 mm) or back out is not.
                 let to = s.point_at(if back { 0.0 } else { 1.0 });
                 if depth(to) <= depth(deepest) + 1e-7 {
-                    return Some((deepest - end).dot(d));
+                    return along(deepest);
                 }
                 deepest = to;
             }
