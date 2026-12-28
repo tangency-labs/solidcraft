@@ -580,7 +580,7 @@ pub fn step_side(
     let mut parts = Vec::with_capacity(contacts.len());
     // The parts' sides and their steps in the new outline, each with whether the part went into
     // the sheet: the inside is to the left along the side where the outline turns to `across`.
-    let mut new: Vec<(usize, bool)> = Vec::with_capacity(contacts.len().saturating_mul(3));
+    let mut new: Vec<(usize, bool)> = Vec::new();
     let turned = doubled_area(polygon, (a, u, across)) < 0.0;
     // How far along the side the outline has been cut, and whether a part ran to its far corner.
     let (mut reached, mut ended) = (0.0, false);
