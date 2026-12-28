@@ -278,8 +278,10 @@ pub(crate) fn joint_group(weld_type: &str) -> Option<(&'static str, &'static [Jo
 /// the joint again from them. They replace the picks of `template` in the type's group (`line`, or
 /// `groove` for a butt weld); the other groups are dropped. Its `stretch` and `contact` are the joint's. A fillet goes in inside
 /// corners, butt and edge welds in flush joints, a tack in either; plug, spot, seam, stud and
-/// surfacing welds are not made along a joint. The seams round a flush tab in a slot get one butt
-/// or edge weld, on the first of them: it runs all round the slot (T264). Nothing is built: each
+/// surfacing welds are not made along a joint. All around is off: each joint has its own weld, and all around
+/// each of them would lay the whole ring. The seams round a flush tab in a slot get one butt
+/// or edge weld, on the first of them: it runs all round the slot (T264); so do the sides of a box section's
+/// mitre (W118). Nothing is built: each
 /// weld builds from its settings as one picked by hand.
 pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &[&Body], names: &[&str]) -> JointWelds {
     let mut out = JointWelds::default();
@@ -354,7 +356,9 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
         let mut settings = template.clone();
         settings.picks = [(group.to_owned(), picks)].into_iter().collect();
         settings.stretch = picked.stretch;
-        settings.contact = picked.contact;
+        let own = EVERY_PIECE && template.weld_type == "fillet";
+        settings.contact = picked.contact.or_else(|| if own { own_piece([*first.0, *second.0], &picked.joint) } else { None });
+        settings.all_around = false;
         out.welds.push((i, settings));
     }
     out

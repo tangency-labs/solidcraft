@@ -319,13 +319,12 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             render(sink, [Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target(&target)]);
             hovered = hovered.or(outcome.hovered.and_then(|index| mine.get(index).copied()));
             if outcome.clear {
-                // (a row taken out is left empty, so the others keep their places: `chips` drops its pick)
-                for &i in &mine {
-                    selected[i].clear();
+                for &i in mine.iter().rev() {
+                    selected.remove(i);
                 }
                 *event = WeldPanelEvent::PicksChanged;
             } else if let Some(&i) = outcome.removed.and_then(|index| mine.get(index)) {
-                selected[i].clear();
+                selected.remove(i);
                 *event = WeldPanelEvent::PicksChanged;
             } else if let Some(on) = outcome.chain {
                 *event = WeldPanelEvent::SketchChain(on);
@@ -355,8 +354,9 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 state.side = 0;
             }
             render(sink, [Field::toggle("flip_up", "Below the sketch", &mut state.flip_up)]);
-            if state.weld_type == WeldType::Edge {
-                return;
+            // (an edge weld's are below, with those on parts)
+            if state.weld_type == WeldType::Fillet && !state.no_corners {
+                render(sink, [Field::choice("fillet_corners", "Corners", &mut state.fillet_corners, &["Wrapped", "Mitred"])]);
             }
         } else if sided(state) && state.no_other_side.is_none() {
             // the side is a choice only where the bead can be built on either: a fillet's corner on
@@ -452,10 +452,25 @@ pub(super) fn sided(state: &WeldPanelState) -> bool {
         WeldType::Fillet => true,
         // (an edge weld's other side: the plates' far ends behind the joint)
         WeldType::Edge => true,
-        // (a T cut from one face too: pg2 W2, 14 Dec, the side follows the model)
-        WeldType::Butt => matches!(state.groove, 7 | 8) || state.t_one_face,
+        WeldType::Butt => !state.fills_relief() || state.fills_to_a_depth(),
         _ => false,
     }
+}
+
+/// Whether the weld is a butt weld in a groove cut from one face of the plates only: the other side
+/// alone is refused there (W97). Not on a T, where the side follows the model (pg2 W2, 14 Dec), nor on a
+/// mitre, whose two seams are its sides.
+fn cut_one_way(state: &WeldPanelState) -> bool {
+    state.weld_type == WeldType::Butt
+        && !state.t_one_face
+        && !state.mitre_joint
+        && !state.fills_relief()
+        && matches!(state.groove_name(), "v" | "bevel" | "u" | "j" | "y" | "hy")
+}
+
+/// Whether the weld is a flare weld on parts: a round beside a flat, or two rounds.
+fn flares(state: &WeldPanelState) -> bool {
+    state.weld_type == WeldType::Butt && !state.floating && solidcraft_engine::doc::weld::FLARE_GROOVES.contains(&state.groove_name())
 }
 
 /// The side choice's options, as their hover text (catalog keys).
@@ -476,6 +491,12 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
     }
     let current = if state.both_sides { 2 } else { state.side.min(1) };
     let mut selected = current;
+    let off = if no_both {
+        Some((2, solidcraft_engine::doc::weld_build::NO_BOTH_T))
+    } else {
+        cut_one_way(state)
+            .then_some((1, "This groove is open on the other face only, so there is nothing to fill from this side. Both gives it a backing run."))
+    };
     let field = Field::control(
         id,
         Control::Icons {
@@ -484,7 +505,7 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
             labels: &SIDE_LABELS,
             icons: &["weld_side_arrow", "weld_side_other", "weld_side_both"],
             selected: &mut selected,
-            off: no_both.then_some((2, solidcraft_engine::doc::weld_build::NO_BOTH_T)),
+            off,
         },
     );
     render(sink, [field]);
@@ -566,7 +587,9 @@ pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelStat
     let mut selected = current;
     let labels: Vec<&'static str> = choices.iter().map(|choice| choice.2).collect();
     let icons: Vec<&'static str> = choices.iter().map(|choice| finish_icon(weld_type, choice.3)).collect();
-    render(sink, [Field::control(id, Control::Icons { leading: None, label, labels: &labels, icons: &icons, selected: &mut selected, off: None })]);
+    // (nothing to hollow out: greyed with its reason, w451)
+    let off = state.no_hollow.filter(|_| weld_type == WeldType::Butt).and_then(|why| Some((choices.iter().position(|c| c.0 == Face::Concave)?, why)));
+    render(sink, [Field::control(id, Control::Icons { leading: None, label, labels: &labels, icons: &icons, selected: &mut selected, off })]);
     if selected != current
         && let Some((face, blended, ..)) = choices.get(selected)
     {
@@ -961,6 +984,10 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     // weld playground): it goes in the weld table; a saved weld's density is kept as it is.
     // (a butt weld's passes have a section of their own: [`passes`])
     let inside = match state.weld_type {
+        // (a relief filled is through the sheet already, and its halves meet at one height)
+        _ if state.fills_relief() => return,
+        // (a sketch has no parts for a penetration to lie in)
+        WeldType::Fillet if state.floating => "Shape per half",
         WeldType::Fillet => "Penetration, shape per half",
         WeldType::Butt
         | WeldType::Edge
@@ -981,6 +1008,10 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             return;
         }
         let unit = if state.unit.0 == "mm" { tr!("ui.weld.mm") } else { state.unit.0.as_str() };
+        if state.floating {
+            second_half(sink, state);
+            return;
+        }
         let rows = vec![SizeRow {
             name: "s",
             label: "Throat with penetration",

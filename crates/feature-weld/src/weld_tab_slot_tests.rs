@@ -173,6 +173,333 @@ fn the_edge_weld_caps_the_clearance_round_the_tab_in_one_piece() {
     assert!(matches!(slot_cap(&slot, &plate, Some(0.3), None, EdgeCorner::Wrap), Err(SlotRefusal::CapTooNarrow { .. })));
 }
 
+/// W789: the cap beside a stretch of the rim alone, 1 high on 6.3: a segment of a circle r (3.15^2 + 1) / 2 = 5.46125,
+/// half its angle asin(3.15 / 5.46125) = 0.6148, 4.2835 mm2, its middle 0.15 off the tab. Along a side from x -5 to 5:
+/// 42.83 mm3. From x 0 round the corner to y 0: 10 + 3 along the tab and 2 x 0.15 at the corner's mitre, 13.3 x 4.2835.
+/// The two ends the other way about are the same stretch, and what is left of the ring is the rest of it.
+#[test]
+fn the_cap_beside_a_stretch_of_the_slot_s_rim_is_that_part_of_the_ring_w789() {
+    let (slot, [plate, _]) = read(0.3);
+    let face = Some(EdgeFace::Convex { height: 1.0 });
+    let (r, half) = (5.46125_f64, (3.15_f64 / 5.46125).det_asin());
+    let section = r * r * (half - half.det_sin() * half.det_cos());
+    let beside = |stretch: [[f64; 3]; 3]| {
+        let cap = slot_cap_beside(&slot, &plate, None, face, EdgeCorner::Material.into(), stretch).unwrap();
+        assert_eq!(cap.lumps().unwrap().len(), 1, "{stretch:?}: one piece");
+        cap.volume_at(1e-9).unwrap()
+    };
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-4 * want, "{what}: {got} against {want}");
+    near(beside([[-5.0, 3.3, 0.0], [0.0, 3.3, 0.0], [5.0, 3.3, 0.0]]), 10.0 * section, "along a side");
+    let (a, corner, b) = ([0.0, 3.3, 0.0], [10.3, 3.3, 0.0], [10.3, 0.0, 0.0]);
+    near(beside([a, corner, b]), 13.3 * section, "round a corner");
+    near(beside([b, corner, a]), 13.3 * section, "the other way about");
+    let ring = slot_cap(&slot, &plate, None, face, EdgeCorner::Material).unwrap().volume_at(1e-9).unwrap();
+    near(beside([a, [-10.3, 0.0, 0.0], b]) + 13.3 * section, ring, "the rest of the ring");
+}
+
+/// W518: a tab whose top is a triangle of 40, 40 and 40 root 2, its corners 45, 90 and 45 degrees, flush in a 1.5 mm
+/// sheet, the gap g all round. The flat mark goes 0.75 on each side of the gap; the slot's sharp corners lie
+/// g / sin 22.5 from the tab's. At g 0.4 that is 1.045 and a wrap reaches 1.15: both stay wrapped. At 0.5 it is
+/// 1.307 and a wrap reaches 1.25: both are mitred, but the one clicked as wrapped is left. Mitred the mark covers
+/// 136.568542 (g + 1.5) + 5.828427 ((g + 0.75)2 - 0.752) mm2, and each wrap 1.236117 (g + 0.75)2 less, 0.2 thick.
+#[test]
+fn a_sharp_slot_corner_the_wrap_does_not_reach_is_mitred_w518() {
+    let prism = |points: [[f64; 2]; 3], z: [f64; 2]| {
+        let outer = Loop2::polygon(&points.map(|[x, y]| Vec2::new(x, y)));
+        extrude_planar_regions(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], z[0], z[1]).unwrap()
+    };
+    let tip = ([0.0; 3], EdgeCorner::Wrap);
+    for (g, clicked, wrapped, want) in [(0.4, None, 2, 52.128062), (0.5, None, 0, 55.793102), (0.5, Some(tip), 1, 55.406816)] {
+        let out = (1.0 + 2.0_f64.sqrt()) * g;
+        let slot = prism([[-out, -g], [40.0 + g, -g], [40.0 + g, 40.0 + out]], [-2.0, 1.0]);
+        let plate = boolean(&cuboid([-30.0, -30.0, -1.5], [70.0, 70.0, 0.0]), &slot, BoolOp::Cut).unwrap().unwrap();
+        let tab = prism([[0.0, 0.0], [40.0, 0.0], [40.0, 40.0]], [-10.0, 0.0]);
+        let top = |b: &Body, p: [f64; 3]| b.face_hits_by_ray(p, [0.0, 0.0, -1.0]).unwrap()[0].face;
+        let (p, t) = (top(&plate, [20.0, -10.0, 5.0]), top(&tab, [30.0, 10.0, 5.0]));
+        let slot = tab_in_slot(&plate, p, [20.0, -10.0, 0.0], &tab, t).unwrap().expect("a tab in a slot");
+        let corners = EdgeCorners { wrap_sharp: true, at: clicked.into_iter().collect(), ..EdgeCorners::default() };
+        let cap = slot_cap_told(&slot, &plate, None, Some(EdgeFace::Flush), corners).unwrap();
+        let turned = |how: EdgeCorner| cap.notices.iter().filter(|n| matches!(n, EdgeNotice::Corner { corner, .. } if *corner == how)).count();
+        assert_eq!((turned(EdgeCorner::Wrap), turned(EdgeCorner::Material)), (wrapped, 3 - wrapped), "gap {g}: {:?}", cap.notices);
+        let v = cap.body.volume_at(1e-9).unwrap();
+        assert!((v - want).abs() < 1e-5, "gap {g}: {v} against {want}");
+    }
+}
+
+/// The area of a convex cap's section `w` wide and `h` high, a circular segment.
+fn segment(w: f64, h: f64) -> f64 {
+    let r = (w * w / 4.0 + h * h) / (2.0 * h);
+    r * r * (w / 2.0 / r).det_asin() - w / 2.0 * (r - h)
+}
+
+fn near(got: f64, want: f64, what: &str) {
+    assert!((got - want).abs() < 1e-4 * want, "{what}: {got} against {want}");
+}
+
+/// A disc or, with an inner radius, a tube standing on z from `z[0]` to `z[1]`.
+fn round(inner: f64, outer: f64, z: [f64; 2]) -> Body {
+    let bar = |r: f64, z: [f64; 2]| solidcraft_kernel::cylinder([0.0, 0.0, z[0]].into(), [0.0, 0.0, 1.0].into(), r, z[1] - z[0]).unwrap();
+    let whole = bar(outer, z);
+    if inner == 0.0 { whole } else { boolean(&whole, &bar(inner, [z[0] - 1.0, z[1] + 1.0]), BoolOp::Cut).unwrap().unwrap() }
+}
+
+/// The edge weld on the edge of `tab` at `q`, `w` wide where given: its one body and its notices.
+fn edge_on(tab: &Body, plate: &Body, q: [f64; 3], w: Option<f64>, face: &str) -> (Body, Vec<crate::weld_build::WeldNotice>) {
+    use crate::weld::{WeldPick, WeldSettings};
+    let (index, _) = tab.nearest_edge(q.into(), 1e-6).unwrap().expect("the gap's edge");
+    let pick =
+        WeldPick { point: None, edge: Some(q), face: None, body: Some("tab".into()), index: Some(index), name: None, from_edges: None, source: None };
+    let s = WeldSettings {
+        weld_type: "edge".into(),
+        face: face.into(),
+        size: w.map(|w| ("w".to_owned(), w)).into_iter().collect(),
+        picks: [("line".to_owned(), vec![pick])].into_iter().collect(),
+        ..WeldSettings::default()
+    };
+    let mut built = crate::weld_build::build_weld(&s, &[("tab", tab), ("plate", plate)]).unwrap_or_else(|e| panic!("refused: {e}"));
+    assert_eq!(built.bodies.len(), 1);
+    let cap = built.bodies.remove(0);
+    assert_eq!(cap.lumps().unwrap().len(), 1);
+    (cap, built.notices)
+}
+
+/// B40-7, B6-8: a tube in a tube and a disc in a tube, their ends level: a cap round the joint, each
+/// 2 mm wall melted whole: 4 wide and 1 high, by Pappus 2π × 20 × its section (351.3 mm3).
+#[test]
+fn an_edge_weld_round_a_tube_or_a_disc_let_in_a_tube_is_a_ring_w403() {
+    use crate::weld_build::WeldNotice;
+    use crate::weld_edge::EdgeNotice;
+    use std::f64::consts::TAU;
+    let outer = round(20.0, 22.0, [0.0, 30.0]);
+    let q = [20.0, 0.0, 30.0];
+    for (what, tab) in [("tube", round(18.0, 20.0, [0.0, 30.0])), ("disc", round(0.0, 20.0, [28.0, 30.0]))] {
+        let (cap, _) = edge_on(&tab, &outer, q, None, "convex");
+        near(cap.volume_at(1e-9).unwrap(), TAU * 20.0 * segment(4.0, 1.0), what);
+        let b = cap.exact_bounds().unwrap();
+        close(b.min.z, 30.0, "it stands on the ends");
+        close(b.max.x, 22.0, "to the outer tube's skin");
+        let (mark, _) = edge_on(&tab, &outer, q, None, "flat");
+        near(mark.volume_at(1e-9).unwrap(), TAU * 20.0 * 4.0 * crate::weld_edge::FLUSH_MARK, what);
+    }
+    // 10 wide: the two walls are 4, told, never over the bore or past the outside
+    let (cap, notices) = edge_on(&round(18.0, 20.0, [0.0, 30.0]), &outer, q, Some(10.0), "convex");
+    near(cap.volume_at(1e-9).unwrap(), TAU * 20.0 * segment(4.0, 1.0), "as wide as the walls");
+    let told = |n: &WeldNotice| matches!(n, WeldNotice::Edge(EdgeNotice::Wider { asked, spans }) if *asked == 10.0 && (spans - 4.0).abs() < 1e-6);
+    assert!(notices.iter().any(told), "{notices:?}");
+    // 0.1 clearance (B6-8, case 17a), 3 wide: centred on the gap, at radius 20.05
+    let (cap, _) = edge_on(&round(0.0, 20.0, [28.0, 30.0]), &round(20.1, 24.0, [0.0, 30.0]), q, Some(3.0), "convex");
+    near(cap.volume_at(1e-9).unwrap(), TAU * 20.05 * segment(3.0, 0.75), "over the clearance");
+}
+
+/// A 3 mm pin flush in a plate is melted whole: 1.5 of its own radius and 2 of the plate, a dome of
+/// radius 3.5 and, a quarter of the cap's 4 mm width, 1 high: π h (3 R² + h²) / 6.
+#[test]
+fn an_edge_weld_round_a_thin_pin_flush_in_a_plate_covers_it_w403() {
+    let plate = boolean(&cuboid([-20.0, -20.0, -6.0], [20.0, 20.0, 0.0]), &round(0.0, 1.5, [-7.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
+    let (cap, _) = edge_on(&round(0.0, 1.5, [-20.0, 0.0]), &plate, [1.5, 0.0, 0.0], None, "convex");
+    near(cap.volume_at(1e-9).unwrap(), std::f64::consts::PI * (3.0 * 3.5 * 3.5 + 1.0) / 6.0, "the dome");
+}
+
+/// A prism on the outline `lo` to `hi` with its corners rounded by `r`, from z `z[0]` to `z[1]`.
+fn rounded(lo: [f64; 2], hi: [f64; 2], r: f64, z: [f64; 2]) -> Body {
+    use std::f64::consts::FRAC_PI_2;
+    let at = |x: f64, y: f64| Vec2::new(x, y);
+    let arc = |x: f64, y: f64, k: f64| Seg2::Arc { center: at(x, y), radius: r, start: k * FRAC_PI_2, sweep: FRAC_PI_2 };
+    let ([x0, y0], [x1, y1]) = (lo, hi);
+    let mut segs = vec![
+        Seg2::Line { a: at(x0 + r, y0), b: at(x1 - r, y0) },
+        arc(x1 - r, y0 + r, 3.0),
+        Seg2::Line { a: at(x1, y0 + r), b: at(x1, y1 - r) },
+        arc(x1 - r, y1 - r, 0.0),
+        Seg2::Line { a: at(x1 - r, y1), b: at(x0 + r, y1) },
+        arc(x0 + r, y1 - r, 1.0),
+        Seg2::Line { a: at(x0, y1 - r), b: at(x0, y0 + r) },
+        arc(x0 + r, y0 + r, 2.0),
+    ];
+    // (round ends: no straight side there)
+    segs.retain(|s| !matches!(s, Seg2::Line { a, b } if (a.x - b.x).abs() + (a.y - b.y).abs() < 1e-9));
+    let plane = Plane { origin: [0.0; 3].into(), x: [1.0, 0.0, 0.0].into(), y: [0.0, 1.0, 0.0].into() };
+    extrude_planar_regions(&plane, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], z[0], z[1]).unwrap()
+}
+
+/// B7-12: a lid with rounded corners let in a box flush with its rim, 0.2 clear all round: the cap
+/// turns with the corners. 0.2 + the 2 mm rim wide, a quarter of that high, centred on the gap, 0.1
+/// off the lid: sides of 104 and 74 and four quarter turns at radius 5.9. Corners of radius 0.5,
+/// tighter than the 1 mm toe, turn as sharp ones: mitred, the outline 0.1 off the lid's square one.
+#[test]
+fn an_edge_weld_round_a_rounded_lid_let_in_a_box_turns_with_its_corners_w403() {
+    for (r, run) in [(5.8, 2.0 * (104.0 + 74.0) + std::f64::consts::TAU * 5.9), (0.5, 2.0 * (115.8 + 85.8))] {
+        let pocket = rounded([2.0, 2.0], [118.0, 88.0], r + 0.2, [2.0, 41.0]);
+        let boxed = boolean(&cuboid([0.0, 0.0, 0.0], [120.0, 90.0, 40.0]), &pocket, BoolOp::Cut).unwrap().unwrap();
+        let lid = rounded([2.2, 2.2], [117.8, 87.8], r, [38.0, 40.0]);
+        let (cap, _) = edge_on(&lid, &boxed, [60.0, 2.2, 40.0], None, "convex");
+        near(cap.volume_at(1e-9).unwrap(), run * segment(2.2, 0.55), &format!("corners of radius {r}"));
+        let b = cap.exact_bounds().unwrap();
+        // (the box round a bead with round corners is a hair wider than the bead: 1.4e-6)
+        near(b.min.x, 1.0, "half the rim");
+        near(b.max.y, 89.0, "half the rim");
+    }
+}
+
+/// A tab with round ends, 2 mm thick, flush in a slot 0.2 clear in a 6 mm plate: the toes stay 0.2 (the
+/// flush mark's thickness) off the round ends' middles, 0.8 in: 1.8 wide, sides of 20 and two half
+/// turns at radius 1.1. Asked 6 wide it is the same, told.
+#[test]
+fn an_edge_weld_round_a_tab_with_round_ends_stays_one_ring_w403() {
+    use crate::weld_build::WeldNotice;
+    use crate::weld_edge::EdgeNotice;
+    let slot = rounded([-11.2, -1.2], [11.2, 1.2], 1.2, [-7.0, 1.0]);
+    let plate = boolean(&cuboid([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &slot, BoolOp::Cut).unwrap().unwrap();
+    let tab = rounded([-11.0, -1.0], [11.0, 1.0], 1.0, [-20.0, 0.0]);
+    for w in [None, Some(6.0)] {
+        let (cap, notices) = edge_on(&tab, &plate, [0.0, 1.0, 0.0], w, "convex");
+        near(cap.volume_at(1e-9).unwrap(), (40.0 + std::f64::consts::TAU * 1.1) * segment(1.8, 0.45), "round the tab");
+        close(cap.exact_bounds().unwrap().max.x, 12.0, "past the slot's end");
+        let told = notices.iter().any(|n| matches!(n, WeldNotice::Edge(EdgeNotice::Wider { spans, .. }) if (spans - 1.8).abs() < 1e-6));
+        assert_eq!(told, w.is_some(), "{notices:?}");
+    }
+}
+
+/// A tube with a 1 mm wall let in flush in one with 2: the cap melts the thin wall whole and stops at its
+/// bore, 3 wide and 0.75 high, its middle at radius 20.5.
+#[test]
+fn an_edge_weld_round_a_thin_tube_let_in_a_tube_stops_at_its_bore_w419() {
+    let (tube, sleeve) = (round(19.0, 20.0, [0.0, 40.0]), round(20.0, 22.0, [0.0, 40.0]));
+    let (cap, _) = edge_on(&tube, &sleeve, [20.0, 0.0, 40.0], None, "convex");
+    near(cap.volume_at(1e-9).unwrap(), TAU * 20.5 * segment(3.0, 0.75), "the ring");
+    assert_eq!(cap.classify_point([18.5, 0.0, 40.1].into()).unwrap(), solidcraft_kernel::PointClass::Outside, "over the bore");
+}
+
+/// W472: a box section 40 x 40 x 3 flush in a 10 mm plate, sharp or with corners 6 and 3 round: the cap melts
+/// its wall whole and no more, 3 on it and 3 on the plate, 1.5 high, its middle on the section's outline
+/// (160 mitred, 4 x 28 + 12 π round). It was 10 wide, 2 mm of it over the bore. Asked 10 wide it is the same, told.
+#[test]
+fn an_edge_weld_round_a_box_section_let_in_a_plate_stops_at_its_bore_w472() {
+    use crate::weld_build::WeldNotice;
+    use crate::weld_edge::EdgeNotice;
+    let prism = |h: f64, r: f64, z: [f64; 2]| if r > 0.0 { rounded([-h, -h], [h, h], r, z) } else { cuboid([-h, -h, z[0]], [h, h, z[1]]) };
+    for (r, inside, run) in [(0.0, 0.0, 160.0), (6.0, 3.0, 112.0 + TAU * 6.0)] {
+        let plate = boolean(&cuboid([-60.0, -60.0, -10.0], [60.0, 60.0, 0.0]), &prism(20.0, r, [-11.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
+        let tube = boolean(&prism(20.0, r, [-30.0, 0.0]), &prism(17.0, inside, [-31.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
+        for w in [None, Some(10.0)] {
+            let (cap, notices) = edge_on(&tube, &plate, [20.0, 0.0, 0.0], w, "convex");
+            near(cap.volume_at(1e-9).unwrap(), run * segment(6.0, 1.5), &format!("corners {r}, {w:?} wide"));
+            close(cap.exact_bounds().unwrap().max.x, 23.0, "3 on the plate");
+            assert_eq!(cap.classify_point([16.5, 0.0, 0.05].into()).unwrap(), solidcraft_kernel::PointClass::Outside, "over the bore");
+            let told =
+                |n: &WeldNotice| matches!(n, WeldNotice::Edge(EdgeNotice::Wider { asked, spans }) if *asked == 10.0 && (spans - 6.0).abs() < 1e-6);
+            assert_eq!(notices.iter().any(told), w.is_some(), "{notices:?}");
+        }
+    }
+}
+
+/// B7-10, B7-11: a lid 2 thick let in a folded box flush with its rims, 0.2 clear, the box's 2 mm walls apart
+/// at the corners. The butt weld by one edge of the lid or of a wall, or by the lid's top and a rim, fills the
+/// gap round the lid by its 2 mm, corners included: 116 x 86 less 115.6 x 85.6 (80.64 mm2) by 2. The edge
+/// weld by the two tops, by the lid's four edges, or by one with All around, is one cap, 0.2 + 2 wide, its
+/// middle 0.1 off the lid: 2 x (115.8 + 85.8) long. By one edge alone it stays on that side. All the joints
+/// found welded at once get one weld: the lid's top with each of the four rims, and at each corner the lid's
+/// two sides, each level with the end of a wall, 4 + 4 x 2 = 12.
+#[test]
+fn a_lid_let_in_a_folded_box_is_welded_all_round_w419() {
+    use crate::weld::{WeldPick, WeldSettings};
+    use crate::weld_build::build_weld;
+    use crate::weld_joints::{DEFAULT_REACH_MM, JointKind, find_joints_among, welds_on_joints};
+    let mut boxed = cuboid([0.0, 0.0, 0.0], [120.0, 90.0, 2.0]);
+    for (lo, hi) in [([0.0, 2.2], [2.0, 87.8]), ([118.0, 2.2], [120.0, 87.8]), ([2.2, 0.0], [117.8, 2.0]), ([2.2, 88.0], [117.8, 90.0])] {
+        boxed = boolean(&boxed, &cuboid([lo[0], lo[1], 1.0], [hi[0], hi[1], 40.0]), BoolOp::Union).unwrap().unwrap();
+    }
+    let lid = cuboid([2.2, 2.2, 38.0], [117.8, 87.8, 40.0]);
+    let parts = [("lid", &lid), ("box", &boxed)];
+    let blank = |name: &str, index: usize| WeldPick {
+        point: None,
+        edge: None,
+        face: None,
+        body: Some(name.into()),
+        index: Some(index),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let edge = |name: &str, body: &Body, q: [f64; 3]| {
+        let (index, _) = body.nearest_edge(q.into(), 1e-6).unwrap().expect("an edge there");
+        WeldPick { edge: Some(q), ..blank(name, index) }
+    };
+    let top = |name: &str, body: &Body, q: [f64; 3]| {
+        let hit = body.face_hits_by_ray([q[0], q[1], q[2] + 5.0], [0.0, 0.0, -1.0]).unwrap()[0].face;
+        WeldPick { face: Some(q), ..blank(name, hit) }
+    };
+    let make = |kind: &str, group: &str, picks: Vec<WeldPick>, face: &str, all_around: bool| {
+        let s = WeldSettings {
+            weld_type: kind.into(),
+            groove: if kind == "butt" { "square".into() } else { String::new() },
+            face: face.into(),
+            all_around,
+            picks: [(group.to_owned(), picks)].into_iter().collect(),
+            ..WeldSettings::default()
+        };
+        build_weld(&s, &parts).unwrap_or_else(|e| panic!("{kind}: {e}")).bodies
+    };
+    let near_edge = edge("lid", &lid, [60.0, 2.2, 40.0]);
+    let tops = vec![top("lid", &lid, [60.0, 45.0, 40.0]), top("box", &boxed, [60.0, 1.0, 40.0])];
+    for picks in [vec![near_edge.clone()], vec![edge("box", &boxed, [60.0, 2.0, 40.0])], tops.clone()] {
+        let fill = make("butt", "groove", picks, "flat", false);
+        assert_eq!(fill.len(), 1);
+        near(fill[0].volume_at(1e-9).unwrap(), 161.28, "the butt weld");
+    }
+    let four = [[60.0, 2.2, 40.0], [117.8, 45.0, 40.0], [60.0, 87.8, 40.0], [2.2, 45.0, 40.0]].map(|q| edge("lid", &lid, q)).to_vec();
+    for (picks, around) in [(tops, false), (four, false), (vec![near_edge.clone()], true)] {
+        let cap = make("edge", "line", picks, "convex", around);
+        assert_eq!(cap.len(), 1);
+        near(cap[0].volume_at(1e-9).unwrap(), 2.0 * (115.8 + 85.8) * segment(2.2, 0.55), "the cap round the lid");
+    }
+    let one = make("edge", "line", vec![near_edge], "convex", false);
+    assert!(one.len() == 1 && one[0].exact_bounds().unwrap().max.y < 10.0, "one side alone");
+    let bodies = [&lid, &boxed];
+    let joints = find_joints_among(&bodies, DEFAULT_REACH_MM).unwrap();
+    let flush = joints.into_iter().filter(|j| j.joint.kind == JointKind::Flush).collect::<Vec<_>>();
+    for kind in ["butt", "edge"] {
+        let template = WeldSettings { weld_type: kind.into(), face: "flat".into(), ..WeldSettings::default() };
+        let made = welds_on_joints(&template, &flush, &bodies, &["lid", "box"]);
+        assert_eq!((flush.len(), made.welds.len()), (12, 1), "{kind}: {:?}", made.not_applied);
+        assert_eq!(made.not_applied.len(), 11, "{kind}: the others are the same slot's");
+    }
+}
+
+/// W521: the outer edge of a box's rim means the lid let in it, however thick the wall: walls 6 thick and 38 high round a
+/// lid 0.2 clear, filled (108 x 78 - 107.6 x 77.6) x 2 = 148.48 mm3.
+#[test]
+fn the_outer_edge_of_a_thick_box_wall_means_its_lid_w521() {
+    use crate::weld::{WeldPick, WeldSettings};
+    let mut boxed = cuboid([0.0, 0.0, 0.0], [120.0, 90.0, 2.0]);
+    for (lo, hi) in [([0.0, 6.2], [6.0, 83.8]), ([114.0, 6.2], [120.0, 83.8]), ([6.2, 0.0], [113.8, 6.0]), ([6.2, 84.0], [113.8, 90.0])] {
+        boxed = boolean(&boxed, &cuboid([lo[0], lo[1], 1.0], [hi[0], hi[1], 40.0]), BoolOp::Union).unwrap().unwrap();
+    }
+    let lid = cuboid([6.2, 6.2, 38.0], [113.8, 83.8, 40.0]);
+    for q in [[0.0, 45.0, 40.0], [6.0, 45.0, 40.0], [60.0, 90.0, 40.0]] {
+        let pick = WeldPick {
+            point: None,
+            edge: Some(q),
+            face: None,
+            body: Some("box".into()),
+            index: Some(boxed.nearest_edge(q.into(), 1e-6).unwrap().unwrap().0),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let s = WeldSettings {
+            weld_type: "butt".into(),
+            groove: "square".into(),
+            face: "flat".into(),
+            picks: [("groove".to_owned(), vec![pick])].into_iter().collect(),
+            ..WeldSettings::default()
+        };
+        let made = crate::weld_build::build_weld(&s, &[("lid", &lid), ("box", &boxed)]).unwrap_or_else(|e| panic!("{q:?}: {e}")).bodies;
+        assert_eq!(made.len(), 1, "{q:?}");
+        near(made[0].volume_at(1e-9).unwrap(), 148.48, "the gap round the lid");
+    }
+}
+
 /// Welding all the joints found round the flush tab: its four seams get one butt weld, or one edge
 /// weld, on the first; the other three are left as the same slot. That one weld fills the whole
 /// clearance.

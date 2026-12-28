@@ -409,10 +409,12 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 _ => {}
             },
             WeldType::Edge => {
+                // (EDGE_MELT)
+                let melts = format!("With no width given, the bead takes up to {} {} of each plate's edge.", state.shown(2.0), state.unit.0);
                 let hint = if state.mitre_joint {
                     "The bead lies along the mitre's seam. With no width given it is 4 mm wide, a flat one as wide as the thinner wall."
                 } else {
-                    "The bead covers both plate edges: its width comes from the plates."
+                    melts.as_str()
                 };
                 render(sink, [Field::hint("size_edge", hint)]);
             }

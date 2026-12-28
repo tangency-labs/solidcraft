@@ -68,6 +68,25 @@ fn same_axis(a: &Bar, b: &Bar) -> bool {
     dot(a.1, b.1).abs() > 1.0 - IN_LINE && off_skin(&(a.0, a.1, 0.0), b.0) <= TOUCH
 }
 
+/// Whether part `other` stands at an end of `bar` (`edges`: its edges), whose side `side` is face `face`, or
+/// against that side; not one that only runs near it, as a second rail on the same post does.
+/// shortcut: a flat face against a side more than about 20 mm in diameter may read as apart ([`walked_apart`]
+/// closes in slowly there); measure body to body if a bead is ever laid at that bar's end instead.
+fn meets(bar: &Body, edges: &[(Vec<u32>, Vec<Vec3>)], face: usize, side: &Bar, other: &Body) -> bool {
+    let at_end = |f: usize| -> Option<bool> {
+        if f == face || skin(bar, f).is_some_and(|on| same_axis(&on, side)) {
+            return None;
+        }
+        // (not known: with that part, not the bar's other end without a word)
+        let Some(q) = inner_point(bar, f) else { return Some(true) };
+        let out = arr(bar.face_normal_at(f, q.into()).ok().flatten()?);
+        let hits = other.face_hits_by_ray(vsub(q, vscale(out, TOUCH)), out).ok()?;
+        Some(hits.first()?.distance <= DEFAULT_REACH_MM + TOUCH)
+    };
+    let mut beside = edges.iter().filter(|(fs, _)| fs.contains(&(face as u32))).flat_map(|(fs, _)| fs);
+    beside.any(|&f| at_end(f as usize) == Some(true)) || walked_apart([other, bar], TOUCH) <= TOUCH
+}
+
 /// The sawn ends the picks name, each by its edge, its flat face or the bar's side (the end nearer the
 /// click), and which of the picks name one or the round part under one.
 pub(super) fn found(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<Sawn>, Vec<bool>) {
@@ -77,6 +96,13 @@ pub(super) fn found(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<Sawn>, Vec
     for (k, p) in line.iter().enumerate() {
         let body = parts[p.part].1;
         let edges = body.edge_faces_and_points();
+        // a side picked with a part at an end of the bar, or against its side, names the joint with that one,
+        // not the bar's other end
+        let side = if p.edge { None } else { skin(body, p.index) };
+        let with_another = side.is_some_and(|side| {
+            let near = |b: usize| b != p.part && !boxes_beyond(body, parts[b].1, DEFAULT_REACH_MM);
+            names.iter().any(|&b| near(b) && meets(body, &edges, p.index, &side, parts[b].1))
+        });
         let mut nearest: Option<(f64, Sawn)> = None;
         for (e, (fs, _)) in edges.iter().enumerate() {
             let &[f, g] = fs.as_slice() else { continue };
@@ -91,7 +117,7 @@ pub(super) fn found(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<Sawn>, Vec
             // the picked parts, else any beside the bar
             let picked_other = names.iter().copied().filter(|&b| b != p.part);
             let beside = (0..parts.len()).filter(|&b| b != p.part && !names.contains(&b));
-            let beside = beside.filter(|&b| !boxes_beyond(body, parts[b].1, DEFAULT_REACH_MM));
+            let beside = beside.filter(|&b| !with_another && !boxes_beyond(body, parts[b].1, DEFAULT_REACH_MM));
             let clicked = (p.edge || p.index != end as usize).then_some(wall);
             let Some(sawn) = picked_other.chain(beside).find_map(|b| standing([p.part, b], end, n, clicked, &edges, parts)) else { continue };
             let off = p.at.map_or(0.0, |q| dot(vsub(q, sawn.foot), n).abs());

@@ -61,6 +61,7 @@ mod tests {
         ] {
             assert!(saved(invalid.clone()).is_err(), "{invalid}");
         }
+        // (of another process than the setting is for: weld.create's own rule, which names the processes)
         let seam = saved(json!({"weld_type":"seam","spot_look":"marks_ball","nugget_depth":0.3})).unwrap();
         assert_eq!((seam.spot_look.as_str(), seam.nugget_depth), ("marks_ball", Some(0.3)));
         let spans = saved(json!({"weld_type":"fillet","spans":{"count":2,"length_mm":"1 cm","pitch_mm":"40 mm"}})).unwrap().spans.unwrap();
@@ -102,6 +103,8 @@ mod tests {
             json!({"weld_type":"fillet","different_halves":true,"face2":"unknown"}),
             json!({"weld_type":"butt","face2":"flat"}),
             json!({"weld_type":"butt","size":{"h":1,"h2":1}}),
+            json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"fillet","face2":"unknown"}}),
+            json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"butt","face2":"flat"}}),
         ] {
             assert!(matches!(settings(invalid.clone()), Err(crate::EngineError::BadParams { .. })), "{invalid}");
         }
@@ -122,6 +125,7 @@ mod tests {
                 "bead_colour",
                 "blend_toes",
                 "both_sides",
+                "corner_sides",
                 "corners",
                 "corners_at",
                 "density",
@@ -535,6 +539,10 @@ mod tests {
         assert_eq!(note["code"], "hole_under_toe", "{reply}");
         assert_eq!(note["words"]["part"], "Base", "{reply}");
         assert_eq!(note["values"]["joint"].as_f64(), Some(1.0), "{reply}");
+        // in words once, with the place: the toe 4 out from the web, over the hole's middle (W586)
+        let texts: Vec<&str> = entry["notices"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
+        let about: Vec<&&str> = texts.iter().filter(|t| t.contains("hole")).collect();
+        assert!(matches!(about[..], [text] if text.contains("x 8.0 mm, y 9.0 mm, z 8.0 mm")), "{reply}");
         // renamed, the base keeps its geometry and the note names it by its new name
         s.execute("body.rename", &json!({"body":"Base","name":"Plate"})).unwrap();
         let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
@@ -1111,7 +1119,8 @@ pub struct WeldCreateParams {
     #[serde(default)]
     pub wrap_corners: Option<bool>,
     /// How the bead turns its path's corners, for edge welds and fillets alike: mitred, rounded
-    /// or wrapped. Omitted: the type's own (an edge weld's wrap_corners).
+    /// or wrapped. Omitted: the type's own (an edge weld's wrap_corners). An edge weld's corner sharper
+    /// than 60 degrees between its lines is wrapped, not mitred; name it in corners_at to mitre it.
     #[serde(default)]
     pub corners: Option<String>,
     /// Corners turned on their own, each by its point. Omitted: every corner as `corners`.
@@ -1757,7 +1766,8 @@ pub struct WeldStatusEntry {
     /// bead is built over it; concavity_past_standard: the concave face takes joint `joint`'s
     /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`;
     /// joints_lost: `count` of its joints are gone with their part, face or edge, `why` the first,
-    /// and the rest is built; angle_outside_standard / angle_outside_preparation: joint `joint`'s
+    /// and the rest is built; click_cut_off: `count` of the places it was clicked at are no longer on their part, cut or in
+    /// another shape now, the nearest place on it is used; angle_outside_standard / angle_outside_preparation: joint `joint`'s
     /// faces meet at `degrees`, outside `least` to `most` of `source`, built all the same;
     /// row_past_joint: `built` of the `saved` intermittent lengths fit on joint `joint`, `length`
     /// mm long; extent_past_end: From/To runs past the end of its path, `length` mm long, and the

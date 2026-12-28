@@ -199,6 +199,107 @@ fn stations(length: f64, tol: f64) -> [f64; 3] {
 /// [`GrooveRefusal::PicksNotOneChain`] for a groove face in no wall; [`GrooveRefusal::Fill`] with
 /// the size that builds. The errors of the kernel calls otherwise.
 pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Result<BentGrooveWeld> {
+    let read = toe_section(picks, false)?;
+    let (fill, own) = filled_over(picks, &read, options)?;
+    let (body, section, path) = swept_along(picks[0], &read, &fill.region)?;
+    Ok(BentGrooveWeld { body, section, path, fill, zone: read.zone, own })
+}
+
+/// The seam where the ends of a joint of lines and arcs touch with no groove between them (B39-4).
+pub(crate) struct BentSeam<'p, 'a> {
+    left: &'p BentPick<'a>,
+    read: ToeSection,
+    /// The seam on the weld's face and under the root, in the section's own plane.
+    pub(crate) seams: [Seam; 2],
+    /// Where the seam starts on the weld's face, and the way across it from the first part.
+    pub(crate) from: [f64; 3],
+    pub(crate) across: [f64; 3],
+}
+
+impl<'p, 'a> BentSeam<'p, 'a> {
+    /// `None` for ends that stand apart, are prepared, or a T joint.
+    ///
+    /// # Errors
+    /// As [`bent_groove_weld`]'s before it fills.
+    pub(crate) fn read(picks: [&'p BentPick<'a>; 2]) -> Result<Option<Self>> {
+        let read = toe_section(picks, false)?;
+        let [left, right] = &read.walls;
+        let touching = !through(picks[1]) && apart(left, right, read.tol).is_some_and(|g| g <= read.zone);
+        let (true, Some(first), Some(last), Some(start)) = (touching, left.first(), left.last(), read.toe.first()) else {
+            return Ok(None);
+        };
+        let (toe, root) = (ends(first).0, ends(last).1);
+        let seam = |at: Vec2, up: f64| Seam { at, normal: Vec2::new(0.0, up), thickness: (toe - root).y, step: 0.0 };
+        let (seams, from, across) = ([seam(toe, 1.0), seam(root, -1.0)], start.seg.end().into(), read.across);
+        Ok(Some(Self { left: picks[0], seams, from, across, read }))
+    }
+
+    /// `region` of the section swept along the seam.
+    ///
+    /// # Errors
+    /// The errors of the kernel calls: a bend tighter than the region is high.
+    pub(crate) fn swept(&self, region: &Region2) -> Result<Body> {
+        swept_along(self.left, &self.read, region).map(|(body, ..)| body)
+    }
+}
+
+/// Whether the groove between `walls` is cut from the weld's side only (a V, bevel, U or J): from the toes
+/// in they come together and never part again. A square gap stays as wide, an X opens again.
+fn cut_one_way([left, right]: &[Vec<Seg2>; 2], tol: f64) -> bool {
+    let nearer = |wall: &[Seg2], way: f64| -> Vec<f64> {
+        let steps = wall.iter().map(ends);
+        steps.map(|(from, to)| way * (to - from).x).collect()
+    };
+    let steps = [nearer(left, 1.0), nearer(right, -1.0)].concat();
+    steps.iter().all(|step| *step >= -tol) && steps.iter().any(|step| *step > tol)
+}
+
+/// Whether the ends butted at `picks` make a groove cut from the weld's side only ([`cut_one_way`]).
+///
+/// # Errors
+/// As [`bent_groove_weld`]'s before it fills.
+pub(crate) fn bent_one_way(picks: [&BentPick<'_>; 2]) -> Result<bool> {
+    let read = toe_section(picks, false)?;
+    Ok(!through(picks[1]) && cut_one_way(&read.walls, read.tol))
+}
+
+/// The flat backing run on the back of a groove cut from one side only (W97), swept round the bend as the
+/// weld is: centred on the root, as wide as the thinner part's seam mark. `None` for any other groove;
+/// `Some(None)` where the parts' backs are not level beside the root out to its edges, or it does not sweep.
+///
+/// # Errors
+/// As [`bent_groove_weld`]'s before it fills; the errors of the kernel calls.
+pub(crate) fn bent_back_run(picks: [&BentPick<'_>; 2]) -> Result<Option<Option<Body>>> {
+    let read = toe_section(picks, false)?;
+    let [left, right] = &read.whole;
+    let ([Some(lt), Some(rt)], [Some(lr), Some(rr)]) = ([left.first(), right.first()], [left.last(), right.last()]) else {
+        return Ok(None);
+    };
+    if through(picks[1]) || !cut_one_way(&read.walls, read.tol) {
+        return Ok(None);
+    }
+    let (l, r) = (ends(lr).1, ends(rr).1);
+    if (l - r).y.abs() > read.tol {
+        return Ok(Some(None));
+    }
+    let thickness = (ends(lt).0 - l).y.min((ends(rt).0 - r).y);
+    let half = Seam { at: l, normal: Vec2::new(0.0, -1.0), thickness, step: 0.0 }.mark_width() / 2.0;
+    let middle = ((l + r) / 2.0).x;
+    let (lo, hi) = ((middle - half).min(l.x), (middle + half).max(r.x));
+    let Some(region) = crate::weld_groove::run_section([lo, hi], l.y, None) else { return Ok(Some(None)) };
+    let Ok((body, start, _)) = swept_along(picks[0], &read, &region) else { return Ok(Some(None)) };
+    // shortcut: the backs are read at the run's two edges where it starts; read them along the joint if a
+    // back that changes comes up
+    let level = picks.into_iter().zip([lo, hi]).all(|(pick, x)| {
+        let on = cad_geom::space_points::placed(start.origin, [start.x, start.y], Vec2::new(x, l.y));
+        pick.part.nearest_face(on).is_some_and(|(d, _)| d <= read.tol)
+    });
+    Ok(Some(level.then_some(body)))
+}
+
+/// The section across the toe of the joint of `picks`, the same all along it ([`bent_groove_weld`]);
+/// `hollow`: across the walls of a hollow section's end ([`hollow_section`]).
+fn toe_section(picks: [&BentPick<'_>; 2], hollow: bool) -> Result<ToeSection> {
     let parts = [JointPart::Left, JointPart::Right];
     if through(picks[0]) {
         return Err(GrooveRefusal::Invalid("a curved T joint takes the stem first and the through part second").into());

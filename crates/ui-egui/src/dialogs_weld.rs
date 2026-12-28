@@ -498,6 +498,10 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.path_run = built.path_run;
             state.panel.fit_typed_count();
             state.panel.path_course = built.path_course;
+            state.panel.no_hollow = built.notices.iter().find_map(|n| match n {
+                solidcraft_engine::doc::weld_build::WeldNotice::NoHollow { why } => Some(*why),
+                _ => None,
+            });
             state.panel.section_runs = built.sections;
             state.panel.no_corners = !built.beads.is_empty() && built.corners.is_empty();
             state.panel.preview_corners = built.corners;
@@ -543,16 +547,21 @@ fn show_beads(state: &WeldDialog, beads: Vec<Body>, course: Option<Arc<solidcraf
 /// Tell the panel whether the fillet previewed runs closed round its joint (a ring round a stud
 /// or a tube): such a weld is all around, with no ends and no other side to choose. The all
 /// around mark follows the read when it changes, so a mark set by hand after that is kept; an
-/// edited weld keeps the mark it was saved with.
+/// edited weld keeps the mark it was saved with. (Not an edge weld whose loop is opened: with the mark,
+/// the edge taken off it would be welded all the same.)
 fn read_closed(state: &mut WeldDialog, closed: bool) {
     if closed != state.panel.closed_run {
         state.panel.closed_run = closed;
-        if state.editing.is_none() {
+        if state.editing.is_none() || (state.panel.weld_type == WeldType::Edge && !closed) {
             state.panel.all_around = closed;
         }
     }
 }
 
+/// Whether a groove `read` is cut from both faces of the plates.
+fn from_both_faces(read: Option<&str>) -> bool {
+    matches!(read, Some("x" | "k" | "uu" | "jj"))
+}
 /// A fillet on sheet metal opens at the sheet's thickness, not at a3 (W111, AlexanderMech 19 Dec):
 /// the leg is the thinnest picked sheet's thickness, so the throat is that over root 2 (an equal-leg
 /// fillet on a square joint). Set only while the size is still the one the panel set itself (its
@@ -772,7 +781,14 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             }
             Ok(None) => {
                 show_preview(state, Ok(Default::default()));
+                // (with nothing picked no edge is left out of the weld: an edited one keeps its All around)
+                let around = state.panel.all_around;
                 read_closed(state, false);
+                if state.editing.is_some() {
+                    state.panel.all_around = around;
+                }
+                state.panel.round_gap = false;
+                (state.panel.leg_per_throat, state.panel.other_leg_per_throat) = (std::f64::consts::SQRT_2, std::f64::consts::SQRT_2);
                 state.panel.no_other_side = None;
                 state.panel.no_way_around = false;
                 state.panel.t_one_face = false;
@@ -1192,7 +1208,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
                     "a" => !p.size_by_leg && !both,
                     "z" => p.size_by_leg && !both,
                     "z1" | "z2" => legs,
-                    "s" => true,
+                    // (no parts under a sketch for it to lie in)
+                    "s" => !p.floating,
                     "h" => curved(p.face),
                     _ => false,
                 }

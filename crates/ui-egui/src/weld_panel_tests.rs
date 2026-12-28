@@ -843,6 +843,8 @@ fn weld_intermittent_count_fits_the_path_and_a_gap_gives_the_pitch() {
     assert!(four.spans_short().is_some_and(|why| why.contains("do not fit")));
     state.both_sides = true;
     assert!(state.staggered_shown());
+    state.weld_type = WeldType::Edge;
+    assert!(state.staggered_shown(), "an edge weld's too (W402)");
 }
 
 /// B11-U7: a count typed before the first preview has told the path's length is fitted when it does:
@@ -1327,6 +1329,61 @@ fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
     }
 }
 
+/// W390 (B2-U1, U2, U4): on a box corner's relief the panel shows only what the fill has: its face,
+/// that face's height, its process and look; a side only where its face makes the two sides differ.
+/// What was set before is taken back, not saved unseen.
+#[test]
+fn weld_filling_a_relief_shows_only_the_settings_it_has_w390() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0.extend(fields.iter().map(|field| field.id.to_string()));
+        }
+    }
+
+    crate::i18n::install();
+    let shown = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        let _event = show_body(&mut host, state);
+        host.0
+    };
+    let gone = ["size_mode", "size_up_to", "penetration", "all_around", "fillet_corners", "ends", "last_end", "advanced", "extent", "spans"];
+    for kind in [WeldType::Fillet, WeldType::Edge, WeldType::Butt] {
+        let mut state = WeldPanelState::default();
+        state.pick_type(kind);
+        (state.all_around, state.ends, state.last_end, state.partial_penetration) = (true, 1, 2, true);
+        (state.size.z1, state.size.z2) = ("4".into(), "6".into());
+        // on another joint nothing is taken back
+        state.keep_what_a_fill_has();
+        assert!(state.all_around && state.partial_penetration, "{kind:?}");
+        (state.no_path, state.no_corners) = (true, true);
+        state.keep_what_a_fill_has();
+        assert!(!state.all_around && !state.legs_unequal() && (state.ends, state.last_end) == (0, 0), "{kind:?}");
+        // (a butt weld alone goes as deep as asked: w611)
+        assert_eq!(state.partial_penetration, kind == WeldType::Butt, "{kind:?}");
+        state.partial_penetration = false;
+        (state.face, state.no_other_side) = (Face::Flat, state.fill_is_flush());
+        let ids = shown(&mut state);
+        let has = |ids: &[String], id: &str| ids.iter().any(|field| field == id);
+        assert!(!gone.iter().any(|id| has(&ids, id) != (kind == WeldType::Butt && *id == "penetration")), "{kind:?}: {ids:?}");
+        assert!(!has(&ids, "side") && !has(&ids, "size_figure"), "{kind:?}: {ids:?}");
+        assert!(has(&ids, "face_profile") && has(&ids, "size_fill"), "{kind:?}: {ids:?}");
+        // a crown has its height, and a side it can stand on
+        state.face = Face::Convex;
+        state.no_other_side = state.fill_is_flush();
+        assert_eq!((state.size_letters(), state.no_other_side), (vec!["h"], None), "{kind:?}");
+        assert_eq!(has(&shown(&mut state), "side"), kind != WeldType::Butt, "{kind:?}");
+        // picks on another joint bring all of it back
+        state.no_path = false;
+        assert!(has(&shown(&mut state), "size_figure"), "{kind:?}");
+    }
+}
+
 /// pg2 W2: where the parts give the weld no other side (as read with the preview), the side
 /// choice is not shown (W116), nor its hint; elsewhere it is offered with the usual hint. Corners
 /// is not shown for a bead that turns none. A butt weld on a T cut from one face (14 Dec, the side follows the model)
@@ -1373,10 +1430,21 @@ fn weld_side_and_corners_are_shown_only_where_the_parts_have_them() {
     assert_eq!(shown(&mut state), (None, None, false));
     state.no_corners = false;
     assert!(shown(&mut state).2, "an edge weld that turns a corner");
-    // a single-bevel T: no side offered until read as one; then Both greyed, set off if it was on
+    // a single-bevel T: Both greyed once read as one, set off if it was on
     state.no_other_side = None;
     state.pick_type(WeldType::Butt);
-    assert_eq!(shown(&mut state).0, None, "a single groove: no side");
+    // a single groove: Both, a backing run on its back; the other side alone greyed with why (W97)
+    // (Test change: no side was shown there, nor on a square gap: B20-U3)
+    let (side, ..) = shown(&mut state);
+    assert!(matches!(&side, Some((true, None, Some((1, why)))) if why.contains("Both gives it a backing run")), "{side:?}");
+    // a mitre has two seams, whatever groove its cut faces were taken for
+    state.mitre_joint = true;
+    assert_eq!(shown(&mut state).0, Some((true, None, None)));
+    state.mitre_joint = false;
+    let single = std::mem::take(&mut state.groove);
+    assert_eq!(state.groove_name(), "square");
+    assert_eq!(shown(&mut state).0, Some((true, None, None)), "a square gap is open both ways");
+    state.groove = single;
     state.t_one_face = true;
     state.both_sides = true;
     let (side, ..) = shown(&mut state);

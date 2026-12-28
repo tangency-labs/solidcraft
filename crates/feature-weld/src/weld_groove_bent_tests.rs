@@ -247,6 +247,61 @@ fn a_square_butt_between_bent_sheets_from_one_end_face_runs_round_the_bend_bentp
     assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
 }
 
+/// B22-13, W97: Both on a V round a bend, from its outside and from its inside, is the V and a backing run
+/// on its back: a strip as wide as the sheet is thick, 0.2 high, swept as the weld is. With a convex face the
+/// one bead has that face at the root too. The other side alone is refused with the reason.
+#[test]
+fn both_sides_of_a_v_round_a_bend_lay_a_backing_run_and_the_other_side_alone_is_refused_w453() {
+    use crate::weld::{WeldPick, WeldSettings};
+    use crate::weld_build::{WeldBuildRefusal, WeldNotice, build_weld};
+    for side in [-1.0, 1.0] {
+        let (left, right) = v_sheets(side, L2);
+        let p = [-15.0, GAP / 2.0 + bevel() / 2.0, -side * (T - LAND) / 2.0];
+        let (_, index) = left.nearest_face(p.into()).unwrap();
+        let weld = |face: &str, both_sides: bool, on: &str| {
+            let pick = WeldPick {
+                point: None,
+                edge: None,
+                face: Some(p),
+                body: Some("left".into()),
+                index: Some(index),
+                name: None,
+                from_edges: None,
+                source: None,
+            };
+            let s = WeldSettings {
+                weld_type: "butt".into(),
+                face: face.into(),
+                both_sides,
+                side: on.into(),
+                size: [("h".into(), 0.5)].into_iter().collect(),
+                picks: [("groove".into(), vec![pick])].into_iter().collect(),
+                ..WeldSettings::default()
+            };
+            build_weld(&s, &[("left", &left), ("right", &right)])
+        };
+        let flat = weld("flat", true, "arrow").unwrap_or_else(|e| panic!("side {side}: {e}"));
+        let [bead, run] = &flat.bodies[..] else { panic!("side {side}: {} bodies, {:?}", flat.bodies.len(), flat.notices) };
+        let (half, root) = (T / 2.0, side * T);
+        let strip = [(-half, root), (half, root), (half, root + side * 0.2), (-half, root + side * 0.2)];
+        for (body, want) in [(bead, closed_form(&v_weld(side))), (run, closed_form(&strip))] {
+            let volume = body.volume_at(1e-9).unwrap();
+            assert!((volume - want).abs() <= 1e-6 * want, "side {side}: {volume} != {want}");
+        }
+        let convex = weld("convex", true, "arrow").unwrap_or_else(|e| panic!("side {side}: {e}"));
+        assert_eq!(convex.bodies.len(), 1, "side {side}");
+        for built in [&flat, &convex] {
+            assert!(!built.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "side {side}: {:?}", built.notices);
+        }
+        let other = weld("flat", false, "other");
+        assert!(
+            matches!(&other, Err(e @ WeldBuildRefusal::WrongJoint(_)) if e.to_string().contains("open on the other face")),
+            "side {side}: {:?}",
+            other.err()
+        );
+    }
+}
+
 // ---- curved T joints (Q218 B) ----
 
 const STEM: f64 = 6.0;

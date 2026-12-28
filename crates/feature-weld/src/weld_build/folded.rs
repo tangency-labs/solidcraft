@@ -1,6 +1,6 @@
 use super::{
-    BuiltWeld, NEIGHBOUR_REACH, NO_FAR_CORNER_PICK, Picked, SQUARE_FACE, TOUCH, WeldBuildRefusal, WeldNotice, arr, bead_run, distance_within, dot,
-    other_side_added, to_segment, vadd, vscale, vsub, vunit,
+    BuiltWeld, NEIGHBOUR_REACH, NO_FAR_CORNER_PICK, Picked, Result, SQUARE_FACE, TOUCH, WeldBuildRefusal, WeldNotice, arr, bead_run, distance_within,
+    dot, folded_gap, hem, other_side_added, picked, seam, to_segment, vadd, vscale, vsub, vunit,
 };
 use crate::weld::WeldSettings;
 use crate::weld_joints::DEFAULT_REACH_MM;
@@ -280,4 +280,117 @@ pub(super) fn fillets(
     }
     all.notices.push(WeldNotice::PathLength { length });
     (!all.bodies.is_empty()).then_some(all)
+}
+
+/// The weld `full` ([`ends_in_full`]), at several corners whose walls are all mitred together built one by one: a mitre's
+/// seam is laid between the part's two halves, cut at one corner (W618).
+fn each_mitre(
+    full: &WeldSettings,
+    parts: &[(&str, &Body)],
+    build: impl Fn(&WeldSettings) -> Result<(BuiltWeld, Option<WeldPick>)>,
+) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let Some((group, ends)) = SEAM_GROUPS.iter().find_map(|k| Some((*k, full.picks.get(*k)?))) else { return build(full) };
+    let one = |pair: &[WeldPick]| {
+        let mut one = full.clone();
+        one.picks.insert(group.to_owned(), pair.to_vec());
+        one
+    };
+    let each: Vec<WeldSettings> = ends.chunks(2).map(one).collect();
+    if each.len() < 2 || !each.iter().all(|s| picked(s, group, parts).is_ok_and(|picks| on_mitre(&picks, parts))) {
+        return build(full);
+    }
+    let (mut all, mut start, mut length) = (BuiltWeld { bodies: Vec::new(), notices: Vec::new() }, None, 0.0);
+    for s in &each {
+        let (built, from) = build(s)?;
+        start = start.or(from);
+        all.bodies.extend(built.bodies);
+        for n in built.notices {
+            match n {
+                WeldNotice::PathLength { length: l } => length += l,
+                n if !all.notices.contains(&n) => all.notices.push(n),
+                _ => {}
+            }
+        }
+    }
+    if length > 0.0 {
+        all.notices.push(WeldNotice::PathLength { length });
+    }
+    Ok((all, start))
+}
+
+/// The groups an edge or a butt weld is picked in.
+const SEAM_GROUPS: [&str; 3] = ["line", "area", "groove"];
+
+/// The edge or butt weld `s` built by `build`; picked by one click at an open corner of a folded part,
+/// by wall faces that each stand at two of them or by clicks at several, with both walls' ends at every
+/// corner named.
+pub(super) fn built_in_full(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    build: impl Fn(&WeldSettings) -> Result<(BuiltWeld, Option<WeldPick>)>,
+) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    if !matches!(s.weld_type.as_str(), "edge" | "butt") || s.path.is_some() {
+        return build(s);
+    }
+    // (a box's four inside faces were paired two by two, and two of its corners left out silently; one click
+    // at each end of a wall cut the box between them and laid the bead up the middle of that wall)
+    let clicks: usize = SEAM_GROUPS.iter().filter_map(|k| s.picks.get(*k)).map(Vec::len).sum();
+    if clicks > 1
+        && let Some(full) = ends_in_full(s, parts, true)
+    {
+        return each_mitre(&full, parts, build);
+    }
+    let built = build(s);
+    // only what is refused as clicked: a click that names another joint keeps it
+    if built.is_err()
+        && let Some(full) = ends_in_full(s, parts, false)
+    {
+        return match each_mitre(&full, parts, build) {
+            Err(WeldBuildRefusal::Picks(_)) => built,
+            full => full,
+        };
+    }
+    built
+}
+
+/// Whether the picks of `s`, `picks` on one part, name a seam of it that is no open corner: a hem, or the
+/// sides or ends of a slit. (The slit's wall runs on to a corner too: [`ends_in_full`] asks for that one.)
+fn at_other_seam(s: &WeldSettings, parts: &[(&str, &Body)], picks: &[Picked]) -> bool {
+    let Some(body) = picks.first().map(|p| parts[p.part].1) else { return false };
+    let reach = crate::weld_joints::max_gap(s, None).map_or(DEFAULT_REACH_MM, |g| g.mm.max(DEFAULT_REACH_MM));
+    let mut saved = SEAM_GROUPS.iter().filter_map(|k| s.picks.get(*k)).flatten();
+    hem::leg_picks(s, parts).is_some() || saved.any(|p| folded_gap(body, p, reach).is_some())
+}
+
+/// `s` with the outer edges of both walls' ends picked at each open corner its picks name. `None` where
+/// they name none, or both walls of each already; with `first`, before the weld is tried as clicked, only
+/// where every corner has both its walls picked, by faces that serve two, or where they name several
+/// corners and no other seam of the part.
+pub(super) fn ends_in_full(s: &WeldSettings, parts: &[(&str, &Body)], first: bool) -> Option<WeldSettings> {
+    let mut picks = Vec::new();
+    for group in SEAM_GROUPS {
+        picks.extend(picked(s, group, parts).ok()?);
+    }
+    let (part, corners) = named_seams(&picks, parts)?;
+    let (name, body) = parts[part];
+    let both = corners.iter().all(|c| [0, 1].iter().all(|k| picks.iter().any(|p| named_side(body, c, p) == Some(*k))));
+    let mut seen: Vec<[usize; 2]> = Vec::new();
+    let mut ends = Vec::new();
+    for c in &corners {
+        if !seen.contains(&c.insides()) {
+            seen.push(c.insides());
+            ends.extend([c.outer_edge(body, name, 0)?, c.outer_edge(body, name, 1)?]);
+        }
+    }
+    // (a wall clicked on both sides of a slit in it: the slit, also where the weld is refused there)
+    let slit = || picks.iter().enumerate().any(|(i, a)| picks[i + 1..].iter().any(|b| seam::slit_in_wall(body, a, b).is_some()));
+    if (both && picks.len() >= ends.len()) || (!both && (slit() || (first && (seen.len() < 2 || at_other_seam(s, parts, &picks))))) {
+        return None;
+    }
+    let mut full = s.clone();
+    for group in SEAM_GROUPS {
+        full.picks.remove(group);
+    }
+    full.picks.insert(if s.weld_type == "butt" { "groove" } else { "line" }.to_owned(), ends);
+    Some(full)
 }

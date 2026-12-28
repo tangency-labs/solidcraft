@@ -205,10 +205,15 @@ pub(in crate::weld_panel) fn not_built(state: &WeldPanelState) -> Vec<String> {
     if state.fills_relief() {
         said.push("This weld fills a corner's relief: it has no legs, width, depth, ends or all around, so those go back to none.".to_owned());
     }
-    // (an edge weld whose picked edges close a loop is built all around)
-    let edge_loop = state.weld_type == WeldType::Edge && state.closed_run;
-    if state.all_around && state.weld_type != WeldType::Fillet && !edge_loop {
-        said.push("All around is built on fillets only: here it is a mark on the symbol.".to_owned());
+    // (where it does not close on the parts picked, the builder says so)
+    let goes_round = match state.weld_type {
+        WeldType::Fillet | WeldType::Tack => true,
+        WeldType::Edge => !state.floating,
+        WeldType::Butt => state.hollow_joint,
+        _ => false,
+    };
+    if state.all_around && !goes_round {
+        said.push("All around is built on fillets, tacks, edge welds on parts and a box section's end: here it is a mark on the symbol.".to_owned());
     }
     for side in std::iter::once(state).chain(state.other.as_deref().filter(|_| state.both_sides)) {
         if !finished(side.weld_type) && side.face != Face::Standard {
@@ -277,7 +282,7 @@ pub(super) fn marks(host: &mut impl ToolBody, state: &mut WeldPanelState, event:
         // all around, offered on every weld: a fillet's bead is built round the whole joint, on
         // the others it is a mark (said in the corner)
         render(sink, [Field::toggle("symbol_all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
-        let hint = "Field weld is a mark on the symbol only. All around also builds a fillet's bead on each side of the standing part.";
+        let hint = "Field weld is a mark on the symbol only. All around also builds a fillet's bead round the standing part and an edge weld's round the plates.";
         render(sink, [Field::hint("symbol_marks_hint", hint)]);
     });
     group_titled(host, "symbol_weld", "Weld", |sink| weld_type(sink, state, event));

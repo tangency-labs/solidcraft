@@ -14,22 +14,27 @@
 //! shortcut: any other builder's bead cut here keeps square ends, told; upgrade when that builder shapes
 //! the ends of a part of its path.
 
+mod round_tab;
 use crate::weld_fillet::openings;
 use std::sync::{Arc, PoisonError};
 
+use cad_geom::track::Track;
 use solidcraft_geom::{PlaneGeom as _, Seg2Geom as _};
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel::{Body, BoolOp, EdgeCurveKind, PathSeg, PointClass, extrude_planar_regions, plane_section_regions};
+use solidcraft_kernel::bead::{self, End, JointRead};
+use solidcraft_kernel::{Body, BoolOp, EdgeCurveKind, PathSeg, PointClass, edge_circle, extrude_planar_regions, plane_section_regions};
 
 use super::contact::{ModelSnapshot, contact_edges, snapshot};
+use super::edge_stack::notched;
 use super::{
     BuiltWeld, Picked, Result, TOUCH, WeldBuildRefusal, WeldEdit, WeldNotice, WeldTask, arr, bead_run, bent_end, bent_sides, build_as_set, curved,
-    distance_within, dot, far_pick, fillet_in_passes, fillet_joints, fillet_picks_closed, fillet_runs_closed, find_joints, joint_faces,
-    joints_between, mitre_picked, named, nearest, other_side_added, picked, plate, plate_across, rings, rotate_about_m, row_not_shown, row_of,
-    seam_line, sections_told, slot_of, start_pick, starting_at, to_segment, touching_mitre, vadd, vscale, vsub, vunit,
+    distance_within, dot, edge_joints, far_pick, fillet_in_passes, fillet_joints, fillet_picks_closed, fillet_runs_closed, find_joints, joint_faces,
+    mitre_picked, named, nearest, other_side_added, picked, plate, plate_across, rings, rotate_about_m, row_not_shown, row_of, seam_line,
+    sections_told, slot_of, start_pick, starting_at, to_segment, touching_mitre, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
-use crate::weld_fillet::{FilletPick, PlacedSection, RowSection, from_start, ring_start, row_spans};
+use crate::weld_edge::{EdgeSide, far_joint};
+use crate::weld_fillet::{FilletPick, PlacedSection, RowSection, from_start, ring_start, row_round, row_spans};
 use crate::weld_float::{exact_path, path_course};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind};
 use crate::weld_tab_slot::TabInSlot;
@@ -306,14 +311,33 @@ fn start_between(s: &WeldSettings, parts: &[(&str, &Body)], closed: bool, ends: 
     start_pick(parts, &order, found.ok()??)
 }
 
+/// Whether `why` is that an end of a length did not cut the bead.
+fn not_cut(why: &WeldBuildRefusal) -> bool {
+    *why == NOT_CUT || matches!(why, WeldBuildRefusal::NotCut(_))
+}
+
 /// The weld `s` built whole and cut to its lengths, a fillet on both sides each side on its own.
 fn cut(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "lengths_cut");
     let one = |s: &WeldSettings, shift: f64, second: bool, from: Option<[f64; 3]>| -> Result<BuiltWeld> {
         let whole = whole(&whole_of(s), parts, task, curved)?;
-        lay(s, parts, &whole.bodies, &whole.notices, &whole.paths, shift, second, from)
+        let cut_to = |bodies: &[Body], notices: &[WeldNotice]| lay(s, parts, bodies, notices, &whole.paths, shift, second, from);
+        // (a foot's own bead tells its course)
+        let round_foot = s.weld_type == "fillet" && s.blend_toes && whole.notices.iter().any(|n| matches!(n, WeldNotice::PathCourse { .. }));
+        match cut_to(&whole.bodies, &whole.notices) {
+            // (blended toes laid round a foot, which the kernel does not cut here: the same bead in flat strips)
+            Err(why) if round_foot && (not_cut(&why) || matches!(why, WeldBuildRefusal::Kernel(_))) => {
+                let strips = super::foot::in_strips(|| build_as_set(&whole_of(s), parts, Some(task), curved));
+                strips.and_then(|(built, _)| cut_to(&built.bodies, &built.notices)).map_err(|_| why)
+            }
+            // (round a flush tab, under a cap that reaches the tab's middle from both its sides)
+            Err(why) if s.weld_type == "butt" => round_tab::laid(s, parts, (task, curved), &whole).ok_or(why),
+            cut => cut,
+        }
     };
-    if s.weld_type != "fillet" || !s.both_sides {
+    // (a mitre's two seams run along one course, cut together unless one is half a pitch on)
+    let cap = s.weld_type == "edge" && (s.staggered || mitre_picked(s, parts).is_none());
+    if !(s.weld_type == "fillet" || cap) || !s.both_sides {
         return one(s, 0.0, false, None);
     }
     let side = |name: &str| WeldSettings { both_sides: false, side: name.to_owned(), ..s.clone() };
@@ -325,7 +349,15 @@ fn cut(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool)
         WeldNotice::PathCourse { points } => points.first().map(|p| p.1),
         _ => None,
     });
-    other_side_added(&mut near, one(&side("other"), shift, true, from), false);
+    // (an edge weld has one row of lengths for both its sides, told once)
+    let mut far = one(&side("other"), shift, !cap, from);
+    if cap && let Ok(far) = &mut far {
+        let of_path = |n: &WeldNotice| {
+            matches!(n, WeldNotice::PathLength { .. } | WeldNotice::PathRun { .. } | WeldNotice::PathCourse { .. } | WeldNotice::Sections { .. })
+        };
+        far.notices.retain(|n| !of_path(n) && !near.notices.contains(n));
+    }
+    other_side_added(&mut near, far, false);
     Ok(near)
 }
 
@@ -662,9 +694,19 @@ fn paths(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: boo
         return Vec::new();
     }
     let told = |n: &WeldNotice| if let WeldNotice::PathCourse { points } = n { Path::through(points.clone()) } else { None };
-    let told: Vec<Path> = built.notices.iter().filter_map(told).collect();
-    if !told.is_empty() {
+    let mut told: Vec<Path> = built.notices.iter().filter_map(told).collect();
+    if let Some(path) = told.first_mut() {
+        // (round a groove that holes interrupt: one course, all of them in it)
+        for notice in &built.notices {
+            if let WeldNotice::PathOpen { stretches } = notice {
+                path.open.extend(stretches);
+            }
+        }
         return told;
+    }
+    // (on a stretch of its joint, that stretch: the parts' edges run on past it)
+    if s.weld_type == "butt" && s.stretch.is_some() {
+        return chained(super::stretch_joint(s, parts).ok().as_ref().and_then(Piece::joint).into_iter().collect());
     }
     let mut pieces = match s.weld_type.as_str() {
         "fillet" => root_pieces(s, parts, task, curved, built),
@@ -679,7 +721,7 @@ fn paths(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: boo
     // on a plate): along itself
     if pieces.is_empty()
         && !rings(&built.bodies)
-        && let Some([a, b]) = bead_run(&lengthwise(&built.bodies))
+        && let Some([a, b]) = super::lying::root(s, parts).or_else(|| bead_run(&lengthwise(&built.bodies)))
     {
         pieces.extend(Piece::line(a, b));
     }
@@ -690,7 +732,7 @@ fn paths(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: boo
             pieces.swap(0, k);
         }
     }
-    chained(pieces)
+    over_notches(pieces, (s.weld_type == "fillet").then_some(parts))
 }
 
 fn other_side_lost(built: &BuiltWeld) -> bool {
@@ -704,6 +746,7 @@ pub(super) fn stopped_at(n: &WeldNotice) -> Option<f64> {
         _ => None,
     }
 }
+
 /// The point of the weld's first pick.
 fn first_pick(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<[f64; 3]> {
     ["line", "groove", "area"].into_iter().find_map(|kind| picked(s, kind, parts).ok()?.iter().find_map(|p| p.at))
@@ -1074,7 +1117,20 @@ fn cap_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> Vec
     if let Some(([(part, face), _], _)) = mitre_picked(s, parts) {
         return seam_pieces(parts[part].1, face, bodies);
     }
-    let joints = joints_between(s, parts, Some(JointKind::Flush), "an edge weld joins two plates").map(|(_, joints, _)| joints).unwrap_or_default();
+    // (the other side's bead alone lies along the plates' far ends)
+    let side = if s.side == "other" && !s.both_sides { EdgeSide::Other } else { EdgeSide::Arrow };
+    let joints: Vec<FoundJoint> = match super::edge_stack::caps(s, parts, &tops) {
+        Some(caps) if side == EdgeSide::Other => caps.iter().flat_map(|c| c.behind(parts)).filter_map(|c| c.seam_on(parts, side).ok()).collect(),
+        Some(caps) => caps.iter().map(|c| c.seam().clone()).collect(),
+        None => match edge_joints(s, parts, "an edge weld joins two plates") {
+            Ok((pair, joints, ..)) if side == EdgeSide::Other => {
+                let clear = joints.iter().flat_map(|j| super::edge_stack::clear_of_notches(pair, j));
+                clear.filter_map(|j| far_joint(pair, &j).ok()).collect()
+            }
+            Ok((_, joints, ..)) => joints,
+            Err(_) => Vec::new(),
+        },
+    };
     let mut out: Vec<Piece> = joints.iter().filter_map(Piece::joint).filter(|p| on_bead(bodies, p, true)).collect();
     if out.is_empty() {
         for p in line.iter().filter(|p| p.edge) {
@@ -1463,6 +1519,10 @@ fn lay(
         notices.push(WeldNotice::LengthToCorner);
     }
     Ok(BuiltWeld { bodies: kept, notices })
+}
+
+fn beside_edge(body: &Body, edge: usize) -> Vec<usize> {
+    body.topology().edge_faces(edge).into_iter().flat_map(|face| crate::weld_surfacing::whole_face(body, face)).collect()
 }
 
 pub(super) fn paths_told(joints: &[FoundJoint], edges: &[(&Body, usize)]) -> Vec<WeldNotice> {

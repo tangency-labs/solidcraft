@@ -371,6 +371,19 @@ fn picks_on_their_faces(w: &WeldSettings, group: &str, parts: &[&Body], names: &
     }
 }
 
+/// W596: two plates 100 x 60 x 2, one on the other, have four flush joints: with All around on, each edge weld is still
+/// its own joint's, not the ring of all four (four beads in one place).
+#[test]
+fn weld_all_found_joints_lays_no_ring_for_each_joint_w596() {
+    let (low, top) = (cuboid([0.0, 0.0, 0.0], [100.0, 60.0, 2.0]), cuboid([0.0, 0.0, 2.0], [100.0, 60.0, 4.0]));
+    let parts = [&low, &top];
+    let joints = find_joints_among(&parts, DEFAULT_REACH_MM).unwrap();
+    let edge = WeldSettings { weld_type: "edge".into(), all_around: true, ..Default::default() };
+    let made = welds_on_joints(&edge, &joints, &parts, &["Low", "Top"]).welds;
+    assert_eq!(made.len(), 4, "{made:?}");
+    assert!(made.iter().all(|(_, weld)| !weld.all_around), "{made:?}");
+}
+
 #[test]
 fn weld_all_found_joints_makes_one_weld_per_joint_its_type_goes_in() {
     // T265: a plate standing on a base has four inside corners, each given one fillet weld.

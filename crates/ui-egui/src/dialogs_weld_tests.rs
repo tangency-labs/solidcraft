@@ -1167,6 +1167,12 @@ fn weld_corners_clicked_in_the_preview_are_saved_by_point_and_wrap_all_forgets_t
     // an edge weld's corner goes on through mitred, rounded and wrapped
     dialog.panel.pick_type(WeldType::Edge);
     assert_eq!(["mitred", "rounded", "wrapped"].map(|c| dialog.panel.corner_next(c, true)), ["rounded", "wrapped", "mitred"]);
+    // with Corners on Mitred a very sharp corner is wrapped: one click mitres it, and that is kept
+    dialog.panel.corners_at.clear();
+    dialog.panel.corners = 0;
+    dialog.panel.turn_corner(a, "wrapped", true);
+    assert_eq!(params(&dialog).unwrap()["corners_at"], json!([{"at":[0.0,0.0,0.0],"corners":"mitred"}]));
+    dialog.panel.corners_at.clear();
     // over a fold of the parts rounded is the wrapped shape: never offered there (W128)
     assert_eq!(["mitred", "wrapped"].map(|c| dialog.panel.corner_next(c, false)), ["wrapped", "mitred"]);
     // a straight run whose weld is then refused does not offer Corners again (B10-U6)

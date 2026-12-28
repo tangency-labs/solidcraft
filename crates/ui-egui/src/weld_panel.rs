@@ -252,7 +252,15 @@ pub struct WeldPanelState {
     /// Size up to's box was clicked: the next pick in the view is what the weld reaches.
     pub size_target_active: bool,
     pub size: SizeValues,
+    /// The fillet size the panel last set itself (its default, then the picked sheets' thickness, W111) with the
+    /// picks it was set for: a size the user typed differs, and stays. The dialog fills it.
+    pub auto_size: Option<(String, String)>,
     pub size_by_leg: bool,
+    /// How many times a fillet's throat its equal legs are in the corner previewed: the square root of 2
+    /// where that is square, or not read.
+    pub leg_per_throat: f64,
+    /// The same in the corner on the other side, for a weld on both ([`Self::other_in_step`]).
+    pub other_leg_per_throat: f64,
     /// A fillet sized by its two legs z1 and z2 (the a or z box is then hidden, its value kept).
     pub unequal_legs: bool,
     /// 0: arrow side, 1: other side. Both sides is `both_sides`, with the arrow side here.
@@ -327,6 +335,11 @@ pub struct WeldPanelState {
     /// (mitred, rounded or wrapped), whether it can turn another way, and whether rounded is one
     /// of its ways. Drawn in the view to be clicked.
     pub preview_corners: Vec<([f64; 3], &'static str, bool, bool)>,
+    /// How deep (mm) a partial butt weld goes with its box empty.
+    pub depth_opens: f64,
+    /// Why the joint last built takes no concave face (a seam with no groove, a flush tab's rim): the
+    /// finish is greyed with it.
+    pub no_hollow: Option<&'static str>,
     /// The bead previewed turns no corner (a straight run, a pipe, a box section's rounded
     /// corners): Corners is not offered (W116).
     pub no_corners: bool,
@@ -354,7 +367,7 @@ pub struct WeldPanelState {
     pub no_way_around: bool,
     /// A butt weld joins a T whose stem is cut from one face only, as read from the parts: its
     /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
-    /// Both is that bead and a fillet of its own behind the stem ([`Self::other`]).
+    /// Both is greyed (that is a K).
     pub t_one_face: bool,
     /// A point of a sketch is among the picks: "All points of this sketch" is offered.
     pub sketch_points: bool,
@@ -427,6 +440,9 @@ pub struct WeldPanelState {
     /// Picks of several types (#24180 W7): the welds one OK makes, each row's text ("W5 Fillet ·
     /// …") and whether it is the one shown; empty for picks of one type. The dialog fills it.
     pub will_create: Vec<(String, bool)>,
+    /// The sizes of the welds the preview shows on the one joint, beside a plate that steps back at an end of it; none
+    /// where it is one weld. The dialog fills it.
+    pub steps: Vec<String>,
     /// The picks of those that no weld takes, each with why.
     pub left_out: Vec<String>,
     /// The picks are sketch curves: a floating weld along them (T79). The dialog fills it.
@@ -448,6 +464,11 @@ pub struct WeldPanelState {
     pub width_from: String,
     /// The groove was read from the plates picked. The dialog fills it.
     pub groove_read: bool,
+    /// The groove the plates of the last preview were read as (a butt weld), to see them read as another. The dialog
+    /// fills it, and the next one.
+    pub read_groove: Option<&'static str>,
+    /// Both sides was turned on by that groove, cut from both faces, not chosen: it goes with it.
+    pub both_by_groove: bool,
     /// The design's length unit when the panel opened, its name and its length in mm (item 18):
     /// the boxes show and send bare lengths in it, as weld.create reads them.
     pub unit: (String, f64),
@@ -471,7 +492,10 @@ impl Default for WeldPanelState {
             pick_hovered: None,
             size_target_active: false,
             size: SizeValues::default(),
+            auto_size: None,
             size_by_leg: false,
+            leg_per_throat: std::f64::consts::SQRT_2,
+            other_leg_per_throat: std::f64::consts::SQRT_2,
             unequal_legs: false,
             side: 0,
             face: Face::Standard,
@@ -561,6 +585,7 @@ impl Default for WeldPanelState {
             made: Vec::new(),
             editing: false,
             will_create: Vec::new(),
+            steps: Vec::new(),
             left_out: Vec::new(),
             floating: false,
             float_angle: String::new(),
@@ -571,6 +596,8 @@ impl Default for WeldPanelState {
             groove_width: String::new(),
             width_from: String::new(),
             groove_read: false,
+            read_groove: None,
+            both_by_groove: false,
             unit: ("mm".into(), 1.0),
         }
     }
@@ -699,6 +726,18 @@ impl WeldPanelState {
         self.no_path && matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge)
     }
 
+    /// Why a relief filled flush has no other side.
+    pub fn fill_is_flush(&self) -> Option<&'static str> {
+        // (one as deep as asked lies on the side clicked, or on the other: w611)
+        (self.fills_relief() && !self.fills_to_a_depth() && !self.blend_toes && !curved(self.face))
+            .then_some("No other side here: the weld fills the corner through the sheet, flush on both of its faces.")
+    }
+
+    /// Whether that weld fills the relief from one side as deep as asked: a butt weld with partial penetration.
+    pub fn fills_to_a_depth(&self) -> bool {
+        self.fills_relief() && self.weld_type == WeldType::Butt && self.partial_penetration
+    }
+
     /// On a relief filled, the settings it has none of go back to none, so neither the weld saved nor
     /// its symbol says what is not there.
     pub fn keep_what_a_fill_has(&mut self) {
@@ -765,14 +804,15 @@ impl WeldPanelState {
     }
 
     /// A click on the corner at `at`, which turns `now`: it turns the next way from then on. A
-    /// corner turned back to the Corners choice is no longer kept on its own.
+    /// corner turned back to the Corners choice is no longer kept on its own, but for an edge weld's
+    /// mitre: a very sharp corner is mitred only where it was clicked so.
     pub fn turn_corner(&mut self, at: [f64; 3], now: &str, rounds: bool) {
         let same = |c: &solidcraft_engine::doc::weld::CornerAt| {
             (0..3).all(|k| (c.at[k] - at[k]).abs() <= solidcraft_engine::doc::weld_build::CORNER_SAME_MM)
         };
         let next = self.corner_next(now, rounds);
         self.corners_at.retain(|c| !same(c));
-        if next != self.corner_default() {
+        if next != self.corner_default() || (self.weld_type == WeldType::Edge && next == "mitred") {
             self.corners_at.push(solidcraft_engine::doc::weld::CornerAt { at, corners: next.to_owned() });
         }
     }
@@ -815,9 +855,9 @@ impl WeldPanelState {
         matches!(self.weld_type, WeldType::Fillet | WeldType::Butt)
     }
 
-    /// Staggered is offered: a fillet's intermittent lengths on both sides (6b).
+    /// Staggered is offered: a fillet's or an edge weld's intermittent lengths on both sides (6b).
     pub fn staggered_shown(&self) -> bool {
-        self.spans && self.both_sides && self.weld_type == WeldType::Fillet && self.extent_built()
+        self.spans && self.both_sides && matches!(self.weld_type, WeldType::Fillet | WeldType::Edge) && self.extent_built()
     }
 
     /// Where From/To starts on the path, mm; 0 with no From/To, or while its box holds no number.

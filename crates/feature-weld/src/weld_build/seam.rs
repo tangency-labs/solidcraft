@@ -126,6 +126,42 @@ pub(super) fn seam_edges(body: &Body, a: &Picked, b: &Picked) -> Option<[Picked;
     Some([(x, at_x), (y, at_y)].map(|(l, at)| Picked { part: a.part, index: l.edge, at: Some(at), edge: true }))
 }
 
+/// The two edges ([`seam_edges`]) of the slit in one wall of `body` that clicks `a` and `b` lie on either side
+/// of: on the wall's one face, or on a face of each piece, looking the same way; or one of them on the slit's
+/// own edge there.
+pub(super) fn slit_in_wall(body: &Body, a: &Picked, b: &Picked) -> Option<[Picked; 2]> {
+    if a.part != b.part || (a.edge && b.edge) {
+        return None;
+    }
+    let way = normal(body, if a.edge { b.index } else { a.index })?;
+    let edges = body.edge_faces_and_points();
+    let on_wall = |p: &Picked| -> Option<Picked> {
+        let faces: Vec<usize> = if p.edge { edges.get(p.index)?.0.iter().map(|&f| f as usize).collect() } else { vec![p.index] };
+        let index = faces.into_iter().find(|&f| normal(body, f).is_some_and(|n| dot(n, way) > FACING))?;
+        Some(Picked { index, edge: false, ..*p })
+    };
+    let slit = seam_edges(body, &on_wall(a)?, &on_wall(b)?)?;
+    let own = |(p, side): (&Picked, &Picked)| !p.edge || p.index == side.index;
+    [a, b].into_iter().zip(&slit).all(own).then_some(slit)
+}
+
+/// The flat end across the slit from the one that the edge picked at `a` borders along it: looked for from
+/// half way over that end, as a line square to an end a degree off parallel misses the other one at its very
+/// edge. `None` for another edge, or a sheet's large side (a hem's leg under its panel is no seam).
+pub(super) fn end_beside(body: &Body, a: &Picked) -> Option<Picked> {
+    let edges = body.edge_faces_and_points();
+    let (own, at) = (straight(&edges, a.index)?, a.at?);
+    let large = two_largest(body);
+    let mut ends = edges[a.index].0.iter().map(|&f| f as usize).filter(|f| !large.contains(f));
+    ends.find_map(|end| {
+        let of_end = (0..edges.len()).filter(|&e| e != a.index && edges[e].0.contains(&(end as u32)));
+        let far = of_end.filter_map(|e| straight(&edges, e)).find(|l| dot(l.along, own.along).abs() > 1.0 - 1e-6)?;
+        let over = vsub(vadd(far.on, vscale(far.along, dot(vsub(at, far.on), far.along))), at);
+        let (index, at) = end_across(body, end, vadd(at, vscale(over, 0.5)))?;
+        (!large.contains(&index)).then_some(Picked { part: a.part, index, at: Some(at), edge: false })
+    })
+}
+
 /// Picks `a` and `b` on the two flat ends of one part facing each other across a slit (a folded box's
 /// return flanges meeting in a mitre), moved onto the two edges beside each other on one side of the
 /// sheet: the side of the one edge picked, else (two faces, or an edge of each side: a click through
