@@ -153,9 +153,7 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles,
             });
             let sag = if quarters {
                 sag.max(*quarter_sag_of.entry(e).or_insert_with(|| {
-                    let (xa, xb) = (surface_corner(a, xa), surface_corner(b, xb));
-                    let middle = mean(&[ua, ub]);
-                    off(mean(&[ua, middle]), xa * 0.75 + xb * 0.25).max(off(mean(&[middle, ub]), xa * 0.25 + xb * 0.75))
+                    quarter_sag(&off, &mean, [ua, ub], [surface_corner(a, xa), surface_corner(b, xb)])
                 }))
             } else {
                 sag
@@ -179,10 +177,20 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles,
         let tol = chord.over([pa, pb, pc]);
         // The side that turns most of those that turn more than the facet angle, where the lines the
         // triangle was made from do not hold it. Halving a side halves its turn.
+        // The middle of a section with an inflection may lie on its chord, so a side that turns too
+        // much and does not sag at its middle is asked at its quarters. Pinned by
+        // `an_inflection_that_turns_too_much_is_divided`.
         let turned = || {
             let turn = chord.turn_over([pa, pb, pc])?;
             let over = inner.iter().filter_map(|&(sag, _, e)| {
-                let angle = side_turn(s, q(e.0)?, q(e.1)?)?;
+                let (ua, ub) = (q(e.0)?, q(e.1)?);
+                let angle = side_turn(s, ua, ub)?;
+                let sag = if turn.exceeds(angle, sag) || !turn.exceeds(angle, f64::INFINITY) {
+                    sag
+                } else {
+                    let (xa, xb) = (surface_corner(e.0, p(e.0)?), surface_corner(e.1, p(e.1)?));
+                    *quarter_sag_of.entry(e).or_insert_with(|| quarter_sag(&off, &mean, [ua, ub], [xa, xb]))
+                };
                 turn.exceeds(angle, sag).then_some((angle, e))
             });
             over.max_by(|x, y| x.0.total_cmp(&y.0)).map(|(_, e)| e)
@@ -309,6 +317,14 @@ fn overlapping_seam_edges(
         }
     }
     split
+}
+
+/// The larger distance from the surface of the two quarter points of the side from `x[0]` to `x[1]`,
+/// whose ends lie at `q`, as `off` measures it.
+fn quarter_sag(off: &impl Fn([f64; 2], Vec3) -> f64, mean: &impl Fn(&[[f64; 2]]) -> [f64; 2], q: [[f64; 2]; 2], x: [Vec3; 2]) -> f64 {
+    let ([ua, ub], [xa, xb]) = (q, x);
+    let middle = mean(&[ua, ub]);
+    off(mean(&[ua, middle]), xa * 0.75 + xb * 0.25).max(off(mean(&[middle, ub]), xa * 0.25 + xb * 0.75))
 }
 
 /// How much the surface's normal turns from `a` to `b`: `None` where either end has none (a pole).
@@ -658,7 +674,11 @@ fn flip_with_pos(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, pos
         }
         // Nor a side that turns more than the facet angle that was held ([`refine`]).
         let turn = chord.turn_over([pa, pb, pc]).or_else(|| chord.turn_over([pb, pa, pd]));
-        if turn.is_some_and(|t| side_turn(s, qc, qd).is_some_and(|angle| t.exceeds(angle, across))) {
+        if turn.is_some_and(|t| {
+            side_turn(s, qc, qd).is_some_and(|angle| {
+                t.exceeds(angle, f64::INFINITY) && (t.exceeds(angle, across) || t.exceeds(angle, quarter_sag(&off, &mean, [qc, qd], [pc, pd])))
+            })
+        }) {
             continue;
         }
         budget -= 1;
@@ -750,6 +770,57 @@ mod tests {
         assert!(in_box > 2, "{in_box} triangles in the box");
         assert!(worst < 2.0 * tol, "{worst} mm off in the box");
         assert!(uv.len() < 500, "only the box is divided: {} points", uv.len());
+    }
+
+    /// (#42225 review) The wall (u, y(u), v) with y = 1.2 u (1 - u)^2 (1 - 2u), 100 mm tall in ten rows,
+    /// has its middle on the chord of its section, while its normal turns by 50 degrees from one end
+    /// to the other. In the box of a plan finer by its facet angle alone, 30 degrees, it is divided until
+    /// no side inside the face turns more; asked at the sides' middles alone it kept its one column.
+    #[test]
+    fn an_inflection_that_turns_too_much_is_divided() {
+        let y = [0.0, 0.3, -0.2, 0.0, 0.0];
+        let ctrl = (0..5).flat_map(|i| [0.0, 100.0].map(|v| [i as f64 / 4.0, y[i], v, 1.0])).collect();
+        let knots = [[[0.0; 5], [1.0; 5]].concat(), vec![0.0, 0.0, 100.0, 100.0]];
+        let face = super::super::poles::Face::new(EvalSurface::nurbs([4, 1], knots, [5, 2], ctrl), 0.0);
+        let poles = Poles::new(&face, 1e-9);
+        let mut uv: Vec<[f64; 2]> = (0..=10).flat_map(|j| [[0.0, 10.0 * f64::from(j)], [1.0, 10.0 * f64::from(j)]]).collect();
+        let mut tris: Vec<[u32; 3]> = (0..10u32).flat_map(|j| [[2 * j, 2 * j + 1, 2 * j + 3], [2 * j, 2 * j + 3, 2 * j + 2]]).collect();
+        assert!(side_turn(&face, uv[0], uv[1]).unwrap().to_degrees() > 50.0);
+        let p = solidcore_record::Vec3::new;
+        let within = cad_geom::Aabb3 { min: p(-2.0, -2.0, 47.0), max: p(3.0, 2.0, 53.0) };
+        let turn = super::super::size::Turn { angle: std::f64::consts::PI / 6.0, floor: 0.001 };
+        let rules = super::super::size::Rules {
+            tol: 0.5,
+            max_len: f64::INFINITY,
+            turn: Some(turn),
+            focus: Some(super::super::size::Focus { within, tol: 0.5, turn: None }),
+        };
+        let mut done = refine(&face, &rules, &poles, &[], &mut uv, &mut tris, RefineLimits { points: 5000, seam_periods: [None; 2] });
+        assert!(!done.capped, "{} points", uv.len());
+        done.flip(&face, &rules, &poles, &uv, &mut tris);
+        let wall = |u: f64| 1.2 * u * (1.0 - u) * (1.0 - u) * (1.0 - 2.0 * u);
+        let sides = triangle_sides(&tris);
+        let mut held = 0;
+        for t in &tris {
+            if (&rules).turn_over(t.map(|i| done.pos[i as usize])).is_none() {
+                continue;
+            }
+            for [a, b, _] in (0..3).map(|k| rot3(*t, k)) {
+                if sides[&key(a, b)].len() != 2 {
+                    continue;
+                }
+                let (qa, qb) = (uv[a as usize], uv[b as usize]);
+                let sag = [0.25, 0.5, 0.75].map(|w| (wall(qa[0] + w * (qb[0] - qa[0])) - wall(qa[0]) - w * (wall(qb[0]) - wall(qa[0]))).abs());
+                if sag.into_iter().fold(0.0, f64::max) < 2.0 * turn.floor {
+                    continue;
+                }
+                held += 1;
+                let angle = side_turn(&face, qa, qb).unwrap();
+                assert!(angle <= turn.angle, "{} degrees from {qa:?} to {qb:?}", angle.to_degrees());
+            }
+        }
+        assert!(held > 4, "{held} sides in the box");
+        assert!(uv.len() > 22 && uv.len() < 200, "only the box is divided: {} points", uv.len());
     }
 
     /// Refining and flipping a coarse patch of a cylinder (every sag over the tolerance, so the
