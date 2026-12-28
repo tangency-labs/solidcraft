@@ -2649,8 +2649,8 @@ mod tests {
             .unwrap();
             if p.crv_deriv().x < 0.0 {
                 p.curve_pv[1] = -p.curve_pv[1];
-                for s in 0..2 {
-                    p.uv_curve_pv[s][1] = -p.uv_curve_pv[s][1];
+                for uv in &mut p.uv_curve_pv {
+                    uv[1] = -uv[1];
                 }
             }
             p.curve_parameter = t;
