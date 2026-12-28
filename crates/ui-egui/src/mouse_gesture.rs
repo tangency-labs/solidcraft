@@ -1592,13 +1592,15 @@ mod tests {
     #[test]
     fn editor_edits_survive_preferences_cancel_while_prefs_toggle_reverts() {
         use crate::scenario::Harness;
-        use crate::test_support::click;
+        use crate::test_support::{click, pointer};
 
         let mut h = Harness::new();
         h.app.preferences.navigation.nav = MOUSE_MODE.into();
         h.app.preferences.navigation.mouse_gestures.enabled = false;
         h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Part, vec!["undo".into(), "solid.extrude".into()]);
-        crate::prefs::open(&mut h.app);
+        h.app.home.open = false;
+        h.call("ui.resize", serde_json::json!({"width":1400,"height":900}));
+        h.call("ui.prefs", serde_json::json!({"open":"Navigation"}));
         h.frames(2);
 
         // Toggle enabled inside Preferences (uncommitted draft), then edit rings in the separate editor.
@@ -1608,12 +1610,26 @@ mod tests {
         h.frames(2);
 
         click(&mut h, "gestures:tool:0");
+        // The list is longer than its window: filter it, so that the row is in view.
+        let search = h
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Filter…" => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            })
+            .next_back()
+            .expect("the picker displays its search field");
+        h.frame_with(pointer(search, true));
+        h.frame_with(pointer(search, false));
+        h.step(&serde_json::json!({"text":"Box"})).unwrap();
+        h.frames(2);
         click(&mut h, "dialog:list:solid.box");
         h.frames(2);
         assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Part), ["solid.box", "solid.extrude"]);
 
         // Cancelling Preferences reverts the uncommitted enabled checkbox but retains the ring edits.
-        solidcraft_ui_kit::prefs_window::close(&mut h.app, true);
+        h.call("ui.prefs", serde_json::json!({"button":"cancel"}));
         h.frames(2);
         assert!(!h.app.preferences.navigation.mouse_gestures.enabled, "Preferences toggle reverts on Cancel");
         assert_eq!(
