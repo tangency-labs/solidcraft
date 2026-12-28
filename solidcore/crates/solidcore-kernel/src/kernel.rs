@@ -1565,6 +1565,7 @@ impl ZoneCrossings {
 pub struct FloorsPastSides {
     taken: Cell<bool>,
     met: Cell<bool>,
+    refused: Cell<bool>,
 }
 
 impl FloorsPastSides {
@@ -1579,9 +1580,22 @@ impl FloorsPastSides {
         self.met.set(true);
     }
 
+    /// Whether the inset made for one was refused since [`Self::set_taken`] was last called: the
+    /// shell's other tries do not make it again.
+    #[must_use]
+    pub fn refused(&self) -> bool {
+        self.refused.get()
+    }
+
+    /// Notes that the inset made for one was refused.
+    pub fn note_refused(&self) {
+        self.refused.set(true);
+    }
+
     /// Takes them from here on, or not. Whether one was left as it was since this was last
     /// called.
     pub fn set_taken(&self, taken: bool) -> bool {
+        self.refused.set(false);
         self.taken.set(taken);
         self.met.replace(false)
     }

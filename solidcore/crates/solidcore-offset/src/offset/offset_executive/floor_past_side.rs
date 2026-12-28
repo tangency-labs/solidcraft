@@ -418,22 +418,9 @@ fn united(
     openings: &[Opening],
     options: ShellOptions,
 ) -> Result<Option<Brep>> {
-    let mut deep = source.clone_standing_for_self_keeping_definitions()?;
-    for (n, deeper) in notches {
-        k.check_cancelled(OP)?;
-        let Some(floor) = floor_again(k, &deep, n)? else {
-            return Ok(None);
-        };
-        privately(k, |k| {
-            OffsetFacesExecutive::new().offset_faces(k, &mut deep, &[floor], -deeper)
-        })?;
-    }
-    if !is_manifold_solid(&deep)? {
-        return Ok(None);
-    }
-    let open = opened(&deep, openings)?;
-    let mut made = hollow(k, Part { part: deep, open }, options)?;
+    // the hollows below the floors first: they cost least, and one refused ends it
     let mut cut: Vec<Plane> = Vec::new();
+    let mut lower = Vec::new();
     for (n, _) in notches {
         k.check_cancelled(OP)?;
         let mut done = false;
@@ -454,7 +441,25 @@ fn united(
                 open.push(f);
             }
         }
-        let below = hollow(k, Part { part, open }, options)?;
+        lower.push(hollow(k, Part { part, open }, options)?);
+    }
+    let mut deep = source.clone_standing_for_self_keeping_definitions()?;
+    for (n, deeper) in notches {
+        k.check_cancelled(OP)?;
+        let Some(floor) = floor_again(k, &deep, n)? else {
+            return Ok(None);
+        };
+        privately(k, |k| {
+            OffsetFacesExecutive::new().offset_faces(k, &mut deep, &[floor], -deeper)
+        })?;
+    }
+    if !is_manifold_solid(&deep)? {
+        return Ok(None);
+    }
+    let open = opened(&deep, openings)?;
+    let mut made = hollow(k, Part { part: deep, open }, options)?;
+    for below in lower {
+        k.check_cancelled(OP)?;
         made = as_it_came(k, |k| privately(k, |k| boolean_union(k, made, below)))?;
         made.refresh_cached_topology();
     }
@@ -488,10 +493,19 @@ pub(super) fn cavity(
         k.floors_past_sides.note();
         return Ok(None);
     }
+    if k.floors_past_sides.refused() {
+        return Ok(None);
+    }
     let made = match united(k, source, &notches, &openings, options) {
         Ok(Some(made)) => made,
-        Ok(None) => return Ok(None),
-        Err(e) => return declined(Err(e)),
+        Ok(None) => {
+            k.floors_past_sides.note_refused();
+            return Ok(None);
+        }
+        Err(e) => {
+            k.floors_past_sides.note_refused();
+            return declined(Err(e));
+        }
     };
     // adopting writes into the caller's stores: a cancellation stops before it
     k.check_cancelled(OP)?;
