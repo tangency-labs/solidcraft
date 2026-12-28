@@ -143,6 +143,8 @@ arboard = { workspace = true, default-features = false, features = ["image-data"
 fontdb = { workspace = true }
 # Waits for wgpu error scopes when a plugin background effect is built.
 pollster = { workspace = true }
+# Whether the Start page still holds the file at a path (MIT; already in the tree).
+same-file = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "wayland", "x11"] }

@@ -951,6 +951,59 @@ pub fn closest_point_over(
     })?
 }
 
+/// The middle of `part` over `part_range` (an edge's curve and interval) where that edge runs along
+/// the edge `on` over `on_range`, `None` where it does not: the kernel's
+/// [`solidcore::query::deviation::runs_along`]. The edge's ends, middle and quarter points are
+/// within `tolerance` of the other, and within a quarter of the edge's own size, so that an edge
+/// shorter than `tolerance` that only ends on the other is not taken to run along it.
+///
+/// # Errors
+/// [`Error::Argument`] for a tolerance not finite and positive, a curve the record or the kernel's
+/// constructors refuse, or a range that is not an edge interval of the record; the kernel's status
+/// otherwise.
+pub fn runs_along(
+    part: &Curve,
+    part_range: [f64; 2],
+    on: &Curve,
+    on_range: [f64; 2],
+    tolerance: f64,
+) -> Result<Option<[f64; 3]>> {
+    let mut records = Vec::new();
+    for (curve, range) in [(part, part_range), (on, on_range)] {
+        if check_curve(curve, &mut Budget::input()).is_err()
+            || check_interval(&range, curve.natural()).is_err()
+        {
+            return Err(Error::Argument);
+        }
+        let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+        records.push((record, range));
+    }
+    run("curve::runs_along", |k| {
+        let mut edges = Vec::new();
+        for (record, range) in &records {
+            match from_parameters(k, record, *range) {
+                Ok(edge) => edges.push(edge),
+                Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+                Err(e) => return Err(e),
+            }
+        }
+        let [part, on] = edges.as_slice() else {
+            return Ok(Err(Error::Argument));
+        };
+        let along = solidcore::query::deviation::runs_along(
+            k,
+            (&part.curve, &part.interval),
+            (&on.curve, &on.interval),
+            tolerance,
+        );
+        match along {
+            Ok(middle) => Ok(Ok(middle.map(|p| [p.x, p.y, p.z]))),
+            Err(SolidError::InvalidInput { .. }) => Ok(Err(Error::Argument)),
+            Err(e) => Err(e),
+        }
+    })?
+}
+
 /// An ellipse or circle record as cad-geom's ellipse, `origin + radii[0] cos t x + radii[1] sin t
 /// y`: the same parameter. `None` for another curve or one the record's checks refuse.
 fn geom_ellipse(curve: &Curve) -> Option<cad_geom::ellipse_distance::Ellipse> {
