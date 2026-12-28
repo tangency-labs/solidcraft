@@ -469,8 +469,8 @@ pub struct BodyLooks {
     /// Its faces with a look (their own or imported), by face index.
     pub faces: Vec<FaceIndexLook>,
     /// The looks stored for a face of it that is gone, or gone for now (its feature is
-    /// suppressed). `appearance.assign` with these points as `faces` and no look removes them
-    /// (a point that lies on a face now clears that face too).
+    /// suppressed). `appearance.assign` with these points as `faces`, this body as `body` and no
+    /// look removes them (a point that lies on a face now clears that face too).
     pub lost_faces: Vec<LostFaceLook>,
 }
 

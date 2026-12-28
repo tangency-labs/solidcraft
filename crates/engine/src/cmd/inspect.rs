@@ -1582,12 +1582,15 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && faces.is_empty() && comps.is_empty() {
         return Err(bad(cmd, "give `bodies`, `faces` or `components`"));
     }
-    // A clear also needs the faces each stored look is on now, which its point need not be near.
-    let mut look_faces: std::collections::HashMap<&str, Vec<Option<Vec<usize>>>> = std::collections::HashMap::new();
+    // A clear also needs the faces each stored look is on now, which its point need not be near: by
+    // body, for the looks of that body only, by their places in the stored list.
+    let mut look_faces: std::collections::HashMap<&str, std::collections::HashMap<usize, Vec<usize>>> = std::collections::HashMap::new();
     if look.is_none() {
         for (body, _) in &faces {
             if let Some(mb) = st.body(body) {
-                look_faces.entry(body.as_str()).or_insert_with(|| s.doc.face_look_faces(mb));
+                look_faces
+                    .entry(body.as_str())
+                    .or_insert_with(|| s.doc.face_look_faces(mb).into_iter().enumerate().filter_map(|(k, on)| Some((k, on?))).collect());
             }
         }
     }
@@ -1597,12 +1600,21 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|(body, pt)| {
             let mb = st.body(body)?;
+            let nearest = solidcraft_doc::appearance::face_index_at(mb, *pt);
             let lost = look_faces.get(body.as_str()).is_some_and(|on| {
-                s.doc.appearances.faces.iter().zip(on).any(|(f, on)| f.point.dist(*pt) < 1e-9 && on.as_ref().is_some_and(Vec::is_empty))
+                s.doc.appearances.faces.iter().enumerate().any(|(k, f)| f.point.dist(*pt) < 1e-9 && on.get(&k).is_some_and(Vec::is_empty))
             });
-            let face = solidcraft_doc::appearance::face_index_at(mb, *pt)?;
-            let holds = || mb.body.point_lies_on_face(face, *pt, mb.body.tolerance()).is_ok_and(|at| at.is_some());
-            (!lost || holds()).then_some(face)
+            if !lost {
+                return nearest;
+            }
+            // The face the point lies on: the nearest one by the display mesh, as for any pick, else
+            // the first that holds it.
+            let tolerance = mb.body.tolerance();
+            let holds = |face: &usize| mb.body.point_lies_on_face(*face, *pt, tolerance).is_ok_and(|at| at.is_some());
+            nearest.filter(holds).or_else(|| {
+                let near = mb.body.faces_near(*pt, tolerance)?;
+                near.iter().enumerate().filter(|(_, near)| **near).map(|(face, _)| face).find(holds)
+            })
         })
         .collect();
     // Persistent names of the picked faces.
@@ -1615,17 +1627,14 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     // Clearing a face drops every look on that face, not just the one at the same point. A look on
-    // another face stays, and so does one that waits for its face to come back, however near its
-    // point lies to the cleared face.
+    // another face stays, on another piece of the same face too, and so does one that waits for its
+    // face to come back, however near its point lies to the cleared face.
     let cleared: Vec<bool> = (s.doc.appearances.faces.iter().enumerate())
         .map(|(k, f)| {
             look.is_none()
-                && st_names.iter().zip(&picked).any(|((body, _, name), face)| {
-                    let same_name = |(a, b): (&String, &String)| solidcraft_doc::naming::strip_piece(a) == solidcraft_doc::naming::strip_piece(b);
-                    let on = look_faces.get(body.as_str()).and_then(|looks| looks.get(k)).and_then(Option::as_ref);
-                    *body == f.body
-                        && (f.name.as_ref().zip(name.as_ref()).is_some_and(same_name)
-                            || (!f.strict_name && face.zip(on).is_some_and(|(face, on)| on.contains(&face))))
+                && faces.iter().zip(&picked).any(|((body, _), face)| {
+                    let on = look_faces.get(body.as_str()).and_then(|looks| looks.get(&k));
+                    *body == f.body && face.zip(on).is_some_and(|(face, on)| on.contains(&face))
                 })
         })
         .collect();
