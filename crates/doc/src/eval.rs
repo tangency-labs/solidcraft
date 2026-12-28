@@ -22136,8 +22136,9 @@ fn ray_face(b: &ModelBody, o: Vec3, d: Vec3) -> Option<(f64, usize)> {
 /// material that way. With no touching on either side it goes by the bodies ahead: `-n` if any
 /// spot has a body ahead that way, else `+n` if any has, else `-n`. A spot inside a body, its
 /// material on both sides of the plane, is drilled whichever way the holes go, so it chooses
-/// nothing: a point a hair under the face of a leaning sketch would turn the holes away from the
-/// points on the face or over it, which would then drill nothing. With every spot inside, `-n`.
+/// nothing, whatever faces of other bodies it touches: a point a hair under the face of a leaning
+/// sketch would turn the holes away from the points on the face or over it, which would then drill
+/// nothing. With every spot inside, `-n`.
 /// The way holes at these points of a sketch drill (see [`sketch_hole_dir`]), flipped or not.
 /// None when the sketch or a point is not there.
 pub fn sketch_hole_direction(st: &ModelState, sketch: u64, ids: &[String], flip: bool) -> Option<Vec3> {
@@ -22150,23 +22151,27 @@ pub fn sketch_hole_direction(st: &ModelState, sketch: u64, ids: &[String], flip:
 fn sketch_hole_dir(st: &ModelState, spots: impl Iterator<Item = Vec3>, n: Vec3, scope: &[String]) -> Vec3 {
     let down = -n;
     let mut any_touch_up = false;
-    // The spots inside no body: only they look ahead.
+    // The spots inside no body: only they choose.
     let mut not_inside = Vec::new();
     for p in spots {
-        let mut inside = false;
+        let (mut inside, mut touch_down, mut touch_up) = (false, false, false);
         for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
             let sides = spot_touch_sides(b, p, n);
             if sides.negative && sides.positive {
                 inside = true;
-            } else if sides.negative {
-                return down;
-            } else {
-                any_touch_up |= sides.positive;
+                break;
             }
+            touch_down |= sides.negative;
+            touch_up |= sides.positive;
         }
-        if !inside {
-            not_inside.push(p);
+        if inside {
+            continue;
         }
+        if touch_down {
+            return down;
+        }
+        any_touch_up |= touch_up;
+        not_inside.push(p);
     }
     if any_touch_up {
         return n;

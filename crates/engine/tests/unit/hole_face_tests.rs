@@ -2385,6 +2385,33 @@ fn holes_at_points_on_and_a_hair_under_the_face_of_a_leaning_sketch_are_all_dril
     }
 }
 
+/// Two bodies that overlap: Big, 40 x 40 x 20, and Over, 20 x 20 x 10 at x 10…30, y 10…30, z 10…20,
+/// inside Big's upper half. A sketch on the plane z = 10, normal +z, has one point at (20, 20):
+/// inside Big, and on Over's bottom face, whose material lies on the `+n` side only. A point inside
+/// a body chooses nothing, and Over's face does not choose for it: with every point inside, the hole
+/// drills `-n`, down, as it did before points inside a body stopped choosing (#42629). It starts on
+/// Over's face, where the point is, and goes down through Big: pi 3² 10 from Big, nothing from
+/// Over, whichever body comes first.
+#[test]
+fn a_point_inside_one_body_and_on_the_face_of_another_drills_as_before() {
+    for order in [["Big", "Over"], ["Over", "Big"]] {
+        let mut s = crate::session();
+        for name in order {
+            let (corner, size) = if name == "Big" { ([0, 0, 0], [40, 40, 20]) } else { ([10, 10, 10], [20, 20, 10]) };
+            let b = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name, "operation": "new"});
+            run(&mut s, "solid.box", b);
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+        run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["p1"], "diameter": 6, "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "{order:?}");
+        exactly(body_volume(&mut s, "Big"), 32_000.0 - pi() * 90.0);
+        exactly(body_volume(&mut s, "Over"), 4_000.0);
+        assert!(!solid_at(&s, 20.0, 20.0, 5.0) && solid_at(&s, 20.0, 20.0, 15.0), "{order:?}");
+    }
+}
+
 #[cfg(feature = "solidcore")]
 /// Build a ring sector (r 988..1000+eps, z -85..5, -63°..-45°) and drill two through countersunk
 /// holes (Ø 6.6, cs Ø 12.4, 90°) from a sketch on the plane tangent to r = 1000 at θ = -60.95°.
