@@ -3,7 +3,7 @@
 //! asked for ([`OffsetRecord::Definition`]): a plain offset is the fitted net it always was.
 
 use super::offset_surface as plain_offset;
-use super::{Body, OffsetCorners, OffsetRecord, Result, offset_surface_with};
+use super::{Body, OffsetCorners, OffsetRecord, Result, offset_surface_with, offsets_that_cross};
 use crate::face_debug::{BlendKind, face_debug};
 use crate::measure;
 use crate::rigor::{Rigor, with_rigor};
@@ -1021,4 +1021,62 @@ fn a_kept_offset_that_ends_inside_a_block_cuts_as_its_net_does() {
         assert!(!outer.left_one(), "what a dropped build left is taken back");
     }
     assert_eq!(cut(&kept), now, "the scope is over");
+}
+
+/// Two walls 10 high that face each other over the parabolas x = ±(3.5 + s²/32), y = s, for s from
+/// -20 to 20, all of it turned about z by the angle with cosine 0.8 and sine 0.6, so that the boxes
+/// of the two overlap wherever they stand: one body, unsewn.
+fn facing_parabolas() -> Body {
+    let wall = |side: f64| {
+        // the parabola's Bezier points (16, 20), (-9, 0), (16, -20) as a cubic's; the wall at +x runs
+        // down y and the one at -x up it, so that each faces the other
+        let profile = [(16.0, 20.0), (-2.0 / 3.0, 20.0 / 3.0), (-2.0 / 3.0, -20.0 / 3.0), (16.0, -20.0)];
+        let at = |(x, y): (f64, f64), z: f64| {
+            let (x, y) = (side * x, side * y);
+            Vec3::new(0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y, z)
+        };
+        let points: Vec<Vec3> = [0.0, 10.0].iter().flat_map(|&z| profile.iter().map(move |&p| at(p, z))).collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let n = NurbsSurface::new([3, 1], [u, vec![0.0, 0.0, 1.0, 1.0]], &points, &[1.0; 8]).unwrap();
+        crate::surfaces::tensor_sheet(&n).unwrap()
+    };
+    let both = crate::surfaces::stitch(&[&wall(1.0), &wall(-1.0)], 0.01).unwrap();
+    assert_eq!(both.face_count(), 2);
+    both
+}
+
+/// The crossing of two offsets (#40106) is found where both keep their definition, as where they are
+/// the nets a Surface Offset saved before #32919 gets. Moved toward each other by 10, the point s of
+/// [`facing_parabolas`]' wall comes to 3.5 + s²/32 - 10 / √(1 + (s/16)²) from the middle plane: 0 at
+/// s = ±12, where the root is 5/4 (3.5 + 4.5 - 8). The offsets cross there, at ±(12 + 10 · 0.6) = ±18
+/// along that plane. By 3.4 they stay 0.2 apart at s = 0, their nearest, with their boxes overlapping:
+/// nothing crosses. So with "Certify geometry" on and off, the corners joined and moved apart.
+#[test]
+fn offsets_that_keep_their_definition_cross_where_the_exact_ones_do() {
+    let walls = facing_parabolas();
+    for rigor in [Rigor::Certified, Rigor::Fast] {
+        for corners in [OffsetCorners::Extended, OffsetCorners::Apart] {
+            for record in [OffsetRecord::Definition, OffsetRecord::Net] {
+                let which = format!("{rigor:?}, {corners:?}, {record:?}");
+                let moved = |d: f64| {
+                    with_rigor(rigor, || {
+                        let (out, notes) = offset_surface_with(&walls, &[0, 1], d, 0.01, corners, record).unwrap();
+                        assert!(out.face_count() == 2 && notes.is_empty(), "{which}, by {d}: {notes:?}");
+                        for face in 0..2 {
+                            let kept = face_debug(&out, face).unwrap().offset.is_some();
+                            assert_eq!(kept, record == OffsetRecord::Definition, "{which}, by {d}: face {face}");
+                        }
+                        offsets_that_cross(&walls, &out).unwrap()
+                    })
+                };
+                let cross = moved(10.0).unwrap_or_else(|| panic!("{which}: they cross"));
+                assert_eq!(cross.faces, [0, 1], "{which}");
+                // the place, turned back
+                let (x, y) = (0.8 * cross.at.x + 0.6 * cross.at.y, 0.8 * cross.at.y - 0.6 * cross.at.x);
+                assert!(x.abs() < 0.02 && (y.abs() - 18.0).abs() < 0.02, "{which}: {cross:?}");
+                assert!(cross.at.z > 0.0 && cross.at.z < 10.0, "{which}: {cross:?}");
+                assert_eq!(moved(3.4), None, "{which}: they stay clear");
+            }
+        }
+    }
 }
