@@ -52,7 +52,10 @@ fn words(text: &str) -> Vec<String> {
         }
         let mut word = c.to_string();
         if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-            while let Some(d) = chars.next_if(|d| d.is_ascii_alphanumeric() || "_.".contains(*d)) {
+            loop {
+                // `1e-9` is one word.
+                let power = c.is_ascii_digit() && word.ends_with('e');
+                let Some(d) = chars.next_if(|d| d.is_ascii_alphanumeric() || "_.".contains(*d) || power && *d == '-') else { break };
                 word.push(d);
             }
         } else if "<>=!".contains(c) && chars.peek() == Some(&'=') {
@@ -67,12 +70,14 @@ struct Reader {
     words: Vec<String>,
     /// Where each module's body starts.
     modules: BTreeMap<String, usize>,
+    /// Each function's parameters, with their defaults, and where its expression starts.
+    functions: BTreeMap<String, (Vec<(String, Option<Val>)>, usize)>,
 }
 
 impl Reader {
     /// Reads the file: the shapes it draws, one a statement at the top.
     fn read(text: &str) -> (Vec<Holds>, Scope) {
-        let mut r = Reader { words: words(text), modules: BTreeMap::new() };
+        let mut r = Reader { words: words(text), modules: BTreeMap::new(), functions: BTreeMap::new() };
         for i in 0..r.words.len() {
             if r.words[i] == "module" {
                 assert_eq!(r.words[i + 2..i + 5].join(""), "(){");
@@ -86,6 +91,21 @@ impl Reader {
         while i < r.words.len() {
             if r.words[i] == "module" {
                 i = r.end(i + 4);
+            } else if r.words[i] == "function" {
+                let (name, mut at, mut takes) = (r.words[i + 1].clone(), i + 3, Vec::new());
+                while r.words[at] != ")" {
+                    let parameter = r.words[at].clone();
+                    at += 1;
+                    let default = (r.words[at] == "=").then(|| {
+                        at += 1;
+                        r.expr(&mut at, &scope)
+                    });
+                    takes.push((parameter, default));
+                    at += usize::from(r.words[at] == ",");
+                }
+                assert_eq!(r.words[at + 1], "=");
+                r.functions.insert(name, (takes, at + 2));
+                i = at + r.words[at..].iter().position(|w| w == ";").unwrap() + 1;
             } else if r.words[i + 1] == "=" {
                 let mut at = i + 2;
                 let v = r.expr(&mut at, &scope);
@@ -331,11 +351,23 @@ impl Reader {
             w if w.starts_with(|c: char| c.is_ascii_digit()) => Val::Num(w.parse().unwrap_or_else(|e| panic!("{w}: {e}"))),
             w if self.words[*i] == "(" => {
                 let a: Vec<f64> = self.arguments(i, scope).values().map(Val::num).collect();
+                if let Some((takes, body)) = self.functions.get(w) {
+                    assert!(a.len() <= takes.len(), "{w} takes {}", takes.len());
+                    let mut own = scope.clone();
+                    for (k, (name, default)) in takes.iter().enumerate() {
+                        let given = a.get(k).map(|v| Val::Num(*v)).or_else(|| default.clone());
+                        own.insert(name.clone(), given.unwrap_or_else(|| panic!("{w} without {name}")));
+                    }
+                    return self.expr(&mut body.clone(), &own);
+                }
                 Val::Num(match (w, a.as_slice()) {
                     ("tan", [a]) => a.to_radians().det_tan(),
                     ("sqrt", [a]) => a.sqrt(),
                     ("floor", [a]) => a.floor(),
-                    ("max", [a, b]) => a.max(*b),
+                    ("round", [a]) => a.round(),
+                    ("abs", [a]) => a.abs(),
+                    ("min", all) => all.iter().copied().fold(f64::INFINITY, f64::min),
+                    ("max", all) => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
                     _ => panic!("no function {w}"),
                 })
             }
@@ -471,21 +503,37 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
 
-/// The design written out: the text and the reply. Each body the world shows is one statement, in
-/// order, and holds the points of a grid through its box that the body holds.
-fn written(s: &mut Session, name: &str) -> (String, Value) {
+/// The file `file.export` writes with these parameters beside the path, and the reply.
+fn exported(s: &mut Session, name: &str, mut p: Value) -> (String, Value) {
     let folder = std::env::temp_dir().join(format!("solidcraft-openscad-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join(format!("{name}.scad"));
-    let reply = run(s, "file.export", json!({"path": path.to_string_lossy()}));
+    p["path"] = json!(path.to_string_lossy());
+    let reply = run(s, "file.export", p);
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
+    (text, reply)
+}
+
+/// The design written out: the text and the reply. Each solid the world shows is one statement, in
+/// order. It holds the points of a grid through its box that the body holds, and of grids through
+/// every other body and through all the space round them only what the body holds there, so that
+/// nothing drawn beside it, near or far, passes.
+fn written(s: &mut Session, name: &str) -> (String, Value) {
+    let (text, reply) = exported(s, name, json!({}));
     let (shapes, _) = Reader::read(&text);
     let world = s.world_state().unwrap();
-    assert_eq!(shapes.len(), world.bodies.len(), "{text}");
-    for (body, holds) in world.bodies.iter().zip(&shapes) {
-        let b = body.body.exact_bounds().unwrap();
-        let points = cad_geom::csg::spread(b.min, b.max, 17);
+    let bodies: Vec<_> = world.bodies.iter().filter(|b| !b.sheet).collect();
+    assert_eq!(shapes.len(), bodies.len(), "{text}");
+    let boxes: Vec<_> = bodies.iter().map(|b| b.body.exact_bounds().unwrap()).collect();
+    let (low, high) = boxes.iter().fold((boxes[0].min, boxes[0].max), |(l, h), b| {
+        (Vec3::new(l.x.min(b.min.x), l.y.min(b.min.y), l.z.min(b.min.z)), Vec3::new(h.x.max(b.max.x), h.y.max(b.max.y), h.z.max(b.max.z)))
+    });
+    let round = cad_geom::csg::spread(low - (high - low), high + (high - low), 21);
+    for (k, (body, holds)) in bodies.iter().zip(&shapes).enumerate() {
+        let mut points = cad_geom::csg::spread(boxes[k].min, boxes[k].max, 17);
+        points.extend(&round);
+        points.extend(boxes.iter().enumerate().filter(|(i, _)| *i != k).flat_map(|(_, b)| cad_geom::csg::spread(b.min, b.max, 7)));
         let sides = body.body.classify_points(&points).unwrap();
         let wrong: Vec<_> = points
             .iter()
@@ -600,4 +648,124 @@ fn placed_components_and_inches_are_written_where_they_are() {
     let (text, _) = written(&mut s, "placed");
     assert!(text.contains("side = 50.8;") && text.contains("side + 25.4") && text.contains("r = side / 4"), "{text}");
     assert_eq!(text.matches("module ").count(), 2, "three placements share their modules\n{text}");
+}
+
+/// Outlines apart from each other give a body each, extruded or turned: each is written alone, and
+/// taken by itself draws nothing of the other.
+#[test]
+fn profiles_apart_are_written_as_a_body_each() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [500, 0], "p1": [512, 10]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [250, 40], "radius": 6}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 50], "p1": [30, 60]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 90], "p1": [30, 95]}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch2", "axis": "Z", "angle": "90 deg", "operation": "new_body"}));
+    assert_eq!(s.model.state().bodies.len(), 5);
+    let (text, reply) = written(&mut s, "apart");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    let one = s.model.state().bodies[0].name.clone();
+    let (text, _) = exported(&mut s, "one-apart", json!({"bodies": [one]}));
+    assert!(!text.contains("500") && !text.contains("circle"), "nothing of the others\n{text}");
+}
+
+/// A cut that leaves a clearance round its tool is not written as a cut by the tool itself, however
+/// small the clearance: 0.005 mm lies between the points the code is checked at. Without a
+/// clearance it is.
+#[test]
+fn a_cut_with_a_clearance_is_written_as_facets() {
+    for (offset, facets) in [("0.005 mm", 1), ("0 mm", 0)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Plate"}));
+        let tool = json!({"length": 10, "width": 10, "height": 40, "corner": [10, 10, -10], "operation": "new_body", "body_name": "Tool"});
+        run(&mut s, "solid.box", tool);
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Tool"], "operation": "cut", "offset": offset}));
+        let (text, reply) = written(&mut s, "clearance");
+        assert_eq!(text.matches("polyhedron(").count(), facets, "{offset}: {text}");
+        assert_eq!(warnings(&reply).contains("Combine1"), facets == 1, "{offset}: {reply}");
+    }
+}
+
+/// The two ways of a grid keep their own parameters when both have the same count and spacing now:
+/// changing the second pair moves the second way alone.
+#[test]
+fn a_square_grid_keeps_the_parameters_of_each_way() {
+    let mut s = crate::session();
+    for (name, value, unit) in [("across", "3", "none"), ("up", "3", "none"), ("step_x", "10", "mm"), ("step_y", "10", "mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value, "unit": unit}));
+    }
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5}));
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 5], "direction": [0, 0, -1], "diameter": 4}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": "across", "spacing1": "step_x", "dir2": [0, 1, 0], "count2": "up", "spacing2": "step_y"}),
+    );
+    let (text, _) = written(&mut s, "square-grid");
+    let (wide, _) = Reader::read(&text.replace("step_y = 10;", "step_y = 20;").replace("up = 3;", "up = 2;"));
+    for (x, y, hole) in
+        [(5.0, 5.0, true), (25.0, 5.0, true), (5.0, 25.0, true), (25.0, 25.0, true), (5.0, 15.0, false), (5.0, 45.0, false), (45.0, 5.0, false)]
+    {
+        assert_eq!(!wide[0]([x, y, 2.0]), hole, "at {x}, {y}\n{text}");
+    }
+}
+
+/// A chosen body comes with what it reads and nothing else: the facets of the other body of its
+/// step are not named, nor is a parameter only the rest of the design has. The whole design keeps
+/// every parameter, and each has all it reads, a dimension's own one included.
+#[test]
+fn a_chosen_body_brings_only_what_it_reads() {
+    let mut s = crate::session();
+    // Listed before what they read.
+    for name in ["side", "half", "third", "price", "secret"] {
+        let comment = if name == "price" { "not for the customer" } else { "" };
+        run(&mut s, "parameters.add", json!({"name": name, "expression": "10 mm", "comment": comment}));
+    }
+    run(&mut s, "parameters.change", json!({"changes": {"side": "half * 2", "half": "third * 1.5", "price": "secret + 1 mm"}}));
+    for (name, x, length) in [("Left", 0, "side"), ("Right", 100, "20")] {
+        let corner = json!([x, 0, 0]);
+        run(&mut s, "solid.box", json!({"length": length, "width": 20, "height": 10, "corner": corner, "operation": "new_body", "body_name": name}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 0, 5]], "radius": 3}));
+    let (whole, reply) = written(&mut s, "both");
+    let line = |text: &str, says: &str| text.find(says).unwrap_or_else(|| panic!("no `{says}` in\n{text}"));
+    assert!(line(&whole, "third = 10;") < line(&whole, "half = third * 1.5;") && line(&whole, "half = ") < line(&whole, "side = half * 2;"));
+    assert!(line(&whole, "secret = 10;") < line(&whole, "price = secret + 1;") && warnings(&reply).contains("Fillet1"), "{reply}");
+    let (left, reply) = exported(&mut s, "left", json!({"bodies": ["Left"]}));
+    assert!(left.contains("third = 10;") && !left.contains("secret") && !left.contains("customer"), "{left}");
+    assert!(warnings(&reply).is_empty(), "{reply}");
+    let (right, reply) = exported(&mut s, "right", json!({"bodies": ["Right"]}));
+    assert!(!right.contains("third") && warnings(&reply).contains("Fillet1"), "{reply}\n{right}");
+}
+
+/// A sheet has no inside and so no code: beside a solid it is left out and named, alone it is
+/// refused.
+#[test]
+fn a_sheet_is_left_out_and_named() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 5}));
+    run(&mut s, "surface.patch", json!({"sketch": "Sketch1", "body_name": "Leaf"}));
+    let (_, reply) = written(&mut s, "sheet");
+    assert_eq!(reply["skipped"], json!(["Leaf"]), "{reply}");
+    let path = std::env::temp_dir().join(format!("solidcraft-openscad-{}-leaf.scad", std::process::id()));
+    let refused = s.execute("file.export", &json!({"path": path.to_string_lossy(), "bodies": ["Leaf"]})).unwrap_err().to_string();
+    assert!(refused.contains("no solid body") && !path.exists(), "{refused}");
+}
+
+/// A component moved without capturing the move is written where the view shows it.
+#[test]
+fn a_component_is_written_where_it_was_moved() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Block"]}));
+    let placed = s.doc.occurrences.last().unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": placed, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [0, 70, 0], "capture": false}));
+    let (text, _) = written(&mut s, "moved");
+    assert!(text.contains("translate([0, 70, 0])"), "{text}");
 }

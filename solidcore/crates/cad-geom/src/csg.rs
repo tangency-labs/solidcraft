@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
 
-use crate::affine::{IDENTITY, Matrix, apply_point};
+use crate::affine::{IDENTITY, Matrix, apply_point, concat};
 use crate::det::DetMath;
 use crate::prelude::*;
 use crate::ring::Ring;
@@ -115,8 +115,10 @@ impl Facets {
         &self.triangles
     }
 
-    /// Whether a ray from `p` meets the triangles an odd number of times. The ray leans off every
-    /// axis, so that it does not run along the edges of upright faces.
+    /// Whether a ray from `p` meets the triangles an odd number of times. An edge is measured the
+    /// same from both of its triangles, but for the sign, so a ray that passes close by one goes
+    /// through exactly one of the two. A ray that meets an edge or a corner itself says nothing,
+    /// and the next one is asked.
     fn contains(&self, p: Vec3) -> bool {
         let inside_box = [p.x, p.y, p.z]
             .iter()
@@ -125,29 +127,40 @@ impl Facets {
         if !inside_box {
             return false;
         }
-        let ray = Vec3::new(0.577_213_1, 0.303_141_9, 0.758_213_7);
-        let corner = |i: u32| self.points.get(i as usize).map(|q| Vec3::from(*q));
-        let crossings = self
-            .triangles
-            .iter()
-            .filter(|&&[a, b, c]| {
+        let corner = |i: u32| self.points.get(i as usize).map(|q| Vec3::from(*q) - p);
+        let mut inside = false;
+        for ray in [
+            Vec3::new(0.577_213_1, 0.303_141_9, 0.758_213_7),
+            Vec3::new(-0.281_314_7, 0.871_351_3, 0.402_113_9),
+            Vec3::new(0.413_717_3, -0.592_171_1, 0.691_357_9),
+        ] {
+            let (mut crossings, mut clear) = (0_usize, true);
+            for &[a, b, c] in &self.triangles {
                 let (Some(a), Some(b), Some(c)) = (corner(a), corner(b), corner(c)) else {
-                    return false;
+                    continue;
                 };
-                let (u, v) = (b - a, c - a);
-                let h = ray.cross(v);
-                let det = u.dot(h);
-                if det == 0.0 {
-                    return false;
+                let sides = [a.cross(b), b.cross(c), c.cross(a)].map(|n| ray.dot(n));
+                let along = sides.iter().all(|s| *s >= 0.0);
+                if !(along || sides.iter().all(|s| *s <= 0.0)) {
+                    continue;
                 }
-                let s = p - a;
-                let along_u = s.dot(h) / det;
-                let q = s.cross(u);
-                let along_v = ray.dot(q) / det;
-                along_u >= 0.0 && along_v >= 0.0 && along_u + along_v <= 1.0 && v.dot(q) / det > 0.0
-            })
-            .count();
-        crossings % 2 == 1
+                // Ahead of the point, not behind it: which side of the triangle the point is on.
+                let ahead = a.dot(b.cross(c));
+                if (ahead > 0.0) == along && ahead != 0.0 {
+                    // A triangle seen edge on has no side of its own: its neighbours count.
+                    if sides.iter().all(|s| *s == 0.0) {
+                        continue;
+                    }
+                    clear &= sides.iter().all(|s| *s != 0.0);
+                    crossings = crossings.saturating_add(1);
+                }
+            }
+            inside = crossings % 2 == 1;
+            if clear {
+                break;
+            }
+        }
+        inside
     }
 }
 
@@ -165,6 +178,88 @@ impl Solid {
         } else {
             Arc::new(Solid::Placed(Box::new(back), solid))
         }
+    }
+
+    /// The boxes, in space, of the pieces that add material: `place` takes the solid there. What
+    /// is cut away or left by an intersection is not taken off them.
+    fn pieces(&self, place: &Matrix, out: &mut Vec<[Vec3; 2]>) {
+        let mut add = |low: [f64; 3], high: [f64; 3]| {
+            let (mut from, mut to) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for corner in 0..8_u8 {
+                let (mut p, mut bit) = (low, 1_u8);
+                for (v, h) in p.iter_mut().zip(&high) {
+                    if corner & bit != 0 {
+                        *v = *h;
+                    }
+                    bit <<= 1;
+                }
+                let q = apply_point(place, p);
+                for ((f, t), v) in from.iter_mut().zip(&mut to).zip(q) {
+                    *f = f.min(v);
+                    *t = t.max(v);
+                }
+            }
+            out.push([Vec3::from(from), Vec3::from(to)]);
+        };
+        match self {
+            Solid::Block(size) => add([0.0; 3], *size),
+            Solid::Cone {
+                bottom,
+                top,
+                height,
+            } => {
+                let r = bottom.max(*top);
+                add([-r, -r, 0.0], [r, r, *height]);
+            }
+            Solid::Ball(r) => add([-r; 3], [*r; 3]),
+            Solid::Prism(loops, height) => {
+                for b in loops.iter().map(Ring::bounds) {
+                    add([b.min.x, b.min.y, 0.0], [b.max.x, b.max.y, *height]);
+                }
+            }
+            Solid::Turned(loops, _) => {
+                for b in loops.iter().map(Ring::bounds) {
+                    let r = b.max.x;
+                    add([-r, -r, b.min.y], [r, r, b.max.y]);
+                }
+            }
+            Solid::Facets(facets) => add(facets.low, facets.high),
+            Solid::Placed(back, solid) => solid.pieces(&concat(&undone(back), place), out),
+            Solid::Union(parts) => {
+                for part in parts {
+                    part.pieces(place, out);
+                }
+            }
+            Solid::Difference(parts) | Solid::Intersection(parts) => {
+                if let Some(first) = parts.first() {
+                    first.pieces(place, out);
+                }
+            }
+        }
+    }
+
+    /// Whether the solid has material more than `slack` outside the box from `low` to `high`:
+    /// points through each piece that reaches out of the box are asked, `n` a side. Points taken
+    /// round one body alone cannot tell it from the same body beside a second one far away.
+    #[must_use]
+    pub fn reaches_past(&self, low: Vec3, high: Vec3, slack: f64, n: u32) -> bool {
+        let (low, high) = ([low.x, low.y, low.z], [high.x, high.y, high.z]);
+        let out = |p: &Vec3| {
+            [p.x, p.y, p.z]
+                .iter()
+                .zip(low.iter().zip(&high))
+                .any(|(v, (l, h))| *v < l - slack || *v > h + slack)
+        };
+        let mut pieces = Vec::new();
+        self.pieces(&IDENTITY, &mut pieces);
+        pieces
+            .into_iter()
+            .filter(|[from, to]| out(from) || out(to))
+            .any(|[from, to]| {
+                spread(from, to, n)
+                    .into_iter()
+                    .any(|p| out(&p) && self.contains(p))
+            })
     }
 
     /// Whether the point lies in the solid. On its surface either answer may come.
@@ -205,6 +300,22 @@ impl Solid {
             Solid::Intersection(parts) => !parts.is_empty() && parts.iter().all(|s| s.contains(p)),
         }
     }
+}
+
+/// The placement that takes back `m`, which turns, mirrors and moves only.
+fn undone(m: &Matrix) -> Matrix {
+    let [x, y, z, t] = m;
+    let back = |a: &[f64; 4]| {
+        let ([ax, ay, az, _], [tx, ty, tz, _]) = (a, t);
+        -(ax * tx + ay * ty + az * tz)
+    };
+    let ([x0, x1, x2, _], [y0, y1, y2, _], [z0, z1, z2, _]) = (x, y, z);
+    [
+        [*x0, *y0, *z0, 0.0],
+        [*x1, *y1, *z1, 0.0],
+        [*x2, *y2, *z2, 0.0],
+        [back(x), back(y), back(z), 1.0],
+    ]
 }
 
 /// The middle and the radius of the one whole circle that these arcs (middle, radius, turn) make up,
@@ -471,6 +582,86 @@ mod tests {
             let by_hand = p.x > 0.0 && p.y > 0.0 && p.z > 0.0 && p.x + p.y + p.z < 6.0;
             assert_eq!(corner.contains(p), by_hand, "{p:?}");
         }
+    }
+
+    /// Points of a cube whose ray passes close by, or through, an edge two triangles share or a
+    /// corner are inside, whichever way the squares are split.
+    #[test]
+    fn a_ray_by_a_shared_edge_counts_one_crossing() {
+        let points: Vec<[f64; 3]> = (0..8_u8)
+            .map(|i| [i & 1, (i >> 1) & 1, i >> 2].map(f64::from))
+            .collect();
+        let squares: [[u32; 4]; 6] = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        for turned in [false, true] {
+            let triangles = squares
+                .iter()
+                .flat_map(|&[a, b, c, d]| {
+                    if turned {
+                        [[b, c, d], [b, d, a]]
+                    } else {
+                        [[a, b, c], [a, c, d]]
+                    }
+                })
+                .collect();
+            let cube = Solid::Facets(Arc::new(Facets::new(points.clone(), triangles)));
+            assert!(cube.contains(at(0.422_786_889_999_999_97, 0.696_858_1, 0.241_786_3)));
+            let ray = at(0.577_213_1, 0.303_141_9, 0.758_213_7);
+            for i in 0..200 {
+                let t = f64::from(i) / 200.0;
+                // On both diagonals of the top, on an upright edge, and at the far corner.
+                for end in [
+                    at(t, t, 1.0),
+                    at(t, 1.0 - t, 1.0),
+                    at(1.0, 1.0, t),
+                    at(1.0, 1.0, 1.0),
+                ] {
+                    for back in [0.01, 0.1, 0.3] {
+                        let p = end - ray * back;
+                        let within = [p.x, p.y, p.z]
+                            .iter()
+                            .all(|v| (1e-6..1.0 - 1e-6).contains(v));
+                        assert!(!within || cube.contains(p), "{p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A block beside the box asked about is found, turned and moved ones too; one cut away again,
+    /// and one inside the box, are not.
+    #[test]
+    fn material_far_from_the_box_is_found() {
+        let block = Arc::new(Solid::Block([10.0, 10.0, 5.0]));
+        let far = |x: f64| {
+            let mut m = IDENTITY;
+            m[3] = [-x, 0.0, 0.0, 1.0];
+            Solid::placed(m, block.clone())
+        };
+        let past = |s: &Solid| s.reaches_past(at(0.0, 0.0, 0.0), at(10.0, 10.0, 5.0), 0.01, 9);
+        assert!(!past(&block));
+        let both = Arc::new(Solid::Union(vec![block.clone(), far(500.0)]));
+        assert!(past(&both));
+        assert!(!past(&Solid::Difference(vec![both, far(500.0)])));
+        // Turned a quarter about Z it lies where x is below nought.
+        let quarter = frame(Vec3::ZERO, [Vec3::Y, -Vec3::X, Vec3::Z]);
+        assert!(past(&Solid::placed(undone(&quarter), block.clone())));
+        let ring = |x: f64| {
+            Ring::new(
+                [(x, 0.0), (x + 4.0, 0.0), (x + 4.0, 4.0), (x, 4.0)]
+                    .map(|(x, y)| Vec2::new(x, y))
+                    .to_vec(),
+            )
+        };
+        assert!(past(&Solid::Prism(vec![ring(1.0), ring(80.0)], 5.0)));
+        assert!(!past(&Solid::Prism(vec![ring(1.0), ring(5.5)], 5.0)));
+        assert!(past(&Solid::Turned(vec![ring(1.0)], TAU)), "round the axis");
     }
 
     /// A turn is read back from its placement: about an upright and a leaning axis.

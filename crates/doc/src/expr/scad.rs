@@ -128,6 +128,10 @@ impl Scad {
                     ("ln", [a]) => a.det_ln(),
                     ("log", [a]) => a.det_log10(),
                     ("pow", [a, b]) => a.det_powf(*b),
+                    ("snapped", [a]) => snapped(*a),
+                    ("remainder", [a, b]) => a - b.abs() * snapped(a / b.abs()).floor(),
+                    ("slack", [a, b]) => 1e-9 * a.abs().max(b.abs()).max(1.0),
+                    ("slack", [a, b, one]) => 1e-9 * a.abs().max(b.abs()).max(*one),
                     ("min", all) => all.iter().copied().fold(f64::INFINITY, f64::min),
                     ("max", all) => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
                     _ => f64::NAN,
@@ -159,7 +163,9 @@ impl Scad {
             out.push('(');
         }
         match self {
-            Scad::Number(v) => out.push_str(&number(*v)),
+            Scad::Number(v) => {
+                let _ = write!(out, "{}", literal(*v));
+            }
             Scad::Variable(name, _) => out.push_str(name),
             Scad::Minus(a) => {
                 out.push('-');
@@ -211,6 +217,9 @@ impl Scad {
 
 impl std::fmt::Display for Scad {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Scad::Number(v) = self {
+            return f.write_str(&number(*v));
+        }
         let mut out = String::new();
         self.write(&mut out, 0);
         f.write_str(&out)
@@ -224,6 +233,37 @@ pub fn number(v: f64) -> String {
     let mut out = String::new();
     let _ = write!(out, "{}", if v == 0.0 { 0.0 } else { v });
     out
+}
+
+/// A number within an expression, which has to read back as the same number: `n * 0.9999999996`
+/// rounded to nine places is `n * 1`, and floors to another whole number. Only the last digits a
+/// change of unit leaves (`30 deg` is 29.999999999999996) go.
+fn literal(v: f64) -> f64 {
+    let short = format!("{v:.14e}").parse::<f64>().unwrap_or(v);
+    let v = if (short - v).abs() <= 4.0 * f64::EPSILON * v.abs() { short } else { v };
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// What the design's own functions do that OpenSCAD's do not, as functions of the file, each with
+/// what it is for: rounding takes a number an ulp or two off a whole one as that whole number, `mod`
+/// is never negative, and a comparison takes two values this close as equal. A function stands
+/// after those that read it.
+pub const FUNCTIONS: [(&str, &str); 3] = [
+    (
+        "remainder",
+        "// What is left of a after whole steps of b, never negative.\nfunction remainder(a, b) = a - abs(b) * floor(snapped(a / abs(b)));",
+    ),
+    (
+        "snapped",
+        "// A number a rounding error away from a whole one, as that whole number.\nfunction snapped(x) = abs(x - round(x)) <= min(8.9e-16 * abs(round(x)), 0.125) ? round(x) : x;",
+    ),
+    ("slack", "// How far apart two values may be and still count as equal.\nfunction slack(a, b, one = 1) = 1e-9 * max(abs(a), abs(b), one);"),
+];
+
+/// `snapped` of [`FUNCTIONS`], as [`call`] settles a number before it rounds it.
+fn snapped(x: f64) -> f64 {
+    let whole = x.round();
+    if (x - whole).abs() <= (8.9e-16 * whole.abs()).min(0.125) { whole } else { x }
 }
 
 /// Whether two values are one value but for rounding.
@@ -501,6 +541,7 @@ impl Reader<'_> {
                 };
                 let unit = if (unit - 1.0).abs() < 1e-12 { 1.0 } else { unit };
                 let inner = a.says.over(unit);
+                let inner = if name == "round" { inner } else { Scad::call("snapped", vec![inner]) };
                 let whole = match name {
                     "trunc" => Scad::call("sign", vec![inner.clone()]).times(Scad::call("floor", vec![Scad::call("abs", vec![inner])])),
                     "floor" => Scad::call("floor", vec![inner]),
@@ -519,21 +560,29 @@ impl Reader<'_> {
             }
             "atan2" | "hypot" | "mod" | "lt" | "le" | "gt" | "ge" | "eq" | "ne" => {
                 let [a, b] = two(arguments)?;
-                let (a, b) = (alike(a)?.says, alike(b)?.says);
+                let (a, b) = (alike(a)?, alike(b)?);
+                // A radian, which the design's comparisons measure angles in, is 57 degrees here.
+                let one = in_degrees(&a.is);
+                let (a, b) = (a.says, b.says);
                 match name {
                     "atan2" => Scad::call("atan2", vec![a, b]),
                     "hypot" => Scad::call("sqrt", vec![a.clone().times(a).plus(b.clone().times(b))]),
-                    "mod" => a.clone().less(b.clone().times(Scad::call("floor", vec![a.over(b)]))),
+                    "mod" => Scad::call("remainder", vec![a, b]),
                     _ => {
-                        let op = match name {
-                            "lt" => '<',
-                            "le" => 'l',
-                            "gt" => '>',
-                            "ge" => 'g',
-                            "eq" => '=',
-                            _ => '!',
+                        let mut near = vec![a.clone(), b.clone()];
+                        if one != 1.0 {
+                            near.push(one.into());
+                        }
+                        let near = Scad::call("slack", near);
+                        let (op, x, y) = match name {
+                            "lt" => ('<', a, b.less(near)),
+                            "le" => ('l', a, b.plus(near)),
+                            "gt" => ('>', a, b.plus(near)),
+                            "ge" => ('g', a, b.less(near)),
+                            "eq" => ('l', Scad::call("abs", vec![a.less(b)]), near),
+                            _ => ('>', Scad::call("abs", vec![a.less(b)]), near),
                         };
-                        Scad::Choice(Box::new([Scad::binary(op, a, b), Scad::Number(1.0), Scad::Number(0.0)]))
+                        Scad::Choice(Box::new([Scad::binary(op, x, y), Scad::Number(1.0), Scad::Number(0.0)]))
                     }
                 }
             }
@@ -595,8 +644,8 @@ mod tests {
             ("wall * tan(lean)", Kind::Length, "wall * tan(lean)"),
             ("lean / 2 + 5", Kind::Angle, "lean / 2 + 5"),
             ("max(width / 10, 3)", Kind::Length, "max(width / 10, 3)"),
-            ("floor(width / 7 mm)", Kind::Unitless, "floor(width / 7)"),
-            ("if(gt(width, 30), wall, 1)", Kind::Length, "width > 30 ? wall : 1"),
+            ("floor(width / 7 mm)", Kind::Unitless, "floor(snapped(width / 7))"),
+            ("if(gt(width, 30), wall, 1)", Kind::Length, "width > 30 + slack(width, 30) ? wall : 1"),
             ("hypot(width, wall)", Kind::Length, "sqrt(width * width + wall * wall)"),
             ("n ^ 2", Kind::Unitless, "pow(n, 2)"),
             ("pi * wall", Kind::Length, "PI * wall"),
@@ -611,8 +660,33 @@ mod tests {
     fn bare_numbers_keep_the_designs_unit() {
         assert_eq!(written("width + 2", Kind::Length, 25.4), "width + 2 * 25.4");
         assert_eq!(written("width * 2", Kind::Length, 25.4), "width * 2");
-        assert_eq!(written("ceil(width)", Kind::Length, 25.4), "ceil(width / 25.4) * 25.4");
+        assert_eq!(written("ceil(width)", Kind::Length, 25.4), "ceil(snapped(width / 25.4)) * 25.4");
         assert_eq!(written("n", Kind::Length, 25.4), "n * 25.4");
+    }
+
+    /// What is written goes on giving the design's values when a parameter changes: a factor just
+    /// below 1 keeps its digits, a remainder by a negative number is not negative, and a comparison
+    /// takes nearly equal values as equal. Each of these comes to another number, and so to no
+    /// expression at all, when it is written with OpenSCAD's own operators.
+    #[test]
+    fn rounding_remainders_and_comparisons_work_as_in_the_design() {
+        for (e, says) in [
+            ("floor(n * 0.9999999996)", "floor(snapped(n * 0.9999999996))"),
+            ("mod(n, -7)", "remainder(n, -7)"),
+            ("mod(-n, 7)", "remainder(-n, 7)"),
+            ("if(eq(n, 5.0000000001), 10, 20)", "abs(n - 5.0000000001) <= slack(n, 5.0000000001) ? 10 : 20"),
+            ("if(ne(n, 5.0000000001), 10, 20)", "abs(n - 5.0000000001) > slack(n, 5.0000000001) ? 10 : 20"),
+            ("if(lt(n, 5.0000000001), 10, 20)", "n < 5.0000000001 - slack(n, 5.0000000001) ? 10 : 20"),
+            ("if(ge(n, 5.0000000001), 10, 20)", "n >= 5.0000000001 - slack(n, 5.0000000001) ? 10 : 20"),
+            ("if(le(n, 4.9999999999), 10, 20)", "n <= 4.9999999999 + slack(n, 4.9999999999) ? 10 : 20"),
+            ("if(gt(n, 4.9999999999), 10, 20)", "n > 4.9999999999 + slack(n, 4.9999999999) ? 10 : 20"),
+            ("if(eq(lean, 30 deg), 1, 2)", "abs(lean - 30) <= slack(lean, 30, 57.29577951308232) ? 1 : 2"),
+        ] {
+            assert_eq!(written(e, Kind::Unitless, 1.0), says, "{e}");
+        }
+        // Three inches over one inch is an ulp below 3.
+        let inches = Scad::call("floor", vec![Scad::call("snapped", vec![Scad::Number((3.0 * 25.4) / 25.4)])]);
+        assert_eq!(inches.value(), 3.0);
     }
 
     /// What OpenSCAD has no word for, and what names no parameter, is its value.
@@ -620,7 +694,7 @@ mod tests {
     fn what_cannot_be_written_is_its_value() {
         assert_eq!(written("sinh(n) * wall", Kind::Length, 1.0), number(2.5 * 5.0_f64.det_sinh()));
         assert_eq!(written("3 in + 2", Kind::Length, 1.0), "78.2");
-        assert_eq!(written("mod(width, 7)", Kind::Length, 1.0), "width - (7 * floor(width / 7))");
+        assert_eq!(written("mod(width, 7)", Kind::Length, 1.0), "remainder(width, 7)");
         assert_eq!(number(-0.0), "0");
         assert_eq!(number(0.1 + 0.2), "0.3");
     }

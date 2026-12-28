@@ -19,7 +19,7 @@ use cad_geom::ring::Ring;
 use cad_values::Seg2;
 
 use super::*;
-use crate::expr::scad::{Scad, number, translated};
+use crate::expr::scad::{FUNCTIONS, Scad, number, translated};
 use crate::{Direction, HoleKind, Operation, PatternKind};
 
 /// How far off a face its two test points lie (mm), at most.
@@ -38,6 +38,8 @@ pub struct ScadFile {
     pub bodies: usize,
     /// The steps written as facets, in the timeline's order.
     pub left_out: Vec<ScadLeftOut>,
+    /// The bodies asked for that are not solids (sheets), which have no code.
+    pub skipped: Vec<String>,
 }
 
 /// A step written as facets: the feature and the body it gave.
@@ -71,6 +73,8 @@ struct Step {
 
 struct Writer<'a> {
     doc: &'a Document,
+    /// What a bare number is in this design.
+    bare: expr::Defaults,
     /// The parameters: their values and what stands for them.
     known: BTreeMap<String, (Value, Scad)>,
     modules: Vec<Module>,
@@ -83,14 +87,18 @@ struct Writer<'a> {
     plain: BTreeMap<String, String>,
     /// The tools of each feature written, for the patterns that repeat it.
     made: BTreeMap<u64, Step>,
-    left_out: Vec<ScadLeftOut>,
+    /// The steps written as facets, each with the module that draws them.
+    left_out: Vec<(String, ScadLeftOut)>,
 }
 
 /// The bodies of `model` (`only` these, by their names in the world; all when empty) as OpenSCAD
-/// code.
+/// code, placed as `doc` has its components. The whole design is written with every parameter of
+/// the user's; chosen bodies with those they read, so that a part given away tells nothing of the
+/// rest.
 pub fn write_openscad(doc: &Document, model: &Model, only: &[String]) -> Result<ScadFile> {
     let mut writer = Writer {
         doc,
+        bare: expr::Defaults { len: doc.evaluation_values().get(DESIGN_LEN).map_or(1.0, |v| v.v), ..expr::Defaults::default() },
         known: BTreeMap::new(),
         modules: Vec::new(),
         facets: Vec::new(),
@@ -100,18 +108,37 @@ pub fn write_openscad(doc: &Document, model: &Model, only: &[String]) -> Result<
         made: BTreeMap::new(),
         left_out: Vec::new(),
     };
-    let variables = writer.parameters();
+    let variables = writer.parameters()?;
     let defs = doc.param_defs();
     for (i, f) in doc.features.iter().enumerate() {
         let Some(result) = model.result(f.id).filter(|r| !r.skipped && r.error.is_none()) else { continue };
-        if crate::progress::cancelled() {
-            return Err(DocError::Kernel(kernel::KernelError::Stopped("export: cancelled".into())));
-        }
+        go_on()?;
         let before = model.state_before(f.id);
         let vals = evaluation_values_for_state(doc, i, &before, &defs, &doc.driven_params()).0;
         writer.step(f, &vals, &before, &result.state)?;
     }
     writer.file(&model.state(), only, &variables)
+}
+
+/// The export goes on, unless it was cancelled.
+fn go_on() -> Result<()> {
+    if crate::progress::cancelled() {
+        return Err(DocError::Kernel(kernel::KernelError::Stopped("export: cancelled".into())));
+    }
+    Ok(())
+}
+
+/// The ways to write what `regions` give: drawn together, then each of them alone, for regions
+/// apart from each other make a body each. `shapes` are the likeliest ways for the regions it is
+/// given, always in one order.
+fn apart(regions: &[Region2], shapes: impl Fn(&[Region2]) -> Vec<Shape>) -> Vec<Vec<Shape>> {
+    let mut out: Vec<Vec<Shape>> = shapes(regions).into_iter().map(|s| vec![s]).collect();
+    if regions.len() > 1 {
+        let each: Vec<Vec<Shape>> = regions.chunks(1).map(shapes).collect();
+        let ways = each.iter().map(Vec::len).min().unwrap_or(0);
+        out.extend((0..ways).filter_map(|way| each.iter().map(|all| all.get(way).cloned()).collect::<Option<Vec<Shape>>>()));
+    }
+    out
 }
 
 /// `text` with every line two spaces in.
@@ -281,55 +308,73 @@ fn whole_circle(l: &Loop2) -> Option<(Vec2, f64)> {
 }
 
 impl Writer<'_> {
-    /// The parameters as assignments, each after those it reads, with the names in it.
-    fn parameters(&mut self) -> Vec<(String, String)> {
+    /// The parameters as assignments, each after those it reads, with the names in it. Each
+    /// expression is searched for names once, and each parameter written once.
+    fn parameters(&mut self) -> Result<Vec<(String, String)>> {
         let vals = self.doc.evaluation_values();
-        let mut waiting: Vec<&crate::Param> = self.doc.params.iter().collect();
-        let mut out = Vec::new();
+        let params: Vec<(&crate::Param, Value, Kind)> = self
+            .doc
+            .params
+            .iter()
+            .filter_map(|p| {
+                let value = *vals.get(&p.name)?;
+                let kind @ (Kind::Length | Kind::Angle | Kind::Unitless) = value.kind()? else { return None };
+                Some((p, value, kind))
+            })
+            .collect();
+        let at: BTreeMap<&str, usize> = params.iter().enumerate().map(|(i, (p, ..))| (p.name.as_str(), i)).collect();
+        let mut readers: Vec<Vec<usize>> = vec![Vec::new(); params.len()];
+        let mut waits: Vec<usize> = Vec::with_capacity(params.len());
+        for (i, (p, ..)) in params.iter().enumerate() {
+            go_on()?;
+            let names = p.expr.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+            let reads: BTreeSet<usize> = names.filter_map(|w| at.get(w).copied()).filter(|j| *j != i).collect();
+            waits.push(reads.len());
+            for j in reads {
+                readers[j].push(i);
+            }
+        }
+        let mut ready: BTreeSet<usize> = (0..params.len()).filter(|i| waits[*i] == 0).collect();
+        let mut order = Vec::with_capacity(params.len());
+        while let Some(i) = ready.pop_first() {
+            order.push(i);
+            for &reader in &readers[i] {
+                waits[reader] -= 1;
+                if waits[reader] == 0 {
+                    ready.insert(reader);
+                }
+            }
+        }
+        // Two that read each other have no value; two that only seem to, by a unit with a
+        // parameter's name, are written as numbers.
+        order.extend((0..params.len()).filter(|i| waits[*i] > 0));
         let mut taken: BTreeSet<String> = [
             "module", "function", "if", "else", "for", "let", "each", "true", "false", "undef", "use", "include", "assert", "echo", "PI", "facets",
             "i", "j", "m",
         ]
+        .into_iter()
+        .chain(FUNCTIONS.map(|(name, _)| name))
         .map(String::from)
-        .into();
-        // A parameter is written once all it reads is; one that reads something else is a number.
-        for last in [false, true] {
-            loop {
-                let found = waiting.len();
-                waiting.retain(|p| {
-                    let Some(value) = vals.get(&p.name) else { return false };
-                    let Some(kind @ (Kind::Length | Kind::Angle | Kind::Unitless)) = value.kind() else { return false };
-                    if !last
-                        && self
-                            .doc
-                            .params
-                            .iter()
-                            .any(|q| q.name != p.name && !self.known.contains_key(&q.name) && words(&p.expr).any(|w| w == q.name))
-                    {
-                        return true;
-                    }
-                    let says = self.expression(&p.expr, kind, value.v);
-                    let mut name = identifier(&p.name);
-                    while !taken.insert(name.clone()) {
-                        name.push('_');
-                    }
-                    let comment = p.comment.lines().next().filter(|c| !c.trim().is_empty()).map(|c| format!("  // {}", c.trim())).unwrap_or_default();
-                    out.push((name.clone(), format!("{name} = {says};{comment}")));
-                    self.known.insert(p.name.clone(), (*value, Scad::Variable(name, says.value())));
-                    false
-                });
-                if waiting.len() == found {
-                    break;
-                }
+        .collect();
+        let mut out = Vec::with_capacity(params.len());
+        for i in order {
+            go_on()?;
+            let (p, value, kind) = params[i];
+            let says = self.expression(&p.expr, kind, value.v);
+            let mut name = identifier(&p.name);
+            while !taken.insert(name.clone()) {
+                name.push('_');
             }
+            let comment = p.comment.lines().next().filter(|c| !c.trim().is_empty()).map(|c| format!("  // {}", c.trim())).unwrap_or_default();
+            out.push((name.clone(), format!("{name} = {says};{comment}")));
+            self.known.insert(p.name.clone(), (value, Scad::Variable(name, says.value())));
         }
-        out
+        Ok(out)
     }
 
     /// `e`, whose value is `value` (millimetres, radians or a number).
     fn expression(&self, e: &str, kind: Kind, value: f64) -> Scad {
-        let len = expr::Defaults { len: self.doc.evaluation_values().get(DESIGN_LEN).map_or(1.0, |v| v.v), ..expr::Defaults::default() };
-        translated(e, (kind, value), len, &|name| self.known.get(name).cloned())
+        translated(e, (kind, value), self.bare, &|name| self.known.get(name).cloned())
     }
     fn read(&self, vals: &BTreeMap<String, Value>, e: &str, kind: Kind) -> Result<Scad> {
         Ok(self.expression(e, kind, val(vals, e, kind)?))
@@ -368,6 +413,7 @@ impl Writer<'_> {
         for body in changed {
             // Only solids have an inside to write.
             if body.sheet {
+                self.now.remove(&body.name);
                 continue;
             }
             // The same content under another name.
@@ -388,7 +434,7 @@ impl Writer<'_> {
                     shape.solid
                 }
                 None => {
-                    self.left_out.push(ScadLeftOut { feature: f.name.clone(), body: body.name.clone() });
+                    self.left_out.push((name.clone(), ScadLeftOut { feature: f.name.clone(), body: body.name.clone() }));
                     let (code, solid) = facets(&body.body)?;
                     let mesh = self.module_name(&format!("{name}_facets"));
                     self.facets.push(Module { name: mesh.clone(), comment: comment.clone(), code });
@@ -414,6 +460,8 @@ impl Writer<'_> {
             FeatureKind::Hole { .. } => self.hole(f, vals, st).map(|t| vec![tools(t)]),
             FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } => self.repeated(f, vals, st).map(|s| vec![s]),
             FeatureKind::Move { .. } => self.shifted(f, vals, st).map(|copies| vec![Step { tools: Vec::new(), copies }]),
+            // A tool grown by a clearance is another shape than the body it is made of.
+            FeatureKind::Combine { offset: Some(e), .. } if val(vals, e, Kind::Length).map_or(true, |v| v != 0.0) => Ok(Vec::new()),
             FeatureKind::Combine { tools: names, operation, .. } => {
                 let shapes = names.iter().filter_map(|n| self.now.get(n.trim())).map(|(_, s)| s.clone()).collect();
                 Ok(vec![Step { tools: vec![(*operation, shapes)], copies: Vec::new() }])
@@ -565,36 +613,42 @@ impl Writer<'_> {
         let base = csg::plane_frame(&ss.plane, 0.0);
         let mut out = Vec::new();
         for (from, height) in spans {
-            let at = |shape: Shape, x: f64, y: f64| shape.placed(&[x.into(), y.into(), from.clone()], &crate::IDENTITY).and_then(|s| s.at(&base));
-            // A circle alone is a cylinder, or with a taper a cone.
-            let circle = match regions.as_slice() {
-                [r] if r.holes.is_empty() => self.outline(vals, &ss, &r.outer).circle,
-                _ => None,
-            };
-            match (circle, &taper) {
-                (Some((c, r)), None) => {
-                    out.push(Shape::round([r.clone(), r], 0.0.into(), height).and_then(|s| at(s, c.x, c.y)).into_iter().collect())
-                }
-                (Some((c, r)), Some(t)) => {
-                    let grows = height.clone().times(Scad::call("tan", vec![t.clone()]));
-                    let ends = [r.clone().plus(grows.clone()), r.clone().less(grows)];
-                    for end in ends {
-                        for radii in [[r.clone(), end.clone()], [end, r.clone()]] {
-                            out.extend(Shape::round(radii, 0.0.into(), height.clone()).and_then(|s| at(s, c.x, c.y)).map(|s| vec![s]));
-                        }
-                    }
-                }
-                (None, None) => {
-                    let (code, rings) = self.outlines(vals, &ss, &regions);
-                    let solid = Solid::Prism(rings.into_iter().map(Ring::new).collect(), height.value());
-                    let shape = Shape::new(format!("linear_extrude(height = {height})\n{}", inner(&code)), solid);
-                    out.push(at(shape, 0.0, 0.0).into_iter().collect());
-                }
-                (None, Some(_)) => {}
-            }
+            out.extend(apart(&regions, |regions| self.prisms(vals, &ss, regions, (&from, &height), taper.as_ref(), &base)));
         }
-        out.retain(|tools: &Vec<Shape>| !tools.is_empty());
         Ok(out)
+    }
+
+    /// The ways to write `regions` drawn up from `from` by `height`.
+    fn prisms(
+        &self,
+        vals: &BTreeMap<String, Value>,
+        ss: &SolvedSketch,
+        regions: &[Region2],
+        (from, height): (&Scad, &Scad),
+        taper: Option<&Scad>,
+        base: &crate::Mat,
+    ) -> Vec<Shape> {
+        let at = |shape: Shape, x: f64, y: f64| shape.placed(&[x.into(), y.into(), from.clone()], &crate::IDENTITY).and_then(|s| s.at(base));
+        // A circle alone is a cylinder, or with a taper a cone.
+        let circle = match regions {
+            [r] if r.holes.is_empty() => self.outline(vals, ss, &r.outer).circle,
+            _ => None,
+        };
+        match (circle, taper) {
+            (Some((c, r)), None) => Shape::round([r.clone(), r], 0.0.into(), height.clone()).and_then(|s| at(s, c.x, c.y)).into_iter().collect(),
+            (Some((c, r)), Some(t)) => {
+                let grows = height.clone().times(Scad::call("tan", vec![t.clone()]));
+                let ends = [r.clone().plus(grows.clone()), r.clone().less(grows)];
+                let radii = ends.into_iter().flat_map(|end| [[r.clone(), end.clone()], [end, r.clone()]]);
+                radii.filter_map(|radii| Shape::round(radii, 0.0.into(), height.clone())).filter_map(|s| at(s, c.x, c.y)).collect()
+            }
+            (None, None) => {
+                let (code, rings) = self.outlines(vals, ss, regions);
+                let solid = Solid::Prism(rings.into_iter().map(Ring::new).collect(), height.value());
+                at(Shape::new(format!("linear_extrude(height = {height})\n{}", inner(&code)), solid), 0.0, 0.0).into_iter().collect()
+            }
+            (None, Some(_)) => Vec::new(),
+        }
     }
 
     fn revolve(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Vec<Shape>>> {
@@ -604,12 +658,25 @@ impl Writer<'_> {
         let angles = (val(vals, angle, Kind::Angle)?, angle2.as_ref().map(|a| val(vals, a, Kind::Angle)).transpose()?);
         let line = (cad_geom::sketch::plane_to_world(&ss.plane, o), cad_geom::sketch::plane_dir_to_world(&ss.plane, d));
         let extent = revolve_extent_with_convention(st, &ss.plane, &regions, line, angles, *symmetric, None, *convention)?;
-        let (code, rings) = self.outlines(vals, &ss, &regions);
+        Ok(apart(&regions, |regions| self.turnings(vals, &ss, regions, ((o, d), line.1), (&turn, &extent))))
+    }
+
+    /// The ways to write `regions` turned about the line `about` (in the sketch) along its
+    /// direction in space by `extent`, `turn` being the angle asked for.
+    fn turnings(
+        &self,
+        vals: &BTreeMap<String, Value>,
+        ss: &SolvedSketch,
+        regions: &[Region2],
+        (about, line): ((Vec2, Vec2), Vec3),
+        (turn, extent): (&Scad, &RevolveExtent),
+    ) -> Vec<Shape> {
+        let (code, rings) = self.outlines(vals, ss, regions);
         let whole = extent.sweep.abs() > TAU - 1e-9;
         let mut out = Vec::new();
         // The profile is turned from its own plane: only the side it starts on differs.
-        for axis in [line.1, -line.1] {
-            let Some((frame, turned)) = csg::turned_frame(&ss.plane, (o, d), axis, &rings) else { return Ok(Vec::new()) };
+        for axis in [line, -line] {
+            let Some((frame, turned)) = csg::turned_frame(&ss.plane, about, axis, &rings) else { return Vec::new() };
             let points: Vec<Vec<Vec2>> = turned;
             // The outlines keep their own code where the sketch already lies the way they turn.
             let as_drawn = csg::same_outlines(&points, &rings);
@@ -632,13 +699,13 @@ impl Writer<'_> {
                     let code = format!("rotate([0, 0, {}])\n{}", number(start.to_degrees()), inner(&shape.code));
                     Some(Shape { code, solid: Solid::placed(back, shape.solid.clone()) })
                 };
-                out.extend(turned.and_then(|s| s.at(&frame)).map(|s| vec![s]));
+                out.extend(turned.and_then(|s| s.at(&frame)));
             }
             if whole {
                 break;
             }
         }
-        Ok(out)
+        out
     }
 
     fn hole(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Shape>> {
@@ -762,10 +829,17 @@ impl Writer<'_> {
         }
         // The count and the spacing by their expressions, where they say the same.
         let mut written = [(across, one, None, None), (down, two, None, None)];
-        if let Some(PatternKind::Rectangular { count1, spacing1, count2, spacing2, .. }) = pattern {
+        if let Some(PatternKind::Rectangular { dir1, count1, spacing1, dir2, count2, spacing2, .. }) = pattern {
+            // Each way by its own direction: two ways that agree now need not agree later. Two
+            // along one line cannot be told apart, so they stay numbers.
+            let runs = |a: &crate::Dir, b: [f64; 3]| cad_geom::affine::directions_parallel(a.0.into(), b, 1e-6);
+            let one_line = dir2.as_ref().is_some_and(|d| runs(dir1, d.0.into()));
             for (n, by, count, spacing) in &mut written {
-                for (c, s) in [(Some(count1), Some(spacing1)), (count2.as_ref(), spacing2.as_ref())] {
-                    let (Some(c), Some(s)) = (c, s) else { continue };
+                for (d, c, s) in [(Some(dir1), Some(count1), Some(spacing1)), (dir2.as_ref(), count2.as_ref(), spacing2.as_ref())] {
+                    let (Some(d), Some(c), Some(s)) = (d, c, s) else { continue };
+                    if one_line || !runs(d, *by) {
+                        continue;
+                    }
                     let (Ok(c), Ok(s)) = (self.read(vals, c, Kind::Unitless), self.length(vals, s)) else { continue };
                     let along =
                         by.iter().filter(|v| **v != 0.0).count() == 1 && by.iter().any(|v| (v.abs() - s.value().abs()).abs() < 1e-9 && *v != 0.0);
@@ -826,18 +900,23 @@ impl Writer<'_> {
     /// The whole file: what the bodies asked for need, and nothing else.
     fn file(self, st: &ModelState, only: &[String], variables: &[(String, String)]) -> Result<ScadFile> {
         let mut placed: Vec<(String, String)> = Vec::new();
+        let mut skipped = Vec::new();
         let mut everywhere = self.doc.placements();
         if !everywhere.iter().any(|(c, ..)| *c == 0) {
             everywhere.insert(0, (0, Vec::new(), crate::IDENTITY));
         }
         for body in &st.bodies {
-            let Some((_, shape)) = self.now.get(&body.name) else { continue };
+            let shape = self.now.get(&body.name).map(|(_, shape)| shape);
             let component = self.doc.model_body_component(body);
             for (_, path, m) in everywhere.iter().filter(|(c, ..)| *c == component) {
                 let name = self.doc.world_body_name(st, &body.name, component, path);
                 if !only.is_empty() && !only.contains(&name) {
                     continue;
                 }
+                let Some(shape) = shape else {
+                    skipped.push(name);
+                    continue;
+                };
                 let m = self.doc.model_body_offset(body).map_or(*m, |offset| crate::mat_mul(m, offset));
                 let shape = shape.at(&m).ok_or_else(|| DocError::Invalid(format!("the placement of `{name}` has no inverse")))?;
                 placed.push((name, shape.code));
@@ -847,7 +926,15 @@ impl Writer<'_> {
         let all: BTreeMap<&str, &Module> = self.modules.iter().chain(&self.facets).map(|m| (m.name.as_str(), m)).collect();
         let assigned: BTreeMap<&str, &str> = variables.iter().map(|(n, line)| (n.as_str(), line.split("  //").next().unwrap_or(line))).collect();
         let mut used: BTreeSet<&str> = BTreeSet::new();
-        let mut open: Vec<&str> = placed.iter().map(|(_, code)| code.as_str()).collect();
+        let own: BTreeSet<&str> = self
+            .doc
+            .params
+            .iter()
+            .filter(|p| !p.model && only.is_empty())
+            .filter_map(|p| self.known.get(&p.name))
+            .filter_map(|(_, s)| if let Scad::Variable(n, _) = s { Some(n.as_str()) } else { None })
+            .collect();
+        let mut open: Vec<&str> = placed.iter().map(|(_, code)| code.as_str()).chain(own.iter().copied()).collect();
         while let Some(code) = open.pop() {
             for w in words(code) {
                 let next = all.get(w).map(|m| m.code.as_str()).or_else(|| assigned.get(w).copied());
@@ -859,16 +946,7 @@ impl Writer<'_> {
             }
         }
         let mut text = format!("// {}: written by SolidCraft.\n// Lengths are in millimetres, angles in degrees.\n\n", one_line(&self.doc.name));
-        let own: BTreeSet<&str> = self
-            .doc
-            .params
-            .iter()
-            .filter(|p| !p.model)
-            .filter_map(|p| self.known.get(&p.name))
-            .filter_map(|(_, s)| if let Scad::Variable(n, _) = s { Some(n.as_str()) } else { None })
-            .collect();
-        let lines: Vec<&str> =
-            variables.iter().filter(|(n, _)| own.contains(n.as_str()) || used.contains(n.as_str())).map(|(_, l)| l.as_str()).collect();
+        let lines: Vec<&str> = variables.iter().filter(|(n, _)| used.contains(n.as_str())).map(|(_, l)| l.as_str()).collect();
         if !lines.is_empty() {
             let _ = writeln!(text, "// Parameters\n{}\n", lines.join("\n"));
         }
@@ -879,6 +957,15 @@ impl Writer<'_> {
         if !meshes.is_empty() {
             text.push_str("// Steps without OpenSCAD code are drawn from their facets, which don't follow the\n// parameters; false leaves those steps out.\nfacets = true;\n");
         }
+        let mut functions = String::new();
+        for (name, code) in FUNCTIONS {
+            let read = |code: &str| words(code).any(|w| w == name);
+            let by_code = used.iter().any(|u| all.get(u).map(|m| m.code.as_str()).or_else(|| assigned.get(u).copied()).is_some_and(read));
+            if by_code || read(&functions) {
+                let _ = writeln!(functions, "{code}");
+            }
+        }
+        text.push_str(&functions);
         text.push('\n');
         for (name, code) in &placed {
             let _ = writeln!(text, "// {}\n{code}", one_line(name));
@@ -886,13 +973,8 @@ impl Writer<'_> {
         for m in self.modules.iter().filter(|m| used.contains(m.name.as_str())).chain(meshes) {
             let _ = writeln!(text, "\n// {}\nmodule {}() {{\n{}\n}}", one_line(&m.comment), m.name, inner(&m.code));
         }
-        let wanted: BTreeSet<&str> = self.modules.iter().filter(|m| used.contains(m.name.as_str())).map(|m| m.comment.as_str()).collect();
-        let left_out = self
-            .left_out
-            .into_iter()
-            .filter(|l| wanted.iter().any(|c| c.strip_prefix(l.feature.as_str()).is_some_and(|rest| rest.starts_with(':'))))
-            .collect();
-        Ok(ScadFile { text, bodies: placed.len(), left_out })
+        let left_out = self.left_out.iter().filter(|(module, _)| used.contains(module.as_str())).map(|(_, l)| l.clone()).collect();
+        Ok(ScadFile { text, bodies: placed.len(), left_out, skipped })
     }
 }
 
@@ -946,8 +1028,13 @@ impl Step {
     }
 }
 
-/// Points of a body whose side is known.
-struct Test(Vec<(Vec3, bool)>);
+/// Points of a body whose side is known, and the box it fills, past which there is nothing of it.
+struct Test {
+    points: Vec<(Vec3, bool)>,
+    low: Vec3,
+    high: Vec3,
+    aside: f64,
+}
 
 impl Test {
     fn of(body: &Body) -> Result<Test> {
@@ -965,8 +1052,11 @@ impl Test {
         let bounds = body.exact_bounds()?;
         points.extend(csg::spread(bounds.min, bounds.max, SPREAD));
         let sides = body.classify_points(&points)?;
-        Ok(Test(
-            points
+        Ok(Test {
+            low: bounds.min,
+            high: bounds.max,
+            aside,
+            points: points
                 .into_iter()
                 .zip(sides)
                 .filter_map(|(p, side)| match side {
@@ -975,11 +1065,13 @@ impl Test {
                     kernel::PointClass::OnBoundary => None,
                 })
                 .collect(),
-        ))
+        })
     }
 
     fn passes(&self, solid: &Solid) -> bool {
-        self.0.iter().any(|(_, inside)| *inside) && self.0.iter().all(|(p, inside)| solid.contains(*p) == *inside)
+        self.points.iter().any(|(_, inside)| *inside)
+            && self.points.iter().all(|(p, inside)| solid.contains(*p) == *inside)
+            && !solid.reaches_past(self.low, self.high, self.aside, SPREAD)
     }
 }
 

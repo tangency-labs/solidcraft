@@ -6698,7 +6698,9 @@ fn export_sdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The design's steps as OpenSCAD code; the steps written as facets are its warnings.
 fn export_scad(s: &Session, path: &str, bodies: &[String]) -> Result<Value> {
-    let file = solidcraft_doc::write_openscad(&s.doc, &s.model, bodies)?;
+    // The components where the view shows them, a move not captured yet included, as the mesh
+    // exports write them.
+    let file = solidcraft_doc::write_openscad(&s.placed_document(), &s.model, bodies)?;
     if file.bodies == 0 {
         return Err(EngineError::Other("there is no solid body to write as OpenSCAD code".into()));
     }
@@ -6706,7 +6708,8 @@ fn export_scad(s: &Session, path: &str, bodies: &[String]) -> Result<Value> {
         .left_out
         .iter()
         .map(|l| format!("{} of {} has no OpenSCAD code, so it is written as facets that don't follow the parameters", l.feature, l.body));
-    write_export_reply(path, Format::SCAD, file.text.as_bytes(), named.collect(), Vec::new(), None)
+    let skipped = file.skipped.iter().map(|b| format!("{b}: skipped: it is not a solid, and only solids can be written as OpenSCAD code"));
+    write_export_reply(path, Format::SCAD, file.text.as_bytes(), skipped.chain(named).collect(), Vec::new(), None)
 }
 
 /// The OBJ export: the mesh file and the material library beside it, with the colours of the
