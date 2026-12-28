@@ -2356,6 +2356,19 @@ fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     s.placed_document().body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
+/// `kind` with an extension's picks where their edges are in the model the window shows, before the
+/// feature: the stored points are where the edges were picked, which a change before it may have
+/// left on no edge or on another one (#38231).
+pub fn with_picks_now(s: &solidcraft_engine::Session, kind: &FeatureKind, edge_names: &[String]) -> FeatureKind {
+    let mut kind = kind.clone();
+    if let FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } = &mut kind
+        && let Some(sheet) = s.model.state().body(body)
+    {
+        *edges = solidcraft_engine::doc::extend_picks_now(sheet, edge_names, edges);
+    }
+    kind
+}
+
 /// The dialog for editing a surface feature.
 /// `frame` maps the feature's component frame to the world, for an axis stored as a line.
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {

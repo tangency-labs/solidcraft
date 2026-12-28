@@ -84,6 +84,9 @@ pub struct Row<'a> {
     /// The label is a name someone gave (a body, sketch, component, …): it is shown as typed,
     /// not translated when it happens to match a UI label.
     pub name: bool,
+    /// What the row shows for `label`, when neither of the two ways `name` picks is right: a
+    /// design's own name, which may be a feature's default name too.
+    pub shown: Option<&'a str>,
     /// A slower second click on the label renames the row (the caller handles
     /// [`RowResp::slow_rename`]); the click is held back for the double-click delay.
     pub rename: bool,
@@ -527,7 +530,7 @@ pub(crate) fn tree_row_with_badges(
     } else {
         row.color.unwrap_or(if row.dim { t.text_dim } else { t.text })
     };
-    let label_display = row_text(row.label, row.name);
+    let label_display = row.shown.map_or_else(|| row_text(row.label, row.name), str::to_owned);
     let font = if row.selected { crate::type_face::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
     // The label stops before the badges, which follow it, and the count, status and card edge
     // after them; a longer name ends in an ellipsis and its full text is in the tooltip (#22361).
