@@ -4538,8 +4538,8 @@ fn prune_removed_hidden_bodies(
         .features
         .iter()
         .filter(|f| f.id != feature)
-        .flat_map(|f| f.body_names.iter().map(String::as_str))
-        .chain(s.doc.feature(feature).into_iter().flat_map(|f| f.body_names.iter().map(String::as_str)))
+        .flat_map(|f| f.stored_body_names().map(String::as_str))
+        .chain(s.doc.feature(feature).into_iter().flat_map(|f| f.stored_body_names().map(String::as_str)))
         .chain(other_bodies.iter().map(String::as_str))
         .chain(s.doc.body_components.keys().map(String::as_str))
         .collect();
@@ -8042,7 +8042,7 @@ fn stale_body_names<'a>(
         .features
         .iter()
         .filter(|f| f.id != feature)
-        .flat_map(|f| f.body_names.iter().map(String::as_str))
+        .flat_map(|f| f.stored_body_names().map(String::as_str))
         .chain(other_bodies.iter().map(String::as_str))
         .chain(doc.body_components.keys().map(String::as_str))
         .collect();

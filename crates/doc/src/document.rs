@@ -8001,6 +8001,12 @@ impl Feature {
         }
     }
 
+    /// Every body name stored in the feature: of the bodies it makes, of the material a cut kept
+    /// and of the pieces a join split off. An empty one stands for a body with no name stored.
+    pub fn stored_body_names(&self) -> impl Iterator<Item = &String> {
+        self.body_names.iter().chain(&self.kept_names).chain(&self.split_names)
+    }
+
     /// Record an explicit rename; an empty name clears the request.
     pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
         set_request(&mut self.requested_body_names, slot, name);

@@ -3845,6 +3845,19 @@ fn join_piece_owner(s: &Session, st: &solidcraft_doc::ModelState, name: &str) ->
     s.doc.features.iter().rev().map(|f| f.id).find(|&id| split_pieces(s, id).iter().any(|p| p == name))
 }
 
+/// The body names each feature holds: those stored in it, and those the pieces its join split off
+/// have now, which are stored only once such a piece is renamed.
+pub(super) fn held_body_names(s: &Session) -> Vec<(u64, Vec<String>)> {
+    let held = s.doc.features.iter().map(|f| {
+        let mut names: Vec<String> = f.stored_body_names().filter(|name| !name.is_empty()).cloned().collect();
+        names.extend(split_pieces(s, f.id));
+        names.sort_unstable();
+        names.dedup();
+        (f.id, names)
+    });
+    held.filter(|(_, names)| !names.is_empty()).collect()
+}
+
 /// The pieces join `fid` split off its targets, in the order its `split_names` names them
 /// (#30840): as its result records them (`split_off`), or, where a model cache saved before that
 /// record (0.62.0) has none, read from the results as 0.62.0 read them: the bodies split off a
