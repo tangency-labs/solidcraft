@@ -6118,8 +6118,8 @@ pub struct SimpleShell {
 /// (not upstream, solidcraft#38871) An inward shell of a body with a wall that closes up over a
 /// part of its length only (`part_wall`), refused or measured thinner than asked, is made again
 /// with its hollow from the body without the sliver beside that wall. That shell too is kept only
-/// where it lost no hollow and its wall is nowhere thinner than asked; without it, a shell that
-/// is thinner than asked is refused. That try is held to a count of work (`second_try`), and a
+/// where it lost no hollow, its wall is nowhere thinner than asked and it has its corners; without
+/// it, a shell that is thinner than asked is refused. That try is held to a count of work (`second_try`), and a
 /// shell by the rules for a touching wall ([`Kernel::with_touching_wall_rules`]), or one its caller
 /// asks to be made without ([`crate::kernel::SecondTries`]), makes none.
 ///
@@ -6161,6 +6161,7 @@ pub fn shell_brep_simple_reporting(
         },
         Err(_) => None,
     };
+    let mut lost = None;
     // (the rules for a touching wall are a second try at the whole shell already)
     if !kernel.touching_wall_rules() {
         let kept = super::second_try::within_its_work(
@@ -6175,19 +6176,25 @@ pub fn shell_brep_simple_reporting(
                     && wall_room::wall_kept(kernel, original, shell, faces, wall)?
                     && super::part_wall::too_near(kernel, original, shell, faces, wall, &parts)?
                         .is_none();
-                Ok(whole.then_some(made))
+                if !whole {
+                    return Ok(None);
+                }
+                lost = super::part_wall::corner_lost(kernel, original, shell, faces, wall)?;
+                Ok(lost.is_none().then_some(made))
             },
         )?;
         if let Some(made) = kept.flatten() {
             return Ok(made);
         }
     }
-    match at {
+    let corner = at.is_none();
+    match at.or(lost) {
         Some(at) => Err(failed(
             OP_SHELL,
             OffsetFailure::ShellWallThinner {
                 wall,
                 at: [at.x, at.y, at.z],
+                corner,
             },
         )),
         None => first,

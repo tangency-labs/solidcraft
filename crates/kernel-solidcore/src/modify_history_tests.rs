@@ -1926,7 +1926,7 @@ mod smlib {
                 "a face's offset collapses onto a line or point, as the face curves with a radius of 1.5 mm",
             ),
             (
-                typed(Why::WallThinner { wall: 2.0, at: [21.9, 22.0, 10.0] }),
+                typed(Why::WallThinner { wall: 2.0, at: [21.9, 22.0, 10.0], corner: false }),
                 "the kernel refuses the offset: the wall would come out thinner than 2.0000 at (21.9000, 22.0000, 10.0000), beside a short wall two cuts leave where they cross",
             ),
             (

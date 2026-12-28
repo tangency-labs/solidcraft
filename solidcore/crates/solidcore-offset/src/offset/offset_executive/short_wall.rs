@@ -1023,6 +1023,10 @@ pub(super) struct Closing {
     /// of `corners` holds it and nothing more of the material: between three planes, or two and
     /// a hole beyond the convex corner.
     pub sliver: Option<f64>,
+    /// Where the insets of the wall and of the neighbour beyond its reentrant corner meet, on the
+    /// same section: the corner of the hollow there, which the neighbour beyond the convex one
+    /// covers with its own wall where it is long enough. Between planes only.
+    pub square: Option<Point3>,
 }
 
 /// The wall `p` between its edges `e1` and `e2` (the faces `f1` and `f2` beyond them), where they
@@ -1066,6 +1070,14 @@ pub(super) fn closing(
         ends.reverse();
         sides.reverse();
     }
+    let square = match (wall.p, sides[0]) {
+        (Section::Line { .. }, Section::Line { .. }) => wall
+            .p
+            .inset(d, tol)
+            .zip(sides[0].inset(d, tol))
+            .and_then(|(p, side)| p.meet(side, *wall.turns.get(wall.reentrant)?)),
+        _ => None,
+    };
     let [x, y, v] = read.axes;
     let lift = |q: P2| read.origin + x * q[0] + y * q[1] + v * low;
     let turned = |q: P2| x * q[0] + y * q[1];
@@ -1101,6 +1113,7 @@ pub(super) fn closing(
         on,
         slack: read.slack,
         sliver: sliver.filter(|s| *s > 0.0),
+        square: square.map(lift),
     }))
 }
 

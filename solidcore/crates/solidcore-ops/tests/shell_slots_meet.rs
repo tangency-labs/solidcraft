@@ -618,6 +618,113 @@ fn a_wall_short_over_a_part_of_its_height_keeps_the_wall_beside_it() {
     }
 }
 
+/// Two blocks of 30 x 24 x 20 with three turned slots, short walls beside each other between them
+/// (tangency-labs/solidcraft#38871). In the first, 1.013 mm thick with the right side open, the
+/// third slot's corner lies past the open side, so the body has no such corner. What is left is by
+/// hand, that slot given without the part of it inside the first one: the body is the same. In the
+/// second, 2.79 mm with the bottom open, both short walls close up and the hollow ran on past the
+/// corner beside them: 0.107 mm3 were missing, and the shell said nothing. It may be refused, but
+/// never so built.
+#[test]
+fn a_corner_beside_two_short_walls_is_kept_or_the_shell_is_refused() {
+    type Slot = ([[f64; 2]; 4], f64, f64);
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let made = |slots: &[Slot]| {
+        slots.iter().fold(
+            make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap(),
+            |b, (slot, z, h)| less(b, prism(slot, *z, *h)),
+        )
+    };
+    let slots: [Slot; 3] = [
+        (
+            [
+                [24.415869, 2.9099009999999996],
+                [34.211595, 2.9099009999999996],
+                [34.211595, 21.948045],
+                [24.415869, 21.948045],
+            ],
+            9.0,
+            3.0,
+        ),
+        (
+            [
+                [18.684860516440708, 12.226516178115057],
+                [35.060152058959176, 3.198924218822749],
+                [39.830493483559295, 11.851921821884943],
+                [23.455201941040826, 20.879513781177252],
+            ],
+            9.151851,
+            2.848149,
+        ),
+        (
+            [
+                [38.036394122117414, 4.896393666222627],
+                [27.899844181889133, 33.13201576507602],
+                [20.166161877882583, 30.355634333777374],
+                [30.302711818110865, 2.1200122349239847],
+            ],
+            9.5,
+            1.5,
+        ),
+    ];
+    let body = made(&slots);
+    let wall = 1.013;
+    let mut hollow = make_box([wall; 3], [30.0, 24.0 - 2.0 * wall, 20.0 - 2.0 * wall]).unwrap();
+    for (i, (slot, z, h)) in slots.iter().enumerate() {
+        let mut moved = prism(&moved_in(slot, -wall), z - wall, h + 2.0 * wall);
+        if i == 2 {
+            moved = less(
+                moved,
+                make_box([-50.0, -50.0, 0.0], [150.0, 53.5 - wall, 20.0]).unwrap(),
+            );
+        }
+        hollow = less(hollow, moved);
+    }
+    let block = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
+    let hollow = boolean(hollow, block, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+    assert!((want - 3419.339929).abs() < 1e-5, "{want}");
+    let got = shelled(&body, [30.0, 1.0, 1.0], wall).unwrap();
+    assert!((got - want).abs() < 1e-7 * want, "{got}, not {want}");
+
+    let slots: [Slot; 3] = [
+        (
+            [
+                [30.354197906787224, 11.25560671391952],
+                [19.250179271444498, 14.230919539999743],
+                [17.262114093212777, 6.8113592860804815],
+                [28.366132728555502, 3.8360464600002575],
+            ],
+            7.08,
+            3.75,
+        ),
+        (
+            [
+                [16.831643454449278, 7.948306345428509],
+                [34.41762768144293, 22.70469922418835],
+                [30.18498054555072, 27.748971654571488],
+                [12.598996318557063, 12.992578775811648],
+            ],
+            6.15,
+            2.86,
+        ),
+        (
+            [
+                [35.18005562993027, 7.6437444666693795],
+                [30.626712733098184, 24.637051501929605],
+                [20.387122370069722, 21.89336153333062],
+                [24.940465266901814, 4.9000544980703955],
+            ],
+            11.74,
+            3.05,
+        ),
+    ];
+    let refused = shelled(&made(&slots), [15.0, 12.0, 0.0], 2.79).unwrap_err();
+    assert!(refused.contains("without its corner"), "{refused}");
+}
+
 /// A 30 x 24 x 20 block with three turned slots of tangency-labs/solidcraft#38871 and what is left
 /// of it with walls of 2 mm, its hollow running `past` that far out of the block at the left, front,
 /// right, back and bottom where a face is open there.

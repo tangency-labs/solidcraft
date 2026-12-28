@@ -78,6 +78,25 @@ fn find_in(
     d: f64,
     parts_only: bool,
 ) -> Result<Vec<Closing>> {
+    let mut kept = Vec::new();
+    for c in closings(k, b, open, d, parts_only)? {
+        // The neighbour carried on meets the other one on its face, not past its end: there that
+        // one closes up before this wall does.
+        if on_face(k, b, c.beside, c.corners[2] + c.along * (c.height / 2.0))? {
+            kept.push(c);
+        }
+    }
+    Ok(kept)
+}
+
+/// The walls of [`find_in`], those among them beside a neighbour that closes up before they do.
+fn closings(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    d: f64,
+    parts_only: bool,
+) -> Result<Vec<Closing>> {
     let parallel = parallel();
     let mut found = Vec::new();
     for p in bp1::faces(b, None)? {
@@ -106,12 +125,9 @@ fn find_in(
                 let Some(c) = ignored(closing(k, b, p, [one, two], d, parallel))?.flatten() else {
                     continue;
                 };
-                // The wall runs from the one edge to the other, not on their outer sides, and the
-                // neighbour carried on meets the other one on its face, not past its end: there
-                // that one closes up before this wall does.
-                let up = c.along * (c.height / 2.0);
-                let middle = (c.corners[0] + c.corners[1]) * 0.5 + up;
-                if on_face(k, b, p, middle)? && on_face(k, b, c.beside, c.corners[2] + up)? {
+                // the wall runs from the one edge to the other, not on their outer sides
+                let middle = (c.corners[0] + c.corners[1]) * 0.5 + c.along * (c.height / 2.0);
+                if on_face(k, b, p, middle)? {
                     found.push(c);
                 }
             }
@@ -307,6 +323,38 @@ pub(super) fn too_near(
         Measured::Thin(at) => Some(at),
         Measured::Kept | Measured::Unknown => None,
     })
+}
+
+/// Where the wall of the inward shell `made` of `b` lost its corner beside a wall whose inset by
+/// `d` closes up, the faces `open` open; `None` where it has them all.
+///
+/// The insets of that wall and of its neighbour N1 at its reentrant corner, an edge of the body,
+/// meet in a corner of the hollow (`Closing::square`), and the material between them and the
+/// body's edge stays. Past it lies the wall beside N2, so where the insets of N1 and N2 meet
+/// instead, nothing is lost. Where N2 closes up as well, its wall can end before that corner, and
+/// the hollow made without the slivers then runs on past it.
+///
+/// # Errors
+///
+/// Those of the walls' search and the classifiers but operation failures.
+pub(super) fn corner_lost(
+    k: &Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    d: f64,
+) -> Result<Option<Point3>> {
+    let step = 2.0 * CLEAR * b.tolerance().max(made.tolerance());
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let mut inside = Vec::new();
+    for c in closings(k, &mut read, open, d, false)? {
+        let Some(square) = c.square else { continue };
+        let Ok(back) = (c.corners[0] - square).unitize() else {
+            continue;
+        };
+        inside.push(square + back * step + c.along * (c.height / 2.0));
+    }
+    Ok(hollow_points(k, b, made, inside)?.into_iter().next())
 }
 
 /// How far each of `points` is from the nearest face of `b`, `None` where that is not found.

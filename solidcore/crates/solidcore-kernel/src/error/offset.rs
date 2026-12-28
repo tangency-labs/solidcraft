@@ -753,6 +753,9 @@ pub enum OffsetFailure {
         wall: f64,
         /// A point of the hollow nearer than that to a wall of the body.
         at: [f64; 3],
+        /// It is as thick as asked there, but without the corner its two sides meet in: the hollow
+        /// made without the short part runs on past it.
+        corner: bool,
     },
     /// The shell's wall `wall` (the offset distance's magnitude) is below `smallest`, twice
     /// the body's B-rep tolerance: a wall the shell does not resolve. A wall of at least
@@ -2369,11 +2372,19 @@ impl core::fmt::Display for OffsetFailure {
             Self::ShellWallThinner {
                 wall,
                 at: [x, y, z],
-            } => write!(
-                f,
-                "the shell's wall comes out thinner than {wall} at ({x}, {y}, {z}), beside a wall \
-                 whose inset closes up over a part of its length, so it is not built"
-            ),
+                corner,
+            } => {
+                if corner {
+                    write!(f, "the shell's wall of {wall} comes out without its corner")?;
+                } else {
+                    write!(f, "the shell's wall comes out thinner than {wall}")?;
+                }
+                write!(
+                    f,
+                    " at ({x}, {y}, {z}), beside a wall whose inset closes up over a part of its \
+                     length, so it is not built"
+                )
+            }
             Self::ShellWallUnresolved { wall, smallest } => write!(
                 f,
                 "invalid input: the shell's wall {wall:e} is below {smallest:e}, twice the \
@@ -3321,6 +3332,7 @@ mod tests {
                 O::ShellWallThinner {
                     wall: 2.0,
                     at: [1.0, 2.0, 3.0],
+                    corner: false,
                 },
                 ErrorKind::Unsupported,
                 false,
@@ -3798,6 +3810,7 @@ mod tests {
                 OffsetFailure::ShellWallThinner {
                     wall: 2.0,
                     at: [1.0, 2.0, 3.0],
+                    corner: false,
                 },
                 SM_ERR_INVALID_INPUT,
                 None,

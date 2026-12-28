@@ -1488,6 +1488,8 @@ pub enum OffsetRefusal {
         wall: f64,
         /// A point of the hollow nearer than that to the outside.
         at: [f64; 3],
+        /// It is as thick as asked there, but without the corner its two sides meet in.
+        corner: bool,
     },
     /// A closed inset shell at a wall of exactly half a dome's radius (a sphere's cap standing
     /// on a plane): the dome's inset ball, kept as a void of its own above that wall
@@ -1818,10 +1820,12 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::WallThinner {
                 wall,
                 at: [x, y, z],
+                corner,
             } => write!(
                 f,
-                "the wall would come out thinner than {} at ({}, {}, {}), beside a short wall two \
-                 cuts leave where they cross",
+                "the wall would come out {} {} at ({}, {}, {}), beside a short wall two cuts leave \
+                 where they cross",
+                if *corner { "without its corner, for a wall of" } else { "thinner than" },
                 down_to_4_places(*wall),
                 down_to_4_places(*x),
                 down_to_4_places(*y),
@@ -4525,7 +4529,11 @@ mod remedy_tests {
                 UNSUPPORTED,
             ),
             (
-                offset(OffsetRefusal::WallThinner { wall: 2.0, at: p }),
+                offset(OffsetRefusal::WallThinner {
+                    wall: 2.0,
+                    at: p,
+                    corner: false,
+                }),
                 UNSUPPORTED,
             ),
             (
