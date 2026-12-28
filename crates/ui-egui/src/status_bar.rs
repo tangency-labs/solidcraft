@@ -132,6 +132,8 @@ pub(crate) fn selection_summary(app: &SolveApp) -> Option<String> {
             }
             Sel::Face { body, .. } => ("face", Some(Parent::Body(body))),
             Sel::CutFace { body, .. } => ("cut_face", Some(Parent::Body(body))),
+            Sel::CutEdge { body, .. } => ("cut_edge", Some(Parent::Body(body))),
+            Sel::CutVertex { body, .. } => ("cut_vertex", Some(Parent::Body(body))),
             Sel::Edge { body, .. } => ("edge", Some(Parent::Body(body))),
             Sel::Vertex { body, .. } => ("vertex", Some(Parent::Body(body))),
             Sel::Feature { id } => {

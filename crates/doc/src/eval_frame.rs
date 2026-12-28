@@ -1910,7 +1910,7 @@ fn fit_members(
                 if crossing {
                     frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, gap_of(f), id)
                 } else {
-                    frame_multi_trim::fit_end(&member, end, toward, middle, &against, gap_of(f), id).map(Some)
+                    frame_multi_trim::fit_corner_end(&member, end, toward, middle, &against, gap_of(f), id).map(Some)
                 }
             };
             body = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit)).map_err(|e| (i, e))?;

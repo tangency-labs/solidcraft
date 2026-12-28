@@ -130,6 +130,8 @@ pub(crate) struct Counts {
     /// Edges whose sampled points a blend's edge picks were measured against to find their
     /// edges on the body (`resolve_edges`).
     pub pick_edge_measures: usize,
+    /// Shells whose cavity was cut out with its opened faces on the body's, not pushed out of the way.
+    pub level_shell_cuts: usize,
     /// Faces measured from a point in a kernel call of their own ([`crate::hole_reference::exact_face_distances`]).
     pub faces_alone: usize,
 }
@@ -195,6 +197,7 @@ thread_local! {
             pick_samplings: 0,
             surface_compares: 0,
             pick_edge_measures: 0,
+            level_shell_cuts: 0,
             faces_alone: 0,
         })
     };
@@ -431,6 +434,7 @@ pub(crate) fn add(delta: Counts) {
         pick_samplings,
         surface_compares,
         pick_edge_measures,
+        level_shell_cuts,
         faces_alone,
     } = delta;
     count(|c| {
@@ -492,6 +496,7 @@ pub(crate) fn add(delta: Counts) {
         c.pick_samplings += pick_samplings;
         c.surface_compares += surface_compares;
         c.pick_edge_measures += pick_edge_measures;
+        c.level_shell_cuts += level_shell_cuts;
         c.faces_alone += faces_alone;
     });
 }
@@ -810,6 +815,96 @@ fn stopped_face_measurements_can_be_retried() {
     });
     assert_eq!(body.joint_faces().unwrap().len(), 6);
     assert!((measured_area(&body, 0.01) - 52.0).abs() < 1e-8);
+}
+
+/// #42475: a Shell outward tries two ways to open a face. Stopped at any moment of either it stops:
+/// it never answers with one way's refusal, or with a body only half made.
+#[test]
+fn a_shell_outward_stops_wherever_it_is_cancelled() {
+    let mut doc = Document::new("stopped shell");
+    block(&mut doc, "P", Vec3::ZERO, [40.0, 30.0, 10.0]);
+    let upper = serde_json::json!({
+        "type": "box", "corner": [0, 0, 10], "length": "20", "width": "30", "height": "10", "operation": "join", "participants": ["P"],
+    });
+    doc.add_feature(serde_json::from_value(upper).unwrap(), Some("Upper")).unwrap();
+    let part = doc.clone();
+    // A model of its own each time: copies share a cache, and would take the Shell from it.
+    let before = || {
+        let mut model = Model::new();
+        model.evaluate(&part);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        model
+    };
+    // The side that ends in the inside corner: the push cuts the wall there, so both ways are tried.
+    let shell = serde_json::json!({"type": "shell", "faces": [[20, 15, 15]], "thickness": "2", "direction": "outside", "body": "P"});
+    let shell = doc.add_feature(serde_json::from_value(shell).unwrap(), Some("Shell")).unwrap();
+    let right = |model: &Model| {
+        let volume = kernel::measure(&model.state().bodies[0].body).unwrap().volume;
+        // (44 x 14 + 22 x 10) x 34 less the part, (40 x 10 + 20 x 10) x 30
+        assert!((volume - 10_424.0).abs() < 1e-6 * 10_424.0, "{volume}");
+    };
+    let mut whole = before();
+    whole.evaluate(&doc);
+    assert!(whole.result(shell).unwrap().error.is_none(), "{:?}", whole.results);
+    right(&whole);
+    // Stopped at the `polls`-th check the kernel makes for a stop: a count of its work, not of time.
+    // Whether the count stopped it, and whether the Shell was then under way.
+    let stopped_at = |polls: u64| -> (bool, bool) {
+        let mut cut_short = before();
+        let ((), stopped) = kernel::within_polls(polls, || {
+            cut_short.evaluate(&doc);
+        });
+        match cut_short.result(shell).map(|r| r.error.clone()) {
+            // (stopped before its turn, the Shell has no answer yet)
+            None => assert!(stopped && cut_short.is_stale(), "stopped at check {polls}: it is to be evaluated again"),
+            Some(Some(error)) => {
+                assert!(error.contains("cancelled") || error.contains("stopped"), "stopped at check {polls}: {error}");
+                assert!(stopped && cut_short.is_stale(), "stopped at check {polls}: it is to be evaluated again");
+                return (true, true);
+            }
+            Some(None) => right(&cut_short),
+        }
+        (stopped, false)
+    };
+    let mut enough: u64 = 16;
+    while stopped_at(enough).0 {
+        enough *= 2;
+        assert!(enough < 1 << 40, "the Shell never ends");
+    }
+    // Between a half and all of its work, the first way to cut the opening and the second are both
+    // under way in turn.
+    let under_way = (1..16).filter(|part| stopped_at(enough / 16 * part).1).count();
+    assert!(under_way >= 7, "only {under_way} of 15 tries stopped the Shell under way, of {enough} checks");
+}
+
+/// The long side of a sweep, opened by a Shell to both sides: the fast work refuses to push it out of
+/// the way of the cut, the proofs do it. Cut out with the side where it was, two long curved faces lay
+/// on each other, and the Shell took twice as long.
+#[test]
+fn the_long_side_of_a_sweep_is_pushed_out_of_the_way_of_a_shell() {
+    let mut doc = Document::new("opened sweep");
+    let profile = add_circle_sketch(&mut doc, 0, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 7.0, "c");
+    let mut bend = Sketch::new();
+    // (y runs down world Z in XZ)
+    let pts = [[0.0, 0.0], [2.0, -14.0], [10.0, -26.0]].map(|[x, y]| bend.add_point(Vec2::new(x, y), None).unwrap()).to_vec();
+    let spline = solidcraft_sketch::CurveKind::Spline { pts, handles: Vec::new(), degree: 3, control: false, periodic: false, nurbs: None };
+    bend.add_curve(spline, Some("p")).unwrap();
+    let path = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: bend }, None).unwrap();
+    let sweep = serde_json::json!({"type": "sweep", "sketch": profile, "profiles": {"type": "all"}, "path_sketch": path, "path": ["p"], "operation": "new_body"});
+    let sweep = doc.add_feature(serde_json::from_value(sweep).unwrap(), Some("Sweep")).unwrap();
+    doc.feature_mut(sweep).unwrap().body_names = vec!["P".into()];
+    // A point on the side, 7 mm beside the bend's middle point.
+    let shell = serde_json::json!({"type": "shell", "faces": [[2, 7, 14]], "thickness": "1.2", "direction": "both", "body": "P"});
+    let shell = doc.add_feature(serde_json::from_value(shell).unwrap(), Some("Shell")).unwrap();
+    doc.certify_geometry = false;
+    let mut model = Model::new();
+    let work = kernel::rigor::following_designs(|| counted(|| model.evaluate(&doc)));
+    assert!(model.result(shell).unwrap().error.is_none(), "{:?}", model.results);
+    // What is left of the walls: a round plate at each end.
+    let volume: f64 = model.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).sum();
+    let plates = 2.0 * std::f64::consts::PI * 49.0 * 1.2;
+    assert!((volume - plates).abs() < 1e-5 * plates, "{volume}, want {plates}");
+    assert_eq!(work.level_shell_cuts, 0, "{work:?}");
 }
 
 /// Face measurements take any tolerance and stay bounded: a hostile tolerance answers as the
@@ -8608,6 +8703,133 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
     });
 }
 
+/// #34565: with "Certify geometry" off, a feature whose fast build the check refuses is run once
+/// more certified, whether the check runs in line (one core), beside the features after it
+/// (several cores), beside the window after the evaluation returned
+/// (`Model::set_background_checks`), or on the build a live preview recorded (#27101). The check
+/// beside the evaluation used to end the feature with the check's error instead. Where the check
+/// refuses the certified build too, the feature fails with its error after that one run.
+///
+/// solidcore has no small part known whose fast build alone its check refuses, so the check is
+/// made to refuse every build made at a rigor (`with_checks_refused`): refusing the fast ones, a
+/// feature with no error is one whose certified build was checked.
+#[test]
+fn a_fast_build_its_check_refuses_is_run_again_certified_wherever_the_check_runs() {
+    use super::overlap::with_checks_refused;
+    use kernel::rigor::Rigor;
+    kernel::rigor::following_designs(|| {
+        let mut plain = Document::new("block");
+        plain.certify_geometry = false;
+        block(&mut plain, "Block", Vec3::ZERO, [10.0, 10.0, 10.0]);
+        let (rounded, round) = with_feature(&plain, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 5.0, 10.0]], "radius": "2"}));
+        // A feature after the round, evaluated beside its check: a 5 mm cube apart from the block.
+        let mut both = rounded.clone();
+        block(&mut both, "Cube", Vec3::new(20.0, 0.0, 0.0), [5.0, 5.0, 5.0]);
+        // The block less what an r 2 round takes off a 10 mm edge, (4 - pi) * 10, and the cube.
+        let part = 1000.0 - (4.0 - std::f64::consts::PI) * 10.0;
+        let built = |m: &Model, want: &[f64], route: &str| {
+            for r in &m.results {
+                assert_eq!(r.error, None, "{route}: {}", r.name);
+                assert!(!r.stale, "{route}: {}", r.name);
+            }
+            let mut got: Vec<f64> = m.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).collect();
+            got.sort_by(|a, b| b.total_cmp(a));
+            assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{route}: {got:?}, want {want:?}");
+        };
+        // The window's: shown before the checks end, settled, evaluated again after a refusal.
+        let settled = |m: &mut Model, doc: &Document| {
+            for _ in 0..4 {
+                if !m.settle_feature_checks(true) {
+                    return;
+                }
+                assert!(m.is_stale());
+                m.evaluate(doc);
+            }
+            panic!("a refusal is evaluated again without end");
+        };
+        let mut before = Model::new();
+        before.evaluate(&plain);
+        // (a copy with a cache of its own: no route takes another's results)
+        let start = || {
+            let mut m = before.clone();
+            m.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+            m
+        };
+
+        const FAST: &[Rigor] = &[Rigor::Fast];
+        for (cores, route) in [(1, "in line"), (4, "beside the evaluation")] {
+            let mut m = start();
+            let work = counted(|| with_checks_refused(cores, FAST, || m.evaluate(&both)));
+            built(&m, &[part, 125.0], route);
+            assert_eq!(work.blends, 2, "{route}: the fast run and the certified one");
+            assert_eq!(work.detached_checks > 0, cores > 1, "{route}");
+        }
+        let mut shown = start();
+        shown.set_background_checks(true);
+        with_checks_refused(4, FAST, || {
+            shown.evaluate(&both);
+            settled(&mut shown, &both);
+        });
+        built(&shown, &[part, 125.0], "beside the window");
+        // OK after a live preview: the preview's build is taken and checked, its refusal is run
+        // again certified.
+        let mut ok = start();
+        let preview = previewed(&ok, &rounded);
+        ok.prime_also(&preview);
+        let work = counted(|| with_checks_refused(4, FAST, || ok.evaluate(&rounded)));
+        ok.unprime();
+        built(&ok, &[part], "OK after a preview");
+        assert_eq!((work.unchecked_builds_taken, work.blends), (1, 1), "the preview's build, then the certified run");
+        // A certified preview's build is checked as any other: refused, it is run again certified.
+        const EVERY: &[Rigor] = &[Rigor::Fast, Rigor::Certified];
+        for (refused, fails) in [(FAST, false), (EVERY, true)] {
+            let mut ok = start();
+            let mut preview = ok.clone();
+            preview.set_preview_certified(true);
+            preview.set_validation(kernel::Validation::Off);
+            preview.set_records_unchecked(true);
+            preview.evaluate(&rounded);
+            ok.prime_also(&preview);
+            let work = counted(|| with_checks_refused(4, refused, || ok.evaluate(&rounded)));
+            ok.unprime();
+            let error = ok.result(round).and_then(|r| r.error.clone()).unwrap_or_default();
+            assert_eq!(error.contains("refused for a test"), fails, "a certified preview: {error}");
+            assert_eq!((work.unchecked_builds_taken, work.blends), (1, 1), "a certified preview, refused {fails}");
+        }
+
+        // Refused certified too: the check's error, after one certified run.
+        for (cores, background) in [(1, false), (4, false), (4, true)] {
+            let mut m = start();
+            m.set_background_checks(background);
+            let work = counted(|| {
+                with_checks_refused(cores, EVERY, || {
+                    m.evaluate(&rounded);
+                    settled(&mut m, &rounded);
+                })
+            });
+            let error = m.result(round).and_then(|r| r.error.clone()).unwrap_or_default();
+            assert!(error.contains("refused for a test"), "{cores} cores, background {background}: {error}");
+            assert_eq!(work.blends, 2, "{cores} cores, background {background}: the fast run and the certified one");
+        }
+        // The first refusal comes beside the window, the certified run's while the next evaluation
+        // still runs: that one is the answer. The first was put in its place and the feature run
+        // certified again, each time its check ended before the evaluation.
+        let mut m = start();
+        m.set_background_checks(true);
+        let work = counted(|| {
+            with_checks_refused(4, EVERY, || {
+                m.evaluate(&rounded);
+                m.settle_feature_checks(true);
+                m.set_background_checks(false);
+                m.evaluate(&rounded);
+            })
+        });
+        let error = m.result(round).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("refused for a test"), "refused during the next evaluation: {error}");
+        assert_eq!(work.blends, 2, "refused during the next evaluation: the fast run and the certified one");
+    });
+}
+
 /// A round the kernel refuses without naming a radius that fits does not make the document
 /// search for the largest radius that fits (#4282): the search cannot be guided then, and it
 /// blends every edge again for each of the sizes it tries. On the design of #4282 (a cube with
@@ -14492,6 +14714,33 @@ fn saved_body_copies_without_thread_marker_rebuild() {
     }
 }
 
+/// #41594: a Move with Copy of a body with a thread has a mark in its fingerprint, so one saved
+/// before the copy had the thread is evaluated once again; in a model without threads it keeps its
+/// key, and its saved result.
+#[test]
+fn a_saved_move_copy_of_a_threaded_body_rebuilds_once() {
+    let copied = |mut doc: Document| {
+        let kind = serde_json::json!({"type": "move", "bodies": ["Plate"], "translate": ["0", "60", "0"], "copy": true});
+        let id = doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+        let model = built(&doc);
+        assert_eq!(model.state().bodies.len(), 2);
+        let old = mirror_fingerprint_before_salt(&doc, id, &model);
+        (doc, model.result(id).unwrap().fingerprint, old, model)
+    };
+    for plate in [threaded_copy_plate(), modelled_copy_plate()] {
+        let (doc, now, old, model) = copied(plate);
+        assert_eq!(now, old ^ super::move_copy_threads_salt());
+        let mut saved = model.saved(&doc).unwrap();
+        assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the mark is kept");
+        saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        assert!(Model::adopt(&doc, &saved).is_err(), "a copy saved without its thread is evaluated again");
+    }
+    let mut plain = Document::new("a plate without a thread");
+    block(&mut plain, "Plate", Vec3::ZERO, [30.0, 30.0, 10.0]);
+    let (_, now, old, _) = copied(plain);
+    assert_eq!(now, old);
+}
+
 /// A Mirror of the first body in the plane YZ, after a body from `make`: its id and the model.
 fn mirrored_in_yz(make: impl FnOnce(&mut Document)) -> (Document, u64, Model) {
     let mut doc = Document::new("mirror of a body");
@@ -17396,6 +17645,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         pattern_body_layout: None,
         member_ends: None,
         named_faces: None,
+        rib_bounds: None,
         added_threads: Arc::from([]),
         modelled_threads: None,
         clear_of: Arc::from([]),
