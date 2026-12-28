@@ -2073,20 +2073,28 @@ impl MovedBy<'_> {
     }
 
     /// Whether the feature `fillet` left a round named `round` resting on an edge of the face named
-    /// `face`. `false` where that body or a face so named isn't there.
+    /// `face`. `true` too where that can't be looked up: no result of the feature here (a component
+    /// built ahead of the others has none, and one that fails there is built again in its turn), or
+    /// no round of that name in it. The move is refused then rather than leave the round behind.
     fn rested_as_of(self, fillet: u64, face: &str, round: &str) -> bool {
-        let Some(then) = self.history.results.iter().find(|r| r.id == fillet && !r.skipped && r.error.is_none()) else { return false };
-        then.state.bodies.iter().any(|mb| {
+        let Some(then) = self.history.results.iter().find(|r| r.id == fillet && !r.skipped && r.error.is_none()) else { return true };
+        let mut found = false;
+        for mb in &then.state.bodies {
             let names = crate::naming::face_names(mb);
             let is = |f: usize, name: &str| names.get(f).is_some_and(|n| crate::piece_names::strip_qualifiers(n) == name);
             if !(0..names.len()).any(|f| is(f, round)) {
-                return false;
+                continue;
             }
-            (0..names.len()).filter(|&f| is(f, face)).filter_map(|f| crate::naming::face_pick(mb, f)).any(|at| {
+            found = true;
+            let held = (0..names.len()).filter(|&f| is(f, face)).filter_map(|f| crate::naming::face_pick(mb, f)).any(|at| {
                 let left = kernel::rounds_left_on_edges(&mb.body, &[at], None).unwrap_or_default();
                 left.iter().any(|&(r, holds)| is(r, round) && holds.is_some_and(|by| is(by, face)))
-            })
-        })
+            });
+            if held {
+                return true;
+            }
+        }
+        !found
     }
 }
 

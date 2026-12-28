@@ -1105,6 +1105,38 @@ fn a_round_on_a_slot_s_edge_is_refused_after_a_feature_that_could_bring_a_face_t
     }
 }
 
+/// #42854: the refusal after a Delete Face holds for a design opened from a file, where only the move
+/// is worked out, after an earlier feature is edited, and with a second component beside the part.
+#[test]
+fn a_round_on_a_slot_s_edge_is_refused_after_a_delete_face_in_an_opened_design_too() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-round-on-edge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rib.sc");
+    let part = RibBySlot { side: 1.0 };
+    let mut s = part.drawn(0.0, 0.0);
+    part.round(&mut s, 0.0);
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": 2, "edges": [[-40, -20, 12]]}));
+    let k = 2.0 - 2.0_f64.sqrt();
+    run(&mut s, "face.delete", json!({"faces": [[k - 40.0, k - 20.0, 12.0]]}));
+    run(&mut s, "file.save", json!({"path": path}));
+    let slot = json!({"body": "P", "faces": [[5, -4, 5]], "distance": 0.5});
+    let refused = |s: &mut Session, what: &str| {
+        let e = s.execute("solid.offset_face", &slot).unwrap_err().to_string();
+        assert!(e.contains("move the face first, then make the fillet"), "{what}: {e}");
+    };
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    refused(&mut opened, "opened");
+    run(&mut opened, "timeline.edit", json!({"feature": "Box1", "set": {"height": 26}}));
+    let taller = RibBySlot::volume(0.0, 0.0) + 80.0 * 20.0 * 2.0;
+    assert!(rel(volume(&mut opened), taller) < 1e-9, "{}, want {taller}", volume(&mut opened));
+    refused(&mut opened, "an earlier feature edited");
+    run(&mut opened, "component.create", json!({"name": "Beside"}));
+    run(&mut opened, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "B"}));
+    refused(&mut opened, "a second component");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #42854: a Delete Face that brings an older wall up to a fillet, which ends there then: the wall
 /// still moves. [`CutFoot`]'s block with a lip 2 thick on a base that ends at x 2; the lip's end, its
 /// underside and the floor are deleted, and the base's wall goes up to the round, as the cut's does.
