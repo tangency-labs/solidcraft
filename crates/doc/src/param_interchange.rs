@@ -477,7 +477,8 @@ fn parse_csv_import(text: &str) -> Result<CanonicalParameterImport> {
         let expression = get(Some(ei)).unwrap_or_default();
         if unmarked_v3_layout && expression.is_empty() && c.get(8).is_some_and(|k| k.trim().eq_ignore_ascii_case("group")) {
             return Err(DocError::Invalid(format!(
-                "this CSV looks like a structured parameters export without the `{STRUCTURED_CSV_MARKER_V3}` header line;                  prepend `{STRUCTURED_CSV_MARKER_V3}` or re-export the file"
+                "this CSV looks like a structured parameters export without the `{STRUCTURED_CSV_MARKER_V3}` header line; \
+                 prepend `{STRUCTURED_CSV_MARKER_V3}` or re-export the file"
             )));
         }
         let reported_value = get(vi).and_then(|v| v.replace(',', ".").parse::<f64>().ok());
@@ -1386,7 +1387,11 @@ mod tests {
     #[test]
     fn unmarked_ten_column_csv_with_group_row_reports_missing_v3_marker() {
         let mut doc = Document::new("od05");
-        let csv = "name,unit,expression,value,comment,favorite,group,tags,kind,namespace\n                   Servo,,,,,, , ,group,true\n                   Servo.width,mm,40 mm,40,,false,,hardware,param,false\n";
+        let csv = concat!(
+            "name,unit,expression,value,comment,favorite,group,tags,kind,namespace\n",
+            "Servo,,,,,, , ,group,true\n",
+            "Servo.width,mm,40 mm,40,,false,,hardware,param,false\n",
+        );
         let err = doc.import_params(csv).unwrap_err().to_string();
         assert!(err.contains(STRUCTURED_CSV_MARKER_V3), "expected v3 marker diagnostic, got: {err}");
     }
