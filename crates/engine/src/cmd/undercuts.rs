@@ -43,7 +43,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", 
          The part is free of undercuts only when `clear` is true. Look at every place in `possible_undercuts`: it may be a real undercut or the method's own error. \
          `approximate` areas come with `error_estimate_mm2`, an estimate and not a bound. \
          It is null when it could not be worked out. \
-         `max_steps` ends a long check early and lists the rest under `unchecked`. Use it from a script, where nobody can press Stop. The faces' own areas are read first and are not counted. \
+         `max_steps` ends a long check early and lists the rest under `unchecked`. Use it from a script, where nobody can press Stop. The faces' own areas and boxes are read first and are not counted, \
+         so a body of many thousand faces can take some seconds whatever the limit. \
          A cone, ball, ring or free-form face is listed under `unchecked`, and so is what it may block. In the browser, and when the check runs on the window's own \
          thread, a long check ends early and lists the rest there too. \
          When `limit_reached` is true `unchecked` may still be empty, because the limit can also end the work on the errors: read `complete`. \

@@ -19,7 +19,8 @@ pub struct UndercutsParams {
     #[serde(default)]
     pub pull: Option<Direction3>,
     /// The most steps the check may take; the faces it doesn't reach are listed under
-    /// `unchecked`.
+    /// `unchecked`. It doesn't bound the whole time: the faces' own areas and boxes are read
+    /// first and are not counted.
     #[serde(default)]
     pub max_steps: Option<NonZeroU64>,
 }
