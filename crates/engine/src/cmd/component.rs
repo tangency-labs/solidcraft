@@ -367,8 +367,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RENAME_OCCURRENCE_CONTRACT)
         .output(output_schema_for::<RenameOccurrenceResult>)
         .params(
-            "occurrence: id or name; name: 1 to 128 characters, trimmed (one another placement has takes the next free number). Names \
-             this placement only: its component and the other placements keep theirs. Named `Component:3`, it follows component.rename \
+            "occurrence: id or name; name: 1 to 128 characters, trimmed (one another placement or component has takes the next free \
+             number; a bare number or `root` is refused). Names this placement only: its component and the other placements keep \
+             theirs. One inside a component placed more than once has the name in every copy of it. Named `Component:3`, it follows component.rename \
              again. Refused for a placement a linked design keeps → occurrence, name",
         ),
     CommandSpec::new("occurrence.reparent", "Move to Component", reparent::reparent).icon("move").params(
@@ -973,8 +974,18 @@ fn rename_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         .map(str::trim)
         .filter(|n| !n.is_empty() && n.chars().count() <= 128)
         .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
-    // Commands find a placement by its id or its name, so neither may be another one's.
-    let taken = |n: &str| s.doc.occurrences.iter().any(|o| o.id != id && (o.name == n || o.id.to_string() == n));
+    let part = s.doc.occurrences.iter().find(|o| o.id == id).filter(|o| o.name != name).map(|o| o.component);
+    // Commands read a number as an id, also one a later placement gets, and `root` as the design.
+    if part.is_some() && (name.parse::<u64>().is_ok() || name.eq_ignore_ascii_case("root")) {
+        return Err(bad(cmd, format!("`{name}` can't name an instance: commands read it as an id. Add a letter or a word to it")));
+    }
+    // They find a placement by its name, or by its component's when that is placed once, so
+    // neither may be another one's.
+    let taken = |n: &str| {
+        part.is_some_and(|part| {
+            s.doc.occurrences.iter().any(|o| o.id != id && o.name == n) || s.doc.components.iter().any(|c| c.id != part && c.name == n)
+        })
+    };
     let name = if taken(name) { solidcraft_doc::copy_name(name, taken) } else { name.to_string() };
     let st = s.model.state();
     let placed = s.doc.body_frames_with_source(&st);

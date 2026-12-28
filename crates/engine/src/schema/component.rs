@@ -1983,7 +1983,8 @@ pub struct RenameOccurrenceParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OccurrenceRef")]
     pub occurrence: Option<OccurrenceRef>,
-    /// The new name. One another placement has takes the next free number: `Left (2)`.
+    /// The new name. One another placement or component has takes the next free number:
+    /// `Left (2)`. A bare number or `root` is refused, as commands read those as ids.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentName")]
     pub name: Option<ComponentName>,
@@ -1994,7 +1995,7 @@ pub struct RenameOccurrenceParams {
 pub struct RenameOccurrenceResult {
     /// The occurrence, by id.
     pub occurrence: u64,
-    /// Its name now, trimmed, with the number it took when another placement had the name.
+    /// Its name now, trimmed, with the number it took when the name was another's.
     pub name: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

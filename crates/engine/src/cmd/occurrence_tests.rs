@@ -757,9 +757,8 @@ fn occurrence_rename_names_one_placement() {
     assert!(s.occurrence_has_own_name(second) && !s.occurrence_has_own_name(first));
     run(&mut s, "component.rename", json!({"component": component, "name": "Foot"}));
     assert_eq!(names(&s), ["Foot:1", "Left foot"]);
-    // A name another placement has, or its id, would find the wrong one.
+    // A name another placement has would find the wrong one.
     assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": first, "name": "Left foot"}))["name"], "Left foot (2)");
-    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": first, "name": second.to_string()}))["name"], format!("{second} (2)"));
     assert_eq!(
         run(&mut s, "occurrence.rename", json!({"occurrence": second, "name": "Left foot"}))["name"],
         "Left foot",
@@ -781,6 +780,31 @@ fn occurrence_rename_names_one_placement() {
         assert!(s.execute("occurrence.rename", &bad).is_err(), "{bad}");
     }
     assert_eq!(names(&s)[1], "Left foot");
+}
+
+/// #33891: a new name never takes over what already finds something else: an id, also one given
+/// out later, the design's `root` and `0`, or the name of a component that is placed once.
+#[test]
+fn occurrence_rename_leaves_ids_and_component_names_alone() {
+    let mut s = Session::default();
+    let (plate, first) = created(&mut s, "Plate");
+    let (_, pin) = created(&mut s, "Pin");
+    let find =
+        |s: &mut Session, key: Value| run(s, "occurrence.ground", json!({"occurrence": key, "grounded": false}))["occurrence"].as_u64().unwrap();
+    let next = s.doc.next_id;
+    for name in ["root", "ROOT", "0", "007", &pin.to_string(), &next.to_string()] {
+        let error = s.execute("occurrence.rename", &json!({"occurrence": first, "name": name})).unwrap_err().to_string();
+        assert!(error.contains("commands read it as an id"), "{name}: {error}");
+    }
+    let copy = run(&mut s, "occurrence.copy", json!({"component": plate}))["occurrence"].as_u64().unwrap();
+    assert_eq!(find(&mut s, json!(copy)), copy);
+    // `Pin` finds the only pin, and still does.
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": first, "name": "Pin"}))["name"], "Pin (2)");
+    assert_eq!(find(&mut s, json!("Pin")), pin);
+    // Its own component's name is free to use, and a number an import gave may stay.
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": pin, "name": "Pin"}))["name"], "Pin");
+    s.doc_mut().occurrences.iter_mut().find(|o| o.id == copy).unwrap().name = "12345".into();
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": copy, "name": "12345"}))["name"], "12345");
 }
 
 /// A component renamed to a name another part has already must not take that part's placement
