@@ -534,7 +534,7 @@ fn output_radio_rows_keep_titles_summaries_and_disabled_choices_in_both_themes()
             let mut enabled = true;
             let mut clicked = false;
             let mut draw = |ui: &mut Ui| {
-                ui.set_width(150.0);
+                ui.set_width(240.0);
                 let response = ui
                     .add_enabled_ui(enabled, |ui| {
                         settings_choice_row(
