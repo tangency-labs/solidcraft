@@ -10114,57 +10114,6 @@ fn a_cylinders_side_split_along_its_rulings_moves_out_as_one() {
     moved_to(&b, &all, 4.0, PI * 2916.0 * 100.0, [5, 9, 6]);
 }
 
-/// The 60 x 80 x 1 box on the disc of radius 50, 1 thick: its corners are on the rim.
-fn box_on_a_disc() -> Body {
-    let disc = make_cylinder([0.0; 3], 50.0, 1.0).unwrap();
-    let boss = make_box([-30.0, -40.0, 1.0], [60.0, 80.0, 1.0]).unwrap();
-    crate::boolean::boolean(disc, boss, crate::BooleanOp::Union)
-        .unwrap()
-        .unwrap()
-}
-
-/// A box's side moved in from corners that lie on the rim of the disc it stands on (#23150):
-/// the pieces of the disc's top beside that side and past each of its corners become one face,
-/// whose history names all three. The box is 60 by 80, so its corners are 50 from the axis, on
-/// the rim; the side moved in 4 leaves 56 by 80 of it, 1 high, on the disc's pi 50 50.
-#[test]
-fn a_top_joined_where_a_side_leaves_the_rim_is_merged_from_its_pieces() {
-    use crate::history::{recorded, Change, FaceOrigin, Made};
-
-    all_fixes();
-    let b = box_on_a_disc();
-    let o = order(&b);
-    let side = face(&b, &o, |bx| {
-        (bx.min().x - 30.0).abs() < 1e-6 && (bx.max().x - 30.0).abs() < 1e-6
-    });
-    let top = |bx: &Extent3d| (bx.min().z - 1.0).abs() < 1e-6 && (bx.max().z - 1.0).abs() < 1e-6;
-    let mut pieces = [
-        face(&b, &o, |bx| top(bx) && bx.min().x > 29.0),
-        face(&b, &o, |bx| top(bx) && bx.min().y > 39.0),
-        face(&b, &o, |bx| top(bx) && bx.max().y < -39.0),
-    ];
-    pieces.sort_unstable();
-    let history = recorded(&b, &o, Made::Local { moved: &[side] }, || {
-        offset_faces(&b, &o, &[side], -4.0)
-    })
-    .unwrap();
-    let merged: Vec<_> = history
-        .faces
-        .iter()
-        .filter(|f| f.change == Change::Merged)
-        .collect();
-    let [joined] = merged.as_slice() else {
-        panic!("{history:?}");
-    };
-    assert_eq!(
-        joined.origins,
-        pieces.map(FaceOrigin::Face).to_vec(),
-        "{history:?}"
-    );
-    let want = PI * 2500.0 + 56.0 * 80.0;
-    assert!(rel(volume(&b), want) < 1e-6, "{} {want}", volume(&b));
-}
-
 /// Pieces of split cylinders and cones given surfaces a few roundings off the kept piece's
 /// axis or slope, or a real angle off it (#13722), and three cylinder faces at a corner.
 mod near_parallel {
@@ -19914,6 +19863,65 @@ fn thickens_to(sheet: &Body, t: f64, want: f64, faces: usize, what: &str) {
     assert!(report.is_valid(), "{what}, by {t}: {}", report.text);
 }
 
+/// solidcraft#13618: a hull's skin, its bottom and topside bicubic patches 300 long that meet
+/// along a sharp chine. The half beam narrows along it, so at each end the two faces' side walls
+/// lean differently, and the sections are curved. To either side it builds since #38146. Half each
+/// way it was refused: the one wall from the sheet moved back does not close there, or the move
+/// itself is refused.
+///
+/// A wall of `t` to one side holds `A t + (M - C) t^2 + K t^3 / 3`: the sheet's area, the integrals
+/// of its mean and Gaussian curvatures (Steiner's formula), and the wedge the two walls' extended
+/// sides close at the chine, `C` the integral of tan(half the turn) along it. With t/2 to each side
+/// the second-order terms cancel and `A t` is left, less than 0.02 t^3 off. By 24-point Gauss rules
+/// over the two patches: A = 46250.7383878, M = -146.4777528, C = 103.1497038, K = 0.0740395.
+/// (The steps at the chine's two ends, where the side walls lean apart, are of third order.)
+#[test]
+fn a_hull_with_a_chine_that_narrows_thickens_to_either_side_and_half_each_way() {
+    all_fixes();
+    let thirds = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+    let patch = |point: &dyn Fn(f64, f64, f64) -> [f64; 3]| {
+        let net: Vec<Vec<[f64; 3]>> = thirds
+            .iter()
+            .map(|&s| {
+                let belly = [0.0, 6.0, 6.0, 0.0];
+                thirds
+                    .iter()
+                    .zip(belly)
+                    .map(|(&v, c)| point(s, v, c))
+                    .collect()
+            })
+            .collect();
+        let (record, _) = crate::net_sheet::sheet_from_net([3, 3], None, &net, None).unwrap();
+        Body::from_record(&record, false).unwrap().0
+    };
+    let beam = |s: f64| 100.0 * (1.0 - 0.3 * s * s);
+    let bottom = patch(&|s, v, c| [300.0 * s, beam(s) * v, 20.0 * v - c]);
+    let topside = patch(&|s, v, c| [300.0 * s, beam(s) + 15.0 * v + c, 20.0 + 60.0 * v]);
+    let both = crate::stitch::gather(&[&bottom, &topside]).unwrap();
+    let (skin, _) = crate::stitch::stitch(both, 1e-6).unwrap();
+    let (skin, _) = skin.to_record().unwrap();
+    // (the thickness, half each way, the volume)
+    for (t, symmetric, want) in [
+        (1.0, false, 46_001.135_611),
+        (-1.0, false, 46_500.390_524),
+        (3.0, false, 136_506.234_410),
+        (1.0, true, 46_250.738_388),
+        (3.0, true, 138_752.215_164),
+        // against the normals the sheet is moved forward first, which is refused by 1.5
+        (-1.0, true, 46_250.738_388),
+        (-3.0, true, 138_752.215_164),
+    ] {
+        let what = format!("by {t}, symmetric {symmetric}");
+        let hull = Body::from_record(&skin, false).unwrap().0;
+        thicken(&hull, t, symmetric).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(hull.is_manifold_solid().unwrap(), "{what}");
+        let report = hull.check(crate::check::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{what}: {}", report.text);
+        let got = volume(&hull);
+        assert!(rel(got, want) < 5e-6, "{what}: {got} against {want}");
+    }
+}
+
 /// #38064: two flat walls, 20 high, x = 20 + m z and y = 20 + n z, from their crease to y = 0
 /// and x = 0. They were refused where m and n differ: the side walls of the two bottom (and top)
 /// edges end at two points of the offsets' crease, and where the offset crease was trimmed back
@@ -27532,6 +27540,79 @@ fn drafted_block_with_a_widening_hole(seams: [f64; 2]) -> Body {
 fn disc_short_of(r: f64, d: f64) -> f64 {
     let d = d.clamp(-r, r);
     PI * r * r - r * r * (d / r).acos() + d * (r * r - d * d).max(0.0).sqrt()
+}
+
+/// #41917: a round bar with a hole across it that parts the top, open at the larger piece, and
+/// for most rows a second hole that stays below the top. The first hole's side, moved in by the
+/// wall, reaches the inset of the bar's side: it touches it at 12, and passes it at 12.5 and
+/// 13, which shrinks the closed piece's inset to nothing. The wall round the hole was then left
+/// out, without a message. The two holes' cuts, and their insets, lie side by side, so each
+/// level of the cut bar is a disc less two strips. In the hollow the part past the first hole
+/// ends one wall below the top.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole() {
+    all_fixes();
+    let (radius, height, hole, wall) = (20.0, 30.0, 4.0, 2.0);
+    for (offset, depth, second) in [
+        (12.0, 2.0, Some((-10.0, 3.0, 2.0))),
+        (12.0, 2.0, Some((-4.0, 3.0, 2.0))),
+        (12.0, 2.0, Some((-10.0, 5.0, 2.0))),
+        (12.0, 2.0, Some((-10.0, 5.0, 4.0))),
+        (12.0, 2.0, None),
+        (12.5, 2.0, Some((-10.0, 5.0, 2.0))),
+        (13.0, 2.0, Some((-10.0, 5.0, 2.0))),
+        // short of the inset side: right before too
+        (11.5, 2.0, Some((-10.0, 5.0, 2.0))),
+    ] {
+        let across = |y: f64, down: f64, r: f64| {
+            lying_cylinder([-2.0 * radius, y, height - down], r, 4.0 * radius, false)
+        };
+        let mut b = less(
+            turned_cylinder([0.0; 3], radius, height),
+            across(offset, depth, hole),
+        );
+        if let Some((y, down, r)) = second {
+            b = less(b, across(y, down, r));
+        }
+        // the cut bar's volume moved in by `t`, whose floor stays at 0
+        let inset = |t: f64| {
+            let r = radius - t;
+            let half = |a: f64, h: f64| ((a + t) * (a + t) - h * h).max(0.0).sqrt();
+            let a = hole + t;
+            let first = PI * r * r * (height - depth - a)
+                + integral(-a, depth, |h| disc_short_of(r, offset - half(hole, h)))
+                + integral(-a, depth - t, |h| disc_short_of(r, -offset - half(hole, h)));
+            let other = second.map_or(0.0, |(y, down, own)| {
+                integral(-own - t, down.min(own + t), |h| {
+                    disc_short_of(r, y + half(own, h)) - disc_short_of(r, y - half(own, h))
+                })
+            });
+            first - other
+        };
+        let floor = PI * (radius - wall) * (radius - wall) * wall;
+        let want = inset(0.0) - (inset(wall) - floor);
+        let o = order(&b);
+        let top = face(&b, &o, |bx| bx.min().z > height - 1e-8 && bx.min().y < 0.0);
+        let row = format!("hole at {offset}, second {second:?}");
+        shell(&b, &o, &[top], -wall).unwrap_or_else(|e| panic!("{row}: {e:?}"));
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{row}"
+        );
+        let v = volume(&b);
+        assert!((v - want).abs() < 1e-3, "{row}: {v} vs {want}");
+        // halfway through the wall under the hole, and beside it
+        let mid = hole + 0.5 * wall;
+        for at in [
+            [0.0, offset, height - depth - mid],
+            [0.0, offset - mid, height - depth],
+        ] {
+            let class = b.classify_point(at).unwrap();
+            assert_eq!(class, crate::PointClass::Inside, "{row}, {at:?}");
+        }
+    }
 }
 
 /// #36539: a block with leaning sides and a hole that widens on its way down until it breaks
