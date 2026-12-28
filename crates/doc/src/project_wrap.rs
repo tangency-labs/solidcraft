@@ -153,8 +153,10 @@ fn wrapped_ids(ss: &SolvedSketch, listed: &[String]) -> Result<(Vec<String>, Vec
     let sk = &ss.sketch;
     let (ids, left_out): (Vec<String>, Vec<String>) = if listed.is_empty() {
         let (taken, construction): (Vec<_>, Vec<_>) = sk.curves.iter().partition(|c| !c.construction);
-        let ids = |curves: Vec<&solidcraft_sketch::Curve>| curves.into_iter().map(|c| c.id.clone());
-        (ids(taken).collect(), ids(construction).chain(sk.wires.iter().map(|w| w.id.clone())).collect())
+        let ids = |curves: Vec<&solidcraft_sketch::Curve>| -> Vec<String> { curves.into_iter().map(|c| c.id.clone()).collect() };
+        let mut left_out = ids(construction);
+        left_out.extend(sk.wires.iter().map(|w| w.id.clone()));
+        (ids(taken), left_out)
     } else {
         (listed.to_vec(), Vec::new())
     };
