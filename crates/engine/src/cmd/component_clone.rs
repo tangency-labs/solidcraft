@@ -335,17 +335,20 @@ pub(super) struct Source<'a> {
     /// Another design than the target: the copy can't point at anything outside it (it is
     /// refused, saying what), and the user parameters it uses come along.
     pub other_design: bool,
+    /// The design's configuration table is to come too (Break Link, into a design that has
+    /// none): the parameters it names are copied with those the features use.
+    pub with_configs: bool,
 }
 
 impl<'a> Source<'a> {
     /// The session's own design.
     pub fn of(s: &'a Session) -> Source<'a> {
-        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: false }
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: false, with_configs: false }
     }
 
     /// Another live session's design (e.g., Break Link).
     pub fn other_design(s: &'a Session) -> Source<'a> {
-        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: true }
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: true, with_configs: false }
     }
 
     /// What was copied in another design.
@@ -355,6 +358,7 @@ impl<'a> Source<'a> {
             model: SourceModel::Copied(&copy.model),
             pending_moves: std::borrow::Cow::Borrowed(&copy.pending_moves),
             other_design: true,
+            with_configs: false,
         }
     }
 }
@@ -368,9 +372,14 @@ enum Destination {
 }
 
 /// What a copy made besides its reply: the names the user parameters it brought got, by their
-/// names in the source.
+/// names in the source, and what each thing of the source became (for its configuration table).
 pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
+    pub config_maps: solidcraft_doc::config::ConfigCloneMaps,
+    pub joints: BTreeMap<u64, u64>,
+    /// Why the parameters only the configuration table names were left behind, and with them
+    /// the table ([`Source::with_configs`]).
+    pub table_refused: Option<String>,
 }
 
 /// The rule a sheet metal feature names; `None` inside: the design's own default.
@@ -696,8 +705,30 @@ enum ExternalBodyChange {
 #[derive(Clone)]
 struct FrozenBodyInfo {
     import_id: u64,
+    /// The feature that made the body in the source.
+    maker: u64,
     source_cut_idx: usize,
     face_map: BTreeMap<String, Option<String>>,
+}
+
+/// What the copy of a Split Body records of the piece that keeps the name of the body `maker` made
+/// ([`Feature::name_kept_by`]). A body that came in from outside (`base`) is made by the import that
+/// stands in for it in the copy, and has that import's faces.
+fn copied_split_piece(
+    maker: u64,
+    piece: &str,
+    base: Option<&FrozenBodyInfo>,
+    features: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+) -> Option<(u64, String)> {
+    let Some(base) = base.filter(|base| base.maker == maker) else {
+        return Some((*features.get(&maker)?, solidcraft_doc::remap_topology(piece, features, bodies)));
+    };
+    // A record names a face without the number of its piece. Only the piece that keeps the name has
+    // faces of that name, so any one of them tells it.
+    let of_import = base.face_map.iter().filter(|(name, _)| solidcraft_doc::naming::strip_piece(name) == piece).find_map(|(_, now)| now.clone());
+    let piece = of_import.or_else(|| solidcraft_doc::remap_topology_faces(piece, features, bodies, &base.face_map).ok())?;
+    Some((base.import_id, piece))
 }
 
 fn is_external_entry(f: &Feature, selected: &BTreeSet<u64>, body_name: &str, origin: &Source<'_>, source: &Document) -> bool {
@@ -1133,7 +1164,7 @@ fn build_to(
             &mut frozen,
             "Paste New of a reassigned mesh body is not supported yet",
         )?;
-        frozen_info_by_body.insert(body.name.clone(), FrozenBodyInfo { import_id, source_cut_idx: cut_idx, face_map });
+        frozen_info_by_body.insert(body.name.clone(), FrozenBodyInfo { import_id, maker: base.feature, source_cut_idx: cut_idx, face_map });
         live_in_scratch.insert(body.name.clone());
         if let Some(id) = entry_id {
             initial_entry_feature.insert(body.name.clone(), id);
@@ -1177,7 +1208,8 @@ fn build_to(
                         &mut frozen,
                         "Paste New of a mesh body modified outside the component is not supported yet",
                     )?;
-                    frozen_info_by_body.insert(body_name.clone(), FrozenBodyInfo { import_id, source_cut_idx: src_idx, face_map });
+                    frozen_info_by_body
+                        .insert(body_name.clone(), FrozenBodyInfo { import_id, maker: snap.feature, source_cut_idx: src_idx, face_map });
                     externally_removed.remove(&body_name);
                     live_in_scratch.insert(body_name);
                 }
@@ -1246,7 +1278,8 @@ fn build_to(
                         &mut frozen,
                         "Paste New of a mesh body modified outside the component is not supported yet",
                     )?;
-                    frozen_info_by_body.insert(b_key.to_string(), FrozenBodyInfo { import_id, source_cut_idx: cut_idx, face_map });
+                    frozen_info_by_body
+                        .insert(b_key.to_string(), FrozenBodyInfo { import_id, maker: entered_body.feature, source_cut_idx: cut_idx, face_map });
                     externally_removed.remove(b_key);
                     live_in_scratch.insert(b_key.to_string());
                 }
@@ -1336,6 +1369,7 @@ fn build_to(
     }
     // From another design, the user parameters the copy uses come along (and the ones they use),
     // renamed `w_2` where this design has a `w` already.
+    let mut table_refused = None;
     if origin.other_design {
         // The plastic rules that come along with the bodies use parameters too.
         let rules: Vec<_> = bodies
@@ -1379,16 +1413,14 @@ fn build_to(
                 c.metadata.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).map(solidcraft_doc::text_params::references).unwrap_or_default();
             quantity.into_iter().chain(number)
         });
+        // So does the configuration table, where it comes too.
+        let table_parameters = if origin.with_configs { source.configs.parameter_names() } else { Vec::new() };
         // A design copied into a component (Break Link) brings its joints and motion studies, which
         // follow its parameters, not this design's parameters of the same names.
         let part_expressions = part_expressions.chain(into.map(|_| motion_expressions(source)).unwrap_or_default());
-        copy_user_parameters(
-            &mut scratch,
-            source,
-            &feats,
-            rule_expressions.chain(image_expressions).chain(mirror_expressions).chain(part_expressions).chain(move_expressions).collect(),
-            &mut parameters,
-        )?;
+        let others: Vec<String> =
+            rule_expressions.chain(image_expressions).chain(mirror_expressions).chain(part_expressions).chain(move_expressions).collect();
+        table_refused = copy_parameters_with_table(&mut scratch, source, &feats, others, table_parameters, &mut parameters)?;
         for new in components.values() {
             if into == Some(*new) {
                 continue;
@@ -1432,6 +1464,9 @@ fn build_to(
         let frozen_info = frozen_info_at_feat.get(feat_index).unwrap_or(&empty_frozen_info);
         let frozen_body_imports: BTreeMap<String, u64> = frozen_info.iter().map(|(body, info)| (body.clone(), info.import_id)).collect();
         let mut f = old.clone();
+        if origin.other_design {
+            super::clipboard_foreign::freeze_bolt(source, &mut f);
+        }
         if let Some((units, values)) = &other_units {
             super::clipboard_foreign::keep_foreign_units(&mut f.kind, units, values);
         }
@@ -1451,9 +1486,18 @@ fn build_to(
         // record names its bodies' features and faces after the original.
         // The copy of a join's record (#37253) names the copies of its features, so its pieces are
         // named as the original's.
-        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match solidcraft_doc::names_pieces_by_size(old) {
-            true => Vec::new(),
-            false => {
+        // So does the copy of a split's (#39553), which names the body's own faces or a place.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match &old.kind {
+            FeatureKind::Split { body, .. } => {
+                // The body's maker now, which the record names too unless the body's history was
+                // removed since. Of a component copied from another design only the record tells it.
+                let now = origin.model.state_before(old.id).body(body.as_ref()).map(|b| b.feature);
+                let base = frozen_info.get(body.as_ref());
+                let copied = |(id, piece): &(u64, String)| copied_split_piece(now.unwrap_or(*id), piece, base, &features, &bodies);
+                record.iter().filter_map(copied).collect()
+            }
+            _ if solidcraft_doc::names_pieces_by_size(old) => Vec::new(),
+            _ => {
                 let faces = |face: &str| solidcraft_doc::remap_topology(face, &features, &BTreeMap::new());
                 record.iter().filter_map(|(id, face)| Some((*features.get(id)?, faces(face)))).collect()
             }
@@ -1675,6 +1719,9 @@ fn build_to(
         if !source.adds_mass(old) {
             scratch.doc_mut().massless_bodies.insert(new.clone());
         }
+        if let Some(mass) = source.body_masses.get(old) {
+            scratch.doc_mut().body_masses.insert(new.clone(), *mass);
+        }
         if let Some(look) = source.appearances.bodies.get(old) {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
@@ -1815,7 +1862,8 @@ fn build_to(
         }
     }
     // Typed configuration and assembly helpers preserve original targets (another design's
-    // configurations stay with it: this design's table has its own targets).
+    // configurations stay with it: this design's table has its own targets; Break Link gives a
+    // design without a table the linked one's afterwards, `with_configs`).
     let config_columns_before = scratch.doc.configs.columns.len();
     let cloned_config_sources: Vec<(usize, solidcraft_doc::config::ConfigFaceTarget)> = if !origin.other_design {
         let mut expected_targets: BTreeMap<(String, u64, String), solidcraft_doc::config::ConfigFaceTarget> = BTreeMap::new();
@@ -1858,7 +1906,13 @@ fn build_to(
         rename_motion_parameters(scratch.doc_mut(), (joints_before, links_before, studies_before), &parameters);
     }
     if !origin.other_design {
-        scratch.doc_mut().clone_joint_configs(&joint_map)?;
+        // The top placement is a new one, which no row has suppressed; what is inside it is copied.
+        let mut inside = occurrences.clone();
+        if let Some(o) = &source_occurrence {
+            inside.remove(&o.id);
+        }
+        inside.remove(&0);
+        scratch.doc_mut().clone_suppression_configs(&features, &inside, &joint_map)?;
     } else {
         // A motion link's offset expression names the other design's parameters, so the copy
         // keeps the offset as a number, as a linked design's carried links do (#34095).
@@ -2483,8 +2537,9 @@ fn build_to(
         notices,
         param_warnings: Vec::new(),
     })?;
+    let config_maps = solidcraft_doc::config::ConfigCloneMaps { features, components, bodies, parameters: parameters.clone() };
     let parameters = parameters.into_iter().filter(|(old, _)| source_parameters.get(old.as_str()).is_some_and(|p| !p.model)).collect();
-    Ok((scratch, out, Copied { parameters }))
+    Ok((scratch, out, Copied { parameters, config_maps, joints: joint_map, table_refused }))
 }
 
 /// Give each cloned occurrence moved by a cloned `CapturePosition` feature a `base_transform`
@@ -2705,6 +2760,31 @@ fn rename_motion_parameters(doc: &mut Document, before: (usize, usize, usize), p
     a.joints.append(&mut copied.joints);
     a.links.append(&mut copied.links);
     a.studies.append(&mut copied.studies);
+}
+
+/// [`copy_user_parameters`] with those a configuration table names (`table`) too. Where only the
+/// table's don't fit, the others are copied without them and the reply says why.
+fn copy_parameters_with_table(
+    scratch: &mut Session,
+    source: &Document,
+    feats: &[Feature],
+    others: Vec<String>,
+    table: Vec<String>,
+    parameters: &mut BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    if table.is_empty() {
+        return copy_user_parameters(scratch, source, feats, others, parameters).map(|()| None);
+    }
+    let before = parameters.clone();
+    let all = others.iter().cloned().chain(table).collect();
+    // It refuses before it changes `scratch`.
+    let Err(why) = copy_user_parameters(scratch, source, feats, all, parameters) else { return Ok(None) };
+    *parameters = before;
+    copy_user_parameters(scratch, source, feats, others, parameters)?;
+    Ok(Some(match why {
+        crate::EngineError::BadParams { msg, .. } => msg,
+        other => other.to_string(),
+    }))
 }
 
 /// The user parameters copied features use (their expressions, their dimensions' and those placing

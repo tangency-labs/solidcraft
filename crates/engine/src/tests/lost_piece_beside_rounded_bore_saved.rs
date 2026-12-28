@@ -40,7 +40,11 @@ fn an_intersection_beside_a_rounded_bore_never_loses_a_piece() {
     run(&mut s, "sketch.line", json!({"points": [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10.092232172290965, "operation": "new", "body_name": "B"}));
-    right_or_refused(&mut s, "intersect", 354.256211008);
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"}));
+    // (#41541) both pieces, one body each
+    let after = volumes(&mut s);
+    let sum: f64 = after.iter().map(|(_, v)| v).sum();
+    assert!(after.len() == 2 && (sum - 354.256211008).abs() < 1e-5, "{after:?}");
 }
 
 /// The same with a bore of radius 12 rounded by 1.541 and a box side 1.5e-7 past its wall. The
@@ -80,8 +84,8 @@ fn a_cut_whose_edges_run_over_each_other_is_not_refused() {
 }
 
 /// `lost-piece-beside-rounded-bore-0.71.0.sc`: the intersection above, saved by the 0.71.0 release
-/// CLI with the one piece it kept. Opened, that is shown and kept, and the rebuild says the step
-/// does not give it any more.
+/// CLI with the one piece it kept. Opened, that is shown and kept, and the rebuild adds the piece
+/// that was lost and says so.
 #[test]
 fn an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported() {
     let saved = 207.55407385067633;
@@ -93,7 +97,9 @@ fn an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported
     let said = s.settle_recheck(true).join(" ");
     let kept = volumes(&mut s);
     assert!(kept.iter().any(|(_, v)| (v - saved).abs() < 1e-6), "the saved body is kept: {kept:?}, {said}");
-    assert!(said.contains("no longer builds"), "{said} | {kept:?}");
+    let sum: f64 = kept.iter().map(|(_, v)| v).sum();
+    assert!(kept.len() == 2 && (sum - 354.256211008).abs() < 1e-5, "the lost piece is there: {kept:?}, {said}");
+    assert!(said.contains("was not in the design when it was saved"), "{said} | {kept:?}");
 }
 
 /// The other operations of this kind that came out wrong without a message before #39477: a tube
