@@ -296,21 +296,24 @@ pub(crate) fn route(app: &mut SolveApp, ui: &Ui, response: &Response, proj: &Pro
         app.esc_handled = true;
         return true;
     }
-    if pressed
+    // A grip takes focus from the placement dialog's fields. The primary
+    // canvas field has its own ID and is not recorded in Dialog::value_focus.
+    let starts_on_grip = pressed
         && response.is_pointer_button_down_on()
-        && let Some(point) = ui.input(|i| i.pointer.press_origin())
+        && ui.input(|i| i.pointer.press_origin()).is_some_and(|point| {
+            let press = Press {
+                view: response.id,
+                point,
+                precision: crate::viewport_manipulation::input::press_precision(app, ui, point),
+                owner: Owner::Primary,
+            };
+            !state.index.hits(press, |_| true).is_empty()
+        });
+    if (starts_on_grip || state.active())
         && let Some(field) = crate::ui_kit::focused_value_field(ui.ctx())
-        && app.dialog.as_ref().and_then(Dialog::value_focus) == Some(field)
+        && (field == Id::unique("sc_canvas_value") || app.dialog.as_ref().and_then(Dialog::value_focus) == Some(field))
     {
-        let press = Press {
-            view: response.id,
-            point,
-            precision: crate::viewport_manipulation::input::press_precision(app, ui, point),
-            owner: Owner::Primary,
-        };
-        if !state.index.hits(press, |_| true).is_empty() {
-            ui.ctx().memory_mut(|m| m.surrender_focus(field));
-        }
+        ui.ctx().memory_mut(|m| m.surrender_focus(field));
     }
     let host = HostInstance::default();
     let sink = state.queue.sink(host);
