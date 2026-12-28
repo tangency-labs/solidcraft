@@ -221,12 +221,7 @@ impl Taper {
             };
             (place.section(along, place.out), region)
         };
-        Some(
-            self.stations(p, course, 1.0)?
-                .into_iter()
-                .map(section)
-                .collect(),
-        )
+        Some(self.stations(p, course, 1.0)?.into_iter().map(section).collect())
     }
 
     /// How far a run turns at `p`, from the way of the course `before` to that of `after` (radians): to its left, seen from outside
@@ -275,12 +270,7 @@ impl Taper {
     pub fn band(&self, way: Vec3, [low, high]: [f64; 2], [under, over]: [f64; 2]) -> [Vec3; 4] {
         let out = self.axes(way)[1];
         let at = |along: f64, off: f64| self.at(way, along) + out * off;
-        [
-            at(low, under),
-            at(high, under),
-            at(high, over),
-            at(low, over),
-        ]
+        [at(low, under), at(high, under), at(high, over), at(low, over)]
     }
 
     /// The corners of all within the wall over the stretch `along` from the apex, in the plane through the axis on the way `way`
@@ -343,14 +333,8 @@ mod tests {
     fn an_edge_along_a_wall_and_a_wall_less_steep() {
         let (wall, p) = (cone(), Vec3::new(30.0, 0.0, 40.0));
         for low in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(12.0, 0.0, 16.0)] {
-            assert!(
-                wall.straight([low, p], 1e-6)
-                    .is_some_and(|way| near(way, X))
-            );
-            assert!(
-                wall.straight([p, low], 1e-6)
-                    .is_some_and(|way| near(way, X))
-            );
+            assert!(wall.straight([low, p], 1e-6).is_some_and(|way| near(way, X)));
+            assert!(wall.straight([p, low], 1e-6).is_some_and(|way| near(way, X)));
         }
         assert_eq!(wall.straight([Vec3::new(0.0, 12.0, 16.0), p], 1e-6), None);
         let flatter = Taper {
@@ -410,24 +394,15 @@ mod tests {
         let places = wall.stations(p, run, -1.0).unwrap();
         assert_eq!(places.len(), 20);
         assert!(near(places[0].0.out, Vec3::new(-0.8, 0.0, 0.6)));
-        assert!(
-            places
-                .iter()
-                .all(|(place, along)| place.out.dot(*along).abs() < 1e-12)
-        );
+        assert!(places.iter().all(|(place, along)| place.out.dot(*along).abs() < 1e-12));
         let points = wall.points(p, run);
         assert_eq!(points.len(), 91);
         // half of the first of those lines and all of the next
         let cut = [(points[0] + points[1]) * 0.5, points[2]];
         let [from, to] = wall.shares(p, run, cut, 0.05).unwrap();
         assert!((from - 0.5 / 90.0).abs() < 1e-9 && (to - 2.0 / 90.0).abs() < 1e-9);
-        assert_eq!(
-            wall.shares(p, run, [p, Vec3::new(0.0, 30.0, 40.0)], 0.05),
-            None
-        );
-        let turn = wall
-            .corner(p, Course::Round(1.0), Course::Along(1.0))
-            .unwrap();
+        assert_eq!(wall.shares(p, run, [p, Vec3::new(0.0, 30.0, 40.0)], 0.05), None);
+        let turn = wall.corner(p, Course::Round(1.0), Course::Along(1.0)).unwrap();
         assert!((turn - FRAC_PI_2).abs() < 1e-9);
         let column = wall.column(p, run, [-1.0, 2.0], 3.0).unwrap();
         assert!(column.len() == 20 && near(column[19].0.origin, Vec3::new(0.0, 36.0, 48.0)));

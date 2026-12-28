@@ -75,8 +75,13 @@
 
 use crate::weld_surfacing::one_skin;
 use cad_geom::det::DetMath;
+use cad_geom::over_face::Place;
+use cad_geom::round_dome;
+use cad_geom::slant::{Slant, lens_section};
+use cad_geom::taper::{Course, Taper};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, KernelError, PointClass, affine, face_surface, thicken};
 
@@ -1011,7 +1016,296 @@ fn rolled_run(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], u: [f64; 3], to
             faces.push(round);
         }
     }
-    marks_on_faces(sheets, site, width)
+    let Some(&inner) = faces.get(1) else { return Ok(None) };
+    if faces.iter().any(|f| dot(f.way, inner.way) < 0.0 || len(cross(f.axis, inner.axis)) > SQUARE) {
+        return Ok(None);
+    }
+    let r = inner.radius;
+    // how far a run across the axis falls away from the line it is seen as, and one round it from square
+    let across = length * dot(t, cross(u, inner.axis));
+    if across * across <= 2.0 * r * TOUCH {
+        return Ok(Some((inner, false)));
+    }
+    // (sheets about axes apart part from each other round the turn)
+    let apart = faces.iter().map(|f| len(sub(f.centre, inner.centre))).fold(0.0_f64, f64::max);
+    let square = (length * dot(t, inner.axis)).abs() <= TOUCH;
+    Ok((square && length < r && apart * length * length <= 2.0 * r * r * TOUCH).then_some((inner, true)))
+}
+
+/// The nugget of a seam of `width` round two tubes lapped one in the other (H70), reaching `depth` (a fraction) of each of
+/// `thicknesses`, the inner one's and the outer one's, along `run` on the faying face: [`seam_weld`]'s lens turned about
+/// the axis, or carried along as a screw goes where the run climbs, with the half lens turned half round at each end; none
+/// where the run closes.
+pub(crate) fn nugget_round(thicknesses: [f64; 2], depth: f64, width: f64, run: &Slant) -> Result<Body> {
+    if !positive(width) {
+        return bad("a seam width that is not finite and positive");
+    }
+    let (tol, a, r) = (profiles::zone_tolerance()?, MARKS.band * width / 2.0, run.radius);
+    let [down, up] = nugget_depths(&thicknesses, depth, a, tol)?;
+    if a >= r {
+        return bad("a seam as wide or as long as the round sheets it is on");
+    }
+    // the rims lie on the faying face as it falls away across the run, held as in [`nugget_on_rolled`]
+    let level = (-round_dome::sag(r, a * run.steep(r))).max((-0.5 * down).max(up - a));
+    let n: [f64; 3] = run.out.into();
+    let at = along(run.at(0.0).into(), n, level);
+    let Some((plane, _)) = run.section(at.into(), run.out) else {
+        return bad("a seam round a tube by no length");
+    };
+    let (left, centre, about): ([f64; 3], [f64; 3], [f64; 3]) = (plane.x.into(), run.centre.into(), run.axis.into());
+    let lens = Lens { n, quarter: affine::rotation([0.0; 3], n, FRAC_PI_2)?, a, depths: [down + level, up - level] };
+    let climbs = run.rise.abs() > 0.0;
+    let build = || -> Result<Body> {
+        let whole = if climbs {
+            let section = lens_section(a, down + level, up - level);
+            solidcraft_kernel::sweep_helix(&plane, &section, run.centre, run.axis, run.pitch(), run.turns())?
+        } else {
+            profiles::revolve_curves(&lens.section(at, left)?, centre, about, run.angle, true, None)?
+        };
+        if !climbs && run.angle >= TAU - 1e-9 {
+            return Ok(whole);
+        }
+        let to_end = affine::then(&affine::rotation(centre, about, run.angle)?, &affine::translation(scale(about, run.rise))?)?;
+        let last = solidcraft_kernel::transform_matrix(&lens.turned(at, scale(left, -1.0), n, PI)?, to_end)?;
+        Ok(solidcraft_kernel::union_all(&[&whole, &lens.turned(at, left, n, PI)?, &last])?)
+    };
+    let sizes = [r, a, down, up, run.angle, run.rise];
+    weld_repeat::body("seam nugget round tubes", &sizes, &weld_repeat::frame([about, cross(about, n), n], at), build)
+}
+
+/// The nugget of a seam of `width` on two cones lapped one in the other (H102), as [`nugget_round`] is of tubes: `at` its start on the
+/// faying face and the unit direction there from the first of `thicknesses` into the second, `wall` that face, `course` its run.
+pub(crate) fn nugget_on_cone(
+    thicknesses: [f64; 2],
+    depth: f64,
+    width: f64,
+    (at, n): ([f64; 3], [f64; 3]),
+    wall: &Taper,
+    course: Course,
+) -> Result<Body> {
+    if !positive(width) {
+        return bad("a seam width that is not finite and positive");
+    }
+    let (tol, a) = (profiles::zone_tolerance()?, MARKS.band * width / 2.0);
+    let on = at.into();
+    let (Some(out), Some(dir), Some(end)) = (wall.out(on), wall.sets_off(on, course), wall.ends(on, course)) else {
+        return bad("a seam on a cone's own axis");
+    };
+    let r = wall.round(on).min(wall.round(end));
+    if a >= r {
+        return bad("a seam as wide or as long as the round sheets it is on");
+    }
+    let [down, up] = nugget_depths(&thicknesses, depth, a, tol)?;
+    if matches!(course, Course::Askew { .. }) {
+        return nugget_askew([down, up], a, (at, n), wall, course);
+    }
+    // along the wall the rims lie on the faying face as it falls away across the run, held as in [`nugget_on_rolled`]; round it the
+    // face is straight there
+    let falls = if dot(out.into(), n) > 0.0 { -1.0 } else { 1.0 };
+    let level = match course {
+        Course::Round(_) => 0.0,
+        _ => (falls * round_dome::sag(r, a)).clamp((-0.5 * down).max(up - a).min(0.0), (0.5 * up).min(a - down).max(0.0)),
+    };
+    let (at, dir): ([f64; 3], [f64; 3]) = (along(at, n, level), dir.into());
+    let left = cross(n, dir);
+    let lens = Lens { n, quarter: affine::rotation([0.0; 3], n, FRAC_PI_2)?, a, depths: [down + level, up - level] };
+    let (section, foot): (_, [f64; 3]) = (lens.section(at, left)?, wall.foot(on).into());
+    let (whole, to_end) = match course {
+        Course::Round(angle) => {
+            let about = scale(wall.axis.into(), angle.signum());
+            let whole = profiles::revolve_curves(&section, foot, about, angle.abs(), true, None)?;
+            if angle.abs() >= TAU - 1e-9 {
+                return Ok(whole);
+            }
+            (whole, affine::rotation(foot, about, angle.abs())?)
+        }
+        _ => {
+            let length = course.goes().1.abs();
+            (profiles::extrude_curves(&section, dir, length, true)?, affine::translation(scale(dir, length))?)
+        }
+    };
+    let last = solidcraft_kernel::transform_matrix(&lens.turned(at, scale(left, -1.0), n, PI)?, to_end)?;
+    Ok(solidcraft_kernel::union_all(&[&whole, &lens.turned(at, left, n, PI)?, &last])?)
+}
+
+/// [`nugget_on_cone`] along a run that climbs its cone askew (H120), `down` and `up` deep and `a` out to each side: the lens square to the
+/// run at places along it, its rims on the faying face there, lofted through them, and half of it turned half round at each end.
+fn nugget_askew([down, up]: [f64; 2], a: f64, (at, n): ([f64; 3], [f64; 3]), wall: &Taper, course: Course) -> Result<Body> {
+    let falls = if wall.out(at.into()).is_some_and(|out| dot(out.into(), n) > 0.0) { -1.0 } else { 1.0 };
+    let Some(places) = wall.stations(at.into(), course, -falls) else {
+        return bad("a seam on a cone's own axis");
+    };
+    let mut sections = Vec::with_capacity(places.len());
+    let mut ends: Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 2])> = Vec::with_capacity(places.len());
+    for (place, dir) in places {
+        let off = falls * round_dome::sag(wall.round(place.at), a * wall.steep(place.at, course));
+        let level = off.clamp((-0.5 * down).max(up - a).min(0.0), (0.5 * up).min(a - down).max(0.0));
+        let n: [f64; 3] = place.out.into();
+        let (at, depths) = (along(place.at.into(), n, level), [down + level, up - level]);
+        let mut plane = place.section(dir, place.out);
+        plane.origin = at.into();
+        ends.push((at, n, plane.x.into(), depths));
+        sections.push((plane, lens_section(a, depths[0], depths[1])));
+    }
+    let end = |k: usize, sense: f64| -> Result<Body> {
+        let (at, n, left, depths) = ends[k];
+        let lens = Lens { n, quarter: affine::rotation([0.0; 3], n, FRAC_PI_2)?, a, depths };
+        lens.turned(at, scale(left, sense), n, PI)
+    };
+    let whole = solidcraft_kernel::loft_regions(&sections)?;
+    Ok(solidcraft_kernel::union_all(&[&whole, &end(0, 1.0)?, &end(ends.len() - 1, -1.0)?])?)
+}
+
+/// The nugget of the seam of `width` at `site` on round sheets `gap` apart: [`seam_weld`]'s lens, its rims
+/// on the faying face as it curves. Along the sheets' axis it is swept straight; round them it is turned
+/// about their axis. Its ends are the half lens turned half round, as on flat sheets. Of a row of spots
+/// it is the whole lens at each spot.
+///
+/// shortcut: where the sheets curve so tightly that the rims would lie past half the nugget's depth, they
+/// are held there, a little off the faying face; follow it if a user welds a tube that small.
+fn nugget_on_rolled(sheets: &[&Body], site: &SeamSite, gap: f64, width: f64, (look, depth): (SeamLook, f64)) -> Result<Body> {
+    if !positive(width) {
+        return bad("a seam width that is not finite and positive");
+    }
+    let (tol, u, a) = (profiles::zone_tolerance()?, site.normal, MARKS.band * width / 2.0);
+    let thicknesses: Vec<f64> = site.sheets.iter().map(|x| x.thickness).collect();
+    let [down, up] = nugget_depths(&thicknesses, depth, a, tol)?;
+    let laid = lay(site.start, &site.path, u, tol)?;
+    let (Some((face, round)), [Laid::Line { t, length, .. }]) = (rolled_run(sheets, &site.sheets, &laid, u, tol)?, &laid[..]) else {
+        if let Some(body) = nugget_on_faces(sheets, site, &laid, (gap, width), (look, depth))? {
+            return Ok(body);
+        }
+        return Err(SeamRefusal::NotBuiltOnCurved("a seam's nugget askew to the sheets' axis, round a corner or on sheets that are not round,"));
+    };
+    let (t, length) = (*t, *length);
+    let at = along(site.start, u, gap / 2.0);
+    let r = len(sub(at, face.centre));
+    if a >= r || (round && length >= r) {
+        return bad("a seam as wide or as long as the round sheets it is on");
+    }
+    // how far round the sheets a point `x` along the path as it is seen lies
+    let round_by = |x: f64| x.det_atan2((r * r - x * x).sqrt());
+    // a row's spots, by how far along the path each is
+    let spots: Option<Vec<f64>> = match look {
+        SeamLook::Band => None,
+        SeamLook::Spots { pitch } => Some(stations(&laid, pitch, tol)?.into_iter().map(|q| affine::distance_along(site.start, t, q)).collect()),
+    };
+    let (a, [down, up]) = match &spots {
+        None => (a, [down, up]),
+        Some(spots) => {
+            // (round the sheets two rims meet where their planes do, half way round)
+            let apart = |pair: &[f64]| match *pair {
+                [x, y] if round => 2.0 * r * ((round_by(y) - round_by(x)) / 2.0).det_tan(),
+                [x, y] => y - x,
+                _ => f64::INFINITY,
+            };
+            let a = clear_of(a, &spots.windows(2).map(apart).collect::<Vec<_>>());
+            (a, nugget_depths(&thicknesses, depth, a, tol)?)
+        }
+    };
+    // the rims' level: under the path's where the sheets fall away from it, over it in a hollow
+    let sag = r - (r * r - a * a).sqrt();
+    let level = if round {
+        0.0
+    } else {
+        (if face.outward(u) { -sag } else { sag }).min((0.5 * up).min(a - down)).max((-0.5 * down).max(up - a))
+    };
+    let quarter = affine::rotation([0.0; 3], u, FRAC_PI_2)?;
+    let left = affine::apply_point(&quarter, t);
+    let build = || -> Result<Body> {
+        let lens = Lens { n: u, quarter, a, depths: [down + level, up - level] };
+        let bodies = if let Some(spots) = &spots {
+            let axis = cross(face.way, t);
+            let spot = |&x: &f64| -> Result<Body> {
+                if !round {
+                    return lens.turned(along(along(at, u, level), t, x), left, u, TAU);
+                }
+                let turn = affine::rotation([0.0; 3], axis, round_by(x))?;
+                let n = affine::apply_point(&turn, u);
+                let there = Lens { n, quarter: affine::rotation([0.0; 3], n, FRAC_PI_2)?, ..lens };
+                let on = affine::apply_point(&affine::rotation(face.centre, axis, round_by(x))?, at);
+                there.turned(on, affine::apply_point(&turn, left), n, TAU)
+            };
+            spots.iter().map(spot).collect::<Result<Vec<_>>>()?
+        } else if round {
+            let axis = cross(face.way, t);
+            let angle = round_by(length);
+            let turn = affine::rotation([0.0; 3], axis, angle)?;
+            let n = affine::apply_point(&turn, u);
+            let last = Lens { n, quarter: affine::rotation([0.0; 3], n, FRAC_PI_2)?, ..lens };
+            let end = affine::apply_point(&affine::rotation(face.centre, axis, angle)?, at);
+            vec![
+                profiles::revolve_curves(&lens.section(at, left)?, face.centre, axis, angle, true, None)?,
+                lens.turned(at, left, u, PI)?,
+                last.turned(end, scale(affine::apply_point(&turn, left), -1.0), n, PI)?,
+            ]
+        } else {
+            let from = along(at, u, level);
+            lens.along(&[Laid::Line { a: from, b: along(from, t, length), t, length }], &[])?
+        };
+        Ok(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?)
+    };
+    let sizes = [f64::from(u8::from(round)), f64::from(u8::from(face.outward(u))), r, length, a, down, up, look.pitch()];
+    weld_repeat::body("seam nugget on round sheets", &sizes, &weld_repeat::frame([t, left, u], at), build)
+}
+
+/// [`nugget_on_rolled`] along straight runs `laid` between sheets of any other form (a dished head, a free form; H120): the lens square to
+/// the run and to the faying face at places along it, its rims on that face there, lofted through them, and half of it turned half round
+/// at each end of a run; of a row of spots the whole lens at each. `None` where the faying face is flat or a tube's.
+fn nugget_on_faces(
+    sheets: &[&Body],
+    site: &SeamSite,
+    laid: &[Laid],
+    (gap, width): (f64, f64),
+    (look, depth): (SeamLook, f64),
+) -> Result<Option<Body>> {
+    const OFF: &str =
+        "a seam's nugget that leaves the face its sheets meet on, or is too wide for it: click its ends nearer together, or make it narrower";
+    let Some((first, body)) = site.sheets.first().and_then(|s| Some((s, *sheets.get(s.sheet)?))) else { return Ok(None) };
+    let runs = laid.iter().map(|piece| if let Laid::Line { a, b, t, .. } = *piece { Some(([a, b], t)) } else { None });
+    let Some(runs) = runs.collect::<Option<Vec<_>>>().filter(|_| any_form(body, first.far)) else { return Ok(None) };
+    let (tol, u, a) = (profiles::zone_tolerance()?, site.normal, MARKS.band * width / 2.0);
+    let line = (u, column_reach(sheets, &site.sheets, laid, u, width)?);
+    let off = |why: FusionRefusal| if let FusionRefusal::Kernel(why) = why { SeamRefusal::Kernel(why) } else { SeamRefusal::Invalid(OFF) };
+    let read = |seen: &[[f64; 3]], way: [f64; 3]| faying_places(body, first.far, seen, way, line, a).map_err(off);
+    let thicknesses: Vec<f64> = site.sheets.iter().map(|x| x.thickness).collect();
+    // the lens `a` out at a place of the run, and its middle
+    let lens = |(place, _, drop): &(Place, Vec3, f64), a: f64| -> Result<([f64; 3], Lens)> {
+        let [down, up] = nugget_depths(&thicknesses, depth, a, tol)?;
+        let level = (-drop).clamp((-0.5 * down).max(up - a), (0.5 * up).min(a - down));
+        let n: [f64; 3] = place.out.into();
+        let lens = Lens { n, quarter: affine::rotation([0.0; 3], n, FRAC_PI_2)?, a, depths: [down + level, up - level] };
+        Ok((along(place.at.into(), n, level + gap / 2.0), lens))
+    };
+    let mut bodies = Vec::new();
+    if let SeamLook::Spots { pitch } = look {
+        let Some(&(_, way)) = runs.first() else { return Ok(None) };
+        let places = read(&stations(laid, pitch, tol)?, way)?;
+        let apart: Vec<f64> = places.windows(2).map(|two| len(sub(two[1].0.at.into(), two[0].0.at.into()))).collect();
+        let a = clear_of(a, &apart);
+        for one in &places {
+            let (at, lens) = lens(one, a)?;
+            bodies.push(lens.turned(at, one.0.section(one.1, one.0.out).x.into(), lens.n, TAU)?);
+        }
+        return Ok(Some(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?));
+    }
+    for (ends, way) in runs {
+        let places = read(&seen_between(body, first.far, ends, line).map_err(off)?, way)?;
+        let last = places.len() - 1;
+        let mut sections = Vec::with_capacity(places.len());
+        for (k, one) in places.iter().enumerate() {
+            let (at, lens) = lens(one, a)?;
+            let mut plane = one.0.section(one.1, one.0.out);
+            plane.origin = at.into();
+            // (a half turn behind the start from its left, ahead of the end from its right)
+            if k == 0 || k == last {
+                bodies.push(lens.turned(at, scale(plane.x.into(), if k == 0 { 1.0 } else { -1.0 }), lens.n, PI)?);
+            }
+            sections.push((plane, lens_section(a, lens.depths[0], lens.depths[1])));
+        }
+        bodies.push(solidcraft_kernel::loft_regions(&sections)?);
+    }
+    Ok(Some(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?))
 }
 
 /// The look's marks of a seam of `width` on `site`'s outer faces as they are: each zone cut by the
@@ -1506,7 +1800,7 @@ pub fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
 /// The length of `v`. shortcut: plain arithmetic in the app (as the spot's sums are), not a
 /// kernel call; move to solidcore if a reviewer asks.
 /// Record face `face` of `b` as a sheet of its own, as [`crate::weld_spot::face_sheet`] makes it.
-fn face_sheet(b: &Body, face: usize, tol: f64) -> Result<Body> {
+pub(crate) fn face_sheet(b: &Body, face: usize, tol: f64) -> Result<Body> {
     Ok(solidcraft_kernel::offset_surface(b, &[face], 0.0, tol.clamp(1e-6, 10.0))?)
 }
 

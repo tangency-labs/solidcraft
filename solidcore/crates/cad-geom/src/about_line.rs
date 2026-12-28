@@ -2,12 +2,35 @@
 //! along it, the turn about it from one to another, and which of a direction's two ways looks the
 //! way another does. Lines and `line` arguments are unit vectors.
 
+use std::f64::consts::TAU;
+
 use cad_values::{Vec2, Vec3};
 
 use crate::circle_points::arc_round;
 use crate::det::DetMath;
 use crate::profile::Seg2Geom;
 use crate::vec_geom::Vec3Geom;
+
+/// The way from the line `about` (a point and its direction) to the segment `ends`, where that runs along it within `off`.
+#[must_use]
+pub fn beside_line([a, b]: [Vec3; 2], about: (Vec3, Vec3), off: f64) -> Option<Vec3> {
+    let way = off_line(a, about.0, about.1);
+    ((off_line(b, about.0, about.1) - way).len() <= off).then_some(way)
+}
+
+/// How far a round wall about `line` reaches behind and ahead of the direction `from`, which looks at it (radians, ahead
+/// counter-clockwise): the wall spans `span` between its two straight edges, which lie the ways `sides` from the line.
+/// `None` where they are no such two edges.
+#[must_use]
+pub fn reach_round(line: Vec3, from: Vec3, sides: &[Vec3], span: f64) -> Option<[f64; 2]> {
+    let turn = |side: &Vec3| Some(Swing::between(line, from, *side)?.angle.rem_euclid(TAU));
+    let mut at = sides.iter().map(turn).collect::<Option<Vec<f64>>>()?;
+    at.sort_by(f64::total_cmp);
+    at.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let [a, b] = at[..] else { return None };
+    let off = |way: &[f64; 2]| (way[0] + way[1] - span).abs();
+    [[TAU - b, a], [TAU - a, b]].into_iter().min_by(|p, q| off(p).total_cmp(&off(q))).filter(|way| off(way) < 1e-3)
+}
 
 /// The way from the line through `origin` along `axis` to `p`, square to the line.
 #[must_use]
@@ -266,6 +289,26 @@ mod tests {
         assert!(near(under, v(7.0, 5.0, 2.0)) && near(past, v(7.0, 15.5, 2.0)));
         assert!(near(of(1.0).unwrap()[1], v(7.0, -5.5, 2.0)));
         assert!(of(5.0).is_none());
+    }
+
+    /// Half a tube over y > 0 seen from 0.5 rad: 0.5 behind and pi - 0.5 ahead. Three quarters of one, open between -pi/2
+    /// and 0: seen from pi, pi behind and pi/2 ahead; about the other way of the axis the other way round.
+    #[test]
+    fn a_piece_of_a_wall_reaches_both_ways() {
+        use std::f64::consts::PI;
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let on = |turn: f64| Vec3::new(3.0 * turn.det_cos(), 3.0 * turn.det_sin(), 7.0);
+        for (line, from, sides, span, want) in [
+            (z, 0.5, [0.0, PI], PI, [0.5, PI - 0.5]),
+            (z, PI, [-PI / 2.0, 0.0], 1.5 * PI, [PI, PI / 2.0]),
+            (-z, PI, [-PI / 2.0, 0.0], 1.5 * PI, [PI / 2.0, PI]),
+        ] {
+            let [behind, ahead] = reach_round(line, on(from), &sides.map(on), span).unwrap();
+            assert!((behind - want[0]).abs() + (ahead - want[1]).abs() < 1e-9, "{behind} {ahead}, not {want:?}");
+        }
+        assert!(reach_round(z, on(0.5), &[on(0.0), on(1.0), on(2.0)], 2.0).is_none());
+        let up = Vec3::new(3.0, 0.0, 9.0);
+        assert!(beside_line([on(0.0), up], (Vec3::ZERO, z), 1e-9).is_some() && beside_line([on(0.2), up], (Vec3::ZERO, z), 1e-3).is_none());
     }
 
     #[test]

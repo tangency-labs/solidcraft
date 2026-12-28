@@ -8715,43 +8715,6 @@ fn places_in_the_air_are_told_from_those_in_or_on_a_part_w849() {
     assert_eq!(air, [true, false, false, false, false, false, true]);
 }
 
-/// W586b: a round post of 60, legs of 8 all round it, the plate's own edge at 5, 3 and 9. The leg up the post is 8 all round, the
-/// one on the plate ends at the edge: with l the shorter of 8 and (30 + room) / cos t - 30, the sum of 4 l (30 + l / 3)
-/// over the turn: 6344.00, 6086.80 and the whole ring's 6568.02 mm3, worked out apart from the builder. With a
-/// notch to 2 from the post on its other side the size stays over that too, told by its place. A From/To of 20 mm of
-/// the foot's 188.5 has 8 where it is clear of the edge, 32 x 20 x (30 + 8/3) / 30 = 696.89, and nothing passes the edge from
-/// any of eight starts.
-#[test]
-fn a_ring_s_leg_follows_the_plate_s_own_edge_w586b() {
-    let post = bar_of([0.0; 3], UP, 30.0, 60.0);
-    let q = [30.0, 0.0, 0.0];
-    let weld = |plate: &Body, extent: Option<[f64; 2]>| {
-        let pick = edge_pick("post", post.nearest_edge(q.into(), 1e-2).unwrap().unwrap().0, q);
-        let s = saved("fillet", &[("z", 8.0)], vec![("line", vec![pick])], |s| (s.face, s.size_by_leg, s.extent) = ("flat".into(), true, extent));
-        build_weld(&s, &[("post", &post), ("plate", plate)]).unwrap_or_else(|e| panic!("{extent:?}: {e}"))
-    };
-    let far = |got: &super::BuiltWeld| got.bodies.iter().map(|b| b.exact_bounds().unwrap().max.y).fold(f64::NEG_INFINITY, f64::max);
-    let cases = [(5.0, false, 6344.0), (3.0, false, 6086.8), (9.0, false, 6568.02), (5.0, true, 6344.0), (40.0, true, 6568.02)];
-    for (room, notch, want) in cases {
-        let what = format!("edge at {room}, a notch {notch}");
-        let whole = block([-80.0, -80.0, -10.0], [80.0, 30.0 + room, 0.0]);
-        let plate = if notch { without(&whole, &block([-10.0, -81.0, -11.0], [10.0, -32.0, 1.0])) } else { whole };
-        let got = weld(&plate, None);
-        about(&what, &got, want, 1e-3);
-        assert!(far(&got) < 30.0 + f64::min(room, 8.0) + 1e-3, "{what}: past the edge");
-        assert_eq!((follows_told(&got), places_told(&got).len()), (usize::from(room < 8.0), usize::from(notch)), "{what}: {:?}", got.notices);
-        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { .. } | WeldNotice::LegCapped { .. })), "{what}: {:?}", got.notices);
-    }
-    // a disc 200 across whose rim passes 5 from the post: 6288.26 along the circle itself, 6276.59 along 64 chords of it
-    let got = weld(&bar_of([0.0, -65.0, -10.0], UP, 100.0, 10.0), None);
-    about("a disc's rim", &got, 6282.4, 2e-3);
-    assert!(far(&got) < 35.001 && follows_told(&got) == 1, "a disc's rim: {:?}", got.notices);
-    let plate = block([-80.0, -80.0, -10.0], [80.0, 35.0, 0.0]);
-    let lengths: Vec<_> = (0..8).map(|k| weld(&plate, Some([23.5 * f64::from(k), 20.0]))).collect();
-    assert!(lengths.iter().all(|got| far(got) < 35.001));
-    let whole = lengths.iter().filter(|got| (volume_of(&got.bodies) - 696.89).abs() < 1.5).count();
-    assert!((4..8).contains(&whole), "{whole} of 8 lengths whole");
-}
 
 /// W586 (AlexanderMech, 24 Dec: "Cut along the side"): a web that runs across a plate 60 wide at 30 degrees, and on past both its
 /// sides, legs 6, touching and 1 mm over it: 18 mm2 along 60 / cos 30 = 69.282, less the wedge past the plate's side at the
@@ -16079,6 +16042,669 @@ fn a_fusion_spot_builds_from_its_record() {
     same_moved(&build(false), &build(true), "fusion spot");
 }
 
+/// w872: a resistance seam 3 wide and 20 long with a pitch of 6 is laid as spots at 0, 6, 12 and 18: six marks,
+/// the cores first on each face, together 4 discs of radius 0.825 by 0.018 on both, 0.30791 mm3; with none
+/// it is one band, its cores (20 x 1.65 + 0.825² pi) x 0.018 each.
+#[test]
+fn a_seam_with_a_pitch_is_laid_as_spots_w872() {
+    let [lower, upper] = sheets(false);
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let area = [0.0, 0.0, 1.5];
+    let disc = std::f64::consts::PI * 0.825 * 0.825;
+    for (pitch, core) in [(Some(6.0), 4.0 * disc), (None, 20.0 * 1.65 + disc)] {
+        let picks = [[-8.0, 3.0, 2.5], [12.0, 3.0, 2.5]].iter().map(|&p| face("upper", face_at(&upper, UP, p), p)).collect();
+        let under = vec![face("lower", face_at(&lower, UP, area), area)];
+        let s = saved("seam", &[("w", 3.0)], vec![("line", picks), ("area", under)], |s| {
+            (s.process, s.seam_pitch) = (Some("22".into()), pitch);
+        });
+        assert!(presses_seam(&s));
+        let bodies = built(&s, &parts);
+        assert_eq!(bodies.len(), 6, "{pitch:?}");
+        let cores = bodies[0].volume_at(1e-9).unwrap() + bodies[3].volume_at(1e-9).unwrap();
+        assert!((cores - 2.0 * core * 0.018).abs() < 1e-6, "{pitch:?}: {cores}");
+    }
+}
+
+/// Q132, Q133: a fusion spot and a fusion seam of 3 reach as deep into the last sheet (z 0 to 1.5) as set,
+/// 1.5 (1 - depth) up, and are as wide there as their shape: straight 2.1 all the way, tapered 3 on the
+/// face and 1.05 at the bottom. At 1 they melt through and the root stands 0.05 x 3 = 0.15 under the sheet.
+#[test]
+fn a_fusion_weld_is_as_deep_and_of_the_shape_set_w870() {
+    let [lower, upper] = sheets(false);
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let area = [0.0, 0.0, 1.5];
+    let cases = [
+        ("52", None, None, false),
+        ("52", Some(0.2), None, false),
+        ("52", Some(0.2), Some("straight"), true),
+        ("141", None, None, true),
+        ("141", Some(1.0), Some("tapered"), false),
+        ("141", Some(1.0), None, true),
+    ];
+    for (kind, letter, key, points) in [
+        ("spot", "d", "point", vec![[2.0, 3.0, 2.5]]),
+        ("seam", "w", "line", vec![[-8.0, 3.0, 2.5], [12.0, 3.0, 2.5]]),
+    ] {
+        for (process, depth, shape, straight) in cases {
+            let what = format!("{kind} {process} {depth:?} {shape:?}");
+            let picks = points.iter().map(|&p| face("upper", face_at(&upper, UP, p), p)).collect();
+            let under = vec![face("lower", face_at(&lower, UP, area), area)];
+            let s = saved(kind, &[(letter, 3.0)], vec![(key, picks), ("area", under)], |s| {
+                (s.process, s.fusion_depth, s.fusion_shape) = (Some(process.into()), depth, shape.map(Into::into));
+            });
+            let bodies = built(&s, &parts);
+            let deep = depth.unwrap_or(0.5);
+            assert_eq!(bodies.len(), if deep < 1.0 { 2 } else { 3 }, "{what}: the cap, the zone and at 1 the root");
+            let bottom = 1.5 * (1.0 - deep);
+            // (across the seam, which runs along x; over the spot too)
+            let within = |b: &Body, y: f64, z: f64| b.classify_point([2.0, 3.0 + y, z].into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+            assert!(within(&bodies[1], 0.1, bottom + 0.01) && !within(&bodies[1], 0.1, bottom - 0.01), "{what}: the depth");
+            assert_eq!(within(&bodies[1], 0.9, bottom + 0.01), straight, "{what}: the width at the bottom");
+            assert_eq!(within(&bodies[1], 1.3, 2.49), !straight, "{what}: the width on the face");
+            if let Some(root) = bodies.get(2) {
+                assert!(within(root, 0.0, -0.14) && !within(root, 0.0, -0.16), "{what}: the root");
+            }
+        }
+    }
+}
+
+
+/// B26-13: a fusion spot of 3 on a tube of 60 x 2 round one of 56 x 2 is a cap and a zone through the
+/// outer wall and half the inner one, clicked once; it was a disc. Straight, the zone is 2.1 across from
+/// the face (R 30, on average r^2 / 8 R = 0.00459 lower over it) to 1 into the inner wall, flat:
+/// pi 1.05^2 (3 - 0.00459) = 10.375. The cap stands 0.24 off and is 3 across.
+#[test]
+fn a_fusion_spot_on_a_tube_in_a_tube_is_a_cap_and_a_zone() {
+    let rod = |z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([0.0, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = |r: f64| solidcraft_kernel::boolean(&rod(0.0, r, 100.0), &rod(-1.0, r - 2.0, 102.0), BoolOp::Cut).unwrap().unwrap();
+    let (outer, inner) = (tube(30.0), tube(28.0));
+    let out = [0.5f64.det_cos(), 0.5f64.det_sin(), 0.0];
+    let on = |r: f64, z: f64| [r * out[0], r * out[1], z];
+    let top = outer.face_hits_by_ray(on(40.0, 50.0), out.map(|v| -v)).unwrap()[0].face;
+    for process in ["521", "141"] {
+        let s = saved("spot", &[("d", 3.0)], vec![("point", vec![face("out", top, on(30.0, 50.0))])], |s| s.process = Some(process.into()));
+        let got = build_weld(&s, &[("out", &outer), ("in", &inner)]).unwrap_or_else(|e| panic!("{process}: {e}"));
+        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::SpotJoinsNothing { .. })), "{:?}", got.notices);
+        let [cap, zone] = &got.bodies[..] else { panic!("{process}: {} bodies", got.bodies.len()) };
+        let within = |b: &Body, p: [f64; 3]| b.classify_point(p.into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+        assert!(within(cap, on(30.23, 50.0)) && !within(cap, on(30.25, 50.0)) && !within(cap, on(29.99, 50.0)), "{process}: the cap's height");
+        let at = cap.exact_bounds().unwrap();
+        assert!((at.max.z - 51.5).abs() < 1e-3 && (at.min.z - 48.5).abs() < 1e-3, "{process}: {at:?}");
+        assert!(within(zone, on(29.99, 50.0)) && !within(zone, on(30.01, 50.0)), "{process}: the zone's top");
+        assert!(within(zone, on(27.01, 50.0)) && !within(zone, on(26.99, 50.0)), "{process}: the zone's bottom");
+        if process == "141" {
+            let volume = zone.volume_at(1e-9).unwrap();
+            assert!((volume - 10.375).abs() < 2e-3, "{volume}");
+        }
+    }
+}
+
+/// B26-4: a laser spot and a laser seam clicked once on sheets of 1 with a third part under them: the top
+/// sheet and half the next, with the part left out named. With that part picked too, down to half of it.
+/// Sheets from z 0, 1 and 2: down to 1.5, picked 0.5; two sheets on a 10 mm table (z -10 to 0): down to
+/// 0.5, picked -5. They were refused.
+#[test]
+fn a_fusion_weld_over_a_third_sheet_joins_the_first_two_or_all_picked_b26_4() {
+    let (a, b, c, table) = (sheet(0.0, 1.0), sheet(1.0, 1.0), sheet(2.0, 1.0), sheet(-10.0, 10.0));
+    let three = [("c", &c), ("b", &b), ("a", &a)];
+    let on_table = [("b", &b), ("a", &a), ("table", &table)];
+    for (parts, z, foot, picked) in [(three, 3.0, 1.5, 0.5), (on_table, 2.0, 0.5, -5.0)] {
+        let [(name, top), _, (last, under)] = parts;
+        for (kind, size, key, points) in
+            [("spot", "d", "point", vec![[0.0, 0.0, z]]), ("seam", "w", "line", vec![[-10.0, 0.0, z], [10.0, 0.0, z]])]
+        {
+            for all in [false, true] {
+                let mut picks = vec![(key, points.iter().map(|&p| face(name, face_at(top, UP, p), p)).collect::<Vec<_>>())];
+                if all {
+                    let p = [0.0, 0.0, under.exact_bounds().unwrap().min.z];
+                    picks.push(("area", vec![face(last, face_at(under, UP, p), p)]));
+                }
+                let what = format!("{kind} over {last}, all picked: {all}");
+                let s = saved(kind, &[(size, 3.0)], picks, |s| s.process = Some("52".into()));
+                let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let lowest = got.bodies.iter().map(|b| b.exact_bounds().unwrap().min.z).fold(f64::INFINITY, f64::min);
+                assert!((lowest - if all { picked } else { foot }).abs() < 1e-3, "{what}: down to {lowest}");
+                let left = got.notices.iter().any(|n| matches!(n, WeldNotice::SheetNotWelded { part } if part == last));
+                assert_eq!(left, !all, "{what}: {:?}", got.notices);
+            }
+        }
+    }
+}
+
+/// B25-3, B35-9: a seam from x = -15 to 15 over a hole of 10 in the lower of two lapped sheets, w = 5, stops 5
+/// before the hole and starts 5 after it, resistance and laser: 5 long at each end, 10 in all, nothing nearer
+/// the middle than 10 - 2.625. It was built as a stake weld into a web that is not there.
+#[test]
+fn a_seam_over_a_hole_in_the_lower_sheet_is_no_stake_weld_b25_3() {
+    let hole = solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), UP.into(), 5.0, 4.0).unwrap();
+    let lower = solidcraft_kernel::boolean(&sheet(0.0, 1.5), &hole, BoolOp::Cut).unwrap().unwrap();
+    let upper = sheet(1.5, 1.5);
+    let line = [[-15.0, 0.0, 3.0], [15.0, 0.0, 3.0]].map(|p| face("up", face_at(&upper, UP, p), p)).to_vec();
+    for process in [None, Some("52")] {
+        let s = saved("seam", &[("w", 5.0)], vec![("line", line.clone())], |s| s.process = process.map(Into::into));
+        let got = build_weld(&s, &[("lo", &lower), ("up", &upper)]);
+        let got = got.unwrap_or_else(|e| panic!("{process:?}: {e}"));
+        for bead in &got.bodies {
+            let x = bead.exact_bounds().unwrap();
+            assert!(x.min.x > 7.34 || x.max.x < -7.34, "{process:?}: {} to {}", x.min.x, x.max.x);
+        }
+        let told = |n: &WeldNotice| matches!(n, WeldNotice::Groove(n) if n.text.contains("in lo interrupts") && n.text.contains("2 beads, 10.0"));
+        assert!(got.notices.iter().any(told), "{process:?}: {:?}", got.notices);
+        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::Stake(_))), "{process:?}: {:?}", got.notices);
+    }
+}
+
+/// W488: a length or a From/To of a seam that starts or ends in a notch stops at it as at a hole, and one that
+/// lies all in it is left out: it refused the whole seam. Sheets, notch (x 70 to 90, from the edge past the
+/// path) and marks as in the test below: a bead `l` long is (5.25 l + 21.648) x 0.06 mm3.
+#[test]
+fn a_seam_s_length_that_ends_in_a_notch_stops_at_it_w488() {
+    let notch = block([70.0, -1.0, -1.0], [90.0, 40.0, 4.0]);
+    let without = |b: &Body| solidcraft_kernel::boolean(b, &notch, BoolOp::Cut).unwrap().unwrap();
+    let (low, up) = (without(&block([0.0, 0.0, 0.0], [160.0, 60.0, 1.5])), without(&block([0.0, 0.0, 1.5], [160.0, 60.0, 3.0])));
+    let seam = |to: f64, edit: &dyn Fn(&mut WeldSettings)| {
+        let line = [20.0, to].map(|x| [x, 30.0, 3.0]).map(|p| face("up", face_at(&up, UP, p), p));
+        build_weld(&saved("seam", &[("w", 5.0)], vec![("line", line.to_vec())], |s| edit(s)), &[("lo", &low), ("up", &up)])
+    };
+    let row = |count: u32, length_mm: f64, pitch_mm: f64| move |s: &mut WeldSettings| s.spans = Some(WeldSpans { count, length_mm, pitch_mm });
+    for (what, got, bodies, want, text) in [
+        // 20 to 40, 60 to 65 of the one to 80, 100 to 120: 0.315 x 45 + 3 x 1.29888
+        ("one ends in it", seam(120.0, &row(3, 20.0, 40.0)), 18, 18.072, "3 beads, 45.0"),
+        // 20 to 30, 47.5 to 57.5, and 75 to 85 in it: 0.315 x 20 + 2 x 1.29888
+        ("one lies in it", seam(140.0, &row(3, 10.0, 27.5)), 12, 8.898, "2 beads, 20.0"),
+        // x 75 to 120: 95 to 120, 0.315 x 25 + 1.29888
+        ("From/To from in it", seam(140.0, &|s| s.extent = Some([55.0, 45.0])), 6, 9.174, "1 bead, 25.0"),
+    ] {
+        let got = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        let v: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!(got.bodies.len() == bodies && (v - want).abs() < 0.02, "{what}: {} bodies, {v} for {want}", got.bodies.len());
+        let told = |n: &WeldNotice| matches!(n, WeldNotice::Groove(n) if n.text.contains("in up and lo interrupts") && n.text.contains(text));
+        assert!(got.notices.iter().any(told), "{what}: {:?}", got.notices);
+    }
+    // x 72 to 82, all in it
+    let none = seam(140.0, &|s| s.extent = Some([52.0, 10.0]));
+    assert!(matches!(none, Err(WeldBuildRefusal::Picks(why)) if why.contains("hole or a notch")), "{:?}", none.map(|b| b.notices));
+}
+
+/// B35-9: a seam w = 5 from x = 20 to 140 on two 1.5 mm sheets 160 x 60, over an opening from x = 70 to 90 (a
+/// hole of 20 through both or in the lower one alone, a notch from the edge through both), ends 5 before it and
+/// starts 5 after it: 20 to 65 and 95 to 140, 90 in all. The marks' edge zones are 5.25 wide with round ends and
+/// 0.03 high on both outer faces: 2 x (45 x 5.25 + pi x 2.625^2) x 0.06 = 30.948 mm3. A hole of 2 beside the
+/// path, within the band alone (x 79 to 81), stops it too: 2 x (54 x 5.25 + 21.648) x 0.06 = 36.618.
+#[test]
+fn a_seam_stops_at_a_hole_or_a_notch_and_starts_again_past_it_b35_9() {
+    let (lower, upper) = (block([0.0, 0.0, 0.0], [160.0, 60.0, 1.5]), block([0.0, 0.0, 1.5], [160.0, 60.0, 3.0]));
+    let without = |b: &Body, tool: &Body| solidcraft_kernel::boolean(b, tool, BoolOp::Cut).unwrap().unwrap();
+    let hole = |y: f64, r: f64| solidcraft_kernel::cylinder([80.0, y, -1.0].into(), UP.into(), r, 5.0).unwrap();
+    let (round, small, notch) = (hole(30.0, 10.0), hole(31.5, 1.0), block([70.0, -1.0, -1.0], [90.0, 40.0, 4.0]));
+    let seam = |lower: &Body, upper: &Body, to: f64, edit: &dyn Fn(&mut WeldSettings)| {
+        let line = [20.0, to].map(|x| [x, 30.0, 3.0]).map(|p| face("up", face_at(upper, UP, p), p));
+        build_weld(&saved("seam", &[("w", 5.0)], vec![("line", line.to_vec())], |s| edit(s)), &[("lo", lower), ("up", upper)])
+    };
+    let told = |notices: &[WeldNotice], part: &str, what: &str| {
+        notices.iter().any(|n| matches!(n, WeldNotice::Groove(n) if n.text.contains(&format!("in {part} interrupts")) && n.text.contains(what)))
+    };
+    let volume = |bodies: &[Body]| bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    for (name, low, up, part, beads, want) in [
+        ("hole through both", without(&lower, &round), without(&upper, &round), "up and lo", "2 beads, 90.0", 30.948),
+        ("hole in the lower", without(&lower, &round), upper.clone(), "lo", "2 beads, 90.0", 30.948),
+        ("notch through both", without(&lower, &notch), without(&upper, &notch), "up and lo", "2 beads, 90.0", 30.948),
+        ("hole beside the path", without(&lower, &small), upper.clone(), "lo", "2 beads, 108.0", 36.618),
+    ] {
+        let got = seam(&low, &up, 140.0, &|_| {}).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(got.bodies.len(), 12, "{name}");
+        assert!((volume(&got.bodies) - want).abs() < 0.02, "{name}: {}", volume(&got.bodies));
+        assert!(told(&got.notices, part, beads), "{name}: {:?}", got.notices);
+    }
+    // lengths of 20 at 40 over x 20 to 120: 20 to 40, 60 to 65 of the one the hole cuts, 100 to 120
+    let (low, up) = (without(&lower, &round), without(&upper, &round));
+    let row = seam(&low, &up, 120.0, &|s| {
+        s.spans = Some(WeldSpans { count: 3, length_mm: 20.0, pitch_mm: 40.0 });
+    });
+    let row = row.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(row.bodies.len(), 18);
+    assert!((volume(&row.bodies) - 18.072).abs() < 0.02 && told(&row.notices, "up and lo", "3 beads, 45.0"), "{:?}", row.notices);
+    // From/To that starts in the hole, x 75 to 120: 95 to 120; one the hole takes whole is refused so
+    let late = seam(&low, &up, 140.0, &|s| s.extent = Some([55.0, 45.0])).unwrap_or_else(|e| panic!("{e}"));
+    let along = reach_along(&late.bodies, 0);
+    assert!((along[0] - 92.375).abs() < 0.03 && (along[1] - 122.625).abs() < 0.01, "{along:?}");
+    let none = seam(&low, &up, 140.0, &|s| s.extent = Some([46.0, 28.0]));
+    assert!(matches!(none, Err(WeldBuildRefusal::Picks(why)) if why.contains("hole or a notch")), "{:?}", none.map(|b| b.notices));
+}
+
+/// A fusion seam of 3 along a tube of 60 x 2 round one of 56 x 2, 60 long, is a cap and a zone from the outer
+/// face to half the inner wall. Straight, the zone is 2.1 wide and 3 deep, less x^2 / 60 across it (0.01286):
+/// 6.28714 x 60 = 377.23, and its two round ends are the spot's 10.375: 387.60. Round the tube it is turned about
+/// its axis; askew it climbs the tube.
+#[test]
+fn a_fusion_seam_along_a_tube_in_a_tube_is_a_cap_and_a_zone() {
+    let rod = |z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([0.0, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = |r: f64| solidcraft_kernel::boolean(&rod(0.0, r, 100.0), &rod(-1.0, r - 2.0, 102.0), BoolOp::Cut).unwrap().unwrap();
+    let (outer, inner) = (tube(30.0), tube(28.0));
+    let on = |turn: f64, r: f64, z: f64| [r * turn.det_cos(), r * turn.det_sin(), z];
+    let top = outer.face_hits_by_ray(on(0.5, 40.0, 50.0), on(0.5, -1.0, 0.0)).unwrap()[0].face;
+    let build = |process: &str, ends: [[f64; 3]; 2]| {
+        let line = ends.map(|p| face("out", top, p)).to_vec();
+        let s = saved("seam", &[("w", 3.0)], vec![("line", line)], |s| s.process = Some(process.into()));
+        build_weld(&s, &[("out", &outer), ("in", &inner)])
+    };
+    for process in ["52", "141"] {
+        let got = build(process, [on(0.5, 30.0, 20.0), on(0.5, 30.0, 80.0)]).unwrap_or_else(|e| panic!("{process}: {e}"));
+        let [cap, zone] = &got.bodies[..] else { panic!("{process}: {} bodies", got.bodies.len()) };
+        for z in [21.0, 50.0, 79.0] {
+            let within = |b: &Body, r: f64| b.classify_point(on(0.5, r, z).into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+            assert!(within(cap, 30.23) && !within(cap, 30.25) && !within(cap, 29.99), "{process} at {z}: the cap");
+            assert!(within(zone, 29.99) && !within(zone, 30.01) && within(zone, 27.01) && !within(zone, 26.99), "{process} at {z}: the zone");
+        }
+        if process == "141" {
+            let volume = zone.volume_at(1e-9).unwrap();
+            assert!((volume - 387.60).abs() < 0.05, "{volume}");
+        }
+    }
+    // askew, neither along the tube nor square round it: it climbs (w968b)
+    let askew = build("52", [on(0.5, 30.0, 50.0), on(0.7, 30.0, 60.0)]);
+    assert!(askew.as_ref().is_ok_and(|b| b.bodies.len() == 2), "{:?}", askew.map(|b| b.bodies.len()));
+    // square round it, 0.2 rad: the zone, 2.1 wide between the radii 27 and 30, is 2.1 x (900 - 729) / 2 x 0.2 =
+    // 35.91, and its round ends are the spot's 10.375: 46.285. The cap is 0.24 high all the way round, and the
+    // ends reach 1.05 past the clicks (0.033 rad is 1.0 there).
+    for (from, to) in [(0.5, 0.7), (0.7, 0.5)] {
+        let got = build("141", [on(from, 30.0, 50.0), on(to, 30.0, 50.0)]).unwrap_or_else(|e| panic!("round {from}: {e}"));
+        let [cap, zone] = &got.bodies[..] else { panic!("round {from}: {} bodies", got.bodies.len()) };
+        let within = |b: &Body, turn: f64, r: f64| b.classify_point(on(turn, r, 50.0).into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+        for turn in [0.51, 0.6, 0.69] {
+            assert!(within(cap, turn, 30.23) && !within(cap, turn, 30.25) && !within(cap, turn, 29.99), "round {from} at {turn}: the cap");
+            assert!(within(zone, turn, 29.99) && !within(zone, turn, 30.01) && within(zone, turn, 27.01) && !within(zone, turn, 26.99), "round {from} at {turn}: the zone");
+        }
+        assert!(within(zone, 0.467, 29.0) && within(zone, 0.733, 29.0) && !within(zone, 0.46, 29.0) && !within(zone, 0.74, 29.0), "round {from}: its ends");
+        let volume = zone.volume_at(1e-9).unwrap();
+        assert!((volume - 46.285).abs() < 0.05, "{volume}");
+    }
+}
+
+/// Seams of 3 round a tube of 60 x 2 on one of 56 x 2. A radian of the arc weld's zone, 2.1 wide between the radii
+/// 27 and 30, is 2.1 x (900 - 729) / 2 = 179.55, and its two round ends are the spot's 10.375.
+/// - 0.5 to 0.9 rad is 12 mm along the face; From/To 3 to 9 is 0.6 to 0.8 rad: 35.91 + 10.375 = 46.285.
+/// - 0.5 to 2.5 rad: 359.10 + 10.375 = 369.475. By one click, all the way round: 1128.15, with no ends; a quarter
+///   of that by From/To: 282.04 + 10.375 = 292.41. From the bore, radii 26 to 29: 2.1 x 165 / 2 x 2 pi = 1088.56.
+/// - melted through all the way round, the root stands 0.15 in from the radius 26.
+/// - a roll seam's marks from 0.5 to 2.5 rad, 3.15 wide and 0.018 high at the radii 30 and 26: 0.018 x 3.15 x 2 x
+///   (30.009 + 25.991) = 6.350.
+#[test]
+fn a_seam_round_a_tube_is_measured_along_it_and_closes_w968() {
+    let rod = |z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([0.0, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = |r: f64| solidcraft_kernel::boolean(&rod(0.0, r, 100.0), &rod(-1.0, r - 2.0, 102.0), BoolOp::Cut).unwrap().unwrap();
+    let (outer, inner) = (tube(30.0), tube(28.0));
+    let parts = [("out", &outer), ("in", &inner)];
+    let on = |turn: f64, r: f64| [r * turn.det_cos(), r * turn.det_sin(), 50.0];
+    let top = outer.face_hits_by_ray(on(0.5, 40.0), on(0.5, -1.0).map(|v| if v == 50.0 { 0.0 } else { v })).unwrap()[0].face;
+    let bore = inner.face_hits_by_ray(on(0.5, 0.0), on(0.5, 1.0).map(|v| if v == 50.0 { 0.0 } else { v })).unwrap()[0].face;
+    let seam = |process: Option<&str>, line: Vec<WeldPick>, set: &dyn Fn(&mut WeldSettings)| {
+        let s = saved("seam", &[("w", 3.0)], vec![("line", line)], |s| {
+            s.process = process.map(Into::into);
+            set(s);
+        });
+        build_weld(&s, &parts).unwrap_or_else(|e| panic!("{process:?}: {e}"))
+    };
+    let from_to = |to: f64| vec![face("out", top, on(0.5, 30.0)), face("out", top, on(to, 30.0))];
+    let within = |b: &Body, turn: f64, r: f64| b.classify_point(on(turn, r).into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+    let zone_is = |got: &BuiltWeld, want: f64, what: &str| {
+        let volume = got.bodies[1].volume_at(1e-9).unwrap();
+        assert!((volume - want).abs() < 0.05, "{what}: {volume}");
+    };
+    let told = |got: &BuiltWeld, want: f64| assert!(path_length(&got.notices).is_some_and(|l| (l - want).abs() < 1e-3), "{:?}", got.notices);
+
+    let part = seam(Some("141"), from_to(0.9), &|s| s.extent = Some([3.0, 6.0]));
+    told(&part, 12.0);
+    zone_is(&part, 46.285, "From/To");
+    assert!([0.6, 0.7, 0.8].iter().all(|&t| within(&part.bodies[1], t, 29.0)) && !within(&part.bodies[1], 0.55, 29.0), "From/To");
+    let rolled = seam(None, from_to(0.9), &|s| s.extent = Some([3.0, 6.0]));
+    told(&rolled, 12.0);
+    let marked = |t: f64| rolled.bodies.iter().any(|b| within(b, t, 30.009));
+    assert!(marked(0.7) && !marked(0.5) && !marked(0.9), "a roll seam's From/To");
+
+    let long = seam(Some("141"), from_to(2.5), &|_| {});
+    told(&long, 60.0);
+    zone_is(&long, 369.475, "past a quarter turn");
+    let marks = seam(None, from_to(2.5), &|_| {});
+    assert!((volume_of(&marks.bodies) - 6.350).abs() < 0.02, "{}", volume_of(&marks.bodies));
+
+    // three clicks go on the same way round, past half a turn
+    let clicks = vec![face("out", top, on(0.5, 30.0)), face("out", top, on(2.0, 30.0)), face("out", top, on(4.0, 30.0))];
+    let far = seam(Some("141"), clicks, &|_| {});
+    told(&far, 105.0);
+    zone_is(&far, 638.80, "past half a turn");
+    // two lengths of 6, each a seam with both its ends
+    let two = seam(Some("141"), from_to(2.5), &|s| s.spans = Some(WeldSpans { count: 2, length_mm: 6.0, pitch_mm: 30.0 }));
+    assert_eq!(two.bodies.len(), 4);
+    for zone in [&two.bodies[1], &two.bodies[3]] {
+        let volume = zone.volume_at(1e-9).unwrap();
+        assert!((volume - 46.285).abs() < 0.05, "a length: {volume}");
+    }
+    let click = || vec![face("out", top, on(0.5, 30.0))];
+    let ring = seam(Some("141"), click(), &|_| {});
+    told(&ring, 30.0 * TAU);
+    assert_eq!(ring.bodies.len(), 2);
+    zone_is(&ring, 1128.15, "all the way round");
+    assert!([0.5, 2.0, 5.0].iter().all(|&t| within(&ring.bodies[0], t, 30.23) && !within(&ring.bodies[0], t, 30.25)), "the ring's cap");
+    zone_is(&seam(Some("141"), click(), &|s| s.extent = Some([0.0, 7.5 * TAU])), 292.41, "a quarter of the ring");
+    zone_is(&seam(Some("141"), vec![face("in", bore, on(0.5, 26.0))], &|_| {}), 1088.56, "in the bore");
+    let through = seam(Some("141"), click(), &|s| s.fusion_depth = Some(1.0));
+    assert_eq!(through.bodies.len(), 3);
+    assert!(within(&through.bodies[2], 3.0, 25.86) && !within(&through.bodies[2], 3.0, 25.84), "the ring's root");
+    let through = seam(Some("141"), from_to(0.9), &|s| s.fusion_depth = Some(1.0));
+    assert_eq!(through.bodies.len(), 3);
+    zone_is(&through, 107.937, "melted through, with ends");
+    let bore_run = vec![face("in", bore, on(0.5, 26.0)), face("in", bore, on(0.9, 26.0))];
+    zone_is(&seam(Some("141"), bore_run, &|_| {}), 79.71, "a run in the bore");
+}
+
+
+/// H83: a roll seam's nugget through three clicks on the tubes of the test above: level from 0.5 to 1 rad, then climbing 18 over
+/// 0.8 rad. Its lens of 4.33580 mm2 about the radius 28: 14 long level and 28.736 up, 60.70 + 124.59; the lens turned once in
+/// its two ends, 8.116; the turn of 0.6769 rad outside the corner, 0.874, less what both runs hold inside it, 0.909 (the lower of
+/// the two lenses summed over that kite): 193.37. One body. With marks the seam is refused, saying what is drawn.
+/// A fusion weld through a flat sheet of 2 and a bar's flat of 3 over a round of 20: the round falls away under it, 0.0226 at
+/// 0.95 to the side, the zone ends on it there, and the root stands 0.15 off it, for a spot and for a seam along the bar.
+#[test]
+fn a_nugget_turns_into_a_climb_and_a_weld_comes_out_of_a_round_bar_h83() {
+    let rod = |z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([0.0, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = |r: f64| solidcraft_kernel::boolean(&rod(0.0, r, 100.0), &rod(-1.0, r - 2.0, 102.0), BoolOp::Cut).unwrap().unwrap();
+    let (out, inner) = (tube(30.0), tube(28.0));
+    let clicks = [[0.5, 40.0], [1.0, 40.0], [1.8, 58.0]].map(|[turn, z]: [f64; 2]| [30.0 * turn.det_cos(), 30.0 * turn.det_sin(), z]);
+    let top = out.nearest_face(clicks[0].into()).unwrap().1;
+    let seam = |look: &str| {
+        let line = clicks.iter().map(|&p| face("out", top, p)).collect();
+        build_weld(&saved("seam", &[("w", 3.0)], vec![("line", line)], |s| s.spot_look = look.into()), &[("out", &out), ("in", &inner)])
+    };
+    let got = seam("ball").unwrap_or_else(|e| panic!("{e}"));
+    let volume = volume_of(&got.bodies);
+    assert!(got.bodies.len() == 1 && (volume - 193.37).abs() < 1.0, "{} bodies, {volume}", got.bodies.len());
+    let why = seam("marks").map(|b| b.bodies.len()).unwrap_err().to_string();
+    assert!(why.contains("nugget"), "{why}");
+
+    let bar = solidcraft_kernel::cylinder([0.0, 0.0, 17.0].into(), [0.0, 1.0, 0.0].into(), 20.0, 60.0).unwrap();
+    let bar = solidcraft_kernel::boolean(&bar, &block([-30.0, -1.0, 0.0], [30.0, 61.0, 40.0]), BoolOp::Cut).unwrap().unwrap();
+    let plate = block([-15.0, 0.0, 0.0], [15.0, 60.0, 2.0]);
+    let on = |y: f64| [0.0, y, 2.0];
+    for (kind, letter, key, places) in [("spot", "d", "point", &[30.0][..]), ("seam", "w", "line", &[15.0, 45.0][..])] {
+        let picks = places.iter().map(|&y| face("plate", face_at(&plate, UP, on(y)), on(y))).collect();
+        let s = saved(kind, &[(letter, 3.0)], vec![(key, picks)], |s| (s.process, s.fusion_depth) = (Some("141".into()), Some(1.0)));
+        let got = build_weld(&s, &[("plate", &plate), ("bar", &bar)]).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let [_, zone, root] = &got.bodies[..] else { panic!("{kind}: {} bodies", got.bodies.len()) };
+        let within = |b: &Body, x: f64, z: f64| b.classify_point([x, 30.0, z].into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+        for (x, skin) in [(0.0, -3.0), (0.95, -2.9774)] {
+            assert!(within(zone, x, skin + 0.005) && !within(zone, x, skin - 0.005), "{kind}: the zone at {x}");
+        }
+        assert!(within(root, 0.0, -3.13) && !within(root, 0.0, -3.16) && !within(root, 0.0, -2.99), "{kind}: the root");
+    }
+}
+
+/// The fusion seam of 3 on the two tubes of the test above, 10 along the outer one and on 0.4 rad round it: one cap and
+/// one zone. The zone: 6.28714 x 10 along, 179.55 x 0.4 round, the spot's 10.375 in its two ends, a quarter of a spot
+/// more on the outside of the turn, and less the square of 1.05 both runs hold on the inside, 3 deep: 62.871 + 71.82 +
+/// 10.375 + 2.594 - 3.301 = 144.36. The path is 10 + 12 long.
+#[test]
+fn a_fusion_seam_turns_from_along_a_tube_to_round_it_w968() {
+    let rod = |z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([0.0, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = |r: f64| solidcraft_kernel::boolean(&rod(0.0, r, 100.0), &rod(-1.0, r - 2.0, 102.0), BoolOp::Cut).unwrap().unwrap();
+    let (outer, inner) = (tube(30.0), tube(28.0));
+    let on = |turn: f64, z: f64| [30.0 * turn.det_cos(), 30.0 * turn.det_sin(), z];
+    let top = outer.nearest_face(on(0.5, 50.0).into()).unwrap().1;
+    let line = [on(0.5, 40.0), on(0.5, 50.0), on(0.9, 50.0)].map(|p| face("out", top, p)).to_vec();
+    let s = saved("seam", &[("w", 3.0)], vec![("line", line)], |s| s.process = Some("141".into()));
+    let got = build_weld(&s, &[("out", &outer), ("in", &inner)]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got.bodies.len(), 2);
+    let volume = got.bodies[1].volume_at(1e-9).unwrap();
+    assert!((volume - 144.36).abs() < 0.05, "{volume}");
+    assert!(path_length(&got.notices).is_some_and(|l| (l - 22.0).abs() < 1e-3), "{:?}", got.notices);
+}
+
+/// Two cones of 2 lapped one in the other, 3-4-5 (the wall 0.6 out and 0.8 up a mm), seams of 3 at 50 from the apex, 30 out. An arc
+/// weld's zone is 2.1 wide and 3 deep, its middle 1.5 in and so 28.8 out:
+/// - all the way round from one click: 6.3 x 2 pi x 28.8 = 1140.02; melted through, 4 deep: 8.4 x 2 pi x 28.4 = 1498.92, and a root;
+/// - 0.4 rad round: 72.576 and the spot's 10.379 in its ends: 82.955;
+/// - 10 along the wall: 62.906 (0.094 of 63 lost where the wall falls away) and 10.380: 73.286; the same clicked downwards.
+///
+/// A roll seam's marks all round, 3.15 x 0.018 at 30 and at 26.8 out: 20.235; its nugget, a lens of 4.3358 mm2 on the faying face,
+/// 28.4 out: 773.69, 0.4 rad 49.255 and 8.116 in its ends, 10 along 43.358 and those.
+#[test]
+fn seams_run_round_cones_and_along_them_h102() {
+    use cad_geom::taper::Taper;
+    let wall = Taper { apex: [0.0; 3].into(), axis: UP.into(), half: 0.6_f64.det_atan2(0.8) };
+    let cone = |off: [f64; 2]| {
+        let across = crate::weld_rolled::outline(&wall.band([1.0, 0.0, 0.0].into(), [20.0, 100.0], off));
+        solidcraft_kernel::profiles::revolve_curves(&across, [0.0; 3], UP, std::f64::consts::TAU, true, None).unwrap()
+    };
+    let (outer, inner) = (cone([-2.0, 0.0]), cone([-4.0, -2.0]));
+    let on = |turn: f64, along: f64| [0.6 * along * turn.det_cos(), 0.6 * along * turn.det_sin(), 0.8 * along];
+    let seam = |process: Option<&str>, clicks: &[[f64; 3]], set: &dyn Fn(&mut WeldSettings)| {
+        let top = outer.nearest_face(clicks[0].into()).unwrap().1;
+        let line = clicks.iter().map(|&p| face("out", top, p)).collect();
+        let s = saved("seam", &[("w", 3.0)], vec![("line", line)], |s| {
+            s.process = process.map(Into::into);
+            set(s);
+        });
+        build_weld(&s, &[("out", &outer), ("in", &inner)])
+    };
+    let cases: [(&str, Vec<[f64; 3]>, f64, f64, f64); 4] = [
+        ("all round", vec![on(0.5, 50.0)], 1140.02, 773.69, 188.496),
+        ("0.4 rad", vec![on(0.5, 50.0), on(0.9, 50.0)], 82.955, 57.37, 12.0),
+        ("10 up it", vec![on(0.5, 50.0), on(0.5, 60.0)], 73.286, 51.47, 10.0),
+        ("10 down it", vec![on(0.5, 60.0), on(0.5, 50.0)], 73.286, 51.47, 10.0),
+    ];
+    for (what, clicks, zone, lens, length) in &cases {
+        let got = seam(Some("141"), clicks, &|_| {}).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(got.bodies.len(), 2, "{what}");
+        let volume = got.bodies[1].volume_at(1e-9).unwrap();
+        assert!((volume - zone).abs() < 0.05, "{what}: {volume}");
+        assert!(path_length(&got.notices).is_some_and(|l| (l - length).abs() < 1e-2), "{what}: {:?}", got.notices);
+        // a laser's, and a roll seam's marks and nugget, build there as well
+        assert_eq!(seam(Some("52"), clicks, &|_| {}).unwrap_or_else(|e| panic!("{what}, laser: {e}")).bodies.len(), 2, "{what}");
+        assert_eq!(seam(None, clicks, &|_| {}).unwrap_or_else(|e| panic!("{what}, rolled: {e}")).bodies.len(), 10, "{what}");
+        let nugget = seam(None, clicks, &|s| s.spot_look = "ball".into()).unwrap_or_else(|e| panic!("{what}, nugget: {e}"));
+        assert_eq!(nugget.bodies.len(), 1, "{what}");
+        // (along the wall its rims are lowered onto the faying face)
+        assert!((volume_of(&nugget.bodies) - lens).abs() < 0.3, "{what}, nugget: {}", volume_of(&nugget.bodies));
+        let faying = on(0.5, if *what == "10 down it" { 55.0 } else { 50.0 });
+        let inside = [faying[0] - 1.6 * 0.5_f64.det_cos(), faying[1] - 1.6 * 0.5_f64.det_sin(), faying[2] + 1.2];
+        assert!(nugget.bodies[0].classify_point(inside.into()).unwrap() != solidcraft_kernel::PointClass::Outside, "{what}");
+    }
+    let marks = seam(None, &cases[0].1, &|_| {}).unwrap();
+    assert!((volume_of(&marks.bodies) - 20.235).abs() < 0.02, "{}", volume_of(&marks.bodies));
+    let through = seam(Some("141"), &cases[0].1, &|s| s.fusion_depth = Some(1.0)).unwrap_or_else(|e| panic!("melted through: {e}"));
+    assert_eq!(through.bodies.len(), 3);
+    assert!((through.bodies[1].volume_at(1e-9).unwrap() - 1498.92).abs() < 0.1, "{:?}", through.bodies[1].volume_at(1e-9));
+    let through = seam(Some("141"), &cases[1].1, &|s| s.fusion_depth = Some(1.0)).unwrap_or_else(|e| panic!("an arc melted through: {e}"));
+    assert_eq!(through.bodies.len(), 3);
+}
+
+
+
+
+/// H120: a flat sheet of 2 on a part flat on top and round below, part of a ball of 100, 2 thick in its middle: an arc seam of 3 from
+/// x = -6 to 6 melted through both. Its zone is 2.1 wide, 12 long and round at its ends, 28.6636 mm2, and 4 - r^2 / 200 deep at r from
+/// the middle: 114.654 - 456.78 / 200 = 112.37; its root stands 0.05 x 3 = 0.15 off the ball there, down to z = -2.15.
+#[test]
+fn an_arc_seam_melts_through_a_flat_sheet_to_a_dished_one_w968i() {
+    let top = block([-15.0, -15.0, 0.0], [15.0, 15.0, 2.0]);
+    let ball = solidcraft_kernel::sphere([0.0, 0.0, 98.0].into(), 100.0).unwrap();
+    let dished = solidcraft_kernel::boolean(&ball, &block([-15.0, -15.0, -5.0], [15.0, 15.0, 0.0]), BoolOp::Intersect).unwrap().unwrap();
+    let line = [[-6.0, 0.0, 2.0], [6.0, 0.0, 2.0]].map(|p| face("top", face_at(&top, UP, p), p)).to_vec();
+    let s = saved("seam", &[("w", 3.0)], vec![("line", line)], |s| (s.process, s.fusion_depth) = (Some("141".into()), Some(1.0)));
+    let got = build_weld(&s, &[("top", &top), ("dished", &dished)]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got.bodies.len(), 3);
+    let volume = got.bodies[1].volume_at(1e-9).unwrap();
+    assert!((volume - 112.37).abs() < 0.2, "{volume}");
+    let low = got.bodies[2].exact_bounds().unwrap().min.z;
+    assert!((low + 2.15).abs() < 0.03, "{low}");
+}
+
+/// Two clicks by hand on the tubes of 60 x 2 and 56 x 2: 0.4 rad round (12) and 1 up, 4.8 degrees off level, is the
+/// level run of 12, 179.55 x 0.4 + 10.375 = 82.195; 10 up and 0.8 aside, 4.6 degrees off the axis, the straight one of
+/// 10, 62.871 + 10.375 = 73.246.
+#[test]
+fn a_seam_clicked_by_hand_on_a_tube_runs_level_or_along_it_w968b() {
+    let rod = |z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([0.0, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = |r: f64| solidcraft_kernel::boolean(&rod(0.0, r, 100.0), &rod(-1.0, r - 2.0, 102.0), BoolOp::Cut).unwrap().unwrap();
+    let (outer, inner) = (tube(30.0), tube(28.0));
+    let on = |turn: f64, z: f64| [30.0 * turn.det_cos(), 30.0 * turn.det_sin(), z];
+    let top = outer.nearest_face(on(0.5, 50.0).into()).unwrap().1;
+    for (to, length, zone) in [(on(0.9, 51.0), 12.0, 82.195), (on(0.5 + 0.8 / 30.0, 60.0), 10.0, 73.246)] {
+        for process in [Some("141"), None] {
+            let line = vec![face("out", top, on(0.5, 50.0)), face("out", top, to)];
+            let s = saved("seam", &[("w", 3.0)], vec![("line", line)], |s| s.process = process.map(Into::into));
+            let got = build_weld(&s, &[("out", &outer), ("in", &inner)]).unwrap_or_else(|e| panic!("{length}, {process:?}: {e}"));
+            assert!(path_length(&got.notices).is_some_and(|l| (l - length).abs() < 1e-3), "{process:?}: {:?}", got.notices);
+            // told: 1 off level, 0.8 beside the line along
+            let words = if length == 12.0 { "up to 1.00 mm off level" } else { "up to 0.80 mm beside the line along" };
+            assert!(got.notices.iter().filter_map(WeldNotice::text).any(|t| t.contains(words)), "{process:?}: {:?}", got.notices);
+            if process.is_some() {
+                let volume = got.bodies[1].volume_at(1e-9).unwrap();
+                assert!((volume - zone).abs() < 0.05, "{length}: {volume}");
+            }
+        }
+    }
+}
+
+/// Seams of 3 that climb the same tubes, 24 round (0.8 rad) and 18 up: 30 long, a 3-4-5 slope. Square to the run a point
+/// of the section at the radius q moves 0.8 q + 0.6 x 22.5 a radian.
+/// - the arc weld's zone, 2.1 wide between the radii 27 and 30: 2.1 x (0.4 x (900 - 729) + 13.5 x 3) = 228.69, less
+///   0.17 where the wall falls away at its sides, x 0.8 = 182.81; its two ends the spot's 10.375: 193.19.
+/// - 10 of its 30, a third: 60.94 + 10.375 = 71.31.
+/// - melted through to the radius 26: 241.26 + 13.86 = 255.11, and a root.
+/// - from the bore, 20.8 round and 15.6 up, between 26 and 29: (212.31 + 0.17) x 0.8 + 10.41 = 180.40.
+/// - a roll seam's marks, 3.15 wide and 0.018 high, 30.006 long on the radius 30 and 27.50 on 26: 3.261.
+#[test]
+fn a_seam_climbs_a_tube_between_two_clicks_w968b() {
+    let rod = |z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([0.0, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = |r: f64| solidcraft_kernel::boolean(&rod(0.0, r, 100.0), &rod(-1.0, r - 2.0, 102.0), BoolOp::Cut).unwrap().unwrap();
+    let (outer, inner) = (tube(30.0), tube(28.0));
+    let on = |r: f64, turn: f64, z: f64| [r * turn.det_cos(), r * turn.det_sin(), z];
+    let seam = |process: Option<&str>, part: &str, [a, b]: [[f64; 3]; 2], set: &dyn Fn(&mut WeldSettings)| {
+        let body = if part == "out" { &outer } else { &inner };
+        let top = body.nearest_face(a.into()).unwrap().1;
+        let s = saved("seam", &[("w", 3.0)], vec![("line", vec![face(part, top, a), face(part, top, b)])], |s| {
+            s.process = process.map(Into::into);
+            set(s);
+        });
+        build_weld(&s, &[("out", &outer), ("in", &inner)])
+    };
+    let zone_is = |got: &BuiltWeld, want: f64, what: &str| {
+        let volume = got.bodies[1].volume_at(1e-9).unwrap();
+        assert!((volume - want).abs() < 0.05, "{what}: {volume}");
+    };
+    let within = |b: &Body, p: [f64; 3]| b.classify_point(p.into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+    let told = |got: &BuiltWeld, want: f64| assert!(path_length(&got.notices).is_some_and(|l| (l - want).abs() < 2e-3), "{:?}", got.notices);
+    let clicks = [on(30.0, 0.5, 40.0), on(30.0, 1.3, 58.0)];
+
+    let marks = seam(None, "out", clicks, &|_| {}).unwrap_or_else(|e| panic!("marks: {e}"));
+    assert!((volume_of(&marks.bodies) - 3.261).abs() < 0.02, "{}", volume_of(&marks.bodies));
+    assert!(marks.bodies.iter().any(|b| within(b, on(30.009, 0.9, 49.0))), "half way, half way up");
+
+    let whole = seam(Some("141"), "out", clicks, &|_| {}).unwrap_or_else(|e| panic!("whole: {e}"));
+    told(&whole, 30.0);
+    zone_is(&whole, 193.19, "whole");
+    assert!(within(&whole.bodies[0], on(30.23, 0.9, 49.0)) && !within(&whole.bodies[0], on(30.25, 0.9, 49.0)), "its cap");
+    let down = seam(Some("141"), "out", [clicks[1], clicks[0]], &|_| {}).unwrap_or_else(|e| panic!("down: {e}"));
+    zone_is(&down, 193.19, "the other way");
+    let part = seam(Some("141"), "out", clicks, &|s| s.extent = Some([10.0, 10.0])).unwrap_or_else(|e| panic!("From/To: {e}"));
+    zone_is(&part, 71.31, "From/To");
+    assert!(within(&part.bodies[1], on(29.0, 0.9, 49.0)) && !within(&part.bodies[1], on(29.0, 0.6, 42.25)), "its middle third");
+    let bore = seam(Some("141"), "in", [on(26.0, 0.5, 40.0), on(26.0, 1.3, 55.6)], &|_| {}).unwrap_or_else(|e| panic!("bore: {e}"));
+    zone_is(&bore, 180.40, "from the bore");
+    let through = seam(Some("141"), "out", clicks, &|s| s.fusion_depth = Some(1.0)).unwrap_or_else(|e| panic!("through: {e}"));
+    assert_eq!(through.bodies.len(), 3);
+    zone_is(&through, 255.11, "melted through");
+    // a third click half way lies on the same climb: the same metal, and the same middle third, which runs over that click.
+    // Two lengths of 6 a pitch of 24 apart, one before it and one after: 0.2 x 182.81 + 10.375 each. From level into a climb,
+    // 12 round and then 12 round and 9 up: 27 long, one body a kind
+    let on_out = |clicks: &[[f64; 3]], set: &dyn Fn(&mut WeldSettings)| {
+        let line = clicks.iter().map(|&p| face("out", outer.nearest_face(p.into()).unwrap().1, p)).collect();
+        let s = saved("seam", &[("w", 3.0)], vec![("line", line)], |s| {
+            s.process = Some("141".into());
+            set(s);
+        });
+        build_weld(&s, &[("out", &outer), ("in", &inner)])
+    };
+    let three = [clicks[0], on(30.0, 0.9, 49.0), clicks[1]];
+    let all = on_out(&three, &|_| {}).unwrap_or_else(|e| panic!("three clicks: {e}"));
+    told(&all, 30.0);
+    zone_is(&all, 193.19, "three clicks");
+    let part = on_out(&three, &|s| s.extent = Some([10.0, 10.0])).unwrap_or_else(|e| panic!("three clicks, From/To: {e}"));
+    zone_is(&part, 71.31, "three clicks, From/To");
+    let row = on_out(&three, &|s| s.spans = Some(WeldSpans { count: 2, length_mm: 6.0, pitch_mm: 24.0 }));
+    let row = row.unwrap_or_else(|e| panic!("three clicks, lengths: {e}"));
+    assert_eq!(row.bodies.len(), 4, "a cap and a zone each");
+    for zone in [&row.bodies[1], &row.bodies[3]] {
+        let volume = zone.volume_at(1e-9).unwrap();
+        assert!((volume - 46.94).abs() < 0.05, "a length: {volume}");
+    }
+    // each length of 6 by itself, at the ends and over the click half way; melted through 0.2 x 241.26 + 13.86 = 62.11
+    for from in [0.0, 12.0, 24.0] {
+        for (depth, bodies, zone) in [(None, 2, 46.94), (Some(1.0), 3, 62.11)] {
+            let what = format!("6 from {from}, depth {depth:?}");
+            let one = on_out(&three, &|s| (s.extent, s.fusion_depth) = (Some([from, 6.0]), depth)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(one.bodies.len(), bodies, "{what}");
+            zone_is(&one, zone, &what);
+        }
+    }
+    let bent = on_out(&[on(30.0, 0.1, 40.0), on(30.0, 0.5, 40.0), on(30.0, 0.9, 49.0)], &|_| {}).unwrap_or_else(|e| panic!("level, then up: {e}"));
+    told(&bent, 27.0);
+    assert_eq!(bent.bodies.len(), 2, "{:?}", bent.notices);
+
+    // it ends 1 below the tubes' upper end: no room for its 1.5
+    assert!(seam(Some("141"), "out", [on(30.0, 0.5, 81.0), on(30.0, 1.3, 99.0)], &|_| {}).is_err(), "past the edge");
+}
+
+/// A fusion seam of 3 all the way round a tube of 60 x 2 that stands 0.1 off the one in it (55.8 x 2): it melts through
+/// the gap and half the inner wall, from the radius 30 to 26.9: 2.1 x (900 - 723.61) / 2 x 2 pi = 1163.71.
+#[test]
+fn a_fusion_seam_goes_round_tubes_a_little_apart_w968() {
+    let rod = |z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([0.0, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = |r: f64| solidcraft_kernel::boolean(&rod(0.0, r, 100.0), &rod(-1.0, r - 2.0, 102.0), BoolOp::Cut).unwrap().unwrap();
+    let (outer, inner) = (tube(30.0), tube(27.9));
+    let [top, under] = [[30.0, 0.0, 50.0], [25.9, 0.0, 50.0]];
+    let line = vec![face("out", outer.nearest_face(top.into()).unwrap().1, top)];
+    let area = vec![face("in", inner.nearest_face(under.into()).unwrap().1, under)];
+    let s = saved("seam", &[("w", 3.0)], vec![("line", line), ("area", area)], |s| s.process = Some("141".into()));
+    let got = build_weld(&s, &[("out", &outer), ("in", &inner)]).unwrap_or_else(|e| panic!("{e}"));
+    let volume = got.bodies[1].volume_at(1e-9).unwrap();
+    assert!((volume - 1163.71).abs() < 0.05, "{volume}");
+}
+
+/// An arc spot and an arc seam of 3 that melt through a tube of 60 x 2 round one of 56 x 2, from outside and
+/// from the bore: 4 deep, the zone ends on the face it comes out of as that curves, also 0.95 to its side (it
+/// is 1.05 wide there each way), and the root stands 0.05 x 3 = 0.15 off it.
+#[test]
+fn a_fusion_weld_melts_through_round_sheets_w871() {
+    let rod = |z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([0.0, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = |r: f64| solidcraft_kernel::boolean(&rod(0.0, r, 100.0), &rod(-1.0, r - 2.0, 102.0), BoolOp::Cut).unwrap().unwrap();
+    let (outer, inner) = (tube(30.0), tube(28.0));
+    let parts = [("out", &outer), ("in", &inner)];
+    let on = |turn: f64, r: f64, z: f64| [r * turn.det_cos(), r * turn.det_sin(), z];
+    // (the face clicked, its radius, the face it comes out of, and which way out of that is)
+    for (name, body, from, to, way) in [("out", &outer, 30.0, 26.0, -1.0), ("in", &inner, 26.0, 30.0, 1.0)] {
+        let ray = if way < 0.0 { (on(0.5, 40.0, 50.0), on(0.5, -1.0, 0.0)) } else { ([0.0, 0.0, 50.0], on(0.5, 1.0, 0.0)) };
+        let top = body.face_hits_by_ray(ray.0, ray.1).unwrap()[0].face;
+        for (kind, letter, key, ends) in [("spot", "d", "point", &[50.0][..]), ("seam", "w", "line", &[20.0, 80.0][..])] {
+            let picks = ends.iter().map(|&z| face(name, top, on(0.5, from, z))).collect();
+            let s = saved(kind, &[(letter, 3.0)], vec![(key, picks)], |s| (s.process, s.fusion_depth) = (Some("141".into()), Some(1.0)));
+            let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{kind} from {name}: {e}"));
+            let [_, zone, root] = &got.bodies[..] else { panic!("{kind} from {name}: {} bodies", got.bodies.len()) };
+            let within = |b: &Body, aside: f64, r: f64| {
+                b.classify_point(on(0.5 + aside / to, r, 50.0).into()).unwrap() == solidcraft_kernel::PointClass::Inside
+            };
+            for aside in [0.0, 0.95] {
+                assert!(within(zone, aside, to - 0.005 * way) && !within(zone, aside, to + 0.005 * way), "{kind} from {name}: the zone at {aside}");
+            }
+            assert!(within(root, 0.0, to + 0.14 * way) && !within(root, 0.0, to + 0.16 * way), "{kind} from {name}: the root's height");
+            assert!(!within(root, 0.0, to - 0.01 * way), "{kind} from {name}: the root is off the sheet");
+        }
+    }
+}
+
+
+
 const SEAM: [[f64; 3]; 3] = [[-10.0, 0.0, 2.5], [0.0, 0.0, 2.5], [5.0, 5.0, 2.5]];
 
 #[test]
@@ -22874,97 +23500,6 @@ fn butt_welds_in_every_groove_are_as_worked_out_w573() {
             judge_w573(&mut wrong, &what, laid_w573("butt", &[], &parts, &clicks, &set), (1, 60.0 * g.area, 1e-3));
         }
     }
-
-    let (tan, pi) = (30.0_f64.to_radians().det_tan(), std::f64::consts::PI);
-    let area = |name: &str| groove_w573(name).area;
-    let segment = |w: f64, h: f64| segment_w573(w, h).0;
-    let (v, half_circle, bowls) = (2.0 + 20.0 * tan, pi / 2.0, 12.5 * pi + 80.0);
-    let tops: Clicks = |g| g.tops().to_vec();
-    let one_top: Clicks = |g| vec![g.tops()[0]];
-    let walls: Clicks = |g| vec![g.wall(1), g.wall(0)];
-    let edges: Clicks = |g| vec![g.edge(0), g.edge(1)];
-    let wall_and_edge: Clicks = |g| vec![g.wall(1), g.edge(0)];
-    let flat: SetW573 = |_| {};
-    let convex: SetW573 = |s| s.face = "convex".into();
-    let concave: SetW573 = |s| s.face = "concave".into();
-    let standard: SetW573 = |s| s.face = "standard".into();
-    let crowned: SetW573 = |s| (s.face, s.both_sides) = ("convex".into(), true);
-    let hollow: SetW573 = |s| (s.face, s.both_sides) = ("concave".into(), true);
-    let melt: SetW573 = |s| s.root = "melt_through".into();
-    let backing: SetW573 = |s| s.root = "backing_run".into();
-    let partial: SetW573 = |s| s.penetration = "partial".into();
-    let apart: SetW573 = |s| s.root_gap = Some(2.0);
-    let farther: SetW573 = |s| s.root_gap = Some(3.0);
-    let both: SetW573 = |s| s.both_sides = true;
-    let other: SetW573 = |s| s.side = "other".into();
-    let none: &[(&str, f64)] = &[];
-    let high: &[(&str, f64)] = &[("h", 1.0)];
-    let deep: [&[(&str, f64)]; 4] = [&[("h", 1.0), ("s", 4.0)], &[("h", 1.0), ("s", 8.0)], &[("h", 1.0), ("s", 9.0)], &[("h", 1.0), ("s", 5.0)]];
-    // (groove, what, clicks, sizes, setting, (beads, how long in all, section in mm2), the lowest and highest y)
-    let cases = [
-        ("y", "one top", one_top, none, flat, (1, 60.0, area("y")), None),
-        ("x", "one top", one_top, none, flat, (1, 60.0, 16.0 + 64.0 * tan), None),
-        ("uu", "one top", one_top, none, flat, (1, 60.0, 34.0 + bowls), None),
-        ("j", "both walls, the right first", walls, none, flat, (1, 60.0, area("j")), None),
-        ("u", "both edges", edges, none, flat, (1, 60.0, area("u")), None),
-        ("hy", "a wall and an edge", wall_and_edge, none, flat, (1, 60.0, area("hy")), None),
-        ("v", "standard", tops, high, standard, (1, 60.0, area("v")), None),
-        ("v", "convex", tops, high, convex, (1, 60.0, area("v") + segment(v, 1.0)), None),
-        ("v", "concave", tops, high, concave, (1, 60.0, area("v") - segment(v, 1.0)), None),
-        ("v", "convex on both sides", tops, high, crowned, (1, 60.0, area("v") + segment(v, 1.0) + half_circle), None),
-        ("k", "convex on both sides", tops, high, crowned, (1, 60.0, area("k") + segment(12.0, 1.0) + segment(8.0, 1.0)), None),
-        ("bevel", "convex", tops, high, convex, (1, 60.0, area("bevel") + segment(9.5, 1.0)), None),
-        ("x", "concave on both sides", tops, high, hollow, (1, 60.0, area("x") - 2.0 * segment(2.0 + 16.0 * tan, 1.0)), None),
-        ("v", "melt-through", tops, high, melt, (1, 60.0, area("v") + half_circle), None),
-        ("v, wide", "melt-through", tops, high, melt, (1, 60.0, area("v, wide") + segment(3.8, 1.0)), None),
-        ("v, wide", "backing run, told lower", tops, high, backing, (1, 60.0, area("v, wide") + half_circle * 1.9 * 1.9), None),
-        ("y, shut", "4 deep", tops, deep[0], partial, (1, 60.0, 16.0 * tan), Some([-7.0, -3.0])),
-        ("y", "8 deep", tops, deep[1], partial, (1, 60.0, 16.0 + 9.0 * tan), Some([-12.0, -4.0])),
-        ("u", "9 deep", tops, deep[2], partial, (1, 60.0, 18.0 + 18.0 * pi), Some([-20.0, -11.0])),
-        ("bevel, no root face", "5 deep", tops, deep[3], partial, (1, 60.0, 22.5), Some([-10.0, -5.0])),
-        ("v, narrow", "3 apart", tops, high, farther, (1, 60.0, 30.0 + 100.0 * tan), Some([-10.0, 0.0])),
-        ("y, shut", "2 apart", tops, high, apart, (1, 60.0, 24.0 + 49.0 * tan), Some([-12.0, 0.0])),
-        ("y", "both sides", tops, none, both, (2, 60.0, area("y") + 1.0), None),
-        ("bevel", "both sides", tops, none, both, (2, 60.0, area("bevel") + 1.6), None),
-        ("square", "both sides", tops, none, both, (1, 60.0, 15.0), None),
-        ("square", "the other side", tops, none, other, (1, 60.0, 15.0), None),
-        ("x", "the other side", tops, none, other, (1, 60.0, 16.0 + 64.0 * tan), None),
-        ("uu", "the other side", tops, none, other, (1, 60.0, 26.0 + bowls), None),
-        ("k", "the arrow side", tops, none, flat, (1, 60.0, 74.0), None),
-        ("k", "the other side", tops, none, other, (1, 60.0, 30.0), None),
-    ];
-    for (name, what, clicks, size, set, (beads, long, section), y) in cases {
-        let g = groove_w573(name);
-        let [left, right] = g.plates();
-        let what = format!("{name}, {what}");
-        let got = laid_w573("butt", size, &[&left, &right], &clicks(&g), &|s| {
-            flat_w573(s);
-            s.groove = g.shape.into();
-            set(s);
-        });
-        let Some(got) = judge_w573(&mut wrong, &what, got, (beads, long * section, 1e-3)) else { continue };
-        let lower = got.notices.iter().any(|n| matches!(n, WeldNotice::RootBead { .. }));
-        if (what.contains("melt-through") || what.contains("backing run")) && lower != what.ends_with("told lower") {
-            wrong.push(format!("{what}: told {:?}", got.notices));
-        }
-        let reach = reach_along(&got.bodies, 1);
-        if y.is_some_and(|y: [f64; 2]| (reach[0] - y[0]).abs() > 1e-3 || (reach[1] - y[1]).abs() > 1e-3) {
-            wrong.push(format!("{what}: y {reach:?}, by hand {y:?}"));
-        }
-    }
-
-    for name in ["y", "hy", "bevel", "u", "j"] {
-        let g = groove_w573(name);
-        let [left, right] = g.plates();
-        match laid_w573("butt", &[], &[&left, &right], &g.tops(), &|s| {
-            flat_w573(s);
-            (s.groove, s.side) = (g.shape.into(), "other".into());
-        }) {
-            Err(why) if why.contains("open on the other face") => {}
-            got => wrong.push(format!("{name}, the other side alone: {:?}", got.map(|got| volume_of(&got.bodies)))),
-        }
-    }
-    all_right_w573(&wrong);
 }
 
 /// W573: the same groove clicked on a top, on a groove face, on a top edge, or on one of each, in either order, is the

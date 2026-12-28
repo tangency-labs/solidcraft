@@ -62,6 +62,10 @@ mod beside;
 mod blended_run;
 mod box_corner;
 mod clear;
+mod relief;
+mod tight_bends;
+mod touching;
+mod cone_seam;
 mod contact;
 mod corner_fill;
 mod corner_look;
@@ -15294,6 +15298,20 @@ fn seam_line(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(Vec<Picked>, 
 /// is picked on, a straight one cut to its From/To, and the way out of that sheet. None where its
 /// picks give no path.
 pub fn seam_run(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<[f64; 3]>, [f64; 3])> {
+    if let Some(run) = asked_whole(s, parts, seam_run) {
+        return run;
+    }
+    if let Some((lead, segs)) = lap::rim(s, parts).or_else(|| round_seam::ring(s, parts)) {
+        // (cut to its From/To, as a straight one is)
+        let cut = s.extent.filter(|_| s.spans.is_none()).and_then(|_| lengths::stretches(s, parts, &segs, false).ok().flatten());
+        let segs = cut.and_then(|cut| cut.runs.into_iter().next()).unwrap_or(segs);
+        // (read on the face: the short lines a climbing run's path is told in cut a hair inside it)
+        let (body, start) = (parts.get(lead.part)?.1, arr(segs.first()?.start()));
+        let start = body.closest_to_point(&[lead.index], &[], start).ok().flatten().map_or(start, |on| on.to);
+        let up = body.face_normal_at(lead.index, start.into()).ok().flatten()?;
+        let points = path_course(&segs).ok()?.into_iter().map(|(_, p)| p).collect();
+        return Some((points, [up.x, up.y, up.z]));
+    }
     let (line, _) = seam_line(s, parts).ok()?;
     let first = line.first()?;
     let mut path = line.iter().map(|p| at(p).ok()).collect::<Option<Vec<_>>>()?;
@@ -15310,10 +15328,47 @@ pub fn seam_run(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<[f64; 
 /// A seam weld, and the start its From/To chose afresh.
 fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "seam");
+    // round a round lid's rim (B25-9)
+    if let Some((lead, segs)) = lap::rim(s, parts) {
+        let mut area = picked(s, "area", parts)?;
+        area.extend(picked(s, "line", parts)?.into_iter().filter(|p| p.part != lead.part));
+        return lap::turned(s, parts, lead, &area, &segs, true);
+    }
+    // round two tubes lapped one in the other (W683)
+    let straightened = round_seam::straightened(s, parts);
+    if let Some(built) = round_seam::laid(s, parts).or_else(|| round_seam::climbed(s, parts)) {
+        return built.map(|mut built| {
+            built.notices.extend(straightened);
+            (built, None)
+        });
+    }
+    // on two cones lapped one in the other (H102)
+    if let Some(built) = cone_seam::laid(s, parts) {
+        return built.map(|built| (built, None));
+    }
+    // (another seam clicked on a cone, a stake into a web under it: refused in the words for cones)
+    seam_as_clicked(s, parts, straightened).map_err(|why| cone_seam::why_not(s, parts).unwrap_or(why))
+}
+
+/// [`seam`] along the lines and arcs between its clicks, on flat sheets, along tubes and on curved ones; `straightened`: what is told of
+/// clicks on a tube.
+fn seam_as_clicked(s: &WeldSettings, parts: &[(&str, &Body)], straightened: Vec<WeldNotice>) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let (line, area) = seam_line(s, parts)?;
     let [first, rest @ ..] = &line[..] else {
         return Err(WeldBuildRefusal::Picks("a seam weld needs a click on the top sheet (or two for its start and end)"));
     };
+    // round a tube, along the arc on it: its From/To and lengths are measured there, not on the lines between the clicks
+    if let Some(segs) = round_seam::legs(&line, parts) {
+        let built = if segs.len() > 1 && matches!(heat(s), Ok(Heat::Fusion(_))) {
+            round_seam::by_legs(s, parts, *first, &area, &segs)
+        } else {
+            lap::turned(s, parts, *first, &area, &segs, true)
+        };
+        return built.map(|(mut built, start)| {
+            built.notices.extend(straightened);
+            (built, start)
+        });
+    }
     let start = at(first)?;
     let path = rest.iter().map(|p| Ok(SeamPiece::Line { to: at(p)? })).collect::<Result<Vec<_>>>()?;
     // through several points, its lengths laid along it (B25-8)
@@ -15403,6 +15458,18 @@ fn past_reach(s: &WeldSettings, parts: &[(&str, &Body)], top: &Picked, start: [f
         Err(StakeRefusal::WebApart { gap, reach: t }.into())
     })
 }
+
+/// The straight runs `path` from `start` with their ends on the face `on` clicked, where that is neither flat nor a tube's: the
+/// ends of a From/To and of a length lie on the lines between the clicks, off such a face.
+fn on_its_face(parts: &[(&str, &Body)], on: &Picked, start: [f64; 3], path: &[SeamPiece]) -> ([f64; 3], Vec<SeamPiece>) {
+    let Some((_, body)) = parts.get(on.part) else { return (start, path.to_vec()) };
+    if path.iter().any(|piece| !matches!(piece, SeamPiece::Line { .. })) || !crate::weld_fusion::any_form(body, on.index) {
+        return (start, path.to_vec());
+    }
+    let put = |q: [f64; 3]| body.closest_to_point(&[on.index], &[], q).ok().flatten().map_or(q, |near| near.to);
+    (put(start), path.iter().map(|piece| SeamPiece::Line { to: put(piece.to()) }).collect())
+}
+
 /// [`seam`] once its path is known: from `start` along `path` on the sheet and face of `line`'s
 /// first pick, the other sheets named by `line` and `area`.
 fn seam_on(

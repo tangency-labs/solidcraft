@@ -21,7 +21,11 @@ impl Place {
     #[must_use]
     pub fn along(&self, line: Vec3, way: Vec3) -> Option<Vec3> {
         let on = line.cross(way).cross(self.out).normalized()?;
-        Some(if on.dot(way) < 0.0 { on * -1.0 } else { on })
+        Some(if on.dot(way) < 0.0 {
+            on * -1.0
+        } else {
+            on
+        })
     }
 
     /// The plane square to the run that goes on along `along` here: y the way `up` (out of the face or into it), x square to both.
@@ -46,8 +50,9 @@ impl Place {
 pub fn turn(places: &[Place]) -> f64 {
     let between = |a: Vec3, b: Vec3| a.cross(b).len().det_atan2(a.dot(b));
     places
-        .windows(2)
-        .map(|two| between(two[0].out, two[1].out))
+        .iter()
+        .zip(places.iter().skip(1))
+        .map(|(one, next)| between(one.out, next.out))
         .sum()
 }
 
