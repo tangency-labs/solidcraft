@@ -2198,7 +2198,9 @@ fn confirmed_fit(mut search: FitSearch, size: f64, build: impl Fn(f64) -> Result
                 Err(e) if refusal(&e) == solidcore_ops::FitRefusal::Stop => return Err(e),
                 Err(e) => search.smallest_refused = Some((shown, e)),
             }
-            let Some(smaller) = solidcore_ops::candidate_under(at, size, 0.0) else { break };
+            // A request under 0.001 has a finer grid than the six decimals
+            // shown: the next size must read smaller too, or the same one is tried again.
+            let Some(smaller) = solidcore_ops::candidate_under(shown - 6e-7, size, 0.0) else { break };
             at = smaller;
         }
         Ok(solidcore_ops::FitSearch { found: None, smallest_refused: search.smallest_refused, tried: search.tried })
@@ -6543,6 +6545,15 @@ mod tests {
             assert_eq!(search.found.map(|(at, _)| at), works.then_some(0.298));
             assert_eq!(search.smallest_refused.is_some(), !works);
         }
+        // A request of 0.0005 has a grid of 1e-7, finer than the refusal shows: each try reads smaller.
+        let called = std::cell::RefCell::new(Vec::new());
+        let search = FitSearch { found: Some((0.000_487_1, body.clone())), smallest_refused: None, tried: 1 };
+        let refused = confirmed_fit(search, 0.0005, |at| {
+            called.borrow_mut().push(at);
+            Err(KernelError::Failed("command refused".into()))
+        });
+        assert!(refused.unwrap().found.is_none());
+        assert_eq!(called.into_inner(), [0.000_487, 0.000_486, 0.000_485, 0.000_484]);
         // An already correct choice remains exactly that choice, including its words.
         let search = FitSearch { found: Some((0.3, body.clone())), smallest_refused: None, tried: 1 };
         let search = confirmed_fit(search, 1.0, |_| Ok(body.clone())).unwrap();
