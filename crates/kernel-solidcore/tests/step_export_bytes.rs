@@ -204,15 +204,22 @@ const NO_READ_BACK: &[&str] = &[];
 /// `thread_crest_band.step` 7.33824834479552e-5 -> 7.332980942880122e-5 and
 /// `torus_ring_flat_one_loop.step` 2.5115022963742735e-4 -> 2.512526447711912e-4.
 /// `notchslit.step` is new (#40244): a block with a zero-thickness flap dropped on import.
+/// The gap between an edge and its pcurve is now also measured in the middle of each of a spline's
+/// knot spans, where the kernel does not prove it (#42078). Measured as the exports' text just
+/// before and just after, three rows move, in line #8 alone, the uncertainty, which is the widest
+/// edge tolerance, three times a measured gap: `discord-2026-10-30-fillet.step` 0.03501656377241419 ->
+/// 0.035140351871938716 and both `rod_doubled_edge.step` exports 0.2140708595187045 ->
+/// 0.214283057298345. The new points show those edges 4.1e-5 mm and 7.1e-5 mm further off, so the
+/// tolerance that covers them is wider. Every point, curve, surface and face is the same text.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "a163efa94dec6023"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cylinder-cross-hole-occ.step", "3d5e36248565489c"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f6a05adbd46d2d49"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f5811bd6d80e9a6b"),
     ("solidcore/crates/solidcore-step/tests/fixtures/notchslit.step", "3d253365b38181c6"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "f62a5527aa22d610"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "415c6e6b30885a31"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "e2b38893d7b1838b"),
@@ -285,7 +292,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ring_spline_ends_apart.step", "5c4eccd4de4442fe"),
     ("tests/step-regressions/ring_spline_ends_apart_two_faces.step", "dcb475e42b54428e"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
-    ("tests/step-regressions/rod_doubled_edge.step", "f62a5527aa22d610"),
+    ("tests/step-regressions/rod_doubled_edge.step", "415c6e6b30885a31"),
     ("tests/step-regressions/rounded_cylinder_spline_8_digits.step", "d14adf8ecd40cb93"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
@@ -370,7 +377,7 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     // digest (post-#20422, and since #28481 the same on every platform).
     if name == "solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step" {
         assert_eq!(digest(&bytes), "a73a65d345ff79c3", "{name}: fixed input export changed");
-        return Some("f6a05adbd46d2d49".to_string());
+        return Some("f5811bd6d80e9a6b".to_string());
     }
     // `torus_patch_and_rest.scbrep` is the record read before #28481: the writer stays
     // byte-identical on it, while `DIGESTS` pins the live digest, whose export shares one direction
