@@ -1,0 +1,1 @@
+offset: Surface Extend reaches a wavy face across the whole edge instead of leaving short sections between the ends and middle (#41282)
