@@ -961,6 +961,8 @@ impl Document {
         // Bodies are named in today's form; a design saved before format 52 holds the older one.
         let name = &*crate::persistent_name::written_now(name);
         let names = crate::naming::names(body);
+        let today = names.with_same_meshes(name);
+        let name = today.as_deref().unwrap_or(name);
         // `face` is `name` itself or a piece of it (a piece of a piece, …). Compare the
         // identities in either saved spelling: 0.40 rc.3 wrote `blend:…`, now `blend(…)`.
         let piece_of = |face: &str| {

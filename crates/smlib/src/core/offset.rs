@@ -161,10 +161,11 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Status(_) | Error::Solidcore(_) | Error::NotSolid | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. })
-    )
+    e.is_solid_leak()
+        || matches!(
+            e,
+            Error::Status(_) | Error::Solidcore(_) | Error::NotSolid | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. })
+        )
 }
 
 /// `smlib_offset_faces`: the faces nearest `points` (each within `tolerance`) of a solid moved
@@ -175,19 +176,14 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
         return Err(Error::Argument);
     }
     let picked = picked_faces("smlib_offset_faces", body, points, tolerance)?;
-    offset_faces_by_index(body, &picked, &[], distance).map(|(moved, _)| moved)
+    offset_faces_by_index(body, &picked, distance).map(|(moved, _)| moved)
 }
 
 /// [`offset_faces`] of `faces`, indices in the body's own order carried through the copy, for an
 /// application that already knows which faces it means: no point is picked again. Also the
 /// axes of the cylinders, cones, spheres and tori beside them that were extended and are on their
 /// own surface again.
-pub(crate) fn offset_faces_by_index(
-    body: &Body,
-    faces: &[usize],
-    rounds: &[usize],
-    distance: f64,
-) -> Result<(Body, Vec<solidcore_ops::offset::RoundAxis>)> {
+pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64) -> Result<(Body, Vec<solidcore_ops::offset::RoundAxis>)> {
     if faces.len() > crate::MAX_POINTS || !distance_ok(distance) {
         return Err(Error::Argument);
     }
@@ -196,7 +192,7 @@ pub(crate) fn offset_faces_by_index(
     // Closed: the input's orientation taken as given and the result tested by topology alone;
     // SolidCraft checks the feature's body itself, so neither is proved here as well
     let rounds_kept = ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::offset_faces_keeping(&w, &order, faces, rounds, distance, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::offset_faces_with(&w, &order, faces, distance, solidcore_ops::Contract::Closed)
     })?;
     Ok((w, rounds_kept))
 }
@@ -211,6 +207,22 @@ pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], orig
         let motion = solidcore_ops::offset::Motion { translate, origin, axis, angle };
         let changed = solidcore_ops::offset::transform_face_with(&w, &order, face, motion, solidcore_ops::Contract::Closed)?;
         Ok((w, changed))
+    })
+}
+
+/// The faces that look like a round resting on a sharp edge which a move of `faces` leaves behind
+/// ([`solidcore_ops::offset::rounds_left_on_edges`]), in the body's own order; `motion` is a
+/// transform's translation, origin, axis and angle, none for a move along the normals.
+pub(crate) fn rounds_left_on_edges(
+    body: &Body,
+    faces: &[usize],
+    motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>,
+) -> Result<Vec<(usize, Option<usize>)>> {
+    const CALL: &str = "smlib_rounds_left_on_edges";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        let motion = motion.map(|(translate, origin, axis, angle)| solidcore_ops::offset::Motion { translate, origin, axis, angle });
+        solidcore_ops::offset::rounds_left_on_edges(body, &body.own_order(), faces, motion)
     })
 }
 
@@ -243,6 +255,17 @@ pub(crate) fn has_rim_joints(body: &Body) -> Result<bool> {
     const CALL: &str = "smlib_has_rim_joints";
     require_finished(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::has_rim_joints(body))
+}
+
+/// [`thicken`] with the sheet's trims lifted onto its planes exactly, for a sheet it refuses.
+pub(crate) fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_lifting_exactly";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_lifting_exactly(&w, thickness, symmetric))?;
+    Ok(w)
 }
 
 /// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
