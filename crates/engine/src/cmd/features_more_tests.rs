@@ -2405,6 +2405,41 @@ fn a_mirrored_wall_along_the_normal_saved_by_0_69_0_keeps_its_side() {
     }
 }
 
+/// At radius 72 the top of the rib is just above z = 21. The foot at z = 10
+/// is below it and above the floor at 8, clear of the wall at 74 (#43040).
+#[test]
+fn a_rib_on_the_inside_of_a_round_wall_reaches_the_floor_at_every_angle() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    for (degrees, foot) in [(0.0_f64, false), (10.0, false), (0.0, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":80,"height":40,"operation":"new","body_name":"Cup"}));
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,8],"radius":74,"height":40,"operation":"cut"}));
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,8],"radius":15,"height":52,"operation":"join"}));
+        let angle = degrees.to_radians();
+        let (y, x) = angle.det_sin_cos();
+        run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[x,y,0],"y_dir":[0,0,1]},"name":"Path"}));
+        // The end can also run down the inside of the wall to the floor, as in the report.
+        let (points, ids) =
+            if foot { (json!([[15, 50], [74, 20], [74, 8]]), json!(["slope", "foot"])) } else { (json!([[15, 50], [74, 20]]), json!(["slope"])) };
+        run(&mut s, "sketch.line", json!({"points":points,"ids":ids}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch":"Path","curves":ids,"thickness":6,"extend":foot,"name":"Rib"}));
+        let check = |s: &Session, count: i32| {
+            let state = s.model.state();
+            let body = &state.body("Cup").unwrap().body;
+            for i in 0..count {
+                let (y, x) = (angle + f64::from(i) * std::f64::consts::FRAC_PI_4).det_sin_cos();
+                let points = [10.0, 24.0].map(|z| Vec3::new(72.0 * x, 72.0 * y, z));
+                assert_eq!(body.classify_points(&points).unwrap(), [Inside, Outside], "{degrees} degrees, foot={foot}, rib {i}");
+            }
+        };
+        check(&s, 1);
+        run(&mut s, "solid.pattern.circular", json!({"features":["Rib"],"axis":"Z","count":8}));
+        check(&s, 8);
+    }
+}
+
 /// A rib whose line ends on a wall that is not square to it fills out to that wall (#31260): the
 /// wedge between its square end and the wall is part of the rib. The line runs from the top edge
 /// of a tall boss to the top edge of a short one, over a plate, and the rib is the whole 2 mm slab

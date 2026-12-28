@@ -1227,7 +1227,25 @@ fn rib_tool(
     // beyond where the nearest leaves it again; where no flat end can do both (a thin curved wall),
     // it is found on the sketch plane as before.
     let across = |q: Vec2, n: Vec2| -> Result<f64> {
-        let centre = entry(q, n, limit, 0.0);
+        let mut centre = entry(q, n, limit, 0.0);
+        // The chord of a concave wall can cover the start of a run that actually
+        // goes through air to the floor (#43040). Check a zero entry on the
+        // exact faces before treating the starting wall as the support.
+        if depth.is_none() && matches!(centre, Some((0.0, _))) && st.bodies.iter().all(|b| !b.body.is_mesh() && !b.is_surface()) {
+            let origin = ss.plane.to_world(q);
+            let dir = ss.plane.dir_to_world(n);
+            let mut cuts = Vec::new();
+            for b in &st.bodies {
+                cuts.extend(b.body.face_hits_by_ray(origin.into(), dir.into())?.into_iter().map(|hit| hit.distance));
+            }
+            let support = ray_entry(cuts, tol, |s| {
+                let p = ss.plane.to_world(cad_geom::junction::point_along(q, n, s));
+                st.bodies.iter().any(|b| matches!(b.body.classify_point(p), Ok(c) if c != kernel::PointClass::Outside))
+            });
+            if let Some((start, end)) = support.filter(|(start, _)| *start > tol && *start <= limit) {
+                centre = Some((start, end));
+            }
+        }
         let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5].iter().filter_map(|k| entry(q, n, limit, k * t)).chain(centre).collect();
         let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else {
             return depth.ok_or_else(|| DocError::Invalid("the rib curves do not face a body (give a depth)".into()));

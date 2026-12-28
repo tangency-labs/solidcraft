@@ -5568,6 +5568,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
+            // Rebuild ribs whose run to the floor stopped at the inside of a curved wall.
+            "rib-inner-wall-43040".hash(&mut h);
         }
     }
     if matches!(f.kind, FeatureKind::Rib { symmetric: true, .. }) {
