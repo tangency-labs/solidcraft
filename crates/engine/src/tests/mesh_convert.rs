@@ -1973,6 +1973,55 @@ fn an_added_part_takes_what_the_renamed_first_part_keeps() {
     assert_eq!(["B", "C", "D"].map(of), [Some("Steel"), Some("Aluminum"), Some("Steel")]);
 }
 
+/// #38132 review: a part an edit adds is new also where it gets the name another one had: that one
+/// takes its material along, and the added part takes the first one's.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_added_under_the_name_of_another_takes_the_first_ones_material() {
+    let mut s = mesh_of_blocks(2);
+    let mut grown = mesh_of_blocks(3).doc.features[0].kind.clone();
+    let FeatureKind::MeshImport { meshes, .. } = &mut grown else { panic!() };
+    meshes[0].name = "Grown".into();
+    s.doc_mut().add_feature(grown, None).unwrap();
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+    for (part, material) in [("A", "Steel"), ("B", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body":"Grown","body_names":["C","A","B"]}}));
+    assert_no_errors(&s);
+    let of = |part: &str| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(["C", "A", "B"].map(of), [Some("Steel"), Some("Aluminum"), Some("Steel")]);
+}
+
+/// #38132 review: a suppressed conversion beside its kept mesh is given a name for its second part
+/// that the first one's default takes. Built again, the part gets another name, and its material
+/// with it; nothing stays under the name it asked for.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_built_under_another_name_than_it_asked_for_keeps_its_material() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","replace_source":false}));
+    let id = s.doc.features.last().unwrap().id;
+    let made = |s: &Session| -> Vec<String> { s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect() };
+    let parts = made(&s);
+    assert_eq!(parts, ["Mesh Solid", "Mesh Solid (2)"]);
+    for (part, material) in parts.iter().zip(["Steel", "Aluminum"]) {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","Mesh Solid"]}}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    let parts = made(&s);
+    let of = |part: &String| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(parts.iter().map(of).collect::<Vec<_>>(), [Some("Steel"), Some("Aluminum")], "{parts:?}: {:?}", s.doc.materials);
+    let kept: Vec<&String> = s.doc.materials.keys().filter(|name| !parts.contains(name) && *name != "Mesh").collect();
+    assert!(kept.is_empty(), "a material is left under {kept:?}");
+}
+
 /// #38132 review: an edit that gives the parts other names moves nothing between them: each keeps
 /// the material and appearance it had under the name before.
 #[test]

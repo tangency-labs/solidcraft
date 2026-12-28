@@ -7,7 +7,7 @@ use solidcore_kernel::math::det;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
-use solidcore_faceted::mesh_reduce::nesting::met_shells;
+use solidcore_faceted::mesh_reduce::nesting::{Facets, met_shells_of};
 use solidcore_kernel::curve::curve::Curve;
 use solidcore_kernel::curve::line::Line;
 use solidcore_kernel::geom::assert_array::labels;
@@ -170,7 +170,7 @@ pub(super) fn build(
         .enumerate()
         .filter_map(|(i, &v)| (v > 0.).then_some(i))
         .collect();
-    let holders = check_crossings(k, mesh, &outer, &volumes, &triangles)?;
+    let holders = check_crossings(k, mesh, &mesh.triangles, &outer, &volumes, &triangles)?;
     let cavities = assign_cavities(k, mesh, &outer, &volumes, &triangles, &holders)?;
     let mut regions = vec![Region {
         void: true,
@@ -221,10 +221,12 @@ pub(super) const TEXT_DIGITS_ROUNDING: f64 = 5e-6;
 /// facets. One point of a cavity finds the solid that holds it ([`assign_cavities`]), and one ray
 /// from it proves it inside in the body check ([`validate`]): either speaks for the whole cavity
 /// only when that solid's shell does not cross it. Returns, for each cavity that some outer shell
-/// crosses, the outer shells that hold it whole.
+/// crosses, the outer shells that hold it whole. `joined`: the facets over the corners that close
+/// their shells, the mesh's own but where near corners had to be joined ([`Facets::joined`]).
 pub(super) fn check_crossings(
     k: &Kernel,
     mesh: &TriMesh,
+    joined: &[[u32; 3]],
     outer: &[usize],
     volumes: &[f64],
     triangles: &[Vec<usize>],
@@ -249,15 +251,14 @@ pub(super) fn check_crossings(
             .fold(0f64, |m, c| m.max(c.abs()));
         2. * 3f64.sqrt() * TEXT_DECIMALS_ROUNDING.max(TEXT_DIGITS_ROUNDING * largest)
     };
-    let met = met_shells(
-        &mesh.positions,
-        &mesh.triangles,
-        triangles,
-        &cavities,
-        outer,
-        rounding,
-        || k.check_cancelled("reconstruct mesh").is_err(),
-    )?;
+    let facets = Facets {
+        positions: &mesh.positions,
+        triangles: &mesh.triangles,
+        joined,
+    };
+    let met = met_shells_of(facets, triangles, &cavities, outer, rounding, || {
+        k.check_cancelled("reconstruct mesh").is_err()
+    })?;
     let mut holders = BTreeMap::new();
     for (&cavity, met) in cavities.iter().zip(&met) {
         if !met.values().any(|beside| beside.crosses()) {

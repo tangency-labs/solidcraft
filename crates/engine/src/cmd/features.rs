@@ -8689,8 +8689,21 @@ pub(crate) fn carry_looks_to_built(s: &mut Session, unbuilt: &[(u64, Vec<String>
         // A part whose place had a name of its own was made before, also where the edit that mended the
         // conversion renamed it: that edit gave it what it has, or left it with none.
         let parts = converted_parts(s, *id);
-        let renamed = parts.iter().zip(before).filter(|(_, old)| !old.is_empty() && !named_elsewhere(s, *id, &body.0, old));
-        let made: Vec<String> = before.iter().cloned().chain(renamed.map(|(part, _)| part.clone())).collect();
+        let own: Vec<(String, String)> = parts
+            .iter()
+            .zip(before)
+            .filter(|(_, old)| !old.is_empty() && !named_elsewhere(s, *id, &body.0, old))
+            .map(|(part, old)| (part.clone(), old.clone()))
+            .collect();
+        let made: Vec<String> = before.iter().cloned().chain(own.iter().map(|(part, _)| part.clone())).collect();
+        // A name the part asked for and could not have, as the first one's own default, kept what the
+        // part has until it was built (#38132 review).
+        let (moved, asked): (Vec<_>, Vec<_>) =
+            own.into_iter().filter(|(part, old)| part != old && *old != body.0 && !parts.contains(old)).map(|pair| (pair.clone(), pair.1)).unzip();
+        carry_looks(s, &moved);
+        if !asked.is_empty() {
+            drop_looks(s.doc_mut(), &asked);
+        }
         carry_looks_to_new_parts(s, *id, &made, false);
     }
 }
@@ -8734,6 +8747,13 @@ pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[Strin
     carry_looks(s, &in_place);
     if renamed {
         carry_exchanged_looks(s, before, &parts, Some(&mesh));
+        // A part added under the name another one had is new all the same: what is kept there went
+        // along with that other one (#38132 review).
+        let reused: Vec<String> = parts.iter().skip(before.len()).filter(|part| before.contains(part)).cloned().collect();
+        if !reused.is_empty() {
+            drop_looks(s.doc_mut(), &reused);
+        }
+        added.extend(reused.into_iter().map(|part| (part, first.clone())));
     }
     // Only now has the first part what it keeps: its name can be one that another part had.
     carry_looks(s, &added);

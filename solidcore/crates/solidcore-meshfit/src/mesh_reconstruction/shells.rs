@@ -735,8 +735,9 @@ fn holders(
         return Ok(held);
     }
     // The hollows that cross a part's outside, each with the parts that hold it whole.
+    let joined = near.map_or(&mesh.triangles, |near| &near.triangles);
     let crossing: BTreeMap<usize, BTreeSet<usize>> =
-        check_crossings(k, mesh, &outsides, volumes, shells)?;
+        check_crossings(k, mesh, joined, &outsides, volumes, shells)?;
     outsides.sort_by(|&a, &b| volume_of(a).total_cmp(&volume_of(b)).then(a.cmp(&b)));
     let boxes: Vec<_> = outsides
         .iter()

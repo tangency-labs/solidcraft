@@ -630,6 +630,32 @@ fn a_hollow_in_no_part_or_across_its_wall_is_refused() {
     );
 }
 
+/// A hollow that runs through its part's wall along the wall's own edges is refused also where the
+/// corners there are written a billionth of a millimetre apart, and close the part only once joined
+/// (#38132 review): what facet is across an edge is read off the joined corners.
+#[test]
+fn a_hollow_through_a_wall_edge_to_edge_is_refused_with_corners_rounded_apart() {
+    let block = ([0., 0., 0.], [10., 10., 10.], false);
+    let exact = boxes(&[block, ([5., 0., 0.], [11., 10., 10.], true)]);
+    let mut apart = exact.clone();
+    // the four walls of the block beside its wall at x = 10
+    for t in 0..12 {
+        let corners = apart.triangles[t].map(|i| i as usize);
+        if corners.iter().any(|&i| apart.positions[i].x < 5.) {
+            for i in corners.into_iter().filter(|&i| exact.positions[i].x > 5.) {
+                apart.positions[i].x -= 1e-9;
+            }
+        }
+    }
+    for (what, mesh) in [("exact", &exact), ("apart", &apart)] {
+        let refused = format!("{:?}", parts_of(mesh).map(|parts| volumes(&parts)));
+        assert!(
+            refused.contains("the two shells cross"),
+            "{what}: {refused}"
+        );
+    }
+}
+
 /// Far from the origin the hollow is still found in its part, and a stopped kernel stops.
 #[test]
 fn far_from_the_origin_a_hollow_keeps_its_part_and_cancelling_stops() {
