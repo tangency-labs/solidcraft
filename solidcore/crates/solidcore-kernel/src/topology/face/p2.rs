@@ -87,7 +87,8 @@
 //!   move of its end turned a sphere's meridian, a line in UV, up to 69 mm off its edge. Where
 //!   either trim is seen farther from its edge than the tolerance of its edge and of the corner,
 //!   and was not before (`leaves_edge`), both are put back and the gap stays, as one too wide
-//!   to close does.
+//!   to close does. Beside a pole is where the trim moved over half as far again as its
+//!   end (`turned_at_a_pole`): a surface's pole can lie far from the corner.
 //! - **Not upstream (#14257): the end move is spread.** Upstream moves each trim's end
 //!   control point alone onto the vertex's UV point, which turns the end control leg by
 //!   any angle when the gap is not small against it (WR-794). Here the control points
@@ -1647,7 +1648,7 @@ impl QueryBrep for &mut Brep {
 
 /// `CalculateAnInternalPoint` on `b` (see [`QueryBrep`]).
 fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
-    interior_line_points(k, b, f, 0.45, true)?
+    interior_line_points(k, b, f, &[0.45], true)?
         .into_iter()
         .next()
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoInteriorPoint))
@@ -1663,6 +1664,21 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 ///
 /// As [`calculate_an_internal_point`], but for a face with no interior interval.
 pub fn interior_line_samples(k: &Kernel, b: &mut Brep, f: FaceId, at: f64) -> Result<Vec<Point3>> {
+    interior_line_points(k, b, f, &[at], false)
+}
+
+/// [`interior_line_samples`] at each of the fractions `at`, from one pass over the lines: all the
+/// points of the first fraction, then those of the next.
+///
+/// # Errors
+///
+/// As [`interior_line_samples`].
+pub fn interior_line_samples_each(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    at: &[f64],
+) -> Result<Vec<Point3>> {
     interior_line_points(k, b, f, at, false)
 }
 
@@ -1671,7 +1687,7 @@ fn interior_line_points<B: QueryBrep>(
     k: &Kernel,
     b: B,
     f: FaceId,
-    at: f64,
+    at: &[f64],
     first_only: bool,
 ) -> Result<Vec<Point3>> {
     // locals
@@ -1740,7 +1756,7 @@ fn interior_line_points<B: QueryBrep>(
 
 /// The points [`interior_line_points`] asks for, from 20 constant-V then 20 constant-U lines:
 /// each runs across the whole of `uv_dom`, and their constant parameters are spread over
-/// `spread`. The last argument is the zone tolerance, the fraction of an interval a point is
+/// `spread`. The last argument is the zone tolerance, the fractions of an interval points are
 /// taken at, and whether the first point is enough.
 fn points_on_uv_lines<B: QueryBrep>(
     k: &Kernel,
@@ -1749,9 +1765,9 @@ fn points_on_uv_lines<B: QueryBrep>(
     classification: &mut CurveClassification<UvLineHandle>,
     uv_dom: &Extent2d,
     spread: &Extent2d,
-    (src_zone_tol_3d, at, first_only): (f64, f64, bool),
+    (src_zone_tol_3d, at, first_only): (f64, &[f64], bool),
 ) -> Result<Vec<Point3>> {
-    let mut points = Vec::new();
+    let mut points: Vec<(usize, Point3)> = Vec::new();
 
     // first for constant U then V isoparameter lines
     for ii in 0..2 {
@@ -1803,10 +1819,14 @@ fn points_on_uv_lines<B: QueryBrep>(
                     else {
                         continue;
                     };
-                    let curve_parameter = ivl.interval.evaluate(at);
-                    let Ok(uv3) = uv_crv.evaluate_point(k, curve_parameter) else {
-                        continue;
-                    };
+                    let taken: Vec<(usize, Point3)> = at
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(n, &at)| {
+                            let uv = uv_crv.evaluate_point(k, ivl.interval.evaluate(at)).ok()?;
+                            Some((n, uv))
+                        })
+                        .collect();
                     // pSurface: the face's surface, read after the classification's
                     // edits (it stays the same surface)
                     let Some(surf) = uv_objects.brep().face(f)?.surface.as_ref() else {
@@ -1821,20 +1841,23 @@ fn points_on_uv_lines<B: QueryBrep>(
                         )
                         .into_error());
                     };
-                    let Ok(p) = surf.evaluate_point(k, Point2::new(uv3.x, uv3.y)) else {
-                        continue;
-                    };
-                    points.push(p);
-                    if first_only {
-                        return Ok(points);
+                    for (n, uv3) in taken {
+                        let Ok(p) = surf.evaluate_point(k, Point2::new(uv3.x, uv3.y)) else {
+                            continue;
+                        };
+                        if first_only {
+                            return Ok(vec![p]);
+                        }
+                        points.push((n, p));
                     }
                 }
             }
         }
     }
 
-    // arrive here when no curve classify to face: none
-    Ok(points)
+    // none when no curve classifies to the face
+    points.sort_by_key(|&(n, _)| n);
+    Ok(points.into_iter().map(|(_, p)| p).collect())
 }
 
 /// Whether the UV line from `start` to `end` maps to one point of face `f`'s surface
@@ -4105,7 +4128,7 @@ pub fn fix_uv_trim_curves_notified(
     let mut left = false;
     if poles.is_some_and(|found| found.singular | found.approx_singular != 0) {
         for (eu, holder, before) in edited {
-            left = left || leaves_edge(k, b, eu, holder, before.as_ref(), tol_3d)?;
+            left = left || leaves_edge(k, b, eu, holder, before.as_ref(), tol_3d, &on_surface)?;
         }
     }
     if left {
@@ -4313,8 +4336,7 @@ const KEEP_COVERED_PIECES: usize = 64;
 
 /// Not upstream (#29854): whether the UV trim held at `holder` for `eu` is seen farther from its
 /// edge than its edge's tolerance and `reach`, the tolerance its corner is joined within, and was
-/// not so `before` its edit. A step that closes a gap moves a trim on the surface about as far as
-/// it moves the trim's end, but not beside a pole, where the end hardly moves.
+/// not so `before` its edit, by a step beside a pole ([`turned_at_a_pole`], on `surface`).
 fn leaves_edge(
     k: &Kernel,
     b: &Brep,
@@ -4322,13 +4344,50 @@ fn leaves_edge(
     holder: EdgeuseId,
     before: Option<&TrimBefore>,
     reach: f64,
+    surface: &Surface,
 ) -> Result<bool> {
     let Some(before) = before else {
         return Ok(false);
     };
     let reach = before.tolerance.max(reach);
     let past = |trim| crate::topology::edgeuse::p3::trim_seen_past(k, b, eu, trim, reach);
-    Ok(past(held_curve(b, holder)?)? && !past(&before.trim)?)
+    let trim = held_curve(b, holder)?;
+    Ok(past(trim)? && !past(&before.trim)? && turned_at_a_pole(k, surface, &before.trim, trim)?)
+}
+
+/// Not upstream (#29854): whether the edit of a trim's end that made `after` of `before` moved the
+/// trim on `surface` farther than it moved the end, by over half as much again. A step that closes a
+/// gap moves a trim about as far as its end, but not beside a pole, where the end hardly moves: a
+/// ball's meridian that ends a fifth of its radius from the pole moves twice as far.
+///
+/// A surface can have a pole far from the corner, as a torus wider than its ring has where it
+/// crosses its axis (#40001). There a rim's trim is no farther off its edge than the gap was wide:
+/// the step runs along the rim, and moves no point of it farther than the end but by the uneven
+/// pace of its parameter, up to 1.18 times on a rational quarter arc. Where a point can't be
+/// evaluated the step counts as one beside a pole.
+fn turned_at_a_pole(k: &Kernel, surface: &Surface, before: &Curve, after: &Curve) -> Result<bool> {
+    const PIECES: u32 = 8;
+    let ivl = before.natural_interval();
+    let (mut ends, mut inside) = (0.0_f64, 0.0_f64);
+    for i in 0..=PIECES {
+        let t = ivl.evaluate(f64::from(i) / f64::from(PIECES));
+        let point = |trim: &Curve| -> Result<Option<Point3>> {
+            let Some(uv) = ignored(trim.evaluate_point(k, t))? else {
+                return Ok(None);
+            };
+            ignored(surface.evaluate_point(k, Point2::new(uv.x, uv.y)))
+        };
+        let (Some(p), Some(q)) = (point(before)?, point(after)?) else {
+            return Ok(true);
+        };
+        let moved = p.distance(q);
+        if i == 0 || i == PIECES {
+            ends = ends.max(moved);
+        } else {
+            inside = inside.max(moved);
+        }
+    }
+    Ok(inside > 1.5 * ends)
 }
 
 /// Not upstream (#18162): after [`fix_uv_trim_curves_notified`] edited the UV trim held at
