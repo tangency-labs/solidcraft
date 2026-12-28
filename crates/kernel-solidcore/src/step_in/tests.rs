@@ -16153,3 +16153,33 @@ fn each_narrow_side_goes_whatever_else_the_part_fails() {
         assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), faces == 7, "{off}: {issues:?}");
     }
 }
+
+/// #43395: a made-up block with a side 0.0047 mm wide and an edge bowed off its faces. Its repair makes the
+/// tiny edges points and lowers the tolerances to what the gaps need; written to its record and read
+/// back, a corner's gap came out a rounding larger than that, and the whole repair was dropped. It comes
+/// in repaired, passes the check read back from its record and from a STEP file, and no tolerance is
+/// wider than the file's.
+#[test]
+fn a_part_repaired_to_its_proved_widths_passes_written_and_read_back() {
+    let text = include_str!("../../../../tests/step-regressions/block_repaired_to_its_very_gaps.step");
+    let (bodies, issues) = healed_import(text);
+    assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{issues:?}");
+    assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired), "{issues:?}");
+    let body = &bodies[0].body;
+    let counts = |b: &Body| (b.face_count(), b.edge_count(), b.vertex_count());
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    assert_eq!(counts(body), (11, 26, 17));
+    assert!((volume(body) - 53.90083).abs() < 1e-3, "{}", volume(body));
+    let record = body.record();
+    let widths = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance));
+    assert!(widths.fold(0.0, f64::max) <= 0.01);
+
+    let again = Body::from_record(record.clone()).unwrap();
+    assert_eq!(crate::validation::failing_check(&again).unwrap(), crate::validation::Checked::Passed);
+    let out = [crate::step_out::ExportBody { name: "Block".into(), body: &again, color: None }];
+    let file = crate::step_out::step_export_bodies(&out, &crate::step_out::StepHeader::default()).unwrap();
+    let (reread, issues) = healed_import(&file);
+    assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{issues:?}");
+    assert_eq!(counts(&reread[0].body), counts(body));
+    assert!((volume(&reread[0].body) - volume(body)).abs() < 1e-6);
+}
