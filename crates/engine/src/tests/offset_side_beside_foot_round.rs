@@ -639,6 +639,8 @@ fn a_wall_replaced_beside_a_round_on_an_edge_is_refused_and_replaced_before_the_
 /// by 0.429 the round stayed where it was, 38726.919 for 38736.498 mm³, with no message. The preview is
 /// refused with the same words.
 #[test]
+// The radius 2.718 is a measured case, not a rough e.
+#[allow(clippy::approx_constant)]
 fn a_wall_beside_a_spline_round_on_an_edge_is_refused_in_the_preview_too() {
     for ([x, y], [l, w, h], top, radius, by) in [
         ([-7.059, -9.721], [1.58, 10.721, 12.066], 9.587, 2.718, 0.429),
