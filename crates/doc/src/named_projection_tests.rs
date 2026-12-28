@@ -1532,6 +1532,80 @@ fn numbered_edge_projection_recovers_the_edge_between_whole_faces() {
     assert!(lost_one(&error, numbered), "{error}");
 }
 
+/// #41339: an edge a link keeps by name is read from its exact curve alone. The body here has an
+/// empty reference mesh, so nothing can come from display lines: the top rim of a disc of radius 50
+/// about Z, picked at (30, 40, 2), is projected, included in 3D and cut at X = 30 (Y = ±40).
+#[test]
+fn a_named_edge_is_read_without_the_display_mesh() {
+    let mut doc = Document::default();
+    let disc = crate::FeatureKind::Cylinder {
+        base: crate::point_expr(Vec3::ZERO),
+        axis: crate::dir_expr(Vec3::Z),
+        radius: "50".into(),
+        height: "2".into(),
+        operation: crate::Operation::NewBody,
+        references: Vec::new(),
+    };
+    doc.add_feature(disc, None).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let mut state = ModelState::clone(&model.state());
+    let body = state.bodies[0].clone().with_reference_mesh_for_test(solidcraft_geom::Mesh::default());
+    let names = crate::naming::edge_name_index(&body).names.clone();
+    let [rim] = names.iter().filter(|name| name.contains(":top") && name.contains(":side")).collect::<Vec<_>>()[..] else {
+        panic!("one top rim: {names:?}")
+    };
+    let name = body.name.clone();
+    state.bodies[0] = body;
+    let refreshed = |kind, plane: &Plane, geom: &[LinkGeom], wires: &[Vec<Vec3>], at: Vec3| {
+        let mut sketch = Sketch::default();
+        let link = sketch.add_link_with_wires(kind, LinkSource::Edge { body: name.clone(), at }, geom, wires).unwrap();
+        sketch.links[0].edge_name = Some(rim.clone());
+        let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &state, plane, &mut sketch).unwrap();
+        assert!(warnings.is_empty() && !sketch.links[0].lost, "{kind:?}: {warnings:?}");
+        (sketch, link)
+    };
+    let saved_point = |sketch: &Sketch| {
+        let LinkSource::Edge { at, .. } = &sketch.links[0].source else { panic!("an edge") };
+        *at
+    };
+    let (pick, circle) = (Vec3::new(30.0, 40.0, 2.0), LinkGeom::Circle(Vec2::ZERO, 50.0));
+
+    let (sketch, link) = refreshed(LinkKind::Project, &Plane::XY, std::slice::from_ref(&circle), &[], pick);
+    assert!(saved_point(&sketch).dist(pick) < 1e-9, "{:?}", saved_point(&sketch));
+    let [curve] = sketch.link_curves(&link)[..] else { panic!("one curve") };
+    let curve = sketch.curve_link_geom(curve).unwrap();
+    assert!(matches!(curve, LinkGeom::Circle(c, r) if c.len() < 1e-9 && (r - 50.0).abs() < 1e-9), "{curve:?}");
+
+    // Every point of a circle is as near its axis: any one of them is on the edge.
+    let (sketch, _) = refreshed(LinkKind::Project, &Plane::XY, &[circle], &[], Vec3::new(0.0, 0.0, 2.0));
+    let at = saved_point(&sketch);
+    assert!((Vec2::new(at.x, at.y).len() - 50.0).abs() < 1e-9 && (at.z - 2.0).abs() < 1e-9, "{at:?}");
+
+    let (sketch, link) = refreshed(LinkKind::Include, &Plane::XY, &[], &[vec![pick, Vec3::new(50.0, 0.0, 2.0)]], pick);
+    assert!(saved_point(&sketch).dist(pick) < 1e-9, "{:?}", saved_point(&sketch));
+    let [wire] = sketch.link_wires(&link)[..] else { panic!("one wire") };
+    let wire = &sketch.wires[wire];
+    assert_eq!(wire.exact.len(), 1, "the wire has the edge's own curve");
+    assert_eq!(wire.pts.first(), wire.pts.last(), "the wire closes");
+    for p in &wire.pts {
+        assert!((Vec2::new(p.x, p.y).len() - 50.0).abs() < 1e-9 && (p.z - 2.0).abs() < 1e-9, "{p:?}");
+    }
+    let sag = wire.pts.windows(2).map(|w| 50.0 - ((w[0] + w[1]) * 0.5 - Vec3::new(0.0, 0.0, 2.0)).len()).fold(0.0, f64::max);
+    assert!(sag <= state.bodies[0].display_tol(), "{sag}");
+    // Once round: chords of at most 20 degrees are sin 10° / 10° = 0.9949 of their arcs.
+    let length: f64 = wire.pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    assert!((99.4 * std::f64::consts::PI..=100.0 * std::f64::consts::PI).contains(&length), "{length}");
+
+    let across = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let points = [LinkGeom::Point(Vec2::new(-40.0, 2.0)), LinkGeom::Point(Vec2::new(40.0, 2.0))];
+    let (sketch, link) = refreshed(LinkKind::Intersect, &across, &points, &[], pick);
+    let mut met: Vec<Vec2> = sketch.link_points(&link).iter().map(|p| sketch.points[*p].pos).collect();
+    met.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let [low, high] = met[..] else { panic!("two points: {met:?}") };
+    assert!(low.dist(Vec2::new(-40.0, 2.0)) < 1e-9 && high.dist(Vec2::new(40.0, 2.0)) < 1e-9, "{met:?}");
+}
+
 #[test]
 fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
     let doc = ring();

@@ -1923,6 +1923,14 @@ impl SavedModel {
         }
     }
 
+    /// How long the features whose state the file left out took to evaluate (ms), one whose time is not
+    /// known as 100 ms: about what [`Model::adopt`] takes to evaluate them again.
+    pub fn left_out_ms(&self) -> f64 {
+        let features = self.records.get("features").and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
+        let left_out = features.iter().filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("state").is_none());
+        left_out.map(|f| f.get("ms").and_then(Json::as_f64).filter(|t| t.is_finite() && *t > 0.0).unwrap_or_else(|| crate::eval::cost_ms(0.0))).sum()
+    }
+
     /// The state after each feature, by its place in the timeline: `None` for one the file has no
     /// state of (left out for room, skipped or failed).
     pub fn states_after(&self) -> Result<Vec<Option<Arc<ModelState>>>> {
@@ -1983,6 +1991,18 @@ impl SavedModel {
     /// it is what the design shows and is kept whatever it costs, so there is nothing sound left
     /// to keep.
     pub fn thinned_without(&self, pieces: &[Vec<(usize, usize)>], budget: usize, unusable: &[bool]) -> Option<(SavedModel, Vec<usize>, usize)> {
+        self.thinned_within(pieces, usize::MAX, budget, unusable)
+    }
+
+    /// [`Self::thinned_without`] whose bodies also take at most `body_budget` of the `budget` bytes: a
+    /// file has a limit of its own for them (#41291).
+    pub fn thinned_within(
+        &self,
+        pieces: &[Vec<(usize, usize)>],
+        body_budget: usize,
+        budget: usize,
+        unusable: &[bool],
+    ) -> Option<(SavedModel, Vec<usize>, usize)> {
         let list = |key: &str| self.records.get(key).and_then(Json::as_array);
         let (features, states, model_bodies) = (list("features")?, list("states")?, list("model_bodies")?);
         let (names, sketches) = (list("names")?, list("sketches")?);
@@ -2054,6 +2074,8 @@ impl SavedModel {
         let named_faces = list("named_faces")?.clone();
         let mut used =
             [&surface_sheets, &threads, &key_sets, &named_faces].iter().flat_map(|l| bytes(l.as_slice())).fold(0usize, |t, b| t.saturating_add(b));
+        // Of those, what the bodies take.
+        let mut bodies_used = 0usize;
         // Per model body: whether it, or a body its rounds were made on, cannot be stored.
         let any_unusable = unusable.contains(&true);
         let bad: Vec<bool> =
@@ -2089,11 +2111,12 @@ impl SavedModel {
                     records = records.saturating_add(*sketch_bytes.get(k)?);
                 }
             }
-            let total = adds.values().fold(used.saturating_add(records), |t, b| t.saturating_add(*b));
-            if total > budget && s != last {
+            let added = adds.values().fold(0usize, |t, b| t.saturating_add(*b));
+            let (total, bodies) = (used.saturating_add(records).saturating_add(added), bodies_used.saturating_add(added));
+            if (total > budget || bodies > body_budget) && s != last {
                 continue;
             }
-            used = total;
+            (used, bodies_used) = (total, bodies);
             stored.extend(adds.into_keys());
             for &m in state_bodies.get(s)? {
                 *kept_bodies.get_mut(m)? = true;
