@@ -4074,6 +4074,30 @@ mod tests {
         }
     }
 
+    /// #42288: a step whose top rises by 0.012 mm only, from 7.717 mm. Its wall ends 1.776 to 1.788 mm up,
+    /// where it turns smoothly into the top's round, so a 1.8 mm foot runs past the end all along, by
+    /// 0.024 mm at most, where it stands `0.024² / (2*1.8) = 1.6e-4` mm off the wall: less than the 0.0001 of
+    /// the radius under which a ledge counts as none. So it builds and adds `30*1.8²*(1-π/4)`; what it
+    /// lacks of touching the round is under `30*0.024*1.6e-4 = 1.2e-4` mm³. 1.85 mm stands 1.5e-3 mm off the
+    /// wall and is refused.
+    #[test]
+    fn a_foot_round_that_passes_a_smooth_top_by_less_than_a_ledge_builds() {
+        let radius = 5.941_f64;
+        let base = crate::box_solid(Vec3::new(-6.099, 0.0, 0.0), Vec3::new(20.0, 30.0, 10.0)).unwrap();
+        let outline = [Vec2::new(0.0, 10.0), Vec2::new(30.0, 10.0), Vec2::new(30.0, 17.729), Vec2::new(0.0, 17.717)];
+        let step = crate::extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let raw = crate::boolean(&base, &step, crate::BoolOp::Union).unwrap().unwrap();
+        let (part, _) = fillet_removing(&raw, &[Vec3::new(0.0, 5.0, 17.719)], radius, FilletTurn::Auto).unwrap();
+        let before = crate::measure(&part).unwrap().volume;
+        let foot = [Vec3::new(0.0, 5.0, 10.0)];
+        let (round, _) = fillet_removing(&part, &foot, 1.8, FilletTurn::Auto).unwrap();
+        assert!(round.validity().is_empty(), "{:?}", round.validity());
+        let added = crate::measure(&round).unwrap().volume - before;
+        assert!((added - 30.0 * 1.8 * 1.8 * (1.0 - PI / 4.0)).abs() < 1.2e-4, "{added}");
+        let refused = fillet_removing(&part, &foot, 1.85, FilletTurn::Auto).err().unwrap();
+        assert!(matches!(refused, KernelError::TooLarge(_)), "{refused}");
+    }
+
     /// #39712: how loose an edge has to be before a blend's failure is put down to it. On the parts
     /// measured in a file accurate to 1e-6 mm every blend built at a gap of 3e-5 mm (an edge
     /// tolerance of 9e-5 mm at three times the gap), and chamfers failed from 7e-5 mm on (1.4e-4 mm
