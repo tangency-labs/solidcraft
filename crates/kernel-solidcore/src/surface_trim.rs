@@ -1381,18 +1381,19 @@ fn end_grown(
     Ok(Some(Grown { body, at }))
 }
 
-/// Whether the side by which `extended` runs on past `before`, up to `target`, ends on the other
-/// itself: one of the boundary edges `extended` has, and `before` has not, touches its sheet; where
-/// the target is one surface, one of those on that surface. A flat side can meet the surface far past
-/// the end of the sheet, where it would cut nothing. So can one extended up to a sheet as it is
-/// together with a side that does come down on it: the face that stops that side, continued, stops
-/// both.
+/// Whether the side by which `extended` runs on past `before`, up to the surface of `target`, ends
+/// on the other itself: one of the boundary edges `extended` has on that surface, and `before` has
+/// not, touches its sheet. A flat side can meet the surface far past the end of the sheet, where it
+/// would cut nothing. One extended up to a sheet as it is ends on it always.
 fn lands_on(extended: &Body, before: &Body, target: &Target, gap: &Gap) -> Result<bool> {
+    if !target.one {
+        return Ok(true);
+    }
     let touch = touch_of(extended);
     let (now, was) = (boundary(extended)?, boundary(before)?);
     let mut ends = Vec::new();
     for ((mid, _), edge) in now.edges.iter().zip(&now.edge_ids) {
-        if (!target.one || gap.at(*mid)? <= touch) && !was.edges.iter().any(|(m, _)| (*m - *mid).len() <= touch) {
+        if gap.at(*mid)? <= touch && !was.edges.iter().any(|(m, _)| (*m - *mid).len() <= touch) {
             ends.push(*edge);
         }
     }
@@ -3200,14 +3201,37 @@ mod tests {
         assert!(e.to_string().contains("never meets the body"), "{e}");
     }
 
-    /// The same three-faced sheet under a folded one, (x, z) = (−5, 3) (0, 8) (8, 1), whose right end is
-    /// the nearest, 1 above the floor z = 0 (its left one is √10 from the floor's end at x = −4). The
-    /// right end comes down at x = 64/7. The left one meets z = 0 at x = −8, 4 past the floor's end:
-    /// extended with the right one, Surface Extend stops both there, 6 · (8√2 + √((64/7)² + 8²)), but
-    /// the left one has nothing there to be trimmed by, so it is left as it was, which is said. The
-    /// folded sheet is then 6 · (5√2 + √((64/7)² + 8²)), and the floor keeps x = −4…64/7, 6 · 92/7.
+    /// Where every end would only pass beside the other sheet, the trim is refused in either order. The
+    /// folded sheet (x, z) = (−6, 2) (0, 8) (5, 2.5), y = 2…8, stands over a sheet (−4, 0) (0, −1) (4, 0).
+    /// Its right end is the nearest: 2.69 from (4, 0), against √8 from (−4, 0) at the left. Run on, the
+    /// right leg z = 8 − 1.1x comes to the right face's plane z = (x − 4)/4 at x = 20/3, and the left leg
+    /// z = x + 8 to the left one's z = −(x + 4)/4 at x = −7.2, both past the sheet's ends at x = ±4.
     #[test]
-    fn a_further_side_that_only_passes_beside_a_sheet_is_left_as_it_was() {
+    fn a_folded_sheet_with_both_ends_beside_the_other_is_refused() {
+        let xz = Plane::new(Vec3::new(0.0, 8.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+        let over = |chain: &[(f64, f64)]| {
+            let lines = chain.windows(2).map(|p| Seg2::Line { a: Vec2::new(p[0].0, p[0].1), b: Vec2::new(p[1].0, p[1].1) }).collect();
+            extrude_sheet(&xz, &[lines], 0.0, 6.0).unwrap()
+        };
+        let folded = over(&[(-6.0, 2.0), (0.0, 8.0), (5.0, 2.5)]);
+        let bowl = over(&[(-4.0, 0.0), (0.0, -1.0), (4.0, 0.0)]);
+        let (kf, kb) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 8.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, -1.0)));
+        for sides in [ShortSides::Every, ShortSides::Nearest] {
+            for (a, b, ka, kb) in [(&folded, &bowl, kf, kb), (&bowl, &folded, kb, kf)] {
+                let e = mutual_trim_noted(a, b, ka, kb, true, sides).unwrap_err();
+                assert!(e.to_string().contains("never meets the body"), "{sides:?}: {e}");
+            }
+        }
+    }
+
+    /// A further end extended together with one that does come down on the other sheet keeps the shape
+    /// it has had since #37839, also where it ends beside the sheet: the face under the one end,
+    /// continued, stops both. The folded sheet (x, z) = (−5, 3) (0, 8) (8, 1), y = 2…8, over the floor
+    /// z = 0, x = −4…20, of a sheet of three faces: its right end comes down at x = 64/7 and its left one
+    /// runs on to x = −8, 4 past the floor's end. The folded sheet is 6 · (8√2 + √((64/7)² + 8²)) and the
+    /// floor keeps x = −4…64/7, 6 · 92/7.
+    #[test]
+    fn a_further_end_extended_with_one_that_meets_a_sheet_keeps_its_shape() {
         let xz = Plane::new(Vec3::new(0.0, 8.0, 0.0), Vec3::X, Vec3::Z).unwrap();
         let over = |chain: &[(f64, f64)]| {
             let lines = chain.windows(2).map(|p| Seg2::Line { a: Vec2::new(p[0].0, p[0].1), b: Vec2::new(p[1].0, p[1].1) }).collect();
@@ -3215,22 +3239,14 @@ mod tests {
         };
         let folded = over(&[(-5.0, 3.0), (0.0, 8.0), (8.0, 1.0)]);
         let room = over(&[(-4.0, 0.0), (20.0, 0.0), (20.0, 9.5), (2.0, 9.5)]);
-        let (left, right) = (Vec3::new(-5.0, 5.0, 3.0), Vec3::new(8.0, 5.0, 1.0));
         let foot = 64.0_f64 / 7.0;
-        let (diagonal, leg) = (2.0_f64.sqrt(), (foot * foot + 64.0).sqrt());
-
-        let both = crate::extend_surface(&folded, &[right, left], &natural(ExtendLimit::UpToBody(&room))).unwrap();
-        assert!(rel(area(&both), 6.0 * (8.0 * diagonal + leg)) < 1e-6, "{}", area(&both));
-
+        let want = [6.0 * (8.0 * 2.0_f64.sqrt() + (foot * foot + 64.0).sqrt()), 6.0 * (4.0 + foot)];
         let (kf, kr) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 8.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)));
-        let want = [6.0 * (5.0 * diagonal + leg), 6.0 * (4.0 + foot)];
-        let (tf, tr, first) = mutual_trim_noted(&folded, &room, kf, kr, true, ShortSides::Every).unwrap();
-        let (sr, sf, second) = mutual_trim_noted(&room, &folded, kr, kf, true, ShortSides::Every).unwrap();
-        for (tf, tr, further, name) in [(tf, tr, first, "first"), (sf, sr, second, "second")] {
+        let (tf, tr, first) = at_every_side(&folded, &room, kf, kr);
+        let (sr, sf, second) = at_every_side(&room, &folded, kr, kf);
+        for (tf, tr, missed) in [(tf, tr, first), (sf, sr, second)] {
             assert!(rel(area(&tf), want[0]) < 1e-6 && rel(area(&tr), want[1]) < 1e-6, "{} {} vs {want:?}", area(&tf), area(&tr));
-            let [side] = further.as_slice() else { panic!("{further:?}") };
-            assert_eq!((side.surface, side.there, side.nearest_let_go), (name, OtherThere::Uncut, false));
-            assert!((side.at.unwrap() - left).len() < 1e-9 && side.left_short.is_some(), "{side:?}");
+            assert_eq!(missed, [false, false]);
         }
     }
 
