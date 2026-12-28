@@ -2358,7 +2358,7 @@ fn a_preview_takes_a_repaired_import_from_the_checked_design() {
 
     let edit = |height: &str| {
         let mut edited = doc.clone();
-        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { unreachable!() };
+        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { panic!("another kind of feature") };
         *h = height.into();
         edited
     };
@@ -2373,7 +2373,7 @@ fn a_preview_takes_a_repaired_import_from_the_checked_design() {
     // Another file is read, by a preview too.
     let mut other = edit("6");
     let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
-    let FeatureKind::Import { step, .. } = &mut other.feature_mut(import).unwrap().kind else { unreachable!() };
+    let FeatureKind::Import { step, .. } = &mut other.feature_mut(import).unwrap().kind else { panic!("another kind of feature") };
     *step = kernel::step_export(&[&solid], "Other").unwrap().into();
     let mut preview = unchecked_preview(&model);
     let work = counted(|| preview.evaluate(&other));
@@ -2403,7 +2403,7 @@ fn previews_after_a_repair_known_by_its_digest_read_the_file_once() {
     let mut read = Vec::new();
     for height in ["6", "7", "8"] {
         let mut edited = doc.clone();
-        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { unreachable!() };
+        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { panic!("another kind of feature") };
         *h = height.into();
         let mut preview = unchecked_preview(&model);
         read.push(counted(|| preview.evaluate(&edited)).imports_read);
