@@ -1272,6 +1272,9 @@ pub struct PrefsWindow {
     /// The window itself: open, the page shown (an index into [`PAGES`]), the search, and
     /// everything as it was when the dialog opened (or at the last Apply), for Cancel.
     pub shell: prefs_window::State<Snapshot>,
+    /// Counts the times the window closed, so a file or folder picker's answer can tell whether
+    /// the settings session that asked for it is over ([`PrefsWindow::session`]).
+    closes: u64,
     /// The up axis preference the view follows now (applied when it changes, and at startup).
     applied_up: Option<String>,
     /// The Profile operations preference the profiler last followed: applied when it changes,
@@ -1322,6 +1325,14 @@ pub struct PrefsWindow {
     /// The worker listing GnuPG keys, while one runs.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) signing_keys_rx: Option<std::sync::mpsc::Receiver<Result<Vec<SigningKey>, SigningKeysError>>>,
+}
+
+impl PrefsWindow {
+    /// The settings session now open. A picker opened from Preferences keeps it, and changes
+    /// nothing once [`PrefsWindow::session`] differs: Cancel or OK ended that session.
+    pub(crate) fn session(&self) -> u64 {
+        self.closes
+    }
 }
 
 /// A GnuPG secret key offered for the signing-key preference.
@@ -1831,8 +1842,12 @@ pub(crate) fn held_panel_layout(app: &SolveApp) -> Option<Option<serde_json::Val
 }
 
 fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, action_theme: Option<String>) {
+    let session = app.prefs_window.session();
     match action {
-        Some("import") => app.pick_open_for(&["json"], |app, path| {
+        Some("import") => app.pick_open_for(&["json"], move |app, path| {
+            if app.prefs_window.session() != session {
+                return;
+            }
             let Some(path) = path else { return };
             // Through `vfs`, like every other import: in the web app a picked file is there.
             let text = solidcraft_engine::io::vfs::read_to_string(&path, crate::theme_files::MAX_BYTES).map_err(|e| e.to_string());
@@ -1910,7 +1925,11 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         stop_following(app);
     }
     if choose {
-        app.pick_open_for(&["json"], |app, path| {
+        let session = app.prefs_window.session();
+        app.pick_open_for(&["json"], move |app, path| {
+            if app.prefs_window.session() != session {
+                return;
+            }
             let Some(path) = path else { return };
             if let Err(e) = set_theme_follow(app, &serde_json::Value::String(path), FOLLOW_AVAILABLE) {
                 app.set_status(format!("Follow a theme file: {e}"), true);
@@ -2944,6 +2963,7 @@ impl prefs_window::Host for SolveApp {
         }
     }
     fn closed(&mut self) {
+        self.prefs_window.closes = self.prefs_window.closes.wrapping_add(1);
         self.prefs_window.plugin_limit_inputs = None;
         self.prefs_window.plugin_remove = None;
         self.prefs_window.panel_restore_details = false;
@@ -15271,7 +15291,7 @@ mod tests {
         }));
         let file = h.dir.join("Shop A3.scdwgt").to_string_lossy().into_owned();
         let built_in = h.app.preferences.part_drawing_template.clone();
-        for close in [Some("cancel"), Some("ok"), None] {
+        for (close, reopen) in [(Some("cancel"), false), (Some("ok"), false), (Some("cancel"), true), (None, false)] {
             h.call("ui.prefs", json!({"open": "Design"}));
             h.frames(3);
             h.step(&json!({"widget": "Choose File…"})).unwrap();
@@ -15280,11 +15300,61 @@ mod tests {
             if let Some(button) = close {
                 h.call("ui.prefs", json!({"button": button}));
             }
+            if reopen {
+                h.call("ui.prefs", json!({"open": "Design"}));
+                h.frames(2);
+            }
             *answer.borrow_mut() = Some(Some(file.clone()));
             crate::file_picker::tick(&mut h.app, &h.ctx);
             match close {
-                Some(button) => assert_eq!(h.app.preferences.part_drawing_template, built_in, "after {button}"),
+                Some(button) => assert_eq!(h.app.preferences.part_drawing_template, built_in, "after {button}, reopened: {reopen}"),
                 None => assert_eq!(h.app.preferences.part_drawing_template, file, "while open"),
+            }
+        }
+    }
+
+    /// #22440: a folder or picture picked after Cancel or OK changes nothing, also once
+    /// Preferences is opened again; picked while the window is open, it is the setting's.
+    #[test]
+    fn a_folder_or_picture_picked_after_preferences_closed_is_ignored() {
+        type Read = fn(&Prefs) -> &str;
+        let rows: [(&str, &str, &str, Read); 2] = [
+            ("Design", "Designs folder", "prefs:designs_folder:browse", |p| &p.designs_folder),
+            ("Appearance", "Picture", "prefs:background_choose", |p| &p.background_image),
+        ];
+        let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let waiting = |answer: &std::rc::Rc<std::cell::RefCell<Option<Option<String>>>>| {
+            let response = answer.clone();
+            Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
+        };
+        let response = answer.clone();
+        h.app.services.pick_open = Some(Box::new(move |_| waiting(&response)));
+        let response = answer.clone();
+        h.app.services.pick_folder = Some(Box::new(move |_| waiting(&response)));
+        let picked = h.dir.join("picked.png").to_string_lossy().into_owned();
+        for (page, search, button, read) in rows {
+            for (close, reopen) in [(Some("cancel"), false), (Some("ok"), false), (Some("cancel"), true), (Some("ok"), true), (None, false)] {
+                h.call("ui.prefs", json!({"language": "en", "open": page}));
+                h.app.prefs_window.shell.filter = search.into();
+                h.frames(5);
+                super::reveal_preference(&mut h, button);
+                h.step(&json!({"click": {"handle": button}})).unwrap();
+                h.frames(2);
+                assert!(h.app.file_picker_busy(), "{button}: the picker waits");
+                if let Some(close) = close {
+                    h.call("ui.prefs", json!({"button": close}));
+                }
+                if reopen {
+                    h.call("ui.prefs", json!({"open": page}));
+                    h.frames(2);
+                }
+                *answer.borrow_mut() = Some(Some(picked.clone()));
+                crate::file_picker::tick(&mut h.app, &h.ctx);
+                let expected = if close.is_some() { "" } else { picked.as_str() };
+                assert_eq!(read(&h.app.preferences), expected, "{button} after {close:?}, reopened: {reopen}");
+                h.call("ui.prefs", json!({"button": "cancel"}));
             }
         }
     }
