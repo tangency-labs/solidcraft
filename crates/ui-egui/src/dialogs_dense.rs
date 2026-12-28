@@ -3264,6 +3264,11 @@ fn measure_rows(
             },
         )],
     );
+    if distance.is_some()
+        && let Some(note) = crate::quick_measure::approximate_note(r)
+    {
+        render(host, [Field::hint("closest_approximate", &note).target("measure:closest_approximate")]);
+    }
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
         *show = Some(*selection);
     }

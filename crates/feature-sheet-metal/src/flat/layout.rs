@@ -2928,7 +2928,7 @@ mod tests {
         ];
         let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
         let frame = JointFrame { origin: Vec2::ZERO, along: Vec2::X, toward_b: Vec2::new(0.0, -1.0) };
-        let whole = band_extent(&region, &Rigid2::IDENTITY, &frame, -4.0, 6.0);
+        let whole = band_extent(&region, &Rigid2::IDENTITY, &frame, -4.0, 6.0, 0.0);
         assert!(whole.is_some_and(|(lo, hi)| lo.abs() < 1e-12 && (hi - 497.0).abs() < 1e-9), "{whole:?}");
     }
 
