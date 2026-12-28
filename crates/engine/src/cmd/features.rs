@@ -16,6 +16,7 @@ use crate::params::{
     UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, opt_vec3, pattern_skip, req_expr, str_, string_list, string_list_or_default, vec2,
     vec3,
 };
+use crate::schema::component::IndependentPlacement;
 use crate::schema::face_edits::{DeleteFaceParams, OffsetFaceParams, TransformFaceParams};
 use crate::schema::features::SweepParams;
 use crate::schema::features::{
@@ -5148,6 +5149,112 @@ fn separate_placements(
     Ok((target, tools, done))
 }
 
+/// A part a command placed again, whose new placements place a copy of it of its own
+/// ([`place_used_parts_apart`]).
+pub(crate) struct PlacedApart {
+    /// Each new placement of the part, and the placement of the copy that took its place.
+    pub(crate) placements: Vec<(u64, u64)>,
+    /// What the reply says.
+    pub(crate) said: IndependentPlacement,
+}
+
+impl PlacedApart {
+    /// The placement that took the place of new placement `id`, or `id`.
+    pub(crate) fn now(apart: &[PlacedApart], id: u64) -> u64 {
+        apart.iter().flat_map(|a| &a.placements).find(|(was, _)| *was == id).map_or(id, |(_, now)| *now)
+    }
+}
+
+/// After a command placed parts again (`made`: its new placements; `occurrence.copy`, Mirror
+/// Components, a pattern's free copies): a Combine built now that uses up a body of such a part,
+/// tools not kept, would take that body from every placement, which it refuses
+/// ([`solidcraft_doc::combine_used_parts`]). So the new placements of that part place a copy of it
+/// of its own instead, made as Paste New makes it: the part as it is shown, all of its features
+/// (the later ones too) and the body the Combine used up removed. The Combine keeps the placement
+/// it used, and nothing else in the design changes. A note says so, as a Combine's does when it
+/// makes a placement independent ([`separate_placements`]). Only the parts that the new placements
+/// alone place more than once there: a Combine that failed before stays as it was.
+pub(crate) fn place_used_parts_apart(s: &mut Session, cmd: &str, made: &[u64]) -> Result<Vec<PlacedApart>> {
+    let new_of = |doc: &solidcraft_doc::Document, part: u64| -> Vec<u64> {
+        made.iter().copied().filter(|id| doc.occurrences.iter().any(|o| o.id == *id && o.component == part)).collect()
+    };
+    // (part, Combine, body), each part once.
+    let mut parts: Vec<(u64, String, String)> = Vec::new();
+    let combines: std::collections::HashMap<u64, &solidcraft_doc::Feature> =
+        s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Combine { keep_tools: false, .. })).map(|f| (f.id, f)).collect();
+    if !made.is_empty() && !combines.is_empty() {
+        // Each result's model is the next one's start, in timeline order; a skipped one (suppressed
+        // or after the marker) built nothing.
+        let mut before: Option<&solidcraft_doc::ModelState> = None;
+        for r in s.model.results.iter().filter(|r| !r.skipped) {
+            if let (Some(f), Some(st)) = (combines.get(&r.id), before) {
+                for used in solidcraft_doc::combine_used_parts(&s.doc, st, f) {
+                    let new = new_of(&s.doc, used.part).len();
+                    if new > 0 && used.placements > 1 && used.placements.saturating_sub(new) <= 1 && parts.iter().all(|p| p.0 != used.part) {
+                        parts.push((used.part, f.name.clone(), used.tool.0.clone()));
+                    }
+                }
+            }
+            before = Some(&*r.state);
+        }
+    }
+    let name_of = |doc: &solidcraft_doc::Document, id: u64| doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
+    let mut apart = Vec::new();
+    for (part, combine, body) in parts {
+        let mine = new_of(&s.doc, part);
+        let placed: Vec<solidcraft_doc::Occurrence> = s.doc.occurrences.iter().filter(|o| mine.contains(&o.id)).cloned().collect();
+        let Some(first) = placed.first() else { continue };
+        let part_name = name_of(&s.doc, part);
+        let refused = |why: &str| {
+            bad(
+                cmd,
+                format!(
+                    "`{combine}` used up `{body}` of {part_name}, so a new placement of it is made a copy of its own, as Paste New makes it, and that is refused: {why}"
+                ),
+            )
+        };
+        // The new placements go first: the copy is made of the design as it was before them.
+        let doc = s.doc_mut();
+        // A mirror image of the part is not one now: it no longer follows the placement it mirrors.
+        doc.assembly.mirrors.retain(|m| !mine.contains(&m.occurrence));
+        doc.remove_occurrences(&mine.iter().copied().collect::<std::collections::BTreeSet<u64>>());
+        s.refresh();
+        let pasted = super::component_clone::paste(s, part, None, first.transform, first.parent, &json!({})).map_err(|e| match e {
+            EngineError::BadParams { msg, .. } => refused(&msg),
+            other => other,
+        })?;
+        let (Some(copy), Some(now)) = (pasted["component"].as_u64(), pasted["occurrence"].as_u64()) else {
+            return Err(refused("it placed no copy"));
+        };
+        let doc = s.doc_mut();
+        // The other new placements place the copy where they were.
+        let mut placements = vec![(first.id, now)];
+        for o in placed.iter().skip(1) {
+            placements.push((o.id, doc.add_occurrence(copy, o.parent, o.transform)?));
+        }
+        let copy_name = name_of(doc, copy);
+        let at = solidcraft_doc::joints::occurrence_world(doc, now);
+        let what = if placements.len() == 1 { "the new placement is" } else { "the new placements place" };
+        let text = format!(
+            "`{combine}` used up `{body}` of {part_name}: placed again, {part_name} would lose it at every placement, and `{combine}` would fail. So {what} a copy of its own, {copy_name}, as Paste New makes it, unlinked from {part_name}."
+        );
+        let id = doc.new_object_id()?;
+        doc.notes.push(solidcraft_doc::notes::Note {
+            id,
+            anchor: Vec3::new(at[3][0], at[3][1], at[3][2]),
+            text,
+            hidden: false,
+            component: 0,
+            plane: None,
+        });
+        apart.push(PlacedApart { placements, said: IndependentPlacement { part: part_name, copy: copy_name, component: copy, combine, body } });
+    }
+    if !apart.is_empty() {
+        s.refresh();
+    }
+    Ok(apart)
+}
+
 fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.combine";
     let target = str_(p, "target").ok_or_else(|| bad(cmd, "`target` must be a body name"))?.to_string();
@@ -6418,7 +6525,17 @@ fn finish_pattern(
             made.push(batch.add(s.doc_mut(), o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
         }
     }
-    Ok(json!({"occurrences": made, "warning": PLACED_ONCE}))
+    // Free copies of a part a Combine used up a body of place a copy of it of its own.
+    let apart = place_used_parts_apart(s, cmd, &made)?;
+    for o in &mut made {
+        *o = PlacedApart::now(&apart, *o);
+    }
+    let mut reply = json!({"occurrences": made, "warning": PLACED_ONCE});
+    if !apart.is_empty() {
+        reply["independent"] =
+            serde_json::to_value(apart.into_iter().map(|a| a.said).collect::<Vec<_>>()).map_err(|e| EngineError::Other(e.to_string()))?;
+    }
+    Ok(reply)
 }
 
 /// Why a pattern of picked placements made free copies instead of a pattern feature.
