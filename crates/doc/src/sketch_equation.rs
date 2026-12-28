@@ -2,7 +2,7 @@
 //! design's parameters. The formulas are evaluated at evenly spaced values of the curve's
 //! variable; the sketch draws a cubic fit spline through those points. How many points: as many
 //! as it takes for the spline to stay within the curve's tolerance of the formulas, checked
-//! between the points, up to the most a spline takes. When the parameters change, a plane
+//! between the points and over the whole of each stretch ([`stray`]), up to the most a spline takes. When the parameters change, a plane
 //! curve's same number of points is placed again (`Document::apply_equation_values`), before
 //! every solve; so are a 3D curve's, unless they no longer keep it within its tolerance: then
 //! it is fitted again as a new curve is, unless a 3D constraint, a feature or another sketch
@@ -23,7 +23,7 @@ use solidcraft_sketch::{
     EquationCurve, MAX_COORD, MAX_EQUATION_TEXT, MAX_SPLINE_POINTS, Sketch, VariableUnit, bezier_distance, bezier_distance3, fit_beziers_mode,
 };
 
-use crate::expr::{self, Defaults, Kind, Value};
+use crate::expr::{self, Defaults, Kind, Spread, Value};
 use crate::{DocError, Result};
 
 /// The tolerance a new equation curve gets (mm).
@@ -305,17 +305,22 @@ fn check_samples3(points: &[Vec3], closed: bool) -> Result<()> {
     Ok(())
 }
 
+/// The pieces of the 3D spline through `points`, one between each two of them.
+fn pieces3(points: &[Vec3]) -> Result<Vec<[Vec3; 4]>> {
+    match points {
+        [] | [_] => Ok(Vec::new()),
+        // Two points: a straight curve, its one piece the line between them.
+        [a, b] => Ok(vec![[*a, *a, *b, *b]]),
+        _ => catmull_rom::beziers(points).ok_or_else(|| DocError::Invalid("the 3D curve's spline is not finite".into())),
+    }
+}
+
 /// How far the 3D spline through `points` strays from the formulas: the largest distance from the
 /// formulas' points a quarter, a half and three quarters of the way between two samples to the
 /// spline's piece between them. The drawn curve's spline is the centripetal Catmull–Rom curve
 /// through the points ([`solidcraft_geom::catmull_rom::beziers`]).
 fn deviation3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f64), points: &[Vec3], d: Defaults) -> Result<f64> {
-    let pieces = match points.len() {
-        0 | 1 => return Ok(0.0),
-        // Two points: a straight curve, its one piece the line between them.
-        2 => vec![[points[0], points[0], points[1], points[1]]],
-        _ => catmull_rom::beziers(points).ok_or_else(|| DocError::Invalid("the 3D curve's spline is not finite".into()))?,
-    };
+    let pieces = pieces3(points)?;
     let step = (b - a) / points.len().saturating_sub(1).max(1) as f64;
     let mut worst: f64 = 0.0;
     for (i, piece) in pieces.iter().enumerate() {
@@ -327,6 +332,112 @@ fn deviation3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, 
         }
     }
     Ok(worst)
+}
+
+/// How many places [`stray`] asks the formulas at, at most.
+const MAX_PLACES: usize = 4_000;
+
+/// A stretch of a span whose curve is not yet known to be near the spline: at most `bound` away.
+struct Stretch {
+    bound: f64,
+    span: usize,
+    from: f64,
+    to: f64,
+}
+
+impl PartialEq for Stretch {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Stretch {}
+impl PartialOrd for Stretch {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Stretch {
+    /// The one that can stray furthest first, then the first along the curve.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.bound.total_cmp(&other.bound).then(other.span.cmp(&self.span)).then(other.from.total_cmp(&self.from))
+    }
+}
+
+/// Look for a place where the curve is further than `tolerance` from its spline, however narrow
+/// the bump: the distance there, or the largest found. Samples step over a bump that lies between
+/// them (#10404). Here each stretch of the curve is also bounded: the formulas are worked out over
+/// all of it at once ([`expr::Spread`]), which gives a box the curve cannot leave. A stretch whose
+/// box is all near the spline is done; the one that can stray furthest is halved and asked again.
+/// It ends when nothing is left that could be outside the tolerance, or at [`MAX_PLACES`]: then
+/// only a bump smaller than the boxes left, about a thousandth of the curve's length, is not seen.
+///
+/// `spans`: how many pieces the spline has, one between each two samples. `at` gives the curve's
+/// point at a place of the variable, `within` the box of its points between two, and `distance`
+/// how far a point is from a piece.
+fn stray<const N: usize>(
+    (a, b): (f64, f64),
+    spans: usize,
+    tolerance: f64,
+    at: impl Fn(f64) -> Result<[f64; N]>,
+    within: impl Fn(f64, f64) -> Option<[(f64, f64); N]>,
+    distance: impl Fn(usize, [f64; N]) -> f64,
+) -> Result<f64> {
+    let step = (b - a) / spans.max(1) as f64;
+    let mut worst: f64 = 0.0;
+    let ask = |span: usize, from: f64, to: f64| -> Result<(f64, Stretch)> {
+        let q = at(a + step * (span as f64 + 0.5 * (from + to)))?;
+        let here = distance(span, q);
+        let reach = within(a + step * (span as f64 + from), a + step * (span as f64 + to)).map_or(f64::INFINITY, |sides| {
+            sides.iter().zip(q).map(|((lo, hi), q)| (q - lo).max(hi - q).max(0.0)).fold(0.0, |sum: f64, side| sum.det_hypot(side))
+        });
+        let bound = here + reach;
+        Ok((here, Stretch { bound: if bound.is_nan() { f64::INFINITY } else { bound }, span, from, to }))
+    };
+    let mut open = std::collections::BinaryHeap::new();
+    let mut left = MAX_PLACES;
+    for span in 0..spans {
+        let (here, stretch) = ask(span, 0.0, 1.0)?;
+        worst = worst.max(here);
+        left = left.saturating_sub(1);
+        if stretch.bound > tolerance {
+            open.push(stretch);
+        }
+    }
+    while let Some(Stretch { span, from, to, .. }) = open.pop() {
+        let middle = 0.5 * (from + to);
+        // One place outside the tolerance settles it.
+        if left < 2 || worst > tolerance {
+            break;
+        }
+        // A jump of the formulas stays a jump however short the stretch is.
+        if to - from < 1e-9 {
+            continue;
+        }
+        left -= 2;
+        for (from, to) in [(from, middle), (middle, to)] {
+            let (here, stretch) = ask(span, from, to)?;
+            worst = worst.max(here);
+            if stretch.bound > tolerance {
+                open.push(stretch);
+            }
+        }
+    }
+    Ok(worst)
+}
+
+/// A formula's values (mm) while the variable is between `from` and `to`; none where it may be
+/// undefined or out of range there.
+fn formula_within(vals: &BTreeMap<String, Value>, e: &str, variable: &str, (from, to): (Value, Value), d: Defaults) -> Option<(f64, f64)> {
+    let lookup = |n: &str| {
+        if n == variable {
+            Ok(Spread::between(from, to))
+        } else {
+            vals.get(n).copied().map(Spread::from).ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
+        }
+    };
+    let spread = expr::eval_spread(e, &lookup, d).ok()?;
+    let side = |v: Value| v.to_kind_in(Kind::Length, d).ok();
+    Some((side(spread.lo)?, side(spread.hi)?))
 }
 
 /// Check an equation's text and tolerance before any evaluation.
@@ -371,12 +482,35 @@ pub fn sample(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize, 
     Ok(EquationFit { points, closed, deviation })
 }
 
+/// [`stray`] of a plane curve's spline.
+fn stray_from(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &EquationFit) -> Result<f64> {
+    let d = curve_defaults(vals, eq);
+    let pieces = fit_beziers_mode(&fit.points, fit.closed).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let at = |t: f64| {
+        let q = point_at(vals, eq, t, d).map_err(|e| DocError::Expr(format!("at {} = {}: {e}", eq.variable(), short(t))))?;
+        Ok([q.x, q.y])
+    };
+    let within = |from: f64, to: f64| {
+        let ends = (variable_value(eq, from, d), variable_value(eq, to, d));
+        let x = match &eq.x {
+            Some(e) => formula_within(vals, e, eq.variable(), ends, d)?,
+            None => (from.min(to) * d.len, from.max(to) * d.len),
+        };
+        Some([x, formula_within(vals, &eq.y, eq.variable(), ends, d)?])
+    };
+    let distance = |i: usize, [x, y]: [f64; 2]| pieces.get(i).map_or(0.0, |piece| bezier_distance(piece, Vec2::new(x, y)));
+    stray(range(vals, eq, d)?, pieces.len(), eq.tolerance, at, within, distance)
+}
+
 /// The points of an equation curve, as few as keep the spline within its tolerance of the
 /// formulas. Refused when even the most points a spline takes are not close enough.
 pub fn fit(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<EquationFit> {
     let mut count = FIRST_COUNT;
     for _ in 0..MAX_ROUNDS {
-        let fit = sample(vals, eq, count, None)?;
+        let mut fit = sample(vals, eq, count, None)?;
+        if fit.deviation <= eq.tolerance {
+            fit.deviation = fit.deviation.max(stray_from(vals, eq, &fit)?);
+        }
         if fit.deviation <= eq.tolerance {
             return Ok(fit);
         }
@@ -421,12 +555,33 @@ pub fn sample3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize,
     Ok(EquationFit3 { points, closed, deviation })
 }
 
+/// [`stray`] of a 3D curve's spline.
+fn stray_from3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &EquationFit3) -> Result<f64> {
+    let (Some(x), Some(z)) = (&eq.x, &eq.z) else { return Ok(0.0) };
+    let d = curve_defaults(vals, eq);
+    let pieces = pieces3(&fit.points)?;
+    let at = |t: f64| {
+        let q = point_at3(vals, eq, t, d).map_err(|e| DocError::Expr(format!("at {} = {}: {e}", eq.variable(), short(t))))?;
+        Ok([q.x, q.y, q.z])
+    };
+    let within = |from: f64, to: f64| {
+        let ends = (variable_value(eq, from, d), variable_value(eq, to, d));
+        let side = |e: &str| formula_within(vals, e, eq.variable(), ends, d);
+        Some([side(x)?, side(&eq.y)?, side(z)?])
+    };
+    let distance = |i: usize, [x, y, z]: [f64; 3]| pieces.get(i).map_or(0.0, |piece| bezier_distance3(piece, Vec3::new(x, y, z)));
+    stray(range(vals, eq, d)?, pieces.len(), eq.tolerance, at, within, distance)
+}
+
 /// The 3D points of an equation curve, as few as keep the spline within its tolerance of the
 /// formulas. Refused when even the most points a spline takes are not close enough.
 pub fn fit3(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<EquationFit3> {
     let mut count = FIRST_COUNT;
     for _ in 0..MAX_ROUNDS {
-        let fit = sample3(vals, eq, count, None)?;
+        let mut fit = sample3(vals, eq, count, None)?;
+        if fit.deviation <= eq.tolerance {
+            fit.deviation = fit.deviation.max(stray_from3(vals, eq, &fit)?);
+        }
         if fit.deviation <= eq.tolerance {
             return Ok(fit);
         }
@@ -719,6 +874,68 @@ mod tests {
             assert!(far <= 2.0 * tol, "{y} at {tol} mm: {} points, {far} mm off at worst", f.points.len());
         }
         assert_eq!(drawn, 3, "the three coarser waves are drawn, the finer ones refused");
+    }
+
+    /// A bump narrower than the samples and the places between them was left out: a 2 mm spike came
+    /// in as a flat line, reported 1e-15 mm off it (#10404). Now the curve follows it, or is
+    /// refused as too fine, wherever the bump is and however narrow. The distances are measured on
+    /// the bump itself, which the formulas place.
+    #[test]
+    fn a_narrow_bump_is_followed_or_refused_wherever_it_is() {
+        let vals = BTreeMap::new();
+        let mut drawn = 0;
+        for width in [5.0, 20.0, 60.0, 200.0, 1_000.0, 20_000.0] {
+            for middle in [0.013, 3.1, 5.03, 7.77, 9.9] {
+                let mut e = eq(None, &format!("2 * exp(-((x - {middle}) * {width}) ^ 2)"), "0", "10");
+                e.tolerance = 0.05;
+                let fit = match fit(&vals, &e) {
+                    Ok(fit) => fit,
+                    Err(why) => {
+                        assert!(why.to_string().contains("points stray"), "{why}");
+                        continue;
+                    }
+                };
+                drawn += 1;
+                let pieces = fit_beziers_mode(&fit.points, fit.closed).unwrap();
+                let d = defaults(&vals, false);
+                for k in -30..=30 {
+                    let at = middle + f64::from(k) * 0.1 / width;
+                    if (0.0..=10.0).contains(&at) {
+                        let q = point_at(&vals, &e, at, d).unwrap();
+                        let far = pieces.iter().map(|piece| bezier_distance(piece, q)).fold(f64::INFINITY, f64::min);
+                        assert!(far <= e.tolerance, "{} at {at}: {far} mm off", e.y);
+                    }
+                }
+            }
+        }
+        assert!((5..30).contains(&drawn), "the wide bumps are drawn, the narrow ones refused: {drawn}");
+        // An arc that strayed 0.0106 mm between the places asked, with 36 points and a report of
+        // 0.0099 mm, gets the points it needs.
+        let e = eq(Some("21 * cos(t)"), "14.2 * sin(t)", "0", "202");
+        let arc = fit(&vals, &e).unwrap();
+        let pieces = fit_beziers_mode(&arc.points, arc.closed).unwrap();
+        let d = defaults(&vals, false);
+        for k in 0..=10_000 {
+            let along = f64::from(k) / 10_000.0;
+            let q = point_at(&vals, &e, 202.0 * along, d).unwrap();
+            let under = ((along * pieces.len() as f64) as usize).min(pieces.len() - 1);
+            assert!(bezier_distance(&pieces[under], q) <= DEFAULT_TOLERANCE, "at {}", 202.0 * along);
+        }
+        // The same in space.
+        let e = eq3("t", "2 * exp(-((t - 3.1) * 1000) ^ 2)", "t / 2", "0", "10");
+        assert!(fit3(&vals, &e).unwrap_err().to_string().contains("points stray"));
+    }
+
+    /// A formula with a corner, a step or a gap between the samples: a corner is followed, a step
+    /// and a pole are refused, though every sample is on a straight line.
+    #[test]
+    fn a_corner_a_step_and_a_pole_between_the_samples_are_seen() {
+        let vals = BTreeMap::new();
+        let fits = |y: &str| fit(&vals, &eq(None, y, "0", "10")).map(|f| f.deviation);
+        assert!(fits("max(0, 0.02 - abs(x - 3.1))").unwrap() <= DEFAULT_TOLERANCE);
+        assert!(fits("max(0, 1 - 200 * abs(x - 3.1))").is_err());
+        assert!(fits("if(lt(abs(x - 3.1), 0.0001), 1, 0)").is_err());
+        assert!(fits("1e-9 / (x - 3.1)").is_err());
     }
 
     #[test]
