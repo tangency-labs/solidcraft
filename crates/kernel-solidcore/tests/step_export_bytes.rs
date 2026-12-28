@@ -224,8 +224,9 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "0b968627d063e992"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "1eba17acf9df55a9"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
-    // exported uncertainty (then the widest tolerance, 1e-6 since #42543), from
-    // 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
+    // exported uncertainty (then twice the widest edge's proved distance from its trims, 1e-6
+    // since #42543), from 0.00010310795324751082 mm to 9.994469179163577E-5 mm. `certified_lift`
+    // has since proved 2.1315725474e-5 mm as the widest, which the 1e-6 does not show.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "9afcfcaa522da3b7"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "3efb101ccda94324"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
@@ -313,6 +314,9 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/tube_fitted_edge_seam_vertex.step", "c2cc4af53981046a"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "0ec89ef8a9a91b29"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1316f683b5c0bd50"),
+    // Line #8, the uncertainty, follows the widest edge's proved distance from its trims, 4.5497e-4 mm
+    // on the flat end faces. The two wavy edges stand 4.1288e-4 mm off their trims on the wall (the
+    // largest at 20,001 parameters) and `certified_lift` proves 4.4069e-4 for those.
     ("tests/step-regressions/wavy_wall_breaks_close_together.step", "84fd1462e8550ade"),
     ("(assembly)", "86173d4e44182a16"),
 ];
