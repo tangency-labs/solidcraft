@@ -98,7 +98,8 @@ fn offset_face_clips_a_blind_floor_against_a_cone() {
 #[test]
 fn a_cone_inset_past_a_blind_floor_saved_by_0_75_0_is_said_and_made_again() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cone-inset-blind-hole-0.75.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..crate::session() };
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     let saved = volume(&mut opened);
     assert!((saved - 22_327.972_705_2).abs() < 1e-3, "shown as 0.75.0 saved it: {saved}");
