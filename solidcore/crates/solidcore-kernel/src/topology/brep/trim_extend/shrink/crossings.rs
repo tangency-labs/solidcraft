@@ -1,5 +1,5 @@
 //! What makes a moved edge's distance too far where its construction does not fail: whether it
-//! folds ([`bends_within`]), crosses itself or another edge of the face ([`crosses_nothing`]), and
+//! folds ([`folds_from`]), crosses itself or another edge of the face ([`crosses_nothing`]), and
 //! what makes it no edge at all: a corner within it ([`no_corner`]). Decided from the geometry,
 //! before a face is built: the face's own check (its edges' and its loops' order) says nothing of
 //! a loop that crosses itself.
@@ -23,7 +23,7 @@ use crate::surface::extend::ExtendRefusal;
 
 use super::{meetings, too_far, unsupported, NewCurve, Use, OP};
 
-/// The pieces each knot span of an edge is looked at in: for its tightest bend, for whether it
+/// The pieces each knot span of an edge is looked at in: for how it bends, for whether it
 /// turns back, and, moved, for a crossing with itself.
 const PIECES_PER_SPAN: usize = 4;
 
@@ -100,60 +100,50 @@ pub(super) fn no_corner(
     Ok(())
 }
 
-/// The golden section, and the steps of it that close a piece of a span to a 10^-10th of it.
-const GOLDEN: f64 = 0.618_033_988_749_894_9;
-const GOLDEN_STEPS: usize = 48;
+/// How near its limit [`folds_from`] tells a fold, as a fraction of the distance: well inside the
+/// step the search for the longest pull-back stops at ([`super::SEARCH_STEP`]).
+const FOLD_STEP: f64 = 1.0e-7;
 
-/// Whether the plane curve `c` over `ivl` bends, somewhere, about a centre within `distance` of it
-/// on the side it is moved to (its `left` about the plane's `normal`, or its right): there its
-/// offset by the distance runs against it. The tightest bend of each piece of it ([`pieces_of`])
-/// is found by golden section, the ends of the piece read from within it (the curvature jumps at a
-/// knot).
-pub(super) fn bends_within(
+/// The most times [`folds_from`] halves its bracket: 2^-64 of it is past [`FOLD_STEP`].
+const FOLD_HALVINGS: usize = 64;
+
+/// Where the plane curve `c` over `ivl`, moved `distance` to one side (its `left` about the
+/// plane's `normal`, or its right), folds: from the distance given on, at most `distance` and
+/// within [`FOLD_STEP`] of the radius of its tightest bend to that side, it bends somewhere about
+/// a centre within the distance ([`Curve::bends_within`]), where its offset runs against it.
+/// `None` where it is proved to bend about none within `distance`. A stretch within a thousandth
+/// of `tol` is no bend of its own.
+///
+/// # Errors
+///
+/// Those of [`Curve::bends_within`].
+pub(super) fn folds_from(
     k: &Kernel,
     c: &Curve,
     ivl: &Extent1d,
     normal: Vec3,
     left: bool,
     distance: f64,
-) -> Result<bool> {
-    // the curvature toward the side it moves to
-    let bend = |t: f64, at_max: bool| -> Result<f64> {
-        let d = c.evaluate(k, t, 2, at_max, true)?;
-        let (Some(d1), Some(d2)) = (d.get(1), d.get(2)) else {
-            return Err(SolidError::invalid_input(OP, "an edge without derivatives"));
-        };
-        let speed = d1.length();
-        let to_left = normal.cross(*d1).dot(*d2) / (speed * speed * speed);
-        Ok(if left { to_left } else { -to_left })
-    };
-    let tight = |b: f64| b * distance >= 1.0;
-    for w in pieces_of(k, c, ivl)?.windows(2) {
-        let [a, z] = w else { continue };
-        if tight(bend(*a, false)?) || tight(bend(*z, true)?) {
-            return Ok(true);
+    tol: f64,
+) -> Result<Option<f64>> {
+    let folds = |d: f64| c.bends_within(k, ivl, normal, left, d, 1.0e-3 * tol);
+    if !folds(distance)? {
+        return Ok(None);
+    }
+    // a curve that bends about a centre within a distance does so within any longer one
+    let (mut clear, mut from) = (0.0, distance);
+    for _ in 0..FOLD_HALVINGS {
+        if from - clear <= FOLD_STEP * from {
+            break;
         }
-        let (mut lo, mut hi) = (*a, *z);
-        let (mut x, mut y) = (hi - GOLDEN * (hi - lo), lo + GOLDEN * (hi - lo));
-        let (mut at_x, mut at_y) = (bend(x, false)?, bend(y, false)?);
-        for _ in 0..GOLDEN_STEPS {
-            if tight(at_x) || tight(at_y) {
-                return Ok(true);
-            }
-            if at_x < at_y {
-                lo = x;
-                (x, at_x) = (y, at_y);
-                y = lo + GOLDEN * (hi - lo);
-                at_y = bend(y, false)?;
-            } else {
-                hi = y;
-                (y, at_y) = (x, at_x);
-                x = hi - GOLDEN * (hi - lo);
-                at_x = bend(x, false)?;
-            }
+        let mid = 0.5 * (clear + from);
+        if folds(mid)? {
+            from = mid;
+        } else {
+            clear = mid;
         }
     }
-    Ok(false)
+    Ok(Some(from))
 }
 
 /// Whether the boxes proved to hold `a` and `b` lie apart by more than `tol`; no where one has
@@ -267,7 +257,7 @@ fn pieces_by_turn(k: &Kernel, c: &Curve, ivl: &Extent1d, tol: f64) -> Result<Vec
 /// Whether the moved edge `c` crosses or touches itself: some two of its pieces
 /// ([`pieces_by_turn`]) that do not follow one another meet. The offset of a spline round a waist
 /// no wider than twice the distance crosses itself there, and does not fail. (One that folds, past
-/// a radius of curvature, is told before by [`bends_within`].) A line and a circle's arc do not.
+/// a radius of curvature, is told before by [`folds_from`].) A line and a circle's arc do not.
 pub(super) fn crosses_itself(k: &Kernel, c: &Curve, tol: f64) -> Result<bool> {
     match c.kind() {
         CurveKind::Line(_) => return Ok(false),

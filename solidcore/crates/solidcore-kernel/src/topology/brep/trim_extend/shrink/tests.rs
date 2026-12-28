@@ -775,7 +775,7 @@ fn a_stop_in_the_search_is_passed_on() {
     k.set_cancel_token(count.clone());
     assert!(matches!(
         all_runs(&mut k, &b, f, &[vec![top]], 15.0, Way::IntoFace, Proof::Now),
-        Ok(Err(ExtendRefusal::PastFarSide))
+        Ok(Err((ExtendRefusal::PastFarSide, None)))
     ));
     let first = count.polls().unwrap();
     assert!(first > 0, "the construction polls the kernel's token");
@@ -783,6 +783,23 @@ fn a_stop_in_the_search_is_passed_on() {
     match shrink_trim(&mut k, &b, f, &[top], 15.0) {
         Err(e) => assert!(e.is_out_of_fuel(), "{e:?}"),
         Ok(_) => panic!("built past the far side"),
+    }
+}
+
+/// A fold in a plane knows its limit from the edge: the disc of radius 10 pulled back 12 folds from
+/// 10 on, the radius of its rim, told by the step that refuses it to a 10^-7th part.
+#[test]
+fn a_fold_tells_the_distance_it_starts_at() {
+    let mut k = Kernel::default();
+    let circle = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 360.0).unwrap());
+    let b = create_planar_faces(&mut k, &[circle]).unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+    match all_runs(&mut k, &b, f, &[vec![e]], 12.0, Way::IntoFace, Proof::Now) {
+        Ok(Err((ExtendRefusal::Folds, Some(from)))) => {
+            assert!((from - 10.0).abs() <= 2e-6, "{from}");
+        }
+        other => panic!("{:?}", other.map(|r| r.map(|_| ()))),
     }
 }
 

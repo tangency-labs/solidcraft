@@ -49,8 +49,8 @@
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{
-    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, GeodesicError, Overrun,
-    Side,
+    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, geodesic_run,
+    GeodesicError, GeodesicOffset, Overrun, Side,
 };
 use crate::error::{native_failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -670,7 +670,14 @@ pub(super) fn geodesic(
     reach: f64,
     tol: f64,
 ) -> Result<Curve> {
-    let g = geodesic_from(k, s, dom, from, d, reach, 0.1 * tol).map_err(overran)?;
+    settled(
+        geodesic_from(k, s, dom, from, d, reach, 0.1 * tol).map_err(overran)?,
+        tol,
+    )
+}
+
+/// The geodesic `g`, where it is within a tenth of `tol`.
+fn settled(g: GeodesicOffset, tol: f64) -> Result<Curve> {
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !(g.worst <= 0.1 * tol) {
         // the geodesic is not within a tenth of the tolerance
@@ -680,6 +687,23 @@ pub(super) fn geodesic(
         });
     }
     Ok(g.curve)
+}
+
+/// [`geodesic`] read off one integration ([`geodesic_run`]): what a pull-back carries its edge on
+/// by. (What a face is grown by keeps [`geodesic`]: its curves are saved, to the last digit.)
+pub(super) fn geodesic_carried(
+    k: &Kernel,
+    s: &Surface,
+    dom: &Extent2d,
+    from: Point3,
+    d: Vec3,
+    reach: f64,
+    tol: f64,
+) -> Result<Curve> {
+    settled(
+        geodesic_run(k, s, dom, from, d, reach, 0.1 * tol).map_err(overran)?,
+        tol,
+    )
 }
 
 /// `c` over `[0, to]`.

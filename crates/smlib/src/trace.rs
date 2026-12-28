@@ -222,7 +222,8 @@ pub(crate) enum PickKind {
     NearestFace,
 }
 
-/// What one point picked: the entity's index in the body's list of its kind, and where it is
+/// What one point picked: the entity's index (an edge's in the record the body is written as, any
+/// other's in the body's list of its kind), and where it is
 /// (an edge's end points, a vertex's point), or why it picked none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pick {
@@ -379,7 +380,8 @@ mod tests {
         let along = sheet.core().face_loops(&sheet.core().own_order(), 0).unwrap().concat();
         assert_eq!(along.len(), 5);
         assert!(!along.is_sorted(), "the list runs along the loop: {along:?}");
-        let corners: Vec<[f64; 3]> = sheet.to_native().unwrap().vertices.iter().map(|v| v.point).collect();
+        let record = sheet.to_native().unwrap();
+        let corners: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
         assert_eq!(corners.len(), 5);
         for corner in corners {
             let run = Run::new();
@@ -395,6 +397,12 @@ mod tests {
                 .unwrap();
             let ends: Vec<[f64; 3]> = serde_json::from_value(params["edges"]["picked"][0]["at"].clone()).unwrap();
             assert_eq!(ends.len(), 2, "{params}");
+            // the index is the edge's in the record the sheet is written as, where a replay reads it
+            let index = params["edges"]["picked"][0]["index"].as_u64().unwrap() as usize;
+            for v in record.edges[index].vertices.unwrap() {
+                let p = record.vertices[v as usize].point;
+                assert!(ends.iter().any(|q| p.iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-9)), "{corner:?}: edge {index}, {params}");
+            }
             for end in ends {
                 assert!(!left.iter().any(|v| v.point.iter().zip(end).all(|(a, b)| (a - b).abs() < 1e-6)), "{corner:?}: {params}");
             }

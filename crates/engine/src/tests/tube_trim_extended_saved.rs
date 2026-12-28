@@ -26,7 +26,15 @@ fn a_trim_that_extends_a_tube_saved_by_0_74_0_is_made_again_the_same() {
         assert!(rel(t, tube) < 1e-7 && rel(v, 100.0) < 1e-7, "{when}: {t}, {v}");
     };
     check(&mut s, "as saved");
+    // the trim is what waits, and what is built: its result is another one than the saved model's
+    assert!(s.recheck.is_some(), "0.74.0's trim is made again beside the saved one");
+    let body = |s: &Session, name: &str| s.model.state().body(name).unwrap().body.clone();
+    let saved = ["T", "V"].map(|name| body(&s, name));
     let said = s.settle_recheck(true);
+    assert!(s.recheck.is_none(), "taken");
+    for (name, was) in ["T", "V"].iter().zip(&saved) {
+        assert!(!body(&s, name).same_shape(was), "{name} is still the body read from the file");
+    }
     assert!(said.is_empty() && !s.is_dirty(), "the same within the tolerance: {said:?}");
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(errors.is_empty(), "{errors:?}");

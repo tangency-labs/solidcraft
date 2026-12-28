@@ -1156,3 +1156,38 @@ fn an_arc_with_no_short_way_round_or_bad_inputs_is_refused() {
     // the normal: no part along the surface
     assert!(geodesic_arc(&k, &s, &dom, c, Vec3::new(1.0, 0.0, 0.0), round, 2.0, 1e-7).is_err());
 }
+
+/// The helix of [`a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box`] and the ruling that
+/// stops at the wall's top, read off one integration at each count of stations: the same curves,
+/// within the settling, and at most a quarter of the steps. (Each integration of 16 steps or more
+/// polls once a step; the first 17 stations and the 16 middles between them are 32 of them that
+/// each start again.)
+#[test]
+fn a_geodesic_read_off_one_integration_is_the_same_in_far_fewer_steps() {
+    use crate::kernel::CancelToken;
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let a = std::f64::consts::FRAC_PI_6;
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let slant = Vec3::new(0.0, det::cos(a), det::sin(a));
+    let from = Vec3::new(5.0, 0.0, 1.0);
+    for (way, length, ran) in [(slant, 8.0, 8.0), (up, 20.0, 9.0)] {
+        let polls = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(polls.clone());
+        geodesic_from(&k, &s, &dom, from, way, length, 1e-7).unwrap();
+        let apart = polls.polls().unwrap();
+        let one = geodesic_run(&k, &s, &dom, from, way, length, 1e-7).unwrap();
+        let together = polls.polls().unwrap() - apart;
+        assert!(4 * together <= apart, "{together} steps, not {apart}");
+        assert!(one.worst <= 1e-7, "{}", one.worst);
+        let end = one.curve.natural_interval().max();
+        assert!((end - ran).abs() <= 1e-6, "{end}");
+        for i in 0..=64 {
+            let at = end * f64::from(i) / 64.0;
+            let th = at * way.y / 5.0;
+            let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 1.0 + at * way.z);
+            let p = one.curve.evaluate_point(&k, at).unwrap();
+            assert!(p.distance(want) <= 1e-6, "{at}: {p:?} vs {want:?}");
+        }
+    }
+}

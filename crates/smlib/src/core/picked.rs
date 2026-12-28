@@ -1,4 +1,5 @@
-//! What a pick by points chose, as indices into the body's own lists: for the operations a trace
+//! What a pick by points chose, as indices (an edge's into the body's record, a face's and a
+//! vertex's into the body's own lists): for the operations a trace
 //! records ([`crate::trace`]), so the corpus names its edges, faces and corners by topology
 //! index as well as by the points the operation was given. Each point is picked alone, by the
 //! picker the operation runs (solidcore-ops' [`solidcore_ops::pick`], and the nearest edge or
@@ -16,13 +17,18 @@ use crate::trace::{Pick, PickKind};
 
 const CALL: &str = "trace pick";
 
-/// The entity each of `points` picks within `tolerance` on `body`, as [`Pick`]s: its index in
-/// the body's list of that kind (`None` where the point picks none or is ambiguous) and, for an
+/// The entity each of `points` picks within `tolerance` on `body`, as [`Pick`]s: its index (an
+/// edge's in the record the body is written as, which a replay reads its picks in; a face's or a
+/// vertex's in the body's own list) (`None` where the point picks none or is ambiguous) and, for an
 /// edge, its end points; for a vertex, its point.
 pub(crate) fn picks(body: &Body, kind: PickKind, points: &[[f64; 3]], tolerance: f64) -> Result<Vec<Pick>> {
     let b = ops_on(CALL, &[], || body.copy())?;
     let order = b.own_order();
     let adjacency = ops_on(CALL, &[], || b.adjacency(&order))?;
+    let recorded = match kind {
+        PickKind::Edge | PickKind::NearestEdge => recorded_edges(&b, &order)?,
+        _ => Vec::new(),
+    };
     let mut out = Vec::with_capacity(points.len());
     for p in points {
         let one = std::slice::from_ref(p);
@@ -53,9 +59,21 @@ pub(crate) fn picks(body: &Body, kind: PickKind, points: &[[f64; 3]], tolerance:
                 adjacency.vertex_points.get(v).map(|q| vec![*q]).unwrap_or_default()
             }),
         };
-        out.push(pick);
+        out.push(match (kind, pick.index) {
+            (PickKind::Edge | PickKind::NearestEdge, Some(own)) => Pick { index: recorded.get(own).copied().flatten(), ..pick },
+            _ => pick,
+        });
     }
     Ok(out)
+}
+
+/// The place in the record `b` is written as of each edge of its own list: the record lists them
+/// in its canonical order. (Of an edge written in several pieces, its first; none for one the
+/// record leaves out.)
+fn recorded_edges(b: &Body, own: &solidcore_ops::Order) -> Result<Vec<Option<usize>>> {
+    let (_, record) = ops_on(CALL, &[], || b.to_record())?;
+    let places = record.record_edges();
+    Ok(own.edges.iter().map(|e| places.get(e).map(|&i| i as usize)).collect())
 }
 
 /// A one-point pick as a [`Pick`], `at` giving the picked entity's points.

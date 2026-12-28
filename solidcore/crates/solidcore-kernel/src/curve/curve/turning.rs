@@ -34,6 +34,8 @@ use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 
+mod bend;
+
 const OP: &str = "curve::curve::turning::add_turning_points";
 
 /// The deepest a piece is halved. Each level at least halves the bound on the
