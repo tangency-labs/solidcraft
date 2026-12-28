@@ -1026,6 +1026,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
         // The page kept v1's large wasm.
         check_kept_in_parts(&mut cdp, "v1")?;
         check_unfinished_parts(&mut cdp, "v1")?;
+        check_parts_read_under_lock(&mut cdp, "v1")?;
         check_compute_bundle(&mut cdp, "v1")?;
     }
 
@@ -1431,6 +1432,32 @@ fn check_unfinished_parts(cdp: &mut Cdp, build: &str) -> Result<(), String> {
     ))?;
     if result != json!({ "answered": false, "again": true }) {
         return Err(format!("app-{build}.wasm from an unfinished build: {result}"));
+    }
+    Ok(())
+}
+
+/// Offline: a build's cache can't be deleted between two parts of an answer, which would then be cut
+/// short: the worker reads them under the build's lock, so it waits for whoever holds the lock alone.
+fn check_parts_read_under_lock(cdp: &mut Cdp, build: &str) -> Result<(), String> {
+    let result = cdp.eval(&format!(
+        "(async () => {{
+            const at = new URL('app-{build}.wasm', location.href).href, last = at + '~part/1';
+            const names = await caches.keys();
+            const name = (await Promise.all(names.map(async (n) => (await caches.match(last, {{ cacheName: n }})) && n))).find(Boolean);
+            const cache = await caches.open(name), kept = await cache.match(last);
+            let answer;
+            await navigator.locks.request(name, async () => {{
+                await cache.delete(last);
+                answer = fetch(at).then(async (r) => r.ok && (await r.arrayBuffer()).byteLength, () => false);
+                await Promise.race([answer, new Promise((done) => setTimeout(done, 500))]);
+                await cache.put(last, kept);
+            }});
+            return await answer;
+        }})()"
+    ))?;
+    let expected = json!(large_wasm(build).len());
+    if result != expected {
+        return Err(format!("app-{build}.wasm while its build's lock was held: {result} bytes, not {expected}"));
     }
     Ok(())
 }

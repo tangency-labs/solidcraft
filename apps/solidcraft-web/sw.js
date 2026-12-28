@@ -125,11 +125,15 @@ async function stored(request, name) {
   if (kept) return kept;
   const at = request.url.split(/[?#]/)[0];
   const find = (i) => caches.match(part(at, i), { cacheName: name });
-  let next = await find(0), i = 0;
-  if (!next || !(await whole(name))) return undefined;
-  const headers = next.headers, parts = [];
-  for (; next; next = await find(++i)) parts.push(await next.blob());
-  return new Response(new Blob(parts), { headers });
+  if (!(await find(0))) return undefined;
+  // In use while it is read: without a part that is deleted meanwhile, the file would look whole.
+  return using(name, async () => {
+    let next = await find(0), i = 0;
+    if (!next || !(await whole(name))) return undefined;
+    const headers = next.headers, parts = [];
+    for (; next; next = await find(++i)) parts.push(await next.blob());
+    return new Response(new Blob(parts), { headers });
+  });
 }
 
 /**
