@@ -337,15 +337,15 @@ impl Writer<'_> {
             Ok(Carrier { surface, keeps: map.keeps_normal(), chart: Some(map), defined: None })
         };
         if let Some((kind, _)) = definition(&face.surface) {
-            if !matches!(face.surface, Surface::Blend { .. } | Surface::BallPatch { .. }) {
-                return net(kind, NotKeptReason::NotCarried, self);
-            }
             let mut made = Made::default();
             let unproved = self.unproved.contains(&(f as usize));
             let stated = face.nurbs.as_ref().ok_or_else(|| "it has no net".to_owned());
             return match stated.and_then(|net| defined(&format!("d{f}"), &face.surface, net, unproved, &mut made)) {
                 Err(why) => net(kind, NotKeptReason::Other(why), self),
                 Ok(defined) => {
+                    if let Some(why) = made.lost {
+                        self.lost(item, kind, NotKeptReason::Other(why));
+                    }
                     self.model.surfaces.append(&mut made.surfaces);
                     self.model.curves.append(&mut made.curves);
                     let (surface, map) = step_surface(face.parameters(), tolerance).map_err(plain).map_err(of)?;

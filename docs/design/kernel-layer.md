@@ -738,13 +738,15 @@ a definition made from other surfaces and curves of the model.
 | Chamfer | the same with a straight section: its two offsets, or its setbacks, and the sizes it was asked by |
 | Offset | the surface and the signed distance along its natural normal |
 | Ball patch | centre and radius |
+| Screw wall (a thread's flank, a coil's side) | the profile, axis, pitch, taper and stations |
 
 - **A support may itself be a round by its definition**, three deep, as in the record.
 - **The bits cross.** A net's points are written multiplied by their weights, as the record keeps
   them, so the bound beside a definition is still about the net the reader has.
 - **A definition read is a claim until it is proved.** The adapter makes the record's own
   definition from it, and the kernel certifies the face's net against that before the face gets
-  it. One that fails, or that says too little for solidcore, leaves the face on its net, and the reason comes
+  it. A screw wall, which the kernel only labels, is checked on every span of its net. One that
+  fails, or that says too little for solidcore, leaves the face on its net, and the reason comes
   back with the body (`HandedOver::not_kept`). It is never replaced by a guess.
 - **What only one kernel has crosses as its net, named face by face:** a chamfer whose setbacks
   are held from the edge at each station, a ball that stands off its supports by two sizes, an

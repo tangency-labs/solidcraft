@@ -1,5 +1,5 @@
 //! What a face is, read from the model beside its net: the record's own definition of a round, a
-//! chamfer, an offset or a piece of a ball, made from the model's and proved on the
+//! chamfer, an offset, a piece of a ball or a screw wall, made from the model's and proved on the
 //! face's net before the face is given it.
 //!
 //! The model's word is input here and nothing more. The recipe is made in the space and the unit
@@ -9,6 +9,10 @@
 //! costs the face its definition and never its net, and the reason comes back in words. What is
 //! made from a recipe that is lost is lost with it: it never becomes a round on, or an offset of,
 //! the net that is left.
+//!
+//! A screw wall's half angles are not in the model, which has each as half its span's width. One
+//! that comes out above the kernel's limit by the stations' rounding is set to the limit, and how
+//! far that can move the wall is added to its bound.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -21,19 +25,20 @@ use solidcore_record::brep::blend::{
     ParameterMapRecord, PlaneSupportRecord, ProceduralBlendRecord, RECORD_MAX_DEPTH, RadiusRecord, RevolutionRecord, SupportKindRecord,
     SupportRecord,
 };
-use solidcore_record::brep::{Brep, Curve, Frame, MAX_ITEMS, Surface};
+use solidcore_record::brep::sweep::{MAX_HALF_ANGLE, RadialLaw, SweepDefinition, SweepMap, SweepMotion};
+use solidcore_record::brep::{Brep, Budget, Curve, Frame, MAX_ITEMS, Surface};
 use solidcraft_kernel_api::DefinitionKind;
 use solidcraft_kernel_api::neutral as model;
 use solidcraft_kernel_api::neutral::definition::{
-    Against, AskedSize, Blend, Defined, ExactClass, Fault, Fullness, Section, Size, SmoothOrder, StandsFor, Stations, Support, SurfaceDefinition,
-    UvMap, faults,
+    Against, AskedSize, Blend, Defined, ExactClass, Fault, Fullness, ScrewWall, Section, Size, SmoothOrder, StandsFor, Stations, Support,
+    SurfaceDefinition, UvMap, faults,
 };
 use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel_services::brep::form;
 
 use super::define::{EQUAL_AREA, Stated, class_name, kind_name, net_kind_name};
 use super::read::{frame, rigid};
-use super::{P3, along};
+use super::{P3, along, cross, dot, sub, unit};
 use crate::Result;
 use crate::placement::{Rigid, take_in_rounding};
 
@@ -196,6 +201,11 @@ impl<'m> Recipes<'m> {
                     BlendDefinition::Offset(Box::new(OffsetDefinitionRecord { base, distance: o.distance * inner.mm, bound, map }))
                 }
             }),
+            SurfaceDefinition::ScrewWall(w) => {
+                self.take(w.stations.len())?;
+                let profile = self.profile(inner, w)?;
+                Surface::Sweep { definition: Box::new(wall(w, profile, d.map, inner.mm, bound)?) }
+            }
             SurfaceDefinition::BallPatch(b) => Surface::BallPatch { center: b.centre.map(|x| x * inner.mm), radius: b.radius * inner.mm },
             SurfaceDefinition::Form(f) => return Err(format!("solidcore reads a net that is a form of {} as the net", f.surface)),
             _ => return Err("it is of a kind solidcore does not read".into()),
@@ -278,6 +288,27 @@ impl<'m> Recipes<'m> {
         };
         made.validate("a curve").map_err(|e| e.to_string())?;
         Ok(made)
+    }
+
+    /// A wall's profile over the parameters it is carried by.
+    fn profile(&self, scope: &Scope<'m>, w: &ScrewWall) -> Stated<Curve> {
+        if let model::CurveCarrier::Line { origin, direction } = scope.curve(&w.profile)? {
+            let d = unit(*direction).ok_or_else(|| "its profile has no direction".to_owned())?;
+            let [a, b] = w.range;
+            let points = [a, b].map(|t| along(*origin, d, t).map(|x| x * scope.mm)).to_vec();
+            return Ok(Curve::Spline { knots: vec![a, a, b, b], points });
+        }
+        let c = self.space_curve(scope, &w.profile)?;
+        let p = c.degree as usize;
+        let inside = c.knots.get(p).is_some_and(|k| *k <= w.range[0])
+            && c.knots.len().checked_sub(p + 1).and_then(|i| c.knots.get(i)).is_some_and(|k| *k >= w.range[1]);
+        if !inside {
+            return Err("it uses its profile past its ends".into());
+        }
+        Ok(match c.weights {
+            None => Curve::Spline { knots: c.knots, points: c.points },
+            Some(w) => Curve::RationalSpline { knots: c.knots, homogeneous: c.points.iter().zip(&w).map(|(p, w)| [p[0], p[1], p[2], *w]).collect() },
+        })
     }
 
     /// A support: a net, a round by its definition, or an analytic surface on the form solidcore
@@ -738,11 +769,115 @@ fn seed(foot: &model::Pcurve, support: &SupportRecord, on: Option<&Surface>) -> 
     Ok(seed)
 }
 
+/// A screw wall on `profile`, its half angles half its spans' widths. The record's parameters are
+/// the profile's, then the turn's, and the model's the other way about.
+pub(super) fn wall(w: &ScrewWall, profile: Curve, map: Option<UvMap>, mm: f64, bound: f64) -> Stated<SweepDefinition> {
+    let axis = unit(w.axis).ok_or_else(|| "its axis has no direction".to_owned())?;
+    let origin = w.origin.map(|x| x * mm);
+    let pitch = w.pitch * mm;
+    let law = match &w.radial {
+        None => None,
+        Some(l) => Some(RadialLaw {
+            direction: unit(l.direction).ok_or_else(|| "its taper has no direction".to_owned())?,
+            angles: l.angles.clone(),
+            offsets: l.offsets.iter().map(|x| x * mm).collect(),
+        }),
+    };
+    let halves: Vec<f64> = w.stations.windows(2).map(|s| 0.5 * (s[1] - s[0])).collect();
+    // The most any half angle comes down by to the kernel's limit; the model lets one stand above
+    // it by no more than the stations' rounding.
+    let over = halves.iter().fold(0.0_f64, |m, h| m.max(h - MAX_HALF_ANGLE));
+    // A point turns by at most twice that much less or more, at its distance from the axis, and
+    // rises and moves outward with the turn.
+    let far = |p: P3| {
+        let d = sub(p, origin);
+        dot(cross(d, axis), cross(d, axis)).sqrt()
+    };
+    let reach = match &profile {
+        Curve::Spline { points, .. } => points.iter().fold(0.0_f64, |m, p| m.max(far(*p))),
+        Curve::RationalSpline { homogeneous, .. } => homogeneous.iter().fold(0.0_f64, |m, h| m.max(far([h[0] / h[3], h[1] / h[3], h[2] / h[3]]))),
+        _ => return Err("its profile is no spline".into()),
+    };
+    let (moved, steepest) = law.as_ref().map_or((0.0, 0.0), |l| {
+        let most = l.offsets.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let steps = l.angles.windows(2).zip(l.offsets.windows(2));
+        (most, steps.fold(0.0_f64, |m, (a, d)| m.max(((d[1] - d[0]) / (a[1] - a[0])).abs())))
+    });
+    let bound = bound + 2.0 * over * (reach + moved + steepest + pitch.abs() / std::f64::consts::TAU);
+    let m = map_of(map)?;
+    let made = SweepDefinition {
+        profile,
+        motion: SweepMotion::Screw { origin, axis, pitch, law },
+        stations: w.stations.clone(),
+        half_angles: halves.into_iter().map(|h| h.min(MAX_HALF_ANGLE)).collect(),
+        map: SweepMap { a: [m.a[1], m.a[0]], b: [m.b[1], m.b[0]], swapped: !m.swapped },
+        bound,
+        normal_offset: None,
+    };
+    made.validate(&mut Budget::input()).map_err(|e| e.0.to_owned())?;
+    Ok(made)
+}
+
+/// The point of the wall `d` at `(w, t)`: `p`, its profile's at `w`, moved, turned and raised.
+fn on_wall(d: &SweepDefinition, p: P3, t: f64) -> Option<P3> {
+    let SweepMotion::Screw { origin, axis, pitch, law } = &d.motion;
+    let i = d.stations.partition_point(|s| *s <= t).saturating_sub(1).min(d.half_angles.len().checked_sub(1)?);
+    let (a, b, h) = (*d.stations.get(i)?, *d.stations.get(i + 1)?, *d.half_angles.get(i)?);
+    let turn = 0.5 * (a + b) + 2.0 * ((0.5 * h).det_tan() * (2.0 * (t - a) / (b - a) - 1.0)).det_atan();
+    let out = match law {
+        None => 0.0,
+        Some(l) => {
+            let k = l.angles.partition_point(|x| *x <= turn);
+            match (k.checked_sub(1), l.angles.get(k)) {
+                (Some(j), Some(next)) => {
+                    let (from, to) = (l.offsets.get(j)?, l.offsets.get(k)?);
+                    from + (to - from) * (turn - l.angles.get(j)?) / (next - l.angles.get(j)?)
+                }
+                (None, _) => *l.offsets.first()?,
+                (_, None) => *l.offsets.last()?,
+            }
+        }
+    };
+    let v = sub(law.as_ref().map_or(p, |l| along(p, l.direction, out)), *origin);
+    let (s, c) = (turn.det_sin(), turn.det_cos());
+    let (across, up) = (cross(*axis, v), dot(*axis, v) * (1.0 - c) + pitch * turn / std::f64::consts::TAU);
+    Some([0, 1, 2].map(|i| origin[i] + v[i] * c + across[i] * s + axis[i] * up))
+}
+
+/// Whether `net` is the wall `d` within its bound wherever it is looked at: in each of its spans
+/// across the turns, at their ends, quarters and middle, at five places of the profile. The kernel
+/// keeps a wall's definition as a label, evaluates the net alone, and drops one whose net is off
+/// it; this says so instead, and looks at every turn.
+fn is_wall(d: &SweepDefinition, net: &Surface) -> bool {
+    let (Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. }) = net else { return false };
+    let (Ok(eval), Ok(profile)) = (SurfaceEval::new(net), CurveEval::new(&d.profile)) else { return false };
+    let SweepMap { a, b, swapped } = d.map;
+    let (across, along_turns) = if swapped { (v_knots, u_knots) } else { (u_knots, v_knots) };
+    let (Some(&p0), Some(&p1), Some(&t0), Some(&t1)) = (across.first(), across.last(), d.stations.first(), d.stations.last()) else { return false };
+    let mut turns: Vec<f64> =
+        along_turns.windows(2).filter(|w| w[0] < w[1]).flat_map(|w| [0.0, 0.25, 0.5, 0.75].map(|f| w[0] + f * (w[1] - w[0]))).collect();
+    turns.extend(along_turns.last());
+    let near = 1e-9 * (1.0 + t0.abs().max(t1.abs()));
+    [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().all(|f| {
+        let p = p0 + f * (p1 - p0);
+        let Some(w) = profile.point(a[0] + b[0] * p) else { return false };
+        turns.iter().all(|&q| {
+            let t = a[1] + b[1] * q;
+            let uv = if swapped { [q, p] } else { [p, q] };
+            let (Some(want), Some(got)) = (on_wall(d, [w.x, w.y, w.z], t.clamp(t0, t1)), eval.point(uv)) else { return false };
+            let off = sub(want, [got.x, got.y, got.z]);
+            let size = 1.0 + want.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            t >= t0 - near && t <= t1 + near && dot(off, off).sqrt() <= d.bound + 1e-12 * size
+        })
+    })
+}
+
 /// Gives face `face` of `record`, on its net, the definition `label`, once the net is proved to be
 /// it; else leaves the face as it was and says why. An error is a stop, not a refusal.
 pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bool) -> Result<Stated<()>> {
     let sound = match &label {
         Surface::Blend { definition } => definition.validate().map_err(|e| e.to_string()),
+        Surface::Sweep { definition } => definition.validate(&mut Budget::input()).map_err(|e| e.0.to_owned()),
         Surface::BallPatch { radius, .. } if !(*radius > 0.0 && radius.is_finite()) => Err(format!("its ball's radius is {radius}")),
         _ => Ok(()),
     };
@@ -770,13 +905,22 @@ pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bo
             }
         }
     }
+    let wall = matches!(label, Surface::Sweep { .. });
     f.nurbs = Some(std::mem::replace(&mut f.surface, label));
-    let proved = match FaceSurface::of(record, face) {
-        Ok(_) => Ok(()),
-        Err(e) => match crate::body::ops_failure("proving a definition read", e) {
-            stopped @ crate::KernelError::Stopped(_) => return Err(stopped),
-            refused => Err(format!("its net was not proved to be it ({refused})")),
-        },
+    let proved = if wall {
+        let on = match (&f.surface, &f.nurbs) {
+            (Surface::Sweep { definition }, Some(net)) => is_wall(definition, net),
+            _ => false,
+        };
+        if on { Ok(()) } else { Err("its net is farther from the wall it states than it says".to_owned()) }
+    } else {
+        match FaceSurface::of(record, face) {
+            Ok(_) => Ok(()),
+            Err(e) => match crate::body::ops_failure("proving a definition read", e) {
+                stopped @ crate::KernelError::Stopped(_) => return Err(stopped),
+                refused => Err(format!("its net was not proved to be it ({refused})")),
+            },
+        }
     };
     if proved.is_err() {
         undone(record, face);

@@ -174,7 +174,7 @@ fn stated(given: &NeutralBody, f: usize) -> &Defined {
 
 /// The faces of `body` held by a definition.
 fn held(body: &Body) -> Vec<usize> {
-    let by = |s: &Surface| matches!(s, Surface::Blend { .. } | Surface::BallPatch { .. });
+    let by = |s: &Surface| matches!(s, Surface::Blend { .. } | Surface::Sweep { .. } | Surface::BallPatch { .. });
     (0..).zip(&body.record().faces).filter(|(_, f)| by(&f.surface)).map(|(i, _)| i).collect()
 }
 
@@ -248,6 +248,11 @@ fn same_face(what: &str, a: &Surface, b: &Surface) {
             (BlendDefinition::Offset(a), BlendDefinition::Offset(b)) => assert_eq!(a, b, "{what}"),
             (a, b) => panic!("{what}: {a:?} back as {b:?}"),
         },
+        (Surface::Sweep { definition: a }, Surface::Sweep { definition: b }) => {
+            assert_eq!((&a.profile, &a.motion, &a.stations, a.map), (&b.profile, &b.motion, &b.stations, b.map), "{what}: its screw");
+            let near = 4.0 * f64::EPSILON * a.stations.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+            assert!(a.half_angles.iter().zip(&b.half_angles).all(|(a, b)| (a - b).abs() <= near), "{what}: its half angles");
+        }
         (a, b) => assert_eq!(a, b, "{what}"),
     }
 }
@@ -907,17 +912,93 @@ fn a_ball_patch_crosses_by_its_centre_and_radius() {
     lie_on("a rounded corner", &back.body, |p| (p - v(9.0, 9.0, 3.0)).len() - 1.0);
 }
 
+/// Two turns of a coil of pitch 3 whose section is a unit square from 4 to 5 off the axis.
+fn coil() -> Body {
+    let q = |x: f64, y: f64| Vec2::new(x, y);
+    let square = Region2 { outer: Loop2::polygon(&[q(4.0, -0.5), q(5.0, -0.5), q(5.0, 0.5), q(4.0, 0.5)]), holes: Vec::new() };
+    let up = Plane { origin: v(0.0, 0.0, 0.0), x: v(1.0, 0.0, 0.0), y: v(0.0, 0.0, 1.0) };
+    crate::sweep_helix(&up, &square, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 3.0, 2.0).unwrap()
+}
+
+/// How far `p` is from the skin of [`coil`]: turned and lowered back to its section's plane by
+/// its own angle, from the nearest side of the square there.
+fn off_coil(p: Vec3) -> f64 {
+    let (r, rise) = (out(p), p.z - 3.0 * p.y.det_atan2(p.x) / (2.0 * PI));
+    let z = rise - 3.0 * (rise / 3.0).round();
+    let side = |x: f64, lo: f64, hi: f64| if (x - lo).abs() < (x - hi).abs() { x - lo } else { x - hi };
+    let (a, b) = (side(r, 4.0, 5.0), side(z, -0.5, 0.5));
+    if a.abs() < b.abs() { a } else { b }
+}
+
 #[test]
-fn a_thread_crosses_as_its_nets_and_its_walls_are_named() {
-    let thread = crate::exact::tests::ridge_thread(6.0, 1.0, 3.0);
-    let (given, back) = round_trip("a thread", &thread, None, None);
-    let walls = thread.record().faces.iter().filter(|f| matches!(f.surface, Surface::Sweep { .. })).count();
-    assert!(walls > 0, "{:?}", given.not_kept);
-    assert_eq!(given.not_kept.iter().filter(|n| n.kind == DefinitionKind::ScrewWall).count(), walls);
-    // Between its core and its crest, 5 long.
-    let got = measure_mass(&back.body).unwrap().volume;
-    let core = 3.0 - 5.0 / 8.0 * 3.0_f64.sqrt() / 2.0;
-    assert!(PI * core * core * 5.0 < got && got < 45.0 * PI, "{got}");
+fn a_screw_wall_crosses_by_its_profile_and_turns() {
+    let body = coil();
+    // The square carried round at its middle's radius, 4.5, twice (Pappus).
+    let (given, back) = by_definition("a coil", &body, None, None);
+    let walls = held(&body);
+    let SurfaceDefinition::ScrewWall(w) = &stated(&given, walls[0]).definition else { panic!("a wall") };
+    assert_eq!((w.pitch, w.axis, w.radial.is_none()), (3.0, [0.0, 0.0, 1.0], true));
+    // The net is the kernel's own fit of the wall, and as far off it as the fit's bound; what
+    // crossed is exactly that net and the wall itself.
+    let fit = walls.iter().map(|&f| stated(&given, f).claim.bound.unwrap()).fold(0.0, f64::max);
+    lie_within("a coil", &back.body, fit, off_coil);
+    let volume = measure_mass(&back.body).unwrap().volume;
+    assert!((volume - 18.0 * PI).abs() <= fit * measure_mass(&body).unwrap().area, "{volume}");
+    by_definition("a thread", &crate::exact::tests::ridge_thread(6.0, 1.0, 3.0), None, None);
+}
+
+#[test]
+fn a_tapered_screw_wall_crosses_and_the_line_a_flank_was_offset_from_is_named() {
+    use solidcore_record::brep::sweep::{NormalOffset, SweepMotion};
+    // The coil's square moved out by 0.8 over its two turns.
+    let q = |x: f64, y: f64| Vec2::new(x, y);
+    let square = Region2 { outer: Loop2::polygon(&[q(4.0, -0.5), q(5.0, -0.5), q(5.0, 0.5), q(4.0, 0.5)]), holes: Vec::new() };
+    let up = Plane { origin: v(0.0, 0.0, 0.0), x: v(1.0, 0.0, 0.0), y: v(0.0, 0.0, 1.0) };
+    let radial = [(0.0, 0.0), (2.0, 0.8)];
+    let body = crate::helix::sweep_helix_radial(&up, &square, Vec3::ZERO, v(0.0, 0.0, 1.0), 3.0, 2.0, &radial, false).unwrap();
+    let tapered = |s: &Surface| {
+        let Surface::Sweep { definition } = s else { return false };
+        let SweepMotion::Screw { law, .. } = &definition.motion;
+        law.is_some()
+    };
+    assert!(body.record().faces.iter().any(|f| tapered(&f.surface)), "a wall by a radial law");
+    by_definition("a tapered coil", &body, None, None);
+
+    let coil = coil();
+    let face = &coil.record().faces[held(&coil)[0]];
+    let Surface::Sweep { definition } = &face.surface else { panic!("a wall") };
+    let mut from_line = (**definition).clone();
+    from_line.normal_offset = Some(NormalOffset { points: [[4.0, 0.0, 0.0], [5.0, 0.0, 0.0]], parameters: [0.0, 1.0], distance: 0.1 });
+    let mut made = super::define::Made::default();
+    let label = Surface::Sweep { definition: Box::new(from_line) };
+    super::define::defined("d", &label, face.nurbs.as_ref().unwrap(), false, &mut made).unwrap();
+    assert!(made.lost.is_some_and(|why| why.contains("offset from")), "the wall crosses and the line is named");
+}
+
+#[test]
+fn stations_past_an_eighth_of_a_turn_by_rounding_are_read_with_the_difference_in_the_bound() {
+    // Two turns of 16 spans from 0 to 4π: spans 11, 12 and 15 come out wider than π/4.
+    let stations: Vec<f64> = (0..=16).map(|k| 4.0 * PI * f64::from(k) / 16.0).collect();
+    let wide = stations.windows(2).filter(|w| w[1] - w[0] > PI / 4.0).count();
+    assert!(wide > 0 && stations.windows(2).any(|w| w[1] - w[0] == 0.785_398_163_397_449_2), "{stations:?}");
+    let wall = model::definition::ScrewWall {
+        profile: "p".into(),
+        range: [0.0, 1.0],
+        origin: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        pitch: 3.0,
+        radial: None,
+        stations,
+    };
+    assert!(wall.is_a_wall());
+    let profile = Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[4.0, 0.0, 0.0], [5.0, 0.0, 0.0]] };
+    let map = model::definition::UvMap { offset: [0.0; 2], scale: [1.0; 2], swapped: true };
+    let read = super::rebuild::wall(&wall, profile, Some(map), 1.0, 1e-7).unwrap();
+    assert!(read.half_angles.iter().all(|h| *h <= PI / 8.0));
+    assert_eq!(read.stations, wall.stations, "the stations are as they were");
+    let over = wall.stations.windows(2).map(|w| (w[1] - w[0]) / 2.0 - PI / 8.0).fold(0.0, f64::max);
+    // A half angle less by that much turns a point 5 off the axis by twice it, or less.
+    assert!(read.bound >= 1e-7 + 2.0 * over * 5.0 && read.bound <= 1e-7 + 1e-12, "{}", read.bound);
 }
 
 /// A net as a definition keeps one.
@@ -1183,6 +1264,18 @@ fn a_definition_that_is_not_its_nets_costs_the_definition_alone() {
     let grown = model::Placement { rows: [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0]] };
     check("a recipe scaled", &arched, &|d| d.placement = Some(grown), "scales");
     check("a recipe moved off its net", &arched, &|d| d.placement = Some(shifted(1.0)), "not proved");
+    // A wall by another pitch: the kernel would keep the net without a word; the reader says so.
+    let mut bad = to_neutral(&coil()).unwrap();
+    let walls = held(&coil()).len();
+    for s in &mut bad.model.surfaces {
+        if let model::SurfaceCarrier::Defined(d) = &mut s.carrier
+            && let SurfaceDefinition::ScrewWall(w) = &mut d.definition
+        {
+            w.pitch = 3.01;
+        }
+    }
+    let back = from_neutral(&bad).unwrap();
+    assert_eq!(back.not_kept.iter().filter(|n| n.kind == DefinitionKind::ScrewWall).count(), walls, "{:?}", back.not_kept);
 }
 
 /// A move by `x` along x.
@@ -1197,7 +1290,7 @@ fn definitions_are_read_in_any_unit_and_place() {
     let rounded = crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap();
     let hollow = crate::shell(&arch(), &[v(3.0, 3.0, 5.0)], 1.0).unwrap();
     let corner = crate::fillet(&block(), &[v(10.0, 5.0, 4.0), v(5.0, 10.0, 4.0), v(10.0, 10.0, 2.0)], 1.0).unwrap();
-    for (what, body) in [("a round", rounded), ("a varying round", varied()), ("an offset", hollow), ("a ball", corner)] {
+    for (what, body) in [("a round", rounded), ("a varying round", varied()), ("an offset", hollow), ("a ball", corner), ("a coil", coil())] {
         let volume = measure_mass(&body).unwrap().volume;
         let given = to_neutral(&body).unwrap();
         // The same numbers in centimetres, the body placed: ten times the size, turned.

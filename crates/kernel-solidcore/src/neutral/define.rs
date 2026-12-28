@@ -1,5 +1,5 @@
-//! What a face is, written beside its net: a round, a chamfer, an offset or a piece of a ball
-//! as the model's [`Defined`], and the surfaces and curves it is made from as entities
+//! What a face is, written beside its net: a round, a chamfer, an offset, a piece of a ball or a
+//! screw wall as the model's [`Defined`], and the surfaces and curves it is made from as entities
 //! of the model no face or edge lies on.
 //!
 //! Every number is the record's own. A net keeps its points multiplied by their weights as the
@@ -10,16 +10,17 @@
 //! The parameters and the normal of a [`Defined`] surface are its net's, which are the record
 //! face's too, so a support's side, its foot and an offset's distance are copied as they stand.
 
-use solidcore_record::brep::Surface;
 use solidcore_record::brep::blend::{
     BlendDefinition, BlendDefinitionRecord, ChamferKindRecord, ChamferRecord, ChamferSizeRecord, ExactClassRecord, ExactNetKindRecord,
     ExactRoundDefinition, NurbsCurveRecord, NurbsSurfaceRecord, ParameterMapRecord, ProceduralBlendRecord, RadiusRecord, SupportKindRecord,
     SupportRecord,
 };
+use solidcore_record::brep::sweep::{SweepDefinition, SweepMotion};
+use solidcore_record::brep::{Curve, Surface};
 use solidcraft_kernel_api::neutral as model;
 use solidcraft_kernel_api::neutral::definition::{
-    Against, Asked, AskedSize, BallPatch, Blend, Claim, ClaimBasis, ClassInputs, Defined, ExactClass, Fullness, Offset, RadiusLaw, Section, Size,
-    SmoothOrder, SpineMap, StandsFor, Stations, Support, SurfaceDefinition, UvMap,
+    Against, Asked, AskedSize, BallPatch, Blend, Claim, ClaimBasis, ClassInputs, Defined, ExactClass, Fullness, Offset, RadialLaw, RadiusLaw,
+    ScrewWall, Section, Size, SmoothOrder, SpineMap, StandsFor, Stations, Support, SurfaceDefinition, UvMap, half_angles_follow,
 };
 
 use super::cross;
@@ -35,12 +36,16 @@ pub(super) const EQUAL_AREA: f64 = 2.0;
 const SIZE_ROUNDING: f64 = 8.0 * f64::EPSILON;
 /// How many times the difference of two such sizes the round may move by.
 const SIZE_REACH: f64 = 1e4;
+/// How far a wall's profile may end outside its curve, of the curve's range, and end at its end.
+const SAME_END: f64 = 1e-9;
 
 /// A definition written, with the entities it is made from.
 #[derive(Default)]
 pub(super) struct Made {
     pub(super) surfaces: Vec<model::Surface>,
     pub(super) curves: Vec<model::Curve>,
+    /// What of it the model has no place for, though the rest is stated.
+    pub(super) lost: Option<String>,
 }
 
 impl Made {
@@ -81,6 +86,10 @@ pub(super) fn defined(id: &str, surface: &Surface, net: &Surface, unproved: bool
                 (SurfaceDefinition::Offset(Offset { base, distance: o.distance }), Some(same), o.net_bound, Against::BaseNet)
             }
         },
+        Surface::Sweep { definition } => {
+            let (wall, map) = screw(id, definition, &net, made)?;
+            (SurfaceDefinition::ScrewWall(Box::new(wall)), Some(map), definition.bound, Against::Definition)
+        }
         Surface::BallPatch { center, radius } => {
             (SurfaceDefinition::BallPatch(BallPatch { centre: *center, radius: *radius }), None, 0.0, Against::Definition)
         }
@@ -366,4 +375,74 @@ fn exact(id: &str, d: &ExactRoundDefinition, made: &mut Made) -> Stated<Blend> {
         asked: d.chamfer.as_ref().map(asked).transpose()?,
         exact: Some(class),
     })
+}
+
+/// The interval a line of parameters runs through the domain of a net's direction, rising.
+fn run(knots: &[f64], degree: u32, offset: f64, scale: f64) -> Stated<[f64; 2]> {
+    let p = degree as usize;
+    let ends = (knots.get(p), knots.len().checked_sub(p + 1).and_then(|i| knots.get(i)));
+    let (Some(a), Some(b)) = ends else { return Err("its net has no domain".into()) };
+    let (a, b) = (offset + scale * a, offset + scale * b);
+    Ok(if a <= b { [a, b] } else { [b, a] })
+}
+
+/// A profile carried by a screw. The record's first parameter is the profile's and its second the
+/// turn's; the model's are the turn's, then the profile's, so the map exchanges them.
+fn screw(id: &str, d: &SweepDefinition, net: &model::NurbsSurface, made: &mut Made) -> Stated<(ScrewWall, UvMap)> {
+    if !half_angles_follow(&d.stations, &d.half_angles) {
+        return Err("its spans' half angles are not half their widths".into());
+    }
+    let (profile, degree) = match &d.profile {
+        Curve::Spline { knots, points } => {
+            let degree = degree(knots, points.len())?;
+            (
+                model::CurveCarrier::Nurbs(model::NurbsCurve {
+                    degree,
+                    knots: knots.clone(),
+                    points: points.clone(),
+                    weights: None,
+                    periodic: false,
+                }),
+                degree,
+            )
+        }
+        Curve::RationalSpline { knots, homogeneous } => {
+            let degree = degree(knots, homogeneous.len())?;
+            let points = homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect();
+            let weights = Some(homogeneous.iter().map(|h| h[3]).collect());
+            (model::CurveCarrier::NurbsWeighted(model::NurbsCurve { degree, knots: knots.clone(), points, weights, periodic: false }), degree)
+        }
+        _ => return Err("its profile is no spline".into()),
+    };
+    let (Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. }) = &d.profile else {
+        return Err("its profile is no spline".into());
+    };
+    let map = d.map;
+    let (across, across_degree) = if map.swapped { (&net.v_knots, net.v_degree) } else { (&net.u_knots, net.u_degree) };
+    // The profile's own ends where the net runs to them, but for rounding.
+    let whole = run(knots, degree, 0.0, 1.0)?;
+    let used = run(across, across_degree, map.a[0], map.b[0])?;
+    let near = SAME_END * (whole[1] - whole[0]);
+    if used[0] < whole[0] - near || used[1] > whole[1] + near {
+        return Err(format!("its net runs over {used:?} of a profile that runs over {whole:?}"));
+    }
+    let range = [if used[0] <= whole[0] + near { whole[0] } else { used[0] }, if used[1] >= whole[1] - near { whole[1] } else { used[1] }];
+    let SweepMotion::Screw { origin, axis, pitch, law } = &d.motion;
+    let wall = ScrewWall {
+        profile: made.curve(format!("{id}.profile"), profile),
+        range,
+        origin: *origin,
+        axis: *axis,
+        pitch: *pitch,
+        radial: law.as_ref().map(|l| RadialLaw { direction: l.direction, angles: l.angles.clone(), offsets: l.offsets.clone() }),
+        stations: d.stations.clone(),
+    };
+    if !wall.is_a_wall() {
+        return Err("its numbers are not a wall's as the model has one".into());
+    }
+    if d.normal_offset.is_some() {
+        made.lost =
+            Some("the line its profile was offset from has no place in the model, and it crossed with the profile fitted to that offset".into());
+    }
+    Ok((wall, UvMap { offset: [map.a[1], map.a[0]], scale: [map.b[1], map.b[0]], swapped: !map.swapped }))
 }
