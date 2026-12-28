@@ -1289,6 +1289,11 @@ fn a_rule_gap_a_hair_off_the_bodys_own_at_a_corner_is_recognized() {
 /// 0.0075 mm round the tube, inside the band a coil's seam is taken for a straight line in. A
 /// plane cuts it, no swept wall, so it keeps the curve through its points: the flat pattern's
 /// top side is not one straight line.
+///
+/// Test change: main reads the ends of the outline's straight pieces alone. The summary gives the
+/// curve as lines and arcs, and a sine has its straight pieces where it crosses its middle: with
+/// scx's finer points along the rim (259 pieces) those lie within 0.0022 mm of it and every crest is
+/// an arc. The ends of the arcs are read too. The rise asked for is main's: 2 x 150 x 0.00005 = 0.015.
 #[test]
 fn a_rim_a_slightly_tilted_plane_cuts_in_a_rolled_tube_keeps_its_curve() {
     let tilt = 0.000_05_f64;
@@ -1313,8 +1318,15 @@ fn a_rim_a_slightly_tilted_plane_cuts_in_a_rolled_tube_keeps_its_curve() {
     // 0.0075 mm at the neutral radius, where one straight line would hold them to nothing.
     let top: Vec<f64> = segments
         .iter()
-        .flat_map(|x| x["line"].as_array().into_iter().flatten())
-        .filter_map(|p| p[0].as_f64())
+        .flat_map(|x| {
+            let arc_end = |turned: f64| {
+                let arc = &x["arc"];
+                let start = arc["start_deg"].as_f64()? + turned * arc["sweep_deg"].as_f64()?;
+                Some(arc["center"][0].as_f64()? + arc["radius"].as_f64()? * solidcraft_math::det::DetMath::det_cos(start.to_radians()))
+            };
+            [x["line"][0][0].as_f64(), x["line"][1][0].as_f64(), arc_end(0.0), arc_end(1.0)]
+        })
+        .flatten()
         .filter(|along| *along > 100.0)
         .collect();
     let (low, high) = top.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(*x), h.max(*x)));
