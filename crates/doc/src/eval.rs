@@ -2029,7 +2029,9 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
 /// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
 /// (#14683). Any other swept face is moved as a spline fitted to its offset, and so fewer faces are
 /// sweeps: `warning` then says so, once.
-fn offset_faces_noting(body: &Body, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
+fn offset_faces_noting(by: (&Document, &Feature), mb: &ModelBody, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
+    let body = &mb.body;
+    refuse_round_left_on_edge(by, mb, None, faces, None)?;
     let moved = kernel::offset_faces(body, faces, d)?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(
@@ -2041,6 +2043,65 @@ fn offset_faces_noting(body: &Body, faces: &[Vec3], d: f64, warning: &mut Option
     }
     Ok(moved)
 }
+
+/// Refuses a move of the faces at `faces` that a fillet's round, resting on a sharp edge, would not
+/// follow (#42589): it was left as it was, cut or carried, with nothing said. The kernel finds the
+/// faces that lie so by their shape, and a face's name says that a fillet made it: an arc that was
+/// drawn stays where it was drawn, and a face with no such name (in an imported file) is let be.
+/// So is a fillet that the moved face cut into after it was made ([`crate::cut_later`]): it ends
+/// where that face is, wherever it goes. `f` is the feature that moves the faces.
+/// `motion` is Transform Face's translation, origin, axis and angle. `step` is what the feature has
+/// made of `mb` so far, where it has changed it: such a body has no names yet, so its faces are
+/// followed back to those of `mb`.
+fn refuse_round_left_on_edge(
+    (doc, f): (&Document, &Feature),
+    mb: &ModelBody,
+    step: Option<&Traced>,
+    faces: &[Vec3],
+    motion: Option<(Vec3, Vec3, Vec3, f64)>,
+) -> Result<()> {
+    // (a question that fails refuses nothing: the move itself says what is wrong)
+    let left = kernel::rounds_left_on_edges(step.map_or(&mb.body, |step| &step.body), faces, motion).unwrap_or_default();
+    if left.is_empty() {
+        return Ok(());
+    }
+    let names = crate::naming::face_names(mb);
+    // The names of the faces of `mb` that face `f` was.
+    let named = |f: usize| -> Vec<&str> {
+        let own: Vec<usize> = match step {
+            None => vec![f],
+            Some(step) => {
+                let Some(lineage) = &step.lineage else { return Vec::new() };
+                let origins = lineage.history.faces.get(f).into_iter().flat_map(|made| &made.origins);
+                origins
+                    .filter_map(|origin| match *origin {
+                        solidcraft_kernel::history::FaceOrigin::Face { operand, face } => lineage
+                            .operands
+                            .get(operand)
+                            .is_some_and(|o| matches!(o.as_ref(), crate::lineage::Operand::Body(name) if *name == mb.name))
+                            .then_some(face),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        };
+        own.into_iter().filter_map(|f| names.get(f).map(String::as_str)).collect()
+    };
+    let stays_behind = |round: usize, holds: Option<usize>| {
+        named(round)
+            .into_iter()
+            .filter(|round| crate::naming::blend_sides(round).is_some())
+            .any(|round| holds.is_none_or(|face| named(face).into_iter().any(|face| crate::cut_later::was_there_first(doc, f, face, round))))
+    };
+    if left.iter().any(|&(round, holds)| stays_behind(round, holds)) {
+        return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
+    }
+    Ok(())
+}
+
+/// Why such a move is refused, and what to do instead.
+const ROUND_LEFT_ON_EDGE: &str =
+    "the fillet beside this face rests on an edge, so it cannot follow the face: move the face first, then make the fillet";
 
 /// The start of [`offset_faces_noting`]'s warning.
 const APPROXIMATE_FLANK: &str = "a swept face, such as a thread's flank, was moved approximately, as a spline fitted to its offset";
@@ -5809,6 +5870,21 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // moved component where it is shown rebuild once.
         "emboss-tools-where-shown".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetContour { .. }
+            | FeatureKind::SheetHem { .. }
+            | FeatureKind::SheetPath { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+    ) {
+        // Saved bends at an inside corner that isn't square cut their relief straight across, and
+        // left the flange lying on the plate beside it in the flat: they rebuild once, so a design
+        // that comes out differently says so.
+        "sheet-relief-along-a-slant".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetRecognize { .. }) {
         // Saved sheet-metal recognitions predating profile areas and centres summed about a
         // point of the loop (#29898) rebuild once.
@@ -6852,6 +6928,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         requested_kept_names: _,
         split_names,
         profile_frame,
+        added_by_open,
         plate_face_history,
         sheet_walls,
         closed_surface_models,
@@ -6896,6 +6973,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *kept_names == b.kept_names
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
+        && *added_by_open == b.added_by_open
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
@@ -18065,6 +18143,24 @@ pub(super) fn resolve_body_inputs(
     Ok(out)
 }
 
+/// The bodies the Remove feature `f` takes away from `st`. One that opening the design added
+/// ([`Feature::added_by_open`]) takes those of its bodies that are there; in any other, a body
+/// that is gone is listed too, for its caller to refuse.
+pub(super) fn bodies_to_remove(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    bodies: &[crate::BodyName],
+    body_features: &[FeatureId],
+    warning: &mut Option<String>,
+) -> Result<Vec<crate::BodyName>> {
+    let mut found = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+    if f.added_by_open.is_some() {
+        found.retain(|n| st.body(&n.0).is_some());
+    }
+    Ok(found)
+}
+
 /// Refuse when feature-resolved bodies sit in differently placed frames, since one local motion
 /// (Move, Scale, or Align) can only be mapped into a single frame.
 pub(super) fn check_same_body_frame(doc: &Document, st: &ModelState, bodies: &[crate::BodyName], verb: &str) -> Result<()> {
@@ -27284,6 +27380,7 @@ fn feature_tools_with_constructor(
             connectors,
             leave,
             continuity,
+            keep_circle_starts,
             rails_leaning,
             measured_spacing,
             measured_ends,
@@ -27426,15 +27523,29 @@ fn feature_tools_with_constructor(
                 let shaped: Vec<loft_shape::ShapeSection> =
                     secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
                 // How smoothly it meets each end section's extrusion (#20545).
+                // Keep circle start points: off, each circle starts where the one before does. On,
+                // between whole circles with no connector given, a connector through each circle's
+                // start pairs them start to start, so circles drawn from other angles twist the walls.
+                // Guide rails, an end above g0 and holes pair the sections their own way: such a loft
+                // is built as without the choice.
+                let keep_starts = *keep_circle_starts
+                    && rails.is_empty()
+                    && *continuity == [kernel::Continuity::G0; 2]
+                    && secs.iter().all(|(_, r)| r.holes.is_empty());
+                let kept_starts = (keep_starts && connectors.is_empty()).then(|| loft_shape::circle_start_connector(&shaped)).flatten();
+                let connectors = kept_starts.as_ref().map_or(connectors.as_slice(), std::slice::from_ref);
                 let shape = kernel::LoftShape {
                     continuity: *continuity,
                     draft,
+                    align_circle_seams: !keep_starts,
                     homogeneous_spacing: !*measured_spacing,
                     control_point_ends: !*measured_ends,
                     ..loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
                 if rails.is_empty() {
-                    kernel::loft_regions_shaped(&secs, &joins, &shape)?
+                    // The connector is the choice's, not one the user can find and take out.
+                    let said = if kept_starts.is_some() { "; or switch off Keep circle start points" } else { "" };
+                    kernel::loft_regions_shaped(&secs, &joins, &shape).map_err(|e| kernel::failure::and_said(e, said))?
                 } else {
                     if crate::LoftEndLeave::any_set(leave) {
                         return Err(DocError::Invalid(
@@ -33688,7 +33799,8 @@ impl FaceMotion {
         }
     }
 
-    fn apply(self, owner: &mut ModelBody) -> Result<()> {
+    fn apply(self, by: (&Document, &Feature), owner: &mut ModelBody) -> Result<()> {
+        refuse_round_left_on_edge(by, owner, None, &[self.at], Some((self.translate, self.origin, self.axis, self.angle)))?;
         let result = kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?;
         if !result.same_shape(&owner.body) {
             *owner = owner.remade(Traced::step(result, &[&owner.traced()]));
@@ -36506,7 +36618,7 @@ fn replay_planned(
                     continue;
                 }
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                let nb = mb.traced().then(offset_faces_noting(&mb.body, &moved, d, warning)?);
+                let nb = mb.traced().then(offset_faces_noting((doc, f), &mb, &moved, d, warning)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);
                 }
@@ -36579,7 +36691,7 @@ fn replay_planned(
                     }
                 };
                 let target = st.bodies.get_mut(i).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-                moved.apply(target)?;
+                moved.apply((doc, f), target)?;
             }
             continue;
         }
@@ -36677,7 +36789,7 @@ fn replay_planned(
             let before = inputs.before(sources, src)?;
             // The bodies it removed, named or by the features that made them (its own warnings
             // were given when it ran).
-            let bodies = resolve_body_inputs(doc, before, src, bodies, body_features, &mut None)?;
+            let bodies = bodies_to_remove(doc, before, src, bodies, body_features, &mut None)?;
             let mut gone: Vec<usize> = Vec::new();
             for n in &bodies {
                 let seed = before.body(n).ok_or_else(|| DocError::Unknown(format!("body `{n}`, removed by {}", src.name)))?;
@@ -36721,7 +36833,7 @@ fn replay_planned(
         // As a Combine's copies change its target, the copies sew into the same body, or into this
         // pattern's copy of it for the same instance where the pattern copies that body too. A
         // refined weld of two Forms is still refused.
-        if let FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, form_seam: None } = &src.kind {
+        if let FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, form_seam: None, faces_one_way } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
@@ -36796,10 +36908,14 @@ fn replay_planned(
                 let names: Vec<crate::BodyName> = std::iter::once(crate::BodyName(name.clone())).chain(others.iter().cloned()).collect();
                 let surfaces: Vec<bool> = std::iter::once(&mb).chain(&sewn_in).map(ModelBody::is_surface).collect();
                 // A copy kept a surface is sewn by solidcore, as the Stitch's own result is (another
-                // kernel's stitch has no closed surface to keep: it makes the solid).
-                let made = surface::stitched(&names, &refs, stays_surface.then_some(&surfaces), tol, |bodies| {
-                    if *stays_surface { kernel::stitch_as_surface(bodies, tol, false) } else { kernel::stitch(bodies, tol) }
-                })?;
+                // kernel's stitch has no closed surface to keep: it makes the solid). Its sheets
+                // face one way across a seam where the Stitch's own do.
+                let made =
+                    surface::stitched(&names, &refs, stays_surface.then_some(&surfaces), tol, |bodies| match (*stays_surface, *faces_one_way) {
+                        (true, one_way) => kernel::stitch_as_surface(bodies, tol, false, one_way),
+                        (false, true) => kernel::stitch_sheets(bodies, tol),
+                        (false, false) => kernel::stitch(bodies, tol),
+                    })?;
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
                 let mut sewn_copy = Traced::step(made, &operands);
@@ -41167,23 +41283,23 @@ fn eval_feature_kind(
                 picks
             };
             let input = mb.traced();
-            // The shell, the operands of the operation that made it, and where it left the wall
-            // thicker than asked.
+            // The shell, the operands of the operation that made it, and what to say of its walls:
+            // left thicker than asked, or running out thin.
             let build = || -> Result<_> {
                 shell_picks_have_faces(&mb, &crate::plain(faces))?;
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
                         let (made, thick) = kernel::shell_with_walls(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
-                        (made, vec![mb.traced()], thick)
+                        (made, vec![mb.traced()], thick.iter().map(ToString::to_string).collect::<Vec<_>>())
                     }
                     "outside" | "both" => {
                         // Walls grown out of the faces (or half out, half in): an offset body less a
-                        // cavity, the open faces pushed out of the way.
+                        // cavity, the open faces left in place in both.
                         if !(t > 1e-6) {
                             return Err(DocError::Invalid("shell thickness must be positive".into()));
                         }
-                        // An opened face is pushed out by twice the wall and 1 mm, within the kernel's 1e6 mm. Checked before
+                        // With a face opened, walls up to half of the kernel's 1e6 mm. Checked before
                         // the walls are offset, which would report the looser limit first.
                         if !open.is_empty() && t > 499_999.5 {
                             return Err(DocError::Invalid(
@@ -41200,6 +41316,8 @@ fn eval_feature_kind(
                         // Solids that touch have faces on each other, where a point names either (#41893).
                         let open_named: Vec<usize> = open_faces.iter().flatten().copied().collect();
                         let apart = crate::shell_outward::walls(&mb.body, &open_named)?;
+                        // The halves of a round wall are one face to whoever picks it, and open together.
+                        let open_whole = kernel::with_same_surface(&mb.body, &open_named);
                         let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
@@ -41210,7 +41328,7 @@ fn eval_feature_kind(
                                 None => kernel::offset_faces(&mb.body, &walls, out)?,
                             };
                             let outer = Traced::step(grown, &[&input]);
-                            let cavity = if inn > 0.0 {
+                            let mut cavity = if inn > 0.0 {
                                 let moved = match numbered {
                                     Some(w) => w.moved(&mb.body, &w.all, -inn),
                                     None => kernel::offset_faces(&mb.body, &walls, -inn),
@@ -41225,18 +41343,58 @@ fn eval_feature_kind(
                                 Some(_) => Some(crate::shell_outward::between(&outer.body, &cavity.body)?),
                                 None => None,
                             };
-                            // The open faces pushed out of the way (none: the cavity stays sealed inside).
-                            let pushed = match numbered {
+                            // Opening a face takes away that face's own wall and nothing else: a closed face keeps its whole
+                            // wall, so at an inner corner the wall beside the opening covers a strip of it (#42230). The
+                            // opened faces stay where they are in both bodies, so the cavity reaches the outside there.
+                            let mut stay = crate::shell_outward::stay_open(&mb.body, &outer.body, &open);
+                            if inn > 0.0 && stay.is_ok() {
+                                stay = crate::shell_outward::stay_open(&mb.body, &cavity.body, &open);
+                            }
+                            let stay = match stay {
+                                Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                                asked => asked,
+                            };
+                            // The opened faces pushed out of the way in the cavity give a clean cut, and what every design
+                            // saved so far has. The push can also cut a wall beside or across from the opening, or leave
+                            // an opening closed that moved along with a wall it joins smoothly: kept if it did neither.
+                            let push = match numbered {
                                 Some(w) => w.pushed(&open.iter().map(|q| (crate::appearance::face_index_at(&mb, *q), *q)).collect::<Vec<_>>()),
                                 None => open.clone(),
                             };
-                            let cavity = if pushed.is_empty() {
-                                cavity
-                            } else {
-                                Traced::step(kernel::offset_faces(&cavity.body, &pushed, 2.0 * t + 1.0)?, &[&cavity])
+                            let pushed = || -> Result<_> {
+                                if push.is_empty() {
+                                    return Ok(None);
+                                }
+                                let far = 2.0 * t + 1.0;
+                                let clear = Traced::step(kernel::offset_faces(&cavity.body, &push, far)?, &[&cavity]);
+                                let Some(cut) = kernel::boolean(&outer.body, &clear.body, BoolOp::Cut)? else { return Ok(None) };
+                                let good = if stay.is_ok() {
+                                    crate::shell_outward::push_cut_no_wall(&mb.body, &open_whole, &outer.body, &cavity.body, &cut)?
+                                } else {
+                                    crate::shell_outward::stands_open(&mb.body, (&cut, &clear.body, far), &open_whole, &open, (out, inn))?
+                                };
+                                Ok(good.then_some((cut, clear)))
                             };
-                            let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
-                                .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
+                            let made = match (pushed(), &stay) {
+                                (Err(e), _) if rebuild_stopped(&e) => return Err(e),
+                                // (the pick is on no face of the cavity: proofs change nothing about that, so the refusal is
+                                // of the kind that isn't tried again with them, `proofs_cannot_change`)
+                                (Err(DocError::Kernel(kernel::KernelError::Invalid(_))), Err(why)) => {
+                                    return Err(DocError::Kernel(kernel::KernelError::Invalid(why.to_string())));
+                                }
+                                (made, _) => made.unwrap_or_default(),
+                            };
+                            let cut = match made {
+                                Some((cut, clear)) => {
+                                    cavity = clear;
+                                    cut
+                                }
+                                None => {
+                                    stay?;
+                                    kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
+                                        .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?
+                                }
+                            };
                             if let (Some(walls), Some(most)) = (&apart, most)
                                 && (kernel::measure(&cut)?.volume > most || !walls.stand_in(&mb.body, &cut, out, inn)?)
                             {
@@ -41260,13 +41418,19 @@ fn eval_feature_kind(
                             })?,
                             None => hollowed(None)?,
                         };
-                        (cut, vec![outer, cavity], Vec::new())
+                        // (what can't be asked of it is no reason to refuse it)
+                        let thin = match crate::shell_outward::thin_beside(&mb.body, &cut, &open_whole, out, inn) {
+                            Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                            asked => asked.unwrap_or_default(),
+                        };
+                        let thin = thin.map(crate::shell_outward::thin_wall_notice);
+                        (cut, vec![outer, cavity], thin.into_iter().collect())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
                 })
             };
             // Picks on faces of other bodies fail as picks the body has no face at: name the bodies.
-            let (nb, operands, thick) = build().map_err(|e| shell_picks_on_several_bodies(st, i, &crate::plain(faces)).unwrap_or(e))?;
+            let (nb, operands, said) = build().map_err(|e| shell_picks_on_several_bodies(st, i, &crate::plain(faces)).unwrap_or(e))?;
             // Certifying may join faces; their history stays over the same operands.
             let nb = Traced::step(nb.with_shell_certificate(f.id)?, &operands.iter().collect::<Vec<_>>());
             // The walls must read back as SMLib reads them for measuring and every step after
@@ -41286,9 +41450,9 @@ fn eval_feature_kind(
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
-            // a wall left thicker than asked: never silently (#36479)
-            for wall in thick {
-                append_warning(warning, wall.to_string());
+            // a wall left thicker than asked (#36479) or running out thin (#42230): never silently
+            for wall in said {
+                append_warning(warning, wall);
             }
             Ok(())
         }
@@ -41365,6 +41529,10 @@ fn eval_feature_kind(
                     if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
                         append_warning(warning, note);
                     }
+                    let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                    if let Some(note) = crate::construct::plane_redrawn_corner_note(&ctx, &framed) {
+                        append_warning(warning, note);
+                    }
                     pl
                 }
             };
@@ -41385,6 +41553,9 @@ fn eval_feature_kind(
             let (origin, dir) = crate::construct::resolve_axis(&ctx, def)?;
             // Reverse direction (#30164): what reads the axis reads it pointing the other way.
             let dir = if *reverse { -dir } else { dir };
+            if let Some(note) = crate::construct::redrawn_corner_note(&ctx, &def.refs()) {
+                append_warning(warning, note);
+            }
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
@@ -41398,6 +41569,9 @@ fn eval_feature_kind(
             let cst = construction_state(doc, st, f.component)?;
             let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
             let p = crate::construct::resolve_point(&ctx, def)?;
+            if let Some(note) = crate::construct::redrawn_corner_note(&ctx, &def.refs()) {
+                append_warning(warning, note);
+            }
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
@@ -43026,7 +43200,7 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let moved = offset_faces_noting(&mb.body, &crate::plain(faces), d, warning)?;
+            let moved = offset_faces_noting((doc, f), &mb, &crate::plain(faces), d, warning)?;
             let nb = Traced::step(moved, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
@@ -43035,7 +43209,7 @@ fn eval_feature_kind(
         }
         FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } => {
             let owner = st.bodies.iter_mut().find(|b| b.name == *body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-            FaceMotion::resolve(vals, face.0, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?.apply(owner)?;
+            FaceMotion::resolve(vals, face.0, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?.apply((doc, f), owner)?;
             // Also record point-only picks from documents without a stored name: a copied
             // body can already carry this completed edit when its creator is replayed.
             st.named_faces.entry(f.id).or_insert_with(|| vec![face.0]);
@@ -49038,6 +49212,7 @@ mod blend_failing_edge_diagnostic_tests {
                     connectors: Vec::new(),
                     leave: Default::default(),
                     continuity,
+                    keep_circle_starts: false,
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
                     target_features: Vec::new(),
