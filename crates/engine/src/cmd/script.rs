@@ -668,7 +668,7 @@ macro_rules! script_fields {
 script_fields! {
     Document,
     handled: [
-        name, format, format_pending, units, certify_geometry, metadata, params, text_params, user_parameter_groups,
+        name, format, format_pending, units, certify_geometry, metadata, params, text_params, user_parameter_groups, parameter_tags,
         features, marker, components, occurrences, assembly, sheet, plastic, parts, links, configs, favorites, param_comments,
         materials, user_materials, body_components, body_offsets,
     ],
@@ -1062,10 +1062,12 @@ fn timeline_steps(
     };
     let mut sim_next = 1u64;
     let mut namespace_ids: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut created_order: Vec<u64> = Vec::new();
     let mut used_ns_ids: BTreeSet<u64> = BTreeSet::new();
     let emit_namespace = |g: &solidcraft_doc::UserParameterGroup,
                           sim_next: &mut u64,
                           namespace_ids: &mut BTreeMap<u64, u64>,
+                          created_order: &mut Vec<u64>,
                           used_ns_ids: &mut BTreeSet<u64>,
                           out: &mut Vec<Value>| {
         if namespace_ids.contains_key(&g.id) {
@@ -1107,6 +1109,7 @@ fn timeline_steps(
         };
         out.push(step("parameters.group.create", params));
         namespace_ids.insert(g.id, replay_id);
+        created_order.push(g.id);
         used_ns_ids.insert(replay_id);
     };
     // The ids a replay gives the components and occurrences (deleted steps
@@ -1121,7 +1124,7 @@ fn timeline_steps(
                 && (earliest_needed.get(&g.id).copied() == Some(idx) || g.id < *event_id)
                 && g.parent.is_none_or(|p| namespace_ids.contains_key(&p))
             {
-                emit_namespace(g, &mut sim_next, &mut namespace_ids, &mut used_ns_ids, &mut out);
+                emit_namespace(g, &mut sim_next, &mut namespace_ids, &mut created_order, &mut used_ns_ids, &mut out);
             }
         }
         match event {
@@ -1297,7 +1300,44 @@ fn timeline_steps(
         }
     }
     for g in &req_tree {
-        emit_namespace(g, &mut sim_next, &mut namespace_ids, &mut used_ns_ids, &mut out);
+        emit_namespace(g, &mut sim_next, &mut namespace_ids, &mut created_order, &mut used_ns_ids, &mut out);
+    }
+    // Restore declared sibling order per parent after interleaved creation.
+    let mut parents: Vec<Option<u64>> = Vec::new();
+    for g in &req_tree {
+        if !parents.contains(&g.parent) {
+            parents.push(g.parent);
+        }
+    }
+    let parent_of: BTreeMap<u64, Option<u64>> = req_tree.iter().map(|g| (g.id, g.parent)).collect();
+    for parent in parents {
+        let desired: Vec<u64> = req_tree.iter().filter(|g| g.parent == parent).map(|g| g.id).collect();
+        let mut sim: Vec<u64> = created_order.iter().copied().filter(|id| parent_of.get(id).copied() == Some(parent)).collect();
+        if desired.len() < 2 || desired == sim {
+            continue;
+        }
+        if let (Some(&first_want), Some(&first_have)) = (desired.first(), sim.first())
+            && first_want != first_have
+            && let (Some(&g_rep), Some(&t_rep)) = (namespace_ids.get(&first_want), namespace_ids.get(&first_have))
+        {
+            out.push(step("parameters.group.reorder", json!({"group": g_rep, "before": t_rep})));
+            sim.retain(|&x| x != first_want);
+            sim.insert(0, first_want);
+        }
+        for pair in desired.windows(2) {
+            let (prev, next) = (pair[0], pair[1]);
+            let pos_prev = sim.iter().position(|&x| x == prev);
+            let pos_next = sim.iter().position(|&x| x == next);
+            if pos_next != pos_prev.map(|i| i + 1)
+                && let (Some(&g_rep), Some(&p_rep)) = (namespace_ids.get(&next), namespace_ids.get(&prev))
+            {
+                out.push(step("parameters.group.reorder", json!({"group": g_rep, "after": p_rep})));
+                sim.retain(|&x| x != next);
+                if let Some(pp) = sim.iter().position(|&x| x == prev) {
+                    sim.insert(pp + 1, next);
+                }
+            }
+        }
     }
     flush(&mut pending, &mut texts, &mut known, &namespace_ids, &mut out);
     if let Some(p) = pending.first() {
@@ -1498,6 +1538,21 @@ fn timeline_steps(
         doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).chain(doc.text_params.iter().map(|p| p.name.as_str())).collect();
     for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str())) {
         out.push(step("parameters.favorite", json!({"name": name, "favorite": true})));
+    }
+    let unexported_texts: BTreeSet<&str> = texts.iter().map(|p| p.name.as_str()).collect();
+    let mut created_params: BTreeSet<String> = doc.all_param_exprs().into_iter().map(|(n, _, _)| n).collect();
+    created_params.extend(doc.text_params.iter().filter(|p| !unexported_texts.contains(p.name.as_str())).map(|p| p.name.clone()));
+    created_params.extend(doc.driven_params().into_iter().map(|d| d.name));
+    let mut omitted_tag_params = Vec::new();
+    for (name, tags) in doc.parameter_tags.entries() {
+        if created_params.contains(name) {
+            out.push(step("parameters.tags.set", json!({"name": name, "tags": tags})));
+        } else {
+            omitted_tag_params.push(name.as_str());
+        }
+    }
+    if !omitted_tag_params.is_empty() {
+        omitted.push(format!("parameter tags for omitted parameters ({})", omitted_tag_params.join(", ")));
     }
 
     // Materials and plastic rules of bodies, once the bodies exist. The

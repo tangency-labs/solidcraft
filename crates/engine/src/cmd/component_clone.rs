@@ -1731,6 +1731,13 @@ fn build_to(
             *slot = f;
         }
     }
+    // Copy parameter tags after remapped sketches (including renamed driven dimensions) are installed.
+    for (old, new) in &parameters {
+        let tags = source.parameter_tags.get(old);
+        if !tags.is_empty() {
+            scratch.doc_mut().set_param_tags(new, tags).map_err(|e| bad(CMD, e.to_string()))?;
+        }
+    }
     // A cloned Endplate Connector is a type of its own: a mark another has goes to the next free one.
     solidcraft_doc::end_plate::fresh_marks(scratch.doc_mut(), &features.values().copied().collect::<Vec<_>>());
     for (old, new) in &features {
