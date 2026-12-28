@@ -1,0 +1,1 @@
+blend: a round at a low boss's foot finds its sharp-rim ball independently of the bounded wall search, and joins rim sections on their pipe supports (#42254)

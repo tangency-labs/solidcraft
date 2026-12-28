@@ -1743,17 +1743,20 @@ fn rail_starts_at_a_joint(
 /// a rail's crossing with a side edge is solved (`calc_rail_x_edge`).
 const JOINT_STEPS: u32 = 10;
 
-/// The sides of a round whose ball's contact lies off its face at every section, with each
-/// side's candidate edges to roll over.
+/// The sides eligible for a rollover trial. Smooth sides have their original contacts off
+/// the face at every section. Sharp sides are decided on the rim itself: `carried_rolled`
+/// solves the ball against its pipe and checks the exact normal fan, without requiring a
+/// contact on the old face's bounded continuation. An original contact found on the face
+/// still rules out a full rollover.
 struct Sides {
     /// The filleted edge's curve.
     curve: Curve,
     /// The edge parameters of the sections.
     ts: Vec<f64>,
-    /// Each side's edges of its face but the filleted one, tangent to the face beyond within
-    /// the tangency tolerance, in the face's edge order.
+    /// Each side's far edges, smooth rollovers or sharp convex rims, in the face's edge order.
     candidates: [Vec<Rollover>; 2],
-    /// Whether each side's contact lies off its face at every section.
+    /// Whether each side may roll: off-face original contacts for a smooth edge, or a
+    /// sharp rim awaiting the ball and normal-fan test in `carried_rolled`.
     wholly_off: [bool; 2],
     /// Whether only rolls onto an edge were looked for: a lone round the closed form leaves
     /// unrolled, with a sharp far edge ([`sharp_far_edge`]).
@@ -1835,9 +1838,11 @@ fn sharp_far_edge(
 }
 
 /// [`rails_wholly_past`]'s first probe: each side's candidates, and whether its contact lies
-/// off its face at every section; `None` where no side with a candidate has it so (or the edge
-/// has no curve, or a section is not found or is not the ball there, [`is_ball_at`]). `alone`:
-/// the round is the blend's only one, or meets no other ([`FilletSession::round_apart`]).
+/// off its face at every section where an original ball is found. A missing original ball
+/// rules out smooth rollovers only: a sharp rim's ball is solved independently of that finite
+/// continuation and must satisfy its exact normal fan in [`carried_rolled`]. `None` where
+/// no side is eligible (or the edge has no curve). `alone`: the round is the blend's only
+/// one, or meets no other ([`FilletSession::round_apart`]).
 ///
 /// # Errors
 /// Those of the section solves, the classifications and the topology queries.
@@ -2038,7 +2043,12 @@ fn sides_wholly_off(
     // whether a section is the ball only by reading past a face's end, as `alone` lets it
     let mut past_a_wall = false;
     let last = ts.len().saturating_sub(1);
-    for (index, &t) in ts.iter().enumerate() {
+    // A ball on a sharp rim is the other offset meeting the rim's pipe, with its centre
+    // inside the faces' normal fan. That is the departure event for any radius or face height;
+    // no root on the old wall's finite continuation can rule out that event. But a contact
+    // found ON the original face still rules out a full rollover, sharp or smooth: a corner
+    // round whose rail only leaves the face near an end must keep its original supports.
+    'original_sections: for (index, &t) in ts.iter().enumerate() {
         k.check_cancelled(OP)?;
         let on: &mut Brep = if over_smooth {
             &mut *target
@@ -2090,7 +2100,17 @@ fn sides_wholly_off(
                 }
             }
             if !may_reach {
-                return Ok(None);
+                // No original-support root is evidence only about smooth rollovers. A sharp
+                // rim's ball is solved on its pipe, not on this finite continuation.
+                for (off_face, sharp) in wholly_off.iter_mut().zip(onto) {
+                    if !sharp {
+                        *off_face = false;
+                    }
+                }
+                if wholly_off.iter().all(|&w| !w) {
+                    return Ok(None);
+                }
+                continue 'original_sections;
             }
             may_reach = false;
             past_a_wall = true;

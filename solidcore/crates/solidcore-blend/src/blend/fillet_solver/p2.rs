@@ -97,7 +97,11 @@
 //!   rail/rail system on their exact continuations. It is solved without patch-domain
 //!   bounds: a corner's rails can meet farther past a short edge than half its span.
 //!   The later rail classification and trimming still use the faces' boundaries.
+//! - **Sharp-rim ends.** At a rim's common endpoint with a side edge, the rail/edge-use
+//!   solve uses the rim pipe's normal fan, not the old wall's UV trim. Its returned
+//!   parameter remains the side edge's endpoint parameter, checked in 3D.
 
+use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_custom_solver::OffsetSurface;
 use crate::blend::fillet_exact::class::curves_cross;
 pub use crate::blend::fillet_exact::rational::FilletGeomParts;
@@ -119,6 +123,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::Curve;
+use crate::curve::iso_curve::IsoCurve;
 use crate::curve::line::Line;
 use crate::error::blend::{AnalyticShape, BlendFailure, SolverFailure};
 use crate::error::{ignore_status, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -152,7 +157,9 @@ use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
 use crate::topology::face::p2 as face_p2;
-use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
+use crate::topology::{
+    edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, ObjectHandle, VertexId,
+};
 use crate::topology::{vertex, Vertexuse};
 use crate::EntityRef;
 
@@ -1095,6 +1102,93 @@ fn check_uv_bspline_kind(c: &Curve) -> Result<()> {
         | CurveKind::Parabola(_) => Ok(()),
         _ => Err(invalid("UV trim curve is not an SmBSplineCurve")),
     }
+}
+
+/// The boundary of an edge support at the common end of its rim and a side edge.
+/// The contact there is one point, but its preimage on the pipe is the entire normal
+/// fan. The old wall's trim is not a curve in these coordinates. Return the fan's
+/// UV line and the side edge's parameter at that point; the line's own parameter is
+/// only a solver variable and must never escape as a side-edge parameter.
+///
+/// # Errors
+/// Those of the topology queries, the exact iso curve and its point solve.
+fn rim_end_trim(
+    k: &Kernel,
+    b: &Brep,
+    solver: &FilletSolver,
+    rail: usize,
+    side: EdgeId,
+    base: &Surface,
+) -> Result<Option<(Curve, f64)>> {
+    let Some(rolled) = solver.rolled_edges.get(rail).copied().flatten() else {
+        return Ok(None);
+    };
+    if side == rolled.edge {
+        return Ok(None);
+    }
+    let (rim_start, rim_end) = edge::start_end_vertices(b, rolled.edge)?;
+    let (start, end) = edge::start_end_vertices(b, side)?;
+    let on_rim = |v: Option<VertexId>| v.is_some() && (v == rim_start || v == rim_end);
+    let ivl = edge::interval(b, side)?;
+    let t = match (on_rim(start), on_rim(end)) {
+        (true, false) => ivl.min(),
+        (false, true) => ivl.max(),
+        _ => return Ok(None),
+    };
+    let point = edge::curve(b, side)?
+        .ok_or_else(|| invalid("edge without curve"))?
+        .evaluate_point(k, t)?;
+    let domain = base.natural_uv_domain_with_nurb(k)?;
+    let (fixed, middle, along) = match rolled.fan {
+        FanParameter::U => (
+            SurfParamType::U,
+            domain.u_interval().mid(),
+            domain.v_interval(),
+        ),
+        FanParameter::V => (
+            SurfParamType::V,
+            domain.v_interval().mid(),
+            domain.u_interval(),
+        ),
+    };
+    // Fix the fan parameter first: the remaining iso curve is the rim, with a
+    // regular tangent. A surface drop on the collapsed support has a singular fan.
+    let spine = Curve::from(IsoCurve::from_surface(
+        k,
+        base.clone_for_evaluation()?,
+        fixed,
+        middle,
+        true,
+        true,
+    )?);
+    let tol = solver.approx_tol_3d + edge::tolerance(b, side)?;
+    let solutions = spine.global_point_solve(
+        k,
+        &along,
+        SolverOperation::Minimize,
+        point,
+        tol,
+        SolutionRequested::Single,
+        &GlobalPointSolveOptions::<ObjectHandle>::default(),
+    )?;
+    let Some(solution) = solutions.get(0) else {
+        return Ok(None);
+    };
+    let at = solution.start.param(0)?;
+    if spine.evaluate_point(k, at)?.distance(point) > tol {
+        return Ok(None);
+    }
+    let (a, z) = match rolled.fan {
+        FanParameter::U => (
+            Point3::new(domain.min().x, at, 0.0),
+            Point3::new(domain.max().x, at, 0.0),
+        ),
+        FanParameter::V => (
+            Point3::new(at, domain.min().y, 0.0),
+            Point3::new(at, domain.max().y, 0.0),
+        ),
+    };
+    Ok(Some((Line::create_line_segment(2, a, z, None)?.into(), t)))
 }
 
 /// `SmLine::CreateLineSegment(ctx, 3, a, b, pLine)` then `EditParameterization(ivl)`.
@@ -3039,10 +3133,26 @@ impl FilletSolver {
 
         // get original Brep sideEdge->Curve to intersect
         let side_edge = eu::edge(b, side_eu)?;
+        let base = ops
+            .solver_surface(rail_index)?
+            .map(|surface| surface.base_surface().clone())
+            .ok_or_else(|| invalid("no offset surface"))?;
+        let rim_trim = match side_edge {
+            Some(side) => rim_end_trim(k, b, ops.solver(), rail_index, side, &base)?,
+            None => None,
+        };
+        let rim_parameter = rim_trim.as_ref().map(|(_, t)| *t);
+        let guess_edge_parameter = if rim_parameter.is_some() {
+            0.5
+        } else {
+            guess_edge_parameter
+        };
 
         // let edgeuse->Surface UV guess = edgeuse->UVTrimCurve(GuessEdgeParameter)
         let foot = ops.solver().foot_trims.get(&side_eu);
-        let mut uv_trim = if let Some(trim) = foot {
+        let mut uv_trim = if let Some((trim, _)) = rim_trim {
+            trim
+        } else if let Some(trim) = foot {
             trim.clone()
         } else {
             get_or_create_uv_trim_curve(k, b, side_eu, false, false, true)?.status?;
@@ -3063,10 +3173,6 @@ impl FilletSolver {
         let mut intervals = ExtentNd::new(jacobian_size);
         set_interval(&mut intervals, 0, uv_trim.natural_interval());
 
-        let base = ops
-            .solver_surface(rail_index)?
-            .map(|surface| surface.base_surface().clone())
-            .ok_or_else(|| invalid("no offset surface"))?;
         let mut domain = base.natural_uv_domain_with_nurb(k)?;
         // virtual SetupOffsetExtension: dispatched on the solver's kind
         ops.setup_offset_extension(k, &base, &mut domain)?;
@@ -3079,7 +3185,7 @@ impl FilletSolver {
         // end; bounded to the edge's own interval, the solve found that point only
         // from a first guess already on it.
         let mut seam_uv = None;
-        if let Some(side_edge) = side_edge {
+        if let Some(side_edge) = side_edge.filter(|_| rim_parameter.is_none()) {
             if k.fixes.fillet_trace_reaches_rails
                 && run_side_edge_on_along_its_line(
                     k,
@@ -3188,7 +3294,7 @@ impl FilletSolver {
         // where the blend's section on the end face starts on it. Solved again with the trim
         // curve moved onto the edge there.
         let side_id = side_edge.ok_or_else(|| invalid("edge use without edge"))?;
-        if seam_uv.is_none() {
+        if seam_uv.is_none() && rim_parameter.is_none() {
             let at = Point2::new(
                 sol_at(&sol.x, surf1_index)?,
                 sol_at(&sol.x, surf1_index + 1)?,
@@ -3204,12 +3310,14 @@ impl FilletSolver {
                 }
             }
         }
-        // `RailUvCurveIntersectEnfo` equates `side_eu`'s trim curve (on its face's surface) with
-        // the rail surface's UV coordinates. After a rollover onto a sharp edge (`onto_edge`),
-        // the rail sits on `EdgeSupport` (whose UV is fan angle x spine parameter, unrelated to
-        // any face's UV), so a UV match can sit arbitrarily far from `side_eu` in 3D; reject
-        // any solution where the 3D points on the side edge and rail surface do not meet within
-        // `tol` so the end corner handles the vertex `NoIntRailEu`.
+        // A rim-end trim's parameter runs across the fan, not along the side edge.
+        // Restore the real edge parameter before the 3D check and every caller sees it.
+        let edgeuse_parameter = match rim_parameter {
+            Some(t) => t,
+            None => sol_at(&sol.x, 0)?,
+        };
+        // A UV match alone does not prove that a sharp support touches the side edge.
+        // Keep the geometric check also for the fan line at their common endpoint.
         if ops
             .solver()
             .rolled_edges
@@ -3220,7 +3328,7 @@ impl FilletSolver {
             let side_id = side_edge.ok_or_else(|| invalid("edge use without edge"))?;
             let side_pt = edge::curve(b, side_id)?
                 .ok_or_else(|| invalid("edge without curve"))?
-                .evaluate_point(k, sol_at(&sol.x, 0)?)?;
+                .evaluate_point(k, edgeuse_parameter)?;
             let rail_pt = ops
                 .solver_surface(rail_index)?
                 .ok_or_else(|| invalid("no offset surface"))?
@@ -3242,7 +3350,6 @@ impl FilletSolver {
             .ok_or_else(|| invalid("LoadInitialValues set no second surface index"))?
             .surface2_index;
         let x = &sol.x;
-        let edgeuse_parameter = sol_at(x, 0)?;
 
         // set intersection point
         *tsect.uv_pos_mut(rail_srf) =
@@ -4653,11 +4760,43 @@ mod tests {
         assert_eq!(at(&line, -0.5), Point3::new(-0.5, 0.0, 0.0));
     }
 
+    /// A wire edge with both oriented uses and their endpoint vertex uses linked.
+    /// Endpoint queries read these links, not the builder's cached vertex pair.
+    fn edge_with_vertex_uses(b: &mut Brep, start: VertexId, end: VertexId) -> (EdgeId, EdgeuseId) {
+        let edge = b.add_edge(start, end).unwrap();
+        for (vertex, orientation) in [(start, OrientType::Same), (end, OrientType::Opposite)] {
+            let eu = b
+                .add_edgeuse_record(Edgeuse {
+                    edge: Some(edge),
+                    owner: crate::topology::EdgeuseOwner::Shell(None),
+                    orientation,
+                    ..Edgeuse::default()
+                })
+                .unwrap();
+            let vu = b
+                .add_vertexuse_record(Vertexuse {
+                    vertex: Some(vertex),
+                    owner: VertexuseOwner::Edgeuse(Some(eu)),
+                    ..Vertexuse::default()
+                })
+                .unwrap();
+            b.edgeuse_mut(eu).unwrap().vertexuse = Some(vu);
+            b.vertex_mut(vertex).unwrap().vertexuses.push(vu);
+            b.edge_mut(edge).unwrap().edgeuses.push(eu);
+        }
+        let eu = edge::primary_edgeuse(b, edge).unwrap().unwrap();
+        assert_eq!(
+            edge::start_end_vertices(b, edge).unwrap(),
+            (Some(start), Some(end))
+        );
+        (edge, eu)
+    }
+
     fn edgeuse_with_uv_trim() -> (Brep, EdgeuseId) {
         let mut b = Brep::new();
         let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0)).unwrap();
         let v1 = b.add_vertex(Point3::new(1.0, 0.0, 0.0)).unwrap();
-        let edge = b.add_edge(v0, v1).unwrap();
+        let (edge, edgeuse) = edge_with_vertex_uses(&mut b, v0, v1);
         b.edge_mut(edge).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
         let uv = Curve::from(BSplineCurve::from_nurb(
             crate::nurbs::crv_basic::Curve::new(
@@ -4672,16 +4811,164 @@ mod tests {
             2,
             false,
         ));
-        let edgeuse = b
-            .add_edgeuse_record(Edgeuse {
-                edge: Some(edge),
-                orientation: OrientType::Same,
-                uv_trim_curve: Some(uv),
-                ..Edgeuse::default()
-            })
-            .unwrap();
-        b.edge_mut(edge).unwrap().edgeuses.push(edgeuse);
+        b.edgeuse_mut(edgeuse).unwrap().uv_trim_curve = Some(uv);
         (b, edgeuse)
+    }
+
+    /// A ball of radius 2 on z=0 touching a rim at z=1 has centre height 2
+    /// and horizontal setback sqrt(2^2-(2-1)^2)=sqrt(3). Its rim contact is
+    /// the shared vertex, whatever the old wall's UV trim. The fan parameter is
+    /// not the side-edge parameter (4 at the start, 8 at the end). Before the fix the wall trim is
+    /// read on the pipe and the solve misses or fails the 3D contact check.
+    #[test]
+    fn a_rail_meets_a_rim_end_across_its_fan_and_returns_the_side_parameter() {
+        use crate::blend::edge_support::{edge_support, FanReach};
+        use crate::blend::fillet_custom_solver::ConstantRadiusAssistedFs;
+        use crate::blend::fillet_solver::p1::RolledEdge;
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::vector2d::Vec2;
+
+        let k = Kernel::default();
+        for (circular, rail, at_start) in [
+            (true, 0, false),
+            (true, 1, false),
+            (false, 0, false),
+            (false, 1, false),
+            (true, 0, true),
+            (true, 1, true),
+            (false, 0, true),
+            (false, 1, true),
+        ] {
+            let (rim_curve, point, normal) = if circular {
+                let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Y);
+                (
+                    Curve::from(
+                        Ellipse::create_canonical_circle(&k, &frame, 7.0, None, None).unwrap(),
+                    ),
+                    Point3::new(7.0, 0.0, 1.0),
+                    Vec3::X,
+                )
+            } else {
+                (
+                    Curve::from(
+                        Line::create_line_segment(
+                            3,
+                            Point3::new(0.0, 0.0, 1.0),
+                            Point3::new(7.0, 0.0, 1.0),
+                            None,
+                        )
+                        .unwrap(),
+                    ),
+                    Point3::new(0.0, 0.0, 1.0),
+                    Vec3::Y,
+                )
+            };
+            let rim_ivl = rim_curve.natural_interval();
+            let support = edge_support(
+                &k,
+                &rim_curve,
+                rim_ivl,
+                [normal, Vec3::Z],
+                rim_ivl.min(),
+                2.0,
+                1e-9,
+                FanReach::Normals,
+            )
+            .unwrap()
+            .unwrap();
+            let (mut b, side_eu) = edgeuse_with_uv_trim();
+            let side = eu::edge(&b, side_eu).unwrap().unwrap();
+            let (start, end) = edge::start_end_vertices(&b, side).unwrap();
+            let (start, end) = (start.unwrap(), end.unwrap());
+            let (from, to, common, expected_parameter) = if at_start {
+                (point, point - Vec3::Z, start, 4.0)
+            } else {
+                (point - Vec3::Z, point, end, 8.0)
+            };
+            b.vertex_mut(start).unwrap().point = from;
+            b.vertex_mut(end).unwrap().point = to;
+            let side_ivl = Extent1d::from_min_max(4.0, 8.0);
+            b.edge_mut(side).unwrap().interval = side_ivl;
+            b.edge_mut(side).unwrap().curve =
+                Some(line_segment(from, to, &side_ivl).unwrap().into());
+            b.edgeuse_mut(side_eu).unwrap().uv_trim_curve = Some(
+                line_segment(
+                    Point3::new(0.25, 0.0, 0.0),
+                    Point3::new(0.25, 1.0, 0.0),
+                    &side_ivl,
+                )
+                .unwrap()
+                .into(),
+            );
+            let far = if circular {
+                common
+            } else {
+                b.add_vertex(Point3::new(7.0, 0.0, 1.0)).unwrap()
+            };
+            let (rim, _) = edge_with_vertex_uses(&mut b, common, far);
+            b.edge_mut(rim).unwrap().curve = Some(rim_curve);
+            b.edge_mut(rim).unwrap().interval = rim_ivl;
+            let plane = Surface::from(Plane::new(
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec2::new(1.0, 1.0),
+                &Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0),
+            ));
+            let rim_surface = OffsetSurface::new(
+                &k,
+                support.offset,
+                support.surface,
+                SurfaceId::Free(0),
+                SS_UNKNOWN,
+            )
+            .unwrap();
+            let plate_surface =
+                OffsetSurface::new(&k, 2.0, plane, SurfaceId::Free(1), SS_UNKNOWN).unwrap();
+            let (surfaces, orientations) = if rail == 0 {
+                (
+                    [Some(rim_surface), Some(plate_surface)],
+                    [support.offset.signum(), 1.0],
+                )
+            } else {
+                (
+                    [Some(plate_surface), Some(rim_surface)],
+                    [1.0, support.offset.signum()],
+                )
+            };
+            let mut ops = ConstantRadiusAssistedFs::from_parts(
+                1e-8,
+                0.1,
+                0.01,
+                [2.0, 2.0],
+                surfaces,
+                orientations,
+                [None, None],
+            );
+            ops.solver.rolled_edges[rail] = Some(RolledEdge {
+                edge: rim,
+                fan: support.fan,
+            });
+            let mut section = TsectPnt::default();
+            let result = FilletSolver::rail_edgeuse_intersect(
+                &mut ops,
+                &k,
+                &mut b,
+                rail,
+                side_eu,
+                6.0,
+                &mut section,
+            )
+            .unwrap();
+            assert_eq!(result, Some(expected_parameter));
+            assert_eq!(section.curve_parameter, expected_parameter);
+            let uv = section.uv_pos(srf_of_rail(rail).unwrap());
+            let surface = ops.surface(rail).unwrap();
+            let contact = surface.base_surface().evaluate_point(&k, uv).unwrap();
+            let centre = surface.surface.evaluate_point(&k, uv).unwrap();
+            assert!(contact.distance(point) < 1e-7, "{contact:?}");
+            assert!(centre.distance(point + normal * 3.0_f64.sqrt() + Vec3::Z) < 1e-7);
+        }
     }
 
     #[test]

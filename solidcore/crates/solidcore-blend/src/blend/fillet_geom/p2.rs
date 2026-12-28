@@ -6580,21 +6580,35 @@ impl FilletBrep {
                     None => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
                 };
             }
+            // A sharp rollover's face id records the cap beyond the rim, but its UVs
+            // belong to the rim's pipe. The section can be classified on either incident
+            // face: a closed round keeps the old face, while split rounds may have had
+            // their intervening seam removed by `rolled_sides` and name the cap instead.
+            let on_section_face = |rail: usize, face: FaceId| -> Result<bool> {
+                if rolls_on.get(rail) == Some(&Some(face)) {
+                    return Ok(true);
+                }
+                Ok(fs.rolled_edges.get(rail).is_some_and(Option::is_some)
+                    && eu1::face(target, solver_edgeuse(fs, rail, OP)?)? == Some(face))
+            };
             let first = if !any_rolled && gg == 0 && rolls_on.contains(&Some(first_face)) {
                 Some(usize::from(eu1::face(target, eu)? != Some(first_face)))
             } else if ends.is_some() {
                 None
+            } else if on_section_face(0, first_face)? && on_section_face(1, other_face)? {
+                Some(0)
+            } else if on_section_face(1, first_face)? && on_section_face(0, other_face)? {
+                Some(1)
             } else {
-                match rolls_on {
-                    [a, b] if a == Some(first_face) && b == Some(other_face) => Some(0),
-                    [a, b] if b == Some(first_face) && a == Some(other_face) => Some(1),
-                    _ => None,
-                }
+                None
             };
             if let Some(first) = first {
                 let uv_first = tsect.uv_pos(srf(first, OP)?);
                 let uv_other = tsect.uv_pos(other_srf(first, OP)?);
-                let foot_on_support = |face, uv| -> Result<Point3> {
+                let foot_on_support = |rail, face, uv| -> Result<Point3> {
+                    if fs.rolled_edges.get(rail).is_some_and(Option::is_some) {
+                        return mate_point(self, k, solvers, target, g, rail, face, uv);
+                    }
                     let surface = face_surface(target, Some(face), OP)?;
                     // (#32012) a plane's own extent may end at the face's edge (a box's side, a
                     // face read from a STEP file): a foot past it is on the plane all the same,
@@ -6611,8 +6625,8 @@ impl FilletBrep {
                     }
                     surface.evaluate_point(k, uv)
                 };
-                let p_first = foot_on_support(first_face, uv_first)?;
-                let p_other = foot_on_support(other_face, uv_other)?;
+                let p_first = foot_on_support(first, first_face, uv_first)?;
+                let p_other = foot_on_support(other_srf(first, OP)?.index(), other_face, uv_other)?;
                 ends = Some((uv_first, p_first, uv_other, p_other));
             }
         }

@@ -6091,6 +6091,227 @@ fn a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim() {
     );
 }
 
+/// Revolve the ball tangent to the plate and the sharp rim of a boss of radius `wall`
+/// and height `height`. In the radial section, its centre is `(wall+d, radius)`,
+/// `d = sqrt(2 radius height-height^2)`, and the skirt at height t is
+/// `wall+d-sqrt(2 radius t-t^2)`. Put `alpha = acos(1-height/radius)` and
+/// `A = integral_0^height (d-sqrt(2 radius t-t^2)) dt`
+///   `= ((radius+height)d-radius^2 alpha)/2`.
+/// Integrating pi times the difference of the skirt's and boss's squared radii gives
+/// `2 pi ((wall+d) A-radius height^2/2+height^3/3)`. This includes equality,
+/// where the ball still touches the wall at the rim; no measured result sets the oracle.
+fn boss_rim_fill(wall: f64, height: f64, radius: f64) -> f64 {
+    let d = (2.0 * radius * height - height * height).sqrt();
+    let alpha = det::acos(1.0 - height / radius);
+    let area = ((radius + height) * d - radius * radius * alpha) / 2.0;
+    let moment =
+        (wall + d) * area - radius * height * height / 2.0 + height * height * height / 3.0;
+    2.0 * PI * moment
+}
+
+fn low_round_boss() -> Body {
+    boolean(
+        make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap(),
+        make_cylinder([30.0, 20.0, 20.0], 10.0, 1.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn assert_boss_rim_round(body: &Body, at: [f64; 3], radius: f64, expected: f64) {
+    assert_boss_rim_round_at_edge(body, edge_at(body, at), radius, expected);
+}
+
+fn assert_boss_rim_round_at_edge(body: &Body, pick: usize, radius: f64, expected: f64) {
+    blend(body, Blend::Round, &[pick], &[radius], &[], Corners::Filled)
+        .unwrap_or_else(|err| panic!("foot r={radius}, edge={pick}: {err:?}"));
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "r={radius}: {report}");
+    let actual = body.volume(1e-10).unwrap();
+    assert!(
+        (actual - expected).abs() < 1e-5,
+        "r={radius}: volume {actual}, expected {expected}"
+    );
+}
+
+/// The working neighbor: r=h=1 still touches the cylinder at its rim. This passes today
+/// (48327.94428198... mm^3) and must keep that volume when sharp departures are fixed.
+#[test]
+fn a_low_round_boss_keeps_its_fitting_foot_round() {
+    fixes();
+    let body = low_round_boss();
+    let expected = 48_000.0 + 100.0 * PI + boss_rim_fill(10.0, 1.0, 1.0);
+    assert_boss_rim_round(&body, [40.0, 20.0, 20.0], 1.0, expected);
+}
+
+/// At 1.1 the old path proposes both half-rim rounds but fails at corner geometry.
+/// Their shared section is one ball; splitting the circle cannot change the volume integral.
+#[test]
+fn a_low_round_boss_joins_its_half_rim_rounds() {
+    fixes();
+    let body = low_round_boss();
+    let expected = 48_000.0 + 100.0 * PI + boss_rim_fill(10.0, 1.0, 1.1);
+    assert_boss_rim_round(&body, [40.0, 20.0, 20.0], 1.1, expected);
+}
+
+/// At 2 the original wall contact has v=2, outside [-0.5,1.5], so only the rim can carry
+/// the round. The ball's centre is (10+sqrt(3),2) in the radial section; `boss_rim_fill` integrates its skirt to get the expected volume.
+#[test]
+fn a_low_round_boss_rolls_on_its_rim_past_the_wall_search_box() {
+    fixes();
+    let body = low_round_boss();
+    let expected = 48_000.0 + 100.0 * PI + boss_rim_fill(10.0, 1.0, 2.0);
+    assert_boss_rim_round(&body, [40.0, 20.0, 20.0], 2.0, expected);
+}
+
+/// A rigid quarter turn and translation preserve the section and volume. The old corner
+/// stop (1.1) and bounded-wall stop (2) have no dependence on the world's vertical axis.
+#[test]
+fn a_low_round_boss_rolls_on_its_rim_turned_ninety_degrees() {
+    fixes();
+    for radius in [1.1_f64, 2.0_f64] {
+        let body = low_round_boss();
+        body.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [20.0, -30.0, 7.0, 1.0],
+        ])
+        .unwrap();
+        let expected = 48_000.0 + 100.0 * PI + boss_rim_fill(10.0, 1.0, radius);
+        assert_boss_rim_round(&body, [60.0, -50.0, 27.0], radius, expected);
+    }
+}
+
+/// Reflecting x and swapping the Boolean operands preserve the issue's section and
+/// volume: `48000+100 pi+boss_rim_fill(10,1,r)`, whose integral is derived above.
+/// Include the working neighbor r=h=1 in each ordering before r>h exercises the sharp
+/// support. Without the rim's fan boundary, the rim cases fail with `CornerNotBuilt`;
+/// the neighbor must retain its old volume and valid topology in the same test.
+#[test]
+fn a_low_round_boss_rim_round_keeps_its_neighbor_in_either_support_order_and_mirror() {
+    fixes();
+    for swapped in [false, true] {
+        for mirrored in [false, true] {
+            for radius in [1.0_f64, 1.1_f64, 2.0_f64] {
+                let plate = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+                let boss = make_cylinder([30.0, 20.0, 20.0], 10.0, 1.0).unwrap();
+                let body = if swapped {
+                    boolean(boss, plate, BooleanOp::Union)
+                } else {
+                    boolean(plate, boss, BooleanOp::Union)
+                }
+                .unwrap()
+                .unwrap();
+                let at = if mirrored {
+                    body.transform(&[
+                        [-1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ])
+                    .unwrap();
+                    [-40.0, 20.0, 20.0]
+                } else {
+                    [40.0, 20.0, 20.0]
+                };
+                let expected = 48_000.0 + 100.0 * PI + boss_rim_fill(10.0, 1.0, radius);
+                // The cylinder's straight seam also ends at this unchanged point.
+                // Select its circular foot independently of edge-list order.
+                let pick = common::ellipse_edge_at(&body, at);
+                assert_boss_rim_round_at_edge(&body, pick, radius, expected);
+            }
+        }
+    }
+}
+
+/// A revolved disc has the same radial section as a boss joined onto a plate. The
+/// revolve splits its circular foot into open edges; it is not a single closed-edge fixture.
+/// The disc's base volume is 20^2*20*pi and its boss contributes 10^2*pi; add the
+/// skirt integral derived in `boss_rim_fill`. Pick away from the revolve's seam,
+/// whose smooth edge also passes through (10,0,20) and is not the foot circle.
+#[test]
+fn a_low_round_boss_on_a_revolved_disc_rolls_on_its_rim() {
+    use solidcore_ops::sweep::{revolve, Curve};
+
+    fixes();
+    for radius in [1.1_f64, 2.0_f64] {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [20.0, 0.0, 20.0],
+            [10.0, 0.0, 20.0],
+            [10.0, 0.0, 21.0],
+            [0.0, 0.0, 21.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let profile: Vec<_> = points
+            .iter()
+            .zip(points.iter().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        let body = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        let expected = 8100.0 * PI + boss_rim_fill(10.0, 1.0, radius);
+        assert_boss_rim_round(&body, [0.0, 10.0, 20.0], radius, expected);
+    }
+}
+
+/// Tilt the wall: rho=10-t/4, with top radius T=9.75. Its normal is (4,1)/sqrt(17),
+/// so the continued-wall contact would have t=r(1-1/sqrt(17))>1 at r=2, again
+/// beyond the old search. The rim skirt is T+d-sqrt(2rt-t^2).
+/// Integrate its squared radius minus (10-t/4)^2 over [0,1].
+#[test]
+fn a_low_conical_boss_rolls_on_its_sharp_rim() {
+    fixes();
+    let body = boolean(
+        make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap(),
+        solidcore_ops::make_cone([30.0, 20.0, 20.0], 10.0, 9.75, 1.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let radius = 2.0_f64;
+    let slope = -0.25_f64;
+    let top = 10.0 + slope;
+    let d = (2.0 * radius - 1.0).sqrt();
+    let centre = top + d;
+    let alpha = det::acos(1.0 - 1.0 / radius);
+    let integral = ((1.0 - radius) * d + radius * radius * alpha) / 2.0;
+    let original = 48_000.0 + PI * (100.0 + 10.0 * top + top * top) / 3.0;
+    let fill = PI
+        * (centre * centre - 100.0 - 2.0 * centre * integral + radius
+            - 1.0 / 3.0
+            - 10.0 * slope
+            - slope * slope / 3.0);
+    assert_boss_rim_round(&body, [40.0, 20.0, 20.0], radius, original + fill);
+}
+
+/// Reverse the radial normal: a blind hole's floor is z=19 and opening z=20.
+/// Its rim ball centre is (10-d,r), and the remaining hole radius is
+/// 10-d+sqrt(2rt-t^2). The fill from integrating the removed hole area is
+/// 2 pi ((10-d) A+r/2-1/3), with the same A as the boss. The old bounded-wall
+/// prerequisite and sharp join ownership cannot distinguish inward from outward rims.
+#[test]
+fn a_shallow_blind_hole_round_rolls_inward_on_its_opening() {
+    fixes();
+    for radius in [1.1_f64, 2.0_f64] {
+        let body = boolean(
+            make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap(),
+            make_cylinder([30.0, 20.0, 19.0], 10.0, 2.0).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let d = (2.0 * radius - 1.0).sqrt();
+        let alpha = det::acos(1.0 - 1.0 / radius);
+        let area = ((radius + 1.0) * d - radius * radius * alpha) / 2.0;
+        let expected =
+            48_000.0 - 100.0 * PI + 2.0 * PI * ((10.0 - d) * area + radius / 2.0 - 1.0 / 3.0);
+        assert_boss_rim_round(&body, [30.0, 30.0, 19.0], radius, expected);
+    }
+}
+
 /// A disc (radius 5, height 5) with a boss (radius 2.5, height 10) on it: a ledge `w` = 2.5 wide.
 fn boss_on_a_disc() -> Body {
     boolean(
@@ -7633,32 +7854,15 @@ fn concave_round_edge_contact_variants_and_l_wall_margin() {
         let report = lw2.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "l_wall 8.1: {report}");
     }
-    // Shallow circular boss (`radius 4`, `height 0.3`) with round `0.6`: `onto_edge_only` is
-    // false on the curved edge, so `sides_wholly_off` must not extend its trace onto the sharp
-    // top rim and fail at the seam corner; it refuses with `RailLeavesFace` just below `0.3`.
+    // A shallow boss uses the same rim ball at a different height and radius. The old
+    // bounded-wall probe refused it near h=0.3. Integrating the skirt over [0,0.3]
+    // gives the fill, on a plate of volume 800 and boss of volume 16*0.3*pi.
     {
         let plate = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 2.0]).unwrap();
         let boss = make_cylinder([0.0, 0.0, 2.0], 4.0, 0.3).unwrap();
         let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
-        let e = edge_at(&b, [4.0, 0.0, 2.0]);
-        let err = blend_with(
-            &b,
-            Blend::Round,
-            &[e],
-            &[0.6],
-            &[],
-            Corners::Filled,
-            BlendOptions::default(),
-        )
-        .unwrap_err();
-        match err {
-            Error::TooLarge {
-                size,
-                why: Some(RoomReason::RailLeavesFace),
-                ..
-            } => assert!((0.28..=0.3).contains(&size), "size={size}"),
-            other => panic!("expected RailLeavesFace TooLarge around 0.29, got {other:?}"),
-        }
+        let expected = 800.0 + 16.0 * 0.3 * PI + boss_rim_fill(4.0, 0.3, 0.6);
+        assert_boss_rim_round(&b, [4.0, 0.0, 2.0], 0.6, expected);
     }
 }
 

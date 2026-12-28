@@ -7,6 +7,7 @@
     clippy::panic
 )] // test helpers
 
+use solidcore::curve::curve::CurveKind;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, UpstreamFixes};
 use solidcore::query::api_queries::{edge_closest_point, vertex_get_point};
@@ -15,7 +16,7 @@ use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::loopuse;
 use solidcore::topology::topology::NotifyRecords;
-use solidcore::topology::EdgeuseId;
+use solidcore::topology::{edge, EdgeuseId};
 use solidcore::{Brep, EdgeId, FaceId, Vec3};
 use solidcore_ops::{make_box, session, Body};
 
@@ -90,12 +91,29 @@ pub fn kernel_copy(b: &Body) -> (Kernel, Brep) {
 /// the exact hyperbola at the point asked, under the edge's 2e-5 (MEASURED; 1.2e-14 when the
 /// curve came out exact). The first rule keeps every pick that met it as it was.
 pub fn edge_at(b: &Body, p: [f64; 3]) -> usize {
+    edge_at_matching(b, p, |_, _| true)
+}
+
+/// The ellipse edge through `p`, excluding a straight seam that ends at the same point.
+/// Uses the same exact-curve distance and bounds as [`edge_at`].
+pub fn ellipse_edge_at(b: &Body, p: [f64; 3]) -> usize {
+    edge_at_matching(b, p, |brep, e| {
+        edge::curve(brep, e)
+            .unwrap()
+            .is_some_and(|curve| matches!(curve.kind(), CurveKind::Ellipse(_)))
+    })
+}
+
+fn edge_at_matching(b: &Body, p: [f64; 3], accepts: impl Fn(&Brep, EdgeId) -> bool) -> usize {
     let (k, brep) = kernel_copy(b);
     let q = Vec3::new(p[0], p[1], p[2]);
     let gaps: Vec<f64> = brep
         .edge_list()
         .iter()
         .map(|&e| {
+            if !accepts(&brep, e) {
+                return f64::INFINITY;
+            }
             edge_closest_point(&k, &brep, e, q)
                 .unwrap()
                 .closest
