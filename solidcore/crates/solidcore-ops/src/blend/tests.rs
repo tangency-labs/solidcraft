@@ -69,8 +69,8 @@ fn a_corner_no_setback_builds_keeps_the_kernels_cause() {
     assert_eq!(of(least), None);
 }
 
-/// #13832: of two sides refused without room, the answer is the first that names its corner,
-/// whichever side it is; where neither names one, the first.
+/// #13832: of two sides refused without room, the answer is the first that names its corner or
+/// gives its reason, whichever side it is; where neither does, the first.
 #[test]
 fn of_two_refusals_without_room_the_one_naming_its_corner_is_kept() {
     let named = |vertex| Error::SetbackUncertified {
@@ -85,6 +85,15 @@ fn of_two_refusals_without_room_the_one_naming_its_corner_is_kept() {
     assert_eq!(of(named(7), Error::NoRoom), (named(7), 1));
     assert_eq!(of(named(7), named(8)), (named(7), 1));
     assert_eq!(of(Error::NoRoom, Error::NoRoom), (Error::NoRoom, 1));
+    let because = || Error::NoRoomBecause {
+        kind: FitKind::Radius,
+        why: RoomReason::RailLeavesFace,
+        said: None,
+        at: None,
+        face: None,
+    };
+    assert_eq!(of(Error::NoRoom, because()), (because(), 2));
+    assert_eq!(of(because(), named(7)), (because(), 1));
 }
 
 /// A blend certificate that ran out of its work budget (the kernel's

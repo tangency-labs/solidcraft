@@ -133,7 +133,7 @@ use crate::body::{
 use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, measure_body_taken, read_body, read_held, with_body};
 use crate::tangent::Chain;
-use crate::{Error, FitKind, Result, RoomReason, Unblendable, UncertifiedWhy};
+use crate::{Error, FitKind, RefusedAt, Result, RoomReason, Unblendable, UncertifiedWhy};
 
 mod apex_cone;
 mod attempt_features;
@@ -756,6 +756,20 @@ pub enum Refusal {
         /// Which test ruled the setbacks out.
         why: UncertifiedWhy,
     },
+    /// [`Error::NoRoomBecause`]: larger than its faces allow, unsized, with the kernel's reason
+    /// and its statement of it, and where it was refused.
+    NoRoomBecause {
+        /// What the blend's size measures.
+        kind: FitKind,
+        /// Why there is no room.
+        why: RoomReason,
+        /// The kernel's statement of the refusal.
+        said: Option<String>,
+        /// Where it was refused.
+        at: Option<RefusedAt>,
+        /// An exact point on the face that limits it, when the kernel names it.
+        face: Option<[f64; 3]>,
+    },
     /// [`Error::CornerUnsupported`]: a vertex no corner kind handles, with the kernel's reason
     /// and the vertex's point where its session notes them.
     CornerUnsupported {
@@ -802,13 +816,27 @@ impl From<Refusal> for Error {
             Refusal::SetbackUncertified { vertex, at, why } => {
                 Error::SetbackUncertified { vertex, at, why }
             }
+            Refusal::NoRoomBecause {
+                kind,
+                why,
+                said,
+                at,
+                face,
+            } => Error::NoRoomBecause {
+                kind,
+                why,
+                said,
+                at,
+                face,
+            },
             Refusal::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
         }
     }
 }
 
 /// A refusal of a fillet session ([`session_refusal`]), with the edge a sized refusal was
-/// found for, until [`SessionRefusal::on`] reads that edge's point.
+/// found for (or an unsized one with its reason was refused on), until
+/// [`SessionRefusal::on`] reads that edge's point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionRefusal {
     refusal: Refusal,
@@ -817,8 +845,9 @@ pub struct SessionRefusal {
 
 impl SessionRefusal {
     /// The refusal, a [`Refusal::TooLarge`] given the point at the middle of the edge its size
-    /// was found for, read on `b` once the session has let it go. An edge or point that cannot
-    /// be read leaves the size without a point.
+    /// was found for (a [`Refusal::NoRoomBecause`], of the edge it was refused on), read on `b`
+    /// once the session has let it go. An edge or point that cannot be read leaves the refusal
+    /// without a point.
     ///
     /// # Errors
     /// The kernel's failure to evaluate the edge's curve.
@@ -842,6 +871,22 @@ impl SessionRefusal {
                 why,
                 below,
             },
+            (
+                Refusal::NoRoomBecause {
+                    kind,
+                    why,
+                    said,
+                    face,
+                    ..
+                },
+                Some(edge),
+            ) => Refusal::NoRoomBecause {
+                kind,
+                why,
+                said,
+                at: edge_point(k, b, edge)?.map(RefusedAt::Edge),
+                face,
+            },
             (r, _) => r,
         })
     }
@@ -864,13 +909,16 @@ impl SessionRefusal {
 ///   fit under `SM_FILERR_NO_ROOM`) is [`Error::TooLarge`] with the size, what it sizes, and
 ///   the kernel's reason ([`RoomReason`]), unless the corners step noted an unsupported
 ///   vertex; a chamfer's fit by radius whose offsets are equal as its
-///   distance ([`FilletSession::chamfer_fit`]), or [`Error::NoRoom`]
-///   where it cannot be read so.
+///   distance ([`FilletSession::chamfer_fit`]), or an unsized refusal (below) where it
+///   cannot be read so.
 /// - Otherwise, a vertex no corner kind handles (noted by the corners step, `call.corner`, or
 ///   by the failing step) is [`Error::CornerUnsupported`]; a corner no setback is certified to
 ///   build (the kernel's `BlendRefusal::SetbackUncertified` or `SetbackUncertifiedWithinRails`)
 ///   is [`Error::SetbackUncertified`] with its vertex, its point and the cause; any other blend
-///   too large is [`Error::NoRoom`].
+///   too large is [`Error::NoRoomBecause`] where the kernel gives its reason (with a round's note of it in
+///   the kernel's words, unless the size the session noted is not a number, and the edge the
+///   session noted the refusal on, a point on the limiting face, else the point it noted, where
+///   it notes them), else [`Error::NoRoom`] (solidcraft#32866).
 ///
 /// # Errors
 /// `e` back, for a failure that is no refusal of the blend's size or corners: a kernel failure
@@ -962,15 +1010,50 @@ fn session_refusal_in(
     }
     let uncertified = uncertified_corner(names, &e);
     let at = info.location.map(|p| [p.x, p.y, p.z]);
-    blend_failure_unsized(info, e, call.corner).map(|refusal| SessionRefusal {
-        refusal: match (refusal, uncertified) {
-            (Refusal::NoRoom, Some((vertex, why))) => {
-                Refusal::SetbackUncertified { vertex, at, why }
-            }
-            (refusal, _) => refusal,
-        },
-        edge: None,
-    })
+    match (
+        blend_failure_unsized(info, e, call.corner)?,
+        uncertified,
+        reason.and_then(room_reason),
+    ) {
+        // the corner and the cause, which the kernel types
+        (Refusal::NoRoom, Some((vertex, why)), _) => Ok(SessionRefusal {
+            refusal: Refusal::SetbackUncertified { vertex, at, why },
+            edge: None,
+        }),
+        // the kernel's reason, worded for what the blend's size measures, and where the
+        // session noted the refusal (nothing where it noted none, `no_room_without_site`)
+        (Refusal::NoRoom, None, Some(why)) => {
+            let site = s.error_site();
+            let noted_at = site.at.map(|p| [p.x, p.y, p.z]);
+            Ok(SessionRefusal {
+                refusal: Refusal::NoRoomBecause {
+                    kind: if call.chamfer {
+                        FitKind::Distance
+                    } else {
+                        FitKind::Radius
+                    },
+                    why,
+                    // the note's own words, more particular than the reason (every place that
+                    // notes no room words it): a round's only, as the notes speak of a rolling
+                    // ball. A size the session noted here is none that builds (none above zero,
+                    // above), which its words may name: kept where that size is a number
+                    said: noted(info)
+                        .filter(|_| !call.chamfer && fit.is_none_or(|f| f.size.is_finite()))
+                        .map(str::to_owned),
+                    // the edge's point once the session lets it go (`SessionRefusal::on`)
+                    at: noted_at
+                        .filter(|_| site.face.is_none() && site.edge.is_none())
+                        .map(RefusedAt::Point),
+                    face: noted_at.filter(|_| site.face.is_some()),
+                },
+                edge: site.edge.map(solidcore::error::TargetEdge::id),
+            })
+        }
+        (refusal, ..) => Ok(SessionRefusal {
+            refusal,
+            edge: None,
+        }),
+    }
 }
 
 /// The kernel's typed refusal of a corner no setback is certified to build: its vertex by its
@@ -1235,7 +1318,8 @@ fn blend_failure_unsized(
 
 /// A chamfer's fit by radius ([`FitKind::Radius`], an equal chamfer's one offset) as the
 /// distance that builds, which the kernel reads through the chamfer's definition
-/// ([`FilletSession::chamfer_fit`]); one it cannot read so is [`Refusal::NoRoom`]. Any other
+/// ([`FilletSession::chamfer_fit`]); one it cannot read so is unsized: [`Refusal::NoRoomBecause`]
+/// with the fit's reason and face, where it has a reason, else [`Refusal::NoRoom`]. Any other
 /// fit, or a blend that is no chamfer, as it is.
 fn chamfer_sized(
     s: &FilletSession<'_>,
@@ -1267,7 +1351,16 @@ fn chamfer_sized(
                     why,
                     below: None,
                 },
-                None => Refusal::NoRoom,
+                None => match why {
+                    Some(why) => Refusal::NoRoomBecause {
+                        kind: FitKind::Distance,
+                        why,
+                        said: None,
+                        at: at.map(RefusedAt::Edge),
+                        face,
+                    },
+                    None => Refusal::NoRoom,
+                },
             }
         }
         e => e,
@@ -1275,31 +1368,44 @@ fn chamfer_sized(
 }
 
 /// `e` ([`Error::TooLarge`]) with the point at the middle of `edge`, the edge its size was
-/// found for. An edge or point that cannot be read leaves the size without a point.
+/// found for ([`Error::NoRoomBecause`]: the edge it was refused on). An edge or point that
+/// cannot be read leaves the refusal without a point.
 pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidcore::Result<Error> {
-    let Error::TooLarge {
-        size,
-        kind,
-        face,
-        why,
-        builds,
-        below,
-        ..
-    } = e
-    else {
-        return Ok(e);
-    };
     let Some(edge) = edge else {
         return Ok(e);
     };
-    Ok(Error::TooLarge {
-        size,
-        kind,
-        at: edge_point(k, b, edge)?,
-        face,
-        why,
-        builds,
-        below,
+    Ok(match e {
+        Error::TooLarge {
+            size,
+            kind,
+            face,
+            why,
+            builds,
+            below,
+            ..
+        } => Error::TooLarge {
+            size,
+            kind,
+            at: edge_point(k, b, edge)?,
+            face,
+            why,
+            builds,
+            below,
+        },
+        Error::NoRoomBecause {
+            kind,
+            why,
+            said,
+            face,
+            ..
+        } => Error::NoRoomBecause {
+            kind,
+            why,
+            said,
+            at: edge_point(k, b, edge)?.map(RefusedAt::Edge),
+            face,
+        },
+        e => e,
     })
 }
 
@@ -2627,7 +2733,8 @@ fn pass_on(
         Err(refusal) => {
             b.refresh_cached_topology();
             return Ok(Err(match refusal {
-                Refused::Error(e @ Error::TooLarge { .. }) => {
+                // the edge the size was found for, or the unsized refusal was refused on
+                Refused::Error(e @ (Error::TooLarge { .. } | Error::NoRoomBecause { .. })) => {
                     Refused::Error(sized_on(k, b, fit_edge, e)?)
                 }
                 r => r,
@@ -5837,6 +5944,31 @@ fn note_turns_ended(refused: Option<TurnRefused>) {
             note,
             failed,
         })),
+        // the same refusal with its reason, which stays
+        Some(TurnRefused {
+            refusal:
+                Error::NoRoomBecause {
+                    kind,
+                    why,
+                    said,
+                    at,
+                    face,
+                },
+            later,
+            note,
+            failed,
+        }) => TurnsEnded::ForWantOfRoom(Box::new(TurnRefused {
+            refusal: Error::NoRoomBecause {
+                kind,
+                why,
+                said,
+                at,
+                face: if later { None } else { face },
+            },
+            later,
+            note,
+            failed,
+        })),
         Some(turn) if turn.refusal.is_no_room() => TurnsEnded::ForWantOfRoom(Box::new(turn)),
         _ => TurnsEnded::Otherwise,
     };
@@ -7121,7 +7253,7 @@ fn blend_routes(
     };
     // whether the blend beside a wall was refused with pieces of its edges left to join (#39360)
     let pieces_missed = std::cell::Cell::new(false);
-    let no_room = matches!(&blended, Err(e) if e.is_no_room());
+    let no_room = blended.as_ref().is_err_and(Error::is_no_room);
     let blended = match blended {
         // (not upstream, tangency-labs/solidcore#3466) a convex blend refused because its
         // contact line on a flat face runs off it into a wall standing on that face, or because
@@ -9071,9 +9203,10 @@ fn pinched_wall_in_turns(
     // Neither order builds. Where a side alone is refused as too large, the rounds together
     // are too (they are that side's and more): that refusal, of the two sides' the one naming
     // the smaller size (one that names none only where neither names one), so a caller that
-    // reduces the size to fit has a size to look under.
+    // reduces the size to fit has a size to look under. Else a side's unsized refusal, the
+    // first that names its corner or gives its reason where one does.
     let mut too_large: Option<(f64, Error)> = None;
-    // Where neither is too large: a side's refusal without room, with what the kernel noted of it
+    // (with what the kernel noted of it)
     let mut no_room: Option<(Error, crate::session::Note)> = None;
     for turn in [0, 1] {
         let mine: Vec<usize> = (0..edges.len())
@@ -9142,8 +9275,8 @@ fn pinched_wall_in_turns(
 }
 
 /// The refusal without room ([`Error::is_no_room`]) to answer with, of the one `kept` so far and
-/// the `next`, each with what goes with it: the first, but one that names its corner and the cause
-/// goes before a bare [`Error::NoRoom`].
+/// the `next`, each with what goes with it: the first, but one that names its corner and the cause,
+/// or gives its reason, goes before a bare [`Error::NoRoom`].
 fn clearer_no_room<T>(kept: Option<(Error, T)>, next: (Error, T)) -> (Error, T) {
     match kept {
         None | Some((Error::NoRoom, _)) if next.0 != Error::NoRoom => next,
@@ -15004,7 +15137,7 @@ fn cut_where_refused(
     let tried = match &refused {
         Error::BlendFailed { class, .. } => *class != solidcore::error::ErrorKind::InvalidInput,
         Error::TooLarge { .. } => true,
-        e => e.is_no_room(),
+        refused => refused.is_no_room(),
     };
     if !tried {
         return Err(refused);
