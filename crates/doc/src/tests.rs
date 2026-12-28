@@ -2772,6 +2772,90 @@ fn names_past_the_naming_limit_are_saved_as_they_are_worked_out() {
     assert!(part.0.iter().all(|n| n.starts_with("Part:face:")), "{part:?}");
 }
 
+/// A design saved while bodies with 400 features before them had their faces numbered gives its body
+/// names to the pieces it gave them to then, for a Split Body and for a cut, whether the body was
+/// made before the 400th feature or after it. It does once it is saved again too.
+#[test]
+fn pieces_split_past_the_naming_limit_keep_the_names_they_were_saved_with() {
+    use serde_json::json;
+    // A block with a groove along it and one wall lower than the other: cut across the walls it is
+    // the block's foot and two pieces of the walls. The second of the walls is the low one, or the first.
+    let block = |doc: &mut Document, name: &str, x: f64, low_first: bool| {
+        let low = if low_first { -1.0 } else { 29.0 };
+        for (i, (corner, size)) in
+            [([x, 0.0, 0.0], [40, 40, 40]), ([x - 1.0, 10.0, 10.0], [42, 20, 40]), ([x - 1.0, low, 25.0], [42, 12, 40])].into_iter().enumerate()
+        {
+            let operation = if i == 0 { "new_body" } else { "cut" };
+            let [l, w, h] = size.map(|v| v.to_string());
+            let step = format!("{name} {i}");
+            add_in(doc, 0, &step, json!({"type": "box", "corner": corner, "length": l, "width": w, "height": h, "operation": operation}));
+            let id = doc.find_feature(&step).unwrap().id;
+            let f = doc.feature_mut(id).unwrap();
+            if i == 0 { f.body_names = vec![name.into()] } else { f.participants = vec![name.into()] }
+        }
+    };
+    let split = |doc: &mut Document, name: &str| {
+        let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+        let step = format!("Split {name}");
+        add_in(doc, 0, &step, json!({"type": "split", "body": name, "plane": plane}));
+        let id = doc.find_feature(&step).unwrap().id;
+        doc.feature_mut(id).unwrap().name_kept_by = None;
+    };
+    let volume = |m: &Model, body: &str| m.state().body(body).and_then(crate::ModelBody::volume).unwrap().round();
+
+    let mut doc = Document::new("a long design");
+    block(&mut doc, "Early", 0.0, true);
+    for i in 0..crate::naming::MAX_DEPTH {
+        boxed(&mut doc, 0, &format!("Peg {i}"), 500.0 + 20.0 * i as f64, &[&format!("Peg {i}")]);
+    }
+    split(&mut doc, "Early");
+    block(&mut doc, "Late", 100.0, false);
+    split(&mut doc, "Late");
+    block(&mut doc, "Sawn", 200.0, false);
+    add_in(&mut doc, 0, "Saw", json!({"type": "box", "corner": [199, -1, 18], "length": "42", "width": "42", "height": "4", "operation": "cut"}));
+    let id = doc.find_feature("Saw").unwrap().id;
+    let saw = doc.feature_mut(id).unwrap();
+    (saw.participants, saw.name_kept_by) = (vec!["Sawn".into()], Some(Vec::new()));
+
+    let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    file["format"] = json!("solidcraft/103");
+    file.as_object_mut().unwrap().remove("format_pending");
+    let old = crate::format::read(&file.to_string()).unwrap();
+    let again = crate::format::read(&old.to_json()).unwrap();
+    assert_eq!(again.features, old.features);
+    for doc in [&old, &again] {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        no_errors(&m);
+        // What 0.74.0 gives each name: the low wall, the high wall, and the high wall above the saw.
+        assert_eq!(["Early", "Late", "Sawn"].map(|name| volume(&m, name)), [2000.0, 8000.0, 7200.0]);
+    }
+
+    // Made now, the names are those of a short design.
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    assert_eq!(["Early", "Late", "Sawn"].map(|name| volume(&m, name)), [8000.0, 2000.0, 22400.0]);
+}
+
+/// Only what can be past the limit is marked, and only in a design saved before.
+#[test]
+fn only_older_designs_past_the_naming_limit_read_numbers_for_their_pieces() {
+    let marked = |boxes: usize, format: &str| {
+        let mut doc = Document::new("boxes");
+        for i in 0..boxes {
+            boxed(&mut doc, 0, &format!("Peg {i}"), 20.0 * i as f64, &[]);
+        }
+        let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+        file["format"] = format.into();
+        file.as_object_mut().unwrap().remove("format_pending");
+        crate::format::read(&file.to_string()).unwrap().features.iter().filter(|f| f.numbered_piece_order).count()
+    };
+    assert_eq!(marked(crate::naming::MAX_DEPTH - 1, "solidcraft/103"), 0);
+    assert_eq!(marked(crate::naming::MAX_DEPTH + 1, "solidcraft/103"), 2);
+    assert_eq!(marked(crate::naming::MAX_DEPTH + 1, "solidcraft/104"), 0);
+}
+
 /// splitmix64, so each run makes the same edits.
 fn next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
