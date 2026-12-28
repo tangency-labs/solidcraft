@@ -3032,9 +3032,9 @@ fn a_converted_sheet_saved_by_0_66_0_rebuilds_with_its_panels_keyed_by_face_name
 /// flange, a hem, a fillet, a sketch or a projection on such a rim, or on what was made there, also
 /// where a wall has a slanted rim or a notch, and the volume 0.51.2 gives each, as saved and made 20
 /// mm longer. Each opens as it was: nothing fails, every projected point is where it was saved and
-/// the volumes are the same, and so once more after this build has saved it. The chamfer and the
-/// flanges beside a notch are not made longer: that moves the notch off the middle, 0.51.2 told the
-/// rim's pieces apart otherwise then, and they ask for their edge again.
+/// the volumes are the same, and so once more after this build has saved it. What stands beside a
+/// notch is not made longer: that moves the notch off the middle, 0.51.2 told the rim's pieces apart
+/// otherwise then, and it asks for its edge again.
 #[test]
 fn designs_saved_by_0_51_2_find_the_rims_of_their_converted_sheets() {
     let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/fixtures/converted-sheet-rims-0.51.2.json")).unwrap();
