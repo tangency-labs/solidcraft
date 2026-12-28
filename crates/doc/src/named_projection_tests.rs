@@ -2115,7 +2115,7 @@ fn saved_blends_over_several_bodies_find_numbered_synonyms() {
             } else {
                 2268.
             };
-            let volume = b.body.volume().unwrap_or_else(|e| panic!("{case}, {name}: {e}"));
+            let volume = b.body.volume_at(1e-6).unwrap_or_else(|| panic!("{case}, {name}: no volume"));
             assert!((volume - expected).abs() < 1e-6, "{case}, {name}: {volume}, expected {expected}");
             assert_eq!(b.body.face_count(), if rounded { 7 } else { 6 }, "{case}, {name}");
         }
@@ -2165,7 +2165,7 @@ fn numbered_picks_after_a_multi_body_fillet_survive_an_offset_and_another_blend(
         for (name, added) in [("A", 192.), ("B", 0.)] {
             let b = state.body(name).unwrap_or_else(|| panic!("{case}: missing {name}"));
             let expected = 2228. + 18. * std::f64::consts::PI + added;
-            let volume = b.body.volume().unwrap_or_else(|e| panic!("{case}, {name}: {e}"));
+            let volume = b.body.volume_at(1e-6).unwrap_or_else(|| panic!("{case}, {name}: no volume"));
             assert!((volume - expected).abs() < 1e-6, "{case}, {name}: {volume}, expected {expected}");
             assert_eq!(b.body.face_count(), 8, "{case}, {name}");
         }
