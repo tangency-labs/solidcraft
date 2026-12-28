@@ -20361,4 +20361,28 @@ mod tests {
         let made = run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}))["feature"].clone();
         run(&mut s, "timeline.redefine", json!({"feature": made, "command": "surface.unstitch", "params": {"body": "A", "faces": [[0, 5, 5]]}}));
     }
+
+    /// Stepped sheets thickened to one side keep topological face names (`inner(...)`, `blend(...)`)
+    /// rather than falling back to plain `face:N` indices, so downstream face edits and saved picks
+    /// continue to resolve cleanly.
+    #[test]
+    fn thicken_stepped_sheets_keeps_named_faces_for_offset_face() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.line", json!({"sketch": "S1", "points": [[0.0, 0.0], [-0.6659, -12.3692]], "ids": ["a"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S1", "curves": ["a"], "distance": 20.0, "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S2"}));
+        run(&mut s, "sketch.line", json!({"sketch": "S2", "points": [[0.0, 0.0], [17.9424, 0.9909]], "ids": ["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S2", "curves": ["b"], "distance": 29.0, "body_name": "B"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 0.8, "body_name": "W"}));
+        let names = solidcraft_doc::naming::face_names(s.model.state().bodies.iter().find(|b| b.name == "W").unwrap());
+        assert!(names.iter().all(|n| !n.starts_with("face:")), "expected topological names, got {names:?}");
+        run(&mut s, "solid.offset_face", json!({"faces": [[11.0505, 1.4115, 17.8947]], "distance": 0.2}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let picked = &s.doc.features.last().unwrap().face_names;
+        assert!(picked.first().is_some_and(|n| !n.is_empty() && !n.starts_with("face:")), "expected named pick, got {picked:?}");
+    }
 }

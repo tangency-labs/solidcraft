@@ -2949,7 +2949,14 @@ fn thicken_parts(
                 .enumerate()
                 .any(|(i, edge)| matches!(edge.uses.as_slice(), [a, b] if a.face != b.face) && part.edge_line(i).is_none());
             if curved && (part.planar_face(0).is_none() || part.planar_face(1).is_none()) {
-                thicken_opposite_sides(&part, thickness)?.0
+                thicken_opposite_sides(&part, thickness).map(|(wall, _)| wall).or_else(|err| {
+                    if matches!(err, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
+                        return Err(err);
+                    }
+                    imp::thicken(&part, thickness, true, every_wall)
+                        .and_then(|wall| with_every_face(&part, &|_| thickness, true, wall))
+                        .map_err(|_| err)
+                })?
             } else {
                 thicken_walls(&part, thickness, true, every_wall).or_else(|err| {
                     if matches!(err, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
@@ -9659,6 +9666,65 @@ mod tests {
             volumes.sort_by(f64::total_cmp);
             assert!((volumes[0] - 3424.858623).abs() < 1e-5, "{volumes:?}");
             assert!((volumes[1] - 3444.947423).abs() < 1e-5, "{volumes:?}");
+        }
+    }
+
+    /// Stepped sheets thickened through `stepped_wall_parts` must keep their face history
+    /// over both original sheets so saved-design picks and downstream face edits still resolve.
+    #[test]
+    fn thicken_stepped_sheets_preserves_face_history_for_later_edits() {
+        use crate::history::BodyHistory as _;
+        let short = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(-0.6659, -12.3692) }]], 0., 20.).unwrap();
+        let tall = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(17.9424, 0.9909) }]], 0., 29.).unwrap();
+        let sewn = stitch(&[&short, &tall], 0.).unwrap();
+        assert!(crate::seam_ends::stepped_wall_parts(&sewn).unwrap().is_some());
+        for (d, sym) in [(0.8, false), (-0.8, false), (0.8, true)] {
+            let wall = thicken(&sewn, d, sym).unwrap();
+            assert!(!wall.is_surface() && wall.validity().is_empty(), "{d} {sym}");
+            let h = wall.history().expect("stepped thicken must retain history");
+            h.check(&wall, &[&sewn]).unwrap();
+            for sheet_face in 0..sewn.face_count() {
+                let has_offset = h.faces.iter().any(|f| f.origins.contains(&FaceOrigin::Offset { operand: 0, face: sheet_face }));
+                assert!(has_offset, "{d} {sym}: missing offset origin for sheet face {sheet_face}");
+                if !sym {
+                    let has_source = h.faces.iter().any(|f| f.origins.contains(&FaceOrigin::Face { operand: 0, face: sheet_face }));
+                    assert!(has_source, "{d} {sym}: missing source origin for sheet face {sheet_face}");
+                }
+            }
+            if d == 0.8 && !sym {
+                let moved = crate::offset_faces(&wall, &[Vec3::new(11.0505, 1.4115, 17.8947)], 0.2).unwrap();
+                assert!(!moved.is_surface() && moved.validity().is_empty());
+            }
+        }
+    }
+
+    /// A revolved four-sheet fan where one sheet runs on further must build symmetrically
+    /// in every pick order with exact volume and valid history over all four sheets.
+    /// The order-independent pairing pairs `(W0, W2)` and `(W1, W3)`; integrating the exact
+    /// 2D union of both mitred symmetric strips over 90° plus `W2`'s strip over 35° gives
+    /// `4893.502061 mm³`.
+    #[test]
+    fn thicken_symmetric_stepped_revolved_fan_keeps_history() {
+        use crate::history::BodyHistory as _;
+        let turn = |r, z, degrees: f64| {
+            let line = Seg2::Line { a: Vec2::new(42.035, 0.), b: Vec2::new(r, z) };
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+            revolve_sheet(&plane, &[vec![line]], Vec2::ZERO, Vec2::new(0., 1.), 0., degrees.to_radians()).unwrap()
+        };
+        let walls = [
+            turn(57.288736466, -9.174068008, 90.),
+            turn(38.266605417, 17.573500826, 90.),
+            turn(56.408969903, 2.388101804, 125.),
+            turn(42.035, -13.319, 90.),
+        ];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+            let sewn = stitch(&order.map(|i| &walls[i]), 0.).unwrap();
+            let wall = thicken(&sewn, 1.0, true).unwrap();
+            assert!(!wall.is_surface() && wall.validity().is_empty(), "{order:?}");
+            let h = wall.history().expect("symmetric stepped fan thicken must retain history");
+            h.check(&wall, &[&sewn]).unwrap();
+            let v = measure(&wall).unwrap().volume;
+            assert!((v - 4893.502061).abs() < 1e-4, "{order:?}: {v}");
         }
     }
 

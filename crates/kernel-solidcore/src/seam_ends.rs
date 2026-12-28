@@ -197,8 +197,68 @@ pub(crate) fn stepped_wall_parts(body: &Body) -> Result<Option<[Body; 2]>> {
     if !seams.first().is_some_and(|&edge| swept_walls(body, edge)) {
         return Ok(None);
     }
-    let Some(apart) = set_apart(body, seams)? else { return Ok(None) };
-    Ok(Some([apart.kept.with_history_counts(apart.kept_from, &apart.counts)?, apart.aside]))
+    let Some(mut apart) = set_apart(body, seams.clone())? else { return Ok(None) };
+    // Map each synthetic split edge at a seam end to the shorter sheet's rim edge meeting
+    // that seam end so thickening the split parts preserves the original sheet's face history.
+    assign_step_edge_origins(body, &seams, &apart.kept, &mut apart.kept_from);
+    let mut aside_h = apart.aside.history().cloned().ok_or_else(|| failed("the pieces set aside have no history"))?;
+    assign_step_edge_origins(body, &seams, &apart.aside, &mut aside_h);
+    Ok(Some([apart.kept.with_history_counts(apart.kept_from, &apart.counts)?, apart.aside.with_history_counts(aside_h, &apart.counts)?]))
+}
+
+/// Assign each split-generated edge of `part` (one whose history holds no original edge origin)
+/// to the unique rim edge of the other face of `body` that meets it at a seam end vertex.
+fn assign_step_edge_origins(body: &Body, seams: &BTreeSet<usize>, part: &Body, h: &mut History) {
+    let br = body.record();
+    let pr = part.record();
+    let tol = 10.0 * body.tolerance().max(part.tolerance());
+    let near = |a: [f64; 3], b: [f64; 3]| {
+        let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+        dx * dx + dy * dy + dz * dz <= tol * tol
+    };
+    let vpt = |r: &solidcore_record::brep::Brep, v: u32| r.vertices.get(v as usize).map(|v| v.point);
+    let seam_ends: Vec<[f64; 3]> =
+        seams.iter().filter_map(|&e| br.edges.get(e)).flat_map(|e| e.vertices.iter().filter_map(|&v| vpt(br, v))).collect();
+    let rim_edges: Vec<(usize, usize, Vec<[f64; 3]>)> = br
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| !seams.contains(i) && e.uses.len() == 1)
+        .map(|(i, e)| {
+            let face = e.uses[0].face as usize;
+            let ends = e.vertices.iter().filter_map(|&v| vpt(br, v)).collect();
+            (i, face, ends)
+        })
+        .collect();
+
+    let orig_faces: Vec<Option<usize>> = (0..h.faces.len()).map(|f| face_from(h, f)).collect();
+    for (e_idx, prov) in h.edges.iter_mut().enumerate() {
+        if !prov.origins.is_empty() && prov.origins.iter().all(|o| matches!(o, EdgeOrigin::Edge { .. })) {
+            continue;
+        }
+        let Some(pe) = pr.edges.get(e_idx) else { continue };
+        let Some(part_face) = pe.uses.first().map(|u| u.face as usize) else { continue };
+        let Some(orig_face) = orig_faces.get(part_face).copied().flatten() else { continue };
+        let part_ends: Vec<[f64; 3]> = pe.vertices.iter().filter_map(|&v| vpt(pr, v)).collect();
+        let mut matched: Option<usize> = None;
+        let mut ambiguous = false;
+        for &(orig_e, rim_face, ref rim_ends) in &rim_edges {
+            if rim_face == orig_face {
+                continue;
+            }
+            let touches_seam_end = part_ends.iter().any(|&p| seam_ends.iter().any(|&s| near(p, s)) && rim_ends.iter().any(|&q| near(p, q)));
+            if touches_seam_end {
+                if matched.is_some_and(|prev| prev != orig_e) {
+                    ambiguous = true;
+                    break;
+                }
+                matched = Some(orig_e);
+            }
+        }
+        if !ambiguous && let Some(orig_e) = matched {
+            prov.origins = vec![EdgeOrigin::Edge { operand: 0, edge: orig_e }];
+        }
+    }
 }
 
 fn set_apart(sewn: &Body, seams: BTreeSet<usize>) -> Result<Option<SeamEndsSetApart>> {
