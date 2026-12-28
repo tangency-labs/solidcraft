@@ -186,6 +186,9 @@ pub fn stop_at_bodies(
 /// nearest the edge there (sampled along the edge). A piece that runs on past a side of the body
 /// is refused, as [`stop_at_bodies`] refuses it, and so is a body that cuts the original surface
 /// itself. The bodies are unchanged.
+/// With one extended start edge and a far boundary, every discarded component must reach that
+/// boundary without crossing the kept surface: the surface must not go around a bounded
+/// contact and continue behind it, even where a fold turns its binormal toward the start.
 ///
 /// # Errors
 /// - [`Error::Argument`]: no point inside, more than [`MAX_STARTS`] of them, or a coordinate that
@@ -238,6 +241,11 @@ pub fn stop_extension(
     });
     if reached {
         return Ok(None);
+    }
+    // A single growth front has one discarded tail. With opposing growth fronts a
+    // discarded band between them can instead be a valid stop for both fronts.
+    if starts.all.len() == 1 && far.iter().any(|f| *f) {
+        runs_around(&record, &kept, &cut, &far)?;
     }
     let feet = face_cut_feet(
         &cur,
@@ -811,6 +819,50 @@ fn regions_at(
     Ok((0..parent.len())
         .map(|f| wanted.contains(&root(&parent, f)))
         .collect())
+}
+
+/// For one growth front with a far boundary, a discarded region must lead to that boundary
+/// without passing through the kept surface.
+/// Otherwise the surface goes around a bounded contact with the body and continues behind it.
+/// Join discarded faces across cut edges too: several contacts beyond a complete stop may
+/// divide the discarded tail, and all of those pieces still lead to the far end.
+///
+/// This is a topological check. A chord back to the start cannot identify the far side of a
+/// contact when the surface folds back toward its start.
+fn runs_around(record: &Record, kept: &[bool], cut: &[bool], far: &[bool]) -> Result<()> {
+    let touches_kept: Vec<bool> = record
+        .edges
+        .iter()
+        .map(|e| {
+            e.uses
+                .iter()
+                .any(|u| kept.get(u.face as usize).copied().unwrap_or(false))
+        })
+        .collect();
+    let parent = joined(record, &touches_kept);
+    let mut tails = BTreeSet::new();
+    for (edge, far) in record.edges.iter().zip(far) {
+        if *far {
+            for u in &edge.uses {
+                tails.insert(root(&parent, u.face as usize));
+            }
+        }
+    }
+    for (i, edge) in record.edges.iter().enumerate() {
+        if !(cut.get(i).copied().unwrap_or(false) && touches_kept.get(i).copied().unwrap_or(false))
+        {
+            continue;
+        }
+        for u in &edge.uses {
+            let f = u.face as usize;
+            if !kept.get(f).copied().unwrap_or(false) && !tails.contains(&root(&parent, f)) {
+                return Err(Error::Unsupported(
+                    "part of the extension runs on past the side of the body it would stop at",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Samples along one cut edge: its record index, kernel edge id, and at each of [`SIDE_SAMPLES`]
@@ -1802,6 +1854,86 @@ mod tests {
                 (p[0] - 30.0).abs() < 1e-9 && p[1] > 5.0 && p[1] < 11.0,
                 "{p:?}"
             );
+        }
+    }
+
+    /// The continuation is x = 5/8 s(s-6)^2, y = 2s, extruded over z = 0..20.
+    /// It enters and leaves the half-height block before reaching the full-height wall.
+    /// The kept region must not wrap around that first contact, even after two turns.
+    #[test]
+    fn a_folded_extension_cannot_resume_behind_a_partial_stop() {
+        use crate::extend::{extend_sheet, Continuation};
+
+        all_fixes();
+        for (sign, top) in [(1.0, 10.0), (-1.0, 10.0), (1.0, 20.0), (1.0, 25.0)] {
+            let points = [
+                [18.0, -2.0, 0.0, 1.0],
+                [18.0, -17.0, 0.0, 1.0],
+                [18.0, -45.0, 0.0, 1.0],
+                [-38.0, -45.0, 0.0, 1.0],
+                [-43.75, -8.0 / 3.0, 0.0, 1.0],
+                [-17.5, -4.0 / 3.0, 0.0, 1.0],
+                [-7.5, -2.0 / 3.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let short = extrude(
+                &[Curve::Nurbs {
+                    degree: 3,
+                    points: points
+                        .into_iter()
+                        .map(|[x, y, z, w]| [sign * x, y, z, w])
+                        .collect(),
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0],
+                }],
+                [0.0, 0.0, 1.0],
+                20.0,
+                0.0,
+                DraftCorner::Curvature,
+                false,
+            )
+            .unwrap();
+            let (_, order) = short.to_record().unwrap();
+            let start = (0..order.edges.len())
+                .find(|&i| {
+                    short
+                        .edge_closest_point(&order, i, [0.0, 0.0, 10.0])
+                        .unwrap()
+                        .is_some_and(|p| p.distance < 1e-6)
+                })
+                .unwrap();
+            let inside = short.face_internal_points(&order).unwrap();
+            // To s=8 the length is at most total variation in x plus y:
+            // 20+20+20+16=76. Thus 100 reaches past the wall.
+            let long = extend_sheet(&short, &order, start, 100.0, Continuation::Natural).unwrap();
+            let block_x = if sign > 0.0 { 15.0 } else { -22.0 };
+            let wall_x = if sign > 0.0 { 12.0 } else { -30.0 };
+            let target = union_all(vec![
+                make_box([block_x, 0.0, -5.0], [7.0, 9.0, top + 5.0]).unwrap(),
+                make_box([wall_x, 13.0, -5.0], [18.0, 9.0, 30.0]).unwrap(),
+                make_box([block_x, 0.0, -5.0], [7.0, 22.0, 4.0]).unwrap(),
+            ])
+            .unwrap();
+            let (_, order) = long.to_record().unwrap();
+            let result = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &target);
+            if top < 20.0 {
+                assert!(
+                    matches!(result, Err(Error::Unsupported(m)) if m.contains("runs on past the side")),
+                    "sign={sign}, top={top}"
+                );
+            } else {
+                let stopped = result.unwrap().unwrap();
+                let (body, _) = Body::from_record(&stopped.record, false).unwrap();
+                // Both full-height neighbours stop at the first x=15 crossing.
+                // x(.93)=14.940973125 < 15 < x(.94)=15.042115, so 1.86 < y < 1.88.
+                // This arc has increasing x,y: 15 < length < 15+1.88.
+                // The added area is 20 times that length.
+                let added = body.mass_properties(1e-6).unwrap().area
+                    - short.mass_properties(1e-6).unwrap().area;
+                assert!(added > 300.0 && added < 337.6, "{added}");
+                let (_, hi) = body.bounds().unwrap();
+                assert!(hi[1] > 1.86 && hi[1] < 1.88, "{hi:?}");
+                assert!((hi[2] - 20.0).abs() < 1e-6, "{hi:?}");
+            }
         }
     }
 
