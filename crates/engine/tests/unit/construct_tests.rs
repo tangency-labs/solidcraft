@@ -1157,22 +1157,14 @@ fn midplane_between_flat_sweep_sides_survives_a_rounded_arc() {
         let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
         run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 30]], "ids": ["l1"]}));
-        run(
-            &mut s,
-            "sketch.arc.three_point",
-            json!({"start": "l1.end", "through": [sign * x, y], "end": [sign * 30.0, 60], "id": "a1"}),
-        );
+        run(&mut s, "sketch.arc.three_point", json!({"start": "l1.end", "through": [sign * x, y], "end": [sign * 30.0, 60], "id": "a1"}));
         run(&mut s, "sketch.line", json!({"points": ["a1.end", [sign * 60.0, 60]], "ids": ["l2"]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Section"}));
         run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [4, 2.5]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.sweep", json!({"sketch": "Section", "path_sketch": "Path", "path": ["l1", "a1", "l2"]}));
-        run(
-            &mut s,
-            "construct.plane.midplane",
-            json!({"a": {"face": [sign, -2.5, -15]}, "b": {"face": [sign, 2.5, -15]}, "name": "Middle"}),
-        );
+        run(&mut s, "construct.plane.midplane", json!({"a": {"face": [sign, -2.5, -15]}, "b": {"face": [sign, 2.5, -15]}, "name": "Middle"}));
         let middle = plane(&s, "Middle");
         assert!(middle.normal().cross(Vec3::Y).len() < 1e-10, "{middle:?}");
         for point in [Vec3::ZERO, Vec3::new(sign * 60.0, 0.0, -60.0)] {
