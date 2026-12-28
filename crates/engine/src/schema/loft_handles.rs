@@ -119,8 +119,9 @@ pub struct LoftHandleEnd {
     pub angle_refused: Option<String>,
     /// Why this end takes no strength; `null` where it takes one.
     pub strength_refused: Option<String>,
-    /// The unit direction the strength arrow stands in at angle 0: `leaving`, else the section
-    /// plane's normal turned towards the other end.
+    /// The unit direction the strength arrow stands in at angle 0: `leaving` (at a solid loft's
+    /// end above g0 the section plane's normal, as the loft leaves there), else that normal
+    /// turned towards the other end.
     pub direction: Option<[f64; 3]>,
     /// The unit direction square to `direction` that a positive angle turns the strength arrow
     /// towards.

@@ -323,6 +323,8 @@ pub struct LoftPoint {
 /// the direction it leaves in turned by `angle` (degrees, within 85 either way; positive from
 /// the section plane's normal towards the section's outward normal) and its strength scaled by
 /// `strength` (above 0, below 3). The default, angle 0 and strength 1, is the loft as without it.
+/// An end above `g0` takes a strength alone: it scales how far the loft runs on along the
+/// direction its continuity sets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoftLeave {
     pub angle: f64,

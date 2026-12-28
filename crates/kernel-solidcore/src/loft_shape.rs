@@ -30,26 +30,33 @@ fn leave_ops(leave: LoftLeave) -> OpsLeave {
 /// A loft's ends' continuity as solidcore takes it, in the order the loft is built (as
 /// [`leaves`]): `g0` free, `g1` to `g3` square to the section's plane (or along its extrusion
 /// drafted by the shape's `draft`) with that many derivatives across it, at the straight row's
-/// speed. Refused past `g3`, and beside an end angle or strength or connectors, which measure
-/// against the free loft.
+/// speed times the end's strength. Refused past `g3`, and beside an end angle, a strength at the
+/// end that is at `g0`, or connectors, which measure against the free loft.
 pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
     let mut ends = [OpsEnd::Free; 2];
-    for ((end, g), angle) in ends.iter_mut().zip(shape.continuity).zip(shape.draft) {
+    for (((end, g), angle), leave) in ends.iter_mut().zip(shape.continuity).zip(shape.draft).zip(shape.leave) {
         let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
         if g != Continuity::G0 {
+            let weight = leave.strength;
             *end = if angle == 0.0 {
-                OpsEnd::Square { weight: 1.0, order: g.order(), by_control_points: shape.control_point_ends }
+                OpsEnd::Square { weight, order: g.order(), by_control_points: shape.control_point_ends }
             } else {
-                OpsEnd::Drafted { angle, weight: 1.0, order: g.order() }
+                OpsEnd::Drafted { angle, weight, order: g.order() }
             };
         }
     }
     if !shape.free_ends() {
-        if !shape.leaves_default() {
+        if shape.leave.iter().any(|l| l.angle != 0.0) {
             return Err(KernelError::Invalid(
-                "an end angle or strength needs both ends of the loft at g0: set the continuity to g0, or set both ends back to angle 0 and strength 1"
+                "an end angle needs both ends of the loft at g0: set the continuity to g0, or set both ends' angle back to 0 (an end above g0 takes a strength)"
                     .into(),
             ));
+        }
+        if let Some(end) = shape.leave.iter().zip(shape.continuity).position(|(l, g)| g == Continuity::G0 && l.strength != 1.0) {
+            let (which, other) = if end == 0 { ("first", "last") } else { ("last", "first") };
+            return Err(KernelError::Invalid(format!(
+                "the loft's {which} section is at g0 and its {other} above it: only the {other} takes a strength then; set the {which} section's strength back to 1, or its continuity above g0"
+            )));
         }
         if !shape.connectors.is_empty() {
             return Err(KernelError::Invalid("not supported yet: loft connectors on a loft whose ends are above g0".into()));
@@ -61,7 +68,8 @@ pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
 
 /// A loft's ends as solidcore takes them, in the order the loft is built: the last section given
 /// first when the loft is built `reversed`. Each end's numbers are checked first, so a refusal
-/// names the end as the app gave it.
+/// names the end as the app gave it. With an end above `g0` both are at their default: the
+/// strength is then the weight of that end ([`ends`]).
 pub(crate) fn leaves(shape: &LoftShape, reversed: bool) -> Result<[OpsLeave; 2]> {
     for (end, leave) in shape.leave.iter().enumerate() {
         if !leave.in_range() {
@@ -70,6 +78,9 @@ pub(crate) fn leaves(shape: &LoftShape, reversed: bool) -> Result<[OpsLeave; 2]>
                 "the loft's {which} section takes an angle within 85 degrees either way and a strength above 0 and below 3"
             )));
         }
+    }
+    if !shape.free_ends() {
+        return Ok([OpsLeave::default(); 2]);
     }
     let [a, b] = shape.leave;
     Ok(if reversed { [leave_ops(b), leave_ops(a)] } else { [leave_ops(a), leave_ops(b)] })

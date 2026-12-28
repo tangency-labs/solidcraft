@@ -6138,7 +6138,7 @@ pub struct LoftConnectorPoint {
 /// without it: the direction it leaves in turned by `angle` (degrees, within 85 either way;
 /// positive from the section plane's normal towards the outside of the section) and its pull
 /// scaled by `strength` (above 0, below 3). Angle 0 and strength 1 is the loft without it, which
-/// a feature saves as no value.
+/// a feature saves as no value. An end whose `continuity` is above g0 takes a strength alone.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoftEndLeave {
     pub angle: f64,
