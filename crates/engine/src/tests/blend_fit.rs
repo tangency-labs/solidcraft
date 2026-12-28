@@ -5668,3 +5668,59 @@ fn a_sheet_chamfer_past_its_open_end_saved_by_0_73_0_is_said_and_refused_when_re
     assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
     assert!(rebuilt.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{rebuilt:?}, want {want:?}");
 }
+
+/// Behaviour decision 214 at a corner: a wedge 60 x 60 whose side is (0,0), (60,12), (60,12+E), (0,E), one
+/// fillet with 10 on the two bottom edges at its corner and 3 on the upright edge between them. Up to
+/// E = 12.198 a round of 10 is wider than the wall at x = 0, up to 10.198 than the one at y = 0 too.
+///
+/// The volumes are integrals over the input, no kernel in them: the wedge less what lies outside a
+/// cylinder of 10 along each bottom edge that touches the bottom and the wall, or that touches the bottom
+/// and passes through the wall's far edge where it keeps that one. The round of 3 is an upright cylinder
+/// beside a kept wall. Where the rounds roll past, or both fit (E = 13), it is a ball of 3 rolled along the
+/// line the two cylinders meet in. Points for the ball's part give that to 0.05 mm3; the two rules are 11.8 to
+/// 299 mm3 apart.
+///
+/// A fillet saved before several edges could keep a far edge keeps its shape, and names the edges it
+/// rolls past; with room for every round it has nothing to say.
+#[test]
+fn rounds_wider_than_a_wedges_walls_keep_their_far_edges_and_an_older_fillet_rolls_past() {
+    for (high, kept, rolled) in [
+        (9.0, 29528.120, 29229.337),
+        (10.0, 32950.250, 32804.494),
+        (10.5, 34693.112, 34597.978),
+        (11.2, 37154.860, 37112.835),
+        (12.0, 40002.190, 39990.330),
+        (13.0, 43588.395, 43588.395),
+    ] {
+        let mut s = Session::default();
+        // its normal is -y
+        run(&mut s, "sketch.create", json!({"name": "Side", "plane": {"origin": [0, 60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 12], [60, 12.0 + high], [0, high], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 60, "operation": "new", "body_name": "Wedge"}));
+        let whole = volume(&mut s);
+        assert!((whole - 3600.0 * high).abs() < 1e-6, "{high}: {whole}");
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[30, 0, 6], [0, 30, 0], [0, 0, high / 2.0]], "radius": 10, "edge_radii": [10, 10, 3], "tangent_chain": false, "name": "Round"}),
+        );
+        let is = |s: &mut Session, want: f64, what: &str| {
+            let got = volume(s);
+            let round = s.model.results.iter().find(|r| r.name == "Round").unwrap();
+            assert!(round.error.is_none(), "{high}, {what}: {:?}", round.error);
+            assert!((got - want).abs() < 0.1, "{high}, {what}: {got}, not {want}");
+            let said = round.warning.clone().unwrap_or_default();
+            let says = want == rolled && kept != rolled;
+            assert_eq!(said.contains("still rolls past that edge beside the edge"), says, "{high}, {what}: {said}");
+            assert_eq!(said.is_empty(), !says, "{high}, {what}: {said}");
+        };
+        is(&mut s, kept, "new");
+        let mut file: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["format_pending"].as_array_mut().unwrap().retain(|step| step != "fillet-keeps-alone");
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+        is(&mut old, rolled, "older");
+        run(&mut old, "timeline.edit", json!({"feature": "Round", "set": {"overflow": "keep_edges"}}));
+        is(&mut old, kept, "older, Keep Edges chosen again");
+    }
+}
