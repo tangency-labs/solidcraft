@@ -40897,12 +40897,7 @@ fn eval_feature_kind(
                             Err(stop) if rebuild_stopped(&stop) => return Err(stop),
                             asked => asked.unwrap_or_default(),
                         };
-                        let thin = thin.map(|p| {
-                            format!(
-                                "the wall beside the round at [{:.3}, {:.3}, {:.3}] runs out thin towards the opening; direction Inside keeps it whole",
-                                p.x, p.y, p.z
-                            )
-                        });
+                        let thin = thin.map(crate::shell_outward::thin_wall_notice);
                         (cut, vec![outer, cavity], thin.into_iter().collect())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),

@@ -320,6 +320,11 @@ pub(crate) fn thin_beside(b: &Body, made: &Body, open: &[usize], out: f64, inn: 
     Ok(bare(b, made, &points, &joints, (out, inn))?.map(|(_, p)| p))
 }
 
+/// What a Shell says of a wall that runs out thin at `p` ([`thin_beside`]).
+pub fn thin_wall_notice(p: Vec3) -> String {
+    format!("the wall beside the round at [{:.3}, {:.3}, {:.3}] runs out thin towards the opening; direction Inside keeps it whole", p.x, p.y, p.z)
+}
+
 /// The box round the faces `open` of `b` and where they are in `clear`, pushed out of the way: what
 /// the push goes through lies between. `None` if a face came or went, or has no box.
 fn passed(b: &Body, clear: &Body, open: &[usize]) -> Option<Aabb3> {

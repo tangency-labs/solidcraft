@@ -781,41 +781,37 @@ fn a_shell_outward_stops_wherever_it_is_cancelled() {
         assert!((volume - 10_424.0).abs() < 1e-6 * 10_424.0, "{volume}");
     };
     let mut whole = before();
-    let started = std::time::Instant::now();
     whole.evaluate(&doc);
-    let whole_time = started.elapsed();
     assert!(whole.result(shell).unwrap().error.is_none(), "{:?}", whole.results);
     right(&whole);
-    let mut stopped = 0;
-    for part in 0..20 {
-        let stop = kernel::Stop::new();
+    // Stopped at the `polls`-th check the kernel makes for a stop: a count of its work, not of time.
+    // Whether the count stopped it, and whether the Shell was then under way.
+    let stopped_at = |polls: u64| -> (bool, bool) {
         let mut cut_short = before();
-        if part == 0 {
-            stop.stop();
-        }
-        std::thread::scope(|threads| {
-            threads.spawn(|| {
-                std::thread::sleep(whole_time * part / 20);
-                stop.stop();
-            });
-            stop.within(|| cut_short.evaluate(&doc));
+        let ((), stopped) = kernel::within_polls(polls, || {
+            cut_short.evaluate(&doc);
         });
-        // (how far it came by then differs from run to run; what it may answer does not)
         match cut_short.result(shell).map(|r| r.error.clone()) {
             // (stopped before its turn, the Shell has no answer yet)
-            None => assert!(cut_short.is_stale(), "stopped at {part} of 20: it is to be evaluated again"),
+            None => assert!(stopped && cut_short.is_stale(), "stopped at check {polls}: it is to be evaluated again"),
             Some(Some(error)) => {
-                stopped += 1;
-                assert!(error.contains("cancelled") || error.contains("stopped"), "stopped at {part} of 20: {error}");
-                assert!(cut_short.is_stale(), "stopped at {part} of 20: it is to be evaluated again");
+                assert!(error.contains("cancelled") || error.contains("stopped"), "stopped at check {polls}: {error}");
+                assert!(stopped && cut_short.is_stale(), "stopped at check {polls}: it is to be evaluated again");
+                return (true, true);
             }
-            Some(None) => {
-                assert!(part > 0, "stopped before it began");
-                right(&cut_short);
-            }
+            Some(None) => right(&cut_short),
         }
+        (stopped, false)
+    };
+    let mut enough: u64 = 16;
+    while stopped_at(enough).0 {
+        enough *= 2;
+        assert!(enough < 1 << 40, "the Shell never ends");
     }
-    assert!(stopped > 0, "no try was stopped");
+    // Between a half and all of its work, the first way to cut the opening and the second are both
+    // under way in turn.
+    let under_way = (1..16).filter(|part| stopped_at(enough / 16 * part).1).count();
+    assert!(under_way >= 7, "only {under_way} of 15 tries stopped the Shell under way, of {enough} checks");
 }
 
 /// Face measurements take any tolerance and stay bounded: a hostile tolerance answers as the

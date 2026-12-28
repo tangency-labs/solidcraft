@@ -13493,8 +13493,17 @@ fn a_shell_saved_by_0_74_0_keeps_the_names_of_its_faces() {
     assert!(!said.contains("came out differently"), "{said}");
     assert_eq!(s.doc.features.len(), 7, "no base feature for a body kept as saved");
     let faces = run(&mut s, "model.faces", json!({"body": "P"}));
-    let names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    let mut names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    names.sort_unstable();
     assert_eq!(names.len(), 36, "{names:?}");
+    // The names 0.74.0 itself wrote beside the design, of its last body.
+    let mut saved = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+    let saved: Value = serde_json::from_reader(saved.by_name("cache/model.json").unwrap()).unwrap();
+    let last = saved["model"]["model_bodies"].as_array().unwrap().last().unwrap();
+    let last = &saved["model"]["names"][last["names"].as_u64().unwrap() as usize]["faces"];
+    let mut last: Vec<&str> = last.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    last.sort_unstable();
+    assert_eq!(names, last, "a face has another name than in 0.74.0");
     assert!(names.iter().all(|n| !n.contains(":face:")), "{names:?}");
     assert_eq!(names.iter().filter(|n| n.starts_with("F3:inner(")).count(), 9, "the cavity's walls and floor: {names:?}");
 }
