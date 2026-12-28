@@ -740,8 +740,8 @@ fn a_pattern_of_two_keeps_its_parameters() {
     run(&mut s, "solid.hole", json!({"position": [15, 0, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Round"}));
     run(&mut s, "solid.pattern.circular", json!({"features": ["Round"], "axis": "Z", "count": "n"}));
     let (text, _) = written(&mut s, "two");
-    let (more, _) = Reader::read(&text.replace("n = 2;", "n = 4;").replace("step = 12;", "step = 10;"));
-    for (x, y, hole) in [(-10.0, -20.0, true), (0.0, -20.0, true), (10.0, -20.0, true), (-8.0, -20.0, false), (0.0, 15.0, true), (0.0, -15.0, true)] {
+    let (more, _) = Reader::read(&text.replace("n = 2;", "n = 4;").replace("step = 12;", "step = 15;"));
+    for (x, y, hole) in [(-5.0, -20.0, true), (10.0, -20.0, true), (25.0, -20.0, true), (-8.0, -20.0, false), (0.0, 15.0, true), (0.0, -15.0, true)] {
         assert_eq!(!more[0]([x, y, 2.0]), hole, "at {x}, {y}\n{text}");
     }
 }
@@ -865,7 +865,7 @@ fn a_parameter_is_read_by_its_own_name() {
     let (plain, _) = exported(&mut s, "names-plain", json!({"bodies": ["Plain", "Pin"]}));
     assert!(!plain.contains("confidential") && !plain.contains("// Parameters"), "{plain}");
     let (reads, _) = exported(&mut s, "names-reads", json!({"bodies": ["Reads"]}));
-    assert!(reads.contains("cube = confidential + 1;") && reads.contains("half = motor_width / 2;") && !reads.contains("h = "), "{reads}");
+    assert!(reads.contains("cube = confidential + 1;") && reads.contains("half = motor_width / 2;") && !reads.contains("\nh = "), "{reads}");
 }
 
 /// A sheet has no inside and so no code: beside a solid it is left out and named, alone it is
