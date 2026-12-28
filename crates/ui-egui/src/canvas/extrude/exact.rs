@@ -86,7 +86,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
         let mark = if active == Some(key) { drag.map_or(mark, |drag| drag.mark()) } else { mark };
         let Some(anchor) = mark.grip() else { continue };
         if active == Some(key) || (active.is_none() && entry.as_ref().is_some_and(|edit| edit.slot == slot)) {
-            protected = Some((anchor, PointerPrecision::Fine));
+            protected = mark.grip_bounds(PointerPrecision::Fine);
         }
         // The dock already edits the primary taper once selected. While
         // the distance owns that box, keep a signed cue at the draft arc.
@@ -105,7 +105,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
         items.push((slot, node, mark.pivot(), anchor, text));
     }
     let labels: Vec<_> = items.iter().map(|(_, node, pivot, anchor, text)| Label { field: node, pivot: *pivot, anchor: *anchor, text }).collect();
-    let result = controls.overlay.show(ui, &controls.instance, protected, &labels, entry.as_mut().and_then(|e| e.editor.as_mut()));
+    let result = controls.overlay.show_with_grip_bounds(ui, &controls.instance, protected, &labels, entry.as_mut().and_then(|e| e.editor.as_mut()));
     if let Some(mut edit) = entry {
         let Some(response) = result.editor else {
             // No room in the pane. Keep the unsubmitted buffer and let the
