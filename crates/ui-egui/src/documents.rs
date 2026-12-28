@@ -56,7 +56,7 @@ pub struct DocSlot {
     pub(crate) stand_up: crate::stand_up::Parked,
     pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
-    link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
+    pub(crate) link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
     /// The folders the caller that opened it may use (`Documents::link_scope`).
     link_scope: Option<solidcraft_engine::io::vfs::PathScope>,
     edit_in_place: Option<crate::edit_in_place::PartContext>,

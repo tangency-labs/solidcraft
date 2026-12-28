@@ -704,6 +704,37 @@ pub(crate) fn design_replaced(label: &str) -> Value {
     })
 }
 
+/// Why the result of `label`, computed for `doc` with the positions `uncaptured`, can't be taken by
+/// `session`: it would put back what changed meanwhile. A move not captured yet leaves the document
+/// as it was. `None` when nothing it would put back changed (only the view, say).
+#[cfg(not(target_arch = "wasm32"))]
+fn changed_meanwhile(
+    session: &solidcraft_engine::Session,
+    doc: &Arc<solidcraft_engine::doc::Document>,
+    uncaptured: &solidcraft_engine::Uncaptured,
+    label: &str,
+) -> Option<String> {
+    if !Arc::ptr_eq(&session.doc, doc) {
+        return Some(format!("the design changed while `{label}` computed; nothing was applied"));
+    }
+    (session.uncaptured() != *uncaptured).then(|| {
+        format!(
+            "positions not captured yet changed while `{label}` computed; nothing was applied, so the moves are kept: \
+             run it again, or capture them first (component.capture_position)"
+        )
+    })
+}
+
+/// Whether `work` targets a document that has left `session`.
+fn work_left(session: &solidcraft_engine::Session, work: &Work) -> bool {
+    match work {
+        Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } => !shows_design(session, doc),
+        #[cfg(not(target_arch = "wasm32"))]
+        Work::UpdateLinks { doc, .. } => !shows_design(session, doc),
+        _ => false,
+    }
+}
+
 /// What a request computes off the window thread.
 enum Work {
     /// Evaluated ahead: once in, the request runs here. `doc` and `revision` are the design it
@@ -734,6 +765,22 @@ enum Work {
         undo_len: usize,
         path: Option<String>,
         tries: u8,
+        progress: Arc<Progress>,
+    },
+    /// `component.update_links` computed on a scratch copy off the window thread so background
+    /// tabs never reload linked designs inline on the UI thread. Stale or cancelled results are
+    /// dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    UpdateLinks {
+        prepared: Receiver<Result<(solidcraft_engine::Session, Value, Vec<(u64, crate::linked_source::Stamp)>), String>>,
+        params: Value,
+        doc: Arc<solidcraft_engine::doc::Document>,
+        revision: u64,
+        /// The positions not captured yet it started with ([`changed_meanwhile`]).
+        uncaptured: Box<solidcraft_engine::Uncaptured>,
+        tries: u8,
+        level: Option<solidcraft_engine::schema::ParamCheck>,
+        param_warnings: Vec<String>,
         progress: Arc<Progress>,
     },
     /// External code executes once on its worker. Stale/cancelled results are discarded.
@@ -847,8 +894,11 @@ impl ControlJob {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
-        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } = &self.work {
-            progress.cancel();
+        match &self.work {
+            Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } => progress.cancel(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Work::UpdateLinks { progress, .. } => progress.cancel(),
+            _ => {}
         }
         if self.req.ticket.wait_again() {
             self.req.started.store(false, Ordering::Relaxed);
@@ -870,8 +920,11 @@ impl ControlJob {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
-        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } = &self.work {
-            progress.cancel();
+        match &self.work {
+            Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } => progress.cancel(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Work::UpdateLinks { progress, .. } => progress.cancel(),
+            _ => {}
         }
         let reply = if self.req.chat_turn.is_some() {
             crate::control::cancelled_chat_response()
@@ -892,6 +945,10 @@ impl ControlJob {
                 }
             }
             Work::BreakLink { revision, .. } if *revision == before => {
+                *revision = after;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Work::UpdateLinks { revision, .. } if *revision == before => {
                 *revision = after;
             }
             _ => {}
@@ -2383,15 +2440,18 @@ impl SolveApp {
         // The design it computes for has left the window (closed, another tab, a file opened):
         // refused now, however long its computation has left, so the requests behind it, which
         // are for the design shown, don't wait for it.
-        let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&self.session, doc));
+        let left = work_left(&self.session, &job.work);
         if left {
             let taken = match target {
                 JobTarget::App => self.control_job.take(),
                 JobTarget::Chat => self.chat_jobs.job.take(),
             };
             if let Some(job) = taken {
-                if let Work::BreakLink { progress, .. } = &job.work {
-                    progress.cancel();
+                match &job.work {
+                    Work::BreakLink { progress, .. } => progress.cancel(),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Work::UpdateLinks { progress, .. } => progress.cancel(),
+                    _ => {}
                 }
                 let _ = job.req.reply.send(design_replaced(&job.label));
             }
@@ -2517,6 +2577,12 @@ impl SolveApp {
                 crate::plugin_menu::run_landed(self, job.req.serial, revision_before);
             }
             let _ = job.req.reply.send(reply);
+            ctx.request_repaint();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(&job.work, Work::UpdateLinks { .. }) {
+            self.finish_foreground_update_links(target, job);
             ctx.request_repaint();
             return;
         }
@@ -2690,6 +2756,101 @@ impl SolveApp {
         ctx.request_repaint();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_foreground_update_links(&mut self, target: JobTarget, job: ControlJob) {
+        if (self.file_load_holds() || self.file_picker.is_some()) && job.req.ticket.wait_again() {
+            job.req.started.store(false, Ordering::Relaxed);
+            match target {
+                JobTarget::App => self.control_held.push_front(job.req),
+                JobTarget::Chat => self.chat_jobs.held.push_front(job.req),
+            }
+            return;
+        }
+        if !job.req.ticket.back() {
+            let _ = job.req.reply.send(stopped_reply(&job.label, false));
+            return;
+        }
+        let Work::UpdateLinks { prepared, params, doc, revision, uncaptured, tries, level, param_warnings, .. } = job.work else {
+            return;
+        };
+        if !shows_design(&self.session, &doc) {
+            let _ = job.req.reply.send(design_replaced(&job.label));
+            return;
+        }
+        if self.session.provisional {
+            let _ = job.req.reply.send(update_links_reply(
+                Err("the design is still rebuilding; try again once it finishes".into()),
+                level,
+                param_warnings,
+            ));
+            return;
+        }
+        let scope = match crate::control::request_scope_for_control(&self.session, &job.req) {
+            Ok(scope) => scope,
+            Err(error) => {
+                let _ = job.req.reply.send(update_links_reply(Err(error), level, param_warnings));
+                return;
+            }
+        };
+        let changed = changed_meanwhile(&self.session, &doc, &uncaptured, &job.label);
+        if (changed.is_some() || self.session.revision != revision) && tries < MAX_TRIES {
+            if let Some(next) = spawn_update_links_worker(
+                &self.session,
+                &self.preferences,
+                job.req,
+                params,
+                scope,
+                level,
+                param_warnings,
+                tries + 1,
+                #[cfg(test)]
+                &self.apply_gate,
+            ) {
+                match target {
+                    JobTarget::App => self.control_job = Some(next),
+                    JobTarget::Chat => self.chat_jobs.job = Some(next),
+                }
+            }
+            return;
+        }
+        if let Some(why) = changed {
+            let _ = job.req.reply.send(update_links_reply(Err(why), level, param_warnings));
+            return;
+        }
+        let result: Result<Value, String> = match prepared.try_recv() {
+            Ok(Ok((made_session, out, stamps))) => {
+                let before = self.session.doc.clone();
+                let accepted = crate::agent_chat::with_tool_request(self, job.req.chat_turn.as_ref(), |app| {
+                    app.session.accept_computed(made_session).map_err(|e| e.to_string())
+                });
+                accepted.map(|()| {
+                    if job.req.app_only
+                        && let Some(scope) = scope.as_ref()
+                    {
+                        crate::linked_source::remember_links_brought_in(&before.links, &self.session.doc.links, scope);
+                    }
+                    if let Some(options) = params.as_object() {
+                        crate::linked_source::record_read_again(&mut self.docs.link_stamps, stamps, options, &out);
+                    }
+                    if self.edit_in_place.active.is_some() {
+                        crate::edit_in_place::refresh(self);
+                    }
+                    self.big_operation = true;
+                    crate::open_meshing::resume_if_cold(self, true);
+                    out
+                })
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err("the file operation failed; the current design is unchanged".into()),
+        };
+        let result = self.command_completed("component.update_links", result);
+        if let Some(f) = result.as_ref().ok().and_then(|v| v["failed"].as_array()).and_then(|f| f.first()) {
+            let (name, why) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
+            self.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(why)), true);
+        }
+        let _ = job.req.reply.send(update_links_reply(result, level, param_warnings));
+    }
+
     /// Each frame: exports that are done reply; a design change whose evaluation is in runs.
     /// Those their client cancelled are answered as stopped.
     pub(crate) fn poll_control_jobs(&mut self, ctx: &egui::Context) {
@@ -2830,12 +2991,15 @@ impl SolveApp {
                     check_idle_release = true;
                     continue;
                 }
-                let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&slot.session, doc));
+                let left = work_left(&slot.session, &job.work);
                 let lost = quitting && lost_by_a_quit(&job.req);
                 if left || lost {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
-                        if let Work::BreakLink { progress, .. } = &job.work {
-                            progress.cancel();
+                        match &job.work {
+                            Work::BreakLink { progress, .. } => progress.cancel(),
+                            #[cfg(not(target_arch = "wasm32"))]
+                            Work::UpdateLinks { progress, .. } => progress.cancel(),
+                            _ => {}
                         }
                         let _ = job.req.reply.send(if lost { closing() } else { design_replaced(&job.label) });
                         check_idle_release = true;
@@ -2944,6 +3108,22 @@ impl SolveApp {
                     }
                     crate::plugin_run_failures::note(&mut slot.session, &job.req.params, &reply);
                     let _ = job.req.reply.send(reply);
+                    continue;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(&job.work, Work::UpdateLinks { .. }) {
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some());
+                    if finish_background_update_links(
+                        slot,
+                        bg.preferences,
+                        bg.view_fov,
+                        req_shared,
+                        job,
+                        #[cfg(test)]
+                        &apply_gate,
+                    ) {
+                        need_poll_repaint = true;
+                    }
                     continue;
                 }
                 if !job.req.ticket.back() {
@@ -3644,6 +3824,19 @@ fn offload_background_chat_control(
         });
         return None;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(req.method.as_str(), "engine.execute" | "command")
+        && let Some((command, _)) = executed(&req.params)
+        && spec_id(command) == Some("component.update_links")
+    {
+        return start_update_links_worker(
+            slot,
+            bg,
+            req,
+            #[cfg(test)]
+            apply_gate,
+        );
+    }
     if apply_off_thread.is_none() {
         return Some(req);
     }
@@ -3889,6 +4082,275 @@ fn finish_background_break_link_job(
     }
     crate::control::say_revisions(&mut reply, design_before, slot.session.design_revision());
     let _ = req.reply.send(reply);
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn update_links_reply(result: Result<Value, String>, level: Option<solidcraft_engine::schema::ParamCheck>, param_warnings: Vec<String>) -> Value {
+    let mut reply = match result {
+        Ok(value) => json!({"ok": true, "result": value}),
+        Err(error) => json!({"ok": false, "error": error}),
+    };
+    crate::control::add_param_warnings(&mut reply, param_warnings);
+    if let Some(level) = level {
+        reply["param_check"] = json!(level.name());
+    }
+    reply
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn spawn_update_links_worker(
+    session: &solidcraft_engine::Session,
+    preferences: &crate::prefs::Prefs,
+    req: ControlRequest,
+    params: Value,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    level: Option<solidcraft_engine::schema::ParamCheck>,
+    param_warnings: Vec<String>,
+    tries: u8,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<ControlJob> {
+    let mut scratch = session.scratch();
+    scratch.path.clone_from(&session.path);
+    scratch.set_command_check(session.command_check());
+    scratch.set_validation(preferences.validation);
+    scratch.plugin_state.user.import_prompt = None;
+    scratch.plugin_state.user.dialog_folders = None;
+    scratch.plugin_state.defer_user_settings();
+    scratch.disabled_plugins = session.disabled_plugins.clone();
+    scratch.plugin_limits = session.plugin_limits;
+    scratch.libraries = Arc::clone(&session.libraries);
+    crate::print_face_ui::sync(&mut scratch, preferences);
+    crate::dialogs_library::sync(&mut scratch, preferences);
+    scratch.selection = session.selection.clone();
+    if level.is_some() {
+        scratch.param_check = solidcraft_engine::schema::ParamCheck::Off;
+    }
+    let (tx, prepared) = std::sync::mpsc::channel();
+    #[cfg(test)]
+    let gate = apply_gate.clone();
+    let progress = progress_of(&req.ticket);
+    let worker_progress = progress.clone();
+    let worker_params = params.clone();
+    let track_stamps = preferences.update_changed_links;
+    let language = preferences.language.clone();
+    let Some(done) = spawn(scope, worker_progress.clone(), move || {
+        let _language = solidcraft_ui_text::scope(&language);
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.lock().ok().and_then(|g| g.recv().ok());
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if worker_progress.is_cancelled() {
+                return Err("file operation cancelled".into());
+            }
+            let stamps = crate::linked_source::stamps_of(&mut scratch, track_stamps);
+            scratch
+                .run_copy_command("component.update_links", &worker_params, |session| {
+                    let out = session.execute("component.update_links", &worker_params).map_err(|e| e.to_string())?;
+                    if worker_progress.is_cancelled() {
+                        return Err("file operation cancelled".into());
+                    }
+                    let world = crate::open_meshing::session_world(session);
+                    solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
+                        let _ = b.outline_bounds();
+                    });
+                    drop(world);
+                    Ok(out)
+                })
+                .map(|out| (scratch.finish_background_work(), out, stamps))
+        }))
+        .unwrap_or_else(|_| Err("the file operation failed; the current design is unchanged".into()));
+        let _ = tx.send(result);
+        None
+    }) else {
+        let _ = req.reply.send(update_links_reply(Err("could not start file operation".into()), level, param_warnings));
+        return None;
+    };
+    req.ticket.computing(false);
+    Some(ControlJob {
+        label: label_for(&preferences.language, "component.update_links"),
+        req,
+        work: Work::UpdateLinks {
+            prepared,
+            params,
+            doc: session.doc.clone(),
+            revision: session.revision,
+            uncaptured: Box::new(session.uncaptured()),
+            tries,
+            level,
+            param_warnings,
+            progress,
+        },
+        done,
+        started: crate::now_ms(),
+        steps: None,
+    })
+}
+
+/// Start `component.update_links` on a worker thread for a background tab. Always returns `None`
+/// so link reloads never run inline on the window thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_update_links_worker(
+    slot: &mut crate::documents::DocSlot,
+    bg: &crate::control::BackgroundContext<'_>,
+    req: ControlRequest,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<ControlRequest> {
+    if slot.jobs.chat_jobs.job.is_some() {
+        slot.jobs.chat_jobs.held.push_back(req);
+        return None;
+    }
+    if slot.session.provisional {
+        let _ = req.reply.send(json!({"ok": false, "error": "the design is still rebuilding; try again once it finishes"}));
+        return None;
+    }
+    let q = match crate::control_params::parse::<crate::control_params::Execute>(&req.params) {
+        Ok(q) => q,
+        Err(e) => {
+            let _ = req.reply.send(json!({"ok": false, "error": e}));
+            return None;
+        }
+    };
+    let params = q.params();
+    let level = match crate::control::request_param_check(&req.method, &req.params) {
+        Ok(level) => level,
+        Err(e) => {
+            let _ = req.reply.send(json!({"ok": false, "error": e}));
+            return None;
+        }
+    };
+    let param_warnings = match level.map(|level| crate::control::contract_check_before_run("component.update_links", &params, level)).transpose() {
+        Ok(warnings) => warnings.unwrap_or_default(),
+        Err(e) => {
+            let _ = req.reply.send(json!({"ok": false, "error": e, "param_check": level.map(|l| l.name())}));
+            return None;
+        }
+    };
+    let scope = match crate::control::request_scope_for_control(&slot.session, &req) {
+        Ok(scope) => scope,
+        Err(e) => {
+            let _ = req.reply.send(json!({"ok": false, "error": e}));
+            return None;
+        }
+    };
+    slot.jobs.chat_jobs.job = spawn_update_links_worker(
+        &slot.session,
+        bg.preferences,
+        req,
+        params,
+        scope,
+        level,
+        param_warnings,
+        0,
+        #[cfg(test)]
+        apply_gate,
+    );
+    None
+}
+
+/// Adopt (or retry/refuse) a finished `Work::UpdateLinks` on its background tab. Returns `true`
+/// when a retry job was spawned and needs polling.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_background_update_links(
+    slot: &mut crate::documents::DocSlot,
+    preferences: &crate::prefs::Prefs,
+    view_fov: f64,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    job: ControlJob,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> bool {
+    if !job.req.ticket.back() {
+        let _ = job.req.reply.send(stopped_reply(&job.label, false));
+        return false;
+    }
+    let Work::UpdateLinks { prepared, params, doc, revision, uncaptured, tries, level, param_warnings, .. } = job.work else {
+        return false;
+    };
+    let crate::documents::DocSlot { session, agent_chat, cam, big_operation, jobs, link_stamps, .. } = slot;
+    if !shows_design(session, &doc) {
+        let _ = job.req.reply.send(design_replaced(&job.label));
+        return false;
+    }
+    if session.provisional {
+        let _ =
+            job.req.reply.send(update_links_reply(Err("the design is still rebuilding; try again once it finishes".into()), level, param_warnings));
+        return false;
+    }
+    let scope = match crate::control::request_scope_for_control(session, &job.req) {
+        Ok(scope) => scope,
+        Err(error) => {
+            let _ = job.req.reply.send(update_links_reply(Err(error), level, param_warnings));
+            return false;
+        }
+    };
+    let changed = changed_meanwhile(session, &doc, &uncaptured, &job.label);
+    if (changed.is_some() || session.revision != revision) && tries < MAX_TRIES {
+        if let Some(next) = spawn_update_links_worker(
+            session,
+            preferences,
+            job.req,
+            params,
+            scope,
+            level,
+            param_warnings,
+            tries + 1,
+            #[cfg(test)]
+            apply_gate,
+        ) {
+            jobs.chat_jobs.job = Some(next);
+            return true;
+        }
+        return false;
+    }
+    if let Some(why) = changed {
+        let _ = job.req.reply.send(update_links_reply(Err(why), level, param_warnings));
+        return false;
+    }
+    let locale = solidcraft_ui_text::Locale::for_language(&preferences.language);
+    let label = label_for(&preferences.language, "component.update_links");
+    let result: Result<Value, String> = match prepared.try_recv() {
+        Ok(Ok((made_session, out, stamps))) => {
+            let was_empty = session.undo.len() <= 2 && crate::open_meshing::session_world(session).bodies.is_empty();
+            let before = session.doc.clone();
+            let chat_turn = job.req.chat_turn.as_ref();
+            let chat = shared_chat.unwrap_or(agent_chat);
+            let accepted = crate::agent_chat::with_tool_request_on(chat, session, chat_turn, |session| {
+                session.accept_computed(made_session).map_err(|e| e.to_string())
+            });
+            if chat_turn.is_some() {
+                chat.clear_model_changes();
+            }
+            accepted.map(|()| {
+                if job.req.app_only
+                    && let Some(scope) = scope.as_ref()
+                {
+                    crate::linked_source::remember_links_brought_in(&before.links, &session.doc.links, scope);
+                }
+                if let Some(options) = params.as_object() {
+                    crate::linked_source::record_read_again(link_stamps, stamps, options, &out);
+                }
+                if was_empty
+                    && session.active_sketch.is_none()
+                    && session.undo.len() <= 2
+                    && crate::open_meshing::session_world(session).bodies.len() == 1
+                {
+                    crate::control::fit_background_camera(session, cam, view_fov);
+                }
+                *big_operation = true;
+                out
+            })
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("the file operation failed; the current design is unchanged".into()),
+    };
+    crate::issue_report::ticket::log_command("component.update_links", &result, " on a background tab");
+    match &result {
+        Ok(_) => session.echo(tr!(locale, "ui.command_done", command = label.as_str())),
+        Err(error) => session.echo(crate::friendly_error("component.update_links", error)),
+    }
+    let _ = job.req.reply.send(update_links_reply(result, level, param_warnings));
     false
 }
 
@@ -5885,5 +6347,226 @@ mod tests {
         let before_apply = reads_ahead("engine.batch", &applied_after);
         assert_eq!(before_apply.len(), 1, "{before_apply:?}");
         assert_eq!(before_apply[0].0, "motion.plot");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_box_sc(path: &std::path::Path, length: f64, width: f64, height: f64) {
+        let _ = std::fs::remove_file(path);
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"length": length, "width": width, "height": height})).unwrap();
+        part.execute("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn first_body_diagonal(session: &solidcraft_engine::Session) -> f64 {
+        crate::open_meshing::session_world(session).bodies[0].mesh_bounds().diagonal()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bg_tab_with_linked_part(
+        folder_name: Option<&str>,
+    ) -> (crate::scenario::Harness, std::sync::mpsc::Sender<ControlRequest>, String, std::path::PathBuf, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = None;
+        h.app.preferences.agent_off_thread = false;
+        h.app.preferences.update_changed_links = true;
+        let dir = match folder_name {
+            Some(name) => {
+                let d = h.dir.join(name);
+                std::fs::create_dir_all(&d).unwrap();
+                d
+            }
+            None => h.dir.clone(),
+        };
+        let part = dir.join("part.sc");
+        save_box_sc(&part, 10.0, 10.0, 10.0);
+        let inserted = h.app.run("component.insert_design", json!({"path": part})).unwrap();
+        let component_id = inserted["component"].as_u64().unwrap();
+        let bg_doc = h.app.session.document_id.clone();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        (h, tx, bg_doc, part, component_id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_tab_update_links_runs_off_thread_and_updates_linked_body() {
+        let (mut h, tx, bg_doc, part, component_id) = bg_tab_with_linked_part(None);
+        let diag_before = first_body_diagonal(&h.app.docs.slot(0).unwrap().session);
+        let diag_expected = (20.0_f64 * 20.0 + 15.0 * 15.0 + 12.0 * 12.0).sqrt();
+        assert!((diag_before - 300.0_f64.sqrt()).abs() < 1e-2, "{diag_before}");
+
+        save_box_sc(&part, 20.0, 15.0, 12.0);
+        let bg_before = h.app.docs.slot(0).unwrap().session.doc.clone();
+        let bg_undo_before = h.app.docs.slot(0).unwrap().session.undo.len();
+        let active_before = h.app.session.doc.clone();
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"document": bg_doc, "command": "component.update_links", "params": {}}));
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let slot = h.app.docs.slot(0).unwrap();
+        assert!(slot.jobs.chat_jobs.job.is_some(), "component.update_links must leave the window thread even when agent_off_thread is false");
+        assert!(Arc::ptr_eq(&bg_before, &slot.session.doc), "nothing applied before worker completes");
+        assert_eq!(h.app.docs.active, 1, "active tab must remain active");
+
+        let got = frames_until(&mut h, &reply);
+        assert_eq!(got["ok"], true, "{got}");
+        assert!(!got["result"]["updated"].as_array().unwrap().is_empty(), "{got}");
+        assert_eq!(h.app.docs.active, 1, "active tab must not switch");
+        assert!(Arc::ptr_eq(&active_before, &h.app.session.doc), "active tab design must stay untouched");
+        assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 0);
+
+        let slot = h.app.docs.slot(0).unwrap();
+        let diag_after = first_body_diagonal(&slot.session);
+        assert!((diag_after - diag_expected).abs() < 1e-2, "expected {diag_expected}, got {diag_after}");
+        assert_eq!(slot.session.undo.len(), bg_undo_before + 1, "update_links must preserve undo step");
+        assert!(
+            slot.link_stamps.iter().any(|(c, stamp)| *c == component_id && stamp.is_some()),
+            "background adopt must record updated link stamp: {:?}",
+            slot.link_stamps
+        );
+
+        let (undo_req, undo_reply) = ControlRequest::new("engine.execute", json!({"document": bg_doc, "command": "edit.undo", "params": {}}));
+        tx.send(undo_req).unwrap();
+        let undone = frames_until(&mut h, &undo_reply);
+        assert_eq!(undone["ok"], true, "{undone}");
+        let diag_undone = first_body_diagonal(&h.app.docs.slot(0).unwrap().session);
+        assert!((diag_undone - diag_before).abs() < 1e-2, "undo must restore previous geometry: {diag_undone}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_tab_update_links_honors_allow_paths_and_app_only() {
+        let (mut h, tx, bg_doc, part, component_id) = bg_tab_with_linked_part(Some("allowed"));
+        let allowed = part.parent().unwrap().to_path_buf();
+        let other = h.dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let diag_before = first_body_diagonal(&h.app.docs.slot(0).unwrap().session);
+        let diag_expected = (20.0_f64 * 20.0 + 15.0 * 15.0 + 12.0 * 12.0).sqrt();
+
+        save_box_sc(&part, 20.0, 15.0, 12.0);
+        let bg_before = h.app.docs.slot(0).unwrap().session.doc.clone();
+        let (req, reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"document": bg_doc, "command": "component.update_links", "params": {"component": component_id}, "allow_paths": [other]}),
+        );
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let got = frames_until(&mut h, &reply);
+        assert_eq!(got["ok"], false, "{got}");
+        assert!(got["error"].as_str().is_some_and(|e| e.contains("outside the folders this agent may use")), "{got}");
+        let slot = h.app.docs.slot(0).unwrap();
+        assert!(Arc::ptr_eq(&bg_before, &slot.session.doc));
+        assert!((first_body_diagonal(&slot.session) - diag_before).abs() < 1e-2);
+
+        let (ok_req, ok_reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"document": bg_doc, "command": "component.update_links", "params": {"component": component_id}, "allow_paths": [allowed]}),
+        );
+        assert!(!ok_req.app_only);
+        tx.send(ok_req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let ok_got = frames_until(&mut h, &ok_reply);
+        assert_eq!(ok_got["ok"], true, "{ok_got}");
+        let slot = h.app.docs.slot(0).unwrap();
+        assert!((first_body_diagonal(&slot.session) - diag_expected).abs() < 1e-2);
+        assert!(!slot.session.doc.links.is_empty());
+        assert!(
+            slot.session.doc.links.values().all(|link| solidcraft_engine::plugin::link_read_scope(&link.path).is_none()),
+            "allow_paths without app_only must not record a process-wide link scope"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_tab_update_links_honors_cancel() {
+        let (mut h, tx, bg_doc, part, _component_id) = bg_tab_with_linked_part(None);
+        let diag_before = first_body_diagonal(&h.app.docs.slot(0).unwrap().session);
+        save_box_sc(&part, 20.0, 15.0, 12.0);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let bg_before = h.app.docs.slot(0).unwrap().session.doc.clone();
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"document": bg_doc, "command": "component.update_links", "params": {}}));
+        let ticket = Arc::clone(&req.ticket);
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let slot = h.app.docs.slot(0).unwrap();
+        assert!(slot.jobs.chat_jobs.job.is_some(), "component.update_links must run on a worker");
+        assert!(Arc::ptr_eq(&bg_before, &slot.session.doc));
+
+        ticket.cancel();
+        h.app.poll_control_jobs(&h.ctx);
+        let got = reply.try_recv().expect("cancelled request must reply promptly");
+        assert_eq!(got["ok"], false, "{got}");
+        assert_eq!(got["stopped"], true, "{got}");
+        let slot = h.app.docs.slot(0).unwrap();
+        assert!(slot.jobs.chat_jobs.job.is_none());
+        assert!(Arc::ptr_eq(&bg_before, &slot.session.doc));
+        assert!((first_body_diagonal(&slot.session) - diag_before).abs() < 1e-2);
+        drop(gate_tx);
+    }
+
+    /// Sends `command` to the tab behind, and moves its part `occurrence` without capturing it during
+    /// each computation, the last one allowed included (`shown`: that tab is shown before it ends).
+    /// The result would put the part back: it is refused, and the last move stays.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn moved_during_every_computation(
+        h: &mut crate::scenario::Harness,
+        tx: &std::sync::mpsc::Sender<ControlRequest>,
+        (bg_doc, command, params): (&str, &str, Value),
+        occurrence: u64,
+        shown: bool,
+    ) {
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let before = h.app.docs.slot(0).unwrap().session.doc.clone();
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"document": bg_doc, "command": command, "params": params}));
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let mut moved = None;
+        for computation in 0..=MAX_TRIES {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let running = h.app.docs.slot(0).unwrap().jobs.chat_jobs.job.as_ref().map(|job| &job.work);
+                if matches!(running, Some(Work::UpdateLinks { tries, .. }) if *tries == computation) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "computation {computation} never started: {:?}", reply.try_recv());
+                h.frames(1);
+                std::thread::yield_now();
+            }
+            let session = &mut h.app.docs.slot_mut(0).unwrap().session;
+            let step = json!({"occurrence": occurrence, "translate": [1, 0, 0], "capture": false, "move_grounded": true});
+            session.execute("occurrence.move", &step).unwrap();
+            assert!(Arc::ptr_eq(&before, &session.doc), "the move is not in the document");
+            moved = Some((session.pending_moves[&occurrence], session.uncaptured()));
+            if shown && computation == MAX_TRIES {
+                crate::documents::switch(&mut h.app, 0);
+            }
+            gate_tx.send(()).unwrap();
+        }
+        let got = frames_until(h, &reply);
+        assert_eq!(got["ok"], false, "shown {shown}: {got}");
+        let error = got["error"].as_str().unwrap_or_default();
+        assert!(error.contains("nothing was applied"), "shown {shown}: {got}");
+        assert!(shown || error.contains("not captured yet"), "{got}");
+        let session = if shown { &h.app.session } else { &h.app.docs.slot(0).unwrap().session };
+        let (placement, uncaptured) = moved.unwrap();
+        assert_eq!(session.pending_moves.get(&occurrence), Some(&placement), "shown {shown}: the part stays where it was moved last");
+        assert!(session.uncaptured() == uncaptured, "shown {shown}: still to capture, as it was moved");
+        assert!(*session.doc == *before, "shown {shown}: nothing else applied");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_tab_update_links_keeps_a_move_made_during_its_last_computation() {
+        for shown in [false, true] {
+            let (mut h, tx, bg_doc, part, _component_id) = bg_tab_with_linked_part(None);
+            save_box_sc(&part, 20.0, 15.0, 12.0);
+            let occurrence = h.app.docs.slot(0).unwrap().session.doc.occurrences[0].id;
+            moved_during_every_computation(&mut h, &tx, (&bg_doc, "component.update_links", json!({})), occurrence, shown);
+        }
     }
 }

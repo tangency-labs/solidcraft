@@ -1076,6 +1076,17 @@ impl SheetSketchEdit {
     }
 }
 
+/// The positions of a session not captured yet ([`Session::uncaptured`]): the moves shown, how each
+/// was made, and where the driven joints were. They are outside the document, so one document can
+/// have had several. [`Session::accept_computed`] puts the computation's in place of the session's:
+/// what adopts one after the session went on compares these too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Uncaptured {
+    moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    records: Vec<PendingMoveRecord>,
+    joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+}
+
 /// One pending occurrence move recorded before `component.capture_position`, preserving exact
 /// chronological order and parameter expressions alongside `Session::pending_moves`.
 #[derive(Clone, Debug, PartialEq)]
@@ -3707,6 +3718,11 @@ impl Session {
     /// Remember the design as `doc.open` just made it from another kind of file.
     pub(crate) fn opened_from_import(&mut self) {
         self.opened_import = Some(self.doc.clone());
+    }
+
+    /// The positions not captured yet, to tell later whether one changed ([`Uncaptured`]).
+    pub fn uncaptured(&self) -> Uncaptured {
+        Uncaptured { moves: self.pending_moves.clone(), records: self.pending_move_records.clone(), joint_bases: self.pending_joint_bases.clone() }
     }
 
     /// A component was moved and its position not captured yet (#9736). The placements of an

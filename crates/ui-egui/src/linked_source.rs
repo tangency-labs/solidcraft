@@ -555,14 +555,21 @@ fn drive_path(p: &Path) -> PathBuf {
 /// Update Links (`options` as it was asked) read the shown design's links again: those it read
 /// without an error (`result`'s `failed` names the others) are now as their files are.
 pub(crate) fn read_again(app: &mut SolveApp, options: &serde_json::Map<String, Value>, result: &Value) {
+    let disk = disk_stamps(app);
+    record_read_again(&mut app.docs.link_stamps, disk, options, result);
+}
+
+/// Record `disk` stamps captured for an Update Links run into `stamps`, skipping components not
+/// asked for or reported in `result["failed"]`.
+pub(crate) fn record_read_again(stamps: &mut Vec<(u64, Stamp)>, disk: Vec<(u64, Stamp)>, options: &serde_json::Map<String, Value>, result: &Value) {
     let asked: Option<Vec<u64>> = match (options.get("component"), options.get("components")) {
         (Some(c), _) => Some(c.as_u64().into_iter().collect()),
         (None, Some(list)) => Some(list.as_array().into_iter().flatten().filter_map(Value::as_u64).collect()),
         (None, None) => None,
     };
     let failed: Vec<u64> = result["failed"].as_array().into_iter().flatten().filter_map(|f| f["component"].as_u64()).collect();
-    for (c, s) in disk_stamps(app).into_iter().filter(|(c, _)| asked.as_ref().is_none_or(|a| a.contains(c)) && !failed.contains(c)) {
-        record(&mut app.docs.link_stamps, c, s);
+    for (c, s) in disk.into_iter().filter(|(c, _)| asked.as_ref().is_none_or(|a| a.contains(c)) && !failed.contains(c)) {
+        record(stamps, c, s);
     }
 }
 
