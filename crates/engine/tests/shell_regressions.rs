@@ -1376,6 +1376,11 @@ fn quarters_are_alike(shells: &[(&[[i32; 3]], f64, f64)]) {
             failures.push(format!("{case}: {} halves, {} quarters", halves.len(), quarters.len()));
             continue;
         }
+        // (`min` and `max` pass over a volume that is no number, and a comparison with one is false)
+        if !quarters.iter().all(|v| v.is_finite()) {
+            failures.push(format!("{case}: a quarter without a volume: {quarters:?}"));
+            continue;
+        }
         let (least, most) = quarters.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
         if most - least > 0.01 {
             failures.push(format!("{case}: the quarters differ by {:.3} mm^3: {quarters:.3?}", most - least));

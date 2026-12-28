@@ -241,7 +241,7 @@ const MARK_IO: usize = 3;
 pub type BoxedCallback = Option<Box<dyn NotifyCallback>>;
 
 /// One call to each installed observer. Owner links and notifications share their order.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum CallbackEvent {
     Notify(
         object::NotifyOperation,
@@ -610,7 +610,7 @@ impl HeldCalls {
 /// An observer to tell calls to, where there is one.
 type BoxedRef<'a> = Option<&'a mut (dyn NotifyCallback + 'static)>;
 
-/// Observers that a lease given back replaced while calls made for them were still held.
+/// Observers that a lease given back, or a setter, replaced while calls made for them were still held.
 #[derive(Debug)]
 struct ReplacedObservers {
     tag: Arc<()>,
@@ -1262,11 +1262,50 @@ impl Context {
     }
 
     /// Sets the application's notify callback (`SetUserNotifyCallback`). Calls still held here for
-    /// an edit that has ended elsewhere are told to the one it replaces first (#39522 review).
+    /// an edit that has ended elsewhere are told to the one it replaces first (#39522 review). Where
+    /// a panic unwinds they are told to it later, at the next call here, and never to the new one.
+    /// Pinned by `an_observer_replaced_while_a_panic_unwinds_is_told_its_calls`.
     pub fn set_user_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
         self.settle_ended();
-        self.user_notify_callback = callback;
+        let before = core::mem::replace(&mut self.user_notify_callback, callback);
+        self.keep_told(before, None);
         self.ask_admission(0);
+    }
+
+    /// The calls left here that only a panic keeps from being told stay those of the observer they were
+    /// made for: the user's (`user`) or the system's (`sys`), which a setter has just replaced. The
+    /// other one, `None` here, is left its own calls.
+    fn keep_told(&mut self, user: BoxedCallback, sys: BoxedCallback) {
+        let here = Arc::downgrade(&self.identities.observers);
+        let of_sys = sys.is_some();
+        if user.is_none() && !of_sys {
+            return;
+        }
+        let tag = Arc::new(());
+        let mut left = Vec::new();
+        for held in &mut self.late_notifications {
+            let kept = HeldEdit::standing(&held.edits) == Standing::Kept;
+            if !(kept && held.observers.ptr_eq(&here)) {
+                continue;
+            }
+            let all = held.events.len();
+            let [by_user, by_sys] = &mut held.told;
+            let told = core::mem::replace(if of_sys { by_sys } else { by_user }, all);
+            if told < all {
+                left.push(HeldCalls {
+                    edits: held.edits.clone(),
+                    since: held.since,
+                    observers: Arc::downgrade(&tag),
+                    events: held.events.clone(),
+                    told: if of_sys { [all, told] } else { [told, all] },
+                });
+            }
+        }
+        if !left.is_empty() {
+            self.late_notifications.append(&mut left);
+            self.replaced_observers
+                .push(ReplacedObservers { tag, user, sys });
+        }
     }
 
     /// The system notify callback (`GetSysNotifyCallback`).
@@ -1286,7 +1325,8 @@ impl Context {
     /// calls still held here.
     pub fn set_sys_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
         self.settle_ended();
-        self.sys_notify_callback = callback;
+        let before = core::mem::replace(&mut self.sys_notify_callback, callback);
+        self.keep_told(None, before);
         self.ask_admission(1);
     }
 
@@ -1318,6 +1358,8 @@ impl Context {
         let late = late_notifications
             .iter_mut()
             .filter(|held| held.observers.ptr_eq(&here))
+            // (not for those that stay the callback's that was replaced: `keep_told`)
+            .filter(|held| held.told.get(slot).is_some_and(|&told| told < held.events.len()))
             .flat_map(|held| held.events.iter_mut());
         let mut asked: Vec<&mut bool> = late
             .chain(pending_notifications.iter_mut().flatten())
@@ -3274,6 +3316,59 @@ mod tests {
         relay_event(&mut k.context, 2);
         let want = [(ObjectKey(1), false), (ObjectKey(2), false)];
         assert_eq!(*told.lock().unwrap(), want);
+    }
+
+    /// (solidcraft#39522 review) A kept trial's call waits while a panic unwinds. An observer set in its
+    /// maker's place meanwhile (in a destructor) does not get that call: the replaced one is told it
+    /// at the next call, and so is the other of the pair, which stayed. An observer set where there
+    /// was none is told what comes after it alone.
+    #[test]
+    fn an_observer_replaced_while_a_panic_unwinds_is_told_its_calls() {
+        struct Replaces<'a>(&'a mut Context, Option<CandidateScope>, bool, RelayLog);
+        impl Drop for Replaces<'_> {
+            fn drop(&mut self) {
+                self.0.close_candidate(self.1.take().unwrap(), true);
+                let new: BoxedCallback = Some(Box::new(RelayLog(self.3 .0.clone())));
+                if self.2 {
+                    self.0.set_user_notify_callback(new);
+                } else {
+                    self.0.set_sys_notify_callback(new);
+                }
+            }
+        }
+        for (of_user, alone) in [(true, false), (false, false), (true, true), (false, true)] {
+            let [before, stays, after] = [(); 3].map(|()| Arc::new(Mutex::new(Vec::new())));
+            let mut context = Context::default();
+            let log = |log: &Arc<Mutex<Vec<ObjectKey>>>| -> BoxedCallback {
+                Some(Box::new(RelayLog(log.clone())))
+            };
+            let replaced = if alone { None } else { log(&before) };
+            let (user, sys) = if of_user {
+                (replaced, log(&stays))
+            } else {
+                (log(&stays), replaced)
+            };
+            context.set_user_notify_callback(user);
+            context.set_sys_notify_callback(sys);
+            let trial = context.open_candidate();
+            relay_event(&mut context, 1);
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let after = RelayLog(after.clone());
+                let _replaces = Replaces(&mut context, Some(trial), of_user, after);
+                panic!("an edit panics");
+            }));
+            assert!(run.is_err());
+            assert!(stays.lock().unwrap().is_empty(), "told in the unwinding");
+            relay_event(&mut context, 2);
+            relay_event(&mut context, 3);
+            let old = if alone { vec![] } else { vec![ObjectKey(1)] };
+            assert_eq!(*before.lock().unwrap(), old, "{of_user} {alone}");
+            assert_eq!(*stays.lock().unwrap(), [1, 2, 3].map(ObjectKey));
+            if !alone {
+                assert_eq!(*after.lock().unwrap(), [2, 3].map(ObjectKey));
+            }
+            assert!(context.late_notifications.is_empty() && context.replaced_observers.is_empty());
+        }
     }
 
     /// (solidcraft#39522 review) A stand-in without an edit of its own gets the lease of an open trial,

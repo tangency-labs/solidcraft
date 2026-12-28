@@ -1078,7 +1078,25 @@ impl BezierPatches {
             err += gamma(4 * (2 * (pu + pv) + 4)) * (largest + err);
             h.map(|x| x.restrict(a0, a1, b0, b1))
         };
-        Piece::new(h, err, 0, rectangle(knots, part))
+        // A side of a part is mapped to the unit interval, cut there and mapped back: the quotient,
+        // the cut's own quotient, the difference, the product and the sum are each rounded once, by
+        // at most half an epsilon of the knots' size (#40645 review)
+        let [u0, u1, v0, v1] = knots;
+        let moved = |whole: bool, from: f64, to: f64| {
+            if whole {
+                0.0
+            } else {
+                8.0 * f64::EPSILON * (from.abs() + to.abs())
+            }
+        };
+        let off = [
+            moved(a0 <= 0.0 && a1 >= 1.0, u0, u1),
+            moved(b0 <= 0.0 && b1 >= 1.0, v0, v1),
+        ];
+        Ok(Piece {
+            off,
+            ..Piece::new(h, err, 0, rectangle(knots, part))?
+        })
     }
 }
 
@@ -1704,6 +1722,32 @@ mod tests {
             let bound = surface_distance_lower_bound(&k, &s, None, p, 0.0).unwrap();
             le(&Exact::of(bound).square().mul(&n2), &height.square());
         }
+    }
+
+    /// (#40645 review) A piece of a part of a patch says how far off its rectangle may be: a part a
+    /// fifth wide of a patch from -1e10 to 1e10 is mapped there and back with the rounding of 1e10. A
+    /// whole patch has the knots themselves.
+    #[test]
+    fn a_part_of_a_patch_counts_the_rounding_of_its_sides() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let far = 1e10;
+        let row = |x: f64| [0.0, 1.0].map(|y| CPoint::new(x, y, 0.0, 1.0)).to_vec();
+        let (u, v) = ([-far, -far, far, far], [0.0, 0.0, 1.0, 1.0]);
+        let net = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &[row(-1.0), row(1.0)], &u, &v);
+        let patches = BezierPatches::of(&k, &Surface::from(net.unwrap())).unwrap();
+        let part = Extent2d::from_bounds(-0.1, 0.0, 0.1, 1.0);
+        let (pieces, _) = patches.pieces_about(Some(&part), Point3::ZERO).unwrap();
+        let [piece] = pieces.as_slice() else {
+            panic!("one patch");
+        };
+        assert!(piece.off[0] >= 4.0 * f64::EPSILON * far, "{:?}", piece.off);
+        assert_eq!(piece.off[1], 0.0);
+        let around = piece.around();
+        assert!(around[0] <= -0.1 && around[1] >= 0.1, "{around:?}");
+        let (whole, _) = patches.pieces_about(None, Point3::ZERO).unwrap();
+        assert!(whole.iter().all(|piece| piece.off == [0.0; 2]));
     }
 
     /// A UV box inside the rounding of the patches' knot range but past every patch leaves

@@ -760,6 +760,31 @@ fn surface_of(b: &Brep, f: FaceId) -> Result<Surface> {
     surface.ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))
 }
 
+/// How far a face may lie from the net of its surface, for the proof of a wall: the certified bound of
+/// the definition its net is fitted to, a swept wall's too, which the pieces' own slack does not count
+/// (#39522 review). 0 for an offset sheet: every point and normal of one is read off its net, so the
+/// wall is the one its net has. Pinned by `a_swept_walls_net_counts_its_distance_from_the_wall`.
+///
+/// # Errors
+///
+/// `Unsupported` for a net fitted to a definition whose bound is not known.
+fn fitted_slack(surface: &Surface) -> Result<f64> {
+    use crate::surface::procedural_sweep::DefinitionRef;
+    let bound = match surface.procedural_definition() {
+        Some(DefinitionRef::Offset(_)) => 0.0,
+        Some(definition) => definition.bound(),
+        None if surface.net_is_fitted() => f64::NAN,
+        None => 0.0,
+    };
+    if bound.is_finite() {
+        return Ok(bound);
+    }
+    Err(SolidError::Unsupported {
+        operation: clearance::OP,
+        reason: "a net fitted to a surface it has no bound from",
+    })
+}
+
 /// What a face's pieces are made for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PiecesFor {
@@ -806,12 +831,17 @@ impl FacePieces {
             Ok(())
         };
         poll()?;
+        let fitted = match purpose {
+            PiecesFor::Wall => fitted_slack(&surface)?,
+            _ => 0.0,
+        };
         let mut patches = BezierPatches::of_with_poll(k, &surface, poll)?;
         if purpose == PiecesFor::Wall {
             patches = patches.weights_apart();
         }
         let (pieces, slack) =
             patches.pieces_about_with_poll(Some(&b.face(f)?.uv_domain), origin, poll)?;
+        let slack = slack.max(fitted);
         let trims = trim_parts(k, b, f, keep_patches, poll)?;
         let planar_box = if keep_patches {
             None
@@ -4092,6 +4122,41 @@ fn analytic_separating_cylinder_certifies_disjoint(
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cone};
+
+    /// #39522 (review): the net of a screw-swept wall lies within a bound of the wall, not on it. The
+    /// proof of a wall counts that bound, and refuses a copy of the net that has lost it. An offset
+    /// sheet is its net.
+    #[test]
+    fn a_swept_walls_net_counts_its_distance_from_the_wall() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::offset_definition::OffsetDefinition;
+        use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
+        let k = Kernel::default();
+        let (from, to) = (Point3::new(4.0, 0.0, 0.0), Point3::new(5.0, 0.0, 1.0));
+        let line = BSplineCurve::create_line_segment(3, from, to).unwrap();
+        let motion = ScrewMotion::new(Point3::ZERO, Vec3::Z, 1.5, None).unwrap();
+        let sweep =
+            ProceduralSweep::create(&line, motion, &[0.0, 0.5, 1.0], &[0.25, 0.25]).unwrap();
+        let bound = sweep.bound();
+        assert!(bound > 0.0);
+        let mut b = create_box(&mut Kernel::default(), Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let face = *b.face_list().first().unwrap();
+        let own = surface_of(&b, face).unwrap();
+        let plain = crate::blend::fillet_section::station::as_b_spline(&k, &own);
+        let plain = Surface::from(plain.unwrap().unwrap().into_owned());
+        let slack = |b: &Brep, surface: &Surface| {
+            let made = FacePieces::of(&k, b, face, surface.clone(), Point3::ZERO, PiecesFor::Wall);
+            made.map(|made| made.slack)
+        };
+        assert_eq!(slack(&b, &plain).unwrap(), 0.0);
+        let mut swept = plain.clone();
+        swept.set_sweep_definition(sweep);
+        b.face_mut(face).unwrap().surface = Some(swept.clone());
+        assert_eq!(slack(&b, &swept).unwrap(), bound);
+        let mut sheet = plain.clone();
+        sheet.set_offset_definition(OffsetDefinition::new(plain, 0.5, 1e-3).unwrap());
+        assert_eq!(slack(&b, &sheet).unwrap(), 0.0);
+    }
 
     #[test]
     fn a_gap_ignores_locked_boxes_and_preserves_the_lock() {
