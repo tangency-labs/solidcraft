@@ -227,6 +227,11 @@ pub fn two_sided(direction: usize) -> bool {
     direction == TWO_SIDES || direction == TWO_SIDES_REVERSED
 }
 
+/// Help replaces the clipped label tooltip. Keep the full label available.
+fn extrude_tip(label: &str, help: &str) -> String {
+    format!("{}\n{help}", solidcraft_ui_text::tr_label(label))
+}
+
 /// Whether the Extrude window offers (and sends) a taper for `direction`: every direction but a
 /// thin wall on two sides or symmetric, or a symmetric extrude with Symmetric Offset
 /// (`symmetric_offset`), which the build does not draft yet.

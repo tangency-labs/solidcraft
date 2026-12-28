@@ -1469,7 +1469,7 @@ What the port does today:
   neither. That reading leaves out a strip or a wedge up to the tolerance thick, which the angles at
   the edges resolve where the planes cross (the drafted block above; `solidcore-ops` `boolean.rs`,
   `a_wedge_a_hair_steep_is_cut_or_empty_never_refused`). So the boolean only notes such a pair, and
-  an operation whose answer does not stand, however else it is read, is done again with it
+  an operation whose answer stands under none of the readings tried first is done again with it
   (`ContactReadings::one_patch`, `session::settling_splits`;
   `a_wall_with_a_corner_a_hair_inside_the_wall_it_stands_on`).
   Two more sites read the same contact where a surface intersection meets such a lens. The

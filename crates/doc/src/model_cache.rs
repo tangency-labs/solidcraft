@@ -1903,6 +1903,14 @@ impl SavedModel {
         }
     }
 
+    /// How long the features whose state the file left out took to evaluate (ms), one whose time is not
+    /// known as 100 ms: about what [`Model::adopt`] takes to evaluate them again.
+    pub fn left_out_ms(&self) -> f64 {
+        let features = self.records.get("features").and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
+        let left_out = features.iter().filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("state").is_none());
+        left_out.map(|f| f.get("ms").and_then(Json::as_f64).filter(|t| t.is_finite() && *t > 0.0).unwrap_or_else(|| crate::eval::cost_ms(0.0))).sum()
+    }
+
     /// The state after each feature, by its place in the timeline: `None` for one the file has no
     /// state of (left out for room, skipped or failed).
     pub fn states_after(&self) -> Result<Vec<Option<Arc<ModelState>>>> {

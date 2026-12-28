@@ -1034,8 +1034,8 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 ///
 /// Where all that gives no answer that stands, and two flat faces touched along a strip thinner than
 /// the tolerance, it is done once more with the two as one patch ([`ContactReadings::one_patch`],
-/// tangency-labs/solidcraft#40612). That comes last, as it leaves out a thin wedge that another
-/// reading may keep. It is not tried in a later try either.
+/// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
+/// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
 /// vertex was moved so, two faces were taken so or two faces touched so.
