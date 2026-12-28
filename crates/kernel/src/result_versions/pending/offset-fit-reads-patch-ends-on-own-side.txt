@@ -1,0 +1,1 @@
+offset: the fit of an offset face reads the end of each patch on its own side of a knot and joins the sides midway, so a fitted wall, such as an offset cut's or a shell's, can have another net, some walls whose fit failed before are fitted, and a fit read farther than twice its tolerance from a side at such a knot is refused

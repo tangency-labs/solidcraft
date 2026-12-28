@@ -1635,6 +1635,41 @@ impl Surface {
         self.evaluate_into_at(k, uv, highest_u_deriv, highest_v_deriv, flags, d, 0)
     }
 
+    /// Not upstream: [`Surface::evaluate_into`] with an offset surface, also the basis of a
+    /// curve bounded surface, answering with its base on the sides `flags` asks for
+    /// ([`OffsetSurface::evaluate_on_sides`](crate::surface::offset_surface::OffsetSurface::evaluate_on_sides)).
+    /// Its own `Evaluate` reads the base on its default side whatever side is asked, which
+    /// at a knot across which the base is only `C0` is the span past the knot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::evaluate_into`].
+    pub fn evaluate_on_sides_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        highest_u_deriv: usize,
+        highest_v_deriv: usize,
+        flags: EvaluateFlags,
+        d: &mut [Vec3],
+    ) -> Result<()> {
+        const OP: &str = "surface::surface::p1::evaluate_on_sides_into";
+        let (hu, hv) = (highest_u_deriv, highest_v_deriv);
+        let mut cur = self;
+        let mut depth = 0;
+        while let SurfaceKind::CurveBounded(s) = cur.kind() {
+            cur = s.basis();
+            depth = nesting_depth(depth, OP)?;
+        }
+        match cur.kind() {
+            SurfaceKind::OffsetSurface(offset) => {
+                let m = offset.evaluate_on_sides(k, uv, hu, hv, flags)?;
+                copy_written(&m, hu, hv, flags.only_upper_half, d, OP)
+            }
+            _ => cur.evaluate_into_at(k, uv, hu, hv, flags, d, depth),
+        }
+    }
+
     /// [`Surface::evaluate_step`] into the caller's array `d`, as
     /// [`Surface::evaluate_into`].
     ///

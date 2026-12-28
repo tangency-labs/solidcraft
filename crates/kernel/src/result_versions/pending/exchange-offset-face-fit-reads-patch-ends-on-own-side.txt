@@ -1,0 +1,1 @@
+exchange: an imported face on an offset surface is fitted reading the end of each patch on its own side of a knot, so it can be written with another net
