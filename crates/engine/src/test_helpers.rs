@@ -160,6 +160,23 @@ pub(crate) fn imported_box() -> Session {
     Session::new(doc)
 }
 
+/// Inserts a 10 × 20 × 30 mm mesh box as body `name` of the active component, from an STL file.
+pub(crate) fn insert_mesh_box(s: &mut Session, name: &str) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-insert-mesh-box-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("box.stl");
+    let mut source = Session::default();
+    source.execute("solid.box", &serde_json::json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    source.execute("file.export", &serde_json::json!({"path": stl.to_string_lossy()})).unwrap();
+    let before: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    s.execute("file.insert_mesh", &serde_json::json!({"path": stl.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let made = s.model.state().bodies.iter().find(|b| b.body.is_mesh() && !before.contains(&b.name)).map(|b| b.name.clone()).unwrap();
+    if made != name {
+        s.execute("body.rename", &serde_json::json!({"body": made, "name": name})).unwrap();
+    }
+}
+
 /// A closed box with planar grids dense enough to have interior collapsible edges.
 pub(crate) fn subdivided_box() -> Session {
     let mut s = imported_box();
@@ -200,6 +217,12 @@ pub(crate) fn subdivided_box() -> Session {
 /// one this build saved does, so only a salt in a feature's fingerprint rebuilds it. A saved-design
 /// test for a salt opens the file as saved and this copy.
 pub(crate) fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    retagged_but(path, dir, None)
+}
+
+/// [`retagged`], with the numbers of the family `kept` left as saved: the copy opens the way one does
+/// that was saved by a build which differs from this one in that family alone.
+pub(crate) fn retagged_but(path: &std::path::Path, dir: &std::path::Path, kept: Option<&str>) -> std::path::PathBuf {
     use std::io::{Read as _, Write as _};
     let to = dir.join("retagged.sc");
     let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
@@ -213,6 +236,9 @@ pub(crate) fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::pa
             let mut cache: Value = serde_json::from_slice(&data).unwrap();
             for feature in cache["model"]["features"].as_array_mut().unwrap() {
                 for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    if kept == Some(family.as_str()) {
+                        continue;
+                    }
                     let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
                     *number = json!(solidcraft_kernel::result_versions::version(family));
                 }

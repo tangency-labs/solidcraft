@@ -13,10 +13,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_page(ui, |ui| {
         ui_kit::settings_heading(ui, tr!(app, "prefs.graphics"), tr!(app, "prefs.graphics_page.subtitle"));
         ui_kit::settings_section(ui, "preset", tr!(app, "navbar.preset"), |ui| {
-            let width = ((ui.available_width() - t.space_10 * 2.0) / 3.0).max(t.space_24 * 8.0 + t.space_12).min(ui.available_width());
+            let width = ((ui.available_width() - t.space_10) / 2.0).max(t.space_24 * 8.0 + t.space_12).min(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
                 for (id, label, word) in [
+                    ("default", "ui.graphics_default", "prefs.graphics_page.balanced"),
                     ("performance", "ui.graphics_performance", "prefs.graphics_page.fastest"),
                     ("quality", "ui.graphics_quality", "prefs.graphics_page.sharpest"),
                     ("custom", "ui.graphics_custom", "prefs.graphics_page.own_mix"),
@@ -162,6 +163,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("prefs:dark_parts_shading", response.rect);
             let response = setting::viewport_material_finish(app, ui).backing_on_hover_text(tr!(app, "prefs.viewport_material_finish_help"));
             crate::scenario::publish_target("prefs:viewport_material_finish", response.rect);
+            ui.add_enabled_ui(app.preferences.viewport_material_finish, |ui| look_choice(app, ui))
+                .response
+                .on_hover_text(tr!(app, "prefs.viewport_look_help"));
         });
         ui_kit::settings_section(ui, "current_view", tr!(app, "prefs.graphics_page.current_view"), |ui| {
             ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.view_bar"), false);
@@ -433,7 +437,25 @@ fn paint_graphics_figure(p: &egui::Painter, rect: egui::Rect, figure: Preference
     paint(p, rect);
 }
 
-/// One stroked glyph of a preset card on the design's 24 x 24 grid: a bolt, a gem or three sliders.
+/// "3D look": the clean studio or the classic look. Ambient occlusion came with the first and was
+/// off by default in the second, so choosing one sets it too; its own tile changes it afterwards.
+fn look_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use crate::prefs::ViewportLook;
+    ui_kit::row(ui, tr!(app, "prefs.viewport_look"), |ui| {
+        let looks = [ViewportLook::Studio, ViewportLook::Classic];
+        let mut selected = looks.iter().position(|l| *l == app.preferences.viewport_look).unwrap_or(0);
+        let names = [tr!(app, "prefs.viewport_look_studio"), tr!(app, "prefs.viewport_look_classic")];
+        if ui_kit::segmented(ui, &mut selected, &names, Default::default())
+            && let Some(look) = looks.get(selected)
+            && *look != app.preferences.viewport_look
+        {
+            app.preferences.viewport_look = *look;
+            app.preferences.ambient_occlusion = *look == ViewportLook::Studio;
+        }
+    });
+}
+
+/// One stroked glyph of a preset card on the design's 24 x 24 grid: a cube, a bolt, a gem or three sliders.
 fn paint_preset_glyph(p: &egui::Painter, rect: egui::Rect, preset: &str, ink: egui::Color32) {
     let s = rect.width().min(rect.height()) / 24.0;
     let at = |x: f32, y: f32| rect.center() + egui::vec2(x - 12.0, y - 12.0) * s;
@@ -443,6 +465,11 @@ fn paint_preset_glyph(p: &egui::Painter, rect: egui::Rect, preset: &str, ink: eg
         p.add(if closed { egui::epaint::PathShape::closed_line(points, stroke) } else { egui::epaint::PathShape::line(points, stroke) });
     };
     match preset {
+        "default" => {
+            line(&[(12.0, 3.0), (20.0, 7.5), (20.0, 16.5), (12.0, 21.0), (4.0, 16.5), (4.0, 7.5)], true);
+            line(&[(4.0, 7.5), (12.0, 12.0), (20.0, 7.5)], false);
+            line(&[(12.0, 12.0), (12.0, 21.0)], false);
+        }
         "performance" => line(&[(13.0, 3.0), (5.0, 13.0), (11.0, 13.0), (10.0, 21.0), (18.0, 11.0), (12.0, 11.0)], true),
         "quality" => {
             line(&[(6.0, 4.0), (18.0, 4.0), (21.0, 9.0), (12.0, 20.0), (3.0, 9.0)], true);

@@ -12,10 +12,11 @@
 //! | [`foot`] | the foot of a point on a line |
 //! | [`facing`] | a point on one of two parallel lines where they overlap, and its foot on the other |
 //! | [`circle_marks`] | a whole circle's start, middle and end |
+//! | [`band_beside`] | the rectangle between a stretch of a line and the same stretch moved to one side |
 //! | [`shared_sides`] | the stretches of one set of straight edges that another shares across a direction |
 //! | [`join_stretches`] | stretches on one line that overlap or meet, made one |
 
-use cad_values::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::profile::{Loop2Geom, Seg2Geom};
 use crate::vec_geom::Vec2Geom;
@@ -177,6 +178,13 @@ pub fn foot(p: Vec2, line: [Vec2; 2]) -> Option<Vec2> {
     Some(line[0] + along * (p - line[0]).dot(along))
 }
 
+/// `p` moved square to the line through `line[0]` and `line[1]`, as far and to the side that `by`
+/// stands off that line. `None` when the line has no length.
+#[must_use]
+pub fn stood_off_as(p: Vec2, by: Vec2, line: [Vec2; 2]) -> Option<Vec2> {
+    Some(p + (by - foot(by, line)?))
+}
+
 /// Where parallel lines `a` and `b` face each other: a point on `a`, in the middle of the stretch of
 /// `a` that `b` overlaps (`b`'s ends taken square onto `a`), else `a`'s end nearer that of `b`'s; and
 /// its foot on `b`'s line. `None` unless both have length and they are [`parallel`].
@@ -211,6 +219,17 @@ pub fn circle_marks(center: Vec2, radius: f64) -> [Vec2; 3] {
         sweep: std::f64::consts::TAU,
     };
     [arc.start(), arc.mid(), arc.end()]
+}
+
+/// The rectangle between the stretch `along` (from, to) of the line that starts at `start` and runs
+/// the unit direction `way`, and the same stretch moved by `aside`: its outer loop anticlockwise.
+#[must_use]
+pub fn band_beside(start: Vec2, way: Vec2, along: (f64, f64), aside: Vec2) -> Region2 {
+    let (from, to) = (start + way * along.0, start + way * along.1);
+    Region2 {
+        outer: Loop2::polygon(&[from, to, to + aside, from + aside]).ccw(),
+        holes: Vec::new(),
+    }
 }
 
 /// The stretches of the edges `mine` that the edges `others` share, of those of `mine` that run
@@ -432,6 +451,15 @@ mod tests {
         );
     }
 
+    /// The point (7, -2) takes the 4 up that (3, 4) stands off the x axis, and nothing along it.
+    #[test]
+    fn a_point_stands_off_a_line_as_another_does() {
+        let x_axis = [Vec2::ZERO, Vec2::new(10.0, 0.0)];
+        let (p, by) = (Vec2::new(7.0, -2.0), Vec2::new(3.0, 4.0));
+        assert_eq!(stood_off_as(p, by, x_axis), Some(Vec2::new(7.0, 2.0)));
+        assert_eq!(stood_off_as(p, by, [Vec2::ZERO, Vec2::ZERO]), None);
+    }
+
     /// Two lines 20 apart overlapping from x 30 to 60 face each other at x 45; apart along their
     /// way, they face at the end of the first nearer the second. Slanted to each other, none.
     #[test]
@@ -461,6 +489,25 @@ mod tests {
             "{start:?} {end:?}"
         );
         assert!(mid.dist(Vec2::new(25.0, 40.0)) < 1e-12, "{mid:?}");
+    }
+
+    /// The stretch 2..5 of a line up from (1, 0), moved 4 to either side: 3 x 4 = 12, anticlockwise
+    /// whichever side it lies on.
+    #[test]
+    fn a_band_beside_a_line_is_the_rectangle_on_that_side() {
+        let band = |aside: f64| {
+            band_beside(
+                Vec2::new(1.0, 0.0),
+                Vec2::new(0.0, 1.0),
+                (2.0, 5.0),
+                Vec2::new(aside, 0.0),
+            )
+        };
+        for (aside, inside) in [(4.0, Vec2::new(3.0, 3.0)), (-4.0, Vec2::new(-1.0, 3.0))] {
+            let r = band(aside);
+            assert!((r.outer.signed_area() - 12.0).abs() < 1e-12, "{aside}");
+            assert!(r.outer.contains(inside), "{aside}");
+        }
     }
 
     /// Of an edge up x = 0 and one along x, only the first runs across +x: another on its line

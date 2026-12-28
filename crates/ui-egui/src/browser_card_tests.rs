@@ -1517,6 +1517,12 @@ fn isolate_in_a_placed_copys_group_menu_goes_by_that_copys_bodies() {
         let isolate = items.iter().find(|i| i.id == "ui.isolate").map(|i| i.params.clone());
         isolate.flatten().map(|p| p["bodies"].clone())
     };
+    let moved = |scope: &str| {
+        let items = crate::browser::group_items(&h.app, group, scope);
+        items.iter().find(|i| i.id == "ui.moveBodies").and_then(|i| i.params.clone()).map(|p| p["bodies"].clone())
+    };
+    assert_eq!(moved(&format!("o:{first}")), Some(json!(["KB"])), "Move/Copy takes the first placement's body (#36443)");
+    assert_eq!(moved(&format!("o:{second}")), Some(json!([copy])), "and in the copy the copy's body");
     assert_eq!(isolated(&format!("o:{first}")), Some(json!(["KB"])), "the first placement isolates its own body");
     assert_eq!(isolated(&format!("o:{second}")), Some(json!([copy])), "the copy isolates the copy's body");
 
@@ -3522,6 +3528,40 @@ fn the_browser_menu_folds_and_opens_the_whole_tree() {
     assert!(crate::browser::is_open(&h.app, "c0/bodies", false), "opened");
 }
 
+/// #35493: the ⋯ menu's Collapse All folds the Annotations folder, its plane and its Notes
+/// sub-folder, and the Named Selections and Exploded Views folders; Expand All opens them again.
+#[test]
+fn the_browser_menu_folds_annotations_named_selections_and_exploded_views() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("Left", 0), ("Right", 20)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "On the plane", "plane": plane})).unwrap();
+    h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "Loose"})).unwrap();
+    h.app.run("named_selection.save", json!({"name": "Left side", "items": [{"type": "body", "name": "Left"}]})).unwrap();
+    h.app.run("explode.create", json!({"name": "Apart", "scale": 1})).unwrap();
+    h.settle();
+    let plane_key = format!("annotation_plane:{plane}");
+    let keys = ["c0/annotations", plane_key.as_str(), "c0/annotations/notes", "namedselections", "explodedviews"];
+    for key in keys {
+        assert!(crate::browser::is_open(&h.app, key, true), "{key} starts open");
+    }
+    crate::browser::menu_action(&mut h.app, "collapse-all").unwrap();
+    h.settle();
+    for key in keys {
+        assert!(!crate::browser::is_open(&h.app, key, true), "Collapse All folds {key}");
+    }
+    crate::browser::menu_action(&mut h.app, "expand-all").unwrap();
+    h.settle();
+    for key in keys {
+        assert!(crate::browser::is_open(&h.app, key, true), "Expand All opens {key}");
+    }
+}
+
 #[test]
 fn the_browser_menu_expand_visible_opens_visible_and_closes_hidden_and_metadata_rows() {
     let mut h = Harness::new();
@@ -3815,4 +3855,48 @@ fn exploded_views_folder_waits_while_the_exploded_view_dialog_previews() {
     crate::dialogs::cancel(&mut h.app);
     h.settle();
     assert!(h.app.session.exploded.is_empty() && h.app.session.pending_moves.is_empty(), "cancel leaves the design assembled");
+}
+
+/// #40317: F2 renames the named selection or saved section whose row was clicked last, and their
+/// menus show F2.
+#[test]
+fn f2_renames_a_clicked_named_selection_or_saved_section() {
+    use crate::context_menu::{RenameWhat, Target, items};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
+    h.app.run("named_selection.save", json!({"items":[{"type":"body","name":"One"}],"name":"Picked"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Cut"})).unwrap();
+    h.app.tree.expanded.insert("namedselections".into());
+    h.app.tree.expanded.insert("analysis".into());
+    h.settle();
+    for (row, target, what) in [
+        ("namedselection:0", Target::NamedSelection { name: "Picked".into() }, RenameWhat::Selection("Picked".into())),
+        ("saved_section:Cut", Target::SavedSection { name: "Cut".into() }, RenameWhat::SavedSection("Cut".into())),
+    ] {
+        let menu = items(&h.app, &target);
+        assert_eq!(menu.iter().find(|i| i.label == "Rename").map(|i| i.shortcut.as_str()), Some("F2"), "{row}");
+        let label = match &what {
+            RenameWhat::SavedSection(_) => "row:Cut",
+            _ => "row:Picked",
+        };
+        h.step(&json!({"click":{"handle":label}})).unwrap();
+        h.step(&json!({"key":"F2"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(what), "{row}");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+    }
+    // A saved section that is not on show is still the row picked.
+    crate::browser::set_saved_section_shown(&mut h.app, "Cut", false);
+    assert!(crate::dialogs::saved_section_planes(&h.app, "Cut").is_empty());
+    h.settle();
+    // Another row first: a second click on the same one would be a double click.
+    h.step(&json!({"click":{"handle":"row:Picked"}})).unwrap();
+    h.frames(30);
+    h.step(&json!({"click":{"handle":"row:Cut"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(RenameWhat::SavedSection("Cut".into())), "hidden");
 }

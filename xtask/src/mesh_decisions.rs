@@ -103,7 +103,12 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/forms/profile/partition.rs:display_mesh", "the Surface display's skin triangles and logical guide drawing"),
     ("crates/doc/src/name_lookup.rs:mesh_body_edges", "mesh bodies: an imported mesh body's edges, which are its mesh's, for finding one by name"),
     ("crates/doc/src/placement_reuse.rs:same_feature", "mesh bodies: compares imported mesh source-array identities"),
-    ("crates/doc/src/project.rs:section_segments", "mesh bodies only: B-rep sections use the exact trimmed-face query"),
+    (
+        "crates/doc/src/project.rs:section_segments",
+        "mesh bodies, and the sections of links made up to 0.68.0 (project_sampled.rs): every other B-rep section uses the exact trimmed-face query",
+    ),
+    ("crates/doc/src/project_sampled.rs:body_section", "a link made up to 0.68.0 keeps the curves it was made with, which later features name"),
+    ("crates/doc/src/project_sampled.rs:face_section", "a link made up to 0.68.0 keeps the curves it was made with, which later features name"),
     ("crates/doc/src/project3d.rs:flat_outline", "mesh bodies: the flat patch of an imported mesh's triangles that a face pick on it means"),
     ("crates/doc/src/project3d.rs:iso_curve", "mesh bodies only: B-rep iso curves use exact surface parameters and trims"),
     ("crates/engine/src/cmd/file.rs:mesh_data", "mesh bodies: copies a linked mesh body's data"),
@@ -117,6 +122,10 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     (
         "crates/engine/src/cmd/sketch_inspect.rs:mesh_body_minimum_radii",
         "mesh bodies: normal-turn radius estimates for imported meshes; B-rep faces use exact surfaces",
+    ),
+    (
+        "crates/engine/src/version_compare.rs:display_triangles",
+        "the triangles a version compare colours; whether each piece changed is measured on the other version's exact faces",
     ),
     ("crates/kernel-solidcore/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
     ("crates/kernel-solidcore/src/body.rs:Body::display_plan", "the display plan the viewport draws, the router's or the held kernel's"),
