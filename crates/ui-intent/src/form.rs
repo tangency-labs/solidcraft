@@ -1,6 +1,7 @@
 //! Semantic tool forms. Hosts read stable field identities and edit only their bound draft
 //! values. A button records an intent. The tool controller handles that intent after rendering.
 //! Sections contain ordinary fields, including when a host elects to collapse the section.
+pub mod registration;
 pub mod weld;
 
 use std::ops::RangeInclusive;
@@ -386,12 +387,16 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// How many rows show before the list scrolls; None: ten.
+    pub rows: Option<u8>,
 }
 #[derive(Default)]
 pub struct PickOutcome {
     /// The host presented the pick (a collapsed group presents none of its fields).
     pub shown: bool,
     pub activate: bool,
+    /// `activate` or `clear` came from the keyboard, which stays on the pick field.
+    pub by_keyboard: bool,
     pub chip_hovered: bool,
     pub clear: bool,
     pub toggle: bool,
@@ -401,6 +406,15 @@ pub struct PickOutcome {
     /// A row's own turn set, in degrees.
     pub turned: Option<(usize, f64)>,
 }
+/// Which typeface-preview set a searchable font dropdown renders for its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontPreview {
+    /// Sketch text and plugin font fields (`Liberation Sans` built-in + installed families).
+    Sketch,
+    /// Weld symbol look (`Default`, `Proportional`, `Monospace` + installed families).
+    Weld,
+}
+
 pub enum Accessory<'a> {
     TextAction {
         label: &'a str,
@@ -431,6 +445,7 @@ pub enum Accessory<'a> {
         placeholder: &'a str,
         options: Vec<(&'a str, &'a str)>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
     },
     Scroll {
         visible_rows: usize,
@@ -833,6 +848,7 @@ pub enum Control<'a> {
         options: Vec<(&'a str, &'a str, Option<&'a str>)>,
         custom: Option<&'a str>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
         chosen: &'a mut Option<String>,
     },
     Emphasis {

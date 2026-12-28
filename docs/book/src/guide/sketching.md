@@ -122,6 +122,21 @@ ending the sketch clears the references. **Center and midpoint alignment guides*
 guides off, which also leaves the cursor unmoved; the configured snap-suppression modifier
 does the same for that gesture.
 
+### Choosing the snap
+
+Where several curves and points lie close together, a drawing tool snaps to one of them by
+itself. To choose another, press `]`: the snap moves to the next element near the cursor, going
+outwards from the nearest, and lights it up. `[` goes back. The elements are the sketch's points,
+the crossings of two curves, the midpoints of lines and the curves themselves.
+
+The snap you stop at is held. On a line, circle, arc or spline, the point slides along that curve
+as you move, and nothing else takes it. On a point, crossing or midpoint it stays there. Click to
+place the point with the usual constraint. Esc lets go of the snap and keeps the tool, and so does
+moving well away. The keys work in every 2D sketch tool that places points, also while the value
+boxes show, until you type a value: then the box takes them as typing. They are **Next Snap** and **Previous Snap** in Preferences › Keyboard Shortcuts, where
+you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
+`.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then
@@ -150,7 +165,10 @@ and a line joins the two cut ends. Fillet and chamfer take
 several corners at once: pick the corners, set the size once, and every corner is rounded or
 cut alike in one undo step. A fillet radius that needs the whole length of a line removes that
 line, as when both ends of a slot are rounded. A message names the line and offers **Undo**,
-because a smaller radius later does not bring the line back.
+because a smaller radius later does not bring the line back. Where the line ended at a corner, a
+construction line takes its place, and points held on the line stay held on it, unless holding them
+would stop the sketch from solving or move its geometry. The message names the kinds of constraint
+that were removed with the line.
 
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the
@@ -165,6 +183,26 @@ last point, bring it back and hold it still for about a third of a second: a lab
 pointer says Tangent Arc, and the next click ends an arc tangent to the last segment. The same
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
+
+To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
+Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with
+a segment drawn, choose **Arc**, then move the pointer off the chain's last point.
+Moving on straight ahead, or up to 45 degrees to either side of that, makes the arc tangent to the
+line. Moving off further to one side, or backwards, makes it leave the line square, on that side,
+with a Perpendicular constraint. The choice holds however far you go on. To choose again, move back onto the point and leave it another way. If the pointer has not
+been on the point since you chose Arc, the preview changes with the side the pointer is on, and a
+click draws the arc it shows. Click where the arc ends.
+
+The tool then goes on with arcs until you choose **Line** in the Draw row. An arc that follows an
+arc is always tangent to it. Turning the option off also goes back to lines. Undo takes back one arc
+and stays on arcs. Esc, a right-click or a click on the chain's first point ends the chain, and the
+next chain starts with lines. While you drag an arc, Esc only drops that arc, and the chain goes on. To switch without the palette, give **Switch Line and Arc** a key in
+File › Keyboard Shortcuts: a function key, or a combination with Ctrl/Cmd or Alt/Option. A single
+character is typed into the value box beside the pointer instead.
+
+For a single arc, press on the chain's last point and drag: the arc ends where you let go, and a
+tool that was drawing lines is back on lines. With the option on, the way you drag off the point
+chooses its start too.
 
 Tools with several variants (line and midpoint line; two-point, three-point, centre and rounded
 rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar button with a
@@ -286,6 +324,16 @@ not two numbers or expressions, a `height` or `angle` that is neither (or a `hei
 expression that cannot be worked out with a message, instead of drawing the text with a default; left out, they
 keep their defaults.
 
+To share a font across labels, create a text parameter called `LabelFont` and set its value to
+an installed font family such as `Liberation Sans`. Choose `=LabelFont` in **Edit Text** under
+**Font** for each label, or use `"font": "=LabelFont"` in `sketch.text` or `sketch.edit_text`.
+Changing the parameter updates the linked labels and keeps their individual sizes and styles.
+Choosing an unavailable family or a file path gives an error; rebuilding a design on a
+computer without that family keeps the outlines with a warning, while an empty value, a file
+path or a missing parameter gives an error. Choose a font directly to stop following the
+parameter. A name such as `=Fonts.ttf` refers to a parameter in the `Fonts` group. Use
+`./=Fonts.ttf` for a file with that name.
+
 Right-click a letter's filled interior or outline and choose **Edit Text**. You can also
 start **Edit Text** first and click the letter. All outlines belonging to that text are
 highlighted while the dialog is open. A profile bounded by multiple text sources or other
@@ -294,6 +342,11 @@ Change the text, font, baseline X/Y, height or angle, then confirm with **OK**; 
 keeps the original text. Position and height use the document's units. The four fields take
 expressions: one that names a parameter (`plate_width / 2`) stays an expression, is shown as typed
 when the dialog is opened again, and keeps the text following the parameter.
+
+The **Text** tool starts each new text with the font and height of the one placed before it, until
+SolidCraft closes. To place several, choose **Apply** instead of **Done**: the text is kept, the dialog
+stays open with its settings, and the next click in the sketch places another text with the words
+selected, ready to be typed over. **Esc** ends the run and keeps the texts already applied.
 
 To work on the letters' shapes themselves, right-click the text and choose **Explode Text**
 (`sketch.break_link` with the text's `link`). Its outlines stay where they are as ordinary
@@ -461,9 +514,14 @@ without changing their saved geometry or IDs.
 This transition requires a closed convex boundary with tangent junctions and a certified
 nonempty region. An extinguished arc referenced individually by a constraint or another
 offset cannot retire. Creating another offset from an already sharp retired boundary also
-requires breaking its association first. Open, nonconvex and mixed free-form chains keep
-their existing behavior. Break Offset Association freezes the current boundary, including
+requires breaking its association first. Mixed free-form chains keep their existing
+behavior. Break Offset Association freezes the current boundary, including
 private arc centres and construction flags, for independent editing.
+
+Other chains of lines and arcs, such as an L with a small fillet in its inside corner or an
+open chain, get a sharp corner too where the offset uses up a fillet. There the arc is left
+out for good: the corner follows a new distance, but a distance that would leave the arc
+room again is refused, and the offset has to be deleted and made again.
 
 An offset's distance dimension can be made driven, as any other dimension
 (`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
@@ -627,10 +685,17 @@ smooth curve that is tangent to both. Click near an end of the first curve, then
 the second; the curve the second click would make shows before you click. The ends can belong
 to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the
 sketch. The result is a 3D control point spline of four control points, joined to both ends, so
-it follows an end that moves. It keeps the shape it was made with: after you change the direction
-of one of the curves or move an end the blend is joined to, delete the blend and make it again.
-Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a curve's id and
-`.start` or `.end`, such as `w1.end`.
+its ends go with the curves' ends, but its inner control points stay where they were made: after
+you move a joined end or change the direction of one of the curves, delete the blend and make it
+again, or make it from a script with `continuity`. Scripts call `sketch.blend_curve3d` with the
+two ends as `a` and `b`, each a curve's id and `.start` or `.end`, such as `w1.end`. With
+`continuity` set to `g1`, `g2`, `g3` or `g4` the blend follows its curves: when one of them moves
+or turns it is made again from them, as long as its ends stay on theirs, and its inner control
+points are theirs to set. A constraint on one of them, or on the blend as a curve (a tangency,
+say), takes the blend over for good: it keeps its shape from then on. Above `g1` it is one curve
+of degree 5, 7 or 9 that also matches each curve's curvature where it meets it (an arc's 1/R
+towards its centre), then the curvature's rate and the twist out of its plane (torsion), then one
+more derivative: for rails and boundary curves of smooth surfaces.
 
 Enable **Select 3D sketch curve points** in **Preferences > Sketch** to show and select drawn
 3D curve points as construction references after finishing the sketch. This option is off by default.

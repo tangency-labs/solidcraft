@@ -1,1 +1,0 @@
-blend: a Boolean's result covers the widest edge an operand's own tolerance allows, so a box cut by a coarsely read import is made where it was refused (#32173)

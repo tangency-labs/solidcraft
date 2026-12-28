@@ -1,1 +1,0 @@
-offset: a face whose boundary passes its surface only by the rounding of its coordinates keeps its surface unextended, so a small rounded block hollowed far from the origin has a volume at the accuracy the applications ask (#32235)

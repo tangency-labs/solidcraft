@@ -117,6 +117,7 @@ fn a_fillet_on_a_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it");
     assert!(opened.rechecking(), "the saved extrusion must be rechecked");
     let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("built when this design was saved"), "told twice: {said}");
     assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
     assert!(said.contains("a flat side now follows the curve it was drawn with"), "{said}");
     assert!(said.contains("Fillet1 can't be rebuilt in this version (") && said.contains("does not fit"), "{said}");
@@ -153,6 +154,7 @@ fn features_lost_with_a_bump_on_a_body_joined_later_are_suppressed_too() {
     let unchamfered = 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0 + 40.0;
     assert!(saved < unchamfered && saved > unchamfered - 0.1, "{saved} against {unchamfered}");
     let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("built when this design was saved"), "told twice: {said}");
     assert!(said.contains("The body as it was saved is kept"), "{said}");
     for step in ["Fillet1", "Chamfer1"] {
         assert!(said.contains(&format!("{step} can't be rebuilt in this version (")), "{said}");
@@ -182,6 +184,7 @@ fn a_low_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
             let saved = if filleted { 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0 } else { 320.0 };
             assert!((volume(&mut opened) - saved).abs() < 1e-6, "{case}: shown as saved");
             let said = opened.settle_recheck(true).join(" ");
+            assert!(!said.contains("built when this design was saved"), "told twice: {said}");
             assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{case}: {said}");
             assert!(said.contains("a flat side now follows the curve it was drawn with"), "{case}: {said}");
             assert!((volume(&mut opened) - saved).abs() < 1e-6, "{case}: kept as saved");
@@ -206,12 +209,40 @@ fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
     run(&mut opened, "doc.open", json!({"path": path}));
     run(&mut opened, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [20, 0, 0], "operation": "new"}));
     let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("built when this design was saved"), "told twice: {said}");
     assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
     assert!(said.contains("Fillet1 can't be rebuilt in this version (") && said.contains("so it is suppressed in the timeline"), "{said}");
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "no step fails: {:?}", opened.model.results);
     let volume = body_volumes(&mut opened).into_iter().map(|(_, v)| v).sum::<f64>();
     let saved = 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0;
     assert!((volume - (saved + 1.0)).abs() < 1e-6, "{volume} against {saved} and the box");
+}
+
+/// #29743: `draft-leaning-side-refused-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run
+/// --allow-errors --save`), is a 20 mm cube whose +x side is drafted 5° about z = 0 (Lean), then 3°
+/// more (Lean More). Lean More was made while Lean was suppressed, on the upright side. With Lean
+/// back, 0.70.0 refused it because the side already leans, and saved the cube with Lean alone.
+///
+/// A side leaning `a` about z = 0 takes a wedge 20 wide, 20 high and `20 tan a` deep off the cube:
+/// `4000 tan a`. The design opens as saved (5°), says that Block came out differently and keeps it,
+/// and Undo shows the side at 5° + 3° = 8° with no step failing.
+#[test]
+fn a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened() {
+    let leaning = |degrees: f64| 8000.0 - 4000.0 * degrees.to_radians().det_tan();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/draft-leaning-side-refused-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let holds = |s: &mut Session, when: &str, degrees: f64| {
+        let now = body_volumes(s);
+        assert!(matches!(&now[..], [(name, v)] if name == "Block" && (v - leaning(degrees)).abs() < 1e-6), "{when}: {now:?}");
+    };
+    holds(&mut s, "shown as saved", 5.0);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    holds(&mut s, "kept as saved", 5.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", 8.0);
 }
 
 /// A side drawn as a spline through 40 points on a straight 900 mm line, 19 m from the origin and
@@ -284,4 +315,65 @@ fn a_feature_refused_at_a_narrow_bump_names_it() {
         let refused = s.execute(id, &params).map(|_| ()).unwrap_err().to_string();
         assert!(refused.contains(reason) && !refused.contains("narrow bump"), "{id}: {refused}");
     }
+}
+
+/// The volume of a U 1 thick about the open path (0, 0), (0, 20), (30, 20), (30, 0), the path's
+/// corners rounded 1, extruded 10 with its walls leaning out by `t` per mm, 0.5 or more in all.
+///
+/// Moved out by `d = t z` the sharp U is `(1 + 2d)(70 + 2d) = 70 + 142 d + 4 d²`. A right corner
+/// rounded to `r` holds `(1 - π/4) r²` between its arc and the corner: the two outside rounds, of
+/// radius `1.5 + d`, leave that out, and the two inside ones, of radius `0.5 - d` until that is
+/// used up at `d = 0.5`, fill it. With `dz = dd / t` and `D = 10 t` the integral is below.
+fn leaning_u_volume(t: f64) -> f64 {
+    let d = 10.0 * t;
+    let cube = |x: f64| x * x * x;
+    let sharp = 70.0 * d + 71.0 * d * d + 4.0 / 3.0 * cube(d);
+    let rounds = 2.0 * (1.0 - PI / 4.0) * (cube(0.5) - cube(1.5 + d) + cube(1.5)) / 3.0;
+    (sharp + rounds) / t
+}
+
+/// #38114, as reported: the taper uses up the inside rounds 5.715 mm up, and the corners go on
+/// sharp from there. It was refused as closing the wall, which gets thicker all the way.
+#[test]
+fn a_thin_extrude_builds_past_the_height_where_its_taper_uses_up_the_inside_rounds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20], [30, 20], [30, 0]], "closed": false}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.end", "l2.end"], "radius": "1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let curves = ["l1", "a1", "l2", "a2", "l3"];
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": 1, "curves": curves, "thin": true, "side": "center", "thickness": "1", "taper": "5", "distance": "10", "operation": "new"}),
+    );
+    let want = leaning_u_volume(5f64.to_radians().det_tan());
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-9, "{got} against {want}");
+    let state = s.model.state();
+    let b = &state.body("Body1").unwrap().body;
+    assert_eq!(b.shell_count(), 1);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
+/// `thin-extrude-inside-round-used-up-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (#38114): a
+/// 40 x 30 x 5 plate (Plate) and the U above joined on top of it (U), its taper the parameter
+/// `Lean`. It was made at 2 degrees, where the rounds last, and then changed to 5, which 0.69.0
+/// refused: it saved the plate alone. The design opens as saved, the note says that Plate came
+/// out differently, and Undo shows it with the U.
+#[test]
+fn a_tapered_thin_extrude_refused_by_0_69_0_builds_when_opened() {
+    let plate = 40.0 * 30.0 * 5.0;
+    let rebuilt = plate + leaning_u_volume(5f64.to_radians().det_tan());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thin-extrude-inside-round-used-up-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut opened), plate) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.name == "U" && r.error.is_some()), "0.69.0 refused the extrude");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!(rel(volume(&mut opened), plate) < 1e-9, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!(rel(volume(&mut opened), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut opened));
 }
