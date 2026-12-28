@@ -2029,9 +2029,17 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
 /// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
 /// (#14683). Any other swept face is moved as a spline fitted to its offset, and so fewer faces are
 /// sweeps: `warning` then says so, once.
-fn offset_faces_noting(by: (&Document, &Feature), mb: &ModelBody, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
+/// `before` is [`before_this`] of `mb`.
+fn offset_faces_noting(
+    by: (&Document, &Feature),
+    mb: &ModelBody,
+    before: Option<&ModelBody>,
+    faces: &[Vec3],
+    d: f64,
+    warning: &mut Option<String>,
+) -> Result<Body> {
     let body = &mb.body;
-    refuse_round_left_on_edge(by, mb, None, faces, None)?;
+    refuse_round_left_on_edge(by, before.unwrap_or(mb), before.map(|_| mb.traced()).as_ref(), faces, None)?;
     let moved = kernel::offset_faces(body, faces, d)?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(
@@ -2042,6 +2050,13 @@ fn offset_faces_noting(by: (&Document, &Feature), mb: &ModelBody, faces: &[Vec3]
         );
     }
     Ok(moved)
+}
+
+/// `mb` as it was before the feature that is being built, where that feature has changed it: one copy
+/// of a repeated face move has moved a face, and the next one is on the same body. `bodies` are the
+/// bodies the feature began with.
+fn before_this<'a>(bodies: Option<&'a [ModelBody]>, mb: &ModelBody) -> Option<&'a ModelBody> {
+    bodies?.iter().find(|b| b.name == mb.name).filter(|b| !b.body.same(&mb.body))
 }
 
 /// Refuses a move of the faces at `faces` that a fillet's round, resting on a sharp edge, would not
@@ -2087,10 +2102,25 @@ fn refuse_round_left_on_edge(
         };
         own.into_iter().filter_map(|f| names.get(f).map(String::as_str)).collect()
     };
+    // A round the feature itself has made so far, repeating a fillet before the move: it came from no
+    // face (nor, where it rests on an edge, does its history say which edge it stands in for). Any
+    // face with a name was there before it, but for one the feature moved there.
+    let copied_fillet = crate::cut_later::repeats(doc, f, |kind| matches!(kind, FeatureKind::Fillet { .. })) > 0;
+    let moves = crate::cut_later::repeats(doc, f, |kind| matches!(kind, FeatureKind::OffsetFace { .. } | FeatureKind::TransformFace { .. }));
+    let just_made = |round: usize| {
+        copied_fillet
+            && step.and_then(|step| step.lineage.as_ref()).and_then(|lineage| lineage.history.faces.get(round)).is_some_and(|made| {
+                made.change == solidcraft_kernel::history::Change::Generated
+                    && made.origins.iter().all(|origin| matches!(origin, solidcraft_kernel::history::FaceOrigin::Edge { .. }))
+            })
+    };
     let stays_behind = |round: usize, holds: Option<usize>| {
+        if just_made(round) {
+            return holds.is_none_or(|face| moves == 1 && !named(face).is_empty());
+        }
         named(round)
             .into_iter()
-            .filter(|round| crate::naming::blend_sides(round).is_some())
+            .filter(|round| crate::naming::blend_sides(round).is_some() || crate::cut_later::copied_round(doc, round))
             .any(|round| holds.is_none_or(|face| named(face).into_iter().any(|face| crate::cut_later::was_there_first(doc, f, face, round))))
     };
     if left.iter().any(|&(round, holds)| stays_behind(round, holds)) {
@@ -33796,8 +33826,10 @@ impl FaceMotion {
         }
     }
 
-    fn apply(self, by: (&Document, &Feature), owner: &mut ModelBody) -> Result<()> {
-        refuse_round_left_on_edge(by, owner, None, &[self.at], Some((self.translate, self.origin, self.axis, self.angle)))?;
+    /// `before` is [`before_this`] of `owner`.
+    fn apply(self, by: (&Document, &Feature), owner: &mut ModelBody, before: Option<&ModelBody>) -> Result<()> {
+        let motion = (self.translate, self.origin, self.axis, self.angle);
+        refuse_round_left_on_edge(by, before.unwrap_or(owner), before.map(|_| owner.traced()).as_ref(), &[self.at], Some(motion))?;
         let result = kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?;
         if !result.same_shape(&owner.body) {
             *owner = owner.remade(Traced::step(result, &[&owner.traced()]));
@@ -36322,6 +36354,12 @@ fn replay_planned(
             matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) || src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())
         })
         .then(|| st.clone());
+    // A repeated face move looks up what it would leave behind by the names of the faces, and the
+    // first copy's body has none until this feature ends.
+    let began_with = plan
+        .iter()
+        .any(|(src, _, _)| matches!(src.kind, FeatureKind::OffsetFace { .. } | FeatureKind::TransformFace { .. }))
+        .then(|| st.bodies.clone());
     // The copies of one hole source are cut before the next source's are placed, and the bodies cut
     // so far have no face names until this feature ends: a bore is known by the model before it.
     let uncopied = (plan.len() > 1 && plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Hole { .. }))).then(|| st.clone());
@@ -36615,7 +36653,7 @@ fn replay_planned(
                     continue;
                 }
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                let nb = mb.traced().then(offset_faces_noting((doc, f), &mb, &moved, d, warning)?);
+                let nb = mb.traced().then(offset_faces_noting((doc, f), &mb, before_this(began_with.as_deref(), &mb), &moved, d, warning)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);
                 }
@@ -36688,7 +36726,8 @@ fn replay_planned(
                     }
                 };
                 let target = st.bodies.get_mut(i).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-                moved.apply((doc, f), target)?;
+                let before = before_this(began_with.as_deref(), target);
+                moved.apply((doc, f), target, before)?;
             }
             continue;
         }
@@ -43187,7 +43226,7 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let moved = offset_faces_noting((doc, f), &mb, &crate::plain(faces), d, warning)?;
+            let moved = offset_faces_noting((doc, f), &mb, None, &crate::plain(faces), d, warning)?;
             let nb = Traced::step(moved, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
@@ -43196,7 +43235,7 @@ fn eval_feature_kind(
         }
         FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } => {
             let owner = st.bodies.iter_mut().find(|b| b.name == *body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-            FaceMotion::resolve(vals, face.0, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?.apply((doc, f), owner)?;
+            FaceMotion::resolve(vals, face.0, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?.apply((doc, f), owner, None)?;
             // Also record point-only picks from documents without a stored name: a copied
             // body can already carry this completed edit when its creator is replayed.
             st.named_faces.entry(f.id).or_insert_with(|| vec![face.0]);

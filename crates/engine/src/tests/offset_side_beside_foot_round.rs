@@ -856,3 +856,145 @@ fn a_round_on_a_slot_s_edge_is_refused_with_features_after_it_too() {
         assert!(rel(volume(&mut s), before) < 1e-12, "by {by}: unchanged");
     }
 }
+
+/// #42589: the same where a pattern or a mirror repeats the move: the wall of a later copy has the round
+/// that rests on an edge, and a copy before it has changed the body already. With the round at the third
+/// of three ribs 87486.802 mm³ came out for 87491.333, with no message. Without a round, and with the
+/// round made last, the volumes are those by hand.
+#[test]
+fn a_repeated_move_is_refused_where_a_later_copy_leaves_a_round_on_an_edge() {
+    let wide = |s: &mut Session, corner: [f64; 3], to: [f64; 3], op: &str| {
+        let [l, w, h] = [0, 1, 2].map(|i| to[i] - corner[i]);
+        let mut params = json!({"corner": corner, "length": l, "width": w, "height": h, "operation": op});
+        params[if op == "new" { "body_name" } else { "targets" }] = if op == "new" { json!("P") } else { json!(["P"]) };
+        run(s, "solid.box", params);
+    };
+    // Ribs at x 0, 50, 100 and 150; beside the one at `at`, on side `side`, a slot 2 mm away.
+    let drawn = |slot: Option<(f64, f64)>| {
+        let mut s = Session::default();
+        wide(&mut s, [-40.0, -20.0, 0.0], [190.0, 0.0, 24.0], "new");
+        for x in [0.0, 50.0, 100.0, 150.0] {
+            wide(&mut s, [x - 3.0, -1.0, 0.0], [x + 3.0, 8.0, 10.0], "join");
+        }
+        if let Some((at, side)) = slot {
+            let x = if side > 0.0 { at + 5.0 } else { at - 13.0 };
+            wide(&mut s, [x, -5.0, -1.0], [x + 8.0, 1.0, 12.0], "cut");
+        }
+        s
+    };
+    let round = |s: &mut Session, at: f64, side: f64, out: f64| {
+        run(s, "solid.fillet", json!({"body": "P", "radius": FOOT, "edges": [[at + side * (3.0 + out), 0, 5]]}));
+    };
+    let plain = 230.0 * 20.0 * 24.0 + 4.0 * 6.0 * 8.0 * 10.0;
+    // The slot and the round beside a rib whose wall is out by `out`.
+    let beside = |out: f64| RibBySlot::volume(out, 0.0) - (80.0 * 20.0 * 24.0 + (6.0 + out) * 8.0 * 10.0);
+    for transform in [false, true] {
+        let out = |s: &mut Session, name: &str, x: f64| {
+            let face = json!([x + 3.0, 7, 5]);
+            if transform {
+                run(s, "solid.transform_face", json!({"body": "P", "face": face, "translate": [0.5, 0, 0], "name": name}));
+            } else {
+                run(s, "solid.offset_face", json!({"body": "P", "faces": [face], "distance": 0.5, "name": name}));
+            }
+        };
+        let pattern = json!({"features": ["Out"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 50});
+        let mirror = json!({"features": ["Out", "Out too"], "plane": {"origin": [75, 0, 0], "normal": [1, 0, 0]}});
+        // (what repeats it, the moves it repeats, the ribs and sides of the later copies, all walls out)
+        for (command, params, moves, later, walls) in [
+            ("solid.pattern.rectangular", &pattern, &[("Out", 0.0)][..], [(50.0, 1.0), (100.0, 1.0)], 3.0),
+            ("solid.mirror", &mirror, &[("Out", 0.0), ("Out too", 50.0)][..], [(150.0, -1.0), (100.0, -1.0)], 4.0),
+        ] {
+            let case = format!("{command}, transform {transform}");
+            let mut s = drawn(None);
+            for (name, x) in moves {
+                out(&mut s, name, *x);
+            }
+            run(&mut s, command, params.clone());
+            let (got, want) = (volume(&mut s), plain + walls * 0.5 * 80.0);
+            assert!(rel(got, want) < 1e-9, "{case}, no round: {got}, want {want}");
+            for (at, side) in later {
+                let mut s = drawn(Some((at, side)));
+                round(&mut s, at, side, 0.0);
+                for (name, x) in moves {
+                    out(&mut s, name, *x);
+                }
+                let before = volume(&mut s);
+                let e = s.execute(command, params).unwrap_err().to_string();
+                assert!(e.contains("move the face first, then make the fillet"), "{case}, round at {at}: {e}");
+                assert!(rel(volume(&mut s), before) < 1e-12, "{case}, round at {at}: unchanged");
+
+                let mut s = drawn(Some((at, side)));
+                for (name, x) in moves {
+                    out(&mut s, name, *x);
+                }
+                run(&mut s, command, params.clone());
+                round(&mut s, at, side, 0.5);
+                let got = volume(&mut s);
+                let want = want + beside(0.5);
+                assert!(rel(got, want) < 1e-9, "{case}, round at {at} made last: {got}, want {want}");
+            }
+        }
+    }
+}
+
+/// #42589: a fillet that a pattern or a mirror repeats has copies named by their place, not after
+/// the edge they round. A move the same pattern repeats, or a later one, is refused at the copy
+/// whose round rests on a slot's edge, and is as it was where nothing is beside it.
+#[test]
+fn a_repeated_fillet_and_move_are_refused_where_the_copied_round_rests_on_an_edge() {
+    // The rib at x 0 has room; the slot beside the one at x 50 starts 2 mm from it.
+    let drawn = |slot: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-40, -20, 0], "length": 130, "width": 20, "height": 24, "body_name": "P"}));
+        for x in [0.0, 50.0] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [x - 3.0, -1, 0], "length": 6, "width": 9, "height": 10, "operation": "join", "targets": ["P"]}),
+            );
+        }
+        if slot {
+            run(&mut s, "solid.box", json!({"corner": [55, -5, -1], "length": 8, "width": 6, "height": 13, "operation": "cut", "targets": ["P"]}));
+        }
+        s
+    };
+    let round = |s: &mut Session, x: f64, name: &str| {
+        run(s, "solid.fillet", json!({"body": "P", "radius": FOOT, "edges": [[x + 3.0, 0, 5]], "name": name}));
+    };
+    let ribs = 130.0 * 20.0 * 24.0 + 2.0 * 6.0 * 8.0 * 10.0;
+    let foot = (1.0 - std::f64::consts::FRAC_PI_4) * FOOT * FOOT * 10.0;
+    for transform in [false, true] {
+        let out = |s: &mut Session, x: f64| {
+            let face = json!([x + 3.0, 7, 5]);
+            if transform {
+                run(s, "solid.transform_face", json!({"body": "P", "face": face, "translate": [0.5, 0, 0], "name": "Out"}));
+            } else {
+                run(s, "solid.offset_face", json!({"body": "P", "faces": [face], "distance": 0.5, "name": "Out"}));
+            }
+        };
+        let pattern = |names: &[&str]| json!({"features": names, "dir1": [1, 0, 0], "count1": 2, "spacing1": 50});
+        for together in [true, false] {
+            let case = format!("transform {transform}, together {together}");
+            for slot in [false, true] {
+                let mut s = drawn(slot);
+                round(&mut s, 0.0, "Foot");
+                if !together {
+                    run(&mut s, "solid.pattern.rectangular", pattern(&["Foot"]));
+                }
+                out(&mut s, 0.0);
+                let before = volume(&mut s);
+                let last = if together { pattern(&["Foot", "Out"]) } else { pattern(&["Out"]) };
+                let made = s.execute("solid.pattern.rectangular", &last);
+                if slot {
+                    let e = made.unwrap_err().to_string();
+                    assert!(e.contains("move the face first, then make the fillet"), "{case}: {e}");
+                    assert!(rel(volume(&mut s), before) < 1e-12, "{case}: unchanged");
+                } else {
+                    made.unwrap();
+                    let (got, want) = (volume(&mut s), ribs + 2.0 * (0.5 * 8.0 * 10.0 + foot));
+                    assert!(rel(got, want) < 1e-9, "{case}, no slot: {got}, want {want}");
+                }
+            }
+        }
+    }
+}
