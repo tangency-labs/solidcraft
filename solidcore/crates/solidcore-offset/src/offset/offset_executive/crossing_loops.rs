@@ -3408,8 +3408,13 @@ impl OffsetExecutive {
             // still ends on this face. Every stretch therefore needs its other use,
             // including those around an overhang, where the face turns over. The new
             // underside can lie wholly outside the input body (a rib drafted past a
-            // ledge), so the shell's point-in-cavity test cannot decide it.
-            let overhang = !self.merge_results() && touches.is_empty();
+            // ledge), so the shell's point-in-cavity test cannot decide it. Skip
+            // chains that turn past an acute corner on the input body (such as a
+            // chamfer opening a cavity), where keeping the reversed piece would
+            // build a wedge outside that face instead of ending the moved face on it.
+            let overhang = !self.merge_results()
+                && touches.is_empty()
+                && self.closes_overhang(kernel, original, b, f, &stretches, chain)?;
             if !overhang && !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
                 continue;
             }
@@ -3619,6 +3624,123 @@ impl OffsetExecutive {
             )
         })?;
         Ok(new_faces)
+    }
+
+    /// Whether `chain` (a negative-area loop of `f` in a local operation whose walls part
+    /// at every crossing) closes a valid overhang rather than extending past an acute edge
+    /// of the input body.
+    ///
+    /// Along an input edge shared by `f`'s source face and a wall leaving it to its solid
+    /// side (`binormal · n_f < 0`), a right or obtuse corner (`n_f · n_w >= -sin(ANG_TOL_DEG)`)
+    /// leaves the wall on or away from the solid side, so a moved face on the air side forms
+    /// a genuine overhang. An acute corner (`n_f · n_w < -sin(ANG_TOL_DEG)`, such as a
+    /// chamfer or bevel opening a cavity) leans back under `f` across the moved face's path;
+    /// keeping the reversed piece there would build a wedge outside that face instead of
+    /// ending the moved face on it.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation; those of the topology and curve queries.
+    fn closes_overhang(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        b: &Brep,
+        f: FaceId,
+        stretches: &[LoopStretch],
+        chain: &[usize],
+    ) -> Result<bool> {
+        let Some(&fu_f) = self.faceuse_to_faces.firsts(f).first() else {
+            return Ok(false);
+        };
+        let Some(orig_f) = original.faceuse(fu_f)?.face else {
+            return Ok(false);
+        };
+        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+        let outward_normal =
+            |original: &mut Brep, edgeuse: EdgeuseId, param: f64| -> Result<Option<(Vec3, Vec3)>> {
+                let eval = match eu3::evaluate_binormal(
+                    kernel,
+                    original,
+                    edgeuse,
+                    param,
+                    false,
+                    &eu3::BinormalOptions::default(),
+                ) {
+                    Ok(eval) => eval,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => return Ok(None),
+                };
+                let Ok(mut n) = eval.face_normal.unitize() else {
+                    return Ok(None);
+                };
+                let Some(fu) = eu::faceuse(original, edgeuse)? else {
+                    return Ok(None);
+                };
+                let Some(shell) = original.faceuse(fu)?.shell else {
+                    return Ok(None);
+                };
+                let Some(region) = original.shell(shell)?.region else {
+                    return Ok(None);
+                };
+                if original.region(region)?.is_void() == 0 {
+                    n *= -1.0;
+                }
+                Ok(Some((n, eval.binormal)))
+            };
+        for &ss in chain {
+            let stretch = at(stretches, ss)?;
+            let mut orig_edges: Vec<EdgeId> = Vec::new();
+            for offset_use in [Some(stretch.edgeuse), eu::mate(b, stretch.edgeuse)?]
+                .into_iter()
+                .flatten()
+            {
+                for source in self.edgeuse_to_edgeuses.firsts(offset_use) {
+                    if let Some(orig_e) = eu::edge(original, source)? {
+                        if !orig_edges.contains(&orig_e) {
+                            orig_edges.push(orig_e);
+                        }
+                    }
+                }
+            }
+            for orig_e in orig_edges {
+                let param = match closest_point(kernel, original, orig_e, stretch.mid)? {
+                    Some(cp) if cp.parameter.is_finite() => cp.parameter,
+                    _ => original.edge(orig_e)?.interval.mid(),
+                };
+                let eus = edge::edgeuses(original, orig_e, None, None)?;
+                let mut f_eu = None;
+                for &u in &eus {
+                    if eu::face(original, u)? == Some(orig_f) {
+                        f_eu = Some(u);
+                        break;
+                    }
+                }
+                let Some(f_eu) = f_eu else {
+                    continue;
+                };
+                let Some((n_f, _)) = outward_normal(original, f_eu, param)? else {
+                    return Ok(false);
+                };
+                let mut seen_walls: Vec<FaceId> = Vec::new();
+                for &u in &eus {
+                    let Some(orig_w) = eu::face(original, u)? else {
+                        continue;
+                    };
+                    if orig_w == orig_f || seen_walls.contains(&orig_w) {
+                        continue;
+                    }
+                    seen_walls.push(orig_w);
+                    let Some((n_w, b_w)) = outward_normal(original, u, param)? else {
+                        return Ok(false);
+                    };
+                    if b_w.dot(n_f) < 0.0 && n_f.dot(n_w) < -sine {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// (not in the fork, solidcraft#18374) The edges of the other offset faces across the
