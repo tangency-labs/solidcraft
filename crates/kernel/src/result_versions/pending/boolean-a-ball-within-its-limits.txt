@@ -1,0 +1,1 @@
+boolean: a cut or intersection with a ball that takes more than the ball, or a join that holds the ball twice, is made another way or refused, and so is a cut with the ball turned that takes nothing (#42940, #42329)

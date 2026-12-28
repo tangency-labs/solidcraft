@@ -15,7 +15,7 @@ mod smlib {
     use solidcore_ops::session::BallTurn;
     use solidcraft_smlib::{BooleanOp, CheckLevel};
 
-    use crate::body::Body;
+    use crate::body::{Body, PointClass};
     use crate::history::History;
     use crate::native::{
         body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand, smlib_shared_operand_ordered,
@@ -23,6 +23,8 @@ mod smlib {
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
+    use cad_geom::vec_geom::Vec3Geom;
+    use solidcore_record::Vec3;
 
     #[cfg(test)]
     thread_local! {
@@ -115,7 +117,7 @@ mod smlib {
             });
             let stands = crate::par::map_on_threads(&unjudged, JUDGED_AT_ONCE, |u| {
                 let [a, b] = &u.operands;
-                passes(Ok(Some(&u.made)), &[a, b])
+                passes(Ok(Some(&u.made)), &[a, b]) && !([a, b].into_iter().any(is_whole_ball) && out_of_bounds(BoolOp::Cut, Some(&u.made), a, b))
             });
             let refused = stands.iter().position(|s| *s != Some(true));
             #[cfg(test)]
@@ -170,7 +172,17 @@ mod smlib {
     /// ([`agrees`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
-        let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
+        let whole_ball = [a, b].into_iter().any(is_whole_ball);
+        let beyond = |r: &Result<Option<Body>>| {
+            whole_ball
+                && r.as_ref().is_ok_and(|made| match (op, made) {
+                    (BoolOp::Union, Some(made)) => holds_a_ball_twice(made, a, b),
+                    (BoolOp::Union, None) => false,
+                    (_, made) => out_of_bounds(op, made.as_ref(), a, b),
+                })
+        };
+        let lost =
+            |r: &Result<Option<Body>>| beyond(r) || (guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b]))));
         let contacts = |turn| {
             solidcore_ops::session::settling_splits_held(
                 || boolean_as_read(a, b, op, turn),
@@ -182,9 +194,23 @@ mod smlib {
         };
         let passes = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
         let integrates = |r: &Result<Option<Body>>| passes(r) && r.as_ref().map_or(true, |made| made.as_ref().is_none_or(integrates));
+        // whether the first way was refused for giving `a` back whole though a point of `b` lies in it
+        let swallowed = std::cell::Cell::new(false);
         // the pole's second try is part of the first way the operation is made; a later one, a turned ball's
         // too, reads the pole so from the start
-        let attempt = |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates);
+        let attempt = |turn: Option<BallTurn>| {
+            let made = solidcore_ops::session::settling_poles(|| contacts(turn), integrates);
+            match (turn, &made) {
+                (None, Err(e)) if e.to_string().contains("the result is the first body unchanged") => swallowed.set(true),
+                (Some(_), Ok(body))
+                    if passes(&made) && ((swallowed.get() && took_nothing(body.as_ref(), a, b)) || wrong_at_its_ball(op, body.as_ref(), &[a, b])) =>
+                {
+                    return Err(wrong_beside_a_ball());
+                }
+                _ => {}
+            }
+            made
+        };
         let mut refused = None;
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
@@ -216,7 +242,13 @@ mod smlib {
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
         );
-        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
+        if beyond(&made) {
+            Err(wrong_beside_a_ball())
+        } else if lost(&made) {
+            Err(lost_material())
+        } else {
+            made.map_err(|e| naming_a_fold(e, &[a, b]))
+        }
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -264,6 +296,106 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// Whether `made` (`None`: nothing is left), the cut or the intersection of `a` and `b`, measures
+    /// what neither can: a cut takes away no more than `b` and adds nothing, an intersection holds no
+    /// more than the smaller of the two. A ball that touches the wall of a slanted tube all round can leave half
+    /// of the tube too little or too much, however valid the body is (#42940). Rough volumes settle
+    /// most; what cannot be measured, or is a sheet, says nothing here.
+    fn out_of_bounds(op: BoolOp, made: Option<&Body>, a: &Body, b: &Body) -> bool {
+        let beyond = |volume: fn(&Body) -> Option<f64>, slack: f64| -> Option<bool> {
+            let (va, vb) = (volume(a)?, volume(b)?);
+            let v = made.map_or(Some(0.0), volume)?;
+            let solids = va > 0.0 && vb > 0.0 && (made.is_none() || v > 0.0);
+            Some(solids && if op == BoolOp::Cut { v < va - vb - slack * va || v > va * (1.0 + slack) } else { v > va.min(vb) * (1.0 + slack) })
+        };
+        // (within the rough volumes' own error of the limit it is asked again in full)
+        beyond(Body::rough_volume, -CLEAR) != Some(false) && beyond(|b| b.measured_volume().ok(), LOST) == Some(true)
+    }
+
+    /// Whether `made`, the union of `a` and `b`, one of them a whole ball, holds all of both though most
+    /// of the ball lies in the other: what they share is in it twice (#42940). Asked of the points
+    /// halfway out from the ball's centre in 26 directions, and only where the volume is the sum.
+    fn holds_a_ball_twice(made: &Body, a: &Body, b: &Body) -> bool {
+        let sums =
+            |volume: fn(&Body) -> Option<f64>, slack: f64| -> Option<bool> { Some(volume(made)? >= (volume(a)? + volume(b)?) * (1.0 - slack)) };
+        if sums(Body::rough_volume, CLEAR) == Some(false) || sums(|b| b.measured_volume().ok(), 1e-7) != Some(true) {
+            return false;
+        }
+        [(a, b), (b, a)].into_iter().any(|(ball, other)| {
+            let points: Vec<Vec3> =
+                ball_center(ball).map(|(center, radius)| directions().map(|along| center + along * (0.5 * radius)).collect()).unwrap_or_default();
+            let inside = |found: Vec<PointClass>| 2 * found.iter().filter(|f| **f == PointClass::Inside).count() > found.len();
+            !points.is_empty() && other.classify_points(&points).is_ok_and(inside)
+        })
+    }
+
+    /// The centre and radius of `body` where it is one whole ball.
+    fn ball_center(body: &Body) -> Option<(Vec3, f64)> {
+        if !is_whole_ball(body) {
+            return None;
+        }
+        body.kernel_record().faces.iter().find_map(|face| match &face.surface {
+            solidcore_record::brep::Surface::Sphere { frame, radius, .. } => Some((Vec3::from(frame.origin), *radius)),
+            _ => None,
+        })
+    }
+
+    /// 26 unit vectors: to the corners, edge middles and face middles of a cube about its centre.
+    fn directions() -> impl Iterator<Item = Vec3> {
+        (0..27).filter(|n| *n != 13).map(|n| {
+            let step = |d: i32| f64::from(n / d % 3 - 1);
+            let along = Vec3::new(step(1), step(3), step(9));
+            along * (1.0 / along.len())
+        })
+    }
+
+    /// The refusal of a body that is [`out_of_bounds`] or [wrong at its ball](wrong_at_its_ball).
+    /// Its advice is measured: in a tube that leans half a degree, the ball 0.001, 0.01 and 0.1 mm across the
+    /// tube always built; along the tube, or with the tube turned by one degree, mostly not.
+    fn wrong_beside_a_ball() -> KernelError {
+        KernelError::Failed(
+            "SMLib boolean: the result would be wrong where the sphere meets the other body. Move the sphere 0.001 mm to one side and try again"
+                .into(),
+        )
+    }
+
+    /// Whether `made`, `a` cut by `b`, is `a` as it was, to a thousandth of `b`. Asked with the ball
+    /// turned where the first way was refused because a point of `b` lies in `a`: turned, the ball
+    /// has its pole elsewhere, and where that one is misread the same body would pass (a ball in the
+    /// sheet beside a torn bend, #42329).
+    fn took_nothing(made: Option<&Body>, a: &Body, b: &Body) -> bool {
+        let volume = |body: &Body| body.measured_volume().ok();
+        let taken = made.and_then(volume).zip(volume(a)).map(|(left, whole)| whole - left);
+        taken.zip(volume(b)).is_some_and(|(taken, ball)| ball > 0.0 && taken <= 1e-3 * ball)
+    }
+
+    /// Whether `made`, the answer of `op` of `operands` with their whole balls turned, has or lacks
+    /// material where a ball alone settles it (#42940): a union holds all of the ball, what a ball
+    /// is cut out of holds none of it, and what is left of a ball lies in it. Asked in 26 directions
+    /// from its centre, each at two points near its surface. Only `made` is read there, and a single
+    /// misread point (#42329) does not count: both of a direction have to be wrong.
+    fn wrong_at_its_ball(op: BoolOp, made: Option<&Body>, operands: &[&Body]) -> bool {
+        let mut points = Vec::new();
+        // whether each point is to be in `made`
+        let mut held = Vec::new();
+        for (i, ball) in operands.iter().enumerate().filter(|(_, b)| is_whole_ball(b)) {
+            let (reaches, holds) = match op {
+                BoolOp::Union => ([0.98, 0.96], true),
+                BoolOp::Cut if i > 0 => ([0.98, 0.96], false),
+                BoolOp::Cut | BoolOp::Intersect => ([1.02, 1.04], false),
+            };
+            let Some((center, radius)) = ball_center(ball) else { continue };
+            for along in directions() {
+                points.extend(reaches.map(|reach| center + along * (reach * radius)));
+                held.push(holds);
+            }
+        }
+        let wrong = if points.is_empty() { None } else { made.and_then(|made| made.classify_points(&points).ok()) };
+        wrong.is_some_and(|found| {
+            found.chunks(2).zip(held).any(|(found, holds)| found.iter().all(|f| *f == if holds { PointClass::Outside } else { PointClass::Inside }))
+        })
     }
 
     /// `e`, with what to change where the kernel refused a union for lost material
@@ -628,14 +760,23 @@ mod smlib {
     /// [`boolean`] is.
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
         let guarded = bodies.iter().any(|b| has_ball_face(b));
-        let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
+        let beyond = |r: &Result<Body>| match (r, bodies) {
+            (Ok(made), [a, b]) => [*a, *b].into_iter().any(is_whole_ball) && holds_a_ball_twice(made, a, b),
+            _ => false,
+        };
+        let lost = |r: &Result<Body>| beyond(r) || (guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies)));
         let contacts = |turn| {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies, turn), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
-        let attempt = || settled(bodies, |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates), passes);
+        let once = |turn: Option<BallTurn>| {
+            let made = solidcore_ops::session::settling_poles(|| contacts(turn), integrates);
+            let wrong = turn.is_some() && passes(&made) && made.as_ref().is_ok_and(|body| wrong_at_its_ball(BoolOp::Union, Some(body), bodies));
+            if wrong { Err(wrong_beside_a_ball()) } else { made }
+        };
+        let attempt = || settled(bodies, once, passes);
         // (only the union of two can be held against points of its pieces)
         let made = match bodies {
             [a, b] => solidcore_ops::session::settling_grazes(
@@ -646,7 +787,13 @@ mod smlib {
             ),
             _ => attempt(),
         };
-        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
+        if beyond(&made) {
+            Err(wrong_beside_a_ball())
+        } else if lost(&made) {
+            Err(lost_material())
+        } else {
+            made.map_err(|e| naming_a_fold(e, bodies))
+        }
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them, tried again, or with

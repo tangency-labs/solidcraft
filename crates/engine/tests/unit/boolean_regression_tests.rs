@@ -10331,3 +10331,113 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
         }
     }
 }
+
+/// A circle of `radius` on a plane `degrees` off square to a line, swept along it, and a ball of the
+/// same radius with its centre `at` along the line: from the origin along x, or `upright`, along z
+/// with the ball at the origin.
+fn a_leaning_tube_with_a_ball_in_it(radius: f64, degrees: f64, length: f64, at: f64, upright: bool) -> Session {
+    let (sin, cos) = degrees.to_radians().det_sin_cos();
+    let mut s = crate::session();
+    let (path, line, section, ball) = if upright {
+        (
+            json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}),
+            json!([[0, -at], [0, length - at]]),
+            json!({"origin": [0, 0, -at], "x_dir": [1, 0, 0], "y_dir": [0, cos, sin]}),
+            json!([0, 0, 0]),
+        )
+    } else {
+        (json!("XY"), json!([[0, 0], [length, 0]]), json!({"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [sin, -cos, 0]}), json!([at, 0, 0]))
+    };
+    for (command, params) in [
+        ("sketch.create", json!({"plane": section, "name": "Section"})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": radius})),
+        ("sketch.finish", json!({})),
+        ("sketch.create", json!({"plane": path, "name": "Path"})),
+        ("sketch.line", json!({"points": line})),
+        ("sketch.finish", json!({})),
+        ("solid.sweep", json!({"sketch": "Section", "path_sketch": "Path", "path": ["l1"], "operation": "new", "body_name": "Tube"})),
+        ("solid.sphere", json!({"radius": radius, "center": ball, "operation": "new", "body_name": "Ball"})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    s
+}
+
+/// #42940: a ball in a tube of its own radius whose circle leans a little came out valid and wrong,
+/// without a word: a cut without half of the tube, an intersection with half of the tube in it, a
+/// union with the ball in it twice. Each is right to a ten-thousandth now or refused, and the two
+/// plain ones (5 mm, 10 degrees, 50 mm long) are right. The tube is `pi r^2 L cos`, the ball
+/// `4/3 pi r^3`; what they share is the ball less what stands out of the tube's leaning wall, by
+/// Gauss' rule over the tube's section. With "Certify geometry"
+/// off, as in a new design: with it on, the check of the whole result can refuse a wrong one too.
+#[test]
+fn a_ball_in_a_leaning_tube_is_right_or_refused() {
+    solidcraft_kernel::rigor::following_designs(balls_in_leaning_tubes);
+}
+
+fn balls_in_leaning_tubes() {
+    use std::f64::consts::PI;
+    for (radius, degrees, length, at, shared, upright) in [
+        (5.0, 10.0, 50.0, 25.0, 522.424491, false),
+        (5.0, 0.5, 40.0, 20.0, 523.598628, true),
+        (5.0, 1.0, 40.0, 20.0, 523.597594, true),
+        (5.0, 2.0, 40.0, 20.0, 523.589326, true),
+        (1.0, 2.0, 20.0, 10.9954, 523.589326 / 125.0, false),
+    ] {
+        let (_, cos) = f64::to_radians(degrees).det_sin_cos();
+        let (tube, ball) = (PI * radius * radius * length * cos, 4.0 / 3.0 * PI * radius * radius * radius);
+        for (operation, want) in [("cut", tube - shared), ("intersect", shared), ("join", tube + ball - shared)] {
+            let mut s = a_leaning_tube_with_a_ball_in_it(radius, degrees, length, at, upright);
+            match s.execute("solid.combine", &json!({"target": "Tube", "tools": ["Ball"], "operation": operation})) {
+                Ok(_) => {
+                    // (the cut leaves the tube's two ends, a body each)
+                    let got: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+                    assert!((got - want).abs() < 1e-4 * want, "{operation}, {degrees} degrees: {got}, not {want}");
+                }
+                Err(e) => assert!(degrees < 10.0 && e.to_string().contains("SMLib boolean"), "{operation}, {degrees} degrees: {e}"),
+            }
+        }
+    }
+}
+
+/// #42329: a ball inside the sheet beside a bend with torn ends, opened from a STEP file. The cut gave the
+/// sheet back whole, without a word. It loses the ball, or the cut is refused. With "Certify geometry"
+/// off, as in a new design: with it on, the check of the whole result can refuse a wrong one too.
+#[test]
+fn a_ball_cut_out_beside_a_torn_bend_is_cut_or_refused() {
+    solidcraft_kernel::rigor::following_designs(ball_cut_out_beside_a_torn_bend);
+}
+
+fn ball_cut_out_beside_a_torn_bend() {
+    let path = std::env::temp_dir().join(format!("solidcraft-ball-beside-a-torn-bend-{}.step", std::process::id()));
+    let mut s = crate::session();
+    let rule = json!({"name": "R", "thickness": 2, "bend_radius": 2, "k_factor": 0.4, "relief_width": 1, "relief_depth": 0.5, "bend_relief_shape": "tear", "active": true});
+    let edge = json!({"type": "edge", "edges": [[40, 24, 2]], "height": 20, "angle": "90 deg", "position": "inside", "start_setback": 8, "end_setback": 8, "name": "F"});
+    for (command, params) in [
+        ("sheet.manage_rules", rule),
+        ("sketch.create", json!({"plane": "XY", "name": "B"})),
+        ("sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40], [0, 40]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "B", "name": "Base"})),
+        ("sheet.flange", edge),
+        ("solid.move", json!({"bodies": ["Body1"], "axis": [0, 0, 1], "angle": -90})),
+        ("file.export_step", json!({"path": path.to_string_lossy(), "bodies": ["Body1"]})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let mut s = crate::session();
+    let opened = s.execute("file.insert_step", &json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    opened.unwrap();
+    let sheet = s.model.state().bodies[0].name.clone();
+    let whole = volume(&s, &sheet);
+    assert!((whole - 4002.19467).abs() < 1e-3, "{sheet}: {whole}");
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 0.064;
+    match s.execute("solid.sphere", &json!({"center": [4, -38.3, 1], "radius": 0.4, "operation": "cut", "targets": [sheet]})) {
+        Ok(_) => {
+            let taken = whole - volume(&s, &sheet);
+            assert!((taken - ball).abs() < 1e-3 * ball, "{taken} taken, not {ball}");
+        }
+        Err(e) => assert!(e.to_string().contains("an intersection was missed"), "{e}"),
+    }
+}
