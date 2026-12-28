@@ -2403,7 +2403,7 @@ fn link_items(app: &SolveApp, index: usize) -> Vec<Item> {
 /// placement, and "Relink Source…" for it alone when the component is placed more than once.
 fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let Ok(placement) = app.session.occurrence_placement(path) else { return Vec::new() };
-    let mut entries = component_items(app, placement.component, Some(placement.occurrence));
+    let mut entries = component_items(app, placement.component, Some(path));
     let shared_child = app.session.occurrence_scope_count(path).is_ok_and(|n| n > 1);
     if shared_child {
         entries.insert(0, Item::heading("Shared child: edits affect all copies of its parent"));
@@ -2632,9 +2632,24 @@ fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
     item
 }
 
+fn placement_order_items(app: &SolveApp, path: &[u64], organize: &mut Vec<Item>) {
+    use solidcraft_engine::doc::placement_order::Order;
+    let Some(current) = crate::browser::placement_order(app, path) else { return };
+    organize.push(Item::sep());
+    for (label, direction) in [
+        (tr!(app, "browser.name_asc"), Order::Ascending),
+        (tr!(app, "browser.name_desc"), Order::Descending),
+        (tr!(app, "browser.manual_order"), Order::Manual),
+    ] {
+        let params = json!({"path": path, "direction": direction});
+        organize.push(cmd(app, "browser.name_order", label).with(params).checked(current == direction));
+    }
+}
+
 /// The everyday actions stay on the menu; the placement, what concerns the component itself,
 /// export and organising the browser tree open in category flyouts.
-fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item> {
+fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
+    let occurrence = path.and_then(|p| p.last()).copied();
     let doc = &app.session.doc;
     let occ = doc.occurrence_of(id);
     let active = app.session.active_component == id;
@@ -2852,6 +2867,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             )
             .with(json!({ "component": id })),
         );
+    }
+    if let Some(path) = path.or_else(|| (id == 0).then_some(&[][..])) {
+        placement_order_items(app, path, &mut organize);
     }
     organize.push(Item::sep());
     if id == 0 {

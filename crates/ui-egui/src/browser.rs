@@ -23,9 +23,18 @@ mod occurrence_gizmo_tests;
 mod model;
 
 mod features;
+mod placement_order;
 mod point_clouds;
 pub use point_clouds::CloudPanel;
 pub(crate) use point_clouds::point_cloud_tracks;
+
+/// Offer the order if any one list in this assembly can change.
+pub(crate) fn placement_order(app: &SolveApp, path: &[u64]) -> Option<solidcraft_engine::doc::placement_order::Order> {
+    let cache = app.tree.cache.as_ref()?;
+    let node = if path.is_empty() { &cache.root } else { cache.occurrences.get(path)? };
+    let order = app.session.visibility.placement_orders.get(path);
+    (order != solidcraft_engine::doc::placement_order::Order::Manual || placement_order::sortable(&node.component_rows)).then_some(order)
+}
 
 /// Find for a feature shows the whole tree, so it ends a search (#1413).
 pub(crate) fn reveal_feature(app: &mut SolveApp, id: u64, body: &str) {
@@ -2750,6 +2759,7 @@ fn set_tab_color(rows: &mut Rows<'_>, colour: Option<Color32>) -> Option<Color32
 
 fn component_rows(app: &mut SolveApp, rows: &mut Rows<'_>, id: u64, depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     let mut root = std::mem::take(&mut cache.root);
+    cache.prepare_order(app, &[], &mut root);
     let prev = set_tab_color(rows, component_tab_color(app, cache, id));
     component_rows_inner(app, rows, id, depth, acts, cache, &mut root);
     set_tab_color(rows, prev);
@@ -2769,7 +2779,7 @@ fn component_rows_inner(
         let Some(slot) = root.folders.first_mut() else { return };
         let data = slot.get_or_insert_with(|| cache.folder(app, id, None, "bodies"));
         folder_rows_at(app, rows, id, None, "bodies", depth.saturating_sub(1), acts, data);
-        component_level(app, rows, id, None, &root.key, &root.component_rows, None, depth, &root.component_top_order, false, acts, cache);
+        component_level(app, rows, id, None, root, None, depth, false, acts, cache);
         return;
     }
     let key = &root.key;
@@ -2953,7 +2963,7 @@ fn component_rows_inner(
         }
         light_hovered_weld(app, acts);
     }
-    component_level(app, rows, id, None, key, &root.component_rows, None, d, &root.component_top_order, false, acts, cache);
+    component_level(app, rows, id, None, root, None, d, false, acts, cache);
 }
 
 /// Draw a component's placed children and `"components"` browser groups at `depth`, recursing
@@ -2964,11 +2974,9 @@ fn component_level(
     rows: &mut Rows<'_>,
     parent_comp: u64,
     parent_path: Option<&[u64]>,
-    prefix: &str,
-    level: &[cache::ComponentRow],
-    holder: Option<ObjectId>,
+    node: &cache::Node,
+    folder: Option<&cache::ComponentGroup>,
     depth: usize,
-    top: &[BrowserEntry],
     faded: bool,
     acts: &mut Actions,
     cache: &mut cache::Cache,
@@ -2976,7 +2984,10 @@ fn component_level(
     let start_open = rows_start_open(app);
     let searching = app.tree.search.on();
     let at = parent_path.unwrap_or(&[]);
-    for row in level {
+    let prefix = node.key.as_str();
+    let top = node.component_top_order.as_slice();
+    let holder = folder.map(|g| g.id);
+    for row in node.display_rows(folder) {
         let group = match row {
             cache::ComponentRow::Placement(child_path) => {
                 occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, acts, cache);
@@ -3133,7 +3144,7 @@ fn component_level(
             );
         }
         if gopen && (!searching || has_match_inside) {
-            component_level(app, rows, parent_comp, parent_path, prefix, &group.rows, Some(id), depth + 1, top, group_faded, acts, cache);
+            component_level(app, rows, parent_comp, parent_path, node, Some(group), depth + 1, group_faded, acts, cache);
         }
     }
 }
@@ -3582,21 +3593,9 @@ fn occurrence_rows_inner(
         features::rows(app, rows, placement.component, path, depth + 1, acts);
     }
     if path.len() < 64 {
+        cache.prepare_order(app, path, placement);
         let child_faded = !visible;
-        component_level(
-            app,
-            rows,
-            placement.component,
-            Some(path),
-            key,
-            &placement.component_rows,
-            None,
-            depth + 1,
-            &placement.component_top_order,
-            child_faded,
-            acts,
-            cache,
-        );
+        component_level(app, rows, placement.component, Some(path), placement, None, depth + 1, child_faded, acts, cache);
     }
 }
 

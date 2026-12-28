@@ -827,7 +827,22 @@ pub struct BrowserOrderParams {
     pub order: Option<OrderEntries>,
 }
 
-/// What `browser.order` returns: nothing but the warnings.
+/// Set the display order under one assembly, keeping placements in their folders.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserNameOrderParams {
+    /// Occurrence ids from the design down. The empty path means the design.
+    pub path: PlacementPath,
+    /// Manual keeps the existing order, including any drag-and-drop changes.
+    #[schemars(schema_with = "name_order_schema")]
+    pub direction: solidcraft_doc::placement_order::Order,
+}
+
+fn name_order_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type":"string", "enum":["manual","ascending","descending"]})
+}
+
+/// What `browser.order` and `browser.name_order` return: nothing but the warnings.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserOrdered {
     /// In the warn parameter-check mode: what the call's parameters got wrong.

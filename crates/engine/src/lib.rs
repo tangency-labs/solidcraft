@@ -9785,6 +9785,7 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
                     && start.hidden_sketch_copies.get(id) == live.hidden_sketch_copies.get(id))
         })
         .collect();
+    live.placement_orders.merge(&start.placement_orders, ran.placement_orders);
     live.hidden_sketches.retain(|id| !moved.contains(id));
     live.hidden_sketch_copies.retain(|id, _| !moved.contains(id));
     live.hidden_sketch_copies.extend(ran.hidden_sketch_copies.into_iter().filter(|(id, _)| moved.contains(id)));
@@ -10196,6 +10197,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         design_notes,
         visibility,
         hidden_sketch_copies,
+        placement_orders,
         weld_sequence,
         drawings,
         next_component_color_index,
@@ -10278,6 +10280,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *design_notes == b.design_notes
         && *visibility == b.visibility
         && *hidden_sketch_copies == b.hidden_sketch_copies
+        && *placement_orders == b.placement_orders
         && *weld_sequence == b.weld_sequence
         && *drawings == b.drawings
         && *next_component_color_index == b.next_component_color_index

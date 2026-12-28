@@ -43,6 +43,7 @@ const UNGROUP_CONTRACT: TypedContract<BrowserUngroupParams> = TypedContract::new
 const RENAME_GROUP_CONTRACT: TypedContract<BrowserRenameGroupParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<BrowserMoveParams> = TypedContract::new();
 const ORDER_CONTRACT: TypedContract<BrowserOrderParams> = TypedContract::new();
+const NAME_ORDER_CONTRACT: TypedContract<crate::schema::browser::BrowserNameOrderParams> = TypedContract::new();
 const VISIBILITY_CONTRACT: TypedContract<BrowserVisibilityParams> = TypedContract::new();
 const SHOW_HIDDEN_AT_CONTRACT: TypedContract<ShowHiddenAtParams> = TypedContract::new();
 const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new();
@@ -179,6 +180,12 @@ pub static COMMANDS: &[CommandSpec] = &[
          The design's standard views, Home and the orbit follow its FRONT and TOP; geometry doesn't move. Saved with the design, an undo step; \
          the viewport turns to the face that was set → front, top (world axes) or null",
     ),
+    CommandSpec::new("browser.name_order", "Sort Placements by Name", crate::checked!("browser.name_order", name_order))
+        .icon("reorder")
+        .noundo()
+        .contract(&NAME_ORDER_CONTRACT)
+        .output(output_schema_for::<BrowserOrdered>)
+        .params("path: [occurrence ids] ([] for the root), direction: ascending|descending|manual. Sorts each folder separately. Saves the Browser order for this placement only, without an Undo step."),
     CommandSpec::new("browser.order", "Order Browser Items", crate::checked!("browser.order", order))
         .icon("reorder")
         .contract(&ORDER_CONTRACT)
@@ -642,6 +649,19 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
         list.splice(at..at, items.iter().cloned());
     }
     reply(cmd, BrowserMoved { items, group: to, param_warnings: Vec::new() })
+}
+
+fn name_order(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.name_order";
+    let params: crate::schema::browser::BrowserNameOrderParams = crate::schema::read(cmd, p)?;
+    let path = params.path.0;
+    if !path.is_empty() {
+        s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    if !s.visibility.placement_orders.set(path, params.direction) {
+        return Err(bad(cmd, "too many Browser order choices"));
+    }
+    reply(cmd, BrowserOrdered { param_warnings: Vec::new() })
 }
 
 fn order(s: &mut Session, p: &Value) -> Result<Value> {
@@ -9736,6 +9756,80 @@ mod tests {
             s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>()
         );
         (s, vec![outer, first], vec![outer, second])
+    }
+
+    #[test]
+    fn browser_name_order_survives_save_without_changing_the_model_or_undo() {
+        use solidcraft_doc::placement_order::Order;
+        let (mut s, mut parent, other) = placed_twice();
+        let a = parent.pop().unwrap().to_string();
+        let b = other.last().unwrap().to_string();
+        let component = s.occurrence_placement(&parent).unwrap().component;
+        let group = run(&mut s, "browser.group", json!({"component": component, "folder":"components", "name":"Hardware"}));
+        run(&mut s, "browser.group", json!({"parent":group["group"], "name":"Fasteners", "items":[b,a]}));
+        s.mark_saved();
+        let doc = s.doc.clone();
+        let steps = (s.undo.len(), s.redo.len());
+        let selection = s.selection.clone();
+        run(&mut s, "browser.name_order", json!({"path":parent,"direction":"ascending"}));
+        assert!(s.is_dirty());
+        assert!(std::sync::Arc::ptr_eq(&s.doc, &doc));
+        assert_eq!(steps, (s.undo.len(), s.redo.len()));
+        assert_eq!(s.selection, selection);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Ascending);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Ascending);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("assembly.sc");
+        run(&mut s, "file.save_as", json!({"path":path}));
+        assert!(!s.is_dirty());
+        drop(s);
+        let open = || {
+            let mut t = Session::default();
+            run(&mut t, "doc.open", json!({"path":path}));
+            assert!(!t.is_dirty());
+            t
+        };
+        let mut opened = open();
+        assert_eq!(opened.visibility.placement_orders.get(&parent), Order::Ascending);
+        assert_eq!(opened.visibility.placement_orders.get(&[]), Order::Manual);
+        assert_eq!(opened.doc.browser_order, doc.browser_order);
+        assert_eq!(opened.doc.browser_groups, doc.browser_groups);
+        assert_eq!(opened.doc.assembly.joints, doc.assembly.joints);
+        assert_eq!(opened.doc.occurrences, doc.occurrences);
+        run(&mut opened, "browser.name_order", json!({"path":parent,"direction":"descending"}));
+        assert!(opened.is_dirty());
+        run(&mut opened, "file.save", json!({}));
+        drop(opened);
+        let mut opened = open();
+        assert_eq!(opened.visibility.placement_orders.get(&parent), Order::Descending);
+        run(&mut opened, "browser.name_order", json!({"path":parent,"direction":"manual"}));
+        run(&mut opened, "file.save", json!({}));
+        drop(opened);
+        let manual = open();
+        assert!(manual.visibility.placement_orders.is_empty());
+        assert_eq!(manual.doc.browser_groups, doc.browser_groups);
+    }
+
+    #[test]
+    fn browser_name_order_rejects_bad_choices_without_disturbing_the_saved_view() {
+        use solidcraft_doc::placement_order::Order;
+        let mut s = Session::default();
+        run(&mut s, "browser.name_order", json!({"path":[],"direction":"descending"}));
+        s.mark_saved();
+        for p in [
+            json!({"direction":"manual"}),
+            json!({"path":[],"direction":"unknown"}),
+            json!({"path":[-1],"direction":"ascending"}),
+            json!({"path":vec![1; 65],"direction":"ascending"}),
+            json!({"path":[42],"direction":"ascending"}),
+        ] {
+            assert!(s.execute("browser.name_order", &p).is_err(), "{p}");
+            assert!(!s.is_dirty());
+            assert_eq!(s.visibility.placement_orders.get(&[]), Order::Descending);
+        }
     }
 
     fn opacities(s: &Session) -> Vec<(String, f64)> {

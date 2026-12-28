@@ -679,7 +679,11 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
+    // The Browser's display order is not an undo step. An unrelated undo or
+    // redo must not roll it back to the choice in an older snapshot either.
+    let orders = std::mem::take(&mut s.visibility.placement_orders);
     s.visibility = snap.visibility;
+    s.visibility.placement_orders = orders;
     s.history_traversals = s.history_traversals.wrapping_add(1);
     s.clear_selection();
     if let Some(kept) = &offered {

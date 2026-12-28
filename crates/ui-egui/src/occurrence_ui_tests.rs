@@ -622,6 +622,159 @@ fn occurrence_body_appearance_editor_inherits_definition_precision() {
 }
 
 #[test]
+fn placement_name_order_keeps_groups_and_equal_names_in_place_without_resorting() {
+    use super::cache::{ComponentGroup, ComponentRow};
+    use super::placement_order::View;
+    use solidcraft_engine::doc::ids::ObjectId;
+    use solidcraft_engine::doc::placement_order::Order;
+    let place = |id| ComponentRow::Placement(vec![1, id]);
+    let rows = [
+        place(1),
+        ComponentRow::Group(ComponentGroup {
+            id: ObjectId::numbered(7),
+            key: "g7".to_owned(),
+            label: "Fasteners".to_owned(),
+            count: 1,
+            rows: vec![place(4)],
+        }),
+        place(3),
+        place(2),
+    ];
+    let ids = |view: &View| {
+        view.rows(&rows, None)
+            .map(|row| match row {
+                ComponentRow::Group(group) => {
+                    assert_eq!(group.rows.len(), 1);
+                    0
+                }
+                ComponentRow::Placement(path) => path[1],
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut view = View::default();
+    let mut calls = 0;
+    view.prepare(&rows, Order::Ascending, |id| {
+        calls += 1;
+        Some(
+            match id {
+                1 => "bolt",
+                2 => "Bolt",
+                3 => "Washer",
+                _ => panic!("sorted a grouped item"),
+            }
+            .to_owned(),
+        )
+    });
+    assert_eq!(calls, 3);
+    assert_eq!(ids(&view), [1, 0, 2, 3]);
+    view.prepare(&rows, Order::Descending, |_| panic!("resolved labels twice"));
+    assert_eq!(ids(&view), [3, 0, 1, 2]);
+    view.prepare(&rows, Order::Manual, |_| panic!("sorting in manual order"));
+    assert_eq!(ids(&view), [1, 0, 3, 2]);
+}
+
+#[test]
+fn placement_name_order_sorts_each_folder_without_moving_parts_between_folders() {
+    use super::cache::{ComponentGroup, ComponentRow, Node};
+
+    fn level(node: &Node, folder: Option<&ComponentGroup>) -> Vec<u64> {
+        node.display_rows(folder)
+            .filter_map(|row| match row {
+                ComponentRow::Placement(path) => path.last().copied(),
+                ComponentRow::Group(_) => None,
+            })
+            .collect()
+    }
+
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    let parent = h.app.run("component.create", json!({"name":"Drive"})).unwrap();
+    let first = parent["occurrence"].as_u64().unwrap();
+    let mut ids = Vec::new();
+    for name in ["Washer", "Bolt", "Spacer", "Nut"] {
+        let child = h.app.run("component.create", json!({"name":name,"parent":parent["component"]})).unwrap();
+        ids.push(child["occurrence"].as_u64().unwrap());
+    }
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[80,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let keys: Vec<_> = ids.iter().map(u64::to_string).collect();
+    let outer =
+        h.app.run("browser.group", json!({"component":parent["component"],"folder":"components","name":"Hardware","items":&keys[..2]})).unwrap();
+    h.app.run("browser.group", json!({"parent":outer["group"],"name":"Fasteners","items":&keys[2..]})).unwrap();
+    let original = h.app.session.doc.browser_groups.clone();
+    h.frames(3);
+    let target = Target::Occurrence { path: vec![first] };
+    for direction in ["ascending", "descending", "manual"] {
+        let item = context_menu::entries(&h.app, &target)
+            .into_iter()
+            .find(|i| i.id == "browser.name_order" && i.params.as_ref().is_some_and(|p| p["direction"] == direction))
+            .expect("the only top-level row is a folder");
+        context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        h.frames(2);
+        for copy in [first, second] {
+            let node = &h.app.tree.cache.as_ref().unwrap().occurrences[[copy].as_slice()];
+            let [ComponentRow::Group(folder)] = node.component_rows.as_slice() else { panic!("a placement escaped its folder") };
+            let sub = folder
+                .rows
+                .iter()
+                .find_map(|r| match r {
+                    ComponentRow::Group(g) => Some(g),
+                    _ => None,
+                })
+                .unwrap();
+            let ascending = copy == first && direction == "ascending";
+            assert_eq!(level(node, Some(folder)), if ascending { [ids[1], ids[0]] } else { [ids[0], ids[1]] });
+            assert_eq!(level(node, Some(sub)), if ascending { [ids[3], ids[2]] } else { [ids[2], ids[3]] });
+        }
+        assert_eq!(h.app.session.doc.browser_groups, original);
+    }
+}
+
+#[test]
+fn placement_name_order_changes_only_the_clicked_assembly_copy() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    let parent = h.app.run("component.create", json!({"name":"Assembly"})).unwrap();
+    let first = parent["occurrence"].as_u64().unwrap();
+    let mut ids = Vec::new();
+    for name in ["Washer", "Bolt", "Nut"] {
+        let child = h.app.run("component.create", json!({"name":name,"parent":parent["component"]})).unwrap();
+        ids.push(child["occurrence"].as_u64().unwrap());
+    }
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[80,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.frames(3);
+    let shown = |h: &Harness, parent: u64| {
+        h.app
+            .tree
+            .cache
+            .as_ref()
+            .unwrap()
+            .occurrences
+            .get([parent].as_slice())
+            .unwrap()
+            .display_rows(None)
+            .filter_map(|row| match row {
+                super::cache::ComponentRow::Placement(path) => path.last().copied(),
+                super::cache::ComponentRow::Group(_) => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let target = Target::Occurrence { path: vec![second] };
+    for (direction, expected) in [("ascending", vec![ids[1], ids[2], ids[0]]), ("descending", vec![ids[0], ids[2], ids[1]]), ("manual", ids.clone())]
+    {
+        let item = context_menu::entries(&h.app, &target)
+            .into_iter()
+            .find(|i| i.id == "browser.name_order" && i.params.as_ref().is_some_and(|p| p["direction"] == direction))
+            .unwrap();
+        context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        h.frames(2);
+        assert_eq!(shown(&h, first), ids);
+        assert_eq!(shown(&h, second), expected);
+    }
+}
+
+#[test]
 fn occurrence_nested_shared_child_has_distinct_rows_and_scope() {
     let mut h = Harness::new();
     // These rows are read with every placement open, as placements started before #9274.
