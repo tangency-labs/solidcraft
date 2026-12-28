@@ -1264,6 +1264,35 @@ impl OffsetExecutive {
             return Ok(None);
         }
 
+        // (solidcraft#42828) At a corner of a thickened sheet's rim, the edge ends on the side
+        // wall of the face beside it where that wall crosses it.
+        let gap_end = match self.crossed_by_side_beside(
+            kernel,
+            original,
+            b,
+            u,
+            original_vertex,
+            (&curve, at_curve_start),
+            [vertex_point, gap_end],
+            tol,
+        )? {
+            Some(at) => {
+                let mut keep = if at_curve_start {
+                    Extent1d::from_min_max(at, ivl.max())
+                } else {
+                    Extent1d::from_min_max(ivl.min(), at)
+                };
+                curve.trim(kernel, &mut keep, TrimMode::Notify)?;
+                let kept = curve.natural_interval();
+                curve.evaluate_point(if at_curve_start {
+                    kept.min()
+                } else {
+                    kept.max()
+                })?
+            }
+            None => gap_end,
+        };
+
         // The straight segment must lie on the face's surface (as extended for the offset:
         // the face's own surface ends at its old boundary). Its far end is no farther past
         // the face than its length.
@@ -2042,6 +2071,106 @@ impl OffsetExecutive {
             Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
             Ok(Held::None | Held::Two) | Err(_) => Ok(None),
         }
+    }
+
+    /// Not in the fork (solidcraft#42828): where the side wall of the face beside it crosses the
+    /// offset of a thickened sheet's rim edge, as the parameter on that offset's `curve`. `u` is
+    /// its edge use, whose end (at the curve's start or not) lies at the second of `ends`, off
+    /// the vertex at the first.
+    ///
+    /// At a corner of the rim where two faces meet along a crease, one face runs on past the
+    /// crease's end and the other stops there. On the side the two faces' offsets lean into each
+    /// other, the material of the one that stops covers a part of the other's side wall: where
+    /// its own side leans over the rim that runs on, all of it up to a line from the corner. The
+    /// rim's offset starts straight above the corner, in that material; begun on the line
+    /// instead, the two sides meet along it, and the triangle [`Self::cap_vertex_gaps`] closes
+    /// the corner with lies in the side of the face that stops, as it does where that side stands
+    /// square to the rim.
+    ///
+    /// Only for a flat face beside it with a straight rim edge, whose side wall is a plane, and a
+    /// straight `curve`. `None` where the corner is no such corner, the offsets lean apart, or
+    /// the plane does not cross the curve between its ends.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the evaluations and the closest point solve.
+    #[allow(clippy::too_many_arguments)]
+    fn crossed_by_side_beside(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &Brep,
+        u: EdgeuseId,
+        original_vertex: Option<VertexId>,
+        (curve, at_curve_start): (&BSplineCurve, bool),
+        [vertex_point, gap_end]: [Point3; 2],
+        tol: f64,
+    ) -> Result<Option<f64>> {
+        let Some(v) = original_vertex.filter(|_| self.create_offset_solid()) else {
+            return Ok(None);
+        };
+        let edges = crate::topology::vertex::edges(original, v, None)?;
+        let (Some(corner), Some(own)) = (
+            rim_corner(original, v)?,
+            self.original_edge(original, b, u)?,
+        ) else {
+            return Ok(None);
+        };
+        // the two lamina edges and one crease between them
+        if edges.len() != 3 || !edges.contains(&own) || !eu::edge_is_lamina(original, own)? {
+            return Ok(None);
+        }
+        let mut beside = None;
+        for e in edges {
+            if e != own && eu::edge_is_lamina(original, e)? {
+                beside = Some(e);
+            }
+        }
+        let Some(beside) = beside else {
+            return Ok(None);
+        };
+        let [face] = edge::faces(original, beside, None)?[..] else {
+            return Ok(None);
+        };
+        let Some(SurfaceKind::Plane(plane)) =
+            original.face(face)?.surface.as_ref().map(Surface::kind)
+        else {
+            return Ok(None);
+        };
+        let straight = |c: &BSplineCurve| Ok::<_, SolidError>(c.is_line(5, tol)?.is_some());
+        let Some(rim) = edge::create_trimmed_nurbs_curve(kernel, original, beside)? else {
+            return Ok(None);
+        };
+        let CurveKind::BSpline(rim) = rim.kind() else {
+            return Ok(None);
+        };
+        if !straight(rim)? || !straight(curve)? {
+            return Ok(None);
+        }
+        let Some(along) = edge_turn::leaving(kernel, original, beside, v)? else {
+            return Ok(None);
+        };
+        // (the offsets lean apart: the material beside the corner is on the other side)
+        let leans_in = (gap_end - corner).dot(along) > tol;
+        let (_, normal, _) = plane.is_planar();
+        let Ok(across) = normal.cross(along).unitize() else {
+            return Ok(None);
+        };
+        let off = |p: Point3| (p - corner).dot(across);
+        if !leans_in || off(vertex_point).abs() > tol {
+            return Ok(None);
+        }
+        let ivl = curve.natural_interval();
+        let far = curve.evaluate_point(if at_curve_start { ivl.max() } else { ivl.min() })?;
+        let (near_off, far_off) = (off(gap_end), off(far));
+        let crosses = near_off.abs() > tol && far_off.abs() > tol && near_off * far_off < 0.0;
+        if !crosses {
+            return Ok(None);
+        }
+        let at = gap_end + (far - gap_end) * (near_off / (near_off - far_off));
+        Ok(closest_on(kernel, curve, &ivl, at, tol)?
+            .filter(|(_, away)| *away <= tol)
+            .map(|(at, _)| at))
     }
 
     /// `CloseLoopGap`'s closed edge (fork ccbf77a): when the edge's other vertex is at

@@ -10495,6 +10495,53 @@ fn a_wall_on_a_part_of_a_floors_side_thickens_to_both_sides() {
     }
 }
 
+/// solidcraft#42828: the floor of 50 x 50 with a wall 10 high on a part of its side `x = 50`, whose
+/// free end leans along that side (`y = 30 + m z`), thickened into the corner. The wall adds to the
+/// floor's slab what stands on its new top, so the volume is
+/// `2500 t + t (30 (10 - t) + m (100 - t^2) / 2)`. Leaning over the floor's side it was left open.
+/// Leaning away it is closed by a triangle from the corner, which leaves out `m t^3 / 6`.
+#[test]
+fn a_wall_whose_free_end_leans_thickens_into_the_corner() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let floor = make_box([0.0, 0.0, -10.0], [50.0, 50.0, 10.0]).unwrap();
+    for (m, counts) in [
+        (0.02, [10, 23, 15]),
+        (0.15, [10, 23, 15]),
+        (0.6, [10, 23, 15]),
+        (-0.15, [11, 24, 15]),
+    ] {
+        let p = [
+            [50.0, 0.0, -10.0],
+            [50.0, 30.0 - 10.0 * m, -10.0],
+            [50.0, 30.0 + 10.0 * m, 10.0],
+            [50.0, 0.0, 10.0],
+        ];
+        let profile = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| Curve::Line {
+            start: p[a],
+            end: p[b],
+        });
+        let post = extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let b = crate::boolean::union_copies(&floor, &post)
+            .unwrap()
+            .unwrap();
+        let points = [[25.0, 25.0, 0.0], [50.0, 15.0, 5.0]];
+        for t in [0.5, 2.0] {
+            let wall = t * (30.0 * (10.0 - t) + 0.5 * m * (100.0 - t * t));
+            let left_out = f64::max(-m, 0.0) * t * t * t / 6.0;
+            sheet_thickens(&b, &points, t, 2500.0 * t + wall - left_out, counts);
+        }
+    }
+}
+
 /// solidcraft#41784: the same where the floor runs on into a round past the wall's end: a floor
 /// 50 x 50 with a round of radius 10 over 0.4 radians tangent to its side x = 50, and a wall
 /// 10 high along its side y = 0, which ends where the round starts.
