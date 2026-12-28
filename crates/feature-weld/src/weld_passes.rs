@@ -47,7 +47,8 @@
 //!
 //! A weld along any other curved joint (an open run with tapered or rounded ends, on the other
 //! side, in lengths, round an inside curve or a sharp corner), or one whose section changes along
-//! it other than at a straight weld's ends, is drawn whole.
+//! it other than at a straight weld's ends or between flat walls that drift (one that twists or is round), is drawn
+//! whole.
 
 use std::f64::consts::{SQRT_2, TAU};
 
@@ -270,6 +271,12 @@ enum Run {
     Arc { origin: Vec2, axis: Vec2, sweep: f64 },
     /// Swept along `path`, which starts in the plane and leaves it along its normal.
     Swept { path: Vec<PathSeg> },
+    /// Straight along the plane's normal from each of `places` to the next, its section another one there; the
+    /// section's own regions are the first place's.
+    /// `flat`: whether the walls beside it are flat.
+    Drifting { places: Vec<drifting::Place>, flat: bool },
+    /// As the floating weld `run` runs, its corners and ends too, its section read in `from`.
+    Floating { from: Plane, run: Box<FloatRun> },
 }
 
 /// A weld's section in the plane its passes are laid out in (x across the joint, y up out of it,
@@ -518,6 +525,9 @@ impl Section {
     /// [`PassRefusal::Invalid`] where the section has nothing on that side; the kernel's errors
     /// otherwise.
     pub fn half(&self, root: f64, up: bool) -> Result<Self> {
+        if let Run::Drifting { places, flat } = &self.run {
+            return self.halves(places, *flat, root, up);
+        }
         let ([x0, x1], [y0, y1]) = (extent(&self.regions, Vec2::new(1.0, 0.0))?, extent(&self.regions, Vec2::new(0.0, 1.0))?);
         if !(root > y0 && root < y1) {
             return bad("a groove whose root is not between its two faces");
@@ -535,6 +545,9 @@ impl Section {
     /// # Errors
     /// The kernel's errors.
     pub fn body(&self) -> Result<Body> {
+        if let Run::Drifting { places, .. } = &self.run {
+            return self.body_along(places);
+        }
         self.body_of(&self.regions)
     }
 
@@ -567,12 +580,37 @@ impl Section {
         }
     }
 
-    /// The section's height (along y), its width (along x) and its area.
+    /// The lowest and the highest level the layers are laid between: the section's own, but where a blended face comes round
+    /// onto a part, that face's middle; the toe that runs out beyond it is no height to weld. (What runs to a point at the
+    /// plane's origin is the root of a flare groove, no toe.)
+    fn levels(&self) -> Result<[f64; 2]> {
+        use cad_geom::profile::Seg2Geom as _;
+        let [y0, y1] = extent(&self.regions, Vec2::new(0.0, 1.0))?;
+        let mut levels = [y0, y1];
+        for segs in self.regions.iter().map(|r| &r.outer.segs) {
+            let next = segs.iter().cycle().skip(1);
+            let toes = segs.iter().zip(next).filter(|(_, t)| t.start().length() > READ_OFF);
+            for [tip, middle] in toes.filter_map(|(s, t)| cad_geom::blended_curve::run_out(s, t)) {
+                if tip >= y1 - TOL {
+                    levels[1] = middle;
+                } else if tip <= y0 + TOL {
+                    levels[0] = middle;
+                }
+            }
+        }
+        Ok(levels)
+    }
+
+    /// The section's height (along y, [`Section::levels`]), its width (along x) and its area; each the largest it is along
+    /// walls that drift.
     ///
     /// # Errors
     /// [`PassRefusal::Invalid`] for a section of no regions or one the kernel cannot measure.
     pub fn size(&self) -> Result<(f64, f64, f64)> {
-        let ([x0, x1], [y0, y1]) = (extent(&self.regions, Vec2::new(1.0, 0.0))?, extent(&self.regions, Vec2::new(0.0, 1.0))?);
+        if let Run::Drifting { places, .. } = &self.run {
+            return self.largest(places);
+        }
+        let ([x0, x1], [y0, y1]) = (extent(&self.regions, Vec2::new(1.0, 0.0))?, self.levels()?);
         Ok((y1 - y0, x1 - x0, regions_area(&self.regions)?))
     }
 
@@ -584,6 +622,28 @@ impl Section {
     pub fn passes(&self, parts: &[&Body], layout: &[u32]) -> Result<Vec<Pass>> {
         let _span = solidcraft_profile::span("weld", "passes");
         check_layout(layout)?;
+        if let Run::Drifting { places, flat } = &self.run {
+            return self.passes_along(places, *flat, parts, layout);
+        }
+        // each pass is a body of its own, so they are made side by side (a round groove's took 50
+        // to 60 ms each, one after another), and so are their boxes, which are kept with them: every
+        // step after this one asks for them
+        let sections = self.cells(parts, layout)?;
+        let made = map_on_threads(&sections, 16, |(_, section)| {
+            let body = self.body_of(section)?;
+            let _ = body.exact_bounds();
+            Ok::<Body, PassRefusal>(body)
+        });
+        let mut passes = Vec::with_capacity(sections.len());
+        for (k, ((layer, _), body)) in sections.iter().zip(made).enumerate() {
+            let body = body.ok_or(PassRefusal::Invalid("a pass the kernel did not make"))??;
+            passes.push(Pass { layer: *layer, number: k + 1, body });
+        }
+        Ok(passes)
+    }
+
+    /// The layer and the section of each pass of [`Section::passes`], root first.
+    fn cells(&self, parts: &[&Body], layout: &[u32]) -> Result<Vec<(usize, Vec<Region2>)>> {
         let ([x0, x1], [y0, y1]) = (extent(&self.regions, Vec2::new(1.0, 0.0))?, extent(&self.regions, Vec2::new(0.0, 1.0))?);
         let (dx, dy) = (x1 - x0, y1 - y0);
         if !(dx > 0.0 && dy > 0.0) {
@@ -641,7 +701,7 @@ impl Section {
             };
             let width = (lx1 - lx0) / f64::from(m);
             for i in 0..m {
-                let (hx, hy) = (SQRT_2 * width / 2.0, SQRT_2 * height / 2.0);
+                let (hx, hy) = (SQRT_2 * width / 2.0, SQRT_2 * (yb - ya) / 2.0);
                 let (cx, cy) = (lx0 + (f64::from(i) + 0.5) * width, (ya + yb) / 2.0);
                 ellipses.push((j, [cx, cy], [hx, hy]));
             }
@@ -668,10 +728,7 @@ impl Section {
         let cut = map_on_threads(&places, 16, |&k| -> Result<(usize, Vec<Region2>)> {
             let (layer, bead, reach) = beads.get(k).ok_or_else(lost)?;
             let mut section = bead.clone();
-            for (later_layer, later, later_reach) in beads.iter().skip(k + 1) {
-                if *later_layer > layer + 1 {
-                    break;
-                }
+            for (_, later, later_reach) in beads.iter().skip(k + 1) {
                 if apart(reach, later_reach) {
                     continue;
                 }
@@ -680,17 +737,9 @@ impl Section {
                     return Err(PassRefusal::Covered { number: k + 1 });
                 }
             }
-            sections.push((*layer, section));
-        }
-        // each pass is a body of its own, so they are made side by side (a round groove's took 50
-        // to 60 ms each, one after another)
-        let made = solidcraft_kernel::map_on_threads(&sections, 16, |(_, section)| self.body_of(section));
-        let mut passes = Vec::with_capacity(sections.len());
-        for (k, ((layer, _), body)) in sections.iter().zip(made).enumerate() {
-            let body = body.ok_or(PassRefusal::Invalid("a pass the kernel did not make"))??;
-            passes.push(Pass { layer: *layer, number: k + 1, body });
-        }
-        Ok(passes)
+            Ok((*layer, section))
+        });
+        cut.into_iter().map(|section| section.unwrap_or_else(|| Err(lost()))).collect()
     }
 
     /// The body a pass's section `regions` makes, run as the weld runs.
@@ -718,6 +767,7 @@ impl Section {
                 };
                 joined(regions.iter().map(piece).collect::<std::result::Result<Vec<Body>, KernelError>>()?)
             }
+            Run::Drifting { .. } => bad("a drifting weld's section at one place makes no body"),
             Run::Ring { origin, axis } => joined(revolve(&self.plane, regions, *origin, *axis, TAU)?),
             Run::Arc { origin, axis, sweep } => joined(revolve(&self.plane, regions, *origin, *axis, *sweep)?),
             Run::Floating { from, run } => {

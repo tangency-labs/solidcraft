@@ -466,11 +466,7 @@ fn both_sides_of_a_v_round_a_bend_lay_a_backing_run_and_the_other_side_alone_is_
             assert!(!built.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "side {side}: {:?}", built.notices);
         }
         let other = weld("flat", false, "other");
-        assert!(
-            matches!(&other, Err(e @ WeldBuildRefusal::WrongJoint(_)) if e.to_string().contains("open on the other face")),
-            "side {side}: {:?}",
-            other.err()
-        );
+        assert!(matches!(&other, Err(e @ WeldBuildRefusal::WrongJoint(_)) if e.to_string().contains("open on the other face")), "side {side}: {:?}", other.err());
     }
 }
 
@@ -573,8 +569,44 @@ fn a_bent_sheet_beveled_on_a_plate_from_one_bevel_picked_runs_round_the_bend_ben
     }
 }
 
+/// H124: a root gap of 2 asked. The sheet beveled 4 of its 6 standing on the plate: the bevel's triangle 8 and 2 x 6 under the
+/// whole sheet, its wall alone moved; 0 asked: the triangle. Two sheets with a V over root faces 1 high that touch: the V of
+/// [`v_weld`], the root faces its sides too.
 #[test]
-fn a_curved_t_joint_with_the_plate_first_or_the_sheet_off_the_plate_is_refused() {
+fn a_root_gap_asked_round_a_bend_h124() {
+    let built = |picks: [&BentPick<'_>; 2], gap: f64| {
+        let got = super::bent_groove_weld_as_asked(picks, &flush(), Some(gap), None, false).unwrap();
+        got.body.volume_at(1e-9).unwrap()
+    };
+    for side in [-1.0, 1.0] {
+        let (stem, plate, top) = tee(side, 0.0);
+        let (cut, toe) = (tee_bevel(&stem), outer(&stem));
+        let s = BentPick { part: &stem, faces: &cut, outer: &toe };
+        let p = BentPick { part: &plate, faces: &top, outer: &top };
+        let (deep, all) = (side * BEVEL, side * STEM);
+        let open = closed_form(&[(-2.0, 0.0), (2.0, deep), (2.0, all), (BEVEL, all), (BEVEL, 0.0)]);
+        for (gap, want) in [(2.0, open), (0.0, closed_form(&[(0.0, 0.0), (BEVEL, deep), (BEVEL, 0.0)]))] {
+            let got = built([&s, &p], gap);
+            assert!((got - want).abs() <= 1e-6 * want, "side {side}, {gap} asked: {got} != {want}");
+        }
+        let (o, land) = (bevel(), side * (T - LAND));
+        let mut left = vec![(-W, side * T), (0.0, side * T), (0.0, land), (-o, 0.0), (-W, 0.0)];
+        let mut right = vec![(0.0, side * T), (W, side * T), (W, 0.0), (o, 0.0), (0.0, land)];
+        if side > 0.0 {
+            left.reverse();
+            right.reverse();
+        }
+        let (left, right) = (sheet(&left, L2), sheet(&right, L2));
+        let (lf, lo, rf, ro) = (tee_bevel(&left), outer(&left), tee_bevel(&right), outer(&right));
+        let (l, r) = (BentPick { part: &left, faces: &lf, outer: &lo }, BentPick { part: &right, faces: &rf, outer: &ro });
+        let (got, want) = (built([&l, &r], GAP), closed_form(&v_weld(side)));
+        assert!((got - want).abs() <= 1e-6 * want, "side {side}, a V: {got} != {want}");
+    }
+}
+
+/// (H124: a sheet 1 off its plate is welded across the gap, the bevel's triangle and 1 x 4 more; one 1 in it is refused.)
+#[test]
+fn a_curved_t_joint_with_the_plate_first_or_the_sheet_in_the_plate_is_refused() {
     let (stem, plate, top) = tee(-1.0, 0.0);
     let (bevel, toe) = (tee_bevel(&stem), outer(&stem));
     let s = BentPick { part: &stem, faces: &bevel, outer: &toe };
@@ -582,6 +614,13 @@ fn a_curved_t_joint_with_the_plate_first_or_the_sheet_off_the_plate_is_refused()
     let got = bent_groove_weld([&p, &s], &flush()).unwrap_err();
     assert!(matches!(got, BentRefusal::Groove(GrooveRefusal::Invalid(_))), "{got:?}");
     let (stem, plate, top) = tee(-1.0, 1.0);
+    let (bevel, toe) = (tee_bevel(&stem), outer(&stem));
+    let s = BentPick { part: &stem, faces: &bevel, outer: &toe };
+    let p = BentPick { part: &plate, faces: &top, outer: &top };
+    let got = bent_groove_weld([&s, &p], &flush()).unwrap().body.volume_at(1e-9).unwrap();
+    let want = closed_form(&[(0.0, 0.0), (BEVEL, -BEVEL), (BEVEL + 1.0, -BEVEL), (BEVEL + 1.0, 0.0)]);
+    assert!((got - want).abs() <= 1e-6 * want, "1 off: {got} != {want}");
+    let (stem, plate, top) = tee(-1.0, -1.0);
     let (bevel, toe) = (tee_bevel(&stem), outer(&stem));
     let s = BentPick { part: &stem, faces: &bevel, outer: &toe };
     let p = BentPick { part: &plate, faces: &top, outer: &top };

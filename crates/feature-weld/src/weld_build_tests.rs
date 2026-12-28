@@ -5120,6 +5120,107 @@ fn rolled_plates_end_to_end_are_butt_welded_along_their_arc_w25round() {
     }
 }
 
+
+
+
+/// H80: two sheets folded alike (W573, 173.4248 mm2 in section, round the bend) end to end 1 apart, a root gap of 2 asked:
+/// 346.850 mm3, half a millimetre into each; touching, a gap of 1 asked: 173.4248.
+#[test]
+fn folded_sheets_take_a_root_gap_round_their_bend_w969j() {
+    for (from, gap, volume, reach) in [(51.0, 2.0, 346.850, [49.5, 51.5]), (50.0, 1.0, 173.4248, [49.5, 50.5])] {
+        let [near, far] = [folded_half_w573(0.0), folded_half_w573(from)];
+        let floors = vec![near_face("near", &near, [30.0, 2.0, 20.0]), near_face("far", &far, [30.0, 2.0, from + 30.0])];
+        let mut s = saved("butt", &[], vec![("groove", floors)], |w| {
+            (w.face, w.groove, w.process) = ("flat".into(), "square".into(), Some("141".into()));
+        });
+        s.root_gap = Some(gap);
+        let got = build_weld(&s, &[("near", &near), ("far", &far)]).unwrap_or_else(|e| panic!("gap {gap}: {e}"));
+        about(&format!("gap {gap}"), &got, volume, 1e-3);
+        let [lo, hi] = reach_along(&got.bodies, 2);
+        assert!((lo - reach[0]).abs() < 1e-3 && (hi - reach[1]).abs() < 1e-3, "gap {gap}: {lo} to {hi}");
+    }
+}
+
+/// H72: the rolled plates of w25round (r 32 and 30, a quarter turn, 1 apart: 2 x 1 at r 31, 97.3894 mm3). A root gap of 2 asked: twice
+/// that, 194.779, half a millimetre into each. On a strip rolled to the bore, r 28 to 30: the bead down to it, 97.3894; a
+/// strip 1 smaller does not reach the root: refused.
+#[test]
+fn rolled_plates_take_a_root_gap_and_a_strip_w941c() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
+    let quarter = TAU / 4.0;
+    let shell = |[inner, outer]: [f64; 2], [from, to]: [f64; 2]| {
+        let s = 0.5_f64.sqrt();
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0] * s, a[1] * s), b: Vec2::new(b[0] * s, b[1] * s) };
+        let arc = |radius: f64, start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start, sweep };
+        let segs = vec![
+            arc(outer, quarter / 2.0, quarter),
+            line([-outer, outer], [-inner, inner]),
+            arc(inner, 1.5 * quarter, -quarter),
+            line([inner, inner], [outer, outer]),
+        ];
+        solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], from, to).unwrap()
+    };
+    let [near, far] = [shell([30.0, 32.0], [0.0, 50.0]), shell([30.0, 32.0], [51.0, 101.0])];
+    let skins = vec![near_face("near", &near, [0.0, 32.0, 25.0]), near_face("far", &far, [0.0, 32.0, 76.0])];
+    let square = |s: &mut WeldSettings| (s.face, s.groove, s.process) = ("flat".into(), "square".into(), Some("141".into()));
+
+    let mut s = saved("butt", &[], vec![("groove", skins.clone())], square);
+    s.root_gap = Some(2.0);
+    let got = build_weld(&s, &[("near", &near), ("far", &far)]).unwrap_or_else(|e| panic!("{e}"));
+    about("a gap asked", &got, 194.779, 1e-4);
+    let [lo, hi] = reach_along(&got.bodies, 2);
+    assert!((lo - 49.5).abs() < 1e-3 && (hi - 51.5).abs() < 1e-3, "{lo} to {hi}");
+
+    let on = |outer: f64| {
+        let strip = shell([outer - 2.0, outer], [40.0, 61.0]);
+        let backing = vec![near_face("strip", &strip, [0.0, outer, 50.5])];
+        let s = saved("butt", &[], vec![("groove", skins.clone()), ("backing", backing)], |s| {
+            square(s);
+            s.root = "backing_permanent".into();
+        });
+        build_weld(&s, &[("near", &near), ("far", &far), ("strip", &strip)])
+    };
+    about("on a strip", &on(30.0).unwrap_or_else(|e| panic!("{e}")), 97.3894, 1e-4);
+    assert!(on(29.0).is_err(), "a strip that does not reach the root");
+}
+
+/// H114: a disc in a plate's hole, both 8 thick, cut along one closed wave of four lobes (34 out, 26 in; eight curves, 199.075 mm
+/// round), touching, a root gap of 1 asked: half of it in each, so as much is lost inside the wave as is won outside, 199.075 x 8 x 1
+/// = 1592.60 mm3 in one bead all the way round, whichever is clicked first.
+#[test]
+fn a_groove_along_a_wave_that_closes_on_itself_is_filled_all_the_way_round_w941d() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
+    let half = 0.5_f64.sqrt();
+    // out from the middle at every eighth of a turn
+    let ways = [[1.0, 0.0], [half, half], [0.0, 1.0], [-half, half], [-1.0, 0.0], [-half, -half], [0.0, -1.0], [half, -half]];
+    let segs = (0..8).map(|k| {
+        // (a place on the wave, `on` along it)
+        let at = |k: usize, on: f64| {
+            let ([x, y], r) = (ways[k % 8], if k.is_multiple_of(2) { 34.0 } else { 26.0 });
+            Vec2::new(x * r - y * on, y * r + x * on)
+        };
+        Seg2::Cubic { p0: at(k, 0.0), p1: at(k, 8.0), p2: at(k + 1, -8.0), p3: at(k + 1, 0.0) }
+    });
+    let wave = Region2 { outer: Loop2 { segs: segs.collect() }, holes: Vec::new() };
+    let cut = |from: f64, to: f64| solidcraft_kernel::extrude_planar_regions(&Plane::XY, std::slice::from_ref(&wave), from, to).unwrap();
+    let disc = cut(0.0, 8.0);
+    let plate = solidcraft_kernel::boolean(&block([-50.0, -50.0, 0.0], [50.0, 50.0, 8.0]), &cut(-1.0, 9.0), BoolOp::Cut).unwrap().unwrap();
+    let mut picks = vec![near_face("plate", &plate, [45.0, 45.0, 8.0]), near_face("disc", &disc, [0.0, 0.0, 8.0])];
+    for order in ["the plate first", "the disc first"] {
+        let s = saved("butt", &[], vec![("groove", picks.clone())], |s| {
+            (s.face, s.groove, s.root_gap) = ("flat".into(), "square".into(), Some(1.0));
+        });
+        let got = build_weld(&s, &[("plate", &plate), ("disc", &disc)]).unwrap_or_else(|e| panic!("{order}: {e}"));
+        assert_eq!(got.bodies.len(), 1, "{order}: {:?}", got.notices);
+        about(order, &got, 1592.60, 0.002);
+        picks.reverse();
+    }
+}
+
+
+
+
+
 /// Left over in w413: both seams of those shells clicked in one weld, by the outer edges of both shells, by the
 /// upper one's alone, or by the end faces: 2 x 300.04 = 600.08 mm3, a bead at each. From 10, 50 long lies on
 /// each seam: 2 x 50 x 2.00026 = 200.03 mm3.
@@ -22713,6 +22814,343 @@ fn a_butt_weld_s_from_to_is_built_where_the_section_changes_past_it() {
     assert_eq!(row.len(), 2);
     assert!((volume(&row) - 320.0).abs() < 1e-6 * 320.0, "{}", volume(&row));
     assert!(near2(reach_along(&row, 2), [0.0, 80.0]), "{:?}", reach_along(&row, 2));
+}
+
+/// W25: the gap steps from 1 to 2 at z 60 of the joint's 120, the left plate's edge going back 1 there. One of
+/// its two walls clicked, the weld fills both stretches and says where the step is: 1 × 8 × 60 + 2 × 8 × 60 =
+/// 1440 mm³ in one body, z 0 to 120. 40 from 40 runs over the step: 20 × 8 + 40 × 8 = 480 mm³, z 40 to 80.
+#[test]
+fn a_butt_weld_follows_a_gap_that_steps_along_the_joint_w025steps() {
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], -8.0, a[1]], end: [b[0], -8.0, b[1]] };
+    let corners = [[-40.0, 0.0], [-0.5, 0.0], [-0.5, 60.0], [-1.5, 60.0], [-1.5, 120.0], [-40.0, 120.0]];
+    let outline: Vec<Curve> = (0..corners.len()).map(|i| l(corners[i], corners[(i + 1) % corners.len()])).collect();
+    let left = profiles::extrude_curves(&outline, [0.0, 1.0, 0.0], 8.0, true).unwrap();
+    let right = block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0]);
+    let parts = [("left", &left), ("right", &right)];
+    let mut s = i_gap_butt(&left, &right);
+    for (extent, beads, want, reach) in [(None, 1, 1440.0, [0.0, 120.0]), (Some([40.0, 40.0]), 2, 480.0, [40.0, 80.0])] {
+        s.extent = extent;
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{extent:?}: {e}"));
+        let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert_eq!(got.bodies.len(), beads, "{extent:?}");
+        assert!((volume - want).abs() < 1e-6 * want, "{extent:?}: {volume} not {want}");
+        assert!(near2(reach_along(&got.bodies, 2), reach), "{extent:?}: {:?}", reach_along(&got.bodies, 2));
+        let told: Vec<&str> = got.notices.iter().filter_map(|n| if let WeldNotice::Groove(n) = n { Some(n.text.as_str()) } else { None }).collect();
+        assert!(matches!(told[..], [n] if ["at 60.00 mm", "1.00 mm", "2.00 mm"].iter().all(|part| n.contains(part))), "{told:?}");
+    }
+}
+
+/// N3: the same step running at a slant from z 60 to 64, (60 + 4 × 1.5 + 2 × 56) × 8 = 1424 mm³, and 40 from 40 over it
+/// (20 + 6 + 2 × 16) × 8 = 464; and rounded by 0.4 at both its corners, which take and give the same: 1440. With the right
+/// plate ending at z 100 the square step's weld ends there, (60 + 2 × 40) × 8 = 1120. One body each but for the From/To.
+#[test]
+fn a_butt_weld_follows_a_slanted_and_a_rounded_step_n3steps() {
+    use std::f64::consts::FRAC_PI_2;
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+    let l = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let arc = |x: f64, z: f64, start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(x, z), radius: 0.4, start, sweep };
+    // (y runs down the plate's 8 from its top)
+    let frame = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let solid = |from: [f64; 2], step: Vec<Seg2>, to: [f64; 2]| {
+        let mut segs = vec![l([-40.0, 0.0], [-0.5, 0.0]), l([-0.5, 0.0], from)];
+        segs.extend(step);
+        segs.extend([l(to, [-1.5, 120.0]), l([-1.5, 120.0], [-40.0, 120.0]), l([-40.0, 120.0], [-40.0, 0.0])]);
+        solidcraft_kernel::extrude_planar_regions(&frame, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, 8.0).unwrap()
+    };
+    let slanted = || solid([-0.5, 60.0], vec![l([-0.5, 60.0], [-1.5, 64.0])], [-1.5, 64.0]);
+    let round = vec![arc(-0.9, 59.6, 0.0, FRAC_PI_2), l([-0.9, 60.0], [-1.1, 60.0]), arc(-1.1, 60.4, -FRAC_PI_2, -FRAC_PI_2)];
+    let square = || solid([-0.5, 60.0], vec![l([-0.5, 60.0], [-1.5, 60.0])], [-1.5, 60.0]);
+    let cases = [
+        ("slanted", slanted(), 120.0, None, 1, 1424.0, [0.0, 120.0], "at 60.00 to 64.00 mm (root gap 1.00 mm"),
+        ("from 40", slanted(), 120.0, Some([40.0, 40.0]), 3, 464.0, [40.0, 80.0], "at 60.00 to 64.00 mm"),
+        ("rounded", solid([-0.5, 59.6], round, [-1.5, 60.4]), 120.0, None, 1, 1440.0, [0.0, 120.0], "at 59.60 to 60.40 mm"),
+        ("ends early", square(), 100.0, None, 1, 1120.0, [0.0, 100.0], "a part ends before the other"),
+    ];
+    for (which, left, long, extent, beads, want, reach, text) in cases {
+        let right = block([0.5, -8.0, 0.0], [40.0, 0.0, long]);
+        let mut s = i_gap_butt(&left, &right);
+        s.extent = extent;
+        let got = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{which}: {e}"));
+        assert_eq!(got.bodies.len(), beads, "{which}");
+        let volume = volume_of(&got.bodies);
+        assert!((volume - want).abs() < 1e-4 * want, "{which}: {volume} not {want}");
+        assert!(near2(reach_along(&got.bodies, 2), reach), "{which}: {:?}", reach_along(&got.bodies, 2));
+        let told: Vec<String> = got.notices.iter().map(ToString::to_string).collect();
+        assert!(told.iter().any(|n| n.contains(text)) && !told.iter().any(|n| n.contains("interrupts the seam")), "{which}: {told:?}");
+    }
+}
+
+/// N3: a gap that steps from 3 to 4 at z 60 of 120 between plates 8 thick on a backing strip: (3 + 4) x 60 x 8 = 3360 mm3 in one
+/// body; running at a slant from z 60 to 64, (3 x 60 + 3.5 x 4 + 4 x 56) x 8 = 3344. Down to the strip, y -8 to 0. Refused.
+#[test]
+fn a_butt_weld_follows_a_step_on_a_backing_strip_n3strip() {
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], -8.0, a[1]], end: [b[0], -8.0, b[1]] };
+    let right = block([2.0, -8.0, 0.0], [40.0, 0.0, 120.0]);
+    let strip = block([-15.0, -14.0, 0.0], [15.0, -8.0, 120.0]);
+    for (to, want, text) in [(60.0, 3360.0, "at 60.00 mm"), (64.0, 3344.0, "at 60.00 to 64.00 mm")] {
+        let corners = [[-40.0, 0.0], [-1.0, 0.0], [-1.0, 60.0], [-2.0, to], [-2.0, 120.0], [-40.0, 120.0]];
+        let outline: Vec<Curve> = (0..corners.len()).map(|i| l(corners[i], corners[(i + 1) % corners.len()])).collect();
+        let left = profiles::extrude_curves(&outline, [0.0, 1.0, 0.0], 8.0, true).unwrap();
+        let mut s = tops_butt(&left, &right);
+        s.root = "backing_permanent".into();
+        s.picks.insert("backing".to_owned(), vec![near_face("strip", &strip, [0.0, -8.0, 30.0])]);
+        let got = build_weld(&s, &[("left", &left), ("right", &right), ("strip", &strip)]).unwrap_or_else(|e| panic!("{to}: {e}"));
+        about(&format!("step to {to}"), &got, want, 1e-4);
+        assert_eq!(got.bodies.len(), 1, "{to}: {:?}", got.notices);
+        assert!(near2(reach_along(&got.bodies, 1), [-8.0, 0.0]) && near2(reach_along(&got.bodies, 2), [0.0, 120.0]), "{to}");
+        let told: Vec<String> = got.notices.iter().map(ToString::to_string).collect();
+        assert!(told.iter().any(|n| n.contains(text)), "{to}: {told:?}");
+    }
+}
+
+/// N3: a T's stem 10 thick, bevelled 40 degrees to a sharp root on the base, its bevel 1 higher from x 60 of 120 on, with a fillet
+/// a5 added (legs 7.0711, 25 mm2). The groove is 10 x 11.91754 / 2 = 59.58768 mm2 and past the step 10 x 1 more: (84.58768 +
+/// 94.58768) x 60 = 10750.52 mm3. Refused for the step.
+#[test]
+fn an_added_fillet_lies_on_a_bevel_that_steps_n3fillet() {
+    let base = block([0.0, -40.0, -12.0], [120.0, 52.0, 0.0]);
+    let solid = |x: f64, long: f64, pts: &[[f64; 2]]| {
+        let line = |i: usize| {
+            let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
+            Curve::Line { start: [x, p[0], p[1]], end: [x, q[0], q[1]] }
+        };
+        profiles::extrude_curves(&(0..pts.len()).map(line).collect::<Vec<_>>(), [1.0, 0.0, 0.0], long, true).unwrap()
+    };
+    let rise = 1.191_753_59;
+    let stem = solid(0.0, 120.0, &[[0.0, 60.0], [0.0, 0.0], [10.0, 10.0 * rise], [10.0, 60.0]]);
+    // (what is off it past the step, run on 1 past its sides)
+    let off = solid(60.0, 61.0, &[[-1.0, 1.0 - rise], [-1.0, -1.0], [11.0, -1.0], [11.0, 1.0 + 11.0 * rise]]);
+    let stem = solidcraft_kernel::boolean(&stem, &off, BoolOp::Cut).unwrap().unwrap();
+    let bevel = stem.face_hits_by_ray([30.0, 20.0, 6.0], [0.0, -1.0, 0.0]).unwrap()[0];
+    let top = [30.0, 30.0, 0.0];
+    let groove = vec![face("stem", bevel.face, bevel.point), face("base", face_at(&base, UP, top), top)];
+    let s = saved("butt", &[("a", 5.0)], vec![("groove", groove)], |s| {
+        (s.groove, s.face, s.add_fillet, s.process) = ("bevel".into(), "flat".into(), true, Some("141".into()));
+    });
+    let got = build_weld(&s, &[("stem", &stem), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    about("a stepped bevel under a fillet", &got, 10750.52, 1e-4);
+    assert!(near2(reach_along(&got.bodies, 0), [0.0, 120.0]), "{:?}", reach_along(&got.bodies, 0));
+}
+
+
+/// W25: an X 12 thick, 60° with a root face 2 high (y -5 to -7), gap 2, the left plate's edge going back 1 from z 60
+/// of 120 on. From one side alone the weld is that side's half on both stretches, the root face the arrow side's:
+/// 5 × 5 tan 30° × 120 = 1732.05 mm³ in the bevels and (2 + 3) × 7 × 60 = 2100 between them, y -7 to 0; from the
+/// other side the same bevels and (2 + 3) × 5 × 60 = 1500, y -12 to -7. It was the whole X from either.
+#[test]
+fn a_weld_on_one_side_of_a_stepped_x_fills_that_side_alone_w025stepx() {
+    let solid = |corners: &[[f64; 2]], z: f64, long: f64| {
+        let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], z], end: [b[0], b[1], z] };
+        let outline: Vec<Curve> = (0..corners.len()).map(|i| l(corners[i], corners[(i + 1) % corners.len()])).collect();
+        profiles::extrude_curves(&outline, [0.0, 0.0, 1.0], long, true).unwrap()
+    };
+    // out along the bevel for each mm up
+    let out = 30.0_f64.to_radians().det_tan();
+    let half = |side: f64| {
+        let x = 1.0 + 5.0 * out;
+        solid(&[[x, 0.0], [1.0, -5.0], [1.0, -7.0], [x, -12.0], [40.0, -12.0], [40.0, 0.0]].map(|[x, y]| [side * x, y]), 0.0, 120.0)
+    };
+    // (the same profile 1 back, run on 1 past the plate's faces)
+    let far = -2.0 - 6.0 * out;
+    let step = solid(&[[-2.0, -5.0], [-2.0, -7.0], [far, -13.0], [0.0, -13.0], [0.0, 1.0], [far, 1.0]], 60.0, 61.0);
+    let (left, right) = (solidcraft_kernel::boolean(&half(-1.0), &step, BoolOp::Cut).unwrap().unwrap(), half(1.0));
+    let (n, q) = ([-(30.0_f64.to_radians().det_cos()), 0.5, 0.0], [1.0 + 2.5 * out, -2.5, 30.0]);
+    let pick = face("right", face_at(&right, n, q), q);
+    for (side, want, reach) in [("arrow", 3832.05, [-7.0, 0.0]), ("other", 3232.05, [-12.0, -7.0])] {
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![pick.clone()])], |s| {
+            (s.groove, s.face, s.process, s.side) = ("x".into(), "flat".into(), Some("141".into()), side.into());
+        });
+        let got = build_weld(&s, &[("right", &right), ("left", &left)]).unwrap_or_else(|e| panic!("{side}: {e}"));
+        let volume = volume_of(&got.bodies);
+        assert!((volume - want).abs() < 1e-4 * want, "{side}: {volume} not {want}");
+        assert!(near2(reach_along(&got.bodies, 1), reach), "{side}: {:?}", reach_along(&got.bodies, 1));
+    }
+}
+
+
+/// F025m: the depths of the test below on a strip, 6 up to 20, 2 from 80 on, with a notch 2 deep in the right plate's top from 50
+/// to 70, half way along, so that the end they are counted from does not matter. Under the notch lay (4 + 8 / 3) / 2 x 20 =
+/// 66.667 of the 440 mm2: 4 x 373.333 = 1493.333 mm3 in two beads. One depth of 6 was laid: 2400.
+#[test]
+fn depths_along_the_joint_are_laid_on_a_strip_beside_a_notch_too_f025m() {
+    use crate::weld::DepthAt;
+    let left = block([-40.0, -8.0, 0.0], [-2.0, 0.0, 120.0]);
+    let right = block_less([2.0, -8.0, 0.0], [40.0, 0.0, 120.0], [1.0, -2.0, 50.0], [15.0, 1.0, 70.0]);
+    let strip = block([-15.0, -14.0, 0.0], [15.0, -8.0, 120.0]);
+    let mut s = tops_butt(&left, &right);
+    (s.penetration, s.root) = ("partial".into(), "backing_permanent".into());
+    s.size = [("s".to_owned(), 6.0)].into_iter().collect();
+    s.depths = vec![DepthAt { at: 20.0, depth: 6.0 }, DepthAt { at: 80.0, depth: 2.0 }];
+    s.picks.insert("backing".to_owned(), vec![near_face("strip", &strip, [0.0, -8.0, 60.0])]);
+    let got = build_weld(&s, &[("left", &left), ("right", &right), ("strip", &strip)]).unwrap_or_else(|e| panic!("{e}"));
+    about("beside a notch", &got, 1493.333, 1e-4);
+    assert_eq!(got.bodies.len(), 2, "{:?}", got.notices);
+    assert!(got.notices.iter().any(|n| matches!(n, WeldNotice::Groove(n) if n.text.contains("6.00 mm at 20.00 mm"))), "{:?}", got.notices);
+}
+
+/// W25, W642: the same depths in a gap of 4 on a backing strip, from the strip up: 4 × 440 = 1760 mm³, told. One
+/// depth, 6 all along, was laid: 2880.
+#[test]
+fn a_depth_that_changes_is_laid_on_a_backing_strip_too_w025depths() {
+    use crate::weld::DepthAt;
+    let (left, right) = (block([-40.0, -8.0, 0.0], [-2.0, 0.0, 120.0]), block([2.0, -8.0, 0.0], [40.0, 0.0, 120.0]));
+    let strip = block([-15.0, -14.0, 0.0], [15.0, -8.0, 120.0]);
+    let mut s = tops_butt(&left, &right);
+    (s.penetration, s.root, s.process) = ("partial".into(), "backing_permanent".into(), Some("141".into()));
+    s.size = [("s".to_owned(), 6.0)].into_iter().collect();
+    s.depths = vec![DepthAt { at: 20.0, depth: 6.0 }, DepthAt { at: 80.0, depth: 2.0 }];
+    s.picks.insert("backing".to_owned(), vec![near_face("strip", &strip, [0.0, -8.0, 60.0])]);
+    let got = build_weld(&s, &[("left", &left), ("right", &right), ("strip", &strip)]).unwrap_or_else(|e| panic!("{e}"));
+    let volume = volume_of(&got.bodies);
+    assert!((volume - 1760.0).abs() < 1e-4 * 1760.0, "{volume}");
+    let [lo, hi] = reach_along(&got.bodies, 1);
+    assert!((lo + 8.0).abs() < 1e-6 && (hi + 2.0).abs() < 1e-6, "{lo} to {hi}");
+    assert!(got.notices.iter().any(|n| matches!(n, WeldNotice::Groove(n) if n.text.contains("6.00 mm at 20.00 mm"))), "{:?}", got.notices);
+}
+
+/// Two plates `t` thick and 120 long with square ends, the right one cut at a slant along its edge: the gap opens
+/// from 2 to `far`. The saved flat butt weld on the two ends, by MAG (135).
+fn drifting_butt(t: f64, far: f64) -> (Body, Body, WeldSettings) {
+    let left = block([-40.0, -t, 0.0], [0.0, 0.0, 120.0]);
+    let corners = [[2.0, 0.0], [far, 120.0], [42.0, 120.0], [42.0, 0.0]];
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], -t, a[1]], end: [b[0], -t, b[1]] };
+    let outline: Vec<Curve> = (0..4).map(|i| l(corners[i], corners[(i + 1) % 4])).collect();
+    let right = profiles::extrude_curves(&outline, [0.0, 1.0, 0.0], t, true).unwrap();
+    let picks = vec![near_face("left", &left, [0.0, -4.0, 60.0]), near_face("right", &right, [(2.0 + far) / 2.0, -4.0, 60.0])];
+    let s = saved("butt", &[], vec![("groove", picks)], |s| {
+        (s.groove, s.face, s.process) = ("square".into(), "flat".into(), Some("135".into()));
+    });
+    (left, right, s)
+}
+
+/// His ruling of 24 Dec 2026: the passes follow walls that drift, with no air beside them. A gap from 2 to 3 (1 mm of
+/// drift, under the 1.6 of the notice) between plates 8 thick, 2.5 × 8 × 120 = 2400 mm³, in the two passes asked. In every
+/// section, w wide, the cap pass is its half (4 w) and what its ellipse, through the corners of that half, bulges
+/// below it: a quarter turn's segment, (π/4 - 1/2) times its semi-axes w/√2 and 2√2, 2 w (π/4 - 1/2) = 0.5708 w. So
+/// the root pass is 3.4292 w × 120 = 1028.76 mm³ with w 2.5 half way, the cap pass 1371.24. None asked, one pass lays
+/// it, 2400 mm³, and there is nothing to tell. (12 thick, ISO 9692-1 takes no such gap.)
+#[test]
+fn a_bead_on_walls_that_drift_is_laid_in_passes_that_follow_them_w025walls() {
+    use cad_geom::profile::Region2Geom as _;
+    use solidcraft_kernel::api::{Plane, Vec3};
+    for (t, want) in [("two passes", vec![1028.76, 1371.24]), ("one pass", vec![2400.0])] {
+        let (left, right, mut s) = drifting_butt(8.0, 3.0);
+        if want.len() == 2 {
+            (s.passes_shown, s.passes) = (true, vec![1, 1]);
+        }
+        let got = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{t}: {e}"));
+        let volumes: Vec<f64> = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+        let near = |(v, w): (&f64, &f64)| (v - w).abs() < 1e-4 * w;
+        assert!(volumes.len() == want.len() && volumes.iter().zip(&want).all(near), "{t}: {volumes:?} not {want:?}, {:?}", got.notices);
+        assert!(!got.notices.contains(&WeldNotice::PassesNotShown), "{t}: {:?}", got.notices);
+        // a quarter of the way along the gap is 2.25: each pass has its share of that there too
+        let there = Plane { origin: Vec3::new(0.0, 0.0, 30.0), ..Plane::XY };
+        for (body, whole) in got.bodies.iter().zip(&want) {
+            let cut = solidcraft_kernel::plane_section_regions(body, &there, 1e-6).unwrap();
+            let area: f64 = cut.iter().map(|r| r.area()).sum();
+            assert!((area - whole / 120.0 * 2.25 / 2.5).abs() < 1e-4 * area, "{t}: {area}");
+        }
+    }
+}
+
+/// W25: a V of 60° between plates 12 thick, its gap opening from 1 to 3: 14.86 wide at its top at one end, 16.86 at
+/// the other. AWS D1.1:2025 Table 5.3 splits a layer over 16 wide, so its cap layer has two passes all along (half
+/// way it is 15.86 wide, and would have one). 2 × 12 + 144 tan 30° = 107.138 mm² half way, × 120 = 12856.6 mm³. With
+/// the right bevel opening to 35° at the far end the wall is no plane: drawn whole, and told.
+#[test]
+fn passes_on_walls_that_drift_are_no_wider_than_allowed_anywhere_w025walls() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+    let end = |z: f64, x: f64, angle: f64| {
+        let t = angle.to_radians().det_tan();
+        let corners = [(x, -12.0), (x.signum() * 60.0, -12.0), (x.signum() * 60.0, 0.0), (x + x.signum() * 12.0 * t, 0.0)];
+        let corners = corners.map(|(x, y)| Vec2::new(x, y));
+        (Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() })
+    };
+    let left = crate::weld_contact::loft_pinned(&[end(0.0, -0.5, 30.0), end(120.0, -0.5, 30.0)]).unwrap();
+    for (angle, count) in [(30.0, 3), (35.0, 1)] {
+        let right = crate::weld_contact::loft_pinned(&[end(0.0, 0.5, 30.0), end(120.0, 2.5, angle)]).unwrap();
+        // (a wall's middle: half way along and up it)
+        let [at_left, at_right] = [(-0.5, 30.0, 30.0), (1.5, 30.0, angle)].map(|(x, a, b): (f64, f64, f64)| {
+            let t = (a.to_radians().det_tan() + b.to_radians().det_tan()) / 2.0;
+            [x + x.signum() * 6.0 * t, -6.0, 60.0]
+        });
+        let picks = vec![near_face("left", &left, at_left), near_face("right", &right, at_right)];
+        let tops = vec![near_face("left", &left, [-40.0, 0.0, 60.0]), near_face("right", &right, [40.0, 0.0, 60.0])];
+        let s = saved("butt", &[], vec![("groove", picks), ("area", tops)], |s| {
+            (s.groove, s.face, s.process) = ("v".into(), "flat".into(), Some("135".into()));
+        });
+        let got = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{angle}: {e}"));
+        assert_eq!(got.bodies.len(), count, "{angle}: {:?}", got.notices);
+        assert_eq!(got.notices.contains(&WeldNotice::PassLayout { layout: vec![1, 2] }), count == 3, "{angle}: {:?}", got.notices);
+        assert_eq!(got.notices.contains(&WeldNotice::PassesNotShown), count == 1, "{angle}: {:?}", got.notices);
+        if count == 3 {
+            let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+            assert!((volume - 12856.6).abs() < 1e-4 * volume, "{volume}");
+        }
+    }
+}
+
+/// W25: an X between plates 24 thick at one end and 32 at the other, their undersides flat, gap 2, welded from both
+/// sides. Its tip 12 under the plates' tops, so 12 to 20 over their undersides, cut 45° above it and 30° below: at the
+/// level the tip has at one end, one side has four corners all along and lies in passes, the other has four at one
+/// end and six at the other, and no body. The weld was refused; it is drawn whole, and told. The tip at mid thickness,
+/// cut 30° both ways, is out of level with both faces (w619) and drawn so too. A side `d` deep is a strip of the gap and two triangles, 2 d + d² tan of its angle;
+/// over the 120, with the mean of d² from 12 to 20 (144 + 240 + 400) / 3 = 261.33: 120 × (2 × 28 + 144 +
+/// 261.33 tan 30°) = 42105.70 mm³; from 12 to 16, both sides, 197.33: 120 × (2 × 28 + 2 × 197.33 tan 30°) = 34063.31.
+#[test]
+fn an_x_between_plates_that_taper_is_not_refused_for_its_passes_w025walls() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+    for (what, far_tip, above, want) in [("under the tops", 20.0, 45.0, 42105.70), ("at mid thickness", 16.0, 30.0, 34063.31)] {
+        let [up, down] = [above, 30.0].map(|a: f64| a.to_radians().det_tan());
+        let end = |z: f64, side: f64, tip: f64, t: f64| {
+            let corners = [(1.0 + tip * down, 0.0), (80.0, 0.0), (80.0, t), (1.0 + (t - tip) * up, t), (1.0, tip)];
+            let corners = corners.map(|(x, y)| Vec2::new(side * x, y));
+            (Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() })
+        };
+        let [left, right] =
+            [-1.0, 1.0].map(|side| crate::weld_contact::loft_pinned(&[end(0.0, side, 12.0, 24.0), end(120.0, side, far_tip, 32.0)]).unwrap());
+        // (the middle of the right plate's upper bevel)
+        let (tip, half) = ((12.0 + far_tip) / 2.0, (28.0 - (12.0 + far_tip) / 2.0) / 2.0);
+        let pick = near_face("right", &right, [1.0 + half * up, tip + half, 60.0]);
+        let s = saved("butt", &[], vec![("groove", vec![pick])], |s| {
+            (s.groove, s.face, s.both_sides, s.process) = ("x".into(), "flat".into(), true, Some("135".into()));
+        });
+        let got = build_weld(&s, &[("right", &right), ("left", &left)]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!((volume - want).abs() < 1e-4 * want, "{what}: {volume} not {want}, {:?}", got.notices);
+        assert!(got.bodies.len() == 1 && got.notices.contains(&WeldNotice::PassesNotShown), "{what}: {:?}", got.notices);
+        // (nor is the layout of the side that did lie in passes told)
+        let laid = |n: &WeldNotice| matches!(n, WeldNotice::PassLayout { .. } | WeldNotice::OtherSidePasses { .. });
+        assert!(!got.notices.iter().any(laid), "{what}: {:?}", got.notices);
+    }
+}
+
+/// W25: plates that taper in thickness from 8 to 12 along the joint, a gap of 1 between their square ends
+/// clicked. From/To is laid along the bead, whose edges run apart: 40 from 40 of the 120 is z 40 to 80 from
+/// either end, 1 × 10 × 40 = 400 mm³ with the thickness 10 half way. It was built whole, From/To left out.
+#[test]
+fn a_butt_weld_s_from_to_is_laid_on_plates_that_taper_w025taper() {
+    let tapering = |x: f64| {
+        let corners = [[-8.0, 0.0], [0.0, 0.0], [4.0, 120.0], [-8.0, 120.0]];
+        let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [x, a[0], a[1]], end: [x, b[0], b[1]] };
+        let outline: Vec<Curve> = (0..4).map(|i| l(corners[i], corners[(i + 1) % 4])).collect();
+        profiles::extrude_curves(&outline, [1.0, 0.0, 0.0], 39.5, true).unwrap()
+    };
+    let (left, right) = (tapering(-40.0), tapering(0.5));
+    let parts = [("left", &left), ("right", &right)];
+    let picks = vec![near_face("left", &left, [-0.5, -4.0, 60.0]), near_face("right", &right, [0.5, -4.0, 60.0])];
+    let mut s = saved("butt", &[], vec![("groove", picks)], |s| {
+        (s.groove, s.face, s.process) = ("square".into(), "flat".into(), Some("141".into()));
+    });
+    for (extent, want, reach) in [(None, 1200.0, [0.0, 120.0]), (Some([40.0, 40.0]), 400.0, [40.0, 80.0])] {
+        s.extent = extent;
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{extent:?}: {e}"));
+        let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!((volume - want).abs() < 1e-4 * want, "{extent:?}: {volume} not {want}");
+        assert!(near2(reach_along(&got.bodies, 2), reach), "{extent:?}: {:?}", reach_along(&got.bodies, 2));
+        assert!(path_length(&got.notices).is_some_and(|l| (l - 120.0).abs() < 1e-6), "{:?}", got.notices);
+        assert!(got.notices.iter().all(|n| !matches!(n, WeldNotice::ExtentNotShown)), "{:?}", got.notices);
+    }
 }
 
 /// W96 (guide BF11): the same gap with a notch 9.5 deep right through the right plate, z 50 to 70:

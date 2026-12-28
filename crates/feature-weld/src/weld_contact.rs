@@ -15,8 +15,8 @@ use cad_geom::about_line::{lean, off_line, same_line};
 use cad_geom::corner_section::mean_way;
 use cad_geom::det::DetMath;
 use solidcraft_geom::Vec3Geom;
-use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::{Body, EdgeCurve, EdgeCurveKind};
+use solidcraft_kernel::api::{Plane, Region2, Seg2, Vec3};
+use solidcraft_kernel::{Body, EdgeCurve, EdgeCurveKind, LoftPoint, LoftShape, loft_regions, loft_regions_shaped};
 
 use crate::weld_fillet::{FilletFace, FilletSize};
 
@@ -510,6 +510,29 @@ fn runs(mut lines: Vec<Line>) -> Vec<(Vec<Line>, bool)> {
     out
 }
 
+/// The loft through `sections`, each corner joined to the same corner of the next. Left to
+/// itself the loft pairs corners by where they lie round the section, and where a leg's points
+/// shift along it from one section to the next (a toe cut back) it pairs them across the corners
+/// and twists the bead. Sections that are not all polygons of one count (a convex or concave
+/// face) are lofted as they are.
+pub(crate) fn loft_pinned(sections: &[(Plane, Region2)]) -> solidcraft_kernel::Result<Body> {
+    let corners = sections.first().map_or(0, |(_, r)| r.outer.segs.len());
+    let polygons = sections.iter().all(|(_, r)| r.outer.segs.len() == corners && r.outer.segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
+    if polygons { corner_to_corner(sections) } else { loft_regions(sections) }
+}
+
+/// The loft through `sections`, all of as many sides, each corner joined to the same corner of the next. Between
+/// two sections a side is the ruled face between its two curves. Not quite so for two sides that run on into each
+/// other with no corner at both sections: the kernel draws those anew, a few thousandths of a mm off.
+pub(crate) fn corner_to_corner(sections: &[(Plane, Region2)]) -> solidcraft_kernel::Result<Body> {
+    let corners = sections.first().map_or(0, |(_, r)| r.outer.segs.len());
+    let shape = LoftShape {
+        connectors: (0..corners).map(|piece| vec![LoftPoint { piece, fraction: 0.0 }; sections.len()]).collect(),
+        ..LoftShape::default()
+    };
+    loft_regions_shaped(sections, &vec![false; corners * sections.len()], &shape)
+}
+
 // The outer wall of a coped tube. Only use this constraint when the
 // complete run is on one outward-facing cylinder, never on a bore or
 // a free-standing cylindrical extension of a different member.
@@ -783,26 +806,8 @@ pub(crate) fn fillet_legs(size: FilletSize, face: FilletFace) -> [f64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
-    use solidcraft_kernel::{BoolOp, LoftPoint, LoftShape, boolean, loft_regions, loft_regions_shaped};
-
-    /// The loft through `sections`, each corner joined to the same corner of the next. Left to
-    /// itself the loft pairs corners by where they lie round the section, and where a leg's points
-    /// shift along it from one section to the next (a toe cut back) it pairs them across the corners
-    /// and twists the bead. Sections that are not all polygons of one count (a convex or concave
-    /// face) are lofted as they are.
-    fn loft_pinned(sections: &[(Plane, Region2)]) -> solidcraft_kernel::Result<Body> {
-        let corners = sections.first().map_or(0, |(_, r)| r.outer.segs.len());
-        let polygons = sections.iter().all(|(_, r)| r.outer.segs.len() == corners && r.outer.segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
-        if !polygons {
-            return loft_regions(sections);
-        }
-        let shape = LoftShape {
-            connectors: (0..corners).map(|piece| vec![LoftPoint { piece, fraction: 0.0 }; sections.len()]).collect(),
-            ..LoftShape::default()
-        };
-        loft_regions_shaped(sections, &vec![false; corners * sections.len()], &shape)
-    }
+    use solidcraft_kernel::api::{Loop2, Vec2};
+    use solidcraft_kernel::{BoolOp, boolean};
 
     #[test]
     fn contact_wrap_separates_a_bore_across_two_seats() {

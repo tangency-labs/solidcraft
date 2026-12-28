@@ -1744,7 +1744,7 @@ pub(crate) fn mirrored(wall: &[Seg2], sx: f64, sy: f64) -> Vec<Seg2> {
 /// `path` with every piece a line or an arc: a sketch's line or arc as itself, its spline or conic,
 /// flat or 3D, as the lines and arcs proved within [`FREE_CURVE_TOL`] of it; and for each, the piece
 /// of `path` it follows.
-fn lines_and_arcs(path: &[PathSeg]) -> Result<(Vec<PathSeg>, Vec<usize>)> {
+pub(crate) fn lines_and_arcs(path: &[PathSeg]) -> Result<(Vec<PathSeg>, Vec<usize>)> {
     let (mut out, mut from) = (Vec::new(), Vec::new());
     for (i, piece) in path.iter().enumerate() {
         let flat = piece.flat();
@@ -1761,6 +1761,15 @@ fn lines_and_arcs(path: &[PathSeg]) -> Result<(Vec<PathSeg>, Vec<usize>)> {
         out.extend(pieces);
     }
     Ok((out, from))
+}
+
+/// `region` on `plane` swept along `path`, a free curve's many pieces, as one smooth solid; `None` for a few
+/// pieces, and where it cannot be swept so.
+pub(crate) fn swept_smooth(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Option<Body> {
+    if path.len() < SMOOTH_PIECES {
+        return None;
+    }
+    sweep_smooth(plane, region, path, SMOOTH_TOL, [PathEnd::Square; 2]).ok().flatten()
 }
 
 /// The bodies of `run`, pieces that carry on one another tangent, each with its section's plane: a

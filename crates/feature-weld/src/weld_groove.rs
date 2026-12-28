@@ -1093,13 +1093,6 @@ pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fi
         [(s, walls)] if s.from <= zone && s.to >= joint.end - joint.start - zone => (*s, walls),
         _ => return Err(joint.refusal()),
     };
-    // a stem drifting past [`DRIFT`] is refused, as [`build`] refuses it (CodeRabbit on #24129):
-    // the fillet is one section read in the middle
-    if let Some((part, face, drift)) = joint.drift
-        && drift > DRIFT
-    {
-        return Err(GrooveRefusal::GrooveFaceNotStraight { part, face });
-    }
     let piece = Piece { frame: &joint.frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
     let moved = fillet.gap.map(|gap| t_or_corner_at_gap(picks, &joint, walls, gap, &piece)).transpose()?;
     let walls = moved.as_ref().unwrap_or(walls);
@@ -2142,13 +2135,41 @@ fn build(
         let ([lt, lr], [rt, rr]) = ([ends(lf).0, ends(ll).1], [ends(rf).0, ends(rl).1]);
         own.extend(misalignment((rt.y - lt.y).abs(), [lt.y - lr.y, rt.y - rr.y], tol));
     }
-    let lofted = joint.drift.is_some_and(|(_, _, drift)| drift > DRIFT);
-    let body = match joint.drift {
-        // a groove face drifting past [`DRIFT`]: the fills at the stretch's two ends lofted (Q215)
-        Some((part, face, drift)) if drift > DRIFT => {
-            // shortcut: a T joint's stem drifting that far is refused; its through wall at each end if asked for
-            if joint.through {
-                return Err(GrooveRefusal::GrooveFaceNotStraight { part, face });
+    // a groove face that moves across the joint: the weld lies on it from end to end (Q215, Q223)
+    let drifts = joint.drift.filter(|(_, _, drift)| *drift > zone);
+    let (mut followed, mut drifting, mut flat) = (None, Vec::new(), false);
+    // (as does a depth that changes along walls that do not)
+    let deepens = !joint.depths.is_empty();
+    if let Some((part, face, drift)) = drifts.or(deepens.then_some((joint.parts[0], picks[0].outer, 0.0))) {
+        // (at a root gap asked, and with blended toes on a T, one section read in the middle up to [`DRIFT`])
+        let whole = if let (Some(moved), None) = (&at_gap, drifts) {
+            tapered::body(joint, along, &|_| moved.clone(), depth_normal, options, zone, None)
+        } else if (gap_asked.is_some() || overlap.is_some()) && drift <= DRIFT && !deepens {
+            Err(GrooveRefusal::GrooveFaceNotStraight { part, face })
+        } else {
+            let blend = overlap.map(|asked| (picks, asked));
+            match Stations::of(picks, joint, along, zone) {
+                Ok(Some(read)) => {
+                    // each side moved half of what the gap there differs from the one asked
+                    let apart = |walls: &[Vec<Seg2>; 2]| Some((gap_asked? - tapered::root_gap(walls)?) / 2.0);
+                    let seat = at_gap.as_ref().filter(|_| joint.through).and_then(|moved| root_face_end(walls, moved));
+                    let walls_at = |at: f64| {
+                        let walls = read.walls_at(at);
+                        // (as where it keeps one section: a T's stem moves alone, a corner's parts along their outer faces)
+                        match gap_asked {
+                            Some(gap) if joint.through => return drifting_stem_at_gap(walls, seat, gap, tol),
+                            Some(gap) if !butt => return t_or_corner_at_gap(picks, joint, &walls, gap, &piece).unwrap_or(walls),
+                            _ => {}
+                        }
+                        let Some(half) = apart(&walls) else { return walls };
+                        let mut moved = [(-half, &walls[0]), (half, &walls[1])].map(|(by, w)| crate::weld_float::moved(w, Vec2::new(by, 0.0)));
+                        shut_at_root(&mut moved, tol);
+                        moved
+                    };
+                    tapered::body(joint, along, &walls_at, depth_normal, options, zone, blend)
+                }
+                Ok(None) => Err(GrooveRefusal::GrooveFaceNotStraight { part, face }),
+                Err(refused) => Err(refused),
             }
         };
         match whole {
@@ -2364,7 +2385,7 @@ pub(crate) fn walls_at_gap(
 
 /// The walls of a T, its stem's moved along the stem until it stands `gap` off the face it stands on, which stays. At a gap
 /// of 0 a root face that comes to lie on that face is no side of the groove.
-fn stem_at_gap([left, mut right]: [Vec<Seg2>; 2], gap: f64, tol: f64) -> [Vec<Seg2>; 2] {
+pub(crate) fn stem_at_gap([left, mut right]: [Vec<Seg2>; 2], gap: f64, tol: f64) -> [Vec<Seg2>; 2] {
     let (Some(end), Some(stop)) = (left.last().map(|s| ends(s).1), right.last().map(|s| ends(s).1)) else { return [left, right] };
     // (a gap is measured square to the face, which a leaning stem meets aslant)
     let lean = match right.last() {
@@ -2384,6 +2405,22 @@ fn stem_at_gap([left, mut right]: [Vec<Seg2>; 2], gap: f64, tol: f64) -> [Vec<Se
         left.pop();
     }
     [left, right]
+}
+
+/// Where the root face that `moved` has and `walls`, the same T's as they are read, have not ends on the plate it stands on.
+fn root_face_end(walls: &[Vec<Seg2>; 2], moved: &[Vec<Seg2>; 2]) -> Option<Vec2> {
+    let end = moved[1].last().map(|s| ends(s).1);
+    end.filter(|_| moved[0].len() > walls[0].len())
+}
+
+/// The walls of a T whose stem's groove face drifts, read at one place along it, at the root gap `gap` ([`stem_at_gap`]);
+/// `seat`: where the stem's root face ends on the plate, the same all along it.
+fn drifting_stem_at_gap([mut left, mut right]: [Vec<Seg2>; 2], seat: Option<Vec2>, gap: f64, tol: f64) -> [Vec<Seg2>; 2] {
+    if let (Some(under), Some(root), Some(Seg2::Line { b, .. })) = (seat, left.last().map(|s| ends(s).1), right.last_mut()) {
+        *b = under;
+        left.push(Seg2::Line { a: root, b: under });
+    }
+    stem_at_gap([left, right], gap, tol)
 }
 
 /// `walls` of a T or a corner joint at the root gap `gap` asked; the parts stay where they are. A T's stem moves alone

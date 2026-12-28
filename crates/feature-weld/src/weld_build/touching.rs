@@ -327,6 +327,7 @@ pub(super) fn round_bends(
     // (how large a raised face is laid)
     let mut front = None;
     let mut built = BuiltWeld { bodies: Vec::new(), notices: vec![WeldNotice::NoHollow { why: NO_HOLLOW }] };
+    built.notices.extend(seam.told().cloned().map(WeldNotice::Groove));
     let [arrow, under] = seam.seams;
     let mut face_asked = None;
     if raised {
