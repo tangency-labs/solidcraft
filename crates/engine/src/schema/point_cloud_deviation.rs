@@ -212,7 +212,7 @@ pub struct PointCloudDeviationResult {
     /// With shown_only, active point filter names or visibility if the cloud or its folder is hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out_by: Option<Vec<String>>,
-    /// Source point indices in distances order with shown_only and per_point.
+    /// Source point indices in the order of distances and closest, with shown_only and per_point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_indices: Option<Vec<usize>>,
     /// How many of them were measured.

@@ -785,6 +785,39 @@ mod tests {
         assert!(hidden["rms_mm"].is_null());
     }
 
+    /// `distances`, `closest` and `sample_indices` are one entry each per sampled point, in one
+    /// order: entry `k` of each is about the same point of the cloud.
+    #[test]
+    fn closest_points_follow_the_shown_points_as_their_distances_do() {
+        // Over the box's top (z = 10), each point at its own height, so no two entries are alike.
+        let heights = [1.0, 2.0, 9.0, 3.0, 4.0, 8.0, 5.0, 6.0];
+        let points: Vec<_> = heights.iter().enumerate().map(|(i, h)| [1.0 + i as f32, 5.0, 10.0 + *h as f32]).collect();
+        let mut s = box_and_cloud("shown-closest", &points);
+        let cmd = "pointcloud.deviation";
+        // Heights 2 to 6 are kept: points 1, 3, 4, 6 and 7, with others between them.
+        s.execute("pointcloud.edit", &json!({"cloud": "scan", "filters": [{"property": "z", "range": [12, 16]}]})).unwrap();
+        for (shown_only, max_samples, sampled) in
+            [(true, 100, vec![1, 3, 4, 6, 7]), (true, 3, vec![1, 4, 7]), (false, 100, vec![0, 1, 2, 3, 4, 5, 6, 7]), (false, 3, vec![0_usize, 3, 6])]
+        {
+            let p = json!({"cloud": "scan", "body": "Box", "shown_only": shown_only, "per_point": true, "max_samples": max_samples});
+            let r = s.execute(cmd, &p).unwrap();
+            assert_eq!(r["sampled"], sampled.len(), "{r}");
+            assert_eq!(r.get("sample_indices"), shown_only.then(|| json!(sampled)).as_ref(), "{r}");
+            let (distances, closest) = (r["distances"].as_array().unwrap(), r["closest"].as_array().unwrap());
+            assert_eq!((distances.len(), closest.len()), (sampled.len(), sampled.len()), "{r}");
+            for ((&i, d), at) in sampled.iter().zip(distances).zip(closest) {
+                assert!(close(d.as_f64().unwrap(), heights[i]), "point {i}: {r}");
+                for (got, want) in at.as_array().unwrap().iter().zip([1.0 + i as f64, 5.0, 10.0]) {
+                    assert!(close(got.as_f64().unwrap(), want), "point {i}: {r}");
+                }
+            }
+        }
+        let hidden = json!({"cloud": "scan", "body": "Box", "shown_only": true, "per_point": true});
+        s.execute("pointcloud.edit", &json!({"cloud": "scan", "visible": false})).unwrap();
+        let r = s.execute(cmd, &hidden).unwrap();
+        assert_eq!((&r["distances"], &r["closest"], &r["sample_indices"]), (&json!([]), &json!([]), &json!([])), "{r}");
+    }
+
     #[test]
     fn a_cloud_in_a_hidden_folder_has_no_shown_points() {
         let mut s = box_and_cloud("folder", &[[1.0, 5.0, 11.0], [2.0, 5.0, 11.0]]);

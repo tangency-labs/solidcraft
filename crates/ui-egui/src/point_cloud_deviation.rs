@@ -492,7 +492,7 @@ enum View {
 }
 
 /// Which of a cloud's points the view draws, as [`nearest`] reads it (empty: all of them). The GPU
-/// view applies the first [`FILTERS`](solidcraft_viewport_gpu::view::FILTERS) filters, one
+/// view applies the first filters as its shader reads them ([`PointCloud::view_filter`]), one
 /// `playing` in the Edit Point Cloud card at its range now; the CPU view applies none and draws
 /// every `stride`th point.
 fn shown_points(c: &PointCloud, view: View, playing: impl Fn(usize) -> Option<[f64; 2]>) -> Vec<bool> {
@@ -500,8 +500,11 @@ fn shown_points(c: &PointCloud, view: View, playing: impl Fn(usize) -> Option<[f
         return if stride <= 1 { Vec::new() } else { (0..c.len()).map(|i| i % stride == 0).collect() };
     }
     let drawn = crate::point_clouds::as_drawn(c, playing);
-    let filters: Vec<_> = drawn.filters.iter().take(solidcraft_viewport_gpu::view::FILTERS).cloned().collect();
-    if filters.is_empty() { Vec::new() } else { solidcraft_engine::doc::point_cloud_distribution::kept_points(&drawn, &filters) }
+    if drawn.filters.is_empty() {
+        return Vec::new();
+    }
+    let filter = drawn.view_filter();
+    (0..drawn.len()).map(|i| drawn.world_point(i).is_some_and(|p| filter.keeps(i, p))).collect()
 }
 
 /// The measured point nearest `pointer` on screen, within [`PROBE_RADIUS`], among those `kept`
@@ -618,6 +621,48 @@ mod tests {
         assert!(!coloured(&h));
     }
 
+    /// Filters are no part of what was measured: every point keeps the colour of its own distance
+    /// whatever they hide, and the probe reads the points left at their own place in the result.
+    #[test]
+    fn a_filter_set_after_measuring_leaves_each_point_its_own_colour_and_distance() {
+        let (mut h, id) = harness_with_box_and_cloud("filtered");
+        h.app.tree.deviation_card = Some(DeviationCard::new(id));
+        h.frames(2);
+        h.step(&json!({"widget": solidcraft_ui_text::tr("ui.deviation_measure")})).unwrap();
+        h.frames(2);
+        let c = |h: &crate::scenario::Harness| h.app.session.doc.point_clouds.iter().find(|c| c.id == id).unwrap().clone();
+        let check = |h: &crate::scenario::Harness, what: &str| {
+            let (c, shown) = (c(h), h.app.tree.deviation_card.as_ref().unwrap().shown.as_ref().unwrap());
+            let drawn = super::drawn(&h.app, &c);
+            assert!(matches!(drawn, std::borrow::Cow::Owned(_)), "{what}: still coloured");
+            assert_eq!((shown.report.distances.len(), shown.report.closest.len()), (3, 3), "{what}: every point was measured");
+            for (i, (d, closest)) in shown.report.distances.iter().zip(&shown.report.closest).enumerate() {
+                let (d, closest, at) = (d.unwrap(), closest.unwrap(), c.world_point(i).unwrap());
+                assert_eq!(drawn.colors.0[3 * i..3 * i + 3], super::ramp(true, shown.scale, d), "{what}: point {i}");
+                assert!((closest[0] - at.x).abs() < 1e-5 && (closest[1] - at.y).abs() < 1e-5, "{what}: point {i}");
+            }
+        };
+        check(&h, "measured");
+        // The points are at x = 5, 10 and 15: the first is hidden.
+        h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "x", "range": [8, 20]}]})).unwrap();
+        h.frames(2);
+        check(&h, "filtered");
+        let shown = super::shown_points(&c(&h), super::View::Gpu, |_| None);
+        assert_eq!(shown, [false, true, true]);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let report = &h.app.tree.deviation_card.as_ref().unwrap().shown.as_ref().unwrap().report;
+        for (i, found) in [None, Some((1, 1)), Some((2, 2))].into_iter().enumerate() {
+            let at = proj.to_screen(c(&h).world_point(i).unwrap()).unwrap();
+            // (the point under the pointer, or no point: a neighbour further off is none of its)
+            let nearest = super::nearest(&c(&h), report, &shown, &proj, at).filter(|(_, _, p)| p.distance(at) < 0.5);
+            assert_eq!(nearest.map(|(index, k, _)| (index, k)), found, "point {i}");
+        }
+        // Measured again with the filter on, every point is measured as before: the card asks for all.
+        h.step(&json!({"widget": solidcraft_ui_text::tr("ui.deviation_measure")})).unwrap();
+        h.frames(2);
+        check(&h, "measured again");
+    }
+
     #[test]
     fn the_probe_reads_the_points_the_view_shows() {
         use super::View::{Cpu, Gpu};
@@ -632,6 +677,12 @@ mod tests {
         assert_eq!(super::shown_points(&c(&h), Gpu, |_| None), [true, true, false]);
         // A filter playing in the Edit Point Cloud card, at its range now.
         assert_eq!(super::shown_points(&c(&h), Gpu, |k| (k == 0).then_some([0.0, 7.0])), [true, false, false]);
+        // A limit is read as the shader reads it: 9.9 as a 32-bit float is just under 9.9, and 10.1
+        // just over it, so points on them are drawn.
+        let edge = cloud(&mut h, "edge", &[[9.9, 0.0, 0.0], [10.1, 0.0, 0.0], [10.2, 0.0, 0.0]]);
+        h.app.run("pointcloud.edit", json!({"cloud": edge, "filters": [{"property": "x", "range": [9.9, 10.1]}]})).unwrap();
+        let edge = h.app.session.doc.point_clouds.iter().find(|c| c.id == edge).unwrap().clone();
+        assert_eq!(super::shown_points(&edge, Gpu, |_| None), [true, true, false]);
         // The CPU view draws every point, filtered or not, or every `stride`th one.
         assert!(super::shown_points(&c(&h), Cpu { stride: 1 }, |_| None).is_empty());
         assert_eq!(super::shown_points(&c(&h), Cpu { stride: 2 }, |_| None), [true, false, true]);
