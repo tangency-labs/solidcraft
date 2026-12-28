@@ -188,11 +188,17 @@ fn a_screw_inserted_into_a_moved_and_turned_sub_assembly_seats_in_its_hole() {
             if kind == "Cap" {
                 assert!(near(got, seated, 0.1), "{name}: {got:?}, by hand {seated:?}");
             }
+            // The next screw finds the holes empty: at a hole's centre, one would seat on the last.
+            run(&mut s, "edit.undo", json!({}));
         }
     }
+    run(&mut s, "component.activate", json!({"component": made[1].0}));
+    let mut kept = cap;
+    kept["name"] = json!("Kept");
+    run(&mut s, "parts.insert", kept);
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "occurrence.move", json!({"occurrence": sub, "translate": [0, 0, 100], "space": "world"}));
-    let moved = bounds(&s, "Cap in the sub-assembly");
+    let moved = bounds(&s, "Kept");
     let want = ([94.0, 25.75, 57.75], [115.0, 54.25, 106.25]);
     assert!(near(moved, want, 0.1), "moved with the sub-assembly: {moved:?}, by hand {want:?}");
 }
