@@ -18,7 +18,7 @@ Put a hole in a solid body: a simple hole, a counterbore, a countersink or a tap
 | Extents | How the depth is set. Distance drills to the Depth you type, measured from the face the hole enters (a counterbore's depth is measured from the same face). | Use Distance for a blind hole. |
 | Hole Type | Simple is a straight hole. Counterbore and Countersink add a bore or a cone at the top. | Counterbore for a socket head cap screw. Countersink for a flat head screw: 82° for inch screws, 90° for metric. |
 | Hole Tap Type | Simple is a plain drilled hole with a Diameter you type. Clearance sizes the hole for a metric bolt to pass through. Tapped drills the tap drill size and shows the thread settings, which come from the app's thread catalogue. | Clearance for a bolt hole. Tapped for any tapped hole. |
-| Size (Clearance) | The bolt size, M1.6 to M64, from the ISO 273 clearance hole table. There are no inch sizes yet: for an inch bolt, use Simple and type the drill. | M6 for an M6 cap screw. |
+| Size (Clearance) | The bolt size, M1.6 to M64, from the ISO 273 clearance hole table. There are no inch sizes yet: for an inch bolt, use Simple and type the drill. A hole whose bolt was given as a text parameter (`clearance: "screw"` in a script) shows the size the parameter comes to and follows it while you keep that size; picking a Screw head or another size writes the size out. | M6 for an M6 cap screw. |
 | Fit (Clearance) | Close, Normal or Loose: how much room the bolt gets in the hole. | Normal for most bolt holes. Close when the bolts also locate the part. Loose when the hole positions may not line up exactly. |
 | Clearance diameter (Clearance) | The hole size the table gives for that Size and Fit. Type another diameter to use your own drill. | M6 Normal fills in 6.6 mm. |
 | Screw head (Clearance with Counterbore) | Sizes the counterbore for a socket head (ISO 4762) or button head (ISO 7380-1) cap screw: the head's size plus 0.5 mm each side and below. The counterbore's diameter and depth fill in, and you can still change them. | Socket head for an M6 cap screw fills in an 11 mm counterbore 6.5 mm deep. |
@@ -36,6 +36,7 @@ Put a hole in a solid body: a simple hole, a counterbore, a countersink or a tap
 | Depth | How deep the hole goes. | Measured to the end of the full diameter, not the tip of the drill point. |
 | Tip Angle | The angle of the drill point. Default is 118°. | 118° for a standard jobber drill. 135° for most carbide and split-point drills. |
 | Diameter (Simple) | The drill size for a plain hole. | Type the drill size, such as 0.201 in. |
+| Allowance | Added to the hole's diameter, however it is sized: the Diameter you type, the Clearance table's size or the tap drill. A counterbore or countersink filled in from the Screw head grows by the same amount; one you typed keeps its size, and so does one whose hole stops being a clearance hole (Simple or Tapped chosen, or the Screw head taken off): it is cut at the size in its field. A negative allowance makes the hole smaller. Leave it empty for none. Not offered for a Modeled thread, which sets its own wall. | For printed parts, type a parameter such as print_allowance (0.2 mm) in every hole. Change the parameter once and every hole follows, still an M3 clearance or tapped hole. |
 
 #### Try it: a 1/4-20 tapped hole 0.75 in from two edges
 
@@ -62,7 +63,7 @@ Put a hole in a solid body: a simple hole, a counterbore, a countersink or a tap
 - **Do** check the Tap drill diameter before clicking OK. Inch sizes show it in inches; metric and pipe sizes show millimetres. If your shop runs a different drill, such as 0.203 in for 1/4-20 in steel, set the Class (2B) and type it in: the drill must lie within the class's minor diameter limits. Hovering over the box shows the standard tap drill in millimetres and the accepted range, not the drill you typed.
 - **Don't** turn on Modeled just to show the hole is tapped. The callout already says it.
 - **Do** use Clearance instead of looking up a bolt hole size. Pick the bolt and the fit, and the table gives the drill.
-- **Don't** expect Edit Feature to reopen a clearance hole as Clearance. The hole keeps its diameter, not the bolt size, so it opens as Simple with that diameter. The counterbore keeps its size.
+- **Do** use Edit Feature to give a clearance hole another bolt. It reopens as Clearance with its Size, Fit and Screw head, and a new Size sizes the hole and its counterbore again. A Clearance diameter you typed stays yours while the Size stays; a new Size shows that size's table diameter instead.
 - **Do** turn off Full thread depth on blind tapped holes and set a Thread depth shorter than the drill Depth, so a standard tap doesn't bottom out.
 - **Do** type the unit with the number when the print is in another unit. In a millimetre design, typing 0.75 in enters 19.05 mm.
 - **Don't** expect every hole to work on sheet metal. Sheet metal holes must go straight into a flat panel (plain, counterbored, countersunk or tapped); drill points and countersinks across bends are refused there.
