@@ -585,6 +585,13 @@ fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
     choose_body_name(&b.name, b.common_face_name.as_ref(), &b.path, b.instance.as_ref(), names)
 }
 
+/// [`body_name`] for a FreeCAD file's body, whose name is its object's label: automatic names keep
+/// it even where it is a word they give up on elsewhere, as "Body" and "Body001" are the labels
+/// FreeCAD's tree shows for the parts, and the names a rebuilt history gives them (#16160).
+fn freecad_body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
+    if names == StepNames::Auto && !b.name.trim().is_empty() { b.name.clone() } else { body_name(b, names) }
+}
+
 /// The body names `records` produces under `names`, read directly from the stored metadata without
 /// rebuilding any B-rep bodies.
 pub fn records_body_names(records: &solidcraft_kernel::ImportRecords, names: StepNames) -> Vec<String> {
@@ -894,12 +901,13 @@ pub(crate) fn restated_import_feature(
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
+    let freecad = is_native_cad_path(file) && detects_freecad(bytes);
     // Automatic names never keep a translator's: with no named product, the file's name.
     let body_names: Vec<String> = imp
         .bodies
         .iter()
         .map(|b| {
-            let n = body_name(b, names);
+            let n = if freecad { freecad_body_name(b, names) } else { body_name(b, names) };
             if names == StepNames::Auto && translator_name(&n) { stem.clone() } else { n }
         })
         .collect();
@@ -997,7 +1005,7 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
+    let body_names: Vec<String> = imp.bodies.iter().map(|b| if freecad { freecad_body_name(b, names) } else { body_name(b, names) }).collect();
     let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();

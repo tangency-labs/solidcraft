@@ -6768,6 +6768,7 @@ dependencies = [
  "cadmpeg-ir",
  "cadmpeg-registry",
  "png",
+ "quick-xml",
  "serde_json",
  "solidcore-cadir",
  "solidcraft-color",

@@ -177,7 +177,7 @@ fn detects_each_format_from_its_contents() {
 }
 
 /// A FreeCAD file's box: one solid of 6000 mm³, written by FreeCAD, under a root named after the
-/// file. FreeCAD's object label does not come through cadmpeg, so the body has no name.
+/// file.
 #[test]
 fn a_freecad_box_reads_as_one_solid() {
     let imported = import(BLOCK_FCSTD, Format::FreeCad, &ImportOptions::new("dir/block.FCStd")).unwrap();
@@ -240,6 +240,40 @@ fn an_unread_freecad_entry_is_linked_to_the_document() {
     assert_eq!(checked("fcstd:native:archive-span#999"), (Ok(()), true));
     let (refused, relinked) = checked("fcstd:native:object#999");
     assert!(refused.is_err() && !relinked, "{refused:?}");
+}
+
+/// Each body of a FreeCAD file is named after its object's label, not the object's internal name: a
+/// PartDesign Body called "Body" inside the file is "Bracket" in FreeCAD's tree (#16160).
+#[test]
+fn freecad_bodies_are_named_by_their_objects_labels() {
+    let named = |bytes: &[u8], file: &str| {
+        let imported = import(bytes, Format::FreeCad, &ImportOptions::new(file)).unwrap();
+        let mut names: Vec<(String, bool)> = imported.records.bodies.iter().map(|b| (b.name.clone(), b.hidden)).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(named(BLOCK_FCSTD, "part.FCStd"), [("Block".to_string(), false)]);
+    let based = include_bytes!("../../io/src/native_cad/fixtures/based.FCStd");
+    let want = [("Bar", false), ("Blank", true), ("Bracket", false), ("Stock", false)].map(|(n, hidden)| (n.to_string(), hidden));
+    assert_eq!(named(based, "part.FCStd"), want);
+}
+
+/// A label is read as FreeCAD writes it, with its accents and escaped characters; an object with
+/// no label, a blank one or XML that breaks off has none.
+#[test]
+fn a_freecad_label_is_read_from_the_objects_own_property() {
+    let object = |properties: &str| format!("<Object name=\"Box\"><Properties Count=\"2\">{properties}</Properties></Object>");
+    let label = |value: &str| format!("<Property name=\"Label\" type=\"App::PropertyString\"><String value=\"{value}\"/></Property>");
+    let other = "<Property name=\"Label2\" type=\"App::PropertyString\"><String value=\"a note\"/></Property>";
+    let read = |xml: String| decode::object_label(&xml);
+    assert_eq!(
+        read(object(&format!("{other}{}", label("Hülse Ø8 &amp; &quot;Deckel&quot; &lt;2&gt;")))).as_deref(),
+        Some("Hülse Ø8 & \"Deckel\" <2>")
+    );
+    assert_eq!(read(object(&label("  lid ").replace("/>", "></String>"))).as_deref(), Some("lid"));
+    for none in [object(other), object(&label(" ")), object(&label("&nosuch;")), "<Object><Property name=\"Label\"".to_string(), String::new()] {
+        assert_eq!(read(none.clone()), None, "{none}");
+    }
 }
 
 /// A Rhino file's box: one solid of 6000 mm³ that keeps its object's name.

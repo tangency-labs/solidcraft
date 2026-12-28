@@ -85,10 +85,62 @@ fn imports_the_block(bytes: &[u8], file: &str) {
         }
         let v = solidcraft_kernel::measure(&sf.import.bodies[0].body).unwrap().volume;
         assert!((v - 6000.0).abs() < 1e-6, "{file} ({reader:?}): volume {v}");
-        // A Rhino object keeps its name; FreeCAD's object label does not come through cadmpeg, so
-        // the body is named after the file.
+        // A Rhino object keeps its name, a FreeCAD object its label.
         let stem = file.rsplit_once('.').unwrap().0;
         assert!(["Block", stem].contains(&sf.body_names[0].as_str()), "{file} ({reader:?}): {:?}", sf.body_names);
+        assert_eq!(sf.body_names, ["Block"], "{file} ({reader:?})");
+    }
+}
+
+/// The bodies of a FreeCAD file are named after their objects' labels by both readers, with names
+/// chosen automatically or by the solid: "Bracket" is a PartDesign Body whose internal name is
+/// "Body" (#16160). Named by product they take the file's name, as the file is one product.
+#[test]
+fn freecad_bodies_take_their_labels_not_the_files_name() {
+    use crate::StepNames::{Auto, Product, Solid};
+    for reader in READERS {
+        let named = |names| {
+            let mut got = crate::step_import_feature_read(BASED_FCSTD, "dir/two parts.FCStd", names, reader).unwrap().body_names;
+            got.sort();
+            got
+        };
+        for names in [Auto, Solid] {
+            assert_eq!(named(names), ["Bar", "Blank", "Bracket", "Stock"], "{reader:?} {names:?}");
+        }
+        assert_eq!(named(Product), ["two parts"; 4], "{reader:?}");
+    }
+}
+
+/// A label's accents and escaped characters come through both readers; a body whose object has a
+/// blank label is named after the file, as before.
+#[test]
+fn a_freecad_label_keeps_its_letters_and_a_blank_one_gives_the_files_name() {
+    use std::io::{Cursor, Read, Write};
+    // The box again, its object's label (the last in the file, after the document's own) `label`.
+    let relabelled = |label: &str| {
+        let mut files = zip::ZipArchive::new(Cursor::new(BLOCK_FCSTD)).unwrap();
+        let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..files.len() {
+            let mut f = files.by_index(i).unwrap();
+            let (name, mut bytes) = (f.name().unwrap().to_string(), Vec::new());
+            f.read_to_end(&mut bytes).unwrap();
+            if name == "Document.xml" {
+                let xml = String::from_utf8(bytes).unwrap();
+                let at = xml.rfind("name=\"Label\"").unwrap();
+                let (before, after) = xml.split_at(at);
+                assert!(after.contains("<String value=\"Block\"/>"));
+                bytes = format!("{before}{}", after.replacen("value=\"Block\"", &format!("value=\"{label}\""), 1)).into_bytes();
+            }
+            out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            out.write_all(&bytes).unwrap();
+        }
+        out.finish().unwrap().into_inner()
+    };
+    for reader in READERS {
+        assert_eq!(read(&relabelled("H\u{fc}lse &amp; \u{d8}8's"), "dir/part.FCStd", reader).body_names, ["H\u{fc}lse & \u{d8}8's"], "{reader:?}");
+        // FreeCAD's stock label, which its tree shows for the part, is a label like any other.
+        assert_eq!(read(&relabelled("Body"), "dir/part.FCStd", reader).body_names, ["Body"], "{reader:?}");
+        assert_eq!(read(&relabelled(" "), "dir/part.FCStd", reader).body_names, ["part"], "{reader:?}");
     }
 }
 
