@@ -101,9 +101,10 @@ pub fn within_polls<R>(polls: u64, f: impl FnOnce() -> R) -> (R, bool) {
 /// [`within_polls`] with the evaluations of blend faces counted instead
 /// ([`solidcore::kernel::CancelToken::after_evaluations`]): for work whose time goes into
 /// intersecting blend faces, where one check for a stop may stand for a hundred times the work of
-/// another.
-pub fn within_evaluations<R>(evaluations: u64, f: impl FnOnce() -> R) -> (R, bool) {
-    limited(CancelToken::after_evaluations(evaluations), evaluations, f)
+/// another. Stopped also where one pair of faces takes more than `each_pair` of them
+/// ([`solidcore::kernel::CancelToken::after_evaluations_or_pair`]).
+pub fn within_evaluations<R>(evaluations: u64, each_pair: u64, f: impl FnOnce() -> R) -> (R, bool) {
+    limited(CancelToken::after_evaluations_or_pair(evaluations, each_pair), evaluations, f)
 }
 
 /// The evaluations of blend faces a second try of a refused boolean may take where the doubt is

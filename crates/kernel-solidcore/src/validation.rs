@@ -2472,7 +2472,8 @@ mod tests {
                     oe.pcurve = Curve2::Spline {
                         knots: vec![t0, t0, t0, tm, tm, t1, t1, t1],
                         points: vec![uv(at(0.0)), uv(at(0.5)), uv(at(0.5)), uv(at(0.5)), uv(at(1.0))],
-                    };
+                    }
+                    .into();
                 }
             }
         }
@@ -2560,7 +2561,7 @@ mod tests {
             let Loop::Edges { edges } = l else { continue };
             for oe in edges {
                 let ([t0, t1], points) = trims[&oe.edge].clone();
-                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points };
+                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points }.into();
             }
         }
         Body::from_record(rec).unwrap()

@@ -690,6 +690,7 @@ configuration folder exists, and no client program is started. Supported:
 | `zed` | Zed's `settings.json` (`context_servers`) |
 | `vscode` | VS Code's user `mcp.json` |
 | `muse` | `$XDG_CONFIG_HOME/muse/settings.json` or `~/.config/muse/settings.json` (Muse Code; a new file gets `"schema_version": 1`) |
+| `atomcode` | `$ATOMCODE_HOME` or `~/.atomcode`, `mcp.json` ([AtomCode](https://github.com/atomgit-atomcode/atomcode)) |
 
 Only the `solidcraft` entries change; everything else in the file (other servers, comments, order)
 stays as it was. Updates replace the file atomically and keep the previous version as `<name>.bak`.

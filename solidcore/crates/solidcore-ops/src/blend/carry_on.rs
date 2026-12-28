@@ -96,10 +96,12 @@ pub trait CarryOnOps {
         close: impl FnOnce() -> Result<Option<Self::Body>, Self::Error>,
     ) -> Result<Option<Self::Body>, Self::Error>;
     /// `join`, which joins parts of the asked body, stopped once it has made `most` evaluations of
-    /// blend faces ([`solidcore::kernel::CancelToken::after_evaluations`]). `None`: it was.
+    /// blend faces, or `each_pair` of them on one pair of faces
+    /// ([`solidcore::kernel::CancelToken::after_evaluations_or_pair`]). `None`: it was.
     fn within_evaluations(
         &self,
         most: u64,
+        each_pair: u64,
         join: impl FnOnce() -> Result<Option<Self::Body>, Self::Error>,
     ) -> Option<Result<Option<Self::Body>, Self::Error>>;
     /// What stands on the asked body's face `c`, and its holes ([`super::raised_ordered`]).
@@ -969,6 +971,14 @@ pub fn carry_on_loop<O: CarryOnOps>(
 /// others took 13 to 225 seconds.
 pub const FOOT_JOIN_EVALUATIONS: u64 = 14_000_000;
 
+/// The evaluations of blend faces one pair of faces may take in the joins of [`blend_by_part`]
+/// ([`solidcore::kernel::CancelToken::after_evaluations_or_pair`]), about four seconds of them. Of
+/// 312 drawn feet (104 plates at a tenth, one and ten times their size) 254 join within
+/// [`FOOT_JOIN_EVALUATIONS`], and all but two of those stay below 3,700,000 on each pair. Each of
+/// the 35 that would run to that limit passes this one on one pair of faces that touch along a
+/// curve, most of them in half the time.
+pub const FOOT_PAIR_EVALUATIONS: u64 = 5_000_000;
+
 /// A round of a closed loop of concave edges round a boss's foot, where the boss is as wide as the
 /// flat face it stands on and parts it into pieces that meet only at the points it touches
 /// (`groups`: the loop's edges by piece, as [`crate::record_check::edges_by_touching_part`] gives
@@ -1014,7 +1024,8 @@ pub fn blend_by_part<O: CarryOnOps>(
         }
         Ok(joined)
     };
-    let Some(made) = ops.within_evaluations(FOOT_JOIN_EVALUATIONS, join) else {
+    let Some(made) = ops.within_evaluations(FOOT_JOIN_EVALUATIONS, FOOT_PAIR_EVALUATIONS, join)
+    else {
         return Ok(None);
     };
     let joined = made.map_err(failed(what))?.ok_or_else(nothing(what))?;
@@ -1254,9 +1265,13 @@ mod tests {
         fn within_evaluations(
             &self,
             most: u64,
+            each_pair: u64,
             join: impl FnOnce() -> Answer<Option<Cell>>,
         ) -> Option<Answer<Option<Cell>>> {
-            assert_eq!(most, FOOT_JOIN_EVALUATIONS);
+            assert_eq!(
+                (most, each_pair),
+                (FOOT_JOIN_EVALUATIONS, FOOT_PAIR_EVALUATIONS)
+            );
             (!self.stops).then(join)
         }
         fn raised(&self, _: &CarriedFace) -> Answer<Raised> {

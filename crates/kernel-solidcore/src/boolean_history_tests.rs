@@ -568,7 +568,7 @@ mod smlib {
         let block = boxed(-1.578424, 6.850779000000005, 19.99999, 78.414019, 84.338409, 31.80168);
         let step = crate::validation::Validation::EachStep;
         let join = || crate::validation::validating(step, || crate::boolean(&block, &slab, BoolOp::Union)).0;
-        let (made, spent) = solidcraft_smlib::stop::within_evaluations(2_000_000, join);
+        let (made, spent) = solidcraft_smlib::stop::within_evaluations(2_000_000, u64::MAX, join);
         assert!(!spent, "the join took over 2,000,000 evaluations");
         // Main refuses it too; a build that joins it needs another such join here.
         assert!(made.is_err(), "joined: find another refused join for this test");

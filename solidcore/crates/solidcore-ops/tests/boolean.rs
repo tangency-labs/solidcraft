@@ -9066,7 +9066,8 @@ fn polyhedron(
                 pcurve: Curve2::Spline {
                     knots: vec![0.0, 0.0, 1.0, 1.0],
                     points: vec![ps, pt],
-                },
+                }
+                .into(),
             });
         }
         faces.push(Face {
@@ -10615,7 +10616,8 @@ fn faceted_uv_sphere(nlat: usize, radius: f64) -> Body {
                 pcurve: Curve2::Spline {
                     knots: vec![0.0, 0.0, 1.0, 1.0],
                     points: vec![uv(pts[lo as usize]), uv(pts[hi as usize])],
-                },
+                }
+                .into(),
             });
         }
         faces.push(Face {
@@ -24321,16 +24323,19 @@ fn quarter_rod(radius: f64, height: f64, end: f64) -> Body {
         };
         let z = frame.origin[2];
         let pole = |x: f64, y: f64, w: f64| [x * radius * w, y * radius * w, z * w, w];
-        e.nurbs = Some(RecordCurve::RationalSpline {
-            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
-            homogeneous: vec![
-                pole(1.0, 0.0, 1.0),
-                pole(1.0, 1.0, w),
-                pole(0.0, 1.0, 1.0),
-                pole(-1.0, 1.0, w),
-                pole(-1.0, 0.0, 1.0),
-            ],
-        });
+        e.nurbs = Some(
+            RecordCurve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+                homogeneous: vec![
+                    pole(1.0, 0.0, 1.0),
+                    pole(1.0, 1.0, w),
+                    pole(0.0, 1.0, 1.0),
+                    pole(-1.0, 1.0, w),
+                    pole(-1.0, 0.0, 1.0),
+                ],
+            }
+            .into(),
+        );
         e.interval = [0.0, end];
         arcs.push(u32::try_from(i).unwrap());
     }
@@ -24342,7 +24347,7 @@ fn quarter_rod(radius: f64, height: f64, end: f64) -> Body {
             };
             for u in edges.iter_mut().filter(|u| arcs.contains(&u.edge)) {
                 let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-                    &mut u.pcurve;
+                    &mut *u.pcurve;
                 let last = knots[knots.len() - 1];
                 for t in knots {
                     *t *= end / last;

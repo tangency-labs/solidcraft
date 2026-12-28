@@ -5122,6 +5122,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
@@ -5763,6 +5764,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -5920,6 +5922,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -8602,6 +8605,53 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
         assert_eq!(ok, error);
         assert_eq!(work.blends, 0, "OK takes the preview's refusal: {work:?}");
     });
+}
+
+/// #42380: a round at the foot of a boss as wide as the flat it stands on, one side of which is
+/// refused, gives the same refusal with "Certify geometry" on and off, though the certified runs
+/// after a fast one do not make the sides again.
+#[test]
+fn a_foot_with_a_refused_side_is_refused_alike_with_certify_geometry_on_and_off() {
+    let round = |at: &[Vec3], radius: &str, overflow| FeatureKind::Fillet {
+        faces: Vec::new(),
+        edges: at.iter().copied().map(Position).collect(),
+        radius: radius.into(),
+        body: None,
+        style: Default::default(),
+        fit: Default::default(),
+        corner: Default::default(),
+        setbacks: Vec::new(),
+        turn: Default::default(),
+        tangent_chain: true,
+        edge_radii: Vec::new(),
+        overflow,
+        saved_radii: Vec::new(),
+    };
+    let refusal = || {
+        let mut doc = Document::new("boss as wide as its flat");
+        block(&mut doc, "Part", Vec3::ZERO, [25.2, 55.6, 13.4]);
+        let sides = [Vec3::new(25.2, 27.8, 13.4), Vec3::new(0.0, 27.8, 13.4)];
+        doc.add_feature(round(&sides, "5", crate::FilletOverflow::RollPast), None).unwrap();
+        let boss = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(12.6, 27.8, 13.4)),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "7.6".into(),
+            height: "18.6".into(),
+            operation: Operation::Join,
+            references: Vec::new(),
+        };
+        doc.add_feature(boss, None).unwrap();
+        let foot = round(&[Vec3::new(12.6, 35.4, 13.4)], "4.14", crate::FilletOverflow::KeepEdges);
+        let foot = doc.add_feature(foot, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let errors = model.results.iter().filter(|r| r.error.is_some()).count();
+        assert_eq!(errors, 1, "only the foot is refused");
+        model.result(foot).and_then(|r| r.error.clone()).unwrap_or_default()
+    };
+    let on = refusal();
+    assert!(on.contains("the blend runs off the flat face beside its edge"), "{on}");
+    assert_eq!(kernel::rigor::following_designs(refusal), on);
 }
 
 /// #42380: with "Certify geometry" off, a round at the foot of a boss as wide as the flat it stands
@@ -13066,6 +13116,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 auto_thread_diameter: false,
                 saved_drill_for: None,
                 clearance: None,
+                allowance: None,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,
@@ -15983,6 +16034,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     auto_thread_diameter: false,
                     saved_drill_for: None,
                     clearance: None,
+                    allowance: None,
                     thread_depth: None,
                     hand: Default::default(),
                     thread_class: None,
@@ -17443,6 +17495,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         living_hinge: None,
         mating: None,
         plane_trim_pieces: None,
+        name_kept_by: None,
         pattern_left_out: None,
         moved: None,
         pattern_body_layout: None,

@@ -1123,6 +1123,10 @@ fn concave_loop_round(
 /// How the rounds of [`concave_loop_round`]'s foot turn, and the round of some of its picks alone.
 type PartRound<'a> = (FilletTurn, &'a dyn Fn(&[Vec3]) -> Result<Body>);
 
+/// For tests: the count of the join a foot's sides are in, or were last ([`CarryOn`]).
+#[cfg(test)]
+static JOINING: std::sync::Mutex<Option<solidcore_ops::cancel::CancelToken>> = std::sync::Mutex::new(None);
+
 /// A round asked of a boss's foot: its edges, the bits of its radius, and what the thread's
 /// settings make of it. Kept with the body where its sides were not made or did
 /// not join ([`crate::validation::Known`]): a refused fillet is run up to four times, and would give
@@ -1331,8 +1335,15 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         })
     }
 
-    fn within_evaluations(&self, most: u64, join: impl FnOnce() -> Result<Option<Traced>>) -> Option<Result<Option<Traced>>> {
-        let (made, spent) = solidcraft_smlib::stop::within_evaluations(most, join);
+    fn within_evaluations(&self, most: u64, each_pair: u64, join: impl FnOnce() -> Result<Option<Traced>>) -> Option<Result<Option<Traced>>> {
+        let join = || {
+            #[cfg(test)]
+            if let Ok(mut joining) = JOINING.lock() {
+                *joining = solidcraft_smlib::stop::token();
+            }
+            join()
+        };
+        let (made, spent) = solidcraft_smlib::stop::within_evaluations(most, each_pair, join);
         self.stopped.set(self.stopped.get() || spent);
         (!spent).then_some(made)
     }
@@ -4427,6 +4438,31 @@ mod tests {
         // twice the radius joins in time
         let built = fillet_removing(&body, &foot, 20.0, FilletTurn::Mitre).unwrap().0;
         assert!(crate::measure(&built).unwrap().volume > crate::measure(&body).unwrap().volume);
+    }
+
+    /// Cancel works while that slow pair is intersected: the fillet ends as cancelled within a
+    /// fraction of the pair's limit, and the foot is not remembered as one that doesn't join.
+    #[test]
+    fn cancel_stops_a_foot_inside_its_slow_pair_of_faces() {
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(600.0, 800.0, 200.0)).unwrap();
+        let plate = fillet(&plate, &[Vec3::new(600.0, 400.0, 200.0), Vec3::new(0.0, 400.0, 200.0)], 50.0).unwrap();
+        let boss = crate::cylinder(Vec3::new(300.0, 400.0, 200.0), Vec3::Z, 250.0, 150.0).unwrap();
+        let body = crate::boolean(&plate, &boss, crate::BoolOp::Union).unwrap().unwrap();
+        let foot = tangent_chain(&body, &[Vec3::new(300.0, 650.0, 200.0)]).unwrap();
+        let made = || JOINING.lock().unwrap().as_ref().and_then(|t| t.polls()).unwrap_or(0);
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let refused = std::thread::scope(|s| {
+            let work = s.spawn(|| stop.within(|| fillet_removing(&body, &foot, 10.0, FilletTurn::Mitre).map(|_| ())));
+            // from 3,000,000 evaluations on the slow pair is being intersected: no other is as long
+            while made() < 3_000_000 && !work.is_finished() {
+                std::thread::yield_now();
+            }
+            stop.stop();
+            work.join().unwrap()
+        });
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "at {}: {refused:?}", made());
+        assert!((3_000_000..4_500_000).contains(&made()), "{}", made());
+        assert!(body.known.lock().unwrap().unjoined.is_empty());
     }
 
     /// solidcraft#39492: the foot of a wall that leans over the floor by 112.714 degrees, rounded by
