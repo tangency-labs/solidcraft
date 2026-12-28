@@ -3387,4 +3387,44 @@ fn a_moved_hole_is_not_guessed_among_equal_ones() {
     assert_eq!(clearly_nearest(p(10.0, 1.0), &circles, &[p(0.0, 1.0)]), None);
     assert_eq!(clearly_nearest(p(400.0, 0.0), &circles[..1], &[]), Some(7), "the only one of its size");
     assert_eq!(clearly_nearest(Vec2::ZERO, &[], &[]), None);
+    // The only circle left is not the hole's from 10 when one from 20 is as near to it.
+    assert_eq!(clearly_nearest(p(10.0, 1.0), &circles[1..], &[p(20.0, 1.0)]), None);
+}
+
+/// #15447: of three equal holes, each saved as two halves, the middle one is taken away and the
+/// other two move. Each of the two circles is cut where the halves of the hole it was met, in
+/// whatever order the holes were saved: the middle hole claims neither.
+#[test]
+fn a_hole_taken_away_does_not_claim_an_equal_one_that_moved() {
+    let half = |c: Vec2, r: Vec2| LinkGeom::Arc { c, a: c + r, b: c - r };
+    // The halves of each hole meet at another angle, so that a mix-up shows.
+    let turn = [Vec2::new(3.0, 0.0), Vec2::new(0.0, 3.0), Vec2::new(1.8, 2.4)];
+    for (order, now) in [([0, 1, 2], [Some(1.0), None, Some(19.0)]), ([2, 1, 0], [Some(1.0), None, Some(19.0)])]
+        .into_iter()
+        // Two of the three taken away: the one circle left goes to the nearest hole.
+        .chain([([0, 1, 2], [None, None, Some(16.0)]), ([2, 0, 1], [None, None, Some(16.0)])])
+    {
+        let saved: Vec<LinkGeom> = order
+            .iter()
+            .flat_map(|&k| {
+                let at = Vec2::new(10.0 * k as f64, 0.0);
+                [half(at, turn[k]), half(at, -turn[k])]
+            })
+            .collect();
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &saved).unwrap();
+        let fresh: Vec<LinkGeom> = now.iter().flatten().map(|x| LinkGeom::Circle(Vec2::new(*x, 0.0), 3.0)).collect();
+        let cut = sk.saved_halves(&link, &fresh).unwrap();
+        let expected: Vec<(Vec2, Vec2)> = now
+            .iter()
+            .zip(turn)
+            .filter_map(|(x, turn)| Some((Vec2::new((*x)?, 0.0), turn)))
+            .flat_map(|(at, turn)| [(at, at + turn), (at, at - turn)])
+            .collect();
+        assert_eq!(cut.len(), expected.len(), "{order:?} {now:?}: {cut:?}");
+        for (arc, (centre, start)) in cut.iter().zip(expected) {
+            let LinkGeom::Arc { c, a, .. } = arc else { panic!("{order:?} {now:?}: {arc:?}") };
+            assert!(c.dist(centre) < 1e-12 && a.dist(start) < 1e-12, "{order:?} {now:?}: {arc:?}, not from {start:?}");
+        }
+    }
 }

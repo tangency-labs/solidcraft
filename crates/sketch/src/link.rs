@@ -1570,7 +1570,7 @@ fn first_use_order(lay: &Layout) -> (Vec<usize>, HashMap<usize, usize>) {
 /// of that size that moved, was within twice that distance of it either. Holes that change places
 /// or move far are not told apart.
 fn clearly_nearest(centre: Vec2, circles: &[(usize, Vec2)], others: &[Vec2]) -> Option<usize> {
-    if let [(only, _)] = circles {
+    if let ([(only, _)], []) = (circles, others) {
         return Some(*only);
     }
     let (i, at) = *circles.iter().min_by(|x, y| x.1.dist(centre).total_cmp(&y.1.dist(centre)))?;
@@ -2098,8 +2098,19 @@ impl Sketch {
         let mut pieces: std::collections::BTreeMap<usize, Vec<LinkGeom>> = std::collections::BTreeMap::new();
         let mut placed = std::collections::BTreeSet::new();
         let mut moved: Vec<usize> = (0..groups.len()).collect();
-        // Every circle still about its old centre first, then those that moved.
-        for stayed in [true, false] {
+        // Every circle still about its old centre first, then those that clearly moved, then a circle
+        // that is the only one of its size to have moved: it goes to the nearest hole left over.
+        #[derive(PartialEq)]
+        enum Pass {
+            Stayed,
+            Moved,
+            OnlyOne,
+        }
+        let mut stayed = std::collections::BTreeSet::new();
+        for pass in [Pass::Stayed, Pass::Moved, Pass::OnlyOne] {
+            if pass == Pass::Moved {
+                stayed = pieces.keys().copied().collect();
+            }
             for k in std::mem::take(&mut moved) {
                 let Some(g) = groups.get(k) else { continue };
                 let tol = 1e-6 * (1.0 + g.2);
@@ -2115,7 +2126,7 @@ impl Sketch {
                 // hole made larger); else the only one of the same size (a hole moved), or of
                 // several the clearly nearest one (two holes moved, #15447); else the one circle an
                 // edge link is.
-                let at = if stayed {
+                let at = if pass == Pass::Stayed {
                     let same_centre = free.iter().filter(|(_, c, _)| c.dist(g.1) <= tol);
                     same_centre.min_by(|x, y| (x.2 - g.2).abs().total_cmp(&(y.2 - g.2).abs())).map(|x| x.0)
                 } else {
@@ -2126,8 +2137,17 @@ impl Sketch {
                         .filter(|(j, o)| *j != k && !placed.contains(j) && (o.2 - g.2).abs() <= tol)
                         .map(|(_, o)| o.1)
                         .collect();
-                    clearly_nearest(g.1, &same_size, &others)
-                        .or_else(|| if geom.len() == 1 && groups.len() == 1 { circles.first().copied() } else { None })
+                    if pass == Pass::Moved {
+                        clearly_nearest(g.1, &same_size, &others)
+                    } else {
+                        let of_size = |i: &usize| matches!(geom.get(*i), Some(LinkGeom::Circle(_, r)) if (r - g.2).abs() <= tol);
+                        let one_moved = circles.iter().filter(|i| !stayed.contains(*i) && of_size(i)).count() == 1;
+                        match same_size[..] {
+                            [(i, at)] if one_moved && others.iter().all(|o| o.dist(at) >= g.1.dist(at)) => Some(i),
+                            _ if geom.len() == 1 && groups.len() == 1 => circles.first().copied(),
+                            _ => None,
+                        }
+                    }
                 };
                 let Some(at) = at else {
                     moved.push(k);
