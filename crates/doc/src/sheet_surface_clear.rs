@@ -123,7 +123,7 @@ impl SurfaceSheet {
             .filter(|&z| {
                 folded.dev.zones.get(z).is_some_and(|zone| {
                     let own = zone.joint == j || zone.panels.contains(&f) || zone.panels.contains(&p);
-                    !own && folded.bent(zone.joint).is_some_and(|bent| near(&bent_box(&bent, &zone.region, t)))
+                    !own && folded.bent(zone.joint).is_some_and(|bent| near(&bent_box(&bent, &zone.region, t, |p| p)))
                 })
             })
             .collect();
