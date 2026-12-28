@@ -283,6 +283,7 @@ written as the operations it counts:
 | `eval::sphere` (`Coefficient::finish`) | γ_(8 + 8·degree + terms) | a Bernstein coefficient of \|H − CW\|² − R²W² |
 | `blend::fillet_section::recertify::precision_floor` | G (D + γ_K M), K = 2(n + 1) + 6 | the net's rows from the stations |
 | `surface::procedural_sweep::ProceduralSweep::floor` | G γ_(2(p+3)+24) (A + (R + λ)Θ + R) | the sweep's net and evaluation |
+| `surface::surface::p8` (`revolved_rounding`) | γ_64 (Σ over the two surfaces of (1 + \|slope\|) · farthest corner from its own origin + \|radius\|) | a distance across an axis, a height or a radius read in the bound on how far two cones or spheres part, and the distance between two axes |
 | `surface::implicit::lies_on` | γ_K, K = 4d(p + 1)(q + 1) + 16 | an implicit equation's Bernstein coefficient |
 | `surface::implicit::side_bounds` | the patches' points widened by `off_surface_bound`'s γ_(8L+16) A (and γ W_max in the weights), then rounded interval arithmetic: the move to the placement's frame and every Bernstein coefficient of W^d F, each binomial weight an exact integer | \|F\| over a Bézier patch of a net of a sphere, cone or torus, the certified line solve's side test dividing it by F's other factor |
 | `query::tangent_edge` (`node_error`, `lebesgue`, `piece_bound`, `acute_piece_bound`, `obtuse_bound`) | δ = (γ_4 π + 4u + γ_3(\|m\|/h + 1)) (1 + γ_4): the angle, its cosine (libm, 2 ulps) and the mapped node; Λ ×(1 + 16u); the atan/atan2/acos results ×(1 + 8u) | the Chebyshev nodes' rounding (the Markov term ΛδD²) and the tangency angle bound |
@@ -695,7 +696,8 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    yet: its feet are solved again, and its arcs' weights come from trigonometric functions).
 9. **A record rebuilds bit for bit.** Written, read back and rebuilt, a definition evaluates as the
    one written; evaluation is a pure function of the definition, and the station memo keys a
-   definition by its identity (`DefinitionIdentity`), so two threads agree with one bit for bit.
+   definition by its identity (`DefinitionIdentity`), and the one kernels share by its content, so
+   two threads agree with one bit for bit.
 10. **Motions move the definition.** A transform moves S with B and adds its rounding to ε;
     a motion a definition cannot follow (`KeptDefinition::follows`: a sweep under a non-uniform
     scale) drops it rather than keep a wrong one.
