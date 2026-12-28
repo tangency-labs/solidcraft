@@ -11124,7 +11124,7 @@ mod tests {
             .unwrap_err();
             assert!(
                 matches!(
-                    error.failure().map(|f| &f.reason),
+                    error.root_cause().failure().map(|f| &f.reason),
                     Some(Reason::Offset(OffsetFailure::Collapses { .. }))
                 ),
                 "d {d}: {error}"
