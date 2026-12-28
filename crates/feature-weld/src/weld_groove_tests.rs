@@ -854,14 +854,105 @@ fn a_wall_with_a_hole_inside_is_refused_as_interrupted() {
     assert_eq!(got, GrooveRefusal::GrooveFaceInterrupted { part: JointPart::Right, face: faces[1][0] });
 }
 
-/// The same with a notch 2 deep cut into the right plate's top, 40 to 60 along the joint: one loop,
-/// but the wall's toe run has a gap, so it is refused as interrupted.
+/// W882: a hole of 4 drilled 20 deep into that wall, its bottom inside the plate, and a square pocket as deep: the
+/// weld closes the mouth and is whole, the gap 1 × 8 × 120 = 960 mm³, told once.
 #[test]
-fn a_wall_with_a_notch_in_its_edge_is_refused_as_interrupted() {
+fn a_wall_with_a_blind_hole_is_welded_over_and_told_w882() {
+    use solidcraft_kernel::{BoolOp, boolean};
+    let from = Plane { origin: Vec3::new(-1.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let whole = || along_x(&[(-8.0, 0.0), (0.0, 0.0), (0.0, 120.0), (-8.0, 120.0)], &[]);
+    let drill = solidcraft_kernel::cylinder([-1.0, -4.0, 60.0].into(), [1.0, 0.0, 0.0].into(), 2.0, 21.5).unwrap();
+    let square = [(-6.0, 50.0), (-2.0, 50.0), (-2.0, 70.0), (-6.0, 70.0)].map(|(y, z)| Vec2::new(y, z));
+    let pocket = extrude_planar_regions(&from, &[Region2 { outer: Loop2::polygon(&square), holes: Vec::new() }], 0.0, 21.5).unwrap();
+    for (what, tool) in [("a drilled hole", drill), ("a pocket", pocket)] {
+        let right = boolean(&whole(), &tool, BoolOp::Cut).unwrap().unwrap();
+        let wall = facing(&right, [-1.0, 0.0, 0.0]);
+        // (the hole's bottom looks the same way: the wall is the face at x 0.5)
+        let wall: Vec<usize> = wall.into_iter().filter(|&f| right.planar_face(f).is_some_and(|p| p.origin.x < 1.0)).collect();
+        let left = i_groove_left();
+        let faces = [facing(&left, [1.0, 0.0, 0.0]), wall];
+        let got = weld(&[left, right], &faces, &flat()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let volume = got.body.volume_at(1e-9).unwrap();
+        assert!((volume - 960.0).abs() < 1e-3, "{what}: {volume}");
+        assert_eq!(got.notes().iter().filter(|n| n.text.contains("closes its mouth")).count(), 1, "{what}: {:?}", got.notes());
+    }
+}
+
+/// W882b: a box section 120 x 8 with walls of 2, closed by its own metal 20 behind its end: its bore (2 to 118) stops 2 from
+/// both ends of the end face, no more than twice the wall of 2 over it, so it is no pocket to be welded over.
+#[test]
+fn a_box_section_closed_behind_its_end_is_not_welded_over_w882b() {
+    use solidcraft_kernel::{BoolOp, boolean};
+    let from = Plane { origin: Vec3::new(-1.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let bore = [(-6.0, 2.0), (-2.0, 2.0), (-2.0, 118.0), (-6.0, 118.0)].map(|(y, z)| Vec2::new(y, z));
+    let bore = extrude_planar_regions(&from, &[Region2 { outer: Loop2::polygon(&bore), holes: Vec::new() }], 0.0, 21.5).unwrap();
+    let whole = along_x(&[(-8.0, 0.0), (0.0, 0.0), (0.0, 120.0), (-8.0, 120.0)], &[]);
+    let right = boolean(&whole, &bore, BoolOp::Cut).unwrap().unwrap();
+    // (the bore's bottom looks the same way: the end is the face at x 0.5)
+    let end: Vec<usize> = facing(&right, [-1.0, 0.0, 0.0]).into_iter().filter(|&f| right.planar_face(f).is_some_and(|p| p.origin.x < 1.0)).collect();
+    let left = i_groove_left();
+    let faces = [facing(&left, [1.0, 0.0, 0.0]), end];
+    let got = weld(&[left, right], &faces, &flat()).unwrap_err();
+    assert_eq!(got, GrooveRefusal::GrooveFaceInterrupted { part: JointPart::Right, face: faces[1][0] });
+}
+
+/// The same with a notch 2 deep cut into the right plate's top, 40 to 60 along the joint: one loop,
+/// but the wall's toe run has a gap, so it is whole from 0 to 40 and from 60 to 120 only (W882b), whichever end
+/// the joint is read from.
+#[test]
+fn a_wall_with_a_notch_in_its_edge_is_whole_on_both_sides_of_it() {
     let right = along_x(&[(-8.0, 0.0), (0.0, 0.0), (0.0, 40.0), (-2.0, 40.0), (-2.0, 60.0), (0.0, 60.0), (0.0, 120.0), (-8.0, 120.0)], &[]);
     let (parts, faces) = i_groove_with(right);
     let got = weld(&parts, &faces, &flat()).unwrap_err();
-    assert_eq!(got, GrooveRefusal::GrooveFaceInterrupted { part: JointPart::Right, face: faces[1][0] });
+    let GrooveRefusal::SectionChanges { stretches } = &got else { panic!("{got:?}") };
+    let is = |want: [f64; 4]| {
+        let ends: Vec<f64> = stretches.iter().flat_map(|s| [s.from, s.to]).collect();
+        ends.len() == 4 && ends.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)
+    };
+    assert!(is([0.0, 40.0, 60.0, 120.0]) || is([0.0, 60.0, 80.0, 120.0]), "{got:?}");
+}
+
+/// W882c: a notch 2 deep in the top of the right plate, z 40 to 60. The round groove, (16 + 32 pi) mm2: a bead on 0 to 40 and on
+/// 60 to 120, 100 of it, one arc each. The bevel that drifts 4 over the 120: the same two, each as large as its middle section is
+/// long, 40 of it at z 20 and 60 at z 90.
+#[test]
+fn a_notch_in_a_round_or_a_drifting_wall_leaves_both_its_sides_w882c() {
+    let notched = |part: &Body| {
+        let from = Plane { origin: Vec3::new(0.0, 0.0, 40.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+        let corners = [(0.0, -2.0), (50.0, -2.0), (50.0, 1.0), (0.0, 1.0)].map(|(x, y)| Vec2::new(x, y));
+        let tool = swept_loop(&from, Loop2::polygon(&corners), 20.0);
+        boolean(part, &tool, BoolOp::Cut).unwrap().unwrap()
+    };
+    let top = |b: &Body| facing(b, UP).into_iter().find(|&f| b.planar_face(f).is_some_and(|p| p.origin.y.abs() < 1e-6)).unwrap();
+    let laid = |left: &Body, lf: &[usize], right: &Body, rf: &[usize]| -> Vec<f64> {
+        let picks = [GroovePick { part: left, faces: lf, outer: top(left) }, GroovePick { part: right, faces: rf, outer: top(right) }];
+        let open = interrupted([&picks[0], &picks[1]]).unwrap().expect("two stretches");
+        let bead = |s: &Stretch| groove_weld_over([&picks[0], &picks[1]], &flat(), *s, None, false).unwrap().body.volume_at(1e-9).unwrap();
+        open.iter().map(bead).collect()
+    };
+    let check = |what: &str, mut got: Vec<f64>, want: [f64; 2], share: f64| {
+        got.sort_by(f64::total_cmp);
+        assert!(got.len() == 2 && got.iter().zip(want).all(|(v, w)| (v - w).abs() <= share * w), "{what}: {got:?}, by hand {want:?}");
+    };
+
+    let ([left, right], [lf, _]) = round_groove();
+    let right = notched(&right);
+    let rf: Vec<usize> = (0..right.face_count()).filter(|&f| right.face_plane_normal(f).unwrap().is_none()).collect();
+    let area = 16.0 + 32.0 * std::f64::consts::PI;
+    check("a round wall", laid(&left, &lf, &right, &rf), [40.0 * area, 60.0 * area], 1e-6);
+
+    let a = (4.0_f64 / 120.0).det_atan();
+    let ([left, _], [lf, _]) = y_groove();
+    let right = notched(&drafted_right(a).0);
+    let t = 30.0_f64.to_radians().det_tan();
+    let close = |n: [f64; 3]| {
+        (0..right.face_count())
+            .filter(|&f| right.face_plane_normal(f).unwrap().is_some_and(|m| m.value.iter().zip(n).all(|(a, b)| (a - b).abs() < 0.05)))
+            .collect::<Vec<_>>()
+    };
+    let rf = [close(unit(-1.0, t)), close([-1.0, 0.0, 0.0])].concat();
+    assert_eq!(rf.len(), 2, "{rf:?}");
+    check("a drifting wall", laid(&left, &lf, &right, &rf), [40.0 * drafted_area(a, 20.0), 60.0 * drafted_area(a, 90.0)], 1e-4);
 }
 
 /// CodeRabbit on #22033: the right wall's square end at z = 0 is two collinear edges, so its reads

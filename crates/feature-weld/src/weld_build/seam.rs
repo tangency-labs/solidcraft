@@ -6,7 +6,7 @@ use solidcraft_kernel::Body;
 use solidcraft_kernel::ops::join_pieces;
 
 use super::beside::place_on;
-use super::{DEFAULT_REACH_MM, Picked, TOUCH, dot, picked, to_segment, two_largest, vadd, vscale, vsub, vunit};
+use super::{DEFAULT_REACH_MM, Picked, TOUCH, dot, end_across, picked, to_segment, two_largest, vadd, vscale, vsub, vunit};
 use crate::weld::WeldSettings;
 use crate::weld_fillet_apart::FilletNotice;
 use crate::weld_tolerance::{AWS_SHEET_CORNER_MAX, Deviation, Family, Joint, Sizes};

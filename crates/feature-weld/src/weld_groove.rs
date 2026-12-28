@@ -861,6 +861,8 @@ pub struct TFillet {
     pub stem: f64,
     /// The leg along the through part's outer face, away from the stem (z2, mm).
     pub through: f64,
+    /// The root gap asked under it, not the parts' own: the stem's wall moves, the parts stay.
+    pub gap: Option<f64>,
 }
 
 /// The weld of a T joint's groove with a fillet over it, as one body (Q23): the groove filled
@@ -958,11 +960,20 @@ pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions
     if through {
         return Err(GrooveRefusal::Invalid("a backing strip goes under a butt or corner joint's root, not a T joint's"));
     }
-    let joint = cut(picks, parts, through, zone)?;
-    let (over, walls) = match joint.stretches.as_slice() {
-        [(s, walls)] if s.from <= zone && s.to >= joint.end - joint.start - zone => (*s, walls),
-        _ => return Err(joint.refusal()),
-    };
+    let joint = cut(picks, parts, through, zone)?.ended(false, true, zone);
+    let (over, walls) = joint.held_to(None, zone)?;
+    on_backing(picks, &joint, options, backing, (over, walls), zone)
+}
+
+/// The weld of `joint` on `backing` over its stretch `over` with these walls.
+fn on_backing(
+    picks: [&GroovePick<'_>; 2],
+    joint: &Joint,
+    options: &FillOptions,
+    backing: Backing<'_>,
+    (over, walls): (Stretch, &[Vec<Seg2>; 2]),
+    zone: f64,
+) -> Result<GrooveWeld> {
     let piece = Piece { frame: &joint.frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
     let (Some(left), Some(right)) = (walls[0].last(), walls[1].last()) else {
         return Err(GrooveRefusal::Invalid("no groove face picked"));
@@ -1006,7 +1017,7 @@ pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions
             }
         }
     }
-    build(picks, &joint, over, walls, options, zone, None)
+    build(picks, joint, over, walls, options, zone, None)
 }
 
 /// The picks with a T joint's stem first, their parts as passed, and whether the second is a
@@ -1069,6 +1080,30 @@ pub(crate) fn level_ends(walls: &mut [Vec<Seg2>; 2], tol: f64) {
 }
 
 impl Joint {
+    /// This joint, with `level` every stretch's walls ended level at the root ([`level_ends`]), and
+    /// with `lowest` a depth filled from the bottom up ([`lowest`]).
+    fn ended(mut self, level: bool, lowest: bool, zone: f64) -> Self {
+        (self.level, self.lowest) = (level, lowest);
+        if level {
+            self.stretches.iter_mut().for_each(|(_, walls)| level_ends(walls, zone * ALLOWANCE));
+        }
+        self
+    }
+
+    /// The stretch `over` of it that keeps one section, no longer than that, and its walls; `None`: all of the joint.
+    fn held_to(&self, over: Option<Stretch>, zone: f64) -> Result<(Stretch, &[Vec<Seg2>; 2])> {
+        let Some(over) = over else {
+            return match self.stretches.as_slice() {
+                [(s, walls)] if s.from <= zone && s.to >= self.end - self.start - zone => Ok((*s, walls)),
+                _ => Err(self.refusal()),
+            };
+        };
+        let within = |s: &Stretch| s.from <= over.from + zone && over.to <= s.to + zone;
+        let Some((s, walls)) = self.stretches.iter().find(|(s, _)| within(s)) else { return Err(self.refusal()) };
+        let held = Stretch { from: over.from.max(s.from), to: over.to.min(s.to) };
+        if held.to - held.from > zone { Ok((held, walls)) } else { Err(self.refusal()) }
+    }
+
     /// The refusal that names the joint's stretches.
     fn refusal(&self) -> GrooveRefusal {
         GrooveRefusal::SectionChanges { stretches: self.stretches.iter().map(|(s, _)| *s).collect() }
@@ -1173,10 +1208,25 @@ fn cut(picks: [&GroovePick<'_>; 2], parts: [JointPart; 2], through: bool, zone: 
     let mut reads: [Vec<FaceRead>; 2] = [Vec::new(), Vec::new()];
     for ((((pick, part), f), read), whole) in picks.into_iter().zip(parts).zip(&faces).zip(&mut reads).zip([false, through]) {
         for &face in f {
-            match face_read(pick, part, face, &frame, d, zone, whole)? {
-                Some(r) if r.span[1] - r.span[0] > zone => read.push(r),
-                Some(_) => return Err(GrooveRefusal::GrooveFaceNeverWhole { part, face }),
-                None => return Err(GrooveRefusal::GrooveFaceNotStraight { part, face }),
+            let found: Vec<FaceRead> = match face_read(pick, part, face, &frame, d, zone, whole) {
+                Err(e @ GrooveRefusal::GrooveFaceInterrupted { .. }) => beside_notches(pick, face, &frame, d, zone)?.ok_or(e)?,
+                got => got?.into_iter().collect(),
+            };
+            // (a corner cut out at the edge's end leaves no length between its runs' ends; of a drifting wall with a notch only the
+            // notch's floor may run straight along the joint)
+            let unread = |r: &FaceRead| r.span[1] - r.span[0] <= zone || (r.section.is_none() && r.runs.is_none());
+            let found = if !whole && !found.is_empty() && found.iter().all(unread) {
+                beside_notches(pick, face, &frame, d, zone)?.unwrap_or(found)
+            } else {
+                found
+            };
+            if found.is_empty() {
+                return Err(GrooveRefusal::GrooveFaceNotStraight { part, face });
+            }
+            let before = read.len();
+            read.extend(found.into_iter().filter(|r| r.span[1] - r.span[0] > zone));
+            if read.len() == before {
+                return Err(GrooveRefusal::GrooveFaceNeverWhole { part, face });
             }
         }
     }
@@ -1708,9 +1758,17 @@ fn build(
             shut_at_root(&mut moved, tol);
             Some(moved)
         }
-        _ => return Err(GrooveRefusal::Invalid("a root gap asked on a T or corner joint is not built yet: it is built between butt plates")),
+        (Some(g), ..) => {
+            let run = Piece { frame: &frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
+            Some(t_or_corner_at_gap(picks, joint, walls, g, &run)?)
+        }
     };
     let [left_wall, right_wall] = at_gap.as_ref().unwrap_or(walls);
+    // blended toes on a T: the face filled with sharp toes, each then run out over its own part (B21-U6)
+    // (a depth filled from the root up ends between the groove's walls: its toes stay sharp, told by [`lowest`])
+    let buried = joint.lowest && lowest([left_wall, right_wall], depth_normal, options, tol).is_some();
+    let (sharp, overlap) = if joint.through && !buried { toes::sharp(options, zone) } else { (*options, None) };
+    let options = &sharp;
     let along = [joint.start + over.from, joint.start + over.to];
     let piece = Piece { frame: &frame, d: joint.d, along, zone };
     // shortcut: no groove only between butt plates; coincident walls elsewhere get the fill's
@@ -1809,6 +1867,21 @@ fn build(
     })?;
     let mut fill = fill;
     let mut own: Vec<WeldNote> = Vec::new();
+    // (a T's through part is welded on its outer face, whose holes lie clear of the weld)
+    let mut holed = false;
+    for pick in picks.iter().take(if joint.through { 1 } else { 2 }) {
+        for &face in pick.faces {
+            holed = holed || blind_holes(pick.part, face)?.is_some();
+        }
+    }
+    if holed {
+        let text = "a plate has a hole in the edge welded: the weld closes its mouth, and the hole behind it stays empty";
+        own.push(WeldNote { text: text.to_owned(), warning: false });
+    }
+    if let Some(asked) = overlap {
+        let corner = toes::groove_corner(left_wall, right_wall)?;
+        own.extend(toes::run_out(&mut fill, picks, &corner, None, options.face, asked, &piece)?);
+    }
     if butt && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (left_wall.first(), left_wall.last(), right_wall.first(), right_wall.last()) {
         let ([lt, lr], [rt, rr]) = ([ends(lf).0, ends(ll).1], [ends(rf).0, ends(rl).1]);
         own.extend(misalignment((rt.y - lt.y).abs(), [lt.y - lr.y, rt.y - rr.y], tol));
@@ -1923,6 +1996,301 @@ pub(crate) fn lowest(walls: [&[Seg2]; 2], depth_normal: Option<Vec2>, options: &
     let walls = [turned(&below(&left, level, tol)?, &back), turned(&below(&right, level, tol)?, &back)];
     Some(LowestFill { walls, options: FillOptions { face, depth: None, ..*options }, told })
 }
+
+/// `wall`, running down from its toe, from where it last passes `level` to its end; `None` where it does
+/// not come down to it.
+fn below(wall: &[Seg2], level: f64, tol: f64) -> Option<Vec<Seg2>> {
+    let mut kept: Vec<Seg2> = Vec::new();
+    for &s in wall.iter().rev() {
+        let (a, b) = ends(&s);
+        if a.y <= level + tol {
+            kept.push(s);
+            if a.y >= level - tol {
+                break;
+            }
+            continue;
+        }
+        if b.y < level - tol {
+            kept.push(match s {
+                Seg2::Line { .. } => Seg2::Line { a: lerp([(a.y, a), (b.y, b)], level), b },
+                Seg2::Arc { center, radius, start, sweep } => {
+                    let up = (level - center.y) / radius;
+                    let at = up.det_atan2((1.0 - up * up).max(0.0).sqrt());
+                    // the last of the two places on the circle at that level that lie on the arc
+                    let turn = [at, std::f64::consts::PI - at]
+                        .into_iter()
+                        .map(|t| ((t - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU))
+                        .filter(|&t| t < sweep.abs())
+                        .max_by(f64::total_cmp)?
+                        .copysign(sweep);
+                    Seg2::Arc { center, radius, start: start + turn, sweep: sweep - turn }
+                }
+                _ => return None,
+            });
+        }
+        break;
+    }
+    kept.reverse();
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// `walls` of butt plates that touch at the root, each run on down the root faces that lie against each
+/// other, which are read as no groove faces: at a root gap asked they are its two sides (B20-7). As
+/// they are where the plates stand apart, or a root face does not go straight down to its plate's
+/// underside (nothing under the root, or the other side of a groove cut from both faces).
+///
+/// # Errors
+/// The errors of the kernel calls.
+fn with_root_faces(picks: [&GroovePick<'_>; 2], walls: &[Vec<Seg2>; 2], piece: &Piece<'_>) -> Result<[Vec<Seg2>; 2]> {
+    let tol = piece.zone * ALLOWANCE;
+    let mut whole = walls.clone();
+    let [Some(l), Some(r)] = [walls[0].last(), walls[1].last()] else { return Ok(whole) };
+    if !near(ends(l).1, ends(r).1, tol) {
+        return Ok(whole);
+    }
+    // (1 mm in from the groove, as [`build`] measures plates that touch)
+    for ((pick, wall), aside) in picks.into_iter().zip(&mut whole).zip([-1.0, 1.0]) {
+        let (Some(toe), Some(end)) = (wall.first().map(|s| ends(s).0), wall.last().map(|s| ends(s).1)) else { return Ok(walls.clone()) };
+        let Some(thickness) = thickness_below(pick, Vec2::new(toe.x + aside, toe.y), piece)? else { return Ok(walls.clone()) };
+        let under = Vec2::new(end.x, toe.y - thickness);
+        let on = |p: Vec2| pick.part.nearest_face(piece.in_space(p).into()).is_some_and(|(d, _)| d <= tol);
+        if (end - under).y <= tol || !on(under) {
+            return Ok(walls.clone());
+        }
+        wall.push(Seg2::Line { a: end, b: under });
+    }
+    Ok(whole)
+}
+
+/// `walls` (left, right) of a joint round an axis, read in the plane `frame` through it, at the root gap `gap` asked, as
+/// [`build`] has them between plates: root faces that touch are its sides, and each wall moves half the difference across. On a T
+/// (`through`) the stem's, the left one, moves alone ([`stem_at_gap`]). `floor`: the axis, past which none runs.
+///
+/// # Errors
+/// The errors of the kernel calls.
+pub(crate) fn walls_at_gap(
+    picks: [&GroovePick<'_>; 2],
+    frame: &Plane,
+    walls: &[Vec<Seg2>; 2],
+    (gap, through, floor): (f64, bool, f64),
+    zone: f64,
+) -> Result<[Vec<Seg2>; 2]> {
+    let tol = zone * ALLOWANCE;
+    let section = Piece { frame, d: [0.0; 3], along: [0.0; 2], zone };
+    let mut whole = if through { with_stem_root_face(picks[0], walls, &section)? } else { with_root_faces(picks, walls, &section)? };
+    // (a solid bar's root face ends at the axis)
+    for wall in &mut whole {
+        if let Some(Seg2::Line { a, b }) = wall.last_mut()
+            && a.y >= floor - tol
+            && b.y < floor
+        {
+            b.y = floor;
+            if near(*a, *b, tol) && wall.len() > 1 {
+                wall.pop();
+            }
+        }
+    }
+    if through {
+        return Ok(stem_at_gap(whole, gap, tol));
+    }
+    let [left, right] = &whole;
+    let (Some(l), Some(r)) = (left.last(), right.last()) else { return Ok(whole) };
+    let half = (gap - cad_geom::section_points::right_of(ends(l).1, ends(r).1)) / 2.0;
+    let mut moved = [crate::weld_float::moved(left, Vec2::new(-half, 0.0)), crate::weld_float::moved(right, Vec2::new(half, 0.0))];
+    shut_at_root(&mut moved, tol);
+    Ok(moved)
+}
+
+/// The walls of a T, its stem's moved along the stem until it stands `gap` off the face it stands on, which stays. At a gap
+/// of 0 a root face that comes to lie on that face is no side of the groove.
+fn stem_at_gap([left, mut right]: [Vec<Seg2>; 2], gap: f64, tol: f64) -> [Vec<Seg2>; 2] {
+    let (Some(end), Some(stop)) = (left.last().map(|s| ends(s).1), right.last().map(|s| ends(s).1)) else { return [left, right] };
+    // (a gap is measured square to the face, which a leaning stem meets aslant)
+    let lean = match right.last() {
+        Some(Seg2::Line { a, b }) if cad_geom::section_points::height_between(*a, *b) > tol => {
+            span(*a, *b).map_or(1.0, |long| long / cad_geom::section_points::height_between(*a, *b))
+        }
+        _ => 1.0,
+    };
+    let mut left = crate::weld_float::moved(&left, Vec2::new(cad_geom::section_points::right_of(end, stop) - gap * lean, 0.0));
+    while let ([_, .., Seg2::Line { a: p, b: q }], Some(Seg2::Line { a, b })) = (left.as_slice(), right.last_mut()) {
+        let (p, q, line) = (*p, *q, [(a.y, *a), (b.y, *b)]);
+        let on = |at: Vec2| near(lerp(line, at.y), at, tol);
+        if cad_geom::section_points::height_between(*a, *b) <= tol || near(p, *a, tol) || !on(p) || !on(q) {
+            break;
+        }
+        *b = p;
+        left.pop();
+    }
+    [left, right]
+}
+
+/// `walls` of a T or a corner joint at the root gap `gap` asked; the parts stay where they are. A T's stem moves alone
+/// ([`stem_at_gap`]). Of a corner's parts each moves along its own outer face, so that the bead's toes stay on them, and as
+/// much of the way as that face runs across the gap: half each where both lean alike to it, all of it for a plate whose end
+/// stands against the side of the other. Root faces that touch are the gap's sides, as between butt plates.
+///
+/// # Errors
+/// The errors of the kernel calls.
+fn t_or_corner_at_gap(picks: [&GroovePick<'_>; 2], joint: &Joint, walls: &[Vec<Seg2>; 2], gap: f64, piece: &Piece<'_>) -> Result<[Vec<Seg2>; 2]> {
+    let tol = piece.zone * ALLOWANCE;
+    // (one side of a groove cut from both faces ends at its root: the rest is the other side's)
+    if joint.through {
+        let mut whole = if joint.level { walls.clone() } else { with_stem_root_face(picks[0], walls, piece)? };
+        // a plate that ends, or has a hole, under the stem's root face: the bead stops at the groove's root
+        if let Some(&Seg2::Line { a, b }) = whole[1].last()
+            && !(on_face_along(picks[1], picks[1].outer, b, piece)? && whole_under(picks[1], picks[1].outer, a, b, piece)?)
+        {
+            whole = walls.clone();
+        }
+        return Ok(stem_at_gap(whole, gap, tol));
+    }
+    let mut whole = walls.clone();
+    let [Some(l), Some(r)] = [walls[0].last(), walls[1].last()] else { return Ok(whole) };
+    let (from, to) = (ends(l).1, ends(r).1);
+    let dot = |u: [f64; 3], v: [f64; 3]| affine::distance_along([0.0; 3], u, v);
+    // along each outer face, from the left part to the right one
+    let mut ways = [[0.0; 3]; 2];
+    for ((pick, part), way) in picks.into_iter().zip(joint.parts).zip(&mut ways) {
+        let out = piece.in_frame_direction(side_normal(pick, part)?.value);
+        *way = [out.y, -out.x, 0.0];
+    }
+    let on = affine::parallelogram_point([0.0; 3], ways[0], ways[1], 1.0, 1.0);
+    // across the gap: from root to root, or square to the root faces that touch, or alike to both parts
+    let between = cad_geom::section_points::step_to(from, to);
+    let touch = near(from, to, tol);
+    let faces = if touch && !joint.level { touching_root_faces(picks, walls, from, piece)? } else { None };
+    let across = if !touch {
+        between
+    } else if let Some((normal, under)) = faces {
+        whole.iter_mut().for_each(|wall| wall.push(Seg2::Line { a: from, b: under }));
+        normal
+    } else {
+        on
+    };
+    let Some(n) = affine::unit_axis_direction(across, tol) else { return Ok(whole) };
+    let n = if dot(n, on) < 0.0 { n.map(|v| -v) } else { n };
+    let [a, b] = ways.map(|way| dot(way, n));
+    let by = (gap - dot(between, n)) / (a * a + b * b);
+    let mut moved = whole;
+    for ((wall, way), by) in moved.iter_mut().zip(ways).zip([-by * a, by * b]) {
+        *wall = crate::weld_float::moved(wall, Vec2::new(way[0] * by, way[1] * by));
+    }
+    shut_at_root(&mut moved, tol);
+    Ok(moved)
+}
+
+/// The root faces of a corner joint's parts that lie against each other from the groove's `root` on: the left one's normal and
+/// where the shorter of them ends, both in the frame. `None` where the parts touch along the root only.
+///
+/// # Errors
+/// The errors of the kernel calls.
+fn touching_root_faces(picks: [&GroovePick<'_>; 2], walls: &[Vec<Seg2>; 2], root: Vec2, piece: &Piece<'_>) -> Result<Option<([f64; 3], Vec2)>> {
+    let tol = piece.zone * ALLOWANCE;
+    let dot = |u: [f64; 3], v: [f64; 3]| affine::distance_along([0.0; 3], u, v);
+    let from_root = |p: Vec2| cad_geom::section_points::step_to(root, p);
+    let mut at_root: [Vec<(usize, [f64; 3])>; 2] = [Vec::new(), Vec::new()];
+    for (pick, found) in picks.into_iter().zip(&mut at_root) {
+        for face in 0..pick.part.face_count() {
+            let other = face != pick.outer && !pick.faces.contains(&face) && pick.part.planar_face(face).is_some();
+            if other
+                && on_face(pick, face, piece.in_space(root), tol)?
+                && let Some(n) = pick.part.face_plane_normal(face)?
+            {
+                let n = piece.in_frame_direction(n.value);
+                found.push((face, [n.x, n.y, 0.0]));
+            }
+        }
+    }
+    let [left, right] = &at_root;
+    for &(f, n) in left {
+        for &(g, _) in right.iter().filter(|(_, m)| dot(n, *m) + 1.0 <= tol) {
+            // down along both, away from the groove's toes
+            let toes: f64 = walls.iter().filter_map(|w| w.first()).map(|s| dot([n[1], -n[0], 0.0], from_root(ends(s).0))).sum();
+            let down = if toes > 0.0 { [-n[1], n[0], 0.0] } else { [n[1], -n[0], 0.0] };
+            let reach = |pick: &GroovePick<'_>, face: usize| {
+                let edges = pick.part.edge_faces_and_points();
+                let own = edges.iter().filter(|(of, _)| of.contains(&(face as u32))).flat_map(|(_, points)| points.iter().copied());
+                own.map(|p| dot(down, from_root(piece.in_frame(point(p))))).fold(0.0, f64::max)
+            };
+            let long = reach(picks[0], f).min(reach(picks[1], g));
+            let under = Vec2::new(root.x + down[0] * long, root.y + down[1] * long);
+            if long <= tol {
+                continue;
+            }
+            let mut whole = true;
+            for (pick, face) in picks.into_iter().zip([f, g]) {
+                whole = whole && on_face_along(pick, face, under, piece)? && whole_under(pick, face, root, under, piece)?;
+            }
+            if whole {
+                return Ok(Some((n, under)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// [`with_root_faces`] for `walls` of a stem and of the face it stands on: the stem's runs on down its root face where that
+/// lies on the face, and the face's as far.
+fn with_stem_root_face(stem: &GroovePick<'_>, walls: &[Vec<Seg2>; 2], piece: &Piece<'_>) -> Result<[Vec<Seg2>; 2]> {
+    let tol = piece.zone * ALLOWANCE;
+    let mut whole = walls.clone();
+    let [left, right] = &mut whole;
+    if let (Some(toe), Some(end)) = (left.first().map(|s| ends(s).0), left.last().map(|s| ends(s).1))
+        && let Some(Seg2::Line { a, b }) = right.first_mut()
+        && cad_geom::section_points::height_between(*a, *b) > tol
+        && near(lerp([(a.y, *a), (b.y, *b)], end.y), end, tol)
+        && let Some(thickness) = thickness_below(stem, Vec2::new(toe.x - 1.0, toe.y), piece)?
+    {
+        // (a leaning stem's thickness is read further up, clear of its slanting end)
+        let aside = 1.0 + thickness * cad_geom::section_points::aside_per_height(*a, *b);
+        let further = if aside > 1.0 + tol { thickness_below(stem, Vec2::new(toe.x - aside, toe.y), piece)? } else { None };
+        let thickness = further.unwrap_or(thickness);
+        let under = lerp([(a.y, *a), (b.y, *b)], toe.y - thickness);
+        if cad_geom::section_points::drop_to(end, under) > tol && stem.part.nearest_face(piece.in_space(under).into()).is_some_and(|(d, _)| d <= tol)
+        {
+            // (a hole in the plate under the root ends its wall already)
+            if cad_geom::section_points::height_between(*b, end) <= tol {
+                *b = under;
+            }
+            left.push(Seg2::Line { a: end, b: under });
+        }
+    }
+    Ok(whole)
+}
+
+/// The root faces of `walls` brought together by a root gap of 0 asked, left out: the groove is shut above
+/// them. Square ends stay as they are: no groove is left between them.
+fn shut_at_root(walls: &mut [Vec<Seg2>; 2], tol: f64) {
+    let [left, right] = walls;
+    if left.first().zip(right.first()).is_none_or(|(l, r)| (ends(l).0 - ends(r).0).x.abs() <= tol) {
+        return;
+    }
+    while let ([_, .., Seg2::Line { a, b }], [_, .., Seg2::Line { a: p, b: q }]) = (left.as_slice(), right.as_slice())
+        && near(*a, *p, tol)
+        && near(*b, *q, tol)
+    {
+        left.pop();
+        right.pop();
+    }
+}
+
+/// The section of a run on a groove's back, under undersides level at `y`, from `lo` to `hi`: the flat
+/// strip [`MARK_HEIGHT`] high, or with `height` a convex bead that high. `None` for one higher than half a
+/// circle.
+pub(crate) fn run_section([lo, hi]: [f64; 2], y: f64, height: Option<f64>) -> Option<Region2> {
+    let at = |x: f64, down: f64| Vec2::new(x, y - down);
+    let outer = match height {
+        None => Loop2::polygon(&[at(lo, MARK_HEIGHT), at(hi, MARK_HEIGHT), at(hi, 0.0), at(lo, 0.0)]),
+        Some(h) if h <= (hi - lo) / 2.0 => {
+            let arc = crate::weld_mitre::arc3([lo, y], [(lo + hi) / 2.0, y - h], [hi, y]);
+            Loop2 { segs: vec![arc, Seg2::Line { a: at(hi, 0.0), b: at(lo, 0.0) }] }
+        }
+        Some(_) => return None,
+    };
+    Some(Region2 { outer, holes: Vec::new() })
+}
+
 /// The channel between `left` and `right` filled as `options` asks ([`fill_channel`]), its
 /// refusal in weld words.
 fn fill_of(left: &[Seg2], right: &[Seg2], depth_normal: Option<Vec2>, options: &FillOptions) -> Result<ChannelFill> {
@@ -2514,7 +2882,8 @@ const DRIFT_SLOPE: f64 = 0.25;
 /// and where it lies in the frame's plane.
 type End = (f64, Vec2);
 
-/// A groove face read across the joint ([`face_read`]).
+/// A groove face read across the joint ([`face_read`]); one with notches in its long edges has one of these for each
+/// stretch it is whole on ([`beside_notches`]).
 struct FaceRead {
     /// The record face.
     face: usize,
@@ -2593,26 +2962,13 @@ fn runs_of(lines: &[(usize, [End; 2])], tol: f64, slope: f64) -> (Vec<Vec<[End; 
 ///
 /// # Errors
 /// [`GrooveRefusal::GrooveFaceInterrupted`] for a face with a hole or cut-out inside it (more than
-/// one loop) or a run with a gap along the joint (a notch in its edge): the span from its runs
+/// one loop; but one with a bottom, [`blind`], is no gap: the bead covers its mouth, W882) or a run with a gap along the joint (a notch in its edge, which [`beside_notches`] reads): the span from its runs
 /// would sweep its section across the gap (CodeRabbit on #22033). The errors of the kernel calls.
 fn face_read(pick: &GroovePick<'_>, part: JointPart, face: usize, frame: &Plane, d: [f64; 3], zone: f64, through: bool) -> Result<Option<FaceRead>> {
     let tol = zone * ALLOWANCE;
-    let o = point(frame.origin);
-    let edges = pick.part.rim_edges(&[face])?;
-    let topology = pick.part.topology();
-    if !through && topology.face_loops(face).is_some_and(|loops| loops.len() > 1) {
-        return Err(GrooveRefusal::GrooveFaceInterrupted { part, face });
-    }
-    let at = |p: [f64; 3]| Vec2::new(affine::distance_along(o, point(frame.x), p), affine::distance_along(o, point(frame.y), p));
-    // each edge's two ends, in order along d
-    let mut lines: Vec<(usize, [End; 2])> = Vec::new();
-    for &e in &edges {
-        let Some([a, b]) = topology.edge_vertices(e) else { continue };
-        let (Some(p), Some(q)) = (pick.part.vertex_point(a as usize), pick.part.vertex_point(b as usize)) else { continue };
-        let (p, q) = (point(p), point(q));
-        let (p, q) = ((affine::distance_along(o, d, p), at(p)), (affine::distance_along(o, d, q), at(q)));
-        lines.push((e, if p.0 <= q.0 { [p, q] } else { [q, p] }));
-    }
+    let edges = if through { Some(pick.part.rim_edges(&[face])?) } else { rim_less_pockets(pick.part, face, frame, d)? };
+    let Some(edges) = edges else { return Err(GrooveRefusal::GrooveFaceInterrupted { part, face }) };
+    let lines = lines_of(pick.part, &edges, frame, d);
     let (mut runs, mut ends) = runs_of(&lines, tol, 0.0);
     // a plane none of whose edges runs straight along the joint: drawn a little off straight (T203)
     let mut drifting = false;
@@ -2661,6 +3017,178 @@ fn face_read(pick: &GroovePick<'_>, part: JointPart, face: usize, frame: &Plane,
         _ => None,
     };
     Ok(Some(FaceRead { face, span, section, runs: None }))
+}
+
+/// The edges round face `face` of `part`, those of the holes in it that the bead goes over left out ([`blind_holes`]);
+/// `None` where it does not go over one of them.
+fn rim_less_pockets(part: &Body, face: usize, frame: &Plane, d: [f64; 3]) -> Result<Option<Vec<usize>>> {
+    let mut edges = part.rim_edges(&[face])?;
+    if part.topology().face_loops(face).is_some_and(|loops| loops.len() > 1) {
+        let Some(holes) = blind_holes(part, face)?.filter(|_| !round_a_bore(part, face, frame, d)) else { return Ok(None) };
+        edges.retain(|e| !holes.contains(e));
+    }
+    Ok(Some(edges))
+}
+
+/// The two ends of edge `e` of `part` read in `frame`, how far along `d` each lies with it.
+fn ends_along(part: &Body, e: usize, frame: &Plane, d: [f64; 3]) -> Option<[End; 2]> {
+    let o = point(frame.origin);
+    let [a, b] = part.topology().edge_vertices(e)?;
+    let read = |v: u32| {
+        let p = point(part.vertex_point(v as usize)?);
+        let at = Vec2::new(affine::distance_along(o, point(frame.x), p), affine::distance_along(o, point(frame.y), p));
+        Some((affine::distance_along(o, d, p), at))
+    };
+    Some([read(a)?, read(b)?])
+}
+
+/// The two ends of each of `edges` of `part` read in `frame`, in order along `d`. One that bows out of the line between them (the
+/// rim of a round notch, both its ends on the wall's edge) runs along nothing: it is given no length along `d`.
+fn lines_of(part: &Body, edges: &[usize], frame: &Plane, d: [f64; 3]) -> Vec<(usize, [End; 2])> {
+    let o = point(frame.origin);
+    let at = |p: [f64; 3]| Vec2::new(affine::distance_along(o, point(frame.x), p), affine::distance_along(o, point(frame.y), p));
+    let mut lines: Vec<(usize, [End; 2])> = Vec::new();
+    for &e in edges {
+        let Some([p, mut q]) = ends_along(part, e, frame, d) else { continue };
+        let straight = Vec2::new(f64::midpoint(p.1.x, q.1.x), f64::midpoint(p.1.y, q.1.y));
+        let bows = |middle: [f64; 3]| !near(at(middle), straight, crate::weld_build::TOUCH);
+        if solidcraft_kernel::datum::point_along_edge(part, e, 0.5).is_ok_and(|middle| bows(middle.0.into())) {
+            q.0 = p.0;
+        }
+        lines.push((e, if p.0 <= q.0 { [p, q] } else { [q, p] }));
+    }
+    lines
+}
+
+/// The reads of the groove face `face` of `pick`, which [`face_read`] finds interrupted or nowhere whole, beside the
+/// notches in its long edges, one for each stretch it is whole on (W882b); `None` where no such notch is what interrupts it.
+/// A plane may drift across the joint, as there; a round face (a U's, a J's) has the section of an end of it that is whole,
+/// and is not read where neither is.
+fn beside_notches(pick: &GroovePick<'_>, face: usize, frame: &Plane, d: [f64; 3], zone: f64) -> Result<Option<Vec<FaceRead>>> {
+    let tol = zone * ALLOWANCE;
+    let flat = pick.part.face_plane_normal(face)?.is_some();
+    let Some(edges) = rim_less_pockets(pick.part, face, frame, d)? else { return Ok(None) };
+    let lines = lines_of(pick.part, &edges, frame, d);
+    // each run in its pieces, a gap between two of them
+    let in_pieces = |mut run: Vec<[End; 2]>| {
+        run.sort_by(|a, b| a[0].0.total_cmp(&b[0].0));
+        let mut pieces: Vec<[End; 2]> = Vec::new();
+        for r in run {
+            match pieces.last_mut() {
+                Some(last) if r[0].0 <= last[1].0 + tol => {
+                    if r[1].0 > last[1].0 {
+                        last[1] = r[1];
+                    }
+                }
+                _ => pieces.push(r),
+            }
+        }
+        pieces
+    };
+    let read = |slope: f64| {
+        let (runs, across) = runs_of(&lines, tol, slope);
+        let runs: Vec<Vec<[End; 2]>> = runs.into_iter().map(in_pieces).collect();
+        parted(&runs, tol).map(|(pair, spans)| (pair, spans, across))
+    };
+    if let Some(([a, b], spans, across)) = read(0.0) {
+        let (p, q) = (a[0].1, b[0].1);
+        let section = if flat {
+            Some(Seg2::Line { a: p, b: q })
+        } else {
+            let agree = pick.part.planar_edges_tolerance().max(tol);
+            let whole = |s: &Seg2| {
+                let (from, to) = ends(s);
+                (near(from, p, agree) && near(to, q, agree)) || (near(from, q, agree) && near(to, p, agree))
+            };
+            pick.part.planar_edges(frame, &across).into_iter().flatten().filter_map(|pieces| one_seg(&pieces)).find(whole)
+        };
+        return Ok(section.map(|section| spans.into_iter().map(|span| FaceRead { face, span, section: Some(section), runs: None }).collect()));
+    }
+    let drifting = if flat { read(DRIFT_SLOPE) } else { None };
+    Ok(drifting.map(|(runs, spans, _)| spans.into_iter().map(|span| FaceRead { face, span, section: None, runs: Some(runs) }).collect()))
+}
+
+/// The two runs a face with notches in its long edges reaches between, each from end to end, and the spans along the joint it
+/// is whole on. `runs`: its long edges on one line each, a run's pieces in order along the joint. The face reaches between
+/// its two runs farthest apart; a notch leaves a gap in one of them, its floor a run of its own beside that gap, or past the
+/// run's end: a corner cut out there. `None` where a third run lies beside a whole span, or the gap is in none of these two
+/// (a plate thicker over some of the joint: no more of it than the rest, or it is the rest that is cut out).
+fn parted(runs: &[Vec<[End; 2]>], tol: f64) -> Option<([[End; 2]; 2], Vec<[f64; 2]>)> {
+    let at = |run: &[[End; 2]]| run.first().map(|piece| piece[0].1);
+    let mut widest: Option<(f64, usize, usize)> = None;
+    for (i, one) in runs.iter().enumerate() {
+        for (j, other) in runs.iter().enumerate().skip(i + 1) {
+            let apart = span(at(one)?, at(other)?)?;
+            if widest.is_none_or(|(most, ..)| apart > most) {
+                widest = Some((apart, i, j));
+            }
+        }
+    }
+    let (_, i, j) = widest?;
+    let (one, other) = (runs.get(i)?, runs.get(j)?);
+    let shared = |a: &[End; 2], b: &[End; 2]| [a[0].0.max(b[0].0), a[1].0.min(b[1].0)];
+    let mut spans: Vec<[f64; 2]> = one.iter().flat_map(|a| other.iter().map(move |b| shared(a, b))).filter(|s| s[1] - s[0] > tol).collect();
+    spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let beside = |piece: &[End; 2]| spans.iter().any(|s| piece[1].0.min(s[1]) - piece[0].0.max(s[0]) > tol);
+    let odd = runs.iter().enumerate().any(|(k, run)| k != i && k != j && run.iter().any(beside));
+    let floors: f64 = runs.iter().enumerate().filter(|(k, _)| *k != i && *k != j).flat_map(|(_, run)| run).map(|p| p[1].0 - p[0].0).sum();
+    let notched = one.len() > 1 || other.len() > 1 || (floors > 0.0 && floors < spans.iter().map(|s| s[1] - s[0]).sum());
+    let whole = |run: &[[End; 2]]| Some([run.first()?[0], run.last()?[1]]);
+    (notched && !odd && !spans.is_empty()).then_some(([whole(one)?, whole(other)?], spans))
+}
+
+/// Whether a hole in the flat face `face` of `part` is a hollow section's bore, closed farther in by a cap of its own:
+/// along the joint it reaches both ends of the face but for twice the wall over it at most, as
+/// [`crate::weld_groove_bent::hollow_section`] reads a section's end. A hole or a pocket in a plate's edge leaves more.
+fn round_a_bore(part: &Body, face: usize, frame: &Plane, d: [f64; 3]) -> bool {
+    let edges = part.edge_faces_and_points();
+    let o = point(frame.origin);
+    // how far a loop reaches along the joint, and its top
+    let reach = |rim: &[(u32, bool)]| {
+        let points = rim.iter().filter_map(|&(e, _)| edges.get(e as usize)).flat_map(|(_, points)| points.iter().map(|p| point(*p)));
+        points.fold([f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[from, to, top], p| {
+            let along = affine::distance_along(o, d, p);
+            [from.min(along), to.max(along), top.max(affine::distance_along(o, point(frame.y), p))]
+        })
+    };
+    let loops: Vec<[f64; 3]> = part.topology().face_edge_loops(face).unwrap_or_default().iter().map(|rim| reach(rim)).collect();
+    // (the outer loop comes first)
+    let Some(([from, to, top], holes)) = loops.split_first() else { return false };
+    holes.iter().any(|[a, b, under]| (a - from).max(to - b) <= 2.0 * (top - under))
+}
+
+/// The edges of the holes inside the flat face `face` of `part`, where every one of them is [`blind`]; `None`
+/// where one is not, or the face is not flat or has none.
+fn blind_holes(part: &Body, face: usize) -> Result<Option<Vec<usize>>> {
+    let loops = part.topology().face_edge_loops(face).unwrap_or_default();
+    let mut edges = Vec::new();
+    // (the outer loop comes first)
+    for hole in loops.into_iter().skip(1) {
+        let hole: Vec<usize> = hole.into_iter().map(|(edge, _)| edge as usize).collect();
+        if !blind(part, face, &hole)? {
+            return Ok(None);
+        }
+        edges.extend(hole);
+    }
+    Ok((!edges.is_empty()).then_some(edges))
+}
+
+/// Whether the hole with the rim `hole` in the flat face `face` of `part` is closed inside the part: straight in
+/// from its middle lies a face that is none of the walls at its rim. Not a hole right through, nor the bore of a
+/// tube whose end the face is.
+fn blind(part: &Body, face: usize, hole: &[usize]) -> Result<bool> {
+    let (Some(normal), Some(&first)) = (part.face_plane_normal(face)?, hole.first()) else { return Ok(false) };
+    let middle = match solidcraft_kernel::edge_circle(part, first) {
+        Some(circle) => point(circle.center),
+        None => {
+            let across = hole.get(hole.len() / 2).copied().unwrap_or(first);
+            affine::parallelogram_point([0.0; 3], edge_middle(part, first)?, edge_middle(part, across)?, 0.5, 0.5)
+        }
+    };
+    let hits = part.face_hits_by_ray(middle, normal.value.map(|v| -v))?;
+    let topology = part.topology();
+    let at_rim = |f: usize| hole.iter().any(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == f)));
+    Ok(hits.first().is_some_and(|hit| !at_rim(hit.face)))
 }
 
 /// A part's wall in the joint's frame at `along` (along `d`, from the frame's origin), from its toe

@@ -569,6 +569,67 @@ fn fill_round(
     let cylinders = picks.iter().all(|p| matches!(face_surface(p.part, p.outer), Some(FaceSurface::Cylinder { .. })));
     let depth_normal = (!through && (cylinders || across)).then(|| Vec2::new(0.0, 1.0));
     let [left_wall, right_wall] = &walls;
+    let ([Some(lf), Some(rf)], [Some(ll), Some(rl)]) = ([left_wall.first(), right_wall.first()], [left_wall.last(), right_wall.last()]) else {
+        return Err(GrooveRefusal::Invalid("a wall with no line or arc").into());
+    };
+    let (toe, root) = ([ends(lf).0, ends(rf).0], [ends(ll).1, ends(rl).1]);
+    // (a cone's face falls away from the seam or climbs from it: the bead lies on it, W681)
+    let in_section = |p: Vec3| {
+        let from = [section.origin.x, section.origin.y, section.origin.z];
+        let to = |way: Vec3| affine::distance_along(from, [way.x, way.y, way.z], [p.x, p.y, p.z]);
+        Vec2::new(to(section.x), to(section.y))
+    };
+    let skin = |k: usize| {
+        let along = match face_surface(picks[k].part, picks[k].outer) {
+            Some(FaceSurface::Cone { apex, .. }) => toe[k] - in_section(apex),
+            // (square to its radius)
+            Some(FaceSurface::Sphere { center, .. }) => {
+                let out = toe[k] - in_section(center);
+                Vec2::new(-out.y, out.x)
+            }
+            _ => Vec2::X,
+        };
+        way_off(along, k == 1)
+    };
+    let fold = Fold { at: toe[0], ways: [skin(0), skin(1)] };
+    // the point `overlap` out from a toe along its part's skin, on the skin itself; `None` where the skin is not the same
+    // there all the way round (a bevelled elbow), read at its four quarters
+    let toe_on = |k: usize, overlap: f64| {
+        let part = picks[k].part;
+        let placed = |p: Vec2, out: Vec3| {
+            let [o, x, y] = [section.origin, section.x, out].map(|v| [v.x, v.y, v.z]);
+            Vec3::from(affine::parallelogram_point(o, x, y, p.x, p.y))
+        };
+        let from = placed(toe[k] + fold.ways[k] * overlap, section.y);
+        let (_, face) = part.nearest_face(from)?;
+        let on = in_section(part.point_lies_on_face(face, from, overlap).ok().flatten()?);
+        let side = v(normal);
+        let same = |out: Vec3| part.nearest_face(placed(on, out)).is_some_and(|(d, _)| d <= TOUCH);
+        ([section.y, -section.y, side, -side].into_iter().all(same) && !near(on, toe[k], tol)).then_some(on)
+    };
+    // blended toes on skins that are no two cylinders: the kernel runs them out square to the depth alone, so the groove is
+    // filled flat and the face laid on it here (W825). `None`: the kernel's fill, or its refusal
+    let blended = || -> Result<Option<ChannelFill>> {
+        let Contour::ConvexBlended { height, overlap } = options.face else { return Ok(None) };
+        if depth_normal.is_some() || options.depth.is_some() || height.min(overlap) <= zone {
+            return Ok(None);
+        }
+        // (skins at an angle: one curve from the one round to the other, H128)
+        use cad_geom::vec_geom::Vec2Geom as _;
+        let turned = blended_curve::turns_in(fold.ways[0] * -1.0, fold.ways[1]);
+        let out = if turned { blended_curve::foot(height, overlap, toe[0].dist(toe[1])) } else { overlap };
+        let (Some(a), Some(b)) = (toe_on(0, out), toe_on(1, out)) else { return Ok(None) };
+        let mut fill = match fill_channel(left_wall, right_wall, None, &FillOptions { face: Contour::Flat, ..*options })? {
+            Ok(fill) => fill,
+            Err(refusal) => return Err(GrooveRefusal::Fill { why: refusal.why, fit: refusal.fit }.into()),
+        };
+        if turned {
+            return Ok(toe_runs::laid_over(&mut fill.region, toe, [a, b], tol).map(|()| fill));
+        }
+        let Some(region) = blended_over(&fill.region, toe, [a, b], height, tol) else { return Ok(None) };
+        fill.region = region;
+        Ok(Some(fill))
+    };
     // square ends that touch (a pipe butted to an elbow, WW4): no groove, a flat seam mark round
     // the arrow side as between plates (brett19 on #18500)
     let shut = apart(left_wall, right_wall, tol).is_some_and(|g| g <= zone);
@@ -583,6 +644,8 @@ fn fill_round(
         let width = Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness: cad_geom::section_points::drop_to(toe, root), step: 0.0 }.mark_width();
         let region = Region2 { outer: Loop2::polygon(&fold.strip(width / 2.0, MARK_HEIGHT)), holes: Vec::new() };
         ChannelFill { region, channel_depth: 0.0, filled_depth: 0.0, through: false, notes: Vec::new() }
+    } else if let Some(fill) = blended()? {
+        fill
     } else {
         // (a depth from the bottom up)
         let low = lowest([left_wall, right_wall], depth_normal, options, tol);

@@ -160,6 +160,93 @@ fn a_stem_flush_with_a_chamfered_edge_of_its_through_plate_is_filled() {
     }
 }
 
+/// B21-1: 1 mm off the plate the groove is the bevel's triangle, 6 x 6 / 2, and the gap under it, 6 x 1:
+/// 24 mm2 along 120. 21 mm off is past the 20 mm a groove weld bridges at most (AWS D1.1:2025 7.21.4.2).
+#[test]
+fn a_stem_standing_off_its_through_plate_is_filled_over_the_gap_it_can_bridge() {
+    let (through, stem, bevel) = t_joint(1.0);
+    let top = facing(&through, UP);
+    let (t, s) = (picked(&through, &top, UP), picked(&stem, &bevel, [-1.0, 0.0, 0.0]));
+    for picks in [[&s, &t], [&t, &s]] {
+        let got = volume(picks);
+        assert!((got - 24.0 * 120.0).abs() <= 1e-6 * got, "{got}");
+    }
+    let (through, stem, bevel) = t_joint(21.0);
+    let top = facing(&through, UP);
+    let (t, s) = (picked(&through, &top, UP), picked(&stem, &bevel, [-1.0, 0.0, 0.0]));
+    assert_eq!(groove_weld([&t, &s], &flat()).unwrap_err(), GrooveRefusal::StemOffThroughPart { part: JointPart::Right });
+}
+
+/// H123: a root gap asked on a T moves the stem's wall alone, whichever part is first; by hand, over 120:
+/// - touching, 2 asked: the bevel's 18 and 10 x 2 under the whole stem, 38, from the plate up to the toe at 8; 0 asked: 18;
+/// - 1 off, 3 asked: 18 and 6 x 3 under the bevel picked, 36; 0 asked: 18;
+/// - a stem leaning 45 degrees, touching from (0, 0) to (10, 0), cut from (6, 0) to (4, 4): 12, and 2 asked 10 x 2 more, 32;
+/// - with a fillet of 8 x 8 on it: 8 x 8 / 2 and the 38, 70.
+#[test]
+fn a_t_joint_is_built_at_the_root_gap_asked_w979zd() {
+    let at = |picks: [&GroovePick<'_>; 2], gap: f64| groove_weld_to_part_end_at_gap(picks, &flat(), Some(gap), false).unwrap().body;
+    let right = |what: &str, body: &Body, area: f64, lo: [f64; 2], hi: [f64; 2]| {
+        let volume = body.volume_at(1e-9).unwrap();
+        assert!((volume - 120.0 * area).abs() <= 1e-6 * volume, "{what}: {volume} != {}", 120.0 * area);
+        let (from, to) = bounds(body);
+        let mut ends = [from[0], from[1], to[0], to[1]].into_iter().zip([lo[0], lo[1], hi[0], hi[1]]);
+        assert!(ends.all(|(a, b)| (a - b).abs() < 1e-6), "{what}: {from:?} {to:?}");
+    };
+    for (lift, gap, area, hi) in
+        [(0.0, 2.0, 38.0, [10.0, 8.0]), (0.0, 0.0, 18.0, [6.0, 6.0]), (1.0, 3.0, 36.0, [6.0, 9.0]), (1.0, 0.0, 18.0, [6.0, 6.0])]
+    {
+        let (through, stem, bevel) = t_joint(lift);
+        let top = facing(&through, UP);
+        let [t, s] = t_picks(&through, &stem, &top, &bevel);
+        for picks in [[&s, &t], [&t, &s]] {
+            right(&format!("{lift} off, {gap} asked"), &at(picks, gap), area, [0.0, 0.0], hi);
+        }
+    }
+    let (through, stem, bevel) = t_joint(0.0);
+    let top = facing(&through, UP);
+    let [t, s] = t_picks(&through, &stem, &top, &bevel);
+    let got = groove_fillet_weld([&s, &t], &flat(), TFillet { gap: Some(2.0), ..legs(8.0, 8.0) }).unwrap();
+    right("a fillet over it", &got.body, 70.0, [-8.0, 0.0], [10.0, 8.0]);
+    let leaning = plate(&[(6.0, 0.0), (10.0, 0.0), (50.0, 40.0), (40.0, 40.0), (4.0, 4.0)]);
+    let cut = facing(&leaning, unit(-2.0, -1.0));
+    let s = picked(&leaning, &cut, unit(-1.0, 1.0));
+    for picks in [[&s, &t], [&t, &s]] {
+        right("leaning", &at(picks, 2.0), 32.0, [0.0, 0.0], [12.0, 6.0]);
+    }
+}
+
+/// H123: a root gap of 2 asked on corner joints, whichever part is first; by hand, over 120:
+/// - the outside corner's triangle with legs 8, touching along its root only: each plate goes back root 2 along its own outer
+///   face, corners (-r, 0), (-r, -8), (0, -8 - r), (8, -r): 32 + 12 root 2 = 48.970563;
+/// - a lying plate with its end against an upright's side, beveled 6 over a root face of 2, the upright's top at the root: the
+///   lying plate alone goes back 2, corners (-8, 0), (-2, -6), (-2, -8), (0, -8), (0, -6), (8, -6): 30 + 4 = 34;
+/// - the outside corner with the lying plate 1 off, 3 asked: it alone goes back 2 more, 32 + 8 x 3 = 56.
+#[test]
+fn a_corner_joint_is_built_at_the_root_gap_asked_w979zd() {
+    let r = 2.0_f64.sqrt();
+    let lying = |x: f64| plate(&[(-40.0, 0.0), (-40.0, -8.0), (x, -8.0), (x, 0.0)]);
+    let upright = plate(&[(0.0, -48.0), (8.0, -48.0), (8.0, 0.0), (0.0, -8.0)]);
+    let beveled = plate(&[(-40.0, 0.0), (-40.0, -8.0), (0.0, -8.0), (0.0, -6.0), (-6.0, 0.0)]);
+    let low = plate(&[(0.0, -48.0), (8.0, -48.0), (8.0, -6.0), (0.0, -6.0)]);
+    let slant = unit(-1.0, 1.0);
+    for (what, left, end, other, cut, gap, area, lo, hi) in [
+        ("root to root", &lying(0.0), RIGHT, &upright, slant, 2.0, 32.0 + 12.0 * r, [-r, -8.0 - r], [8.0, 0.0]),
+        ("root faces", &beveled, unit(1.0, 1.0), &low, UP, 2.0, 34.0, [-8.0, -8.0], [8.0, 0.0]),
+        ("1 off", &lying(-1.0), RIGHT, &upright, slant, 3.0, 56.0, [-3.0, -8.0], [8.0, 0.0]),
+    ] {
+        let (lf, uf) = (facing(left, end), facing(other, cut));
+        let (l, u) = (picked(left, &lf, UP), picked(other, &uf, RIGHT));
+        for picks in [[&l, &u], [&u, &l]] {
+            let body = groove_weld_to_part_end_at_gap(picks, &flat(), Some(gap), false).unwrap_or_else(|e| panic!("{what}: {e}")).body;
+            let volume = body.volume_at(1e-9).unwrap();
+            assert!((volume - 120.0 * area).abs() <= 1e-6 * volume, "{what}: {volume} != {}", 120.0 * area);
+            let (from, to) = bounds(&body);
+            let mut ends = [from[0], from[1], to[0], to[1]].into_iter().zip([lo[0], lo[1], hi[0], hi[1]]);
+            assert!(ends.all(|(a, b)| (a - b).abs() < 1e-6), "{what}: {from:?} {to:?}");
+        }
+    }
+}
+
 // ---- a fillet over a T joint's groove (Q23) ----
 
 /// The beveled T of [`t_joint`] standing on its plate: the through plate's and the stem's picks.
@@ -168,7 +255,7 @@ fn t_picks<'a>(through: &'a Body, stem: &'a Body, top: &'a [usize], bevel: &'a [
 }
 
 fn legs(stem: f64, through: f64) -> TFillet {
-    TFillet { stem, through }
+    TFillet { stem, through, gap: None }
 }
 
 #[test]
