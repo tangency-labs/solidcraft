@@ -56,24 +56,55 @@ pub struct Facets {
     triangles: Vec<[u32; 3]>,
     low: [f64; 3],
     high: [f64; 3],
+    /// A box round each [`RUN`] triangles, in their order: a mesh lists neighbours together, so a
+    /// ray passes most of them by.
+    runs: Vec<[[f64; 3]; 2]>,
+}
+
+/// Triangles to a box of [`Facets`].
+const RUN: usize = 24;
+
+/// The box round these places.
+fn box_of<'a>(places: impl IntoIterator<Item = &'a [f64; 3]>) -> [[f64; 3]; 2] {
+    let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in places {
+        for ((l, h), v) in low.iter_mut().zip(&mut high).zip(p) {
+            *l = l.min(*v);
+            *h = h.max(*v);
+        }
+    }
+    [low, high]
+}
+
+/// Whether a ray from `p` (no part of `ray` nought) meets the box made larger by `slack`.
+fn ray_meets(p: Vec3, ray: Vec3, [low, high]: &[[f64; 3]; 2], slack: f64) -> bool {
+    let (mut from, mut to) = (0.0_f64, f64::INFINITY);
+    for ((v, d), (l, h)) in [(p.x, ray.x), (p.y, ray.y), (p.z, ray.z)]
+        .into_iter()
+        .zip(low.iter().zip(high))
+    {
+        let (a, b) = ((l - slack - v) / d, (h + slack - v) / d);
+        from = from.max(a.min(b));
+        to = to.min(a.max(b));
+    }
+    from <= to
 }
 
 impl Facets {
     /// The surface of these triangles, each three places in `points`.
     #[must_use]
     pub fn new(points: Vec<[f64; 3]>, triangles: Vec<[u32; 3]>) -> Facets {
-        let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for p in &points {
-            for ((l, h), v) in low.iter_mut().zip(&mut high).zip(p) {
-                *l = l.min(*v);
-                *h = h.max(*v);
-            }
-        }
+        let [low, high] = box_of(&points);
+        let runs = triangles
+            .chunks(RUN)
+            .map(|run| box_of(run.iter().flatten().filter_map(|i| points.get(*i as usize))))
+            .collect();
         Facets {
             points,
             triangles,
             low,
             high,
+            runs,
         }
     }
 
@@ -128,6 +159,13 @@ impl Facets {
             return false;
         }
         let corner = |i: u32| self.points.get(i as usize).map(|q| Vec3::from(*q) - p);
+        // Far above the rounding of a place, so no triangle the ray only just meets is passed by.
+        let slack = 1e-9
+            * self
+                .low
+                .iter()
+                .chain(&self.high)
+                .fold(1.0_f64, |m, v| m.max(v.abs()));
         let mut inside = false;
         for ray in [
             Vec3::new(0.577_213_1, 0.303_141_9, 0.758_213_7),
@@ -135,7 +173,13 @@ impl Facets {
             Vec3::new(0.413_717_3, -0.592_171_1, 0.691_357_9),
         ] {
             let (mut crossings, mut clear) = (0_usize, true);
-            for &[a, b, c] in &self.triangles {
+            let met = self
+                .triangles
+                .chunks(RUN)
+                .zip(&self.runs)
+                .filter(|(_, run)| ray_meets(p, ray, run, slack))
+                .flat_map(|(triangles, _)| triangles);
+            for &[a, b, c] in met {
                 let (Some(a), Some(b), Some(c)) = (corner(a), corner(b), corner(c)) else {
                     continue;
                 };
@@ -238,6 +282,15 @@ impl Solid {
         }
     }
 
+    /// The boxes, in space, of the pieces that add material. What is cut away or left by an
+    /// intersection is not taken off them.
+    #[must_use]
+    pub fn boxes(&self) -> Vec<[Vec3; 2]> {
+        let mut out = Vec::new();
+        self.pieces(&IDENTITY, &mut out);
+        out
+    }
+
     /// Whether the solid has material more than `slack` outside the box from `low` to `high`:
     /// points through each piece that reaches out of the box are asked, `n` a side. Points taken
     /// round one body alone cannot tell it from the same body beside a second one far away.
@@ -250,9 +303,7 @@ impl Solid {
                 .zip(low.iter().zip(&high))
                 .any(|(v, (l, h))| *v < l - slack || *v > h + slack)
         };
-        let mut pieces = Vec::new();
-        self.pieces(&IDENTITY, &mut pieces);
-        pieces
+        self.boxes()
             .into_iter()
             .filter(|[from, to]| out(from) || out(to))
             .any(|[from, to]| {
@@ -366,6 +417,16 @@ pub fn same_outlines(a: &[Vec<Vec2>], b: &[Vec<Vec2>]) -> bool {
 #[must_use]
 pub fn either_side(p: Vec3, normal: Vec3, by: f64) -> [Vec3; 2] {
     [p + normal * by, p - normal * by]
+}
+
+/// What the box from `low` to `high`, made a tenth larger, holds of `piece`.
+#[must_use]
+pub fn clipped([from, to]: [Vec3; 2], low: Vec3, high: Vec3) -> Option<[Vec3; 2]> {
+    let by = (high - low) * 0.05;
+    let (low, high) = (low - by, high + by);
+    let from = Vec3::new(from.x.max(low.x), from.y.max(low.y), from.z.max(low.z));
+    let to = Vec3::new(to.x.min(high.x), to.y.min(high.y), to.z.min(high.z));
+    (from.x <= to.x && from.y <= to.y && from.z <= to.z).then_some([from, to])
 }
 
 /// Points spread through a box a tenth larger than the one from `low` to `high`, `n` a side, each
@@ -769,6 +830,73 @@ mod tests {
             &[ring([d, c, b, a]).to_vec()]
         ));
         assert!(!same_outlines(&[ring(corners).to_vec()], &[]));
+    }
+
+    /// A cube of many triangles answers as the block does, for points in it, round it and level
+    /// with its corners: the boxes of the runs pass no triangle by that a ray meets.
+    #[test]
+    fn facets_in_runs_answer_as_the_block() {
+        let n = 6_u32;
+        let mut places = Vec::new();
+        let mut triangles = Vec::new();
+        for (side, out) in [
+            (0, false),
+            (0, true),
+            (1, false),
+            (1, true),
+            (2, false),
+            (2, true),
+        ] {
+            let place = |i: u32, j: u32| {
+                let (a, b) = (f64::from(i) / f64::from(n), f64::from(j) / f64::from(n));
+                let c = if out { 1.0 } else { 0.0 };
+                match side {
+                    0 => at(c, a, b),
+                    1 => at(b, c, a),
+                    _ => at(a, b, c),
+                }
+            };
+            for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
+                let from = places.len() as u32;
+                places.extend([
+                    place(i, j),
+                    place(i + 1, j),
+                    place(i + 1, j + 1),
+                    place(i, j + 1),
+                ]);
+                triangles.extend([[from, from + 1, from + 2], [from, from + 2, from + 3]]);
+            }
+        }
+        let cube = Solid::Facets(Arc::new(Facets::welded(places, &triangles)));
+        let block = Solid::Block([1.0; 3]);
+        for p in spread(at(-0.5, -0.5, -0.5), at(1.5, 1.5, 1.5), 13) {
+            assert_eq!(cube.contains(p), block.contains(p), "{p:?}");
+        }
+        for (p, inside) in [
+            (at(0.5, 0.5, 0.5), true),
+            (at(1.0 / 6.0, 1.0 / 3.0, 0.5), true),
+            (at(-1.0, 0.5, 0.5), false),
+            (at(0.5, 0.5, -1e-6), false),
+            (at(0.5, 0.5, 1e-6), true),
+        ] {
+            assert_eq!(cube.contains(p), inside, "{p:?}");
+        }
+    }
+
+    /// A tool that starts above a part and ends far below it is looked at where the part is, and
+    /// one beside the part nowhere.
+    #[test]
+    fn a_tools_box_is_clipped_to_the_parts() {
+        let (low, high) = (at(0.0, 0.0, 0.0), at(20.0, 40.0, 10.0));
+        let drill = [at(3.0, 3.0, -50.0), at(5.0, 5.0, 11.0)];
+        assert_eq!(
+            clipped(drill, low, high),
+            Some([at(3.0, 3.0, -0.5), at(5.0, 5.0, 10.5)])
+        );
+        assert_eq!(
+            clipped([at(22.0, 0.0, 0.0), at(25.0, 5.0, 5.0)], low, high),
+            None
+        );
     }
 
     /// Faces that hold their corners each for itself share them after the weld, and a sliver whose

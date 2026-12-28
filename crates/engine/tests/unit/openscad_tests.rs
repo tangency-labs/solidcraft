@@ -229,7 +229,7 @@ impl Reader {
         while self.words[*i] != ")" {
             let name = self.words[*i].clone();
             *i += 2;
-            // A range `[a : b]`, or a list.
+            // A range `[a : step : b]` (counted up, so none when `b` is less than `a`), or a list.
             let start = *i;
             let close = self.end(start);
             let mut deep = 0;
@@ -241,8 +241,12 @@ impl Reader {
                 let mut at = start + 1;
                 let from = self.expr(&mut at, scope).num();
                 at += 1;
+                // Without a step OpenSCAD 2021.01 swaps the ends of a range that runs down.
+                let step = self.expr(&mut at, scope).num();
+                assert_eq!(self.words[at], ":", "every range names its step");
+                at += 1;
                 let to = self.expr(&mut at, scope).num();
-                (0..).map(|k| from + f64::from(k)).take_while(|v| *v <= to).map(Val::Num).collect()
+                (0..).map(|k| from + step * f64::from(k)).take_while(|v| *v <= to).map(Val::Num).collect()
             } else {
                 let mut at = start;
                 self.expr(&mut at, scope).list()
@@ -610,7 +614,7 @@ fn profiles_turned_and_mirrored_are_written_as_code() {
     run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "XZ"}));
     let (text, reply) = written(&mut s, "turned");
     assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
-    for says in ["for (i = [1 : 5 - 1]) rotate(a = i * (360 / 5), v = [0, 0, 1])", "rotate_extrude(angle = 120)", "square([8, 4]);"] {
+    for says in ["for (i = [1 : 1 : 5 - 1]) rotate(a = i * (360 / 5), v = [0, 0, 1])", "rotate_extrude(angle = 120)", "square([8, 4]);"] {
         assert!(text.contains(says), "no `{says}` in\n{text}");
     }
 }
@@ -687,6 +691,47 @@ fn a_cut_with_a_clearance_is_written_as_facets() {
         assert_eq!(text.matches("polyhedron(").count(), facets, "{offset}: {text}");
         assert_eq!(warnings(&reply).contains("Combine1"), facets == 1, "{offset}: {reply}");
     }
+}
+
+/// A loop over one copy draws none beside the first: in OpenSCAD a range without a step that runs
+/// down is taken from its smaller end, so a count of 1 would bring a copy back.
+#[test]
+fn a_count_of_one_draws_no_copy() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "4", "unit": "none"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5}));
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Row"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Row"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 12}));
+    let (text, _) = written(&mut s, "one-copy");
+    let (one, _) = Reader::read(&text.replace("n = 4;", "n = 1;"));
+    for (x, hole) in [(10.0, true), (22.0, false), (34.0, false), (46.0, false), (-2.0, true)] {
+        assert_eq!(!one[0]([x, 30.0, 2.0]), hole, "at {x}\n{text}");
+    }
+}
+
+/// A step that changes a body is compared where it changes it: the points asked about a plate
+/// drilled hole by hole are a tenth of what looking at the whole plate after each hole takes. The
+/// fillet, a hole through its facets and a boss on them are compared the same way.
+#[test]
+fn each_step_is_compared_where_it_changes_the_body() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 90, "width": 50, "height": 6, "body_name": "Plate"}));
+    for i in 0..24 {
+        let (x, y) = (10 + 10 * (i % 8), 10 + 15 * (i / 8));
+        run(&mut s, "solid.hole", json!({"position": [x, y, 6], "direction": [0, 0, -1], "diameter": 3 + i % 3}));
+    }
+    let (text, reply) = written(&mut s, "drilled");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}");
+    let file = solidcraft_doc::write_openscad(&s.placed_document(), &s.model, &[]).unwrap();
+    // The box once (729 points and its faces), then for each hole at most 27 points through the
+    // plate and 125 round the drill.
+    assert!(file.asked <= 800 + 24 * 152, "{} points", file.asked);
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 3]], "radius": 4}));
+    run(&mut s, "solid.hole", json!({"position": [85, 45, 6], "direction": [0, 0, -1], "diameter": 4}));
+    run(&mut s, "solid.box", json!({"corner": [80, 20, 5], "length": 8, "width": 8, "height": 5, "operation": "join", "targets": ["Plate"]}));
+    let (text, reply) = written(&mut s, "drilled-on");
+    assert!(warnings(&reply).contains("Fillet1"), "{reply}");
+    assert_eq!(text.matches("polyhedron").count(), 1, "the steps after the fillet are code again");
 }
 
 /// The two ways of a grid keep their own parameters when both have the same count and spacing now:

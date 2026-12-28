@@ -4,7 +4,9 @@
 //! Each step is written the way it was modelled (a plate as `cube`, a hole as the cylinder it
 //! takes away) and kept beside a solid that says which points lie in it ([`Solid`]). That solid is
 //! then asked about points on both sides of the body's faces and spread through its box, and has
-//! to answer as the body does. A step that OpenSCAD has no word for (a fillet, a loft), or whose
+//! to answer as the body does. After a step that only changes a body, the faces that are new and
+//! the places of the tools and of the faces that went are asked: the rest was compared before, and
+//! asking for all of it again after each step made the export slower than the evaluation. A step that OpenSCAD has no word for (a fillet, a loft), or whose
 //! code does not answer the same, is written as the body's facets, and [`ScadFile::left_out`]
 //! names it: what is written is never a guess.
 //!
@@ -27,6 +29,14 @@ const ASIDE: f64 = 0.02;
 /// Faces of a body tested at most, evenly picked, and test points through its box a side.
 const FACES_TESTED: usize = 400;
 const SPREAD: u32 = 9;
+/// Test points through the whole box a side after a step that only changes the body, and in the
+/// places it changes, all of them together.
+const SPREAD_AGAIN: u32 = 3;
+const SPREAD_CHANGED: usize = 125;
+/// A body's own answers for this many points times faces, at most, through its box.
+const POINTS_BY_FACES: usize = 100_000;
+/// Points the body is asked about at once where the code and a face's direction disagree.
+const ASKED_AT_ONCE: usize = 16;
 /// How far a hole's tool starts above its face, so that no skin is left over it.
 const PROUD: f64 = 0.01;
 
@@ -40,6 +50,8 @@ pub struct ScadFile {
     pub left_out: Vec<ScadLeftOut>,
     /// The bodies asked for that are not solids (sheets), which have no code.
     pub skipped: Vec<String>,
+    /// How many points the kernel was asked about, the most of what an export costs.
+    pub asked: usize,
 }
 
 /// A step written as facets: the feature and the body it gave.
@@ -83,12 +95,15 @@ struct Writer<'a> {
     names: BTreeSet<String>,
     /// Each body as last written: its content's key and its shape.
     now: BTreeMap<String, (u64, Shape)>,
+    /// The boxes of each such body's faces, when the kernel gives them.
+    faces: BTreeMap<String, BTreeSet<Box3>>,
     /// What stands for a body when the facets are left out: its last step written as code.
     plain: BTreeMap<String, String>,
     /// The tools of each feature written, for the patterns that repeat it.
     made: BTreeMap<u64, Step>,
     /// The steps written as facets, each with the module that draws them.
     left_out: Vec<(String, ScadLeftOut)>,
+    asked: usize,
 }
 
 /// The bodies of `model` (`only` these, by their names in the world; all when empty) as OpenSCAD
@@ -104,9 +119,11 @@ pub fn write_openscad(doc: &Document, model: &Model, only: &[String]) -> Result<
         facets: Vec::new(),
         names: BTreeSet::new(),
         now: BTreeMap::new(),
+        faces: BTreeMap::new(),
         plain: BTreeMap::new(),
         made: BTreeMap::new(),
         left_out: Vec::new(),
+        asked: 0,
     };
     let variables = writer.parameters()?;
     let defs = doc.param_defs();
@@ -114,8 +131,7 @@ pub fn write_openscad(doc: &Document, model: &Model, only: &[String]) -> Result<
         let Some(result) = model.result(f.id).filter(|r| !r.skipped && r.error.is_none()) else { continue };
         go_on()?;
         let before = model.state_before(f.id);
-        let vals = evaluation_values_for_state(doc, i, &before, &defs, &doc.driven_params()).0;
-        writer.step(f, &vals, &before, &result.state)?;
+        writer.step(f, || evaluation_values_for_state(doc, i, &before, &defs, &doc.driven_params()).0, &before, &result.state)?;
     }
     writer.file(&model.state(), only, &variables)
 }
@@ -404,27 +420,44 @@ impl Writer<'_> {
     }
 
     /// Writes what feature `f` made of each body it changed.
-    fn step(&mut self, f: &Feature, vals: &BTreeMap<String, Value>, before: &ModelState, after: &ModelState) -> Result<()> {
+    fn step(&mut self, f: &Feature, vals: impl FnOnce() -> BTreeMap<String, Value>, before: &ModelState, after: &ModelState) -> Result<()> {
         let changed: Vec<&ModelBody> = after.bodies.iter().filter(|b| self.now.get(&b.name).is_none_or(|(key, _)| *key != b.key)).collect();
         // Bodies taken into others by a join, before they are forgotten.
         let gone: Vec<Shape> =
             before.bodies.iter().filter(|b| after.body(&b.name).is_none()).filter_map(|b| self.now.get(&b.name)).map(|(_, s)| s.clone()).collect();
-        let ways = if changed.is_empty() { Vec::new() } else { self.ways(f, vals, before) };
+        let ways = if changed.is_empty() { Vec::new() } else { self.ways(f, &vals(), before) };
+        // A copy or a moved body is not made from the one of its name.
+        let again = ways.iter().all(|way| way.copies.is_empty());
         for body in changed {
             go_on()?;
             // Only solids have an inside to write.
             if body.sheet {
                 self.now.remove(&body.name);
+                self.faces.remove(&body.name);
                 continue;
             }
             // The same content under another name.
-            if let Some((_, shape)) = before.bodies.iter().find(|b| b.key == body.key).and_then(|b| self.now.get(&b.name)).cloned() {
+            if let Some(other) = before.bodies.iter().find(|b| b.key == body.key)
+                && let Some((_, shape)) = self.now.get(&other.name).cloned()
+            {
                 self.now.insert(body.name.clone(), (body.key, shape));
+                if let Some(faces) = self.faces.get(&other.name).cloned() {
+                    self.faces.insert(body.name.clone(), faces);
+                }
                 continue;
             }
             let was = before.body(&body.name).and_then(|b| self.now.get(&b.name)).map(|(_, s)| s.clone());
-            let test = Test::of(&body.body)?;
-            let found = ways.iter().find_map(|way| way.gives(was.as_ref(), &gone).into_iter().find(|s| test.passes(&s.solid)).map(|s| (s, way)));
+            let boxes: Option<Vec<Box3>> = body.body.face_boxes().map(|all| all.iter().map(box3).collect());
+            let faces: Option<BTreeSet<Box3>> = boxes.as_ref().map(|all| all.iter().copied().collect());
+            let old = self.faces.remove(&body.name).filter(|_| was.is_some() && again);
+            let found = if ways.is_empty() {
+                None
+            } else {
+                Test::of(&body.body, boxes.as_deref().zip(old.as_ref()))?.first(&ways, was.as_ref(), &gone, &mut self.asked)?
+            };
+            if let Some(faces) = faces {
+                self.faces.insert(body.name.clone(), faces);
+            }
             let name = self.module_name(&format!("{}_{}", body.name, f.name));
             let comment = f.name.clone();
             let shape = match found {
@@ -448,6 +481,7 @@ impl Writer<'_> {
             self.now.insert(body.name.clone(), (body.key, Shape { code: format!("{name}();"), solid: shape }));
         }
         self.now.retain(|name, _| after.body(name).is_some());
+        self.faces.retain(|name, _| after.body(name).is_some());
         Ok(())
     }
 
@@ -864,9 +898,9 @@ impl Writer<'_> {
         let [(n, one, c1, s1), (m, two, c2, s2)] = &written;
         let by: Vec<String> = (0..3).map(|k| part(k, *one, s1, "i").plus(part(k, *two, s2, "j")).to_string()).collect();
         Some(if *m == 0 {
-            format!("for (i = [1 : {}]) translate([{}])", last(*n, c1), by.join(", "))
+            format!("for (i = [1 : 1 : {}]) translate([{}])", last(*n, c1), by.join(", "))
         } else {
-            format!("for (i = [0 : {}], j = [0 : {}]) if (i + j > 0) translate([{}])", last(*n, c1), last(*m, c2), by.join(", "))
+            format!("for (i = [0 : 1 : {}], j = [0 : 1 : {}]) if (i + j > 0) translate([{}])", last(*n, c1), last(*m, c2), by.join(", "))
         })
     }
 
@@ -891,10 +925,10 @@ impl Writer<'_> {
         let turn = format!("rotate(a = {}, v = {axis})", index.times(by));
         let there = self.stays(vals, origin, at);
         Some(if there.iter().all(|v| v.value() == 0.0) {
-            format!("for (i = [1 : {last}]) {turn}")
+            format!("for (i = [1 : 1 : {last}]) {turn}")
         } else {
             let back = there.clone().map(Scad::negated);
-            format!("for (i = [1 : {last}]) translate({}) {turn} translate({})", list(&there), list(&back))
+            format!("for (i = [1 : 1 : {last}]) translate({}) {turn} translate({})", list(&there), list(&back))
         })
     }
 
@@ -976,7 +1010,7 @@ impl Writer<'_> {
             let _ = writeln!(text, "\n// {}\nmodule {}() {{\n{}\n}}", one_line(&m.comment), m.name, inner(&m.code));
         }
         let left_out = self.left_out.iter().filter(|(module, _)| used.contains(module.as_str())).map(|(_, l)| l.clone()).collect();
-        Ok(ScadFile { text, bodies: placed.len(), left_out, skipped })
+        Ok(ScadFile { text, bodies: placed.len(), left_out, skipped, asked: self.asked })
     }
 }
 
@@ -1030,50 +1064,139 @@ impl Step {
     }
 }
 
-/// Points of a body whose side is known, and the box it fills, past which there is nothing of it.
-struct Test {
-    points: Vec<(Vec3, bool)>,
+/// A box in millionths of a millimetre, to tell a face that stayed from one that is new.
+type Box3 = [i64; 6];
+
+fn box3(b: &cad_geom::Aabb3) -> Box3 {
+    [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(|v| (v * 1e6).round() as i64)
+}
+
+fn corners([x0, y0, z0, x1, y1, z1]: Box3) -> [Vec3; 2] {
+    let [x0, y0, z0, x1, y1, z1] = [x0, y0, z0, x1, y1, z1].map(|v| v as f64 / 1e6);
+    [Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1)]
+}
+
+/// What a body is asked, to tell whether code makes it.
+struct Test<'a> {
+    body: &'a Body,
+    /// Points close by the faces looked at, and the side of the body the face says they are on.
+    beside: Vec<(Vec3, bool)>,
+    /// Points through the body's box.
+    through: Vec<Vec3>,
+    /// The places of the faces a step took away; `None` when the whole body is looked at.
+    went: Option<Vec<[Vec3; 2]>>,
     low: Vec3,
     high: Vec3,
     aside: f64,
+    /// The body's answers so far, for the next way to write it.
+    answers: BTreeMap<[u64; 3], Option<bool>>,
 }
 
-impl Test {
-    fn of(body: &Body) -> Result<Test> {
+impl<'a> Test<'a> {
+    /// `faces` are the boxes of the body's faces and those of the body it was before the step,
+    /// whose code is known to make it: only the faces that are new are looked at then.
+    fn of(body: &'a Body, faces: Option<(&[Box3], &BTreeSet<Box3>)>) -> Result<Test<'a>> {
         let aside = ASIDE.min(body.size() * 1e-3);
-        let mut points = Vec::new();
-        let faces = body.face_count();
-        for face in (0..faces).step_by(faces.div_ceil(FACES_TESTED).max(1)) {
+        let count = body.face_count();
+        let looked_at: Vec<usize> = match faces {
+            Some((now, old)) => (0..count).filter(|i| now.get(*i).is_none_or(|b| !old.contains(b))).collect(),
+            None => (0..count).collect(),
+        };
+        let mut beside = Vec::new();
+        for &face in looked_at.iter().step_by(looked_at.len().div_ceil(FACES_TESTED).max(1)) {
+            go_on()?;
             // A face without such a point or normal is covered by the others and by the spread.
             if let Ok(p) = body.point_inside_face(face)
                 && let Ok(Some(n)) = body.face_normal_at(face, p)
             {
-                points.extend(csg::either_side(p, n, aside));
+                beside.extend(csg::either_side(p, n, aside).into_iter().zip([false, true]));
             }
         }
         let bounds = body.exact_bounds()?;
-        points.extend(csg::spread(bounds.min, bounds.max, SPREAD));
-        let sides = body.classify_points(&points)?;
+        let went = faces.map(|(now, old)| {
+            let now: BTreeSet<Box3> = now.iter().copied().collect();
+            old.difference(&now).map(|b| corners(*b)).collect::<Vec<_>>()
+        });
+        let side = if went.is_some() {
+            SPREAD_AGAIN
+        } else {
+            [SPREAD, 7, 5].into_iter().find(|n| n.pow(3) as usize * count <= POINTS_BY_FACES).unwrap_or(4)
+        };
         Ok(Test {
+            body,
+            beside,
+            through: csg::spread(bounds.min, bounds.max, side),
+            went,
             low: bounds.min,
             high: bounds.max,
             aside,
-            points: points
-                .into_iter()
-                .zip(sides)
-                .filter_map(|(p, side)| match side {
-                    kernel::PointClass::Inside => Some((p, true)),
-                    kernel::PointClass::Outside => Some((p, false)),
-                    kernel::PointClass::OnBoundary => None,
-                })
-                .collect(),
+            answers: BTreeMap::new(),
         })
     }
 
-    fn passes(&self, solid: &Solid) -> bool {
-        self.points.iter().any(|(_, inside)| *inside)
-            && self.points.iter().all(|(p, inside)| solid.contains(*p) == *inside)
-            && !solid.reaches_past(self.low, self.high, self.aside, SPREAD)
+    /// The first solid of the ways that is this body, with its way.
+    fn first<'w>(mut self, ways: &'w [Step], was: Option<&Shape>, gone: &[Shape], asked: &mut usize) -> Result<Option<(Shape, &'w Step)>> {
+        let mut found = None;
+        'ways: for way in ways {
+            let changed = self.changed(way, gone);
+            for shape in way.gives(was, gone) {
+                if self.passes(&shape.solid, &changed)? {
+                    found = Some((shape, way));
+                    break 'ways;
+                }
+            }
+        }
+        *asked += self.answers.len();
+        Ok(found)
+    }
+
+    /// Points in the places a step says it changes and in those where a face went, so that a tool
+    /// too many and one too few are both seen.
+    fn changed(&self, way: &Step, gone: &[Shape]) -> Vec<Vec3> {
+        let Some(went) = &self.went else { return Vec::new() };
+        let tools = way.tools.iter().flat_map(|(_, t)| t).chain(gone).flat_map(|t| t.solid.boxes());
+        let all: Vec<[Vec3; 2]> = went.iter().copied().chain(tools).filter_map(|b| csg::clipped(b, self.low, self.high)).collect();
+        let step = all.len().div_ceil(SPREAD_CHANGED).max(1);
+        let places = all.len().div_ceil(step);
+        let side = (1..=5_u32).rev().find(|n| n.pow(3) as usize * places <= SPREAD_CHANGED).unwrap_or(1);
+        all.into_iter().step_by(step).flat_map(|[from, to]| csg::spread(from, to, side)).collect()
+    }
+
+    /// Whether the body answers for these points as the solid does. Points on its surface say
+    /// nothing.
+    fn agrees(&mut self, solid: &Solid, points: &[Vec3]) -> Result<bool> {
+        let key = |p: &Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+        let new: Vec<Vec3> = points.iter().copied().filter(|p| !self.answers.contains_key(&key(p))).collect();
+        if !new.is_empty() {
+            go_on()?;
+            for (p, side) in new.iter().zip(self.body.classify_points(&new)?) {
+                let side = match side {
+                    kernel::PointClass::Inside => Some(true),
+                    kernel::PointClass::Outside => Some(false),
+                    kernel::PointClass::OnBoundary => None,
+                };
+                self.answers.insert(key(p), side);
+            }
+        }
+        Ok(points.iter().all(|p| self.answers.get(&key(p)).copied().flatten().is_none_or(|side| side == solid.contains(*p))))
+    }
+
+    fn passes(&mut self, solid: &Solid, changed: &[Vec3]) -> Result<bool> {
+        // The face's direction answers for a point beside it, but where the body is thinner than
+        // that: the body itself is asked only where the code says otherwise.
+        let other: Vec<Vec3> = self.beside.iter().filter(|(p, inside)| solid.contains(*p) != *inside).map(|(p, _)| *p).collect();
+        for some in other.chunks(ASKED_AT_ONCE) {
+            if !self.agrees(solid, some)? {
+                return Ok(false);
+            }
+        }
+        if solid.reaches_past(self.low, self.high, self.aside, SPREAD) {
+            return Ok(false);
+        }
+        let through = std::mem::take(&mut self.through);
+        let same = self.agrees(solid, &through);
+        self.through = through;
+        Ok(same? && self.agrees(solid, changed)? && (!self.beside.is_empty() || self.answers.values().any(|side| *side == Some(true))))
     }
 }
 
