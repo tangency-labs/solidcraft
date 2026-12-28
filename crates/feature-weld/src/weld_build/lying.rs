@@ -9,6 +9,7 @@
 //! rounded, down to it within half an ellipsoid as large as the bead reaches from it. On a length too
 //! short for them they are shorter and meet at the bead's full height, told (W439).
 
+use cad_geom::rounded_line::RoundSide;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::{self, BeadFace, End, Size};
@@ -246,7 +247,39 @@ fn halves_sized(size: FilletSize, wedge: f64, faces: [FilletFace; 2]) -> Option<
         FilletSize::Throat(a) => Size::Throat(a),
         FilletSize::Legs(legs) => Size::Legs(legs),
     };
-    bead::legs_and_throat(size, wedge, face).map(|(legs, _)| legs)
+    bead::legs_and_throat(size, wedge, face)
+}
+
+/// The flat wall that `round`, a sheet's bend, of `body` runs on into, tangent, the way `way` round its
+/// axis (1 or -1) from the angle `start`: the wall's face and the two as they stand in the section of `frame`
+/// (its origin, x and y), where the bend is a circle of `radius` round `centre`. `None` for a bar with none.
+pub(super) fn wall_over(
+    body: &Body,
+    round: usize,
+    [origin, x, y]: [[f64; 3]; 3],
+    (centre, radius): (Vec2, f64),
+    [start, way]: [f64; 2],
+) -> Option<(usize, RoundSide)> {
+    let flat = |v: [f64; 3]| Vec2::new(dot(v, x), dot(v, y));
+    let own = round as u32;
+    let edges = body.edge_faces_and_points();
+    let found = edges.iter().filter(|(faces, _)| faces.len() == 2 && faces.contains(&own)).filter_map(|(faces, points)| {
+        let wall = *faces.iter().find(|f| **f != own)? as usize;
+        let normal = body.face_plane_normal(wall).ok().flatten()?.value;
+        let mut places = points.iter().map(|&p| flat(vsub(arr(p), origin)));
+        let at = places.next()?;
+        // (an edge along the bend is one point of the section)
+        if places.any(|p| p.dist(at) > TOUCH) {
+            return None;
+        }
+        Some((wall, RoundSide::new((centre, radius), (at, flat(normal)), [start, way], TOUCH)?))
+    });
+    found.max_by(|a, b| a.1.turned(start).total_cmp(&b.1.turned(start)))
+}
+
+/// Whether nothing of the section `region` lies in the sheet behind the flat `wall` over its bend.
+pub(super) fn off_wall(region: &Region2, wall: &RoundSide) -> bool {
+    !region.outer.segs.iter().flat_map(|seg| seg.polyline(1e-3)).any(|p| wall.behind(p, 1e-6))
 }
 
 /// `region`, a section with a flat face from toe to toe (`toes`, the first leg's first), with that

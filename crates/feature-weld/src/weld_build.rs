@@ -1644,6 +1644,17 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     if matches!(s.weld_type.as_str(), "edge" | "butt")
         && let Some(built) = notch_fill(s, parts, task, curved)
     {
+        // (no seam of this part: what the parts together were refused for says more)
+        if matches!((&built, &whole), (Err(WeldBuildRefusal::Picks(_)), Err(why)) if !matches!(why, WeldBuildRefusal::Picks(_))) {
+            return whole;
+        }
+        return Ok((built?, None));
+    }
+    // a wall's side with another wall's end across the slit (a closed corner): no two plates' ends,
+    // which the halves' groove reader needs
+    if s.weld_type == "butt"
+        && let Some(built) = slit_fill(s, parts, true)
+    {
         return Ok((built?, None));
     }
     // a hem's leg clicked on its end, or on the sheet beside it (B39-10)
@@ -7336,7 +7347,7 @@ fn fillet_side_built(
             }
             for (bead, told) in narrow_own {
                 bodies.push(bead);
-                notices.push(told);
+                notices.extend(told);
             }
             // (the prisms only a fallback where the general builder took every pick)
             if quick_left.is_none() {
@@ -9197,7 +9208,7 @@ fn over_curved_gap(
 /// A fillet made directly, where its joint is simple enough to need no blend: a prism along a
 /// straight corner of two flat faces, a ring round a cylinder standing square on a flat face (a
 /// tube or a round bar on a plate, a pin in a hole's mouth), a prism along the straight corner
-/// of a flat face and a cylinder that lies along it ([`lying_fillet`]). The face flat, convex or
+/// of a flat face and a cylinder that lies along it ([`LyingRun`]). The face flat, convex or
 /// concave; square ends. Each leg must lie on its part all along, and the faces must meet;
 /// `None` otherwise (a leg past its face, a gap, any other joint), which leaves the joint to the
 /// general builder. A joint with openings in it (a notch, a hole, a slot) in one piece on each stretch
@@ -9241,8 +9252,8 @@ fn quick_run(
     run_out: Option<f64>,
     deep: Option<f64>,
 ) -> Option<std::result::Result<(Body, toe_runs::RunOuts), WeldNotice>> {
-    let fused = |region: Region2, corner: Vec2| match deep {
-        Some(deep) => fused_section(region, corner, face, deep),
+    let fused = |region: Region2, corner: Vec2, toes: [Vec2; 2]| match deep {
+        Some(deep) => fused_section(region, corner, toes, face, deep),
         None => Ok(region),
     };
     let _span = solidcraft_profile::span("weld", "quick_fillet");
@@ -9260,8 +9271,9 @@ fn quick_run(
     match (first, second) {
         (FaceSurface::Plane { .. }, FaceSurface::Plane { .. }) => {
             let c = corner_with_openings(pair, on, parts, size, face, run_out, false)?;
-            match fused(c.region.clone(), Vec2::new(0.0, 0.0)) {
-                Ok(region) => c.prisms(&region).map(|body| Ok((body, c.run_outs))),
+            let toes = c.toes.map(|toe| Vec2::new(dot(toe, arr(c.frame.x)), dot(toe, arr(c.frame.y))));
+            match fused(c.region.clone(), Vec2::new(0.0, 0.0), toes) {
+                Ok(region) => c.laid(&region, deep).map(|body| Ok((body, c.run_outs))),
                 Err(why) => Some(Err(why)),
             }
         }
@@ -9272,11 +9284,11 @@ fn quick_run(
             let (o, a) = ([origin.x, origin.y, origin.z], [axis.vec().x, axis.vec().y, axis.vec().z]);
             // a cylinder lying along the face: a straight corner, the same section all along
             if dot(a, on[flat].2).abs() < 1e-6 {
-                // shortcut: no penetration along a cylinder's side; upgrade when one is asked for
-                if deep.is_some() {
-                    return Some(Err(WeldNotice::PenetrationNotDrawn));
-                }
-                return lying_fillet(pair, on, parts, flat, (o, a, radius), size, face, run_out).map(|body| Ok((body, [run_out; 2])));
+                let run = lying_run(pair, on, parts, flat, (o, a, radius), size, (face, None), run_out)?;
+                return match run.rooted(face, deep) {
+                    Ok(run) => run.prism().map(|body| Ok((body, [run_out; 2]))),
+                    Err(why) => Some(Err(why)),
+                };
             }
             // a cylinder standing square on the face: a ring
             // (in arcs between the openings under it, B14-1)
@@ -9312,11 +9324,9 @@ fn quick_run(
                 let (foot, radial) = ring_foot(ring.centre, ring.radius, ring.y, ring.z, angle);
                 (vadd(foot, vscale(radial, ring.out * on_flat * 0.98)), vadd(foot, vscale(ring.n, on_round * 0.98)))
             };
-            let places: Vec<f64> = if whole {
-                (0..8).map(|k| std::f64::consts::TAU * f64::from(k) / 8.0).collect()
-            } else {
-                // (an opening wider under a toe than at the joint: the arc stops where the leg does; how
-                // far round, in mm at the foot)
+            if !whole {
+                // (an opening wider under a toe than at the joint: the arc stops where the leg does, where that
+                // is near; how far round, in mm at the foot)
                 let holds = |far: f64| {
                     let (across, up) = toes(far / ring.radius);
                     all_touch(body(flat), &[across]) && all_touch(body(round), &[up])
@@ -9348,7 +9358,7 @@ fn quick_run(
                 }
                 None => [None; 2],
             };
-            let region = match fused(toe_runs::section(toes, run_outs, section)?, corner) {
+            let region = match fused(toe_runs::section(toes, run_outs, section)?, corner, toes) {
                 Ok(region) => region,
                 Err(why) => return Some(Err(why)),
             };
@@ -9636,22 +9646,9 @@ fn pointed_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, 
 /// the face the legs run from the corner under its widest point (out along the face, up the
 /// side), the groove under it filled; elsewhere (inside a tube, a bar sunk into the face) from
 /// the root, the leg on the cylinder along its arc.
-/// The side of the cylinder is the one the flat face was picked on. `None` where the two do not
-/// meet, a leg runs off its part, or the face cannot be built.
-fn lying_fillet(
-    pair: [[f64; 3]; 2],
-    on: [(usize, usize, [f64; 3]); 2],
-    parts: &[(&str, &Body)],
-    flat: usize,
-    cylinder: ([f64; 3], [f64; 3], f64),
-    size: FilletSize,
-    face: FilletFace,
-    run_out: Option<f64>,
-) -> Option<Body> {
-    lying_run(pair, on, parts, flat, cylinder, size, (face, None), run_out)?.prism()
-}
-
-/// A [`lying_fillet`] before it is extruded: its section in its frame (x across the flat face, y
+/// The side of the cylinder is the one the flat face was picked on.
+///
+/// Here before it is extruded: its section in its frame (x across the flat face, y
 /// off it, the origin on the face under the cylinder's axis, along the axis `x × y`), from `from`
 /// to `to` along the axis.
 #[derive(Clone)]
@@ -9666,14 +9663,23 @@ struct LyingRun {
     middle: f64,
     /// The part the flat face is on.
     flat_part: usize,
-    /// Where the section starts on the flat face, and its toes on that face and on the cylinder.
+    /// Where the section starts on the flat face, its toes on that face and on the cylinder, and the corner its
+    /// legs are measured from.
     root: Vec2,
     toes: [Vec2; 2],
+    corner: Vec2,
     /// How its ends are shaped at `from` and at `to`: square but where [`lying`] shapes them.
     ends: [End; 2],
 }
 
 impl LyingRun {
+    /// It with the root of a penetration `deep` in its section, where one is asked.
+    fn rooted(self, face: FilletFace, deep: Option<f64>) -> std::result::Result<LyingRun, WeldNotice> {
+        let Some(deep) = deep else { return Ok(self) };
+        let region = deep::beside_round(self.region.clone(), self.toes, self.corner, face, deep)?;
+        Ok(LyingRun { region, ..self })
+    }
+
     fn prism(&self) -> Option<Body> {
         extrude_planar_regions(&self.frame, std::slice::from_ref(&self.region), self.from, self.to).ok()
     }
@@ -9736,7 +9742,7 @@ fn arr(v: Vec3) -> [f64; 3] {
 }
 
 /// The lying run ([`LyingRun`]) of a fillet pick, where its joint is a flat face and a cylinder
-/// lying along it ([`quick_fillet`]'s case for [`lying_fillet`]).
+/// lying along it ([`quick_fillet`]'s case for it).
 /// (`faces`: the face, and its second half's where it has two.)
 fn lying_of(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, faces: (FilletFace, Option<FilletFace>)) -> Option<LyingRun> {
     let (pair, on) = joint_faces(pick, parts)?;
@@ -9758,8 +9764,15 @@ fn lying_of(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, faces:
 /// face whose ends lie near where their axes cross are each carried on to that point and, at an
 /// outside corner, the section is turned round it from the one run's to the other's, the pieces
 /// joined into one bead. In the corner the bead lies on the flat face in the relief. `beads[k]`
-/// is `picks[k]`'s bead; the beads of other joints are kept as they are.
-fn relief_corners(picks: &[FilletPick], parts: &[(&str, &Body)], size: FilletSize, face: FilletFace, beads: Vec<Body>) -> Vec<Body> {
+/// is `picks[k]`'s bead, `laid[k]` its size and face; the beads of other joints are kept as they are. `deep`: the
+/// penetration those have. With what to tell of the corners.
+fn relief_corners(
+    picks: &[FilletPick],
+    parts: &[(&str, &Body)],
+    laid: &[(FilletSize, FilletFace)],
+    deep: Option<f64>,
+    beads: Vec<Body>,
+) -> (Vec<Body>, Vec<WeldNotice>) {
     let _span = solidcraft_profile::span("weld", "relief_corners");
     if beads.len() < 2 || beads.len() != picks.len() {
         return (beads, Vec::new());
@@ -9960,7 +9973,7 @@ fn corner_turn(a: &LyingRun, e: usize, b: &LyingRun, f: usize, p: [f64; 3]) -> O
     })
 }
 
-/// [`lying_fillet`]'s run, before it is extruded.
+/// The [`LyingRun`] of a joint. `None` where the two do not meet, a leg runs off its part, or the face cannot be built.
 fn lying_run(
     pair: [[f64; 3]; 2],
     on: [(usize, usize, [f64; 3]); 2],
@@ -10028,17 +10041,32 @@ fn lying_run(
         };
         let (on_flat, on_round) = (legs[flat], legs[round]);
         let on_circle = |angle: f64| Vec2::new(radius * angle.det_cos(), height + radius * angle.det_sin());
+        // a sheet's bend ends where the flat wall over it starts: a leg longer than that goes on up the wall,
+        // which the bend's circle would leave into the sheet
+        let ways = [origin, across, n];
+        let centre = Vec2::new(0.0, height);
+        let wall = if out > 0.0 { lying::wall_over(body(round), on[round].1, ways, (centre, radius), [root_angle, side]) } else { None };
+        let up_wall = wall.and_then(|(face, line)| {
+            let reach = if gauge { line.reach_up(on_round) } else { line.reach_along(root_angle, on_round) };
+            Some((face, line, reach?))
+        });
+        // shortcut: not up a wall that leans out over the leg on the flat face (a bend short of a quarter turn), whose
+        // legs a gauge does not read from under the bend's side; upgrade to legs from where wall and face meet
+        if gauge && up_wall.is_some_and(|(_, line, _)| line.out().y < -1e-6) {
+            return None;
+        }
         let (toe_flat, toe_angle) = if gauge {
             // the toe up the side: the bar's point that high above the face, below its top
             let up = on_round - height;
-            if up >= radius {
+            if up_wall.is_none() && up >= radius {
                 return None;
             }
-            (Vec2::new(side * (radius + on_flat), 0.0), up.det_atan2(side * (radius * radius - up * up).sqrt()))
+            let round_at = || up.det_atan2(side * (radius * radius - up * up).sqrt());
+            (Vec2::new(side * (radius + on_flat), 0.0), up_wall.map_or_else(round_at, |(_, line, _)| line.ends))
         } else {
             // the leg on the cylinder runs along its arc, less than a quarter turn; inside a tube the
             // flat leg stays inside it
-            let turn = on_round / radius;
+            let turn = up_wall.map_or(on_round / radius, |(_, line, _)| line.turned(root_angle));
             if turn >= std::f64::consts::FRAC_PI_2 || (out < 0.0 && on_flat >= 2.0 * half_width) {
                 return None;
             }
@@ -10061,7 +10089,8 @@ fn lying_run(
         let toe_held = over.as_ref().map_or(Vec2::new(toe_flat.x - out * side * on_flat * 0.02, 0.0), |over| over.held);
         let toe_flat = over.as_ref().map_or(toe_flat, |over| over.toe);
         // round a bar the face from toe to toe clears the bar
-        if out > 0.0 && (toe_flat.x - toe_round.x) * toe_round.x + (toe_flat.y - toe_round.y) * (toe_round.y - height) < 0.0 {
+        let way_out = up_wall.map_or(Vec2::new(toe_round.x, toe_round.y - height), |(_, line, _)| line.out());
+        if out > 0.0 && cad_geom::section_points::leaning(toe_flat - toe_round, way_out) < 0.0 {
             return None;
         }
         // where the legs start: at the root, or (a cylinder that only touches the face meets it at
@@ -10158,7 +10187,10 @@ fn lying_run(
         {
             // (the first half is at the first leg's toe; the bar's outside only: inside a tube none is asked)
             let toes = if flat == 0 { [toe_flat, toe_round] } else { [toe_round, toe_flat] };
-            region = lying::halved(&region, toes, [face, second], Vec2::new(0.0, height), radius)?;
+            region = lying::halved(&region, toes, [face, second], centre, radius)?;
+            if wall.is_some_and(|(_, line)| !lying::off_wall(&region, &line)) {
+                return None;
+            }
         }
         let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(across), y: Vec3::from(n) };
         Some(LyingRun {
@@ -10171,6 +10203,8 @@ fn lying_run(
             flat_part: on[flat].0,
             root: start_flat,
             toes: [toe_flat, toe_round],
+            // (round a bar under its widest point)
+            corner: if gauge { Vec2::new(side * radius, 0.0) } else { start_flat },
             ends: [End::Square; 2],
         })
     };
@@ -10288,20 +10322,24 @@ fn larger_than_parts(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut Buil
 /// The edge of the metal a deep penetration fillet fuses past its `corner` (W137): the arc
 /// counter-clockwise from the toe `p` to the toe `q` whose point under the throat lies `deep` (the
 /// throat with penetration, s) from the weld's `face`. It needs no size but s, and holds both legs
-/// whatever the corner's angle and the legs' lengths.
-fn root_arc(p: Vec2, q: Vec2, corner: Vec2, face: FilletFace, deep: f64) -> std::result::Result<Seg2, WeldNotice> {
+/// whatever the corner's angle and the legs' lengths. `legs`: where the two legs end, which are `p` and `q` but for
+/// blended toes, that run out past them: s is the throat a with the penetration added (ISO 2553:2019, 3.19, and
+/// Table 6 No. 2.2), so it counts from the face between the legs' ends, as a does.
+fn root_arc(p: Vec2, q: Vec2, corner: Vec2, legs: [Vec2; 2], face: FilletFace, deep: f64) -> std::result::Result<Seg2, WeldNotice> {
     // (a concave face dips that much nearer to the corner than the line from toe to toe)
     let dip = if let FilletFace::Concave { depth } = face { depth } else { 0.0 };
-    let throat = circle_points::off_chord(p, q, corner).ok_or(WeldNotice::PenetrationNotDrawn)? - dip;
-    if throat < 1e-6 || deep - throat <= 1e-6 {
+    let off = |p: Vec2, q: Vec2| circle_points::off_chord(p, q, corner).ok_or(WeldNotice::PenetrationNotDrawn);
+    let (far, throat) = (off(p, q)?, off(legs[0], legs[1])?.abs() - dip);
+    if far < 1e-6 || throat < 1e-6 || deep - throat <= 1e-6 {
         return Err(WeldNotice::PenetrationTooSmall { throat });
     }
-    circle_points::arc_round(p, q, corner, deep + dip).ok_or(WeldNotice::PenetrationNotDrawn)
+    circle_points::arc_round(p, q, corner, far + (deep - throat)).ok_or(WeldNotice::PenetrationNotDrawn)
 }
 
 /// A fillet's section `region`, whose two legs meet at `corner`, with the root fused past that corner
-/// in the legs' place ([`root_arc`]): the bead and its penetration are one body, with nothing between.
-fn fused_section(region: Region2, corner: Vec2, face: FilletFace, deep: f64) -> std::result::Result<Region2, WeldNotice> {
+/// in the legs' place ([`root_arc`]): the bead and its penetration are one body, with nothing between. `toes`: where
+/// its legs end, before any run-out.
+fn fused_section(region: Region2, corner: Vec2, toes: [Vec2; 2], face: FilletFace, deep: f64) -> std::result::Result<Region2, WeldNotice> {
     use cad_geom::profile::Seg2Geom as _;
     use cad_geom::vec_geom::Vec2Geom as _;
     let at_corner = |p: Vec2| p.dist(corner) <= 1e-6;
@@ -10310,12 +10348,30 @@ fn fused_section(region: Region2, corner: Vec2, face: FilletFace, deep: f64) -> 
     // the leg into the corner last, the one out of it first
     let first = (into + 1) % segs.len();
     segs.rotate_left(first);
-    let (Some(last), Some(first)) = (segs.pop(), segs.first_mut()) else { return Err(WeldNotice::PenetrationNotDrawn) };
-    if !at_corner(first.start()) {
+    let (Some(last), Some(first)) = (segs.last().copied(), segs.first().copied()) else { return Err(WeldNotice::PenetrationNotDrawn) };
+    // (a leg whose toe runs out goes on past that toe in a second line: the root is under both, W671)
+    let on = |s: &Seg2, toe: Vec2| {
+        let near = |p: Vec2| circle_points::off_chord(corner, toe, p).is_some_and(|off| off.abs() <= 1e-6);
+        matches!(s, Seg2::Line { .. }) && near(s.start()) && near(s.end())
+    };
+    let ahead = segs.iter().take_while(|s| on(s, first.end())).count();
+    let back = segs.len() - segs.iter().rev().take_while(|s| on(s, last.start())).count();
+    if !at_corner(first.start()) || ahead == 0 || back == segs.len() || ahead >= back {
         return Err(WeldNotice::PenetrationNotDrawn);
     }
-    *first = root_arc(last.start(), first.end(), corner, face, deep)?;
-    Ok(Region2 { outer: Loop2 { segs }, holes: region.holes })
+    let mut outer = vec![root_arc(segs[back].start(), segs[ahead - 1].end(), corner, toes, face, deep)?];
+    outer.extend(&segs[ahead..back]);
+    Ok(Region2 { outer: Loop2 { segs: outer }, holes: region.holes })
+}
+
+/// The section of the root a deep penetration fuses past a corner at the origin ([`root_arc`]), whose legs end at `toes`.
+fn root_region([mut p, mut q]: [Vec2; 2], face: FilletFace, deep: f64) -> std::result::Result<Region2, WeldNotice> {
+    let corner = Vec2::new(0.0, 0.0);
+    if circle_points::off_chord(p, q, corner).is_some_and(|off| off < 0.0) {
+        (p, q) = (q, p);
+    }
+    let arc = root_arc(p, q, corner, [p, q], face, deep)?;
+    Ok(Region2 { outer: Loop2 { segs: vec![arc, Seg2::Line { a: q, b: corner }, Seg2::Line { a: corner, b: p }] }, holes: Vec::new() })
 }
 
 /// The root a deep penetration fuses past one straight corner of two flat faces, for a bead another
@@ -10371,13 +10427,8 @@ impl FusedRoot {
         };
         // the section: x up the first face, the corner at its origin
         let y = cross(along, ta);
-        let corner = Vec2::new(0.0, 0.0);
-        let (mut p, mut q) = (Vec2::new(z1, 0.0), Vec2::new(z2 * dot(tb, ta), z2 * dot(tb, y)));
-        if circle_points::off_chord(p, q, corner).is_some_and(|off| off < 0.0) {
-            (p, q) = (q, p);
-        }
-        let arc = root_arc(p, q, corner, face, deep)?;
-        let region = Region2 { outer: Loop2 { segs: vec![arc, Seg2::Line { a: q, b: corner }, Seg2::Line { a: corner, b: p }] }, holes: Vec::new() };
+        let (p, q) = (Vec2::new(z1, 0.0), Vec2::new(z2 * dot(tb, ta), z2 * dot(tb, y)));
+        let region = root_region([p, q], face, deep)?;
         // a bead wrapped round the corner's ends runs on past the faces, where its root would stand
         // in the air
         let reach = |(part, face, _): (usize, usize, [f64; 3])| {
@@ -10446,10 +10497,20 @@ fn with_fused_roots(
     deep: f64,
     shaped: bool,
 ) -> (Vec<Body>, Option<WeldNotice>) {
+    with_roots(picks.iter().map(|pick| FusedRoot::of(pick, parts, size, face, deep)).collect(), parts, beads, shaped)
+}
+
+/// [`with_fused_roots`], the root of each joint, or why it has none, read already.
+fn with_roots(
+    made: Vec<std::result::Result<FusedRoot, WeldNotice>>,
+    parts: &[(&str, &Body)],
+    beads: Vec<Body>,
+    shaped: bool,
+) -> (Vec<Body>, Option<WeldNotice>) {
     let _span = solidcraft_profile::span("weld", "fused_roots");
     let (mut roots, mut told) = (Vec::new(), None);
-    for pick in picks {
-        match FusedRoot::of(pick, parts, size, face, deep) {
+    for root in made {
+        match root {
             Ok(root) => roots.push(root),
             Err(why) => told = told.or(Some(why)),
         }

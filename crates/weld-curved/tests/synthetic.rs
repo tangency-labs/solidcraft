@@ -117,6 +117,66 @@ fn a_post_on_a_plate_gets_its_ring() {
     assert!(!inside(AT + Vec3::new(18.5, 0.0, 1.0)) && !inside(AT + Vec3::new(20.0, 0.0, -0.5)) && !inside(AT + Vec3::new(22.5, 0.0, 2.5)));
 }
 
+/// The same ring with a throat with penetration of 4 (W106). Its section is the circle through both toes and the
+/// point 4 from the line between them: legs 4 put them 4 √2 apart, so its radius is (4² + 8) / (2 · 4) = 3 and its
+/// middle 1 from that line, towards the corner. The arc turns 2 (π - acos(1/3)) = 3.82127 and is laid in 12 strips of
+/// 0.31844 each: 12 · ½ · 3² · sin 0.31844 = 16.907 and the triangle to the line, ½ · 4 √2 · 1 = 2.828: 19.735 mm².
+/// The centroid of its 12 corners' polygon lies 1.7428 from the line, whose middle is 2 out from the post: 19 + 2 -
+/// 1.7428 / √2 = 19.7677 from the axis, and once round that is 2451.2 mm³. It has no leg on either part, a face and
+/// 12 strips a segment.
+#[test]
+fn a_ring_with_a_penetration_is_one_arc_from_toe_to_toe_w106() {
+    let (post, plate) = post_on_plate();
+    let size = Size { legs: [4.0, 4.0], finish: Finish::Flat };
+    let ends = Ends { deep: Some(4.0), ..Ends::both(End::Square) };
+    let bead = |(edge, wall_face, seat_face): (usize, usize, usize)| {
+        let joint = Joint { wall: &post, wall_face, edge, seat: &plate, seat_face, others: &[] };
+        fillet_sewn_ended(&joint, size, &ends).map(|sewn| sewn.bead)
+    };
+    let beads: Vec<_> = roots(&post, 19.0, &plate).into_iter().map(bead).collect();
+    let total = sound("post on plate, fused", &beads);
+    assert!((total - 2451.2).abs() < 1e-3 * 2451.2, "{total}");
+    for bead in beads.iter().flatten() {
+        let caps = bead.stats.faces - 13 * bead.stats.segments;
+        assert!(caps == 0 || caps == 2, "{} faces in {} segments", bead.stats.faces, bead.stats.segments);
+    }
+    let inside = |p: Vec3| beads.iter().flatten().flat_map(|b| &b.bodies).any(|b| matches!(b.classify_point(p), Ok(PointClass::Inside)));
+    // under the corner, the circle's far side is at 21 - 4 / √2 = 18.17 and 0.83 under the plate's face
+    assert!(inside(AT + Vec3::new(18.4, 0.0, -0.6)) && inside(AT + Vec3::new(20.0, 0.0, 1.0)) && !inside(AT + Vec3::new(18.0, 0.0, -1.0)));
+
+    // no deeper than the bead is thick (2.83): the arc through the corner, the half circle on the line in 12 strips of
+    // 15 degrees, 12 · ½ · 8 · sin 15° = 12.42 mm² where the legs' triangle is 8; its middle runs farther out than the
+    // root does, so more than that for each mm of root
+    let ends = Ends { deep: Some(1.0), ..ends };
+    let (edge, wall_face, seat_face) = roots(&post, 19.0, &plate)[0];
+    let joint = Joint { wall: &post, wall_face, edge, seat: &plate, seat_face, others: &[] };
+    let bead = fillet_sewn_ended(&joint, size, &ends).unwrap_or_else(|e| panic!("{e}")).bead;
+    let each = volume(&bead) / bead.stats.length;
+    assert!(each > 12.42 && each < 14.0 && !bead.stats.unfused, "{each}");
+}
+
+/// A penetration that reaches in farther than a post is round folds its root over itself: the bead stays, without it.
+/// Legs 4 and a depth of 5 on a post of radius 2: the root's circle has the radius (25 + 8) / 10 = 3.3 and its middle
+/// 2 - 1.7 / √2 = 0.80 out from the post's side, so it goes 2.50 in, past the post's axis.
+#[test]
+fn a_root_that_folds_over_itself_leaves_the_bead_w106() {
+    let post = solidcraft_kernel::cylinder(AT, Vec3::Z, 2.0, 30.0).unwrap();
+    let plate = solidcraft_kernel::box_solid(AT + Vec3::new(-20.0, -20.0, -8.0), AT + Vec3::new(20.0, 20.0, 0.0)).unwrap();
+    let sewn = |deep: Option<f64>| {
+        let bead = |(edge, wall_face, seat_face): (usize, usize, usize)| {
+            let joint = Joint { wall: &post, wall_face, edge, seat: &plate, seat_face, others: &[] };
+            let ends = Ends { deep, ..Ends::both(End::Square) };
+            fillet_sewn_ended(&joint, Size { legs: [4.0, 4.0], finish: Finish::Flat }, &ends).unwrap_or_else(|e| panic!("{e}")).bead
+        };
+        let beads: Vec<Bead> = roots(&post, 2.0, &plate).into_iter().map(bead).collect();
+        (beads.iter().map(volume).sum::<f64>(), beads.iter().any(|bead| bead.stats.unfused))
+    };
+    let (bare, told) = sewn(None);
+    assert!(!told);
+    let (kept, told) = sewn(Some(5.0));
+    assert!(told && (kept - bare).abs() < 1e-6 * bare, "{kept} for {bare}");
+}
+
 /// A slot 8 mm wide in the plate, from under the post out past the ring (B14-7): the ring stops at
 /// the slot's two walls. It was laid on in the air over the slot. Round the post the slot takes
 /// 2 asin(4 / 19) of the turn.

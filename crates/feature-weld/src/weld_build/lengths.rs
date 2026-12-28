@@ -758,6 +758,134 @@ fn add_edge(out: &mut Vec<Piece>, parts: &[(&str, &Body)], part: usize, edge: us
     }
 }
 
+/// The edges `pieces` each shortened to its joint where it runs on past the part it lies on: a straight one by the joints
+/// found on it ([`along_joint`]), a curved one by where it leaves that part ([`off_free_ends`]).
+fn along_joints(pieces: &mut [Piece], parts: &[(&str, &Body)], bodies: &[Body]) {
+    pieces.iter_mut().for_each(|p| along_joint(p, parts, bodies));
+    for k in 0..pieces.len() {
+        let short = pieces.get(k).and_then(|p| off_free_ends(p, pieces, parts, bodies));
+        if let (Some(short), Some(piece)) = (short, pieces.get_mut(k)) {
+            *piece = short;
+        }
+    }
+}
+
+/// The curved edge `piece` without its ends that lie on no other part, by no bead of `bodies`, and run on into none of `all`
+/// that has one: a From/To is measured from where the part under it ends. `None` where it has no such end. An opening further
+/// along it stays in it, as the lengths run on over one.
+fn off_free_ends(piece: &Piece, all: &[Piece], parts: &[(&str, &Body)], bodies: &[Body]) -> Option<Piece> {
+    let (part, _) = piece.1?;
+    let ends = piece.ends()?;
+    if piece.length() - far(ends[0], ends[1]) <= 1e-6 {
+        return None;
+    }
+    let of_edge = piece;
+    let off_others = |p: [f64; 3]| {
+        let others = parts.iter().enumerate().filter(|&(k, _)| k != part);
+        others.map(|(_, (_, other))| distance_within(other, p, TOUCH)).fold(f64::INFINITY, f64::min)
+    };
+    let on = |p: [f64; 3]| off_others(p) <= TOUCH;
+    let runs_on = |p: [f64; 3]| {
+        let meets = |q: &&Piece| !std::ptr::eq(*q, of_edge) && q.ends().is_some_and(|ends| ends.iter().any(|&end| far(end, p) <= TOUCH));
+        all.iter().filter(meets).any(|q| on_bead(bodies, q, true))
+    };
+    let begun = begun_off(piece, &on);
+    let piece = begun.as_ref().unwrap_or(piece);
+    let free = piece.ends()?.map(|p| !on(p) && off_bead(bodies, p) > ALONG && !runs_on(p));
+    if free == [false; 2] {
+        return None;
+    }
+    // (the first place on the other part, from either end: between the last step off it and the first on it, halved down)
+    let first_on = |steps: &mut dyn Iterator<Item = f64>| -> Option<f64> {
+        let mut off = steps.next()?;
+        for s in steps {
+            if !on(point_at(&piece.0, s)) {
+                off = s;
+                continue;
+            }
+            // (as near that part as the step on it: not a hair out past its end, where [`round_openings`] takes the rest for a notch)
+            let near = off_others(point_at(&piece.0, s)) + 1e-3;
+            let mut lies = s;
+            for _ in 0..30 {
+                let middle = 0.5 * (off + lies);
+                if off_others(point_at(&piece.0, middle)) <= near {
+                    lies = middle;
+                } else {
+                    off = middle;
+                }
+            }
+            return Some(lies);
+        }
+        None
+    };
+    let places = || piece.0.iter().map(|p| p.0);
+    let from = if free[0] { first_on(&mut places())? } else { 0.0 };
+    let to = if free[1] { first_on(&mut places().rev())? } else { piece.length() };
+    if to - from <= 2.0 * TOUCH {
+        return None;
+    }
+    let mut points = vec![(0.0, point_at(&piece.0, from))];
+    points.extend(piece.0.iter().filter(|(s, _)| *s > from + 1e-6 && *s < to - 1e-6).map(|&(s, p)| (s - from, p)));
+    points.push((to - from, point_at(&piece.0, to)));
+    Some(Piece(points, piece.1))
+}
+
+/// The closed edge `piece`, which starts on another part (`on`), from the middle of the one stretch of it that hangs out past
+/// that part's end. `None` where it has none or several, and over an opening, which the straight line across it runs over too:
+/// past a plate's end that line lies on the plate.
+fn begun_off(piece: &Piece, on: &dyn Fn([f64; 3]) -> bool) -> Option<Piece> {
+    let [first, last] = piece.ends()?;
+    // (one that hangs out for less than a thirtieth of its way round stays as it is: every step asked costs)
+    if far(first, last) > TOUCH || !on(first) || piece.0.iter().step_by(8).all(|p| on(p.1)) {
+        return None;
+    }
+    let off: Vec<usize> = piece.0.iter().enumerate().filter(|(_, p)| !on(p.1)).map(|(k, _)| k).collect();
+    let (from, to) = (*off.first()?, *off.last()?);
+    if to - from + 1 != off.len() {
+        return None;
+    }
+    let (a, b) = (piece.0.get(from.checked_sub(1)?)?.1, piece.0.get(to + 1)?.1);
+    if [0.25, 0.5, 0.75].into_iter().any(|t| !on(vadd(a, vscale(vsub(b, a), t)))) {
+        return None;
+    }
+    let (length, start) = (piece.length(), piece.0.get(usize::midpoint(from, to))?.0);
+    let after = piece.0.iter().filter(|p| p.0 >= start).map(|&(s, p)| (s - start, p));
+    let before = piece.0.iter().skip(1).filter(|p| p.0 <= start).map(|&(s, p)| (s + length - start, p));
+    Some(Piece(after.chain(before).collect(), piece.1))
+}
+
+/// Shortens `piece`, a straight edge of a part that runs on past the part it lies on, to the joints on it that the beads
+/// `bodies` lie along: a length is measured from the joint's end, as the builders that lay lengths themselves have it (T345).
+/// Left as it is where both its ends lie on another part, or no such joint is found.
+fn along_joint(piece: &mut Piece, parts: &[(&str, &Body)], bodies: &[Body]) {
+    let (Some((part, _)), Some(ends)) = (piece.1, piece.ends()) else { return };
+    if piece.length() - far(ends[0], ends[1]) > 1e-6 {
+        return;
+    }
+    let own = parts[part].1;
+    let others = || parts.iter().enumerate().filter(move |&(k, _)| k != part).map(|(_, p)| p.1);
+    if ends.into_iter().all(|p| others().any(|b| distance_within(b, p, TOUCH) <= TOUCH)) {
+        return;
+    }
+    let Some(course) = Path::through(piece.0.clone()) else { return };
+    let mut on: Option<[f64; 2]> = None;
+    for other in others().filter(|b| !super::boxes_beyond(own, b, TOUCH)) {
+        for joint in find_joints([own, other], DEFAULT_REACH_MM).unwrap_or_default() {
+            let [(off, a), (too, b)] = joint.path.map(|p| course.place(p));
+            let lies = joint.kind == JointKind::InsideCorner && joint.arc.is_none() && off.max(too) <= TOUCH * TOUCH;
+            if lies && Piece::joint(&joint).is_some_and(|run| on_bead(bodies, &run, true)) {
+                let [from, to] = on.unwrap_or([f64::INFINITY, f64::NEG_INFINITY]);
+                on = Some([from.min(a).min(b), to.max(a).max(b)]);
+            }
+        }
+    }
+    if let Some([a, b]) = on.map(|on| on.map(|s| course.at(s)))
+        && let Some(run) = Piece::line(a, b)
+    {
+        piece.0 = run.0;
+    }
+}
+
 /// The root edges a fillet's bead was laid along: the curved builder's own, else the edges of one
 /// part that lie on another at its picks (on the far side for the other side), the joints across a
 /// gap, or the edges picked themselves (one part's own inside corners).

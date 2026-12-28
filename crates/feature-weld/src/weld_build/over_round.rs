@@ -274,7 +274,8 @@ fn rooted(region: Region2, fit: &Fit, deep: f64) -> std::result::Result<Region2,
     // the leg out of the corner, up to its toe, and the leg into it, back to its own
     let out = segs.iter().position(|s| on_toe(s.end())).ok_or(NOT_DRAWN)?;
     let back = segs.iter().rposition(|s| on_toe(s.start())).filter(|back| *back > out).ok_or(NOT_DRAWN)?;
-    let arc = root_arc(segs[back].start(), segs[out].end(), corner, fit.face, deep)?;
+    let (from, to) = (segs[back].start(), segs[out].end());
+    let arc = root_arc(from, to, corner, [from, to], fit.face, deep)?;
     let around = segs.drain(out + 1..back).chain([arc]).collect();
     Ok(Region2 { outer: Loop2 { segs: around }, holes: region.holes })
 }

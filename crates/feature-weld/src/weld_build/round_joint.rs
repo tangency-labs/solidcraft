@@ -3,13 +3,15 @@
 //! right-angle legs whichever builder lays it (Q5, AlexanderMech, 9 Dec): the builders before it turn a
 //! throat into legs by the joint's angle, which gave 4.70 for 4.24 round a tube on a tube (B16-2).
 
-use solidcraft_kernel::{Body, EdgeCurveKind};
+use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, face_surface};
 
+use super::contact::contact_edges;
 use super::curved::{self, JointRead};
 use super::{
     BuiltWeld, FAR_SIDE_IS_ARROW_SIDE, Result, WeldBuildRefusal, WeldEdit, WeldNotice, WeldTask, build_current, build_parts, fillet_in_passes,
     fillet_passes, fillet_size, lengths, other_side_added,
 };
+use super::{arr, far_pick, fillet_joints, joint_faces, joint_picks, picked};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::FilletSize;
 
@@ -50,6 +52,56 @@ fn two_sides(near: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curv
     });
     other_side_added(&mut built, far, false);
     Ok((built, start))
+}
+
+/// The other side of a joint on a ball, a cone or a ring (a nozzle on a head, a lug on an elbow) as the
+/// arrow side of the edges behind its standing part, as if those had been clicked: the curved builder
+/// then lays it as it lays this side. The builders before it take only a ring square on such a part.
+/// `None` for every other weld, and where a joint picked has no corner behind it.
+pub(super) fn from_behind(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
+    if s.both_sides || s.side != "other" {
+        return None;
+    }
+    let mut near = arrow_side(s);
+    if !curved::chosen(&near, parts) {
+        return None;
+    }
+    let round = |(part, face, _): &(usize, usize, [f64; 3])| {
+        matches!(face_surface(parts[*part].1, *face), Some(FaceSurface::Sphere { .. } | FaceSurface::Cone { .. } | FaceSurface::Torus { .. }))
+    };
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for pick in fillet_joints(&picked(s, "line", parts).ok()?, parts).0 {
+        let far = far_pick(&pick, parts)?;
+        if !joint_faces(&far, parts)?.1.iter().any(round) {
+            return None;
+        }
+        for e in contact_edges(&joint_picks(&far, parts)?, parts, false, true)? {
+            if !edges.contains(&(e.part, e.edge)) {
+                edges.push((e.part, e.edge));
+            }
+        }
+    }
+    let as_pick = |&(part, edge): &(usize, usize)| {
+        let (name, body) = parts.get(part)?;
+        let curve = body.edge_curve(edge)?;
+        let [a, b] = curve.interval();
+        Some(WeldPick {
+            point: None,
+            edge: Some(arr(curve.point(0.5 * (a + b))?)),
+            face: None,
+            body: Some((*name).to_owned()),
+            index: Some(edge),
+            name: None,
+            from_edges: None,
+            source: None,
+        })
+    };
+    let picks: Vec<WeldPick> = edges.iter().map(as_pick).collect::<Option<_>>()?;
+    if picks.is_empty() {
+        return None;
+    }
+    near.picks.insert("line".to_owned(), picks);
+    Some(near)
 }
 
 /// Whether `bead` lies where `beads` do: the middle of every edge of it on or in one of them.
@@ -96,6 +148,16 @@ fn throat_kept(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask
     Some((throat, legs))
 }
 
+/// Whether every root of `joint` is straight.
+fn along_straight(parts: &[(&str, &Body)], joint: &JointRead) -> bool {
+    joint.roots.iter().all(|root| parts.get(root.rest).is_some_and(|(_, body)| matches!(body.edge_curve_kind(root.edge), EdgeCurveKind::Line)))
+}
+
+/// Whether the bead along `joint` is laid in the passes of `s` ([`in_passes`]), and not drawn whole.
+pub(super) fn laid_in_passes(s: &WeldSettings, parts: &[(&str, &Body)], joint: &JointRead) -> bool {
+    fillet_in_passes(s) && along_straight(parts, joint)
+}
+
 /// The curved builder's bead `built` along `joint` in the passes of `s`, where it is laid in passes.
 // shortcut: along straight roots only, else the bead whole and the user told; upgrade with sections
 // swept along a curved root
@@ -103,9 +165,7 @@ pub(super) fn in_passes(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Joint
     if !fillet_in_passes(s) {
         return Ok(built);
     }
-    let straight =
-        joint.roots.iter().all(|root| parts.get(root.rest).is_some_and(|(_, body)| matches!(body.edge_curve_kind(root.edge), EdgeCurveKind::Line)));
-    let laid = straight && fillet_passes(s, parts, &mut built, Vec::new())?;
+    let laid = along_straight(parts, joint) && fillet_passes(s, parts, &mut built, Vec::new())?;
     if !laid && !built.notices.contains(&WeldNotice::PassesNotShown) {
         built.notices.push(WeldNotice::PassesNotShown);
     }

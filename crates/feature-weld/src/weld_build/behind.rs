@@ -8,7 +8,7 @@ use solidcraft_kernel::Body;
 use super::contact::contact_edges;
 use super::{
     FilletPick, NEIGHBOUR_REACH, OFF_JOINT, Picked, Ring, TOUCH, arr, box_beyond, corner_behind, dot, edge_as_faces, edges_close, face_at, far_pick,
-    joint_faces, joint_picks, on_face, ring_joint, vadd, vscale, vsub, vunit,
+    joint_faces, joint_picks, on_face, ring_joint, to_segment, vadd, vscale, vsub, vunit,
 };
 
 type P3 = [f64; 3];
@@ -114,9 +114,18 @@ pub(super) fn past_the_rim(pair: [P3; 2], on: [Option<(usize, usize, P3)>; 2], p
 pub(super) fn behind_a_bare_edge(q: P3, parts: &[(&str, &Body)]) -> Option<[P3; 2]> {
     let around = |of: usize, reach: f64| parts.iter().enumerate().filter(move |&(i, (_, body))| i != of && !box_beyond(body, q, reach));
     around(usize::MAX, TOUCH).find_map(|(part, (_, body))| {
-        let (edge, _) = body.nearest_edge(q.into(), TOUCH).ok().flatten()?;
+        // (finer than the reach below, which a point right on a round edge must keep)
+        let lines = body.edge_polylines(TOUCH / 10.0).ok()?;
+        let off = |edge: usize| -> f64 {
+            let steps = lines.get(edge).into_iter().flat_map(|points| points.windows(2));
+            steps.map(|w| to_segment(q, [arr(w[0]), arr(w[1])])).fold(f64::INFINITY, f64::min)
+        };
         let edges = body.edge_faces_and_points();
-        let &[f, g] = edges.get(edge)?.0.as_slice() else { return None };
+        // (the seam up a round wall ends on its rim, and lies as near where that is clicked at the seam. Only an
+        // edge `q` lies on: a click up a wall, level with the top of a box behind it, took the wall's foot for it)
+        let between = edges.iter().enumerate().filter(|(_, (faces, _))| faces.len() == 2).map(|(edge, (faces, _))| (off(edge), faces));
+        let (_, faces) = between.filter(|(away, _)| *away <= TOUCH).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let &[f, g] = faces.as_slice() else { return None };
         [(f as usize, g as usize), (g as usize, f as usize)].into_iter().find_map(|(wall, foot)| {
             // the way up off the foot, and a point up the wall
             let m = vscale(body.face_plane_normal(foot).ok().flatten()?.value, -1.0);

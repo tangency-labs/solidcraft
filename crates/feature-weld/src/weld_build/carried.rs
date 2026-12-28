@@ -10,6 +10,11 @@
 //! Not here: a foot sunk in its floor (W129), a curved floor ([`super::across_curved_gap`]), a bar at a
 //! slant in its hole, a hole that is not round.
 
+// (a hole through a curved plate, and a curved foot)
+mod round_seat;
+
+use super::{box_beyond, build_parts, fillet_joints, fillet_size, fillet_throat, joint_faces};
+use cad_geom::about_line::{lean, less_along};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, extrude_planar_regions, face_surface};
@@ -69,6 +74,8 @@ impl Closed {
 pub(super) struct TooWide {
     gap: f64,
     limit: GapLimit,
+    /// Whether it is under a curved foot ([`round_seat`]).
+    coped: bool,
 }
 
 /// A gap found: its least and most, the part changed to close it and the other, and how.
@@ -91,6 +98,8 @@ enum By {
     /// about `at`, `deep` long behind it; and the bore it ends in: its axis' point there, its radius.
     /// `slit`: the edge does not close, as a rolled tube's.
     End { rim: usize, at: P3, thick: f64, n: P3, deep: f64, slit: bool, centre: P3, radius: f64 },
+    /// A gap onto a curved face.
+    Seat(round_seat::Seat),
 }
 
 /// The fillet `s` built with its joint closed. `None` where none of its joints is open so, or one
@@ -105,8 +114,21 @@ pub(super) fn over_gap(
     let round = picked(s, "line", parts).ok()?.iter().any(|p| runs_round(p, parts));
     let closed = match closed {
         Ok(closed) => closed,
+        // (a curved foot may lie on its seat along a stretch of the edges welded: the bead is laid there, as it was before
+        // that foot was read here, and the user told of the rest)
+        Err(TooWide { gap, limit, coped: true }) => {
+            return Some(match build_touching(s, parts, task, curved) {
+                Ok((mut built, start)) => {
+                    let why = format!("it stands up to {gap:.2} mm off, past the {:.2} mm {} allows", limit.mm, limit.source);
+                    let open = WeldNotice::Curved(format!("Part of the joint has no bead: {why}."));
+                    built.notices.push(if s.all_around { WeldNotice::AroundNotBuilt { why } } else { open });
+                    Ok((built, start))
+                }
+                Err(_) => Err(FilletRefusal::GapPastStandard { gap, limit: limit.mm, standard: limit.source }.into()),
+            });
+        }
         // (the side picked may still be near enough: laid alone, the user told why)
-        Err(TooWide { gap, limit }) if s.all_around && !round => {
+        Err(TooWide { gap, limit, .. }) if s.all_around && !round => {
             let alone = WeldSettings { all_around: false, ..s.clone() };
             let why = format!("it stands up to {gap:.2} mm off, past the {:.2} mm {} allows", limit.mm, limit.source);
             return Some(build_touching(&alone, parts, task, curved).map(|(mut built, start)| {
@@ -114,13 +136,15 @@ pub(super) fn over_gap(
                 (built, start)
             }));
         }
-        Err(TooWide { gap, limit }) => {
+        Err(TooWide { gap, limit, .. }) => {
             return Some(Err(FilletRefusal::GapPastStandard { gap, limit: limit.mm, standard: limit.source }.into()));
         }
     };
     let now = closed.parts(parts);
     let _asking = Asking::start(&now);
-    match build_touching(&closed.asked, &now, None, curved) {
+    // (on a curved face both sides are each its own bead, as [`super::round_joint`] lays them)
+    let laid = if closed.on_round { build_parts(&closed.asked, &now, None, curved) } else { build_touching(&closed.asked, &now, None, curved) };
+    match laid {
         Ok((mut built, _)) => {
             let across: Vec<WeldNotice> = closed.pairs.iter().filter_map(|&pair| throat_told(s, &closed.asked, parts, pair, &built)).collect();
             built.notices.extend(closed.told.clone().into_iter().chain(across));
@@ -165,7 +189,10 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
         let open = if sides {
             foot_off(true, &line, &moved, &now).filter(|open| open.gap[1] <= TOUCH)
         } else {
-            foot_off(s.all_around, &line, &now).or_else(|| loose_bar(&line, &now)).or_else(|| end_in_bore(&line, &now))
+            foot_off(s.all_around, &line, &moved, &now)
+                .or_else(|| loose_bar(&line, &now))
+                .or_else(|| end_in_bore(&line, &now))
+                .or_else(|| round_seat::open(&line, s.all_around || s.both_sides || s.side == "other", &now))
         };
         let Some(open) = open else { break };
         let thick = |of: &[usize]| of.iter().filter_map(|&i| plate_thickness(now[i].1)).reduce(f64::min);
@@ -277,7 +304,7 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
         }
     }
     let told = grown(&mut asked, [smallest, largest], t, leg);
-    Some(Ok(Closed { asked, bodies, told }))
+    Some(Ok(Closed { asked, pairs, bodies, told, left, on_round }))
 }
 
 /// The legs of fillet `asked` grown by a gap of `smallest` to `largest` where the standard asks it, and what the
@@ -497,7 +524,21 @@ fn axis_at(origin: P3, axis: P3, q: P3, n: P3) -> P3 {
     vadd(origin, vscale(axis, dot(vsub(q, origin), n) / dot(axis, n)))
 }
 
-/// The first round hole of a part, its mouth in a flat face, that a round bar runs into square to that
+/// The round hole whose mouth the face `cone` of `body` breaks, a chamfer about the hole's own axis: its wall, a point of
+/// that axis, the way it runs and the radius. `None` for any other face.
+fn under_chamfer(body: &Body, edges: &[(Vec<u32>, Vec<Vec3>)], cone: u32) -> Option<(u32, P3, P3, f64)> {
+    let Some(FaceSurface::Cone { apex, axis, .. }) = face_surface(body, cone as usize) else { return None };
+    let about = (apex, axis.vec());
+    let mut beside = edges.iter().filter(|(fs, _)| fs.contains(&cone)).flat_map(|(fs, _)| fs.iter().copied());
+    beside.find_map(|wall| match face_surface(body, wall as usize) {
+        Some(FaceSurface::Cylinder { origin, axis, radius }) if cad_geom::about_line::same_line((origin, axis.vec()), about, 1e-6, TOUCH) => {
+            Some((wall, arr(origin), arr(axis.vec()), radius))
+        }
+        _ => None,
+    })
+}
+
+/// The first round hole of a part, its mouth in a flat face, or a chamfer's rim there, that a round bar runs into square to that
 /// face with clearance: picked by the mouth's edge or that face, or by the bar alone.
 fn loose_bar(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Open> {
     let named = named(&[line]);
@@ -521,14 +562,27 @@ fn loose_bar(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Open> {
                 continue;
             }
             let q = arr(q);
-            let mouth = [(f, g), (g, f)].into_iter().find_map(|(f, g)| match face_surface(body, g as usize)? {
-                FaceSurface::Cylinder { origin, axis, radius } => Some((flat(body, f as usize)?, g, arr(origin), arr(axis.vec()), radius)),
-                _ => None,
+            // (`side`: the face at the mouth, the hole's `wall` or the chamfer over it)
+            let mouth = [(f, g), (g, f)].into_iter().find_map(|(f, g)| {
+                let n = flat(body, f as usize)?;
+                let (wall, origin, axis, bore) = match face_surface(body, g as usize)? {
+                    FaceSurface::Cylinder { origin, axis, radius } => (g, arr(origin), arr(axis.vec()), radius),
+                    FaceSurface::Cone { .. } => under_chamfer(body, &edges, g)?,
+                    _ => return None,
+                };
+                Some((n, [g, wall], origin, axis, bore))
             });
-            let Some((n, wall, origin, axis, radius)) = mouth.filter(|&(n, _, _, axis, _)| square(axis, n)) else { continue };
+            let Some((n, [side, wall], origin, axis, bore)) = mouth.filter(|&(n, _, _, axis, _)| square(axis, n)) else { continue };
+            let chamfered = side != wall;
+            // (the chamfer's own face clicked is no hole's mouth)
+            if chamfered && !on_b.is_empty() && !on_b.iter().any(|p| picks_it(p) && (p.edge || p.index != side as usize)) {
+                continue;
+            }
             let centre = axis_at(origin, axis, q, n);
+            // (as wide as the flat face begins)
+            let radius = if chamfered { to_segment(q, [centre; 2]) } else { bore };
             // (its wall looks at its own axis: a hole, no boss)
-            if on_face(body, wall as usize, q, TOUCH).is_none_or(|(_, out)| dot(out, vsub(q, centre)) >= 0.0) {
+            if on_face(body, side as usize, q, TOUCH).is_none_or(|(_, out)| dot(out, vsub(q, centre)) >= 0.0) {
                 continue;
             }
             let Some(plane) = Plane::from_normal(Vec3::from(centre), Vec3::from(n)) else { continue };
@@ -537,12 +591,19 @@ fn loose_bar(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Open> {
             for (c, face) in bars.iter().flat_map(|&c| (0..parts[c].1.face_count()).map(move |face| (c, face))) {
                 let bar = parts[c].1;
                 let Some(FaceSurface::Cylinder { origin, axis, radius: thick }) = face_surface(bar, face) else { continue };
-                if !square(arr(axis.vec()), n) || thick >= radius {
+                if !square(arr(axis.vec()), n) || thick >= radius || thick > bore + GAP_SLACK {
                     continue;
                 }
                 let at = axis_at(arr(origin), arr(axis.vec()), centre, n);
                 let off = to_segment(at, [centre; 2]);
-                let gap = [radius - thick - off, radius - thick + off];
+                let gap = if chamfered {
+                    // (from the bar at the face to the plate, which is nearest down the chamfer, as round a post there: W545)
+                    let towards = vunit(vsub(at, centre)).unwrap_or(x);
+                    let roots = [thick, -thick].map(|by| Vec3::from(vadd(at, vscale(towards, by))));
+                    distances(body, &roots).into_iter().fold([f64::INFINITY, 0.0], |[lo, hi], d| [lo.min(d), hi.max(d)])
+                } else {
+                    [radius - thick - off, radius - thick + off]
+                };
                 // (its outside, on either side of the mouth)
                 let out = |d: P3, h: f64| {
                     let p = vadd(vadd(at, vscale(d, thick)), vscale(n, h));
@@ -903,6 +964,7 @@ fn close(open: &mut Open, body: &Body, leg: f64) -> Option<Body> {
             let ring = extrude_planar_regions(&plane, &[ring], -deep.min(leg), 0.0).ok()?;
             solidcraft_kernel::boolean(body, &ring, BoolOp::Union).ok()?
         }
+        By::Seat(ref seat) => seat.close(body),
     }
 }
 
@@ -985,6 +1047,21 @@ fn picks_on(
                     both.push(wall(out).or_else(|| wall(vscale(out, -1.0)))?);
                 }
                 Some(both)
+            }
+            By::Seat(ref seat) => {
+                let rim = if p.edge { edges.get(p.index).filter(|(faces, _)| seat.moves(faces)) } else { None };
+                let Some((_, points)) = rim else { return Some(vec![pick(p.part, p.edge, q)?]) };
+                let made = |(index, at): (usize, P3)| WeldPick {
+                    point: None,
+                    edge: Some(at),
+                    face: None,
+                    body: Some(parts[changed].0.to_owned()),
+                    index: Some(index),
+                    name: None,
+                    from_edges: None,
+                    source: None,
+                };
+                Some(round_seat::rim_now(points, q, [body, parts[other].1], start)?.into_iter().map(made).collect())
             }
             By::Hole { .. } | By::End { .. } => Some(vec![pick(p.part, p.edge, q)?]),
         }

@@ -19,11 +19,20 @@
 //! corner about the corner's own upright edge, a surface of revolution whatever angle the two sides
 //! make. A leaning wall has no such axis (its toe on the floor turns about no line its toe on the
 //! wall turns about).
+//!
+//! Round such a foot the section is carried from one [`Place`] to the next ([`skin_between`]): each
+//! place where two of its curves' tangents meet runs on a rail, straight along a side and a conic
+//! round a corner, that leaves every section square to it. The faces are the rational patches those
+//! rails span, tangent to the parts, to each other and to the next piece's. Between two sections a
+//! corner's skin can come nearer to the foot than either: its rails out over the floor then reach
+//! further, up to the point their two ways meet at, until the throat and the leg on the floor are the
+//! smaller of the two sections'.
 
-use cad_values::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
+use crate::bezier::{HPoint, SpaceBezier, bezier_point};
 use crate::det::DetMath;
-use crate::profile::Seg2Geom as _;
+use crate::profile::{Seg2Geom as _, binom};
 use crate::vector::{add, cross, dot, length, scaled, sub, unit};
 
 type P2 = [f64; 2];
@@ -529,8 +538,541 @@ impl Piece {
     }
 }
 
+/// A section between the floor and a wall whose two toes run out, by its curves: the run-out on the
+/// floor, the face and the run-out up the wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Toes {
+    /// The floor toe's end, where its two tangents meet, and where it goes over into the face.
+    floor: [P2; 3],
+    /// Where the face goes over into the wall toe, where that one's tangents meet, and its end.
+    wall: [P2; 3],
+    /// Where an arched face's tangents meet.
+    crown: Option<P2>,
+    /// The three conics' weights where their tangents meet (1 for a flat face).
+    weights: [f64; 3],
+    /// Where the face starts and ends, on the lines between the places the tangents meet at.
+    shares: [f64; 2],
+    /// The throat: from the root to the line from toe to toe, or to a face that dips under it.
+    throat: f64,
+}
+
+impl Toes {
+    /// The section on a wall that rises along the unit `up`, `legs` up it and out on the floor, that
+    /// [`section`] has nodes on. `None` for toes that do not run out, or do not fit.
+    #[must_use]
+    pub fn new(up: P2, legs: P2, shape: &Shape) -> Option<Self> {
+        let ([high, wide], by) = (legs, shape.run_out?);
+        let skin = Skin::new([wide, 0.0], scaled2(up, high), shape.bow)?;
+        let [floor, wall] = skin.run_outs(up, by)?;
+        let (low, top) = (floor.corner, wall.corner);
+        let (crown, middle) = if shape.bow == 0.0 {
+            (None, 1.0)
+        } else {
+            let goes = unit2(sub2(floor.leaves, low))?;
+            let comes = unit2(sub2(top, wall.leaves))?;
+            let half = 0.5 * cross2(goes, comes).det_atan2(dot2(goes, comes));
+            let arm = 0.5 * length2(sub2(wall.leaves, floor.leaves)) / half.det_cos();
+            (Some(add2(floor.leaves, scaled2(goes, arm))), half.det_cos())
+        };
+        let share = |a: P2, b: P2, p: P2| {
+            let line = sub2(b, a);
+            dot2(sub2(p, a), line) / dot2(line, line)
+        };
+        let throat = if shape.bow < 0.0 {
+            let middle = scaled2(add2(skin.from, skin.to), 0.5);
+            let centre = add2(middle, scaled2(skin.out, shape.bow + skin.radius()));
+            length2(centre) - skin.radius()
+        } else {
+            cross2(skin.from, skin.to).abs() / skin.width
+        };
+        Some(Self {
+            floor: [floor.end, low, floor.leaves],
+            wall: [wall.leaves, top, wall.end],
+            crown,
+            weights: [floor.weight, middle, wall.weight],
+            shares: [
+                share(low, crown.unwrap_or(top), floor.leaves),
+                share(crown.unwrap_or(low), top, wall.leaves),
+            ],
+            throat,
+        })
+    }
+
+    /// How high the wall toe ends over the floor.
+    #[must_use]
+    pub fn top(&self) -> f64 {
+        self.wall[2][1]
+    }
+
+    /// How high the wall toe's two tangents meet: a flat face's leg up the wall.
+    #[must_use]
+    pub fn knee(&self) -> f64 {
+        self.wall[1][1]
+    }
+
+    /// The section's throat.
+    #[must_use]
+    pub fn throat(&self) -> f64 {
+        self.throat
+    }
+}
+
+/// A place on the foot of a ring whose toes run out, with its section there ([`Toes`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    /// The place itself, on the floor.
+    pub root: P3,
+    /// Where the wall toe ends.
+    pub tip: P3,
+    /// The line up the wall there, for each step up.
+    edge: P3,
+    toes: Toes,
+    floor: [P3; 3],
+    wall: [P3; 3],
+    crown: Option<P3>,
+    /// How high the wall toe's tangents meet, and how high it ends.
+    heights: [f64; 2],
+}
+
+impl Place {
+    /// Its section's knee ([`Toes::knee`]).
+    #[must_use]
+    pub fn knee(&self) -> f64 {
+        self.heights[0]
+    }
+
+    /// Its section's throat ([`Toes::throat`]).
+    #[must_use]
+    pub fn throat(&self) -> f64 {
+        self.toes.throat
+    }
+
+    /// At `root`, the way out over the floor `out` and the line up the wall `edge` (see [`placed`]).
+    /// The wall toe runs on to `top` over the floor: its own end ([`Toes::top`]), or at a sharp
+    /// corner the higher of the two sides', where both come to one point of the corner's edge.
+    #[must_use]
+    pub fn new(root: P3, out: P3, edge: P3, toes: &Toes, top: f64) -> Self {
+        let at = |p: P2| placed(root, out, edge, p);
+        let [leaves, knee, _] = toes.wall.map(at);
+        let tip = add(root, scaled(edge, top));
+        Self {
+            root,
+            tip,
+            edge,
+            toes: *toes,
+            floor: toes.floor.map(at),
+            wall: [leaves, knee, tip],
+            crown: toes.crown.map(at),
+            heights: [toes.wall[1][1], top],
+        }
+    }
+
+    /// At the sharp corner `root` between two sides that lean alike and go `outs` over the floor of unit
+    /// normal `up`: where their skins cross. `None` for sides that turn back on each other.
+    #[must_use]
+    pub fn mitred(root: P3, outs: [P3; 2], up: P3, toes: &Toes) -> Option<Self> {
+        let bulge = 1.0 + dot(outs[0], outs[1]);
+        (bulge > 1e-9).then(|| {
+            let out = scaled(add(outs[0], outs[1]), 1.0 / bulge);
+            let mut place = Self::new(root, out, up, toes, toes.top());
+            // (up the corner's own edge, which leans)
+            place.wall[2] = placed(root, out, up, toes.wall[2]);
+            place.tip = place.wall[2];
+            place
+        })
+    }
+
+    /// The section's three curves here: the floor toe, the face and the wall toe.
+    fn curves(&self) -> Option<[SpaceBezier; 3]> {
+        let [first, middle, last] = self.toes.weights;
+        let conic = |[a, b, c]: [P3; 3], w: f64| {
+            SpaceBezier::new(&[weighted(a, 1.0), weighted(b, w), weighted(c, 1.0)])
+        };
+        let (leaves, comes) = (self.floor[2], self.wall[0]);
+        let face = match self.crown {
+            Some(crown) => conic([leaves, crown, comes], middle)?,
+            None => line_of(leaves, comes)?,
+        };
+        Some([conic(self.floor, first)?, face, conic(self.wall, last)?])
+    }
+}
+
+/// How a ring goes from one [`Place`] to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    /// Along a flat side, this unit way.
+    Side(P3),
+    /// Round a sharp corner of the foot, from the one side's unit way on to the other's.
+    Corner([P3; 2]),
+    /// Round a rounded corner or a piece of it, less than half a turn: the unit ways on at its two ends,
+    /// and the angle the wall turns through about its axis.
+    Bend([P3; 2], f64),
+}
+
+/// A face of a ring whose toes run out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RingFace {
+    /// Its outline, edge after edge. Two faces that share an edge have the very same curve.
+    pub edges: Vec<SpaceBezier>,
+    /// The control rows of the patch it is, `edges` its sides (one that is a point left out). `None`
+    /// for a flat face.
+    pub rows: Option<Vec<SpaceBezier>>,
+}
+
+fn weighted(p: P3, w: f64) -> HPoint {
+    HPoint::weighted(Vec3::from(p), w)
+}
+
+fn line_of(a: P3, b: P3) -> Option<SpaceBezier> {
+    SpaceBezier::new(&[weighted(a, 1.0), weighted(b, 1.0)])
+}
+
+/// The product of a polynomial and a rail, both by their Bernstein coefficients.
+fn product(f: &[f64], rail: &[HPoint]) -> Vec<HPoint> {
+    let (m, n) = (f.len().saturating_sub(1), rail.len().saturating_sub(1));
+    let mut out = vec![HPoint::ZERO; m + n + 1];
+    for (i, a) in f.iter().enumerate() {
+        for (j, q) in rail.iter().enumerate() {
+            if let Some(sum) = out.get_mut(i + j) {
+                *sum += *q * (a * (binom(m, i) * binom(n, j) / binom(m + n, i + j)));
+            }
+        }
+    }
+    out
+}
+
+/// The rail round a corner from `from` to `to`: over the floor the conic of weight `weight` that leaves
+/// along the first of `ways` and comes in along the second, as a cubic, whose height eases from the one
+/// end's to the other's. `arms`: how much of the rest of the way to where the two ways meet its arms
+/// reach on (0: the conic; 1: all of it). `None` where those ways do not meet ahead.
+fn turning(
+    [from, to]: [P3; 2],
+    ways: [P3; 2],
+    weight: f64,
+    up: P3,
+    arms: f64,
+) -> Option<Vec<HPoint>> {
+    let [leaves, comes] = ways;
+    let (across, sine) = (sub(to, from), dot(cross(leaves, comes), up));
+    let on = dot(cross(across, comes), up) / sine;
+    let back = dot(cross(leaves, across), up) / sine;
+    (on > 0.0 && back > 0.0).then(|| {
+        let conic = 2.0 * weight / (1.0 + 2.0 * weight);
+        let (share, inner) = (conic + (1.0 - conic) * arms, (1.0 + 2.0 * weight) / 3.0);
+        vec![
+            weighted(from, 1.0),
+            weighted(add(from, scaled(leaves, on * share)), inner),
+            weighted(sub(to, scaled(comes, back * share)), inner),
+            weighted(to, 1.0),
+        ]
+    })
+}
+
+/// How far `p` lies off the nearest of the chords from each point of `line` to the next, squared.
+fn off_chords(line: &[P3], p: P3) -> f64 {
+    let off = |(a, b): (&P3, &P3)| {
+        let (chord, from) = (sub(*b, *a), sub(p, *a));
+        let long = dot(chord, chord);
+        let on = if long > 0.0 {
+            (dot(from, chord) / long).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let off = sub(from, scaled(chord, on));
+        dot(off, off)
+    };
+    let chords = line.iter().zip(line.iter().skip(1));
+    chords.map(off).fold(f64::INFINITY, f64::min)
+}
+
+/// The curves of the skin between two places: its rails, all of one degree, and where the face
+/// starts and ends.
+struct Rails {
+    root: SpaceBezier,
+    /// The floor toe's end, where its tangents meet, and where it goes over into the face.
+    end: SpaceBezier,
+    heel: SpaceBezier,
+    leaves: SpaceBezier,
+    crown: Option<SpaceBezier>,
+    /// Where the face goes over into the wall toe, where that one's tangents meet, and its end.
+    comes: SpaceBezier,
+    knee: SpaceBezier,
+    tip: SpaceBezier,
+}
+
+/// Places a corner's skin is read at for its throat: of the foot, of the face along it, and the chords
+/// an arched face is read in.
+const THROAT_FOOT: usize = 12;
+const THROAT_FACE: usize = 48;
+const THROAT_ARCH: usize = 16;
+/// Steps from the nearest of those places of the foot to its nearest point, each an eighth of the last.
+const THROAT_STEPS: usize = 3;
 /// The most pieces a quarter turn round a rounded corner is laid in.
 const BEND_PIECES: usize = 4;
+/// Halvings that find how far a corner's rails have to reach.
+const REACH_HALVINGS: usize = 12;
+
+/// The skin from the place `p` to the place `q` further round the foot, on a floor of unit normal `up`:
+/// its face on the floor first, the floor toe, the face, the wall toe, and its face on the wall, which a
+/// sharp corner has none of; and its throat, the least way from the foot to the face. `None` where a
+/// rail would turn back.
+///
+/// A corner's throat is kept at the smaller of its two sections' ([`Toes::throat`]), and so is its leg on
+/// the floor: where the skin comes nearer between them the toe on the floor is moved out until they
+/// hold, as far as its rails can go. The caller tells what is left of the throat.
+#[must_use]
+pub fn skin_between(p: &Place, q: &Place, way: Way, up: P3) -> Option<(Vec<RingFace>, f64)> {
+    let asked = p.toes.throat.min(q.toes.throat);
+    let mut rails = Rails::between(p, q, way, up, 0.0)?;
+    if let Way::Side(_) = way {
+        return Some((rails.faces(p, q, way)?, asked));
+    }
+    let leg = p.toes.floor[1][0].min(q.toes.floor[1][0]);
+    // its throat, and whether that and its leg hold (but for rounding)
+    let read = |rails: &Rails| -> Option<(f64, bool)> {
+        let (throat, out) = rails.least()?;
+        Some((throat, throat >= asked - 1e-6 && out >= leg - 1e-6))
+    };
+    let (mut throat, mut holds) = read(&rails)?;
+    if !holds {
+        rails = Rails::between(p, q, way, up, 1.0)?;
+        (throat, holds) = read(&rails)?;
+        let (mut low, mut high) = (0.0, 1.0);
+        for _ in 0..if holds { REACH_HALVINGS } else { 0 } {
+            let middle = 0.5 * (low + high);
+            let less = Rails::between(p, q, way, up, middle)?;
+            if let (its, true) = read(&less)? {
+                (rails, throat, high) = (less, its, middle);
+            } else {
+                low = middle;
+            }
+        }
+    }
+    Some((rails.faces(p, q, way)?, throat))
+}
+
+impl Rails {
+    /// The rails from `p` to `q`, those out over the floor reaching on by `arms` ([`turning`]).
+    ///
+    /// They are cubics (straight ones of two points where the wall toe stays level). The places the
+    /// face starts and ends at, and the conics' weights, ease from the one section's to the other's by a
+    /// factor of three degrees more, so that every section between is tangent to the parts as they are.
+    fn between(p: &Place, q: &Place, way: Way, up: P3, arms: f64) -> Option<Self> {
+        let weight = match way {
+            Way::Side(_) => 1.0,
+            Way::Corner([a, b]) => ((1.0 + dot(a, b)) / 2.0).max(0.0).sqrt(),
+            Way::Bend(_, turn) => (0.5 * turn).det_cos(),
+        };
+        let rail = |from: P3, to: P3| -> Option<Vec<HPoint>> {
+            match way {
+                Way::Side(way) => {
+                    let (climb, on) = (level(sub(q.tip, p.tip), way), dot(sub(to, from), way));
+                    let third = scaled(way, on / 3.0);
+                    let points = if dot(climb, climb) < 1e-18 {
+                        vec![from, to]
+                    } else {
+                        vec![from, add(from, third), sub(to, third), to]
+                    };
+                    (on > 0.0).then(|| points.into_iter().map(|p| weighted(p, 1.0)).collect())
+                }
+                Way::Corner(ways) | Way::Bend(ways, _) => {
+                    turning([from, to], ways, weight, up, arms)
+                }
+            }
+        };
+        let root = if let Way::Corner(_) = way {
+            let inner = (1.0 + 2.0 * weight) / 3.0;
+            [1.0, inner, inner, 1.0]
+                .map(|w| weighted(p.root, w))
+                .to_vec()
+        } else if let Way::Bend(ways, _) = way {
+            // (the foot itself, whatever the toe does)
+            turning([p.root, q.root], ways, weight, up, 0.0)?
+        } else {
+            rail(p.root, q.root)?
+        };
+        // up a corner's edge, and up a rounded corner's own lines from the foot: on the wall all the way
+        let lifted = |[from, to]: [f64; 2]| -> Vec<HPoint> {
+            let climbs = root.iter().zip([from, from, to, to]);
+            climbs
+                .map(|(r, high)| {
+                    let climb = weighted(p.edge, high * r.w);
+                    *r + HPoint { w: 0.0, ..climb }
+                })
+                .collect()
+        };
+        let (heel, end) = (rail(p.floor[1], q.floor[1])?, rail(p.floor[0], q.floor[0])?);
+        let (knee, tip) = if let Way::Side(_) = way {
+            (rail(p.wall[1], q.wall[1])?, rail(p.tip, q.tip)?)
+        } else {
+            let ([knee_p, tip_p], [knee_q, tip_q]) = (p.heights, q.heights);
+            (lifted([knee_p, knee_q]), lifted([tip_p, tip_q]))
+        };
+        let crown = match p.crown.zip(q.crown) {
+            Some((from, to)) => Some(rail(from, to)?),
+            None => None,
+        };
+
+        let (a, b) = (&p.toes, &q.toes);
+        let same = |(x, y): (&f64, &f64)| (x - y).abs() < 1e-12;
+        let alike =
+            a.weights.iter().zip(&b.weights).all(same) && a.shares.iter().zip(&b.shares).all(same);
+        let times = |x: f64, y: f64, rail: &[HPoint]| {
+            if alike {
+                product(&[x], rail)
+            } else {
+                product(&[x, x, y, y], rail)
+            }
+        };
+        let mixed = |from: &[HPoint], to: &[HPoint], x: f64, y: f64| -> Vec<HPoint> {
+            let (one, other) = (times(1.0 - x, 1.0 - y, from), times(x, y, to));
+            one.into_iter().zip(other).map(|(p, q)| p + q).collect()
+        };
+        let (last, first) = crown.as_ref().map_or((&knee, &heel), |c| (c, c));
+        let made = |rail: Vec<HPoint>| SpaceBezier::new(&rail);
+        let leaves = made(mixed(&heel, last, a.shares[0], b.shares[0]))?;
+        let comes = made(mixed(first, &knee, a.shares[1], b.shares[1]))?;
+        Some(Self {
+            root: made(times(1.0, 1.0, &root))?,
+            end: made(times(1.0, 1.0, &end))?,
+            heel: made(times(a.weights[0], b.weights[0], &heel))?,
+            leaves,
+            crown: match &crown {
+                Some(crown) => Some(made(times(a.weights[1], b.weights[1], crown))?),
+                None => None,
+            },
+            comes,
+            knee: made(times(a.weights[2], b.weights[2], &knee))?,
+            tip: made(times(1.0, 1.0, &tip))?,
+        })
+    }
+
+    /// The least way from the foot to the face, and to where the floor toe's tangents meet.
+    fn least(&self) -> Option<(f64, f64)> {
+        let face = |u: f64| -> Option<Vec<P3>> {
+            let across = [Some(&self.leaves), self.crown.as_ref(), Some(&self.comes)];
+            let across: Vec<HPoint> = across
+                .into_iter()
+                .flatten()
+                .map(|rail| bezier_point(rail.ctrl(), u))
+                .collect();
+            let chords = if self.crown.is_some() { THROAT_ARCH } else { 1 };
+            let at = |k: usize| bezier_point(&across, k as f64 / chords as f64).project();
+            (0..=chords).map(|k| at(k).map(<P3>::from)).collect()
+        };
+        // (one place: a chord of no length)
+        let heel = |u: f64| self.heel.point(u).map(|p| vec![<P3>::from(p); 2]);
+        Some((self.nearest(face)?, self.nearest(heel)?))
+    }
+
+    /// The least way from the foot to the chords `across` gives at a place along the skin: at each place
+    /// from the foot's own nearest point, for on a large corner the foot's places stand further apart
+    /// than the throat is wide. Then once more as finely beside the nearest place, and beside the skin's
+    /// two ends: there it is a section's own, and hides one a little less close by.
+    fn nearest(&self, across: impl Fn(f64) -> Option<Vec<P3>>) -> Option<f64> {
+        let foot = |v: f64| self.root.point(v).map(<P3>::from);
+        let apart = 1.0 / THROAT_FOOT as f64;
+        let places = (0..=THROAT_FOOT).map(|k| {
+            let v = k as f64 * apart;
+            Some((v, foot(v)?))
+        });
+        let places = places.collect::<Option<Vec<(f64, P3)>>>()?;
+        // (squared: near its least it goes with the square of the way along the foot)
+        let own = |line: &[P3]| -> Option<f64> {
+            let off = |v: f64| Some(off_chords(line, foot(v)?));
+            let read = places.iter().map(|(v, p)| (off_chords(line, *p), *v));
+            let (least, mut at) = read.min_by(|a, b| a.0.total_cmp(&b.0))?;
+            let mut reach = apart;
+            for _ in 0..THROAT_STEPS {
+                at = at.clamp(reach, 1.0 - reach);
+                let (before, here, after) = (off(at - reach)?, off(at)?, off(at + reach)?);
+                let bend = before - 2.0 * here + after;
+                if bend > 0.0 {
+                    at += reach * (0.5 * (before - after) / bend).clamp(-1.0, 1.0);
+                }
+                reach *= 0.125;
+            }
+            Some(least.min(off(at)?))
+        };
+        // the least of the places up to `reach` to either side of `about`, and where it is
+        let read = |about: f64, reach: f64| -> Option<(f64, f64)> {
+            let mut near = (f64::INFINITY, about);
+            for k in 0..=THROAT_FACE {
+                let u = about + reach * (2.0 * k as f64 / THROAT_FACE as f64 - 1.0);
+                let u = u.clamp(0.0, 1.0);
+                let off = own(&across(u)?)?;
+                if off < near.0 {
+                    near = (off, u);
+                }
+            }
+            Some(near)
+        };
+        let (mut least, at) = read(0.5, 0.5)?;
+        let next = 1.0 / THROAT_FACE as f64;
+        let half = 0.5 * next;
+        for (about, reach) in [(at, next), (half, half), (1.0 - half, half)] {
+            least = least.min(read(about, reach)?.0);
+        }
+        least.is_finite().then(|| least.sqrt())
+    }
+
+    /// The faces those rails span from `p` to `q`.
+    fn faces(&self, p: &Place, q: &Place, way: Way) -> Option<Vec<RingFace>> {
+        let Self {
+            root,
+            end,
+            heel,
+            leaves,
+            crown,
+            comes,
+            knee,
+            tip,
+        } = *self;
+        let mut face = vec![leaves, comes];
+        if let Some(crown) = crown {
+            face.insert(1, crown);
+        }
+
+        let ([toe_p, face_p, top_p], [toe_q, face_q, top_q]) = (p.curves()?, q.curves()?);
+        let patch = |edges: Vec<SpaceBezier>, rows: Vec<SpaceBezier>| RingFace {
+            edges,
+            rows: Some(rows),
+        };
+        let flat = |edges: Vec<SpaceBezier>| RingFace { edges, rows: None };
+        let (out_q, in_p) = (line_of(q.root, q.floor[0])?, line_of(p.floor[0], p.root)?);
+        let mut floor = vec![out_q, end.reversed(), in_p];
+        let mut top = vec![comes, top_q, top_p.reversed()];
+        if !matches!(way, Way::Corner(_)) {
+            floor.push(root);
+            top.insert(2, tip.reversed());
+        }
+        let outline = vec![leaves, face_q, comes.reversed(), face_p.reversed()];
+        let mut faces = vec![
+            flat(floor),
+            patch(
+                vec![end, toe_q, leaves.reversed(), toe_p.reversed()],
+                vec![end, heel, leaves],
+            ),
+            if crown.is_none() && matches!(way, Way::Side(_)) {
+                flat(outline)
+            } else {
+                patch(outline, face)
+            },
+            patch(top, vec![comes, knee, tip]),
+        ];
+        let wall = |tip: SpaceBezier| -> Option<Vec<SpaceBezier>> {
+            let (down, back) = (line_of(q.tip, q.root)?, line_of(p.root, p.tip)?);
+            Some(vec![tip, down, root.reversed(), back])
+        };
+        match way {
+            Way::Side(_) => faces.push(flat(wall(tip)?)),
+            Way::Bend(..) => faces.push(patch(wall(tip)?, vec![tip, root])),
+            Way::Corner(_) => {}
+        }
+        Some(faces)
+    }
+}
+
 /// The point `p` of a section at `at` on the foot, `out` over the floor from there; what lies up the
 /// wall is carried along the foot with `edge`, a line on the wall by how far it goes for each step up.
 #[must_use]
@@ -840,6 +1382,14 @@ impl Bend {
         };
         let fits = (1..BEND_PIECES).find(|pieces| out(*pieces) <= leg);
         fits.unwrap_or(BEND_PIECES)
+    }
+
+    /// The unit way the foot's edge runs on, `angle` round from its start.
+    #[must_use]
+    pub fn way(&self, angle: f64) -> Option<P3> {
+        let out = level(turned(self.first, self.axis, angle), self.up);
+        let on = unit(cross(self.up, out))?;
+        Some(scaled(on, (self.turn * dot(self.axis, self.up)).signum()))
     }
 
     /// The foot's point `angle` round from its start, and the wall's normal there.
@@ -1247,6 +1797,181 @@ mod tests {
         assert!(kept([1.0, 2.0, 0.0]) > 0.0 && kept([1.0, 7.0, 0.0]) < 0.0);
         assert!(side.ends_at(square) && side.ends_at([0.0, -1.0, 0.0]));
         assert!(!side.ends_at([1.0, 0.0, 0.0]) && !side.ends_at(UP));
+    }
+
+    /// The point of a patch `t` across its rows and `u` along them.
+    fn on_patch(rows: &[SpaceBezier], t: f64, u: f64) -> P3 {
+        let across: Vec<HPoint> = rows.iter().map(|r| bezier_point(r.ctrl(), u)).collect();
+        let p = bezier_point(&across, t).project().unwrap();
+        [p.x, p.y, p.z]
+    }
+
+    /// The section of a throat of 3 with run-outs of 2 on a wall whose angle over the floor has the
+    /// cosine `cos`.
+    fn run_out_toes(cos: f64, bow: f64) -> Toes {
+        let leg = 3.0 / ((1.0 + cos) / 2.0).sqrt();
+        let shape = Shape {
+            bow,
+            run_out: Some(2.0),
+            tip: false,
+        };
+        Toes::new([cos, (1.0 - cos * cos).sqrt()], [leg; 2], &shape).unwrap()
+    }
+
+    /// Round an upright corner every point of the skin turns about the corner's edge, as the section
+    /// revolved does; along a level side every face but the arched one's edges are lines.
+    #[test]
+    fn a_skin_round_an_upright_corner_is_its_section_turned() {
+        for bow in [0.0, 1.0, -0.5] {
+            let toes = run_out_toes(0.0, bow);
+            let at = |out: P3, root: P3| Place::new(root, out, UP, &toes, toes.top());
+            let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+            let (p, q) = (at(x, [0.0; 3]), at(y, [0.0; 3]));
+            let round = Way::Corner([y, [-1.0, 0.0, 0.0]]);
+            let (faces, throat) = skin_between(&p, &q, round, UP).unwrap();
+            assert_eq!(faces.len(), 4);
+            assert!(throat > toes.throat() - 1e-6, "{throat}");
+            assert!((toes.throat() - 3.0 - bow.min(0.0)).abs() < 1e-9);
+            for rows in faces.iter().filter_map(|f| f.rows.as_ref()) {
+                for t in [0.0, 0.3, 0.7, 1.0] {
+                    let [out, _, high] = on_patch(rows, t, 0.0);
+                    for u in [0.2, 0.5, 0.9, 1.0] {
+                        let [a, b, c] = on_patch(rows, t, u);
+                        let far = (a * a + b * b).sqrt() - out;
+                        assert!(far.abs() < 1e-9 && (c - high).abs() < 1e-9);
+                    }
+                }
+            }
+            let from = at(x, [0.0, -9.0, 0.0]);
+            let (side, _) = skin_between(&from, &p, Way::Side(y), UP).unwrap();
+            assert_eq!(side.len(), 5);
+            assert_eq!(side[2].rows.is_none(), bow == 0.0);
+            let round = side
+                .iter()
+                .flat_map(|f| &f.edges)
+                .filter(|e| e.degree() > 1);
+            assert_eq!(round.count(), if bow == 0.0 { 4 } else { 6 });
+        }
+    }
+
+    /// A post leaning 45 degrees away from the first side's bead, the second side upright: the floor toe
+    /// ends on the ellipse with the sides' legs and run-outs for its half axes, 7.8394 + 2 and 4.2426 + 2,
+    /// or outside it (on it the throat was 2.86, and 3 is asked);
+    /// both wall toes end in one point of the post's edge, as high as the leaning side's,
+    /// 9.8394 x sin 45 = 6.9575; and at each seam the skin goes on the way that side runs.
+    #[test]
+    fn a_skin_round_a_leaning_corner_leaves_both_sides_along_them() {
+        let s = 0.5_f64.sqrt();
+        let (back, side) = (run_out_toes(-s, 0.0), run_out_toes(0.0, 0.0));
+        let (edge, top) = ([1.0, 0.0, 1.0], back.top().max(side.top()));
+        assert!((top - 6.9575).abs() < 1e-3, "{top}");
+        let (outs, ways) = (
+            [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]],
+            [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0]],
+        );
+        let p = Place::new([0.0; 3], outs[0], edge, &back, top);
+        let q = Place::new([0.0; 3], outs[1], edge, &side, top);
+        let (faces, throat) = skin_between(&p, &q, Way::Corner(ways), UP).unwrap();
+        assert!((throat - 3.0).abs() < 1e-3, "{throat}");
+        let skins: Vec<_> = faces.iter().filter_map(|f| f.rows.as_ref()).collect();
+        assert_eq!(skins.len(), 3);
+        for k in 0..=10 {
+            let u = f64::from(k) / 10.0;
+            let [x, y, z] = on_patch(skins[0], 0.0, u);
+            let (a, b) = (x / 9.8394, y / 6.2426);
+            let ellipse = a * a + b * b;
+            assert!(
+                (0.9999..1.3).contains(&ellipse) && z.abs() < 1e-12,
+                "{ellipse}"
+            );
+            assert!(far(on_patch(skins[2], 1.0, u), [top, 0.0, top]) < 1e-9);
+            assert!(far(on_patch(skins[0], 1.0, u), on_patch(skins[1], 0.0, u)) < 1e-9);
+            assert!(far(on_patch(skins[1], 1.0, u), on_patch(skins[2], 0.0, u)) < 1e-9);
+        }
+        for rows in skins {
+            for (from, to, way) in [(0.0, 1e-6, ways[0]), (1.0, 1.0 - 1e-6, ways[1])] {
+                for t in [0.1, 0.5, 0.9] {
+                    let on = unit(sub(on_patch(rows, t, to), on_patch(rows, t, from))).unwrap();
+                    let across = sub(on_patch(rows, t + 1e-6, from), on_patch(rows, t, from));
+                    let square = cross(unit(across).unwrap(), way);
+                    assert!(dot(square, on).abs() < 1e-4, "{t} {from}: {on:?}");
+                }
+            }
+        }
+    }
+
+    /// Round a rounded corner of a post leaning 45 degrees both edges of the face on the wall lie on the
+    /// post's cylinder, the lower one on the floor too. Beside the side that leans away its throat is
+    /// 2.98805 of the 3 asked, by a search of the exact face (notes, w502b); read at places alone, 2.9901.
+    #[test]
+    fn a_skin_round_a_leaning_bend_stays_on_its_cylinder() {
+        let s = 0.5_f64.sqrt();
+        let axis = [s, 0.0, s];
+        let points = [
+            [0.0, -6.0, 0.0],
+            [6.0, -18.0_f64.sqrt(), 0.0],
+            [6.0 * 2.0_f64.sqrt(), 0.0, 0.0],
+        ];
+        let bend = Bend::through([0.0; 3], axis, 6.0, UP, points).unwrap();
+        let at = |bend: &Bend, angle: f64, out: P3, toes: &Toes| {
+            Place::new(bend.root(angle).0, out, bend.edge(), toes, toes.top())
+        };
+        let p = at(&bend, 0.0, [0.0, -1.0, 0.0], &run_out_toes(0.0, 0.0));
+        let q = at(&bend, bend.turn, [1.0, 0.0, 0.0], &run_out_toes(s, 0.0));
+        let ways = [0.0, bend.turn].map(|angle| bend.way(angle).unwrap());
+        assert!(far(ways[0], [1.0, 0.0, 0.0]) < 1e-9 && far(ways[1], [0.0, 1.0, 0.0]) < 1e-9);
+        let (faces, _) = skin_between(&p, &q, Way::Bend(ways, bend.turn), UP).unwrap();
+        assert_eq!(faces.len(), 5);
+        let wall = faces[4].rows.as_ref().unwrap();
+        for k in 0..=10 {
+            let u = f64::from(k) / 10.0;
+            for t in [0.0, 1.0] {
+                let off = level(on_patch(wall, t, u), axis);
+                assert!((dot(off, off).sqrt() - 6.0).abs() < 1e-9, "{t} {u}");
+            }
+            assert!(on_patch(wall, 1.0, u)[2].abs() < 1e-9);
+        }
+
+        let away = points.map(|[x, y, z]| [-x, y, z]);
+        let bend = Bend::through([0.0; 3], axis, 6.0, UP, away).unwrap();
+        let p = at(&bend, 0.0, [0.0, -1.0, 0.0], &run_out_toes(0.0, 0.0));
+        let q = at(&bend, bend.turn, [-1.0, 0.0, 0.0], &run_out_toes(-s, 0.0));
+        let ways = [0.0, bend.turn].map(|angle| bend.way(angle).unwrap());
+        let (_, throat) = skin_between(&p, &q, Way::Bend(ways, bend.turn), UP).unwrap();
+        assert!((throat - 2.98805).abs() < 1e-4, "{throat}");
+    }
+
+    /// The same post with a corner of radius 30: 2.99282 of the 3 asked, by a dense search of the exact face
+    /// (notes, w621); the foot's places, 2 mm apart, hid it, and it was read as 3.0000. The toe
+    /// reaches half way out to where its two ways meet: at radius 6 with a leg of 4.24 by
+    /// 0.5 x 10.24 x (√2 - 1) = 2.12, one piece; at 30 by 7.09, more than the leg, in two pieces by
+    /// 0.5 x 34.24 x 0.0824 = 1.41; at 100 in two by 4.29, in three by 1.84. An eighth of a turn at 30
+    /// is one such half: one piece.
+    #[test]
+    fn a_large_leaning_bend_s_throat_is_not_read_too_long_w621() {
+        let s = 0.5_f64.sqrt();
+        let points = |r: f64| {
+            [
+                [0.0, -r, 0.0],
+                [-r, -r * s, 0.0],
+                [-r * 2.0_f64.sqrt(), 0.0, 0.0],
+            ]
+        };
+        let of = |r: f64| Bend::through([0.0; 3], [s, 0.0, s], r, UP, points(r)).unwrap();
+        let bend = of(30.0);
+        let at = |angle: f64, out: P3, toes: &Toes| {
+            Place::new(bend.root(angle).0, out, bend.edge(), toes, toes.top())
+        };
+        let p = at(0.0, [0.0, -1.0, 0.0], &run_out_toes(0.0, 0.0));
+        let q = at(bend.turn, [-1.0, 0.0, 0.0], &run_out_toes(-s, 0.0));
+        let ways = [0.0, bend.turn].map(|angle| bend.way(angle).unwrap());
+        let (_, throat) = skin_between(&p, &q, Way::Bend(ways, bend.turn), UP).unwrap();
+        assert!((throat - 2.99282).abs() < 1e-4, "{throat}");
+
+        let leg = 3.0 * 2.0_f64.sqrt();
+        let pieces = |r: f64, share: f64| of(r).pieces(share * bend.turn, leg);
+        let got = [(6.0, 1.0), (30.0, 1.0), (100.0, 1.0), (30.0, 0.5)].map(|(r, k)| pieces(r, k));
+        assert_eq!(got, [1, 2, 3, 1]);
     }
 
     /// A cylinder leaning 45 degrees cut by the floor: its foot an ellipse, every line up its side

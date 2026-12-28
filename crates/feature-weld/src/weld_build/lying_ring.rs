@@ -6,18 +6,17 @@
 //! Not here: a bent rod that does not close, a ring off its face or tilted on it, a wire that is not
 //! round.
 
-use super::direct;
-use cad_geom::track::Track;
 use std::f64::consts::{SQRT_2, TAU};
 
 use cad_geom::det::DetMath;
+use cad_geom::track::Track;
 use solidcraft_kernel::api::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, FaceSurface, face_surface, revolve};
 
 use super::{
-    BLEND_OVERLAP, BuiltWeld, Picked, ROOT_GAP, Result, TOUCH, WeldBuildRefusal, WeldNotice, all_touch, arr, boxes_beyond, cross, dot, end_shapes,
-    faced_section, fillet_faces, fillet_size, keep_clear, picked_as_saved, ring_feet, rotate_about_m, row_of, sections_told, vadd, vscale, vsub,
-    vunit, wants_passes,
+    BLEND_OVERLAP, BuiltWeld, Picked, ROOT_GAP, Result, TOUCH, WeldBuildRefusal, WeldNotice, all_touch, arr, boxes_beyond, cross, direct, dot,
+    end_shapes, faced_section, fillet_faces, fillet_size, keep_clear, picked_as_saved, ring_feet, rotate_about_m, row_of, sections_told, vadd,
+    vscale, vsub, vunit, wants_passes,
 };
 use crate::weld::WeldSettings;
 use crate::weld_fillet::{FilletFace, FilletSize, PlacedSection, row_spans};
@@ -217,15 +216,12 @@ pub(super) fn fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result
 }
 
 /// What a fillet asks for that is not drawn along a ring.
-/// shortcut: no passes, no penetration, one face and square ends, all told; upgrade when a ring is asked
+/// shortcut: no passes, one face and square ends, all told; upgrade when a ring is asked
 /// for with them.
 fn not_drawn(s: &WeldSettings) -> Vec<WeldNotice> {
     let mut told = Vec::new();
     if wants_passes(s) {
         told.push(WeldNotice::PassesNotShown);
-    }
-    if s.size.contains_key("s") {
-        told.push(WeldNotice::PenetrationNotDrawn);
     }
     if fillet_faces(s).1.is_some() {
         told.push(WeldNotice::Curved("Along a ring lying on a flat face the whole face is drawn as its first half.".to_owned()));

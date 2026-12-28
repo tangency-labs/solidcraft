@@ -105,7 +105,9 @@ pub(super) fn feet(p: &Picked, parts: &[(&str, &Body)]) -> Vec<Picked> {
     let mut left: Vec<FootEdge> = Vec::new();
     for (index, (faces, points)) in body.edge_faces_and_points().iter().enumerate() {
         let (Some(&first), Some(&last)) = (points.first(), points.last()) else { continue };
-        if !faces.contains(&(p.index as u32)) {
+        // (nor the seam up a solid's round side, the one edge with that face on both sides: a rod's crosses the
+        // top of a plate it goes on through)
+        if !faces.contains(&(p.index as u32)) || (faces.len() < 2 && !body.is_surface()) {
             continue;
         }
         let ends = [arr(first), arr(last)];

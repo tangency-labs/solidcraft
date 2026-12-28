@@ -31,8 +31,12 @@ struct Foot {
     part: usize,
     /// The part it stands on.
     floor: usize,
-    /// Its flat face, and the way that face looks.
-    face: usize,
+    /// Its faces, and a point inside each it is carried on by.
+    faces: Vec<u32>,
+    inside: Vec<Vec3>,
+    /// A point of it where it is flat, its height told along `down`; `None` for one cut to a round part.
+    level: Option<[f64; 3]>,
+    /// The way it looks, or its round wall runs down to it.
     down: [f64; 3],
     /// The round walls picked over it, and its other round walls (a tube's other skin).
     walls: Vec<usize>,
@@ -55,7 +59,7 @@ pub(super) fn fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result
     if s.weld_type != "fillet" {
         return None;
     }
-    let foot = foot(&picked(s, "line", parts).ok()?, parts, s.all_around)?;
+    let foot = foot(&picked(s, "line", parts).ok()?, parts, s.all_around, TOUCH)?;
     let thickness = [foot.part, foot.floor].iter().filter_map(|&i| plate_thickness(parts[i].1)).reduce(f64::min);
     let limit = max_gap(s, thickness)?;
     let reached = carried_on(&foot, parts, limit.mm)?;
@@ -73,8 +77,8 @@ pub(super) fn fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result
 }
 
 /// The foot the picks `line` name, by its round wall or its rim. `around`: every wall that one runs on
-/// into.
-fn foot(line: &[Picked], parts: &[(&str, &Body)], around: bool) -> Option<Foot> {
+/// into. It lies on the other part, or stands at most `near` off it, along some of its rim.
+fn foot(line: &[Picked], parts: &[(&str, &Body)], around: bool, near: f64) -> Option<Foot> {
     let named = named(&[line]);
     if named.len() > 2 {
         return None;
@@ -90,7 +94,7 @@ fn foot(line: &[Picked], parts: &[(&str, &Body)], around: bool) -> Option<Foot> 
             _ => None,
         };
         let floors: Vec<usize> =
-            (0..parts.len()).filter(|&b| b != part && (named.len() == 1 || named.contains(&b)) && !boxes_beyond(body, parts[b].1, TOUCH)).collect();
+            (0..parts.len()).filter(|&b| b != part && (named.len() == 1 || named.contains(&b)) && !boxes_beyond(body, parts[b].1, near)).collect();
         let mut found: Option<(usize, usize)> = None;
         let mut walls: Vec<usize> = Vec::new();
         for (e, (fs, pts)) in edges.iter().enumerate() {
@@ -100,7 +104,7 @@ fn foot(line: &[Picked], parts: &[(&str, &Body)], around: bool) -> Option<Foot> 
             }
             let partly_off = |b: &usize| {
                 let off = distances(parts[*b].1, &edge_samples(pts));
-                off.iter().any(|d| *d <= TOUCH) && off.iter().any(|d| *d > TOUCH)
+                off.iter().any(|d| *d <= near) && off.iter().any(|d| *d > TOUCH)
             };
             if found.is_none() {
                 found = floors.iter().copied().find(partly_off).map(|floor| (face, floor));
@@ -121,7 +125,10 @@ fn foot(line: &[Picked], parts: &[(&str, &Body)], around: bool) -> Option<Foot> 
             walls = round;
         }
         let down = body.face_plane_normal(face).ok().flatten()?.value;
-        Some(Foot { part, floor, face, down, walls, others })
+        let faces = super::open_foot::in_one_plane(body, &edges, face as u32);
+        let inside: Vec<Vec3> = faces.iter().map(|&f| inner_point(body, f as usize).map(Vec3::from)).collect::<Option<_>>()?;
+        let level = Some(arr(body.planar_face(face)?.origin));
+        Some(Foot { part, floor, faces, inside, level, down, walls, others })
     })
 }
 
@@ -129,9 +136,14 @@ fn foot(line: &[Picked], parts: &[(&str, &Body)], around: bool) -> Option<Foot> 
 /// out on that part's far side, in a box section's hollow, is a piece of its own and dropped.)
 fn carried_on(foot: &Foot, parts: &[(&str, &Body)], reach: f64) -> Option<Body> {
     let body = parts[foot.part].1;
-    let feet = super::open_foot::in_one_plane(body, &body.edge_faces_and_points(), foot.face as u32);
-    let on: Vec<Vec3> = feet.iter().map(|&f| body.point_inside_face(f as usize)).collect::<std::result::Result<_, _>>().ok()?;
-    let longer = solidcraft_kernel::offset_faces(body, &on, reach).ok()?;
+    // (a curved foot the kernel does not move: the part and itself once more, further down along its round wall)
+    let lower = || {
+        let by = vscale(foot.down, reach);
+        let lower = solidcraft_kernel::transform(body, by.into(), Vec3::ZERO, by.into(), 0.0).ok()?;
+        solidcraft_kernel::boolean(body, &lower, BoolOp::Union).ok().flatten()
+    };
+    let moved = solidcraft_kernel::offset_faces(body, &foot.inside, reach).ok();
+    let longer = if foot.level.is_some() { moved } else { moved.or_else(lower) }?;
     let cut = solidcraft_kernel::boolean(&longer, parts[foot.floor].1, BoolOp::Cut).ok().flatten()?;
     let wall = Vec3::from(inner_point(body, *foot.walls.first()?)?);
     let lumps = cut.lumps().ok().filter(|lumps| !lumps.is_empty()).unwrap_or_else(|| vec![cut]);
@@ -151,7 +163,7 @@ fn roots(foot: &Foot, parts: &[(&str, &Body)], reached: &Body, walls: &[usize], 
         if !fs.iter().any(|&f| walls.contains(&(f as usize))) {
             continue;
         }
-        let under = |p: &Vec3| dot(vsub(arr(*p), base), foot.down);
+        let under = |p: &Vec3| foot.level.map_or_else(|| distance_within(body, arr(*p), 2.0 * reach), |base| dot(vsub(arr(*p), base), foot.down));
         let (least, most) = pts.iter().map(under).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| (lo.min(h), hi.max(h)));
         // (not the end it was carried to, which may lie along the other part's side)
         if least < -TOUCH || least > reach - TOUCH {
@@ -161,9 +173,20 @@ fn roots(foot: &Foot, parts: &[(&str, &Body)], reached: &Body, walls: &[usize], 
         if ![first, at, last].into_iter().all(|p| distance_within(floor, arr(p), TOUCH) <= TOUCH) {
             continue;
         }
-        open.push(Root { edge, at: arr(at), ends: [arr(first), arr(last)], gap: most, length: seen_length(pts, foot.down) });
+        let length = seen_length(pts, foot.down);
+        // (straight down: the side of a slot or the other part's own end. That part stops there, it does not
+        // fall away, and so does the bead: W301, W360)
+        if most - least > TOUCH && length <= TOUCH {
+            continue;
+        }
+        open.push(Root { edge, at: arr(at), ends: [arr(first), arr(last)], gap: most, length });
     }
     let (mut kept, mut open): (Vec<Root>, Vec<Root>) = open.into_iter().partition(|r| r.gap <= TOUCH);
+    // (a leaning or wedged foot touches at one place at most, so none of its edges lies on the other part: what is within
+    // reach is the joint)
+    if kept.is_empty() {
+        kept.append(&mut open);
+    }
     let meet = |a: &Root, b: &Root| a.ends.iter().any(|&p| b.ends.iter().any(|&q| run_length([p, q]) <= TOUCH));
     while let Some(i) = open.iter().position(|r| kept.iter().any(|k| meet(k, r))) {
         kept.push(open.swap_remove(i));
@@ -237,8 +260,7 @@ fn laid(
     asked.picks.remove("start");
     asked.picks.insert("line".to_owned(), line);
     let edges = parts[foot.part].1.edge_faces_and_points();
-    let feet = super::open_foot::in_one_plane(parts[foot.part].1, &edges, foot.face as u32);
-    let of_rim = |fs: &[u32]| fs.iter().any(|f| feet.contains(f)) && fs.iter().any(|&f| walls.contains(&(f as usize)));
+    let of_rim = |fs: &[u32]| fs.iter().any(|f| foot.faces.contains(f)) && fs.iter().any(|&f| walls.contains(&(f as usize)));
     let whole: f64 = edges.iter().filter(|(fs, _)| of_rim(fs)).map(|(_, pts)| seen_length(pts, foot.down)).sum();
     let bare = whole - roots.iter().map(|r| r.length).sum::<f64>();
     let stops = bare_told(s, [bare, whole], [name, parts[foot.floor].0], limit);
