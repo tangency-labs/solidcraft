@@ -3,6 +3,10 @@
 //! a carriage with a slider, a linked pin with a cylindrical joint and a knob with a fixed one.
 //! Every expected number is from that script: the arm turned 30° on the base's top face, the
 //! carriage 25 mm in front of it, the pin 12 mm off its side and spun 20°.
+//!
+//! `tied.FCStd` (`make_tied_fcstd.py`) has joints that cannot all come in: a bracket fixed to the
+//! grounded base with an arm hinged on it, a carriage outside its slider's limits, a part off
+//! its hinge's axis and a joint that is switched off. No part of it may come loose or move.
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -12,13 +16,19 @@ use super::run;
 use crate::*;
 
 const JOINTED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/jointed.FCStd");
+const TIED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/tied.FCStd");
 
 /// `jointed.FCStd` in a fresh temp directory.
 fn file(tag: &str) -> (std::path::PathBuf, String) {
+    written(tag, "jointed.FCStd", JOINTED_FCSTD)
+}
+
+/// The file `name` holding `bytes`, in a fresh temp directory.
+fn written(tag: &str, name: &str, bytes: &[u8]) -> (std::path::PathBuf, String) {
     let dir = std::env::temp_dir().join(format!("solidcraft-freecad-joints-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("jointed.FCStd");
-    std::fs::write(&path, JOINTED_FCSTD).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
     (dir, path.to_string_lossy().to_string())
 }
 
@@ -168,6 +178,85 @@ fn an_imported_joint_moves_its_part_as_the_file_limits_it() {
 
     run(&mut s, "joint.drive", json!({"joint": "Sleeve", "values": [-160, 30]}));
     assert_eq!(boxes(&s), file_boxes(along, 40.0, 30.0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The boxes of `tied.FCStd` as FreeCAD has them, with the arm's given: the base, the bracket
+/// on it, the carriage in front of it, the stray part on it and the spare part under it.
+fn tied_boxes(arm: [f64; 6]) -> Vec<[i64; 6]> {
+    let mut want = vec![
+        um([0.0, 0.0, 0.0, 100.0, 60.0, 10.0]),
+        um([40.0, 20.0, 10.0, 60.0, 40.0, 30.0]),
+        um([35.0, -37.0, 0.0, 65.0, -25.0, 10.0]),
+        um([70.0, 40.0, 10.0, 80.0, 50.0, 20.0]),
+        um([45.0, 25.0, -10.0, 55.0, 35.0, 0.0]),
+        um(arm),
+    ];
+    want.sort();
+    want
+}
+
+/// A part stays held when the file ties it by a joint that does not come in: the bracket fixed
+/// to the base keeps to it though the arm's hinge on it comes in, the part whose hinge is off
+/// its axis keeps its place, and a joint that is switched off frees nothing. A joint the file
+/// has outside its limits comes in without them. No part moves.
+#[test]
+fn a_part_tied_by_a_joint_left_out_stays_held() {
+    let (dir, path) = written("tied", "tied.FCStd", TIED_FCSTD);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    let mut names: Vec<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Hinge", "Off", "Rail"], "{r}");
+    assert_eq!(r["joints_added"].as_array().map(Vec::len), Some(3), "{r}");
+
+    let hinge = joint(&s, "Hinge");
+    assert_eq!((part(&s, hinge.a.occurrence), part(&s, hinge.b.occurrence)), ("Arm".to_string(), "Bracket".to_string()));
+    assert!(close(hinge.values[0], 0.0), "{:?}", hinge.values);
+    assert!(joint(&s, "Off").suppressed);
+    let rail = joint(&s, "Rail");
+    assert!(close(rail.values[0], -25.0), "{:?}", rail.values);
+    assert_eq!(rail.limits, vec![None]);
+
+    let said = warnings(&r);
+    assert!(said.iter().any(|w| w.contains("Weld") && w.contains("fixed joints are not imported yet")), "{said:?}");
+    assert!(said.iter().any(|w| w.contains("Loose") && w.contains("off one axis")), "{said:?}");
+    assert!(said.iter().any(|w| w.contains("Rail") && w.contains("outside its limits")), "{said:?}");
+
+    // The arm and the carriage move on their joints; every other part stays held.
+    let top = r["occurrence"].as_u64().unwrap();
+    for o in s.doc.occurrences.iter().filter(|o| o.id != top) {
+        let free = ["Arm", "Carriage"].contains(&part(&s, o.id).as_str());
+        assert_eq!(s.doc.rigid_group_holding(o.id).is_none(), free, "{}", o.name);
+    }
+    let arm = [20.0, 25.0, 30.0, 80.0, 35.0, 40.0];
+    assert_eq!(boxes(&s), tied_boxes(arm));
+
+    // A quarter turn of the hinge turns the arm alone about the bracket's centre (50, 30).
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    assert_eq!(boxes(&s), tied_boxes([45.0, 0.0, 30.0, 55.0, 60.0, 40.0]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Beside parts the design already has, the assembly comes in free to be placed: its joints are
+/// made, but the part FreeCAD grounds is not grounded, and a warning says so.
+#[test]
+fn beside_other_parts_the_assemblys_grounded_part_is_not_grounded() {
+    let (dir, path) = file("twice");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let first: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(r["joints_added"].as_array().map(Vec::len), Some(3), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 6);
+    for o in s.doc.occurrences.iter().filter(|o| !first.contains(&o.id)) {
+        assert!(!o.grounded, "{}", o.name);
+    }
+    assert!(warnings(&r).iter().any(|w| w.contains("Base") && w.contains("not grounded here")), "{r}");
+    let mut twice = file_boxes(arm_as_saved(), 25.0, 12.0);
+    twice.extend(file_boxes(arm_as_saved(), 25.0, 12.0));
+    twice.sort();
+    assert_eq!(boxes(&s), twice);
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -318,6 +318,12 @@ pub struct AssemblyJoints {
     pub joints: Vec<FileJoint>,
     /// The parts the file grounds: each stays where the assembly has it.
     pub grounded: Vec<JointPart>,
+    /// The parts of each joint in force that was left out: the file ties each to another part in
+    /// a way that is not in `joints`, so a caller that frees the parts of `joints` keeps these held.
+    pub held: Vec<JointPart>,
+    /// Whether a joint in force was left out whose parts the file does not tell: any part may be
+    /// tied by it.
+    pub held_unknown: bool,
     /// The joints and limits that were left out, each with why.
     pub warnings: Vec<String>,
 }

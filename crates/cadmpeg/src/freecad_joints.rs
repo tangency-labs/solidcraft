@@ -9,8 +9,10 @@
 //! the part is. The limits of a joint are in the coordinate of the second frame in the first's:
 //! the turn about the first frame's z, and the distance along it.
 //!
-//! Revolute, slider and cylindrical joints are read. Each other joint is left out and named in a
-//! warning, as is a joint whose parts the file does not place once.
+//! Revolute, slider and cylindrical joints between two parts the assembly places itself are
+//! read. Each other joint is left out and named in a warning, as is a joint whose parts the file
+//! does not place once. A joint left out still ties its parts in the file, so those parts are
+//! given as held.
 
 use std::collections::HashMap;
 
@@ -34,6 +36,9 @@ const IDENTITY: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0
 /// The most joints read from one file.
 const MAX_JOINTS: usize = 10_000;
 
+/// cadmpeg's loss code for a joint that names no object for a side, or no type.
+const UNRESOLVED: &str = "feature.joint-unresolved";
+
 /// The joints of the FreeCAD file `name`, a file of at most `max_bytes`.
 pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<AssemblyJoints, String> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
@@ -42,8 +47,15 @@ pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<AssemblyJ
     if format != "fcstd" {
         return Err(format!("{format} files carry no joints to import"));
     }
-    let (ir, _, _) = decoded.into_parts();
-    Ok(joints_of(&ir))
+    let (ir, report, _) = decoded.into_parts();
+    let mut out = joints_of(&ir);
+    // A joint cadmpeg could not resolve is not among the design's features: its parts are not
+    // told here.
+    if let Some(unread) = report.losses.iter().find(|l| l.code.to_string() == UNRESOLVED) {
+        out.held_unknown = true;
+        out.warnings.push(format!("a joint of the file was not read: {}", unread.message));
+    }
+    Ok(out)
 }
 
 /// The joints and grounded parts of `ir`.
@@ -56,14 +68,25 @@ pub(crate) fn joints_of(ir: &CadIr) -> AssemblyJoints {
         let name = feature.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(feature.id.as_str()).to_string();
         if out.joints.len() >= MAX_JOINTS {
             out.warnings.push(format!("more than {MAX_JOINTS} joints: the rest are left out"));
+            out.held_unknown = true;
             break;
         }
-        match file_joint(ir, &tree, feature, joint, &name) {
+        let suppressed = matches!(feature.suppressed, Some(Dimension::Literal(true)));
+        match file_joint(ir, &tree, feature, joint, &name, suppressed) {
             Ok((joint, warnings)) => {
                 out.warnings.extend(warnings);
                 out.joints.push(joint);
             }
-            Err(why) => left_out.push((name, why)),
+            Err(left) => {
+                // A joint the file has switched off ties nothing.
+                if !suppressed {
+                    match left.parts {
+                        Some(parts) => out.held.extend(parts),
+                        None => out.held_unknown = true,
+                    }
+                }
+                left_out.push((name, left.why));
+            }
         }
     }
     for (name, why) in left_out {
@@ -83,28 +106,47 @@ pub(crate) fn joints_of(ir: &CadIr) -> AssemblyJoints {
     out
 }
 
+/// A joint that is left out: why, and the parts it ties when the file tells both.
+struct LeftOut {
+    why: String,
+    parts: Option<[JointPart; 2]>,
+}
+
 /// Joint `joint` (feature `feature`, called `name`) with its sides where the file places them,
 /// and what it says that did not come in. The error says why the joint is left out.
-fn file_joint(ir: &CadIr, tree: &Tree<'_>, feature: &Feature, joint: &Joint, name: &str) -> Result<(FileJoint, Vec<String>), String> {
+fn file_joint(
+    ir: &CadIr,
+    tree: &Tree<'_>,
+    feature: &Feature,
+    joint: &Joint,
+    name: &str,
+    suppressed: bool,
+) -> Result<(FileJoint, Vec<String>), LeftOut> {
+    let untold = |why: &str| LeftOut { why: why.to_string(), parts: None };
+    let root = match &feature.component {
+        Some(definition) => definition.clone(),
+        None => tree.document.clone().ok_or_else(|| untold("the file does not say which assembly it is in"))?,
+    };
+    let above = tree.placed_once(&root).ok_or_else(|| untold("the file places its assembly more than once"))?;
+    let [first, second] = &joint.connectors;
+    let (first, second) = (side(tree, &above, first).map_err(|why| untold(&why))?, side(tree, &above, second).map_err(|why| untold(&why))?);
+    let tied = |why: String| LeftOut { why, parts: Some([first.side.part.clone(), second.side.part.clone()]) };
     let JointKind::Motion { motion, axes, limits, .. } = &joint.kind else {
-        return Err(format!("{} joints are not imported yet", kind_name(&joint.kind)));
+        return Err(tied(format!("{} joints are not imported yet", kind_name(&joint.kind))));
     };
     let kind = match motion {
         JointMotion::Revolute { axis: FrameAxis::Z } => FileJointKind::Revolute,
         JointMotion::Slider { axis: FrameAxis::Z } => FileJointKind::Slider,
         JointMotion::Cylindrical { axis: FrameAxis::Z } => FileJointKind::Cylindrical,
-        other => return Err(format!("{} joints are not imported yet", motion_name(other))),
+        other => return Err(tied(format!("{} joints are not imported yet", motion_name(other)))),
     };
     if axes.is_some() {
-        return Err("it moves about an axis that is not its frame's z".into());
+        return Err(tied("it moves about an axis that is not its frame's z".into()));
     }
-    let root = match &feature.component {
-        Some(definition) => definition.clone(),
-        None => tree.document.clone().ok_or("the file does not say which assembly it is in")?,
-    };
-    let above = tree.placed_once(&root).ok_or("the file places its assembly more than once")?;
-    let [first, second] = &joint.connectors;
-    let sides = [side(tree, &above, first)?, side(tree, &above, second)?];
+    if !(first.direct && second.direct) {
+        return Err(tied("one of its sides is on a part inside another part of the assembly; such a joint is not imported yet".into()));
+    }
+    let sides = [first.side, second.side];
     let mut warnings = Vec::new();
     let (mut turn, mut slide) = (None, None);
     for entry in limits {
@@ -118,7 +160,6 @@ fn file_joint(ir: &CadIr, tree: &Tree<'_>, feature: &Feature, joint: &Joint, nam
             _ => {}
         }
     }
-    let suppressed = matches!(feature.suppressed, Some(Dimension::Literal(true)));
     Ok((FileJoint { name: name.to_string(), kind, sides, turn, slide, suppressed }, warnings))
 }
 
@@ -164,9 +205,18 @@ fn parameter(ir: &CadIr, id: &str) -> Option<f64> {
     }
 }
 
+/// One side of a joint as the file has it.
+struct Side {
+    /// The part the assembly itself places that the connector is on or in, and the connector's
+    /// frame.
+    side: JointSide,
+    /// Whether the connector is on that part, not on a part inside it.
+    direct: bool,
+}
+
 /// One side of a joint: the part connector `connector` is on and its frame, both in the file's
 /// coordinates, under an assembly placed by `above`.
-fn side(tree: &Tree<'_>, above: &M4, connector: &JointConnector) -> Result<JointSide, String> {
+fn side(tree: &Tree<'_>, above: &M4, connector: &JointConnector) -> Result<Side, String> {
     let JointConnector::Frame(frame) = connector else {
         return Err("one of its sides is not a frame on a part".into());
     };
@@ -177,9 +227,12 @@ fn side(tree: &Tree<'_>, above: &M4, connector: &JointConnector) -> Result<Joint
     let z: cadmpeg_ir::math::Vector3 = local.z_axis.into();
     let o = local.origin.get();
     let local = [[x.x, x.y, x.z, 0.0], [y.x, y.y, y.z, 0.0], [z.x, z.y, z.z, 0.0], [o.x, o.y, o.z, 1.0]];
-    let part = tree.part(above, &path).ok_or("one of its parts is not placed in the assembly")?;
-    let frame = solidcraft_doc::mat_mul(&part.placement, &local);
-    Ok(JointSide { part, frame })
+    let not_placed = "one of its parts is not placed in the assembly";
+    let on = tree.part(above, &path).ok_or(not_placed)?;
+    let frame = solidcraft_doc::mat_mul(&on.placement, &local);
+    let direct = path.len() == 1;
+    let part = if direct { on } else { tree.part(above, &path[..1]).ok_or(not_placed)? };
+    Ok(Side { side: JointSide { part, frame }, direct })
 }
 
 /// The occurrences from the joint's assembly down to the part `frame` is on: those its picks
@@ -344,6 +397,7 @@ mod tests {
     /// (-25 mm, limits -40 to -10 mm), the pin turns and slides in it (-160°, 12 mm, a maximum
     /// alone) and the knob is fixed to it.
     const JOINTED_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/jointed.FCStd");
+    const TIED_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/tied.FCStd");
     const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
 
     fn joints(bytes: &[u8], name: &str) -> AssemblyJoints {
@@ -403,6 +457,12 @@ mod tests {
         assert_eq!(read.grounded[0].name, "Base");
         assert_eq!(read.grounded[0].placement, IDENTITY);
 
+        // The fixed joint is left out, and the two parts it ties are given as held.
+        let mut held: Vec<&str> = read.held.iter().map(|p| p.name.as_str()).collect();
+        held.sort_unstable();
+        assert_eq!(held, ["Base", "Knob"]);
+        assert!(!read.held_unknown);
+
         assert_eq!(
             read.warnings,
             [
@@ -410,6 +470,33 @@ mod tests {
                 "joint Weld was not imported: fixed joints are not imported yet",
             ]
         );
+    }
+
+    /// `make_tied_fcstd.py`'s file: a bracket fixed to the base, an arm hinged on the bracket, a
+    /// carriage 25 mm before the base with limits of -20 to -10 mm, a part 25 mm and 15 mm off
+    /// its hinge's axis, and a hinge that is switched off.
+    #[test]
+    fn a_joint_left_out_gives_the_parts_it_ties() {
+        let read = joints(TIED_FCSTD, "tied.FCStd");
+        let by_name = |name: &str| read.joints.iter().find(|j| j.name == name).unwrap_or_else(|| panic!("no joint {name}: {read:?}"));
+        let mut names: Vec<&str> = read.joints.iter().map(|j| j.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Hinge", "Loose", "Off", "Rail"], "{read:?}");
+        assert_eq!(read.warnings, ["joint Weld was not imported: fixed joints are not imported yet"]);
+
+        let mut held: Vec<&str> = read.held.iter().map(|p| p.name.as_str()).collect();
+        held.sort_unstable();
+        assert_eq!(held, ["Base", "Bracket"]);
+        assert!(!read.held_unknown);
+
+        // As the file has them, in force or not, inside their limits or not, on one axis or not.
+        assert!(by_name("Off").suppressed && read.joints.iter().filter(|j| j.suppressed).count() == 1);
+        let rail = by_name("Rail");
+        assert!(near(link(rail), 0.0, [0.0, 0.0, -25.0]), "{:?}", link(rail));
+        assert_eq!(rail.slide, Some((-20.0, -10.0)));
+        let mut off_axis = link(by_name("Loose")).1.map(f64::abs);
+        off_axis.sort_by(f64::total_cmp);
+        assert!(off_axis.iter().zip([0.0, 15.0, 25.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{off_axis:?}");
     }
 
     #[test]
