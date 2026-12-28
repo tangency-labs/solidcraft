@@ -2385,8 +2385,8 @@ impl Surface {
         net_bbox(&ntl)
     }
 
-    /// Applies the 4x4 matrix `rma` to every control point (`N_SrfTransform`), a side that is one
-    /// point once ([`Self::map_points`]).
+    /// Applies the 4x4 matrix `rma` to every control point (`N_SrfTransform`), a cone's apex once
+    /// ([`Self::map_points`]).
     ///
     /// Errors with `InvalidInput` (changing nothing) when `rma`'s storage is smaller
     /// than 4x4.
@@ -2402,22 +2402,29 @@ impl Surface {
 
     /// Takes every control point by `moved`, an affine map that keeps the weight.
     ///
-    /// Not upstream (tangency-labs/solidcraft#41119): a side that is one point stays one. Its
-    /// control points hold that point times their own weights, so taken one by one they round
-    /// apart, by the coordinates they come from: a cone a few metres across, moved so that its
-    /// apex comes to the origin, had a ring of points a few 1e-12 apart there, over the 1e-12
-    /// the pole and continuity tests allow at the origin. The point is moved once, and each
-    /// control point of the side is its image times its weight. A side counts as one point where
-    /// its control points agree to 4 units in the last place of their coordinates, of the order of
-    /// the rounding with which each is moved by itself.
+    /// Not upstream (tangency-labs/solidcraft#41119): a side that is one point and that straight
+    /// lines run into, a cone's apex, stays one. Its control points hold that point times their own
+    /// weights, so taken one by one they round apart, by the coordinates they come from: a cone a
+    /// few metres across, moved so that its apex comes to the origin, had a ring of points a few
+    /// 1e-12 apart there, over the 1e-12 the pole and continuity tests allow at the origin. The
+    /// point is moved once, and each control point of the side is its image times its weight. A
+    /// side counts as one point where its control points agree to 4 units in the last place of
+    /// their coordinates, of the order of the rounding with which each is moved by itself.
+    ///
+    /// A pole that curves run into, a ball's, is moved point by point like the rest of the net:
+    /// whether two turned parts of one ball join depends on the last digits of those points, and
+    /// moved once they made joins fail that build otherwise.
     ///
     /// Errors of `moved`.
     pub fn map_points(&mut self, moved: impl Fn(CPoint) -> Result<CPoint>) -> Result<()> {
         let mut images = [None; 4];
         // (only a rational side: equal points of any other are moved to equal points)
         if self.is_rational() {
-            for (image, pole) in images.iter_mut().zip(self.clamped_collapsed_sides(0.0)) {
-                if let Some(p) = pole {
+            // The degree of the lines that run into each side, `[UMin, VMin, UMax, VMax]`.
+            let into = [self.p(), self.q(), self.p(), self.q()];
+            let poles = self.clamped_collapsed_sides(0.0).into_iter().zip(into);
+            for (image, (pole, degree)) in images.iter_mut().zip(poles) {
+                if let Some(p) = pole.filter(|_| degree == 1) {
                     *image = Some(moved(CPoint::weighted(p, 1.0))?);
                 }
             }

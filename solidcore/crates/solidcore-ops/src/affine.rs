@@ -192,8 +192,8 @@ pub fn rigid_plane_through(
 }
 
 /// The control points `[x w, y w, z w, w]` of a rational surface with knots `u_knots` and
-/// `v_knots`, each taken by `moved`, an affine map that keeps the weight; a side that is one point
-/// (a cone's apex, a sphere's pole) is taken once and stays one ([`Surface::map_points`]).
+/// `v_knots`, each taken by `moved`, an affine map that keeps the weight; a cone's apex is taken
+/// once and stays one point ([`Surface::map_points`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a net that is no surface over its knots.
