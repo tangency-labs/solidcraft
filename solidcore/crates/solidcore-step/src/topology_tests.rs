@@ -6192,7 +6192,7 @@ fn a_void_inside_a_cylinders_box_but_outside_its_surface_is_left_out() {
             let mut uncertain = read_solid_as_sheets(&ex, solid, units::Context::default(), &NoTrims).unwrap();
             for face in &mut uncertain.brep.faces {
                 if matches!(face.surface, BSurface::Cylinder { .. }) {
-                    face.surface = face.nurbs.clone().unwrap();
+                    face.surface = face.nurbs.as_deref().cloned().unwrap();
                 }
             }
             assert!(crate::kernel::outside_voids(&uncertain.brep).is_empty());
