@@ -8675,6 +8675,109 @@ fn unfold_keeps_the_panel_at_fixed_where_it_is() {
     assert!(off.is_err_and(|e| e.to_string().contains("no flat panel")), "a point off the sheet unfolds");
 }
 
+/// A C on XY pushed 40 along z. Its lips are 18 and 12 wide, its walls 24 high,
+/// and its back 54 wide. With T=2, R=1 all four outer setbacks are 3: the straight
+/// lengths total 18+24+54+24+12 - 8*3 = 108. Each flat bend is (pi/2)*1.8 long.
+fn coplanar_lips() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name":"Lips", "thickness":2, "bend_radius":1, "k_factor":0.4, "active":true}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"C"}));
+    run(&mut s, "sketch.line", json!({"points":[[18,0],[0,0],[0,24],[54,24],[54,0],[42,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"contour", "sketch":"C", "curves":["l1","l2","l3","l4","l5"], "distance":40, "orientation":"side1", "body_name":"Lips"}),
+    );
+    s
+}
+
+#[test]
+fn unfold_holds_each_coplanar_lip_and_the_back_in_turn() {
+    // All flats have volume 40*2*(108 + 4*(pi/2)*1.8). Holding the back puts
+    // material at y=22..24; holding either lip puts material at y=0..2. The
+    // other lip unfolds past the bend chain, outside its old x interval.
+    let flat_volume = 80.0 * (108.0 + 3.6 * PI);
+    let mut s = coplanar_lips();
+    for (fixed, inside, outside) in
+        [([9, 0, 20], [9, 1, 20], [48, 1, 20]), ([48, 0, 20], [48, 1, 20], [9, 1, 20]), ([27, 24, 20], [27, 23, 20], [48, 1, 20])]
+    {
+        run(&mut s, "sheet.unfold", json!({"fixed":fixed}));
+        assert!(contains(&s, inside.map(f64::from)), "{fixed:?}");
+        assert!(!contains(&s, outside.map(f64::from)), "{fixed:?}");
+        assert!((exact_volume(&s) - flat_volume).abs() < 1e-5, "{fixed:?}: {}", exact_volume(&s));
+        run(&mut s, "sheet.refold", json!({}));
+        // Straight portions plus four annular quarters: 80*108 + 4*(pi/4)*(3²-1²)*40.
+        assert!((exact_volume(&s) - (8640.0 + 320.0 * PI)).abs() < 1e-5);
+        assert!(contains(&s, [9.0, 1.0, 20.0]) && contains(&s, [48.0, 1.0, 20.0]));
+    }
+    // No fixed point preserves the last fixed frame and hold after a refold.
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(contains(&s, [27.0, 23.0, 20.0]));
+    assert!(!contains(&s, [9.0, 1.0, 20.0]));
+}
+
+#[test]
+fn a_cut_at_the_fixed_point_refolds_into_only_the_held_lip() {
+    let mut s = coplanar_lips();
+    run(&mut s, "sheet.unfold", json!({"fixed":[48,0,20]}));
+    // A 2 by 4 rectangular hole, through y=0..2. It removes 2*4*2 = 16 mm³,
+    // at x=47..49,z=18..22 on the held lip, far from all bend tangent lines.
+    run(&mut s, "solid.box", json!({"corner":[47,-1,18], "length":2, "width":4, "height":4, "operation":"cut"}));
+    assert!(!contains(&s, [48.0, 1.0, 20.0]));
+    assert!(contains(&s, [45.0, 1.0, 20.0]));
+    assert!((exact_volume(&s) - (80.0 * (108.0 + 3.6 * PI) - 16.0)).abs() < 1e-5);
+    run(&mut s, "sheet.refold", json!({}));
+    assert!(!contains(&s, [48.0, 1.0, 20.0]));
+    assert!(contains(&s, [45.0, 1.0, 20.0]));
+    assert!(contains(&s, [9.0, 1.0, 20.0]));
+    assert!((exact_volume(&s) - (8640.0 + 320.0 * PI - 16.0)).abs() < 1e-5);
+    // The fixed point is now in the hole. Reusing the hold must still keep this lip,
+    // including when the document is rebuilt from its saved feature history.
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(!contains(&s, [48.0, 1.0, 20.0]));
+    assert!(contains(&s, [45.0, 1.0, 20.0]));
+    assert!(!contains(&s, [9.0, 1.0, 20.0]));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(!contains(&reopened, [48.0, 1.0, 20.0]));
+    assert!(contains(&reopened, [45.0, 1.0, 20.0]));
+    assert!(!contains(&reopened, [9.0, 1.0, 20.0]));
+}
+
+#[test]
+fn a_mirrored_unfolded_sheet_keeps_its_mirrored_lip() {
+    let mut s = coplanar_lips();
+    run(&mut s, "sheet.unfold", json!({"fixed":[48,0,20]}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Lips"], "plane":"YZ"}));
+    let copy = s.model.state().surface_sheets.iter().find(|sh| sh.body != "Lips").unwrap().body.clone();
+    let inside = |s: &Session, p: [f64; 3]| {
+        s.model.state().bodies.iter().find(|b| b.name == copy).unwrap().body.classify_point(Vec3::new(p[0], p[1], p[2])).unwrap()
+            == solidcraft_kernel::PointClass::Inside
+    };
+    assert!(inside(&s, [-48.0, 1.0, 20.0]));
+    assert!(!inside(&s, [-9.0, 1.0, 20.0]));
+    run(&mut s, "sheet.refold", json!({"body":copy}));
+    assert!(inside(&s, [-48.0, 1.0, 20.0]) && inside(&s, [-9.0, 1.0, 20.0]));
+    run(&mut s, "sheet.unfold", json!({"body":copy}));
+    assert!(inside(&s, [-48.0, 1.0, 20.0]));
+    assert!(!inside(&s, [-9.0, 1.0, 20.0]));
+}
+
+/// [`coplanar_lips`] unfolded with the narrow lip fixed and saved by the 0.75.0 release, which held
+/// the wide one (#42974). Opened now, it stays as it was saved and says that it came out
+/// differently; Undo shows the rebuilt flat, with the narrow lip where it was picked.
+#[test]
+fn a_fixed_unfold_saved_by_0_75_0_says_that_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-unfold-held-lip-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Channel came out differently"), "{said}");
+    assert!(contains(&s, [9.0, 1.0, 20.0]) && !contains(&s, [48.0, 1.0, 20.0]), "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(contains(&s, [48.0, 1.0, 20.0]) && !contains(&s, [9.0, 1.0, 20.0]), "rebuilt");
+}
+
 /// Holes in the end panels of a contour flange (#11728) land in its flat pattern like the holes in
 /// the panels between. Inside a foot, an M3 clearance hole is a cut-out and a DXF CIRCLE. At x ±27.5
 /// it is 1.5 from the foot's free edge at ±29, and its radius is 1.7: it breaks out 0.2 past the

@@ -2282,6 +2282,27 @@ pub(super) fn sheet_unfold_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
     matches!(&f.kind, FeatureKind::SheetUnfold { .. }) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
 }
 
+/// The salt for a fixed unfold whose picked plane contains competing connected anchors.
+/// Other unfolds keep their fingerprints, including coplanar panels separated by rips.
+pub(super) fn unfold_held_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash("sheet-unfold-held-panel-42974", &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+/// Whether this fixed unfold can change which panel stays in place. Resolve the sheet exactly
+/// as evaluation does, then count only competing anchors in the picked panel's connected piece.
+pub(super) fn sheet_unfold_has_competing_anchors(doc: &Document, f: &Feature, st: &ModelState) -> bool {
+    if f.suppressed {
+        return false;
+    }
+    let FeatureKind::SheetUnfold { refold: false, fixed: Some(p), .. } = &f.kind else { return false };
+    let Some(sk) = feature_sheet(doc, st, f).ok().flatten().and_then(|i| st.surface_sheets.get(i)) else { return false };
+    let Some(flat) = sk.flat_at(p.0) else { return false };
+    let q = flat.inverse().point(p.0);
+    sk.has_competing_flat_anchors(&flat, Vec2::new(q.x, q.y))
+}
+
 /// The stretches the `k`th edge `e` of an edge flange bends in, each `(from, to, height, angle,
 /// flip)`: `from` and `to` fractions of the stretch of the edge the sheet still has, in order
 /// along it. An edge with no segments is one stretch, the whole edge, at `height` and `angle` (its
@@ -4142,7 +4163,10 @@ pub(super) fn sheet_eval(
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
                 if let (Some(at), false) = (fixed, *refold) {
-                    sk.flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
+                    let flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
+                    let p = flat.inverse().point(at.0);
+                    sk.flat = flat;
+                    sk.held = Some(Vec2::new(p.x, p.y));
                 }
                 sk.unfolded = !*refold;
             }
