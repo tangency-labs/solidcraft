@@ -27281,6 +27281,7 @@ fn feature_tools_with_constructor(
             connectors,
             leave,
             continuity,
+            keep_circle_starts,
             rails_leaning,
             measured_spacing,
             measured_ends,
@@ -27423,15 +27424,29 @@ fn feature_tools_with_constructor(
                 let shaped: Vec<loft_shape::ShapeSection> =
                     secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
                 // How smoothly it meets each end section's extrusion (#20545).
+                // Keep circle start points: off, each circle starts where the one before does. On,
+                // between whole circles with no connector given, a connector through each circle's
+                // start pairs them start to start, so circles drawn from other angles twist the walls.
+                // Guide rails, an end above g0 and holes pair the sections their own way: such a loft
+                // is built as without the choice.
+                let keep_starts = *keep_circle_starts
+                    && rails.is_empty()
+                    && *continuity == [kernel::Continuity::G0; 2]
+                    && secs.iter().all(|(_, r)| r.holes.is_empty());
+                let kept_starts = (keep_starts && connectors.is_empty()).then(|| loft_shape::circle_start_connector(&shaped)).flatten();
+                let connectors = kept_starts.as_ref().map_or(connectors.as_slice(), std::slice::from_ref);
                 let shape = kernel::LoftShape {
                     continuity: *continuity,
                     draft,
+                    align_circle_seams: !keep_starts,
                     homogeneous_spacing: !*measured_spacing,
                     control_point_ends: !*measured_ends,
                     ..loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
                 if rails.is_empty() {
-                    kernel::loft_regions_shaped(&secs, &joins, &shape)?
+                    // The connector is the choice's, not one the user can find and take out.
+                    let said = if kept_starts.is_some() { "; or switch off Keep circle start points" } else { "" };
+                    kernel::loft_regions_shaped(&secs, &joins, &shape).map_err(|e| kernel::failure::and_said(e, said))?
                 } else {
                     if crate::LoftEndLeave::any_set(leave) {
                         return Err(DocError::Invalid(
@@ -30584,6 +30599,34 @@ fn pattern_count(vals: &BTreeMap<String, Value>, e: &str) -> Result<usize> {
     Ok(n as usize)
 }
 
+/// The turn from one of a circular pattern's `n` instances to the next: a full turn either way is
+/// shared evenly all round, any other `total` runs from the first instance to the last.
+fn circular_step(total: f64, n: usize) -> f64 {
+    let full = (total.abs() - std::f64::consts::TAU).abs() < 1e-9;
+    if full {
+        total / n as f64
+    } else if n > 1 {
+        total / (n - 1) as f64
+    } else {
+        0.0
+    }
+}
+
+/// How many instances a circular pattern of `count` over `angle` has, the original included, and
+/// how many different places they stand in: fewer when some come round onto others, and one when
+/// every copy stands on the original (#9088). `None` when either value can't be read.
+pub fn circular_pattern_places(vals: &BTreeMap<String, Value>, count: &str, angle: &str) -> Option<(usize, usize)> {
+    let n = pattern_count(vals, count).ok()?;
+    let step = circular_step(val(vals, angle, Kind::Angle).ok()?, n);
+    // The instances are whole steps apart, so they repeat from the first number of steps that
+    // comes to whole turns.
+    let whole_turns = |steps: &usize| {
+        let past = (step * *steps as f64).abs() % std::f64::consts::TAU;
+        past.min(std::f64::consts::TAU - past) < 1e-9
+    };
+    Some((n, (1..n).find(whole_turns).unwrap_or(n)))
+}
+
 /// One direction of a rectangular pattern, worked out from its distance type (#8523).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternRow {
@@ -31515,14 +31558,7 @@ fn source_pattern_transforms(
             };
             let n = count(c)?;
             let total = val(vals, angle, Kind::Angle)?;
-            let full = (total.abs() - std::f64::consts::TAU).abs() < 1e-9;
-            let step = if full {
-                total / n as f64
-            } else if n > 1 {
-                total / (n - 1) as f64
-            } else {
-                0.0
-            };
+            let step = circular_step(total, n);
             for i in 1..n {
                 out.push(rotation(origin, axis, step * alignment.multiplier(i, *reversed)));
             }
@@ -49014,6 +49050,7 @@ mod blend_failing_edge_diagnostic_tests {
                     connectors: Vec::new(),
                     leave: Default::default(),
                     continuity,
+                    keep_circle_starts: false,
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
                     target_features: Vec::new(),

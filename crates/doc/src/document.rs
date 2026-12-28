@@ -2373,6 +2373,13 @@ pub enum FeatureKind {
         /// change of curvature.
         #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
         continuity: [Continuity; 2],
+        /// Keep each section circle's start point where it was drawn from (Keep circle start
+        /// points; `format/pending/loft-keep-circle-starts.rs`). Off, as lofts saved before it: a
+        /// full circle after a full circle on a parallel section starts at the angle of the one
+        /// before, so where a circle was drawn from does not twist the walls. On, a ruled loft
+        /// between circles drawn a quarter turn apart is a hyperboloid.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_circle_starts: bool,
         /// Along three or more guide rails the walls lean beside a section that is not square to
         /// the loft, as designs saved before that was mended built them, so their result stays as
         /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
