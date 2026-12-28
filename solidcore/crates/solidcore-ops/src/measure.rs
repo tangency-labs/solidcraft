@@ -626,6 +626,7 @@ fn each_measured(found: Vec<solidcore::Result<q::MembersClosest>>) -> solidcore:
                 distance: c.distance,
                 from: array(c.on_probe),
                 to: array(c.on_members),
+                unproved: c.unproved,
             }),
             // (the kernel ends its call on a stop, so no point brings one here today.
             // Kept on purpose: a point's error can be a stop by its type, and a stop is
@@ -647,6 +648,10 @@ pub struct MembersClosest {
     pub from: [f64; 3],
     /// On the faces (as they are trimmed) or edges (over their intervals).
     pub to: [f64; 3],
+    /// How much nearer than `distance` a curve and edges could still be, where the search stopped
+    /// before it proved the distance ([`Body::closest_to_curve`]): infinite where nothing is known,
+    /// 0 where it is proved to 1e-6, for a point and where faces are measured.
+    pub unproved: f64,
 }
 
 /// The entity a ray meets first ([`Body::fire_ray`]), by its index in the body's record.
@@ -1869,6 +1874,7 @@ impl Body {
             distance: f.distance,
             from: p,
             to: array(f.point),
+            unproved: 0.0,
         }))
     }
 
@@ -2047,6 +2053,7 @@ impl Body {
                     distance: c.distance,
                     from: array(c.on_probe),
                     to: array(c.on_members),
+                    unproved: c.unproved,
                 })
             },
         )
@@ -2082,6 +2089,7 @@ impl Body {
             distance: c.distance,
             from: array(c.on_probe),
             to: array(c.on_members),
+            unproved: c.unproved,
         }))
     }
 
