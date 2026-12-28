@@ -783,6 +783,29 @@ fn a_distant_strip_does_not_cut_a_relief_on_a_tangent_line_edge() {
 }
 
 #[test]
+fn an_arm_beyond_the_band_keeps_the_relief_that_clears_it() {
+    // The second strip runs down to y = -10, well past the band, beside the 15 mm wall. Straight,
+    // it stays clear of the slot at x = 40..42. With an arm back to x = 41 at y = -10..-5, it
+    // lies in the slot's far part only, and the slot still has to clear it.
+    for (arm, cuts) in [(false, 0), (true, 1)] {
+        let mut sheet = strips_beside_a_bend(4.0, 20.0, Relief::Slot { width: 2.0, depth: 1.0 });
+        let mut points = vec![(0.0, 4.0), (20.0, 4.0), (20.0, 0.0), (40.0, 0.0), (40.0, 4.0), (60.0, 4.0)];
+        if arm {
+            points.extend([(60.0, -5.0), (41.0, -5.0), (41.0, -10.0)]);
+        } else {
+            points.push((60.0, -10.0));
+        }
+        points.extend([(80.0, -10.0), (80.0, 4.0), (100.0, 4.0), (100.0, 60.0), (0.0, 60.0)]);
+        let points: Vec<Vec2> = points.into_iter().map(|(x, y)| Vec2::new(x, y)).collect();
+        sheet.panels[0].region.outer = Loop2::polygon(&points).ccw();
+        let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap();
+        let found = reliefs(&dev);
+        assert_eq!(found.len(), cuts, "arm {arm}: {:?}", dev.trims);
+        assert!(found.iter().all(|r| bounds(r).min.y < -10.0), "arm {arm}: {found:?}");
+    }
+}
+
+#[test]
 fn a_strip_half_a_millimetre_inside_the_band_keeps_its_relief() {
     let sheet = strips_beside_a_bend(3.5, 20.0, Relief::Slot { width: 2.0, depth: 1.0 });
     let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap();

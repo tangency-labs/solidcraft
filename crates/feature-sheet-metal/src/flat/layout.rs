@@ -1492,31 +1492,41 @@ fn add_zone(
                 || overhang(w, u, out_dir, slot_depth).strip
                 || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
-        // The whole band's extent bridges gaps between strips. Ask within this end's slot,
-        // strictly inside its footprint, so a distant strip cannot turn a tangent-line edge into
-        // material inside the band. With no width, ask just beside the end for the warning.
+        let (other, beyond) = if depth > 0.0 { (joint.b.panel, far_line) } else { (joint.a.panel, near_line) };
+        let other_anchor = if depth > 0.0 { &joint.b } else { &joint.a };
+        let (over, over_ends) = if depth > 0.0 { (placed.1, far) } else { (placed.0, near) };
+        // How far across the joint a relief slot `w` wide runs: past the band, and beside the
+        // whole of the other panel. That one's anchor lies its setback back across the zone from
+        // its tangent line.
+        let slot_end = |across: f64, w: f64| {
+            let past = beyond + sign * (across - setback + w);
+            if depth > 0.0 { (line + depth).max(past) } else { (line + depth).min(past) }
+        };
+        // The whole band's extent bridges gaps between strips. Ask within this end's own slot, as
+        // far as it runs, so a distant strip cannot turn a tangent-line edge into material inside
+        // the band. With no width, ask just beside the end for the warning.
         let local = |r: &Relief, u: f64, out_dir: f64| {
             let w = match *r {
-                Relief::Slot { width, .. } | Relief::Obround { width, .. } | Relief::Lean { width, .. } => {
-                    if width > 0.0 {
-                        width
-                    } else {
-                        REACH_TOL
-                    }
-                }
+                Relief::Slot { width, .. } | Relief::Obround { width, .. } | Relief::Lean { width, .. } => width.max(0.0),
                 _ => return true,
             };
-            let along = (u, u + out_dir * w);
-            // The strip the bend stands on ends at `u`, a rounding to either side of it: its side
-            // is no material beside the end.
-            let beside = (along.0 + out_dir * EDGE_TOL, along.1 - out_dir * EDGE_TOL);
-            material_in_band(region, region_place, frame, beside, (line + sign * EDGE_TOL, line + depth))
+            let u_over = if out_dir < 0.0 { over_ends.0 } else { over_ends.1 };
+            let slanted = side_end(sheet, other, over, frame, (u_over, beyond), sign).is_some_and(|(u_end, _)| (u_end - u_over).abs() > EDGE_TOL);
+            if slanted || (u_over - u).abs() > EDGE_TOL {
+                // The slot may follow a slanted side: its cut stays.
+                return true;
+            }
+            let Ok(across) = panel_across(sheet, other, other_anchor) else { return true };
+            let (end, l1) = (u + out_dir * if w > 0.0 { w } else { REACH_TOL }, slot_end(across, w));
+            let slot = Loop2::polygon(&[frame.at(u, line), frame.at(end, line), frame.at(end, l1), frame.at(u, l1)]).ccw();
+            // An overlap that is not decided keeps the cut too.
+            solidcraft_kernel::regions_overlap(&region_place.region(region), &Region2 { outer: slot, holes: Vec::new() }, EDGE_TOL) != Some(false)
                 // Keep the existing cut in a deeper gap: the inward part of the slot can still
                 // remove material there. Only an edge along the whole footprint is exempt.
                 || super::segment_in_region(
                     region,
-                    region_place.inverse().point(frame.at(beside.0, line - sign * 2.0 * EDGE_TOL)),
-                    region_place.inverse().point(frame.at(beside.1, line - sign * 2.0 * EDGE_TOL)),
+                    region_place.inverse().point(frame.at(u + out_dir * EDGE_TOL, line - sign * 2.0 * EDGE_TOL)),
+                    region_place.inverse().point(frame.at(end - out_dir * EDGE_TOL, line - sign * 2.0 * EDGE_TOL)),
                 ) != Some(true)
         };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
@@ -1619,8 +1629,7 @@ fn add_zone(
         // tangent line runs on beside the zone, not into it.
         let inner = band_extent(region, region_place, frame, line + sign * 2.0 * EDGE_TOL, depth - sign * 2.0 * EDGE_TOL, 0.0);
         let Some((lo, hi)) = inner else { continue };
-        let (other, beyond) = if depth > 0.0 { (joint.b.panel, far_line) } else { (joint.a.panel, near_line) };
-        let across = panel_across(sheet, other, if depth > 0.0 { &joint.b } else { &joint.a })?;
+        let across = panel_across(sheet, other, other_anchor)?;
         for (relief, u, out_dir) in [(bend.relief.0, u0, -1.0), (bend.relief.1, u1, 1.0)] {
             let (w, d, round) = match relief {
                 Relief::Slot { width, depth } => (width, depth, false),
@@ -1639,14 +1648,10 @@ fn add_zone(
                 continue;
             }
             let (s0, s1) = if out_dir < 0.0 { (u - w, u) } else { (u, u + w) };
-            // The other panel's anchor lies its setback back across the zone from its tangent line.
-            let past = beyond + depth.signum() * (across - setback + w);
-            let l1 = if depth > 0.0 { (line + depth).max(past) } else { (line + depth).min(past) };
-            let (l0, l1) = (line - depth.signum() * d.max(0.0), l1);
+            let (l0, l1) = (line - depth.signum() * d.max(0.0), slot_end(across, w));
             // An arm of this panel beside the other one (at a corner this panel turns in at) lies
             // along that one's side, which may leave the zone at a slant. The slot follows the
             // zone's end and that side there, as wide along the joint all the way.
-            let (over, over_ends) = if depth > 0.0 { (placed.1, far) } else { (placed.0, near) };
             let u_over = if out_dir < 0.0 { over_ends.0 } else { over_ends.1 };
             let turn = |a: f64, b: f64| if depth > 0.0 { a.max(b) } else { a.min(b) };
             let past_band = turn(line + depth, beyond);
@@ -2771,36 +2776,6 @@ impl Overhang {
         // carries the panel on square past the corner).
         Self { strip: strip && !by_rip, closed: by_rip || (!strip && returns.contains(&Return::TangentLine)) }
     }
-}
-
-/// Whether the placed region has material strictly inside a rectangular part of a band.
-/// Split its loops at the rectangle's exact crossings: any boundary interval inside witnesses
-/// material on one side, including a hole's boundary. With no boundary inside, the rectangle's
-/// centre decides whether it lies wholly in material or wholly in air.
-fn material_in_band(region: &Region2, place: &Rigid2, frame: &JointFrame, along: (f64, f64), across: (f64, f64)) -> bool {
-    let ((s0, s1), (l0, l1)) = ((along.0.min(along.1), along.0.max(along.1)), (across.0.min(across.1), across.0.max(across.1)));
-    let window = Loop2::polygon(&[frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)]);
-    let region = place.region(region);
-    let outline: Vec<Seg2> = region.loops().flat_map(|l| &l.segs).copied().collect();
-    let met = crossings(&outline, &window.segs);
-    for (k, s) in outline.iter().enumerate() {
-        let mut breaks = vec![0.0, 1.0];
-        breaks.extend(met.iter().filter(|c| c.0 == k).map(|c| c.1));
-        breaks.sort_by(f64::total_cmp);
-        if breaks.windows(2).any(|w| {
-            let (u, v) = frame.coords(s.point_at((w[0] + w[1]) / 2.0));
-            w[1] > w[0] && s0 < u && u < s1 && l0 < v && v < l1
-        }) {
-            return true;
-        }
-    }
-    let centre = frame.at((s0 + s1) / 2.0, (l0 + l1) / 2.0);
-    let Some(mut inside) = solidcraft_kernel::affine::loop_holds(&region.outer, centre) else { return true };
-    for h in &region.holes {
-        let Some(hole) = solidcraft_kernel::affine::loop_holds(h, centre) else { return true };
-        inside &= !hole;
-    }
-    inside
 }
 
 /// Where along a bend a panel's outline lies inside the band from `line` to `line + depth`
