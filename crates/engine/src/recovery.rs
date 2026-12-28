@@ -38,14 +38,22 @@ pub fn own_and_named(given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>,
 /// How the name of an MCP server's scratch folder starts, in the system's temporary folder.
 pub const SCRATCH_PREFIX: &str = "solidcraft-mcp-";
 
+/// Whether an MCP server makes scratch folders of this name: the prefix, its process id and a number
+/// in hexadecimal. A folder somebody else named with the prefix is theirs.
+fn is_scratch_name(name: &str) -> bool {
+    let all = |s: &str, digit: fn(char) -> bool| !s.is_empty() && s.chars().all(digit);
+    name.strip_prefix(SCRATCH_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, n)| all(pid, |c| c.is_ascii_digit()) && all(n, |c| matches!(c, '0'..='9' | 'a'..='f')))
+}
+
 fn own_apart(own: &[PathBuf], temp: &Path, given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     // A bridge sends them resolved.
     let resolved = |p: &Path| std::fs::canonicalize(p).ok();
     let known: Vec<PathBuf> = own.iter().filter_map(|p| resolved(p)).collect();
     let temp = resolved(temp);
-    let scratch = |p: &Path| {
-        p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(SCRATCH_PREFIX)) && temp.is_some() && p.parent().and_then(resolved) == temp
-    };
+    let scratch =
+        |p: &Path| p.file_name().is_some_and(|n| is_scratch_name(&n.to_string_lossy())) && temp.is_some() && p.parent().and_then(resolved) == temp;
     given.into_iter().partition(|p| own.contains(p) || resolved(p).is_some_and(|r| known.contains(&r) || scratch(&r)))
 }
 
@@ -1019,6 +1027,12 @@ mod tests {
             fs::create_dir_all(folder).unwrap();
         }
         assert_eq!(own_apart(&[], &d, [scratch.clone(), elsewhere.clone()]), (vec![scratch], vec![elsewhere]));
+        // One a person named with the same start is theirs: no server makes such a name.
+        for theirs in ["solidcraft-mcp-models", "solidcraft-mcp-12", "solidcraft-mcp-12-models", "solidcraft-mcp--a", "solidcraft-mcp-12-"] {
+            let folder = d.join(theirs);
+            fs::create_dir_all(&folder).unwrap();
+            assert_eq!(own_apart(&[], &d, [folder.clone()]), (Vec::new(), vec![folder]), "{theirs}");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
