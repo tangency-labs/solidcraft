@@ -118,7 +118,7 @@ use crate::topology::{Brep, EdgeId, FaceId};
 use super::ends::{self, Along, Runs};
 use super::middle::{self, Moves};
 use super::{
-    build_into, crossings, first_crossing, is_straight, loops_of, Built, Grown, NewCurve,
+    build_into, crossings, first_crossing, is_straight, loops_of, segment, Built, Grown, NewCurve,
     TrimExtension, Use,
 };
 
