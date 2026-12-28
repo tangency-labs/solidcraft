@@ -37,8 +37,8 @@ fn a_join_saved_by_0_72_1_with_slivers_at_a_hair_overlap_opens() {
 /// in, and has 9 faces. The join has 7 now: the ring's outside and two ends, the rod's wall and two
 /// caps, and the half of the bore the rod stands clear of. The volume is the same, by hand:
 /// pi (31.75² - 12.7²) 12.7 + pi 12.7² 152.4 less the crescent of the rod in the ring, 2 · 12.7 ·
-/// 0.000015 · 12.7. The design opens with the saved body, says that it came out differently, and
-/// Undo shows the one with 7 faces.
+/// 0.000015 · 12.7. The design opens with the saved body; nothing in it names a face, so the one with
+/// 7 faces takes its place with nothing said.
 #[test]
 fn a_rod_joined_to_a_ring_a_hair_off_its_axis_by_0_75_0_opens() {
     let (outer, r, thick, long, off) = (31.75, 12.7, 12.7, 152.4, 1.5e-5);
@@ -55,11 +55,8 @@ fn a_rod_joined_to_a_ring_a_hair_off_its_axis_by_0_75_0_opens() {
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = measured(&mut s);
     assert!((saved.0 - whole).abs() < 1e-6 && saved.1 == [9, 21, 12], "as 0.75.0 saved it: {saved:?} against {whole}");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Ring came out differently") && said.contains("9 faces saved, 7 rebuilt"), "{said}");
-    let kept = measured(&mut s);
-    assert!((kept.0 - whole).abs() < 1e-6 && kept.1 == [9, 21, 12], "kept as saved: {kept:?} against {whole}");
-    run(&mut s, "edit.undo", json!({}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
     let rebuilt = measured(&mut s);
     assert!((rebuilt.0 - whole).abs() < 1e-6 && rebuilt.1 == [7, 15, 10], "rebuilt: {rebuilt:?} against {whole}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
