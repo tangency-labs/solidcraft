@@ -195,6 +195,44 @@ fn a_tool_that_ends_inside_the_face_stops_short() {
     assert!(split_faces(&sheet, &[0], &[&strip(20.0, 11.0)]).unwrap().is_none(), "a strip that misses the sheet");
 }
 
+/// A plane tool's ranges are lengths, whatever the length of its axes (a face of a body scaled to a
+/// hundredth has axes 0.01 long): the plane x = 5 over y and z in [-1, 11] halves the cube, and the
+/// strip over y in [-1, 5] stops inside the square sheet while the one to y = 11 crosses it.
+#[test]
+fn a_plane_tool_reaches_as_far_with_short_or_long_axes() {
+    for scale in [0.01, 0.1, 1.0, 10.0] {
+        let by = |a: [f64; 3]| a.map(|c| c * scale);
+        let plane = |to: f64| Spec::Plane { origin: [5.0, 0.0, 0.0], xaxis: by(Y), yaxis: by(Z), u: [-1.0, to], v: [-1.0, 11.0] };
+        let (back, front) = split_body(&cube(), &plane(11.0)).unwrap().unwrap_or_else(|| panic!("{scale}: no cut"));
+        let (vb, vf) = (volume(&back, 1e-8).unwrap(), volume(&front, 1e-8).unwrap());
+        assert!(rel(vb, 500.0) < 1e-9 && rel(vf, 500.0) < 1e-9, "{scale}: {vb} + {vf}");
+        let sheet = square_sheet();
+        let (_, made) = split_faces(&sheet, &[0], &[&plane(11.0)]).unwrap().unwrap_or_else(|| panic!("{scale}: the sheet is not cut"));
+        assert_eq!(made, [1], "{scale}");
+        assert_eq!(split_faces(&sheet, &[0], &[&plane(5.0)]).err(), Some(Error::ToolStopsShort), "{scale}");
+    }
+}
+
+/// For a feature made before `Rule::FlatToolReach`, the ranges are counted in the axes: the
+/// plane x = 5 with axes 0.1 long over [-1, 11] ends 1.1 along each, inside the square sheet, and
+/// a feature with the rule has its length. Unit axes reach alike either way.
+#[test]
+fn a_plane_tool_reaches_by_its_axes_where_a_saved_design_does() {
+    use solidcraft_kernel_services::result_rules::{self, Rule};
+    let plane = |scale: f64| {
+        let by = |a: [f64; 3]| a.map(|c| c * scale);
+        Spec::Plane { origin: [5.0, 0.0, 0.0], xaxis: by(Y), yaxis: by(Z), u: [-1.0, 11.0], v: [-1.0, 11.0] }
+    };
+    let sheet = square_sheet();
+    let cut = |scale: f64| split_faces(&sheet, &[0], &[&plane(scale)]).map(|r| r.map(|(_, made)| made));
+    {
+        let _as_before = result_rules::hold([Rule::ExtendAlongLines].into_iter().collect());
+        assert_eq!(cut(0.1).err(), Some(Error::ToolStopsShort));
+        assert_eq!(cut(1.0).unwrap(), Some(vec![1]));
+    }
+    assert_eq!(cut(0.1).unwrap(), Some(vec![1]));
+}
+
 /// A sheet is no solid to split by a closed tool either: the whole sphere's split (the body's
 /// intersection and difference with the ball) checks the body first, as the slice does (#14214).
 #[test]

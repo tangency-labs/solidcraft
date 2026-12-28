@@ -545,6 +545,18 @@ fn the_nearest_vertex_is_the_corner() {
     assert_close(record.vertices[index].point, [40.0, 30.0, 20.0], 1e-12);
 }
 
+/// Of the box 40 x 30 x 20 the corner a place is 1 from is its vertex within 1, once for two
+/// such places, and not within 0.9; the middle of the box is none of them.
+#[test]
+fn the_vertices_at_places_are_the_corners_near_them() {
+    let record = box_record();
+    let corner = nearest_vertex(&record, [40.0, 30.0, 20.0]).unwrap().0;
+    let at = [[41.0, 30.0, 20.0], [40.0, 29.0, 20.0], [20.0, 15.0, 10.0]];
+    assert_eq!(vertices_at(&record, &at, 1.0).unwrap(), [corner]);
+    assert!(vertices_at(&record, &at, 0.9).unwrap().is_empty());
+    assert_eq!(vertices_at(&record, &at, f64::NAN), Err(Error::Argument));
+}
+
 #[test]
 fn a_body_with_no_vertex_has_no_nearest_one() {
     let mut record = box_record();

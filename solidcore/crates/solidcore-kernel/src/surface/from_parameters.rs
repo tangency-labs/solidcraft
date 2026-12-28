@@ -570,6 +570,25 @@ pub fn axis_scale(axis: Vec3) -> f64 {
     }
 }
 
+/// The box of a record plane's parameters over `lengths`, ranges of lengths along its axes
+/// `u_axis` and `v_axis` made unit: each range divided by its axis's scale ([`axis_scale`]), which
+/// [`from_parameters`] multiplies it by again. The axes need not be square to each other. A range
+/// along an axis unit to rounding is the box's own, bit for bit; one along an axis of no length is
+/// not finite, and [`from_parameters`] refuses it.
+#[must_use]
+pub fn plane_box_of_lengths(
+    u_axis: [f64; 3],
+    v_axis: [f64; 3],
+    lengths: [[f64; 2]; 2],
+) -> [[f64; 2]; 2] {
+    let along = |a: [f64; 3], range: [f64; 2]| {
+        let scale = axis_scale(Vec3::new(a[0], a[1], a[2]));
+        range.map(|r| r / scale)
+    };
+    let [u, v] = lengths;
+    [along(u_axis, u), along(v_axis, v)]
+}
+
 /// A spline from its knots and homogeneous rows `(w x, w y, w z, w)` (`w = 1` for a
 /// polynomial one), as the kernel's: filled directly when both knot vectors are clamped, else
 /// clamped to its domain by the kernel's component constructor.
@@ -787,6 +806,39 @@ mod tests {
                 "({a}, {b}): {got:?} vs {want:?}"
             );
         }
+    }
+
+    /// A plane's box from lengths covers those lengths whatever its axes' own: 3 by 2 from the
+    /// origin, along axes a quarter and 8 long, and along skew ones (0, 2, 0) and (0, 3, 4),
+    /// the parallelogram to (0, 3, 0) and (0, 1.2, 1.6). Along unit axes it is the lengths.
+    #[test]
+    fn a_plane_box_of_lengths_covers_them() {
+        let lengths = [[0.0, 3.0], [0.0, 2.0]];
+        let (y, z) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        assert_eq!(plane_box_of_lengths(y, z, lengths), lengths);
+        let (u_axis, v_axis) = ([0.0, 0.25, 0.0], [0.0, 0.0, 8.0]);
+        let at = plane_box_of_lengths(u_axis, v_axis, lengths);
+        assert_eq!(at, [[0.0, 12.0], [0.0, 0.25]]);
+        let p = Record::Plane {
+            origin: [5.0, 0.0, 0.0],
+            u_axis,
+            v_axis,
+        };
+        same_set(
+            &corners(&make(&p, at[0], at[1]).unwrap()),
+            &[
+                [5.0, 0.0, 0.0],
+                [5.0, 3.0, 0.0],
+                [5.0, 3.0, 2.0],
+                [5.0, 0.0, 2.0],
+            ],
+        );
+        let (u_axis, v_axis) = ([0.0, 2.0, 0.0], [0.0, 3.0, 4.0]);
+        let at = plane_box_of_lengths(u_axis, v_axis, lengths);
+        assert_eq!(at, [[0.0, 1.5], [0.0, 0.4]]);
+        // no length to measure along: not finite, which `from_parameters` refuses
+        let [none, _] = plane_box_of_lengths([0.0; 3], z, lengths);
+        assert!(!none[1].is_finite());
     }
 
     /// A plane saved before its writer squared its axes (solidcore#3377, #21752) is off square

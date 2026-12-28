@@ -23,8 +23,8 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::gamma;
 use crate::offset::construction::bernstein::{
-    cross_bounded, deriv_u3_bounded, dot_bounded, mul3_bounded, sub3_bounded, Bernstein2,
-    Binomials, Bounded, Bounded3,
+    cross_bounded, deriv_u3_bounded, dot_bounded, mul3_bounded, rounded_up, sub3_bounded,
+    Bernstein2, Binomials, Bounded, Bounded3,
 };
 
 /// Most halvings of one Bézier span.
@@ -169,6 +169,19 @@ pub struct Beside {
     pub flat: f64,
 }
 
+/// `|g|^2 - r^2`, a constant, formed as `(|g| - r) (|g| + r)`. The length is within `gamma(4)` of
+/// `|g|` (`g` a rounded difference, its squares, their sum, the root), which the difference carries
+/// whole however small it is; the two sums and the product round by `gamma(3)` of the result.
+fn past_circle(g: Vec3, r: f64) -> Bounded {
+    let length = g.length();
+    let sum = length + r;
+    let off = (length - r) * sum;
+    Bounded {
+        f: Bernstein2::constant(off),
+        err: rounded_up(2.0 * gamma(4) * length * sum + gamma(3) * off.abs()),
+    }
+}
+
 /// Which side of `beside` the curve `nurb` leaves to over `interval`, followed from its end
 /// there (the interval's upper end with `from_max`): `true` outward, `false` inward or not at all.
 ///
@@ -217,10 +230,9 @@ pub fn leaves(
             None => None,
             Some((g, r, _)) => {
                 let bow = along(&h, g, &bi)?.mul(&w, &bi)?;
-                let off = (g.length() - r) * (g.length() + r);
                 Some(
                     gone.add_scaled(&bow, -2.0, &bi)?
-                        .add_scaled(&ww, off, &bi)?,
+                        .add(&ww.mul(&past_circle(g, r), &bi)?, &bi)?,
                 )
             }
         };
@@ -470,5 +482,35 @@ mod tests {
         assert!(!read(&quarter(4.0, -1.0), &ring(-1.0)));
         let gentle = bezier(&[([0.0, 0.0], 1.0), ([-2.5, 0.0], 1.0), ([-5.0, 1e-3], 1.0)]);
         assert!(read(&gentle, &line(1.0)));
+    }
+
+    /// The circle about `g` = (107412366240, 54098201538) of radius 120266503362 passes through the
+    /// point: `|g|^2 - r^2` is 0 in whole numbers, and 3670242 with a rounded `|g|`, 1.5e-5 along the
+    /// radius. A curve that ends 1e-5 out of the line and the circle is not read as leaving inward.
+    #[test]
+    fn a_circle_lost_in_the_rounding_is_refused() {
+        let (gx, gy, r) = (107_412_366_240.0, 54_098_201_538.0, 120_266_503_362.0);
+        let g = Vec3::new(gx, gy, 0.0);
+        let off = past_circle(g, r);
+        assert!(off.f.max_abs_coefficient() <= off.err, "{off:?}");
+        let (x, y) = (gx / r, gy / r);
+        let rise = 1e-5;
+        let curve = bezier(&[
+            ([0.0, 0.0], 1.0),
+            ([-0.5 * y, 0.5 * x], 1.0),
+            ([-y + rise * x, x + rise * y], 1.0),
+        ]);
+        let beside = Beside {
+            at: Point3::ZERO,
+            out: Vec3::new(x, y, 0.0),
+            circle: Some((g, r)),
+            reach: 1.0,
+            flat: 0.008,
+        };
+        let left = leaves(&Kernel::default(), &curve, WHOLE, false, &beside, 1e-6);
+        assert!(
+            matches!(left, Err(SolidError::Unsupported { .. })),
+            "{left:?}"
+        );
     }
 }

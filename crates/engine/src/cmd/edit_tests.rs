@@ -8233,3 +8233,23 @@ fn timeline_edit_names_the_refused_field_and_points_to_redefine() {
     let def = run(&mut s, "timeline.inspect", json!({"feature": "TROUS_D4_x6"}))["definition"].clone();
     assert!(def["to_ref"].is_object(), "{def}");
 }
+
+/// The result rules a feature is made by are saved when it is made: an edit that gives others is
+/// refused and changes nothing, and one that gives the ones it has is no change.
+#[test]
+fn an_edit_refuses_other_result_rules() {
+    let mut s = Session::default();
+    let block = json!({"name": "Block", "corner": [0, 0, 0], "length": 10, "width": 10, "height": 10});
+    run(&mut s, "solid.box", block.clone());
+    let id = s.doc.features[0].id;
+    s.doc_mut().feature_mut(id).unwrap().rules = vec!["a_rule_of_tomorrow".into()];
+    let before = s.doc.clone();
+    for rules in [json!([]), json!(["flat_tool_reach"]), json!(["a_rule_of_tomorrow", "flat_tool_reach"])] {
+        let why = s.execute("timeline.edit", &json!({"feature": "Block", "set": {"rules": rules, "height": 20}})).unwrap_err().to_string();
+        assert!(why.contains("`rules`"), "{why}");
+        assert_eq!(s.doc.features, before.features);
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"rules": ["a_rule_of_tomorrow"], "height": 20}}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Block", "command": "solid.box", "params": block}));
+    assert_eq!(s.doc.features[0].rules, ["a_rule_of_tomorrow"], "kept by both kinds of edit");
+}

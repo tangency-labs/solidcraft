@@ -277,6 +277,8 @@ pub use solidcraft_kernel_api::op_values::{
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
+/// The result rules a feature is made by, the same in every build.
+pub use solidcraft_kernel_api::result_rules;
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};
 pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
@@ -484,9 +486,10 @@ pub mod stub;
 mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
-    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, extension_crossings,
-    fill_closed_shells, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance,
-    stitch_order, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, unstitch, unstitch_edges,
+    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, extend_up_to_curve,
+    extend_up_to_point, extension_crossings, fill_closed_shells, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces,
+    stitch, stitch_at_requested_tolerance, stitch_order, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, unstitch,
+    unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;

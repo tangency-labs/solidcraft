@@ -2984,6 +2984,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A saved recognition keeps its compatibility behaviour until its definition changes.
     nf.require_sheet_faces = f.require_sheet_faces || (matches!(nf.kind, FeatureKind::SheetRecognize { .. }) && nf.kind != f.kind);
+    // Which results it keeps isn't a caller's to choose: they are saved when it is made.
+    if nf.rules != f.rules {
+        return Err(bad(cmd, "an edit does not change a feature's `rules`: they are the ones it was made by"));
+    }
+    nf.rules = solidcraft_doc::saved_rules::after_edit(&f, &nf.kind);
     // The default pick stays with the features whose default it is, also across an edit that
     // turns an extrude thin (#33362).
     super::features::check_drawn_material(&nf.kind, cmd)?;
@@ -6539,7 +6544,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::SurfaceExtend { extend_target: true, .. } = &old.kind
         && cid == "surface.extend"
         && let Some(parameters) = params.as_object_mut()
-        && parameters.get("up_to").is_some_and(|u| u.get("body").is_some() && u.get("point").is_none_or(Value::is_null))
+        && parameters
+            .get("up_to")
+            .is_some_and(|u| u.get("body").is_some() && ["point", "vertex"].iter().all(|k| u.get(*k).is_none_or(Value::is_null)))
     {
         parameters.entry("extend_target").or_insert_with(|| json!(true));
     }
@@ -7417,6 +7424,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             *swept_through = true;
         }
         slot.require_sheet_faces = old.require_sheet_faces || (matches!(kind, FeatureKind::SheetRecognize { .. }) && kind != old.kind);
+        slot.rules = solidcraft_doc::saved_rules::after_edit(&old, &kind);
         // Its bodies are the user's choice from now on: one that is gone is an error.
         if slot.kind != kind {
             slot.added_by_open = None;

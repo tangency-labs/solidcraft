@@ -3182,7 +3182,7 @@ pub(crate) fn derive_feature_bodies(f: &Feature, before: &ModelState, after: &Mo
 /// Whether Split Face by sketch `id` with no 3D curves named splits with its 3D curves: it has
 /// no planar curves to split with (construction geometry aside) and has 3D curves. A sketch
 /// with planar curves splits with them, as it always has.
-fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
+pub(crate) fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
     st.sketch(id).is_some_and(|ss| !ss.sketch.wires.is_empty() && ss.sketch.curves.iter().all(|c| c.construction))
 }
 
@@ -6937,6 +6937,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plate_face_history,
         sheet_walls,
         closed_surface_models,
+        rules,
         kind,
     } = a;
     let (
@@ -6982,6 +6983,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *rules == b.rules
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -11545,9 +11547,19 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // again (one in it is read in its own frame, wherever the component goes).
         FeatureKind::SurfaceExtend { body, up_to, picks_on_bodies, .. } => {
             let target = match up_to {
-                Some(crate::ExtendTo::Body(t) | crate::ExtendTo::Face(crate::FaceAt { body: t, .. })) => Some(t),
+                Some(
+                    crate::ExtendTo::Body(t)
+                    | crate::ExtendTo::Face(crate::FaceAt { body: t, .. })
+                    | crate::ExtendTo::Vertex(crate::VertexAt { body: t, .. }),
+                ) => Some(t),
                 _ => None,
             };
+            // Curves of a sketch are read where they are shown from the sheet: moving the sheet, or
+            // the sketch's component, relative to this feature extends it again.
+            if let Some(crate::ExtendTo::Curves(c)) = up_to {
+                reads.placed_body(st, body);
+                read_mapped_sketch(&mut reads, c.sketch.0);
+            }
             let named_plane = matches!(up_to, Some(crate::ExtendTo::Plane(p)) if p.found_in_component());
             if !*picks_on_bodies || named_plane {
                 // A body outside the feature's component (or moved into it with an offset), or
@@ -25836,6 +25848,12 @@ fn feature_tools_with_constructor(
     warning: &mut Option<String>,
     pack_disjoint: bool,
 ) -> Result<Vec<Traced>> {
+    // The feature's own result rules, held here as well as around the whole feature: a pattern's or
+    // a mirror's copy, a pattern of that one and a question about where its copies are build the
+    // source's tools again, by the source's rules.
+    let _rules = kernel::result_rules::hold(crate::saved_rules::built_by(f));
+    #[cfg(test)]
+    crate::saved_rules::built::note(f, crate::saved_rules::built::What::Tools);
     to_body.clear();
     let unnamed = |bodies: Vec<Body>| -> Vec<Traced> { bodies.into_iter().map(Traced::unnamed).collect() };
     match &f.kind {
@@ -28223,6 +28241,16 @@ pub(crate) fn path_in_frame<'a>(doc: &Document, sketch: &'a SolvedSketch, consum
     // product of a placement and its inverse, so the path does not change when the part moves.
     let relative = if owner == consumer { crate::IDENTITY } else { crate::mat_mul(&inverse, &doc.component_transform(owner)) };
     path_with_frame(sketch, &relative, &inverse)
+}
+
+/// The sketch `ss` as it is shown from body `mb`, in the frame the body is stored in (its
+/// component's placement and its own offset undone): its plane and its 3D wires
+/// ([`path_with_frame`]).
+pub(crate) fn sketch_from_body<'a>(doc: &Document, ss: &'a SolvedSketch, mb: &ModelBody) -> Result<std::borrow::Cow<'a, SolvedSketch>> {
+    let inverse =
+        crate::mat_inverse(&body_world(doc, mb)).ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
+    let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
+    path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)
 }
 
 /// A sketch's plane and its 3D wires in the frame they are read in: the relative frame of the
@@ -40411,6 +40439,10 @@ fn eval_feature(
     };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     let _old = crate::old_cap_names::reading(&f.old_cap_names);
+    // Inside the feature's own evaluation, so that one built ahead on another thread has its own.
+    let _rules = kernel::result_rules::hold(crate::saved_rules::built_by(f));
+    #[cfg(test)]
+    crate::saved_rules::built::note(f, crate::saved_rules::built::What::Feature);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
     // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
@@ -41971,10 +42003,8 @@ fn eval_feature_kind(
                         // The 3D curves, and the direction (given in this feature's frame), in the
                         // frame the target body is stored in (its component's placement and its own
                         // offset), each curve as its exact segments.
-                        let inverse = into_body()?;
-                        let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
-                        let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
-                        let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
+                        let ss = sketch_from_body(doc, ss, &mb)?;
+                        let along = crate::mat_mul(&into_body()?, &doc.component_transform(f.component));
                         let picked_wires = split_wires(&ss, wires)?;
                         let unit = split_face_direction(direction)?;
                         let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;

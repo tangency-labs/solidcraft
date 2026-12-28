@@ -331,6 +331,44 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOpti
     adapter::extend_surface_noted(body, at, opts)
 }
 
+/// [`extend_surface_noted`] up to a point ([`adapter::extend_up_to_point`]): up to the plane
+/// through it square to the direction the extension leaves the picked edge nearest it in (an Angle
+/// strip's ruling, at `angle` radians), saying how far the new edge passes from the point where a
+/// curved extension does not pass through it.
+///
+/// # Errors
+/// Those of [`extend_surface`], a point behind the edge or on it, and a point on the surface that
+/// the extension would stop short of.
+pub fn extend_up_to_point(
+    body: &Body,
+    at: &[Vec3],
+    point: Vec3,
+    mode: crate::ExtendMode,
+    neighbours: bool,
+    angle: f64,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_up_to_point(body, at, point, mode, neighbours, angle)
+}
+
+/// [`extend_surface_noted`] up to a curve ([`adapter::extend_up_to_curve`]): its pieces `curves` join
+/// end to end into one, and the new edge is that curve where it lies on the sheet's own extension,
+/// saying how far it is from the curve where it doesn't.
+///
+/// # Errors
+/// Those of [`extend_surface`], pieces that don't join, a curve that crosses the sheet anywhere but
+/// across a picked edge, and an Angle extension.
+pub fn extend_up_to_curve(
+    body: &Body,
+    at: &[Vec3],
+    curves: Vec<Vec<crate::PathSeg>>,
+    mode: crate::ExtendMode,
+    neighbours: bool,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_up_to_curve(body, at, curves, mode, neighbours)
+}
+
 /// Where the sheet `out`, extended from `body`, now runs through another of its own faces
 /// ([`adapter::extension_crossings`]): a point for each pair of faces that did not cross before.
 ///

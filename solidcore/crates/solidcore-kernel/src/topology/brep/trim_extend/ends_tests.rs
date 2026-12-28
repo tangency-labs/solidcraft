@@ -634,6 +634,60 @@ fn a_side_straight_within_the_tolerance_moves_as_its_chord() {
     assert_corners(&out.brep, &corners);
 }
 
+/// The same slight sag, 2e-7 on 0.02, between two rounds of radius 5: the side moves 100 out square to
+/// its chord and stays 0.02 wide. Its end tangents lean 4e-7 / 0.01 = 4e-5 inward, 0.004 on 100 at
+/// each end: square to them it would come out 0.012 wide.
+#[test]
+fn a_side_straight_within_the_tolerance_ends_square_to_its_chord() {
+    let mut k = Kernel::default();
+    let mut curves = sides(&[[0.0, 5.0], [0.0, 0.0], [10.02, 0.0], [10.02, 5.0]]);
+    curves.push(arc([5.02, 5.0], 5.0, [10.02, 5.0], [5.02, 10.0]));
+    curves.push(bezier(&[[5.02, 10.0], [5.01, 10.0 - 4e-7], [5.0, 10.0]]));
+    curves.push(arc([5.0, 5.0], 5.0, [5.0, 10.0], [0.0, 5.0]));
+    let (b, f) = planar(&mut k, &curves);
+    let e = edge_between(&b, [5.0, 10.0], [5.02, 10.0]);
+    let out = extend_trim(&mut k, &b, f, e, 100.0).expect("extended");
+    let corners = [
+        [0.0, 5.0],
+        [0.0, 0.0],
+        [10.02, 0.0],
+        [10.02, 5.0],
+        [5.02, 10.0],
+        [5.02, 110.0],
+        [5.0, 110.0],
+        [5.0, 10.0],
+    ];
+    assert_corners(&out.brep, &corners);
+    assert_eq!((out.edges.len(), out.added.len()), (6, 2));
+}
+
+/// `y = 100 t (t - 1/2) ((t - 1/4)^2 + 1e-8)` over `x = t` meets the line `y = 0` at the corner and
+/// again at `t = 1/2`; half way there it is 6.25e-8 from it, but at 1/8 it is 0.073 off. The line
+/// itself drawn as a curve never leaves it. The curve's Bezier points are, of `t^4 + a t^3 + b t^2 + c t`
+/// with `a = -1`, `b = 5/16 + 1e-8` and `c = -(1/16 + 1e-8) / 2`, times 100: 0, c/4, c/2 + b/6,
+/// 3c/4 + b/2 + a/4 and the sum.
+#[test]
+fn two_curves_that_touch_half_way_to_a_crossing_still_cross() {
+    let k = Kernel::default();
+    let line = Curve::from(create_line_segment(at([0.0, 0.0]), at([1.0, 0.0])).expect("line"));
+    let (cubic, square, linear) = (-1.0, 0.3125 + 1e-8, -0.5 * (0.0625 + 1e-8));
+    let wave = bezier(&[
+        [0.0, 0.0],
+        [0.25, 25.0 * linear],
+        [0.5, 100.0 * (linear / 2.0 + square / 6.0)],
+        [0.75, 100.0 * (0.75 * linear + square / 2.0 + cubic / 4.0)],
+        [1.0, 100.0 * (1.0 + cubic + square + linear)],
+    ]);
+    let along = bezier(&[[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]]);
+    for (other, again) in [(wave, true), (along, false)] {
+        for (p, q) in [(&line, &other), (&other, &line)] {
+            let half = |curve: &Curve| curve.natural_interval().evaluate(0.5);
+            let got = meet_again(&k, p, q, half(p), half(q), 1e-6).expect("read");
+            assert_eq!(got, again);
+        }
+    }
+}
+
 /// A neighbour that winds back over the moved side, the Bezier (25, 10), (5, 10), (14, 32),
 /// (30, -8), (34, 20), (34, 30): the line y = 13 meets it at x = 15.37, 24.39 and 25.77, so the
 /// side cut back to the first would cross the rest of it.
