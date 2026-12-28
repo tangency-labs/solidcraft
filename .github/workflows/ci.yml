@@ -1348,6 +1348,10 @@ jobs:
       RUST_MIN_STACK: "8388608"
       ACTION_MATRIX_JOBS: "12"
       CARGO_INCREMENTAL: "0"
+    outputs:
+      # How these two steps ended, for the ci job: empty if a step isn't in this job (any more).
+      reference: ${{ steps.reference.outcome }}
+      doctests: ${{ steps.doctests.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # Two commits: `cargo xtask app-geometry` (and its workspace test) judges what HEAD adds to
@@ -1403,6 +1407,7 @@ jobs:
         if: needs.changes.outputs.warm == 'true'
         run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
       - name: Run tests
+        id: tests
         if: needs.changes.outputs.warm != 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -1489,6 +1494,8 @@ jobs:
               --ignore-default-filter -E "$filter" || status=$?
           fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+          # Everything is built: the steps below may use it, also when a test failed.
+          echo "built=true" >> "$GITHUB_OUTPUT"
           # The timings are uploaded from the `ci` profile's place, whichever profile ran.
           if [ "$profile" != ci ] && [ -f "$junit" ]; then
             mkdir -p "target/nextest/ci"
@@ -1543,6 +1550,31 @@ jobs:
           cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
           [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
           scripts/ci/typescript-client.sh "$cli"
+      # The reference tests and the doc tests: merge batches, main and the nightly, not pull requests (Select
+      # checks' `oracle` and `doctests`). Here, because each took 11 to 15 minutes of a machine of its own
+      # to build what this job has built, for under half a minute of testing. They also run when a test
+      # above failed, so that one run shows every failure.
+      # The nightly's reference tests run in the job of that name, with the CLI as releases build it.
+      - name: Reference tests
+        id: reference
+        if: ${{ !cancelled() && steps.tests.outputs.built == 'true' && needs.changes.outputs.oracle == 'true' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
+        run: |
+          # Replays tests/oracle and compares with each case's expected.json.
+          cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
+          # A merge group that tests only its packages may not have built it.
+          [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
+          cargo xtask oracle --cli "$cli" || { echo "::error title=Reference tests::A reference test failed; the end of this step names the cases."; exit 1; }
+      - name: Upload the reference tests' report
+        if: ${{ !cancelled() && steps.tests.outputs.built == 'true' && needs.changes.outputs.oracle == 'true' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oracle-report
+          path: docs/oracle.md
+      # nextest does not run doc tests.
+      - name: Doc tests
+        id: doctests
+        if: ${{ !cancelled() && steps.tests.outputs.built == 'true' && needs.changes.outputs.doctests == 'true' }}
+        run: cargo test --workspace --profile ci --locked --doc --no-fail-fast || { echo "::error title=Doc tests::A doc test failed; the end of this step names each."; exit 1; }
       # What early_tests.py starts from in the next runs. Without it they only start later.
       - name: Save the list of test binaries
         if: success() && github.ref == 'refs/heads/main'
@@ -1778,84 +1810,16 @@ jobs:
           cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite \
             --profile ci --ignore-default-filter --success-output final -E "binary(boolean_props) | binary(atomic_commands)"
 
-  doc-tests:
-    name: Doc tests
-    needs: [changes, checks, clippy, solidcore-lint]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.doctests == 'true') }}
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
-    timeout-minutes: ${{ vars.CI_RUNNER && 135 || 45 }}
-    env:
-      CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_DIR: /home/runner/.cache/sccache
-      SCCACHE_CACHE_SIZE: 20G
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/merge-main
-      - name: Size parallel compiles to the job's memory
-        run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
-      # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
-      # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
-      # forks mount a clone and never write back, so nothing they build can reach main's cache.
-      - name: Mount the compiler cache
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        if: vars.CI_RUNNER == ''
-        continue-on-error: true
-        with:
-          key: ${{ github.repository }}-sccache-doc
-          path: /home/runner/.cache/sccache
-          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
-      # Main saves the cache; every other run restores it, read-only.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: doc-tests
-          # Only this job's own later runs on main read what it saves: pull requests skip it, and the
-          # merge queue's batch/* pushes cannot read main's cache on Blacksmith (no default-branch
-          # fallback for push events). Those saves, 1.6-2 GB a push, were most of what filled the
-          # repository's cache store, which then dropped every entry within about 1.5 hours,
-          # including the ones pull requests restore. The job keeps its compiler cache (sticky disk).
-          save-if: false
-      - name: Set up compiler cache
-        id: sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.16.0
-        # A failed download of sccache (GitHub release outages answer 504) must not fail the build.
-        continue-on-error: true
-      - name: Build without the compiler cache if it could not be set up
-        if: steps.sccache.outcome == 'failure'
-        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-      # nextest does not run doc tests.
-      - name: Doc tests
-        env:
-          FULL: ${{ needs.changes.outputs.full }}
-          PACKAGES: ${{ needs.changes.outputs.packages }}
-        run: |
-          # Pull requests test the affected packages that have a library (only libraries have doc
-          # tests); everything else, the whole workspace.
-          scope=(--workspace)
-          if [ "$FULL" != true ]; then
-            scope=()
-            libs=$(cargo metadata --no-deps --format-version 1 --locked \
-              | python3 -I -c 'import json, sys; print(" ".join(p["name"] for p in json.load(sys.stdin)["packages"] if any("lib" in t["kind"] for t in p["targets"])))')
-            for p in $PACKAGES; do
-              case " $libs " in *" $p "*) scope+=(-p "$p") ;; esac
-            done
-          fi
-          if [ ${#scope[@]} -eq 0 ]; then
-            echo "No affected package has a library: no doc tests to run."
-            exit 0
-          fi
-          cargo test "${scope[@]}" --profile ci --locked --doc
-
   oracle:
     name: Reference tests
     needs: [changes, checks, clippy, solidcore-lint]
-    # Also the Python client's tests (Select checks' `python`) when the native checks don't run
-    # (a change to python/ alone): they need the CLI this job builds, so they reuse its build and
-    # caches. With the native checks, Native Linux tests runs them against its own build instead.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.oracle == 'true' || ((needs.changes.outputs.python == 'true' || needs.changes.outputs.typescript == 'true') && needs.changes.outputs.native != 'true')) }}
+    # Nightly and by hand, with the CLI built together with the app, as every release package builds it
+    # (packaging/): the one Native Linux tests builds, and replays the same cases with in merge batches
+    # and on main, can have features that only another crate or a test asks for.
+    # Also the Python and TypeScript clients' tests (Select checks' `python` and `typescript`) when the
+    # native checks don't run (a change to python/ alone): they need the CLI this job builds. With the
+    # native checks, Native Linux tests runs them against its own build instead.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && ((needs.changes.outputs.oracle == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) || ((needs.changes.outputs.python == 'true' || needs.changes.outputs.typescript == 'true') && needs.changes.outputs.native != 'true')) }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     env:
@@ -1901,7 +1865,12 @@ jobs:
         if: steps.sccache.outcome == 'failure'
         run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
       - name: Build the command line
-        run: cargo build -p solidcraft-cli --profile ci --locked
+        env:
+          CASES: ${{ needs.changes.outputs.oracle }}
+        run: |
+          # The clients' tests alone (a pull request that changes only python/) don't need the app.
+          app=(); if [ "$CASES" = true ]; then app=(-p solidcraft); fi
+          cargo build "${app[@]}" -p solidcraft-cli --profile ci --locked
       - name: Replay tests/oracle and compare with expected.json
         if: needs.changes.outputs.oracle == 'true'
         run: cargo xtask oracle --cli "${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
@@ -2178,7 +2147,7 @@ jobs:
     # commit's real run instead: the merge queue reads `ci` from the newest run of a commit, so a
     # run without a passing `ci` would block a pull request that passed (#1850, #3182, #3252).
     name: ci
-    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, solidcore-lint, shared-crates, build-tests, tests, loopback-tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
+    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, solidcore-lint, shared-crates, build-tests, tests, loopback-tests, gpu-path-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
@@ -2267,7 +2236,6 @@ jobs:
           ORACLE_RUN: ${{ needs.changes.outputs.oracle }}
           PYTHON_RUN: ${{ needs.changes.outputs.python }}
           TYPESCRIPT_RUN: ${{ needs.changes.outputs.typescript }}
-          DOCTESTS: ${{ needs.changes.outputs.doctests }}
           CLIPPY: ${{ github.event_name == 'pull_request' && needs.clippy.result || needs.clippy-queue.result }}
           # The build-variant checks: with the native flag, except on a pull request that does not
           # touch what they guard (Select checks' `shared` and `no_usage_stats`).
@@ -2281,8 +2249,10 @@ jobs:
           LOOPBACK: ${{ needs.loopback-tests.result }}
           GPU_RUN: ${{ needs.changes.outputs.gpu }}
           GPU: ${{ needs.gpu-path-tests.result }}
-          DOCS: ${{ needs.doc-tests.result }}
           ORACLE: ${{ needs.oracle.result }}
+          REFERENCE_STEP: ${{ needs.tests.outputs.reference }}
+          DOCTESTS_RUN: ${{ needs.changes.outputs.doctests }}
+          DOCTESTS_STEP: ${{ needs.tests.outputs.doctests }}
           WINDOWS_FXC: ${{ needs.windows-fxc.result }}
           WINDOWS_BUILD: ${{ needs.windows-build.result }}
           WINDOWS_STARTUP: ${{ needs.windows-startup.result }}
@@ -2346,11 +2316,21 @@ jobs:
           if [ "$GPU_RUN" = true ]; then
             test "$GPU" = success
           fi
-          if [ "$DOCTESTS" = true ]; then
-            test "$DOCS" = success
+          # Native Linux tests runs the doc tests and, except nightly and by hand, the reference tests. A step
+          # that was skipped or is missing leaves that job green, so each has to say here that it passed.
+          nightly=false
+          if [ "$EVENT_NAME" = schedule ] || [ "$EVENT_NAME" = workflow_dispatch ]; then nightly=true; fi
+          if [ "$DOCTESTS_RUN" = true ] && [ "$DOCTESTS_STEP" != success ]; then
+            echo "::error title=Doc tests::The step in Native Linux tests ended with '${DOCTESTS_STEP:-nothing}', not success."
+            exit 1
           fi
-          # The Python client's tests run in Reference tests only without the native checks.
-          if [ "$ORACLE_RUN" = true ] || { { [ "$PYTHON_RUN" = true ] || [ "$TYPESCRIPT_RUN" = true ]; } && [ "$NATIVE" != true ]; }; then
+          if [ "$ORACLE_RUN" = true ] && [ "$nightly" = false ] && [ "$REFERENCE_STEP" != success ]; then
+            echo "::error title=Reference tests::The step in Native Linux tests ended with '${REFERENCE_STEP:-nothing}', not success."
+            exit 1
+          fi
+          # Reference tests, the job: nightly and by hand, and the Python and TypeScript clients' tests
+          # without the native checks.
+          if { [ "$ORACLE_RUN" = true ] && [ "$nightly" = true ]; } || { { [ "$PYTHON_RUN" = true ] || [ "$TYPESCRIPT_RUN" = true ]; } && [ "$NATIVE" != true ]; }; then
             test "$ORACLE" = success
           fi
           if [ "$WINDOWS_SHADERS" = true ]; then
@@ -2946,7 +2926,7 @@ jobs:
   # failed nor fully passed (cancelled) leaves the issue as it is. The only job that may write issues.
   nightly-alert:
     name: Nightly alert
-    needs: [dependency-advisories, changes, checks-queue, ci, build-tests, gpu-path-tests, windows-fxc, action-matrix, action-matrix-determinism, property-tests]
+    needs: [dependency-advisories, changes, checks-queue, ci, oracle, build-tests, gpu-path-tests, windows-fxc, action-matrix, action-matrix-determinism, property-tests]
     if: always() && github.event_name == 'schedule'
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 15 || 5 }}
@@ -3032,3 +3012,33 @@ jobs:
           else
             echo "Nothing failed, but not every job finished: $unfinished. The issue is left as it is."
           fi
+      # An issue of its own: the one above can stay open for weeks for other reasons, and only the nightly
+      # runs the reference tests with the CLI as releases build it.
+      - name: Open, update or close the reference tests' issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.oracle.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          title="Nightly: the reference tests fail with solidcraft-cli built as in a release"
+          issue=$(gh issue list --state open --label ci --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"$title\")] | first | .number // empty")
+          case "$RESULT" in
+            failure)
+              body="The job Reference tests failed on ${SHA:0:9}: $RUN_URL
+
+          Merge batches run the same cases with the solidcraft-cli that the whole workspace's build makes. If they pass there, the difference is most likely a Cargo feature that only another crate or a test turns on."
+              if [ -n "$issue" ]; then
+                gh issue comment "$issue" --body "$body"
+              else
+                gh issue create --title "$title" --label ci --body "$body"
+              fi ;;
+            success)
+              if [ -n "$issue" ]; then
+                gh issue close "$issue" --comment "The reference tests passed on ${SHA:0:9}: $RUN_URL"
+              fi ;;
+            *) echo "The reference tests did not finish ($RESULT). The issue is left as it is." ;;
+          esac
