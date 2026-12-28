@@ -862,7 +862,7 @@ fn a_spline_carries_the_foot_fillet_when_the_shaft_is_turned_down_or_built_up() 
         // For b=3 the shoulder is consumed: q=sqrt(9-(13-12)²)=sqrt(8).
         // The integral above adds 101.4201579914 mm³, not the full quarter-torus
         // at q=3. For b=1 it adds 13.7850166218 mm³.
-        let rounded = if fillet == 1.0 { 12_142.0094 } else { 12_229.6445 };
+        let rounded = if fillet == 1.0 { 12_142.009_4 } else { 12_229.644_5 };
         assert!((want - rounded).abs() < 0.00005, "{fillet}: hand value {want}");
         if fillet > 2.0 {
             continue;
