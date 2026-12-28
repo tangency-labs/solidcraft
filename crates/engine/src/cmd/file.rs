@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&NEW_DESIGN_CONTRACT)
         .output(output_schema_for::<NewDesignResult>)
-        .params("name?; new_tab?: bool (true opens the design in a tab of its own after the active one and shows it, so the design that was open stays open and every later command acts on the new one; default false: the active design is replaced; the desktop window only) → name, document_id (with new_tab)"),
+        .params("name?; new_tab?: bool (true opens the design in a tab of its own after the active one and shows it, so the design that was open stays open and every later command acts on the new one; default false: the active design is replaced and its unsaved changes are lost, with no Undo; the desktop window only) → name, document_id"),
     CommandSpec::new("doc.open", "Open", crate::checked!("doc.open", open)).any_part()
         .icon("open")
         .key("Ctrl+O")
@@ -101,7 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "units?: for an STL or OBJ file (see file.insert_mesh); ",
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
-            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, datums, tolerances, not_read?}); a STEP file with alternative shapes of a part → representations: [{part, name?, kind, status}] (see file.insert_step); ",
+            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, planes?, datums, tolerances, not_read?}); a STEP file with alternative shapes of a part → representations: [{part, name?, kind, status}] (see file.insert_step); ",
             "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
@@ -550,7 +550,7 @@ fn new_doc(s: &mut Session, p: &Value) -> Result<Value> {
     s.replace_design(Session::new(Document::new(name)));
     // A name given here is the user's own, so Save As keeps it (#4907); "Untitled" is none.
     s.user_named = !name.trim().is_empty() && name.trim() != DEFAULT_NAME;
-    let reply = NewDesignResult { name: name.to_string(), document_id: None, param_warnings: Vec::new() };
+    let reply = NewDesignResult { name: name.to_string(), document_id: Some(s.document_id.clone()), param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| bad("file.new", e.to_string()))
 }
 
@@ -1021,8 +1021,8 @@ fn add_read_step(
     let turned = if options.y_up { turn_up(s, &placed)? } else { None };
     let created = created_bodies(s, id);
     let pmi = pmi_source.map(|(text, names)| {
-        let names = if created.len() == sf.import.bodies.len() { created.clone() } else { names };
-        super::annotation::add_step_pmi(s, &text, &sf.import, id, &names)
+        let became = became_bodies(s, id, &created, &names, sf.import.bodies.len());
+        super::annotation::add_step_pmi(s, &text, &sf.import, id, &became)
     });
     let folder = if options.folder { import_folder(s, id, &placed)? } else { None };
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -1338,6 +1338,22 @@ fn add_sketches_alone(
 /// The bodies an import feature built, by name.
 fn created_bodies(s: &Session, feature: u64) -> Vec<String> {
     s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect()
+}
+
+/// The model body each of the file's `count` bodies became, in the file's order: of `created`, the
+/// bodies Import feature `feature` made, and none for a body it does not build (a later placement
+/// of a repeated part). Should the feature have made another number of bodies than that, the names
+/// the file gives them.
+fn became_bodies(s: &Session, feature: u64, created: &[String], names: &[String], count: usize) -> Vec<Option<String>> {
+    let built: Vec<usize> = s.doc.feature(feature).map(|f| f.body_name_slots(count)).unwrap_or_default().into_iter().filter(|k| *k < count).collect();
+    let mut became = vec![None; count];
+    for (nth, k) in built.iter().enumerate() {
+        let name = if built.len() == created.len() { created.get(nth) } else { names.get(*k) };
+        if let Some(slot) = became.get_mut(*k) {
+            *slot = name.cloned();
+        }
+    }
+    became
 }
 
 /// Add a MeshImport feature for a 3MF, STL, OBJ or glTF file, in a new component named after the
@@ -1808,6 +1824,11 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             out["transform"] = json!(o.transform);
         }
         s.refresh();
+        if options.pmi
+            && let Some(feature) = out["feature"].as_u64()
+        {
+            super::annotation::settle_step_pmi(s, feature);
+        }
     }
     if s.answers_import_checks() {
         let stop = s.stop_token();
@@ -6798,23 +6819,10 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
         }
     }
     let glass = super::render::glass_bodies(s, cmd, bodies)?;
-    // The occurrences as the world state placed them: a part moved but not yet committed is where
-    // the move left it, so its node and its mesh's frame agree with the world.
-    let moved;
-    let doc = if s.pending_moves.is_empty() {
-        &*s.doc
-    } else {
-        let mut d = (*s.doc).clone();
-        for o in &mut d.occurrences {
-            if let Some(m) = s.pending_moves.get(&o.id) {
-                o.transform = *m;
-            }
-        }
-        moved = d;
-        &moved
-    };
+    // The occurrences as the world state placed them, so a body's node and its mesh's frame agree
+    // with the world.
     let bytes = solidcraft_io::export_glb(
-        doc,
+        &shown_document(s),
         &s.model.state(),
         &world,
         bodies,
@@ -7202,7 +7210,7 @@ fn export_cadmpeg(
     let jointed = if physics { Some(jointed_document(s)) } else { None };
     let (doc, held) = match jointed {
         Some((doc, held)) if solidcraft_io::CadmpegOptions::physics_fits(&doc, bodies) => (doc, held),
-        _ => (s.placed_document(), Vec::new()),
+        _ => (shown_document(s), Vec::new()),
     };
     let hidden = solidcraft_io::Hidden {
         bodies: world.bodies.iter().filter(|b| !s.body_visible(&b.name)).map(|b| b.name.clone()).collect(),
@@ -7252,6 +7260,28 @@ fn export_cadmpeg(
     write_export_file(path, &bytes)?;
     let reply = ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The design with its occurrences where [`Session::world_state`] shows them:
+/// [`Session::placed_document`] with the frame a previewed study or a joint drag shows over it.
+fn shown_document(s: &Session) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
+    let mut doc = s.placed_document();
+    let frame = s.drag_moves();
+    if !frame.is_empty() {
+        let doc = doc.to_mut();
+        for o in &mut doc.occurrences {
+            if let Some(m) = frame.get(&o.id) {
+                o.transform = *m;
+            }
+        }
+        // A move comes before the pose a flexible occurrence has for the part, as in the world.
+        for pose in &mut doc.assembly.poses {
+            if let Some(m) = frame.get(&pose.inner) {
+                pose.transform = *m;
+            }
+        }
+    }
+    doc
 }
 
 /// The design with its uncaptured moves (not the exploded view, which is shown only), except
