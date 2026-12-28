@@ -378,9 +378,11 @@ mod tests {
         // The lip's outline has the bend's own corners where the two meet.
         let corners = ring.wide_end(0, 1.0);
         let lip = flat.widened(&chain, 1.0).outer;
-        assert!(corners
-            .iter()
-            .all(|c| lip.segs.iter().any(|s| s.start() == *c)));
+        assert!(
+            corners
+                .iter()
+                .all(|c| lip.segs.iter().any(|s| s.start() == *c))
+        );
         // Grown by 2, past the bend's axis, the lip is still 5.5 wide where they meet.
         let wide = area(&flat.widened(&chain, 2.0));
         assert!((wide - 10.5 * 5.5).abs() < 1e-9, "{wide}");
