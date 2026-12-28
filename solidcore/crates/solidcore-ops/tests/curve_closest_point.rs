@@ -10,7 +10,9 @@
     clippy::float_arithmetic
 )]
 
-use solidcore_ops::curve::{circle, closest_point, closest_point_over, curve_comb, cv_curve};
+use solidcore_ops::curve::{
+    circle, closest_point, closest_point_over, curve_comb, cv_curve, runs_along,
+};
 use solidcore_ops::measure::point_distance;
 use solidcore_ops::Error;
 use solidcore_record::brep::{Curve, Frame};
@@ -199,4 +201,35 @@ fn a_point_that_is_not_finite_is_refused() {
             "{tol}"
         );
     }
+}
+
+/// Along the line from the origin to (10, 0, 0): its own stretch from 2 to 4, however the other line is
+/// parametrised, with its middle at 3. Not a stretch past its end, one a hundredth off it, nor one of
+/// 1e-7 square to it at its end or straight on from there, which lies all within the tolerance of it.
+/// The quarter of a circle runs along the half that holds it, not along the other.
+#[test]
+fn a_stretch_runs_along_the_edge_that_holds_it() {
+    let line = |a: [f64; 3], b: [f64; 3]| cv_curve(&[a, b], 1).unwrap();
+    let on = line([0.0; 3], [10.0, 0.0, 0.0]);
+    let whole = [0.0, 1.0];
+    let along = |a, b| runs_along(&line(a, b), whole, &on, whole, TOL).unwrap();
+    assert!(near(
+        along([4.0, 0.0, 0.0], [2.0, 0.0, 0.0]).unwrap(),
+        [3.0, 0.0, 0.0]
+    ));
+    assert_eq!(along([8.0, 0.0, 0.0], [12.0, 0.0, 0.0]), None);
+    assert_eq!(along([2.0, 0.01, 0.0], [4.0, 0.01, 0.0]), None);
+    assert_eq!(along([10.0, 0.0, 0.0], [10.0, 1e-7, 0.0]), None);
+    assert_eq!(along([10.0, 0.0, 0.0], [10.0 + 1e-7, 0.0, 0.0]), None);
+    // as short, but on it
+    assert!(along([5.0, 0.0, 0.0], [5.0 + 1e-7, 0.0, 0.0]).is_some());
+    let c = circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0).unwrap();
+    // (a spline, its parameter from 0 to 1 once round)
+    let quarter = |over| runs_along(&c, [0.1, 0.35], &c, over, TOL).unwrap();
+    assert!(quarter([0.0, 0.5]).is_some());
+    assert_eq!(quarter([0.5, 1.0]), None);
+    assert_eq!(
+        runs_along(&on, whole, &on, whole, 0.0).err(),
+        Some(Error::Argument)
+    );
 }

@@ -176,6 +176,7 @@ mod smlib {
                 |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
                 |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips, 0.0).map(Err),
+                |r, dips| r.as_ref().is_ok_and(|made| shown_right(a, b, op, made.as_ref(), dips)),
             )
         };
         let passes = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
@@ -294,6 +295,16 @@ mod smlib {
             }),
             Err(e) => stopped(&e).then_some(e),
         }
+    }
+
+    /// Whether every one of `dips` shows that `result` is `a` op `b` there
+    /// ([`solidcraft_smlib::Brep::right_at_every_point`], #41551): not where one cannot be told.
+    fn shown_right(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, dips: &[[f64; 3]]) -> bool {
+        let shown = || -> Result<bool> {
+            let (sa, sb, whole) = (a.smlib()?, b.smlib()?, result.map(Body::smlib).transpose()?);
+            sa.right_at_every_point(&sb, kind(op), whole.as_deref(), dips).map_err(|e| failed("operation", e))
+        };
+        shown().unwrap_or(false)
     }
 
     /// How many points of each operand's faces [`held_against`] takes, at most.
@@ -558,6 +569,7 @@ mod smlib {
             (r, None)
         };
         let (body, or) = body_from_smlib_ordered(&r)?;
+        let body = body.sharing_geometry_with(&[a, b]);
         let history = match (oa, ob, or) {
             (Some(oa), Some(ob), Some(or)) => r.history().map_err(|e| failed("history", e))?.history(&[oa, ob], &or).map(Some).unwrap_or_else(|e| {
                 log::debug!(target: "smlib", "boolean history: {e}");
@@ -651,6 +663,7 @@ mod smlib {
         let r = solidcraft_smlib::Brep::union_all_tagged(&operand_refs).map_err(|e| failed("operation", e))?;
         let step = crate::validation::step();
         let (body, or) = body_from_smlib_ordered(&r)?;
+        let body = body.sharing_geometry_with(bodies);
         let history = match (orders, or) {
             (Some(orders), Some(or)) => r.history().map_err(|e| failed("history", e))?.history(&orders, &or).map(Some).unwrap_or_else(|e| {
                 log::debug!(target: "smlib", "union history: {e}");
