@@ -2183,7 +2183,7 @@ fn a_sweep_whose_legs_touch_bounds_one_solid() {
 #[test]
 fn a_cut_swept_round_a_bend_on_its_axis_takes_what_it_sweeps() {
     // The block 120 x 40 x 80 of #6065's report rebuilt: the bar's U reaches past its top by the
-    // part of the bend above z = 20.
+    // part of the bend above z = 20. Its legs end inside the block, or run out of its bottom.
     let block = crate::extrude(
         &Plane { origin: Vec3::new(0.0, 0.0, -60.0), x: Vec3::X, y: Vec3::Y },
         &[region(Loop2::polygon(&[Vec2::new(-60.0, -20.0), Vec2::new(60.0, -20.0), Vec2::new(60.0, 20.0), Vec2::new(-60.0, 20.0)]))],
@@ -2193,14 +2193,17 @@ fn a_cut_swept_round_a_bend_on_its_axis_takes_what_it_sweeps() {
     .unwrap()
     .pop()
     .unwrap();
-    let u = [leg([-18.0, -30.0], [-18.0, 0.0]), bend([-18.0, 0.0], [0.0, 0.0], PI), leg([18.0, 0.0], [18.0, -30.0])];
-    let tool = bar_swept(-30.0, 0.0, &u).unwrap();
     let past = 900.0 * (20.0f64 / 30.0).det_acos() - 20.0 * 500.0f64.sqrt();
-    let taken = 8.0 * (0.5 * PI * 900.0 + 1800.0 - past);
-    for (op, want) in [(crate::BoolOp::Cut, 384_000.0 - taken), (crate::BoolOp::Intersect, taken)] {
-        let b = crate::boolean(&block, &tool, op).unwrap().unwrap();
-        assert_eq!(crate::validation::failing_check(&b).unwrap(), crate::validation::Checked::Passed);
-        close(crate::measure_mass(&b).unwrap().volume, want, 1e-4, "the block and the bar round the bend");
+    for (down, inside) in [(30.0, 30.0), (60.0, 60.0), (80.0, 60.0)] {
+        let u = [leg([-18.0, -down], [-18.0, 0.0]), bend([-18.0, 0.0], [0.0, 0.0], PI), leg([18.0, 0.0], [18.0, -down])];
+        let tool = bar_swept(-30.0, 0.0, &u).unwrap();
+        let taken = 8.0 * (0.5 * PI * 900.0 + 60.0 * inside - past);
+        let joined = 384_000.0 + 8.0 * (past + 60.0 * (down - inside));
+        for (op, want) in [(crate::BoolOp::Cut, 384_000.0 - taken), (crate::BoolOp::Intersect, taken), (crate::BoolOp::Union, joined)] {
+            let b = crate::boolean(&block, &tool, op).unwrap().unwrap();
+            assert_eq!(crate::validation::failing_check(&b).unwrap(), crate::validation::Checked::Passed, "legs of {down}, {op:?}");
+            close(crate::measure_mass(&b).unwrap().volume, want, 1e-4, "the block and the bar round the bend");
+        }
     }
 }
 
