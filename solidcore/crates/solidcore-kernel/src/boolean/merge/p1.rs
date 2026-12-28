@@ -311,7 +311,8 @@ pub fn faces_coincide(
     // tangent planar strip (#15669) is proved apart and not merged into it. Two planes and
     // any kind with no definition to compare keep the sector's answer.
     if let Some(same) = a.same_analytic_surface(b, tol, &region) {
-        return Ok(same);
+        return Ok(same
+            || crate::query::face::p1::faces_share_one_wall(k, brep, face, other, other_face)?);
     }
     if a.is_other_analytic_kind(b)
         && (analytic_face_parts_from_plane(k, brep, face, a, other, other_face, b)?
