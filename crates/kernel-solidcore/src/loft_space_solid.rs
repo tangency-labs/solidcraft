@@ -15,12 +15,8 @@ use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::surfaces::{SpaceLoftSection, lofted_sheet_space, sheet_of, space_loft_section_closed};
+use crate::surfaces::{ENDS_APART, SpaceLoftSection, ends_meet, lofted_sheet_space, sheet_of, space_loft_section_closed};
 use crate::{KernelError, Result, record};
-
-/// How far apart (mm) the two ends must stay: ten times the finest tolerance a body has, as far
-/// as faces are sewn across.
-const ENDS_APART: f64 = 1e-5;
 
 /// At how many planes between each two sections, and before the first and past the last as far as
 /// the solid reaches there, it is cut to see that its walls and ends do not cross; fewer where it
@@ -67,10 +63,7 @@ fn solid_through(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous
     let [first, last] = ends_of(&walls, sections)?;
     let caps = [closed_end(&walls, &first, 1)?, closed_end(&walls, &last, sections.len())?];
     if meet(&caps)? {
-        return Err(KernelError::Invalid(format!(
-            "the loft's two ends, over sections 1 and {}, meet or pass through each other: move the sections apart",
-            sections.len()
-        )));
+        return Err(ends_meet(sections.len()));
     }
     let solid = sewn(walls, caps)?;
     sound(&solid, sections)?;

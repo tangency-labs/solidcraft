@@ -4327,7 +4327,10 @@ pub(crate) fn lofted_sheet_space(
         return Err(KernelError::DegenerateStrip { section, curve, column });
     }
     // The rows run as the sections were matched: last section first when `reversed`.
-    let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], reversed, homogeneous_spacing)?;
+    let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], reversed, homogeneous_spacing).map_err(|e| match e {
+        KernelError::Invalid(said) if said.contains(solidcore_ops::sweep::WALLS_FOLD) && end_curves_meet(&lofted) => ends_meet(sections.len()),
+        e => e,
+    })?;
     if flat {
         return Ok((flat_ring(named_sheet(r, sources, &matched, all_closed, false)?, &matched, faced)?, numbers));
     }
@@ -4349,6 +4352,29 @@ pub(crate) fn lofted_sheet_space(
         };
     }
     Ok((named_sheet(r, sources, &matched, all_closed, faced)?, numbers))
+}
+
+/// How far apart (mm) the two ends of a loft must stay: ten times the finest tolerance a body has, as
+/// far as faces are sewn across.
+pub(crate) const ENDS_APART: f64 = 1e-5;
+
+/// The refusal of a loft through `sections` sections whose first and last meet.
+pub(crate) fn ends_meet(sections: usize) -> KernelError {
+    invalid(format!("the loft's two ends, over sections 1 and {sections}, meet or pass through each other: move the sections apart"))
+}
+
+/// Whether a curve of the first of a loft's rows comes within [`ENDS_APART`] of the one of the last row
+/// that its wall runs to: the wall between them then touches or crosses itself there. Curves that can't be
+/// measured are not said to.
+fn end_curves_meet(rows: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> bool {
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return false };
+    let record = |c: &solidcraft_geom::bspline::CurveN<4>| solidcore_record::brep::Curve::RationalSpline {
+        knots: c.knots.clone(),
+        homogeneous: c.ctrl.clone(),
+    };
+    first.iter().zip(last).any(|(a, b)| {
+        crate::watch::under_stop(|| solidcore_ops::curve::crossings(&record(a), &record(b), None, ENDS_APART)).is_ok_and(|at| !at.is_empty())
+    })
 }
 
 /// Whether every closed section is flat: a planar one is, a 3D one where it lies within
