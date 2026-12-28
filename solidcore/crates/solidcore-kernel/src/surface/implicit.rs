@@ -4651,11 +4651,13 @@ fn recognise(k: &Kernel, kind: SupportKind, form: &BSplineSurface) -> Result<Opt
     }
 }
 
-/// Whether the sweep converter of a cylinder or cone `surface` is cut into the spans the sweep of
-/// `form` is, as [`Surface::assert_valid`] asks (`SmSurfOfRevolution::Test #7`). A form continued
-/// past its arc has a span more at each end, and a converter of one span over them all evaluates
-/// as the form to rounding where the whole sweep is a fraction of a degree: a wider one is told
-/// apart by its points. True for any other surface, or without a converter.
+/// Whether the sweep converter of a cylinder or cone `surface` is cut into as many spans as the
+/// sweep of `form` is, or more ([`Surface::assert_valid`]'s `SmSurfOfRevolution::Test #7`). A form
+/// continued past its arc has a span more at each end, and a converter of one span over them all
+/// evaluates as the form to rounding where the whole sweep is a fraction of a degree: a wider one
+/// is told apart by its points. One span may turn further than a converter's does (a form's
+/// single span of 179 degrees), and is the same circle. True for any other surface, or without a
+/// converter.
 fn converter_has_the_spans_of(surface: &Surface, form: &BSplineSurface) -> Result<bool> {
     use crate::nurbs::b_spline_surface::SurfParamType;
     let SurfaceKind::Cone(c) = surface.kind() else {
@@ -4667,7 +4669,7 @@ fn converter_has_the_spans_of(surface: &Surface, form: &BSplineSurface) -> Resul
         SurfParamType::U
     };
     Ok(!c.rev.polar.is_polar_conversion_possible()
-        || form.knots(sweep, None)?.0.len() == c.rev.polar.natural_knots.len())
+        || form.knots(sweep, None)?.0.len() <= c.rev.polar.natural_knots.len())
 }
 
 /// Whether `surface` evaluates as `form` at the form's Greville parameters (each control
