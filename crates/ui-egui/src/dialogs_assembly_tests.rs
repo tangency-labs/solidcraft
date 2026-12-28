@@ -4968,6 +4968,30 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
     assert!((a.to_degrees() - lo).abs() < 1e-9 && (b.to_degrees() - hi).abs() < 1e-9, "{a} {b}");
 }
 
+/// A side whose search ran out of work says how far it was checked and leaves its field as it was:
+/// the last value checked clear is no limit.
+#[test]
+fn an_unfinished_limit_is_named_and_not_filled_in() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run("joint.create", json!({"type": "slider", "a": {"occurrence": a, "face": [20, 10, 5]}, "b": {"occurrence": b, "face": [30, 10, 5]}}))
+        .unwrap();
+    let doc = app.session.doc.clone();
+    app.dialog = edit_joint(&app, doc.assembly.joints[0].id);
+    let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the joint's dialog") };
+    let before = f.limits.clone();
+    let unfinished = json!({"values": [{"index": 0, "value": 0, "min": -3, "max": 4, "min_by": "budget", "max_by": "budget"}]});
+    fill_limits(&doc, f, Ok(unfinished));
+    assert_eq!(f.limits, before, "the last checked values are not joint limits");
+    let lines: Vec<&str> = f.found[0].lines().collect();
+    assert!(lines.len() == 2 && lines[0].contains("-3") && lines[1].contains('4'), "{:?}", f.found);
+    // The side that was found is filled in beside one that was not; the row is not ticked.
+    let half = json!({"values": [{"index": 0, "value": 0, "min": -3, "max": 4, "min_by": "budget", "max_by": {"a": "A:1", "b": "B:1"}}]});
+    fill_limits(&doc, f, Ok(half));
+    let (on, lo, hi) = &f.limits[0];
+    assert!(on == &before[0].0 && lo == &before[0].1 && hi.starts_with('4'), "{:?}", f.limits);
+}
+
 /// The search runs on the joint as the dialog has it, not as saved: a door edited to swing the
 /// other way (flipped) before Find Limits gets that door's limits, which OK then applies with it.
 /// A slider whose way out is free leaves that side's field as it was and the row unticked.
@@ -5986,7 +6010,8 @@ fn the_edit_dialog_sets_and_shows_a_joints_dynamics() {
     let mut d = edit_joint(&app, id).unwrap();
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
         f.dynamics[0][0] = "12.5".into();
-        f.dynamics[0][2] = "0.1".into();
+        // A decimal comma is a number too, as in the length fields (#1347).
+        f.dynamics[0][2] = "0,1".into();
     }
     for (id, p) in apply_commands(&app, &d).unwrap() {
         app.run(&id, p).unwrap();
@@ -6002,6 +6027,75 @@ fn the_edit_dialog_sets_and_shows_a_joints_dynamics() {
         app.run(&id, p).unwrap();
     }
     assert!(app.session.doc.assembly.joints[0].dynamics.is_empty());
+}
+
+/// The armature and drive `joint.dynamics` saves have no fields in Edit Joint, so OK keeps
+/// them, whatever it changes of the fields it shows.
+#[test]
+fn the_edit_dialog_keeps_a_joints_armature_and_drive() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run(
+        "joint.create",
+        json!({"type": "revolute", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}, "name": "J"}),
+    )
+    .unwrap();
+    app.run("joint.dynamics", json!({"joint": "J", "armature": 0.002, "drive_stiffness": 6.0, "drive_damping": 0.1, "drive_target": 0.2})).unwrap();
+    let id = app.session.doc.assembly.joints[0].id;
+    for effort in ["", "3"] {
+        let mut d = edit_joint(&app, id).unwrap();
+        if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+            f.dynamics[0][0] = effort.into();
+        }
+        for (id, p) in apply_commands(&app, &d).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let saved = app.session.doc.assembly.joints[0].dynamics[0].unwrap();
+        assert_eq!(saved.armature, Some(0.002), "{effort}");
+        let drive = saved.drive.unwrap_or_else(|| panic!("the drive is gone ({effort})"));
+        assert_eq!((drive.stiffness, drive.damping, drive.target), (6.0, 0.1, 0.2));
+    }
+}
+
+/// A joint changed to another type in Edit Joint keeps the armature and the drive of a value both
+/// types have, wherever it is among them, and loses those of a value the new type has not: a drive
+/// in N m/rad is never saved as one in N/m.
+#[test]
+fn a_joints_drive_goes_with_the_value_it_drives_when_the_type_changes() {
+    // The type, the value driven, the new type, and the value that has the drive after it.
+    for (from, index, to, kept) in [
+        ("revolute", 0, "slider", None),
+        ("slider", 0, "revolute", None),
+        ("slider", 0, "cylindrical", Some(1)),
+        ("revolute", 0, "cylindrical", Some(0)),
+        ("cylindrical", 1, "slider", Some(0)),
+    ] {
+        let mut app = two_boxes();
+        let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+        app.run(
+            "joint.create",
+            json!({"type": from, "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}, "name": "J"}),
+        )
+        .unwrap();
+        let dynamics = json!({"joint": "J", "index": index, "armature": 0.002, "drive_stiffness": 6.0, "drive_damping": 0.1, "drive_target": 0.2});
+        app.run("joint.dynamics", dynamics).unwrap();
+        let id = app.session.doc.assembly.joints[0].id;
+        let mut d = edit_joint(&app, id).unwrap();
+        if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+            f.select_kind(TYPES.iter().position(|t| *t == to).unwrap(), &app.session.doc);
+        }
+        for (id, p) in apply_commands(&app, &d).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let joint = &app.session.doc.assembly.joints[0];
+        assert_eq!(joint.kind, JointKind::parse(to).unwrap());
+        let driven: Vec<usize> = joint.dynamics.iter().enumerate().filter(|(_, d)| d.is_some()).map(|(i, _)| i).collect();
+        assert_eq!(driven, kept.into_iter().collect::<Vec<_>>(), "{from} to {to}: {:?}", joint.dynamics);
+        for d in joint.dynamics.iter().flatten() {
+            assert_eq!(d.armature, Some(0.002), "{from} to {to}");
+            assert_eq!(d.drive.map(|d| (d.stiffness, d.damping, d.target)), Some((6.0, 0.1, 0.2)), "{from} to {to}");
+        }
+    }
 }
 
 #[test]
@@ -6698,6 +6792,9 @@ fn interference_window_copies_its_results() {
 /// points as their picks. Ruled, Match, Fair, Morph and Surface Sweep went the same way, and
 /// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
 /// align points, a Patch's point off the faces and an Extend's up-to point off its target.
+/// Surface Loft and Boundary Surface on edges were refused, or went to another edge (#40102).
+/// Surface Extrude to a point, Rib, Web and the planes along a path, tangent and in the middle did
+/// it too (#40140).
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
@@ -6731,7 +6828,72 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
         p[key] = points;
         h.app.run("surface.blend", p).unwrap()["feature"].as_u64().unwrap()
     }
+    fn rib(h: &mut crate::scenario::Harness, command: &'static str) -> u64 {
+        h.app.run("sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 30], [60, 30]], "ids": ["a"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run(command, json!({"sketch": "R", "curves": ["a"], "thickness": 3, "draft": "2 deg", "pull": [0, 0, 1]})).unwrap()["feature"]
+            .as_u64()
+            .unwrap()
+    }
     let cases: Vec<(&str, Make)> = vec![
+        (
+            "surface.extrude to a point in the air",
+            Box::new(|h| {
+                sketch(h, "S", json!("XY"), [0, 0], [40, 40]);
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [20, 15, 30]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.extrude to a face",
+            Box::new(move |h| {
+                block(h);
+                sketch(h, "S", json!("XY"), [5, 5], [15, 15]);
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [30, 20, 20]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "solid.rib",
+            Box::new(move |h| {
+                block(h);
+                rib(h, "solid.rib")
+            }),
+        ),
+        (
+            "solid.web",
+            Box::new(move |h| {
+                block(h);
+                rib(h, "solid.web")
+            }),
+        ),
+        (
+            "construct.plane.tangent",
+            Box::new(move |h| {
+                h.app.run("solid.cylinder", json!({"base": [10, 10, 0], "diameter": 20, "height": 20, "body_name": "Cyl"})).unwrap();
+                run("construct.plane.tangent", json!({"face": {"face": [20, 10, 10]}, "at": [20, 10, 10]}))(h)
+            }),
+        ),
+        (
+            "construct.plane.midplane",
+            Box::new(move |h| {
+                block(h);
+                run("construct.plane.midplane", json!({"a": {"face": [0, 20, 10]}, "b": {"face": [60, 20, 10]}}))(h)
+            }),
+        ),
+        (
+            "construct.plane.along_path",
+            Box::new(move |h| {
+                block(h);
+                run("construct.plane.along_path", json!({"path": {"edge": [30, 40, 20]}, "t": 0.25}))(h)
+            }),
+        ),
+        (
+            "construct.point.along_path",
+            Box::new(move |h| {
+                block(h);
+                run("construct.point.along_path", json!({"path": {"edge": [30, 40, 20]}, "t": 0.25}))(h)
+            }),
+        ),
         ("surface.blend seam", Box::new(|h| blend(h, "seam", json!([[40, 10, 0], [50, 10, 0]])))),
         ("surface.blend align", Box::new(|h| blend(h, "align", json!([[45, 20, 0], [45, 20, 0]])))),
         (
@@ -6828,6 +6990,22 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
                     .unwrap()["feature"]
                     .as_u64()
                     .unwrap()
+            }),
+        ),
+        (
+            "surface.loft",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.loft", json!({"sections": [side(20), side(0)]}))(h)
+            }),
+        ),
+        (
+            "surface.boundary",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.boundary", json!({"u": [side(20), side(0)]}))(h)
             }),
         ),
         (
@@ -6982,14 +7160,55 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
 }
 
+/// Edit Feature of a Surface Extrude to a point in a moved part doesn't take the face of another
+/// part that lies where the point would be without the move.
+#[test]
+fn edit_surface_extrude_in_a_moved_part_leaves_another_parts_face_alone() {
+    let mut h = crate::scenario::Harness::new();
+    // Its top holds [20, 15, 30], the point as the moved part saves it.
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 5, "corner": [0, 0, 25], "body_name": "Other"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 15, 5]})).unwrap();
+    h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let made = h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [120, 30, 35]})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    let to = |app: &SolveApp| match &app.session.doc.feature(id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::SurfaceExtrude { extent, .. } => extent.to.unwrap().0,
+        other => panic!("{other:?}"),
+    };
+    let saved = Vec3::new(20.0, 15.0, 30.0);
+    assert!((to(&h.app) - saved).len() < 1e-9, "{:?}", to(&h.app));
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    assert!((to(&h.app) - saved).len() < 1e-6, "after an unchanged OK: {:?}", to(&h.app));
+}
+
 /// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
-/// unchanged form keeps the saved points, which the command takes where the sheet is shown.
+/// unchanged form keeps the saved points, which the command takes where the sheet is shown; the
+/// places of a Thicken's varying thickness among them.
 #[test]
 fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
     let cases = [
         ("surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5})),
         ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]], "in_place": true})),
+        ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]]})),
+        ("surface.offset", json!({"body": "Sheet", "faces": [[102, 2, 0]], "distance": 3})),
+        ("surface.ruled", json!({"body": "Sheet", "edges": [[110, 0, 0]], "distance": 3, "mode": "normal"})),
         ("surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Sheet", "edges": [[120, 5, 0]], "order": "g1"})),
+        (
+            "surface.fillet",
+            json!({"a": {"body": "Sheet", "point": [118, 5, 0]}, "b": {"body": "Post", "point": [113, 5, 5]}, "radius": 1, "trim": "none"}),
+        ),
+        (
+            "surface.chamfer",
+            json!({"a": {"body": "Post", "point": [113, 5, 5]}, "b": {"body": "Sheet", "point": [118, 5, 0]}, "distance": 1, "trim": "first"}),
+        ),
+        // Its window shows the size at the first place alone.
+        ("surface.thicken", json!({"bodies": ["Next"], "thickness": {"sizes": [{"at": [130, 0, 0], "size": 1}, {"at": [150, 0, 0], "size": 3}]}})),
     ];
     for (command, params) in cases {
         let mut h = crate::scenario::Harness::new();
@@ -7005,6 +7224,11 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
         }
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "space": "world", "translate": [100, 0, 0]})).unwrap();
+        // A post of the root standing on the sheet, past its hole.
+        h.app.run("sketch.create", json!({"plane": {"origin": [113, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Post"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, -5], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.patch", json!({"sketch": "Post", "body_name": "Post"})).unwrap();
         let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
         let saved = |app: &SolveApp| serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
         let before = saved(&h.app);
@@ -7013,6 +7237,66 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
         crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command}: {e}"));
         assert_eq!(saved(&h.app), before, "{command}");
     }
+}
+
+/// Edit Feature of a Surface Fillet made with the root active on a wall in a moved part (8 along
+/// y) and saved by 0.70.0, whose points are in the root's frame (#37978): the form opens with both
+/// surfaces, and OK on it unchanged puts the round where they meet, with the points now kept on
+/// their bodies. The floor is 40 by 33 and the wall 40 by 20, 15 from the floor's edge: the round
+/// alone is `40 pi`, y 15 to 17, and both trimmed are `520 + 720 + 40 pi`.
+#[test]
+fn edit_surface_fillet_saved_by_0_70_0_on_a_moved_part_opens_and_rounds_the_corner() {
+    let round = 40.0 * std::f64::consts::PI;
+    for (file, body, area, low, high) in [
+        ("surface-fillet-both-moved-part-0.70.0.sc", "Wall", 1240.0 + round, 15.0, 30.0),
+        ("surface-fillet-round-alone-moved-part-0.70.0.sc", "Round", round, 15.0, 17.0),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures").join(file);
+        h.app.run("doc.open", json!({ "path": path })).unwrap();
+        h.app.session.settle_recheck(true);
+        // The round alone came out differently and is kept as saved: Undo shows the rebuilt one.
+        if h.app.session.doc.features.iter().any(|f| f.name.ends_with("Saved Model")) {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::SurfaceFillet { .. })).unwrap().id;
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{file}: no dialog"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let state = h.app.session.world_state().unwrap();
+        let shown = state.bodies.iter().find(|b| b.name == body).unwrap_or_else(|| panic!("{file}: no {body}"));
+        let m = solidcraft_engine::kernel::measure(&shown.body).unwrap();
+        let got = m.area;
+        assert!((got - area).abs() < 1e-3, "{file}: area {got}, not {area}");
+        let (min, max) = (m.bbox.min, m.bbox.max);
+        assert!((min.y - low).abs() < 1e-3 && (max.y - high).abs() < 1e-3, "{file}: y {} to {}", min.y, max.y);
+        let solidcraft_engine::doc::FeatureKind::SurfaceFillet { picks_on_bodies, .. } = &h.app.session.doc.feature(id).unwrap().kind else {
+            panic!()
+        };
+        assert!(*picks_on_bodies, "{file}: the points are kept on their bodies");
+    }
+}
+
+/// Edit Feature of a two-distance Surface Chamfer saved by 0.70.0 in a part tilted 90 degrees, 3 mm
+/// along the wall and 1.5 along the floor (#38421): OK on the unchanged form leaves them there, the
+/// floor 40 by 13.5 with a bevel 40 long, 3 down.
+#[test]
+fn edit_surface_chamfer_saved_by_0_70_0_in_a_tilted_part_keeps_its_sides() {
+    use solidcraft_engine::doc::FeatureKind;
+    let mut h = crate::scenario::Harness::new();
+    let file = "../engine/src/tests/fixtures/surface-chamfer-tilted-part-0.70.0.sc";
+    h.app.run("doc.open", json!({ "path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file) })).unwrap();
+    h.app.session.settle_recheck(true);
+    let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::SurfaceChamfer { .. })).unwrap().id;
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().expect("no dialog");
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let FeatureKind::SurfaceChamfer { picks_on_bodies, up, .. } = &h.app.session.doc.feature(id).unwrap().kind else { panic!() };
+    assert!(*picks_on_bodies && up.is_none(), "edited, its rule kept: {up:?}");
+    let state = h.app.session.world_state().unwrap();
+    let floor = state.bodies.iter().find(|b| b.name == "Floor").unwrap();
+    let m = solidcraft_engine::kernel::measure(&floor.body).unwrap();
+    assert!((m.area - (540.0 + 40.0 * 11.25_f64.sqrt())).abs() < 1e-3 && (m.bbox.min.z + 3.0).abs() < 1e-3, "{} {:?}", m.area, m.bbox);
 }
 
 /// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
@@ -7504,4 +7788,20 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
     h.frames(2);
     assert!(h.app.session.occurrence_hidden(&[occ_a]), "V must hide A:1 after selecting it in Browser with both components picked");
     assert_eq!(angle_text(&h), "0 deg", "Angle must stay 0 deg when toggling visibility for Alignments");
+}
+
+#[test]
+fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.torus", &json!({"center": [10, 20, 30], "major": 8, "minor": 2, "body_name": "T"})).unwrap();
+    let st = s.world_state().unwrap();
+    let b = st.body("T").unwrap();
+    let index = (0..b.body.face_count())
+        .find(|&i| matches!(solidcraft_engine::kernel::face_surface(&b.body, i), Some(solidcraft_engine::kernel::FaceSurface::Torus { .. })))
+        .unwrap();
+    let snap = crate::dialogs_assembly::snap_of(&s, &Sel::Face { body: "T".into(), index, point: Vec3::new(20.0, 20.0, 30.0) }).unwrap();
+    assert_eq!(snap.kind, SnapKind::CircleCenter);
+    assert!(snap.at.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-6, "at={:?}", snap.at);
+    assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
+    assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
 }

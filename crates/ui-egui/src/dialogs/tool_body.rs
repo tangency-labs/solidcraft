@@ -31,6 +31,12 @@ pub trait ToolBody {
         self.show(fields);
     }
 
+    /// Present the fields a dialog was opened for. A host whose form scrolls brings them into view
+    /// when it opens, as it does a new note; after that they stay where the user scrolls them.
+    fn show_in_view<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>, _first_frame: &mut Option<u64>) -> bool {
+        self.show(fields)
+    }
+
     /// Present a disclosure before generating its potentially expensive contents.
     fn expanded(&mut self, id: &str, label: &str, default_open: bool) -> bool {
         let mut expanded = true;
@@ -124,7 +130,7 @@ pub trait ToolBody {
     /// The Endplate Connector's Edit Plate… button and plate preview.
     fn end_plate_preview(&mut self, _app: &mut SolveApp, _k: &mut crate::dialogs_end_plate::EndPlate) {}
     /// The GD&T fields of a model Datum Feature or Feature Control Frame: the drawing's own editor
-    /// ([`crate::drawing_workspace::gdt::fields`]). Returns the standard picked, when another one was.
+    /// ([`crate::drawing_workspace::gdt::fields`]). Returns the standard picked, when that changes something.
     fn gdt_fields(
         &mut self,
         _draft: &mut crate::drawing_workspace::gdt::Draft,

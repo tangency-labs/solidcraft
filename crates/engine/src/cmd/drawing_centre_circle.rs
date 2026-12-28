@@ -11,7 +11,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 use solidcraft_doc::drawing::centre_circle::{CentreCircle, MAX_CIRCLE_HOLES, MIN_CIRCLE_HOLES, names_a_hole_twice};
-use solidcraft_doc::drawing::centre_line::CentreLine;
+use solidcraft_doc::drawing::centre_line::{CentreLine, LineEnds};
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{CornerPick, Reference, Status};
 use solidcraft_doc::ids;
@@ -59,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<MadeResult>)
-        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); holes: 1 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: on paper, how far each centre mark and radial line runs past its hole's rim, and a centre line past each hole's centre (its mark's arm already reaches past the rim) → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); holes: 1 to 1024 face-on rim picks (one or two picks may also be open model arcs seen obliquely); overshoot_mm: on paper, how far each centre mark and radial line runs past its hole's rim, and a centre line past each hole's centre (its mark's arm already reaches past the rim) → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -149,13 +149,13 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
     } else {
         for edge in holes {
             let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-            let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm, end_overshoot_mm: None });
+            let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm, end_overshoot_mm: None, along: None });
             probe.add_centre_marks([mark.clone()]);
             made.marks.push(mark);
         }
         if let Some((a, b)) = centres {
             let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-            made.lines.push(Arc::new(CentreLine { id, view, a, b, overshoot_mm, end_overshoot_mm: None }));
+            made.lines.push(Arc::new(CentreLine { id, view, runs: LineEnds::Points { a, b }, overshoot_mm, end_overshoot_mm: None }));
             probe.add_centre_lines(made.lines.clone());
         }
     }

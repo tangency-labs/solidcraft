@@ -1,4 +1,4 @@
-Round the edges of a solid: the "R.03 typ" or "break all edges R.015" callout on a print, or the corner radius left in a pocket by the end mill. You pick the edges and the radius.
+Round the edges of a solid: the "R.03 typ" or "break all edges R.015" callout on a print, or the corner radius left in a pocket by the end mill. Pick the edges and a radius, or choose Full round to size a rounded end from its two sides.
 
 #### Before you start
 
@@ -14,11 +14,12 @@ Round the edges of a solid: the "R.03 typ" or "break all edges R.015" callout on
 | Edges | The edges to round. Click edges one by one, or click a face to take all of its edges. | The four vertical corners of a block, or the top face. |
 | Radius | The radius of the round. A new fillet starts at 2 mm, shown in the design's unit. | 0.03 in for a typical edge break. |
 | Type | Constant radius: one radius all along the edge. Chord length: the width across the round stays the same whatever angle the faces meet at. Variable radius: a radius at each end, and more along the edge if you add them. Curvature continuous: a smoother section where it meets flat faces (G2). Spline: the radius follows control radii you set along the edge. | Constant radius for almost everything on a machined part. Variable radius for a round that has to grow along an edge. |
+| Full round | Pick a side, the end to round, then the parallel side. The radius is half the distance between the sides and changes when you move a side. | A 6 mm thick tab gets a 3 mm radius at its end. |
 | Corners (Constant radius) | Shown when three or more of the picked edges meet at one corner, such as rounding every edge of a block in one Fillet. Tangent makes a rolling-ball corner. Curvature makes a smooth patch set back along each edge, with a Setback box. | Leave it on Tangent. That is the corner a ball end mill leaves. |
 | Face limits (Constant radius) | What happens when the radius is too big for the faces beside an edge. Exact radius stops and says why. Largest radius rounds every edge with the largest radius that fits, and shows the Applied Radius. Narrowed radius keeps the radius and narrows the round only where the faces run out. | Leave it on Exact radius, so a radius that doesn't fit is caught instead of quietly changed. |
 | Turns (Constant radius) | Where two rounds turn around a sharp corner edge, such as the rounds along the base of a boss at its upright edges. Auto (the default) runs the rounds on until they meet in a mitre, and turns them around the corner edge only where the mitre can't be made. Mitre always mitres. Swept rounds the turn where it can: the rolling ball passes the edge, and the rounds are one radius around a straight edge square to them; it mitres the rest and never stops where a mitre can be made. Fillets in designs saved before Auto mitred keep their rounded turns (they open as Swept), and fillets saved before Auto existed stay mitred. | Leave it on Auto for the clean mitre of a tray's or a tube's rim. Swept keeps a rounded inside corner, the corner a ball end mill leaves. |
 | End Radius, Swap Ends, Mid Radius (Variable radius) | The radius at the far end of the first edge, which end gets the start radius, and extra radii along the edge (Add Mid Radius). Smooth radius change blends between them instead of running straight. | A round that goes from 0.06 in at one end to 0.25 in at the other. |
-| Between faces | Pick two adjacent faces on one solid. Turn this on to round only their shared edges. Edit the fillet later to change those edges. | Round the edge between the front and top of a block. |
+| Between faces | Pick two faces on one solid to round only their shared edges. If one straight bevel from a Chamfer separates two flat faces, a constant round with Exact radius replaces that bevel. | Pick the front and top of a block, including when you chamfered the edge between them earlier. |
 | Tangent chain | Follows the edge around smooth (tangent) bends, so one pick rounds the whole run. | Leave it on for edges that flow into an existing round. |
 | Preview | Shows the round on the part while you set it up. | Leave it on. |
 
@@ -28,6 +29,15 @@ Round the edges of a solid: the "R.03 typ" or "break all edges R.015" callout on
 2. Click Fillet and click the four vertical corner edges. Set Radius to 0.25 in and click OK.
 3. Click Fillet again and click the top face. Edges shows 8 selected: the four straight edges and the four rounded corners.
 4. Set Radius to 0.03 in and click OK. The top edge has a 0.03 in round all the way around.
+
+#### Round the end of a tab
+
+1. Make a bar 40 mm long, 6 mm wide and 10 mm high.
+2. Open Fillet and choose **Full round** in Type.
+3. Pick one long upright face, the short upright end face, then the opposite long upright face. Click OK.
+4. Edit the bar's width to 8 mm. The rounded end grows from a 3 mm radius to a 4 mm radius.
+
+The three faces must be flat and on one solid. The end may slope across the bar. It must have four straight edges and no openings. The top and bottom must be perpendicular to the two edges where the end meets the sides. To repeat a full round, mirror or pattern the finished body. A feature copy cannot verify all three faces at the new location.
 
 #### Tips and common mistakes
 

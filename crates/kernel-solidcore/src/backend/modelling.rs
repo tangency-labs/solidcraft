@@ -4,7 +4,9 @@
 use solidcore_record::brep::history::FaceProv;
 use solidcore_record::{Loop2, Plane, Region2, Vec3};
 use solidcraft_kernel_api::assembly::Assembly;
-use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, Modelling, Primitive, RevolveSides, Taper, ThickWall, TrimKeep};
+use solidcraft_kernel_api::{
+    Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, FirstFace, Modelling, Primitive, RevolveSides, Taper, ThickWall, TrimKeep,
+};
 use solidcraft_kernel_api::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
 
 use crate::SplitTool;
@@ -82,8 +84,8 @@ impl Modelling for Solidcore {
         crate::blend::chamfer_carrying_face(body, edges, distance)
     }
 
-    fn chamfer_sides_carrying_face(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-        crate::blend::chamfer_sides_carrying_face(body, edges, d1, side, flip)
+    fn chamfer_sides_carrying_face(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
+        crate::blend::chamfer_sides_carrying_face(body, edges, d1, side, first)
     }
 
     fn chamfer_sides(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
@@ -159,6 +161,10 @@ impl Modelling for Solidcore {
 
     fn swept_volume(&self, body: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
         crate::swept_volume::swept_volume(body, motion)
+    }
+
+    fn swept_volume_direct(&self, body: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+        crate::swept_volume::swept_volume_direct(body, motion)
     }
 
     fn swept_parts(&self, body: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
