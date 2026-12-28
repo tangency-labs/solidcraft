@@ -230,7 +230,7 @@ pub(in crate::blend) fn planar_openings(
 ) -> Result<Vec<crate::blend::fill_to_mitre::Opening>> {
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
-    'rims: for &rim in target.edge_list() {
+    for &rim in target.edge_list() {
         k.check_cancelled(OP)?;
         if seen.contains(&rim) {
             continue;
@@ -260,30 +260,14 @@ pub(in crate::blend) fn planar_openings(
             if !exact {
                 continue;
             }
-            let Some(surface) = face::p2::surface(target, support)? else {
-                continue;
-            };
-            let SurfaceKind::Plane(plane) = surface.kind() else {
-                continue;
-            };
-            let support = [plane.position().origin(), plane.evaluate_normal()];
             let mut planes = Vec::new();
-            let mut rim = Vec::new();
-            for (edge, _, geom) in &opening.walls {
-                let (Some(a), Some(b)) = edge::start_end_vertices(target, *edge)? else {
-                    continue 'rims;
-                };
-                rim.push([vertex::point(target, a)?, vertex::point(target, b)?]);
+            for (_, _, geom) in &opening.walls {
                 if let ContinuedWall::Plane { origin, outward } = geom {
                     planes.push([*origin, *outward]);
                 }
             }
             seen.extend(opening.walls.iter().map(|&(edge, _, _)| edge));
-            found.push(crate::blend::fill_to_mitre::Opening {
-                walls: planes,
-                support,
-                rim,
-            });
+            found.push(crate::blend::fill_to_mitre::Opening { walls: planes });
             break;
         }
     }

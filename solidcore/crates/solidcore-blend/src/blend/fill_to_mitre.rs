@@ -33,10 +33,8 @@
 use crate::blend::fill_past_flat::{across, meet, normal_on, of_face_first, others_at, Flat};
 use crate::blend::straight_wedge::{flat_wedge, StraightWedge, CORNER};
 use crate::blend::wall_carried_down::{Prism, Stroke};
-use crate::curve::curve::CurveKind;
 use crate::eval::vec::VecExt;
 use crate::math::det;
-use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::{edge, face, vertex, EdgeId, FaceId, VertexId};
@@ -577,15 +575,11 @@ pub fn faces_of(k: &Kernel, piece: &Brep, fill: &FillToMitre) -> Result<[Vec<usi
     Ok([round, hidden])
 }
 
-/// One bounded opening, retaining its own straight rim on its exact planar support.
+/// One bounded opening with a straight rim in a plane.
 #[derive(Debug)]
 pub struct Opening {
     /// Planes facing into the continued void.
     pub(in crate::blend) walls: Vec<[Vec3; 2]>,
-    /// The support's origin and normal.
-    pub(in crate::blend) support: [Vec3; 2],
-    /// Both vertices of every straight rim edge, in the loop's order.
-    pub(in crate::blend) rim: Vec<[Point3; 2]>,
 }
 
 /// The convex planar openings whose continued void may remove a planned piece, each as
@@ -680,104 +674,4 @@ pub fn in_opening(k: &Kernel, missing: &Brep, openings: &[Opening]) -> Result<bo
                 })
             })
     }))
-}
-
-/// Whether one opening's entire mouth lies strictly inside the piece's footprint on that
-/// opening's supporting wall. Only an actual planar face with one straight boundary can
-/// certify this. The intersection of its oriented inward edge half-planes lies inside the
-/// face (also for a concave boundary). Containing every mouth vertex in that intersection
-/// therefore contains every straight rim edge and the enclosed mouth, not just samples.
-/// Contact within arithmetic rounding is unknown, never strict containment.
-///
-/// # Errors
-/// The kernel's errors from reading the footprint's topology and geometry; cancellation.
-pub fn covers_opening(k: &Kernel, piece: &Brep, openings: &[Opening]) -> Result<bool> {
-    for opening in openings {
-        if opening.rim.len() < 3 {
-            continue;
-        }
-        for &f in piece.face_list() {
-            k.check_cancelled(OP)?;
-            if covers_mouth(piece, f, opening)? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// A rounding allowance for a plane evaluation; it shrinks the accepted footprint.
-fn plane_rounding(p: Point3, at: Point3, normal: Vec3) -> f64 {
-    64.0 * f64::EPSILON * (p.length() + at.length()) * normal.length()
-}
-
-/// The whole rim in one planar footprint's inward edge half-planes.
-fn covers_mouth(piece: &Brep, f: FaceId, opening: &Opening) -> Result<bool> {
-    let Some(surface) = face::p2::surface(piece, f)? else {
-        return Ok(false);
-    };
-    let SurfaceKind::Plane(plane) = surface.kind() else {
-        return Ok(false);
-    };
-    if surface.net_is_fitted() {
-        return Ok(false);
-    }
-    let at = plane.position().origin();
-    let normal = plane.evaluate_normal();
-    let [support_at, support_normal] = opening.support;
-    // Coplanarity to arithmetic rounding only, with no model or trim tolerance.
-    let parallel = normal.cross(support_normal).length();
-    let off = (at - support_at).dot(support_normal).abs();
-    if !parallel.is_finite()
-        || parallel > 64.0 * f64::EPSILON * normal.length() * support_normal.length()
-        || !off.is_finite()
-        || off > plane_rounding(at, support_at, support_normal)
-    {
-        return Ok(false);
-    }
-    let loops = crate::query::api_queries::face_get_boundary_loops(piece, f)?;
-    if loops.edge_counts.len() != 1 || loops.edges.len() < 3 {
-        return Ok(false);
-    }
-    let mut boundary = Vec::new();
-    let mut area = 0.0_f64;
-    let mut area_error = 0.0_f64;
-    for (&e, orientation) in loops.edges.iter().zip(&loops.orientations) {
-        let Some(curve) = edge::curve(piece, e)? else {
-            return Ok(false);
-        };
-        if !matches!(curve.kind(), CurveKind::Line(_)) {
-            return Ok(false);
-        }
-        let (Some(a), Some(b)) = edge::start_end_vertices(piece, e)? else {
-            return Ok(false);
-        };
-        let a = vertex::point(piece, a)?;
-        let b = vertex::point(piece, b)?;
-        let (a, b) = match orientation {
-            OrientType::Same => (a, b),
-            OrientType::Opposite => (b, a),
-            _ => return Ok(false),
-        };
-        if !a.is_finite() || !b.is_finite() {
-            return Ok(false);
-        }
-        area += (a - at).cross(b - at).dot(normal);
-        area_error += plane_rounding(a, at, normal) * (b.length() + at.length());
-        boundary.push([a, b]);
-    }
-    if !area.is_finite() || !area_error.is_finite() || area.abs() <= area_error {
-        return Ok(false);
-    }
-    for [a, b] in boundary {
-        let inward = normal.cross(b - a) * area.signum();
-        for &p in opening.rim.iter().flatten() {
-            let distance = (p - a).dot(inward);
-            let slack = plane_rounding(p, a, inward);
-            if !p.is_finite() || !distance.is_finite() || !slack.is_finite() || distance <= slack {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
 }

@@ -177,7 +177,7 @@ pub(super) fn join(
         // joined earlier in this loop. Certify the omission before attempting the union.
         let failed = crate::session::failed_so_far();
         let note = crate::session::note();
-        match omitted_in_opening(original, &piece, &missing) {
+        match omitted_in_opening(original, &missing) {
             Ok(true) => continue,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
@@ -227,9 +227,8 @@ fn piece(fill: &FillToMitre, contract: Contract) -> Result<Option<Body>> {
 
 /// Checks an unfilled result before it replaces the input. Each whole planned piece must
 /// already be present, but for what one bounded opening takes from it (its exact difference
-/// from the round is empty or certified wholly in that opening), or cover one opening's
-/// entire mouth on its supporting wall. A pocket crossing just part of a piece cannot excuse
-/// what is missing beside the pocket.
+/// from the round is empty or certified wholly in that opening). A pocket crossing just part
+/// of a piece, or opening in the middle of it, cannot excuse what is missing beside the pocket.
 ///
 /// # Errors
 /// A typed refusal when a piece is missing and containment is not proved; cancellation,
@@ -272,7 +271,7 @@ fn unfilled_in_openings(
         };
         // A pocket may cut a corner off a piece that is otherwise there: only what is
         // missing has to be the pocket's.
-        if omitted_in_opening(original, &piece, &missing)? {
+        if omitted_in_opening(original, &missing)? {
             continue;
         }
         return Ok(false);
@@ -280,16 +279,13 @@ fn unfilled_in_openings(
     Ok(true)
 }
 
-/// Whether the existing opening certificates permit leaving this difference unfilled.
+/// Whether one opening takes all of this difference, so that it may stay unfilled.
 /// Construction and final validation ask the same question of the same whole piece.
-fn omitted_in_opening(original: &Body, piece: &Body, missing: &Body) -> Result<bool> {
+fn omitted_in_opening(original: &Body, missing: &Body) -> Result<bool> {
     let openings = read_body(CALL, original, |k, b| {
         Ok(Ok::<_, Error>(kernel::openings(k, b)?))
     })??;
-    Ok(
-        read_body(CALL, missing, |k, b| kernel::in_opening(k, b, &openings))?
-            || read_body(CALL, piece, |k, b| kernel::covers_opening(k, b, &openings))?,
-    )
+    read_body(CALL, missing, |k, b| kernel::in_opening(k, b, &openings))
 }
 
 /// Marks the faces of `piece` at the places `hidden`, which its join must leave nothing of.

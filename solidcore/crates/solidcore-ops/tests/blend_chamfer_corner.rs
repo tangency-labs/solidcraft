@@ -4422,68 +4422,63 @@ fn a_window_s_four_rounds_each_end_on_their_own_two_foot_chamfers() {
 }
 
 /// The issue's 1 and 0.8 with a small square duct through the wall `x = 0`, opening between the
-/// two chamfers' planes where the lower one runs on under the round: running it on would close
-/// the duct's mouth, so the round ends on the first chamfer alone, as it did.
-#[test]
-fn an_inside_corner_s_round_leaves_a_duct_between_its_foot_chamfers_open() {
-    use solidcore_ops::boolean::boolean;
-    use solidcore_ops::BooleanOp;
-    all_fixes();
-    let b = ell_with_chamfered_feet([1.0; 2], [0.8; 2]);
-    let duct = make_box([-11.0, 1.5, 1.3], [12.0, 0.4, 0.4]).unwrap();
-    let b = boolean(b, duct, BooleanOp::Subtract).unwrap().unwrap();
-    let before = b.volume(1e-12).unwrap();
-    let e = [edge_at(&b, [0.0, 0.0, 6.5])];
-    blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled).unwrap();
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    // the first chamfer's plane under the whole round: `11 (1 - pi / 4) r^2` less the integral of
-    // `y` over the section, `(5 / 6 - pi / 4) r^3`
-    let quarter = std::f64::consts::FRAC_PI_4;
-    let want = 11.0 * 9.0 * (1.0 - quarter) - 27.0 * (5.0 / 6.0 - quarter);
-    let added = b.volume(1e-12).unwrap() - before;
-    assert!((added - want).abs() < 1e-6, "{added} vs {want}");
-}
-
-/// A reflected and turned low duct must retain the first-flat round, just like the original
-/// low-duct test above. Its mouth has `1.5 < y < 1.9` and `1.3 < z < 1.7`, strictly
-/// between the footprint's lines `z = 0.8` and `z = 1+y`, with `0 < y < 3`.
-/// The unchanged addition is `11 A-M`, `A=9(1-pi/4)`, `M=27(5/6-pi/4)`.
-/// The whole-piece-only guard refuses it: the piece is not contained in the duct.
-#[test]
-fn a_mirrored_low_duct_keeps_its_round_ending_on_the_first_flat() {
+/// two chamfers' planes where the lower one runs on under the round: `1.5 < y < 1.9` and
+/// `1.3 < z < 1.7`, strictly between the footprint's lines `z = 0.8` and `z = 1 + y`. Running
+/// the lower plane on would close the duct's mouth. Ending the round on the first chamfer alone
+/// leaves out the rest of the piece round the mouth, about 0.94 mm3, so the round is refused and the
+/// part is left as it was, whichever way round it stands. `slotted` adds a slot in the other
+/// wall, which the round passes on its own
+/// ([`an_inside_corner_round_keeps_a_slot_above_unlike_feet`]): it excuses nothing here.
+fn check_duct_between_foot_chamfers_is_refused(slotted: bool) {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{BooleanOp, Turn};
 
     all_fixes();
-    let b = ell_with_chamfered_feet([1.0; 2], [0.8; 2]);
-    let duct = make_box([-11.0, 1.5, 1.3], [12.0, 0.4, 0.4]).unwrap();
-    let b = boolean(b, duct, BooleanOp::Subtract).unwrap().unwrap();
-    b.transform(&[
-        [0.0, 1.0, 0.0, 0.0],
-        [-1.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, -1.0, 0.0],
-        [0.0, 0.0, 12.0, 1.0],
-    ])
-    .unwrap();
-    let before = b.volume(1e-12).unwrap();
-    blend_with(
-        &b,
-        Blend::Round,
-        &[edge_at(&b, [0.0, 0.0, 5.5])],
-        &[3.0],
-        &[],
-        Corners::Filled,
-        BlendOptions {
-            turn: Turn::Auto,
-            ..BlendOptions::default()
-        },
-    )
-    .unwrap();
-    let quarter = std::f64::consts::FRAC_PI_4;
-    let want = 99.0 * (1.0 - quarter) - 27.0 * (5.0 / 6.0 - quarter);
-    let added = b.volume(1e-12).unwrap() - before;
-    assert!((added - want).abs() < 1e-6, "{added} vs {want}");
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    for turned in [false, true] {
+        let mut b = ell_with_chamfered_feet([1.0; 2], [0.8; 2]);
+        let duct = make_box([-11.0, 1.5, 1.3], [12.0, 0.4, 0.4]).unwrap();
+        b = boolean(b, duct, BooleanOp::Subtract).unwrap().unwrap();
+        if slotted {
+            let slot = make_box([1.5, -11.0, 5.0], [3.0, 12.0, 2.0]).unwrap();
+            b = boolean(b, slot, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        if turned {
+            b.transform(&[
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 12.0, 1.0],
+            ])
+            .unwrap();
+        }
+        let record = b.to_record().unwrap().0;
+        let made = blend_with(
+            &b,
+            Blend::Round,
+            &[edge_at(&b, [0.0, 0.0, if turned { 5.5 } else { 6.5 }])],
+            &[3.0],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Auto,
+                ..BlendOptions::default()
+            },
+        );
+        assert!(made.is_err(), "slotted={slotted} turned={turned}");
+        assert_eq!(b.to_record().unwrap().0, record);
+    }
+}
+
+/// The duct alone.
+#[test]
+fn an_inside_corner_s_round_is_refused_where_a_duct_opens_between_its_foot_chamfers() {
+    check_duct_between_foot_chamfers_is_refused(false);
+}
+
+/// A slot in the other wall doesn't let the round through without its piece.
+#[test]
+fn a_slot_in_the_other_wall_does_not_excuse_a_duct_between_the_foot_chamfers() {
+    check_duct_between_foot_chamfers_is_refused(true);
 }
 
 /// Extend the low duct's mouth to `y=3.1`, 0.1 mm beyond the footprint's end at `y=3`.
