@@ -4177,7 +4177,60 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     doc.feature_mut(other).unwrap().body_names = vec!["Seed (2)".into()];
     doc.appearances.bodies.insert("Seed".into(), red.clone());
     doc.propagate_copy_appearances(&[("Seed", Some(gold.clone()))]);
-    assert_eq!(looks(&doc), [Some(gold.clone()), Some(gold), Some(green), Some(red)]);
+    assert_eq!(looks(&doc), [Some(gold.clone()), Some(gold.clone()), Some(green), Some(red.clone())]);
+
+    // Two features that are both off hold one name: whose copy its look is can't be told, so neither
+    // seed changes it. The one that is on has the name.
+    let mut doc = Document::new("one name, two features");
+    let mirror = |doc: &mut Document, seed: &str, copy: &str| {
+        let kind = FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: PlaneRef::Origin { name: "YZ".into() },
+            bodies: vec![seed.into()],
+            combine: false,
+            placements: Vec::new(),
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec![copy.into()];
+        id
+    };
+    let (first, second) = (mirror(&mut doc, "A", "Copy"), mirror(&mut doc, "B", "Copy"));
+    for body in ["A", "B", "Copy"] {
+        doc.appearances.bodies.insert(body.into(), red.clone());
+    }
+    let recolour = |doc: &mut Document, seed: &str, look: &Look| {
+        let old = doc.appearances.bodies.insert(seed.into(), look.clone());
+        doc.propagate_copy_appearances(&[(seed, old)])
+    };
+    doc.feature_mut(first).unwrap().suppressed = true;
+    doc.feature_mut(second).unwrap().suppressed = true;
+    assert!(recolour(&mut doc, "B", &gold).is_empty() && recolour(&mut doc, "A", &blue).is_empty());
+    assert_eq!(doc.appearances.bodies["Copy"], red);
+    recolour(&mut doc, "A", &red);
+    doc.feature_mut(first).unwrap().suppressed = false;
+    assert_eq!(recolour(&mut doc, "A", &blue), ["Copy"]);
+
+    // A moved copy of what a suppressed feature makes, with no evaluation to tell its bodies.
+    let mut doc = Document::new("moved copy of a feature's bodies");
+    let made = mirror(&mut doc, "A", "B");
+    let kind = FeatureKind::Move {
+        bodies: Vec::new(),
+        body_features: vec![FeatureId(made)],
+        translate: [Expr::from("0"), Expr::from("40"), Expr::from("0")],
+        rotate_axis: None,
+        rotate_about: None,
+        origin: None,
+        angle: None,
+        copy: true,
+        carry: Vec::new(),
+        leave: Vec::new(),
+        follows_bodies: None,
+        copy_frames: Vec::new(),
+    };
+    let moved = doc.add_feature(kind, None).unwrap();
+    doc.feature_mut(moved).unwrap().body_names = vec!["C".into()];
+    doc.feature_mut(made).unwrap().suppressed = true;
+    assert_eq!(recolour(&mut doc, "A", &blue), ["B", "C"]);
 }
 
 #[test]
