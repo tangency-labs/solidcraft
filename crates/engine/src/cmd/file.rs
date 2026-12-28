@@ -1850,6 +1850,10 @@ const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of th
 /// The wait polls the caller's stop (`stop`, this thread's kernel stop token and
 /// evaluation progress watch): on a stop it returns the import without the check's warnings, with
 /// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running.
+///
+/// Taking healed parts evaluates the import again. Where the recent reads have let go of its read
+/// by then, that reads the file again and starts another check, which is waited for as well
+/// (#41498). It heals the parts as the first did, so nothing is evaluated a third time.
 fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value) {
     // An assembly whose parts are files of their own (STEP XML) has an Import feature for each.
     let added = out["features_added"].as_array().into_iter().flatten().filter_map(Value::as_u64);
@@ -1861,22 +1865,27 @@ fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, ou
 
 /// [`add_import_check_warnings`] of one Import feature.
 fn add_feature_check_warnings(s: &mut Session, feature: u64, stop: &solidcraft_kernel::Stop, out: &mut Value) {
-    let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
-    match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
-        solidcraft_kernel::ImportCheckWait::Finished(_) => {}
-        // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
-        solidcraft_kernel::ImportCheckWait::Cancelled => return,
-        solidcraft_kernel::ImportCheckWait::Stopped => {
-            if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut)
-                && !warnings.iter().any(|w| w == IMPORT_CHECK_WAIT_STOPPED)
-            {
-                warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
+    let report = loop {
+        let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
+        match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
+            solidcraft_kernel::ImportCheckWait::Finished(_) => {}
+            // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
+            solidcraft_kernel::ImportCheckWait::Cancelled => return,
+            solidcraft_kernel::ImportCheckWait::Stopped => {
+                if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut)
+                    && !warnings.iter().any(|w| w == IMPORT_CHECK_WAIT_STOPPED)
+                {
+                    warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
+                }
+                return;
             }
-            return;
         }
-    }
-    s.settle_import_checks();
-    let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
+        s.settle_import_checks();
+        let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
+        if !report.checking() {
+            break report;
+        }
+    };
     let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut) else { return };
     for issue in report.issues.iter().filter(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
         if !warnings.iter().any(|w| w.as_str() == Some(issue.detail.as_str())) {
@@ -1892,17 +1901,25 @@ fn add_feature_check_warnings(s: &mut Session, feature: u64, stop: &solidcraft_k
 /// [`add_import_check_warnings`] does, leaves them running. Only the model takes them, as an open
 /// that finds the checked import evaluates it: the design stays as its file has it, for the model
 /// kept for that file (#38967), and what follows the healed parts (joints, mirrored occurrences)
-/// is placed by the refresh that ends the open.
+/// is placed by the refresh that ends the open. A check that evaluation starts is waited for too, as
+/// [`add_import_check_warnings`] does.
 fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
-    let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
-    let ended = running.iter().all(|checks| {
-        let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
-        !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
-    });
-    if ended && opened.model.settle_import_checks() {
-        opened.model.evaluate_shared(&opened.doc);
+    loop {
+        let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
+        let ended = running.iter().all(|checks| {
+            let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
+            !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
+        });
+        if !ended {
+            return false;
+        }
+        if opened.model.settle_import_checks() {
+            opened.model.evaluate_shared(&opened.doc);
+        }
+        if !opened.model.checking_imports() {
+            return true;
+        }
     }
-    ended
 }
 
 /// Add the envelope of an import that answered `out`: a box around every body it placed, in its
@@ -11959,6 +11976,37 @@ Shape { geometry Box { size 2 2 2 } }",
             assert!(!s.is_dirty());
             let volume = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().volume;
             assert!((volume - 8707.0).abs() < 0.55, "{volume}");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// Taking the parts a check healed evaluates the import again, with its read taken from the
+    /// recent reads of this process. Where those have let go of it, as when another test empties
+    /// them, the file is read again and a second check of its parts starts: `file.insert_step` and
+    /// `doc.open` wait for that one too (#41498). The healed part measures 8707 mm3 (#38276, whose
+    /// test works it out).
+    #[test]
+    fn an_import_read_again_as_its_healed_parts_are_taken_is_not_left_being_checked() {
+        let step = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
+        let mut doc = Document::new("Holder");
+        let id = doc.add_feature(solidcraft_io::step_import_feature(step.as_bytes(), "part.step").unwrap().kind, None).unwrap();
+        for command in ["file.insert_step", "doc.open"] {
+            solidcraft_kernel::forget_recent_step_imports();
+            let mut s = Session::opened(doc.clone(), None);
+            let checks = s.model.result(id).and_then(|r| r.import_report.clone()).unwrap().checks.clone();
+            checks.wait();
+            assert!(checks.heals().is_some() && s.model.has_pending_import_checks(), "{command}: there are healed parts to take");
+            solidcraft_kernel::forget_recent_step_imports();
+            let stop = s.stop_token();
+            if command == "doc.open" {
+                assert!(settle_opened_imports(&mut s, &stop));
+            } else {
+                add_import_check_warnings(&mut s, &stop, &mut json!({"feature": id, "warnings": []}));
+            }
+            assert!(!s.model.checking_imports(), "{command}: a check is still running");
+            assert!(!s.model.has_pending_import_checks(), "{command}: what a check found is not in");
+            let volume = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().volume;
+            assert!((volume - 8707.0).abs() < 0.55, "{command}: {volume}");
         }
     }
 
