@@ -121,10 +121,12 @@ pub enum Measure {
     /// ([`Surface::extended_by_distance`]). For a caller that grows the faces of a sheet one
     /// by one and sews them again: their sides then run on as the surfaces' own parameter
     /// lines, as it finds where they meet ([`extend_distances_at_corners`]).
-    /// A closed planar rim trimmed on a cylinder grows along its rulings instead of by a
-    /// geodesic offset ([`extend_closed_cylindrical_rim`]): a target can then set its boundary
-    /// beyond the distance at which a constant-width band would fold.
     AtMiddle,
+    /// As [`Measure::AtMiddle`], for a sheet grown long only to be cut back to a target, which
+    /// sets the final boundary. A closed planar rim trimmed on a cylinder then grows along its
+    /// rulings instead of by a geodesic offset ([`extend_closed_cylindrical_rim`]), also past
+    /// the distance at which a band of constant width would fold.
+    ToTarget,
 }
 
 /// What a caller may want to say about an extension that built ([`extend_sheet_measured`]).
@@ -561,7 +563,7 @@ fn one_face(
                 // A target sets the final boundary. A closed rim can grow along the cylinder's
                 // rulings without the focal limit of a constant-width geodesic offset. Decide
                 // from its geometry, before building: a failure of this construction is kept.
-                let along = if measure == Measure::AtMiddle
+                let along = if measure == Measure::ToTarget
                     && how == Continuity::Natural
                     && distance > b.tolerance()
                 {
@@ -570,13 +572,13 @@ fn one_face(
                     None
                 };
                 if let Some(made) = along {
-                    return Ok(finish_curved_trim(k, b, f, made)?.map(plain));
+                    return Ok(finish_curved_trim(k, b, f, picked, made)?.map(plain));
                 }
                 return Ok(curved_trim_grown(k, b, f, picked, how, distance, true)?.map(plain));
             }
             Err(e) => return Ok(Err(e)),
         };
-        if measure == Measure::AtMiddle || surf.distance_is_uniform(k, grow, how)? {
+        if measure != Measure::AllAlong || surf.distance_is_uniform(k, grow, how)? {
             return Ok(surface_grown(
                 k,
                 b,
@@ -761,7 +763,7 @@ fn curved_trim_grown(
     } else {
         extend_trim_past_the_sides_told(k, b, f, picked, distance, how)
     };
-    finish_curved_trim(k, b, f, grown)
+    finish_curved_trim(k, b, f, picked, grown)
 }
 
 /// Carries the source's attributes onto a curved trim's result, with the same typed refusals
@@ -770,6 +772,7 @@ fn finish_curved_trim(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
+    picked: EdgeId,
     grown: solidcore::Result<TrimExtension>,
 ) -> solidcore::Result<Result<Brep>> {
     let made = match grown {

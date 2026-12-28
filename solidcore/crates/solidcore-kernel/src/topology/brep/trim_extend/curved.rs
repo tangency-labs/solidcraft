@@ -637,6 +637,7 @@ fn translated_rim(k: &Kernel, outer: &[Use], rim: &Rim<'_>, shift: Vec3) -> Resu
     let mut trim = Trim {
         outer: Vec::new(),
         fresh: Vec::new(),
+        run_on: Vec::new(),
     };
     // Start at the retained rim, as for a one-edge rim. Keep every source edge, including
     // subdivision vertices, so both the face constructor and the history see the full chain.
