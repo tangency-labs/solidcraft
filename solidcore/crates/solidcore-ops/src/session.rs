@@ -619,27 +619,47 @@ pub fn settling_short_lines<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&
 /// the same. Where it has no answer that stands and the other way to turn an end differs, a
 /// second round turns them that way ([`HookTurns::ByCurve`]), and its answer is returned, a
 /// refusal too: a caller may act on what it was refused for, as [`HookTurns::ByCurve`] is what
-/// every other operation uses. Which answer a round gives, and what `stands` is to be, are as for
-/// [`settling_contacts`].
+/// every other operation uses. The very first try keeps edges whole through such a point
+/// ([`ContactReadings::keeping_edges_whole`], tangency-labs/solidcraft#37302); where that made a
+/// difference and the answer does not stand, the rounds begin without it. Which answer a round
+/// gives, and what `stands` is to be, are as for [`settling_contacts`].
 pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let crossings = CONTACTS.with(|c| c.borrow().crossings().clone());
-    let mut round = |turns| settled_node_ends(turns, &crossings, &mut attempt, &stands);
-    let (first, stood, in_doubt) = round(HookTurns::ByControlPoint);
+    let whole = ContactReadings::drawing(NodeEnds::Straight)
+        .turning(HookTurns::ByControlPoint)
+        .with_crossings(&crossings)
+        .keeping_edges_whole();
+    let first = reading_contacts(whole.clone(), &mut attempt);
+    let made = if whole.kept_an_edge_whole() {
+        if stands(&first) {
+            return first;
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
+        None
+    } else {
+        // (the first round's own first try, then)
+        Some((whole, first))
+    };
+    let mut round = |turns, made| settled_node_ends(turns, made, &crossings, &mut attempt, &stands);
+    let (first, stood, in_doubt) = round(HookTurns::ByControlPoint, made);
     if !in_doubt || stood.unwrap_or_else(|| stands(&first)) {
         return first;
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
-    round(HookTurns::ByCurve).0
+    round(HookTurns::ByCurve, None).0
 }
 
 /// One round of [`settling_node_ends`]: `attempt` with the ends of cut curves turned by `turns`,
 /// and once more where its answer does not stand and an end drawn straight was turned away from
 /// the curve it runs on into there, then with such ends as traced ([`NodeEnds::Paired`],
 /// tangency-labs/solidcraft#36869). The answer, whether it stands where that was asked, and
-/// whether the other [`HookTurns`] turned an end differently in either.
+/// whether the other [`HookTurns`] turned an end differently in either. `made` is the first answer
+/// where there is one already, with the readings it was made by.
 fn settled_node_ends<T>(
     turns: HookTurns,
+    made: Option<(ContactReadings, T)>,
     crossings: &AddedCrossings,
     attempt: &mut impl FnMut() -> T,
     stands: &impl Fn(&T) -> bool,
@@ -649,8 +669,12 @@ fn settled_node_ends<T>(
             .turning(turns)
             .with_crossings(crossings)
     };
-    let (straight, paired) = (by(NodeEnds::Straight), by(NodeEnds::Paired));
-    let first = reading_contacts(straight.clone(), &mut *attempt);
+    let paired = by(NodeEnds::Paired);
+    let (straight, first) = made.unwrap_or_else(|| {
+        let straight = by(NodeEnds::Straight);
+        let first = reading_contacts(straight.clone(), &mut *attempt);
+        (straight, first)
+    });
     let others = straight.turned_a_pair().then(|| paired.clone());
     let (answer, stood) = settling(first, others.into_iter().collect(), attempt, stands);
     let in_doubt = straight.hook_in_doubt() || paired.hook_in_doubt();
