@@ -1546,10 +1546,7 @@ impl BSplineSurface {
                 break;
             }
         }
-        if !failed {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(!failed)
     }
 
     // ---- bounding boxes ---------------------------------------------------------------
