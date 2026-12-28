@@ -1433,7 +1433,7 @@ or `config.table` without `reply: "short"` when the full records are needed.
   is not allowed by default, and hidden files or folders (`.git`, `.env`, etc.) inside a design
   folder remain blocked. Verify that every `--allow-path DIR` directory already exists before the
   server starts, also when the client restarts it (missing folders are logged to stderr as
-  `allow-path ... ignored` and named in the refusal), and pass
+  `allow-path ... ignored`, and a refusal names one when the refused path is in it), and pass
   `--require-allow-path` in scripts to fail fast if none are usable.
 
 ## Demo: an enclosure built over MCP

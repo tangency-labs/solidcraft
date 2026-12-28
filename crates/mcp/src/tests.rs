@@ -4075,32 +4075,43 @@ fn a_bridged_server_sends_the_folders_the_agent_saved_designs_in() {
 
 /// #28320, bridged: a folder given with `--allow-path` that was not there when the server started is
 /// left out for the whole run. The app that refuses a path in it can't know, so the server says it.
+/// It names only the folder the refused path is in, and says nothing for any other error.
 #[test]
 fn a_bridged_refusal_names_the_allowed_folder_the_server_left_out() {
     solidcraft_engine_app::install();
     use solidcraft_engine::io::vfs::PathScope;
     let base = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-left-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    let (there, late) = (base.join("there"), base.join("late"));
+    let (there, late, other) = (base.join("there"), base.join("late"), base.join("other"));
     std::fs::create_dir_all(&there).unwrap();
-    let refusal = |roots: Vec<std::path::PathBuf>, error: &'static str| {
+    let refusal = |roots: &[&std::path::PathBuf], error: String| {
         let (addr, _) = scripted_app(move |_| json!({"ok": false, "error": error}));
         let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
-        let mut s = Server::new(Box::new(remote)).with_path_scope(Some(PathScope::new(roots)));
+        let mut s = Server::new(Box::new(remote)).with_path_scope(Some(PathScope::new(roots.iter().map(|r| r.to_path_buf()))));
         // Back before the call, as when a drive returns: still left out, so still named.
         std::fs::create_dir_all(&late).unwrap();
         let r = raw_tool(&mut s, "save", json!({"path": late.join("a.solidcraft").to_string_lossy()}));
         std::fs::remove_dir(&late).unwrap();
         assert_eq!(r["result"]["isError"], json!(true), "{r}");
-        r["result"]["content"].to_string()
+        r["result"]["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")
     };
-    for error in ["x: outside the folders this agent may use (none)", "the active design is outside the folders this caller may use"] {
-        let said = refusal(vec![there.clone(), late.clone()], error);
-        assert!(said.contains(error) && said.contains("late (it doesn't exist)") && said.contains("restart the MCP server"), "{said}");
-        assert!(!said.contains("there ("), "only the folder left out: {said}");
-        assert!(!refusal(vec![there.clone()], error).contains("--allow-path"), "every folder was there");
+    let outside = |path: std::path::PathBuf| format!("{}: outside the folders this agent may use (none)", path.display());
+    let all = [&there, &other, &late];
+    // A path in a folder left out: that folder and why, no other one.
+    let said = refusal(&all, outside(late.join("a.solidcraft")));
+    assert!(said.contains("late (it doesn't exist)") && said.contains("restart the MCP server"), "{said}");
+    assert!(!said.contains("other") && !said.contains("there ("), "only the folder asked for: {said}");
+    // No path, or one beside it whose name starts the same: no folder is named.
+    let active = "the active design is outside the folders this caller may use".to_string();
+    for error in [active.clone(), outside(base.join("later").join("a.solidcraft")), outside(base.join("late-2"))] {
+        let said = refusal(&all, error.clone());
+        assert!(said.contains(&error) && said.contains("its log names them") && said.contains("restart the MCP server"), "{said}");
+        assert!(!said.contains("it doesn't exist"), "{said}");
     }
-    assert!(!refusal(vec![late.clone()], "the disk is full").contains("--allow-path"), "refused for another reason");
+    assert!(!refusal(&[&there], active).contains("--allow-path"), "every folder was there");
+    for error in ["the disk is full", "outside the folders.json: expected value at line 1 column 1"] {
+        assert!(!refusal(&[&late], error.into()).contains("--allow-path"), "refused for another reason");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 
