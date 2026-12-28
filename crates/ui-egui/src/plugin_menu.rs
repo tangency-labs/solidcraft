@@ -4063,10 +4063,18 @@ fn body(
                         }
                     });
                     let after = crate::tool_form::adapter::active_phase(ui.ctx());
-                    // A preview leaves the field's edit and folder metadata alone.
-                    let edit = if phase == after { row_edited || *input != before } else { after == Some(crate::ui_intent::Phase::Commit) };
-                    field.edited |= edit;
-                    field.folder_chosen |= edit;
+                    let from_intent = phase != after;
+                    let changed = *input != before;
+                    field.edited |= if from_intent { after == Some(crate::ui_intent::Phase::Commit) } else { row_edited || changed };
+                    if matches!(field.kind, Kind::Text { directory: true, .. }) {
+                        // Consent belongs to the path the person chose. Set intents may
+                        // replace or restore the path, but only the row can grant consent here.
+                        if from_intent {
+                            field.folder_chosen &= !changed;
+                        } else {
+                            field.folder_chosen |= row_edited;
+                        }
+                    }
                     if matches!(input, Input::Selection(_)) {
                         picks += 1;
                     }
