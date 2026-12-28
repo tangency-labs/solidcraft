@@ -2008,9 +2008,9 @@ fn ends_at(b: &Brep, wall: FaceId, e: EdgeId, deck: &Deck) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether a roof closes over the `floor`: whether the `deck` ends, higher up, at a face that looks
-/// down there. It is looked for from face to face, but not past one that comes up to the moved
-/// faces: what lies behind that is another place.
+/// Whether a roof may close over the `floor`: whether the `deck` ends, higher up, at a face that
+/// looks down. How that face and the floor hang together is not asked: a slot beside the roof, or a
+/// hole through the floor, parts them, and the void over the floor is the same one.
 fn is_closed_over(
     k: &Kernel,
     b: &mut Brep,
@@ -2021,17 +2021,11 @@ fn is_closed_over(
     let Some((on_floor, _)) = outward(k, b, floor)? else {
         return Ok(false);
     };
-    let (mut seen, mut next) = (vec![floor], vec![floor]);
-    while let Some(f) = next.pop() {
-        for e in face4::edges(b, f, None, false, None)? {
-            for g in edge::faces(b, e, None)? {
-                if deck.faces.contains(&g) {
-                    if roofs(k, b, m, e, f, on_floor)? {
-                        return Ok(true);
-                    }
-                } else if !(seen.contains(&g) || m.beside.contains(&g) || m.picked.contains(&g)) {
-                    seen.push(g);
-                    next.push(g);
+    for &g in &deck.faces {
+        for e in face4::edges(b, g, None, false, None)? {
+            for f in edge::faces(b, e, None)? {
+                if !deck.faces.contains(&f) && roofs(k, b, m, e, f, on_floor)? {
+                    return Ok(true);
                 }
             }
         }
@@ -2074,7 +2068,8 @@ fn roofs(
 /// there. At a floor beside the deck a wall has ended in the open, and so has one round the corner
 /// from a side that leans back.
 ///
-/// From face to face, but not past a face beside the moved ones, which the cells know.
+/// From face to face, and past one beside the moved faces, which the cells know, only to what lies
+/// next behind it: the floor of a groove that is open above on both sides of a bridge.
 fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec<Hidden>> {
     let mut hidden: Vec<Hidden> = Vec::new();
     let (mut seen, mut next) = (deck.faces.clone(), deck.faces.clone());
@@ -2096,7 +2091,7 @@ fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec
                     continue;
                 };
                 let beside = m.beside.contains(&h);
-                if !seen.contains(&h) && !beside {
+                if !seen.contains(&h) && (!beside || between && !m.beside.contains(&g)) {
                     seen.push(h);
                     next.push(h);
                 }

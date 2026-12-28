@@ -27296,7 +27296,8 @@ fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() 
 /// the wall ends, and a step that ends inside the hole ends the wall no further than itself, also
 /// where its end wall is seen over the hole alone or its floor is drilled in two: those moves are
 /// refused, or right. So are those of a pocket's wall that ends at the floor of a closed groove
-/// under the hole, also of one with a step in it: over the groove it goes on.
+/// under the hole, also of one with a step in it, or with a slot beside its roof or a roof over a
+/// part of it only: over the groove it goes on.
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -27458,7 +27459,19 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         let wedge = crate::sweep::extrude(&outline, way, 22.0, 0.0, corner, true).unwrap();
         cut(drilled_pocket(plate), wedge)
     };
-    let cases: [(&str, Cuts<'_>, f64, f64); 16] = [
+    // the same wall, and a groove that comes up beside its roof, or on both sides of it
+    let slotted_groove = |plate: Body| {
+        let b = drilled_pocket(plate);
+        let b = cut(b, make_box([9.4, 3.0, 8.0], [3.6, 14.0, 1.7]).unwrap());
+        cut(b, make_box([12.5, 3.0, 8.0], [0.5, 14.0, 60.0]).unwrap())
+    };
+    let bridged_groove = |plate: Body| {
+        let b = drilled_pocket(plate);
+        let b = cut(b, make_box([8.0, -1.0, 8.0], [5.0, 22.0, 1.7]).unwrap());
+        let b = cut(b, make_box([8.0, -1.0, 8.0], [5.0, 9.0, 60.0]).unwrap());
+        cut(b, make_box([8.0, 12.0, 8.0], [5.0, 9.0, 60.0]).unwrap())
+    };
+    let cases: [(&str, Cuts<'_>, f64, f64); 18] = [
         ("a step", &step, 30.0, 2.3646),
         ("a keyed groove", &groove, 30.0, 1.1885),
         ("a pocket", &pocket, 30.0, 0.9502),
@@ -27501,6 +27514,18 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         (
             "a wall that a groove shaped like a wedge ends",
             &wedge_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a groove with a slot beside its roof ends",
+            &slotted_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a groove under a bridge ends",
+            &bridged_groove,
             30.0,
             0.75,
         ),
