@@ -162,7 +162,7 @@ pub(in crate::weld_panel) const GROOVE_NAMES: &[&str] = &[
 ];
 
 /// The message id of each name in [`GROOVE_NAMES`]; the bare letters stay as they are.
-pub(in crate::weld_panel) const GROOVE_LABEL_IDS: [&str; 13] = [
+pub(in crate::weld_panel) const GROOVE_LABEL_IDS: &[&str] = &[
     "ui.weld_label.square",
     "",
     "ui.weld.groove.bevel",
