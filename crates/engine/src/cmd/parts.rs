@@ -3811,9 +3811,10 @@ fn nearest_hole(hits: Vec<(f64, HoleWall, Vec<u64>)>) -> Result<Option<(HoleWall
     let mut tied: Vec<(HoleWall, Vec<u64>)> = Vec::new();
     for (dist, wall, path) in hits {
         if dist <= min_dist + tie_tol {
-            if let Some((prior, _)) = tied.iter_mut().find(|(w, _)| w.same_hole(&wall)) {
-                if !prior.open && wall.open {
-                    *prior = wall;
+            if let Some(prior) = tied.iter_mut().find(|(w, _)| w.same_hole(&wall)) {
+                if !prior.0.open && wall.open {
+                    // (with its path: the hole may lie in another placement)
+                    *prior = (wall, path);
                 }
             } else {
                 tied.push((wall, path));

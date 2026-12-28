@@ -222,6 +222,24 @@ fn insert_reads_the_scene_once_for_all_the_holes() {
     assert_eq!(scenes() - before, 0, "{r}");
 }
 
+/// Of two bores that meet on one axis the open one is kept, with the placement it lies in (#42949
+/// review): the joint was made to the other bore's placement.
+#[test]
+fn the_open_one_of_two_bores_is_kept_with_its_own_path() {
+    let bore = |radius: f64, open: bool, to: f64| HoleWall {
+        at: Vec3::new(radius, 0., 0.),
+        seat: Vec3::ZERO,
+        axis: Some(Vec3::Z),
+        ends: Some([Vec3::ZERO, Vec3::new(0., 0., to)]),
+        open,
+        radius,
+        face: None,
+    };
+    let (narrow, wide) = ((0., bore(3., false, -5.), vec![1, 4]), (0., bore(5., true, 5.), vec![2]));
+    let (kept, path) = nearest_hole(vec![narrow, wide]).unwrap().unwrap();
+    assert_eq!((kept.radius, path), (5., vec![2]));
+}
+
 /// Prints the scene reads for 25 and 100 holes, before and after.
 /// `cargo test -p solidcraft-engine --lib hole_scene_bench -- --ignored --nocapture`
 #[test]
