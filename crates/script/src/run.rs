@@ -34,6 +34,9 @@ pub struct Run {
     pub(crate) context: Arc<Json>,
     pub(crate) stop: Option<StopFn>,
     pub(crate) clock: Option<ClockFn>,
+    // Read by the TypeScript runtime only, which some targets leave out (`ts/mod.rs`).
+    #[cfg_attr(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd"), allow(dead_code))]
+    pub(crate) failed_output: Option<Arc<Mutex<String>>>,
 }
 
 impl Run {
@@ -58,6 +61,13 @@ impl Run {
     /// `std::time::Instant` and a wasm build has no wall time (the operation limit still holds).
     pub fn clock_ms(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Run {
         self.clock = Some(Arc::new(clock));
+        self
+    }
+
+    /// Where a TypeScript run that ends in an error leaves what it had written: [`Outcome::output`]
+    /// holds it only for a run that ends well. The Rhai runtime does not fill it.
+    pub fn keep_failed_output(mut self, into: Arc<Mutex<String>>) -> Run {
+        self.failed_output = Some(into);
         self
     }
 }
