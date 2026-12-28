@@ -107,6 +107,7 @@ use crate::EntityRef;
 mod arena_pair;
 mod kernel_adapter;
 mod notification_keys;
+pub(crate) use kernel_adapter::MatedRegions;
 pub use kernel_adapter::{adopt_namespace_owners, entity_of_notification_key, notification_key};
 pub use kernel_adapter::{KernelManifoldIntersector, ManifoldKernelAdapter};
 pub use notification_keys::ManifoldNotificationKeys;
@@ -395,6 +396,11 @@ pub trait ManifoldIntersector {
     ) -> Result<Option<RegionId>> {
         let _ = required_void;
         self.find_region_of_other_face(k, primary, other, faceuse)
+    }
+    /// Not upstream (#42255): whether [`Self::find_region_of_other_face_with_void`] gave a face
+    /// another region than [`Self::find_region_of_other_face`] gives it.
+    fn placed_by_rule(&self) -> bool {
+        false
     }
     /// Record whether the intersection loop closed across common vertices so wrong-void
     /// region recovery does not override an open-loop face before its refusal runs (#23570).
@@ -6074,9 +6080,14 @@ fn editing_stages(
     }
     for leak in &leaks {
         if !leak_stays_solid(primary, leak)? {
-            return Err(
-                Failure::new(OP, BooleanFailure::SolidLeaks { face: leak.face }).into_error(),
-            );
+            return Err(Failure::new(
+                OP,
+                BooleanFailure::SolidLeaks {
+                    face: leak.face,
+                    by_rule: intersector.placed_by_rule(),
+                },
+            )
+            .into_error());
         }
     }
     // With the loop closed the finished result is asked.

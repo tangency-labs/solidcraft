@@ -384,6 +384,10 @@ pub enum BooleanFailure {
     SolidLeaks {
         /// The face, of the B-rep the operation edits.
         face: FaceId,
+        /// Whether the union, constrained to the regions a face's mated edges share, put a face
+        /// in another region than the plain search does (#42255). Where it did not, the same
+        /// union by the plain search leaks the same way.
+        by_rule: bool,
     },
     /// A stage could not continue, as the phrase says (for example "a different entity is
     /// already related to it"). The form not yet reviewed: new code builds
@@ -507,7 +511,7 @@ impl BooleanFailure {
     #[must_use]
     pub fn entity(&self) -> Option<EntityRef> {
         match *self {
-            Self::SolidLeaks { face } => Some(EntityRef::Face(face)),
+            Self::SolidLeaks { face, .. } => Some(EntityRef::Face(face)),
             Self::StageFailed { .. }
             | Self::EntityMissing { .. }
             | Self::RelateConflict { .. }
@@ -874,7 +878,7 @@ impl core::fmt::Display for BooleanFailure {
             Self::SliceNeedsSheet => {
                 f.write_str("a slice needs a sheet, and the other B-rep is not one")
             }
-            Self::SolidLeaks { face } => write!(
+            Self::SolidLeaks { face, .. } => write!(
                 f,
                 "the union deleted face {} and the solid it bounded merged into the outside",
                 face.index()

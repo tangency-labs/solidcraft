@@ -1008,7 +1008,8 @@ fn edge_boxes(k: &Kernel, b: &Brep) -> Result<Vec<(crate::topology::EdgeId, Exte
 }
 
 /// Whether the ray from `point` along the unit `direction` passes an edge of `boxes`
-/// ([`edge_boxes`]) before `reach`, where it meets the body ([`passes_edge`]).
+/// ([`edge_boxes`]) before `reach`, where it meets the body, on the edge `met` or on none
+/// ([`passes_edge`]).
 ///
 /// # Errors
 ///
@@ -1020,9 +1021,10 @@ fn passes_an_edge(
     point: Point3,
     direction: Vec3,
     reach: f64,
+    met: Option<crate::topology::EdgeId>,
 ) -> Result<bool> {
     for (e, bbox) in boxes {
-        if passes_edge(k, b, *e, *bbox, point, direction, reach)? {
+        if passes_edge(k, b, *e, *bbox, point, direction, reach, met == Some(*e))? {
             return Ok(true);
         }
     }
@@ -1034,7 +1036,10 @@ fn passes_an_edge(
 /// the body (not upstream). The faces of an edge meet only within its tolerance, so a ray that
 /// close to it can slip between them and meet neither, and what it meets farther on says nothing
 /// of where `point` lies (solidcraft#29727). A ray that meets the body in that very place, or
-/// starts there, has not passed it. The edge is halved down to pieces a few tolerances long whose
+/// starts there, has not passed it. Where the ray ends on the edge itself (`met`) and comes to it
+/// at a shallow angle, it is within the edge's tolerance for a long way before it: that stretch,
+/// back from the end without a break, is the place it meets the body, not one it passed
+/// (solidcraft#43048). The edge is halved down to pieces a few tolerances long whose
 /// boxes, grown by the tolerance, the ray meets.
 ///
 /// # Errors
@@ -1048,6 +1053,7 @@ fn passes_edge(
     point: Point3,
     direction: Vec3,
     reach: f64,
+    met: bool,
 ) -> Result<bool> {
     let record = b.edge(e)?;
     let Some(curve) = record.curve.as_ref() else {
@@ -1056,6 +1062,8 @@ fn passes_edge(
     let tolerance = record.tolerance;
     let mut pending = vec![(record.interval, bbox)];
     let mut looked = 0;
+    // where the ray is within the tolerance of the edge it ends on
+    let mut near = Vec::new();
     while let Some((interval, bbox)) = pending.pop() {
         let mut zone = bbox;
         zone.expand_absolute(tolerance);
@@ -1069,7 +1077,9 @@ fn passes_edge(
             continue;
         }
         if bbox.size().length() <= 4.0 * tolerance {
-            if enter > 0.0 && enter + zone.size().length() < reach {
+            if met {
+                near.push((enter, exit));
+            } else if enter > 0.0 && enter + zone.size().length() < reach {
                 return Ok(true);
             }
             continue;
@@ -1088,7 +1098,18 @@ fn passes_edge(
             }
         }
     }
-    Ok(false)
+    // back from the end, as long as the stretches join
+    near.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut start = reach;
+    for &(enter, exit) in &near {
+        if exit + 4.0 * tolerance < start {
+            break;
+        }
+        start = start.min(enter);
+    }
+    Ok(near
+        .iter()
+        .any(|&(enter, exit)| enter > 0.0 && exit + 4.0 * tolerance < start))
 }
 
 /// A ray (not upstream): a finite origin and a unit direction, so a distance along it is its
@@ -2254,8 +2275,12 @@ impl<'a> BrepQuery<'a> {
             };
             // the distance to what the ray meets, without end where it meets nothing
             let reach = hit.object().map_or(f64::INFINITY, |_| hit.pre_snap_param());
-            let certain =
-                certain && !passes_an_edge(k, target.shared(), edges, point, direction, reach)?;
+            let met = match hit.object() {
+                Some(EntityRef::Edge(e)) => Some(e),
+                _ => None,
+            };
+            let certain = certain
+                && !passes_an_edge(k, target.shared(), edges, point, direction, reach, met)?;
             Ok(Some((fired.region, certain)))
         };
         // Not upstream (solidcraft#36483): a face takes hits a tolerance beyond its edges, so a
