@@ -1,0 +1,35 @@
+{
+  "en": {
+    "diagnostic.fillet_narrow_kept_face": "the {radius} mm radius round ends at the far edge of a {width} mm wide face. Turn off Keep Edges (overflow: roll_past) to cut past it"
+  },
+  "ar": {
+    "diagnostic.fillet_narrow_kept_face": "ينتهي التقويس بنصف قطر {radius} مم عند الحافة البعيدة لوجه عرضه {width} مم. أوقف «الحفاظ على الحواف» (overflow: roll_past) ليتجاوز القطع هذه الحافة"
+  },
+  "de": {
+    "diagnostic.fillet_narrow_kept_face": "Die Rundung mit einem Radius von {radius} mm endet an der gegenüberliegenden Kante einer {width} mm breiten Fläche. Deaktivieren Sie „Kanten behalten“ (overflow: roll_past), um über diese Kante hinauszuschneiden"
+  },
+  "es": {
+    "diagnostic.fillet_narrow_kept_face": "El redondeo de radio {radius} mm termina en la arista opuesta de una cara de {width} mm de ancho. Desactive «Conservar aristas» (overflow: roll_past) para cortar más allá de esa arista"
+  },
+  "fr": {
+    "diagnostic.fillet_narrow_kept_face": "Le congé de rayon {radius} mm s’arrête à l’arête opposée d’une face de {width} mm de large. Désactivez « Conserver les arêtes » (overflow: roll_past) pour couper au-delà de cette arête"
+  },
+  "he": {
+    "diagnostic.fillet_narrow_kept_face": "העיגול ברדיוס {radius} מ״מ מסתיים במקצוע הנגדי של פאה ברוחב {width} מ״מ. כדי לחתוך מעבר לו, יש לכבות את ״שמירה על המקצועות״ (overflow: roll_past)"
+  },
+  "it": {
+    "diagnostic.fillet_narrow_kept_face": "Il raccordo di raggio {radius} mm termina sul bordo opposto di una faccia larga {width} mm. Disattiva «Mantieni i bordi» (overflow: roll_past) per tagliare oltre il bordo"
+  },
+  "ja": {
+    "diagnostic.fillet_narrow_kept_face": "半径 {radius} mm のラウンドは、幅 {width} mm の面の反対側のエッジで止まります。エッジを越えて切り取るには、「エッジを保持」をオフにしてください (overflow: roll_past)"
+  },
+  "ko": {
+    "diagnostic.fillet_narrow_kept_face": "반경이 {radius} mm인 라운드가 너비 {width} mm인 면의 반대쪽 모서리에서 끝납니다. 이 모서리 너머까지 자르려면 모서리 유지를 끄세요 (overflow: roll_past)"
+  },
+  "vi": {
+    "diagnostic.fillet_narrow_kept_face": "Phần bo tròn bán kính {radius} mm dừng ở cạnh đối diện của mặt rộng {width} mm. Tắt Giữ các cạnh (overflow: roll_past) để cắt qua cạnh đó"
+  },
+  "zh": {
+    "diagnostic.fillet_narrow_kept_face": "半径为 {radius} mm 的圆角止于宽度为 {width} mm 的面的远端边。要切过该边，请关闭“保持边”(overflow: roll_past)"
+  }
+}

@@ -348,6 +348,7 @@ pub(super) fn blend_ending_under_a_wall(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(Blended {
+        narrow_kept_face: None,
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,

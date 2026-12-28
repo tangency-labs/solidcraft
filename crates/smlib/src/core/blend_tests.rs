@@ -661,7 +661,7 @@ fn overflow_goes_first() {
         let got = timed("overflow_first", move || {
             let (b, d) = blend_dropping(&Shape::Box([0.0; 3], [20.0; 3]).core(), Blend::Round, Turn::Mitre, points, sizes, 1.0).unwrap();
             native(&to_arrays(&b).unwrap()).unwrap();
-            (volume(&b, 1e-8).unwrap(), d)
+            (volume(&b, 1e-8).unwrap(), d.dropped)
         });
         println!("overflow first {sizes:?}: {:.9}, expected {want:.9}", got.0);
         assert_eq!(got.1, dropped, "{sizes:?}");

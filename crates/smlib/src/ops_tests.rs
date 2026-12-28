@@ -673,7 +673,7 @@ fn edge_index_blends_match_point_picks_and_reject_bad_indices() {
 
     // Repeated index takes first size and propagates dropped flags per input slot.
     let (dup, d_dup) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[edge_idx, edge_idx], &[2.0, 3.0]).unwrap();
-    assert_eq!(d_dup.len(), 2);
+    assert_eq!(d_dup.dropped.len(), 2);
     assert_close(volume(&dup), volume(&by_pt), 1e-9, "duplicate index takes first size");
 
     let knots = [0.0, 0.0, 1.0, 1.0];
