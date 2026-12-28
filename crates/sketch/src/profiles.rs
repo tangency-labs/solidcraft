@@ -6003,9 +6003,9 @@ mod tests {
                     for kind in kinds {
                         sk.add_curve(kind, None).unwrap();
                     }
-                    let found: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
-                    if (found - area).abs() > 0.02 {
-                        lost.push(format!("{i} by {off:e} turned {turn}: {found}"));
+                    let found: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+                    if !matches!(found[..], [one] if (one - area).abs() <= 0.02) {
+                        lost.push(format!("{i} by {off:e} turned {turn}: {found:?}"));
                     }
                 }
             }
