@@ -344,6 +344,7 @@ pub use eval::hole_start;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::keep_path_start_corner;
 pub use eval::living_hinge::HingeReport;
 pub use eval::living_hinge::MAX_CUT_SLOTS;
 pub use eval::living_hinge::SLOW_CUT_SLOTS;

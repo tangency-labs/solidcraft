@@ -7718,7 +7718,8 @@ pub struct Feature {
     /// is found again when earlier edits move or resize the body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_refs: Vec<crate::EdgeRef>,
-    /// Persistent names of the picked edges (resolved first; see `naming`).
+    /// Persistent names of the picked edges (resolved first; see `naming`). A Pattern on Path has the
+    /// name of the corner its path starts at after them (#41620).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_names: Vec<String>,
     /// Persistent names of the faces at the feature's face points (`FeatureKind::face_points`).

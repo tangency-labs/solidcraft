@@ -28514,23 +28514,78 @@ fn edge_path_body<'a>(doc: &Document, st: &'a ModelState, comp: u64, body: &crat
 
 /// The persistent name of each edge a Sweep, Surface Sweep, Pipe or Pattern on Path follows (`FeatureKind::edge_path`),
 /// the edge each of its points picks on the path's body (#35212), in the order of the points. Empty
-/// when `kind` follows no body's edges or no edge has a name (a mesh).
+/// when `kind` follows no body's edges or no edge has a name (a mesh). For a Pattern on Path, the name
+/// of the corner its path starts at comes last ([`path_start_corner_name`]), where it has one.
 pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &FeatureKind) -> Vec<String> {
     let Some((body, edges)) = kind.edge_path() else { return Vec::new() };
     let Ok(b) = edge_path_body(doc, st, comp, body) else { return Vec::new() };
     let index = crate::naming::edge_name_index(&b);
-    let names: Vec<String> = edges
+    let mut names: Vec<String> = edges
         .iter()
         .map(|p| {
             let edge = kernel::chain(&b.body, &[p.0]).ok().and_then(|c| c.first().map(|(edge, _)| *edge));
             edge.and_then(|edge| index.names.get(edge).cloned()).unwrap_or_default()
         })
         .collect();
-    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+    if names.iter().all(String::is_empty) {
+        return Vec::new();
+    }
+    if matches!(kind, FeatureKind::Pattern { .. }) {
+        names.extend(path_start_corner_name(&b, &crate::plain(edges)));
+    }
+    names
+}
+
+/// The two ends of the path along the edges picked at `points`: each a vertex of `b` and where it
+/// is. `None` for a closed path, which has none, and where the picks make no path.
+fn path_ends(b: &ModelBody, points: &[Vec3]) -> Option<[(usize, Vec3); 2]> {
+    let chain = kernel::chain(&b.body, points).ok().filter(|chain| !kernel::chain_closes(&b.body, chain))?;
+    let end = |(edge, forward): (usize, bool), head: bool| {
+        let [tail, tip] = b.body.topology().edge_vertices(edge)?;
+        let vertex = if forward == head { tail } else { tip } as usize;
+        Some((vertex, b.body.vertex_point(vertex)?))
+    };
+    Some([end(*chain.first()?, true)?, end(*chain.last()?, false)?])
+}
+
+/// The persistent name of the corner a Pattern on Path along the edges picked at `points` starts at,
+/// the end of the path nearest the first pick (#41620). `None` for a closed path, and for a corner
+/// told from another one only by where it lies (`~k`), which a change of size can swap.
+fn path_start_corner_name(b: &ModelBody, points: &[Vec3]) -> Option<String> {
+    let pick = *points.first()?;
+    let [first, last] = path_ends(b, points)?;
+    let (vertex, _) = if first.1.dist(pick) > last.1.dist(pick) { last } else { first };
+    let name = crate::naming::vertex_name_index(b).names.get(vertex)?.clone();
+    (!name.is_empty() && crate::piece_names::strip_edge_number(&name).len() == name.len()).then_some(name)
+}
+
+/// The end of the path along `points` (its edges where they are now) at the corner saved after the
+/// names of its edges ([`path_start_corner_name`]). `None` without one, and where that corner is
+/// gone or is no end of the path any more.
+fn saved_path_start(b: &ModelBody, points: &[Vec3], names: &[String]) -> Option<Vec3> {
+    let corner = names.get(points.len()).filter(|n| !n.is_empty())?;
+    let hit = crate::name_lookup::locate_vertex(b, corner, *points.first()?).ok()?;
+    path_ends(b, points)?.into_iter().find(|(vertex, _)| *vertex == hit.vertex).map(|(_, at)| at)
+}
+
+/// A Pattern on Path sent back with the picks it has keeps the names saved with it, so also the
+/// corner its path starts at: named from the same picks again, that would be the end nearest them
+/// now, which a change of the body's size can have changed (#41620). True where it kept them.
+pub fn keep_path_start_corner(old: &Feature, new: &mut Feature, same_picks: bool) -> bool {
+    let is_path = |kind: &FeatureKind| matches!(kind, FeatureKind::Pattern { pattern: crate::PatternKind::Path { .. }, .. });
+    let (Some((was, before)), Some((body, now))) = (old.kind.edge_path(), new.kind.edge_path()) else { return false };
+    let edges = before.len();
+    let same_edges = old.edge_names.len() >= edges && old.edge_names.get(..edges) == new.edge_names.get(..edges);
+    if !(same_picks && is_path(&old.kind) && is_path(&new.kind) && was == body && edges == now.len() && same_edges) {
+        return false;
+    }
+    new.edge_names.clone_from(&old.edge_names);
+    true
 }
 
 /// The point a Pattern on Path along a body's edges starts nearest, and whether the end that
-/// gives is a guess. That is the first saved point while it lies on its edge. Once it does not, it
+/// gives is a guess. That is the corner saved with it, while the path still ends there. A pattern
+/// saved without one goes by its picks: the first saved point while it lies on its edge. Once it does not, it
 /// is where the edge's name moves it (the point the window shows), which says which end of a chain
 /// of three edges or more is meant when the first pick is on an end edge. It cannot for a single
 /// edge, whose moved point is its middle, so there the saved point stands. Nor for two, whichever
@@ -28548,6 +28603,9 @@ fn pattern_path_start(
     let Some(saved) = points.first().copied() else { return (Vec3::new(f64::NAN, f64::NAN, f64::NAN), false) };
     let Ok(b) = edge_path_body(doc, st, comp, body) else { return (saved, false) };
     let named = path_points_by_name(&b, &points, names);
+    if let Some(corner) = saved_path_start(&b, &named, names) {
+        return (corner, false);
+    }
     if named == points {
         return (saved, false);
     }
