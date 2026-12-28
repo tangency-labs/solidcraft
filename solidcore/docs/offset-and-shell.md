@@ -634,6 +634,17 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   when the offset edges are matched to the input's). The far corner can lie on the curve too,
   where the face between them is a lens whose offset is empty. Where no end stands for the
   shared corner (the offset is a piece of the edge's), it is one that stands for no corner.
+- **Ends that pass one another, or meet.** The two ends of an inset's edge can pass one another
+  (`TrimmedEdge`, `inverted`): its curve is then set the other way round. In a shell with faces
+  opened that is so where neighbours' surfaces cut both ends (a rib thinner than two walls), and
+  the faces that turned inside out are resolved before the merge. In any inset it is so where one
+  of the ends is the own end of a tangent edge already mated, at the shared corner. A wall thicker
+  than the round under an overhang lowers the hollow's ceiling past the round's lower line, which
+  stays where it was: the upright edge between the two runs the other way, and its faces stay.
+  Where such ends are one point within the tolerance of the offset (a wall as thick as the round),
+  and the neighbours end the edge nowhere else, it is not mated but squeezed out of both its faces
+  (`squeeze_closed_inset_edges`), and four faces meet in that corner. An edge of an open face is
+  left out of this: where its ends meet, the opening closes.
 - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
   collapses, a curve mated across one round ends past the round's end, across the next
   collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
