@@ -1526,6 +1526,25 @@ mod tests {
         areas(&got, 0, [942.478, 942.478, 0.0, 0.0, 0.0], 0.01);
     }
 
+    /// The squares of how far out it lies must not swallow its radius.
+    #[test]
+    fn a_hole_far_from_the_origin_is_covered_as_one_beside_it() {
+        for up in [0.0, 1e4, 1e6, 1e8, -5e8] {
+            let to = v(0.0, 0.0, up);
+            let mut hole = lying(-1.0);
+            if let Shape::Cylinder { origin, .. } = &mut hole.shape {
+                *origin += to;
+            }
+            for corner in hole.rings.iter_mut().flatten() {
+                *corner += to;
+            }
+            let got = run(&[exact(0, hole)], z());
+            let got = measured(&got, 0);
+            // 2π × 10 × 30, all of it.
+            assert!((got.blocked - 1884.956).abs() < 0.01, "{up}: {got:?}");
+        }
+    }
+
     #[test]
     fn a_flat_face_and_a_round_one_shade_each_other() {
         let lid = rect(20.0, 0.0, 12.0, 0.0, 30.0, false);

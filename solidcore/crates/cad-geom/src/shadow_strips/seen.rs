@@ -157,7 +157,10 @@ impl Seen {
                 let from = from - axis * from.dot(axis);
                 let rise = view.up - axis * view.up.dot(axis);
                 let (a, b) = (rise.len2(), from.dot(rise));
-                let root = det::sqrt((b * b - a * (from.len2() - radius * radius)).max(0.0));
+                // Taken from the point of the line nearest the axis: the squares of a point far
+                // from the axis would lose the radius to rounding.
+                let nearest = from - rise * (b / a);
+                let root = det::sqrt((a * (radius * radius - nearest.len2())).max(0.0));
                 (root * outward * self.side - b) / a
             }
             Shape::Box => {
