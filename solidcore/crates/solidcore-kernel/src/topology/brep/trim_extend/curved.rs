@@ -60,6 +60,10 @@
 //!   is then grown again on the surface continued as asked (and on past that as itself, where only
 //!   the geodesics that find its corners run). A side the trim is then found to pass as well is
 //!   continued too: every trim is refused only if it runs past a side already continued.
+//! - For a Tangent or Curvature continuation, a surface an earlier extension carried on is first
+//!   written with that extension's joins as plain knots, within [`JOIN_SHARE`] of the tolerance
+//!   ([`with_plain_joins`]): continued past the side beside it, it would be creased along them. (Not
+//!   for a trim grown as releases to 0.75.0 grew it, nor a torus held as a B-spline.)
 //! - The face is built again on that surface from its loops' 3D curves (its pcurves the face
 //!   constructor's drops of them), facing the way the old face did (turned over,
 //!   [`face_p1::turn_over`], where the surface's normal turned), and the result is checked
@@ -89,7 +93,8 @@ use crate::nurbs::certificate::runs_along;
 use crate::primitive::primitive_creation::p3::bspline_with_nurb;
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
 use crate::surface::extend::{
-    round_the_axis, Continuity, ExtendRefusal, ExtendedSides, NotExact, SideExtension,
+    round_the_axis, with_plain_joins, Continuity, ExtendRefusal, ExtendedSides, NotExact,
+    SideExtension, TorusForm,
 };
 use crate::surface::side::BoxSide;
 use crate::surface::surface::p2::SurfaceKind;
@@ -125,6 +130,11 @@ pub const REACH: f64 = 2.0;
 /// to grow the trim on: the moved edge lies within the distance of the face across the surface,
 /// and each geodesic finding a corner within [`REACH`] times it from there, so `1 + REACH`.
 pub const GROWTH: f64 = 1.0 + REACH;
+
+/// How far, as a share of the tolerance, the surface may move for each knot taken out of an earlier
+/// extension's join ([`with_plain_joins`]): the knots taken out say nothing about the surface, so
+/// it moves by its rounding, and one that says more than that stays.
+const JOIN_SHARE: f64 = 0.01;
 
 /// Points sampled along each new curve of the grown trim, its ends included (33), to find the
 /// sides of the box it crosses: a curve bulging past a side between two samples by less than
@@ -466,7 +476,7 @@ fn trim_moved(
             "a distance not finite and positive",
         ));
     }
-    let own = b
+    let mut own = b
         .face(f)?
         .surface
         .as_ref()
@@ -478,6 +488,16 @@ fn trim_moved(
         ));
     }
     let tol = b.tolerance();
+    // (only these two mirror the rows one by one; the others are linear in the net. A torus an
+    // earlier step carried on is read by its form's arcs, which are to stay as they are)
+    let mirrored = matches!(how, Continuity::Tangent | Continuity::Curvature);
+    let plain = |k: &Kernel, s: Surface| -> Result<Surface> {
+        if beside.geodesics_only || !mirrored || TorusForm::read(k, &s)?.is_some() {
+            return Ok(s);
+        }
+        Ok(with_plain_joins(&s, JOIN_SHARE * tol)?.unwrap_or(s))
+    };
+    own = plain(k, own)?;
     let whole = own.natural_uv_domain_with_nurb(k)?;
     let loops = loops_of(k, b, f)?;
     let outer = loops
@@ -517,7 +537,7 @@ fn trim_moved(
             .get(at)
             .ok_or_else(|| SolidError::invalid_input(OP, "the picked edge"))?;
         if let Some(moved) = middle::side_moved(k, &own, &whole, picked, distance, how, tol)? {
-            base = moved.surface;
+            base = plain(k, moved.surface)?;
             base_box = base.natural_uv_domain_with_nurb(k)?;
             uniform = moved.uniform;
             moves = Moves::ToSide(Box::new(moved.to));
@@ -570,7 +590,7 @@ fn trim_moved(
         let trial = trimmed(k, &probe, None, &asked, ways)?;
         let read = sides_crossed(k, &base, &base_box, trial.fresh(), tol)?;
         if read.is_empty() {
-            // within the box the continued surface is the face's own, bit for bit
+            // within the box the continued surface is the one it grows from, bit for bit
             break (base.clone(), trial);
         }
         // (a trim as it was grown before is on the surface continued past every side read, needed

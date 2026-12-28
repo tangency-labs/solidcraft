@@ -11,6 +11,7 @@ pub mod face_loops;
 pub mod face_props;
 pub mod gap;
 pub mod heal_data;
+pub mod narrow_sides;
 pub mod partial_coincidence;
 pub mod periodic_seams;
 pub mod stitch;

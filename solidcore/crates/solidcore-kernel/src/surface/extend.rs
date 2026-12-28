@@ -2768,12 +2768,14 @@ pub fn keeps(net: &Net, out: &Net, side: BoxSide) -> Result<bool> {
 mod analytic;
 mod ball;
 mod blend;
+mod joins;
 pub mod local_iso;
 mod measure;
 mod sides;
 mod uniform;
 mod zone;
 pub use analytic::TorusForm;
+pub(crate) use joins::with_plain_joins;
 pub use sides::round_the_axis;
 pub(crate) use sides::NotExact;
 pub use sides::{AxisRun, ExtendedSides, SideExtension};
