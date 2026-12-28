@@ -289,7 +289,7 @@ fn spans_that_bend_only_between_the_points_read_are_one_curve() {
     };
     let first = span(0.0);
     let at = first.evaluate_point(&k, 0.0625).unwrap();
-    let off = 3465.0_f64.powi(3) / 2.0_f64.powi(40);
+    let off = det::powi(3465.0, 3) / det::powi(2.0, 40);
     assert!((at.y.abs() - off).abs() < 1e-9 && off > 0.0378, "{at:?}");
     let outline = [
         first,

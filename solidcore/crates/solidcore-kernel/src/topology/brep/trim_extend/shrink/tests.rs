@@ -802,6 +802,32 @@ fn a_fold_tells_the_distance_it_starts_at() {
     }
 }
 
+/// So does a spline's. The parabola y = x^2 / 2 from (-4, 8) to (4, 8) (tightest at its vertex, on
+/// a radius of 1), closed by the lines up to y = 10 and across: moved 1.5 into the face its bottom
+/// folds, from 1 on. The longest pull-back named is just short of that.
+#[test]
+fn a_spline_s_fold_tells_the_radius_of_its_tightest_bend() {
+    let mut k = Kernel::default();
+    let points = [[-4.0, 8.0], [0.0, -8.0], [4.0, 8.0]].map(|[x, y]| CPoint::new(x, y, 0.0, 1.0));
+    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let bottom = BSplineCurve::from_data(3, 2, 5, 2, &points, &knots).unwrap();
+    let outline = [
+        Curve::from(bottom),
+        flat([4.0, 8.0], [4.0, 10.0]),
+        flat([4.0, 10.0], [-4.0, 10.0]),
+        flat([-4.0, 10.0], [-4.0, 8.0]),
+    ];
+    let b = create_planar_faces(&mut k, &outline).unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [0.0, 0.0, 0.0]);
+    match all_edges(&mut k, &b, f, &[e], 1.5, Proof::Now) {
+        Ok(Err((ExtendRefusal::Folds, Some(from)))) => {
+            assert!((from - 1.0).abs() <= 2e-7, "{from}");
+        }
+        other => panic!("{:?}", other.map(|r| r.map(|_| ()))),
+    }
+}
+
 fn arc(x: f64, y: f64, r: f64, from: f64, to: f64) -> Curve {
     Curve::from(create_arc(Point3::new(x, y, 0.0), r, from, to).unwrap())
 }

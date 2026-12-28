@@ -6,6 +6,7 @@
 //!
 //! | Rust            | Upstream |
 //! |-----------------|----------|
+//! | [`turns`]       | (none)   |
 //! | [`turns_within`] | (none)  |
 //! | [`leaves`]      | (none)   |
 //!
@@ -24,13 +25,15 @@ use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::gamma;
 use crate::offset::construction::bernstein::{
     cross_bounded, deriv_u3_bounded, dot_bounded, mul3_bounded, sub3_bounded, Bernstein2,
-    Binomials, Bounded, Bounded3,
+    Binomials, Bounded, Bounded3, MAX_DEGREE,
 };
 
 /// Most halvings of one Bézier span.
 const MAX_HALVINGS: usize = 50;
 /// Most pieces one span is taken in (a resource bound).
-const MAX_PIECES: usize = 1 << 14;
+pub(crate) const MAX_PIECES: usize = 1 << 14;
+/// How near a radius a curve is told to turn on it, as a fraction of the radius ([`turns`]).
+const TOLD: f64 = 1.0e-8;
 
 /// A span an interval reaches into: `H` and `W` over the whole of it, and the stretch of its
 /// parameter, from 0 to 1, that the interval holds.
@@ -86,28 +89,128 @@ impl RailSpans {
     }
 }
 
+/// How a curve turns against a radius ([`turns`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turns {
+    /// Somewhere on that radius, to within [`TOLD`] of it, or on less.
+    Within,
+    /// Nowhere on that radius or less: proved.
+    Never,
+    /// Rounding, or [`MAX_PIECES`] and [`MAX_HALVINGS`], do not tell the two apart.
+    Untold,
+}
+
+/// A stretch of a span, with `N` and `W` of [`turns`] over it. All stay functions of the whole
+/// span's parameter, of which the stretch is `width` long.
+#[derive(Clone)]
+struct Stretch {
+    n: Bounded3,
+    /// `N'`, halved with `N`: formed from a short stretch of `N` it would be only its rounding.
+    dn: Bounded3,
+    w: Bounded,
+    width: f64,
+    depth: usize,
+}
+
+impl Stretch {
+    fn halves(&self) -> [Self; 2] {
+        let halves = |f: &Bounded3| {
+            let [x, y, z] = f.each_ref().map(|f| f.halves(true));
+            ([x.0, y.0, z.0], [x.1, y.1, z.1])
+        };
+        let ((n0, n1), (dn0, dn1), (w0, w1)) =
+            (halves(&self.n), halves(&self.dn), self.w.halves(true));
+        let (width, depth) = (0.5 * self.width, self.depth + 1);
+        [(n0, dn0, w0), (n1, dn1, w1)].map(|(n, dn, w)| Self {
+            n,
+            dn,
+            w,
+            width,
+            depth,
+        })
+    }
+
+    /// What this stretch shows of [`turns`] without halving it.
+    fn told(&self, axis: Vec3, radius: f64, short: f64, bi: &Binomials) -> Result<Turns> {
+        let turn = along(&cross_bounded(&self.n, &self.dn, bi)?, axis, bi)?;
+        let speed = dot_bounded(&self.n, &self.n, bi)?;
+        if !(turn.is_finite() && speed.is_finite()) {
+            return Err(failed("a curve's bending that is not finite"));
+        }
+        let ([t0, t1], [s0, s1], [w0, w1]) = (range(&turn), range(&speed), range(&self.w));
+        // `radius` times the curvature is at most 1 where `radius turn W^2 <= speed^(3/2)`
+        let least = widened([s0.max(0.0) * s0.max(0.0).sqrt(), 0.0])[0];
+        if t1 <= 0.0 || (s0 > 0.0 && widened([0.0, radius * t1 * w1 * w1])[1] < least) {
+            return Ok(Turns::Never);
+        }
+        let most = widened([0.0, s1 * s1.max(0.0).sqrt()])[1];
+        if t0 > 0.0 && w0 > 0.0 && widened([radius * t0 * w0 * w0, 0.0])[0] >= most {
+            return Ok(Turns::Within);
+        }
+        // the same squared, `speed^3 - (radius turn W^2)^2 > 0`: one polynomial, whose
+        // coefficients close on it as the square of the stretch, where the bounds above close on
+        // the three factors as the stretch itself
+        if 3 * speed.f.degrees().0 <= MAX_DEGREE {
+            let cube = speed.mul(&speed, bi)?.mul(&speed, bi)?;
+            let turned = turn.mul(&self.w, bi)?.mul(&self.w, bi)?;
+            let square = widened([0.0, radius * radius])[1];
+            let gap = cube.add_scaled(&turned.mul(&turned, bi)?, -square, bi)?;
+            if gap.is_finite() {
+                if range(&gap)[0] > 0.0 {
+                    return Ok(Turns::Never);
+                }
+                // an end coefficient is the value there
+                let ends = |f: &Bounded| {
+                    let c = f.f.coefficients();
+                    [c.first(), c.last()].map(|c| c.copied().unwrap_or(0.0))
+                };
+                let at_an_end = ends(&turn)
+                    .into_iter()
+                    .zip(ends(&gap))
+                    .zip(ends(&cube))
+                    .any(|((t, g), c)| t > turn.err && g <= gap.err && gap.err <= TOLD * c);
+                if at_an_end {
+                    return Ok(Turns::Within);
+                }
+            }
+        }
+        // (its length is at most its width times the largest `|N| / W^2`)
+        if w0 > 0.0 && widened([0.0, s1.max(0.0).sqrt() / w0 / w0 * self.width])[1] <= short {
+            return Ok(Turns::Never);
+        }
+        Ok(Turns::Untold)
+    }
+}
+
 /// Whether `nurb` over `interval`, a curve in a plane, anywhere turns counter-clockwise about
 /// `axis` (the plane's unit normal) on a radius of `radius` or less: its offset by `radius` to its
-/// left folds there. `false` is proved. `true` is proved but where rounding, or [`MAX_PIECES`] and
-/// [`MAX_HALVINGS`], do not tell the two apart: where the curve's tightest radius is `radius` to
-/// within rounding, where the curve stands still (its curvature has no bound beside such a point,
-/// or none that these show), and where it is so far out that its bends are lost in the rounding.
+/// left folds there. A stretch no longer than `short` that is still not told is passed over (the
+/// curve stands still in it, as at two poles in one place); with a `short` of 0 none is.
 ///
 /// With `N = H' W - H W'`, `C' = N / W^2` and `C' x C'' = N x N' / W^4`, so the curvature about
-/// `axis` is `axis . (N x N') W^2 / |N|^3`. Formed over each whole span, then taken over the
-/// interval's stretch of it: a sliver of a span would leave nothing of `N` but its rounding.
+/// `axis` is `axis . (N x N') W^2 / |N|^3`. `N` and `N'` are formed over each whole span, then
+/// taken over the interval's stretch of it: a sliver of a span would leave nothing of `N` but its
+/// rounding. The products are formed anew over each halved stretch, so their rounding is a part of
+/// the curve's pace there, not of its fastest: `|N|^6` is 10^11 times smaller where a curve goes
+/// round a tight bend at a sixty-fourth of its pace elsewhere.
+///
+/// Not told: where the curve stands still (its curvature has no bound beside such a point, or none
+/// that these show), and where it is so far out that its bends are lost in the rounding. A
+/// rational curve of degree 12 or more has only the bounds on the factors apart ([`MAX_DEGREE`]),
+/// which don't tell a radius within about a part in 10^4 of a long bend's.
 ///
 /// # Errors
 ///
 /// Those of [`RailSpans::about`], of a product of too high a degree, and a stop, asked for at every
 /// span and piece.
-pub fn turns_within(
+pub(crate) fn turns(
     k: &Kernel,
     nurb: &NurbCurve,
     interval: [f64; 2],
     axis: Vec3,
     radius: f64,
-) -> Result<bool> {
+    short: f64,
+) -> Result<Turns> {
     let bi = Binomials::new();
     let near = nurb
         .cpts()
@@ -115,42 +218,61 @@ pub fn turns_within(
         .map_or(Point3::ZERO, |c| Point3::new(c.x, c.y, c.z));
     for (h, w, stretch) in RailSpans::about(nurb, near)?.within(interval) {
         k.check_cancelled(OP)?;
-        let n = sub3_bounded(
-            &mul3_bounded(&deriv_u3_bounded(&h), &w, &bi)?,
-            &mul3_bounded(&h, &w.deriv_u(), &bi)?,
-            &bi,
-        )?;
-        let turn = along(&cross_bounded(&n, &deriv_u3_bounded(&n), &bi)?, axis, &bi)?;
-        let speed = dot_bounded(&n, &n, &bi)?;
-        if !(turn.is_finite() && speed.is_finite()) {
-            return Err(failed("a curve's bending that is not finite"));
-        }
-        let [turn, speed, w] = [turn, speed, w].map(|f| over_stretch(&f, stretch));
-        let mut pieces = vec![(turn, speed, w, 0)];
+        let dh = deriv_u3_bounded(&h);
+        // (a polynomial's `W` is 1, and `N` its hodograph)
+        let (n, w) = if w.err == 0.0 && w.f.coefficients().iter().all(|w| *w == 1.0) {
+            (dh, Bounded::exact(Bernstein2::constant(1.0)))
+        } else {
+            let n = sub3_bounded(
+                &mul3_bounded(&dh, &w, &bi)?,
+                &mul3_bounded(&h, &w.deriv_u(), &bi)?,
+                &bi,
+            )?;
+            (n, w)
+        };
+        let dn = deriv_u3_bounded(&n);
+        let [from, to] = stretch;
+        let mut pieces = vec![Stretch {
+            n: n.map(|f| over_stretch(&f, stretch)),
+            dn: dn.map(|f| over_stretch(&f, stretch)),
+            w: over_stretch(&w, stretch),
+            width: to - from,
+            depth: 0,
+        }];
         let mut taken = 0;
-        while let Some((turn, speed, w, depth)) = pieces.pop() {
+        while let Some(piece) = pieces.pop() {
             k.check_cancelled(OP)?;
             taken += 1;
-            let ([t0, t1], [s0, s1], [w0, w1]) = (range(&turn), range(&speed), range(&w));
-            // `radius` times the curvature is at most 1 where `radius turn W^2 <= speed^(3/2)`
-            let least = widened([s0.max(0.0) * s0.max(0.0).sqrt(), 0.0])[0];
-            if t1 <= 0.0 || (s0 > 0.0 && widened([0.0, radius * t1 * w1 * w1])[1] < least) {
-                continue;
+            match piece.told(axis, radius, short, &bi)? {
+                Turns::Never => {}
+                Turns::Within => return Ok(Turns::Within),
+                Turns::Untold if taken >= MAX_PIECES || piece.depth >= MAX_HALVINGS => {
+                    return Ok(Turns::Untold);
+                }
+                Turns::Untold => {
+                    let [low, high] = piece.halves();
+                    pieces.extend([high, low]);
+                }
             }
-            let most = widened([0.0, s1 * s1.max(0.0).sqrt()])[1];
-            if t0 > 0.0 && w0 > 0.0 && widened([radius * t0 * w0 * w0, 0.0])[0] >= most {
-                return Ok(true);
-            }
-            if taken >= MAX_PIECES || depth >= MAX_HALVINGS {
-                return Ok(true);
-            }
-            let ((ta, tb), (sa, sb), (wa, wb)) =
-                (turn.halves(true), speed.halves(true), w.halves(true));
-            pieces.push((tb, sb, wb, depth + 1));
-            pieces.push((ta, sa, wa, depth + 1));
         }
     }
-    Ok(false)
+    Ok(Turns::Never)
+}
+
+/// Whether `nurb` over `interval` turns about `axis` on a radius of `radius` or less, or is not
+/// told not to ([`turns`]). `false` is proved.
+///
+/// # Errors
+///
+/// Those of [`turns`].
+pub fn turns_within(
+    k: &Kernel,
+    nurb: &NurbCurve,
+    interval: [f64; 2],
+    axis: Vec3,
+    radius: f64,
+) -> Result<bool> {
+    Ok(turns(k, nurb, interval, axis, radius, 0.0)? != Turns::Never)
 }
 
 /// The line, or the line and the circle, a curve is followed along from a point they pass
@@ -343,6 +465,97 @@ mod tests {
         for (radius, within) in [(5.001, true), (4.999, false)] {
             let got = turns_within(&Kernel::default(), &arc, WHOLE, Vec3::Z, radius).expect("read");
             assert_eq!(got, within, "{radius}");
+        }
+    }
+
+    /// How [`bezier`]'s curve on `net`, its weights 1, turns about z on `radius`.
+    fn told(net: &[[f64; 2]], axis: Vec3, radius: f64) -> Turns {
+        let net: Vec<_> = net.iter().map(|&p| (p, 1.0)).collect();
+        turns(&Kernel::default(), &bezier(&net), WHOLE, axis, radius, 1e-9).expect("read")
+    }
+
+    /// `x = 10 t`, `y = 25000 t^4 - 7000 t^3 + 595 t^2 - 9.9 t` over [0, 1]. At t = 0.01 y' is 0.1 -
+    /// 2.1 + 11.9 - 9.9 = 0 and y'' is 30 - 420 + 1190 = 800, so it turns to the left on a radius
+    /// of 10^2 / 800 = 0.125 there. It has a second, gentler bend in the same quarter of its span,
+    /// which a search for one bend closes on.
+    #[test]
+    fn a_bend_beside_a_gentler_one_is_found() {
+        // its poles: b_k = the sum over i of C(k, i) / C(4, i) times the power coefficient i
+        let net = [
+            [0.0, 0.0],
+            [2.5, -2.475],
+            [5.0, -4.95 + 595.0 / 6.0],
+            [7.5, -7.425 + 297.5 - 1750.0],
+            [10.0, -9.9 + 595.0 - 7000.0 + 25000.0],
+        ];
+        for radius in [0.2, 0.125_001] {
+            assert_eq!(told(&net, Vec3::Z, radius), Turns::Within, "{radius}");
+        }
+    }
+
+    /// The curve of degree 5 with y at 7, 9, -4, 4, 7, -7 and x = t. Its slope is 5 times
+    /// (2, -13, 8, 3, -14) in Bernstein form, up to 70, and passes 0 at the bend near t = 0.53,
+    /// where |C'|^6 is 10^-11 of its largest. Its least radius there is 0.041934922137, by a golden
+    /// section search on (1 + y'^2)^(3/2) / y'' in other code: told a ten millionth part to
+    /// either side.
+    #[test]
+    fn a_bend_far_slower_than_the_rest_is_told_to_a_ten_millionth() {
+        let net = [
+            [0.0, 7.0],
+            [0.2, 9.0],
+            [0.4, -4.0],
+            [0.6, 4.0],
+            [0.8, 7.0],
+            [1.0, -7.0],
+        ];
+        let least = 0.041_934_922_137;
+        for (radius, want) in [
+            (least * (1.0 - 1e-7), Turns::Never),
+            (least * (1.0 + 1e-7), Turns::Within),
+            (0.075, Turns::Within),
+        ] {
+            assert_eq!(told(&net, Vec3::Z, radius), want, "{radius}");
+        }
+    }
+
+    /// The parabola `y = x^2 / 2` over [-4, 4] turns to its left, tightest at its vertex, on a
+    /// radius of 1; to its right nowhere.
+    #[test]
+    fn a_parabola_turns_on_one_at_its_vertex() {
+        let net = [[-4.0, 8.0], [0.0, -8.0], [4.0, 8.0]];
+        for (radius, want) in [
+            (1.0 - 1e-7, Turns::Never),
+            (1.0 + 1e-7, Turns::Within),
+            (50.0, Turns::Within),
+        ] {
+            assert_eq!(told(&net, Vec3::Z, radius), want, "{radius}");
+        }
+        assert_eq!(told(&net, -Vec3::Z, 1e6), Turns::Never);
+    }
+
+    /// A quarter circle of radius 10 turns on it all along: a ten millionth part less is told
+    /// apart from it without taking the arc in pieces that short.
+    #[test]
+    fn an_arc_is_told_to_a_ten_millionth_of_its_radius() {
+        let w = 0.5_f64.sqrt();
+        let arc = bezier(&[([10.0, 0.0], 1.0), ([10.0, 10.0], w), ([0.0, 10.0], 1.0)]);
+        for (axis, radius, want) in [
+            (Vec3::Z, 10.0 * (1.0 - 1e-7), Turns::Never),
+            (Vec3::Z, 10.0, Turns::Within),
+            (-Vec3::Z, 1e6, Turns::Never),
+        ] {
+            let got = turns(&Kernel::default(), &arc, WHOLE, axis, radius, 1e-9);
+            assert_eq!(got.expect("read"), want, "{radius}");
+        }
+    }
+
+    /// A straight cubic with two of its poles in one place turns nowhere: the stretch where it
+    /// stands still is passed over.
+    #[test]
+    fn a_straight_run_with_two_poles_in_one_place_turns_nowhere() {
+        let net = [[0.0, 0.0], [0.0, 0.0], [3.0, 4.0], [6.0, 8.0]];
+        for axis in [Vec3::Z, -Vec3::Z] {
+            assert_eq!(told(&net, axis, 100.0), Turns::Never);
         }
     }
 
