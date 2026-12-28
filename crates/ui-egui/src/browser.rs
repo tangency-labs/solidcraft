@@ -2132,7 +2132,7 @@ impl Lit {
             Some(Hit::Plane { name, .. }) => Some(Thing::Plane(name.clone())),
             Some(Hit::Axis { name, .. }) => Some(Thing::Axis(name.clone())),
             Some(Hit::ConstructionPoint { name, .. }) => Some(Thing::Point(name.clone())),
-            Some(Hit::PointCloudPoint { .. }) => None,
+            Some(Hit::PointCloudPoint { .. } | Hit::JointOrigin { .. }) => None,
             Some(Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } | Hit::TsplineMarker { .. }) => None,
             None => {
                 app.viewport
@@ -3429,9 +3429,7 @@ fn occurrence_rows_inner(
             let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
         }
     }
-    let takes_components = app.dialog.as_ref().is_some_and(|d| {
-        d.takes_components() || crate::dialogs_align::frames::picking(d) && matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. })
-    });
+    let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components() || crate::pick_frame::takes(d, crate::selection::OCCURRENCES));
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
     let takes_components = takes_components || app.dialog.as_ref().is_some_and(crate::dialogs_align::cumulative::picking_frame);
     if r.radio {
@@ -3443,11 +3441,8 @@ fn occurrence_rows_inner(
         crate::dialogs_part_size::open(app, placement.component);
     }
     let rename_here = r.slow_rename && app.dialog.is_none();
-    if r.clicked && (takes_components || crate::dialogs_move::picks_components(app)) {
-        if let Some(mut d) = app.dialog.take() {
-            d.pick(&app.session, Sel::Occurrence { path: path.to_vec() });
-            app.dialog = Some(d);
-        }
+    if r.clicked && (takes_components && !only_selects(app, r.how.as_ref(), r.double) || crate::dialogs_move::picks_components(app)) {
+        pick_row(app, rows.ui().ctx(), r.how.as_ref(), Sel::Occurrence { path: path.to_vec() });
     } else if r.clicked && !r.double && !rename_here {
         let names = app.session.occurrence_bodies(path, true).unwrap_or_default();
         let offered = crate::dialogs_assembly::row_picks_bodies(app, path, &names, |app, bodies, add| {
@@ -3863,9 +3858,10 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
         if r.eye {
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
         } else if r.clicked
-            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::frames::picking(d))
+            && app.dialog.as_ref().is_some_and(|d| crate::pick_frame::takes(d, crate::selection::JOINT_ORIGINS))
+            && !only_selects(app, r.how.as_ref(), r.double)
         {
-            d.pick(&app.session, sel);
+            pick_row(app, rows.ui().ctx(), r.how.as_ref(), sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
             if r.clicked
                 && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::cumulative::picking_frame(d))
@@ -5356,6 +5352,26 @@ fn release_dialog_value_focus(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(id) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
+    }
+}
+
+/// Whether a click on a row leaves the open dialog's field alone. For a joint's field these are a
+/// click with Ctrl or Shift, which selects rows as it did before that field took them, and the
+/// second click of a double-click: the first one already went on to the joint's other side.
+fn only_selects(app: &SolveApp, how: Option<&How>, double: bool) -> bool {
+    (double || matches!(how, Some(How::Toggle | How::Range(_) | How::RangeAdd(_))))
+        && app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps)
+}
+
+/// Picks a component's or a joint origin's row into the open dialog's active field. A joint's
+/// field leaves the row selected too, so V still hides that component while Joint is open (#35034).
+fn pick_row(app: &mut SolveApp, ctx: &egui::Context, how: Option<&How>, sel: Sel) {
+    let Some(mut d) = app.dialog.take() else { return };
+    let joint = crate::dialogs_assembly::takes_snaps(&d);
+    d.pick(&app.session, sel.clone());
+    app.dialog = Some(d);
+    if joint && click_select(app, how, Some(sel)) {
+        release_dialog_value_focus(app, ctx);
     }
 }
 

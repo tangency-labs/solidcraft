@@ -1,0 +1,23 @@
+{
+  "en": {
+    "pick.frame_tip": "Click a component in the Browser, a joint origin in the view or in the Browser, or a plane, axis, face, edge or point."
+  },
+  "de": {
+    "pick.frame_tip": "Klicken Sie auf eine Komponente im Browser, auf einen Gelenkursprung in der Ansicht oder im Browser oder auf eine Ebene, eine Achse, eine Fläche, eine Kante oder einen Punkt."
+  },
+  "ar": {
+    "pick.frame_tip": "انقر على مكوّن في المستعرض، أو على أصل مفصل في العرض أو في المستعرض، أو على مستوى أو محور أو وجه أو حافة أو نقطة."
+  },
+  "he": {
+    "pick.frame_tip": "לחצו על רכיב בעץ התכן, על ראשית מפרק בתצוגה או בעץ התכן, או על מישור, ציר, פאה, קצה או נקודה."
+  },
+  "ja": {
+    "pick.frame_tip": "ブラウザでコンポーネントをクリックするか、ビューまたはブラウザでジョイント原点をクリックするか、平面、軸、面、エッジ、点のいずれかをクリックしてください。"
+  },
+  "vi": {
+    "pick.frame_tip": "Nhấp vào một thành phần trong Trình duyệt, một gốc tọa độ khớp nối trong khung nhìn hoặc trong Trình duyệt, hoặc một mặt phẳng, trục, mặt, cạnh hoặc điểm."
+  },
+  "zh": {
+    "pick.frame_tip": "请点击浏览器中的组件、视图或浏览器中的接头原点，或者平面、轴、面、边或点。"
+  }
+}
