@@ -4608,12 +4608,18 @@ fn input_held_for_the_next_frame_keeps_where_it_came_from() {
     let mut h = crate::scenario::Harness::new();
     h.frames(2);
     assert!(!h.app.scripted_input);
+    // A click after typing waits a frame.
     h.app.synthetic.push(egui::Event::Text("a".into()));
-    // The click after the typing waits a frame.
-    h.frame_with(crate::test_support::pointer(egui::pos2(5.0, 5.0), true));
+    h.app
+        .synthetic
+        .extend(crate::test_support::pointer(egui::pos2(5.0, 5.0), true).into_iter().filter(|e| matches!(e, egui::Event::PointerButton { .. })));
+    h.frame();
+    assert!(h.app.synthetic.is_empty() && !h.app.held_click.is_empty(), "the click is held");
     assert!(h.app.scripted_input);
-    h.frames(2);
-    assert!(!h.app.scripted_input, "and only as long as something is held");
+    h.frame();
+    assert!(h.app.held_click.is_empty() && h.app.scripted_input, "the frame that gets it");
+    h.frame();
+    assert!(!h.app.scripted_input, "and only that long");
     h.frame_with(vec![egui::Event::Text("b".into())]);
     assert!(!h.app.scripted_input, "what the person types is theirs");
 }
