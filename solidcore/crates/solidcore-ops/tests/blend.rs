@@ -5763,7 +5763,10 @@ fn a_round_ends_where_its_edge_ends_at_a_wall_that_turns_back_beside_it() {
 /// the wall x = 20 keeps to x <= 20, the other begins at x = 20 + post.
 ///
 /// Counts against the plate's: twice the lone blend's two faces, five edges and three vertices.
+/// The faces made are the two blends (planes for a chamfer, the kernel's rounds for a round) and
+/// the two flat ends, each through its vertex and the two contact points level with it.
 fn both_inside_edges_end_at_the_post(kind: Blend, post: f64, size: f64, share: f64) {
+    use solidcore::topology::{face::p2 as face, vertex};
     use solidcore_ops::PointClass::{Inside, Outside};
     let label = format!("{kind:?} {size}, post {post}");
     let (b, plate) = plate_with_a_post_in_its_corner(post);
@@ -5790,6 +5793,34 @@ fn both_inside_edges_end_at_the_post(kind: Blend, post: f64, size: f64, share: f
     );
     assert_eq!(b.solid_count().unwrap(), 1, "{label}");
     assert_eq!(made.made.len(), 4, "{label}: made {:?}", made.made);
+    let (_, brep) = kernel_copy(&b);
+    let (mut planes, mut rounds) = (0, 0);
+    for &i in &made.made {
+        let surface = face::surface(&brep, brep.face_list()[i]).unwrap().unwrap();
+        if surface.procedural_blend().is_some() {
+            rounds += 1;
+        } else if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            planes += 1;
+        }
+    }
+    let kinds = if kind == Blend::Round { (2, 2) } else { (4, 0) };
+    assert_eq!((planes, rounds), kinds, "{label}: planes and rounds made");
+    // each end's corners, in the plane of its vertex: the vertex itself stays where it was
+    let end = 20.0 + post;
+    for [x, y, z] in [
+        [20.0, end, 8.0],
+        [20.0 - size, end, 8.0],
+        [20.0, end, 8.0 - size],
+    ] {
+        for at in [Vec3::new(x, y, z), Vec3::new(y, x, z)] {
+            let nearest = brep
+                .vertex_list()
+                .iter()
+                .map(|&v| vertex::point(&brep, v).unwrap().distance(at))
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest < 1e-9, "{label}: {nearest} from {at:?}");
+        }
+    }
     // a point just inside the wedge's corner: off the part along each edge, in it behind the end
     let near = 0.05 * size;
     for (along, class) in [

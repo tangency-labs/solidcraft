@@ -5028,12 +5028,7 @@ fn faces_go_on_past_ends(
 /// The curvature vector of `e` at its end on `v`: square to its tangent there, towards its
 /// centre of curvature, as long as its curvature. `None` where the edge has no curve or its
 /// derivative there vanishes.
-pub(crate) fn leaving_bend(
-    k: &Kernel,
-    b: &Brep,
-    e: EdgeId,
-    v: VertexId,
-) -> Result<Option<Vec3>> {
+pub(crate) fn leaving_bend(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>> {
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
     };
