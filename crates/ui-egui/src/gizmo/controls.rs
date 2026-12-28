@@ -6,7 +6,7 @@ use cad_geom::{affine, det, displacement::Pair, vector};
 use cad_values::Vec3;
 use egui::{Context, Id, Painter, Pos2, Response, Stroke, Ui};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_manipulation::{Resolver, Sample, Snap};
+use solidcraft_manipulation::{ResolveError, Resolver, Sample, Snap};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::{
     NodeId,
@@ -128,9 +128,12 @@ impl Capture {
         Some(Self { epoch: controls.epoch, proj: *proj, triad: *t, handle, basis, initial, last, solver, head, contact })
     }
 
-    fn sample(&mut self, point: Pos2, step: f64) -> (Change, Candidate) {
+    fn sample(&mut self, point: Pos2, step: f64) -> Result<(Change, Candidate), ResolveError> {
         if !point.is_finite() {
-            return self.last;
+            return Err(ResolveError::NonFinite);
+        }
+        if matches!(self.handle, Handle::Ring(_)) && self.proj.to_screen(self.triad.center) == Some(point) {
+            return Ok(self.last);
         }
         let sample = match self.head {
             Some((from, dir, scale)) => {
@@ -141,12 +144,14 @@ impl Capture {
         };
         let step = if matches!(self.handle, Handle::Ring(_)) { 5f64.to_radians() } else { step };
         let snap = if crate::tool_modifiers::manipulator_free() { Snap::Free } else { Snap::Step(step) };
-        if let Ok(next) = self.solver.resolve(sample, snap)
-            && let Some(delta) = change(self.handle, self.basis, self.initial, next)
-        {
-            self.last = (delta, next);
-        }
-        self.last
+        let next = match self.solver.resolve(sample, snap) {
+            Ok(next) => next,
+            Err(ResolveError::Unavailable) => return Ok(self.last),
+            Err(error) => return Err(error),
+        };
+        let delta = change(self.handle, self.basis, self.initial, next).ok_or(ResolveError::NonFinite)?;
+        self.last = (delta, next);
+        Ok(self.last)
     }
 
     fn valid(&self, t: &Triad, epoch: u64) -> bool {
@@ -257,7 +262,10 @@ pub(crate) fn show_controls(
     };
     // Keep reporting the cached value through geometric misses, including Up.
     // The host uses this feedback to distinguish a live grip from a vanished one.
-    let (change, next) = capture.sample(at, step);
+    let Ok((change, next)) = capture.sample(at, step) else {
+        lost(ctx, id);
+        return None;
+    };
     crate::tool_modifiers::set_manipulator_dragging(true);
     if let Change::Translate(delta) = change {
         let origin = xyz(capture.triad.center);
@@ -295,20 +303,40 @@ struct Rotation {
     contact: Option<(Source, i64)>,
 }
 
+impl Rotation {
+    fn sample(&mut self, at: Pos2, snap: Snap<'_>) -> Result<f64, ResolveError> {
+        // A ray through the projected pivot has no unique angle.
+        if self.proj.to_screen(self.dial.centre) == Some(at) {
+            return Ok(self.last);
+        }
+        // Reuse the grab's projection branch. The resolver can still
+        // distinguish a return to the grab from a complete winding.
+        let point = if at == self.grab.0 { Ok(self.grab.1) } else { self.dial.point(&self.proj, at, self.last, self.projected) };
+        match point.and_then(|sample| self.solver.resolve_dial(sample, snap)) {
+            Ok(Candidate::Turn(angle)) => self.last = angle,
+            Ok(_) => return Err(ResolveError::InvalidOperation),
+            Err(ResolveError::Unavailable) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(self.last)
+    }
+}
+
 impl Dial {
-    fn point(&self, proj: &Proj, at: Pos2, last: f64, projected: bool) -> Option<Sample> {
+    fn point(&self, proj: &Proj, at: Pos2, last: f64, projected: bool) -> Result<Sample, ResolveError> {
         if !at.is_finite() {
-            return None;
+            return Err(ResolveError::NonFinite);
         }
         if !projected {
-            return Some(ray(proj, at));
+            return Ok(ray(proj, at));
         }
         let e1 = self.axis.any_perp();
         let e2 = vector::cross(xyz(self.axis), xyz(e1));
         let pi = std::f64::consts::PI;
-        let angle = crate::canvas::projected_rotation_angle(proj, at, self.centre, e1, e2.into(), self.radius, last, (last - pi, last + pi))?;
+        let angle = crate::canvas::projected_rotation_angle(proj, at, self.centre, e1, e2.into(), self.radius, last, (last - pi, last + pi))
+            .ok_or(ResolveError::Unavailable)?;
         let (s, c) = det::sin_cos(angle);
-        Some(Sample::Point(affine::parallelogram_point(xyz(self.centre), xyz(e1), e2, self.radius * c, self.radius * s)))
+        Ok(Sample::Point(affine::parallelogram_point(xyz(self.centre), xyz(e1), e2, self.radius * c, self.radius * s)))
     }
 
     /// The caller paints and admits the grip; retain its projected branch
@@ -337,7 +365,7 @@ impl Dial {
                 let from = ctx.input(|i| i.pointer.press_origin()).or_else(|| edge(ctx, true))?;
                 let (set, operation, Candidate::Turn(last)) = declare()? else { return None };
                 let projected = affine::direction_cosine(xyz(self.axis), xyz(proj.ray(from).1))?.abs() <= 0.05;
-                let sample = self.point(proj, from, last, projected)?;
+                let sample = self.point(proj, from, last, projected).ok()?;
                 let solver = Resolver::begin(&set, &operation, Candidate::Turn(last), sample).ok()?;
                 Rotation { dial: *self, proj: *proj, solver, last, projected, grab: (from, sample), contact: grabbed(pointers, from) }
             }
@@ -347,13 +375,10 @@ impl Dial {
             return None;
         };
         let snap = if crate::tool_modifiers::manipulator_free() { Snap::Free } else { Snap::Step(5f64.to_radians()) };
-        // Reuse the original branch of an edge-on projection on return.
-        // The resolver distinguishes a true return from a complete winding.
-        let point = if at == state.grab.0 { Some(state.grab.1) } else { state.dial.point(&state.proj, at, state.last, state.projected) };
-        if let Some(Candidate::Turn(angle)) = point.and_then(|sample| state.solver.resolve_dial(sample, snap).ok()) {
-            state.last = angle;
-        }
-        let angle = state.last;
+        let Ok(angle) = state.sample(at, snap) else {
+            lost(ctx, id);
+            return None;
+        };
         crate::tool_modifiers::set_manipulator_dragging(true);
         if done {
             cancel(ctx, id)
@@ -361,5 +386,42 @@ impl Dial {
             ctx.data_mut(|d| d.insert_temp(id, state));
         }
         Some((Candidate::Turn(angle), started, done))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_ui_intent::manipulation::{Binding, Datum, Frame, Motion, Operation, TurnDomain};
+
+    #[test]
+    fn move_dial_holds_only_for_unavailable_geometry() {
+        let cam = solidcraft_viewport::Camera::default().looking_from(Vec3::Z);
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let proj = Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect, bounds: None };
+        let dial = Dial { centre: Vec3::ZERO, axis: Vec3::Z, radius: 5.0, epoch: 0 };
+        let field = NodeId::new("tool/angle").unwrap();
+        let operation = NodeId::new("tool/turn").unwrap();
+        let set = ManipulationSet::new(
+            vec![Binding::angle(field.clone())],
+            vec![Operation {
+                id: operation.clone(),
+                datum: Datum { reference: operation.clone(), frame: Frame::World, origin_mm: [0.; 3] },
+                motion: Motion::Turn { angle: field, axis: [0., 0., 1.], domain: TurnDomain::Accumulated },
+            }],
+        );
+        let from = proj.to_screen(Vec3::X * dial.radius).unwrap();
+        let sample = dial.point(&proj, from, 0.0, false).unwrap();
+        let solver = Resolver::begin(&set, &operation, Candidate::Turn(0.0), sample).unwrap();
+        let mut state = Rotation { dial, proj, solver, last: 0.0, projected: false, grab: (from, sample), contact: None };
+        let away = proj.to_screen(Vec3::Y * dial.radius).unwrap();
+        let live = state.sample(away, Snap::Free).unwrap();
+        assert_ne!(live, 0.0);
+        let pivot = proj.to_screen(dial.centre).unwrap();
+        assert_eq!(state.sample(pivot, Snap::Free), Ok(live));
+        assert_eq!(state.sample(egui::pos2(f32::NAN, 0.0), Snap::Free), Err(ResolveError::NonFinite));
+        assert_eq!(state.sample(from, Snap::Step(0.0)), Err(ResolveError::InvalidSnap));
+        assert_eq!(state.last, live);
+        assert_eq!(state.sample(from, Snap::Free), Ok(0.0));
     }
 }
