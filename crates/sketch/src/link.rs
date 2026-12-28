@@ -545,6 +545,12 @@ pub struct Link {
     /// meant (#37144). None: the edge is taken by its number alone, as in an older design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_planes: Option<String>,
+    /// For an edge link whose name holds a numbered face (`F2:top#2`): the body had that very piece
+    /// when the link was read, so an arc the link holds was all of its edge (#41339). Absent
+    /// (`false`) on a link an older build saved, whose number can be one it gave the halves of a
+    /// whole circle: such a link keeps its arc on the whole circle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub numbered_piece: bool,
 }
 
 /// Most members one link may leave out.
@@ -614,6 +620,7 @@ impl Link {
             scan_fit: false,
             section: SectionReading::Exact,
             read_planes: None,
+            numbered_piece: false,
         }
     }
 }

@@ -2447,14 +2447,10 @@ fn clean_plane_with_nurb_valid(k: &Kernel, s: &Surface, p: &Plane) -> Result<boo
     let p01 = Point3::new(c01.x, c01.y, c01.z);
     let p10 = Point3::new(c10.x, c10.y, c10.z);
     let p11 = Point3::new(c11.x, c11.y, c11.z);
-    if p00.distance(p10) <= min_side
+    Ok(!(p00.distance(p10) <= min_side
         || p01.distance(p11) <= min_side
         || p00.distance(p01) <= min_side
-        || p10.distance(p11) <= min_side
-    {
-        return Ok(false);
-    }
-    Ok(true)
+        || p10.distance(p11) <= min_side))
 }
 
 /// `SmPlane::AssertValid`.
