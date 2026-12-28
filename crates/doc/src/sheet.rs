@@ -1051,13 +1051,24 @@ pub fn plane_sheet_face(plane: &crate::PlaneRef) -> Option<&str> {
 /// current, history-verified face. Panel numbers are not face indices and must never be used
 /// as such. Keeping the saved axes also keeps sketch coordinates unchanged.
 pub(crate) fn recover_face_plane(st: &crate::ModelState, name: &str, picked: &Plane, at: Vec3) -> Option<Plane> {
+    face_at_saved_plane(named_sheet_body(st, name)?, picked, at)?;
+    Plane::new(picked.origin, picked.x, picked.y)
+}
+
+/// The one body of the sheet that the [`sheet_face_name`] `name` names a face of.
+pub(crate) fn named_sheet_body<'a>(st: &'a crate::ModelState, name: &str) -> Option<&'a crate::ModelBody> {
     let (body, _) = split_sheet_face_name(name)?;
-    if !at.is_finite() || !st.surface_sheets.iter().any(|sheet| sheet.body == body) {
+    if !st.surface_sheets.iter().any(|sheet| sheet.body == body) {
         return None;
     }
     let mut bodies = st.bodies.iter().filter(|b| b.name == body);
     let (Some(body), None) = (bodies.next(), bodies.next()) else { return None };
-    if body.body.is_mesh() {
+    (!body.body.is_mesh()).then_some(body)
+}
+
+/// The one history-verified face of `body` in the plane `picked`, facing the same way, with the point `at` on it.
+pub(crate) fn face_at_saved_plane(body: &crate::ModelBody, picked: &Plane, at: Vec3) -> Option<usize> {
+    if !at.is_finite() {
         return None;
     }
     let names = crate::naming::names(body);
@@ -1067,8 +1078,8 @@ pub(crate) fn recover_face_plane(st: &crate::ModelState, name: &str, picked: &Pl
             && body.body.planar_face(index).is_some_and(|face| picked.matches_oriented_face(face.origin, face.normal(), 1.0 - 1e-9, tolerance))
             && body.body.point_lies_on_face(index, at, tolerance).ok().flatten().is_some()
     });
-    let (Some(_), None) = (candidates.next(), candidates.next()) else { return None };
-    Plane::new(picked.origin, picked.x, picked.y)
+    let (Some(face), None) = (candidates.next(), candidates.next()) else { return None };
+    Some(face)
 }
 
 /// The body and the `<panel>:<side>` of a [`sheet_face_name`].
