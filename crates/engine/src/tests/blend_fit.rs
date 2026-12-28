@@ -566,6 +566,34 @@ fn edge_contact_round_between_curved_ends() {
     assert!(state.body("Main").unwrap().body.validity().is_empty());
 }
 
+/// #42380: a boss exactly as wide as the flat between a plate's two rounded or chamfered long edges
+/// parts that flat into two pieces that meet only at the two points it touches. A round at its foot
+/// rolls over the edges beside the flat there. Finished on the flat alone it was 4 to 13 % off with
+/// nothing said: it is refused, or has the volume a ball rolled round the foot leaves. By hand: the
+/// space under that ball, by quadrature round the boss (`right`, mm³, for the radii 1, 2 and 4). A
+/// boss a hundredth of a mm narrower touches neither edge, and its round of 2 builds.
+#[test]
+fn a_round_at_the_foot_of_a_boss_as_wide_as_the_flat_is_right_or_refused() {
+    let foot = |command: &str, size: &str, r: f64, radius: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 80, "height": 20, "operation": "new", "body_name": "A"}));
+        run(&mut s, command, json!({"body": "A", "edges": [[60, 40, 20], [0, 40, 20]], size: 5}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 40, 20], "radius": radius, "height": 15, "operation": "join", "targets": ["A"]}));
+        let before = volume(&mut s);
+        let made = s.execute("solid.fillet", &json!({"body": "A", "edges": [[30, 40.0 + radius, 20]], "radius": r}));
+        made.map(|_| volume(&mut s) - before).map_err(|e| e.to_string())
+    };
+    for (command, size, right) in [("solid.fillet", "radius", [33.16, 129.43, 493.6]), ("solid.chamfer", "distance", [30.33, 116.47, 441.3])] {
+        for (r, right) in [1.0, 2.0, 4.0].into_iter().zip(right) {
+            if let Ok(added) = foot(command, size, r, 25.0) {
+                assert!(rel(added, right) < 1e-3, "{command}, round {r}: {added} for {right}");
+            }
+        }
+    }
+    let narrower = foot("solid.fillet", "radius", 2.0, 24.99).unwrap();
+    assert!(rel(narrower, 129.43) < 5e-3, "{narrower}");
+}
+
 /// the round is cut by an opening in the floor, as the ordinary round is, not added over
 /// it. A cut `depth` through the plate (z from -2 to 0) leaves the plate's top with a hole.
 fn cut_through(s: &mut Session, sketch: impl FnOnce(&mut Session)) {
@@ -4322,28 +4350,129 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
 
-/// `corner-chamfer-under-a-fold-0.73.0.sc` was saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`,
-/// #39951): a 40 x 40 block whose top falls from 20 at x = 0 to 19.5 at x = 1, then rises to 28.5 at
-/// x = 10 and stays flat, its upright corner edge chamfered 5. 0.73.0 stopped the chamfer at the plane of
-/// the first face, `z = 20 - x / 2`, and left what stands above it: `3 (x - 1) / 2` high over the width
-/// `5 - x`, from 1 to 5, 16 mm³. Opened, the block is shown as saved, said to come out differently and
-/// kept; Undo shows the chamfer going on to the top.
+/// #41078's trough: a floor 6 long (y from 2 to 8) of a wall at x = −4 from z = 1 down to a flat at
+/// z = −2.5√3, 1.5 wide, and an arc of radius 5 about the y axis from there round the bottom to
+/// 10°; and a sheet across it sloping 1 in 3, z = −1 at y = 2 to z = −3 at y = 8, from 0.2 short
+/// of the wall to 0.6 short of the arc at its two ends.
+fn sheet_across_a_trough(s: &mut Session) {
+    run(s, "sketch.create", json!({"name": "S1", "plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(s, "sketch.line", json!({"points": [[-4.0, 1], [-4.0, -4.330127019], [-2.5, -4.330127019]]}));
+    run(s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [-2.5, -4.330127019], "sweep": 130, "id": "arc1"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": "S1", "curves": ["l1", "l2", "arc1"], "distance": 6.0, "body_name": "Floor"}));
+    run(s, "sketch.create", json!({"name": "SS", "plane": {"origin": [0, 2, -1.0], "x_dir": [1, 0, 0], "y_dir": [0, 0.948683298, -0.316227766]}}));
+    run(s, "sketch.line", json!({"points": [[-3.8, 0], [4.298979486, 0], [3.4, 6.32455532], [-3.8, 6.32455532]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.patch", json!({"sketch": "SS", "profiles": [0], "body_name": "Sheet"}));
+}
+
+/// The trough's faces under the sheet sewn to it at the wall, the sheet grown to the wall (L = √40,
+/// the seam's length, along the sheet's slope): the flat 1.5 × 6; the arc up to the sheet's plane,
+/// 5 ∫ (asin(z/5) + 2π − 4π/3) dy with z = −1 − (y − 2)/3, so 20π + 15 (asin(1/5) + √24 −
+/// 3 asin(3/5) − 4); the sheet, from x = −4 to its edge from √24 − 0.6 to 3.4, L (√24 + 10.8)/2;
+/// the wall below the seam, 6 (2.5√3 − 1 + 2.5√3 − 3)/2 = 15√3 − 12.
+fn trough_faces() -> [f64; 4] {
+    let l = 40.0_f64.sqrt();
+    let arc = 20.0 * PI + 15.0 * (0.2_f64.det_asin() + 24.0_f64.sqrt() - 3.0 * 0.6_f64.det_asin() - 4.0);
+    [9.0, arc, l * (24.0_f64.sqrt() + 10.8) / 2.0, 15.0 * 3.0_f64.sqrt() - 12.0]
+}
+
+/// The areas of `body`'s faces, smallest first.
+fn face_areas(s: &mut Session, body: &str) -> Vec<f64> {
+    let found = run(s, "model.select", json!({"kind": "face"}));
+    let mut areas: Vec<f64> =
+        found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == body).map(|f| f["area"].as_f64().unwrap()).collect();
+    areas.sort_by(f64::total_cmp);
+    areas
+}
+
+/// #41078: the trough's sheet chamfered to the wall with `extend`, by 1.29, 1.32 and 1.4. The wall
+/// leans back 1 in 3 along the seam, so the open end the kernel builds runs the wall's contact line
+/// d√10/3 under the seam on to the wall's far edge, and past 1.262 it reaches the flat first: the
+/// kernel refuses the chamfer as larger than its faces, and Surface Chamfer builds it with the
+/// seam's ends set apart. Since #38021 the kernel built it instead without the wall, the flat and
+/// the arc, and the chamfer was refused for a face whose origin the history did not say. Built,
+/// the far end is the section square to the seam through its end, and the near end the kernel's
+/// open end: a parabola from the sheet's contact line at y = 2, square to the seam there, to the
+/// wall's, d/3 on along the seam, s = (d/3)(w/(d√2))² with s along the seam and w across the
+/// chamfer. With L = √40: the sheet loses L d; the wall loses the strip between the seam and its
+/// contact line, from its near edge (d/3 along the seam per d down) to the far section, L d − d²/6;
+/// the chamfer, d√2 wide and L long, loses the part before the parabola, a third of d√2 by d/3:
+/// d√2 (L − d/9). Past 1.402 the section at the far end leaves the wall too, and 1.42 is refused
+/// naming the largest distance that fits.
 #[test]
-fn a_chamfer_that_0_73_0_stopped_under_a_fold_is_said_and_goes_on_when_rebuilt() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/corner-chamfer-under-a-fold-0.73.0.sc");
-    // the block's side: 1 wide at 19.75, 9 wide at 24 and 30 wide at 28.5 in the middle
-    let block = 40.0 * (19.75 + 9.0 * 24.0 + 30.0 * 28.5);
-    // the triangle 5 x 5 below `z = 20 - x / 2`, its middle at x = 5 / 3
-    let saved = block - 12.5 * (20.0 - 5.0 / 6.0);
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let got = volume(&mut s);
-    assert!(rel(got, saved) < 1e-9, "as saved: {got}, by hand {saved}");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
-    let got = volume(&mut s);
-    assert!(rel(got, saved) < 1e-9, "kept: {got}");
-    run(&mut s, "edit.undo", json!({}));
-    let got = volume(&mut s);
-    assert!(rel(got, saved - 16.0) < 1e-9, "rebuilt: {got}, by hand {}", saved - 16.0);
+fn a_surface_chamfer_whose_open_end_runs_onto_the_floor_builds_with_the_seam_s_ends_apart() {
+    let l = 40.0_f64.sqrt();
+    let chamfer = |s: &mut Session, d: f64| {
+        let a = json!({"body": "Sheet", "point": [-1.5, 5.0, -2.0]});
+        let b = json!({"body": "Floor", "point": [-2.2, 5.0, -4.489988864]});
+        s.execute("surface.chamfer", &json!({"a": a, "b": b, "extend": true, "distance": d}))
+    };
+    for d in [1.29, 1.32, 1.4] {
+        let mut s = Session::default();
+        sheet_across_a_trough(&mut s);
+        chamfer(&mut s, d).unwrap_or_else(|e| panic!("{d}: {e}"));
+        let [flat, arc, sheet, wall] = trough_faces();
+        let mut want = [flat, arc, sheet - l * d, wall - l * d + d * d / 6.0, 2.0_f64.sqrt() * d * (l - d / 9.0)];
+        want.sort_by(f64::total_cmp);
+        let got = face_areas(&mut s, "Sheet");
+        assert_eq!(got.len(), 5, "{d}: {got:?}");
+        assert!(got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{d}: {got:?}, want {want:?}");
+    }
+    let mut s = Session::default();
+    sheet_across_a_trough(&mut s);
+    let refused = chamfer(&mut s, 1.42).unwrap_err().to_string();
+    assert!(refused.contains("the largest distance that fits is"), "{refused}");
+}
+
+/// Beside #41078: the kernel's chamfer of that seam on the sheet sewn to the trough (Surface Trim
+/// with `stitch` and `extend`), by 1.4. Since #38021 its open end, whose contact line on the wall
+/// runs onto the flat, read as crashing into the flat, nothing trimmed the flat there, and the
+/// trim took the wall, the flat and the arc: two faces were left. It is refused as larger than its
+/// faces, as before, and the sheet keeps its four faces ([`trough_faces`]).
+#[test]
+fn a_chamfer_on_a_sewn_sheet_whose_open_end_runs_onto_the_floor_keeps_the_faces() {
+    let mut s = Session::default();
+    sheet_across_a_trough(&mut s);
+    let sewn =
+        json!({"body": "Sheet", "keep": [-1.5, 5.0, -2.0], "with": "Floor", "keep_with": [-2.2, 5.0, -4.489988864], "stitch": true, "extend": true});
+    run(&mut s, "surface.trim", sewn);
+    let refused = s.execute("solid.chamfer", &json!({"edges": [[-4, 5, -2]], "distance": 1.4, "body": "Sheet"})).unwrap_err().to_string();
+    assert!(refused.contains("the largest distance that fits is"), "{refused}");
+    let got = face_areas(&mut s, "Sheet");
+    let mut want = trough_faces();
+    want.sort_by(f64::total_cmp);
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert!(got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{got:?}, want {want:?}");
+}
+
+/// `trough-sheet-chamfer-past-its-open-end-0.73.0.sc` was saved by SolidCraft 0.73.0
+/// (`solidcraft-cli run --save`) from the sewn sheet and the chamfer of 1.4 above: the release
+/// built the chamfer and kept two faces, the sheet less the chamfer's strip, L (√24 + 10.8)/2 −
+/// 1.4 L, and the chamfer, 1.4√2 wide along the seam's length L = √40. Opened now, it is shown as
+/// saved, the rebuild says the sheet came out differently and keeps it, and Undo shows the chamfer
+/// refused and the sheet's four faces.
+#[test]
+fn a_sheet_chamfer_past_its_open_end_saved_by_0_73_0_is_said_and_refused_when_rebuilt() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trough-sheet-chamfer-past-its-open-end-0.73.0.sc");
+    let l = 40.0_f64.sqrt();
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = face_areas(&mut opened, "Sheet");
+    let [_, _, sheet, _] = trough_faces();
+    let mut want = [sheet - 1.4 * l, 1.4 * 2.0_f64.sqrt() * l];
+    want.sort_by(f64::total_cmp);
+    assert_eq!(saved.len(), 2, "shown as 0.73.0 saved it: {saved:?}");
+    assert!(saved.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{saved:?}, want {want:?}");
+    assert!(opened.rechecking(), "the saved chamfer must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Sheet came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(face_areas(&mut opened, "Sheet"), saved, "kept as 0.73.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(feature_error(&opened, "Chamfer1").is_some(), "{:?}", opened.model.results);
+    let rebuilt = face_areas(&mut opened, "Sheet");
+    let mut want = trough_faces();
+    want.sort_by(f64::total_cmp);
+    assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
+    assert!(rebuilt.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{rebuilt:?}, want {want:?}");
 }

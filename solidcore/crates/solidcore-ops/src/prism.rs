@@ -18,6 +18,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use cad_geom::aabb2::Aabb2;
+use cad_geom::disjoint::root;
 use cad_geom::half_spaces::{kept_in_plane, Kept};
 use cad_geom::profile::Region2Geom as _;
 use solidcore::blend::fillet_section::interval::Ivl;
@@ -1696,7 +1697,7 @@ impl Answer for Vec<PlanarFaceOn> {}
 impl Answer for Vec<SectionRegion> {}
 impl Answer for Vec<Region2> {}
 
-/// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with its
+/// Every planar face of `body` lying in `plane` (its boundary within `tolerance` of it), with its
 /// outward unit normal and its regions in the plane's coordinates ([`sheet::planar_face_regions`]),
 /// in the record's face order. Nothing is changed.
 ///
@@ -1720,18 +1721,8 @@ pub fn planar_faces_on(
             let Some(normal) = normal else {
                 return Ok(false);
             };
-            let loops = solidcore::query::api_queries::face_get_boundary_loops(b, face)?;
-            for &e in &loops.edges {
-                let ends = [
-                    solidcore::topology::edge::start_vertex(b, e)?,
-                    solidcore::topology::edge::end_vertex(b, e)?,
-                ];
-                for v in ends.into_iter().flatten() {
-                    let level = kp::height(&frame, b.vertex(v)?.point);
-                    if level.is_nan() || level.abs() > tolerance {
-                        return Ok(false);
-                    }
-                }
+            if !sheet::boundary_in_plane(k, b, face, &frame, tolerance)? {
+                return Ok(false);
             }
             let natural =
                 measure::outward_is_natural(b, face).ok_or(solidcore::SolidError::Unsupported {
@@ -1981,21 +1972,6 @@ fn groups_of_meeting(boxes: &[cad_geom::Aabb3]) -> Vec<usize> {
         }
     }
     (0..boxes.len()).map(|i| root(&mut parent, i)).collect()
-}
-
-/// The root of `i` in the union-find `parent`, halving the path on the way.
-pub(crate) fn root(parent: &mut [usize], mut i: usize) -> usize {
-    while let Some(&p) = parent.get(i) {
-        if p == i {
-            break;
-        }
-        let up = parent.get(p).copied().unwrap_or(p);
-        if let Some(slot) = parent.get_mut(i) {
-            *slot = up;
-        }
-        i = p;
-    }
-    i
 }
 
 #[cfg(test)]
