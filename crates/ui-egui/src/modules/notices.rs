@@ -154,7 +154,9 @@ impl Notices {
                 if *error {
                     n.severity = Severity::Error;
                 }
-                if app.offers_undo() {
+                if let Some(action) = &app.status_action {
+                    n.respond("host", Text::User(action.label.clone()), primary, None);
+                } else if app.offers_undo() {
                     n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
                     if app.offers_rebuilt() {
@@ -211,6 +213,7 @@ impl Notices {
         if app.home.open {
             entries.retain(|node| {
                 node.id.as_str() == "notices/usage_stats"
+                    || (app.status_action.is_some() && node.id.as_str().starts_with("notices/status:"))
                     || node.id.as_str().starts_with("notices/returned:")
                     || node.id.as_str().starts_with("notices/meshing:")
             });
@@ -307,6 +310,11 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
         ("wheel_hint", "zoom") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Zoom),
         ("wheel_hint", "never" | "dismiss") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Dismiss),
         ("status", "messages") => app.messages.open = true,
+        ("status", "host") => {
+            if let Some(action) = &app.status_action {
+                (action.activate)();
+            }
+        }
         ("status", "import_settings") => crate::prefs::open_import_limit(app),
         ("status", "undo") => {
             app.status = None;
@@ -339,6 +347,7 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
         }
         ("status", "dismiss") => {
             app.status = None;
+            app.status_action = None;
             app.status_undo = false;
             app.status_save_sc = false;
             app.status_use_rebuilt = false;

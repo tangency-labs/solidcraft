@@ -1256,13 +1256,13 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         return;
     }
     let name = format!("{}.{}", app.session.doc.name, solidcraft_engine::io::DESIGN_EXT);
-    let result = app
-        .session
-        .design_container(solidcraft_engine::io::DesignCompression::Fast, false, false)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| app.services.download_design.as_ref().map_or(Ok(()), |download| download(&name, &bytes)));
+    let result =
+        app.session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, false).map_err(|e| e.to_string()).and_then(|bytes| {
+            app.services.download_design.as_ref().map_or(Ok(crate::DesignDownload::Downloaded), |download| download(&name, &bytes))
+        });
     match result {
-        Ok(()) => app.set_localized_status(format!("Downloaded {name}"), false),
+        Ok(crate::DesignDownload::Downloaded) => app.set_localized_status(format!("Downloaded {name}"), false),
+        Ok(crate::DesignDownload::Pending) => {}
         Err(e) => app.set_status(format!("Download design: {e}"), true),
     }
 }
@@ -5783,7 +5783,7 @@ mod header_report_tests {
         let sink = got.clone();
         h.app.services.download_design = Some(Box::new(move |name, bytes| {
             sink.borrow_mut().push((name.to_string(), bytes.to_vec()));
-            Ok(())
+            Ok(crate::DesignDownload::Downloaded)
         }));
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:folder"}})).unwrap();
@@ -5793,6 +5793,47 @@ mod header_report_tests {
         assert_eq!(got[0].0, "Plate.sc");
         assert!(solidcraft_engine::io::is_design_container(&got[0].1));
         assert!(h.app.session.path.is_none(), "a download is no save: the design keeps no file");
+    }
+
+    #[test]
+    fn mobile_download_pending_does_not_claim_success() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.doc_mut().name = "Plate".into();
+        h.app.status = None;
+        h.app.services.download_design = Some(Box::new(|_, _| Ok(crate::DesignDownload::Pending)));
+        download_design(&mut h.app);
+        // The host must acknowledge storage and offer its action before a mobile confirmation.
+        assert!(h.app.status.is_none());
+        assert!(h.app.session.path.is_none());
+    }
+
+    #[test]
+    fn mobile_download_notice_has_one_synchronous_action_on_home_and_in_the_design() {
+        for home in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = home;
+            let called = std::rc::Rc::new(std::cell::Cell::new(0));
+            let sink = called.clone();
+            h.app.set_status_with_action(
+                "Handed Plate.sc to the browser".into(),
+                false,
+                crate::StatusAction { label: "Share or save file".into(), activate: Box::new(move || sink.set(sink.get() + 1)) },
+            );
+            h.frames(3);
+            let description = h.call("ui.describe", json!({}));
+            let module = description["result"]["modules"].as_array().unwrap().iter().find(|m| m["role"] == "notices").unwrap();
+            let entries = module["root"]["kind"]["feed"]["entries"].as_array().unwrap();
+            let notice = entries.iter().find(|n| n["id"].as_str().is_some_and(|id| id.starts_with("notices/status:"))).unwrap();
+            let actions = notice["kind"]["notice"]["actions"].as_array().unwrap();
+            // One action and the standard close cross, with no extra report/undo buttons.
+            assert_eq!(actions.len(), 2);
+            let action = actions.iter().find(|a| a["id"].as_str().is_some_and(|id| id.ends_with("/host"))).unwrap();
+            let reply = h.call_queued("ui.intent", json!({"node":action["id"], "instance":module["instance"], "act":"activate", "phase":"commit"})).0;
+            assert_eq!(reply["result"]["results"][0]["outcome"], "handled");
+            assert_eq!(called.get(), 1, "activation runs in the intent handler, without a future or another frame");
+            h.app.set_status("Another message", false);
+            assert!(h.app.status_action.is_none(), "a new status releases the previous file/action");
+        }
     }
 
     /// Ctrl+Shift+S opens Save As in the design workspace (it never saves over the current file),
@@ -9455,7 +9496,7 @@ mod app_bar_tests {
         h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
         // `{doc.name}.{DESIGN_EXT}` is the stitch file name. The sentence's period is the dot before `sc`.
         h.app.session.doc_mut().name = "Stitch result `A` remains open (boundary edges: 2)".into();
-        h.app.services.download_design = Some(Box::new(|_, _| Ok(())));
+        h.app.services.download_design = Some(Box::new(|_, _| Ok(crate::DesignDownload::Downloaded)));
         let name = format!("{}.{}", h.app.session.doc.name, solidcraft_engine::io::DESIGN_EXT);
         download_design(&mut h.app);
         let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();

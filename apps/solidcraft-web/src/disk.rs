@@ -166,6 +166,42 @@ pub fn save_target(api: bool, design: bool) -> SaveTarget {
     }
 }
 
+/// What a design's download says and offers. On a touch device the page can't know whether the file
+/// arrived: a browser inside another app may drop it without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadChoice {
+    /// A computer: the download, as ever.
+    Plain,
+    /// The browser can share this very file.
+    Share,
+    /// It can't: a copy stays in the browser's own files, if it could be `kept`.
+    Browser { kept: bool },
+}
+
+pub fn download_choice(coarse: bool, can_share: bool, kept: bool) -> DownloadChoice {
+    match (coarse, can_share) {
+        (false, _) => DownloadChoice::Plain,
+        (true, true) => DownloadChoice::Share,
+        (true, false) => DownloadChoice::Browser { kept },
+    }
+}
+
+impl DownloadChoice {
+    pub fn text(self, name: &str, error: &str) -> String {
+        use solidcraft_ui_egui::tr;
+        match self {
+            Self::Plain => format!("Downloaded {name}"),
+            Self::Share => tr!("web.download.share_text", name = name),
+            Self::Browser { kept: true } => tr!("web.download.browser_kept", name = name),
+            Self::Browser { kept: false } => tr!("web.download.browser_unkept", name = name, error = error),
+        }
+    }
+}
+
+pub fn share_cancelled(error_name: &str) -> bool {
+    error_name == "AbortError"
+}
+
 /// Does a picker for `extensions` (what the command reads; `&[]`: anything) belong to a design?
 /// Only those go through the disk dialog; inserting a STEP or mesh keeps using the file window.
 pub fn opens_design(extensions: &[&str]) -> bool {
@@ -828,6 +864,79 @@ mod web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_download_choice_covers_sharing_and_acknowledged_storage() {
+        // A fine pointer always takes the plain path. A coarse one offers sharing only for the very
+        // file the browser said it can share; otherwise the text says whether a copy was kept.
+        for other in [false, true] {
+            for kept in [false, true] {
+                assert_eq!(download_choice(false, other, kept), DownloadChoice::Plain);
+            }
+            assert_eq!(download_choice(true, true, other), DownloadChoice::Share);
+            assert_eq!(download_choice(true, false, other), DownloadChoice::Browser { kept: other });
+        }
+    }
+
+    #[test]
+    fn mobile_download_texts_never_claim_delivery_or_unacknowledged_storage() {
+        solidcraft_ui_egui::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        for (can_share, kept, expected) in [
+            (
+                true,
+                false,
+                "Handed Plate.sc to the browser. A browser inside another app may drop the download. Share it to save it to Files or send it on.",
+            ),
+            (
+                false,
+                true,
+                "Handed Plate.sc to the browser. A browser inside another app may drop the download. Open SolidCraft in Safari or Chrome itself to download it. A copy is kept in Files in this browser.",
+            ),
+            (
+                false,
+                false,
+                "Handed Plate.sc to the browser. A browser inside another app may drop the download. Open SolidCraft in Safari or Chrome itself to download it. Could not keep a copy in Files in this browser: quota. Keep this page open.",
+            ),
+        ] {
+            assert_eq!(download_choice(true, can_share, kept).text("Plate.sc", "quota"), expected);
+        }
+    }
+
+    #[test]
+    fn desktop_download_text_is_exactly_the_existing_confirmation() {
+        // Desktop still reports exactly the old sentence, without browser/mobile advice.
+        for can_share in [false, true] {
+            for kept in [false, true] {
+                assert_eq!(download_choice(false, can_share, kept).text("Plate.sc", "quota"), "Downloaded Plate.sc");
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_download_translations_preserve_the_file_name_and_storage_refusal() {
+        solidcraft_ui_egui::i18n::install();
+        // Each required language must keep the supplied name and the actual storage error.
+        for language in ["en", "ar", "he", "ja", "vi", "zh", "de", "ko"] {
+            let _language = solidcraft_ui_text::scope(language);
+            for can_share in [false, true] {
+                for kept in [false, true] {
+                    let text = download_choice(true, can_share, kept).text("Plate.sc", "QuotaExceededError");
+                    assert!(text.contains("Plate.sc"), "{language}: {text}");
+                    assert_eq!(text.contains("QuotaExceededError"), !can_share && !kept, "{language}: {text}");
+                    assert!(!text.contains("{name}") && !text.contains("{error}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_download_only_share_cancellation_is_silent() {
+        assert!(share_cancelled("AbortError"));
+        for error in ["NotAllowedError", "TypeError", "DataError", "InvalidStateError", ""] {
+            assert!(!share_cancelled(error));
+        }
+    }
 
     #[test]
     fn files_that_only_pass_through_are_let_go_oldest_first() {

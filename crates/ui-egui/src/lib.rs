@@ -799,6 +799,22 @@ impl Default for UiState {
     }
 }
 
+/// How the host reports a design download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesignDownload {
+    /// The host used the usual desktop download path.
+    Downloaded,
+    /// The host will report browser storage and offer a mobile action asynchronously.
+    Pending,
+}
+
+/// An action on the existing status notice. Activation is synchronous so browser services
+/// that require a user gesture can start before the click handler returns.
+pub struct StatusAction {
+    pub label: String,
+    pub activate: Box<dyn Fn()>,
+}
+
 /// Host services injected by the app so this crate stays portable.
 #[derive(Default)]
 pub struct Services {
@@ -821,7 +837,7 @@ pub struct Services {
     pub desktop_dark: Option<Box<dyn Fn() -> Option<bool>>>,
     /// Hand a design's bytes to the user as a downloaded file (name, bytes); the browser build's
     /// File > Download design. None: the host saves real files, so there is nothing to offer.
-    pub download_design: Option<Box<dyn Fn(&str, &[u8]) -> Result<(), String>>>,
+    pub download_design: Option<Box<dyn Fn(&str, &[u8]) -> Result<DesignDownload, String>>>,
     /// Upload a model to EasyPrint (Printables' slicer in the browser) and answer with the address
     /// to open (`easyprint_ui`); None: this host can't, and the menu doesn't offer it.
     pub easyprint_upload: Option<easyprint_ui::Upload>,
@@ -1324,6 +1340,7 @@ pub struct SolveApp {
     /// When Esc was last pressed (input time): a second press soon after finishes the sketch.
     pub last_escape: Option<f64>,
     pub status: Option<(String, f64, bool)>,
+    pub(crate) status_action: Option<StatusAction>,
     /// Interactive tool guidance is presented only where the tool receives input.
     pub(crate) status_is_tool_hint: bool,
     /// The status message offers Undo (a click on it undoes the last step), as after an automatic stand-up.
@@ -1858,6 +1875,7 @@ impl SolveApp {
             escape_owner: None,
             last_escape: None,
             status: None,
+            status_action: None,
             status_is_tool_hint: false,
             status_undo: false,
             status_save_sc: false,
@@ -5639,6 +5657,7 @@ impl SolveApp {
         self.notice_frame.status_revision = self.notice_frame.status_revision.wrapping_add(1);
         self.messages.push(&text, error, now_ms());
         self.status = Some((text, self.status_now_ms(), error));
+        self.status_action = None;
         // Stickiness is matched by time; a frame clock gives two messages one time, so a new
         // message is never sticky until [`Self::set_status_sticky`] says so.
         self.status_sticky_at = None;
@@ -5678,6 +5697,14 @@ impl SolveApp {
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
     pub fn set_status_sticky(&mut self, s: impl Into<String>) {
         self.set_localized_status_sticky(i18n::tr_diagnostic(&s.into()));
+    }
+
+    /// A translated host notice with one action, retained until dismissed or superseded.
+    /// Preserve file names exactly, as in `set_localized_status`.
+    pub fn set_status_with_action(&mut self, text: String, error: bool, action: StatusAction) {
+        self.set_localized_status(text, error);
+        self.status_sticky_at = self.status.as_ref().map(|(_, at, _)| *at);
+        self.status_action = Some(action);
     }
 
     /// [`Self::set_status_sticky`] for text that carries a file path or a name the user chose:

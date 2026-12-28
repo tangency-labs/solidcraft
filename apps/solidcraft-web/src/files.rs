@@ -74,6 +74,8 @@ pub struct Files {
     pub unsaved: RefCell<Vec<String>>,
     /// Messages for the status line (errors and confirmations).
     pub messages: RefCell<Vec<(String, bool)>>,
+    /// Mobile downloads waiting for their browser-storage acknowledgment, never a guessed save.
+    design_downloads: RefCell<Vec<DesignDownload>>,
     /// The stored designs are loaded (the app may open them).
     pub ready: Cell<bool>,
     /// The file panel is open.
@@ -111,6 +113,14 @@ pub struct Files {
 }
 
 pub type SaveOutcome = Result<(), String>;
+
+struct DesignDownload {
+    name: String,
+    /// Exactly the File passed to canShare; retained for the later notice-button click.
+    share: Option<Object>,
+    stored: Result<(), String>,
+    writing: Option<Receiver<SaveOutcome>>,
+}
 
 struct Write {
     path: String,
@@ -674,6 +684,137 @@ pub fn download(name: &str, bytes: &[u8]) -> Result<(), String> {
         let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 10_000);
     }
     Ok(())
+}
+
+fn coarse_pointer() -> bool {
+    web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).is_some_and(|m| m.matches())
+}
+
+/// Prepare and test the actual .sc file, not just the existence of navigator.share. Dynamic
+/// methods follow the File System Access adapter's pattern and need no unstable web-sys APIs.
+fn share_data(name: &str, bytes: &[u8]) -> Option<Object> {
+    let nav = web_sys::window()?.navigator();
+    let can_share = Reflect::get(&nav, &"canShare".into()).ok()?.dyn_into::<Function>().ok()?;
+    if !Reflect::get(&nav, &"share".into()).ok()?.is_function() {
+        return None;
+    }
+    let parts = Array::new();
+    parts.push(&Uint8Array::from(bytes));
+    let file = web_sys::File::new_with_u8_array_sequence(&parts, name).ok()?;
+    let files = Array::new();
+    files.push(&file);
+    let data = Object::new();
+    Reflect::set(&data, &"files".into(), &files).ok()?;
+    can_share.call1(&nav, &data).ok()?.as_bool()?.then_some(data)
+}
+
+/// File > Download design. A computer gets the download and its confirmation as ever. A touch device
+/// also gets a notice with a way to get the file out: the share sheet, or, where the browser can't
+/// share it, a copy under an unused name in the browser's own files.
+pub fn download_design(files: &Rc<Files>, name: &str, bytes: &[u8]) -> Result<solidcraft_ui_egui::DesignDownload, String> {
+    design_download(files, name, bytes, false)
+}
+
+/// The file panel already has an acknowledged browser copy, so it need not make another.
+pub fn download_stored_design(files: &Rc<Files>, name: &str, bytes: &[u8]) -> Result<solidcraft_ui_egui::DesignDownload, String> {
+    design_download(files, name, bytes, true)
+}
+
+fn design_download(files: &Rc<Files>, name: &str, bytes: &[u8], kept: bool) -> Result<solidcraft_ui_egui::DesignDownload, String> {
+    download(name, bytes)?;
+    let coarse = coarse_pointer();
+    let share = if coarse { share_data(name, bytes) } else { None };
+    if disk::download_choice(coarse, share.is_some(), kept) == disk::DownloadChoice::Plain {
+        return Ok(solidcraft_ui_egui::DesignDownload::Downloaded);
+    }
+    let notice = DesignDownload { name: name.to_string(), share, stored: Ok(()), writing: None };
+    if kept || notice.share.is_some() {
+        files.design_downloads.borrow_mut().push(notice);
+        files.wake();
+    } else {
+        let (files, bytes) = (files.clone(), bytes.to_vec());
+        spawn_local(async move {
+            let mut notice = notice;
+            // Never claim or overwrite the current design's file: this is a separate copy.
+            match unused_save_path(&files, &notice.name, &[]).await {
+                Ok(path) => notice.writing = Some(persist_design(&files, path, bytes)),
+                Err(error) => notice.stored = Err(error),
+            }
+            files.design_downloads.borrow_mut().push(notice);
+            files.wake();
+        });
+    }
+    Ok(solidcraft_ui_egui::DesignDownload::Pending)
+}
+
+/// Called during the host's file tick. A queued write is not proof of persistence.
+pub fn download_notices(files: &Rc<Files>, app: &mut solidcraft_ui_egui::SolveApp) {
+    let mut waiting = files.design_downloads.borrow_mut();
+    let mut ready = Vec::new();
+    let mut i = 0;
+    while i < waiting.len() {
+        let Some(notice) = waiting.get_mut(i) else { break };
+        if let Some(reply) = &notice.writing {
+            match reply.try_recv() {
+                Ok(result) => notice.stored = result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    notice.stored = Err(solidcraft_ui_egui::tr!("web.download.storage_stopped").into());
+                }
+            }
+        }
+        ready.push(waiting.remove(i));
+    }
+    drop(waiting);
+    for notice in ready {
+        // The file window would cover the status action, particularly on a phone.
+        files.panel.set(false);
+        let kept = notice.stored.is_ok();
+        let choice = disk::download_choice(true, notice.share.is_some(), kept);
+        let text = choice.text(&notice.name, notice.stored.as_ref().err().map(String::as_str).unwrap_or_default());
+        let files = files.clone();
+        let action = if let Some(data) = notice.share {
+            solidcraft_ui_egui::StatusAction {
+                label: solidcraft_ui_egui::tr!("web.download.share").into(),
+                activate: Box::new(move || share_design(&files, &data)),
+            }
+        } else {
+            solidcraft_ui_egui::StatusAction {
+                label: solidcraft_ui_egui::tr!("file_menu.browser_files").into(),
+                activate: Box::new(move || files.panel.set(true)),
+            }
+        };
+        app.set_status_with_action(text, !kept, action);
+    }
+}
+
+fn share_design(files: &Rc<Files>, data: &Object) {
+    // eframe's install_pointerup runs AppRunner::logic synchronously; notice_host::paint
+    // applies the button's intent in that pass. Invoke share NOW, before spawn_local/await.
+    let started = (|| {
+        let nav = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?.navigator();
+        let share = Reflect::get(&nav, &"share".into())?.dyn_into::<Function>()?;
+        share.call1(&nav, data)?.dyn_into::<js_sys::Promise>()
+    })();
+    let files = files.clone();
+    match started {
+        Ok(promise) => spawn_local(async move {
+            if let Err(error) = JsFuture::from(promise).await {
+                share_failed(&files, error);
+            }
+        }),
+        Err(error) => share_failed(&files, error),
+    }
+}
+
+fn share_failed(files: &Files, error: JsValue) {
+    let name = Reflect::get(&error, &"name".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+    if !disk::share_cancelled(&name) {
+        files.say(solidcraft_ui_egui::tr!("web.download.share_failed", error = &err(error)), true);
+    }
 }
 
 /// Open a document made in memory (`name`, of media type `kind`) in a new tab, where the browser

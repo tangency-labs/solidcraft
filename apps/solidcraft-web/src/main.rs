@@ -841,6 +841,7 @@ mod web {
             for (text, error) in self.files.messages.borrow_mut().drain(..) {
                 self.app.set_status(text, error);
             }
+            files::download_notices(&self.files, &mut self.app);
             let mut incoming: Vec<_> = self.files.incoming.borrow_mut().drain(..).collect();
             // A glTF file's buffers picked with it are kept next to it, not opened.
             incoming.retain_mut(|(name, bytes, _)| {
@@ -1390,7 +1391,7 @@ mod web {
                 }
                 "download" => match vfs::read(&path, solidcraft_engine::io::MAX_DESIGN_BYTES) {
                     Ok(b) => {
-                        if let Err(e) = files::download(&name, &b) {
+                        if let Err(e) = files::download_stored_design(&self.files, &name, &b) {
                             self.app.set_status(e, true);
                         }
                     }
@@ -1411,7 +1412,7 @@ mod web {
                         .session
                         .design_container(solidcraft_engine::io::DesignCompression::Fast, false, false)
                         .map_err(|e| e.to_string())
-                        .and_then(|bytes| files::download(&format!("{}.{}", d.name, solidcraft_engine::io::DESIGN_EXT), &bytes));
+                        .and_then(|bytes| files::download_design(&self.files, &format!("{}.{}", d.name, solidcraft_engine::io::DESIGN_EXT), &bytes));
                     if let Err(e) = result {
                         self.app.set_status(e, true);
                     }
@@ -1932,6 +1933,7 @@ mod web {
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
+                        let downloader = files.clone();
                         // The saving design's own files, which the browser's storage may replace.
                         let own = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
                         let mut services = if !launch.persists() { Services::default() } else { Services {
@@ -1995,7 +1997,7 @@ mod web {
                                 disk::parse(path).is_some_and(|(id, _)| restorable.disk_known.borrow().contains(id))
                             })),
                             restore_file: Some(Box::new(move |path: &str| disk::restore(&restorer, path, None))),
-                            download_design: Some(Box::new(files::download)),
+                            download_design: Some(Box::new(move |name, bytes| files::download_design(&downloader, name, bytes))),
                             open_bytes: Some(Box::new(files::open_in_tab)),
                             easyprint_upload: Some(std::sync::Arc::new(crate::easyprint::upload)),
                             tickets_http: Some(std::sync::Arc::new(crate::tickets::http)),
