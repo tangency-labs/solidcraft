@@ -3854,8 +3854,8 @@ impl OuterLoops {
     /// [`Self::classify`], of the point's foot on the surface where the point is farther from the
     /// surface than its tolerance and the operation's readings ask for that
     /// ([`crate::kernel::ContactReadings::points_by_tolerance`], #42578). Such a point is on no
-    /// face to the classifier, which answers as for one outside this face, so its loop goes to the
-    /// new face wherever it lies. A vertex imprinted from another body can stand off the surface
+    /// face to the classifier, which answers as for one outside this face, so its loop can
+    /// go to the wrong half. A vertex imprinted from another body can stand off the surface
     /// by just its tolerance, or by a rounding more.
     fn classify_or_foot(
         &mut self,

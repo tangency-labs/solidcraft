@@ -1129,8 +1129,8 @@ impl ContactReadings {
         }
     }
 
-    /// Whether to read such points so ([`Self::points_by_tolerance`]). Asked only where there is
-    /// one, so it notes that there was.
+    /// Whether to read such points so ([`Self::points_by_tolerance`]). Asked only where there
+    /// may be one, and notes it.
     pub(crate) fn reads_points_by_tolerance(&self) -> bool {
         if !self.by_tolerance {
             self.keep(Note::PointPastTolerance);
