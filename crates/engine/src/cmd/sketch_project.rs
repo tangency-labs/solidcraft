@@ -2162,12 +2162,23 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
         if sheet
             && (v.get("vertex").is_some()
                 || v.get("on_edge").is_some()
-                || v.as_str().is_some_and(|text| ["vertex:", "mid:", "on:", "x:"].iter().any(|prefix| text.starts_with(prefix))))
+                || v.as_str().is_some_and(|text| super::sketch::SNAP_PREFIXES.iter().any(|prefix| text.starts_with(prefix))))
         {
             return Err(bad(cmd, "not supported yet: automatic snap or projection in a sheet sketch; use a 2D point or exact local point id"));
         }
         let (vertex, edge) = (v.get("vertex").and_then(vec3), v.get("on_edge").and_then(vec3));
-        // String forms from interactive snapping: "vertex:x,y,z" and "mid:<line>".
+        // String forms from interactive snapping: "vertex:x,y,z", "mid:<line>", and
+        // "sketch:<id>:p:<point>" / "sketch:<id>:mid:<curve>".
+        let ext_sketch = v.as_str().and_then(|t| t.strip_prefix("sketch:")).and_then(|t| {
+            let (sk_id, tail) = t.split_once(':')?;
+            let sk_id = sk_id.parse::<u64>().ok()?;
+            if let Some(pid) = tail.strip_prefix("p:").filter(|s| !s.is_empty()) {
+                Some((sk_id, true, pid.to_string()))
+            } else {
+                let cid = tail.strip_prefix("mid:").filter(|s| !s.is_empty())?;
+                Some((sk_id, false, cid.to_string()))
+            }
+        });
         let vertex = vertex.or_else(|| {
             let t = v.as_str()?.strip_prefix("vertex:")?;
             let n: Vec<f64> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -2188,7 +2199,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             }
         });
         let crossing = curve_intersection_arg(v, cmd)?;
-        if vertex.is_none() && edge.is_none() && mid.is_none() && on.is_none() && crossing.is_none() {
+        if vertex.is_none() && edge.is_none() && mid.is_none() && on.is_none() && crossing.is_none() && ext_sketch.is_none() {
             return Ok(());
         }
         let id = target.ok_or_else(|| bad(cmd, "no model sketch is being edited"))?;
@@ -2229,6 +2240,39 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             let pi = sk.add_point((a + b) * 0.5, None)?;
             sk.add_constraint(ConstraintKind::Midpoint { p: pi, l }, None)?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+        } else if let Some((source_sketch, is_point, entity)) = ext_sketch {
+            let picked = if is_point { json!({"sketch": source_sketch, "point": entity}) } else { json!({"sketch": source_sketch, "curve": entity}) };
+            let (src, placement) = pick(s, d, id, sk, &picked, cmd, false, PickedIn::Sketch)?;
+            let existing = sk
+                .links
+                .iter()
+                .find(|l| l.kind == LinkKind::Project && !l.frozen && !l.lost && l.source == src && l.placement == placement)
+                .map(|l| l.id.clone());
+            let l = match existing {
+                Some(l) => l,
+                None => {
+                    let l = add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("sketch: {e}")))?;
+                    if !is_point {
+                        mark_construction(sk, &l);
+                    }
+                    l
+                }
+            };
+            if is_point {
+                let pi = sk.link_points(&l).first().copied().ok_or_else(|| bad(cmd, "sketch point projects to nothing"))?;
+                sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+            } else if let Some(ci) = sk.link_curves(&l).first().copied() {
+                let Some(solidcraft_sketch::Shape::Line { a, b }) = sk.shape(ci) else {
+                    return Err(bad(cmd, "the projected curve is not a line"));
+                };
+                let pi = sk.add_point((a + b) * 0.5, None)?;
+                sk.add_constraint(ConstraintKind::Midpoint { p: pi, l: ci }, None)?;
+                sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+            } else if let Some(pi) = sk.link_points(&l).first().copied() {
+                sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+            } else {
+                return Err(bad(cmd, "sketch curve projects to nothing"));
+            }
         } else if let Some(point) = vertex {
             // A further placement's vertex follows that placement, as Project's does (#33715).
             let at = in_sketch_frame(point);

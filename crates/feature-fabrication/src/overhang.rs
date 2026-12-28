@@ -4,7 +4,7 @@ use cad_geom::det::DetMath;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use solidcraft_kernel::{Body, FaceSurface, KernelError, Result, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, KernelError, Result, affine, face_surface};
 use solidcraft_kernel_api::TrimmedFace;
 use solidcraft_math::{Vec3, Vec3Geom};
 
@@ -12,6 +12,8 @@ use solidcraft_math::{Vec3, Vec3Geom};
 const PLATE_TOLERANCE_MM: f64 = 1e-4;
 /// Roundoff at an exact angle limit, separate from the requested allowance.
 const ANGLE_ROUNDOFF: f64 = 32.0 * f64::EPSILON;
+/// The most a cone's rounding is allowed to be (radians): 0.00006°, less than any angle asked for.
+const MAX_CONE_ROUNDOFF: f64 = 1e-6;
 const PANELS: usize = 16;
 /// Initial panel counts along `u` and `v` for trimmed-face overhang integration, dense enough
 /// to resolve multi-ripple textured faces before adaptive refinement.
@@ -106,9 +108,26 @@ impl Cut {
     }
 }
 
+/// Roundoff in the angle of a cone's wall, as an angle limit sees it. The angle comes from the rims
+/// the face runs between, whose coordinates are rounded to their own size: over a narrow wall (a
+/// chamfer's) the same rounding turns it further, by the rims' size over the wall's width.
+fn cone_roundoff(body: &Body, face: usize, axis: Vec3, half_angle: f64) -> f64 {
+    let Ok(Some([low, high])) = body.face_boundary_ends(&[face], axis) else { return ANGLE_ROUNDOFF };
+    let width = affine::distance_along(low.into(), axis.into(), high.into()).abs() / half_angle.det_cos();
+    let size = low.len().max(high.len());
+    if width > 0.0 && size.is_finite() { (ANGLE_ROUNDOFF * (1.0 + size / width)).min(MAX_CONE_ROUNDOFF) } else { ANGLE_ROUNDOFF }
+}
+
 fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
+    let surface = face_surface(body, face);
+    // A cone at the limit is at it all over: it is compared once, by its own angle. Its samples
+    // scatter about the limit by the same rounding, so some of them would count (#41974).
+    let roundoff = match surface {
+        Some(FaceSurface::Cone { axis, half_angle, .. }) => cone_roundoff(body, face, axis.vec(), half_angle),
+        _ => ANGLE_ROUNDOFF,
+    };
     let bounds = body.face_normal_angle_interval_on_rounds(face, cut.direction).ok().flatten();
-    if bounds.is_some_and(|[_, high]| high <= std::f64::consts::FRAC_PI_2 + cut.limit + ANGLE_ROUNDOFF) {
+    if bounds.is_some_and(|[_, high]| high <= std::f64::consts::FRAC_PI_2 + cut.limit + roundoff) {
         return Ok(None);
     }
     let plane = body.face_plane_normal(face).ok().flatten();
@@ -116,13 +135,18 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
         return Ok(None);
     }
     // A full cylinder may have no proved normal cone, yet all its normals are perpendicular
-    // to its axis. The acute tilt of the axis from the build direction bounds the overhang.
+    // to its axis. The acute tilt of the axis from the build direction bounds the overhang; a
+    // cone's normals lean out of that by its half angle.
+    let wall = match surface {
+        Some(FaceSurface::Cylinder { axis, .. }) => Some((axis.vec(), 0.0)),
+        Some(FaceSurface::Cone { axis, half_angle, .. }) => Some((axis.vec(), half_angle)),
+        _ => None,
+    };
     if plane.is_none()
-        && let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(body, face)
+        && let Some((axis, half_angle)) = wall
     {
-        let axis = axis.vec();
         let tilt = axis.cross(cut.direction).len().det_atan2(axis.dot(cut.direction).abs());
-        if tilt <= cut.limit + ANGLE_ROUNDOFF {
+        if tilt + half_angle <= cut.limit + roundoff {
             return Ok(None);
         }
     }
