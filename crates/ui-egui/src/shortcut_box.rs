@@ -1189,9 +1189,16 @@ mod tests {
         assert_eq!(search(&app, "extr").first().map(|x| x.0), Some("solid.extrude"));
         assert_eq!(search(&app, "solid.fil").first().map(|x| x.0), Some("solid.fillet"));
         assert!(search(&app, "constrain").iter().any(|x| x.0 == "sketch.constraint.parallel"), "by panel");
-        for (query, id) in
-            [("g1", "sketch.constraint.tangent"), ("g2", "sketch.constraint.curvature"), ("g2", "sketch.blend_curve"), ("g2", "solid.fillet")]
-        {
+        for (query, id) in [
+            ("g1", "sketch.constraint.tangent"),
+            ("g2", "sketch.constraint.curvature"),
+            ("g2", "sketch.blend_curve"),
+            ("g2", "solid.fillet"),
+            ("boolean", "solid.combine"),
+            ("subtract", "solid.combine"),
+            ("union", "solid.combine"),
+            ("intersect", "solid.combine"),
+        ] {
             assert!(search(&app, query).iter().any(|x| x.0 == id), "{query:?} finds {id}");
         }
         app.sbox.used("solid.shell");

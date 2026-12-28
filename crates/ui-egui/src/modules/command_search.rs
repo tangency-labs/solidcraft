@@ -61,6 +61,7 @@ fn keywords(id: &str) -> &'static str {
         "sketch.constraint.tangent" => "g1 tangency continuity smooth",
         "sketch.constraint.curvature" => "g2 curvature continuity smooth",
         "sketch.blend_curve" => "g1 g2 g3 g4 continuity tangent curvature bridge",
+        "solid.combine" => "boolean union unite merge join subtract difference cut intersect",
         "solid.fillet" => "g1 g2 continuity curvature blend round",
         "timeline.group" => "group features folder history timeline",
         "timeline.move_to_group" => "group features folder history timeline",
