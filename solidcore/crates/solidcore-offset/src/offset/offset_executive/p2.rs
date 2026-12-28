@@ -5982,7 +5982,9 @@ pub fn offset_brep_simple(
         result_brep: attributes::result_key(EntityRef::Brep(BrepId::from_index(0))),
         merge_identities: Some(&attributes::SimpleIdentities),
     };
-    let result = api_offset_brep_full(kernel, Some(original), options, &mut notifications);
+    let result = kernel.with_inset_rules(|kernel| {
+        api_offset_brep_full(kernel, Some(original), options, &mut notifications)
+    });
     original.set_key(saved_key);
     result
 }
@@ -6162,6 +6164,16 @@ pub struct SimpleShell {
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
 pub fn shell_brep_simple_reporting(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    kernel.with_inset_rules(|kernel| shell_by_inset_rules(kernel, original, options, faces))
+}
+
+/// [`shell_brep_simple_reporting`], under [`Kernel::with_inset_rules`].
+fn shell_by_inset_rules(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,

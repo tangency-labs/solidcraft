@@ -210,14 +210,25 @@ pub(super) fn singular_point(
     Ok((node.p.distance(seed) <= reach).then_some(node))
 }
 
+/// The largest share of a curve [`fade`] lets a move fade out over. A move that needs more is large
+/// for the curve, and does not stay near its end: it is spread over the whole curve, as before #37063.
+/// The rounded cube's crossing curves need up to an eighth. Those of a thin shell in a block lofted to
+/// a cylinder (`a_block_lofted_to_a_cylinder_as_wide_as_itself_shells_thin`) need more than a fifth,
+/// 3.2e-3 mm on 15.5 mm, and faded they no longer closed the shell.
+const MOST_FADED: f64 = 1.0 / 6.0;
+
 /// Not upstream (#37063): how much of the parameter interval of the 3D curve `c` the move of its
 /// start (`start`) or end onto `p` fades out over ([`move_end`]): the part next to that end where the
 /// control polygon is `20 sqrt(d l)` long, `d` the move and `l` the whole polygon's length. The
 /// curvature the fade adds, at most `6 d` over that length squared, is then under a sixtieth of `1 / l`,
 /// so the curve bends no more than before to the eye or to a check, and the move is still along the
-/// curve where it is felt. `None` (the whole curve) where that is not shorter than the curve, or for a
-/// curve [`move_end`] does not move.
-fn fade(c: &Curve, start: bool, p: Point3) -> Option<f64> {
+/// curve where it is felt. `None` (the whole curve) where that is more than [`MOST_FADED`] of the
+/// curve, for a curve [`move_end`] does not move, and but in a shell or an offset
+/// ([`Kernel::with_inset_rules`]).
+fn fade(k: &Kernel, c: &Curve, start: bool, p: Point3) -> Option<f64> {
+    if !k.caches.inset_rules.get() {
+        return None;
+    }
     let CurveKind::BSpline(b) = c.kind() else {
         return None;
     };
@@ -240,6 +251,9 @@ fn fade(c: &Curve, start: bool, p: Point3) -> Option<f64> {
     let length: f64 = legs().map(|(a, b)| a.1.distance(b.1)).sum();
     let &(from, end) = points.first()?;
     let reach = 20.0 * sqrt(end.distance(p) * length);
+    if reach > MOST_FADED * length {
+        return None;
+    }
     let mut run = 0.0;
     for (a, b) in legs() {
         let leg = a.1.distance(b.1);
@@ -1338,7 +1352,8 @@ pub(crate) fn split_curves_at_singular_points(
             let [u1, v1, u2, v2] = node.x;
             let Point3 { x, y, z } = node.p;
             // (the UV curves share the 3D curve's parameter, so they fade over the same)
-            let (lead_over, tail_over) = (fade(c3, false, node.p), fade(&tail_3, true, node.p));
+            let (lead_over, tail_over) =
+                (fade(k, c3, false, node.p), fade(k, &tail_3, true, node.p));
             let lead_move = move_end(c3, false, x, y, Some(z), None, lead_over);
             let tail_move = move_end(&mut tail_3, true, x, y, Some(z), None, tail_over);
             let [dom1, dom2] = uv_domains;
@@ -1617,7 +1632,7 @@ pub(crate) fn end_curves_at_singular_points(
             let parent_uv2 = core::mem::replace(uv2, uv2.clone_for_evaluation()?);
             let [u1, v1, u2, v2] = node.x;
             let Point3 { x, y, z } = node.p;
-            let over = fade(c3, start, node.p);
+            let over = fade(k, c3, start, node.p);
             let moved = move_end(c3, start, x, y, Some(z), None, over);
             let ended = move_end(uv1, start, u1, v1, None, Some(uv_domains[0]), over).is_some()
                 && move_end(uv2, start, u2, v2, None, Some(uv_domains[1]), over).is_some()
@@ -2299,7 +2314,9 @@ mod tests {
         assert!(off(&spread) > 1.4e-5, "{}", off(&spread));
 
         let mut faded = arc();
-        let over = fade(&faded, false, to);
+        let mut k = Kernel::default();
+        assert_eq!(fade(&k, &faded, false, to), None);
+        let over = k.with_inset_rules(|k| fade(k, &faded, false, to));
         assert!(over.is_some_and(|o| o < 0.1), "{over:?}");
         let moved = move_end(&mut faded, false, to.x, to.y, Some(0.0), None, over).unwrap();
         assert!((moved - short).abs() < 1e-12, "{moved}");
@@ -3128,9 +3145,10 @@ mod tests {
     /// leaves them along that branch already, to the trace's tolerance. The line `y = 2e-7`
     /// from x = -2 to 2 on the plane of `plane_and_two_saddles`, a cubic with interior knots,
     /// passes 2e-7 beside both branch points `(±1, 0, 0)`; it is split at both and its three
-    /// pieces moved onto them. The move fades out over `20 sqrt(2e-7)`, 0.009 of a piece 1 long
-    /// (#37063), and the legs next to the ends are longer, so the control point next to the lead's end
-    /// and the one next to the tail's start stay where the trace has them, 2e-7 beside the branch. Turning those onto the branch, as for a trace that turned there, bent a
+    /// pieces moved onto them, by the move's blend, which leaves the control point next to
+    /// the lead's end and the tail's start beside the branch (a share of the move; the middle
+    /// piece's two moves, shares summing to one at each control point, take all of it onto
+    /// the line). Turning those onto the branch, as for a trace that turned there, bent a
     /// crossing's pieces at their ends, and booleans that joined through such points
     /// (`boolean_regression_tests`) were refused.
     #[test]
@@ -3151,7 +3169,7 @@ mod tests {
             let cp = cpts_of(&curves_3d[piece]);
             let next = if end == 0 { cp[1] } else { cp[cp.len() - 2] };
             assert!(
-                (next.y - aside).abs() < 1e-15,
+                next.y > 0.0 && next.y < aside,
                 "piece {piece} end {end}: {next:?}"
             );
         }

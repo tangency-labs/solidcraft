@@ -21,8 +21,8 @@ fn hollow(s: &mut Session) -> (f64, u64) {
 
 /// #37063: SolidCraft 0.70.0 saved `shell-rounded-box-0.70.0.sc` from the design above and measured
 /// 212.3516575 mm³ and 36 faces. An intersection curve that stops short of a point where the
-/// surfaces cross is now made to end there by a move near that end only, where it was spread over the
-/// whole curve (the `crossing-end-moves-near-it` pending result versions), so the saved shell is
+/// surfaces cross is now, in a shell, made to end there by a move near that end only, where it was spread
+/// over the whole curve (the `offset-crossing-end-moves-near-it` pending result version), so the saved shell is
 /// rebuilt once on open. The move is far under the walls' tolerance: the rebuilt shell and one built
 /// here are the saved one, the open says nothing and leaves nothing unsaved.
 #[test]

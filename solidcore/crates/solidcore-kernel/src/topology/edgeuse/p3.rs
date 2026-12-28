@@ -2853,7 +2853,7 @@ fn compact_refused_trim(
 /// It runs while a boolean's cleanup tests two faces for a cover that grows no tolerance
 /// (`Caches::refit_raising_trims`), and while a boolean runs on an edge whose tolerance is
 /// above [`LOOSE_EDGE`] (`Caches::refit_loose_trims`; tangency-labs/solidcraft#26422), and
-/// where the raise would take the edge past a limit ([`raise_leaves_a_limit`]): any other
+/// where a shell's or an offset's raise would take the edge past a limit ([`checks_zone`]): any other
 /// trim built outside a boolean (a read, a transform, an offset) is fitted once, as before.
 /// Fitted at the edge's own tolerance, a trim lies up to that tolerance from the edge, and
 /// `SetUVTrimCurve` raises the edge to twice its distance: each further trim of a loose edge,
@@ -2890,7 +2890,7 @@ fn refit_raising_trim(
     };
     let tol = b.edge(e)?.tolerance;
     let loose = k.caches.refit_loose_trims.get() && tol > LOOSE_EDGE;
-    let refused = raise_leaves_a_limit(b, tol, 2.0 * created.max_dist_to_surf);
+    let refused = checks_zone(k) && raise_leaves_a_limit(b, tol, 2.0 * created.max_dist_to_surf);
     if !k.caches.refit_raising_trims.get() && !loose && !refused {
         return Ok(created);
     }
@@ -3035,8 +3035,8 @@ fn are_very_long(knots: &[usize]) -> bool {
 ///
 /// [`GapEnclosure::keeps_raise`]: crate::query::curve_surface_gap::GapEnclosure::keeps_raise
 ///
-/// If the resulting raise would take an edge past the record limit or the B-rep check's
-/// ([`raise_leaves_a_limit`]), keep its zone when it is proved to cover the new trim, rounding, and
+/// If the resulting raise would take an edge past the record limit, or in a shell or an offset past
+/// the B-rep check's ([`raise_leaves_a_limit_here`]), keep its zone when it is proved to cover the new trim, rounding, and
 /// the other uses of the edge.
 ///
 /// A `B` above twice `upstream` raises the edge only where the B-rep check accepts the
@@ -3141,7 +3141,7 @@ pub fn trim_raise_distance(
         Some(bound) if bound < upstream && covers(bound, tol.max(2.0 * bound))? => bound,
         _ => upstream,
     };
-    if !raise_leaves_a_limit(b, tol, 2.0 * distance) {
+    if !raise_leaves_a_limit_here(k, b, tol, 2.0 * distance) {
         return Ok(distance);
     }
     // An edge within the limit can keep its existing zone when the bound fits inside it (none
@@ -3167,6 +3167,25 @@ pub fn raise_leaves_a_limit(b: &Brep, tolerance: f64, raised: f64) -> bool {
         crate::curve::from_parameters::zone_tolerance(crate::curve::from_parameters::MAX_TOLERANCE);
     (tolerance <= record && raised > record)
         || (within_edge_tolerance_limit(b, tolerance) && !within_edge_tolerance_limit(b, raised))
+}
+
+/// Whether a raise made now is held to the B-rep check's limit too: in a shell or an offset
+/// (`Caches::inset_rules`, #37063), but not in a boolean it runs, nor anywhere else. There a raise
+/// past what the check accepts is how a wrong result is found: an overlap that left out the thin gap
+/// under a low rise was refused for it (#35484), and passed with the edge's zone kept on samples.
+fn checks_zone(k: &Kernel) -> bool {
+    k.caches.inset_rules.get() && !k.caches.refit_loose_trims.get()
+}
+
+/// [`raise_leaves_a_limit`] for a raise made now: only the record's limit counts, but where
+/// [`checks_zone`].
+fn raise_leaves_a_limit_here(k: &Kernel, b: &Brep, tolerance: f64, raised: f64) -> bool {
+    if checks_zone(k) {
+        return raise_leaves_a_limit(b, tolerance, raised);
+    }
+    let record =
+        crate::curve::from_parameters::zone_tolerance(crate::curve::from_parameters::MAX_TOLERANCE);
+    tolerance <= record && raised > record
 }
 
 /// Not upstream: [`trim_raise_distance`] with "Certify geometry" off ([`Kernel::uncertified`]),
@@ -3250,12 +3269,13 @@ fn sampled_trim_raise_distance(
     } else {
         upstream
     };
-    if !raise_leaves_a_limit(b, tol, 2.0 * distance) {
+    if !raise_leaves_a_limit_here(k, b, tol, 2.0 * distance) {
         return Ok(Some(distance));
     }
     // (#37063: a raise past what the B-rep check accepts leaves a body it refuses, where it
     // takes the zone as it is if the gaps it measures are within it: kept on the samples there)
-    if within_edge_tolerance_limit(b, tol)
+    if checks_zone(k)
+        && within_edge_tolerance_limit(b, tol)
         && !within_edge_tolerance_limit(b, 2.0 * distance)
         && lowered_covers_rounding(b, e, seen, tol)?
         && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| gap <= tol)
