@@ -56,8 +56,9 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, chord_round_at_tangent_end, law_corner_where_it_closes,
-    swallowed_tangent_bridges, BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    chain_continuation, chains_among, chord_round_at_tangent_end, corner_touches,
+    law_corner_where_it_closes, swallowed_tangent_bridges, BlendRefusal, CornerTouches,
+    NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
@@ -7376,7 +7377,7 @@ fn blend_routes(
                     split,
                 };
                 match crate::attempts::run_opt("ops.blend.crossing_in_turns", || {
-                    crossing_in_turns(body, asked, kind, options, &crossing)
+                    crossing_in_turns(body, asked, kind, options, &crossing, None)
                 }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -7847,6 +7848,53 @@ fn blend_routes(
         }
         other => other,
     };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#42477) rounds of one side whose edges end at one
+        // corner opposite each other, with no face between them, where the corner of the two
+        // could not be solved: they share no wall there, so one after the other, each ending as
+        // it does alone. Two chamfers there are not turned: which goes first moves the other's
+        // bevel. Tried after every route above, so whatever one of them builds keeps its result
+        Err(refused)
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edges.len() > 1
+                && (refused.is_generic_kernel_failure()
+                    || matches!(refused, Error::BlendFailed { .. }))
+                && !estimated_sizes() =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            // the refusal's note, code and words, put back where this gives up
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.touching_in_turns", || {
+                match touching_at_corners(body, order, edges)? {
+                    Some(CornerTouches { pairs, group }) => {
+                        crossing_in_turns(body, asked, kind, options, &pairs, Some(group))
+                    }
+                    None => Ok(None),
+                }
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
     match (blended, under_a_wall) {
         // refused as too large, so that a caller that reduces the size looks for one that fits
         (Err(refused), Some(under))
@@ -7933,13 +7981,52 @@ struct TurnMade;
 
 impl AttributeHandlers for TurnMade {}
 
+/// Which of the body's edges at `edges` (through `order`, or its own edge order) only touch each
+/// other at a corner ([`corner_touches`]). `None` where none do, or where an inside edge touches
+/// an outside one: the first round then changes the corner the second one ends at.
+///
+/// # Errors
+/// The kernel's, from reading the body.
+fn touching_at_corners(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<Option<CornerTouches>> {
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    measure_body("blend_in_turns", body, |k, b| {
+        let native = b.edge_list();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let touches = corner_touches(k, b, &picked, BAND_CHAIN_TANGENCY)?;
+        for pair in &touches.pairs {
+            let mut concave = Vec::with_capacity(2);
+            for &i in pair {
+                let Some(&e) = picked.get(i) else {
+                    return Ok(None);
+                };
+                concave.push(is_concave_edge(k, b, e)?);
+            }
+            if concave.first() != concave.last() {
+                return Ok(None);
+            }
+        }
+        Ok((!touches.pairs.is_empty()).then_some(touches))
+    })
+}
+
 /// The attribute id, on [`TurnMade`], of a piece's faces that its join onto a round must leave
 /// nothing of ([`fill_to_mitre`]).
 const HIDDEN_ID: u64 = ids::USER_1 - 12;
 
 /// The rounds of `asked` whose bands the kernel found crossing only past free ends of their edges
 /// (`crossing`, each pair by its places in `asked.edges`; #22798), or the chamfers whose bands meet
-/// near them (#19967: [`Turned::whole`], a tangent chain in one turn), built in turns on a copy of
+/// near them (#19967: [`Turned::whole`], a tangent chain in one turn), or the rounds whose edges
+/// only touch at a corner ([`touching_at_corners`], each of its groups in one turn: `group`, the
+/// place that stands for each edge's), built in turns on a copy of
 /// `body`: no two that cross in one turn, each turn a blend of its own on what the earlier ones
 /// left, as [`blend`] builds it, with `options`. Two neighbouring rounds on the top of a block
 /// whose corners a sphere trims share no vertex, so no corner trims them where their rails, run on
@@ -7966,6 +8053,7 @@ fn crossing_in_turns(
     kind: Blend,
     options: BlendOptions,
     crossing: &[[usize; 2]],
+    group: Option<Vec<usize>>,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
@@ -7979,7 +8067,9 @@ fn crossing_in_turns(
     };
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
-    let chain_of = if kind == Blend::Chamfer {
+    let chain_of = if group.is_some() {
+        group
+    } else if kind == Blend::Chamfer {
         with_body("blend_in_turns", body, |k, b| {
             let native = b.edge_list().to_vec();
             let at: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();

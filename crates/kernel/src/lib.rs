@@ -144,7 +144,7 @@ pub use unrouted::{
     mesh_body, mesh_body_with_normals, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_region,
     planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
     split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane,
-    trim_sheet_keep, untrim,
+    trim_sheet_keep, untrim, wall_to_next,
 };
 
 pub mod affine;
