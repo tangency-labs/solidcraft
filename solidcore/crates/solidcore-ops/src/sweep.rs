@@ -2790,6 +2790,9 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftClosedWeights => {
             "the closed loft's weights through the sections are not all above 0"
         }
+        SweepFailure::LoftClosedSectionsTooNear => {
+            "two neighbouring sections of the closed loft coincide, or are too near each other for the length of the loft: no parameter step between them"
+        }
         SweepFailure::LoftWallsFold { .. } => "the loft's walls fold",
         _ => return None,
     };

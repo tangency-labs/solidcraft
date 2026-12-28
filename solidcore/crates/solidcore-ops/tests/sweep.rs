@@ -9619,6 +9619,13 @@ fn closed_loft_refuses_two_sections_and_a_fold_at_the_close() {
         loft_with_ends(&folds, true, [LoftEnd::Closed; 2], false),
         "faces back",
     );
+    // two of a ring's sections 2e-6 apart, less than their knots can be
+    let mut near = ring_sections(4, 50.0, 5.0);
+    near.insert(1, vec![circle([50.0, 2e-6, 0.0], y, x, 5.0)]);
+    refused(
+        loft_sheet_with_ends(&near, [LoftEnd::Closed; 2], false).map(|(b, _)| b),
+        "too near each other",
+    );
 }
 
 /// #34056: a closed loft through sections with holes is refused for now, by name: each loop

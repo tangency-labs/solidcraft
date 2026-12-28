@@ -79,9 +79,9 @@ pub const CLOSED_SKIN_FEWEST_SECTIONS: usize = 3;
 /// # Errors
 ///
 /// [`SweepFailure::LoftClosedSections`] for fewer than [`CLOSED_SKIN_FEWEST_SECTIONS`]
-/// sections, [`SweepFailure::LoftClosedWeights`] for interpolated weights not all above 0;
-/// those of the curves' conversion and compatibility, of the parameters (sections that
-/// coincide) and of the interpolation.
+/// sections, [`SweepFailure::LoftClosedSectionsTooNear`] for two that coincide or nearly do,
+/// [`SweepFailure::LoftClosedWeights`] for interpolated weights not all above 0; those of the
+/// curves' conversion and compatibility, of the parameters and of the interpolation.
 pub(crate) fn skinned_surface_closed(
     cross_sections: &[BSplineCurve],
     want_maps: bool,
@@ -269,8 +269,9 @@ fn closed_skin(curves: &[Curve]) -> Result<Surface> {
         || breaks.windows(2).any(|w| !matches!(w, [a, b] if b > a))
         || knots_fixup_would_move(&breaks, EFF_ZERO_PARAM).is_some()
     {
-        return Err(bad(
-            "two neighbouring sections of the closed loft coincide, or are too near each other for the length of the loft: no parameter step between them",
+        return Err(SolidError::sweep(
+            OP,
+            SweepFailure::LoftClosedSectionsTooNear,
         ));
     }
     let space = Space::with_breaks(CLOSED_SKIN_DEGREE, &breaks)?;
@@ -402,8 +403,10 @@ mod tests {
             assert!(turn < 1e-6, "point {j}: {turn:e}");
         }
         let refused = through(2e-6).err();
-        assert!(
-            matches!(refused, Some(SolidError::InvalidInput { .. })),
+        let why = refused.as_ref().and_then(SolidError::sweep_failure);
+        assert_eq!(
+            why,
+            Some(&SweepFailure::LoftClosedSectionsTooNear),
             "{refused:?}"
         );
     }

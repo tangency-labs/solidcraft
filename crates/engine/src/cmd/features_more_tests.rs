@@ -14377,39 +14377,59 @@ fn a_closed_loft_through_half_a_ring_closes() {
 }
 
 /// #34056: the half ring of the last test at the origin, its two ends drawn as one plane's sketches
-/// are, facing the same way: a ring, solid and sheet, from either end (`2 π R r² A` again). Listed
-/// from the middle the two ends come one after the other, and the loft is refused by name as an
-/// open one through them is.
+/// are, facing the same way: a ring from either end, solid and sheet, and a sheet from the middle
+/// too, where the ends come one after the other. Two such neighbours span no volume, so the solid is
+/// refused there by name, as an open one is. Through circles, and through triangles with no two sides
+/// alike, which a section turned the wrong way would twist. The volume is `2 A` times the section's
+/// area times its centroid's distance from the axis (`A` as in the last test): `50 · 25π`, and
+/// `(50 + 2/3) · 53/2` for corners at (4, -3), (-3, -2) and (1, 5) out and up from R 50.
 #[test]
-fn a_closed_loft_through_half_a_ring_starts_at_either_end() {
-    let mut s = Session::default();
-    for (name, origin, x_dir) in
-        [("E0", [50.0, 0.0, 0.0], [1.0, 0.0, 0.0]), ("Mid", [0.0, 50.0, 0.0], [0.0, 1.0, 0.0]), ("E1", [-50.0, 0.0, 0.0], [1.0, 0.0, 0.0])]
+fn a_closed_loft_through_half_a_ring_starts_at_any_section() {
+    let around = 2.0 * (79.0 + 52.0 * 2f64.sqrt()) / 70.0;
+    for (corners, moment) in [(None, 50.0 * 25.0 * std::f64::consts::PI), (Some([[4.0, -3.0], [-3.0, -2.0], [1.0, 5.0]]), (50.0 + 2.0 / 3.0) * 26.5)]
     {
-        let plane = json!({"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]});
-        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
-        run(&mut s, "sketch.finish", json!({}));
-    }
-    let through = |order: [&str; 3]| order.iter().map(|name| json!({"sketch": name})).collect::<Vec<_>>();
-    let want = 2500.0 * std::f64::consts::PI * (79.0 + 52.0 * 2f64.sqrt()) / 70.0;
-    for (i, order) in [["E0", "Mid", "E1"], ["E1", "Mid", "E0"]].into_iter().enumerate() {
-        let (half, sheet) = (format!("Half{i}"), format!("Sheet{i}"));
-        run(&mut s, "solid.loft", json!({"sections": through(order), "closed": true, "operation": "new", "body_name": half}));
-        run(&mut s, "surface.loft", json!({"sections": through(order), "closed": true, "body_name": sheet}));
-        let v = body_volume(&s, &half);
-        assert!((v - want).abs() < 1e-6 * want, "{order:?}: {v} (want {want})");
-        let st = s.model.state();
-        let area = |name: &str| solidcraft_kernel::measure(&st.body(name).unwrap().body).unwrap().area;
-        assert!((area(&half) - area(&sheet)).abs() < 1e-9 * area(&half), "{order:?}");
-    }
-    for (order, pair) in [(["Mid", "E1", "E0"], "2 and 3"), (["E1", "E0", "Mid"], "1 and 2")] {
-        for (cmd, params) in [
-            ("solid.loft", json!({"sections": through(order), "closed": true, "operation": "new"})),
-            ("surface.loft", json!({"sections": through(order), "closed": true})),
+        let mut s = Session::default();
+        // (`out`: which way the sketch's x points, 1 out of the ring)
+        for (name, origin, x_dir, out) in [
+            ("E0", [50.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0),
+            ("Mid", [0.0, 50.0, 0.0], [0.0, 1.0, 0.0], 1.0),
+            ("E1", [-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], -1.0),
         ] {
-            let e = s.execute(cmd, &params).unwrap_err().to_string();
-            assert!(e.contains(&format!("loft sections {pair} lie in the same plane")), "{cmd} {order:?}: {e}");
+            let plane = json!({"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+            if let Some(corners) = corners {
+                let points: Vec<_> = corners.iter().map(|[x, y]| json!([out * x, y])).collect();
+                run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+            } else {
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let through = |order: [&str; 3]| order.iter().map(|name| json!({"sketch": name})).collect::<Vec<_>>();
+        let area = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().area;
+        let want = around * moment;
+        for (i, order) in [["E0", "Mid", "E1"], ["E1", "Mid", "E0"]].into_iter().enumerate() {
+            let half = format!("Half{i}");
+            run(&mut s, "solid.loft", json!({"sections": through(order), "closed": true, "operation": "new", "body_name": half}));
+            let v = body_volume(&s, &half);
+            assert!((v - want).abs() < 1e-6 * want, "{order:?}: {v} (want {want})");
+        }
+        let whole = area(&s, "Half0");
+        for (i, order) in
+            [["E0", "Mid", "E1"], ["E1", "Mid", "E0"], ["Mid", "E1", "E0"], ["Mid", "E0", "E1"], ["E1", "E0", "Mid"], ["E0", "E1", "Mid"]]
+                .into_iter()
+                .enumerate()
+        {
+            let sheet = format!("Sheet{i}");
+            let told = s.loft_handles("surface.loft", &json!({"sections": through(order), "closed": true})).unwrap();
+            assert!(told.problems.is_empty() && told.sections.len() == 3, "{order:?}: {told:?}");
+            run(&mut s, "surface.loft", json!({"sections": through(order), "closed": true, "body_name": sheet}));
+            let a = area(&s, &sheet);
+            assert!((a - whole).abs() < 1e-7 * whole, "{order:?}: {a} (want {whole})");
+        }
+        for (order, pair) in [(["Mid", "E1", "E0"], "2 and 3"), (["E1", "E0", "Mid"], "1 and 2")] {
+            let e = s.execute("solid.loft", &json!({"sections": through(order), "closed": true, "operation": "new"})).unwrap_err().to_string();
+            assert!(e.contains(&format!("loft sections {pair} lie in the same plane")), "{order:?}: {e}");
         }
     }
 }
@@ -14686,6 +14706,29 @@ fn a_closed_loft_offers_no_connectors() {
         let kept = ask(json!({"closed": true, "connectors": stored}), None);
         assert!(kept.connectors.is_empty(), "{cmd}: {kept:?}");
         assert_eq!(kept.problems.last().map(String::as_str), Some(said), "{cmd}");
+    }
+}
+
+/// #34056: the handles of a closed loft being edited are the closed loft's where the parameters do not
+/// say `closed`, as the edit keeps it: its ends take no angle or strength. `closed: false` (and null,
+/// which the edit reads so) gives the open loft's.
+#[test]
+fn a_closed_lofts_editing_handles_stay_closed() {
+    for cmd in ["solid.loft", "surface.loft"] {
+        let mut s = Session::default();
+        closed_loft_ring(&mut s);
+        let sections = json!([{"sketch": "C0"}, {"sketch": "C1"}, {"sketch": "C2"}, {"sketch": "C3"}]);
+        run(&mut s, cmd, json!({"sections": sections, "closed": true, "name": "Round"}));
+        let refused = |extra: Value| {
+            let mut params = json!({"sections": sections});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let handles = s.loft_handles_editing(Some("Round"), cmd, &params, None).unwrap();
+            handles.ends.iter().map(|e| e.strength_refused.clone().unwrap_or_default().contains("no ends")).collect::<Vec<_>>()
+        };
+        assert_eq!(refused(json!({})), [true; 2], "{cmd}");
+        assert_eq!(refused(json!({"closed": true})), [true; 2], "{cmd}");
+        assert_eq!(refused(json!({"closed": false})), [false; 2], "{cmd}");
+        assert_eq!(refused(json!({"closed": null})), [false; 2], "{cmd}");
     }
 }
 

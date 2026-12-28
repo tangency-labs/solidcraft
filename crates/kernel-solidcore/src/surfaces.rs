@@ -4274,11 +4274,57 @@ fn sheet_matched(
     let (matched, reversed) = if all_closed {
         // Sections in one plane bound a flat ring where nothing draws the sheet off it (#33031).
         let ring = loft_shape::makes_ring(rails, shape);
-        closed_sections(sections, joins, rails, &shape.connectors, ring)?
+        match ring_from(sections, shape.closed) {
+            0 => closed_sections(sections, joins, rails, &shape.connectors, ring)?,
+            from => sections_from(sections, joins, rails, from)?,
+        }
     } else {
         (open_sections(sections, joins, &shape.connectors, shape.steady_halves)?, false)
     };
     Ok((all_closed, matched, reversed))
+}
+
+/// Which of its `sections` a closed sheet loft (#34056) is matched from: the first, unless the one
+/// pair of neighbours in one plane comes inside the list. A half ring's two ends are such a pair,
+/// and the step between them tells the matcher nothing of which way they face; matched from the
+/// second of the two, that step is the closing one. The ring is the same whichever of its sections
+/// comes first. With two such pairs one is left inside, and [`closed_sections`] refuses it.
+fn ring_from(sections: &[(Plane, Vec<Seg2>)], closed: bool) -> usize {
+    if !closed {
+        return 0;
+    }
+    let level = |(a, b): (&(Plane, Vec<Seg2>), &(Plane, Vec<Seg2>))| {
+        let pair = [a, b].map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() }));
+        crate::build::all_in_one_plane(&pair)
+    };
+    let pairs = sections.iter().zip(sections.iter().skip(1).chain(sections.first()));
+    let mut found = pairs.enumerate().filter(|(_, pair)| level(*pair)).map(|(i, _)| i + 1);
+    match (found.next(), found.next()) {
+        (Some(from), None) if from < sections.len() => from,
+        _ => 0,
+    }
+}
+
+/// [`closed_sections`] of a closed loft's `sections` taken from the one at `from` on, round to the
+/// one before it, their curves numbered as the sections are given. Without connectors, which a
+/// closed loft is refused for ([`loft_shape::ends`]).
+fn sections_from(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    rails: &[Vec<Vec3>],
+    from: usize,
+) -> Result<(Vec<crate::loft_rails::Section>, bool)> {
+    let turned = [sections.get(from..), sections.get(..from)].into_iter().flatten().flatten().cloned().collect::<Vec<_>>();
+    let joins =
+        joins.map(|j| (0..sections.len()).map(|i| j.get((i + from) % sections.len().max(1)).cloned().unwrap_or_default()).collect::<Vec<_>>());
+    let (mut matched, reversed) = closed_sections(&turned, joins.as_deref(), rails, &[], false)?;
+    // Numbered from the first section taken: the curves before it come after the rest.
+    let count = |s: &[(Plane, Vec<Seg2>)]| s.iter().map(|(_, c)| c.len()).sum::<usize>();
+    let (all, before) = (count(sections), sections.get(..from).map_or(0, count));
+    for number in matched.iter_mut().flat_map(|s| s.numbers.iter_mut().flatten()) {
+        *number = (*number + before) % all.max(1);
+    }
+    Ok((matched, reversed))
 }
 
 /// The rows a sheet loft along one or two `rails` (or none) skins: the matched sections and the
@@ -5027,7 +5073,8 @@ fn flat_joins(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>]) -> Vec<bool>
 /// The connectors a loft through `sections` (closed or open, in the order given) shows
 /// ([`crate::loft_shown`]). `ring`: it is a surface loft with both ends g0, which takes closed
 /// sections in one plane (#33031) where it has no `rails` and no end angle; they are refused here as
-/// the loft itself refuses them.
+/// the loft itself refuses them. `shape.closed`: it is a closed surface loft, matched from the
+/// section [`ring_from`] says, which shows no connectors (#34056).
 pub fn loft_shown(
     sections: &[(Plane, Vec<Seg2>)],
     joins: &[Vec<bool>],
@@ -5037,6 +5084,10 @@ pub fn loft_shown(
 ) -> Result<Vec<LoftShown>> {
     if !sheet_sections_closed(sections)? {
         return open_shown(sections, joins, &shape.connectors, shape.steady_halves);
+    }
+    let from = ring_from(sections, shape.closed);
+    if from > 0 {
+        return sections_from(sections, Some(joins), rails, from).map(|_| Vec::new());
     }
     let mut loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
     let reversed = crate::build::closed_loft_reversed(&mut loops, ring && loft_shape::makes_ring(rails, shape))?;

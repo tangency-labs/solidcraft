@@ -1024,6 +1024,16 @@ fn round_ring(
     Ok(ThroughStack::AllWrong)
 }
 
+/// What an error of [`through_stack`] or [`round_ring`] does to the loft. A closed one's is passed
+/// on: its skin may be known to run through itself by then. An open one's skins are kept as they
+/// are, as they were before anything looked at them, unless the error is never to be dropped.
+fn walls_failed(e: SolidError, closed: bool) -> Result<()> {
+    if closed || e.is_unported_or_cancelled() {
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
 fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
     let below = Ivl::from(lo).sub_ulp(p);
@@ -1738,7 +1748,7 @@ impl PrimitiveCreation {
         // Not upstream: a skin shown to fold back through a section's plane or itself, or to turn
         // inside out between two sections, is made again as one that cannot, every layer alike
         // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
-        // the way there keeps the skins as they are.
+        // the way there is [`walls_failed`]'s.
         // The caller may ask for the skins as they are, or for the refusal at once. A closed skin is
         // asked by a rule of its own (#34056): it is cubic whatever the degree, it closes, and its
         // sections need not be parallel.
@@ -1760,8 +1770,8 @@ impl PrimitiveCreation {
                 Ok(ThroughStack::AllWrong) => {
                     return Err(SolidError::invalid_input(OP, WALLS_CROSS));
                 }
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Ok(ThroughStack::AsTheyAre) | Err(_) => {}
+                Err(e) => walls_failed(e, closed)?,
+                Ok(ThroughStack::AsTheyAre) => {}
             }
         }
         // Not upstream: both ends conditioned against each layer's free skin as built, at the
@@ -3002,6 +3012,20 @@ mod tests {
     use crate::curve::line::Line;
     use crate::geom::extent1d::Extent1d;
     use crate::kernel::Kernel;
+
+    /// #34056: an error met after a closed skin was shown to run through itself is the loft's
+    /// answer, with its cause: the skin it was to replace is not built. An open loft keeps its
+    /// skins as before (#38194), but for the errors that are never dropped.
+    #[test]
+    fn an_error_making_a_closed_wall_again_is_passed_on() {
+        let cause = SweepFailure::LoftClosedWeights;
+        let e = walls_failed(SolidError::sweep("t", cause), true).unwrap_err();
+        assert_eq!(e.sweep_failure(), Some(&cause));
+        assert!(walls_failed(SolidError::sweep("t", cause), false).is_ok());
+        let unported = SolidError::unported("t", "t");
+        assert!(unported.is_unported_or_cancelled());
+        assert!(walls_failed(unported, false).is_err());
+    }
 
     #[test]
     fn affine_sections_need_one_span_but_an_interior_bow_needs_its_rows() {

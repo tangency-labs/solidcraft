@@ -10674,7 +10674,8 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// give it. With `edited`, the loft those parameters redefine, it is spaced as that one stays
 /// ([`super::edit::keep_loft_spacing`]), the connectors they leave as they were are taken as the
 /// edit takes them, and a surface loft keeps whether it builds construction curves when the
-/// parameters leave that out ([`super::edit::keep_edited_omit_construction`]). Nothing in `s` changes.
+/// parameters leave that out ([`super::edit::keep_edited_omit_construction`]). A closed loft stays
+/// closed where they do not say ([`super::edit::stays_closed`]). Nothing in `s` changes.
 pub(crate) fn loft_handles(
     s: &Session,
     command: &str,
@@ -10682,13 +10683,21 @@ pub(crate) fn loft_handles(
     edited: Option<&str>,
     at: Option<&solidcraft_doc::LoftHandleAt>,
 ) -> Result<solidcraft_doc::LoftHandles> {
+    let old = edited.and_then(|name| s.doc.find_feature(name));
+    let mut given = params.clone();
+    if old.is_some_and(|old| super::edit::stays_closed(&old.kind, command, params))
+        && let Some(given) = given.as_object_mut()
+    {
+        given.insert("closed".into(), json!(true));
+    }
+    let params = &given;
     let mut scratch = s.scratch();
     let mut kind = match command {
         "solid.loft" => loft_kind(&mut scratch, params)?,
         "surface.loft" => super::surface::surface_loft_kind(&mut scratch, params)?,
         _ => return Err(EngineError::Other("loft handles are for solid.loft or surface.loft".into())),
     };
-    if let Some(old) = edited.and_then(|name| s.doc.find_feature(name)) {
+    if let Some(old) = old {
         super::edit::keep_loft_spacing(&old.kind, &mut kind);
         super::edit::keep_connectors_nearest_for_the_same_points(&old.kind, &mut kind);
         super::edit::keep_edited_omit_construction(&old.kind, params, &mut kind);

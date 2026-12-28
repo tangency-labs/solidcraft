@@ -384,6 +384,10 @@ pub enum SweepFailure {
     /// A closed loft of rational sections whose interpolated weights are not all above 0, so
     /// the skin has no rational form there. [`ErrorKind::InvalidInput`].
     LoftClosedWeights,
+    /// A closed loft two of whose neighbouring sections coincide, or lie so near each other for
+    /// the length of the loft that the kernel would move the knot of one
+    /// ([`crate::sweep::skin_closed`]). [`ErrorKind::InvalidInput`].
+    LoftClosedSectionsTooNear,
     /// A closed loft through sections with holes: each loop closes into a shell of its own, and
     /// the shells are not yet made one solid with the hole's facing in. [`ErrorKind::InvalidInput`].
     LoftClosedHoles,
@@ -575,6 +579,7 @@ impl SweepFailure {
             | Self::LoftClosedWithEnds
             | Self::LoftClosedFacesBack
             | Self::LoftClosedWeights
+            | Self::LoftClosedSectionsTooNear
             | Self::LoftClosedHoles
             | Self::LoftMatchTooLarge { .. }
             | Self::LoftSectionsTooLarge { .. }
@@ -651,6 +656,7 @@ impl SweepFailure {
             | Self::LoftClosedWithEnds
             | Self::LoftClosedFacesBack
             | Self::LoftClosedWeights
+            | Self::LoftClosedSectionsTooNear
             | Self::LoftClosedHoles
             | Self::UntaggedEdge { .. }
             | Self::UntaggedFace { .. } => ErrorKind::InvalidInput,
@@ -711,6 +717,7 @@ impl SweepFailure {
                 | Self::LoftClosedWithEnds
                 | Self::LoftClosedFacesBack
                 | Self::LoftClosedWeights
+                | Self::LoftClosedSectionsTooNear
                 | Self::LoftClosedHoles
                 | Self::LoftMatchTooLarge { .. }
                 | Self::EdgeSweptOntoBody { .. }
@@ -1040,6 +1047,9 @@ impl core::fmt::Display for SweepFailure {
             ),
             Self::LoftClosedWeights => f.write_str(
                 "the closed loft's weights through the sections are not all above 0"
+            ),
+            Self::LoftClosedSectionsTooNear => f.write_str(
+                "two neighbouring sections of the closed loft coincide, or are too near each other for the length of the loft: no parameter step between them"
             ),
             Self::LoftMatchTooLarge { segments, most } => write!(
                 f,

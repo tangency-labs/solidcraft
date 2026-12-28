@@ -672,8 +672,9 @@ type EndFrames<'a> = Box<dyn FnOnce(&kernel::LoftShape, &[(Plane, Vec<Seg2>)]) -
 /// The handles of a loft through `sections` (in the feature's order) with `joins` (which segments
 /// of each section go on the drawn curve of the one before), `rails` (polylines), its stored
 /// `connectors` and `leave`, and the kernel's `frames` at its ends. `ring`: a surface loft with both
-/// ends g0, which takes closed sections in one plane ([`kernel::loft_shown`]). `steady_halves` as
-/// [`kernel::LoftShape::steady_halves`]. A `closed` loft has its outlines and ends, and no connectors.
+/// ends g0, which takes closed sections in one plane where it is open ([`kernel::loft_shown`]).
+/// `steady_halves` as [`kernel::LoftShape::steady_halves`]. A `closed` loft has its outlines and ends,
+/// and no connectors.
 fn handles_of(
     sections: &[ShapeSection],
     joins: &[Vec<bool>],
@@ -692,7 +693,8 @@ fn handles_of(
     let shape = kernel::LoftShape { steady_halves, ..shape };
     let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
     // A loft that does not match its sections with these connectors still shows them, as stored.
-    let mut shown = kernel::loft_shown(&secs, joins, rails, &shape, ring).unwrap_or_else(|e| {
+    let as_built = kernel::LoftShape { closed: closed && ring, ..shape.clone() };
+    let mut shown = kernel::loft_shown(&secs, joins, rails, &as_built, ring).unwrap_or_else(|e| {
         problems.push(e.to_string());
         shape.connectors.iter().enumerate().map(|(i, points)| kernel::LoftShown { connector: Some(i), points: points.clone() }).collect()
     });
@@ -909,7 +911,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             } else {
                 LeaveRefused::default()
             };
-            let ring = *continuity == [kernel::Continuity::G0; 2] && !*closed;
+            let ring = *continuity == [kernel::Continuity::G0; 2];
             handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, ring, *steady_halves, *closed, at)
         }
         _ => Err(DocError::Invalid("only a loft or a surface loft has connectors".into())),
