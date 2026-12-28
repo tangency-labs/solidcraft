@@ -49,7 +49,7 @@ pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: impl Into<Unt
             return Err(KernelError::Invalid("a hole point is not finite".into()));
         }
     }
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::shared_brep_record(body)?;
     let f = record.faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
     let inner = f.loops.len().saturating_sub(1);
     let removes = match holes {
@@ -121,8 +121,10 @@ pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
         Some(order) if !order.faces.is_empty() => order.faces.iter().position(|&f| f == face).unwrap_or(face),
         _ => face,
     };
-    let pts = sb.face_points().map_err(|e| failed("face_points", e))?;
-    let p = pts.get(smlib_face).copied().ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
+    let p = sb
+        .face_point(smlib_face)
+        .map_err(|e| failed("face_point", e))?
+        .ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
     Ok(Vec3::new(p[0], p[1], p[2]))
 }
 

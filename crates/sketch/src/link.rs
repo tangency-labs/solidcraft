@@ -7,7 +7,8 @@
 //! constants; they still bound profiles and take constraints and dimensions like any curve.
 
 use cad_geom::det::DetMath;
-use std::collections::{HashMap, HashSet};
+use cad_geom::edge_ends::same_place;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use cad_values::{Seg2, Vec2, Vec3};
@@ -20,10 +21,15 @@ use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, i
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
 
+#[path = "link_kept.rs"]
+mod kept;
 #[path = "link_loops.rs"]
 mod loops;
 #[path = "link_rebuild.rs"]
 mod rebuild;
+
+pub use kept::NameNow;
+
 /// Most entities a single link may produce.
 pub const MAX_LINK_ENTITIES: usize = 20_000;
 
@@ -43,6 +49,24 @@ impl SurfaceDirection {
     pub fn is_sketch(&self) -> bool {
         *self == Self::Sketch
     }
+}
+
+/// The side of its source curve a [`LinkSource::FaceOffset`] goes to, seen along the curve's
+/// direction with the normal of the face's surface pointing up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceOffsetSide {
+    Left,
+    Right,
+}
+
+/// The side a [`LinkSource::FaceOffset`] keeps, with the face point it was picked by. An older
+/// version that picks another point leaves this as it was, so it counts only while the link still
+/// has that point.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PickedSide {
+    pub side: FaceOffsetSide,
+    pub at: Vec3,
 }
 
 /// What a [`LinkSource::Helix`] is given besides where it starts and ends.
@@ -164,9 +188,13 @@ pub enum LinkSource {
     ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
-    /// own sketch (`direction`, #6994). `whole`: a curve that runs on round the face is kept or
-    /// left out whole, not cut to the side the projection meets first (a design saved by 0.69.0
-    /// or before, whose line across a whole cylinder is a closed ring and stays one).
+    /// own sketch (`direction`, #6994). With `past_edge`, a curve that runs past the face's edge
+    /// goes on along the face's surface continued until the curve ends (#34823); without, it
+    /// stops at the edge. `whole`: a curve that runs on round the face is kept or left out whole,
+    /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
+    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it. `fitted_turns`: where the curve
+    /// turns behind the face is told on the fitted projection alone, which can lose a part of it
+    /// (a design saved by 0.70.0, whose curves stay as they were made).
     OnSurface {
         sketch: u64,
         curve: String,
@@ -175,7 +203,11 @@ pub enum LinkSource {
         #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
         direction: SurfaceDirection,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        past_edge: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fitted_turns: bool,
     },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
@@ -190,6 +222,9 @@ pub enum LinkSource {
     /// lying on it. Fitted within `tolerance` mm (none: [`FACE_OFFSET_TOLERANCE`]). 3D curves.
     /// `flip`: from a `SketchCurve`, to the other side of it than `at` (an edge's offset always
     /// goes into the face).
+    /// `side`: from a `SketchCurve`, the side of it that `at` was on when it was picked. The
+    /// offset stays on that side when the curve moves past `at` (#37146). None, or kept for
+    /// another point than `at`: the side `at` is on now, as in a design saved before `side` was.
     FaceOffset {
         body: String,
         at: Vec3,
@@ -199,6 +234,8 @@ pub enum LinkSource {
         tolerance: Option<f64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<PickedSide>,
     },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },
@@ -218,19 +255,15 @@ pub enum LinkSource {
         /// Bold or italic, alignment, spacing and the curve the text follows.
         #[serde(default, skip_serializing_if = "crate::text::TextStyle::is_plain")]
         style: crate::text::TextStyle,
-        /// The expressions behind the numbers above that were typed as expressions (boxed: most
-        /// texts have none, and the other links stay small).
+        /// The expressions behind the values above (boxed so other links stay small).
         #[serde(default, skip_serializing_if = "TextExprs::is_empty")]
         exprs: Box<TextExprs>,
     },
 }
 
-/// The expressions behind a text's numbers that were typed as expressions: its place (`x`, `y`),
-/// its height, its angle and its spacing (`letter_spacing` in mm, `line_spacing` a factor); and behind its words (`text`), an expression of the design's text
-/// parameters. A number or text without an expression is the one typed. The numbers and words
-/// of `LinkSource::Text` are what the expressions gave last: the document evaluates them against
-/// its parameters before the text's outlines are rebuilt (`Document::apply_text_values`), and
-/// the sketch crate, which knows no parameters, only keeps them.
+/// Expressions behind a text's position, height, angle, spacing, words and font family.
+/// `LinkSource::Text` keeps the last values. The document evaluates the expressions against
+/// its parameters before rebuilding the outlines (`Document::apply_text_values`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextExprs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,6 +281,9 @@ pub struct TextExprs {
     /// The words: text parameters and quoted texts joined by `+` (`Label + '-L'`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Name of the text parameter that supplies the font family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 
 impl TextExprs {
@@ -255,8 +291,13 @@ impl TextExprs {
         *self == TextExprs::default()
     }
 
-    /// The expressions of numbers set, each with what it sets (the words' expression is of
-    /// texts, not numbers: [`TextExprs::text`]).
+    /// Whether only the font family follows a parameter (position, size, angle, spacing and words
+    /// are all stored literally).
+    pub fn has_only_font(&self) -> bool {
+        matches!(self, Self { x: None, y: None, height: None, angle: None, letter_spacing: None, line_spacing: None, text: None, font: Some(_) })
+    }
+
+    /// The numeric expressions and the values they control.
     pub fn list(&self) -> Vec<(&'static str, &String)> {
         [
             ("Text X", &self.x),
@@ -400,6 +441,27 @@ pub struct SketchPlacement {
     pub placement: [[f64; 4]; 4],
 }
 
+/// How the curves of a section link (an `Intersect` of a body or a face) are read from the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionReading {
+    /// From the exact faces, as every link made since 0.69.0.
+    #[default]
+    Exact,
+    /// As up to 0.68.0: lines, arcs and circles fitted to the cut display mesh, where a face has no
+    /// section by its axis. The link keeps the curves later features name (#40999).
+    Sampled,
+    /// Saved by a release that did not say which: its next reading tells, and the session stores the
+    /// answer before the design's first edit.
+    Unsettled,
+}
+
+impl SectionReading {
+    fn is_exact(&self) -> bool {
+        *self == Self::Exact
+    }
+}
+
 /// One link and its state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Link {
@@ -468,12 +530,27 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// A section linked to a flat-shaded mesh after scan-aware arc fitting was introduced
+    /// (#34018): its loose fit keeps rounded corners as arcs. Absent (`false`) on sections linked
+    /// before this change, which keep the older fit so saved curves and downstream features still
+    /// follow edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scan_fit: bool,
+    /// How the link's section is read.
+    #[serde(default, skip_serializing_if = "SectionReading::is_exact")]
+    pub section: SectionReading,
     /// For a numbered edge link: a digest of the sketch planes that placed its source when the
     /// link was last read, set only when nothing in the history turns a body. While the design
     /// still gives the same digest, the direction the link holds tells which edge its number
     /// meant (#37144). None: the edge is taken by its number alone, as in an older design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_planes: Option<String>,
+    /// For an edge link whose name holds a numbered face (`F2:top#2`): the body had that very piece
+    /// when the link was read, so an arc the link holds was all of its edge (#41339). Absent
+    /// (`false`) on a link an older build saved, whose number can be one it gave the halves of a
+    /// whole circle: such a link keeps its arc on the whole circle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub numbered_piece: bool,
 }
 
 /// Most members one link may leave out.
@@ -540,7 +617,10 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            scan_fit: false,
+            section: SectionReading::Exact,
             read_planes: None,
+            numbered_piece: false,
         }
     }
 }
@@ -957,7 +1037,7 @@ fn same_shape(a: &LCurve, b: &LCurve) -> bool {
 
 /// Whether two readings of a linked point are the same point: within [`same_geometry`]'s tolerance.
 fn near_point(p: Vec2, q: Vec2) -> bool {
-    p.dist(q) <= SAME_TOL * (1.0 + p.len().max(q.len()))
+    same_place(p, q, SAME_TOL)
 }
 
 /// How far (relative) a re-read link may move and still be the same geometry.
@@ -1558,14 +1638,15 @@ impl Sketch {
             .collect()
     }
 
-    /// The expressions of the words of the sketch's texts (of text parameters).
+    /// Text expressions for the words and font families of the sketch's texts.
     pub fn text_word_exprs(&self) -> Vec<&String> {
         self.links
             .iter()
             .filter_map(|l| match &l.source {
-                LinkSource::Text { exprs, .. } => exprs.text.as_ref(),
+                LinkSource::Text { exprs, .. } => Some(exprs),
                 _ => None,
             })
+            .flat_map(|e| e.text.iter().chain(&e.font))
             .collect()
     }
 
@@ -1574,9 +1655,10 @@ impl Sketch {
         self.links
             .iter_mut()
             .filter_map(|l| match &mut l.source {
-                LinkSource::Text { exprs, .. } => exprs.text.as_mut(),
+                LinkSource::Text { exprs, .. } => Some(exprs),
                 _ => None,
             })
+            .flat_map(|e| e.text.iter_mut().chain(&mut e.font))
             .collect()
     }
 
@@ -1642,6 +1724,13 @@ impl Sketch {
                 (LCurve::Spline(0, 0, 0, 0, *control, *degree, *periodic, nurbs.clone()), pts.iter().map(p).collect::<Option<Vec<_>>>()?)
             }
         })
+    }
+
+    /// The ids of the curves the sketch's offsets are made from.
+    pub fn offset_sources(&self) -> BTreeSet<String> {
+        let analytic = self.offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source);
+        let chains = self.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source);
+        analytic.chain(chains).chain(self.freeform_offsets.iter().map(|o| &o.source)).cloned().collect()
     }
 
     /// The ids of the curves of link `id` that read differently in `fresh`, the same sketch read
@@ -1764,12 +1853,14 @@ impl Sketch {
     }
 
     /// The index of the first linked curve lying on `c` of `lay`: lines with either end first,
-    /// circles by centre and radius, arcs by centre and ends; other curves never match.
+    /// circles by centre and radius, arcs by centre and ends; other curves never match. What is only
+    /// kept for a dimension ([`Link::kept_from`]) shows nothing.
     fn linked_curve_on(&self, lay: &Layout, c: &LCurve) -> Option<usize> {
         let at = |i: usize| self.points.get(i).map(|p| p.pos);
         let near = |i: usize, q: Option<Vec2>| lay.pts.get(i).zip(q).is_some_and(|(p, q)| p.dist(q) <= MERGE_TOL);
+        let kept: Vec<&str> = self.links.iter().filter(|l| l.kept_from().is_some()).map(|l| l.id.as_str()).collect();
         self.curves.iter().position(|k| {
-            k.link.is_some()
+            k.link.as_deref().is_some_and(|link| !kept.contains(&link))
                 && match (c, &k.kind) {
                     (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => {
                         (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p)))
@@ -3179,7 +3270,29 @@ impl Sketch {
     /// two are the same entities or differ in anything else.
     pub fn stored_with_rebuilt_texts(&self, stored: &Sketch) -> Option<Sketch> {
         let texts: Vec<&str> = self.links.iter().filter(|l| matches!(l.source, LinkSource::Text { .. })).map(|l| l.id.as_str()).collect();
-        let in_text = |link: &Option<String>| link.as_deref().is_some_and(|l| texts.contains(&l));
+        let (self_copy_groups, stored_copy_groups) = (text_copy_groups(self, &texts), text_copy_groups(stored, &texts));
+        let self_copy_curves: std::collections::HashSet<&str> =
+            self.groups.iter().filter(|b| self_copy_groups.contains(b.id.as_str())).flat_map(|b| b.curves.iter().map(String::as_str)).collect();
+        let stored_copy_curves: std::collections::HashSet<&str> =
+            stored.groups.iter().filter(|b| stored_copy_groups.contains(b.id.as_str())).flat_map(|b| b.curves.iter().map(String::as_str)).collect();
+        let self_copy_points: std::collections::HashSet<&str> = self
+            .groups
+            .iter()
+            .filter(|b| self_copy_groups.contains(b.id.as_str()))
+            .flat_map(|b| b.points.iter().map(|(id, _)| id.as_str()))
+            .collect();
+        let stored_copy_points: std::collections::HashSet<&str> = stored
+            .groups
+            .iter()
+            .filter(|b| stored_copy_groups.contains(b.id.as_str()))
+            .flat_map(|b| b.points.iter().map(|(id, _)| id.as_str()))
+            .collect();
+        let in_self_text_pt =
+            |p: &crate::model::SPoint| p.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_points.contains(p.id.as_str());
+        let in_stored_text_pt =
+            |p: &crate::model::SPoint| p.link.as_deref().is_some_and(|l| texts.contains(&l)) || stored_copy_points.contains(p.id.as_str());
+        let in_self_text_cu = |c: &Curve| c.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_curves.contains(c.id.as_str());
+        let in_stored_text_cu = |c: &Curve| c.link.as_deref().is_some_and(|l| texts.contains(&l)) || stored_copy_curves.contains(c.id.as_str());
         let same = self.points.len() == stored.points.len()
             && self.curves.len() == stored.curves.len()
             && self.points.iter().zip(&stored.points).all(|(p, q)| p.id == q.id)
@@ -3188,23 +3301,31 @@ impl Sketch {
         if same
             || texts.is_empty()
             || ids(self) != ids(stored)
-            || !self.points.iter().filter(|p| !in_text(&p.link)).map(|p| &p.id).eq(stored.points.iter().filter(|p| !in_text(&p.link)).map(|p| &p.id))
-            || !self.curves.iter().filter(|c| !in_text(&c.link)).map(|c| &c.id).eq(stored.curves.iter().filter(|c| !in_text(&c.link)).map(|c| &c.id))
+            || !self.points.iter().filter(|p| !in_self_text_pt(p)).map(|p| &p.id).eq(stored
+                .points
+                .iter()
+                .filter(|p| !in_stored_text_pt(p))
+                .map(|p| &p.id))
+            || !self.curves.iter().filter(|c| !in_self_text_cu(c)).map(|c| &c.id).eq(stored
+                .curves
+                .iter()
+                .filter(|c| !in_stored_text_cu(c))
+                .map(|c| &c.id))
             || !self.constraints.iter().map(|c| &c.id).eq(stored.constraints.iter().map(|c| &c.id))
         {
             return None;
         }
         let mut out = self.clone();
         let points: std::collections::BTreeMap<&str, Vec2> =
-            stored.points.iter().filter(|p| !in_text(&p.link)).map(|p| (p.id.as_str(), p.pos)).collect();
-        for p in out.points.iter_mut().filter(|p| !in_text(&p.link)) {
+            stored.points.iter().filter(|p| !in_stored_text_pt(p)).map(|p| (p.id.as_str(), p.pos)).collect();
+        for p in out.points.iter_mut().filter(|p| !in_self_text_pt(p)) {
             if let Some(pos) = points.get(p.id.as_str()) {
                 p.pos = *pos;
             }
         }
         let curves: std::collections::BTreeMap<&str, &Curve> =
-            stored.curves.iter().filter(|c| !in_text(&c.link)).map(|c| (c.id.as_str(), c)).collect();
-        for c in out.curves.iter_mut().filter(|c| !in_text(&c.link)) {
+            stored.curves.iter().filter(|c| !in_stored_text_cu(c)).map(|c| (c.id.as_str(), c)).collect();
+        for c in out.curves.iter_mut().filter(|c| !in_self_text_cu(c)) {
             let Some(d) = curves.get(c.id.as_str()) else { continue };
             match (&mut c.kind, &d.kind) {
                 (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. }) | (CurveKind::Ellipse { r, .. }, CurveKind::Ellipse { r: s, .. }) => {
@@ -3250,12 +3371,34 @@ impl Sketch {
             && self.points.iter().zip(&solved.points).all(|(p, q)| p.id == q.id)
             && self.curves.iter().zip(&solved.curves).all(|(c, d)| c.id == d.id);
         let texts: Vec<&str> = changed.iter().filter_map(|i| self.links.get(*i)).map(|l| l.id.as_str()).collect();
-        let in_text = |link: &Option<String>| link.as_deref().is_some_and(|l| texts.contains(&l));
+        let (self_copy_groups, solved_copy_groups) = (text_copy_groups(self, &texts), text_copy_groups(solved, &texts));
+        if self_copy_groups != solved_copy_groups {
+            return false;
+        }
+        let self_copy_curves: std::collections::HashSet<&str> =
+            self.groups.iter().filter(|b| self_copy_groups.contains(b.id.as_str())).flat_map(|b| b.curves.iter().map(String::as_str)).collect();
+        let solved_copy_curves: std::collections::HashSet<&str> =
+            solved.groups.iter().filter(|b| solved_copy_groups.contains(b.id.as_str())).flat_map(|b| b.curves.iter().map(String::as_str)).collect();
+        let self_copy_points: std::collections::HashSet<&str> = self
+            .groups
+            .iter()
+            .filter(|b| self_copy_groups.contains(b.id.as_str()))
+            .flat_map(|b| b.points.iter().map(|(id, _)| id.as_str()))
+            .collect();
+        let solved_copy_points: std::collections::HashSet<&str> = solved
+            .groups
+            .iter()
+            .filter(|b| solved_copy_groups.contains(b.id.as_str()))
+            .flat_map(|b| b.points.iter().map(|(id, _)| id.as_str()))
+            .collect();
+        let in_self_text_pt =
+            |p: &crate::model::SPoint| p.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_points.contains(p.id.as_str());
+        let in_self_text_cu = |c: &Curve| c.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_curves.contains(c.id.as_str());
         // Other words are other outlines, with other points and curves. An offset that follows
         // one of them would lose it: only then is the sketch not adopted.
         if !same {
-            let text_curves: std::collections::HashSet<&str> = self.curves.iter().filter(|c| in_text(&c.link)).map(|c| c.id.as_str()).collect();
-            let text_points: std::collections::HashSet<&str> = self.points.iter().filter(|p| in_text(&p.link)).map(|p| p.id.as_str()).collect();
+            let text_curves: std::collections::HashSet<&str> = self.curves.iter().filter(|c| in_self_text_cu(c)).map(|c| c.id.as_str()).collect();
+            let text_points: std::collections::HashSet<&str> = self.points.iter().filter(|p| in_self_text_pt(p)).map(|p| p.id.as_str()).collect();
             let curve = |id: &String| text_curves.contains(id.as_str());
             let point = |id: &String| text_points.contains(id.as_str());
             if self.offsets.iter().any(|o| {
@@ -3274,11 +3417,18 @@ impl Sketch {
         // its curves' points renumbered to where the adopted points have them (by id).
         let stored_points: std::collections::HashMap<&str, &crate::model::SPoint> = self.points.iter().map(|p| (p.id.as_str(), p)).collect();
         let stored_curves: std::collections::HashMap<&str, &Curve> = self.curves.iter().map(|c| (c.id.as_str(), c)).collect();
+        let solved_copy_text_pts = text_copy_points(solved, &texts);
+        let solved_copy_text_curves = text_copy_curves(solved, &texts);
         let adopted_at: std::collections::HashMap<&str, usize> = solved.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
         let points: Option<Vec<_>> = solved
             .points
             .iter()
-            .map(|q| if in_text(&q.link) { Some(q.clone()) } else { stored_points.get(q.id.as_str()).map(|p| (*p).clone()) })
+            .map(|q| {
+                let is_direct_text = q.link.as_deref().is_some_and(|l| texts.contains(&l));
+                let is_rebuilt_copy = solved_copy_text_pts.contains(q.id.as_str())
+                    || (solved_copy_points.contains(q.id.as_str()) && !stored_points.contains_key(q.id.as_str()));
+                if is_direct_text || is_rebuilt_copy { Some(q.clone()) } else { stored_points.get(q.id.as_str()).map(|p| (*p).clone()) }
+            })
             .collect();
         let unmapped = std::cell::Cell::new(false);
         let renumber = |i: usize| match self.points.get(i).and_then(|p| adopted_at.get(p.id.as_str())) {
@@ -3292,7 +3442,10 @@ impl Sketch {
             .curves
             .iter()
             .map(|d| {
-                if in_text(&d.link) {
+                let is_direct_text = d.link.as_deref().is_some_and(|l| texts.contains(&l));
+                let is_rebuilt_copy = solved_copy_text_curves.contains(d.id.as_str())
+                    || (solved_copy_curves.contains(d.id.as_str()) && !stored_curves.contains_key(d.id.as_str()));
+                if is_direct_text || is_rebuilt_copy {
                     return Some(d.clone());
                 }
                 let mut c = (*stored_curves.get(d.id.as_str())?).clone();
@@ -3309,12 +3462,13 @@ impl Sketch {
         if unmapped.get() {
             return false;
         }
+        let changed_links: Vec<String> = texts.iter().map(|s| (*s).to_string()).collect();
+        let adopted_copy_groups: std::collections::HashSet<String> = solved_copy_groups.iter().map(|s| (*s).to_string()).collect();
         self.points = points.into();
         self.curves = curves.into();
         if let Some(c) = constraints {
             self.constraints = c;
         }
-        let changed_links: Vec<String> = texts.iter().map(|s| (*s).to_string()).collect();
         for i in changed {
             let Some(source) = self.links.get(i).and_then(|l| solved.link(&l.id)).map(|d| d.source.clone()) else { continue };
             if let Some(l) = self.links.get_mut(i) {
@@ -3329,14 +3483,30 @@ impl Sketch {
                 group.open.clone_from(&sg.open);
             }
             if !group.is_open()
-                && group.texts.iter().any(|t| changed_links.contains(&t.link))
+                && (group.texts.iter().any(|t| changed_links.contains(&t.link)) || adopted_copy_groups.contains(&group.id))
                 && let Some(sg) = solved.groups.iter().find(|g| g.id == group.id && !g.is_open())
             {
                 group.curves.clone_from(&sg.curves);
                 group.points.clone_from(&sg.points);
                 group.radii.clone_from(&sg.radii);
                 group.texts.clone_from(&sg.texts);
+                group.patterns.clone_from(&sg.patterns);
+                group.loose.clone_from(&sg.loose);
                 group.length = sg.length;
+            }
+        }
+        let adopted_seed_groups: std::collections::HashSet<String> =
+            self.groups.iter().filter(|b| !b.is_open() && b.texts.iter().any(|t| changed_links.contains(&t.link))).map(|b| b.id.clone()).collect();
+        if !adopted_copy_groups.is_empty() || !adopted_seed_groups.is_empty() {
+            for pat in &mut self.patterns {
+                if (pat.groups.iter().any(|g| adopted_seed_groups.contains(g))
+                    || pat.instances.iter().any(|inst| inst.groups.iter().any(|(_, c)| adopted_copy_groups.contains(c))))
+                    && let Some(sp) = solved.patterns.iter().find(|p| p.id == pat.id)
+                    && pat.instances.len() == sp.instances.len()
+                {
+                    pat.entities.clone_from(&sp.entities);
+                    pat.instances.clone_from(&sp.instances);
+                }
             }
         }
         true
@@ -3435,6 +3605,84 @@ impl Sketch {
         let mut k = keep.iter();
         self.links.retain(|_| k.next().copied().unwrap_or(true));
     }
+}
+
+fn text_copy_groups<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::HashSet<&'a str> {
+    let mut seed_groups: Vec<&str> =
+        sk.groups.iter().filter(|b| !b.is_open() && b.texts.iter().any(|t| texts.contains(&t.link.as_str()))).map(|b| b.id.as_str()).collect();
+    let mut copies: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut head = 0;
+    while head < seed_groups.len() {
+        let seed = seed_groups[head];
+        head += 1;
+        for pat in &sk.patterns {
+            for inst in &pat.instances {
+                for (s, c) in &inst.groups {
+                    if s == seed && copies.insert(c.as_str()) {
+                        seed_groups.push(c.as_str());
+                    }
+                }
+            }
+        }
+    }
+    copies
+}
+
+/// Copy-group points whose seed originates from one of `texts` (transitively across chained
+/// group patterns).
+fn text_copy_points<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::HashSet<&'a str> {
+    let mut from_text: std::collections::HashSet<&str> =
+        sk.points.iter().filter(|p| p.link.as_deref().is_some_and(|l| texts.contains(&l))).map(|p| p.id.as_str()).collect();
+    let mut out: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pat in &sk.patterns {
+            for inst in &pat.instances {
+                if inst.groups.is_empty() {
+                    continue;
+                }
+                for (seed_pid, copy_pid) in &inst.points {
+                    if from_text.contains(seed_pid.as_str()) && from_text.insert(copy_pid.as_str()) {
+                        out.insert(copy_pid.as_str());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Copy-group curves whose seed originates from one of `texts` (transitively across chained
+/// group patterns).
+fn text_copy_curves<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::HashSet<&'a str> {
+    let curve_ids: std::collections::HashSet<&str> = sk.curves.iter().map(|c| c.id.as_str()).collect();
+    let mut from_text: std::collections::HashSet<&str> =
+        sk.curves.iter().filter(|c| c.link.as_deref().is_some_and(|l| texts.contains(&l))).map(|c| c.id.as_str()).collect();
+    let mut out: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pat in &sk.patterns {
+            if !pat.patterns_groups() {
+                continue;
+            }
+            let seed_curves: Vec<&str> = pat.entities.iter().filter(|e| curve_ids.contains(e.as_str())).map(String::as_str).collect();
+            for inst in &pat.instances {
+                if inst.groups.is_empty() {
+                    continue;
+                }
+                for (&seed_cid, copy_cid) in seed_curves.iter().zip(&inst.curves) {
+                    if from_text.contains(seed_cid) && from_text.insert(copy_cid.as_str()) {
+                        out.insert(copy_cid.as_str());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
