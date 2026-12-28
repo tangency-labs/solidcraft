@@ -117,6 +117,7 @@ pub(crate) struct ViewScenes {
     hl_key: u64,
     hl_blocks: std::sync::Mutex<std::collections::HashSet<u64>>,
     hl_made: u64,
+    hl_follows_view: bool,
     hover_body: Option<String>,
     scene_target: Option<u64>,
     drag: Option<drag_layer::DragLayer>,
@@ -193,6 +194,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.hl_blocks, &mut vp.hl_blocks);
         std::mem::swap(&mut self.hl_made, &mut vp.hl_made);
         std::mem::swap(&mut self.hl_key, &mut vp.hl_key);
+        std::mem::swap(&mut self.hl_follows_view, &mut vp.hl_follows_view);
         std::mem::swap(&mut self.hover_body, &mut vp.hover_body);
         std::mem::swap(&mut self.scene_target, &mut vp.scene_target);
         std::mem::swap(&mut self.drag, &mut vp.drag);
@@ -479,6 +481,9 @@ pub struct ViewportState {
     /// the same for every slice of one camera move, so this is what gives the highlight built again
     /// a key the renderer does not hold yet.
     hl_made: u64,
+    /// The highlight last built drew dashed axes cut to its view ([`axis_dashes`]), so it is
+    /// built again when the view moves.
+    hl_follows_view: bool,
     /// Browser/timeline body feedback, independent of the camera and reference widget scale.
     hover_block: std::sync::Mutex<Option<HoverBlock>>,
     /// A component's Move triad drag drawn as a layer of its own (`viewport_drag_layer.rs`),
@@ -6984,6 +6989,24 @@ pub(crate) fn line_in_view(vp: &Mat4, o: Vec3, d: Vec3) -> Option<(f64, f64)> {
     (t0.is_finite() && t1.is_finite() && t0 <= t1).then_some((t0, t1))
 }
 
+/// The dashes of the line from `a` to `b`, each `dash` long with a gap of 0.6 of that, of only
+/// its part in the view `vp` (none when it misses the view; without a view, the whole line). The
+/// pattern is counted from `a`, so a dash keeps its place on the line while the view moves. A
+/// close view of a long axis so draws as many dashes as fit in the view, not as fit on the line.
+pub(crate) fn axis_dashes(vp: Option<&Mat4>, a: Vec3, b: Vec3, dash: f64) -> Vec<(Vec3, Vec3)> {
+    let (t0, t1) = match vp {
+        Some(vp) => match line_in_view(vp, a, b - a) {
+            Some((t0, t1)) => (t0.max(0.0), t1.min(1.0)),
+            None => return Vec::new(),
+        },
+        None => (0.0, 1.0),
+    };
+    if t0 >= t1 {
+        return Vec::new();
+    }
+    dashes(&[a.lerp(b, t0), a.lerp(b, t1)], &[dash, dash * 0.6], t0 * a.dist(b))
+}
+
 /// The point of the line through the origin along unit `a` nearest the ray from `o` along unit
 /// `d`; the one nearest `o` when the two run parallel.
 pub(crate) fn axis_point_nearest_ray(a: Vec3, o: Vec3, d: Vec3) -> Vec3 {
@@ -11616,8 +11639,9 @@ fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
     if key == app.viewport.hl_key {
         return;
     }
-    let hl = build_highlight_with_projection(app, &routes, || proj);
+    let (hl, follows_view) = build_highlight_with_projection(app, &routes, || proj);
     drop(routes);
+    app.viewport.hl_follows_view = follows_view;
     // Rebuilding one of these blocks builds it again.
     if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
         *lit = lit_blocks(&hl);
@@ -11669,7 +11693,8 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
         || !selected_sketches(app, &selected).is_empty()
         || app.viewport.ink_move.is_some();
     let long_axes = app.preferences.origin_axes_across_view && !crate::render_workspace::active(app) && !origin_axes(app).is_empty();
-    if projected || long_axes {
+    // Dashed construction axes are cut to the view (`axis_dashes`).
+    if projected || long_axes || app.viewport.hl_follows_view {
         crate::sketch_display::projection_key(&projection(), app.viewport.pixels_per_point()).hash(&mut h);
     }
     h.finish()
@@ -12102,11 +12127,25 @@ fn patch_edges<'a>(m: &'a solidcraft_engine::geom::Mesh, patch: &'a [usize]) -> 
 }
 
 /// The highlight scene: origin widget, construction planes, selection and hover.
+#[cfg(test)]
 pub(crate) fn build_highlight(app: &SolveApp) -> GpuScene {
-    build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app))
+    build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app)).0
 }
 
-fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> GpuScene {
+/// [`build_highlight`] for the view drawing now, keeping whether it follows the view for its key
+/// ([`highlight_key`]), as a view's own frame does.
+pub(crate) fn rebuild_highlight(app: &mut SolveApp) -> GpuScene {
+    let (sc, follows_view) = build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app));
+    app.viewport.hl_follows_view = follows_view;
+    sc
+}
+
+/// The highlight, and whether it drew dashed axes cut to the view `projection` (so it is built
+/// again when the view moves: the viewport's `hl_follows_view`).
+fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> (GpuScene, bool) {
+    // Made once, when something drawn follows the view.
+    let projection = std::cell::LazyCell::new(projection);
+    let mut follows_view = false;
     let began = crate::now_ms();
     let t = Tokens::get();
     // The model scene's stable palette slots first: whole faded or see-through bodies are drawn
@@ -12287,7 +12326,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // axis inside a body stays visible to pick (#28555).
         let axes_through = through || app.picking_axis();
         let axes: Vec<_> = origin_axes(app).into_iter().chain(hidden_axis).collect();
-        let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(projection);
+        let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(|| &*projection);
         for (name, dir) in axes {
             let col = match name {
                 "X" => t.axis_x,
@@ -12353,11 +12392,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             let col = c4(if on { t.sel_edge } else { t.construction_geom });
             let w = if on { 3.0 } else { 1.6 };
-            let mut s = 0.0;
-            while s < len {
-                let e = (s + dash).min(len);
-                reference_line(&mut sc, a.lerp(b, s / len).to_f32(), a.lerp(b, e / len).to_f32(), col, w, through);
-                s += dash * 1.6;
+            follows_view = true;
+            for (p, q) in axis_dashes(Some(&projection.vp), a, b, dash) {
+                reference_line(&mut sc, p.to_f32(), q.to_f32(), col, w, through);
             }
         }
         for (name, feature, p) in construction_points_in(&shown_session).into_iter().chain(hidden_construction.points) {
@@ -12404,15 +12441,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let (round_axes, round_centres) = round_pick_feedback(app);
     let construction = sc.color(c4(t.construction_geom));
     for (a, b) in round_axes.into_iter().chain(preview_axis_segments(app)) {
-        let len = a.dist(b);
-        // The line spans the whole model, so a close view of a large one lengthens the dashes to
-        // keep their count (each a line of the scene) bounded.
-        let dash = (view_size * 0.08).max(len / 400.0);
-        let mut s = 0.0;
-        while s < len {
-            let e = (s + dash).min(len);
-            sc.line(a.lerp(b, s / len).to_f32(), a.lerp(b, e / len).to_f32(), construction, 2.0, true);
-            s += dash * 1.6;
+        follows_view = true;
+        for (p, q) in axis_dashes(Some(&projection.vp), a, b, view_size * 0.08) {
+            sc.line(p.to_f32(), q.to_f32(), construction, 2.0, true);
         }
     }
     for p in round_centres {
@@ -12557,7 +12588,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         sc.hover_instanced = cached.hover_instanced;
         sc.hover_body = cached.hover_body;
         sc.selected_instanced = cached.selected_instanced;
-        return sc;
+        return (sc, follows_view);
     }
     let mut feedback = GpuScene { palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };
     let (hover_edge, selected_edge) =
@@ -13432,7 +13463,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             sc.selected_instanced.len(),
         );
     }
-    sc
+    (sc, follows_view)
 }
 
 /// Whether a preview may draw the bodies it moves as the renderer's moving layer
@@ -30757,6 +30788,197 @@ mod tests {
         assert!(o.dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-6 && dir.dist(d) < 1e-6);
         app.session.visibility.hidden_origin.push(name);
         assert!(construction_axis_segments(&app).is_empty());
+    }
+
+    /// The ends of the lines in one of a scene's line lists.
+    fn line_ends(bytes: &[u8]) -> Vec<(Vec3, Vec3)> {
+        let word = |r: &[u8], i: usize| f64::from(f32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]]));
+        bytes
+            .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+            .0
+            .iter()
+            .map(|r| (Vec3::new(word(r, 0), word(r, 1), word(r, 2)), Vec3::new(word(r, 3), word(r, 4), word(r, 5))))
+            .collect()
+    }
+
+    /// The lines of `bytes` on the metre box's top front edge, where [`metre_edge_axis`] puts its axis.
+    fn on_the_edge(bytes: &[u8]) -> Vec<(Vec3, Vec3)> {
+        let on = |p: Vec3| (p.y + 500.0).abs() < 1e-3 && (p.z - 500.0).abs() < 1e-3;
+        line_ends(bytes).into_iter().filter(|(a, b)| on(*a) && on(*b)).collect()
+    }
+
+    /// A metre box with a construction axis "Edge" along its top front edge, the Origin hidden,
+    /// and a flat view `half_height` mm high centred on the middle of the edge.
+    fn metre_edge_axis(half_height: f64) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 1000, "width": 1000, "height": 1000, "corner": [-500, -500, -500]})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"a": {"point": [-500, -500, 500]}, "b": {"point": [500, -500, 500]}, "name": "Edge"})).unwrap();
+        h.app.set_origin_shown(false);
+        h.settle();
+        h.app.cam.fov = 0.0;
+        h.app.cam.target = Vec3::new(0.0, -500.0, 500.0);
+        h.app.cam.distance = half_height / 0.4;
+        h.frames(2);
+        h
+    }
+
+    /// Dashes `dashes` (in order along their line) are each `dash` long with gaps of 0.6 of that,
+    /// but the first and the last, which the view's edges may cut, and reach the view's edges.
+    fn dashed_across_the_view(h: &crate::scenario::Harness, dashes: &[(Vec3, Vec3)], dash: f64) {
+        let rect = h.app.viewport.rect.unwrap();
+        let proj = projection(&h.app, rect);
+        assert!(dashes.len() > 10, "dashes fill the view: {}", dashes.len());
+        // f32 ends a metre out are good to about 1e-4 mm.
+        let near = |x: f64, want: f64| (x - want).abs() < 0.02 * want + 2e-4;
+        for (a, b) in &dashes[1..dashes.len() - 1] {
+            assert!(near(a.dist(*b), dash), "a dash {} long, not {dash}", a.dist(*b));
+        }
+        for w in dashes.windows(2) {
+            assert!(near(w[0].1.dist(w[1].0), 0.6 * dash), "a gap {} long, not {}", w[0].1.dist(w[1].0), 0.6 * dash);
+        }
+        let screen = |p: Vec3| proj.to_screen(p).unwrap();
+        for (a, b) in dashes {
+            assert!(rect.expand(1.0).contains(screen(*a)) && rect.expand(1.0).contains(screen(*b)), "{a:?}..{b:?} is in the view");
+        }
+        let px_per_mm = f64::from(rect.height()) / (2.0 * h.app.cam.half_height());
+        let at_edge = |p| !rect.shrink((1.6 * dash * px_per_mm) as f32 + 2.0).contains(p);
+        assert!(at_edge(screen(dashes[0].0)) && at_edge(screen(dashes[dashes.len() - 1].1)), "the dashes run from edge to edge");
+    }
+
+    /// A close view of a long construction axis draws dashes over the part in the view, the length
+    /// they are at every zoom, not over the whole axis (a metre: tens of thousands of dashes in a
+    /// view a millimetre high) and not stretched to fewer: the old cap of 400 dashes made them
+    /// longer than the view, so the part in the view could fall in a gap.
+    #[test]
+    fn a_close_view_of_a_long_axis_dashes_only_the_part_in_view() {
+        for half_height in [5.0, 0.5] {
+            let h = metre_edge_axis(half_height);
+            let dashes = on_the_edge(&build_highlight(&h.app).merged().guide_lines);
+            assert!(dashes.len() < 1000, "{half_height} mm: as many dashes as fit in the view, not {}", dashes.len());
+            dashed_across_the_view(&h, &dashes, origin_size(half_height) * 0.08);
+        }
+    }
+
+    /// The axis an axis's Edit Feature previews is dashed as a saved one is, over the model: in a
+    /// close view, dashes of the length they are at every zoom over the part in view, where the
+    /// old cap of 400 dashes stretched each to 2.75 mm, longer than the view is high.
+    #[test]
+    fn a_previewed_axis_is_dashed_as_a_saved_one_over_the_model() {
+        let mut h = metre_edge_axis(5.0);
+        let edge = h.app.session.doc.features.iter().find(|f| f.name == "Edge").map(|f| f.id).unwrap();
+        h.app.edit_feature(edge);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !(h.app.preview.active && !h.app.preview.busy) && std::time::Instant::now() < deadline {
+            h.frames(2);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(preview_axis_segments(&h.app).len(), 1, "the window previews its axis");
+        h.app.cam.target = Vec3::new(0.0, -500.0, 500.0);
+        h.app.cam.distance = 5.0 / 0.4;
+        let dashes = on_the_edge(&build_highlight(&h.app).merged().overlay);
+        assert!(dashes.len() < 1000, "as many dashes as fit in the view, not {}", dashes.len());
+        dashed_across_the_view(&h, &dashes, origin_size(5.0) * 0.08);
+    }
+
+    /// The dashes of an axis keep their place on it while the view pans: the pattern is counted
+    /// from the axis's end, not from the view's edge.
+    #[test]
+    fn panning_keeps_an_axis_s_dashes_where_they_were() {
+        let mut h = metre_edge_axis(5.0);
+        let before = on_the_edge(&build_highlight(&h.app).merged().guide_lines);
+        h.app.cam.target.x += 1.3;
+        let after = on_the_edge(&build_highlight(&h.app).merged().guide_lines);
+        assert_ne!(before, after, "the view shows another part of the axis");
+        let same = |(a, b): &(Vec3, Vec3), (c, d): &(Vec3, Vec3)| a.dist(*c) < 1e-4 && b.dist(*d) < 1e-4;
+        let kept = after.iter().filter(|x| before.iter().any(|y| same(x, y))).count();
+        assert!(kept > after.len() / 2, "the dashes still in view stay put: {kept} of {}", after.len());
+    }
+
+    /// A saved axis's dashes are depth-tested, and drawn over everything with Preferences' reference
+    /// geometry through bodies on; hovering it or selecting it changes only its colour and width.
+    #[test]
+    fn a_saved_axis_hides_behind_the_model_unless_the_preference_shows_it_through() {
+        let mut h = metre_edge_axis(5.0);
+        let sc = build_highlight(&h.app).merged();
+        let (behind, over) = (on_the_edge(&sc.guide_lines).len(), on_the_edge(&sc.overlay).len());
+        assert!(behind > 10 && over == 0, "depth-tested: {behind} behind, {over} over");
+        let widths = |bytes: &[u8]| -> Vec<f32> {
+            let on = on_the_edge(bytes);
+            let records = bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+            let all = line_ends(bytes);
+            records.iter().zip(all).filter(|(_, ends)| on.contains(ends)).map(|(r, _)| f32::from_le_bytes([r[28], r[29], r[30], r[31]])).collect()
+        };
+        assert!(widths(&sc.guide_lines).iter().all(|w| *w == 1.6), "drawn thin");
+        h.app.viewport.hover = Some(Hit::Axis { name: "Edge".into(), feature: None });
+        let sc = build_highlight(&h.app).merged();
+        assert_eq!((on_the_edge(&sc.guide_lines).len(), on_the_edge(&sc.overlay).len()), (behind, 0), "hovered: still depth-tested");
+        assert!(widths(&sc.guide_lines).iter().all(|w| *w == 3.0), "and drawn bolder");
+        h.app.viewport.hover = None;
+        h.app.preferences.reference_geometry_through_bodies = true;
+        let sc = build_highlight(&h.app).merged();
+        assert_eq!((on_the_edge(&sc.guide_lines).len(), on_the_edge(&sc.overlay).len()), (0, behind), "through bodies: over the model");
+    }
+
+    /// The highlight is built again when the view moves while it draws a dashed axis (its dashes
+    /// are cut to the view), and not while it draws none.
+    #[test]
+    fn the_highlight_follows_the_view_only_while_it_dashes_an_axis() {
+        let mut h = metre_edge_axis(5.0);
+        // As a frame with a GPU does it (the harness has none).
+        let refresh = |app: &mut SolveApp| refresh_highlight(app, scene_key(app), display_proj(app));
+        refresh(&mut h.app);
+        assert!(h.app.viewport.hl_follows_view);
+        let key = highlight_key(&h.app);
+        h.app.cam.target.x += 1.3;
+        assert_ne!(highlight_key(&h.app), key, "a pan cuts the axis anew");
+        h.app.session.visibility.hidden_origin.push("Edge".into());
+        refresh(&mut h.app);
+        assert!(!h.app.viewport.hl_follows_view, "no axis drawn");
+        let key = highlight_key(&h.app);
+        h.app.cam.target.x += 1.3;
+        assert_eq!(highlight_key(&h.app), key, "with the axis hidden a pan keeps the highlight");
+    }
+
+    /// Each view keeps whether its own highlight follows the view: another view's highlight that
+    /// draws no dashed axis (a Render view, say) leaves this view's built again as it pans.
+    #[test]
+    fn each_view_keeps_whether_its_highlight_follows_the_view() {
+        let mut h = metre_edge_axis(5.0);
+        let refresh = |app: &mut SolveApp| refresh_highlight(app, scene_key(app), display_proj(app));
+        refresh(&mut h.app);
+        assert!(h.app.viewport.hl_follows_view);
+        // Another view draws, with the axis hidden: its highlight follows nothing.
+        let mut other = ViewScenes::default();
+        other.swap(&mut h.app.viewport);
+        h.app.session.visibility.hidden_origin.push("Edge".into());
+        refresh(&mut h.app);
+        assert!(!h.app.viewport.hl_follows_view);
+        h.app.session.visibility.hidden_origin.clear();
+        other.swap(&mut h.app.viewport);
+        assert!(h.app.viewport.hl_follows_view, "the first view's highlight still follows its view");
+        let key = highlight_key(&h.app);
+        h.app.cam.target.x += 1.3;
+        assert_ne!(highlight_key(&h.app), key, "so a pan there cuts its axis anew");
+        // The Render workspace builds the view's highlight itself, and keeps the same.
+        let _ = rebuild_highlight(&mut h.app);
+        assert!(h.app.viewport.hl_follows_view);
+    }
+
+    /// An axis cut to a broken view, or of no length, draws nothing rather than fail.
+    #[test]
+    fn axis_dashes_take_any_input() {
+        let (a, b) = (Vec3::ZERO, Vec3::X * 10.0);
+        assert!(axis_dashes(Some(&Mat4([[f64::NAN; 4]; 4])), a, b, 1.0).is_empty());
+        assert!(axis_dashes(Some(&Mat4([[f64::INFINITY; 4]; 4])), a, b, 1.0).is_empty());
+        assert!(axis_dashes(None, a, a, 1.0).is_empty());
+        let vp = Camera::default().view_proj(1.0, 50.0);
+        assert!(axis_dashes(Some(&vp), a, a, 1.0).is_empty());
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(axis_dashes(Some(&vp), a, b, bad).len() <= 1, "{bad}: at most the line itself");
+        }
+        assert!(axis_dashes(Some(&vp), a, Vec3::new(f64::NAN, 0.0, 0.0), 1.0).is_empty());
+        assert_eq!(axis_dashes(None, a, b, 1.0).len(), 7, "the whole line without a view: dashes at 0, 1.6, … 9.6");
     }
 
     /// Draft Analysis on the GPU takes its colours from the tokens: the sample design through the

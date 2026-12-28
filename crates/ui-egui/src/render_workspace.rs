@@ -3999,7 +3999,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         let eye = camera.eye();
         let highlight_key = crate::viewport::highlight_key(app);
         if highlight_key != app.viewport.hl_key {
-            let overlay = crate::viewport::build_highlight(app);
+            let overlay = crate::viewport::rebuild_highlight(app);
             if let Ok(mut slot) = app.viewport.hl_slot.lock() {
                 *slot = Some(overlay);
             }
