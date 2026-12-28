@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use cad_geom::level_change::{
-    abreast, as_one, cut_at, edge_after, face_between, height_over, level_with, loop_cut_at, loop_in, moved, on_curve, on_line, outlines_apart,
-    same_curve, side_by_side, spanned_by, stretch_between, together,
+    abreast, as_one, cut_at, edge_after, face_between, height_over, level_with, loop_in, moved, on_curve, on_line, outlines_apart, same_curve,
+    side_by_side, spanned_by, stretch_between, together,
 };
 use solidcraft_kernel::extrude_sheet;
 
@@ -1465,8 +1465,9 @@ struct Riser {
 /// The faces between the levels of `links`, as sheets of their own after those `built`: each on
 /// the two sheets' edges as the joints left them (`before`: the sheets as they were made). The
 /// sheets' sides are cut where such a face ends partway along one, so that the two have an edge in
-/// common, and so are the faces' own sides, where three thicknesses meet at a point. A step not
-/// connected, or not all along, is said on its first pair's sheet.
+/// common, and so are the faces' own sides, where three thicknesses meet at a point. An opening's
+/// sides stay whole here: the sewing cuts them. A step not connected, or not all along, is said on
+/// its first pair's sheet.
 ///
 /// # Errors
 /// A refusal of the kernel's to make a face; work that was stopped.
@@ -1537,11 +1538,6 @@ pub(super) fn connect(q: &Query, built: &mut Vec<(usize, Sheet)>, before: &[(usi
         for at in &cuts {
             for (_, sheet) in built.iter_mut().filter(|(m, s)| (*m == i || *m == j) && !s.curved && !s.collapsed) {
                 sheet.corners = cut_at(&sheet.corners, at, matching);
-            }
-            // So may the side of an opening: a pad that goes round a block flush with its own side has
-            // one there that both stand on.
-            for (_, sheet) in built.iter_mut().filter(|(m, s)| (*m == i || *m == j) && !s.collapsed && s.body.is_none()) {
-                sheet.holes = sheet.holes.iter().map(|h| loop_cut_at(h, &sheet.frame, at, matching)).collect();
             }
         }
         let Some((_, sheet)) = built.iter_mut().find(|(m, s)| *m == i && !s.collapsed) else { continue };

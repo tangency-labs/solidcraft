@@ -328,58 +328,33 @@ pub fn face_between(
     Some((plane, [a[0], a[1], b[1], b[0]]))
 }
 
-/// Where on the straight side from `p` to `q` the points of `at` lie that are on it, more than
-/// `tolerance` from both ends, in order from `p`.
-fn cuts_between(p: [f64; 3], q: [f64; 3], at: &[[f64; 3]], tolerance: f64) -> Vec<[f64; 3]> {
-    let Some(along) = unit(sub(q, p)) else {
-        return Vec::new();
-    };
-    let length = distance_along(q, p, along);
-    let mut cuts: Vec<f64> = at
-        .iter()
-        .filter_map(|c| {
-            let t = distance_along(*c, p, along);
-            (t > tolerance && t < length - tolerance && together(moved(p, along, t), *c, tolerance))
-                .then_some(t)
-        })
-        .collect();
-    cuts.sort_by(f64::total_cmp);
-    cuts.dedup_by(|a, b| (*a - *b).abs() <= tolerance);
-    cuts.into_iter().map(|t| moved(p, along, t)).collect()
-}
-
 /// Outline `corners` with a corner added wherever one of `at` lies on a side of it, more than
 /// `tolerance` from both ends: the outline is the same, its sides cut there.
 #[must_use]
 pub fn cut_at(corners: &[[f64; 3]], at: &[[f64; 3]], tolerance: f64) -> Vec<[f64; 3]> {
+    let mut out = Vec::new();
     let next = corners.iter().skip(1).chain(corners.first());
-    let sides = corners.iter().zip(next);
-    sides
-        .flat_map(|(p, q)| std::iter::once(*p).chain(cuts_between(*p, *q, at, tolerance)))
-        .collect()
-}
-
-/// Loop `lp`, read on `plane`, with its straight sides cut as [`cut_at`] cuts an outline's. Curved
-/// ones stay whole.
-#[must_use]
-pub fn loop_cut_at(lp: &Loop2, plane: &Plane, at: &[[f64; 3]], tolerance: f64) -> Loop2 {
-    let [origin, x, y] = [plane.origin, plane.x, plane.y].map(|v| [v.x, v.y, v.z]);
-    let there = |p: Vec2| add(origin, add(scaled(x, p.x), scaled(y, p.y)));
-    let mut segs = Vec::new();
-    for s in &lp.segs {
-        let Seg2::Line { a, b } = s else {
-            segs.push(*s);
+    for (p, q) in corners.iter().zip(next) {
+        out.push(*p);
+        let Some(along) = unit(sub(*q, *p)) else {
             continue;
         };
-        let mut from = *a;
-        for c in cuts_between(there(*a), there(*b), at, tolerance) {
-            let c = Vec2::new(distance_along(c, origin, x), distance_along(c, origin, y));
-            segs.push(Seg2::Line { a: from, b: c });
-            from = c;
-        }
-        segs.push(Seg2::Line { a: from, b: *b });
+        let length = distance_along(*q, *p, along);
+        let mut cuts: Vec<f64> = at
+            .iter()
+            .filter_map(|c| {
+                let t = distance_along(*c, *p, along);
+                (t > tolerance
+                    && t < length - tolerance
+                    && together(moved(*p, along, t), *c, tolerance))
+                .then_some(t)
+            })
+            .collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() <= tolerance);
+        out.extend(cuts.into_iter().map(|t| moved(*p, along, t)));
     }
-    Loop2 { segs }
+    out
 }
 
 /// Loop `lp` read in other coordinates of a parallel plane: `origin`, `x` and `y` are where
@@ -561,43 +536,6 @@ mod tests {
         let circle = Loop2::circle(Vec2::new(4.0, 1.0), 1.0);
         assert!(outlines_apart(&rect(0.5), &circle));
         assert!(!outlines_apart(&rect(1.5), &circle));
-    }
-
-    #[test]
-    fn a_loop_is_cut_where_a_point_lies_on_a_straight_side() {
-        // On a plane at z = 1 whose x runs along the world's y. Of the points, one lies on the first
-        // side, one above it, one at a corner and one nowhere near.
-        let plane = Plane {
-            origin: Vec3::new(5.0, 0.0, 1.0),
-            x: Vec3::new(0.0, 1.0, 0.0),
-            y: Vec3::new(-1.0, 0.0, 0.0),
-        };
-        let corners = [
-            Vec2::new(0.0, 0.0),
-            Vec2::new(8.0, 0.0),
-            Vec2::new(8.0, 3.0),
-        ];
-        let at = [
-            [5.0, 2.0, 1.0],
-            [5.0, 4.0, 2.0],
-            [5.0, 8.0, 1.0],
-            [0.0, 0.0, 0.0],
-        ];
-        let cut = loop_cut_at(&Loop2::polygon(&corners), &plane, &at, 1e-4);
-        let line = |s: &Seg2| {
-            if let Seg2::Line { a, .. } = s {
-                Some(*a)
-            } else {
-                None
-            }
-        };
-        let starts: Vec<Vec2> = cut.segs.iter().filter_map(line).collect();
-        assert_eq!(
-            starts,
-            [corners[0], Vec2::new(2.0, 0.0), corners[1], corners[2]]
-        );
-        let circle = Loop2::circle(Vec2::new(0.0, 0.0), 2.0);
-        assert_eq!(loop_cut_at(&circle, &plane, &at, 1e-4), circle);
     }
 
     #[test]
