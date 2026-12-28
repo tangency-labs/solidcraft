@@ -20,7 +20,7 @@
     "ui.line_draw_tip": "Tresnak lerroetan edo arkuetan jarraitzen du txandakatu arte, eta kate berri bat lerroekin hasten da. Txandakatu lerroa eta arkua ekintzari tekla bat esleitu diezaiokezu Lasterbideetan: aukeratu funtzio-tekla bat, edo Ctrl/Cmd edo Alt/Option duen konbinazio bat, karaktere bakarra balio-koadroan idazten baita",
     "ui.palette_line_arc_by_direction": "Arkuaren hasiera erakuslearen arabera",
     "ui.palette_line_arc_by_direction_tip": "Arkua erakusleak azken puntutik irteten den moduan hasten da: zuzen aurrera azken lerroarekiko tangentea da, alde batera perpendikularra",
-    "ui.weld.bead.custom_color_help": "Soldadura-bileraren kolore-hautatzailea irekitzen du.",
+    "ui.weld.bead.custom_color_help": "Soldadura-kordoiaren kolore-hautatzailea irekitzen du.",
     "ui.weld.symbol.custom_color_help": "Soldadura-ikurraren kolore-hautatzailea irekitzen du."
   }
 }
