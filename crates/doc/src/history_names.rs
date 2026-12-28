@@ -289,8 +289,8 @@ fn rims_by_bend(name: &str) -> Vec<&str> {
 /// rim of a converted sheet in it: a rim by where it lies to a bend that `now` does not have. A
 /// flange's own rims are in both (`F5:top:F4:far:F2:side:l2`), and a notch's wall was a rim of the
 /// panel (`F3:end0:F1:-y`) where it is the cut's now (`F4:end0:F1:-y`). The names a Split Face's
-/// pieces had before it named them ([`split_pieces`]) are told by the rims around a piece, where the
-/// name now is told by its side of the split: the rims there say nothing.
+/// or a Fold's pieces had before it named them ([`split_pieces`], [`fold_cap_pieces`]) are told by the
+/// rims around a piece, where the name now is told by its side of the cut: the rims there say nothing.
 fn names_rim_by_bend(then: &str, now: &str) -> bool {
     let another = |then: &str, now: &str| {
         let mut left = rims_by_bend(now);
@@ -302,8 +302,8 @@ fn names_rim_by_bend(then: &str, now: &str) -> bool {
             None => true,
         })
     };
-    let split = format!(":{SPLIT_ROLE}");
-    let splits = |name: &str| name.matches(split.as_str()).count();
+    let cuts = [format!(":{SPLIT_ROLE}"), format!(":{}", crate::sheet::FOLD_ROLE)];
+    let splits = |name: &str| cuts.iter().map(|cut| name.matches(cut.as_str()).count()).sum::<usize>();
     another(crate::naming::strip_piece(then), crate::naming::strip_piece(now)) || (splits(then) >= splits(now) && another(then, now))
 }
 
@@ -349,12 +349,58 @@ fn keep_rim_names(mut names: Names, then: Option<Vec<String>>) -> Names {
         names.faces.iter().chain(names.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases))).map(String::as_str).collect();
     let formers: Vec<Option<String>> =
         (names.faces.iter().zip(then)).map(|(now, then)| (names_rim_by_bend(&then, now) && !taken.contains(then.as_str())).then_some(then)).collect();
-    for ((info, now), former) in names.info.iter_mut().zip(names.faces.iter()).zip(formers) {
-        if info.former.as_deref().is_none_or(|had| names_rim_by_bend(had, now)) {
+    // A former name goes only for a better one, or where another face has it now.
+    let gone: Vec<bool> = names.info.iter().map(|i| i.former.as_deref().is_some_and(|had| taken.contains(had))).collect();
+    for (((info, now), former), gone) in names.info.iter_mut().zip(names.faces.iter()).zip(formers).zip(gone) {
+        if (former.is_some() || gone) && info.former.as_deref().is_none_or(|had| names_rim_by_bend(had, now)) {
             info.former = former;
         }
     }
     names
+}
+
+/// Whether `name` holds a rim of a converted sheet by the name builds up to 0.51.2 gave it, on the
+/// body whose faces are `names`.
+pub(crate) fn holds_old_rim(names: &Names, name: &str) -> bool {
+    let rims = rims_by_bend(name);
+    !rims.is_empty()
+        && (0..names.faces.len()).filter_map(|i| Some((old_rim_name(names, i)?, names.faces.get(i)?))).any(|(then, now)| {
+            let still = rims_by_bend(now);
+            rims_by_bend(then).iter().any(|rim| rims.contains(rim) && !still.contains(rim))
+        })
+}
+
+/// Whether face `index` is the piece `name` of a face, or a piece of it, by the names builds up to
+/// 0.51.2 gave it and the faces around it. An edit can change which faces tell the pieces of a rim
+/// apart: a piece is still the one meant while those its name lists bound it, as [`matches_as`] says
+/// of today's names. Several pieces can answer; the saved pick decides between them.
+fn old_piece(names: &Names, index: usize, name: &str) -> bool {
+    if rims_by_bend(name).is_empty() {
+        return false;
+    }
+    let Some(now) = names.faces.get(index) else { return false };
+    let was = old_rim_name(names, index);
+    let ((then, here), (name, at)) = (instance_suffix(was.unwrap_or(now)), instance_suffix(name));
+    if at != here {
+        return false;
+    }
+    if was.is_some() && descends(then, name) {
+        return true;
+    }
+    let Some((stem, around)) = crate::piece_names::piece_parts(name) else { return false };
+    if around.is_empty() || !name.ends_with(']') || !(then == stem || crate::naming::parent_piece(then) == Some(stem)) {
+        return false;
+    }
+    let bounds = names.info.get(index).map(|i| &i.bounds);
+    // A face around it by its name then.
+    let bounded_then = |face: &str| {
+        (0..names.faces.len()).any(|i| {
+            let stem_now = names.faces.get(i).map(|n| crate::naming::strip_piece(n));
+            old_rim_name(names, i).is_some_and(|then| crate::naming::strip_piece(then) == face)
+                && stem_now.is_some_and(|n| bounds.is_some_and(|b| b.contains(n)))
+        })
+    };
+    around.iter().all(|face| bounds.is_some_and(|b| b.contains(*face)) || bounded_then(face))
 }
 
 /// The faces of `lineage`'s body that builds before named from geometry (see
@@ -1829,6 +1875,7 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     }
     // A pattern copy's faces carry their instance after the name (`…@F9.1`, after any
     // qualifier): the names compare as the original's do, within the same copy only.
+    let saved = name;
     let ((name, at), (current, here)) = (instance_suffix(name), instance_suffix(current));
     if at != here {
         return None;
@@ -1899,6 +1946,11 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
         && (current == stem || crate::naming::parent_piece(current) == Some(stem.as_str()))
         && info.is_some_and(|i| around.iter().all(|f| i.bounds.contains(*f) || i.bounds.iter().any(|bound| rounds_the_edge(bound, &stem, f))))
     {
+        return Some(Match::Piece);
+    }
+    // A piece of a converted sheet's rim, or of a face made on one, as builds up to 0.51.2 told it
+    // apart (#42684).
+    if old_piece(names, index, saved) {
         return Some(Match::Piece);
     }
     let root = crate::naming::strip_piece(name);

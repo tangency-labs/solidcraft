@@ -3032,9 +3032,8 @@ fn a_converted_sheet_saved_by_0_66_0_rebuilds_with_its_panels_keyed_by_face_name
 /// flange, a hem, a fillet, a sketch or a projection on such a rim, or on what was made there, also
 /// where a wall has a slanted rim or a notch, and the volume 0.51.2 gives each, as saved and made 20
 /// mm longer. Each opens as it was: nothing fails, every projected point is where it was saved and
-/// the volumes are the same, and so once more after this build has saved it. What stands beside a
-/// notch is not made longer: that moves the notch off the middle, 0.51.2 told the rim's pieces apart
-/// otherwise then, and it asks for its edge again.
+/// the volumes are the same, and so once more after this build has saved it.
+/// Beside a notch, other faces tell the pieces of the longer part's rim apart than as it was saved.
 #[test]
 fn designs_saved_by_0_51_2_find_the_rims_of_their_converted_sheets() {
     let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/fixtures/converted-sheet-rims-0.51.2.json")).unwrap();
@@ -3072,10 +3071,41 @@ fn designs_saved_by_0_51_2_find_the_rims_of_their_converted_sheets() {
             let Some(want) = case["longer"].as_f64() else { continue };
             run(&mut s, "timeline.edit", json!({"feature": 1, "set": {"length": "120"}}));
             let got = volume(&mut s);
-            if !failed(&s).is_empty() || (got - want).abs() > 1e-3 {
+            let lost = s.model.state().sketches.iter().any(|k| k.sketch.links.iter().any(|l| l.lost));
+            if lost || !failed(&s).is_empty() || (got - want).abs() > 1e-3 {
                 wrong.push(format!("{name}, {opened}, 20 mm longer: {got} mm3, not {want}: {:?}", failed(&s)));
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #42684: a hem 0.51.2 saved on the left piece of a notched rim of a 120 mm tray, by the name it
+/// gave that piece there (`F3:far:F1:-y`). Made 70 mm long, the notch (40 to 50 mm) is past the
+/// bend's middle and that name is the right piece's: the hem stays on the left piece it was picked on.
+#[test]
+fn a_hem_beside_a_notch_stays_on_its_piece_when_an_edit_gives_the_other_its_name() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/fixtures/converted-sheet-rims-0.51.2.json")).unwrap();
+    let case = cases.iter().find(|c| c["case"] == "hem beside a notch").unwrap();
+    let saved = case["design"].to_string();
+    let (piece, plain) = ("F1:-y|F3:far:F1:-y#[F3:end0:F1:-y]", "F1:-y|F3:far:F1:-y");
+    assert!(saved.contains(piece));
+    let mut hemmed: Value = serde_json::from_str(&saved.replace(piece, plain)).unwrap();
+    hemmed["features"][0]["length"] = json!("120");
+    let mut bare = hemmed.clone();
+    assert_eq!(bare["features"].as_array_mut().unwrap().pop().unwrap()["type"], "sheet_hem");
+    let at = |design: &Value, length: Option<&str>| {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+        if let Some(length) = length {
+            run(&mut s, "timeline.edit", json!({"feature": 1, "set": {"length": length}}));
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{length:?}: {errors:?}");
+        volume(&mut s)
+    };
+    let hem = |length| at(&hemmed, length) - at(&bare, length);
+    let saved = hem(None);
+    assert!((at(&hemmed, None) - case["longer"].as_f64().unwrap()).abs() < 1e-3);
+    // As much metal in the hem: the left piece is 40 mm long at both lengths, the right one 70 and 20.
+    assert!(saved > 100.0 && (hem(Some("70")) - saved).abs() < 1e-3, "{saved} mm3, then {}", hem(Some("70")));
 }
