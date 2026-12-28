@@ -1412,12 +1412,12 @@ fn both_sides_on_an_edge_to_edge_corner_never_builds_one_bead_twice() {
     assert!(!one_side || weld.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "{:?}", weld.notices);
 }
 
-/// Plates 10 thick prepared from both faces, a V on the arrow side and a V 3 deep on the other. With
-/// the plates' top faces named in `area` the other side is read from those faces too, so all of it
-/// lies in the arrow side's bead: that bead alone is built, and the weld says so. With the groove's
-/// faces alone each side is built in its own groove and nothing is said.
+/// Plates 10 thick prepared from both faces, a V on one side and a V 3 deep on the other. With the
+/// plates' top faces named in `area` the other side is read from those faces too, so its bead lies
+/// on the arrow side, whichever is the deeper: the arrow side's alone is built, and the weld says
+/// so. With the groove's faces alone each side is built in its own groove and nothing is said.
 #[test]
-fn an_other_side_the_arrow_side_s_bead_fills_is_told_not_dropped() {
+fn an_other_side_read_from_the_arrow_side_s_faces_is_told_not_dropped() {
     let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], 0.0, a[1]], end: [b[0], 0.0, b[1]] };
     // the edge 1 from the middle at z 5, 5 from it at the top and the bottom; 100 long
     let plate = |side: f64| -> Body {
@@ -1433,12 +1433,17 @@ fn an_other_side_the_arrow_side_s_bead_fills_is_told_not_dropped() {
     let groove =
         vec![pick("left", &left, [5.0 / k, 0.0, 4.0 / k], [-3.0, 50.0, 7.5]), pick("right", &right, [-5.0 / k, 0.0, 4.0 / k], [3.0, 50.0, 7.5])];
     let area = vec![pick("left", &left, UP, [-30.0, 50.0, 10.0]), pick("right", &right, UP, [30.0, 50.0, 10.0])];
-    let weld = |picks: Vec<(&str, Vec<WeldPick>)>| {
+    let weld = |picks: Vec<(&str, Vec<WeldPick>)>, shallow_arrow: bool| {
         let s = saved("butt", &[("h", 1.0)], picks, |s| {
             // (TIG: one bead a side, not laid in passes)
             (s.groove, s.face, s.both_sides, s.process) = ("v".into(), "flat".into(), true, Some("141".into()));
             let size = [("s".to_owned(), 3.0)].into_iter().collect();
-            s.other_side = Some(WeldOtherSide { penetration: "partial".into(), size, ..WeldOtherSide::of(s) });
+            s.other_side = Some(WeldOtherSide::of(s));
+            if shallow_arrow {
+                (s.penetration, s.size) = ("partial".into(), size);
+            } else {
+                s.other_side = Some(WeldOtherSide { penetration: "partial".into(), size, ..WeldOtherSide::of(s) });
+            }
         });
         let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
         let volumes: Vec<f64> = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
@@ -1449,12 +1454,25 @@ fn an_other_side_the_arrow_side_s_bead_fills_is_told_not_dropped() {
     // at its root
     let (deep, shallow) = ((2.0 + 10.0) / 2.0 * 5.0 * 100.0, (5.2 + 10.0) / 2.0 * 3.0 * 100.0);
     let near = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-6 * w);
-    let (volumes, why) = weld(vec![("groove", groove.clone()), ("area", area)]);
-    assert!(near(&volumes, &[deep]), "{volumes:?}");
-    assert_eq!(why.as_deref(), Some(super::FAR_SIDE_IS_FILLED));
-    let (volumes, why) = weld(vec![("groove", groove)]);
-    assert!(near(&volumes, &[deep, shallow]), "{volumes:?}");
-    assert_eq!(why, None);
+    for (shallow_arrow, [arrow, other]) in [(false, [deep, shallow]), (true, [shallow, deep])] {
+        let (volumes, why) = weld(vec![("groove", groove.clone()), ("area", area.clone())], shallow_arrow);
+        assert!(near(&volumes, &[arrow]), "{volumes:?}");
+        assert!(why.is_some_and(|why| why.contains(super::AREA_IS_ARROW_SIDE)));
+        let (volumes, why) = weld(vec![("groove", groove.clone())], shallow_arrow);
+        assert!(near(&volumes, &[arrow, other]), "{volumes:?}");
+        assert_eq!(why, None);
+    }
+}
+
+/// An other side's bead that lies wholly in the arrow side's leaves nothing once it is cut back:
+/// the weld says so.
+#[test]
+fn an_other_side_cut_to_nothing_is_told() {
+    let bead = |to: [f64; 3]| BuiltWeld { bodies: vec![block([0.0; 3], to)], notices: Vec::new() };
+    let mut built = bead([10.0, 5.0, 5.0]);
+    super::other_side_added(&mut built, Ok(bead([10.0, 5.0, 3.0])), true);
+    assert_eq!(built.bodies.len(), 1);
+    assert_eq!(built.notices, [WeldNotice::OtherSideNotBuilt { why: super::FAR_SIDE_IS_FILLED.to_owned() }]);
 }
 
 /// The volume of `bead` inside `part`.

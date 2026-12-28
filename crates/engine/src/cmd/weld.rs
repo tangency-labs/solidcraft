@@ -191,11 +191,6 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     if settings.path.is_some() && kind == "seam" && own {
         return Some("`other_side`: a seam weld along a sketch is built as one weld through its sheets: leave `other_side` out".into());
     }
-    // a fusion seam goes in from one face; a resistance one marks both faces of its sheets as it is
-    let fusion = settings.process.as_deref().is_some_and(|p| !p.starts_with('2'));
-    if kind == "seam" && fusion && settings.both_sides && !own {
-        return Some("`both_sides`: a fusion seam weld is built from one side only: leave `both_sides` out".into());
-    }
     // along a sketch the types that float are laid on one side; a double groove is prepared, and
     // built, from both faces as it is
     let floats = settings.path.is_some() && matches!(kind, "fillet" | "butt" | "edge" | "tack" | "surfacing");

@@ -1147,7 +1147,10 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     // own, the other side's bead cut back where the arrow side's already fills
     if let Some((arrow, other)) = s.sides_apart() {
         let mut built = build_weld(&arrow, parts)?;
-        let far = build_weld(&other, parts);
+        let far = build_weld(&other, parts).and_then(|far| match read_on_arrow_side(&other, parts) {
+            Some(why) if overlap(&built.bodies, &far.bodies) => Err(WeldBuildRefusal::Picks(why)),
+            _ => Ok(far),
+        });
         other_side_added(&mut built, far, true);
         // shortcut: no start saved for a weld on both sides apart, until its sides save their own
         return Ok((built, None));
@@ -2737,6 +2740,44 @@ fn other_side_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) {
     built.bodies.extend(kept);
     built.notices.extend(far.notices);
 }
+
+/// Why the other side's butt weld `s` is read from the arrow side's own faces, if it is: a flush
+/// tab in its slot is welded from the face picked, and faces named in `area`, one a plate, are the
+/// outer faces of both sides. Its bead lies on the arrow side then, whatever its depth.
+fn read_on_arrow_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'static str> {
+    if s.weld_type != "butt" {
+        return None;
+    }
+    if slot_of(parts, &picked(s, "groove", parts).ok()?).is_some() {
+        return Some(SLOT_FROM_ONE_FACE);
+    }
+    let area = picked(s, "area", parts).ok()?;
+    let mut plates: Vec<usize> = area.iter().map(|p| p.part).collect();
+    plates.sort_unstable();
+    plates.dedup();
+    let one_each = plates.iter().all(|&part| {
+        let mut faces = area.iter().filter(|p| p.part == part).map(|p| p.index);
+        let first = faces.next();
+        faces.all(|f| Some(f) == first)
+    });
+    (plates.len() == 2 && one_each).then_some(AREA_IS_ARROW_SIDE)
+}
+
+/// Whether a body of `near` and one of `far` share more than a sliver of the smaller.
+fn overlap(near: &[Body], far: &[Body]) -> bool {
+    near.iter().any(|a| {
+        far.iter().any(|b| match (a.volume_at(1e-9), b.volume_at(1e-9)) {
+            (Some(u), Some(v)) => boxes_cross(a, b) && shared_volume(a, b) > 1e-3 * u.min(v),
+            _ => false,
+        })
+    })
+}
+
+/// Why a flush tab's weld has no other side ([`read_on_arrow_side`]).
+const SLOT_FROM_ONE_FACE: &str = "a butt weld round a flush tab in its slot is built from one face of the plate only";
+
+/// Why a groove with its outer faces named has no other side of its own ([`read_on_arrow_side`]).
+const AREA_IS_ARROW_SIDE: &str = "the faces picked in `area` are the arrow side's, and it is read from them too: leave `area` out";
 
 /// Why nothing is left of a far side cut back by the arrow side's beads ([`other_side_added`]).
 const FAR_SIDE_IS_FILLED: &str = "the arrow side's bead already fills all of the place found for it";
@@ -7245,7 +7286,11 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                 slot_groove_capped(&slot, parts[plate].1, depth, height.map(|height| EdgeFace::Convex { height }), corner_of(s))?
             }
         };
-        let notices = if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
+        let mut notices = if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
+        // (a full penetration fills the clearance through the plate)
+        if s.both_sides && depth.is_some() {
+            notices.push(WeldNotice::OtherSideNotBuilt { why: SLOT_FROM_ONE_FACE.to_owned() });
+        }
         return Ok(BuiltWeld { bodies: vec![body], notices });
     }
     // both sides: one bead through the whole groove with a face on each side where the groove

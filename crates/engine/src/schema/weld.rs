@@ -1282,17 +1282,8 @@ mod tests {
         assert!(error.contains("`other_side`: a seam weld along a sketch"), "{error}");
         assert!(s.doc.welds.is_empty());
         seam.as_object_mut().unwrap().remove("other_side");
-        // a fusion seam (ISO 4063 process 52, laser) goes in from one face only; resistance marks both
-        seam["process"] = json!("52");
-        let error = s.execute("weld.create", &seam).unwrap_err().to_string();
-        assert!(error.contains("`both_sides`: a fusion seam weld"), "{error}");
-        assert!(s.doc.welds.is_empty());
-        seam["both_sides"] = json!(false);
-        let id = s.execute("weld.create", &seam).unwrap()["id"].clone();
-        (seam["process"], seam["both_sides"], seam["replace"]) = (json!("21"), json!(true), id);
         s.execute("weld.create", &seam).unwrap();
-        assert!(s.doc.welds[0].settings.both_sides);
-        assert!(s.doc.welds.iter().all(|w| w.settings.path.is_some()), "the clicks give the line as its path");
+        assert!(s.doc.welds[0].settings.path.is_some(), "the clicks give the line as its path");
     }
 
     /// FO44: Tangent Chain on an edge picked by command. A block 40 × 20 × 10 rounded 5 at its
