@@ -193,7 +193,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             Some(Shown {
                 id: record.id,
                 name,
-                uneven: record.settings.uneven_row(&symbol),
+                uneven: record.settings.uneven_row(&symbol, 0.0),
                 symbol,
                 convention: convention(record),
                 place,

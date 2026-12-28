@@ -653,7 +653,7 @@ impl Default for WeldSettings {
     }
 }
 /// Whether two symbols say the same weld all around or not, and on each side the same sign, size,
-/// length, count and pitch, within what a panel in inches rounds away.
+/// length, count and pitch, each within the 0.0001 mm an edited weld counts as unchanged.
 fn same_callout(a: &Weld, b: &Weld) -> bool {
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-4;
     let both = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(a.is_none() && b.is_none(), |(a, b)| near(a, b));
@@ -676,7 +676,9 @@ impl WeldSettings {
     /// Why this weld's row of lengths is not one length every pitch, all alike: what AWS's
     /// length-pitch, which has no count, says of it, or not the row and the size of `symbol`, the
     /// weld's own or one given with it. None where it is, or `symbol` counts no fillet's lengths.
-    pub fn uneven_row(&self, symbol: &Weld) -> Option<&'static str> {
+    /// Each value may be off by `rounding` (mm): nothing for a saved weld, what a panel rounds for
+    /// the one in it.
+    pub fn uneven_row(&self, symbol: &Weld, rounding: f64) -> Option<&'static str> {
         const NOT_ITS_OWN: &str = "the symbol it was given counts lengths that are not the weld's, or another size or side";
         if !symbol.counts_fillets() {
             return None;
@@ -688,9 +690,7 @@ impl WeldSettings {
             |s: &WeldSection| (s.skip || s.start.is_some() || s.length.is_some()) && (self.both_sides || self.side == "other" || !s.other_side);
         let deep = |kind: &str, size: &BTreeMap<String, f64>| kind == "fillet" && size.contains_key("s");
         let whole = f64::from(row.count.saturating_sub(1)) * row.pitch_mm + row.length_mm;
-        // (a panel rounds each length, pitch and From/To to the sixth decimal of its unit, at most a
-        // metre; never more than no gauge would tell)
-        let rounded = (0.5e-3 * f64::from(row.count.saturating_add(1))).min(0.01);
+        let rounded = rounding * f64::from(row.count.saturating_add(1)) + 1e-9;
         if self.all_around {
             Some("the AWS callout of a weld all around has no lengths")
         } else if self.staggered && self.both_sides {

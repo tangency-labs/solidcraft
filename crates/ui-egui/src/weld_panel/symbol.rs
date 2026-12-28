@@ -18,7 +18,8 @@ pub(crate) fn uneven_row(state: &WeldPanelState) -> Option<&'static str> {
         return Some("the panel holds a From/To it cannot read");
     }
     let settings = settings(state, true).ok()?;
-    settings.uneven_row(&settings.symbol().ok()?)
+    // (a saved weld is opened with six decimals in the panel's unit)
+    settings.uneven_row(&settings.symbol().ok()?, 0.5e-6 * state.unit.1)
 }
 
 /// The weld's settings as the symbol needs them. With `sized` off the sizes are left out (a

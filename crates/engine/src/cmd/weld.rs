@@ -922,19 +922,19 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
                     // a symbol built from the settings follows them, as weld.edit's does; one the
                     // weld was given stays
                     let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
-                    let counted = weld.symbol.clone().or_else(|| weld.settings.symbol().ok()).is_some_and(|symbol| symbol.counts_fillets());
                     let sizes = |w: &WeldSettings| (w.size.clone(), w.other_side.as_ref().filter(|_| w.both_sides).map(|o| o.size.clone()));
                     let before = sizes(&weld.settings);
                     by_leg(s, &mut weld.settings).map_err(|why| {
                         bad(CMD, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name()))
                     })?;
+                    if built {
+                        weld.symbol = weld.settings.symbol().ok();
+                    }
                     // (its own leg would have to be proved to leave its bead as it is)
+                    let counted = weld.symbol.clone().or_else(|| weld.settings.symbol().ok()).is_some_and(|symbol| symbol.counts_fillets());
                     if counted && sizes(&weld.settings) != before {
                         let why = "an intermittent fillet sized by its throat is not switched";
                         return Err(bad(CMD, format!("{} has no symbol under {AWS} ({why}): give it a leg z, then switch", weld.name())));
-                    }
-                    if built {
-                        weld.symbol = weld.settings.symbol().ok();
                     }
                 }
             }
@@ -993,9 +993,15 @@ fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Opti
     };
     welds.iter().find_map(|w| {
         let symbol = w.symbol.clone().or_else(|| w.settings.symbol().ok())?;
-        let number = |v: f64| Ok((format!("{v}"), v));
-        let drawn = symbol
-            .draw_for_weld(w.settings.uneven_row(&symbol), convention, Style::default(), number, |text, h| text.chars().count() as f64 * h * 0.6);
+        // (a length-pitch is drawn of the numbers it writes, to six decimals as on the model)
+        let written = convention == Convention::AwsA2_4_2020 && symbol.counts_fillets();
+        let number = |v: f64| {
+            let v = if written { (v * 1e6).round_ties_even() / 1e6 } else { v };
+            Ok((format!("{v}"), v))
+        };
+        let drawn = symbol.draw_for_weld(w.settings.uneven_row(&symbol, 0.0), convention, Style::default(), number, |text, h| {
+            text.chars().count() as f64 * h * 0.6
+        });
         drawn.err().map(|why| {
             let label = w.label.clone().unwrap_or_else(|| format!("W{}", w.number));
             format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch")

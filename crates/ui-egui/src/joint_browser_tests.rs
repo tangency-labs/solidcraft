@@ -2154,6 +2154,20 @@ fn an_aws_welds_edited_row_shows_no_length_and_pitch() {
         assert_eq!(crate::model_weld_symbols::drawn_rect(id).is_some(), !(sum || skip), "a sum: {sum}, a length skipped: {skip}");
         h.app.dialog = None;
     }
+    // From/To round the whole row (99 × 15 + 8 = 1493), opened in a unit that rounds each value
+    let row = |s: &mut solidcraft_engine::doc::weld::WeldSettings, count: u32, extent| {
+        (s.spans, s.extent) = (Some(WeldSpans { count, length_mm: 8.0, pitch_mm: 15.0 }), extent);
+    };
+    for unit in ["mm", "in", "ft"] {
+        h.app.session.doc_mut().units = unit.into();
+        row(&mut h.app.session.doc_mut().welds[0].settings, 100, Some([0.0, 1493.0]));
+        crate::dialogs_weld::edit(&mut h.app, id);
+        let Some(crate::dialogs::Kind::Weld(state)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the Weld panel") };
+        assert_eq!(crate::weld_panel::symbol::uneven_row(&state.panel), None, "{unit}");
+        h.app.dialog = None;
+    }
+    h.app.session.doc_mut().units = "mm".into();
+    row(&mut h.app.session.doc_mut().welds[0].settings, 3, None);
     // From/To turned on: with no length typed it says nothing yet; a sum there is not read
     for (from, length, drawn) in [("", "", true), ("0", "38", true), ("0", "20", false), ("1 mm + 1 mm", "38", false)] {
         crate::dialogs_weld::edit(&mut h.app, id);
