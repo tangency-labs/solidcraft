@@ -310,7 +310,7 @@ pub(crate) fn intersect(
     else {
         return Ok(None);
     };
-    if !exact && profile_spans > MOST_SPANS {
+    if !exact && (profile_spans > MOST_SPANS || k.contact_readings().traces_turned_walls()) {
         return Ok(None);
     }
     let interval = if direction == SurfParamType::U {
@@ -378,6 +378,9 @@ pub(crate) fn intersect(
         result.deviations.push(bound);
         result.surface1_uv_curves.push(uv1);
         result.surface2_uv_curves.push(uv2);
+    }
+    if !exact {
+        k.contact_readings().note_walls_own_curve();
     }
     Ok(Some(result))
 }

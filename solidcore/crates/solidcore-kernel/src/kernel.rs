@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 21`: a new note takes `1 << 22` or above.
+/// Changes under way have taken numbers up to `1 << 25`: a new note takes `1 << 26` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -278,11 +278,14 @@ enum Note {
     /// A line of two faces beside an edge both bodies share was kept
     /// ([`ContactReadings::without_lines_beside`]).
     LineBeside = 1 << 24,
+    /// The section of a wall turned off level was taken as the wall's own curve
+    /// ([`ContactReadings::tracing_turned_walls`]).
+    WallsOwnCurve = 1 << 25,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -307,6 +310,7 @@ impl Note {
         Self::EdgeKeptWhole,
         Self::AlongInPart,
         Self::LineBeside,
+        Self::WallsOwnCurve,
     ];
 }
 
@@ -418,6 +422,8 @@ pub struct ContactReadings {
     grazes: Grazes,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
+    /// ([`Self::tracing_turned_walls`])
+    traces_turned_walls: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -1065,6 +1071,37 @@ impl ContactReadings {
     #[must_use]
     pub fn had_line_beside(&self) -> bool {
         self.has(Note::LineBeside)
+    }
+}
+
+/// Whether the section of a spline wall turned off level, whose net is one curve and its translates
+/// but for rounding, is traced as any other or taken as the wall's own curve (not upstream,
+/// tangency-labs/solidcraft#41915), and whether one was so taken. Where another face runs along the
+/// wall, which of the two an operation comes out with hangs on the rounding.
+impl ContactReadings {
+    /// These readings with such a section traced. They note into the same record.
+    #[must_use]
+    pub fn tracing_turned_walls(&self) -> Self {
+        Self {
+            traces_turned_walls: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a section is traced ([`Self::tracing_turned_walls`]).
+    pub(crate) const fn traces_turned_walls(&self) -> bool {
+        self.traces_turned_walls
+    }
+
+    /// Notes that such a section was taken as the wall's own curve.
+    pub(crate) fn note_walls_own_curve(&self) {
+        self.keep(Note::WallsOwnCurve);
+    }
+
+    /// Whether one was, so an operation that failed may succeed with it traced.
+    #[must_use]
+    pub fn took_a_walls_own_curve(&self) -> bool {
+        self.has(Note::WallsOwnCurve)
     }
 }
 
@@ -5106,10 +5143,11 @@ mod tests {
                     readings.split_at_tolerance(),
                     readings.along_in_part(),
                     readings.had_line_beside(),
+                    readings.took_a_walls_own_curve(),
                 ],
             )
         };
-        let none = [false; 6];
+        let none = [false; 7];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5119,7 +5157,7 @@ mod tests {
             read(|r| r.note(false)),
             (vec![ContactReading::Touching], none)
         );
-        let taken: [Take; 6] = [
+        let taken: [Take; 7] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -5129,6 +5167,7 @@ mod tests {
                 assert!(!r.along_all_over().coincides_in_part());
             },
             ContactReadings::note_line_beside,
+            ContactReadings::note_walls_own_curve,
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
