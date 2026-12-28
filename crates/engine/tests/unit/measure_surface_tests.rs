@@ -52,6 +52,25 @@ fn a_cylinders_side_face_is_as_big_as_its_exact_lateral_area() {
     assert!(close(&item["area_mm2"], TAU * 5.0 * 20.0, 1e-6), "the side face's area is its exact 2πrh: {r}");
 }
 
+/// A cylinder scaled unevenly has a freeform wall, and its area is still the exact one: the
+/// ellipse's perimeter (semi-axes 10 and 5) times the height, which `model.faces` already gave
+/// while the measure read the display mesh's smaller triangles.
+#[test]
+fn a_scaled_cylinders_wall_is_as_big_as_its_exact_area() {
+    let mut s = crate::session();
+    let c = run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "operation": "new"}));
+    run(&mut s, "solid.scale", json!({"body_features": [c["feature"]], "factors": [2, 1, 1]}));
+    let st = s.model.state();
+    let b = st.bodies.first().unwrap();
+    let m = b.mesh();
+    let (t, f) =
+        m.triangles.iter().zip(&m.tri_face).find(|(_, f)| solidcraft_kernel::face_surface(&b.body, **f as usize).is_none()).expect("a freeform face");
+    let wall = json!({"type": "face", "body": b.name, "index": f, "point": m.tri(t).unwrap()[0]});
+    let r = measure(&mut s, vec![wall]);
+    let area = 20.0 * 48.442_241_102_738_38;
+    assert!(close(&r["items"][0]["area_mm2"], area, 1e-3), "the wall's area is the ellipse's perimeter times 20: {r}");
+}
+
 /// A hole's wall is as big as its exact lateral area, 2πrh: the area came from the display
 /// mesh's triangles, which run inside the curve (#9086).
 #[test]

@@ -20,10 +20,14 @@ use solidcraft_kernel::{Body, FaceSurface};
 /// The area of the patch of faces `patch` of `body`, worked out on the surface behind
 /// them: a flat patch, a cylinder's band, or on a sphere, cone or torus the sum of the faces'
 /// exact areas. A cylinder patch that is no band between two rims (a hole split out of it, a
-/// bore through the wall) is that sum as well (#32385). `None` where the surface does not
-/// give one, and the caller keeps the measure of the mesh.
+/// bore through the wall) is that sum as well (#32385). A patch on a freeform surface, such
+/// as the wall of a cylinder scaled unevenly, is the sum of its faces' exact areas too.
+/// `None` where the kernel gives none, and the caller keeps the measure of the mesh.
 pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f64> {
-    match solidcraft_kernel::face_surface(body, *patch.first()?)? {
+    let Some(surface) = solidcraft_kernel::face_surface(body, *patch.first()?) else {
+        return patch.iter().map(|&f| face_area(body, f)).sum();
+    };
+    match surface {
         FaceSurface::Plane { normal, point } => flat_patch(body, patch, normal, point),
         FaceSurface::Cylinder { origin, axis, radius } => {
             cylinder_band(body, mesh, patch, origin, axis, radius).or_else(|| surface_faces(body, patch, radius * 1e-6))
