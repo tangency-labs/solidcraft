@@ -813,8 +813,10 @@ fn a_square_tangent_join_keeps_its_consumed_neighbour_out_of_the_first_pass() {
             }
             assert!(b.check(CheckLevel::All).unwrap().is_valid());
             let edges = notch_rim_edges(&b, &points);
-            let mut k = Kernel::default();
-            k.fixes = solidcraft_fixes::solidcraft_fixes();
+            let mut k = Kernel {
+                fixes: solidcraft_fixes::solidcraft_fixes(),
+                ..Kernel::default()
+            };
             let mut held = b.lock();
             let picked: Vec<_> = edges.iter().map(|&i| held.edge_list()[i]).collect();
             let mut s = FilletSession::new(&mut k, &mut held).unwrap();
@@ -939,8 +941,10 @@ fn check_notch_rim(radius: f64, drafted: bool, mirrored: bool, expected: f64) {
     );
     let (copy, copy_order) = b.copy_with_order(&b.own_order()).unwrap();
     {
-        let mut k = Kernel::default();
-        k.fixes = solidcraft_fixes::solidcraft_fixes();
+        let mut k = Kernel {
+            fixes: solidcraft_fixes::solidcraft_fixes(),
+            ..Kernel::default()
+        };
         let mut held = copy.lock();
         let picked: Vec<_> = edges.iter().map(|&i| copy_order.edges[i]).collect();
         let mut s = FilletSession::new(&mut k, &mut held).unwrap();
@@ -1201,8 +1205,10 @@ fn check_pocket_rim_keeps_the_first_split(mirrored: bool) {
     );
     let (copy, order) = b.copy_with_order(&b.own_order()).unwrap();
     {
-        let mut k = Kernel::default();
-        k.fixes = solidcraft_fixes::solidcraft_fixes();
+        let mut k = Kernel {
+            fixes: solidcraft_fixes::solidcraft_fixes(),
+            ..Kernel::default()
+        };
         let mut held = copy.lock();
         let picked: Vec<_> = edges.iter().map(|&i| order.edges[i]).collect();
         let mut session = FilletSession::new(&mut k, &mut held).unwrap();
