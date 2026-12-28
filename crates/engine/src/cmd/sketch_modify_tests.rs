@@ -7152,6 +7152,35 @@ fn free_offset_ends_only_affect_open_chains() {
     }
 }
 
+/// A spline's end dragged round and back leaves the sketch with the points it had: none of the
+/// offset's old ones stay behind (#41288).
+#[test]
+fn an_offset_leaves_no_points_behind_while_its_spline_is_dragged() {
+    for kind in ["sketch.spline.control_point", "sketch.spline.fit_point"] {
+        let mut s = new_sketch();
+        let made = run(&mut s, kind, json!({"points": [[0, 0], [20, 30], [50, 30], [70, 0]]}));
+        let spline = made["curves"][0].as_str().unwrap().to_string();
+        let offset = run(&mut s, "sketch.offset", json!({"curves": [spline], "distance": 5, "side": [35, 60]}));
+        let offset = offset["curves"][0].as_str().unwrap().to_string();
+        let end = format!("{spline}.end");
+        let unused = |sk: &solidcraft_sketch::Sketch| {
+            (1..sk.points.len()).filter(|p| sk.curves.iter().all(|c| !c.kind.uses(*p))).map(|p| sk.points[p].id.clone()).collect::<Vec<_>>()
+        };
+        let mut rounds = Vec::new();
+        for _ in 0..3 {
+            for to in [[82, 12], [70, 24], [58, 12], [70, 0]] {
+                let moved = run(&mut s, "sketch.move_points", json!({"moves": [{"point": end, "to": to}]}));
+                assert_eq!(moved["moved"][0]["reached"], true, "{kind}: {moved}");
+                assert_eq!(unused(&sketch(&s)), Vec::<String>::new(), "{kind}: after {to:?}");
+            }
+            let sk = sketch(&s);
+            assert!(sk.curve_index(&offset).is_some(), "{kind}: the offset keeps its name");
+            rounds.push(sk.points.len());
+        }
+        assert!(rounds.iter().all(|n| *n == rounds[0]), "{kind}: {rounds:?}");
+    }
+}
+
 /// A fixed line from (0, 0) to (40, 0) and a fixed arc tangent to it round (40, 12), offset
 /// 3 mm toward (20, 5) as l2 and a2, and the offset's dimension.
 fn tangent_chain_offset() -> (Session, String) {
