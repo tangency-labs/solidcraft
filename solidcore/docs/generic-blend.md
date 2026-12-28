@@ -252,7 +252,10 @@ surfaces keep their label, which their records require. Rebuilding is exact, and
 net is certified again (§2.4) before the round is an operand; a net not proved within ε is
 refused, naming its face. Evaluating S is a pure function of the definition: the station memo
 keys a definition by its own identity, never by a kernel's count, so kernels on other threads
-evaluating the same rounds agree with one kernel bit for bit.
+evaluating the same rounds agree with one kernel bit for bit. A second memo, which kernels share,
+keeps the solved stations under what a solve reads (supports, sides, radius or law, leader, seeds,
+and the kernel's tolerances), so a copy of a round, which has an identity of its own, takes them
+bit for bit instead of solving them again.
 
 Rounds of the exact classes (§4) are stored as their analytic or rational surface, with no
 definition.
@@ -580,6 +583,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 | an end face tangent to F along a seam T | tangent end | the end curve built outward from P (§3.1) |
 | a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose reached face is a plane, and whose end face is clear of the ball sections at the smooth edges. A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
+| a smooth edge that only touches its edge, at a vertex both have (a pipe's foot on a dome touching the circle where the dome meets the tank's wall) | none | no corner, though more edges meet there than any corner kind takes: where the blend is refused with the vertex shared, the edge and the smooth edge get a vertex each at that point, and the round rolls over the smooth edge and back as beside it (`blend/chain_touches.rs`) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
 | a face that cannot hold the ball | fold or room | refused, naming the size that fits (§3.3, §3.5) |
 | the point where its two contacts merge, on the faces' continuations past the edge's ends | closed up | the trace ends there: the continuations only carry the blend to the faces that end it, and past that point there is no blend (the faces are tangent to each other there, and the offsets' intersection branches; `FilletIntersector::closed_up`). Within the edge it is the fading end of §3.1 |
@@ -1035,6 +1039,23 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
   #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
   Mitre only.
+- **A concave round's End on two flats.** An inside corner's edge whose walls' feet were chamfered
+  ends on the two chamfers' flats, and its round leaves one wall onto one flat and the other wall
+  onto the other. The End caps the round with one flat, extended, which rises towards the other
+  wall and leaves the space between the two flats open there. Both flats run on under the round
+  until they meet, so the End is the further of the two everywhere: what the one flat's cap lacks
+  is the round's section kept between the two flats, on the side of the line they meet in where
+  the other is the further one. With flats of different sizes the edge ends on one of them, and a
+  short edge of the other's wall leads backwards to where their line starts; the open corner
+  beside that short edge is taken in, so that the line runs on unbroken. Where the line reaches the
+  first flat's wall only past the round's contact, the other flat is the End under the whole
+  round, and that wall runs on down to it as far as the line. The piece is planned from the planes
+  before the rounds and joined on after them, where its middle is open air and nothing of its
+  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Constant
+  rounds of an edge between two planes only; an opening in a wall there keeps the End as it is,
+  and so do flats whose line does not run up into the part (an end under an overhang,
+  `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
+  `solidcore-ops/tests/blend.rs`).
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
@@ -1215,8 +1236,15 @@ not hold, or does not build, is refused as the run was before. Tests: `tangent_r
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
-straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
-`tangent_rollover.rs` `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`.
+straight step, on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150), and along
+each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner too
+(#41649). Tests: `tangent_rollover.rs`
+`a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
+`a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
+the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
+beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
+`a_foot_round_as_wide_as_its_floor_is_cut_off_by_the_front_along_the_wall_s_arcs`.
 Where the ball also rolls past the boss's wall onto the round of its top, and so comes back over the
 ledge, it rests on the ledge and the wall's side rolls alone. Test: `tangent_rollover.rs`
 `a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge`.
@@ -1247,6 +1275,15 @@ its section past the narrow side, kept at the far circle or rolled past it and t
 floor, turned a whole turn about the axis and cut from the part (`blend::rim_run_out`). Every
 face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
 `blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
+
+What stands on a face within the band of such a blend (a pin on the low step's top) keeps the
+material under it, so that it does not come loose: its sides run on to the blend's face
+(`blend.rs` `leaving_what_stands`, in solidcore-ops). A pin whose flat and round sides all run one
+way that leans is carried on along that way (`blend::run_out::leaning_columns`), as far as the first
+place it comes out of what the blend takes. One that this leaves loose, or whose sides do not run
+one way (a tapered pin), stands on a column square to the face instead. Tests: `blend_room.rs`
+`what_stands_on_a_low_step_within_a_wide_blend_stays_joined`,
+`what_leans_on_a_low_step_within_a_wide_blend_goes_on_along_its_lean`.
 
 A convex round along a straight edge between planes can end on a plane that no single face covers:
 under a slab that stands on part of a block's top, the slab's underside covers one part of the end
@@ -1287,11 +1324,13 @@ body, at such an end is refused naming a size that stays on the face. Tests: `ta
 `a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`.
 
 A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
-ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. The
-wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. A
+cone is continued as deep as the blend's corners lie, not only to their feet on it, which lie nearer its
+wide end; a cone that closes to its apex before that depth is continued to the feet only. The wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
 blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
 any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
 Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
+`a_blend_ending_on_a_conical_notch_follows_it_below_the_notch_s_floor`,
 `a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
