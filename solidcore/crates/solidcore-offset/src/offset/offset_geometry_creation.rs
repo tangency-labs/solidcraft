@@ -942,6 +942,12 @@ pub trait OffsetExecutive<O> {
         false
     }
 
+    /// Whether a thread's curves and corners on its flat or conical ends are taken from the
+    /// flank's section.
+    fn explicit_thread_ends(&self) -> bool {
+        false
+    }
+
     /// Whether a rounded thread's adjacent support charts were joined before offsetting.
     fn refines_rounded_thread_corners(&self) -> bool {
         false
@@ -6926,8 +6932,7 @@ impl OffsetGeometryCreation {
                     };
                     // A flat or conical end's corner is explicit from the flank's section. (A
                     // rejoined round keeps its own alternatives below.)
-                    let corner = if corner.is_none() && !executive.refines_rounded_thread_corners()
-                    {
+                    let corner = if corner.is_none() && executive.explicit_thread_ends() {
                         Self::thread_end_corner_parameter(
                             k,
                             brep,
@@ -10422,7 +10427,7 @@ impl OffsetGeometryCreation {
         // the marched curves its own corner alternatives were proved on.)
         let section = if section.is_none()
             && executive.refines_thread_corners()
-            && !executive.refines_rounded_thread_corners()
+            && executive.explicit_thread_ends()
         {
             let within = [march_tol, edge_tol];
             if extension1.kept_sweep().is_some() {

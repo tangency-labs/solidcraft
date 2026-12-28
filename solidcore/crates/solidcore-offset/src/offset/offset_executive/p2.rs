@@ -78,8 +78,8 @@ use super::attributes;
 use super::meeting_index::MeetingIndex;
 use super::open_splits::OpenSplits;
 use super::p1::{
-    EliminatedBand, OffsetExecutive, OffsetOperation, EDGE_NO_VERTEX, NO_NEW_FACE, NO_OFFSET,
-    OFFSET_FACE_NO_SURFACE,
+    EliminatedBand, OffsetExecutive, OffsetOperation, ThreadEnds, EDGE_NO_VERTEX, NO_NEW_FACE,
+    NO_OFFSET, OFFSET_FACE_NO_SURFACE,
 };
 use super::step_gaps::LoopGaps;
 use crate::boolean::merge::p4::{
@@ -6087,7 +6087,7 @@ pub fn local_operation_simple(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
 ) -> Result<()> {
-    local_operation_simple_for_thread(kernel, b, faces, surfaces, false).map(drop)
+    local_operation_simple_for_thread(kernel, b, faces, surfaces, ThreadEnds::default()).map(drop)
 }
 
 /// [`local_operation_simple`], and whether it moved a skin of the body over another whole
@@ -6098,7 +6098,7 @@ pub(crate) fn local_operation_simple_swallowing(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
 ) -> Result<bool> {
-    local_operation_simple_for_thread(kernel, b, faces, surfaces, false)
+    local_operation_simple_for_thread(kernel, b, faces, surfaces, ThreadEnds::default())
 }
 
 pub(crate) fn local_operation_simple_for_thread(
@@ -6106,7 +6106,7 @@ pub(crate) fn local_operation_simple_for_thread(
     b: &mut Brep,
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
-    rounded_seam_joined: bool,
+    ends: ThreadEnds,
 ) -> Result<bool> {
     if crate::topology::brep::local_operation::contract_complete_cone(kernel, b, faces, &surfaces)?
         .is_some()
@@ -6134,7 +6134,7 @@ pub(crate) fn local_operation_simple_for_thread(
         faces,
         surfaces,
         &mut notifications,
-        rounded_seam_joined,
+        ends,
     );
     b.set_key(saved_key);
     result

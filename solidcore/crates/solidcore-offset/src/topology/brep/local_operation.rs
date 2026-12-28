@@ -84,7 +84,9 @@ use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
-use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
+use crate::offset::offset_executive::p1::{
+    EliminatedBand, OffsetExecutive, OffsetOperation, ThreadEnds,
+};
 use crate::offset::offset_executive::p2::OffsetNotifications;
 use crate::offset::offset_executive::reach::{
     edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
@@ -1867,7 +1869,8 @@ pub fn local_operation(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
-    local_operation_for_thread(k, b, faces, surfaces, notifications, false).map(drop)
+    local_operation_for_thread(k, b, faces, surfaces, notifications, ThreadEnds::default())
+        .map(drop)
 }
 
 /// [`local_operation`], and whether it moved a skin of the body over another whole
@@ -1878,7 +1881,7 @@ pub(crate) fn local_operation_for_thread(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    rounded_seam_joined: bool,
+    ends: ThreadEnds,
 ) -> Result<bool> {
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
@@ -1912,7 +1915,7 @@ pub(crate) fn local_operation_for_thread(
     let closed_a_recess = Cell::new(false);
     let how = How {
         attempt: Attempt::BluntEndsExact(&blunt_end),
-        rounded_seam_joined,
+        ends,
         closed_a_recess: &closed_a_recess,
     };
     let before = surfaces.clone();
@@ -2031,8 +2034,8 @@ enum Attempt<'a> {
 #[derive(Debug, Clone, Copy)]
 struct How<'a> {
     attempt: Attempt<'a>,
-    /// Of a thread's move ([`local_operation_for_thread`]): its rounded seam is joined.
-    rounded_seam_joined: bool,
+    /// Of a thread's move ([`local_operation_for_thread`]).
+    ends: ThreadEnds,
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
@@ -2418,7 +2421,7 @@ fn local_operation_on(
                 "the screw offset's adjacent supports do not have a certified reach",
             )
         })?;
-        executive.set_thread_reach(reach, how.rounded_seam_joined);
+        executive.set_thread_reach(reach, how.ends);
     }
     if drop_swallowed {
         executive.set_drop_swallowed();

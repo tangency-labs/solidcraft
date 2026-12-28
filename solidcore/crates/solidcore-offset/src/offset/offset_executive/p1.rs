@@ -155,6 +155,20 @@ use super::reach::Held;
 
 const OP: &str = "offset::offset_executive::p1";
 
+/// How a thread moved under a certified reach gets its flanks' curves and corners on its flat or
+/// conical ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ThreadEnds {
+    /// From the flank's section, explicitly.
+    #[default]
+    Explicit,
+    /// Marched, as any other edge: a corner that slides past the split of an edge it ends
+    /// (solidcraft#42106) is found on the next piece's curve.
+    Marched,
+    /// Marched too, the charts a rounded thread's seam parts having been joined first.
+    RoundedSeamJoined,
+}
+
 /// Faces with the surfaces a local operation gives them.
 type GivenSurfaces<'a> = Vec<(FaceId, &'a Surface)>;
 
@@ -297,7 +311,7 @@ pub struct OffsetExecutive {
     /// face and by each of its face uses, recorded as the face is offset.
     extension_reaches: BTreeMap<FaceId, f64>,
     thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
-    rounded_thread_seam_joined: bool,
+    thread_ends: ThreadEnds,
     /// Not upstream (tangency-labs/solidcraft#36673): whether a local operation ends a moved
     /// edge on the kept edge of two faces that meet nearly tangentially
     /// ([`Self::set_exact_blunt_ends`]).
@@ -626,7 +640,7 @@ impl OffsetExecutive {
             mate_ssis_ahead: BTreeMap::new(),
             extension_reaches: BTreeMap::new(),
             thread_reach: None,
-            rounded_thread_seam_joined: false,
+            thread_ends: ThreadEnds::default(),
             exact_blunt_ends: false,
             blunt_end_made: false,
             skin_swallowed: false,
@@ -1459,10 +1473,10 @@ impl OffsetExecutive {
     pub(crate) fn set_thread_reach(
         &mut self,
         reach: crate::offset::screw_reach::ThreadReach,
-        rounded_seam_joined: bool,
+        ends: ThreadEnds,
     ) {
         self.thread_reach = Some(reach);
-        self.rounded_thread_seam_joined = rounded_seam_joined;
+        self.thread_ends = ends;
     }
 
     /// Not upstream (tangency-labs/solidcraft#36673): a local operation's moved edges end on the
@@ -1509,7 +1523,11 @@ impl OffsetExecutive {
     }
 
     pub(super) fn refined_rounded_thread_corners(&self) -> bool {
-        self.rounded_thread_seam_joined
+        self.thread_ends == ThreadEnds::RoundedSeamJoined
+    }
+
+    pub(super) fn explicit_thread_ends(&self) -> bool {
+        self.thread_ends == ThreadEnds::Explicit
     }
 
     pub(super) fn has_thread_reach(&self) -> bool {
@@ -1830,7 +1848,11 @@ impl OffsetExecutive {
                     // counts the net's own error against a quarter of the body's tolerance, half
                     // of what the net may take. A thread too long for the finer net keeps the
                     // coarser one, whose edges may then be marched.
-                    match continued(self.approximation_tol_3d * SECTION_NET_SHARE) {
+                    let share = match self.thread_ends {
+                        ThreadEnds::Marched => 1.0,
+                        _ => SECTION_NET_SHARE,
+                    };
+                    match continued(self.approximation_tol_3d * share) {
                         Err(error) if !(error.is_unported_or_cancelled() || error.is_defect()) => {
                             continued(self.approximation_tol_3d)?
                         }

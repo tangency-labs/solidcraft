@@ -1484,6 +1484,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.refined_rounded_thread_corners()
     }
 
+    fn explicit_thread_ends(&self) -> bool {
+        self.inner.explicit_thread_ends()
+    }
+
     fn exact_blunt_ends(&self) -> bool {
         self.inner.exact_blunt_ends()
     }

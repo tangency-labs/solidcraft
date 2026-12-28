@@ -175,6 +175,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::offset::offset_executive::consumed;
+use crate::offset::offset_executive::p1::ThreadEnds;
 use crate::offset::offset_executive::p2::{
     local_operation_simple, local_operation_simple_swallowing,
 };
@@ -4895,16 +4896,21 @@ impl OffsetFacesExecutive {
                         }
                     }
                 }
-                let result = b.with_rollback(
-                    |body| self.apply_prepared_screw(k, body, replacements, moved, tol, false),
-                    Result::is_ok,
-                );
-                match result {
-                    Ok(()) => return Ok(true),
-                    Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-                    Err(_) => {
-                        self.refusal = refusal;
-                        self.reason = reason;
+                // Marched ends are the second try: they still build where a corner slides past
+                // the split of an edge at the thread's end, which the explicit ones do not follow.
+                for ends in [ThreadEnds::Explicit, ThreadEnds::Marched] {
+                    let given = replacements.clone();
+                    let result = b.with_rollback(
+                        |body| self.apply_prepared_screw(k, body, given, moved, tol, ends),
+                        Result::is_ok,
+                    );
+                    match result {
+                        Ok(()) => return Ok(true),
+                        Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+                        Err(_) => {
+                            self.refusal = refusal;
+                            self.reason.clone_from(&reason);
+                        }
                     }
                 }
             }
@@ -4964,7 +4970,12 @@ impl OffsetFacesExecutive {
                 face: first_moved,
             }));
         };
-        self.apply_prepared_screw(k, body, replacements, &selected, tol, joined)?;
+        let ends = if joined {
+            ThreadEnds::RoundedSeamJoined
+        } else {
+            ThreadEnds::Explicit
+        };
+        self.apply_prepared_screw(k, body, replacements, &selected, tol, ends)?;
         Ok(true)
     }
 
@@ -4975,10 +4986,12 @@ impl OffsetFacesExecutive {
         replacements: Vec<(FaceId, Surface)>,
         moved: &[FaceId],
         tol: f64,
-        rounded_seam_joined: bool,
+        ends: ThreadEnds,
     ) -> Result<()> {
         // (a thread that keeps its faces, edges and vertices gets new geometry on them)
-        if super::thread_in_place::offset(k, body, &replacements, moved)? {
+        if ends == ThreadEnds::Explicit
+            && super::thread_in_place::offset(k, body, &replacements, moved)?
+        {
             return Ok(());
         }
         let targets = replacements
@@ -4988,11 +5001,7 @@ impl OffsetFacesExecutive {
             .collect::<Vec<_>>();
         let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
         let swallowed = super::offset_executive::p2::local_operation_simple_for_thread(
-            k,
-            body,
-            &faces,
-            surfaces,
-            rounded_seam_joined,
+            k, body, &faces, surfaces, ends,
         )?;
         self.join_across_closed_walls(k, body, &targets, tol, swallowed)
     }
