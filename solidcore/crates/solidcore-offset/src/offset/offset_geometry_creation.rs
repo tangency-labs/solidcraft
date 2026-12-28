@@ -7856,7 +7856,8 @@ impl OffsetGeometryCreation {
             let mut found_param = 0.0;
 
             // Not upstream (solidcraft#33240): an end worked out ahead, where it is on the curve.
-            // Where the neighbours cut the curve there and nowhere else, their cuts stand.
+            // Where the neighbours cut the curve there and nowhere else, their cuts stand (a cut
+            // along a stretch of the curve is there with both its ends).
             let mut known_end = executive.known_end(base_vertex);
             if let (Some(point), false) = (known_end, solutions.is_empty()) {
                 let tol_3d = self.this_approx_tol_3d * 10.0;
@@ -7864,6 +7865,10 @@ impl OffsetGeometryCreation {
                 for sol in solutions.as_slice() {
                     let at = curve_of(brep, curve_3d)?.evaluate_point(k, sol.start.param(0)?)?;
                     cut_there = cut_there && distance(at, point) <= tol_3d;
+                    if sol.solution_type == SolutionType::RangeOfValues {
+                        let at = curve_of(brep, curve_3d)?.evaluate_point(k, sol.end.param(0)?)?;
+                        cut_there = cut_there && distance(at, point) <= tol_3d;
+                    }
                 }
                 if cut_there {
                     known_end = None;

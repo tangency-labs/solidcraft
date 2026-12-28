@@ -8289,7 +8289,7 @@ mod tests {
         let mut k = Kernel::default();
         let b = boss_with_a_rounded_foot(&mut k, None);
         let (foot, top) = (Point3::new(11.0, 10.0, 6.5), Point3::new(16.5, 15.5, 12.0));
-        let mut found = 0;
+        let (mut found, mut first) = (0, 0);
         for f in crate::topology::brep::p1::faces(&b, None).unwrap() {
             let Some(m) = mitred(&k, &b, f, 3.5, &[]).unwrap() else {
                 continue;
@@ -8298,13 +8298,14 @@ mod tests {
             if m.foot.distance(foot) > 1e-9 {
                 continue;
             }
+            first += 1;
             assert!(m.top.distance(top) < 1e-9, "{:?}", m.top);
             for (floor, upright) in m.ends {
                 let [low, high] = [floor, upright].map(|v| vertex::point(&b, v).unwrap());
                 assert!((low.z - 10.0).abs() < 1e-9 && (high.z - 12.0).abs() < 1e-9);
             }
         }
-        assert_eq!(found, 4);
+        assert_eq!((found, first), (4, 1));
     }
 
     /// solidcraft#33240: that boss shelled by 3.5, past its uprights' radius of 3, and by 5.5,
