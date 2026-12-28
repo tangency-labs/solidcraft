@@ -252,6 +252,9 @@ fn open_loops(body: &Body) -> Result<usize> {
 /// as for [`concave_overflow_round`]. For a curvature round and a chord round, whose section changes
 /// where the flat face turns back ([`PastTurn::OtherSection`]).
 pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Body> {
+    if in_closed_rim_retry() {
+        return plain;
+    }
     match (plain, edges) {
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
             attempts::run_opt("app.carried_on.concave_overflow_round", || {
@@ -386,8 +389,10 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("picks", &edges.len());
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
-    let out = then_at_end_rims(|| fillet_or_in_turn(body, edges, radius, turn));
-    let out = unless_overlapping(body, edges, radius, out);
+    let out = with_closed_rim_corners(|| {
+        let out = then_at_end_rims(|| fillet_or_in_turn(body, edges, radius, turn));
+        unless_overlapping(body, edges, radius, out)
+    });
     op.end(&out);
     out
 }
@@ -435,18 +440,41 @@ fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
 /// `build`, and only where all of it is refused, `build` again with its concave rounds trimmed by
 /// the rim beside an edge's end wall ([`solidcore_ops::then_at_end_rims`], #32426). `build` holds
 /// every way the application has past SMLib's refusal, so a round one of them builds stays the
-/// one it was. Refused both times: the first refusal, with its code.
+/// one it was. Only after all of that refuses may a closed rim's plain Join be tightened
+/// ([`solidcore_ops::blend::then_with_closed_rim_corners`]). Refused again: the first refusal,
+/// with its code. Stopped work, including exhausted fuel, is passed on at once.
 pub(crate) fn then_at_end_rims<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    with_closed_rim_corners(|| {
+        let coded = || {
+            build().map_err(|e| {
+                let code = crate::failure::code_for(&e);
+                Box::new((e, code))
+            })
+        };
+        solidcore_ops::then_at_end_rims(coded, |refused| blend_stops(&refused.0)).map_err(|refused| {
+            let (e, code) = *refused;
+            crate::failure::remember(e, code)
+        })
+    })
+}
+
+/// The complete application attempt, including its final checks, before tightening a rim Join.
+fn with_closed_rim_corners<T>(build: impl Fn() -> Result<T>) -> Result<T> {
     let coded = || {
         build().map_err(|e| {
             let code = crate::failure::code_for(&e);
             Box::new((e, code))
         })
     };
-    solidcore_ops::then_at_end_rims(coded, |_| cancelled()).map_err(|refused| {
+    solidcore_ops::blend::then_with_closed_rim_corners(coded, |refused| blend_stops(&refused.0)).map_err(|refused| {
         let (e, code) = *refused;
         crate::failure::remember(e, code)
     })
+}
+
+/// A cancellation or exhausted work budget ends either whole-blend attempt immediately.
+fn blend_stops(e: &KernelError) -> bool {
+    cancelled() || matches!(e, KernelError::Stopped(_))
 }
 
 /// Two equal rounds on the edges of a step that use up its riser and meet along one edge
@@ -478,7 +506,7 @@ pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], ra
 fn last_try<T>(built: Result<T>) -> Result<Option<T>> {
     match built {
         Ok(built) => Ok(Some(built)),
-        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
+        Err(e) if blend_stops(&e) => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -489,7 +517,7 @@ fn last_try<T>(built: Result<T>) -> Result<Option<T>> {
 /// blend already made as too large stays. Work cancelled before or during the proof is the cancel.
 fn unless_overlapping<T>(body: &Body, edges: &[Vec3], radius: f64, out: Result<T>) -> Result<T> {
     let out = match out {
-        Err(e @ KernelError::TooLarge(_)) => return Err(e),
+        Err(e @ (KernelError::Stopped(_) | KernelError::TooLarge(_))) => return Err(e),
         out => out,
     };
     let overlap = !cancelled() && rounds_overlap(body, edges, radius);
@@ -725,6 +753,9 @@ fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -
 /// refusal: it explains what to change, whereas the fallback built no replacement body. That
 /// refusal is final only from a run with the proofs, which can build the fallback.
 pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
+    if in_closed_rim_retry() || matches!(e, KernelError::Stopped(_)) {
+        return Err(e);
+    }
     let code = crate::failure::code_for(&e);
     match instead() {
         Ok(Some(built)) => Ok(built),
@@ -740,6 +771,13 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
         Err(failed) => Err(failed),
         Ok(None) => Err(crate::failure::remember(e, code)),
     }
+}
+
+/// Whether the whole blend is making its one extra closed-rim attempt. Its ordinary
+/// refusal routes already ran in the first attempt, so they are not repeated inside this one.
+fn in_closed_rim_retry() -> bool {
+    use solidcore::blend::fillet_executive::session::{closed_rim_joins, ClosedRimJoins};
+    closed_rim_joins() == ClosedRimJoins::Tight
 }
 
 /// What a blend made with a face carried on does with the holes in the bosses beside its edge.
@@ -2374,7 +2412,7 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
         return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
-    crate::blend_smlib::chamfer(body, edges, distance)
+    with_closed_rim_corners(|| crate::blend_smlib::chamfer(body, edges, distance))
 }
 
 /// A tangent conic fillet with a setback on each adjacent face.
@@ -2382,7 +2420,7 @@ pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], fl
     let checked = || crate::checks::fillet_two_distances(edges, distances);
     body.require_brep("fillet")?;
     checked()?;
-    crate::blend_smlib::fillet_two_distances(body, edges, distances, flip)
+    with_closed_rim_corners(|| crate::blend_smlib::fillet_two_distances(body, edges, distances, flip))
 }
 
 pub use solidcraft_kernel_api::ChamferSide;
@@ -2417,7 +2455,7 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fi
     if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
         return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
-    match (first_directions(body, edges, first, first.along.is_some() || first.sewn_from.is_some()), first.along) {
+    with_closed_rim_corners(|| match (first_directions(body, edges, first, first.along.is_some() || first.sewn_from.is_some()), first.along) {
         (Some(firsts), _) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
         // Never by up instead: that could be the other surface.
         (None, _) if first.sewn_from.is_some() => {
@@ -2425,7 +2463,7 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fi
         }
         (None, None) => crate::blend_smlib::chamfer_sides(body, edges, d1, side, first.flip),
         (None, Some(_)) => crate::blend_smlib::chamfer_sides_along(body, edges, d1, side, looking(first)),
-    }
+    })
 }
 
 /// The direction the face `first` names looks along most: up, (0, 0, 1), or the one it gives,
@@ -2684,7 +2722,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     let mut op = attempts::begin("app.chamfer");
     op.note("picks", &edges.len());
     op.note("distance", &distance);
-    let out = chamfer_carrying_face_tried(body, edges, distance);
+    let out = with_closed_rim_corners(|| chamfer_carrying_face_tried(body, edges, distance));
     op.end(&out);
     out
 }
@@ -2781,13 +2819,18 @@ fn chamfer_in_one_go(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body>
 /// sampling refuses it as too large in 0.2 s. That refusal is the answer. One the sampling
 /// builds, or refuses otherwise, is built and proved.
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
-    use solidcore_ops::session::{chamfers_held_stationwise, tries_sizes, trying_sizes};
     let first = first.into();
-    if matches!(side, ChamferSide::Angle(_)) && !tries_sizes() {
+    with_closed_rim_corners(|| chamfer_sides_carrying_face_plain(body, edges, d1, side, first))
+}
+
+/// The complete plain attempt of [`chamfer_sides_carrying_face`], sampling included.
+fn chamfer_sides_carrying_face_plain(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: FirstFace) -> Result<Body> {
+    use solidcore_ops::session::{chamfers_held_stationwise, tries_sizes, trying_sizes};
+    if !in_closed_rim_retry() && matches!(side, ChamferSide::Angle(_)) && !tries_sizes() {
         let held = chamfers_held_stationwise();
         let tried = trying_sizes(|| chamfer_sides_in_full(body, edges, d1, side, first));
         // any other chamfer is built in full either way
-        if chamfers_held_stationwise() == held || matches!(tried, Err(KernelError::TooLarge(_))) {
+        if chamfers_held_stationwise() == held || matches!(tried, Err(KernelError::TooLarge(_) | KernelError::Stopped(_))) {
             return tried;
         }
         if crate::watch::cancelled() {

@@ -1,1 +1,1 @@
-blend: mitre a closed spline rim whose end sections cannot share a join within the body's intersection tolerance (#40673)
+blend: keep a closed spline rim's plain Join wherever the whole blend builds; after refusal only, try a corner where its end sections exceed the intersection tolerance (#40673)
