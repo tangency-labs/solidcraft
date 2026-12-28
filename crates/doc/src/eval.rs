@@ -10114,7 +10114,7 @@ fn with_bodies_meeting(st: &ModelState, mut read: Vec<usize>, boxes: &[solidcraf
 /// The box a mesh's face names are looked for in: the mesh's own, `bounds`, grown past what
 /// [`naming_bounds`] grows its body's by.
 fn mesh_naming_box(bounds: solidcraft_geom::Aabb3) -> solidcraft_geom::Aabb3 {
-    bounds.inflated(bounds.min.dist(bounds.max) * 2e-4 + 2e-3)
+    bounds.inflated(bounds.diagonal() * 2e-4 + 2e-3)
 }
 
 /// Whether every unread non-mesh body in `bodies` is strictly outside every box in `clear_of`.
