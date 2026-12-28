@@ -94,6 +94,9 @@ is not known exactly (a loft's sides, a coil's or pipe's generated profile, a ho
 named the old way, from geometry, and its names are marked **unverified** (`model.faces` reports
 `exact: false`). A reference that resolves through an unverified name while its stored point no
 longer lies on the face says so: `face ... was found by geometry, not exact history; check it`.
+The feature on which a solid loses its history says so too, on its own row in the timeline
+(`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
+features never report one.
 
 ## How a reference finds its face again
 

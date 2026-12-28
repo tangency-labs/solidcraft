@@ -1939,6 +1939,49 @@ fn both_skins_of_a_symmetric_thicken_take_a_sketch() {
     }
 }
 
+/// #37227: the feature on which a solid's faces lose their exact history says so, and only that
+/// one: a cube split by a bar and a flat sheet together, and the issue's extrude To Next beside a
+/// moved component. Each says it exactly when no face of the result has its history any more, so
+/// a case that is taught to keep it stays right here.
+#[test]
+fn a_feature_that_loses_a_solids_face_history_says_so_on_itself() {
+    let check = |s: &mut Session, body: &str, feature: &str| {
+        let lost = names(s, body).iter().all(|(_, exact)| !exact);
+        let said = warning(s, feature);
+        let told = said.as_deref().is_some_and(|w| w.contains(&format!("can't tell where the faces of {body} came from")));
+        assert_eq!(told, lost, "{feature}: {said:?} {:?}", names(s, body));
+        run(s, "solid.box", json!({"corner": [-1, -1, -1], "length": 2, "width": 2, "height": 2, "operation": "cut", "name": "Later"}));
+        assert_eq!(warning(s, "Later"), None, "{feature}: nothing was lost after it");
+    };
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
+    let bar = json!({"corner": [7, 7, -5], "length": 6, "width": 6, "height": 30, "operation": "new", "body_name": "Bar"});
+    run(&mut s, "solid.box", bar);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Half"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 25]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Half", "curves": line["created"]["curves"], "distance": 30, "body_name": "Sheet"}));
+    for (tool, point, other) in [("Sheet", [10, 1, 10], "Bar"), ("Bar", [7, 8, 10], "Sheet")] {
+        let tool = json!({"body": tool, "point": point});
+        run(&mut s, "solid.split_body", json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": [other], "name": "Split"}));
+        check(&mut s, "Cube", "Split");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+    run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "height": 60, "diameter": 6, "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other", "translate": [0, 50, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [30, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let boss = json!({"sketch": "S", "direction": "negative", "operation": "join", "to_next": true, "name": "Boss"});
+    run(&mut s, "solid.extrude", boss);
+    check(&mut s, "Base", "Boss");
+}
+
 /// A fillet replaces the edge between two faces with a face of its own, named after that edge: the
 /// two no longer touch. A reference saved while the edge was still there names one of them by the
 /// other (`F2:side:l1#[F2:top]`), and the blend is what tells them apart now, so the reference
