@@ -2838,63 +2838,97 @@ fn pieces_split_past_the_naming_limit_keep_the_names_they_were_saved_with() {
     assert_eq!(["Early", "Late", "Sawn"].map(|name| volume(&m, name)), [8000.0, 2000.0, 22400.0]);
 }
 
-/// A body moved into a component past 400 features and split there keeps its name on the same piece
-/// when the design is evaluated again after an edit, and when it is opened from its saved model: the
-/// moved body is then one kept from before, without the body it was moved from.
+/// A body moved into a component past 400 features and split there has its name on the piece 0.74.0
+/// gave it to, also when the design is evaluated again after an edit and when it is opened from its
+/// saved model: the moved body is then one kept from before, without the body it was moved from.
 #[test]
 fn a_moved_body_split_past_the_naming_limit_keeps_its_name_when_evaluated_again() {
-    use serde_json::json;
-    let mut doc = Document::new("a long design");
-    for i in 0..crate::naming::MAX_DEPTH {
-        boxed(&mut doc, 0, &format!("Peg {i}"), 500.0 + 20.0 * i as f64, &[&format!("Peg {i}")]);
+    // The block made before the 400 boxes or after them, moved alone or with all the boxes. What
+    // 0.74.0 gives the name in each: the low wall or the high one.
+    for (early, all, wall) in [(false, false, 8000.0), (true, false, 2000.0), (false, true, 8000.0), (true, true, 2000.0)] {
+        let what = format!("made early: {early}, all moved: {all}");
+        let (mut doc, peg, split) = moved_and_split(early, all);
+        let check = |m: &mut Model, doc: &Document, volume: f64, when: &str| {
+            m.evaluate(doc);
+            no_errors(m);
+            assert_eq!(m.state().bodies.iter().filter(|b| b.name.starts_with("Block")).count(), 3, "{what}, {when}");
+            assert_eq!(m.state().body("Block").and_then(crate::ModelBody::volume).unwrap().round(), volume, "{what}, {when}");
+        };
+        let mut m = Model::new();
+        check(&mut m, &doc, wall, "evaluated");
+        let saved = m.saved(&doc).unwrap();
+        let mut opened = Model::adopt(&doc, &saved).unwrap();
+        let mut opened_too = Model::adopt(&doc, &saved).unwrap();
+
+        // The split alone, half a millimetre up: the moved body is the one the saved model kept.
+        let raise = |doc: &mut Document| {
+            let FeatureKind::Split { plane: PlaneRef::Custom { plane }, .. } = &mut doc.feature_mut(split).unwrap().kind else { panic!() };
+            plane.origin.z += 0.5;
+        };
+        // Either wall is 40 x 10 mm there.
+        let raised = wall - 200.0;
+        let mut other = doc.clone();
+        raise(&mut other);
+        check(&mut opened_too, &other, raised, "opened, the split edited");
+
+        // A box that has nothing to do with the block, then the split.
+        let FeatureKind::Box { height, .. } = &mut doc.feature_mut(peg).unwrap().kind else { panic!() };
+        *height = "11".into();
+        check(&mut m, &doc, wall, "a box edited");
+        check(&mut opened, &doc, wall, "opened, a box edited");
+        raise(&mut doc);
+        for m in [&mut m, &mut opened] {
+            check(m, &doc, raised, "a box and the split edited");
+        }
     }
-    // A block with a groove along it, its second wall the lower one.
-    for (i, (corner, size)) in [([0, 0, 0], [40, 40, 40]), ([-1, 10, 10], [42, 20, 40]), ([-1, 29, 25], [42, 12, 40])].into_iter().enumerate() {
-        let operation = if i == 0 { "new_body" } else { "cut" };
-        let [l, w, h] = size.map(|v| v.to_string());
-        let step = format!("Block {i}");
-        add_in(&mut doc, 0, &step, json!({"type": "box", "corner": corner, "length": l, "width": w, "height": h, "operation": operation}));
-        let id = doc.find_feature(&step).unwrap().id;
-        let f = doc.feature_mut(id).unwrap();
-        if i == 0 { f.body_names = vec!["Block".into()] } else { f.participants = vec!["Block".into()] }
+}
+
+/// A design as 0.74.0 saved it: 400 boxes, and a block with a groove along it and its second wall the
+/// lower one, moved up into a component and split across both walls there. Returned with one of the
+/// boxes and the split.
+fn moved_and_split(early: bool, all: bool) -> (Document, u64, u64) {
+    use serde_json::json;
+    let block = |doc: &mut Document| {
+        for (i, (corner, size)) in [([0, 0, 0], [40, 40, 40]), ([-1, 10, 10], [42, 20, 40]), ([-1, 29, 25], [42, 12, 40])].into_iter().enumerate() {
+            let operation = if i == 0 { "new_body" } else { "cut" };
+            let [l, w, h] = size.map(|v| v.to_string());
+            let step = format!("Block {i}");
+            add_in(doc, 0, &step, json!({"type": "box", "corner": corner, "length": l, "width": w, "height": h, "operation": operation}));
+            let id = doc.find_feature(&step).unwrap().id;
+            let f = doc.feature_mut(id).unwrap();
+            if i == 0 { f.body_names = vec!["Block".into()] } else { f.participants = vec!["Block".into()] }
+        }
+    };
+    let mut doc = Document::new("a long design");
+    let mut moved = vec!["Block".to_string()];
+    if early {
+        block(&mut doc);
+    }
+    for i in 0..crate::naming::MAX_DEPTH {
+        let name = format!("Peg {i}");
+        boxed(&mut doc, 0, &name, 500.0 + 20.0 * i as f64, &[&name]);
+        if all {
+            moved.push(name);
+        }
+    }
+    if !early {
+        block(&mut doc);
     }
     let part = doc.add_component(Some("Part"), 0).unwrap();
-    add_in(&mut doc, 0, "Transfer", json!({"type": "body_transfer", "bodies": ["Block"], "from": 0, "to": part, "transform": crate::IDENTITY}));
-    let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+    let mut up = crate::IDENTITY;
+    up[2][3] = 100.0;
+    add_in(&mut doc, 0, "Transfer", json!({"type": "body_transfer", "bodies": moved, "from": 0, "to": part, "transform": up}));
+    let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 120], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
     add_in(&mut doc, part, "Split", json!({"type": "split", "body": "Block", "plane": plane}));
-    let id = doc.find_feature("Split").unwrap().id;
-    doc.feature_mut(id).unwrap().name_kept_by = None;
+    let split = doc.find_feature("Split").unwrap().id;
+    doc.feature_mut(split).unwrap().name_kept_by = None;
 
     let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
     file["format"] = json!("solidcraft/103");
     file.as_object_mut().unwrap().remove("format_pending");
-    let mut doc = crate::format::read(&file.to_string()).unwrap();
-    let check = |m: &mut Model, doc: &Document, when: &str| {
-        m.evaluate(doc);
-        no_errors(m);
-        let pieces: Vec<(String, f64)> =
-            m.state().bodies.iter().filter(|b| b.name.starts_with("Block")).map(|b| (b.name.clone(), b.volume().unwrap().round())).collect();
-        assert_eq!(pieces.len(), 3, "{when}: {pieces:?}");
-        // What 0.74.0 gives the name: the high wall.
-        assert!(pieces.contains(&("Block".into(), 8000.0)), "{when}: {pieces:?}");
-    };
-    let mut m = Model::new();
-    check(&mut m, &doc, "evaluated");
-    let mut opened = Model::adopt(&doc, &m.saved(&doc).unwrap()).unwrap();
-    // An earlier feature that has nothing to do with the block, then the split itself.
+    let doc = crate::format::read(&file.to_string()).unwrap();
     let peg = doc.find_feature("Peg 5").unwrap().id;
-    let FeatureKind::Box { height, .. } = &mut doc.feature_mut(peg).unwrap().kind else { panic!() };
-    *height = "11".into();
-    check(&mut m, &doc, "after an edit before it");
-    check(&mut opened, &doc, "after the same edit in the opened design");
-    let FeatureKind::Split { plane: crate::PlaneRef::Custom { plane, .. }, .. } = &mut doc.feature_mut(id).unwrap().kind else { panic!() };
-    plane.origin.z = 20.5;
-    for (m, when) in [(&mut m, "after an edit of the split"), (&mut opened, "after the same edit in the opened design")] {
-        m.evaluate(&doc);
-        no_errors(m);
-        let volume = m.state().body("Block").and_then(crate::ModelBody::volume).unwrap();
-        assert!((volume - 7800.0).abs() < 1.0, "{when}: {volume}");
-    }
+    (doc, peg, split)
 }
 
 /// Only what can be past the limit is marked, and only in a design saved before.

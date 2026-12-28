@@ -711,7 +711,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 }),
                 _ => solidcraft_doc::records_kept_piece(nf).then(Vec::new),
             };
-            // Nor does a pasted split read its pieces' names another way than the original (#42797).
+            // A pasted split orders its pieces as its original does (#42797).
             nf.numbered_piece_order = f.numbered_piece_order && matches!(nf.kind, FeatureKind::Split { .. });
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another

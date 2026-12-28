@@ -455,26 +455,18 @@ fn numbered_body(b: &ModelBody) -> &ModelBody {
 }
 
 /// The names of `b`'s faces as builds before #38347 gave them: by their numbers where the body is
-/// past [`MAX_DEPTH`], else as today.
+/// past [`MAX_DEPTH`], else as today. A body kept from an earlier evaluation or in a saved model
+/// may not know that any more (a moved copy has neither its source nor a depth of its own), and one
+/// made from it may count its features from the start again: there each face says it itself, by the
+/// number it answers to ([`numbered_too`]).
 pub(crate) fn names_with_numbers(b: &ModelBody) -> Arc<Vec<String>> {
     let body = numbered_body(b);
-    match body.names.depth() {
-        Some(depth) if depth >= MAX_DEPTH => Arc::new((0..face_count(body)).map(|k| by_number(&body.name, k)).collect()),
-        Some(_) => face_names(b),
-        None => numbers_kept(b).map_or_else(|| face_names(b), Arc::new),
+    if !body.names.is_saved() && body.names.depth().is_some_and(|depth| depth >= MAX_DEPTH) {
+        return Arc::new((0..face_count(body)).map(|k| by_number(&body.name, k)).collect());
     }
-}
-
-/// The numbers the faces of `b` answer to (see [`numbered_too`]), whatever body they are numbered
-/// on: a moved copy kept for the next evaluation or in a saved model has its source's names, but
-/// neither the source nor its depth. `None` where a face has none.
-fn numbers_kept(b: &ModelBody) -> Option<Vec<String>> {
     let names = names(b);
-    let number = |(k, face): (usize, &crate::history_names::FaceInfo)| {
-        let end = format!(":face:{k}");
-        face.synonyms.iter().find(|name| name.ends_with(&end) && is_number(name)).cloned()
-    };
-    if names.info.is_empty() { None } else { names.info.iter().enumerate().map(number).collect() }
+    let number = |face: usize| names.info.get(face).and_then(|info| info.synonyms.iter().find(|name| is_number(name)));
+    Arc::new(names.faces.iter().enumerate().map(|(face, name)| number(face).unwrap_or(name).clone()).collect())
 }
 
 /// Whether `name` is the number of a face of `b` (see [`by_number`]).

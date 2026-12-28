@@ -132,7 +132,7 @@ fn a_pasted_split_reads_its_pieces_names_as_its_original_does() {
     slot(&mut s, "Body1");
     for name in ["Split", "Later"] {
         let id = s.doc.find_feature(name).unwrap().id;
-        s.doc.feature_mut(id).unwrap().numbered_piece_order = true;
+        s.doc_mut().feature_mut(id).unwrap().numbered_piece_order = true;
     }
     let all: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
     let copy = copy_features(&mut s, &all, 90.0);
