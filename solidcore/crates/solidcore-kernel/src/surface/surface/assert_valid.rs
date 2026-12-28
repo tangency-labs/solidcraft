@@ -927,6 +927,18 @@ pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
     net_doubles_back(k, s, &part, tol)
 }
 
+/// [`fails_net_fold_test`] on a B-spline surface.
+fn spline_fails_net_fold_test(k: &Kernel, s: &BSplineSurface) -> Result<bool> {
+    fails_net_fold_test(k, &Surface::from(s.clone()))
+}
+
+/// (not upstream) The readings of a net that doubles back which a curve network, a layer below,
+/// is handed ([`crate::nurbs::network::network_surface_noted`]).
+pub const NET_FOLD_TESTS: crate::nurbs::network::FoldTests = crate::nurbs::network::FoldTests {
+    net: spline_fails_net_fold_test,
+    lines: grid_has_non_monotonic_points_to_rounding,
+};
+
 /// With positive weights a control line whose successive points advance along
 /// its chord has a monotone projection. Require a margin for the Euclidean
 /// conversion, the two differences and their dot product.
@@ -2435,14 +2447,10 @@ fn clean_plane_with_nurb_valid(k: &Kernel, s: &Surface, p: &Plane) -> Result<boo
     let p01 = Point3::new(c01.x, c01.y, c01.z);
     let p10 = Point3::new(c10.x, c10.y, c10.z);
     let p11 = Point3::new(c11.x, c11.y, c11.z);
-    if p00.distance(p10) <= min_side
+    Ok(!(p00.distance(p10) <= min_side
         || p01.distance(p11) <= min_side
         || p00.distance(p01) <= min_side
-        || p10.distance(p11) <= min_side
-    {
-        return Ok(false);
-    }
-    Ok(true)
+        || p10.distance(p11) <= min_side))
 }
 
 /// `SmPlane::AssertValid`.

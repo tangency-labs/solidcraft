@@ -15,6 +15,7 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, number_problem, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
+use crate::schema::parameters::WarnedFeature;
 use crate::schema::sketch::{
     AxisAlignParams, AxisAlignResult, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained,
     ConstraintResult, EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult,
@@ -139,7 +140,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH").icon("finish").enabled(super::has_sketch_edit).noundo()
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::FinishResult>)
-        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`"),
+        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`, and in `warnings` the features whose warning the edit gave, changed or ended, as {feature, warning}: the warning now, null when it ended"),
     CommandSpec::new("sketch.cancel", "Cancel Sketch", crate::checked!("sketch.cancel", cancel_sketch))
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH")
@@ -391,7 +392,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::symmetry)
         .contract(&SYMMETRY_CONTRACT)
         .output(output_schema_for::<SymmetryResult>)
-        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide (left out: endpoints, or lines for two lines whose ends cannot mirror, such as lines with different dimensioned lengths); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
+        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide (left out: endpoints, or lines for two lines whose ends cannot mirror, such as lines with different dimensioned lengths); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created), or for 3D points, lines, arcs and splines a plane: xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face; or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
     CommandSpec::new("sketch.constraint.horizontal", "Horizontal", crate::checked!("sketch.constraint.horizontal", c_horizontal))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -603,6 +604,19 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
+    edit_solved_reading(s, id, strict, analysis, f, |out, _| out)
+}
+
+/// [`edit_solved`], with `read` making the reply from what `f` returned and the solved sketch: the
+/// place for whatever holds a point by its index, since points a rebuilt offset left go after it.
+fn edit_solved_reading<T, U>(
+    s: &mut Session,
+    id: u64,
+    strict: bool,
+    analysis: Analysis,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
+    read: impl FnOnce(T, &Sketch) -> U,
+) -> Result<(U, Option<SolveReport>)> {
     #[cfg(test)]
     design_copies::record();
     let mut doc = (*s.doc).clone();
@@ -614,7 +628,12 @@ pub(super) fn edit_solved<T>(
         .is_some_and(|(sketch, after, revision)| *sketch == id && std::sync::Arc::ptr_eq(after, &s.doc) && *revision == s.revision);
     let (mut sk, steps) = EditSteps::start(s, &doc, id, strict, fresh)?;
     let (out, left) = f(&mut sk, &mut doc)?;
-    let rep = steps.finish(&doc, &mut sk, left, analysis)?;
+    let mut rep = steps.finish(&doc, &mut sk, left, analysis)?;
+    let out = read(out, &sk);
+    let gone = sk.drop_offset_leftovers();
+    if let Some(rep) = rep.as_mut() {
+        rep.forget_points(&gone);
+    }
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     Ok((out, rep))
@@ -1008,6 +1027,36 @@ fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
         return None;
     }
     Some(sk.radius(first)?.max(sk.radius(second)?))
+}
+
+/// Why a value edit that turns the solved sketch `before` over is refused, when a rounded corner
+/// has no room for the radius `asked` gives it (#41698): the corner and the radius it must stay
+/// below. `None` when the edit changes anything but radii or moves what the sketch projects, since
+/// the lines then move too.
+pub(crate) fn round_too_large(doc: &solidcraft_doc::Document, before: &Sketch, asked: &Sketch) -> Option<String> {
+    let was = before.driving_values();
+    let only_radii = asked
+        .constraints
+        .iter()
+        .filter(|c| !c.driven)
+        .all(|c| matches!(c.kind, ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. }) || was.get(&c.id).copied() == c.kind.value());
+    // Each projected point, and each projected curve with the numbers it has besides its points.
+    let projected = |sk: &Sketch| -> (Vec<_>, Vec<_>) {
+        let points = sk.points.iter().filter(|p| p.link.is_some()).map(|p| (p.id.clone(), p.pos.x, p.pos.y));
+        let curves = sk.curves.iter().filter(|c| c.link.is_some()).map(|c| (c.id.clone(), c.kind.clone()));
+        (points.collect(), curves.collect())
+    };
+    if !only_radii || projected(before) != projected(asked) {
+        return None;
+    }
+    let round = before.round_without_room(asked)?;
+    let shown = |v: f64| super::sketch_modify::length_shown(doc, v, || format!("{} mm", super::sketch_modify::plain_millimetres(v)));
+    Some(format!(
+        "the radius {} is too large for the rounded corner {}: with the lines beside it as they are, it must be smaller than {}",
+        shown(round.radius),
+        round.arc,
+        shown(round.largest)
+    ))
 }
 
 /// A solve moving some point further than this many times the sketch's size (and its largest
@@ -2034,7 +2083,8 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) });
+        let warned = continuing.map_or_else(|| Some(std::sync::Arc::new(WarnedFeature::before(&s.model.results))), |entry| entry.warned.clone());
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2067,6 +2117,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
+        warned: None,
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
         edit_redo_len: None,
@@ -2188,7 +2239,7 @@ fn goes_when_finished(s: &Session, id: u64) -> bool {
 /// not the whole session the person had drawn.
 pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> Result<Value> {
     // Leaving the sketch closes the group open in it, in the edit's last step.
-    super::sketch_group::close_on_leaving(s);
+    super::sketch_group::close_on_leaving_checked(s, "sketch.finish")?;
     let id = s.active_sketch.take();
     s.sketching_view = None;
     let profiles = id.and_then(|i| s.model.state().sketch(i).map(|ss| ss.profiles.len())).unwrap_or(0);
@@ -2261,29 +2312,48 @@ fn edit_history_start(s: &Session, entry: &SketchEntry) -> Option<usize> {
 /// undone with it. One Undo then takes back one change of the sketch, not the whole session.
 fn keep_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>) {
     let Some(start) = edit_history_start(s, entry) else { return };
-    for step in s.undo.get_mut(start..).unwrap_or_default() {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
+    // Each snapshot stands alone. Skip just the intermediate edits that cannot be closed.
+    s.undo.extract_if(start.., |step| !complete_edit_step(step, marker)).for_each(drop);
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
+}
+
+/// Normalize retained redo snapshots from a finished sketch edit, dropping any model redo step
+/// (and further-future model redo steps built on it) whose open patterned seed cannot close
+/// cleanly so Redo can never restore a detached pattern copy.
+fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Option<usize>) {
+    let mut poisoned_model = false;
+    let mut keep = vec![true; redo.len()];
+    for (step, retain) in redo.iter_mut().zip(&mut keep).rev() {
+        if poisoned_model && step.part.is_none() {
+            *retain = false;
+        } else if step.active_sketch == Some(sketch) && !complete_edit_step(step, marker) {
+            *retain = false;
+            poisoned_model = true;
         }
     }
-    for step in &mut s.redo {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
-        }
-    }
+    let mut idx = 0;
+    redo.retain(|_| {
+        let ok = keep[idx];
+        idx += 1;
+        ok
+    });
 }
 
 /// A step of a finished sketch's edit describes the whole design: the temporary rollback the
 /// edit used is undone with it, and the sketch is closed, as another edit left it.
-fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) {
+fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) -> bool {
     use std::sync::Arc;
     let doc = Arc::make_mut(&mut step.doc);
     doc.marker = marker.filter(|m| *m < doc.features.len());
-    super::sketch_group::close_open_groups(doc);
+    // A drawing step restores only its drawing, never this model sketch.
+    if step.part.is_none() && !super::sketch_group::try_close_open_groups(doc) {
+        return false;
+    }
     step.active_sketch = None;
     step.sketching_view = None;
     step.sketch_restore_marker = None;
     step.sketch_entry = None;
+    true
 }
 
 /// Fold only the steps still belonging to this edit. Its snapshots describe the complete
@@ -2332,18 +2402,9 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
         });
         s.trim_undo_history();
     }
-    // Redo of a step undone while editing must not reopen a finished temporary rollback.
-    for snap in &mut s.redo {
-        if snap.active_sketch == Some(entry.sketch) {
-            let doc = Arc::make_mut(&mut snap.doc);
-            doc.marker = marker.filter(|m| *m < doc.features.len());
-            super::sketch_group::close_open_groups(doc);
-            snap.active_sketch = None;
-            snap.sketching_view = None;
-            snap.sketch_restore_marker = None;
-            snap.sketch_entry = None;
-        }
-    }
+    // Redo of a step undone while editing must not reopen a finished temporary rollback or
+    // normalize an unclosable open patterned seed into a detached pattern.
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2659,9 +2720,10 @@ pub(super) fn corner_arg(doc: &solidcraft_doc::Document, sk: &Sketch, p: &Value,
 }
 
 /// How the text form of a snap begins: a midpoint, a point on a curve, a crossing of two curves, a
-/// model vertex. Read by `is_snap`, the rectangle corners' schema pattern and the rectangle tools'
-/// `held`; `snap_points` and the other drawing tools still keep their own copies.
-pub const SNAP_PREFIXES: [&str; 4] = ["mid:", "on:", "x:", "vertex:"];
+/// model vertex, or another sketch's point or line midpoint. Read by `is_snap`, the rectangle
+/// corners' schema pattern and the rectangle tools' `held`; `snap_points` and the other drawing
+/// tools still keep their own copies.
+pub const SNAP_PREFIXES: [&str; 5] = ["mid:", "on:", "x:", "vertex:", "sketch:"];
 
 /// Whether a point argument is a snap `sketch_project::snap_points` turns into a point: a click
 /// snapped while drawing (`"mid:<line>"`, `"on:<curve>:x,y"`, `"x:<a>+<b>:x,y"`, `"vertex:x,y,z"`)
@@ -4790,11 +4852,12 @@ fn same_coincident_cluster(sk: &Sketch, a: usize, b: usize) -> bool {
     false
 }
 
-/// Whether nothing holds the sketch point `p` where it is: not fixed, not projected, and with no
-/// Fix constraint on it.
+/// Whether nothing holds the sketch point `p` where it is: not fixed, itself or with a curve it
+/// belongs to, not projected, and with no Fix constraint on it.
 fn point_free(sk: &Sketch, p: usize) -> bool {
     sk.points.get(p).is_some_and(|pt| !pt.fixed && pt.link.is_none() && pt.exprs.is_none())
         && !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Fix { p: q } if q == p))
+        && !sk.curves.iter().any(|c| c.fixed && c.kind.uses(p))
 }
 
 /// Turn the line from `a` to `b` to horizontal (`horizontal`) or vertical, keeping its length and
@@ -5524,6 +5587,9 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.symmetry";
     let mode = SymmetryMode::read(p.get("mode")).map_err(|err| bad(cmd, err))?;
     let mode_left_out = p.get("mode").is_none();
+    if let Some(reply) = super::sketch_3d::symmetry_3d(s, p, cmd)? {
+        return Ok(reply);
+    }
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
     let mut mirrored_lines_instead = false;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
@@ -7261,8 +7327,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What remained of these projections is normal geometry now, and why.
     let broken_links = broken.into_iter().map(|(link, why)| BrokenLink { link, why }).collect();
-    let released_patterns =
-        if patterns.is_empty() { Vec::new() } else { sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(&patterns) };
+    let released_patterns = super::sketch_modify::released_patterns(s, p, cmd, &patterns)?;
     reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, released_patterns, param_warnings: Vec::new() })
 }
 
@@ -7655,7 +7720,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::target(s, p, cmd)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
-    let (picked, rep) = edit_solved(s, id, false, Analysis::Freedom, |sk, _| {
+    let picks = |sk: &mut Sketch, _: &mut solidcraft_doc::Document| {
         if moves.len() > sk.points.len().max(1) {
             return Err(bad(cmd, "`moves` lists more moves than the sketch has points"));
         }
@@ -7717,16 +7782,16 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         Ok((picked, solved_before.map_or(Left::Unsolved, Left::MovedFrom)))
-    })?;
-    let solved = sketch_store::read(&s.doc, id).ok();
-    let moved: Vec<MovedPoint> = picked
-        .iter()
-        .map(|(q, to)| {
-            let point = solved.and_then(|sk| sk.points.get(*q)).map(|pt| pt.id.clone());
-            let at = solved.and_then(|sk| sk.point(*q));
-            MovedPoint { point, to: [to.x, to.y], at: at.map(|a| [a.x, a.y]), reached: at.is_some_and(|a| a.dist(*to) <= 1e-6) }
-        })
-        .collect();
+    };
+    let moved = |picked: Vec<(usize, Vec2)>, solved: &Sketch| -> Vec<MovedPoint> {
+        let moved = |(q, to): (usize, Vec2)| {
+            let point = solved.points.get(q).map(|pt| pt.id.clone());
+            let at = solved.point(q);
+            MovedPoint { point, to: [to.x, to.y], at: at.map(|a| [a.x, a.y]), reached: at.is_some_and(|a| a.dist(to) <= 1e-6) }
+        };
+        picked.into_iter().map(moved).collect()
+    };
+    let (moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
@@ -7781,7 +7846,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let analysis = if live { Analysis::Full } else { Analysis::Freedom };
-    let (d, rep) = edit_solved(s, id, false, analysis, |sk, doc| {
+    let step = |sk: &mut Sketch, doc: &mut solidcraft_doc::Document| {
         let r = p.get("entity").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`entity` must be a sketch point or curve"))?;
         let e = ent(sk, r).ok_or_else(|| bad(cmd, format!("unknown sketch entity `{r}`")))?;
         let with = match p.get("with") {
@@ -7812,11 +7877,11 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
         // A live frame's held solve is its only one; otherwise the sketch's own solve reports
         // its degrees of freedom.
         Ok((d, if live && last.is_some() { left } else { left.solve_again() }))
-    })?;
+    };
     // Lines retain the grabbed material point through rotation. Other entities report how the
     // moving point that got furthest toward `to` moved (`Dragged::at`).
-    let sk = sketch_store::read(&s.doc, id)?;
-    let at = d.at(sk, from, to);
+    let grabbed = |d: drag::Dragged, sk: &Sketch| (d.at(sk, from, to), d);
+    let ((at, d), rep) = edit_solved_reading(s, id, false, analysis, step, grabbed)?;
     let rep = rep.or_else(|| last.map(|ss| SolveReport { status: solidcraft_sketch::SolveStatus::Solved, failing: Vec::new(), ..ss.report.clone() }));
     let out = reply(
         cmd,
@@ -7962,7 +8027,7 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.solve";
     if s.sheet_sketching() {
         let entry = sketch_store::sheet_target(s, p, cmd)?;
-        let solved = s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?;
+        let solved = s.drawing(cmd)?.open_sheet_sketch(&s.doc, entry.sketch)?;
         let profiles = solidcraft_sketch::find_drawn_profiles(&solved.sketch).len();
         return Ok(json!({
             "status": solved.report.status,

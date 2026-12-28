@@ -9,6 +9,9 @@ use crate::record::brep;
 /// Why a delete grown past the pick (`delete_faces_grown`) deleted faces beyond it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Growth {
+    /// The other pieces of a picked curved face, which the body holds as several faces on one
+    /// surface: a round opened by a later cut and parted along its surface's seam.
+    Continued,
     /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
     Enclosed,
     /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
@@ -284,6 +287,15 @@ pub enum ExtendNote {
     TangentFollowsSurface,
 }
 
+/// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidePart {
+    /// The point of the side's new stretch farthest from that sheet.
+    pub at: Vec3,
+    /// How far it is from it, the shortest way (mm).
+    pub gap: f64,
+}
+
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
 impl<B> Clone for ExtendLimit<'_, B> {
     fn clone(&self) -> Self {
@@ -359,6 +371,12 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// Whether a section loop that is one full circle, after a full circle on a parallel section,
+    /// starts at the angle the circle before starts at (`true`, the default: where a circle was
+    /// drawn from does not twist the walls), or keeps the start it was drawn from (`false`: a
+    /// ruled loft between circles drawn a quarter turn apart is a hyperboloid). Only the plain
+    /// skin moves a circle's start; with connectors or an end angle every start is kept anyway.
+    pub align_circle_seams: bool,
     /// The sections are spaced as before #33625, by the distances between their homogeneous
     /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
     /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
@@ -367,6 +385,11 @@ pub struct LoftShape {
     /// points, as before #38055, so a loft made then keeps the shape it had, creased at the arcs'
     /// ends. Off, it leaves by the distances between the circles' points: round about one axis.
     pub control_point_ends: bool,
+    /// Where an open section has fewer curves than another, its longest is cut in half, and of two
+    /// equally long ones always the last. Off, the rounding of their lengths says which, as before
+    /// #38790, so a loft made then keeps its shape, but one moved by a hair can come out as another.
+    /// Closed sections are matched the old way whatever it says.
+    pub steady_halves: bool,
 }
 
 impl Default for LoftShape {
@@ -376,8 +399,10 @@ impl Default for LoftShape {
             leave: [LoftLeave::default(); 2],
             continuity: [crate::Continuity::G0; 2],
             draft: [0.0; 2],
+            align_circle_seams: true,
             homogeneous_spacing: false,
             control_point_ends: false,
+            steady_halves: false,
         }
     }
 }
@@ -723,6 +748,18 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+}
+
+/// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
+/// kernel's body.
+#[derive(Debug)]
+pub enum ClosedLoftSection<'a, B> {
+    /// A closed chain of `body`'s edges, each picked by a point on it.
+    Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
+    /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
+    /// segment before on one drawn curve the sketch gives only as chords (none given: none). A
+    /// path in space says so itself: a polyline is one drawn curve.
+    Curves { section: &'a SpaceLoftSection, chords: &'a [bool] },
 }
 
 /// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
@@ -1253,6 +1290,18 @@ pub struct BoundaryCurve<'a, B> {
     pub source: CurveSource<'a, B>,
     pub continuity: crate::Continuity,
     pub strength: f64,
+}
+
+/// What a caller may want to say about a boundary surface that built (`boundary_surface_noted`),
+/// of a curve with G1 or G2, by its label.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoundaryNote {
+    /// At its full length the tangent across this curve turns the surface back over itself beside
+    /// it, so that Stitch would refuse it: the surface was built with this tangent strength there.
+    Eased { label: String, strength: f64 },
+    /// The surface turns back over itself beside this curve, and Stitch refuses it: no shorter
+    /// tangent tried cured it, or the tangent strength was the user's own.
+    TurnsBack { label: String },
 }
 
 /// The kind of surface a face lies on, as a person modelling would name it.
