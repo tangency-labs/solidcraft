@@ -8838,28 +8838,26 @@ pub(super) fn name_cleared_parts(s: &mut Session, id: u64, before: &[String]) {
 /// The parts of the mesh conversion `id` that an edit gives other names than they had as `before`
 /// stay where they were moved to: a design of an earlier version keeps that by the body's name. All
 /// are read before any is written, as two names can be exchanged. A name another body has is left
-/// alone: the part gets another one once it is built.
-pub(super) fn carry_places_to_renamed_parts(s: &mut Session, id: u64, before: &[String]) {
+/// alone: the part gets another one once it is built, and those parts are returned, each by its number
+/// with the name its place is kept under, for [`place_parts_named_otherwise`].
+pub(super) fn carry_places_to_renamed_parts(s: &mut Session, id: u64, before: &[String]) -> Vec<(usize, String)> {
     if s.doc.body_offsets.is_empty() {
-        return;
+        return Vec::new();
     }
-    let Some(f) = s.doc.feature(id) else { return };
-    let FeatureKind::MeshConvert { body, .. } = &f.kind else { return };
+    let Some(f) = s.doc.feature(id) else { return Vec::new() };
+    let FeatureKind::MeshConvert { body, .. } = &f.kind else { return Vec::new() };
     let first = |i: usize, name: &String| f.body_names.iter().position(|other| other == name) == Some(i);
     let elsewhere = |name: &String| {
         s.model.state().bodies.iter().any(|b| b.feature != id && b.name == *name)
             || (*name != body.0 && s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
     };
-    let renamed: Vec<(String, String)> = before
-        .iter()
-        .zip(&f.body_names)
-        .enumerate()
-        .filter(|(i, (old, new))| old != new && !old.is_empty() && !new.is_empty() && first(*i, new))
-        .filter(|(_, (old, new))| !elsewhere(old) && !elsewhere(new))
-        .map(|(_, (old, new))| (old.clone(), new.clone()))
-        .collect();
+    let asked = before.iter().zip(&f.body_names).enumerate();
+    let asked = asked.filter(|(_, (old, new))| old != new && !old.is_empty() && !new.is_empty() && !elsewhere(old));
+    let (free, taken): (Vec<_>, Vec<_>) = asked.partition(|(i, (_, new))| first(*i, new) && !elsewhere(new));
+    let left = taken.into_iter().filter(|(_, (old, _))| s.doc.body_offsets.contains_key(*old)).map(|(i, (old, _))| (i, old.clone())).collect();
+    let renamed: Vec<(String, String)> = free.into_iter().map(|(_, (old, new))| (old.clone(), new.clone())).collect();
     if renamed.is_empty() {
-        return;
+        return left;
     }
     let offsets = &mut s.doc_mut().body_offsets;
     let places: Vec<_> = renamed.iter().map(|(old, _)| offsets.remove(old)).collect();
@@ -8869,6 +8867,30 @@ pub(super) fn carry_places_to_renamed_parts(s: &mut Session, id: u64, before: &[
             None => offsets.remove(&new),
         };
     }
+    left
+}
+
+/// The parts of the built mesh conversion `id` that asked for a name another body has go back to where
+/// they were moved to: `left` gives each one's number and the name its place is kept under, which goes
+/// to the name it was given instead. A place kept under that one already stays. The design is evaluated
+/// again only where a place moved.
+pub(super) fn place_parts_named_otherwise(s: &mut Session, id: u64, left: &[(usize, String)]) {
+    if left.is_empty() {
+        return;
+    }
+    let parts = converted_parts(s, id);
+    let given = left.iter().filter_map(|(i, old)| Some((old, parts.get(*i)?)));
+    let moves: Vec<_> = given.filter(|(old, new)| !parts.contains(old) && !s.doc.body_offsets.contains_key(*new)).collect();
+    if moves.is_empty() {
+        return;
+    }
+    let offsets = &mut s.doc_mut().body_offsets;
+    for (old, new) in moves {
+        if let Some(place) = offsets.remove(old) {
+            offsets.insert(new.clone(), place);
+        }
+    }
+    s.refresh();
 }
 
 /// Names that an edit gave to other parts than before (two exchanged, or each moved on by one) take

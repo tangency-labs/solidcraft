@@ -6950,6 +6950,8 @@ impl Session {
         .then(|| self.model.state());
         let unbuilt_conversions = if track_copy_appearances { cmd::unbuilt_conversions(self) } else { Vec::new() };
         let built_conversions = if track_copy_appearances { cmd::built_conversions(self) } else { Vec::new() };
+        // Deferred edits this command evaluates stay in the design when it fails.
+        let deferred_conversions = self.deferred_dirty.then(|| self.deferred_conversions.clone());
         let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
         // Undo, redo, a rolled-back batch or a cancelled sketch may have put back a design with an
         // older id counter: an edit starts past every id the session gave out (#28014), as part of
@@ -7380,6 +7382,11 @@ impl Session {
                         self.refresh_render(&previous_doc);
                     } else {
                         self.refresh();
+                        // As where the edits are evaluated by themselves (#38132 review).
+                        if let Some((unbuilt, built)) = deferred_conversions.filter(|_| self.replacements == replacements) {
+                            cmd::carry_looks_to_built(self, &unbuilt);
+                            cmd::carry_looks_to_added(self, &built);
+                        }
                     }
                 }
                 if let Some((nets, comb)) = before_inspection_picks

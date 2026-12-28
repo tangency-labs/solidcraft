@@ -1607,6 +1607,57 @@ fn a_standard_solid_follows_a_place_stored_for_it_later() {
     stands(&s, 20.);
 }
 
+/// #38132 review: a part asks for a name another body has and gets a numbered one. The place it was
+/// moved to goes along under that name, and the other body keeps its own: the part stood at the mesh.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_that_asks_for_a_taken_name_stays_where_it_was_moved_to() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"X"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+    let at = |x: f64| solidcraft_doc::rigid(Vec3::new(x, 0., 0.), Vec3::ZERO, Vec3::Z, 0.);
+    s.doc_mut().body_offsets.insert("B".into(), at(500.));
+    s.doc_mut().body_offsets.insert("X".into(), at(-40.));
+    s.refresh();
+    let boxes = |s: &Session| -> Vec<_> {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().map(|b| b.mesh().bounds()).map(|b| [b.min.x, b.min.y, b.max.x, b.max.y].map(|c| c.round())).collect()
+    };
+    let before = boxes(&s);
+    assert!(before.iter().any(|b| b[0] >= 500.) && before.iter().any(|b| b[0] == -40.), "{before:?}");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","X"]}}));
+    assert_no_errors(&s);
+    let mut names = body_names(&s);
+    names.sort();
+    assert_eq!(names, ["A", "X", "X (2)"]);
+    assert_eq!(boxes(&s), before);
+    assert!(!s.doc.body_offsets.contains_key("B"), "the name given up keeps no place");
+}
+
+/// #38132 review: the edit that adds a part is left to be evaluated later, and the command that
+/// evaluates it fails. The added part stays, with the first one's looks: it had none.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_added_by_a_deferred_edit_takes_its_looks_also_when_the_next_edit_fails() {
+    let mut s = mesh_of_blocks(2);
+    let three = mesh_of_blocks(3);
+    let import = |s: &Session| s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::MeshImport { .. })).cloned().unwrap();
+    run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"X"}));
+    let other = s.doc.features.last().unwrap().id;
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    let FeatureKind::MeshImport { meshes, .. } = import(&three).kind else { panic!("the import of the mesh") };
+    let id = import(&s).id;
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"meshes": serde_json::to_value(&meshes).unwrap()}}));
+    s.set_defer_edit_refreshes(false);
+    assert!(s.execute("timeline.edit", &json!({"feature": other, "set": {"height": "0"}})).is_err());
+    assert!(body_names(&s).contains(&"Mesh (3)".to_string()), "{:?}", body_names(&s));
+    assert_eq!(s.doc.materials.get("Mesh (3)").map(String::as_str), Some("Steel"));
+}
+
 /// #38132 review: the name of a part is cleared while the conversion is not built. The part comes back
 /// under a name made for it, with the material and appearance it had: it took the first one's.
 #[test]
