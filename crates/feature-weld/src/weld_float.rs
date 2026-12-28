@@ -1135,7 +1135,7 @@ fn exact_bodies(region: &Region2, run: &[(PathSeg, Plane)]) -> Result<Vec<Body>>
 }
 
 /// The section's region filled as `options` asks.
-fn fill_section(section: &FloatSection, options: &FillOptions) -> Result<ChannelFill> {
+pub(crate) fn fill_section(section: &FloatSection, options: &FillOptions) -> Result<ChannelFill> {
     let filled = match *section {
         FloatSection::Fillet { legs: [z1, z2], angle, flip_side, flip_up } => {
             if !(z1.is_finite() && z2.is_finite() && z1 > 0.0 && z2 > 0.0) {

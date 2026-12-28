@@ -152,13 +152,14 @@ pub fn weld_workers() -> usize {
 pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWeld> {
     let parts: Vec<&ModelBody> = state.bodies.iter().collect();
     let out = left_out(&doc.features, doc.marker);
+    let flat = flat_sheets(&doc.features, doc.marker, state);
     // several at a time: no weld reads another, and each is saved below in the design's order
     let found = solidcraft_kernel::map_on_threads(&doc.welds, weld_workers(), |record| {
         if record.settings.path.is_some() {
             return Ok((follow_floating(&record.settings, state), None));
         }
         // a part unfolded flat: hidden, never followed onto the flat (its picks stay for the refold)
-        match hidden_in_flat(&record.settings, &doc.features, doc.marker) {
+        match hidden_in_flat(&record.settings, &flat, state) {
             Some(why) => Err(WeldStatus::Suppressed(why)),
             None => Ok(follow(&record.settings, &parts)),
         }
@@ -198,31 +199,56 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
     followed
 }
 
-/// Why the weld `settings` describe is hidden: a part it is picked on is unfolded flat at the end
-/// of the timeline (`features`, rolled back to `marker`) by an Unfold the design keeps, with no
-/// Refold of it after (WS1, AlexanderMech 18 Dec: welds are hidden in the flat and back on refold, and
-/// none is converted to a body while flat). `None` where none of its parts is flat.
-// shortcut: an Unfold or Refold that names no body (the design's one sheet) is not followed; name
-// the body if such a design is welded
-pub fn hidden_in_flat(settings: &WeldSettings, features: &[Feature], marker: Option<usize>) -> Option<String> {
-    let mut flat: BTreeMap<&str, &str> = BTreeMap::new();
+/// The sheets unfolded flat at the end of the timeline (`features`, rolled back to `marker`), each
+/// with the Unfold that did it: read from `model`, the design's model there, where it holds its
+/// sheets.
+// shortcut: a world placed of components holds no sheets, so there an Unfold or Refold that names
+// no body is not followed; give the model itself, as the session does
+pub fn flat_sheets(features: &[Feature], marker: Option<usize>, model: &ModelState) -> BTreeMap<String, String> {
+    let mut flat: BTreeMap<String, String> = BTreeMap::new();
+    let mut last = None;
     for (i, f) in features.iter().enumerate() {
         if f.suppressed || marker.is_some_and(|m| i >= m) {
             continue;
         }
-        if let FeatureKind::SheetUnfold { body: Some(body), refold, .. } = &f.kind {
-            if *refold {
+        let FeatureKind::SheetUnfold { body, refold, .. } = &f.kind else { continue };
+        if !*refold {
+            last = Some(&f.name);
+        }
+        match body {
+            Some(body) if *refold => {
                 flat.remove(&**body);
-            } else {
-                flat.insert(&**body, f.name.as_str());
             }
+            Some(body) => {
+                flat.insert((**body).to_owned(), f.name.clone());
+            }
+            None => {}
         }
     }
+    let Some(last) = last else { return BTreeMap::new() };
+    if model.surface_sheets.is_empty() {
+        return flat;
+    }
+    let by = |sheet: &str| flat.get(sheet).unwrap_or(last).clone();
+    model.surface_sheets.iter().filter(|s| s.unfolded).map(|s| (s.body.clone(), by(&s.body))).collect()
+}
+
+/// Why the weld `settings` describe is hidden: a part it is picked on is among `flat`, the sheets
+/// unfolded flat ([`flat_sheets`]), in `world`, where the parts are placed (WS1, AlexanderMech 18 Dec:
+/// welds are hidden in the flat and back on refold, and none is converted to a body while flat).
+/// `None` where none of its picked parts is flat; one it finds by contact is the caller's to ask
+/// ([`flat_part`]).
+pub fn hidden_in_flat(settings: &WeldSettings, flat: &BTreeMap<String, String>, world: &ModelState) -> Option<String> {
+    settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).find_map(|part| flat_part(part, flat, world))
+}
+
+/// Why a weld on the part `part` of `world` is hidden, where that is one of the sheets `flat`, or
+/// another placement of one (B39-5: `Tray (Asm:2)` is flat with `Tray`).
+pub fn flat_part(part: &str, flat: &BTreeMap<String, String>, world: &ModelState) -> Option<String> {
     if flat.is_empty() {
         return None;
     }
-    let part = settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).find(|part| flat.contains_key(part))?;
-    let by = flat.get(part)?;
+    let by = flat.get(part).or_else(|| flat.get(world.body(part)?.definition_name()))?;
     Some(format!("part `{part}` is unfolded flat by `{by}`: the weld is hidden until it is refolded"))
 }
 

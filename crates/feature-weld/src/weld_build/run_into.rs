@@ -254,7 +254,7 @@ pub(super) fn length(v: P3) -> f64 {
 }
 
 /// The point halfway along `line` (two points or more).
-fn middle_of(line: &[P3]) -> P3 {
+pub(super) fn middle_of(line: &[P3]) -> P3 {
     if let [a, b] = line { vscale(vadd(*a, *b), 0.5) } else { line[line.len() / 2] }
 }
 

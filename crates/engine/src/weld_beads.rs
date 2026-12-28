@@ -401,11 +401,12 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
 /// run: a seam's. None for the others, whose beads tell it themselves ([`strips`]).
 fn run_of(settings: &WeldSettings, model: &ModelState) -> Option<cad_geom::strip::Course> {
     let parts: Vec<(&str, &Body)> = model.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    if settings.weld_type != "seam" {
-        return None;
-    }
-    let (path, up) = solidcraft_doc::weld_build::seam_run(settings, &parts)?;
-    let half = settings.size.get("w")? / 2.0;
+    let (path, up, half) = if settings.weld_type == "seam" {
+        let (path, up) = solidcraft_doc::weld_build::seam_run(settings, &parts)?;
+        (path, up, settings.size.get("w")? / 2.0)
+    } else {
+        solidcraft_doc::weld_build::relief_run(settings, &parts)?
+    };
     Some(cad_geom::strip::Course { path: path.into_iter().map(Vec3::from).collect(), up: up.into(), half })
 }
 
@@ -1364,7 +1365,7 @@ impl Session {
                 }
             }
         }
-        let unfolds = self.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetUnfold { .. }));
+        let flat = solidcraft_doc::weld_follow::flat_sheets(&self.doc.features, self.doc.marker, &self.model.state());
         self.share_touches(held);
         let live: Vec<u64> = self
             .doc
@@ -1372,7 +1373,7 @@ impl Session {
             .iter()
             .filter(|weld| !weld.suppressed && !converted.contains(&weld.id))
             // (a weld on a sheet unfolded flat is hidden until it is refolded, WS1)
-            .filter(|weld| !unfolds || solidcraft_doc::weld_follow::hidden_in_flat(&weld.settings, &self.doc.features, self.doc.marker).is_none())
+            .filter(|weld| solidcraft_doc::weld_follow::hidden_in_flat(&weld.settings, &flat, &world).is_none())
             .map(|weld| weld.id)
             .filter(|id| {
                 !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))

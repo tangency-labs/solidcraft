@@ -1396,6 +1396,9 @@ fn ends_of(ends: [Vec3; 2]) -> [[f64; 3]; 2] {
     ends.map(|p| [p.x, p.y, p.z])
 }
 
+/// Why lengths that all start at or past their joint's end are refused ([`row_spans`]).
+pub(crate) const PAST_END: &str = "the weld starts past the end of its joint: give it a start inside the joint's length";
+
 /// The lengths of `row` along a joint `length` long, as fractions of it from its start (T345), in
 /// order, the ones left out too (6d): lengths starting at or past its end are left out, one
 /// running past it is cut there, with [`FilletNotice::RowPastJoint`]. A length set on its own
@@ -1453,7 +1456,7 @@ pub(crate) fn row_spans(row: &Row, length: f64, joint: usize, notices: &mut Vec<
     let built = laid.iter().filter(|l| !l.skip).count();
     if built == 0 {
         if laid.is_empty() || row.sections.iter().all(|e| !e.skip) {
-            return Err(FilletRefusal::Invalid("the weld starts past the end of its joint: give it a start inside the joint's length"));
+            return Err(FilletRefusal::Invalid(PAST_END));
         }
         return Err(FilletRefusal::AllSectionsSkipped);
     }

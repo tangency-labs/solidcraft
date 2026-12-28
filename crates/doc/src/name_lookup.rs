@@ -202,6 +202,38 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     }
 }
 
+/// The edges of `b` that the one edge named `name` is in now, cut since by a later feature: all those between
+/// its two faces or pieces of them. Empty where the edge is still there under its name, and for a numbered
+/// name (`~k`), whose brothers are other edges.
+pub(crate) fn edge_pieces(b: &ModelBody, name: &str) -> Vec<usize> {
+    let wanted = strip_edge_number(name);
+    if legacy_name(name).is_some() || wanted.len() != name.len() || naming::edge_name_index(b).find_exact(name).is_some() {
+        return Vec::new();
+    }
+    let faces = naming::names(b);
+    let read = WantedEdge::read(wanted);
+    let piece = |fs: &[u32]| match fs {
+        [fa, fb] => read.matches(&faces, *fa as usize, *fb as usize).is_some_and(exactly),
+        _ => false,
+    };
+    b.body.edge_faces_and_points().iter().enumerate().filter(|(_, (fs, _))| piece(fs.as_slice())).map(|(i, _)| i).collect()
+}
+
+/// The faces of `b` that the face named `name` is in now, cut since by a later feature. Empty where the face
+/// is still there, whole or merged into another.
+pub(crate) fn face_pieces(b: &ModelBody, name: &str) -> Vec<usize> {
+    if legacy_name(name).is_some() {
+        return Vec::new();
+    }
+    let names = naming::names(b);
+    let found: Vec<(usize, Match)> =
+        (0..names.faces.len()).filter_map(|i| crate::history_names::matches(&names, i, name).map(|level| (i, level))).collect();
+    if found.iter().any(|(_, level)| *level > Match::Piece) {
+        return Vec::new();
+    }
+    found.into_iter().filter(|(_, level)| *level == Match::Piece).map(|(i, _)| i).collect()
+}
+
 /// The piece a numbered edge name (`~k`) meant when its number finds no edge, but several edges
 /// still lie between the faces it names exactly (`cands`): the one the reference's point lies
 /// on, clear of its ends (see [`edge_through`]), named `wanted` today but for its own number

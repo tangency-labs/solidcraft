@@ -54,6 +54,13 @@ use solidcraft_kernel::api::FaceHit;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, DomeRefusal, DomeShape, KernelError, PointClass, affine};
 
+mod curved;
+mod standing;
+
+pub(crate) use standing::{inner_point, open_room};
+
+pub use curved::{CurvedOpening, openings as curved_openings};
+
 /// Why a plug or slot weld is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum PlugRefusal {
@@ -618,6 +625,18 @@ fn above(fill: &Body, up: [f64; 3], at: [f64; 3], depth: f64) -> Result<Body> {
     let square = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
     let sides: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
     Ok(profiles::extrude_curves(&sides, up, reach, true)?)
+}
+
+/// A block standing on the plane through `centre` square to `up`, `height` high, its sides `half` out from
+/// `centre`.
+pub(crate) fn block(centre: [f64; 3], up: [f64; 3], half: f64, height: f64) -> Result<Body> {
+    // the kernel chooses a direction itself when x runs along up
+    let [_, u] = affine::orthonormal_axes(up, [1.0, 0.0, 0.0])?;
+    let w = affine::apply_point(&affine::rotation([0.0; 3], up, FRAC_PI_2)?, u);
+    let corner = |a: f64, b: f64| std::array::from_fn(|i| centre[i] + (u[i] * a + w[i] * b) * half);
+    let square = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
+    let sides: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
+    Ok(profiles::extrude_curves(&sides, up, height, true)?)
 }
 
 /// The dome of `height` on record face `face` of `body` in `shape`; with none, spherical where the

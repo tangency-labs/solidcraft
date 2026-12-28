@@ -547,7 +547,6 @@ pub(crate) fn find_sunk_joints(parts: [&Body; 2], reach: f64, depth: f64) -> Res
     }
     Ok(without_far_edges(found, tol))
 }
-
 /// Inside corner `joint` as the two parts make it, where its edge lies below the face it was found
 /// on. The kernel finds a corner by the faces' planes within the reach, so an edge on one side of a
 /// thin part is found on the face of its far side as well (two 5 mm bars mitred, a 2 mm lap):

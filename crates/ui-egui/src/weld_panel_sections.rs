@@ -362,7 +362,9 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             // the side is a choice only where the bead can be built on either: a fillet's corner on
             // the other side of the standing part, a groove weld from the plates' other face
             side_choice(sink, state, "side", "Side");
-            let side_hint = if state.weld_type == WeldType::Butt && state.t_one_face {
+            let side_hint = if state.fills_relief() {
+                "Other side: the face on the inside of the corner. Both: a face on each side."
+            } else if state.weld_type == WeldType::Butt && state.t_one_face {
                 "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line). Both: the bevel, and a fillet of its own size behind the stem."
             } else if groove {
                 "Other side: welded from the opposite face. Both: one bead from each face of the double groove."
@@ -386,7 +388,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         // a fillet all around its joint: a bead on each side of the standing part; a run that
         // is closed by itself (a ring round a stud, a rod or a tube) is all around as it is
         // (a sketch has no joint to go round)
-        if state.weld_type == WeldType::Fillet && !state.floating {
+        // (nor a relief filled, whose one corner has nothing to go round)
+        if state.weld_type == WeldType::Fillet && !state.floating && !state.fills_relief() {
             if state.all_around && !no_mark || !(state.no_way_around || no_mark) {
                 render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
             }
@@ -622,7 +625,8 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         // (nor one all around, 12 Dec; a length of either has two, B13 U1)
         let round = state.closed_run || state.round_gap || state.all_around;
         let ring = state.weld_type == WeldType::Fillet && round && !laid_in_lengths(state);
-        if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !ring {
+        // (nor a relief filled, which ends against the bends and the walls all round)
+        if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !ring && !state.fills_relief() {
             let shapes = [tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")];
             render(
                 sink,

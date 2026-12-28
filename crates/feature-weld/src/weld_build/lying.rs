@@ -55,8 +55,9 @@ pub(super) fn lays_lengths(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
 
 /// The lines the fillet `s` runs along where it goes on round the corners between such joints (a
 /// tray's bends, their reliefs between them), each carried on to the corner points: one course
-/// round them all. `None` where no two of them meet.
-pub(super) fn course(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<[[f64; 3]; 2]>> {
+/// round them all. `None` where no two of them meet. `notices`: what is told of the weld built, whose
+/// size may be smaller than asked.
+pub(super) fn course(s: &WeldSettings, parts: &[(&str, &Body)], notices: &[WeldNotice]) -> Option<Vec<[[f64; 3]; 2]>> {
     if s.all_around || s.blend_toes {
         return None;
     }
@@ -66,7 +67,12 @@ pub(super) fn course(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<[[
         return None;
     }
     let (size, faces) = (fillet_size(s).ok()?, fillet_faces(s));
-    let of = |pick: &FilletPick| lying_of(&if far { far_pick(pick, parts)? } else { *pick }, parts, size, faces);
+    // (a run that does not take the size or the halves asked: at the size told, flat, on the same line)
+    let laid = over_round::scaled(size, sized::share_told(notices));
+    let of = |pick: &FilletPick| {
+        let pick = if far { far_pick(pick, parts)? } else { *pick };
+        lying_of(&pick, parts, size, faces).or_else(|| lying_of(&pick, parts, laid, (FilletFace::Flat, None)))
+    };
     let mut runs: Vec<Option<LyingRun>> = found.iter().map(|pick| of(pick).map(Some)).collect::<Option<_>>()?;
     let corners = runs_meeting(&mut runs);
     if corners.is_empty() {
@@ -96,7 +102,6 @@ pub(super) fn laid(
     row: Option<&Row>,
     start: Option<(&Body, usize)>,
     second: bool,
-    join: bool,
 ) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "lying_shaped");
     let among: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
@@ -130,7 +135,7 @@ pub(super) fn laid(
         return Ok((BuiltWeld { bodies, notices }, chosen.and_then(|st| start_pick(parts, order, st))));
     }
 
-    let corners = if join { runs_meeting(&mut runs) } else { Vec::new() };
+    let corners = runs_meeting(&mut runs);
     // the runs that meet, by the first of them, and the ends each group has left
     let mut group: Vec<usize> = (0..runs.len()).collect();
     let mut free = vec![[true; 2]; runs.len()];

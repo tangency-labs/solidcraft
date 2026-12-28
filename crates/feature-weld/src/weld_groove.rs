@@ -66,8 +66,8 @@
 //! ends are both cut at an angle gives no section.
 
 use cad_geom::det::DetMath;
-pub(crate) use cad_geom::section_points::near;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel::Contour;
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
 use solidcraft_kernel::{
@@ -1486,6 +1486,65 @@ fn build(
     Ok(GrooveWeld { body, frame, fill, zone, along: (!lofted).then_some(along), own })
 }
 
+/// [`fill_of`] the left and the right one of `walls`; with `from_root` a depth is filled from the bottom
+/// up ([`lowest`]).
+pub(crate) fn fill_from_root(walls: [&[Seg2]; 2], depth_normal: Option<Vec2>, options: &FillOptions, from_root: bool) -> Result<ChannelFill> {
+    let low = if from_root { lowest(walls, depth_normal, options, zone_tolerance()? * ALLOWANCE) } else { None };
+    let Some(low) = low else {
+        return fill_of(walls[0], walls[1], depth_normal, options);
+    };
+    let [left, right] = low.walls();
+    let mut fill = fill_of(left, right, depth_normal, &low.options)?;
+    fill.notes.extend(low.told);
+    Ok(fill)
+}
+/// The lowest part of a groove deeper than the depth asked ([`lowest`]).
+pub(crate) struct LowestFill {
+    walls: [Vec<Seg2>; 2],
+    /// How it is filled: whole, its face sharp at the walls.
+    pub(crate) options: FillOptions,
+    /// Blended toes asked, which it cannot have.
+    pub(crate) told: Option<FillNote>,
+}
+impl LowestFill {
+    /// Its walls, from the level it is filled to down to the root.
+    pub(crate) fn walls(&self) -> [&[Seg2]; 2] {
+        let [left, right] = &self.walls;
+        [left, right]
+    }
+}
+/// A partial penetration weld in a groove cut deeper than its depth: a welder cannot lay it over the
+/// open groove, so its lowest part is filled that deep, from the root up, and the rest stays empty
+/// (AlexanderMech, 22 Dec 2026). Measured from where the groove closes, or opens on the far side (the higher
+/// wall end): along the frame's `y` between butt plates (`depth_normal`), at a T or a corner joint square to
+/// the line between the toes, on a T across the stem (ISO 2553:2019 Table 6 No. 1.2). `None` where no depth
+/// is asked or it reaches the parts' surface, and with a flat second face asked: a bead in a gap welded from
+/// both sides, which lies at its own face and ends flat across the gap at its depth (AlexanderMech, 24 Dec 2026).
+pub(crate) fn lowest(walls: [&[Seg2]; 2], depth_normal: Option<Vec2>, options: &FillOptions, tol: f64) -> Option<LowestFill> {
+    use cad_geom::prelude::*;
+    use cad_geom::profile::Similarity2;
+    let depth = options.depth.filter(|_| !matches!(options.second_face, Some(Contour::Flat)))?;
+    let [left, right] = walls;
+    // no plates level with each other: the walls turned until their toes are, cut there and turned back
+    let lean = if depth_normal.is_some() { 0.0 } else { (ends(right.first()?).0 - ends(left.first()?).0).angle() };
+    let (level_out, back) = (Similarity2::new(1.0, -lean, Vec2::ZERO)?, Similarity2::new(1.0, lean, Vec2::ZERO)?);
+    let turned = |wall: &[Seg2], by: &Similarity2| -> Vec<Seg2> { wall.iter().map(|s| s.similar(by)).collect() };
+    let (left, right) = (turned(left, &level_out), turned(right, &level_out));
+    let toe = ends(left.first()?).0.y.min(ends(right.first()?).0.y);
+    let level = ends(left.last()?).1.y.max(ends(right.last()?).1.y) + depth;
+    if level >= toe - tol {
+        return None;
+    }
+    // no plate beside its face for blended toes to run out on
+    let (face, told) = match options.face {
+        Contour::ConvexBlended { height, overlap } => {
+            (Contour::Convex { height }, Some(FillNote::SharpToes { side: FillSide::Face, overlap, asked: height, height }))
+        }
+        face => (face, None),
+    };
+    let walls = [turned(&below(&left, level, tol)?, &back), turned(&below(&right, level, tol)?, &back)];
+    Some(LowestFill { walls, options: FillOptions { face, depth: None, ..*options }, told })
+}
 /// The channel between `left` and `right` filled as `options` asks ([`fill_channel`]), its
 /// refusal in weld words.
 fn fill_of(left: &[Seg2], right: &[Seg2], depth_normal: Option<Vec2>, options: &FillOptions) -> Result<ChannelFill> {
@@ -2120,6 +2179,10 @@ pub(crate) fn ends(s: &Seg2) -> (Vec2, Vec2) {
     }
 }
 
+pub(crate) fn near(p: Vec2, q: Vec2, tol: f64) -> bool {
+    (p.x - q.x).abs() <= tol && (p.y - q.y).abs() <= tol
+}
+
 /// Whether two reads of a face's ends are the same line or arc, either way round.
 fn same(a: &Seg2, b: &Seg2, tol: f64) -> bool {
     let ((a0, a1), (b0, b1)) = (ends(a), ends(b));
@@ -2157,3 +2220,38 @@ pub(crate) fn reversed(s: &Seg2) -> Seg2 {
 #[path = "weld_groove_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
+
+fn below(wall: &[Seg2], level: f64, tol: f64) -> Option<Vec<Seg2>> {
+    let mut kept: Vec<Seg2> = Vec::new();
+    for &s in wall.iter().rev() {
+        let (a, b) = ends(&s);
+        if a.y <= level + tol {
+            kept.push(s);
+            if a.y >= level - tol {
+                break;
+            }
+            continue;
+        }
+        if b.y < level - tol {
+            kept.push(match s {
+                Seg2::Line { .. } => Seg2::Line { a: lerp([(a.y, a), (b.y, b)], level), b },
+                Seg2::Arc { center, radius, start, sweep } => {
+                    let up = (level - center.y) / radius;
+                    let at = up.det_atan2((1.0 - up * up).max(0.0).sqrt());
+                    // the last of the two places on the circle at that level that lie on the arc
+                    let turn = [at, std::f64::consts::PI - at]
+                        .into_iter()
+                        .map(|t| ((t - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU))
+                        .filter(|&t| t < sweep.abs())
+                        .max_by(f64::total_cmp)?
+                        .copysign(sweep);
+                    Seg2::Arc { center, radius, start: start + turn, sweep: sweep - turn }
+                }
+                _ => return None,
+            });
+        }
+        break;
+    }
+    kept.reverse();
+    (!kept.is_empty()).then_some(kept)
+}

@@ -277,6 +277,8 @@ pub(super) fn figure(weld_type: WeldType) -> SizeFigure {
 pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut crate::weld_panel::WeldPanelEvent) {
     group(host, "size", |sink| {
         match state.weld_type {
+            // (a relief filled has no leg, throat or depth of its own)
+            _ if state.fills_relief() => {}
             WeldType::Fillet => fillet_mode(sink, state),
             WeldType::Butt => penetration(sink, state),
             WeldType::Surfacing => surfacing_rows(state),
@@ -292,14 +294,13 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             _ => kept_leg_text(state),
         };
         let before = (state.weld_type == WeldType::Fillet).then(|| equal_size(state).to_owned());
-        {
+        // (the section sketch names a leg or a width, which a relief filled has not)
+        let sketch = (!state.fills_relief()).then_some((figure, figure_state));
+        if sketch.is_some() || !letters.is_empty() {
             let (rows, focus) = size_rows(state, &letters, &leg);
             render(
                 sink,
-                [Field::accessory(
-                    "size_figure",
-                    crate::tool_form::Accessory::WeldSize(SizeSection { sketch: Some((figure, figure_state)), rows, focus, reveal: false }),
-                )],
+                [Field::accessory("size_figure", crate::tool_form::Accessory::WeldSize(SizeSection { sketch, rows, focus, reveal: false }))],
             );
         }
         if let Some(before) = before {
@@ -322,6 +323,11 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 _ => "A layer over each contour picked, its holes left out.",
             };
             render(sink, [Field::hint("float_hint", hint)]);
+            return;
+        }
+        if state.fills_relief() {
+            let hint = "The weld fills the corner's relief as if it were not cut: its size comes from the bends and the sheet.";
+            render(sink, [Field::hint("size_fill", hint)]);
             return;
         }
         // what the sketch and the labels cannot say (English for now)

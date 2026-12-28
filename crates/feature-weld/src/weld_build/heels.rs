@@ -2,14 +2,13 @@
 //! B32-5, B32-7, B34-7): along each side of the flat a bead on the upright edge, and under each bend a
 //! bead in its curve (its heel). The kernel's bead wraps the corners of the upright sides but has no
 //! corner where a bend starts, so the bead ended square there and the heel stayed bare or loose. Here
-//! the bead is carried on over the heel's end and trimmed by the heel's face: one body.
+//! the bead turns round the bend's end, from the one run's section to the other's, whatever their sizes
+//! (runs that meet go over smoothly, AlexanderMech 24 Dec): one body.
 
+use cad_geom::bend_end::{BendEnd, CornerSection, EndSection};
 use cad_geom::det::DetMath;
-use solidcraft_geom::PlaneGeom as _;
-use solidcraft_kernel::api::Plane;
-use solidcraft_kernel::{
-    Body, BoolOp, FaceSurface, PointClass, SplitTool, boolean, face_surface, half_space, levels_along_direction, offset_faces, split_body, union_all,
-};
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2};
+use solidcraft_kernel::{Body, FaceSurface, face_surface, loft_regions, union_all};
 
 use super::{
     BuiltWeld, FilletPick, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, distance_within, dot, face_at, fillet_joints, fillet_leg, fillet_side,
@@ -24,9 +23,10 @@ type P3 = [f64; 3];
 struct Heel {
     /// Its joint: a point on the bend, a point on the floor.
     joint: FilletPick,
-    /// The way off the foot along the floor, under the bend; the bend's outside radius.
+    /// The way off the foot along the floor, under the bend; the bend's outside radius, and its inside one.
     away: P3,
     radius: f64,
+    inside: f64,
 }
 
 /// What lies along one edge of the foot.
@@ -67,17 +67,14 @@ fn heel(parts: &[(&str, &Body)], part: usize, g: usize, ends: [P3; 2], m: P3) ->
     if dot(n, m) > -0.999 || dot(vsub(o, mid), m) <= 0.0 {
         return None;
     }
-    let bent = (0..body.face_count()).any(|f| match face_surface(body, f) {
+    let inside = (0..body.face_count()).find_map(|f| match face_surface(body, f) {
         Some(FaceSurface::Cylinder { origin, axis: other, radius: inside }) => {
             let off = vsub(arr(origin), o);
             let off = vsub(off, vscale(axis, dot(off, axis)));
-            inside < radius && dot(arr(other.vec()), axis).abs() > 1.0 - 1e-9 && dot(off, off) < 1e-6
+            (inside < radius && dot(arr(other.vec()), axis).abs() > 1.0 - 1e-9 && dot(off, off) < 1e-6).then_some(inside)
         }
-        _ => false,
-    });
-    if !bent {
-        return None;
-    }
+        _ => None,
+    })?;
     let centre = vadd(mid, vscale(m, radius));
     let across = vunit(cross(vsub(ends[1], ends[0]), m))?;
     // (a sixth of a quarter turn up the bend: on every bend a sheet has)
@@ -88,7 +85,7 @@ fn heel(parts: &[(&str, &Body)], part: usize, g: usize, ends: [P3; 2], m: P3) ->
         let (on_bend, _) = on_face(body, g, on_bend, 1e-3)?;
         let floor = vadd(mid, vscale(away, radius));
         face_at(parts, floor).filter(|(other, ..)| *other != part)?;
-        Some(Heel { joint: FilletPick::Faces([on_bend, floor]), away, radius })
+        Some(Heel { joint: FilletPick::Faces([on_bend, floor]), away, radius, inside })
     })
 }
 
@@ -298,7 +295,7 @@ fn wrapped(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, row: &[Fille
 /// and how many such corners stay open.
 fn joined(foot: &Foot, bodies: Vec<Body>, leg: f64) -> (Vec<Body>, usize) {
     let count = foot.sides.len();
-    // which body each goes into, and the corner pieces of each
+    // which body each goes into, and the corners of each
     let mut into: Vec<usize> = (0..bodies.len()).collect();
     let mut corners: Vec<(usize, Body)> = Vec::new();
     let mut open = 0;
@@ -315,19 +312,15 @@ fn joined(foot: &Foot, bodies: Vec<Body>, leg: f64) -> (Vec<Body>, usize) {
                 open += 1;
                 continue;
             };
-            // a side in line with the heel meets it end to end; one square to it is carried on over it
-            let pieces = if dot(*out, heel.away) > 0.999 {
-                Some(Vec::new())
-            } else if dot(*out, along).abs() > 0.999 {
-                at.corner(&bodies[b], &bodies[h])
-            } else {
-                None
-            };
-            let Some(pieces) = pieces else {
-                open += 1;
-                continue;
-            };
-            corners.extend(pieces.into_iter().map(|piece| (h, piece)));
+            // a side in line with the heel meets it end to end; one square to it turns round to it
+            if dot(*out, heel.away) <= 0.999 {
+                let turned = if dot(*out, along).abs() > 0.999 { at.corner(&bodies[b], &bodies[h], heel) } else { None };
+                let Some(turned) = turned else {
+                    open += 1;
+                    continue;
+                };
+                corners.push((h, turned));
+            }
             let (from, to) = (into[b], into[h]);
             into.iter_mut().filter(|x| **x == from).for_each(|x| *x = to);
         }
@@ -361,6 +354,10 @@ struct End {
     m: P3,
     leg: f64,
 }
+
+/// How many steps a corner is turned in: 7.5° each, which a cubic loft follows a quarter turn of a few mm through
+/// to well under a hundredth.
+const TURN_STEPS: u32 = 12;
 
 /// The flat face of `bead` at `q`, looking along `way`: its square end.
 fn square_end(bead: &Body, q: P3, way: P3) -> Option<usize> {
@@ -426,4 +423,18 @@ impl End {
         }
         Some(pieces)
     }
+}
+
+/// The corner at `p` lofted through the sections `at` gives of it, 0 to 1 of the way round: its ways out, along the
+/// floor and up. `None` where the kernel does not loft it.
+pub(super) fn lofted(at: impl Fn(f64) -> Option<CornerSection>, p: P3, [out, along, up]: [P3; 3]) -> Option<Body> {
+    let sections: Option<Vec<(Plane, Region2)>> = (0..=TURN_STEPS)
+        .map(|k| {
+            let at = at(f64::from(k) / f64::from(TURN_STEPS))?;
+            let x = vadd(vscale(out, at.way.x), vscale(along, at.way.y));
+            let origin = vadd(p, vscale(along, at.back));
+            Some((Plane { origin: origin.into(), x: x.into(), y: up.into() }, Region2 { outer: Loop2 { segs: at.outline }, holes: Vec::new() }))
+        })
+        .collect();
+    loft_regions(&sections?).ok()
 }

@@ -793,6 +793,25 @@ impl EndSite {
         })
     }
 }
+/// What a tapered or rounded `end` cuts from a bead `height` high: all above its fall, over the
+/// length `need`, to the base at the bead's end `at`; `out` the unit way out of the bead there, `n`
+/// up from the base and `s` across, between the toes `lo` and `hi`, with `margin` more all round.
+pub(crate) fn end_tool(end: EdgeEnd, [need, height]: [f64; 2], [at, out, s, n]: [[f64; 3]; 4], [lo, hi]: [f64; 2], margin: f64) -> Result<Body> {
+    // in the plane of `out` and n at offset o: u along `out` from the end, z along n
+    let q = |o: f64, u: f64, z: f64| add(add(add(at, scale(s, o)), scale(out, u)), scale(n, z));
+    let (from, wide) = (lo - margin, hi - lo + 2.0 * margin);
+    // above the fall from the full height `need` back to the base at the end: a ramp, or a
+    // quarter round about the base `need` back
+    let fall = if end == EdgeEnd::Taper {
+        vec![line(q(from, -need, height), q(from, 0.0, 0.0))]
+    } else {
+        let mid = q(from, need * (FRAC_1_SQRT_2 - 1.0), height * FRAC_1_SQRT_2);
+        profiles::curve_pieces(&curve::arc_through([q(from, -need, height), mid, q(from, 0.0, 0.0)])?, [0.0, 1.0])?
+    };
+    let back = [q(from, 0.0, 0.0), q(from, margin, 0.0), q(from, margin, height + margin), q(from, -need, height + margin), q(from, -need, height)];
+    let profile: Vec<Curve> = fall.into_iter().chain(back.windows(2).map(|w| line(w[0], w[1]))).collect();
+    Ok(profiles::extrude_curves(&profile, s, wide, true)?)
+}
 
 /// The sharp outer side of the corner `b` where the path turns `angle` (about n, left positive)
 /// from the way `ways[0]` to `ways[1]`: the outer side of each piece's section (`secs`, the piece

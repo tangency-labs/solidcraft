@@ -202,6 +202,9 @@ pub(in crate::weld_panel) fn not_built(state: &WeldPanelState) -> Vec<String> {
     if other && !matches!(state.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge) {
         said.push(format!("{} welds are built where they are picked, on no side: the other side is on the symbol only.", name(state)));
     }
+    if state.fills_relief() {
+        said.push("This weld fills a corner's relief: it has no legs, width, depth, ends or all around, so those go back to none.".to_owned());
+    }
     // (an edge weld whose picked edges close a loop is built all around)
     let edge_loop = state.weld_type == WeldType::Edge && state.closed_run;
     if state.all_around && state.weld_type != WeldType::Fillet && !edge_loop {

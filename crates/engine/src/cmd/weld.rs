@@ -683,6 +683,7 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // builds what is still shown by a stand-in, so the bodies are the beads themselves
     let _ = s.with_weld_beads(world.clone());
     let already = s.converted_welds();
+    let flat = solidcraft_doc::weld_follow::flat_sheets(&s.doc.features, s.doc.marker, &s.model.state());
     let mut scratch = s.scratch();
     let (mut made, mut skipped) = (Vec::new(), Vec::new());
     for id in ids {
@@ -691,7 +692,7 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             Err("it is suppressed".to_string())
         } else if already.contains(&id) {
             Err("it is converted already".to_string())
-        } else if let Some(why) = solidcraft_doc::weld_follow::hidden_in_flat(&weld.settings, &s.doc.features, s.doc.marker) {
+        } else if let Some(why) = solidcraft_doc::weld_follow::hidden_in_flat(&weld.settings, &flat, &world) {
             Err(why)
         } else {
             s.built_weld_beads(id).and_then(|beads| {

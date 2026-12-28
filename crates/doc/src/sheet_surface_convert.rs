@@ -1277,7 +1277,23 @@ pub enum SheetFaces<'a> {
 pub struct SheetMeasure {
     pub thickness: f64,
     pub radii: Vec<f64>,
+    /// It is bent out of a flat sheet: it has bends modelled with their radius, and they join its
+    /// faces in no ring, as a tube's or a cast box's round corners do.
+    pub folded: bool,
     pub surface: Vec3,
+}
+
+/// Whether bends between these pairs of faces open out flat: there are some, and no ring of them.
+fn opens_flat(bends: impl Iterator<Item = (usize, usize)>) -> bool {
+    let mut joined: BTreeMap<usize, usize> = BTreeMap::new();
+    for (x, y) in bends {
+        let (a, b) = (*joined.entry(x).or_insert(x), *joined.entry(y).or_insert(y));
+        if a == b {
+            return false;
+        }
+        joined.values_mut().filter(|k| **k == b).for_each(|k| *k = a);
+    }
+    !joined.is_empty()
 }
 
 /// What [`read_surfaces`] gives: the conversion, or with no rule, the body measured.
@@ -2294,13 +2310,14 @@ fn read_surfaces(
     // names whichever of the two faces there rounding puts first).
     let Some(rule) = rule.as_ref() else {
         let radii = modelled.iter().map(|m| m.inside).collect();
+        let folded = opens_flat(modelled.iter().map(|m| (m.sides[0].0, m.sides[1].0)));
         let inner = || -> Option<Vec3> {
             let (chart, _) = charts.get(start)?.as_ref()?;
             let shape = probe(start)?;
             Some(chart_point(&shape.surface(), &shape.frame()?, chart.interior_point()))
         };
         let surface = crate::apply_point(to_world, inner().or_else(|| face_point(&q, start)).unwrap_or_default());
-        return Ok(Reading::Measured(SheetMeasure { thickness: t, radii, surface }));
+        return Ok(Reading::Measured(SheetMeasure { thickness: t, radii, folded, surface }));
     };
 
     // Each edge between two faces of the sheet: a seam where it runs on smoothly, a bend where

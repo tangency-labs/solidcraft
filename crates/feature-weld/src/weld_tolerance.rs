@@ -121,6 +121,10 @@ pub struct Sizes {
     pub l: Option<f64>,
     /// A circumferential joint of tubes (ISO 5817 5072, AWS girth welds).
     pub tube: bool,
+    /// The weld's quality names ISO 13919-1 (beam welds): its own misalignment row in an ISO document.
+    pub beam: bool,
+    /// A fillet on the ends of two sheets, corner to corner, both of 11 gauge or thinner (AWS D1.3 Figure 5.2A).
+    pub corner: bool,
     /// A fillet's face width between its toes (ISO 5817's b, AWS D1.1's W).
     pub b: Option<f64>,
 }
@@ -289,6 +293,23 @@ fn high_low_iso(aluminium: bool, level: Level, t: f64, tube: bool) -> f64 {
     } else {
         (k * t).min(max)
     }
+}
+
+/// How deep a weld's face may lie below the sheets it joins, `t` thick (the thinner), at `level`, and
+/// the standard's row: ISO 5817:2023 Table 1 no. 1.14 (509, 511), ISO 10042:2018 Table 1 no. 1.16 for
+/// aluminium. Both permit it as short imperfections only, never all along a weld. `None`: at no
+/// depth (level B on sheets to 3 mm). An AWS document takes ISO 5817's, as a groove's concave face does.
+pub fn sagging(family: Family, level: Level, t: f64) -> (Option<f64>, &'static str) {
+    let aluminium = family == Family::IsoAluminium;
+    let (share, most) = match level {
+        Level::B => (0.05, 0.5),
+        Level::C => (0.1, 1.0),
+        Level::D if aluminium => (0.2, 1.5),
+        Level::D => (0.25, 2.0),
+    };
+    let none = level == Level::B && !aluminium && t <= 3.0;
+    let source = if aluminium { "ISO 10042:2018 Table 1 row 1.16" } else { "ISO 5817:2023 Table 1 row 1.14" };
+    ((!none).then(|| (share * t).min(most)), source)
 }
 
 /// The band for `deviation` at a `joint` of these `sizes`, or `None` where it does not apply (a

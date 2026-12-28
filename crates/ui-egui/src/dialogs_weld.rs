@@ -490,8 +490,11 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
         Ok(built) => {
             state.why = None;
             state.notes = built.notes.iter().map(|n| worded(n)).collect();
-            state.panel.path_length = built.path_length;
-            state.panel.no_path = !built.beads.is_empty() && built.path_length.is_none();
+            state.panel.path_told(built.path_length);
+            // (no length told is no sign of it: lengths that could not be laid tell none either, and
+            // From/To dropped for that came back with the next preview, for ever)
+            state.panel.no_path = built.notices.contains(&solidcraft_engine::doc::weld_build::WeldNotice::NoPath);
+            state.panel.keep_what_a_fill_has();
             state.panel.path_run = built.path_run;
             state.panel.path_course = built.path_course;
             state.panel.section_runs = built.sections;
@@ -504,6 +507,8 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.notes.clear();
             // (the path's length is kept: how many lengths fit is worked out from it, and with
             // none no other number typed could be tried)
+            // (a relief is filled or not a relief's weld: every setting is back for these picks)
+            state.panel.no_path = false;
             state.panel.path_run = None;
             state.panel.path_course.clear();
             state.panel.section_runs.clear();

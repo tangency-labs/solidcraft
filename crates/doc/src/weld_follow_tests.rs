@@ -87,6 +87,24 @@ fn built(s: &WeldSettings, st: &ModelState) -> (WeldSettings, Vec<solidcraft_ker
     (f.settings, f.built.map(|b| b.bodies).unwrap_or_default())
 }
 
+/// B39-5: a weld on another placement of a sheet is hidden with the sheet unfolded, by the name the
+/// placement was made from; a weld on other parts is not.
+#[test]
+fn a_weld_on_another_placement_of_a_flat_sheet_is_hidden() {
+    let state = evaluated(tee(-4.0, 60.0)).state();
+    let weld = fillet(&state, -4.0);
+    let sheet = part(&state, 1).name.clone();
+    let flat = std::collections::BTreeMap::from([("Tray".to_owned(), "Unfold1".to_owned())]);
+    assert_eq!(super::hidden_in_flat(&weld, &flat, &state), None);
+
+    let mut world = (*state).clone();
+    for body in world.bodies.iter_mut().filter(|b| b.name == sheet) {
+        body.source_name = Some("Tray".to_owned());
+    }
+    let why = super::hidden_in_flat(&weld, &flat, &world);
+    assert!(why.as_ref().is_some_and(|w| w.contains(&sheet) && w.contains("unfolded flat by `Unfold1`")), "{why:?}");
+}
+
 #[test]
 fn a_fillet_follows_its_named_faces_when_its_parts_change() {
     let before = evaluated(tee(-4.0, 60.0)).state();

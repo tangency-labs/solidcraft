@@ -14,6 +14,7 @@
 //! shortcut: any other builder's bead cut here keeps square ends, told; upgrade when that builder shapes
 //! the ends of a part of its path.
 
+use crate::weld_fillet::openings;
 use std::sync::{Arc, PoisonError};
 
 use solidcraft_geom::{PlaneGeom as _, Seg2Geom as _};
@@ -154,15 +155,15 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
         return Ok((BuiltWeld { bodies: whole.bodies.clone(), notices }, None));
     }
     let first = cut_first(s, parts, task, curved);
-    if first && let Ok(built) = cut_from_start(s, parts, task, curved) {
-        return Ok(built);
+    if first && let Some(built) = cut_or_refused(s, parts, task, curved) {
+        return built;
     }
     let own = build_as_set(s, parts, Some(task), curved);
     if own.as_ref().is_ok_and(|(built, _)| laid(s, &built.notices)) {
         return own.map(|(built, start)| (with_other_side_cut(s, parts, task, curved, built, start.as_ref()), start));
     }
-    if !first && let Ok(built) = cut_from_start(s, parts, task, curved) {
-        return Ok(built);
+    if !first && let Some(built) = cut_or_refused(s, parts, task, curved) {
+        return built;
     }
     // built whole: said so, never silently
     own.map(|(mut built, start)| {
@@ -207,6 +208,21 @@ fn with_other_side_cut(
     both
 }
 
+/// [`cut_from_start`], or its refusal where the path is known and no length lies on it (a part made
+/// shorter than the weld's start, B38-5): the bead whole would weld what nobody asked for. `None`
+/// where the lengths cannot be cut. Refused too where all of them lie over a notch.
+fn cut_or_refused(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    use crate::weld_fillet::{FilletRefusal, PAST_END};
+    match cut_from_start(s, parts, task, curved) {
+        Err(WeldBuildRefusal::Fillet(why))
+            if matches!(why, FilletRefusal::Invalid(PAST_END) | FilletRefusal::AllSectionsSkipped) || openings::over_opening(&why) =>
+        {
+            Some(Err(why.into()))
+        }
+        cut => cut.ok().map(Ok),
+    }
+}
+
 /// Whether a builder's `notices` say it laid the lengths of `s` itself, on the whole of its path.
 fn laid(s: &WeldSettings, notices: &[WeldNotice]) -> bool {
     if notices.iter().any(|n| matches!(n, WeldNotice::ExtentNotShown | WeldNotice::SpansNotShown)) {
@@ -237,10 +253,13 @@ fn cut_first(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved:
     if curved::chosen(&one, parts) || super::foot::leans(&one, parts) || (curved && curved::joint(&one, parts, Some(task)).is_some()) {
         return true;
     }
+    // (the gap builder tells its course too, and lays its lengths itself: [`on_joints`])
+    let across_gap =
+        || picked(&one, "line", parts).is_ok_and(|line| fillet_joints(&line, parts).0.iter().all(|pick| super::stand_apart(pick, parts)));
     one.all_around
         && !fillet_runs_closed(&one, parts)
         && (fillet_in_passes(&one)
-            || whole(&one, parts, task, curved).is_ok_and(|w| w.notices.iter().any(|n| matches!(n, WeldNotice::PathCourse { .. }))))
+            || !across_gap() && whole(&one, parts, task, curved).is_ok_and(|w| w.notices.iter().any(|n| matches!(n, WeldNotice::PathCourse { .. }))))
 }
 
 /// [`cut`] from the weld's saved start; where it has none yet, from the end the builders that lay
@@ -635,7 +654,7 @@ fn paths(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: boo
         return told;
     }
     let mut pieces = match s.weld_type.as_str() {
-        "fillet" => root_pieces(s, parts, task, curved, &built.bodies),
+        "fillet" => root_pieces(s, parts, task, curved, built),
         "butt" => groove_pieces(s, parts, &built.bodies).unwrap_or_default(),
         "edge" => cap_pieces(s, parts, &built.bodies),
         _ => {
@@ -664,9 +683,27 @@ fn paths(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: boo
 fn other_side_lost(built: &BuiltWeld) -> bool {
     built.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. }))
 }
+/// How much bead `n` says is laid of a joint, or of a row, that an opening stops or that lies on one foot, mm.
+pub(super) fn stopped_at(n: &WeldNotice) -> Option<f64> {
+    use crate::weld_fillet::FilletNotice::StopsAtGap;
+    match n {
+        WeldNotice::Fillet(StopsAtGap { length, .. }) | WeldNotice::FootLaid { length } | WeldNotice::BeadsLaid { length, .. } => Some(*length),
+        _ => None,
+    }
+}
 /// The point of the weld's first pick.
 fn first_pick(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<[f64; 3]> {
     ["line", "groove", "area"].into_iter().find_map(|kind| picked(s, kind, parts).ok()?.iter().find_map(|p| p.at))
+}
+
+/// The end of the straight `run` that the weld `s` starts at: as [`build`] starts its lengths.
+pub(super) fn starts_at(s: &WeldSettings, parts: &[(&str, &Body)], run: [[f64; 3]; 2]) -> Option<[f64; 3]> {
+    let path = Path::through(Piece::line(run[0], run[1])?.0)?;
+    let fresh = if s.picks.contains_key("start") { None } else { new_start(s, parts, &path) };
+    let s = starting_at(s, fresh.as_ref());
+    let start = picked(&s, "start", parts).ok()?.into_iter().next();
+    let start = start.as_ref().and_then(|p| Some((parts.get(p.part)?.1, p)));
+    Some(path.started_at(start, first_pick(&s, parts)).at(0.0))
 }
 
 /// `bodies` but the ones that run across the first, which is the bead of the joint picked: the beads
@@ -711,7 +748,8 @@ fn add_edge(out: &mut Vec<Piece>, parts: &[(&str, &Body)], part: usize, edge: us
 /// The root edges a fillet's bead was laid along: the curved builder's own, else the edges of one
 /// part that lie on another at its picks (on the far side for the other side), the joints across a
 /// gap, or the edges picked themselves (one part's own inside corners).
-fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool, bodies: &[Body]) -> Vec<Piece> {
+fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool, built: &BuiltWeld) -> Vec<Piece> {
+    let bodies = &built.bodies;
     let mut out = Vec::new();
     if (curved || curved::chosen(s, parts))
         && let Some(joint) = curved::joint(s, parts, Some(task))
@@ -719,12 +757,13 @@ fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curve
         for root in &joint.roots {
             add_edge(&mut out, parts, root.rest, root.edge);
         }
+        along_joints(&mut out, parts, bodies);
         out.retain(|p| on_bead(bodies, p, true));
         return out;
     }
     // round the corners between bends that lie on a flat face (a tray's foot), as the bead runs: each
     // bend's own line stops at its relief, and the bead between two would belong to neither (B32-10)
-    if let Some(lines) = super::lying::course(s, parts) {
+    if let Some(lines) = super::lying::course(s, parts, &built.notices) {
         return lines.into_iter().filter_map(|[a, b]| Piece::line(a, b)).collect();
     }
     let Ok(line) = picked(s, "line", parts) else { return out };
@@ -743,6 +782,7 @@ fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curve
     for edge in groups.iter().filter_map(|group| contact_edges(group, parts, around, true)).flatten() {
         add_edge(&mut out, parts, edge.part, edge.edge);
     }
+    along_joints(&mut out, parts, bodies);
     // (and the joints across a gap beside them)
     if s.side != "other" {
         out.extend(super::gapped::found(s, parts).iter().flat_map(|f| &f.1).filter_map(|(_, joint)| Piece::joint(joint)));
@@ -889,8 +929,26 @@ fn cap_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> Vec
             add_edge(&mut out, parts, p.part, p.index);
         }
         out.retain(|p| on_bead(bodies, p, true));
+        // the edges of two walls either side of one bead are one run, not two (B31-U9)
+        let mut runs: Vec<Piece> = Vec::new();
+        for p in out {
+            if !runs.iter().any(|q| beside_on_bead(bodies, q, &p)) {
+                runs.push(p);
+            }
+        }
+        out = runs;
     }
     out
+}
+
+/// Whether two straight pieces run side by side along one bead: its two toes.
+fn beside_on_bead(bodies: &[Body], a: &Piece, b: &Piece) -> bool {
+    let (Some(ends), Some([u, _]), Some([v, _])) = (a.ends(), a.ways(), b.ways()) else { return false };
+    let straight = |p: &Piece| p.ends().is_some_and(|[from, to]| p.length() - far(from, to) <= 1e-6);
+    let off = vsub(point_at(&b.0, b.length() / 2.0), ends[0]);
+    let off = vsub(off, vscale(u, dot(off, u)));
+    let one = |body: &Body| [a, b].iter().all(|p| on_bead(std::slice::from_ref(body), p, true));
+    straight(a) && straight(b) && dot(u, v).abs() > RUNS_ON && dot(off, off) > TOUCH * TOUCH && bodies.iter().any(one)
 }
 
 /// One region of the bead's section where a length ends: the body it is of, its box in the cut's

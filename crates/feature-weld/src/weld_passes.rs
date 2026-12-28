@@ -26,9 +26,7 @@
 //! around with its corners wrapped, or along an open run of a foot's edges (one curved edge, or
 //! edges meeting tangent) ([`Section`]). Laid out as 3D bodies cut with 3D booleans, six
 //! passes took 2.9 s in a test build (pg2 group 5b, task 1). A straight weld with tapered ends
-//! is laid out in its middle's section, each pass then cut to the weld; with a rounded end, which
-//! the kernel's boolean cannot cut a pass to, each pass shrinks to the root along the end as the weld
-//! itself does ([`sweep_smooth`]).
+//! is laid out in its middle's section, each pass then cut to the weld.
 //!
 //! # Passes by themselves
 //!
