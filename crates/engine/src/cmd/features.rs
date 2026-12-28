@@ -2198,9 +2198,52 @@ fn show_volume(v: f64) -> String {
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
 
+/// The pieces of cut tubes that Frame Members of `doc` make now and did not make in `before`, each with
+/// the body on the line it is cut from: `(piece, body)`. Found by the member each body is
+/// ([`solidcraft_doc::frame::members_of_bodies`]), so a renamed piece is not new.
+fn late_frame_pieces(
+    s: &Session,
+    state: &solidcraft_doc::ModelState,
+    before: &solidcraft_doc::ModelState,
+    doc: &solidcraft_doc::Document,
+) -> Vec<(String, String)> {
+    use solidcraft_doc::frame;
+    // Each body of the feature by the member it is; two pieces that one tube cuts off another share one id.
+    let members = |doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState, f: &solidcraft_doc::Feature| -> Vec<(String, String)> {
+        let bodies: Vec<&str> = st.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.as_str()).collect();
+        let ids = frame::members_of_bodies(doc, st, f, &bodies).unwrap_or_default();
+        ids.into_iter().zip(bodies).filter_map(|(id, body)| Some((id?, body.to_string()))).collect()
+    };
+    let named_before: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    let with_new_names: std::collections::HashSet<u64> =
+        state.bodies.iter().filter(|b| !named_before.contains(b.name.as_str())).map(|b| b.feature).collect();
+    let mut pieces = Vec::new();
+    for f in s.doc.features.iter().filter(|f| with_new_names.contains(&f.id) && matches!(f.kind, FeatureKind::FrameMember { .. })) {
+        let Some(old) = doc.feature(f.id) else { continue };
+        let (was, now) = (members(doc, before, old), members(&s.doc, state, f));
+        let lines = frame::member_line_ids(state, &f.kind).unwrap_or_default();
+        let count = |list: &[(String, String)], id: &str| list.iter().filter(|(i, _)| i == id).count();
+        for (id, piece) in now.iter().filter(|(id, piece)| !named_before.contains(piece.as_str()) && count(&now, id) > count(&was, id)) {
+            // The line it is cut from: a crossing's later piece is itself among the ids.
+            let mut line = id.as_str();
+            loop {
+                let others: Vec<String> = lines.iter().filter(|l| *l != line).cloned().collect();
+                match frame::overlap_parent(&others, line).and_then(|l| line.get(..l.len())) {
+                    Some(whole) => line = whole,
+                    None => break,
+                }
+            }
+            let body = now.iter().chain(&was).find(|(i, _)| i == line).map(|(_, body)| body.clone());
+            pieces.extend(body.filter(|_| line != id).map(|body| (piece.clone(), body)));
+        }
+    }
+    pieces
+}
+
 /// A piece an edit splits off later (a step moved, a value changed) is made of what its body was,
 /// as a piece of the step that first split it is: it takes the body's physical material and
-/// appearance, unless it has its own. `before` is the model and `doc` the design before the edit;
+/// appearance, unless it has its own. So does a piece of a Frame Member's tube that another tube
+/// now cuts in two (#42976). `before` is the model and `doc` the design before the edit;
 /// a step the edit itself added has given its pieces theirs already. True when something was given.
 pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_doc::ModelState, doc: &solidcraft_doc::Document) -> bool {
     let state = s.model.state();
@@ -2221,19 +2264,20 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
     }
     let had = count(before);
     let now = count(&state);
-    if now.is_empty() {
+    let mut pieces = late_frame_pieces(s, &state, before, doc);
+    if now.is_empty() && pieces.is_empty() {
         return false;
     }
     let names: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
-    let pieces: Vec<(String, String)> = state
+    let split = state
         .bodies
         .iter()
         .filter_map(|b| b.split_from.clone().map(|from| (b, from)))
         .filter(|(b, _)| !names.contains(b.name.as_str()) && doc.feature(b.feature).is_some())
         // A renamed piece is new by name only: the body has no more pieces than it had.
         .filter(|(_, from)| now.get(from) > had.get(from))
-        .map(|(b, from)| (b.name.clone(), from))
-        .collect();
+        .map(|(b, from)| (b.name.clone(), from));
+    pieces.extend(split);
     let design = s.doc.clone();
     carry_looks(s, &pieces);
     !std::sync::Arc::ptr_eq(&design, &s.doc)
