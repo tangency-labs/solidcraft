@@ -1063,6 +1063,10 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                 out.push(s.round(a).1 - s.round(b).1);
             }
         }
+        EqualLineArc { a, b } => {
+            let (p, q) = s.line(a);
+            out.push(p.dist(q) - s.arc_length(b));
+        }
         Concentric { a, b } => {
             let d = s.round(a).0 - s.round(b).0;
             out.extend([d.x, d.y]);
@@ -1705,6 +1709,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             }
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => vec![L(a), L(b)],
             Equal { a, b } if line(a) => vec![L(a), L(b)],
+            EqualLineArc { a, b } => vec![L(a), C(b)],
             // Two ellipses compare their centres, major-axis ends and minor radii.
             Equal { a, b } if ellipse(a) => vec![C(a), C(b)],
             Equal { a, b } | Concentric { a, b } | SlotOverallLength { a, b, .. } => vec![R(a), R(b)],
@@ -2164,7 +2169,7 @@ fn direction_difference_step(s: &State<'_>, block: &Block<'_>, variable: usize, 
 fn difference_quotient(block: &Block<'_>, k: usize, base: &[f64], plus: &[f64], minus: &[f64], h: f64) -> f64 {
     let (p, m) = (plus.get(k).copied().unwrap_or(0.0), minus.get(k).copied().unwrap_or(0.0));
     let central = (p - m) / (2.0 * h);
-    if !matches!(block, Block::User(_, ConstraintKind::ArcLength { .. })) || (p - m).abs() <= 40.0 * h {
+    if !matches!(block, Block::User(_, ConstraintKind::ArcLength { .. } | ConstraintKind::EqualLineArc { .. })) || (p - m).abs() <= 40.0 * h {
         return central;
     }
     let Some(&r0) = base.get(k) else { return central };
@@ -5002,9 +5007,11 @@ fn solve_sensed(
         let again = solve_inner(sk, hold, reference, analysis, old_values, budget);
         let again_turns = if again.ok() { settle(sk, &before, true) } else { Vec::new() };
         if again.ok() && again_turns.iter().all(|(_, t)| matches!(t, Turn::Swap)) {
-            return again;
+            report = again;
+            turns = again_turns;
+        } else {
+            *sk = solved;
         }
-        *sk = solved;
     }
     let over: Vec<usize> = turns
         .iter_mut()
@@ -5020,14 +5027,14 @@ fn solve_sensed(
         .flat_map(|(arc, _)| before.iter().find(|b| b.arc == *arc).map(|b| b.lines.iter().map(|l| l.2).collect::<Vec<_>>()).unwrap_or_default())
         .collect();
     let mut folded: Vec<String> = over.into_iter().chain(mirrored_still).filter_map(|ci| sk.constraints.get(ci).map(|c| c.id.clone())).collect();
-    // A swap puts the arc on the other side of its chord: a point held at its middle would now sit
-    // at the opposite end of the circle while the solve reported success. Read it again.
+    // A swap puts the arc on the other side of its chord. Recheck its midpoint and length
+    // against the arc that stays, including after the second solve of a mirrored corner.
     for (arc, t) in &turns {
         if !matches!(t, Turn::Swap) {
             continue;
         }
         for (ci, c) in sk.constraints.iter().enumerate() {
-            if matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == *arc)
+            if matches!(c.kind, ConstraintKind::Midpoint { l, .. } | ConstraintKind::EqualLineArc { b: l, .. } if l == *arc)
                 && constraint_residual(sk, ci).is_some_and(|r| r > 1e-6)
                 && !folded.contains(&c.id)
             {

@@ -816,8 +816,8 @@ two_operands! {
     what: "a curve id"
 }
 
-/// Make two curves equal (two lines the same length, two circles or arcs the same radius, two
-/// ellipses the same size), or each of a list of curves equal to the first, in one undo step.
+/// Match lengths for two lines or a 2D line and circular arc, radii for circles and arcs,
+/// or both half-axes for ellipses. A list matches each curve to the first in one undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = equal_required)]
 pub struct EqualParams {
@@ -825,13 +825,15 @@ pub struct EqualParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub a: Option<Operand>,
-    /// The other line, circle, arc or ellipse, of the same kind as `a` (a circle and an arc go
-    /// together). Read when `curves` is not given.
+    /// A curve of the same kind as `a`, a circle paired with an arc, or a line paired with
+    /// a circular arc in a 2D sketch. The line matches the length along the arc in either
+    /// pick order. Read when `curves` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub b: Option<Operand>,
     /// 2 to 200 lines, circles or arcs, or ellipses (ids or external edges/curves projected into
-    /// the sketch first), each made equal to the first. When the key is given (`null` too), `a` and
+    /// the sketch first), each made equal to the first. A pair can also be a 2D line and
+    /// circular arc. When the key is given (`null` too), `a` and
     /// `b` are ignored, and so is `if_redundant`.
     #[serde(default)]
     pub curves: Option<EqualCurves>,

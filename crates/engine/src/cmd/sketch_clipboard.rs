@@ -446,7 +446,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
                 }
             }
             if !whole
-                && let ConstraintKind::Equal { a, b } = c.kind
+                && let ConstraintKind::Equal { a, b } | ConstraintKind::EqualLineArc { a, b } = c.kind
                 && let Some(eq) = external_equal(&cmap, sk, a, b)
             {
                 clip.external_equals.push(eq);
@@ -832,7 +832,8 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             let Some(&copied_idx) = made.get(eq.copied) else { continue };
             let Some(ext_idx) = sk.curve_index(&eq.external_id) else { continue };
             let (a, b) = if eq.external_first { (ext_idx, copied_idx) } else { (copied_idx, ext_idx) };
-            cons.push(sk.add_constraint(ConstraintKind::Equal { a, b }, None)?);
+            let kind = super::sketch::equal_line_arc(sk, a, b).unwrap_or(ConstraintKind::Equal { a, b });
+            cons.push(sk.add_constraint(kind, None)?);
         }
     }
     let mut curve_ids: Vec<String> = made.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();

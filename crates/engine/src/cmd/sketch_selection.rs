@@ -336,7 +336,7 @@ fn kind(curves: &CurveIds<'_>, sel: &Sel, active: Option<u64>) -> Option<Kind> {
 }
 
 /// Whether the kinds of the selected entities suit `command`: Parallel, Perpendicular and
-/// Collinear take two lines; Equal lines, circles and arcs, or ellipses; Tangent two curves that are not
+/// Collinear take two lines; Equal lines, circles and arcs, ellipses, or a line and an arc; Tangent two curves that are not
 /// both lines; Concentric circles or arcs (or one and a point); Curvature a pair with a free-form
 /// curve; MidPoint and Polygon lines where they take curves; Coincident two points, lines or
 /// round curves, or a point with any curve; Horizontal/Vertical a
@@ -352,18 +352,21 @@ fn kinds_fit_in(command: &str, selection: &[Sel], curves: &CurveIds<'_>, active:
         (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Ellipse), count(Kind::ExternalCurve));
     // Free-form curves, the ellipses among them.
     let c = count(Kind::Curve) + e;
+    let has_arc = || {
+        selection
+            .iter()
+            .any(|s| own_curve(s, active).and_then(|id| curves.curve(id)).is_some_and(|c| matches!(c.kind, crate::sketch::CurveKind::Arc { .. })))
+    };
     match command.strip_prefix("sketch.constraint.").unwrap_or_default() {
         "parallel" | "perpendicular" | "collinear" => n == 2 && l + ec == 2,
-        "equal" => n >= 2 && (l + ec == n || r + ec == n || e + ec == n),
+        "equal" => n >= 2 && (l + ec == n || r + ec == n || e + ec == n || (n == 2 && l == 1 && r == 1 && has_arc())),
         "tangent" => n == 2 && p == 0 && l < 2,
         "concentric" => n == 2 && (r + ec == 2 || (r + ec == 1 && p == 1)),
         "curvature" => n == 2 && p == 0 && c + ec >= 1,
         "horizontal_vertical" | "horizontal" | "vertical" => n != 1 || l == 1,
         // A point with a line, or with an arc (#16860: it sits halfway along it; a circle has no ends).
         "midpoint" => {
-            let arc = selection.iter().any(|s| {
-                own_curve(s, active).and_then(|id| curves.curve(id)).is_some_and(|c| matches!(c.kind, crate::sketch::CurveKind::Arc { .. }))
-            });
+            let arc = has_arc();
             p == n || l + ec == n - p || (n == 2 && p == 1 && r == 1 && arc)
         }
         // As the command takes them: two points, two lines, two circles or arcs, or a point with

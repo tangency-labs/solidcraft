@@ -374,7 +374,7 @@ fn match_curve(
 fn needs_whole_line(k: &ConstraintKind, c: usize) -> bool {
     use ConstraintKind::*;
     match *k {
-        Midpoint { l, .. } | Length { l, .. } => l == c,
+        Midpoint { l, .. } | Length { l, .. } | EqualLineArc { a: l, .. } => l == c,
         Equal { a, b } | Smooth { a, b } | SlotOverallLength { a, b, .. } => a == c || b == c,
         _ => false,
     }
@@ -386,7 +386,7 @@ pub(super) fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
     use ConstraintKind::*;
     match *k {
         Midpoint { l, .. } => l == c,
-        ArcSweep { c: x, .. } | ArcLength { c: x, .. } | PointAlong { c: x, .. } => x == c,
+        ArcSweep { c: x, .. } | ArcLength { c: x, .. } | PointAlong { c: x, .. } | EqualLineArc { b: x, .. } => x == c,
         Smooth { a, b } | SlotOverallLength { a, b, .. } => a == c || b == c,
         _ => false,
     }

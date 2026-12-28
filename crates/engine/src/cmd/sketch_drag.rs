@@ -1113,7 +1113,7 @@ fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> f64 {
     };
     for k in sk.constraints.iter().filter(|k| !k.driven).map(|k| &k.kind) {
         match *k {
-            ConstraintKind::Equal { a, b } => {
+            ConstraintKind::Equal { a, b } | ConstraintKind::EqualLineArc { a, b } => {
                 if let Some(v) = line_length(a).into_iter().chain(line_length(b)).reduce(f64::min) {
                     take(v, &|| in_group(&|| points(k), &[]));
                 }

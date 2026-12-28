@@ -312,6 +312,7 @@ fn refuse_arc_extent(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()> {
         }
         let measures = |k: &ConstraintKind| match *k {
             ConstraintKind::ArcLength { c: x, .. } | ConstraintKind::ArcSweep { c: x, .. } | ConstraintKind::PointAlong { c: x, .. } => x == c,
+            ConstraintKind::EqualLineArc { b, .. } => b == c,
             ConstraintKind::Length { l, .. } | ConstraintKind::Midpoint { l, .. } => l == c,
             ConstraintKind::SlotOverallLength { a, b, .. } => a == c || b == c,
             _ => false,
@@ -359,10 +360,7 @@ fn refuse_line_relations(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()
         if !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Line { .. })) {
             continue;
         }
-        let measures = |k: &ConstraintKind| {
-            matches!(*k, ConstraintKind::Equal { a, b } if a == c || b == c) || matches!(*k, ConstraintKind::Midpoint { l, .. } if l == c)
-        };
-        if let Some(k) = sk.constraints.iter().find(|k| measures(&k.kind)) {
+        if let Some(k) = sk.constraints.iter().find(|k| super::sketch_modify::side_relation(&k.kind, c)) {
             let id = id_of(sk, c);
             return Err(bad(
                 cmd,

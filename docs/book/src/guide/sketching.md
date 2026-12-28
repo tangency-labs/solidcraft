@@ -849,8 +849,13 @@ selected points. Shift-click to add the remaining points before choosing the con
 
 For Parallel, Perpendicular, Equal, Tangent, Concentric and Collinear, select exactly two
 sketch curves (Shift-click to add the second) and choose the constraint to apply it immediately.
-You can also start the constraint first and then pick its curves. An incomplete or mixed
+You can also start the constraint first and then pick its curves. An incomplete or incompatible
 selection leaves the tool ready for ordinary picking.
+
+In a 2D sketch, pick a line and a circular arc in either order and choose **Equal** to
+match the line to the length along the arc. For example, a fixed semicircle of radius
+5 mm makes a free line about 15.708 mm long. Fix the line instead and the arc adjusts.
+Picking two arcs, two circles, or a circle and an arc still matches their radii.
 
 Coincident accepts an exact selection of two points or a point and a curve. Midpoint
 accepts one point and one line, in either selection order, or two lines: the second line
