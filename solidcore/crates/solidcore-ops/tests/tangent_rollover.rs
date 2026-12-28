@@ -6607,6 +6607,126 @@ fn a_foot_round_on_a_narrow_ledge_s_rim_ends_on_the_round_of_the_post_s_top() {
     }
 }
 
+/// #43150: a post's foot round on a disc whose top rim is rounded, wider than the flat the rim's
+/// round leaves. Beside the flat continued the ball would touch the post a hair above its top (0.6
+/// degrees past the post's top edge at r 4.55 on the post 4.5 high, 3.2 at r 5.3 on the one 5
+/// high), and it was rolled onto that edge, then refused. The flat's side rolls onto the rim's
+/// round, and there the ball touches the post below its top.
+///
+/// By hand, in the plane through the axis, x from the post's wall and z from the flat: the flat is
+/// `a` wide, then rounds over `r1` about (a, -r1). The ball's centre (r, c) is `r + r1` from that
+/// centre: `c = sqrt((r + r1)^2 - (r - a)^2) - r1`, under the post's height. The fill between the
+/// wall, the flat, the rim's round and the ball has its area and its moment about the wall by
+/// Green's theorem (the integrals of x dz and x^2 dz / 2 round it; the wall and the flat add
+/// nothing), and is turned about the axis, the post's radius from the wall (Pappus).
+#[test]
+fn a_post_s_foot_round_a_hair_past_its_top_rolls_onto_the_ledge_s_rounded_rim() {
+    fixes();
+    let (disc, post, a, r1) = (13.0_f64, 7.0_f64, 3.0_f64, 3.0_f64);
+    // the integrals of x dz and of x^2 dz along the arc (cx + rad cos t, cz + rad sin t), up to t
+    let x_dz = |cx: f64, rad: f64, t: f64| {
+        rad * (cx * det::sin(t) + rad * (t / 2.0 + det::sin(2.0 * t) / 4.0))
+    };
+    let x2_dz = |cx: f64, rad: f64, t: f64| {
+        let s = det::sin(t);
+        rad * (cx * cx * s
+            + 2.0 * cx * rad * (t / 2.0 + det::sin(2.0 * t) / 4.0)
+            + rad * rad * (s - s * s * s / 3.0))
+    };
+    // away from the seam
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    for (height, r) in [
+        (4.5_f64, 4.55_f64),
+        (4.5, 4.6),
+        (4.5, 4.68),
+        (4.0, 4.05),
+        (4.0, 4.08),
+        (5.0, 5.3),
+    ] {
+        let case = format!("post {height} high, r {r}");
+        let c = ((r + r1) * (r + r1) - (r - a) * (r - a)).sqrt() - r1;
+        assert!(
+            r > a && c < height,
+            "{case}: on the rim's round, below the top"
+        );
+        // the contact on the rim's round, at t1 about its centre; on the ball, half a turn on.
+        // Counter-clockwise: the flat's end down the rim's round, the ball up to the wall
+        let t1 = det::atan2(c + r1, r - a);
+        let s0 = t1 - PI;
+        let area = x_dz(a, r1, t1) - x_dz(a, r1, PI / 2.0) + x_dz(r, r, -PI) - x_dz(r, r, s0);
+        let moment =
+            0.5 * (x2_dz(a, r1, t1) - x2_dz(a, r1, PI / 2.0) + x2_dz(r, r, -PI) - x2_dz(r, r, s0));
+        let b = boolean(
+            make_cylinder([0.0; 3], disc, 5.0).unwrap(),
+            make_cylinder([0.0, 0.0, 4.0], post, height + 1.0).unwrap(),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let rim = edge_at(&b, [disc * diagonal, disc * diagonal, 5.0]);
+        blend(&b, Blend::Round, &[rim], &[r1], &[], Corners::Filled).unwrap();
+        let want = b.volume(1e-10).unwrap() + 2.0 * PI * (post * area + moment);
+        let foot = edge_at(&b, [post * diagonal, post * diagonal, 5.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let volume = b.volume(1e-10).unwrap();
+        assert!(
+            (volume - want).abs() < 1e-8 * want,
+            "{case}: volume {volume}, expected {want}"
+        );
+    }
+}
+
+/// #43150: a plain post's foot round larger than fits on its disc's narrow ledge (a disc 12 in
+/// radius, the post 8.5 and standing 4 over it). Rolled onto the disc's sharp rim, `w` = 3.5 from
+/// the wall, the ball's centre stands `sqrt(r^2 - (r - w)^2)` over the ledge: the post's height at
+/// `r = (w^2 + 16) / (2 w)` = 4.0357, the largest that fits. Past it the round is refused naming a
+/// size up to that one. Beside the flat continued the ball also hangs past the post's top edge,
+/// and was rolled onto it: the refusal then named 3.499, where the ball reaches the rim, and a
+/// reduced round came out 13% smaller than fits. The named size builds, its fill by hand
+/// ([`rim_section`]) turned about the axis.
+#[test]
+fn a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_allows() {
+    fixes();
+    let (disc, post, rise) = (12.0_f64, 8.5_f64, 4.0_f64);
+    let w = disc - post;
+    let largest = (w * w + rise * rise) / (2.0 * w);
+    // away from the seam
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    for r in [4.1, 4.3, 4.8] {
+        let b = boolean(
+            make_cylinder([0.0; 3], disc, 9.0).unwrap(),
+            make_cylinder([0.0, 0.0, 8.0], post, 1.0 + rise).unwrap(),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let before = b.volume(1e-10).unwrap();
+        let foot = edge_at(&b, [post * diagonal, post * diagonal, 9.0]);
+        let size = match blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled) {
+            Err(Error::TooLarge { size, .. }) => size,
+            other => panic!("r {r}: {other:?}"),
+        };
+        assert!(
+            size <= largest && size > largest - 0.01,
+            "r {r}: named {size}, the largest that fits {largest}"
+        );
+        let (area, moment) = rim_section(w, size);
+        let want = before + 2.0 * PI * (post * area + moment);
+        blend(&b, Blend::Round, &[foot], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}, named {size}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}, named {size}: {report}");
+        let volume = b.volume(1e-10).unwrap();
+        assert!(
+            (volume - want).abs() < 1e-8 * want,
+            "r {r}, named {size}: volume {volume}, expected {want}"
+        );
+    }
+}
+
 /// An outline in the xy plane swept `height` up.
 fn upright(outline: &[[f64; 2]; 4], height: f64) -> Body {
     use solidcore::curve::curve::Curve as KCurve;

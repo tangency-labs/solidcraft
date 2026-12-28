@@ -1249,6 +1249,14 @@ each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner t
 (#41649). Tests: `tangent_rollover.rs`
 `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
 `a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+That margin holds unless the other side's contact lies off its own face at every section too: then
+that side rolls as well, and its roll can take the ball back off the edge. A post's foot round on a
+ledge whose rim is rounded hangs a hair past the post's top beside the flat, but rolled onto the
+rim's round it touches the post below its top. There the margin is the tangency tolerance, as it
+was, but on a flat ledge about a coaxial wall: a post's foot round too large for its ledge rolls on
+the ledge's sharp rim and is refused naming the size the post's top allows. Tests:
+`a_post_s_foot_round_a_hair_past_its_top_rolls_onto_the_ledge_s_rounded_rim`,
+`a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_allows`.
 Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
