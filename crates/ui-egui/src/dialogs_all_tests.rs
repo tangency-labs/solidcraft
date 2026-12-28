@@ -524,6 +524,20 @@ fn extrude_recall_keeps_a_from_object_offset_visible_without_reusing_its_pick() 
     }
 }
 
+/// The next component mirror starts with the Copy As and Keep Mirrored of the one applied before.
+#[test]
+fn component_mirror_dialog_remembers_its_options() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let mut mirror = Dialog::for_command(&h.app, "solid.mirror").unwrap();
+    mirror.extra.insert("as".into(), json!("opposite_hand"));
+    mirror.extra.insert("follow".into(), json!(false));
+    remember(&mut h.app, &mirror);
+    let next = Dialog::for_command(&h.app, "solid.mirror").unwrap();
+    assert_eq!(next.extra.get("as"), Some(&json!("opposite_hand")));
+    assert_eq!(next.extra.get("follow"), Some(&json!(false)));
+}
+
 /// A remembered Combine brings back whether to place the tool and the next rule's values, not the
 /// rules it added: those were picked on that Combine's bodies (#23542).
 #[test]
