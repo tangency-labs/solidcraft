@@ -1,0 +1,1 @@
+exchange: opening a saved surface whose STEP copy changes shape keeps its native records and repair issues (#42190)
