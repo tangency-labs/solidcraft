@@ -464,12 +464,12 @@ mod tests {
         let frame = Axis2Placement::default();
         let s = Surface::from(Sphere::create_canonical(&k, &frame, 20.0).expect("a sphere"));
         let dom = s.natural_uv_domain_with_nurb(&k).expect("a box");
-        let foot = |lat: f64| {
+        let at_latitude = |lat: f64| {
             let (sin, cos) = crate::math::det::sin_cos(lat.to_radians());
             let p = Point3::new(0.0, 20.0 * cos, 20.0 * sin);
-            (p, super::foot(&k, &s, &dom, p).expect("a foot").0)
+            (p, foot(&k, &s, &dom, p).expect("a foot").0)
         };
-        let ((at, from), (_, up)) = (foot(0.0), foot(30.0));
+        let ((at, from), (_, up)) = (at_latitude(0.0), at_latitude(30.0));
         let held_v = (up.y - from.y).abs() > (up.x - from.x).abs();
         let way = WayTo {
             dom,

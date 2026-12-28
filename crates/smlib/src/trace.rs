@@ -372,7 +372,7 @@ mod tests {
     fn an_extension_records_the_rule_it_was_made_by() {
         use crate::trim::{Continuation, Keeping, Measure};
         let at = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
-        let lines: Vec<_> = (0..4).map(|i| crate::Curve::Line { start: at[i], end: at[(i + 1) % 4] }).collect();
+        let lines: Vec<_> = (0..4).map(|i| Curve::Line { start: at[i], end: at[(i + 1) % 4] }).collect();
         let sheet = Brep::planar_faces(&lines).unwrap();
         for only in [false, true] {
             let keep = Keeping { geodesics_only: only, ..Keeping::default() };

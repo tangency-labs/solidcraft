@@ -1257,6 +1257,7 @@ fn an_arc_about_a_point_on_a_sphere_is_the_small_circle() {
 /// the wall's top (z = 10) leaves it.
 #[test]
 fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
+    use crate::kernel::CancelToken;
     let mut k = Kernel::default();
     let (s, dom) = wall(&mut k);
     let at = |z: f64| {
@@ -1298,7 +1299,6 @@ fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
     assert!(run(Vec3::new(0.0, 1.0, 0.0), high).is_err());
     // it is asked at every step whether to stop: the first two marches alone take one step and two to
     // each station
-    use crate::kernel::CancelToken;
     let mut asked = Kernel::default();
     let count = CancelToken::after_polls(u64::MAX);
     asked.set_cancel_token(count.clone());

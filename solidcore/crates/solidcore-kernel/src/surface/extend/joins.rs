@@ -254,8 +254,8 @@ mod tests {
             .map(|i| {
                 (0..2)
                     .map(|j| {
-                        let z = if i >= 5 { j as f64 } else { 0.0 };
-                        CPoint::new(0.5 * i as f64, j as f64, z, NOW)
+                        let z = if i >= 5 { f64::from(j) } else { 0.0 };
+                        CPoint::new(0.5 * f64::from(i), f64::from(j), z, NOW)
                     })
                     .collect()
             })
