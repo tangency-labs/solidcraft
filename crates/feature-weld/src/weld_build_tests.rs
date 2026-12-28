@@ -1468,14 +1468,16 @@ fn an_other_side_read_from_the_arrow_side_s_faces_is_told_not_dropped() {
 }
 
 /// An other side's bead that lies wholly in the arrow side's leaves nothing once it is cut back:
-/// the weld says so.
+/// the weld says so, and keeps what the other side's builder told.
 #[test]
 fn an_other_side_cut_to_nothing_is_told() {
     let bead = |to: [f64; 3]| BuiltWeld { bodies: vec![block([0.0; 3], to)], notices: Vec::new() };
     let mut built = bead([10.0, 5.0, 5.0]);
-    super::other_side_added(&mut built, Ok(bead([10.0, 5.0, 3.0])), true);
+    let spot = WeldNotice::SpotJoinsNothing { count: 1 };
+    let far = BuiltWeld { notices: vec![spot.clone()], ..bead([10.0, 5.0, 3.0]) };
+    super::other_side_added(&mut built, Ok(far), true);
     assert_eq!(built.bodies.len(), 1);
-    assert_eq!(built.notices, [WeldNotice::OtherSideNotBuilt { why: super::FAR_SIDE_IS_FILLED.to_owned() }]);
+    assert_eq!(built.notices, [WeldNotice::OtherSideNotBuilt { why: super::FAR_SIDE_IS_FILLED.to_owned() }, spot]);
 }
 
 /// The volume of `bead` inside `part`.

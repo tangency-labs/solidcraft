@@ -2732,7 +2732,6 @@ fn other_side_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) {
     }
     if had && kept.is_empty() {
         built.notices.push(WeldNotice::OtherSideNotBuilt { why: FAR_SIDE_IS_FILLED.to_owned() });
-        return;
     }
     built.bodies.extend(kept);
     built.notices.extend(far.notices);
