@@ -149,14 +149,19 @@ impl NewerFile {
     /// Non-default fields preserved under a top-level key, even if the list of notices
     /// was truncated. A newer format number alone says nothing about unread inputs.
     pub fn any_unread_field_in(&self, key: &str, test: impl Fn(&Value) -> bool) -> bool {
-        fn unread(kept: &Kept, test: &impl Fn(&Value) -> bool) -> bool {
-            match kept {
-                Kept::Field(value) => !looks_default(value) && test(value),
-                Kept::Fields(fields) => fields.values().any(|k| unread(k, test)),
-                Kept::Items(items) => items.iter().any(|(_, k)| unread(k, test)),
-            }
-        }
-        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.get(key).is_some_and(|k| unread(k, &test)))
+        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.get(key).is_some_and(|k| unread_field(k, &test)))
+    }
+
+    /// The id of the first kept unread field in the list `key` whose record is still in the
+    /// design according to `live`. Records are matched by their `id` anchor; one without an id
+    /// does not count.
+    pub fn unread_live_field_owner(&self, key: &str, live: impl Fn(u64) -> bool, test: impl Fn(&Value) -> bool) -> Option<u64> {
+        let Some(Kept::Fields(fields)) = &self.kept else { return None };
+        let Some(Kept::Items(items)) = fields.get(key) else { return None };
+        items.iter().find_map(|(anchor, kept)| match anchor {
+            Anchor::Id(id) if live(*id) && unread_field(kept, &test) => Some(*id),
+            _ => None,
+        })
     }
 
     /// Give `found` every string anything kept back holds, at any depth (a blob's name in a
@@ -355,6 +360,15 @@ pub fn looks_default(v: &Value) -> bool {
         Value::String(s) => s.is_empty(),
         Value::Array(a) => a.is_empty(),
         Value::Object(o) => o.is_empty(),
+    }
+}
+
+/// A kept field value or its kept children passes `test`.
+fn unread_field(kept: &Kept, test: &impl Fn(&Value) -> bool) -> bool {
+    match kept {
+        Kept::Field(value) => !looks_default(value) && test(value),
+        Kept::Fields(fields) => fields.values().any(|k| unread_field(k, test)),
+        Kept::Items(items) => items.iter().any(|(_, k)| unread_field(k, test)),
     }
 }
 
