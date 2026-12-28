@@ -214,6 +214,34 @@ impl TrackpadCoast {
     }
 }
 
+/// The bracketed scroll gesture as it stood before the events of one pass (`window`, `pass`):
+/// two camera views drawn in one pass, as the model view and the Endplate Connector's sketch,
+/// read the same events, and each must start from the same gesture, or the second finds it
+/// ended by the first and takes the swipe's last moves for a mouse's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GestureStart {
+    window: egui::ViewportId,
+    pass: u64,
+    gesture: bool,
+    bracketed: bool,
+    coast: TrackpadCoast,
+}
+
+/// Put the gesture back as this pass began, or note it for the views still to come.
+fn gesture_at_pass_start(app: &mut SolveApp, ctx: &egui::Context) {
+    let (window, pass) = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+    let v = &mut app.viewport;
+    match v.trackpad_start {
+        Some(s) if s.window == window && s.pass == pass => {
+            (v.trackpad_gesture, v.trackpad_gesture_bracketed, v.trackpad_coast) = (s.gesture, s.bracketed, s.coast);
+        }
+        _ => {
+            let (gesture, bracketed, coast) = (v.trackpad_gesture, v.trackpad_gesture_bracketed, v.trackpad_coast);
+            v.trackpad_start = Some(GestureStart { window, pass, gesture, bracketed, coast });
+        }
+    }
+}
+
 /// Match egui's wheel units and modifier routing, without its temporal smoothing.
 ///
 /// `gesture` tracks an ongoing bracketed trackpad scroll (`Start` … `End`):
@@ -1233,6 +1261,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let zoom_modifier = app.preferences.navigation.trackpad_zoom_modifier.modifiers();
     let level_key = crate::prefs::level_key::active(app);
     let always_zoom = app.preferences.browser_wheel_always_zooms();
+    gesture_at_pass_start(app, ui.ctx());
     let viewport = &mut app.viewport;
     let raw = ui.input(|i| {
         immediate_wheel(
