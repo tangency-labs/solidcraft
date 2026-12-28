@@ -920,7 +920,11 @@ impl Session {
 /// `doc.info`: in a plugin run, the design the run started on as it was before the run
 /// (`AppState::caller_design`); a design the run opened itself, or any other session, answers for itself.
 fn design_file_info(s: &mut Session, _p: &Value) -> Result<Value> {
-    let info = s.plugin_state.caller_design.clone().filter(|c| c.document_id == s.document_id).unwrap_or_else(|| s.doc_info());
+    let info = s.plugin_state.caller_design.clone().filter(|c| c.document_id == s.document_id).unwrap_or_else(|| {
+        // Read-only only because of its file: say what the file says now (#42728).
+        s.recheck_read_only();
+        s.doc_info()
+    });
     reply("doc.info", info)
 }
 

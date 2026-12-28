@@ -2733,14 +2733,15 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
 
 /// [`reuse_path`], setting `read_only` on the reused session before switching to it when
 /// `read_only` is true so `switch` does not trigger unasked background link updates (#30071).
-/// A file read-only on disk sets it too, as `doc.open` does for a file it reads (#35308).
+/// A file read-only on disk sets it too, as `doc.open` does for a file it reads (#35308), and a
+/// design read-only only for that reason is writable again once its file is (#42728).
 pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bool) -> Result<bool, String> {
     solidcraft_engine::io::vfs::check(path).map_err(|e| e.to_string())?;
     // Imports create unsaved designs, rather than owning their source file.
     if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) {
         return Ok(false);
     }
-    let read_only = read_only || solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path));
+    let on_disk = solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path));
     let matches = |s: &Session| s.path.as_deref().is_some_and(|p| same_path(p, path));
     let index = if matches(&app.session) {
         Some(app.docs.active)
@@ -2767,9 +2768,7 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
         let Some(tab_id) = target_tab else {
             return Ok(false);
         };
-        if read_only {
-            set_tab_read_only(app, index);
-        }
+        set_tab_read_only(app, index, read_only, on_disk);
         if let Some(turn) = tool_turn.as_ref() {
             crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
         } else {
@@ -2780,18 +2779,30 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
     if app.file_picker_busy() {
         return Err("finish choosing a file before switching designs".into());
     }
-    if read_only {
-        set_tab_read_only(app, index);
-    }
+    let writable_again = set_tab_read_only(app, index, read_only, on_disk);
     switch(app, index);
+    if writable_again {
+        crate::open_elsewhere::say_writable_again(app);
+    }
     Ok(true)
 }
 
-fn set_tab_read_only(app: &mut SolveApp, index: usize) {
-    if index == app.docs.active || app.docs.slots.is_empty() {
-        app.session.read_only = true;
+/// Set the tab at `index` read-only when the open `asked` for it or its file is read-only `on_disk`.
+/// Otherwise look at the file of a tab that is read-only only for that again; whether the tab just
+/// became writable.
+fn set_tab_read_only(app: &mut SolveApp, index: usize, asked: bool, on_disk: bool) -> bool {
+    let session = if index == app.docs.active || app.docs.slots.is_empty() {
+        &mut app.session
     } else if let Some(slot) = app.docs.slots.get_mut(index).and_then(Option::as_mut) {
-        slot.session.read_only = true;
+        &mut slot.session
+    } else {
+        return false;
+    };
+    if asked || on_disk {
+        session.set_read_only(asked);
+        false
+    } else {
+        session.recheck_read_only()
     }
 }
 
@@ -3029,9 +3040,9 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
 }
 
 /// Both the window command and a queued open answer from the tab they found, which can
-/// be behind the one shown. Keep the path each caller used for its reply. `asked`: the open asked
-/// for read-only itself, so the disk is not given as the reason.
-pub(crate) fn reused_open_reply(s: &Session, path: &str, asked: bool) -> Result<Value, String> {
+/// be behind the one shown. Keep the path each caller used for its reply. The disk is given as the
+/// reason only when it is: not for a design that an open asked to be read-only.
+pub(crate) fn reused_open_reply(s: &Session, path: &str) -> Result<Value, String> {
     use solidcraft_engine::schema::file::ReusedDesign;
     serde_json::to_value(ReusedDesign {
         path: path.to_owned(),
@@ -3042,7 +3053,7 @@ pub(crate) fn reused_open_reply(s: &Session, path: &str, asked: bool) -> Result<
         reloaded: false,
         dirty: s.is_dirty(),
         read_only: s.read_only,
-        read_only_on_disk: !asked && s.read_only && solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path)),
+        read_only_on_disk: s.read_only_on_disk && solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path)),
     })
     .map_err(|e| format!("doc.open: {e}"))
 }
@@ -3064,7 +3075,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         && reuse_path_read_only(app, path, request_read_only)?
     {
         let s = session_at(app, path).unwrap_or(&app.session);
-        return reused_open_reply(s, path, request_read_only);
+        return reused_open_reply(s, path);
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
@@ -4480,6 +4491,7 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Value {
         Some("cancel") => answer_disk(app, DiskAnswer::Cancel),
         _ => {}
     }
+    crate::open_elsewhere::recheck_shown(app);
     let tabs: Vec<Value> = tabs_info(app)
         .into_iter()
         .zip(tab_drawings(app))
@@ -5196,7 +5208,8 @@ fn revert_now(app: &mut SolveApp) {
         app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
         return;
     }
-    let read_only = app.session.read_only;
+    // Read again: a file read-only on disk is seen as it is now, and the design keeps the reason.
+    let read_only = app.session.read_only && !app.session.read_only_on_disk;
     let active = app.docs.active;
     close(app, active, true);
     if read_only {

@@ -811,6 +811,9 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     let mut skipped = Vec::new();
 
     crate::documents::for_each_session_mut(app, |_, _, session| {
+        if session.is_dirty() {
+            session.recheck_read_only();
+        }
         let refreshing =
             refreshing_assembly.as_deref().is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)));
         let host_busy = pending_uids.contains(&session.uid)

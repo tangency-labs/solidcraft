@@ -609,7 +609,8 @@ impl SavedSource {
 
 impl Saving {
     fn of(s: &Session) -> Saving {
-        Saving { disk: s.disk, read_only: s.read_only }
+        // Only what was asked for is kept: what the file says is read again on recovery.
+        Saving { disk: s.disk, read_only: s.read_only && !s.read_only_on_disk }
     }
 }
 
