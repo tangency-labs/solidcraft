@@ -11111,6 +11111,30 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
     }
 }
 
+#[test]
+fn frame_joint_stock_is_charged_once_and_keeps_its_naming_source_alive() {
+    let post = |height| ModelBody::new("Post".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(50.0, 50.0, height)).unwrap(), 1);
+    let source = post(500.0);
+    let mut stock = post(450.0);
+    stock.names = crate::naming::NameCell::same(&source);
+    let bytes = stock.body.retained_bytes();
+    let plain = ModelState { bodies: vec![post(400.0)].into(), ..ModelState::default() };
+    let mut fitted = plain.clone();
+    fitted.frame_members.push(crate::frame::MemberRecord {
+        feature: 1,
+        line: "L1".into(),
+        body: "Post".into(),
+        ends: [None; 2],
+        fitted: [None, None],
+        joint_stock: Some(Arc::new(stock)),
+        built: Some(plain.bodies[0].body.clone()),
+    });
+    assert_eq!(fitted.retained_bytes(), plain.retained_bytes() + bytes);
+    assert_eq!(fitted.added_bytes(&plain), bytes);
+    assert_eq!(fitted.added_bytes(&fitted.clone()), 0);
+    assert_eq!(super::ancestry::Ancestry::default().pinned(&fitted), source.body.retained_bytes());
+}
+
 /// A Rebuild Surface's report is held by every state after it, each a copy of its own (the map
 /// is cloned, sharing nothing), so the cache's estimates count it, and count it in full in what
 /// a state adds over the one before it, even when that one holds the same report.

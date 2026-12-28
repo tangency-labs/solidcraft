@@ -421,6 +421,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut taken: BTreeSet<_> = copy_parameter_names(&scratch.doc);
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            added.continuous_pipe_seat = feature.continuous_pipe_seat;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).

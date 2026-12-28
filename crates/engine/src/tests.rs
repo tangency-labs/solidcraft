@@ -3540,6 +3540,7 @@ mod torus_round_used_saved;
 mod torus_seam_touched_saved;
 mod touching_holes_saved;
 mod transform_face_through_saved;
+mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;

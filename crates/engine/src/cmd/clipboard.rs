@@ -760,6 +760,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.participant_features =
                 f.participant_features.iter().map(|fid| solidcraft_doc::FeatureId(sketches.get(&fid.0).copied().unwrap_or(fid.0))).collect();
             nf.participants = participants;
+            nf.continuous_pipe_seat = f.continuous_pipe_seat;
             nf.exact_box_pick = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;

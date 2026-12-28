@@ -3021,6 +3021,21 @@ impl ModelState {
         let feature = f.id;
         let depth = along.depth_after();
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
+        // A jointed member's stock is a second result of the trim. Resolve its lineage
+        // against this input before another trim or a saved model reuses it by face index.
+        if matches!(f.kind, FeatureKind::FrameTrim { .. }) {
+            for stock in self.frame_members.iter_mut().filter_map(|m| m.joint_stock.as_mut()) {
+                if let Some(lineage) = stock.lineage() {
+                    let stock = Arc::make_mut(stock);
+                    stock.names = crate::naming::NameCell::traced(Some(origin.clone()), Some(lineage));
+                    stock.made = crate::lineage::Made::Before;
+                    stock.bytes = stock.body.retained_bytes();
+                    if let Some(cell) = crate::naming::try_detach_for_cache(stock) {
+                        stock.names = cell;
+                    }
+                }
+            }
+        }
         // An explicitly named split piece already owns the original body slot. Other cuts
         // order their pieces by face names or, in older designs, the saved shell order.
         // One that chose the piece by its size or its record says so already.
@@ -4527,11 +4542,11 @@ fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies) -> 
 #[cfg(test)]
 fn pinned_ancestor_bytes(state: &ModelState) -> usize {
     let mut seen_states = std::collections::HashSet::new();
-    let mut seen_solids: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+    let mut seen_solids: std::collections::HashSet<usize> = state.retained_bodies().map(|b| b.body.solid_id()).collect();
     let mut pending_states: Vec<Arc<ModelState>> = Vec::new();
     let mut pending_copies: Vec<Arc<ModelBody>> = Vec::new();
     let mut bytes = 0usize;
-    for b in &state.bodies {
+    for b in state.retained_bodies() {
         if let Some(o) = &b.names.origin {
             pending_states.push(o.before.clone());
         }
@@ -4555,7 +4570,7 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
             if !seen_states.insert(Arc::as_ptr(&ancestor) as usize) {
                 continue;
             }
-            for b in &ancestor.bodies {
+            for b in ancestor.retained_bodies() {
                 if seen_solids.insert(b.body.solid_id()) {
                     bytes = bytes.saturating_add(if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() });
                 }
@@ -4911,11 +4926,21 @@ impl ModelState {
             .saturating_add(self.net_sheets_bytes())
     }
 
+    /// The state's visible bodies and the uncut stock kept to replay fitted ends.
+    fn retained_bodies(&self) -> impl Iterator<Item = &ModelBody> {
+        self.bodies.iter().chain(self.frame_members.iter().filter_map(|m| m.joint_stock.as_deref()))
+    }
+
+    /// Whether a member keeps its uncut stock ([`Self::retained_bodies`]).
+    fn keeps_stock(&self) -> bool {
+        self.frame_members.iter().any(|m| m.joint_stock.is_some())
+    }
+
     /// Rough heap footprint, for the evaluation cache's byte budget. The bodies' B-rep
     /// topology is what makes a kept timeline snapshot expensive, so it dominates; sketches
     /// and the rest are counted from their entity counts.
     pub fn retained_bytes(&self) -> usize {
-        let bodies: usize = self.bodies.iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+        let bodies: usize = self.retained_bodies().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let sketches: usize = self.sketches.iter().map(|s| s.retained_bytes()).sum();
         bodies
             + sketches
@@ -4969,8 +4994,14 @@ impl ModelState {
     fn added_bytes(&self, before: &ModelState) -> usize {
         // Its sketches are looked up by address, not searched, and its bodies compared only where
         // the two states do not share them ([`shapes_not_in`]): every feature's result is charged.
-        let bodies: usize =
-            shapes_not_in(&self.bodies, &before.bodies).into_iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+        let mut fresh = shapes_not_in(&self.bodies, &before.bodies);
+        // The uncut stock of fitted ends is no visible body. Where a state keeps some, a body of one
+        // can be the other's stock, so all of both are compared.
+        if self.keeps_stock() || before.keeps_stock() {
+            let solids = ShapeIndex::new(before.retained_bodies());
+            fresh = self.retained_bodies().filter(|b| !solids.contains(&b.body)).collect();
+        }
+        let bodies: usize = fresh.into_iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let kept: std::collections::HashSet<*const SolvedSketch> = before.sketches.iter().map(Arc::as_ptr).collect();
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
         // Its sheets made from surfaces are shared as its sketches are: those `before` holds are
@@ -5542,6 +5573,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     rolled_back.hash(&mut h);
     vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
     let cached = hash_feature_json(f, steps, &mut h);
+    // Rebuild older corner trims that could miss a rail, leave disconnected
+    // pieces or save the stock without its own face identities.
+    if matches!(&f.kind, FeatureKind::FrameTrim { to, .. } if to.len() > 1) {
+        "frame-trim-connected-seats-and-named-stock".hash(&mut h);
+    }
     if f.touching == crate::Touching::Separate && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
         // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
         // line tangency to a hub. Rebuild saved joins that used the mesh candidate search;
@@ -5797,6 +5833,23 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Which bodies those are is the model's to say, not the document's, so every hole is
         // rebuilt; a pattern or mirror of one follows it in the chain.
         "hole-run-on-cut-31891".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Hole { .. })
+        && doc.features.iter().any(|g| {
+            matches!(
+                g.kind,
+                FeatureKind::SheetBase { .. }
+                    | FeatureKind::SheetContour { .. }
+                    | FeatureKind::SheetConvert { .. }
+                    | FeatureKind::SheetRecognize { .. }
+                    | FeatureKind::SheetSurfaceConvert { .. }
+            )
+        })
+    {
+        // Saved holes drilled along a sheet left a wedge of it at a rim not square to them
+        // (#41520): the holes of a design with sheet metal in it rebuild once, with the features
+        // after them, so a design that comes out differently says so.
+        "sheet-hole-along-slanted-rim-41520".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Scale { .. }) && doc.features.iter().any(|x| matches!(x.kind, FeatureKind::SheetPerforate { .. })) {
         // Saved scales predating a perforated sheet keeping the scale for its holes rebuild once:
@@ -6998,6 +7051,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         name_kept_by,
         section_face_order,
         section_whole_sides,
+        continuous_pipe_seat,
         pattern_names_in_order,
         pattern_names_by_place,
         inactive_pattern_pieces: _,
@@ -7046,6 +7100,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
+        && *continuous_pipe_seat == b.continuous_pipe_seat
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
@@ -8481,8 +8536,9 @@ pub(super) struct ShapeIndex<'a> {
 }
 
 impl<'a> ShapeIndex<'a> {
-    pub(super) fn new(bodies: &'a BodySlice) -> Self {
-        let mut by_ready: std::collections::HashMap<usize, Vec<&'a Body>> = std::collections::HashMap::with_capacity(bodies.len());
+    pub(super) fn new(bodies: impl IntoIterator<Item = &'a ModelBody>) -> Self {
+        let bodies = bodies.into_iter();
+        let mut by_ready: std::collections::HashMap<usize, Vec<&'a Body>> = std::collections::HashMap::with_capacity(bodies.size_hint().0);
         let mut by_moved: std::collections::HashMap<u64, Vec<&'a Body>> = std::collections::HashMap::new();
         for b in bodies {
             let (ready, moved) = b.body.shape_keys();
@@ -20075,20 +20131,23 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
             continue;
         }
         let (Some(pa), Some(pb)) = (pieces.get(a), pieces.get(b)) else { continue };
-        let tol = pa.tolerance().max(pb.tolerance());
-        let touching = match pa.touches_within(pb, tol)? {
-            Some(touching) => touching,
-            None => {
-                let faces_a: Vec<_> = (0..pa.face_count()).collect();
-                let faces_b: Vec<_> = (0..pb.face_count()).collect();
-                kernel::faces_closest(pa, &faces_a, pb, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol)
-            }
-        };
-        if touching {
+        if bodies_touch(pa, pb)? {
             out.push([a, b]);
         }
     }
     Ok(out)
+}
+
+/// Exact contact within the bodies' record tolerances. Without face
+/// boxes the full closest-face query is needed.
+fn bodies_touch(a: &Body, b: &Body) -> Result<bool> {
+    let tol = a.tolerance().max(b.tolerance());
+    if let Some(touching) = a.touches_within(b, tol)? {
+        return Ok(touching);
+    }
+    let faces_a: Vec<_> = (0..a.face_count()).collect();
+    let faces_b: Vec<_> = (0..b.face_count()).collect();
+    Ok(kernel::faces_closest(a, &faces_a, b, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol))
 }
 
 /// Which of `groups` (of positions in `mb`'s material regions) hold material of the body named
@@ -49026,6 +49085,24 @@ mod kept_refused_tests {
 #[cfg(test)]
 mod fingerprint_tests {
     use super::*;
+
+    #[test]
+    fn frame_trim_rebuilds_old_multi_target_cuts_only() {
+        let mut doc = Document::new("trim fingerprints");
+        let target = |line| serde_json::json!({"type":"member","member":{"feature":1,"line":line}});
+        let steps = ImportDigests::default();
+        for to in [vec![target("flat")], vec![target("flat"), target("slope")]] {
+            let kind = serde_json::json!({"type":"frame_trim","members":[{"feature":2,"line":"post"}],"to":to});
+            let id = doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+            let f = doc.feature(id).unwrap();
+            let mut old = std::collections::hash_map::DefaultHasher::new();
+            0u64.hash(&mut old);
+            false.hash(&mut old);
+            None::<u64>.hash(&mut old);
+            feature_json(f, &steps).hash(&mut old);
+            assert_eq!(fingerprint(&doc, 0, f, &BTreeMap::new(), false, &steps) != old.finish(), to.len() > 1);
+        }
+    }
 
     #[test]
     fn unrecorded_touches_versions_separate_joins() {
