@@ -428,10 +428,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              faces per body as the measure tool reports them; `errors`: the features that fail or warn and the parameters that \
              don't evaluate; `cylinders`: every cylindrical face as {body, radius, origin, axis, faces, name}, the halves the \
              kernel splits one cylinder into merged (origin is the axis point closest to the world origin). The reply ends with \
-             `restored: true`; if the design could not be put back the call is an error with `restored: false` and the values \
-             still applied. An unknown parameter name is an error and nothing changes. Replaces the loop set_parameter, \
-             measure, body_topology, set_parameter back. On a large design keep the reply small with `bodies` (only those \
-             bodies are measured and their cylinders listed) and `summary: true` (measure as the measure tool's summary).",
+             `restored: true`; if the design could not be put back, also because someone else changed it meanwhile, the call is \
+             an error with `restored: false`: the tried values may still be in the design, and `previous` has the expressions from before. An \
+             unknown parameter name is an error and nothing changes. Replaces the loop set_parameter, measure, body_topology, \
+             set_parameter back. On a large design keep the reply small with `bodies` (only those bodies are measured and \
+             their cylinders listed) and `summary: true` (measure as the measure tool's summary).",
             object(
                 json!({
                     "set": {
@@ -4816,11 +4817,17 @@ fn compact_moved_points(o: &mut Map<String, Value>) {
     }
 }
 
+/// Why `check_parameters` left the design as it is. [`own_steps::REFUSED`] offers undo, which here
+/// would first take back the other change.
+const CHANGED_MEANWHILE: &str = "someone else changed the design while the values were tried (or the app finished rebuilding a design saved by \
+     another version), and going back would have removed that change";
+
 /// `check_parameters`: try parameter values and put the design back (#3380). The checkpoint is
 /// taken before anything changes; whatever happens after it, the design is restored, and a
-/// restore that fails is an error saying the values are still in. Every agent session that
-/// changed a parameter to see its effect spent three to five calls on this loop, and one saved
-/// the design with the test values still in it.
+/// restore that fails is an error saying the values are still in. It is not restored when someone
+/// else changed it meanwhile, as that would take their change back ([`OwnSteps`]). Every agent
+/// session that changed a parameter to see its effect spent three to five calls on this loop, and
+/// one saved the design with the test values still in it.
 fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let (changes, reports, narrow) = match check_parameters_args(a) {
         Ok(x) => x,
@@ -4828,30 +4835,38 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
     };
     // A name the design has no parameter of is refused before the checkpoint, so nothing
     // changes: `parameters.change` would make one.
-    if let Err(e) = known_parameters(b, &changes) {
-        return text_result(&Value::String(e), true, opts);
-    }
+    let previous = match known_parameters(b, &changes) {
+        Ok(previous) => previous,
+        Err(e) => return text_result(&Value::String(e), true, opts),
+    };
     let Some(id) = own_checkpoint(b, &[]).ok().and_then(|v| v["checkpoint"].as_u64()) else {
         let e = "check_parameters: this app has no edit.checkpoint to put the design back with; use set_parameter and measure, and set the values back yourself";
         return text_result(&json!(e), true, opts);
     };
-    let outcome = try_parameters(b, &changes, &reports, &narrow);
-    match (outcome, restore(b, id, None)) {
-        (Ok(mut reply), Ok(_)) => {
+    let mut own = OwnSteps::begin(b);
+    let outcome = try_parameters(b, &changes, &reports, &narrow, &mut own);
+    match (outcome, own.go_back(b, id)) {
+        (Ok(mut reply), Ok(())) => {
             reply["restored"] = json!(true);
             text_result(&reply, false, opts)
         }
-        (Err(e), Ok(_)) => text_result(&json!({"error": e, "restored": true, "note": "the design is back as it was"}), true, opts),
+        (Err(e), Ok(())) => text_result(&json!({"error": e, "restored": true, "note": "the design is back as it was"}), true, opts),
         (outcome, Err(restore_error)) => {
             let mut reply = match outcome {
                 Ok(r) => r,
                 Err(e) => json!({"error": e}),
             };
             reply["restored"] = json!(false);
-            reply["restore_error"] = json!(restore_error);
-            reply["note"] = json!(
+            if !previous.is_empty() {
+                reply["previous"] = Value::Object(previous);
+            }
+            // Undo would take back someone else's change first.
+            reply["note"] = json!(if own_steps::explained(&restore_error) {
+                "THE DESIGN MAY STILL HOLD THE TRIED VALUES: read them with parameters.list, and set them back with set_parameter, not undo, before saving"
+            } else {
                 "THE DESIGN STILL HOLDS THE TRIED VALUES: the checkpoint could not be restored. Set them back with set_parameter (or undo) before saving"
-            );
+            });
+            reply["restore_error"] = if restore_error == own_steps::REFUSED { json!(CHANGED_MEANWHILE) } else { json!(restore_error) };
             text_result(&reply, true, opts)
         }
     }
@@ -4918,16 +4933,18 @@ fn check_parameters_args(a: &Map<String, Value>) -> Result<(Map<String, Value>, 
     Ok((changes, reports, ReportScope { bodies, summary }))
 }
 
-/// Refuse a name the design has no parameter of, before anything changes. An app without
-/// `parameters.list` is not asked; the change itself then tells.
-fn known_parameters(b: &mut dyn Backend, changes: &Map<String, Value>) -> Result<(), String> {
-    let Ok(list) = exec(b, "parameters.list", json!({})) else { return Ok(()) };
-    let Some(rows) = list["parameters"].as_array() else { return Ok(()) };
+/// Refuse a name the design has no parameter of, before anything changes, and give the expression
+/// each named parameter has now. An app without `parameters.list` is not asked; the change itself
+/// then tells.
+fn known_parameters(b: &mut dyn Backend, changes: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let Ok(list) = exec(b, "parameters.list", json!({})) else { return Ok(Map::new()) };
+    let Some(rows) = list["parameters"].as_array() else { return Ok(Map::new()) };
     let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
     let shown = |n: &str| format!("`{}`", n.chars().take(64).collect::<String>());
     let unknown: Vec<String> = changes.keys().filter(|n| !names.contains(&n.as_str())).map(|n| shown(n)).collect();
     if unknown.is_empty() {
-        return Ok(());
+        let named = rows.iter().filter_map(|r| Some((r["name"].as_str()?, r["expression"].as_str()?)));
+        return Ok(named.filter(|(name, _)| changes.contains_key(*name)).map(|(name, now)| (name.to_owned(), json!(now))).collect());
     }
     let user: Vec<String> = rows.iter().filter(|r| r["source"] == "user").filter_map(|r| r["name"].as_str()).take(40).map(shown).collect();
     let have = if user.is_empty() { "no user parameters".to_string() } else { format!("user parameters {}", user.join(", ")) };
@@ -4936,8 +4953,14 @@ fn known_parameters(b: &mut dyn Backend, changes: &Map<String, Value>) -> Result
 
 /// Apply the values and read back what was asked for: what each parameter is now, the
 /// features rebuilt, and the reports.
-fn try_parameters(b: &mut dyn Backend, changes: &Map<String, Value>, reports: &[&str], scope: &ReportScope) -> Result<Value, String> {
-    let (values, recomputed) = apply_parameters(b, changes)?;
+fn try_parameters(
+    b: &mut dyn Backend,
+    changes: &Map<String, Value>,
+    reports: &[&str],
+    scope: &ReportScope,
+    own: &mut OwnSteps,
+) -> Result<Value, String> {
+    let (values, recomputed) = apply_parameters(b, changes, own)?;
     let mut reply = json!({"set": changes, "values": values, "recomputed": recomputed});
     // The bodies and each feature's state: one cheap read serves `errors` and `cylinders`.
     let design = if reports.iter().any(|r| *r != "measure") || scope.bodies.is_some() {
@@ -4994,15 +5017,19 @@ fn try_parameters(b: &mut dyn Backend, changes: &Map<String, Value>, reports: &[
 /// without `changes` (it asks for `name`, or refuses the key) gets one `parameters.change` per
 /// name instead; any other refusal (an expression that does not evaluate) is the error. Returns
 /// each parameter's value now and the features rebuilt.
-fn apply_parameters(b: &mut dyn Backend, changes: &Map<String, Value>) -> Result<(Map<String, Value>, Value), String> {
-    let combined = solidcraft_engine::batch_params::combined_params(changes);
-    match exec(b, "parameters.change", combined) {
+fn apply_parameters(b: &mut dyn Backend, changes: &Map<String, Value>, own: &mut OwnSteps) -> Result<(Map<String, Value>, Value), String> {
+    let mut change = |params: Value| {
+        let reply = exec(b, "parameters.change", params);
+        own.ran(b, "parameters.change", reply.is_ok());
+        reply
+    };
+    match change(solidcraft_engine::batch_params::combined_params(changes)) {
         Ok(v) => Ok((v["changed"].as_object().cloned().unwrap_or_default(), v["recomputed"].clone())),
         Err(e) if e.contains("`name`") || e.contains("`changes`") => {
             let mut values = Map::new();
             let mut recomputed = 0u64;
             for (name, expression) in changes {
-                let v = exec(b, "parameters.change", json!({"name": name, "expression": expression}))?;
+                let v = change(json!({"name": name, "expression": expression}))?;
                 values.insert(name.clone(), v["value"].clone());
                 recomputed += v["recomputed"].as_u64().unwrap_or(0);
             }
