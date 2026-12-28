@@ -128,6 +128,36 @@ fn a_body_pattern_of_a_placed_part_counts_each_copy_as_a_part() {
     }
 }
 
+/// A copy given its own mass, or left out of the mass (`body.mass`), is not one more of the first
+/// body: both masses count. Copies given the same mass are the same part again.
+#[test]
+fn a_patterned_copy_with_its_own_mass_is_not_one_more_of_the_part() {
+    let (mut s, bolt, component) = bolted();
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}),
+    );
+    let state = s.model.state();
+    let owners = s.doc.model_body_components(&state);
+    let own: Vec<String> = state.bodies.iter().zip(owners).filter(|(_, c)| *c == component).map(|(b, _)| b.name.clone()).collect();
+    assert_eq!(own.len(), 4, "{own:?}");
+    for name in &own {
+        run(&mut s, "body.mass", json!({"body": name, "mass": 1.0}));
+    }
+    let bolts = |s: &mut Session| {
+        let r = run(s, "assembly.bom", json!({"mass": true}));
+        let row = r["rows"].as_array().unwrap().iter().find(|row| row["part_number"] == "BOLT-M4").unwrap().clone();
+        (row["count"].as_u64().unwrap(), grams(&row).unwrap())
+    };
+    assert_eq!(bolts(&mut s), (2, 2000.0), "two bolts of 2 kg");
+    let copy = own.iter().find(|name| !["Head", "Shank"].contains(&name.as_str())).unwrap().clone();
+    run(&mut s, "body.mass", json!({"body": copy, "mass": 2.0}));
+    assert_eq!(bolts(&mut s), (1, 5000.0), "1 + 1 + 1 + 2 kg");
+    run(&mut s, "body.mass", json!({"body": copy, "include": false}));
+    assert_eq!(bolts(&mut s), (1, 3000.0), "the copy left out weighs nothing");
+}
+
 /// A mirror of a placed part's bodies through its placement is one more of the part, and a pattern of
 /// the part's bodies and of that mirror image counts each copy of a copy for the body first copied.
 #[test]
@@ -2039,6 +2069,42 @@ fn a_body_that_measures_inside_out_has_no_mass() {
     let r = run(&mut s, "assembly.bom", json!({"mass": true}));
     let row = r["rows"].as_array().unwrap().iter().find(|r| r["part_number"] == "FL-1").cloned().unwrap();
     assert_eq!((row["components"].as_array().map(Vec::len), &row["mass_g"]), (Some(2), &Value::Null), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open mesh encloses nothing: its facets add up to a figure that changes with where it lies
+/// (here 667, -2,667 and 4,000 mm³), so it has no mass anywhere, as Measure and the mass
+/// properties say. The closed one beside it still weighs its 1,000 mm³.
+#[test]
+fn an_open_mesh_has_no_mass_wherever_it_lies() {
+    let dir = scratch("open-mesh");
+    // A 10 mm cube from (o, o, o), its facets wound outward; the last two are its top.
+    let cube = |name: &str, o: f64, facets: usize| {
+        let c = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.], [0., 0., 10.], [10., 0., 10.], [10., 10., 10.], [0., 10., 10.]];
+        let t: [[usize; 3]; 12] =
+            [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7], [4, 5, 6], [4, 6, 7]];
+        let body: String = t
+            .iter()
+            .take(facets)
+            .map(|t| {
+                let v: String = t.iter().map(|&i| format!("vertex {} {} {}\n", c[i][0] + o, c[i][1] + o, c[i][2] + o)).collect();
+                format!("facet normal 0 0 0\nouter loop\n{v}endloop\nendfacet\n")
+            })
+            .collect();
+        let path = dir.join(format!("{name}.stl"));
+        std::fs::write(&path, format!("solid cube\n{body}endsolid cube\n")).unwrap();
+        path
+    };
+    for o in [0.0, 100.0, -100.0] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_mesh", json!({"path": cube("Open", o, 10)}));
+        run(&mut s, "file.insert_mesh", json!({"path": cube("Closed", o, 12)}));
+        let r = run(&mut s, "assembly.bom", json!({"mass": true}));
+        assert_eq!(weights(&r), [weight("Closed", "Default", Some(1.29)), weight("Open", "Default", None)], "at {o}: {r}");
+        assert_eq!(r["total_mass_g"], Value::Null, "at {o}: {r}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["total"]["open_bodies_skipped"], 1, "at {o}: {m}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

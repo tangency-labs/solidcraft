@@ -13,6 +13,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::picks::EdgeBeside;
 
 use crate::body::Body;
 use crate::iso::IsoLine;
@@ -103,6 +104,37 @@ pub fn edge_distance(body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> 
     })
 }
 
+/// How edge `edge` of `body` (its index in the body's edge order) runs beside `at`, as solidcore-ops
+/// measures it ([`solidcore_ops::datum::edge_beside`]). `None` for an edge that is not there or has
+/// no direction where it is nearest `at`, and for a mesh body.
+pub fn edge_beside(body: &Body, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>> {
+    if !at.is_finite() {
+        return Err(KernelError::Invalid("the point must be finite".into()));
+    }
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    match solidcore_ops::datum::edge_beside(ops, order, body.record(), edge, at.into()) {
+        Ok(found) => found
+            .map(|b| {
+                let normals = edge_normals(body, edge, at)?.map(|n| n.map(|(_, normal)| normal));
+                Ok(EdgeBeside { direction: Vec3::from(b.direction), across: b.across, past: b.past, to_end: b.to_end, normals })
+            })
+            .transpose(),
+        Err(solidcore_ops::Error::Argument) => Ok(None),
+        Err(e) => Err(KernelError::Failed(format!("edge beside a point: {e}"))),
+    }
+}
+
+/// The two faces of edge `edge` of `body`, each with its outward normal at the edge's point nearest
+/// `at`. `None` for an edge that is not between two faces, or where a face has no normal.
+pub(crate) fn edge_normals(body: &Body, edge: usize, at: Vec3) -> Result<Option<[(usize, Vec3); 2]>> {
+    let Some(on) = edge_closest_point(body, edge, at)? else { return Ok(None) };
+    let faces = body.topology().edge_faces(edge);
+    let &[f, g] = faces.as_slice() else { return Ok(None) };
+    let normal = |face: usize| body.face_normal_at(face, on).ok().flatten();
+    Ok(normal(f).zip(normal(g)).filter(|_| f != g).map(|(a, b)| [(f, a), (g, b)]))
+}
+
 /// The point of edge `edge` of `body` (its index in the body's edge order) at the middle of its
 /// parameter interval, on the edge's own curve: on that edge alone, clear of the vertices it
 /// shares with the edges beside it. `None` for an edge that is not there or whose curve does not
@@ -113,6 +145,21 @@ pub fn edge_middle(body: &Body, edge: usize) -> Result<Option<Vec3>> {
             let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
             let [t0, t1] = curve.interval();
             Ok(curve.point(0.5 * (t0 + t1)).filter(|p| p.is_finite()))
+        })
+    })
+}
+
+/// The points of edge `edge` of `body` a quarter, a half and three quarters along its parameter
+/// interval: three points of its own, also on a closed edge. `None` for an edge that is not there or
+/// whose curve does not evaluate.
+pub(crate) fn edge_quarters(body: &Body, edge: usize) -> Result<Option<[Vec3; 3]>> {
+    body.brep_query("points along an edge", || {
+        crate::guard("points along an edge", || {
+            let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
+            let [t0, t1] = curve.interval();
+            let at = |part: f64| curve.point(t0 + part * (t1 - t0)).filter(|p| p.is_finite());
+            let (Some(a), Some(b), Some(c)) = (at(0.25), at(0.5), at(0.75)) else { return Ok(None) };
+            Ok(Some([a, b, c]))
         })
     })
 }
@@ -173,9 +220,11 @@ fn nearest_on(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
 /// sample `k`, ends included.
 fn nearest_beside(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
     let [t0, t1] = curve.interval();
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
     let step = (t1 - t0) / PICK_SAMPLES as f64;
     let mid = t0 + step * k as f64;
-    let (mut a, mut b) = ((mid - step).max(t0.min(t1)), (mid + step).min(t0.max(t1)));
+    let span = step.abs();
+    let (mut a, mut b) = ((mid - span).max(lo), (mid + span).min(hi));
     let dist = |t: f64| curve.point(t).map(|q| q.dist(at)).filter(|d| d.is_finite());
     let ratio = 0.5 * (5f64.sqrt() - 1.0);
     let mut best = dist(mid)?;
@@ -580,10 +629,10 @@ mod tests {
         ];
         let line = |t: [f64; 2], from: [f64; 2], to: [f64; 2]| b::Curve2::Spline { knots: vec![t[0], t[0], t[1], t[1]], points: vec![from, to] };
         let uses = vec![
-            b::OrientedEdge { edge: 0, forward: true, pcurve: line([x0, x1], [x0, 0.0], [x1, 0.0]) },
-            b::OrientedEdge { edge: 1, forward: true, pcurve: line([0.0, y1], [x1, 0.0], [x1, y1]) },
-            b::OrientedEdge { edge: 2, forward: false, pcurve: line([x0, x1], [x0, y1], [x1, y1]) },
-            b::OrientedEdge { edge: 3, forward: false, pcurve: line([0.0, y1], [x0, 0.0], [x0, y1]) },
+            b::OrientedEdge { edge: 0, forward: true, pcurve: line([x0, x1], [x0, 0.0], [x1, 0.0]).into() },
+            b::OrientedEdge { edge: 1, forward: true, pcurve: line([0.0, y1], [x1, 0.0], [x1, y1]).into() },
+            b::OrientedEdge { edge: 2, forward: false, pcurve: line([x0, x1], [x0, y1], [x1, y1]).into() },
+            b::OrientedEdge { edge: 3, forward: false, pcurve: line([0.0, y1], [x0, 0.0], [x0, y1]).into() },
         ];
         let points = xs.iter().map(|x| ys.iter().map(|y| [x[0], y[0], x[1] + y[1]]).collect()).collect();
         let surface = b::Surface::Spline { u_knots: ku.clone(), v_knots: kv.clone(), points };
@@ -688,5 +737,44 @@ mod tests {
         }
         assert!(tightest < 2.0, "the grid sees the bend: {tightest}");
         assert!(r <= tightest, "{r} read, {tightest} on the grid");
+    }
+
+    /// A `HeldCurve` with a descending parameter range `[TAU, 0]` that returns `None` outside
+    /// `[0, TAU]` must refine cleanly near both ends without stepping outside its domain.
+    #[test]
+    fn nearest_on_handles_descending_held_curve_intervals() {
+        #[derive(Debug)]
+        struct DescendingCircle(f64);
+        impl solidcraft_kernel_api::HeldCurve for DescendingCircle {
+            fn interval(&self) -> [f64; 2] {
+                [std::f64::consts::TAU, 0.0]
+            }
+            fn point(&self, t: f64) -> Option<[f64; 3]> {
+                if !t.is_finite() || !(0.0..=std::f64::consts::TAU).contains(&t) {
+                    return None;
+                }
+                Some([self.0 * cad_geom::det::cos(t), self.0 * cad_geom::det::sin(t), 0.0])
+            }
+            fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+                if !t.is_finite() || !(0.0..=std::f64::consts::TAU).contains(&t) {
+                    return None;
+                }
+                Some([cad_geom::det::sin(t), -cad_geom::det::cos(t), 0.0])
+            }
+        }
+        let curve = crate::EdgeCurve::from_held(Box::new(DescendingCircle(20.0)));
+        for angle in [0.001_f64, std::f64::consts::TAU - 0.001, 1.234] {
+            let at = Vec3::new(20.0 * cad_geom::det::cos(angle), 20.0 * cad_geom::det::sin(angle), 0.0);
+            let k = (0..=PICK_SAMPLES)
+                .filter_map(|k| {
+                    let t = std::f64::consts::TAU * (1.0 - k as f64 / PICK_SAMPLES as f64);
+                    curve.point(t).map(|q| (q.dist(at), k))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap()
+                .1;
+            let d = nearest_on(&curve, k, at).expect("descending interval refines inside domain");
+            assert!(d < 1e-6, "angle {angle}: expected ~0, got {d}");
+        }
     }
 }
