@@ -2532,6 +2532,16 @@ fn c3_make_intersector<'s>(
         let offset = offset_surface(ops, 0)?.offset_distance();
         fi.base.base.set_extension_distance((5.0 * offset).abs());
     }
+    // Not upstream (tangency-labs/solidcraft#41907): in the attempt that ends the traces at the
+    // edge, on any edge, the trace stops as soon as it is past its last through point by more than
+    // the tolerance within which it takes points for one
+    if (solver.extend_after || solver.extend_before)
+        && crate::blend::fillet_executive::session::traces_end_at_the_edge()
+    {
+        fi.base
+            .base
+            .set_extension_distance(solver.this_approx_tol_3d());
+    }
     Ok(fi)
 }
 
@@ -3107,7 +3117,14 @@ fn c4_trace(
         };
         let mut points = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
         let stat = do_point_intersection(fi, ops, cx, &mut points, args);
+        // Not upstream (tangency-labs/solidcraft#41907): for the attempt that ends the traces at the
+        // edge. On the first pass only: a later one goes on from a point the pass before did not
+        // reach, inside the edge, and always runs back past its start
+        let first_past_the_edge = loop_count == 1 && (args.extend_before || args.extend_after);
         if let Err(e) = stat.as_ref() {
+            if first_past_the_edge {
+                crate::blend::fillet_executive::session::note_trace_past_the_edge();
+            }
             if e.is_unported_or_cancelled() {
                 return stat;
             }
@@ -3122,6 +3139,12 @@ fn c4_trace(
         // Check all points, after the first one, to make sure
         // that they were properly processed by DoPointIntersection().
         let Some(ii) = c4_first_missed_point(&st.store, cx.fillets, &st.tsect_pnts)? else {
+            // (tangency-labs/solidcraft#41804: a trace that came through all of them and then could
+            // not go on, as where the ball's centre comes onto a cylinder's axis, is led astray too:
+            // the pass succeeds, but its curve may be missing or no rail's)
+            if first_past_the_edge && fi.base.base.trace_broke_off {
+                crate::blend::fillet_executive::session::note_trace_past_the_edge();
+            }
             // quit with success when all FoundPoints have been processed
             break;
         };

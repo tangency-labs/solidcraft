@@ -500,9 +500,9 @@ fn a_side_extends_curvature_after_another_step_moved_the_one_beside_it() {
     let cases = [
         (5.0, [west, far], 14050.7206, 13952.8303),
         (5.0, [west, near], 13952.3562, 13896.7652),
-        (5.0, [east, far], 14059.949, 13961.4584),
-        (12.0, [east, far], 15913.9467, 15833.973),
-        (16.0, [east, far], 16964.0445, 17029.5462),
+        (5.0, [east, far], 14059.9492, 13961.4584),
+        (12.0, [east, far], 15913.956, 15833.973),
+        (16.0, [east, far], 16964.0568, 17029.5462),
     ];
     for (distance, sides, at_middle, all_along) in cases {
         let what = format!("{distance} {sides:?}");

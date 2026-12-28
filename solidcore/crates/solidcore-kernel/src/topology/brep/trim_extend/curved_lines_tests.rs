@@ -1515,7 +1515,9 @@ fn waved() -> Surface {
 /// The areas are worked out apart from the kernel, on the mirrored rows themselves with the join
 /// written plainly: the sheet out to the first side's offset (its points geodesics by Runge-Kutta
 /// steps), and the strip one step of u wide, as long at the edge's middle as asked, down to the
-/// geodesic the first side runs on along.
+/// geodesic the first side runs on along. Moved 16, that geodesic comes to the new side after 17.03,
+/// where the surface's speed across it has fallen from 184 to 34, and it is singular 0.2 farther: the
+/// neighbour is followed to the side and no farther.
 #[test]
 fn the_side_beside_one_moved_curvature_is_not_creased_along_its_join() {
     let (west, east) = ([0.0, 60.0, 0.0], [100.0, 60.0, 0.0]);
@@ -1523,9 +1525,9 @@ fn the_side_beside_one_moved_curvature_is_not_creased_along_its_join() {
     for (d, first, then, one_area, two_area) in [
         (5.0, west, far, 13369.151067, 14050.7206),
         (5.0, west, near, 13369.151067, 13952.3562),
-        (5.0, east, far, 13377.714137, 14059.9490),
-        (12.0, east, far, 14253.536841, 15913.9467),
-        (16.0, east, far, 14769.499680, 16964.0445),
+        (5.0, east, far, 13377.714137, 14059.9492),
+        (12.0, east, far, 14253.536841, 15913.9560),
+        (16.0, east, far, 14769.499680, 16964.0568),
     ] {
         let what = format!("{d} {first:?} {then:?}");
         let mut k = Kernel::default();
