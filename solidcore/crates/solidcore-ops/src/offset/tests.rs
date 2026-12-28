@@ -19496,6 +19496,65 @@ fn thickens_to(sheet: &Body, t: f64, want: f64, faces: usize, what: &str) {
     assert!(report.is_valid(), "{what}, by {t}: {}", report.text);
 }
 
+/// solidcraft#13618: a hull's skin, its bottom and topside bicubic patches 300 long that meet
+/// along a sharp chine. The half beam narrows along it, so at each end the two faces' side walls
+/// lean differently, and the sections are curved. To either side it builds since #38146. Half each
+/// way it was refused: the one wall from the sheet moved back does not close there, or the move
+/// itself is refused.
+///
+/// A wall of `t` to one side holds `A t + (M - C) t^2 + K t^3 / 3`: the sheet's area, the integrals
+/// of its mean and Gaussian curvatures (Steiner's formula), and the wedge the two walls' extended
+/// sides close at the chine, `C` the integral of tan(half the turn) along it. With t/2 to each side
+/// the second-order terms cancel and `A t` is left, less than 0.02 t^3 off. By 24-point Gauss rules
+/// over the two patches: A = 46250.7383878, M = -146.4777528, C = 103.1497038, K = 0.0740395.
+/// (The steps at the chine's two ends, where the side walls lean apart, are of third order.)
+#[test]
+fn a_hull_with_a_chine_that_narrows_thickens_to_either_side_and_half_each_way() {
+    all_fixes();
+    let thirds = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+    let patch = |point: &dyn Fn(f64, f64, f64) -> [f64; 3]| {
+        let net: Vec<Vec<[f64; 3]>> = thirds
+            .iter()
+            .map(|&s| {
+                let belly = [0.0, 6.0, 6.0, 0.0];
+                thirds
+                    .iter()
+                    .zip(belly)
+                    .map(|(&v, c)| point(s, v, c))
+                    .collect()
+            })
+            .collect();
+        let (record, _) = crate::net_sheet::sheet_from_net([3, 3], None, &net, None).unwrap();
+        Body::from_record(&record, false).unwrap().0
+    };
+    let beam = |s: f64| 100.0 * (1.0 - 0.3 * s * s);
+    let bottom = patch(&|s, v, c| [300.0 * s, beam(s) * v, 20.0 * v - c]);
+    let topside = patch(&|s, v, c| [300.0 * s, beam(s) + 15.0 * v + c, 20.0 + 60.0 * v]);
+    let both = crate::stitch::gather(&[&bottom, &topside]).unwrap();
+    let (skin, _) = crate::stitch::stitch(both, 1e-6).unwrap();
+    let (skin, _) = skin.to_record().unwrap();
+    // (the thickness, half each way, the volume)
+    for (t, symmetric, want) in [
+        (1.0, false, 46_001.135_611),
+        (-1.0, false, 46_500.390_524),
+        (3.0, false, 136_506.234_410),
+        (1.0, true, 46_250.738_388),
+        (3.0, true, 138_752.215_164),
+        // against the normals the sheet is moved forward first, which is refused by 1.5
+        (-1.0, true, 46_250.738_388),
+        (-3.0, true, 138_752.215_164),
+    ] {
+        let what = format!("by {t}, symmetric {symmetric}");
+        let hull = Body::from_record(&skin, false).unwrap().0;
+        thicken(&hull, t, symmetric).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(hull.is_manifold_solid().unwrap(), "{what}");
+        let report = hull.check(crate::check::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{what}: {}", report.text);
+        let got = volume(&hull);
+        assert!(rel(got, want) < 5e-6, "{what}: {got} against {want}");
+    }
+}
+
 /// #38064: two flat walls, 20 high, x = 20 + m z and y = 20 + n z, from their crease to y = 0
 /// and x = 0. They were refused where m and n differ: the side walls of the two bottom (and top)
 /// edges end at two points of the offsets' crease, and where the offset crease was trimmed back
