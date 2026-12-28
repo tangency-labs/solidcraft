@@ -3005,6 +3005,21 @@ fn selected_letter_group<'a>(app: &SolveApp, ss: &'a solidcraft_engine::doc::Sol
     group
 }
 
+/// **Ordinate** and **Normal** for the dimensions `dims`, when they are all that is selected and
+/// each can be shown either way: the styles that would change one of them.
+fn dimension_style_items(app: &SolveApp, sk: &solidcraft_engine::sketch::Sketch, dims: &[String]) -> Vec<Item> {
+    let chosen: Vec<_> = sk.constraints.iter().filter(|c| dims.contains(&c.id)).collect();
+    let both_ways = |c: &&solidcraft_engine::sketch::Constraint| solidcraft_engine::sketch::ordinate_number(sk, c, Default::default()).is_some();
+    if chosen.is_empty() || app.session.selection.len() != dims.len() || !chosen.iter().all(both_ways) {
+        return Vec::new();
+    }
+    let ordinate = chosen.iter().filter(|c| c.ordinate.is_some()).count();
+    let row = |label: &str, style: &str| act("sketch.dimension_style", label, "edit").with(json!({ "dimensions": dims, "style": style }));
+    let to_ordinate = (ordinate < chosen.len()).then(|| row(tr!("ui.dimension_style.ordinate"), "ordinate"));
+    let to_normal = (ordinate > 0).then(|| row(tr!("ui.dimension_style.normal"), "normal"));
+    to_ordinate.into_iter().chain(to_normal).collect()
+}
+
 /// Sketch entity items: construction, fix, delete, dimension and the constraints the selection
 /// can take.
 fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
@@ -3095,6 +3110,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
                 v.push(cmd(app, "sketch.toggle_diameter", "Toggle Radius / Diameter").with(json!({ "constraint": dims[0] })));
             }
         }
+        v.extend(dimension_style_items(app, &ss.sketch, &dims));
         if app.session.selection.iter().any(|s| matches!(s, Sel::SketchConstraint { .. })) {
             v.push(act("ui.delete", "Delete", "delete").key("Del"));
             v.push(Item::sep());
@@ -5047,6 +5063,43 @@ mod tests {
         assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.toggle_driven"), "a horizontal constraint is not a dimension");
         h.app.session.selection = vec![Sel::SketchCurve { id: l, sketch: None }];
         assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.toggle_driven"));
+    }
+
+    /// #42945: **Ordinate** acts on every selected distance in one undo step, **Normal** takes it
+    /// back, and a selection with a dimension that can't be ordinate offers neither.
+    #[test]
+    fn dimension_menu_switches_the_selected_distances_between_normal_and_ordinate() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"connect":false,"infer":false})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[9,14]],"connect":false,"infer":false})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let mut add = |to: &str, orientation: &str| {
+            h.app.run("sketch.dimension", json!({"entities":["l1.start", to],"orientation":orientation,"driven":true})).unwrap();
+            h.app.session.doc.sketch(sid).unwrap().constraints.last().unwrap().id.clone()
+        };
+        let straight = [add("l1.end", "horizontal"), add("l2.end", "horizontal")];
+        let slanted = add("l2.end", "aligned");
+        let select = |ids: &[&String]| ids.iter().map(|id| Sel::SketchConstraint { id: (*id).clone() }).collect::<Vec<_>>();
+        let rows = |app: &SolveApp| {
+            let menu = items(app, &Target::Viewport);
+            menu.into_iter().filter(|i| i.id == "sketch.dimension_style").collect::<Vec<_>>()
+        };
+        let styles = |rows: &[Item]| rows.iter().map(|i| i.params.as_ref().unwrap()["style"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+        h.app.session.selection = select(&[&straight[0], &slanted]);
+        assert!(rows(&h.app).is_empty(), "a slanted distance can't be ordinate");
+        h.app.session.selection = select(&[&straight[0], &straight[1]]);
+        let steps = h.app.session.undo.len();
+        let menu = rows(&h.app);
+        assert_eq!(styles(&menu), ["ordinate"]);
+        run_item(&mut h.app, &menu[0], egui::pos2(0.0, 0.0));
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        let menu = rows(&h.app);
+        assert_eq!(styles(&menu), ["normal"], "both are ordinate now");
+        run_item(&mut h.app, &menu[0], egui::pos2(0.0, 0.0));
+        assert_eq!(styles(&rows(&h.app)), ["ordinate"], "and normal again");
     }
 
     /// #17189: Toggle Driven Dimension started from a shortcut or the command search (no params)

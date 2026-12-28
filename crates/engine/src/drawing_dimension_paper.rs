@@ -11,6 +11,7 @@
 use cad_geom::circle_points;
 use cad_geom::det::DetMath;
 use cad_geom::in_line::in_line_reach;
+use cad_geom::ordinate::{Leader, Row, spread_along};
 use cad_geom::sketch;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -22,7 +23,7 @@ use solidcraft_doc::drawing::dimension::{
     Dimension, DimensionKind, DimensionRole, LabelKind, ModelPoint, Resolved, ResolvedTolerance, TextPlace, at_pitch_centre,
 };
 use solidcraft_doc::drawing::flat_ref::FlatRef;
-use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
+use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -1333,10 +1334,9 @@ fn ordinate(
     // Each number's height lies along the set's line: the tallest one's, and a gap, apart.
     let pitch = places.iter().map(|(_, text)| text.half.y * 2.0).fold(0.0, f64::max) + SIZES.gap;
     let ideal: Vec<f64> = places.iter().map(|(p, _)| coords.along(*p)).collect();
-    // A set is at most `MAX_SET_TARGETS` targets and its origin, so this refuses nothing a design holds.
+    // Places on a sheet are finite and nowhere near 2^50 pitches, so this refuses nothing a design holds.
     let spread = spread_along(&ideal, pitch).ok()?;
     let reading = LineCoords::forward(LinearDirection::Aligned, coords.normal)?.unit;
-    let at = |along: f64, across: f64| coords.unit * along + coords.normal * across;
     let reach = [points, &outline.corners].concat();
     let (positive, negative) = (coords.reach(&reach, 1.0), coords.reach(&reach, -1.0));
     let (positive_starts, negative_starts) = (OnceCell::new(), OnceCell::new());
@@ -1356,11 +1356,10 @@ fn ordinate(
                 })
                 .collect()
         });
-        let end = outer + side * distance.max(SHORTEST_SET_MM);
+        let row = Row { side, end: outer + side * distance.max(SHORTEST_SET_MM), jog: JOG_MM, gap: SIZES.gap, same: SAME_POINT_MM };
         starts.iter().zip(ideal.iter().zip(&spread)).zip(&halves).map(move |((&start, (&want, &got)), half)| {
-            let knee = ((got - want).abs() > SAME_POINT_MM).then(|| at(want, end - side * JOG_MM));
-            let tip = if knee.is_some() { got } else { want };
-            (start, knee, at(tip, end), at(got, end + side * (SIZES.gap + half.x)))
+            let Leader { knee, tip, centre } = row.leader(want, got, half.x).in_plane(coords.unit, coords.normal);
+            (start, knee, tip, centre)
         })
     };
     // Check one member at a time so a blocked candidate needs no allocated polylines.

@@ -23,7 +23,8 @@ use crate::schema::sketch::{
     TangentParams, TangentResult,
 };
 use crate::schema::sketch_dimension::{
-    DimensionResult, DimensionToleranceParams, DimensionToleranceResult, FAR_FORM, RoleParam, SketchDimensionParams,
+    DimensionResult, DimensionStyleParam, DimensionStyleParams, DimensionStyleResult, DimensionToleranceParams, DimensionToleranceResult, FAR_FORM,
+    RoleParam, SketchDimensionParams,
 };
 use crate::schema::sketch_dimensioned::{DrawDimensionedParams, DrawDimensionedResult};
 use crate::schema::sketch_session::{
@@ -85,6 +86,7 @@ const MOVE_POINTS_CONTRACT: TypedContract<MovePointsParams> = TypedContract::new
 const DRAG_CONTRACT: TypedContract<DragParams> = TypedContract::new();
 const DRAG_END_CONTRACT: TypedContract<DragEndParams> = TypedContract::new();
 const DIMENSION_TEXT_CONTRACT: TypedContract<DimensionTextParams> = TypedContract::new();
+const DIMENSION_STYLE_CONTRACT: TypedContract<DimensionStyleParams> = TypedContract::new();
 const DIMENSION_TOLERANCE_CONTRACT: TypedContract<DimensionToleranceParams> = TypedContract::new();
 const OPTIONS_CONTRACT: TypedContract<OptionsParams> = TypedContract::new();
 const SET_COLOR_CONTRACT: TypedContract<SetColorParams> = TypedContract::new();
@@ -481,6 +483,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIMENSION_TEXT_CONTRACT)
         .output(output_schema_for::<DimensionTextResult>)
         .params(concat!("dimension: constraint id or parameter name; at: [x,y] text centre (sketch coordinates) | reset: true (default place)", sketch_target_doc!())),
+    CommandSpec::new("sketch.dimension_style", "Dimension Style", crate::checked!("sketch.dimension_style", dimension_style))
+        .icon("edit")
+        .doc_only()
+        .contract(&DIMENSION_STYLE_CONTRACT)
+        .output(output_schema_for::<DimensionStyleResult>)
+        .params("sketch?: id|name (default active); dimensions: [constraint id or parameter name, ...]; style: ordinate (the value at the end of one line from the measured point, one 0 for all that start at one place, the lines bent where the values are crowded) | normal → dimensions (ids), style, changed. Shows only; the values stay. Only a horizontal or vertical distance can be ordinate; when one can't, none changes. sketch.dimension_text moves an ordinate value too. One undo step"),
     CommandSpec::new("sketch.dimension_tolerance", "Dimension Tolerance", crate::checked!("sketch.dimension_tolerance", dimension_tolerance))
         .icon("edit")
         .doc_only()
@@ -4243,6 +4251,7 @@ fn apply_in_order_with_size(
                 driven: false,
                 driven_param: None,
                 text: None,
+                ordinate: None,
                 tolerance: None,
                 role: Default::default(),
                 count: None,
@@ -5996,6 +6005,58 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, result)
 }
 
+/// `sketch.dimension_style`: how dimensions are shown, all of them or none.
+fn dimension_style(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.dimension_style";
+    let request: DimensionStyleParams = crate::schema::read(cmd, p)?;
+    if request.dimensions.is_empty() {
+        return Err(bad(cmd, "`dimensions` must name one or more dimensions"));
+    }
+    let (result, _) = edit_solve(s, p, cmd, false, |sk, _| {
+        let mut chosen = Vec::with_capacity(request.dimensions.len());
+        for key in &request.dimensions {
+            if sk.wire_constraints.iter().any(|c| c.kind.is_dimension() && (c.id == *key || c.param.as_deref() == Some(key.as_str()))) {
+                return Err(bad(cmd, format!("`{key}` is a 3D dimension: 3D dimensions have one style")));
+            }
+            let (i, c) = sk
+                .constraints
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.kind.is_dimension() && (c.id == *key || c.param.as_deref() == Some(key.as_str())))
+                .ok_or_else(|| bad(cmd, format!("no dimension `{key}` in this sketch")))?;
+            if request.style == DimensionStyleParam::Ordinate && solidcraft_sketch::ordinate_number(sk, c, Vec2::ZERO).is_none() {
+                let what = not_ordinate(&c.kind);
+                return Err(bad(cmd, format!("`{key}` is {what}: only a horizontal or vertical distance can be an ordinate dimension")));
+            }
+            chosen.push(i);
+        }
+        let (mut dimensions, mut changed) = (Vec::with_capacity(chosen.len()), false);
+        for i in chosen {
+            let Some(c) = sk.constraints.get_mut(i) else { continue };
+            let ordinate = match request.style {
+                DimensionStyleParam::Normal => None,
+                DimensionStyleParam::Ordinate => Some(c.ordinate.unwrap_or_default()),
+            };
+            changed |= c.ordinate != ordinate;
+            c.ordinate = ordinate;
+            dimensions.push(c.id.clone());
+        }
+        Ok(DimensionStyleResult { dimensions, style: request.style, changed })
+    })?;
+    reply(cmd, result)
+}
+
+/// What a dimension that can't be an ordinate one is, for the refusal.
+fn not_ordinate(kind: &ConstraintKind) -> &'static str {
+    match kind {
+        ConstraintKind::Radius { .. } => "a radius",
+        ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => "a diameter",
+        ConstraintKind::ArcLength { .. } => "an arc length",
+        kind if kind.is_angle() => "an angle",
+        _ => "slanted",
+    }
+}
+
 /// [`dimension`]'s reply, as the typed value the output schema describes.
 fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let cmd = "sketch.dimension";
@@ -6908,8 +6969,13 @@ fn place_text(sk: &mut Sketch, id: &str, at: Option<Vec2>, offset: Option<Vec2>)
         _ => None,
     };
     if let Some(c) = sk.constraints.get_mut(i) {
-        c.text = text.filter(|t| t.is_finite() && t.x.abs() < 1e9 && t.y.abs() < 1e9);
+        c.text = text.filter(text_place_kept);
     }
+}
+
+/// Whether a text's place is one a sketch saves.
+fn text_place_kept(at: &Vec2) -> bool {
+    at.is_finite() && at.x.abs() < 1e9 && at.y.abs() < 1e9
 }
 
 fn dimension_text(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6926,7 +6992,9 @@ fn dimension_text(s: &mut Session, p: &Value) -> Result<Value> {
             .find(|c| c.kind.is_dimension() && (c.id == key || c.param.as_deref() == Some(key.as_str())))
             .ok_or_else(|| bad(cmd, format!("no dimension `{key}` in this sketch")))?;
         let id = c.id.clone();
-        place_text(sk, &id, at, None);
+        if !solidcraft_sketch::place_ordinate(sk, &id, at.filter(text_place_kept)) {
+            place_text(sk, &id, at, None);
+        }
         Ok(id)
     })?;
     reply(cmd, DimensionTextResult { dimension: id, sketch: info, param_warnings: Vec::new() })

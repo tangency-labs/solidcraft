@@ -64,6 +64,7 @@ pub(crate) fn paint_model_value(painter: &egui::Painter, r: Rect, galley: Arc<eg
 mod auto_place;
 mod gap;
 mod name_prompt;
+pub(crate) mod ordinate;
 pub(crate) mod tap_size;
 pub(crate) mod window;
 
@@ -133,6 +134,8 @@ struct Drawn {
     extension_segs: usize,
     /// Text centre in sketch coordinates.
     at: Vec2,
+    /// Where a drag of an ordinate dimension's text snaps to a straight line.
+    straight: Option<cad_geom::ordinate::Straight>,
 }
 
 /// The inline value editor: parameter, expression, where it sits, first frame.
@@ -1878,6 +1881,9 @@ struct Drag {
     /// the new view, so a value the pointer did not move stays where it is on screen (#29997
     /// review).
     screen: Option<Pos2>,
+    /// Where the pressed ordinate dimension's text snaps to a straight line. The rest of the
+    /// selection moves as far as it does.
+    straight: Option<cad_geom::ordinate::Straight>,
 }
 
 /// Whether the Dimension tool `tool` lets a press on an existing dimension edit or move it: only
@@ -2108,9 +2114,10 @@ pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, o
         let pressed = pick(list).filter(|x| !stays(&x.id))?;
         let group = selected(&pressed.id);
         let rest = list.iter().filter(|x| group && x.id != pressed.id && selected(&x.id) && !stays(&x.id));
-        Some(std::iter::once(&pressed).chain(rest).map(|x| (Dragged::Sketch(x.id.clone()), x.at)).collect::<Vec<_>>())
+        let items = std::iter::once(&pressed).chain(rest).map(|x| (Dragged::Sketch(x.id.clone()), x.at)).collect::<Vec<_>>();
+        Some((items, pressed.straight))
     });
-    let Some(items) = grabbed else { return false };
+    let Some((items, straight)) = grabbed else { return false };
     // Only the window pressed in moves or ends the drag: each window has its own button state.
     own_value_drag(view.0);
     begin_group_drag(app, items, press_sketch);
@@ -2119,6 +2126,7 @@ pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, o
             drag.view = Some((view, app.cam));
             drag.tile = app.viewport.tile;
             drag.screen = Some(press);
+            drag.straight = straight;
         }
     });
     true
@@ -2203,6 +2211,7 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
             tile: None,
             relaid: false,
             screen: None,
+            straight: None,
         })
     });
 }
@@ -2270,7 +2279,7 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     for (item, from) in &drag.items {
         match item {
             Dragged::Sketch(id) => {
-                let at = *from + by;
+                let at = *from + drag.straight.map_or(by, |s| s.snapped(by));
                 // One that can't go there stays where it is; the rest still move.
                 let _ = app.session.execute("sketch.dimension_text", &json!({"dimension": id, "at": [at.x, at.y]}));
                 // Folded one by one: a full history drops its oldest step for each step added.
@@ -2710,10 +2719,39 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let mut placed: Vec<Rect> = Vec::new();
     let held = crate::sketch_group_canvas::held_set(&ss.sketch);
     let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
+    constraints.retain(|(_, c, is_draft)| *is_draft || !(ss.sketch.view.hide_dimensions || hidden.contains(c.id.as_str())));
+    // The value as drawn, in the colour it shows.
+    let value = |frame: &DimFrame, c: &solidcraft_engine::sketch::Constraint, is_draft: bool, col| {
+        let display_doc =
+            if is_draft { draft.as_ref().map(|(_, d)| d.preview_doc.as_ref()).unwrap_or(app.session.doc.as_ref()) } else { app.session.doc.as_ref() };
+        let expr = c.param.as_ref().and_then(|p| display_doc.param(p)).map(|p| p.expr.as_str());
+        let label =
+            frame_label(frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals);
+        painter.layout_no_wrap(canvas_label(label, &app.session.doc.units, app.ui.dimension_hide_design_unit), font.clone(), col)
+    };
+    let pad = vec2(3.0, 1.0);
+    let ink = |colour| ordinate::Ink {
+        colour,
+        back: tk.viewport_top.gamma_multiply(0.85),
+        outline: Stroke::NONE,
+        rim: app.preferences.dimension_rim.then_some(tk.sketch_halo),
+        pad,
+        curves: Some(&curves),
+    };
+    // Ordinate values share rows, so they are laid out together, and the others step clear of them.
+    let on_plane = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
+    let zero_colour = crate::prefs::dimension_colour(&app.preferences, false);
+    let zero = || painter.layout_no_wrap(ordinate::ZERO.into(), font.clone(), zero_colour);
+    let members = constraints.iter().filter(|(_, c, _)| c.ordinate.is_some()).filter_map(|(source, c, is_draft)| {
+        let frame = shown_frame(app.preferences.ellipse_axes, &source.sketch, &c.kind, None)?;
+        Some((&source.sketch, *c, value(&frame, c, *is_draft, zero_colour).size() + pad * 2.0))
+    });
+    let ordinates = ordinate::Laid::new(sk, members, zero().size() + pad * 2.0, on_plane);
+    for z in &ordinates.zeros {
+        placed.extend(ordinates.paint(painter, z, zero(), &ink(zero_colour), on_plane).map(|(r, _)| r));
+    }
+    constraints.sort_by_key(|(_, c, is_draft)| (*is_draft, ordinates.number(&c.id).is_none()));
     for (source, c, is_draft) in constraints {
-        if !is_draft && (ss.sketch.view.hide_dimensions || hidden.contains(c.id.as_str())) {
-            continue;
-        }
         let sk = &source.sketch;
         let centres = if is_draft { draft_centres.as_ref().unwrap_or(&centres) } else { &centres };
         let to = |p: Vec2| proj.to_screen(source.plane.to_world(p));
@@ -2727,9 +2765,6 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             DimFrame::Angular { vertex, .. } => vertex,
         };
         let Some(px) = mm_per_pixel(to, anchor) else { continue };
-        let display_doc =
-            if is_draft { draft.as_ref().map(|(_, d)| d.preview_doc.as_ref()).unwrap_or(app.session.doc.as_ref()) } else { app.session.doc.as_ref() };
-        let expr = c.param.as_ref().and_then(|p| display_doc.param(p)).map(|p| p.expr.as_str());
         let failing = source.report.failing.contains(&c.id);
         let col = if failing {
             crate::viewport::Conflict::glyph_colour(app, &tk)
@@ -2741,16 +2776,33 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         } else {
             crate::prefs::dimension_colour(&app.preferences, c.driven)
         };
-        let galley = painter.layout_no_wrap(
-            canvas_label(
-                frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
-                &app.session.doc.units,
-                app.ui.dimension_hide_design_unit,
-            ),
-            font.clone(),
-            col,
-        );
-        let size = galley.size() + vec2(6.0, 2.0);
+        let galley = value(&frame, c, is_draft, col);
+        if let Some(number) = ordinates.number(&c.id) {
+            let Some((text, line)) = ordinates.paint(painter, &number.drawn, galley, &ink(col), to) else { continue };
+            placed.push(text);
+            if is_draft {
+                DRAFT_TEXT.with(|d| d.set(Some(text)));
+                EDIT.with(|edit| {
+                    if let Some(e) = edit.borrow_mut().as_mut() {
+                        e.at = Some(text.center());
+                    }
+                });
+            } else {
+                drawn.push(Drawn {
+                    id: c.id.clone(),
+                    param: c.param.clone(),
+                    driven: c.driven.then(|| c.driven_param.clone()).flatten(),
+                    text,
+                    segs: line.array_windows().copied().collect(),
+                    marks: Vec::new(),
+                    extension_segs: 0,
+                    at: number.drawn.centre,
+                    straight: Some(ordinates.straight(number)),
+                });
+            }
+            continue;
+        }
+        let size = galley.size() + pad * 2.0;
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         // Unplaced linear dimensions sit outside the shape they measure.
         let away = first_point(sk, &c.kind).and_then(|p| centres.get(p).copied()).unwrap_or(anchor);
@@ -2820,8 +2872,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
         // #44: a text that would land on an already-drawn dimension's text steps to the next
         // row — across the dimension line for a linear one, out from the centre for the rest —
-        // so stacked dimensions read as rows instead of one overwriting the next.
-        for _ in 0..6 {
+        // so stacked dimensions read as rows instead of one overwriting the next. A row of ordinate
+        // values is deeper than a few such steps.
+        let steps = if ordinates.zeros.is_empty() { 6 } else { 48 };
+        for _ in 0..steps {
             let Some(t) = to(lay.text) else { break };
             if !placed.iter().any(|q| q.expand(-0.5).intersects(Rect::from_center_size(t, size).expand(-0.5))) {
                 break;
@@ -2900,7 +2954,17 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             });
         } else if !is_draft {
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, marks, extension_segs, at: lay.text });
+            drawn.push(Drawn {
+                id: c.id.clone(),
+                param: c.param.clone(),
+                driven,
+                text: r,
+                segs,
+                marks,
+                extension_segs,
+                at: lay.text,
+                straight: None,
+            });
         }
     }
     // #25276: the hovered dimension names its parameter and expression, so it can be reused
@@ -4124,6 +4188,7 @@ mod tests {
             marks: Vec::new(),
             extension_segs: 0,
             at: Vec2::ZERO,
+            straight: None,
         };
         set_drawn((first, canvas), vec![value("c1")]);
         set_drawn((second, canvas), vec![value("c2")]);
@@ -4183,6 +4248,7 @@ mod tests {
             marks: Vec::new(),
             extension_segs: 0,
             at: Vec2::ZERO,
+            straight: None,
         };
         set_drawn((first, canvas), vec![value("c1")]);
         set_drawn((second, canvas), vec![value("c2")]);
@@ -4213,6 +4279,7 @@ mod tests {
             marks: Vec::new(),
             extension_segs: 0,
             at: Vec2::ZERO,
+            straight: None,
         };
         set_drawn_in((window, canvas), Some(7), vec![value("c7")]);
         set_drawn_in((window, canvas), Some(8), vec![value("c8")]);
@@ -4352,6 +4419,7 @@ mod tests {
             marks: Vec::new(),
             extension_segs: 0,
             at: Vec2::ZERO,
+            straight: None,
         };
         set_drawn(view, vec![drawn]);
         h.app.tool = crate::tools::Tool::for_command("sketch.dimension");

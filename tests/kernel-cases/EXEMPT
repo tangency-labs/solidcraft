@@ -717,6 +717,7 @@ sketch.crosshairs                 2D sketch only: two fixed construction lines (
 sketch.cut                        2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.delete                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.detach_point               2D sketch only (crates/engine/src/cmd/sketch_constraints_tests.rs: detach_point_uses_real_curve_arc_length_and_propagates_mirror_symmetry and detach_point_on_circle_centre_respects_distance_and_explicit_offset); no kernel operation
+sketch.dimension_style            how a sketch dimension is shown: no geometry, tested in crates/engine/src/cmd/sketch_ux_tests.rs
 sketch.dimension_text             2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.dimension_tolerance        a sketch dimension's tolerance: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 sketch.drag                       2D sketch only (the sketch solver and engine tests); no kernel operation

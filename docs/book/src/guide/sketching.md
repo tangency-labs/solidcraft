@@ -805,6 +805,16 @@ lines take it only away from sketch points and curves, which still start a new d
 To move a dimension's text, drag it. To move several together, select them and drag one of them:
 they all move by the same amount, in one undo step. Geometry selected with them stays where it is.
 
+Many distances from one edge read better as ordinate dimensions. Select them, right-click and
+choose **Ordinate**: each value then stands at the end of one line from the point it measures, with
+no arrows, and the dimensions that start at the same place share one **0** there. Where points are
+closer together than their values, the values move apart and the lines bend; where there is room,
+the lines are straight. Drag a value to put it somewhere else: its line follows, the others make
+room, and it snaps to a straight line near one. **Normal** in the same menu goes back. Each is one
+undo step, and only the look changes, never a value. Horizontal and vertical distances can be
+ordinate; for a selection with any other dimension in it, the menu doesn't offer it. In scripts,
+`sketch.dimension_style` takes `dimensions` and `style`.
+
 To type values in a small window instead, set **Preferences › Sketch › Dimension values** to
 **In a window**. The Dimension tool then places the text first: click what you want to
 measure, then where the text goes, and the window opens there (double-clicking a dimension

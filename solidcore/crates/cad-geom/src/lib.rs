@@ -92,6 +92,7 @@ pub mod normal_tail;
 pub mod numbered;
 pub mod offset_ends;
 pub mod opposite_rounds;
+pub mod ordinate;
 pub mod parted;
 pub mod path;
 pub mod path_corner;

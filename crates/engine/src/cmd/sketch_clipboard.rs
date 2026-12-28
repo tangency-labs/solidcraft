@@ -84,6 +84,7 @@ pub struct ClipConstraint {
     pub param: Option<(String, String)>,
     pub driven: bool,
     pub text: Option<Vec2>,
+    pub ordinate: Option<solidcraft_sketch::Ordinate>,
     /// Its tolerance, role and count (RFC 0025), pasted with it.
     pub tolerance: Option<solidcraft_sketch::DimensionTolerance>,
     pub role: solidcraft_sketch::DimensionRole,
@@ -463,6 +464,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             param,
             driven: c.driven,
             text: c.text,
+            ordinate: c.ordinate,
             tolerance: c.tolerance.clone(),
             role: c.role,
             count: c.count,
@@ -820,6 +822,7 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         if let Some(nc) = sk.constraints.last_mut() {
             nc.driven = c.driven;
             nc.text = c.text;
+            nc.ordinate = c.ordinate;
             nc.tolerance.clone_from(&c.tolerance);
             nc.role = c.role;
             nc.count = c.count;

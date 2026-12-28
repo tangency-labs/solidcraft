@@ -434,7 +434,7 @@ A constraint that sets a size, such as a length, a distance, an angle or a radiu
 A dimension can drive the sketch, or be driven by it and only show the value.
 
 - **In SolidCraft:** `sketch.dimension`, `sketch.dimension_text`, `sketch.toggle_driven`; a
-  dimension's id is a constraint id.
+  dimension's id is a constraint id. `sketch.dimension_style` shows it as an *ordinate dimension*.
 - **Don't use:** measurement (for a dimension), size.
 - **Elsewhere:** dimension, dimensional constraint, driving dimension.
 - **For translators:** not a drawing dimension and not a measured value.
@@ -1060,6 +1060,22 @@ agent's command. A new one goes on top; one that ends fades out.
 - **Elsewhere:** progress panel, background tasks.
 - **For translators:** an operation is work under way, not a feature's *operation* (join, cut,
   intersect).
+
+### ordinate dimension
+
+A dimension shown as its value alone, at the end of one line from the measured point, beside a
+shared **0** where the dimensions start.
+
+It is a style, not a kind of dimension: a horizontal or vertical distance shows as a normal or an
+ordinate dimension, and its value is the same.
+
+- **In SolidCraft:** **Ordinate** and **Normal** in a sketch dimension's menu;
+  `sketch.dimension_style`; the `ordinate` key of a dimension in a design file. A drawing has
+  ordinate dimension sets of its own.
+- **Don't use:** baseline dimension (dimension lines stacked from one edge), datum dimension.
+- **Elsewhere:** ordinate dimension, coordinate dimension.
+- **For translators:** use the term technical drawing standards use for dimensioning by
+  coordinates.
 
 ### Overhang Analysis
 

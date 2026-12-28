@@ -68,6 +68,7 @@ fn curve_centres_and_spline_interior_points_are_used_and_invalid_incidence_is_sa
             driven: false,
             driven_param: None,
             text: None,
+            ordinate: None,
             tolerance: None,
             role: Default::default(),
             count: None,

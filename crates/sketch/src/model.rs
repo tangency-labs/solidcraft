@@ -1032,6 +1032,10 @@ pub struct Constraint {
     /// (see [`crate::dim_frame`]); None for the default place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec2>,
+    /// For dimensions: shown as an ordinate number ([`crate::ordinate_layout`]); none for the
+    /// normal style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinate: Option<crate::Ordinate>,
     /// For dimensions: its tolerance (RFC 0025, §4.3), in internal units (mm, or radians for an
     /// angle), the same record a drawing dimension keeps. Drawings that bring the dimension in
     /// show it from RFC 0025's S2 on.
@@ -1704,6 +1708,7 @@ impl Sketch {
             driven: false,
             driven_param: None,
             text: None,
+            ordinate: None,
             tolerance: None,
             role: Default::default(),
             count: None,
@@ -2220,6 +2225,9 @@ impl Sketch {
         // Dimension texts keep their places relative to what they measure.
         for t in out.constraints.iter_mut().filter_map(|c| c.text.as_mut()) {
             *t = scale(*t);
+        }
+        for t in out.constraints.iter_mut().filter_map(|c| c.ordinate.as_mut()?.text.as_mut()) {
+            *t = *t * factor;
         }
         Some(out)
     }
@@ -3601,10 +3609,16 @@ impl Sketch {
         }
     }
 
-    /// Axis-aligned bounds of all geometry (for views). An arc's are exact: its polyline's points
-    /// need not reach the circle's extremes (a whole circle is one arc, whose chords start at its
-    /// start angle), so the quarter points it sweeps through are added.
+    /// Axis-aligned bounds of all geometry (for views).
     pub fn bounds(&self) -> Option<(Vec2, Vec2)> {
+        let b: Aabb2 = (0..self.curves.len()).map(|i| self.curve_box(i)).fold(Aabb2::EMPTY, |a, b| a.union(&b));
+        (!b.is_empty()).then_some((b.min, b.max))
+    }
+
+    /// The box round curve `i`. An arc's is exact: its polyline's points need not reach the
+    /// circle's extremes (a whole circle is one arc, whose chords start at its start angle), so the
+    /// quarter points it sweeps through are added.
+    pub(crate) fn curve_box(&self, i: usize) -> Aabb2 {
         let extremes = |s: &Seg2| -> Vec<Vec2> {
             let Seg2::Arc { center, radius, start, sweep } = *s else { return Vec::new() };
             let (lo, hi) = if sweep >= 0.0 { (start, start + sweep) } else { (start + sweep, start) };
@@ -3616,14 +3630,13 @@ impl Sketch {
             }
             (first..=last).map(|k| center + Vec2::from_angle(k as f64 * quarter) * radius).collect()
         };
-        let b: Aabb2 = (0..self.curves.len())
-            .flat_map(|i| self.segs(i))
+        self.segs(i)
+            .into_iter()
             .flat_map(|s| {
                 let mut pts = s.polyline(0.5);
                 pts.extend(extremes(&s));
                 pts
             })
-            .collect();
-        (!b.is_empty()).then_some((b.min, b.max))
+            .collect()
     }
 }

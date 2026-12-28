@@ -402,6 +402,43 @@ pub struct DimensionToleranceParams {
     pub count: Option<Option<u32>>,
 }
 
+/// Show dimensions as normal or ordinate ones, all of them or none. The values stay. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DimensionStyleParams {
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    #[schemars(with = "SketchTarget")]
+    pub sketch: Option<SketchTarget>,
+    /// The dimensions: constraint ids or parameter names.
+    #[schemars(length(min = 1))]
+    pub dimensions: Vec<String>,
+    /// `normal`, or `ordinate` for horizontal and vertical distances.
+    pub style: DimensionStyleParam,
+}
+
+/// How a dimension is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DimensionStyleParam {
+    /// Extension lines, a dimension line with arrows and the value.
+    Normal,
+    /// The value at the end of one line from the measured point, no arrows.
+    Ordinate,
+}
+
+/// What `sketch.dimension_style` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DimensionStyleResult {
+    /// The dimensions' constraint ids, in the order asked.
+    pub dimensions: Vec<String>,
+    /// The style they have now.
+    pub style: DimensionStyleParam,
+    /// Whether anything changed.
+    pub changed: bool,
+}
+
 /// A dimension's role.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

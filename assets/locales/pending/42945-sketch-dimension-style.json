@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.sketch.dimension_style": "Dimension Style",
+    "ui.dimension_style.normal": "Normal",
+    "ui.dimension_style.ordinate": "Ordinate"
+  },
+  "ar": {
+    "cmd.sketch.dimension_style": "نمط البُعد",
+    "ui.dimension_style.normal": "عادي",
+    "ui.dimension_style.ordinate": "إحداثي"
+  },
+  "de": {
+    "cmd.sketch.dimension_style": "Maßstil",
+    "ui.dimension_style.normal": "Normal",
+    "ui.dimension_style.ordinate": "Koordinatenmaß"
+  },
+  "he": {
+    "cmd.sketch.dimension_style": "סגנון מידה",
+    "ui.dimension_style.normal": "רגיל",
+    "ui.dimension_style.ordinate": "אורדינטה"
+  },
+  "ja": {
+    "cmd.sketch.dimension_style": "寸法スタイル",
+    "ui.dimension_style.normal": "標準",
+    "ui.dimension_style.ordinate": "座標寸法"
+  },
+  "ko": {
+    "cmd.sketch.dimension_style": "치수 스타일",
+    "ui.dimension_style.normal": "일반",
+    "ui.dimension_style.ordinate": "세로좌표"
+  },
+  "vi": {
+    "cmd.sketch.dimension_style": "Kiểu kích thước",
+    "ui.dimension_style.normal": "Thường",
+    "ui.dimension_style.ordinate": "Tọa độ"
+  },
+  "zh": {
+    "cmd.sketch.dimension_style": "尺寸样式",
+    "ui.dimension_style.normal": "普通",
+    "ui.dimension_style.ordinate": "坐标"
+  }
+}

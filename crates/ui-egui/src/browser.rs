@@ -6597,6 +6597,7 @@ pub(crate) fn sketch_dims(
     annotation: bool,
     drawn: &mut Vec<crate::dim_view::ModelDim>,
 ) {
+    use crate::dim_view::ordinate;
     use cad_values::Vec2;
     use solidcraft_engine::sketch::{DimFrame, chain_centres, default_text, dim_layout_reaching, dim_reach};
     let rect = painter.clip_rect();
@@ -6615,14 +6616,15 @@ pub(crate) fn sketch_dims(
     }
     let doc = &app.session.doc;
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
-    for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
-        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
+    let visible = sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str()));
+    let values = visible.filter_map(|c| {
+        let frame = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text)?;
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
             DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
             DimFrame::Angular { vertex, .. } => vertex,
         };
-        let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
+        let px = crate::dim_view::mm_per_pixel(to, anchor)?;
         let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
         // An auxiliary dimension reads in parentheses as a reference one does; an exact (basic) one
         // is boxed below.
@@ -6645,6 +6647,40 @@ pub(crate) fn sketch_dims(
             crate::dim_view::model_value_font(app),
             col,
         );
+        Some((c, frame, px, galley, col, basic))
+    });
+    let shown: Vec<_> = values.collect();
+    let back = tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK * fade);
+    let ink = |colour, boxed: bool| ordinate::Ink {
+        colour,
+        back,
+        outline: if boxed { Stroke::new(1.0, colour) } else { Stroke::NONE },
+        rim: None,
+        pad: crate::dim_view::MODEL_VALUE_PAD,
+        curves: None,
+    };
+    let zero_colour = crate::prefs::dimension_colour(&app.preferences, false).gamma_multiply(fade);
+    let zero = || painter.layout_no_wrap(ordinate::ZERO.into(), crate::dim_view::model_value_font(app), zero_colour);
+    let members = shown.iter().filter(|(c, ..)| c.ordinate.is_some());
+    let members = members.map(|(c, _, _, galley, ..)| (sk, *c, crate::dim_view::model_value_size(galley)));
+    let ordinates = ordinate::Laid::new(sk, members, crate::dim_view::model_value_size(&zero()), to);
+    for z in &ordinates.zeros {
+        ordinates.paint(painter, z, zero(), &ink(zero_colour, false), to);
+    }
+    let mut keep = |c: &solidcraft_engine::sketch::Constraint, text: Rect, at: Vec2| {
+        let driven = c.driven.then(|| c.driven_param.clone()).flatten();
+        let on_plane = annotation.then(|| Box::new((*plane, at)));
+        drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text, on_plane });
+    };
+    for (c, frame, px, galley, col, basic) in shown {
+        if let Some(number) = ordinates.number(&c.id) {
+            if let Some((text, _)) = ordinates.paint(painter, &number.drawn, galley, &ink(col, basic), to)
+                && rect.contains(text.center())
+            {
+                keep(c, text, number.drawn.centre);
+            }
+            continue;
+        }
         let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
@@ -6657,7 +6693,6 @@ pub(crate) fn sketch_dims(
             }
         }
         let Some(tc) = to(lay.text) else { continue };
-        let back = tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK * fade);
         let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
         let r = if angle == 0.0 {
             let r = Rect::from_center_size(tc, size);
@@ -6667,21 +6702,10 @@ pub(crate) fn sketch_dims(
             }
             r
         } else {
-            let turn = egui::emath::Rot2::from_angle(angle);
-            let h = size * 0.5;
-            let corners: Vec<Pos2> =
-                [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)].into_iter().map(|v| tc + turn * v).collect();
-            let r = Rect::from_points(&corners);
-            painter.add(egui::Shape::convex_polygon(corners, back, if basic { Stroke::new(1.0, col) } else { Stroke::NONE }));
-            let mut text = egui::epaint::TextShape::new(tc + turn * vec2(3.0 - h.x, 1.0 - h.y), galley, col);
-            text.angle = angle;
-            painter.add(text);
-            r
+            ordinate::paint_turned(painter, tc, angle, galley, &ink(col, basic))
         };
         if rect.contains(tc) {
-            let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-            let on_plane = annotation.then(|| Box::new((*plane, lay.text)));
-            drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r, on_plane });
+            keep(c, r, lay.text);
         }
     }
 }

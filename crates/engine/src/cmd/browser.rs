@@ -4597,6 +4597,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
                     constraint.param = original.param.clone();
                     constraint.driven = original.driven;
                     constraint.text = original.text;
+                    constraint.ordinate = original.ordinate;
                     if let Some(value) = original.kind.value() {
                         constraint.kind.set_value(value);
                     }
