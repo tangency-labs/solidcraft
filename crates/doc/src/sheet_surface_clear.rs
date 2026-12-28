@@ -20,6 +20,7 @@ use solidcraft_kernel::{BoolOp, planar_regions_boolean};
 use crate::sheet::{FlatWork, MIN_CORNER_GAP};
 use crate::sheet_surface::{Piece, RegionOrigins, Regions, boolean_past_holes, pieces, planar_union};
 use crate::sheet_surface_features::{area, band, bent_box, edges_on, extent, half};
+use crate::sheet_surface_sides::unless_stopped;
 use crate::{DocError, Result, SurfaceSheet};
 
 /// Two pieces that overlap by no more than this (mm) only touch.
@@ -192,7 +193,7 @@ impl SurfaceSheet {
             through.extend(hits.iter().filter_map(|&(k, at)| Some((seen.get(k)?.wall, point(at)))));
         }
         for i in leaning {
-            if let Some(at) = self.solid_crossing(&view, &metal, folded.place(i), &metal_of(i)) {
+            if let Some(at) = self.solid_crossing(&view, &metal, folded.place(i), &metal_of(i))? {
                 through.push((i, at));
             }
         }
@@ -304,16 +305,20 @@ impl SurfaceSheet {
     }
 
     /// Where the flange's `metal`, in the frame `view`, and a wall's not square to it, in the
-    /// frame `place`, run through each other. `None` too where the solids can't tell.
-    fn solid_crossing(&self, view: &Rigid3, metal: &[Region2], place: Option<Rigid3>, wall: &[Region2]) -> Option<Vec3> {
+    /// frame `place`, run through each other. `None` too where the solids can't tell; only a stopped
+    /// evaluation fails.
+    fn solid_crossing(&self, view: &Rigid3, metal: &[Region2], place: Option<Rigid3>, wall: &[Region2]) -> Result<Option<Vec3>> {
         let t = self.sheet.thickness;
-        let solid = |at: &Rigid3, regions: &[Region2]| {
-            let plane = Plane::new(at.shift, at.x, at.y)?;
-            solidcraft_kernel::extrude_planar_regions(&plane, regions, 0.0, t).ok()
+        let solid = |at: &Rigid3, regions: &[Region2]| -> Result<Option<_>> {
+            let Some(plane) = Plane::new(at.shift, at.x, at.y) else { return Ok(None) };
+            unless_stopped(solidcraft_kernel::extrude_planar_regions(&plane, regions, 0.0, t).map_err(DocError::from))
         };
-        let common = solidcraft_kernel::boolean(&solid(view, metal)?, &solid(&place?, wall)?, BoolOp::Intersect).ok()??;
-        let mass = solidcraft_kernel::measure_mass(&common).ok()?;
-        (mass.volume > TOUCH * t).then_some(mass.centroid)
+        let Some(place) = place else { return Ok(None) };
+        let (Some(metal), Some(wall)) = (solid(view, metal)?, solid(&place, wall)?) else { return Ok(None) };
+        let common = unless_stopped(solidcraft_kernel::boolean(&metal, &wall, BoolOp::Intersect).map_err(DocError::from))?;
+        let Some(common) = common.flatten() else { return Ok(None) };
+        let mass = unless_stopped(solidcraft_kernel::measure_mass(&common).map_err(DocError::from))?;
+        Ok(mass.filter(|m| m.volume > TOUCH * t).map(|m| m.centroid))
     }
 }
 
