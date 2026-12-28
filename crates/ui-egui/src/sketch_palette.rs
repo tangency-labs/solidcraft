@@ -714,6 +714,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut dim_auto_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
+    // In a 3D sketch nobody chose a plane for, there is only the curves' own sketch to follow.
+    let no_plane = opts.three_d && opts.no_plane_chosen;
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
     // Project to Surface's Past Edge (#34823): continue a curve that runs past the face's edge
@@ -786,7 +788,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_handle("sketch_palette:select_redundant", button.rect.center());
             select_redundant = button.clicked();
         }
-        if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
+        // A 3D sketch nobody chose a plane for only rests on XY: that plane isn't named here.
+        if !no_plane
+            && let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
             && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
         {
             let value = crate::sketch_attachment_ui::plane_description(&app.session.doc, plane);
@@ -900,17 +904,19 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
                 let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
                 let options: Vec<&str> = options.iter().map(String::as_str).collect();
-                let mut selected = usize::from(along_curves);
+                let mut selected = usize::from(along_curves || no_plane);
                 crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.project_surface_direction_tip"), |ui| {
                     crate::ui_kit::row(ui, "ui.direction", |ui| {
                         let segments = crate::ui_kit::Segments {
                             targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
+                            enabled: &[!no_plane, true],
                             small: true,
                             // Each label as wide as its text, so neither is cut short.
                             proportional: true,
                             ..Default::default()
                         };
-                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                        // A click where there is no choice leaves the one kept for other sketches.
+                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) && !no_plane {
                             chosen_surface_along = Some(selected == 1);
                         }
                     });
