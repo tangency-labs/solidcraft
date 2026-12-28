@@ -197,8 +197,8 @@ pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
 /// The room an edge's zone is given over its proved pcurve gap, in mm, for the rounding of a moved
 /// copy (tangency-labs/solidcraft#42762). A copy's coordinates are rounded anew and the check
 /// proves its gap from them: a zone of just the gap as read then failed by the last digits. That
-/// rounding grows with the coordinates, not with the gap, so the room is a length: copies moved
-/// up to 20 m needed under 1e-10 mm, whether their gap was 0.01 or 0.0001 mm.
+/// rounding grows with the coordinates, not with the gap, so the room is a length: 1e-10 mm
+/// held every copy moved up to 20 m, whether its gap was 0.01 or 0.0001 mm, and 1e-11 mm did not.
 pub(crate) const PROVED_GAP_ROOM: f64 = 1e-9;
 /// The most an edge's tolerance is given over the body's where the kernel proves its pcurve
 /// gap: the record check refuses an edge whose tolerance passes `LARGE_SMALL_SIZE_RATIO` times
