@@ -2557,7 +2557,7 @@ fn path_pattern_window_spreads_the_copies_evenly() {
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(3);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
-    // Three 4 mm pins over the 60 mm path: the last one's far side is at 64 mm.
+    // Three 4 mm pins, spread from the middle of the first, 2 mm along the 60 mm path, to its end.
     let ends = |h: &crate::scenario::Harness| {
         let world = crate::open_meshing::session_world(&h.app.session);
         let mut ends: Vec<f64> = world.bodies.iter().map(|b| b.mesh().bounds().max.x).collect();
@@ -2565,7 +2565,7 @@ fn path_pattern_window_spreads_the_copies_evenly() {
         ends
     };
     let found = ends(&h);
-    assert!(found.len() == 3 && found.iter().zip([4.0, 34.0, 64.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{found:?}");
+    assert!(found.len() == 3 && found.iter().zip([4.0, 33.0, 62.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{found:?}");
     // Edited again, Spacing starts at the dialog's own length: an even pattern saves none.
     h.app.edit_feature(id);
     h.frames(4);
