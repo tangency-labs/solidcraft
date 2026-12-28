@@ -6135,6 +6135,27 @@ fn edited_pattern_copies(
     Some(edited)
 }
 
+/// A Pattern on Path's window shows each edge where its name finds it now and sends that back.
+/// The path starts at the corner saved with it, or else at the end nearest the first saved point, so
+/// those picks, sent back as shown or as saved, keep both: the copies stay where they are.
+fn keep_pattern_path_start_for_the_same_picks(s: &mut Session, old: &Feature, new: &mut Feature) {
+    use solidcraft_doc::PatternKind;
+    let (Some((_, saved)), Some((_, sent))) = (old.kind.edge_path(), new.kind.edge_path()) else { return };
+    if old.edge_names.is_empty() || saved.len() != sent.len() {
+        return;
+    }
+    let as_saved = saved == sent;
+    let saved = saved.to_vec();
+    s.flush_deferred_edits();
+    let shown = solidcraft_doc::edge_path_points(&s.doc, &s.model.state_before(old.id), old);
+    let as_shown = solidcraft_doc::picks_as_shown(&shown, sent);
+    if solidcraft_doc::keep_path_start_corner(old, new, as_saved || as_shown)
+        && let FeatureKind::Pattern { pattern: PatternKind::Path { path_edges, .. }, .. } = &mut new.kind
+    {
+        *path_edges = saved;
+    }
+}
+
 /// Give `new` the values of `old` at the places `kept` names (JSON pointers into the definition):
 /// what was sent back as `timeline.inspect` printed it stays exactly as saved, expressions too.
 fn keep_saved_values(old: &FeatureKind, new: &mut FeatureKind, kept: &Value) -> std::result::Result<(), String> {
@@ -7234,6 +7255,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
     keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
+    keep_pattern_path_start_for_the_same_picks(s, &old, &mut new);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_rebuild_directions(&old.kind, &mut new.kind);

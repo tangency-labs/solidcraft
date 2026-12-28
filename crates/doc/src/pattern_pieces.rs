@@ -46,7 +46,8 @@ pub fn names_follow_copies(f: &Feature) -> bool {
 pub fn pattern_pieces(doc: &Document, before: &ModelState, after: &ModelState, id: u64) -> Option<PatternPieces> {
     let f = doc.feature(id)?;
     let FeatureKind::Pattern { pattern, features, bodies, placements, join: true, .. } = &f.kind else { return None };
-    let info = crate::pattern_marker_info_within(doc, before, f.component, pattern, features, bodies, placements, doc.feature_index(id)).ok()?;
+    let info =
+        crate::pattern_marker_info_within(doc, before, f.component, pattern, features, bodies, placements, doc.feature_index(id), Some(f)).ok()?;
     let copies: Vec<PatternAddress> = info.groups.iter().map(|group| group.address.clone()).collect();
     let made: Vec<usize> = match after.pattern_body_layout(id) {
         Some(layout) if layout.copies_per_source == copies.len() => layout.made_slots.clone(),

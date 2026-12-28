@@ -831,9 +831,18 @@ impl crate::Feature {
         for n in self.sheet_walls.iter_mut().flat_map(|w| w.walls.iter_mut().chain([&mut w.face])) {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
+        // The corner a Pattern on Path starts at, saved after its edges: the copy does without one
+        // that has no counterpart, as a pattern saved before it was kept does.
+        let corner = match &self.kind {
+            K::Pattern { .. } => self.kind.edge_path().map(|(_, edges)| edges.len()),
+            _ => None,
+        };
         for (i, n) in self.edge_names.iter_mut().enumerate() {
             let faces = frozen_faces.edges.get(i).map_or(frozen_faces, |body| frozen_faces.on(body));
-            *n = remap_frozen_faces(n, ids, bodies, faces)?;
+            *n = match remap_frozen_faces(n, ids, bodies, faces) {
+                Err(_) if corner == Some(i) => String::new(),
+                name => name?,
+            };
         }
         self.kind.clone_expressions(parameters);
         self.kind.remap_bodies(bodies);

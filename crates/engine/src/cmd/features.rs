@@ -7215,8 +7215,10 @@ impl Session {
             Some(id) if copier.is_some() => self.model.state_before(id),
             _ => self.model.state(),
         };
+        let saved = editing.and_then(|id| self.doc.feature(id));
+        let component = self.active_component;
         let mut info =
-            solidcraft_doc::pattern_marker_info_within(&self.doc, &state, self.active_component, pattern, features, bodies, placements, copier)?;
+            solidcraft_doc::pattern_marker_info_within(&self.doc, &state, component, pattern, features, bodies, placements, copier, saved)?;
         for marker in &mut info.markers {
             marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(&frame, point));
         }

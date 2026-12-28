@@ -6837,9 +6837,10 @@ impl FeatureKind {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
     }
 
-    /// The body and the points on its edges that a Sweep, Surface Sweep or Pipe follows as its
+    /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its
     /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
-    /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
+    /// curves. The feature's `edge_names` hold the persistent name of each of those edges, and for a
+    /// Pattern on Path that of the corner it starts at after them.
     pub fn edge_path(&self) -> Option<(&BodyName, &[Position])> {
         match self {
             FeatureKind::Sweep { path_body: Some(body), path_edges, .. }
@@ -6847,6 +6848,9 @@ impl FeatureKind {
             | FeatureKind::Pipe { path_body: Some(body), path_edges, .. }
                 if !path_edges.is_empty() =>
             {
+                Some((body, path_edges.as_slice()))
+            }
+            FeatureKind::Pattern { pattern: PatternKind::Path { path_body: Some(body), path_edges, .. }, .. } if !path_edges.is_empty() => {
                 Some((body, path_edges.as_slice()))
             }
             _ => None,
@@ -7728,7 +7732,8 @@ pub struct Feature {
     /// is found again when earlier edits move or resize the body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_refs: Vec<crate::EdgeRef>,
-    /// Persistent names of the picked edges (resolved first; see `naming`).
+    /// Persistent names of the picked edges (resolved first; see `naming`). A Pattern on Path has the
+    /// name of the corner its path starts at after them (#41620).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_names: Vec<String>,
     /// Persistent names of the faces at the feature's face points (`FeatureKind::face_points`).
