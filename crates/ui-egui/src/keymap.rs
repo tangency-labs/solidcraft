@@ -731,7 +731,7 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
             return;
         }
-        if repeat && matches!(id, "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
+        if repeat && matches!(id, "sketch.line.segment_kind" | "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
             return;
         }
         if id == DRAG_ZOOM {

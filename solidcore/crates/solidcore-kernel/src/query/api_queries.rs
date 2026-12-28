@@ -1362,6 +1362,10 @@ pub struct MembersClosest {
     pub on_probe: Point3,
     /// The point of the faces (as they are trimmed) and edges (over their intervals).
     pub on_members: Point3,
+    /// How much nearer than `distance` a curve probe and edges could still be: 0 where that is
+    /// proved to 1e-6, infinite where nothing is known. Always 0 for a point probe and where faces
+    /// are measured, whose solves are not proved.
+    pub unproved: f64,
 }
 
 /// The closest points of `probe` and the faces `faces` (as they are trimmed, their edges and
@@ -1416,7 +1420,15 @@ pub fn closest_to_members(
             0,
         ),
     };
-    first_members_closest(k, &objects, &solutions, member, probe)
+    let mut closest = first_members_closest(k, &objects, &solutions, member, probe)?;
+    if faces.is_empty() {
+        let bound = solutions.least_unproved().unwrap_or(closest.distance);
+        let below = closest.distance - bound.max(0.0);
+        if below > crate::curve::curve::closest_pair::PROVED_WITHIN {
+            closest.unproved = if bound < 0.0 { f64::INFINITY } else { below };
+        }
+    }
+    Ok(closest)
 }
 
 /// [`closest_to_members`] of each of `points` and `faces` (not upstream): the faces' shape and the
@@ -1530,6 +1542,7 @@ fn first_members_closest<O: SolutionObject>(
         distance: solution.start.solution_value,
         on_probe,
         on_members,
+        unproved: 0.0,
     })
 }
 
@@ -1730,6 +1743,7 @@ pub fn closest_between_faces(
         distance,
         on_probe,
         on_members,
+        unproved: 0.0,
     })
 }
 
@@ -3087,6 +3101,35 @@ pub fn face_normal_at_point(
         return Ok(None);
     };
     face_normal_at_uv(k, brep, f, uv, faceuse).map(Some)
+}
+
+/// The line face `f`'s normal lies on at `point`, as a unit vector along it in either sense, or
+/// `None` when `point` is not on the trimmed face within `tolerance`: for a caller that steps off
+/// the face both ways. It is the evaluator's normal without [`face_normal_at_point`]'s proof, so
+/// it is there on the surfaces that proof refuses: a blend whose definition is not enclosed, and
+/// an offset surface. The latter's evaluator returns its base's normal `n`, and `S + d n` moves
+/// by `S_u + d n_u`, square to `n`, so a fold of the offset turns the sense and not the line.
+///
+/// # Errors
+///
+/// Those of [`face_parameters_at_point`] and of the surface evaluation;
+/// [`SolidError::InvalidInput`] for a zero normal.
+pub fn face_normal_line_at_point(
+    k: &Kernel,
+    brep: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Vec3>> {
+    let Some(uv) = face_parameters_at_point(k, brep, f, point, tolerance)? else {
+        return Ok(None);
+    };
+    let n = qbrep::evaluate_surface_normal(k, face::surface(brep, f)?, uv)?;
+    let len = n.length();
+    if !(len > 0.0 && len.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "zero normal"));
+    }
+    Ok(Some(n * (1.0 / len)))
 }
 
 /// Whether unit normals `n` and `m`, two faces' at one point, are apart by more than the
