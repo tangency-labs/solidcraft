@@ -371,8 +371,8 @@ sketch without a dialog they are Finish Sketch and Cancel Sketch.
 
 **Views** is a button you can add to the navigation bar (right-click the bar, **Customize**). It lists
 Front, Back, Left, Right, Top, Bottom, Isometric and Home, then the views saved in the design, and
-**New Named View** saves the one on the screen. To have the same list at the pointer, give **Restore
-Named View** a key in Keyboard Shortcuts.
+**New Named View** saves the one on the screen. **Restore Named View** opens a list of the same views
+in the middle of the view; it can have a key in Keyboard Shortcuts.
 
 **Hide the standard views** in the Browser's ⋯ menu leaves only the saved views under Named Views; the
 folder is not there while the design has none.
