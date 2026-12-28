@@ -8046,21 +8046,30 @@ mod tests {
         );
     }
 
-    /// A distance on the sphere with a shallow angle to it (0.3 at 5 degrees, 1 at 5
-    /// and at 15 degrees): measured on the faces' curves, its offsets make no chamfer the edge's
-    /// definition can hold (the setbacks they stand for fold at this wedge). So its sizes are
-    /// read on the straight section, as they were before the curves were measured, and it
-    /// builds one valid solid, as it did then, rather than being refused.
+    /// A distance on the sphere with a shallow angle to it (0.3 at 5 degrees, 1 at 5 and at 15
+    /// degrees) that the kernel can't build is refused with one that it can, which then has its
+    /// size. These used to build by the straight section, at another size without a word: 0.3 at 5
+    /// degrees took 0.0994 off the pin where 0.0298 is right, 1 at 15 degrees 6.67 where 0.82 is.
+    ///
+    /// From the foot on the sphere, `a` about its centre, the chamfer's line leaves the sphere's
+    /// tangent by the angle into the material and runs to the cylinder (r = 2).
     #[test]
-    fn a_shallow_angle_on_the_sphere_that_folds_on_its_curve_keeps_the_straight_section() {
+    fn a_shallow_angle_on_the_sphere_that_folds_on_its_curve_names_a_distance_that_builds() {
         let pin = sphere_ended_pin();
-        let before = crate::measure(&pin).unwrap().volume;
+        let start = 2.0_f64.det_atan2(5.0_f64.sqrt());
         for (d, angle) in [(0.3, 5.0_f64), (1.0, 5.0), (1.0, 15.0)] {
-            let out = chamfer_sides(&pin, &[PIN_EDGE], d, ChamferSide::Angle(angle.to_radians()), true)
-                .unwrap_or_else(|e| panic!("{d} at {angle} degrees: {e}"));
-            let m = crate::measure(&out).unwrap();
-            assert!(m.shells == 1 && m.volume < before, "{d} at {angle} degrees");
-            assert!(out.validity().is_empty(), "{d} at {angle} degrees: {:?}", out.validity());
+            let side = ChamferSide::Angle(angle.to_radians());
+            let why = chamfer_sides(&pin, &[PIN_EDGE], d, side, true).unwrap_err();
+            let Some(named) = why.largest_fit() else { panic!("{d} at {angle} degrees: {why}") };
+            assert!(named > 0.25 && named < d, "{d} at {angle} degrees: {why}");
+            let out = chamfer_sides(&pin, &[PIN_EDGE], named, side, true).unwrap_or_else(|e| panic!("{named} at {angle} degrees: {e}"));
+            assert!(out.validity().is_empty(), "{named} at {angle} degrees: {:?}", out.validity());
+            let a = start - 2.0 * (named / 6.0).det_asin();
+            let foot = [2.0 + 3.0 * a.det_cos(), 3.0 * a.det_sin()];
+            let along = a + angle.to_radians();
+            let on_cylinder = [foot[0] - (2.0 - foot[1]) / along.det_cos() * along.det_sin(), 2.0];
+            let (took, want) = (pin_taken(&out), pin_removed(on_cylinder, foot));
+            assert!((took - want).abs() < 1e-6, "{named} at {angle} degrees: {took}, not {want}");
         }
     }
 
