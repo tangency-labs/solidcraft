@@ -138,14 +138,15 @@ fn crossing(
     let r = q - p;
     let (t, s) = (r.cross(e).dot(n) / n2, r.cross(d).dot(n) / n2);
     let (on_first, on_second) = (p + (d * t), q + (e * s));
-    // Lines meant to cross in a plane do; skew ones are not this polygon's plane.
-    if (on_first - on_second).length() > kernel.tolerances.zone_tol_3d {
-        return Err(SolidError::InvalidInput {
-            operation: MOVE,
-            reason: OUTSIDE,
-        });
+    // Lines meant to cross in a plane do; skew ones are not this polygon's plane. Nor is a
+    // crossing whose numbers overflow (a NaN length fails the test).
+    if (on_first - on_second).length() <= kernel.tolerances.zone_tol_3d {
+        return Ok(Some(on_first));
     }
-    Ok(Some(on_first))
+    Err(SolidError::InvalidInput {
+        operation: MOVE,
+        reason: OUTSIDE,
+    })
 }
 
 /// Refuses, for `operation`, a polygon of fewer than three or more than [`MAX_CORNERS`]
@@ -474,8 +475,12 @@ pub struct Stepped {
 /// may run on in the same line, or have no length.
 /// `None` when no part moves, or when that makes no outline: a side of no length, corners all on
 /// the side's line, a line the side is not parallel to within the angular tolerance, a step that
-/// crosses the side past its ends or not at all, contacts out of order, or an outline folded over
-/// or crossing itself. Where a line's stored point lies along it makes no difference.
+/// crosses the side past its ends or not at all, contacts out of order, or an outline folded over,
+/// crossing itself or closed up to no width between a part or its steps and another side (a part
+/// moved onto the far side of the sheet). Two things are not that: the slit between a part moved
+/// outward and the far side of the notch it closes, and a part that runs to the side's own end and
+/// takes the side beside it along whole, so that the sheet ends there ([`without_slits`] leaves
+/// that out). Where a line's stored point lies along it makes no difference.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners (the new
@@ -563,6 +568,10 @@ pub fn step_side(
     let mut cuts: Vec<Point3> = Vec::new();
     let mut stand: Vec<Point3> = Vec::new();
     let mut parts = Vec::with_capacity(contacts.len());
+    // The parts' sides and their steps in the new outline, each with whether the part went into
+    // the sheet: the inside is to the left along the side where the outline turns to `across`.
+    let mut new: Vec<(usize, bool)> = Vec::with_capacity(contacts.len().saturating_mul(3));
+    let turned = doubled_area(polygon, (a, u, across)) < 0.0;
     // How far along the side the outline has been cut, and whether a part ran to its far corner.
     let (mut reached, mut ended) = (0.0, false);
     for (i, contact) in contacts.iter().enumerate() {
@@ -575,11 +584,12 @@ pub fn step_side(
             let line = line_of(line)?;
             let on = crossing(kernel, (a, u), line)?;
             let to = crossing(kernel, line, target)?;
-            // The two lines cross, but the target can run beside the plane where they do.
-            if to.is_some_and(|to| (to - a).dot(normal).abs() > zone) {
-                return Err(bad(OUTSIDE));
+            // The two lines cross, but the target can run beside the plane where they do (or so far
+            // off that it cannot be measured: a NaN height fails the test).
+            if to.is_none_or(|to| (to - a).dot(normal).abs() <= zone) {
+                return Ok(on.zip(to));
             }
-            Ok(on.zip(to))
+            Err(bad(OUTSIDE))
         };
         // Where a corner of the side slides to along the side beside it, not past that side's
         // other corner `far`. One that cannot slide there, as where the two sides run on in one
@@ -630,17 +640,24 @@ pub fn step_side(
         if [start, end].iter().all(|to| off(*to).length() <= zone) {
             continue;
         }
+        let inward = [start, end].iter().any(|to| {
+            let height = off(*to).dot(across);
+            (if turned { -height } else { height }) > zone
+        });
         if let Some(on) = from {
             cuts.extend([on, on]);
             stand.extend([on, start]);
-            parts.push(edge + cuts.len());
+            new.push((edge + cuts.len() - 1, inward));
         } else {
             new_a = start;
-            parts.push(edge);
         }
+        let part = edge + cuts.len();
+        parts.push(part);
+        new.push((part, inward));
         if let Some(on) = until {
             cuts.extend([on, on]);
             stand.extend([end, on]);
+            new.push((part + 1, inward));
         } else {
             new_b = end;
         }
@@ -669,7 +686,10 @@ pub fn step_side(
     })
     .chain((edge..=edge + cuts.len() + 1).map(|i| if i >= m { i - m } else { i }))
     .collect();
-    if crossed(kernel, STEP, &corners, &changed, (a, u, across))?.is_some() {
+    let frame = (a, u, across);
+    if crossed(kernel, STEP, &corners, &changed, frame)?.is_some()
+        || closed_up(kernel, STEP, &corners, &new, frame)?
+    {
         return Ok(None);
     }
     Ok(Some(Stepped {
@@ -841,6 +861,102 @@ fn crossed(
         }
     }
     Ok(None)
+}
+
+/// Twice the area of `polygon` seen in the plane spanned by the unit vectors `u` and `w` through
+/// `origin`: positive where it turns from `u` to `w`.
+fn doubled_area(polygon: &[Point3], (origin, u, w): (Point3, Vec3, Vec3)) -> f64 {
+    let flat = |p: &Point3| {
+        let r = *p - origin;
+        (r.dot(u), r.dot(w))
+    };
+    let ends = polygon.iter().zip(polygon.iter().cycle().skip(1));
+    ends.map(|(p, q)| {
+        let (p, q) = (flat(p), flat(q));
+        p.0 * q.1 - p.1 * q.0
+    })
+    .sum()
+}
+
+/// Whether one of the sides `new` (each by its first corner's index) of `polygon` (as [`crossed`]
+/// takes it) lies on another along more than the zone tolerance, so that the sheet has no width
+/// there, or covers itself. [`crossed`] sees no such pair. Each side comes with whether it is a
+/// part moved into the sheet, or a step to one:
+///
+/// - Into the sheet, there was sheet between the two sides, and there is none left: any overlap.
+/// - Out of the sheet, two sides that run opposite ways close a notch between them, which leaves a
+///   slit and all of the sheet: only two that run the same way, whose insides are the same.
+///
+/// The sides that follow one another from either end of a new side on its own line are not held
+/// against it: there the outline turns straight back or runs straight on, and [`without_slits`]
+/// takes it back to where it leaves the line (a side beside the new one that has no length is on
+/// that line too).
+///
+/// The kernel's cancel token is polled before each new side.
+///
+/// # Errors
+/// [`SolidError::Cancelled`], for `operation`, when the token is set.
+fn closed_up(
+    kernel: &Kernel,
+    operation: &'static str,
+    polygon: &[Point3],
+    new: &[(usize, bool)],
+    (origin, u, w): (Point3, Vec3, Vec3),
+) -> Result<bool> {
+    let zone = kernel.tolerances.zone_tol_3d;
+    let n = polygon.len();
+    let flat = |i: usize| {
+        polygon.get(i).map(|p| {
+            let r = *p - origin;
+            (r.dot(u), r.dot(w))
+        })
+    };
+    for (c, inward) in new.iter().copied() {
+        kernel.check_cancelled(operation)?;
+        let (Some(a), Some(b)) = (flat(c), flat(next(c, n))) else {
+            continue;
+        };
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = det::hypot(dx, dy);
+        if length <= zone {
+            continue;
+        }
+        // Side `i`'s two ends, each as how far along this side and how far off its line it lies.
+        let side = |i: usize| {
+            let seen = |i: usize| {
+                flat(i).map(|p| {
+                    let (x, y) = (p.0 - a.0, p.1 - a.1);
+                    ((x * dx + y * dy) / length, (dx * y - dy * x) / length)
+                })
+            };
+            seen(i).zip(seen(next(i, n)))
+        };
+        let on_line =
+            |i: usize| side(i).is_some_and(|(p, q)| p.1.abs() <= zone && q.1.abs() <= zone);
+        // The sides on this one's line that follow one another to it and from it.
+        let (mut first, mut last) = (c, c);
+        while before(first, n) != c && on_line(before(first, n)) {
+            first = before(first, n);
+        }
+        while next(last, n) != first && on_line(next(last, n)) {
+            last = next(last, n);
+        }
+        let mut j = next(last, n);
+        while j != first {
+            let beside = side(j).filter(|(p, q)| inward || q.0 > p.0);
+            if let Some((p, q)) = beside {
+                // The stretch of `j` beside this side, and how far off its line it is at either end.
+                let from = p.0.min(q.0).max(0.0);
+                let to = p.0.max(q.0).min(length);
+                let off = |at: f64| p.1 + (q.1 - p.1) * ((at - p.0) / (q.0 - p.0));
+                if to - from > zone && off(from).abs() <= zone && off(to).abs() <= zone {
+                    return Ok(true);
+                }
+            }
+            j = next(j, n);
+        }
+    }
+    Ok(false)
 }
 
 const CYLINDER: &str = "surface::mid_joint::plane_meets_cylinder";
@@ -2572,6 +2688,145 @@ mod tests {
         assert!(step_side(&k, &plate(), 0, &[nowhere]).is_err());
     }
 
+    /// `polygon` turned round (its corners the other way) and started at each corner, with the
+    /// index of side `edge` in each: false for the way it came.
+    fn every_way(polygon: &[Point3], edge: usize) -> Vec<(Vec<Point3>, usize, bool)> {
+        let n = polygon.len();
+        let mut ways = Vec::new();
+        for by in 0..n {
+            let mut on = polygon.to_vec();
+            on.rotate_left(by);
+            let k = (edge + n - by) % n;
+            let mut back = on.clone();
+            back.reverse();
+            ways.push((on, k, false));
+            // Side k runs from corner k to k + 1, which are n - 1 - k and n - 2 - k the other way.
+            ways.push((back, (2 * n - 2 - k) % n, true));
+        }
+        ways
+    }
+
+    /// The area of `polygon` with side `edge` stepped as `line` and `ends` say, in every way it can
+    /// be given ([`every_way`]): `None` where it is not stepped, the same for all of them.
+    fn area_every_way(
+        polygon: &[Point3],
+        edge: usize,
+        line: Line3,
+        ends: [Option<f64>; 2],
+    ) -> Option<f64> {
+        let k = kernel();
+        let [p, q] = ends.map(|end| end.map(upright));
+        let areas: Vec<Option<f64>> = every_way(polygon, edge)
+            .into_iter()
+            .map(|(on, side, back)| {
+                let ends = if back { [q, p] } else { [p, q] };
+                let made = step_side(&k, &on, side, &[Contact { line, ends }]).unwrap();
+                made.map(|s| area(&s.corners))
+            })
+            .collect();
+        let same = areas.iter().all(|a| match (a, areas[0]) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+            (a, b) => a.is_none() && b.is_none(),
+        });
+        assert!(same, "{areas:?}");
+        areas[0]
+    }
+
+    #[test]
+    fn a_part_moved_onto_the_far_side_of_the_sheet_is_not_stepped() {
+        // The 40 x 20 plate's bottom moved to its top, y = 20, over x 5..35: two strips 5 wide would
+        // be left, joined by a bridge of no width along the top. Whatever corner the outline starts
+        // at, and either way round.
+        let inside = [Some(5.0), Some(35.0)];
+        assert_eq!(area_every_way(&plate(), 0, level(20.0), inside), None);
+        // Just inside it is made: 800 - 30 * 19.99.
+        let near = area_every_way(&plate(), 0, level(19.99), inside).unwrap();
+        assert!((near - 200.3).abs() < 1e-9, "{near}");
+        // The whole side closes the sheet up, as a move of it does.
+        let whole = area_every_way(&plate(), 0, level(20.0), [None, None]).unwrap();
+        assert!(whole.abs() < 1e-9, "{whole}");
+        // Over x 0..35 the sheet ends at x = 35: 5 * 20 is left, and the slit along the top goes.
+        let k = kernel();
+        let to_start = Contact {
+            line: level(20.0),
+            ends: [None, Some(upright(35.0))],
+        };
+        let s = step_side(&k, &plate(), 0, &[to_start]).unwrap().unwrap();
+        let left = without_slits(&k, &s.corners).unwrap().unwrap();
+        assert!(left.iter().all(|c| c.x > 35.0 - 1e-12), "{left:?}");
+        assert!((area(&left) - 100.0).abs() < 1e-9, "{left:?}");
+    }
+
+    #[test]
+    fn a_part_moved_up_between_the_sides_of_a_notch_is_not_stepped() {
+        // The plate with a notch in its top over x 5..15, down to y = 5. Its bottom moved up to
+        // y = 10 over the same x: the steps would lie on the notch's sides from y = 5 to 10.
+        let notched = [
+            v(0.0, 0.0, 0.0),
+            v(40.0, 0.0, 0.0),
+            v(40.0, 20.0, 0.0),
+            v(15.0, 20.0, 0.0),
+            v(15.0, 5.0, 0.0),
+            v(5.0, 5.0, 0.0),
+            v(5.0, 20.0, 0.0),
+            v(0.0, 20.0, 0.0),
+        ];
+        let over = [Some(5.0), Some(15.0)];
+        assert_eq!(area_every_way(&notched, 0, level(10.0), over), None);
+        // Onto the notch's bottom, y = 5, it would leave no width there either. Below it, at y = 4,
+        // it is made: 800 - 10 * 15 - 10 * 4.
+        assert_eq!(area_every_way(&notched, 0, level(5.0), over), None);
+        let below = area_every_way(&notched, 0, level(4.0), over).unwrap();
+        assert!((below - 610.0).abs() < 1e-9, "{below}");
+    }
+
+    #[test]
+    fn two_sides_of_a_notch_stepped_onto_one_line_leave_a_slit() {
+        // A 40 x 30 plate with a notch in its left end, y 13..17 and 20 deep: 1200 - 80. Both sides
+        // of it go to y = 15 over x 0..10, out of the sheet: the second lies on the first there, and
+        // the sheet is whole, 40 more.
+        let k = kernel();
+        let notched = [
+            v(0.0, 0.0, 0.0),
+            v(40.0, 0.0, 0.0),
+            v(40.0, 30.0, 0.0),
+            v(0.0, 30.0, 0.0),
+            v(0.0, 17.0, 0.0),
+            v(20.0, 17.0, 0.0),
+            v(20.0, 13.0, 0.0),
+            v(0.0, 13.0, 0.0),
+        ];
+        let over = |ends| {
+            [Contact {
+                line: level(15.0),
+                ends,
+            }]
+        };
+        let lower = over([Some(upright(10.0)), None]);
+        let s = step_side(&k, &notched, 6, &lower).unwrap().unwrap();
+        assert!((area(&s.corners) - 1140.0).abs() < 1e-9, "{s:?}");
+        let upper = over([None, Some(upright(10.0))]);
+        let s = step_side(&k, &s.corners, 4, &upper).unwrap().unwrap();
+        assert!((area(&s.corners) - 1160.0).abs() < 1e-9, "{s:?}");
+    }
+
+    #[test]
+    fn a_crossing_whose_numbers_overflow_is_refused() {
+        // The step x = 1.7e308 and a line whose point is at x = -1.7e308: the distance between the
+        // two points overflows, and with it where they cross.
+        let k = kernel();
+        let far = Line3 {
+            point: v(-1.7e308, -2.0, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        let step = upright(1.7e308);
+        let met = crossing(&k, (step.point, step.direction), (far.point, far.direction));
+        assert!(met.is_err(), "{met:?}");
+        let ends = [None, Some(step)];
+        let made = step_side(&k, &plate(), 0, &[Contact { line: far, ends }]);
+        assert!(made.is_err(), "{made:?}");
+    }
+
     #[test]
     fn a_contact_beside_the_polygons_plane_is_refused() {
         // The plate lies in z = 0. Steps straight up from (5, 0, 0) and (35, 0, 0) meet a line
@@ -2816,6 +3071,7 @@ mod tests {
     fn the_search_for_crossed_sides_stops_when_cancelled() {
         // The token is polled before each side changed. A move changes three. A step over x 5..35
         // changes the side before (1), the bottom in five pieces (5) and the side after (1): seven.
+        // Then before the part and each of its two steps, held against the sides they may lie on.
         let polled = |n: u64| {
             let mut k = kernel();
             k.set_cancel_token(CancelToken::after_polls(n));
@@ -2827,13 +3083,13 @@ mod tests {
             step_side(&polled(n), &plate(), 0, &[Contact { line, ends }])
         };
         let shift = |n: u64| move_edge_onto_line(&polled(n), &plate(), 0, &level(-2.0));
-        for n in [1, 7] {
+        for n in [1, 7, 8, 10] {
             assert!(matches!(step(n), Err(SolidError::Cancelled { .. })), "{n}");
         }
         for n in [1, 3] {
             assert!(matches!(shift(n), Err(SolidError::Cancelled { .. })), "{n}");
         }
-        let s = step(8).unwrap().unwrap();
+        let s = step(11).unwrap().unwrap();
         assert!((area(&s.corners) - 860.0).abs() < 1e-9, "{s:?}");
         assert!((area(&moved(shift(4).unwrap())) - 880.0).abs() < 1e-9);
     }

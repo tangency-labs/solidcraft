@@ -34,11 +34,12 @@ use cad_geom::stepped_lines::{
     Part, Stretch, ahead, cut_in_the_way, cut_strips, joined_parts, line_changes, nearest_on_line, offset_from_line, part_of_side, point_on_line,
     same_direction, span_on_line, spans_overlap,
 };
-use cad_geom::vector::{direction_between, distance_along, length_squared};
+use cad_geom::vector::{direction_between, distance_along};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
+use solidcraft_kernel::datum::edge_line;
 pub use solidcraft_kernel::midsurface::WallsMeet;
 use solidcraft_kernel::midsurface::{
     self as ms, Along, CylinderFace, DraftedPlanes, EdgeMove, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder,
@@ -4641,13 +4642,17 @@ struct WallContact {
     along: [f64; 3],
 }
 
-/// The two ends of edge `e`, when it is straight within `slack`.
-fn straight_ends(q: &Query, e: usize, slack: f64) -> Option<[[f64; 3]; 2]> {
-    let [t0, t1] = q.edge_interval(e)?;
+/// The two ends of edge `e`, when the kernel reads its curve as a straight line
+/// ([`edge_line`]: a line, or a spline all of whose control points lie on one); work that was
+/// stopped stops.
+fn straight_ends(body: &Body, q: &Query, e: usize) -> Result<Option<[[f64; 3]; 2]>> {
+    match edge_line(body, e) {
+        Ok(_) => {}
+        Err(e @ KernelError::Stopped(_)) => return Err(DocError::Kernel(e)),
+        Err(_) => return Ok(None),
+    }
     let at = |t: f64| q.edge_at(e, t).map(|(p, _)| array(p));
-    let (a, b, middle) = (at(t0)?, at(t1)?, at(t0.midpoint(t1))?);
-    let along = direction_between(a, b)?;
-    (length_squared(offset_from_line(middle, a, along)) <= slack * slack).then_some([a, b])
+    Ok(q.edge_interval(e).and_then(|[t0, t1]| Some([at(t0)?, at(t1)?])))
 }
 
 /// An edge's `ends` seen on pair `on`'s halfway plane: `None` where they are not (a refusal);
@@ -4736,7 +4741,7 @@ impl Standing<'_> {
                 if holding.is_empty() {
                     continue;
                 }
-                let Some(ends) = straight_ends(self.q, edge, self.matching) else { continue };
+                let Some(ends) = straight_ends(self.body, self.q, edge)? else { continue };
                 let Some(seen) = seen_on(p, ends)? else { continue };
                 let Some(along) = direction_between(seen[0], seen[1]) else { continue };
                 for (wall, theirs) in holding {
@@ -4802,7 +4807,7 @@ impl Standing<'_> {
         let across = next.and_then(|e| Some((e, q.edge_faces(e).iter().copied().find(|g| *g != contact.face)?)));
         let Some((next, beside)) = across else { return Ok(Err(NO_STEP)) };
         let what = |e| ops_error(format_args!("where face {beside} ends the joint of the sheet of faces {:?}", p.faces), e);
-        let plane = if let Some(wall) = self.wall_across(beside, straight_ends(q, next, self.matching))? {
+        let plane = if let Some(wall) = self.wall_across(beside, straight_ends(self.body, q, next)?)? {
             let Line { point, direction } = contact.line;
             let far = match along_axis_to_plane(&wall.mid, point, direction) {
                 Ok(Some(far)) => far,
@@ -6067,6 +6072,23 @@ mod tests {
 
     fn block(w: f64, h: f64, t: f64) -> Body {
         extrude(&Plane::XY, &[rect(w, h)], 0.0, t).unwrap().pop().unwrap()
+    }
+
+    /// A block whose bottom side is a cubic from (0, 0) to (30, 0) with its two inner points `bulge`
+    /// above and below the chord: with 5 it is an S whose middle lies on the chord, and its two edges
+    /// are not straight; with 0 all twelve are.
+    #[test]
+    fn an_edge_is_straight_over_its_whole_length_not_at_its_middle_alone() {
+        for (bulge, straight) in [(5.0, 10), (0.0, 12)] {
+            let p = |x: f64, y: f64| Vec2::new(x, y);
+            let bottom = Seg2::Cubic { p0: p(0.0, 0.0), p1: p(10.0, bulge), p2: p(20.0, -bulge), p3: p(30.0, 0.0) };
+            let sides = [(p(30.0, 0.0), p(30.0, 20.0)), (p(30.0, 20.0), p(0.0, 20.0)), (p(0.0, 20.0), p(0.0, 0.0))];
+            let segs = std::iter::once(bottom).chain(sides.map(|(a, b)| Seg2::Line { a, b })).collect();
+            let body = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+            let q = Query::of(&body);
+            let found = (0..body.edge_count()).filter(|e| straight_ends(&body, &q, *e).unwrap().is_some()).count();
+            assert_eq!((body.edge_count(), found), (12, straight), "{bulge}");
+        }
     }
 
     fn opts(max: f64) -> Options {
