@@ -3840,9 +3840,12 @@ fn copy_number(stored: &str, derived: &str) -> Option<String> {
 
 /// The join that split body `name` off one of its targets, where its name is kept (#30840): the
 /// last one whose pieces include it ([`split_pieces`]). `None` for a body that is no such piece.
+/// A piece is known by its name and the feature that made it, which it keeps through later changes:
+/// a feature that cuts or moves it does not keep its `split_from` (#40814).
 fn join_piece_owner(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> Option<u64> {
-    st.body(name).filter(|b| b.split_from.is_some())?;
-    s.doc.features.iter().rev().map(|f| f.id).find(|&id| split_pieces(s, id).iter().any(|p| p == name))
+    let maker = st.body(name)?.feature;
+    let made_so = |id: u64| s.model.result(id).and_then(|r| r.state.body(name)).is_some_and(|b| b.feature == maker);
+    s.doc.features.iter().rev().map(|f| f.id).find(|&id| split_pieces(s, id).iter().any(|p| p == name) && made_so(id))
 }
 
 /// The body names each feature holds: those stored in it, and those the pieces its join split off
@@ -4017,6 +4020,11 @@ fn apply_feature_body_renames(
         .iter()
         .map(|(old, _)| {
             let from = at.map_or(0, |at| {
+                // A join can use up a body and give a piece its name: before the join, the name is
+                // that body's.
+                if split.contains(old) {
+                    return at;
+                }
                 // Up to its conversion, the name is the mesh's, which keeps it (#31973).
                 if s.doc.features.get(at).is_some_and(|f| matches!(f.kind, FeatureKind::MeshConvert { .. })) {
                     return at;
@@ -4053,8 +4061,8 @@ fn apply_feature_body_renames(
             f.set_requested_kept_name(k, target);
         }
     }
-    // Only the renamed pieces take a name of their own: the others stay named after their
-    // targets, and follow a rename of one.
+    // Only the renamed pieces take another name: the others keep the names stored for them
+    // ([`Session::pin_body_names`]).
     for &(k, target) in &split_renames {
         if f.split_names.len() <= k {
             f.split_names.resize(k + 1, String::new());

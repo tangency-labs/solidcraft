@@ -854,6 +854,58 @@ fn default_plate() -> Session {
     s
 }
 
+/// The plate in #40693, with a 30 mm flange along y = 0.
+fn flanged_default_plate() -> Session {
+    let mut s = default_plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 30}));
+    s
+}
+
+/// The default steel's 90° bend starts 2.5 + 2.5 mm into the plate and extends
+/// one allowance toward the flange. A square cut across the end changes only x.
+fn check_plate_zone(s: &mut Session, end: f64) {
+    let f = flat(s);
+    assert!((f["flat_size_mm"][0].as_f64().unwrap() - end).abs() < 1e-7, "{f}");
+    assert_eq!(f["bends"].as_array().unwrap().len(), 1, "{f}");
+    assert!((f["bends"][0]["length"].as_f64().unwrap() - end).abs() < 1e-7, "{f}");
+    let allowance = PI / 2.0 * (2.5 + 0.44 * 2.5);
+    let zones: Vec<[f64; 4]> = serde_json::from_value(f["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1, "{f}");
+    for (got, want) in zones[0].into_iter().zip([0.0, end, 5.0 - allowance, 5.0]) {
+        assert!((got - want).abs() < 1e-7, "{got} vs {want}: {f}");
+    }
+    assert_eq!(run(s, "sheet.flat_pattern", json!({"summary": true}))["bend_zones"], f["bend_zones"]);
+}
+
+#[test]
+fn bend_zone_spans_the_uncut_plate() {
+    check_plate_zone(&mut flanged_default_plate(), 100.0);
+}
+
+#[test]
+fn bend_zone_ends_at_the_offset_face() {
+    let mut s = flanged_default_plate();
+    run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1]], "distance": -3}));
+    check_plate_zone(&mut s, 97.0);
+}
+
+#[test]
+fn bend_zone_ends_at_the_box_cut() {
+    let mut s = flanged_default_plate();
+    run(&mut s, "solid.box", json!({"corner": [97, -50, -50], "length": 6, "width": 160, "height": 100, "operation": "cut", "targets": ["Plate"]}));
+    check_plate_zone(&mut s, 97.0);
+}
+
+/// The base still reaches x = 200 below the notch, but the wall and its bend stop at x = 150.
+#[test]
+fn bend_zone_stops_at_a_notch_even_where_the_base_runs_on() {
+    let f = flat(&mut cut_across_the_wall());
+    assert!((f["flat_size_mm"][0].as_f64().unwrap() - 200.0).abs() < 1e-7, "{f}");
+    assert!((f["bends"][0]["length"].as_f64().unwrap() - 150.0).abs() < 1e-7, "{f}");
+    let zone = &f["bend_zones"][0];
+    assert!(zone[0].as_f64().unwrap().abs() < 1e-7 && (zone[1].as_f64().unwrap() - 150.0).abs() < 1e-7, "{f}");
+}
+
 /// A bore of radius `r`, 20 long, lying along x in the default plate from x 40 to 60 about
 /// y = 30, its axis `z` up, cut from it: what the cut says.
 fn bore(s: &mut Session, r: f64, z: f64) -> std::result::Result<Value, String> {
@@ -1283,6 +1335,144 @@ impl Flanged {
             Ok(out) => out,
             Err(e) => panic!("{e}"),
         }
+    }
+}
+
+/// A slot across the middle splits the bend line, but the zone still spans both ends.
+/// A cut across its full length leaves a null entry and no bend line.
+#[test]
+fn bend_zone_has_one_box_for_both_stretches_and_none_when_removed() {
+    let f = Flanged::new();
+    let report = |span| {
+        let (_, sheet) = f.cut(vec![f.rect(span, [-1.0, f.width + 1.0])]);
+        super::super::surface_flat_json(&sheet).unwrap()
+    };
+    let split = report([40.0, 60.0]);
+    assert_eq!(split["bends"].as_array().unwrap().len(), 2, "{split}");
+    let zones: Vec<[f64; 4]> = serde_json::from_value(split["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1, "{split}");
+    let [x0, x1, y0, y1] = zones[0];
+    assert!(((x1 - x0).max(y1 - y0) - f.length).abs() < 1e-7, "{split}");
+
+    let removed = report([-5.0, f.length + 5.0]);
+    assert_eq!(removed["bends"], json!([]), "{removed}");
+    assert_eq!(removed["bend_zones"], json!([null]), "{removed}");
+}
+
+/// The two 90° bends start 5 mm (R + T) in from opposite edges of the 60 mm plate.
+/// The cut spans the first zone (y = 5 − 1.8π to 5), clear of the second at y = 55.
+#[test]
+fn bend_zone_keeps_its_index_when_the_first_bend_is_cut_away() {
+    let mut s = flanged_default_plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 2.5]], "height": 20}));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, -1], "length": 110, "width": 15, "height": 5, "operation": "cut"}));
+
+    let f = flat(&mut s);
+    assert_eq!(f["bends"].as_array().unwrap().len(), 1, "{f}");
+    assert_eq!(f["bends"][0]["bend"], 2, "{f}");
+    let [first, second]: [Option<[f64; 4]>; 2] = serde_json::from_value(f["bend_zones"].clone()).unwrap();
+    assert_eq!(first, None, "{f}");
+    let allowance = PI / 2.0 * (2.5 + 0.44 * 2.5);
+    for (got, want) in second.unwrap().into_iter().zip([0.0, 100.0, 55.0, 55.0 + allowance]) {
+        assert!((got - want).abs() < 1e-7, "{got} vs {want}: {f}");
+    }
+
+    let summary = run(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    assert_eq!(summary["bend_zones"], f["bend_zones"]);
+    let schema = crate::schema::output_schema_for::<crate::schema::sheet::FlatPatternResult>();
+    for reply in [&f, &summary] {
+        assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), reply), "{reply}");
+    }
+    crate::drawing_view::flat_from(&f, Default::default(), 0.0, "drawing.view.flat").unwrap();
+    let table = run(&mut s, "sheet.export_bend_table", json!({"format": "json"}));
+    assert_eq!(table["bends"], 1);
+    let exported: Value = serde_json::from_str(table["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exported["bend_zones"], f["bend_zones"]);
+}
+
+/// Exercise the reader directly, without building thousands of folded hole walls.
+/// A cut shortens the 100 mm blank to 97. The 256 × 8 holes lie strictly inside
+/// the remaining zone, clear of its center line. Their 8192 edges alone fill the
+/// planar boolean budget, but cannot change any of the four extremes.
+#[test]
+fn bend_zone_on_a_shortened_flat_with_2048_interior_holes() {
+    let f = Flanged::new();
+    assert!((f.length - 100.0).abs() < 1e-7 && f.width > 0.0);
+    let mut material = f.rect([0.0, 97.0], [-10.0, f.width + 10.0]);
+    let pitch = f.width / 20.0;
+    for row in 1..=8 {
+        for col in 0..256 {
+            let x = 1.0 + 0.35 * f64::from(col);
+            let y = pitch * f64::from(row);
+            material.holes.push(f.rect([x, x + 0.15], [y, y + 0.5 * pitch]).outer.reversed());
+        }
+    }
+    let mut sheet = f.sheet;
+    sheet.regions = vec![material];
+    let flat = super::super::surface_flat_json(&sheet).unwrap();
+    assert_eq!(flat["cutouts"].as_array().unwrap().len(), 2048);
+    let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1);
+    let [x0, x1, y0, y1] = zones[0];
+    assert!(((x1 - x0).max(y1 - y0) - 97.0).abs() < 1e-7);
+    assert!(((x1 - x0).min(y1 - y0) - f.width).abs() < 1e-7);
+}
+
+/// The hole removes the last 30 mm exactly up to both tangent lines. Material
+/// on the other side of those lines shares edges with the zone, but no area.
+#[test]
+fn bend_zone_excludes_contact_along_a_hole() {
+    let f = Flanged::new();
+    let mut material = f.rect([-5.0, 110.0], [-5.0, f.width + 5.0]);
+    material.holes.push(f.rect([70.0, 105.0], [0.0, f.width]).outer.reversed());
+    let mut sheet = f.sheet;
+    sheet.regions = vec![material];
+    let flat = super::super::surface_flat_json(&sheet).unwrap();
+    let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1);
+    let [x0, x1, y0, y1] = zones[0];
+    assert!(((x1 - x0).max(y1 - y0) - 70.0).abs() < 1e-7, "{zones:?}");
+}
+
+/// The strip 1 ≤ x+y ≤ 9 crosses the radius-5 circle at (-3,4) and (4,-3).
+/// Those crossings give both minima and the circle's turns both maxima.
+/// A separate patch touches the strip only at (8,-7). The reply reflects y.
+#[test]
+fn bend_zone_on_a_diagonal_uses_crossings_and_arc_extremes() {
+    let mut sheet = Flanged::new().sheet;
+    let bend = &mut sheet.bends[0];
+    bend.zone.outer = Loop2::polygon(&[Vec2::new(-9.0, 10.0), Vec2::new(10.0, -9.0), Vec2::new(14.0, -5.0), Vec2::new(-5.0, 14.0)]).ccw();
+    bend.start = Vec2::new(-7.0, 12.0);
+    bend.end = Vec2::new(12.0, -7.0);
+    let touch = Loop2::polygon(&[Vec2::new(8.0, -7.0), Vec2::new(7.0, -9.0), Vec2::new(9.0, -9.0)]).ccw();
+    sheet.regions = vec![Region2 { outer: disc(Vec2::ZERO, 5.0), holes: Vec::new() }, Region2 { outer: touch, holes: Vec::new() }];
+    let flat = super::super::surface_flat_json(&sheet).unwrap();
+    let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1);
+    for (got, want) in zones[0].into_iter().zip([-3.0, 5.0, -5.0, 3.0]) {
+        assert!((got - want).abs() < 1e-7, "{zones:?}");
+    }
+}
+
+/// The reply mirrors y, so the shown strip ends 2e-6 mm above the x axis.
+/// There the upper semicircle has run only asin(2e-9)/π of its sweep.
+/// Extending that interval to the minimum split would reach π·1e-6 mm.
+#[test]
+fn bend_zone_stops_at_a_crossing_near_the_start_of_an_arc() {
+    let mut sheet = Flanged::new().sheet;
+    let bend = &mut sheet.bends[0];
+    let v = Vec2::new;
+    bend.zone.outer = Loop2::polygon(&[v(995.0, -2e-6), v(1001.0, -2e-6), v(1001.0, 50.0), v(995.0, 50.0)]).ccw();
+    bend.start = v(998.0, -2e-6);
+    bend.end = v(998.0, 50.0);
+    sheet.regions = vec![Region2 { outer: disc(Vec2::ZERO, 1000.0), holes: Vec::new() }];
+
+    let flat = super::super::surface_flat_json(&sheet).unwrap();
+    let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1);
+    for (got, want) in zones[0].into_iter().zip([995.0, 1000.0, -50.0, 2e-6]) {
+        assert!((got - want).abs() < 1e-7, "{zones:?}");
     }
 }
 

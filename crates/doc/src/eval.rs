@@ -2264,6 +2264,11 @@ impl ModelState {
         self.split_off.get(&feature).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether a join split body `name` off another ([`ModelState::split_off`]).
+    pub(crate) fn was_split_off(&self, name: &str) -> bool {
+        self.split_off.values().flatten().any(|piece| piece == name)
+    }
+
     /// The faces Delete Face `feature` deleted beyond its pick, when it deleted any.
     pub fn grown_faces(&self, feature: u64) -> Option<&GrownFaces> {
         self.grown_pick.get(&feature)
@@ -5565,6 +5570,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // So do those with an end drawn on a round wall, which touched it along one line
         // (#29931).
         "rib-end-on-wall-29931".hash(&mut h);
+        // Exact body bounds, containment, and face rays replace display-mesh probes in both
+        // growth directions (including webs). Rebuild cached tools made with mesh crossings.
+        "rib-exact-body-probes".hash(&mut h);
         if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
@@ -7493,6 +7501,13 @@ fn chain_fingerprint(
     // A Move with Copy of a body with threads gives the copy its threads (#41594), which no result
     // number covers: a saved one rebuilds once. One in a model without threads keeps its key.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| move_copies_threads(f, st)) { fp ^ move_copy_threads_salt() } else { fp };
+    // A fixed unfold with connected coplanar panels now holds the picked panel (#42974).
+    // Its changed key also rebuilds everything after it through the fingerprint chain.
+    let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_has_competing_anchors(doc, f, st)) {
+        fp ^ more::unfold_held_salt()
+    } else {
+        fp
+    };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
@@ -15653,6 +15668,12 @@ impl Model {
                         b.name = new.to_string();
                         b.names = b.names.renamed(old, new);
                     }
+                    // The pieces split off it, which keep their own names, say so by its new one.
+                    for b in &mut st.bodies {
+                        for from in b.split_from.iter_mut().chain(b.separated_from.as_mut().map(|(from, _)| from)).filter(|from| *from == old) {
+                            *from = new.to_string();
+                        }
+                    }
                     for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()).filter(|t| t.body == old) {
                         t.body = new.to_string();
                     }
@@ -16254,8 +16275,8 @@ fn loft_sections_to_point(
         return Err(DocError::Invalid("a loft's point section must be its first or last section, and only one".into()));
     }
     // the profiles from the one farthest from the point on, then the point
-    let ordered: Vec<&crate::LoftSection> =
-        if sections.first().is_some_and(|s| s.point.is_some()) { sections.iter().rev().collect() } else { sections.iter().collect() };
+    let point_first = sections.first().is_some_and(|s| s.point.is_some());
+    let ordered: Vec<&crate::LoftSection> = if point_first { sections.iter().rev().collect() } else { sections.iter().collect() };
     let Some((pt, profiles)) = ordered.split_last() else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
     if pt.tip == crate::LoftTip::Tangent {
         return Err(DocError::Invalid("not supported yet: a tangent tip on a loft of three or more sections".into()));
@@ -16288,7 +16309,7 @@ fn loft_sections_to_point(
     let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
     let planes: Vec<_> = secs.iter().map(|(p, _)| rail_plane(p)).collect();
     let body = along_rails(doc, st, rails, f.component, start, &planes, |rails| {
-        Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?)
+        Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit), point_first)?)
     })?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }
@@ -28693,7 +28714,9 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
         });
     }
     for contour in &path.contours {
-        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new() })? {
+        for region in
+            select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() })?
+        {
             found.paths.push(region.outer.segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect());
             found.regions.push((ss.plane, region));
         }

@@ -1041,3 +1041,108 @@ fn a_hole_of_two_overlapping_circles_stays_out_over_the_edge() {
     let half = 25.0 * std::f64::consts::PI - (50.0 * 0.6f64.det_acos() - 24.0) / 2.0;
     assert_survives(&s, "E1", (800.0 - half) * 10.0, says);
 }
+
+/// A plate 40 x 20 x 5 mm (`l1`-`l4`), its near side 10 mm from the centre of the circle `c1`, whose
+/// radius is the parameter `r`. The plate alone is picked while `r` is `picked`.
+fn plate_beside_a_circle(picked: f64) -> Session {
+    let mut s = crate::session();
+    set_radius(&mut s, picked);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -10], "p1": [50, 10]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": picked}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "2 * r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": [{"point": [30, 0]}], "name": "E1"}));
+    s
+}
+
+fn set_radius(s: &mut Session, r: f64) {
+    run(s, "parameters.change", json!({"name": "r", "expression": format!("{r} mm")}));
+}
+
+/// How much of the circle of [`plate_beside_a_circle`] lies on the plate, while it crosses only the
+/// near side.
+fn circle_on_plate(r: f64) -> f64 {
+    if r <= 10.0 { 0.0 } else { r * r * (10.0 / r).det_acos() - 10.0 * (r * r - 100.0).sqrt() }
+}
+
+/// A circle beside the picked plate that a parameter makes grow into it cuts a notch, whatever the
+/// way there (#41528): the plate used to stay full.
+#[test]
+fn a_circle_beside_the_plate_that_grows_into_it_cuts_a_notch() {
+    let mut s = plate_beside_a_circle(8.0);
+    let saved = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap().to_string();
+    assert!(saved.contains(r#""beside":[["c1"]]"#), "{saved}");
+    for r in [12.0, 14.0, 8.0, 14.0] {
+        set_radius(&mut s, r);
+        let expected = (800.0 - circle_on_plate(r)) * 5.0;
+        for session in [&s, &reopen(&s)] {
+            if r == 8.0 {
+                assert_eq!(result(session, "E1"), (None, None));
+                assert!((volume(session) - expected).abs() < 0.5, "{}", volume(session));
+            } else {
+                assert_survives(
+                    session,
+                    "E1",
+                    expected,
+                    "using the 1 pieces inside it (islands inside it stay holes); what is inside `c1` stays out",
+                );
+            }
+        }
+        let built_there = plate_beside_a_circle(r);
+        assert!((volume(&built_there) - expected).abs() < 0.5, "r = {r}: {}", volume(&built_there));
+    }
+    // The whole near side inside the circle: the disc's part between y = -10 and 10 is out.
+    set_radius(&mut s, 20.0);
+    let part = 10.0 * 300f64.sqrt() + 200.0 * std::f64::consts::FRAC_PI_3 - 200.0;
+    assert_survives(&s, "E1", (800.0 - part) * 5.0, "what is inside `c1` stays out");
+    // The whole plate inside the circle: its outline is whole again, and it is not dropped.
+    set_radius(&mut s, 60.0);
+    assert_eq!(result(&s, "E1"), (None, None));
+    assert!((volume(&s) - 4000.0).abs() < 0.5, "{}", volume(&s));
+}
+
+/// A line drawn across the plate later was not beside it: both its pieces are taken, and the circle
+/// still stays out.
+#[test]
+fn a_line_across_a_plate_beside_a_circle_keeps_both_pieces() {
+    let mut s = plate_beside_a_circle(8.0);
+    edit(&mut s, &[("sketch.line", json!({"points": [[30, -10], [30, 10]]}))]);
+    assert_survives(&s, "E1", 4000.0, "using the 2 pieces inside it (islands inside it stay holes)");
+    assert!(!result(&s, "E1").1.unwrap().contains("stays out"));
+    set_radius(&mut s, 14.0);
+    let expected = (800.0 - circle_on_plate(14.0)) * 5.0;
+    assert_survives(&s, "E1", expected, "using the 2 pieces inside it (islands inside it stay holes); what is inside `c1` stays out");
+}
+
+/// A design saved without the outlines beside its pick builds as it did, the circle's piece included.
+#[test]
+fn a_pick_saved_without_the_outlines_beside_it_builds_as_before() {
+    let mut s = plate_beside_a_circle(8.0);
+    set_radius(&mut s, 14.0);
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = file["features"].as_array_mut().unwrap();
+    let removed = features.iter_mut().filter_map(|f| f.get_mut("profiles")?.as_object_mut()?.remove("beside")).count();
+    assert_eq!(removed, 1);
+    let old = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    assert_survives(&old, "E1", 4000.0, "using the 2 pieces inside it (islands inside it stay holes)");
+    assert!(!result(&old, "E1").1.unwrap().contains("stays out"));
+}
+
+/// The plate and the circle both picked: what they share is still in the pick when the circle grows.
+#[test]
+fn a_circle_picked_with_the_plate_keeps_what_they_share() {
+    for picks in [json!([{"point": [30, 0]}, {"point": [0, 0]}]), json!([["l1", "l2", "l3", "l4"], {"point": [0, 0]}])] {
+        let mut s = crate::session();
+        set_radius(&mut s, 8.0);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -10], "p1": [50, 10]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "2 * r"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": picks, "name": "E1"}));
+        set_radius(&mut s, 14.0);
+        let expected = (800.0 + 196.0 * std::f64::consts::PI - circle_on_plate(14.0)) * 5.0;
+        assert!((volume(&s) - expected).abs() < 1.0, "{picks}: {} (expected {expected})", volume(&s));
+    }
+}
