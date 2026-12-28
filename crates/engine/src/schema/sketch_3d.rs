@@ -21,7 +21,7 @@ use super::component::MatrixParam;
 use super::inspect::SketchTarget as ExactSketchTarget;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
-use super::sketch_shapes::Created;
+use super::sketch_shapes::{Created, DrawId, DrawIds};
 use super::types::{Point3, PointExpr3, SketchRef, present};
 use crate::params;
 
@@ -60,6 +60,11 @@ pub struct Create3dResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct Line3dParams {
+    /// One name or a list in segment order, at most one per segment. The sketch names the rest.
+    /// Each name must be unique in the sketch and fit in 512 UTF-8 bytes. As well as the 2D
+    /// restrictions, 3D names exclude whitespace and the reference separators `.`, `:` and `@`.
+    #[serde(default)]
+    pub ids: Option<DrawIds>,
     // Optional in the type and required in the schema (`points_required`): left out, the handler
     // refuses it with its own message, not the check's "is required".
     /// The world points [x, y, z] in mm, 2 to 500: one line per segment between neighbours.
@@ -206,6 +211,11 @@ pub struct ControlSpline3dParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = ends_required)]
 pub struct Arc3dParams {
+    /// Optional name for the arc, unique within this sketch. The same 512-byte limit and
+    /// character restrictions apply as for `sketch.line3d`.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DrawId")]
+    pub id: Option<DrawId>,
     // Optional in the type and required in the schema, as `Line3dParams::points`: left out,
     // the handler refuses the call with its own "`start` must be a point [x, y, z]".
     /// The arc's first end, as a world point [x, y, z] in mm.
