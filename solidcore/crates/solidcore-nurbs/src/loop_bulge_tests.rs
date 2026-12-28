@@ -99,6 +99,30 @@ fn the_distance_past_a_loop_is_the_surfaces_inside_it() {
     is_two(past_sheet(&points, &sheet(-0.4), ANGLE));
 }
 
+/// The same surface and loop turned 20 degrees about y: the heights are over the loop's own plane, so it
+/// is still 2 past. Along the turned z it would be about 1.55, for the loop itself then climbs to 1.28.
+#[test]
+fn the_heights_are_over_the_loops_own_plane() {
+    let a = 20.0f64.to_radians();
+    let (c, s) = (a.det_cos(), a.det_sin());
+    let turned = |x: f64, y: f64, z: f64| Vec3::new(c * x + s * z, y, c * z - s * x);
+    let points: Vec<Vec3> = cushion_loop(1.0)
+        .into_iter()
+        .map(|p| turned(p.x, p.y, p.z))
+        .collect();
+    let level = cushion(1.0, 1.0);
+    let mut net = Vec::new();
+    for j in 0..3 {
+        for i in 0..3 {
+            let p = level.point(i, j);
+            net.push(turned(p.x, p.y, p.z));
+        }
+    }
+    let knots = vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+    let tilted = NurbsSurface::new([2, 2], [knots.clone(), knots], &net, &[1.0; 9]).unwrap();
+    is_two(past_patches(&points, &[&tilted], ANGLE));
+}
+
 /// A square with a side in two pieces has four corners: the pieces run straight on. So they do, for
 /// an angle of 1 degree, where the second sets off 0.9 degrees aside, and not at 1.1. A loop of one
 /// smooth side has no corner, and a side of no direction counts at both its ends.
