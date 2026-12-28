@@ -2,9 +2,16 @@
 
 use std::f64::consts::TAU;
 
-use crate::geom::geom_utility::p1::line_coplanar_circle_intersect;
+use cad_geom::interval::{sin_cos_certified, Ivl};
+
+use crate::curve::from_parameters::EdgeCurve;
+use crate::geom::geom_utility::p1::{line_coplanar_circle_intersect, segment_point_distance};
 use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
+use crate::geom::interval_vector::{cross, dot, norm, unit};
 use crate::math::{det, Vec3};
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::nurbs_crv::{crv_split, piece_slack};
+use crate::surface::implicit::{curve_off_bound, AnalyticSupport, Implicit};
 
 /// A cylinder: a point of its axis, its unit axis and its radius.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,6 +175,169 @@ impl Cylinder {
     }
 }
 
+/// An edge of a planar cylinder section, proved on its neighbouring surface.
+#[derive(Clone, Copy, Debug)]
+pub enum SectionSide {
+    /// The straight chord's ends on the end wall.
+    Chord([Vec3; 2]),
+    /// The common cylinder carrying the section arcs.
+    Arc(Cylinder),
+}
+
+/// Certify the entire trim against both the section plane and the neighbouring support.
+/// A plane meets the section sharply when the sine between their normals exceeds the
+/// angular tolerance's sine. On a cylinder every wall normal is perpendicular to the axis,
+/// so the absolute dot with the axis bounds that sine from below, in either orientation.
+///
+/// # Errors
+/// Those of restricting the spline to the edge and bounding its implicit residual.
+pub fn sharp_section_side(
+    edge: &EdgeCurve,
+    support: &AnalyticSupport,
+    origin: Vec3,
+    normal: Vec3,
+    tol: f64,
+    angle_deg: f64,
+    common: Option<Cylinder>,
+) -> crate::Result<Option<SectionSide>> {
+    use std::f64::consts::PI;
+
+    if !(tol.is_finite()
+        && tol > 0.0
+        && (0.0..90.0).contains(&angle_deg)
+        && edge.interval.min() < edge.interval.max())
+    {
+        return Ok(None);
+    }
+    let Some(n) = unit(normal.to_array().map(Ivl::from)) else {
+        return Ok(None);
+    };
+    let radians = Ivl::from(angle_deg) * Ivl::checked(PI, PI) / Ivl::from(180.0);
+    let limit = sin_cos_certified(radians).0.hi;
+    let (AnalyticSupport::Plane { placement, .. } | AnalyticSupport::Cylinder { placement, .. }) =
+        support
+    else {
+        return Ok(None);
+    };
+    let Some(axis) = unit(cross(
+        placement.x_axis().to_array().map(Ivl::from),
+        placement.y_axis().to_array().map(Ivl::from),
+    )) else {
+        return Ok(None);
+    };
+    let AnalyticSupport::Cylinder { radius, .. } = *support else {
+        if norm(cross(n, axis)).lo > limit {
+            return Ok(
+                chord(edge, (origin, n), (placement.origin(), axis), tol).map(SectionSide::Chord)
+            );
+        }
+        return Ok(None);
+    };
+    let cylinder = Cylinder {
+        origin: placement.origin(),
+        axis: placement.z_axis(),
+        radius,
+    };
+    let wall = common.unwrap_or(cylinder);
+    if !(radius > tol && dot(n, axis).mig() > limit && wall.same_cylinder(&cylinder, tol)) {
+        return Ok(None);
+    }
+    let plane = Implicit::Plane { origin, normal };
+    let reference = Implicit::Cone {
+        origin: wall.origin,
+        axis: wall.axis,
+        radius: wall.radius,
+        tan_angle: 0.0,
+    };
+    let other = (wall != cylinder).then_some(reference);
+    if !arc_on(
+        edge,
+        [plane, support.implicit()].into_iter().chain(other),
+        tol,
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(SectionSide::Arc(wall)))
+}
+
+/// Restrict by knot insertion, without snapping to a nearby knot or discarding a
+/// short end span. Each end costs at most degree convex combinations. Charge the
+/// coordinate error of those cuts (at most twice it in distance) against tol.
+fn arc_on(
+    edge: &EdgeCurve,
+    surfaces: impl Iterator<Item = Implicit>,
+    tol: f64,
+) -> crate::Result<bool> {
+    let Some(form) = edge.curve.b_spline_base() else {
+        return Ok(false);
+    };
+    let domain = form.natural_interval();
+    if !edge.interval.is_contained_by(&domain, 0.0) || form.degree()? < 2 {
+        return Ok(false);
+    }
+    let trimmed;
+    let (form, error) = if edge.interval == domain {
+        (form, 0.0)
+    } else {
+        let net = form.nurb_ref()?;
+        let Some(slack) = piece_slack(net.cpts().iter().copied(), 2 * net.degree()) else {
+            return Ok(false);
+        };
+        if !domain.length().is_finite() {
+            return Ok(false);
+        }
+        let mut piece = net.clone();
+        if edge.interval.min() > domain.min() {
+            piece = crv_split(&piece, edge.interval.min())?.1;
+        }
+        if edge.interval.max() < domain.max() {
+            piece = crv_split(&piece, edge.interval.max())?.0;
+        }
+        // Keep the split knots verbatim (no owned-curve knot cleanup).
+        trimmed = BSplineCurve::from_nurb(piece, 3, true);
+        (&trimmed, 2.0 * slack)
+    };
+    for surface in surfaces {
+        let Some(d) = curve_off_bound(form, &surface)? else {
+            return Ok(false);
+        };
+        if (Ivl::from(d) + Ivl::from(error)).hi > tol {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Distances to a segment and to a plane are convex. Bound all three over the
+/// trimmed control hull, including the coordinate errors of its points and ends.
+fn chord(
+    edge: &EdgeCurve,
+    section: (Vec3, [Ivl; 3]),
+    end: (Vec3, [Ivl; 3]),
+    tol: f64,
+) -> Option<[Vec3; 2]> {
+    let points = edge.curve.piece_hull_points(&edge.interval)?;
+    let &(a, ea) = points.first()?;
+    let &(b, eb) = points.last()?;
+    let enclosed = |p: Vec3, e: f64| p.to_array().map(|x| Ivl::from(x) + Ivl::new(-e, e));
+    let difference = |[x, y, z]: [Ivl; 3], [u, v, w]: [Ivl; 3]| [x - u, y - v, z - w];
+    let start = enclosed(a, ea);
+    let direction = difference(enclosed(b, eb), start);
+    for (p, e) in points {
+        let q = enclosed(p, e);
+        // Any parameter on the segment gives an upper bound on the distance.
+        let t = Ivl::from(segment_point_distance(a, b, p).1);
+        let gap = difference(difference(q, start), direction.map(|x| t * x));
+        let on = |(o, n): (Vec3, [Ivl; 3])| {
+            dot(difference(q, o.to_array().map(Ivl::from)), n).mag() <= tol
+        };
+        if !(norm(gap).hi <= tol && on(section) && on(end)) {
+            return None;
+        }
+    }
+    Some([a, b])
+}
+
 /// The line where planes `n1·x = d1` and `n2·x = d2` (unit normals) meet: a point and its unit
 /// direction; `None` when `|n1 × n2| <= parallel_sine`, a sine, not a length.
 #[must_use]
@@ -261,6 +431,35 @@ mod tests {
             axis: Vec3::new(0.0, 0.0, 1.0),
             radius: 2.0,
         }
+    }
+
+    #[test]
+    fn a_chord_must_lie_on_the_end_plane_and_strictly_exceed_the_angle() {
+        use crate::curve::line::Line;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent1d::Extent1d;
+        use crate::geom::extent2d::Extent2d;
+
+        let edge = EdgeCurve {
+            curve: Line::create_canonical(Vec3::ZERO, Vec3::X).into(),
+            interval: Extent1d::from_min_max(-1.0, 1.0),
+        };
+        let proved = |z, normal, angle| {
+            let end = AnalyticSupport::Plane {
+                placement: Axis2Placement::new(Vec3::Z * z, Vec3::X, Vec3::Y),
+                uv_scale: crate::Vec2::new(1.0, 1.0),
+                domain: Extent2d::from_bounds(-1.0, 0.0, 1.0, 1.0),
+            };
+            sharp_section_side(&edge, &end, Vec3::ZERO, normal, 1e-6, angle, None)
+                .unwrap()
+                .is_some()
+        };
+        let n = Vec3::Y + Vec3::Z;
+        assert!(proved(0.0, n, 44.0));
+        assert!(proved(0.0, -n, 44.0));
+        assert!(!proved(0.0, n, 45.0));
+        assert!(!proved(0.0, -n, 46.0));
+        assert!(!proved(4e-6, n, 44.0));
     }
 
     #[test]
