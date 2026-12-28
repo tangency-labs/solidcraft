@@ -46,8 +46,10 @@ pub enum FindingKind {
     /// A view outside its sheet's drawing space or over its title block, or another object off the
     /// paper.
     OutsideSheet,
-    /// A view whose boundary shares paper area with another view on its sheet, or a dimension, note or
-    /// parts list drawn over a view.
+    /// A balloon, note or placed symbol drawn over a parts list.
+    OverlappingTables,
+    /// A view whose boundary shares paper area with another view on its sheet, or a dimension, note,
+    /// placed symbol or parts list drawn over a view.
     OverlappingViews,
     /// A feature control frame naming a datum letter no datum feature on the drawing has.
     MissingDatum,
@@ -72,6 +74,7 @@ impl FindingKind {
         FindingKind::TextTooLong,
         FindingKind::NotBallooned,
         FindingKind::OutsideSheet,
+        FindingKind::OverlappingTables,
         FindingKind::OverlappingViews,
         FindingKind::MissingDatum,
         FindingKind::InvalidFrame,
