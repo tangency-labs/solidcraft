@@ -485,10 +485,7 @@ impl SeamBead {
     pub fn surface(&self) -> SeamSurface {
         let (degree, knots, section) = self.section();
         let foot = self.foot() / self.skin;
-        let [from, to] = [
-            -PAST,
-            ((1.0 - foot * foot).max(0.0).sqrt() / 2.0).det_acos(),
-        ];
+        let [from, to] = [-PAST, ((1.0 - foot * foot).max(0.0).sqrt() / 2.0).det_acos()];
         let (middle, half) = (f64::midpoint(from, to), (to - from) / 2.0);
         // (a quarter turn is one rational quadratic: how far out, how far down, the weight)
         let round = [
@@ -1099,16 +1096,20 @@ mod tests {
     fn a_seam_s_inside_is_straight_from_edge_to_edge() {
         let under_seam = |radii, toe, stands| Plan::SQUARE.under(radii, toe, stands);
         let short = under_seam([9.0, 5.0], 4.8, [4.8, 4.6]);
-        let want = [[4.8, 9.0], [4.8, 5.0], [5.0, 4.6], [9.0, 4.6], [9.0, 4.8]];
+        let want = [
+            [4.8, 9.0],
+            [4.8, 5.0],
+            [5.0, 4.6],
+            [9.0, 4.6],
+            [9.0, 4.8],
+        ];
         assert_eq!(short, want);
         let level = under_seam([9.0, 5.0], 5.0, [5.0, 5.0]);
         assert_eq!(level, [[5.0, 9.0], [5.0, 5.0], [9.0, 5.0]]);
         assert!(under_seam([9.0, 5.0], 4.98, [4.98; 2]).contains(&[5.0, 5.0]));
-        assert!(
-            Plan::SQUARE
-                .flat_inside([9.0, 5.0], 4.98, [4.98; 2])
-                .is_none()
-        );
+        assert!(Plan::SQUARE
+            .flat_inside([9.0, 5.0], 4.98, [4.98; 2])
+            .is_none());
         let far = under_seam([9.0, 5.0], 4.5, [1.0, 4.5]);
         assert_eq!(far[1..5], [[1.0, 9.0], [1.0, 5.0], [2.5, 5.0], [5.0, 4.5]]);
     }

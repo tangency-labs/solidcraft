@@ -56,6 +56,7 @@ impl Row {
     pub(crate) fn on_mitre(&self) -> bool {
         self.mitre && self.own.len() + self.past.len() > 1
     }
+
 }
 
 /// The edge weld `s`, laid in lengths, with the pieces of its joints past a notch picked too, for the build alone; `None`
@@ -91,7 +92,7 @@ pub(crate) fn row(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Row> {
 /// are picked too.
 pub(crate) fn pieces_too(s: &WeldSettings, parts: &[(&str, &Body)], mut built: BuiltWeld) -> Result<BuiltWeld> {
     for (cuts, inside) in row(s, parts).map_or(Vec::new(), |row| row.also) {
-        let more = mitre::sides(s, parts, cuts, inside, &[])?;
+        let more = mitre::with_root(s, parts, cuts, inside != (s.side == "other"), mitre::sides(s, parts, cuts, inside, &[])?);
         built.bodies.extend(more.bodies);
         for notice in more.notices {
             // (the run of the first is the weld's, as with that one picked alone)

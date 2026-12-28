@@ -10,8 +10,7 @@ use super::{Picked, PlateRead, TOUCH, Up, arr, arrow_up, dot, faces_beside, from
 use crate::weld_groove::WeldNote;
 
 /// Told of the other side alone where the two parts have none at one level ([`opposite`], [`round_opposite`]).
-const NO_LEVEL_BACK: &str =
-    "The two parts have no common other side at this joint, one is solid or much deeper there: the weld is laid on the arrow side.";
+const NO_LEVEL_BACK: &str = "The two parts have no common other side at this joint, one is solid or much deeper there: the weld is laid on the arrow side.";
 
 fn no_level_back() -> WeldNote {
     WeldNote { text: NO_LEVEL_BACK.to_owned(), warning: false }
@@ -302,7 +301,13 @@ fn round_alike(skins: &[Vec<(usize, bool, f64)>; 2], gaps: [usize; 2], outer: [u
 /// [`settled`] for round parts, and where the plates' ends touch, so that no gap is read between them: only outer
 /// faces that look opposite ways, which no butt joint has, are set right, and the other side of the plates' sides
 /// clicked is the one across from them.
-fn touching(bodies: [&Body; 2], groove: &[Picked], pair: [usize; 2], sides: [PlateSide; 2], other_side: bool) -> ([PlateSide; 2], Option<WeldNote>) {
+fn touching(
+    bodies: [&Body; 2],
+    groove: &[Picked],
+    pair: [usize; 2],
+    sides: [PlateSide; 2],
+    other_side: bool,
+) -> ([PlateSide; 2], Option<WeldNote>) {
     let one = |(outer, gap): &PlateSide| match (&outer[..], &gap[..]) {
         ([outer], [gap]) => Some((*outer, *gap)),
         _ => None,

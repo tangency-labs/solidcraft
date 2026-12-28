@@ -967,6 +967,14 @@ pub fn weld_stake_size(settings: &WeldSettings, world: &ModelState) -> Option<f6
     solidcraft_doc::weld_build::stake_size(settings, &parts)
 }
 
+/// Whether a plug weld of `settings` only fills its hole shut on the model `world`, no part lying
+/// under it ([`solidcraft_doc::weld_build::hole_shut`]): its symbol is then no plug's (W135). False
+/// for another weld type. For a thread of its own, like the preview.
+pub fn weld_hole_shut(settings: &WeldSettings, world: &ModelState) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::hole_shut(settings, &parts)
+}
+
 /// `beads` as the view's bodies of the weld named `name`, in its colour: "W1 fillet 1".
 fn named(name: &str, settings: &WeldSettings, beads: Vec<Body>) -> Vec<ModelBody> {
     // (the standard colour is given as they are kept, [`paint`])

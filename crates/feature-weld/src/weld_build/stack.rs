@@ -10,7 +10,7 @@ use super::{
 use crate::weld_edge::FLUSH_MARK;
 use crate::weld_plug::{
     PlugFace, PlugFill, PlugHole, PlugRefusal, PlugStyle, curved_openings, fill_over_gap, floors_under, gap_below, holes_either_way, is_bore,
-    past_widest, plug_among, plug_holes, plug_on_floor, through_holes, under_least,
+    past_widest, plug_among, plug_holes, plug_on_floor, runs_on, shut_weld, through_holes, under_least,
 };
 use crate::weld_tolerance::{Deviation, Family, Joint, Level, Sizes, tolerance};
 
@@ -32,6 +32,18 @@ pub(super) struct Stack {
     wide: Vec<(usize, [f64; 3], usize)>,
     /// What else the user is told of it, in whole sentences.
     pub(super) told: Vec<String>,
+    /// No part lies under its sheets: their hole is filled shut (W135).
+    pub(super) shut: bool,
+}
+
+/// One of the sheets that a hole with nothing under it runs through ([`open_sheets`]).
+struct OpenSheet {
+    sheet: usize,
+    /// A face of the hole, and how far under the sheet before it begins.
+    wall: usize,
+    gap: f64,
+    /// A point of its rim: on the first sheet's lower face, on the upper face of the others.
+    at: [f64; 3],
 }
 
 /// A hole on a plug's way that it does not fill: its sheet, a point of its rim, and why, in words that go on
@@ -497,6 +509,9 @@ fn unfit(why: &WeldBuildRefusal) -> bool {
 /// # Errors
 /// What keeps the hole from being filled.
 pub(super) fn fill_stack(parts: &[(&str, &Body)], site: PlugSite, style: &PlugStyle) -> Result<Stack> {
+    if let Some(stack) = shut_sheets(parts, site, style)? {
+        return Ok(stack);
+    }
     let mut spill = Spill::default();
     loop {
         match fill_down(parts, site, style, &mut spill) {
@@ -528,6 +543,93 @@ fn stands_in_other(parts: &[(&str, &Body)], i: usize, j: usize, at: [f64; 3]) ->
     })
 }
 
+/// The sheets the hole of `site` runs through with one outline ([`runs_on`]) where no part lies under the last of them,
+/// from the top one down, and the way up; `None` where a part does, or a hole on the way is another.
+fn open_sheets(parts: &[(&str, &Body)], (top, below, wall): PlugSite) -> Option<([f64; 3], Vec<OpenSheet>)> {
+    let (mut on, mut under, mut wall) = (top, below, wall);
+    let mut way: Option<[f64; 3]> = None;
+    let mut sheets: Vec<OpenSheet> = Vec::new();
+    loop {
+        let holes = holes_over(parts, on, under)?;
+        let hole = holes.iter().find(|h| h.faces.contains(&wall) && !h.standing)?;
+        let up = *way.get_or_insert(hole.up);
+        if sheets.is_empty() {
+            sheets.push(OpenSheet { sheet: on, wall, gap: 0.0, at: hole.at });
+        }
+        let (next, gap) = runs_on(parts[on].1, hole, parts[under].1)?;
+        sheets.push(OpenSheet { sheet: under, wall: next, gap, at: vsub(hole.at, vscale(up, gap)) });
+        let lowest = parts[under].1;
+        let nearest = (0..parts.len())
+            .filter(|&i| sheets.iter().all(|s| s.sheet != i) && !boxes_beyond(lowest, parts[i].1, NEIGHBOUR_REACH))
+            .filter_map(|i| part_under(parts, (under, i, next), NEIGHBOUR_REACH).filter(|(_, u)| dot(*u, up) > 0.0).map(|(gap, _)| (gap, i)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, i)) = nearest else { return Some((up, sheets)) };
+        (on, under, wall) = (under, i, next);
+    }
+}
+
+/// Whether the hole of `site` runs through its sheets with no part under them ([`open_sheets`]).
+pub(super) fn is_open(parts: &[(&str, &Body)], site: PlugSite) -> bool {
+    open_sheets(parts, site).is_some()
+}
+
+/// The hole of `site` filled shut where no part lies under its sheets (W135): from end to end through those that touch,
+/// a body each across a gap up to [`BELOW_REACH`], the weld's face on the top one. A sheet farther off is left open and
+/// named: it is filled where it is clicked. `None` where a part lies under them.
+fn shut_sheets(parts: &[(&str, &Body)], site: PlugSite, style: &PlugStyle) -> Result<Option<Stack>> {
+    let Some((up, sheets)) = open_sheets(parts, site) else { return Ok(None) };
+    let tol = solidcraft_kernel::profiles::zone_tolerance().map_err(PlugRefusal::from)?;
+    let mut stack = Stack {
+        bodies: Vec::new(),
+        gaps: Vec::new(),
+        through: Vec::new(),
+        on: Vec::new(),
+        left: Vec::new(),
+        wide: Vec::new(),
+        told: Vec::new(),
+        shut: true,
+    };
+    // the sheets one on the other, as one plate, a face of its hole and a point of that hole's rim
+    let mut plates: Vec<(Body, Vec<usize>, usize, [f64; 3])> = Vec::new();
+    for s in &sheets {
+        let body = parts[s.sheet].1;
+        if s.gap > BELOW_REACH + tol {
+            let why = format!("in line with this one lies {:.2} mm from it, too far to be filled with it", s.gap);
+            stack.left.push(LeftOpen { sheet: s.sheet, at: s.at, why });
+            break;
+        }
+        stack.through.push(s.sheet);
+        match plates.last_mut() {
+            Some((plate, joined, wall, _)) if s.gap <= tol => {
+                if joined.iter().any(|&i| stands_in_other(parts, i, s.sheet, s.at)) {
+                    return Err(PlugRefusal::Held.into());
+                }
+                let Some(both) = solidcraft_kernel::boolean(plate, body, BoolOp::Union).map_err(PlugRefusal::from)? else { return Ok(None) };
+                let on = |h: &PlugHole| both.closest_to_point(&h.faces, &[], s.at).ok().flatten().is_some_and(|c| c.distance <= TOUCH);
+                let holes = through_holes(&both)?;
+                let Some(&face) = holes.iter().find(|h| on(h)).and_then(|h| h.faces.first()) else { return Ok(None) };
+                (*plate, *wall) = (both, face);
+                joined.push(s.sheet);
+            }
+            last => {
+                if last.is_some() {
+                    stack.gaps.push(s.gap);
+                }
+                plates.push((body.clone(), vec![s.sheet], s.wall, s.at));
+            }
+        }
+    }
+    let mut style = *style;
+    for (plate, joined, wall, at) in &plates {
+        // (its upper end is the weld's face)
+        let [_, high] = solidcraft_kernel::levels_along_direction(plate, (*at).into(), up.into()).map_err(PlugRefusal::from)?;
+        let from = vsub(*at, vscale(up, -high));
+        stack.bodies.push(shut_weld(plate, &beside(parts, joined, joined[0]), *wall, Some(from), &style)?);
+        style.face = PlugFace::Flush;
+    }
+    Ok(Some(stack))
+}
+
 /// The plug of `site`: down through the stack; else over the floor that is there (W130).
 fn fill_down(parts: &[(&str, &Body)], site: PlugSite, style: &PlugStyle, spill: &mut Spill) -> Result<Stack> {
     let (top, below, wall) = site;
@@ -540,7 +642,7 @@ fn fill_down(parts: &[(&str, &Body)], site: PlugSite, style: &PlugStyle, spill: 
     let p = plug_on_floor(parts[top].1, parts[below].1, &beside(parts, &[top], below), wall, style)?;
     let told = spill.unread.then(|| laid_over_one(parts[below].0)).into_iter().collect();
     let gaps = p.gap.into_iter().collect();
-    Ok(Stack { bodies: vec![p.body], gaps, through: vec![top], on: vec![below], left: Vec::new(), wide: Vec::new(), told })
+    Ok(Stack { bodies: vec![p.body], gaps, through: vec![top], on: vec![below], left: Vec::new(), wide: Vec::new(), told, shut: false })
 }
 
 /// Told where only the part `name` of those under a hole has its weld.
@@ -630,8 +732,16 @@ fn through_to_picked(parts: &[(&str, &Body)], (top, below, wall): PlugSite, styl
 /// part lies under the joined hole.
 fn plug_through(parts: &[(&str, &Body)], (top, below, wall): PlugSite, style: &PlugStyle, spill: &mut Spill) -> Result<Option<Stack>> {
     let (mut plate, mut under, mut wall, mut style) = (parts[top].1.clone(), below, wall, *style);
-    let mut stack =
-        Stack { bodies: Vec::new(), gaps: Vec::new(), through: vec![top], on: vec![below], left: Vec::new(), wide: Vec::new(), told: Vec::new() };
+    let mut stack = Stack {
+        bodies: Vec::new(),
+        gaps: Vec::new(),
+        through: vec![top],
+        on: vec![below],
+        left: Vec::new(),
+        wide: Vec::new(),
+        told: Vec::new(),
+        shut: false,
+    };
     // the parts that are one in `plate`
     let mut joined = vec![top];
     // the rim of the first hole of the plates joined so far

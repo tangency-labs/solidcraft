@@ -114,7 +114,13 @@ pub(super) fn under_legs(toes: [Vec2; 2], corner: Vec2, face: FilletFace, deep: 
 /// The section `region` of a bead beside a round part, its `toes` and the `corner` its legs are measured from, in one
 /// with the metal a penetration `deep` fuses past that corner. The groove between the two parts, which such a bead fills
 /// deeper than its corner, stays in it.
-pub(super) fn beside_round(region: Region2, toes: [Vec2; 2], corner: Vec2, face: FilletFace, deep: f64) -> std::result::Result<Region2, WeldNotice> {
+pub(super) fn beside_round(
+    region: Region2,
+    toes: [Vec2; 2],
+    corner: Vec2,
+    face: FilletFace,
+    deep: f64,
+) -> std::result::Result<Region2, WeldNotice> {
     let root = under_legs(toes, corner, face, deep)?;
     let mut one = planar_regions_boolean(&[region], &[root], BoolOp::Union, 1e-7).unwrap_or_default();
     // (from a toe over the round part's widest point the line to the corner dips into that part: what it cuts off

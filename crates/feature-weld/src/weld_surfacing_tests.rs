@@ -1,7 +1,7 @@
 //! Surfacing: a layer on a flat face, its edges square, run out and rounded against their closed
 //! forms, two layers, a round region, the outside of a shaft and the inside of a bore, a bore the
-//! layer closes (refused with the thickness that built), two faces across an edge, bead rows; the
-//! part unchanged.
+//! layer closes (refused with the thickness that built), two faces across an edge, bead rows, on
+//! flat and on round faces; the part unchanged.
 
 use std::f64::consts::PI;
 
@@ -163,8 +163,112 @@ fn the_top_of_two_layers_keeps_its_plan_corners_square() {
     assert!(hit < 10.01, "the side stands at x {}", 50.0 - hit);
 }
 
+/// `count` pitches of bead rows round a cylinder of radius `r0`, outside it (`out` 1) or in its bore
+/// (-1), beads `w` wide and `t` high every `p`: over one pitch the height is √(r² - x²) - (r - t) with
+/// r = (w²/4 + t²) / 2t, so its area `a` and the integral `b` of its square are closed forms, and each
+/// slice turned round the axis is π ((r0 ± h)² - r0²).
+fn rings(r0: f64, out: f64, [t, w, p]: [f64; 3], count: f64) -> f64 {
+    use cad_geom::det::DetMath;
+    let r = (w * w / 4.0 + t * t) / (2.0 * t);
+    let (c, x) = (r - t, p / 2.0);
+    let s = x * (r * r - x * x).sqrt() + r * r * (x / r).det_asin();
+    let (a, b) = (s - p * c, p * r * r - 2.0 * x * x * x / 3.0 - 2.0 * c * s + p * c * c);
+    count * (2.0 * PI * r0 * a + out * PI * b)
+}
+
+fn in_rows(thickness: f64, layers: usize) -> SurfacingStyle {
+    let rows = Rows { width: FIRST_ROW_WIDTH, overlap: FIRST_ROW_OVERLAP, along: None };
+    SurfacingStyle { rows: Some(rows), ..style(thickness, layers, LayerEdges::Rounded) }
+}
+
+/// B27-U1: rows round a shaft of radius 10, 20 long: a bead every 5 from end to end, four pitches,
+/// one body with a face to a bead (5), its two ends and its foot; on top of a smooth layer they start
+/// at radius 12. In a bore of radius 20 they stand inward. On the half of the shaft left by a cut
+/// through its axis they are half as much (the rows a thousandth lower than the smooth layer).
 #[test]
-fn bead_rows_on_two_faces_are_refused() {
+fn bead_rows_run_round_a_shaft_and_a_bore_rowsround() {
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+    let lay = |part: &Body, at: [f64; 3], layers: usize| surfacing(part, &[at], None, &in_rows(2.0, layers), &WeldSettings::default(), Level::C).unwrap();
+    let one = lay(&shaft, [10.0, 0.0, 7.0], 1);
+    assert!(one.notices.is_empty(), "{:?}", one.notices);
+    check(&one.layers[0], "rows round a shaft");
+    close(volume(&one.layers[0]), rings(10.0, 1.0, [2.0, 10.0, 5.0], 4.0), 1e-6, "rows round a shaft");
+    assert_eq!(one.layers[0].face_count(), 8);
+    let two = lay(&shaft, [10.0, 0.0, 7.0], 2);
+    assert_eq!(two.layers.len(), 2);
+    close(volume(&two.layers[0]), PI * (144.0 - 100.0) * 20.0, 1e-9, "the smooth layer below");
+    close(volume(&two.layers[1]), rings(12.0, 1.0, [2.0, 10.0, 5.0], 4.0), 1e-6, "rows on it");
+
+    let block = box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 20.0)).unwrap();
+    let hole = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 20.0, 22.0).unwrap();
+    let bored = solidcraft_kernel::boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+    close(volume(&lay(&bored, [20.0, 0.0, 7.0], 1).layers[0]), rings(20.0, -1.0, [2.0, 10.0, 5.0], 4.0), 1e-6, "rows in a bore");
+
+    // (the half without the line along which the cylinder closes, 35° from x: the other half is two faces)
+    let away = box_solid(Vec3::new(0.0, -11.0, -1.0), Vec3::new(11.0, 11.0, 21.0)).unwrap();
+    let half = solidcraft_kernel::boolean(&shaft, &away, BoolOp::Cut).unwrap().unwrap();
+    let got = lay(&half, [-10.0, 0.0, 7.0], 1);
+    check(&got.layers[0], "rows on half a shaft");
+    close(volume(&got.layers[0]), rings(10.0, 1.0, [2.0, 10.0, 5.0], 2.0), 3e-3, "rows on half a shaft");
+}
+
+/// W684: the half shafts of W567, drawn 120 long and cut off at 20 by a plane: the end is small in that plane, so the kernel has
+/// a point in no face of the body, and the half in two faces refused its layer. Half of pi (12² - 10²) 20 = 1382.3 mm³.
+#[test]
+fn a_layer_on_half_a_shaft_cut_off_by_a_plane_covers_the_side_clicked_w684() {
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 120.0).unwrap();
+    let at = Plane::from_normal(Vec3::new(0.0, 0.0, 20.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+    let short = solidcraft_kernel::half_space(&shaft, &at, false).unwrap().0.unwrap();
+    for side in [1.0_f64, -1.0] {
+        let away = box_solid(Vec3::new((-20.0 * side).min(0.0), -20.0, -1.0), Vec3::new((-20.0 * side).max(0.0), 20.0, 21.0)).unwrap();
+        let half = solidcraft_kernel::boolean(&short, &away, BoolOp::Cut).unwrap().unwrap();
+        let laid = surfacing(&half, &[[10.0 * side, 0.0, 7.0]], None, &style(2.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C);
+        close(volume(&laid.unwrap().layers[0]), PI * 44.0 * 10.0, 1e-6, "half a cut off shaft");
+    }
+}
+
+/// A ball of radius 20: rings from pole to pole, nowhere thinner than where two beads meet nor
+/// thicker than a bead: with t 2 and rows of 10 that is (as flat) about 1.55, so 1.5 to 2.
+#[test]
+fn bead_rows_run_round_a_ball_rowsround() {
+    let ball = solidcraft_kernel::sphere(Vec3::new(0.0, 0.0, 0.0), 20.0).unwrap();
+    let s = surfacing(&ball, &[[20.0, 0.0, 0.0]], None, &in_rows(2.0, 1), &WeldSettings::default(), Level::C).unwrap();
+    let shell = |h: f64| 4.0 / 3.0 * PI * ((20.0 + h) * (20.0 + h) * (20.0 + h) - 8000.0);
+    let v = volume(&s.layers[0]);
+    assert!(v > shell(1.5) && v < shell(2.0), "{v}");
+}
+
+/// B27-1: the rims of a layer round a shaft are rounded as a plate's edges are, the seam along the
+/// shaft left alone: each rim of the 60 x 150 shaft's layer loses (1 - π/4) 3² = 1.9314 mm² turned at
+/// the radius of its middle, 33 - 3 (10 - 3π) / (3 (4 - π)) = 32.330 (Pappus): 88279.48 mm³ is left.
+#[test]
+fn a_layer_round_a_shaft_has_its_rims_rounded() {
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 30.0, 150.0).unwrap();
+    let s = surfacing(&shaft, &[[30.0, 0.0, 70.0]], None, &style(3.0, 1, LayerEdges::Rounded), &WeldSettings::default(), Level::C).unwrap();
+    assert!(s.notices.is_empty(), "{:?}", s.notices);
+    check(&s.layers[0], "rounded rims");
+    let lost = (1.0 - PI / 4.0) * 9.0 * 2.0 * PI * (33.0 - (10.0 - 3.0 * PI) / (4.0 - PI));
+    close(volume(&s.layers[0]), PI * (33.0 * 33.0 - 900.0) * 150.0 - 2.0 * lost, 1e-7, "rounded rims");
+}
+
+/// B27-7: a face 5 wide takes no two roundings of 3: they are laid at the largest that fits, just
+/// under 2.5, and told. What is lost: as in `two_layers_are_two_bodies`.
+#[test]
+fn a_layer_on_a_narrow_face_is_rounded_as_much_as_fits() {
+    let bar = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 5.0, 40.0)).unwrap();
+    let s = surfacing(&bar, &[[50.0, 2.5, 40.0]], None, &style(3.0, 1, LayerEdges::Rounded), &WeldSettings::default(), Level::C).unwrap();
+    let [SurfacingNotice::EdgesFitted { asked, laid: r }] = s.notices[..] else { panic!("{:?}", s.notices) };
+    assert!(asked == 3.0 && r > 2.4 && r < 2.5, "{r} of {asked}");
+    check(&s.layers[0], "narrow");
+    let lost = 2.0 * (100.0 - 2.0 * r + 5.0 - 2.0 * r) * (1.0 - PI / 4.0) * r * r + 4.0 * r * r * r / 3.0;
+    close(volume(&s.layers[0]), 100.0 * 5.0 * 3.0 - lost, 1e-6, "narrow");
+}
+
+/// B27-U2: rows on a block's top and side, joined over the edge between them. With t 3 and beads of
+/// 10 every 5 the rows are nowhere thinner than where two meet, 2.418, and nowhere thicker than the
+/// smooth layer: more than (40 · 25 + 25 · 10) · 2.418 + 2.418² · 25, less than the same with 3.
+#[test]
+fn bead_rows_on_two_faces_are_laid_on_each() {
     let part = block();
     let rows = Rows { width: FIRST_ROW_WIDTH, overlap: FIRST_ROW_OVERLAP, along: None };
     let got = surfacing(
@@ -175,11 +279,19 @@ fn bead_rows_on_two_faces_are_refused() {
         &WeldSettings::default(),
         Level::C,
     );
-    assert!(matches!(got, Err(SurfacingRefusal::RowsOnOneFace)), "{:?}", got.map(|s| s.notices));
+    let got = got.unwrap();
+    assert!(got.notices.is_empty() && got.layers.len() == 1, "{:?}", got.notices);
+    check(&got.layers[0], "two faces");
+    let over = |h: f64| (40.0 * 25.0 + 25.0 * 10.0) * h + h * h * 25.0;
+    let v = volume(&got.layers[0]);
+    assert!(v > over(2.418) && v < over(3.0), "{v}");
+    assert_eq!(got.layers[0].lumps().unwrap().len(), 1, "one body over the edge");
 }
 
+/// The end of a shaft has no straight edge: straight rows all the same, between 1.555 (where two
+/// beads meet) and 2 thick on its 100 π mm².
 #[test]
-fn bead_rows_on_a_round_face_need_their_direction() {
+fn bead_rows_on_a_shaft_s_end() {
     let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
     let rows = Rows { width: FIRST_ROW_WIDTH, overlap: FIRST_ROW_OVERLAP, along: None };
     let style = SurfacingStyle { thickness: 2.0, layers: 1, edges: LayerEdges::Square, rows: Some(rows) };
@@ -205,16 +317,6 @@ fn bead_rows_lie_within_the_layer() {
     assert!(v > 0.5 * 3000.0 && v < 3000.0, "{v}");
     let bb = s.layers[0].exact_bounds().unwrap();
     assert!(bb.min.z >= 10.0 - 1e-9 && bb.max.z <= 13.0 + 1e-9 && bb.min.x >= -1e-9 && bb.max.x <= 40.0 + 1e-9, "{bb:?}");
-    let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 20.0).unwrap();
-    let got = surfacing(
-        &shaft,
-        &[[4.0, 0.0, 10.0]],
-        None,
-        &SurfacingStyle { thickness: 1.0, layers: 1, edges: LayerEdges::Square, rows: Some(rows) },
-        &WeldSettings::default(),
-        Level::C,
-    );
-    assert!(matches!(got, Err(SurfacingRefusal::RowsNeedFlat)), "{got:?}");
 }
 
 #[test]

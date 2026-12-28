@@ -151,7 +151,7 @@ impl Default for SizeValues {
             n: "4".into(),
             l: String::new(),
             e: String::new(),
-            t: "2.0".into(),
+            t: "3.0".into(),
             w: "6.0".into(),
         }
     }
@@ -361,6 +361,9 @@ pub struct WeldPanelState {
     /// A stake weld's width at the faying surface, as read from the parts: the size its symbol
     /// carries (ISO 2553:2019 5.13). None for any other weld, or no width yet.
     pub stake_size: Option<f64>,
+    /// A plug weld only fills its hole shut, as read from the parts (none lies under it): its symbol
+    /// is drawn without the plug's sign (W135).
+    pub hole_shut: bool,
     /// Why the parts give this weld no other side, as read from them (a fillet with no corner
     /// behind its standing part, an edge weld all around): the side is not offered then (W116).
     pub no_other_side: Option<&'static str>,
@@ -552,6 +555,7 @@ impl Default for WeldPanelState {
             round_gap: false,
             stake: false,
             stake_size: None,
+            hole_shut: false,
             no_other_side: None,
             no_way_around: false,
             t_one_face: false,
@@ -674,6 +678,7 @@ impl WeldPanelState {
             &mut self.span_length,
             &mut self.span_gap,
             &mut self.extent_length,
+            &mut self.opening_row,
         ] {
             if !text.trim().is_empty() {
                 *text = round(text);
@@ -1190,8 +1195,14 @@ impl WeldPanelState {
         if weld_type == WeldType::Edge {
             self.size.w.clear();
         }
+        // one layer, in rows of their own width (the 4 and the width the sizes open with are a tack
+        // count's and a seam's: a click laid 8 mm of build-up, B27-U10)
+        if weld_type == WeldType::Surfacing {
+            self.size.n = "1".into();
+            self.size.w = self.opening_row.clone();
+        }
         // A floating groove's plates: empty, their box stands for what its shape is made for; the
-        // 2 mm the sizes open with is a layer's.
+        // 3 mm the sizes open with is a layer's.
         if weld_type == WeldType::Butt {
             self.size.t.clear();
         }

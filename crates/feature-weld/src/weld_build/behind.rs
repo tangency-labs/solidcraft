@@ -6,10 +6,7 @@
 use solidcraft_kernel::Body;
 
 use super::contact::contact_edges;
-use super::{
-    FilletPick, NEIGHBOUR_REACH, OFF_JOINT, Picked, Ring, TOUCH, arr, box_beyond, corner_behind, dot, edge_as_faces, edges_close, face_at, far_pick,
-    joint_faces, joint_picks, on_face, ring_joint, to_segment, vadd, vscale, vsub, vunit,
-};
+use super::{FilletPick, NEIGHBOUR_REACH, OFF_JOINT, Picked, Ring, TOUCH, arr, box_beyond, corner_behind, dot, edge_as_faces, face_at, far_pick, joint_faces, joint_picks, on_face, ring_joint, to_segment, vadd, vscale, vsub, vunit};
 
 type P3 = [f64; 3];
 /// The part, the face and its normal at each of a joint's two points.
@@ -153,7 +150,7 @@ pub(super) fn behind_a_bare_edge(q: P3, parts: &[(&str, &Body)]) -> Option<[P3; 
 pub(super) fn runs_closed_behind(joints: &[FilletPick], parts: &[(&str, &Body)]) -> bool {
     let run = |pick: &FilletPick| -> Option<Vec<(usize, usize)>> {
         let edges = contact_edges(&joint_picks(pick, parts)?, parts, true, true)?;
-        let closed = edges.chunk_by(|a, b| a.part == b.part).all(|of| edges_close(parts[of[0].part].1, of.iter().map(|e| e.edge)));
+        let closed = edges.chunk_by(|a, b| a.part == b.part).all(|of| super::edges_close(parts[of[0].part].1, of.iter().map(|e| e.edge)));
         (closed && !edges.is_empty()).then(|| edges.iter().map(|e| (e.part, e.edge)).collect())
     };
     let curved = |pick: &FilletPick| {

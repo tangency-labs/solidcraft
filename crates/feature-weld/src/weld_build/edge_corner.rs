@@ -6,7 +6,7 @@
 use solidcraft_kernel::Body;
 
 use super::{
-    BuiltWeld, DEFAULT_REACH_MM, FilletFace, FilletPick, FilletSize, FoundJoint, JointKind, LengthRow, Level, Picked, TOUCH, WeldPick, WeldSettings,
+    BuiltWeld, DEFAULT_REACH_MM, FilletFace, FilletPick, FilletSize, FoundJoint, JointKind, Level, LengthRow, Picked, TOUCH, WeldPick, WeldSettings,
     apart_legs, direct, fillet_apart_along, fillet_told, find_joints, joint_picks, names_joint, nearest, openings, quick_fillet, to_segment,
     with_fused_roots,
 };

@@ -16,9 +16,9 @@ use solidcraft_kernel::bead::{self, BeadFace, End, Size};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, affine, boolean, face_surface, half_space, profiles, union_all};
 
 use super::{
-    BuiltWeld, LyingRun, MARK_HEIGHT, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, end_shapes, far_pick, fillet_faces,
-    fillet_joints, fillet_leg, fillet_size, fitted, float_fill, heels, joint_faces, lying_of, over_round, picked, quick_fillet, round_corners,
-    runs_meeting, sections_told, sized, start_pick, vadd, vscale, vsub,
+    Asking, BuiltWeld, LyingRun, MARK_HEIGHT, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, distance_within, dot, end_shapes,
+    far_pick, fillet_faces, fillet_joints, fillet_leg, fillet_size, fitted, float_fill, heels, joint_faces, lying_of, other_kinds, over_round, picked,
+    quick_fillet, round_corners, runs_meeting, sections_told, sized, start_pick, vadd, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{ENDS_SHORTENED, FilletFace, FilletPick, FilletSize, Row, from_start, placed_sections, row_spans};
@@ -115,6 +115,112 @@ pub(super) fn bare(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let [one] = fillet_joints(&line, parts).0[..] else { return false };
     let sides = sides(s, &one, parts);
     !sides.is_empty() && sides.iter().all(|side| no_room(side, parts, size))
+}
+
+/// Whether the picks `line` may name such a joint ([`lies`]), from their faces alone: a round one picked along a flat one, or
+/// with none picked.
+fn may_lie(line: &[Picked], parts: &[(&str, &Body)]) -> bool {
+    let faces = || line.iter().filter(|p| !p.edge);
+    let flats: Vec<Vec3> = faces().filter_map(|p| parts[p.part].1.face_plane_normal(p.index).ok().flatten()).map(|n| Vec3::from(n.value)).collect();
+    faces().any(|p| {
+        let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(parts[p.part].1, p.index) else { return false };
+        let way = Vec3::from(arr(axis.vec()));
+        flats.is_empty() || flats.iter().any(|&n| cad_geom::about_line::lean(way, n).abs() < 1e-6)
+    })
+}
+
+/// Tells in `built`, the fillet `s`, of the joints along round parts ([`lies`]) that were picked with others and have no bead, with
+/// why: they were told as picks that name no joint, or not at all (W919). A bead that comes within half its leg of the line the two
+/// parts touch along is taken for the joint's own.
+pub(super) fn left_told(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) {
+    if s.weld_type != "fillet" || s.path.is_some() || s.stretch.is_some() || s.sides_apart().is_some() {
+        return;
+    }
+    let _asking = Asking::start(parts);
+    let (Ok(line), Ok(size)) = (picked(s, "line", parts), fillet_size(s)) else { return };
+    if line.len() < 2 || !may_lie(&line, parts) {
+        return;
+    }
+    let (joints, unread) = fillet_joints(&line, parts);
+    if joints.len() < 2 {
+        return;
+    }
+    let near = (0.5 * fillet_leg(s).unwrap_or(0.0)).max(TOUCH);
+    let beaded = |side: &FilletPick| {
+        let mut places: Vec<[f64; 3]> = beside(side, parts).into_iter().flat_map(|(_, places)| places).map(|[under, _]| arr(under)).collect();
+        if let Some((root, _)) = root_of(s, parts, side, size) {
+            places.extend((0..=32_u32).map(|k| crate::weld_fillet::openings::between(root, f64::from(k) / 32.0)));
+        }
+        // (an end of the line may lie past the joint: no place at all is no proof that a bead is missing)
+        places.is_empty() || places.iter().any(|&p| built.bodies.iter().any(|bead| distance_within(bead, p, near) <= near))
+    };
+    let mut bare: Vec<Vec<FilletPick>> = joints.iter().filter(|pick| lies(pick, parts)).map(|pick| sides(s, pick, parts)).collect();
+    bare.retain(|sides| !sides.is_empty() && !sides.iter().any(beaded));
+    if bare.is_empty() {
+        return;
+    }
+    let told = built.notices.iter().filter_map(|n| match n {
+        WeldNotice::JointsTooNarrow { count, fits: Some(fits) } if *fits <= 0.0 => Some(*count),
+        _ => None,
+    });
+    let told = told.max().unwrap_or(0);
+    let tight = bare.iter().filter(|sides| sides.iter().any(|side| ends_beside(side, parts))).count();
+    // (those were left out before the picks that name no joint were counted)
+    let counted = bare.len().saturating_sub(told);
+    let least = unread + other_kinds(s);
+    for notice in &mut built.notices {
+        if let WeldNotice::PicksSkipped { count } = notice {
+            *count = count.saturating_sub(counted).max(least.min(*count));
+        }
+    }
+    built.notices.retain(|n| !matches!(n, WeldNotice::PicksSkipped { count: 0 }));
+    if tight > 0 && told == 0 {
+        built.notices.push(WeldNotice::JointsTooNarrow { count: tight, fits: Some(0.0) });
+    }
+    // (one that was tried alone has told why)
+    let other = bare.len() - tight;
+    if other > 0 && !built.notices.iter().any(|n| matches!(n, WeldNotice::Curved(why) if why.contains("is not welded:"))) {
+        let left = if other == 1 { "1 joint along a round part was".to_owned() } else { format!("{other} joints along round parts were") };
+        let why = "left out: no bead could be laid there together with the other joints. Weld it on its own.";
+        built.notices.push(WeldNotice::Curved(format!("{left} {why}")));
+    }
+}
+
+/// Tells in `built`, the fillet `s` on both sides of several joints, of those left out on one side only for want of room there
+/// ([`no_room`]), with that side: "1 joint was left out" was said though its other side is welded.
+pub(super) fn side_left_told(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) {
+    let none_fits = |n: &WeldNotice| matches!(n, WeldNotice::JointsTooNarrow { fits: Some(fits), .. } if *fits <= 0.0);
+    if s.weld_type != "fillet" || !(s.both_sides || s.all_around) || s.sides_apart().is_some() || !built.notices.iter().any(none_fits) {
+        return;
+    }
+    let _asking = Asking::start(parts);
+    let (Ok(line), Ok(size)) = (picked(s, "line", parts), fillet_size(s)) else { return };
+    let joints = fillet_joints(&line, parts).0;
+    let (mut arrow, mut other, mut whole) = (0, 0, 0);
+    for pick in &joints {
+        match (no_room(pick, parts, size), far_pick(pick, parts).map(|far| no_room(&far, parts, size))) {
+            (true, Some(false)) => arrow += 1,
+            (false, Some(true)) => other += 1,
+            (true, _) => whole += 1,
+            _ => {}
+        }
+    }
+    if arrow + other == 0 {
+        return;
+    }
+    built.notices.retain(|n| !none_fits(n));
+    if whole > 0 {
+        built.notices.push(WeldNotice::JointsTooNarrow { count: whole, fits: Some(0.0) });
+    }
+    // (a side with no room at any joint is not built at all, and told so)
+    for (side, count) in [("arrow", arrow), ("other", other)] {
+        if count > 0 && count < joints.len() {
+            let (left, beside) = if count == 1 { ("1 joint was".to_owned(), "it") } else { (format!("{count} joints were"), "them") };
+            built.notices.push(WeldNotice::Curved(format!(
+                "On the {side} side {left} left out: a face ends right beside {beside}, with no room for a fillet's leg of any size."
+            )));
+        }
+    }
 }
 
 /// Whether every one of `picks` is such a joint ([`lies`]), on the other side with `far`.
@@ -361,21 +467,6 @@ pub(super) fn laid_beside(
     built.notices.extend(told);
     Some((built, own.into_iter().zip(fits.iter().map(|fit| fit.0)).collect(), rest))
 }
-
-/// Tells in `notices` the smallest size of the joints `laid`, each with its share of the size asked, and which have more.
-pub(super) fn sizes_told(notices: &mut Vec<WeldNotice>, laid: &[(FilletPick, f64)], parts: &[(&str, &Body)], leg: f64) {
-    let share = laid.iter().map(|one| one.1).fold(1.0, f64::min);
-    if share >= 1.0 {
-        return;
-    }
-    notices.retain(|n| !matches!(n, WeldNotice::SizeReduced { .. }));
-    notices.push(WeldNotice::SizeReduced { share });
-    if let Some(on_some) = sized::on_some(laid.iter().map(|one| one.1), leg) {
-        notices.push(on_some);
-        notices.push(WeldNotice::RunSizes { runs: laid.iter().filter_map(|(pick, share)| heels::run_of(pick, *share, parts)).collect() });
-    }
-}
-
 fn in_words(words: &str) -> WeldNotice {
     WeldNotice::Curved(words.to_owned())
 }
@@ -587,5 +678,19 @@ impl LyingRun {
             _ => reach,
         };
         Some((whole, self.ends.iter().any(|end| wanted(end) > room)))
+    }
+}
+
+/// Tells in `notices` the smallest size of the joints `laid`, each with its share of the size asked, and which have more.
+pub(super) fn sizes_told(notices: &mut Vec<WeldNotice>, laid: &[(FilletPick, f64)], parts: &[(&str, &Body)], leg: f64) {
+    let share = laid.iter().map(|one| one.1).fold(1.0, f64::min);
+    if share >= 1.0 {
+        return;
+    }
+    notices.retain(|n| !matches!(n, WeldNotice::SizeReduced { .. }));
+    notices.push(WeldNotice::SizeReduced { share });
+    if let Some(on_some) = sized::on_some(laid.iter().map(|one| one.1), leg) {
+        notices.push(on_some);
+        notices.push(WeldNotice::RunSizes { runs: laid.iter().filter_map(|(pick, share)| heels::run_of(pick, *share, parts)).collect() });
     }
 }

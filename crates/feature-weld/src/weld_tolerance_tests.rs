@@ -189,7 +189,7 @@ fn the_other_rows_read_their_sizes_and_name_their_refusal_point() {
 
 #[test]
 fn every_band_is_finite_with_a_source() {
-    let sizes = Sizes { t: 4.0, a: Some(3.0), reach: Some(4.0), l: Some(300.0), tube: false, beam: false, corner: false, b: Some(8.0) };
+    let sizes = Sizes { t: 4.0, a: Some(3.0), reach: Some(4.0), l: Some(300.0), tube: false, b: Some(8.0) };
     for family in [Family::Iso, Family::IsoAluminium, Family::Aws] {
         for joint in JOINTS {
             for deviation in Deviation::ALL {

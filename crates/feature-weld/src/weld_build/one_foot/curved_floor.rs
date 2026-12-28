@@ -297,7 +297,7 @@ fn on_feet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<Picked>, Fi
 
 /// Whether the fillet `s` is laid in lengths: a From/To, or intermittent on either side.
 fn in_lengths(s: &WeldSettings) -> bool {
-    s.extent.is_some() || s.spans.is_some()
+    s.extent.is_some() || s.spans.is_some() || s.spans_of(true).is_some()
 }
 
 /// The fillet `s`, `laid` on the feet that touch the floor, where others of the same part stand off it: only what touches was

@@ -31,8 +31,9 @@ fn at_leg(body: &Body, edges: &Edges, p: &Picked, reach: f64) -> Option<AtLeg> {
     let q = p.at?;
     let tol = zone_tolerance().ok()?;
     let area = |f: usize| body.face_area(f).ok().flatten().unwrap_or(0.0);
-    let flat: Vec<(usize, P3, P3)> =
-        (0..body.face_count()).filter_map(|f| Some((f, body.face_plane_normal(f).ok().flatten()?.value, arr(body.planar_face(f)?.origin)))).collect();
+    let flat: Vec<(usize, P3, P3)> = (0..body.face_count())
+        .filter_map(|f| Some((f, body.face_plane_normal(f).ok().flatten()?.value, arr(body.planar_face(f)?.origin))))
+        .collect();
     let named: Vec<usize> = if p.edge { edges.get(p.index)?.0.iter().map(|&f| f as usize).collect() } else { vec![p.index] };
     let mut best: Option<(f64, f64, AtLeg)> = None;
     for &(end, ..) in flat.iter().filter(|(f, ..)| named.contains(f)) {

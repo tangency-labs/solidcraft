@@ -6084,6 +6084,10 @@ impl SolveApp {
         if self.session.weld_beads_building() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
+        // (and while it is found out which welds of an opened design lie on another part: their rows say so)
+        if self.session.welds_looked_over() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         dialogs_weld::tell_news(self);
         // Routing survives a layout re-pass, but never the next input frame. The legacy
         // policy retains its original per-pass cancellation flag behavior.

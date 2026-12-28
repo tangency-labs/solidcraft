@@ -8041,7 +8041,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let icon = spec.as_ref().map_or("", |s| s.icon);
     let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));
-    let label = if d.editing.is_some() { heading.as_str() } else { label };
+    let label = match &d.kind {
+        // (a weld is no feature: its panel knows itself which weld it edits)
+        Kind::Weld(state) if state.editing.is_some() => tr!("ui.weld.edit"),
+        _ if d.editing.is_some() => heading.as_str(),
+        _ => label,
+    };
     let header = ToolHeader { icon, title: label };
     let host = ToolHost::new(panel, header, actions, drag_key, moved, docked);
     let window = host.panel.window(ctx);

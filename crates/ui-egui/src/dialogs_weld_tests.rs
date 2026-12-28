@@ -1096,7 +1096,7 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
 /// #28084: an edge weld made from the panel with its width left empty saves no `w`, so its cap
 /// melts each plate edge at most 2 mm (`an_edge_weld_with_no_width_melts_each_edge_at_most_2_mm`
 /// builds it); a typed
-/// width is saved. Seam and surfacing keep their 6 mm width.
+/// width is saved. A seam opens 6 mm wide, a surfacing layer in rows of 10.
 #[test]
 fn an_edge_weld_from_the_panel_saves_a_width_only_when_typed() {
     use crate::weld_panel::WeldType;
@@ -1110,11 +1110,16 @@ fn an_edge_weld_from_the_panel_saves_a_width_only_when_typed() {
     assert!(!app.session.doc.welds[0].settings.size.contains_key("w"));
     dialog.panel.size.w = "4".into();
     assert_eq!(params(&dialog).unwrap()["size"]["w"], "4");
-    for kind in [WeldType::Seam, WeldType::Surfacing] {
+    for (kind, width) in [(WeldType::Seam, "6.0"), (WeldType::Surfacing, "10.0")] {
         let mut dialog = WeldDialog::default();
         dialog.panel.pick_type(kind);
-        assert_eq!(params(&dialog).unwrap()["size"]["w"], "6.0", "{kind:?}");
+        assert_eq!(params(&dialog).unwrap()["size"]["w"], width, "{kind:?}");
     }
+    // B27-U10: one layer of 3 mm
+    let mut dialog = WeldDialog::default();
+    dialog.panel.pick_type(WeldType::Surfacing);
+    let size = params(&dialog).unwrap()["size"].clone();
+    assert!(size["t"] == "3.0" && size["n"] == "1", "{size}");
 }
 
 /// 6a: From/To is sent as [start, length] on the types that build it (an empty start is 0), and

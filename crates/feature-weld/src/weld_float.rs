@@ -612,6 +612,33 @@ pub fn exact_path(path: &[PathSeg]) -> Result<Vec<PathSeg>> {
     Ok(lines_and_arcs(path)?.0)
 }
 
+/// `path` (lines and arcs, [`exact_path`]) as the pieces a tack joint's path has, an arc turning
+/// forward about its axis.
+///
+/// # Errors
+/// [`FloatRefusal::Invalid`] for a free curve in it.
+pub(crate) fn tack_path(path: &[PathSeg]) -> Result<Vec<profiles::ProfileCurve>> {
+    path.iter()
+        .map(|piece| match *piece {
+            PathSeg::Line { a, b } => Ok(profiles::ProfileCurve::Line { start: a.into(), end: b.into() }),
+            PathSeg::Arc { a, center, axis, angle } => {
+                let radius = len(a - center);
+                let axis = if angle < 0.0 { -axis } else { axis };
+                let reference = (a - center) * (1.0 / radius);
+                Ok(profiles::ProfileCurve::Arc {
+                    center: center.into(),
+                    axis: axis.into(),
+                    reference: reference.into(),
+                    radius,
+                    start: 0.0,
+                    end: angle.abs(),
+                })
+            }
+            PathSeg::Curve { .. } | PathSeg::Bezier(_) => Err(FloatRefusal::Invalid("a free curve left in a weld's path")),
+        })
+        .collect()
+}
+
 /// Points along `path` (lines and arcs, [`exact_path`]) close enough to draw and drag on, each with
 /// how far along it is (mm): every piece's two ends, no two further apart than a 64th of the path
 /// nor, on an arc, than 5 degrees.
@@ -1039,7 +1066,7 @@ pub fn float_layer(path: &[PathSeg], up: [f64; 3], thickness: f64) -> Result<Bod
                 end = Some(affine::apply_point(&affine::rotation(center.into(), axis.into(), angle)?, a.into()).into());
                 let (c, from) = (flat(center)?, flat(a)? - flat(center)?);
                 // the arc's turn seen from the layer's side: against it, the other way
-                let toward = axis.x * n.x + axis.y * n.y + axis.z * n.z;
+                let toward = affine::distance_along([0.0; 3], n.into(), axis.into());
                 Seg2::Arc { center: c, radius: len(a - center), start: from.y.det_atan2(from.x), sweep: angle * toward.signum() }
             }
             PathSeg::Curve { .. } | PathSeg::Bezier(_) => return Err(FloatRefusal::Invalid("a free curve left in a weld's path")),
@@ -1050,8 +1077,7 @@ pub fn float_layer(path: &[PathSeg], up: [f64; 3], thickness: f64) -> Result<Bod
         return Err(FloatRefusal::Invalid("a surfacing layer needs a closed sketch profile"));
     }
     // counter-clockwise seen from the layer's side, as a region's outer loop runs
-    let region = Region2 { outer: Loop2 { segs }.ccw(), holes: Vec::new() };
-    Ok(extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, thickness)?)
+    Ok((plane, Region2 { outer: Loop2 { segs }.ccw(), holes: Vec::new() }))
 }
 
 /// `wall` with x scaled by `sx` and y by `sy` (each 1 or -1).

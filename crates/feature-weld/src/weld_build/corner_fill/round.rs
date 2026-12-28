@@ -16,9 +16,9 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface};
 use super::bends::all_arms;
 use super::relief::{self, Layer};
 use super::{
-    ALIKE, Arm, BuiltWeld, Carried, Click, Edges, GROUPS, P3, Picked, Result, SAME, Side, TOUCH, Turned, WeldPick, WeldSettings, arr, at_side, away,
-    bowed, cross, distance_within, dot, faces_picked, for_corner, laid_in, layers, missing_of, on_cutout, picked_as_saved, points_of, sheet,
-    side_laid, under_its_face, vadd, vscale, vsub, vunit, wide_cut,
+    ALIKE, Arm, BuiltWeld, Carried, Click, Edges, GROUPS, P3, Picked, Result, SAME, Side, TOUCH, Turned, WeldPick, WeldSettings, arr,
+    at_side, away, bowed, cross, distance_within, dot, faces_picked, for_corner, laid_in, layers, missing_of, on_cutout, picked_as_saved, points_of,
+    sheet, side_laid, under_its_face, vadd, vscale, vsub, vunit, wide_cut,
 };
 
 /// Where a flat wall runs on into the round one: the way out of the corner there, square to the axis, and the way

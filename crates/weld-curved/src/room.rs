@@ -251,8 +251,9 @@ pub(crate) fn in_sight(tracer: &Tracer<'_>, span: &[Section], outlines: &[Vec<Ve
     if from + 1 < to && long(from..to) > SHORT {
         return from..to;
     }
-    let pairs = (0..span.len().saturating_sub(1))
-        .filter(|&k| span.get(k).zip(span.get(k + 1)).is_some_and(|(p, q)| p.sig() == q.sig() && p.shaped.is_none()) && long(k..k + 2) > SHORT);
+    let pairs = (0..span.len().saturating_sub(1)).filter(|&k| {
+        span.get(k).zip(span.get(k + 1)).is_some_and(|(p, q)| p.sig() == q.sig() && p.shaped.is_none()) && long(k..k + 2) > SHORT
+    });
     pairs.map(|k| k..k + 2).next().unwrap_or(all)
 }
 
@@ -305,8 +306,9 @@ mod tests {
         let rod = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -40.0), Vec3::Z, 15.0, 40.0).unwrap();
         for (part, told_all) in [(&block, true), (&rod, true), (&notched, false)] {
             let cover = Cover::new(part);
-            let grid: Vec<Vec3> =
-                (0..9).flat_map(|i| (0..9).map(move |k| Vec3::new(-21.0 + 5.25 * f64::from(i), 1.3, -41.0 + 5.25 * f64::from(k)))).collect();
+            let grid: Vec<Vec3> = (0..9)
+                .flat_map(|i| (0..9).map(move |k| Vec3::new(-21.0 + 5.25 * f64::from(i), 1.3, -41.0 + 5.25 * f64::from(k))))
+                .collect();
             let told = cover.deep(&grid);
             let classes = part.classify_points(&grid).unwrap();
             let on = part.points_within_faces(&grid, UNDER).unwrap();

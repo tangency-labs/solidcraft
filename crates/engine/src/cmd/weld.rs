@@ -191,7 +191,7 @@ fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_
             Some("plug") if !matches!(raw.get("face").and_then(Value::as_str), Some("convex" | "concave")) => serde_json::json!({}),
             Some("plug") => serde_json::json!({"h":"1 mm"}),
             Some("spot" | "stud") => serde_json::json!({"d":"5 mm"}),
-            Some("surfacing") => serde_json::json!({"t":"2 mm"}),
+            Some("surfacing") => serde_json::json!({"t":"3 mm"}),
             Some("tack") => match tack_mode {
                 Some("count") => serde_json::json!({"l":"5 mm","n":4}),
                 Some("points") => serde_json::json!({"l":"5 mm"}),

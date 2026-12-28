@@ -50,19 +50,23 @@
 //!
 //! # Not covered
 //!
-//! Joints along free-form curves (a spline edge) are refused as not built yet.
+//! A traced intersection curve no profile takes (`curve_pieces` refuses it).
 
+use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cad_values::Plane;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane as Frame, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel::curves;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{
     Body, BoolOp, FaceSurface, KernelError, PointClass, SectionNearest, affine, face_surface, half_space, intersect_prism, revolve,
 };
 
+use crate::weld_build::TOUCH;
+use crate::weld_float::{self, TackAcross};
 use crate::weld_joints::FoundJoint;
 use crate::weld_repeat;
 use crate::weld_seam::{add, len, scale, sub};
@@ -82,27 +86,24 @@ pub enum TackRefusal {
     /// Input the tacks cannot take: a length, pitch, count, point or path out of range.
     #[error("{0}")]
     Invalid(&'static str),
-    /// Piece `piece` of the joint's path is not a line or an arc.
-    #[error("piece {piece} of the joint is a free-form curve: tacks along it are not built yet")]
-    NotLineOrArc { piece: usize },
     /// Picked point `point` lies `distance` from the joint, farther than a tack is long: pick it
     /// nearer the joint.
-    #[error("point {point} lies {distance} from the joint, farther than a tack is long; pick it nearer the joint")]
+    #[error("point {} lies {distance:.2} mm from the joint, farther than a tack is long; pick it nearer the joint", .point + 1)]
     PointOffJoint { point: usize, distance: f64 },
     /// At tack `tack` one of the joint's faces has no normal (the point is off the face, or on a
     /// pole or an apex).
-    #[error("at tack {tack} a face of the joint has no normal there")]
+    #[error("at tack {} a face of the joint has no normal there", .tack + 1)]
     NoNormal { tack: usize },
     /// At tack `tack` a face of the joint does not reach the joint's section there (it runs
     /// alongside the section off it, or ends short of it).
-    #[error("at tack {tack} a face of the joint does not reach the joint's cross-section there")]
+    #[error("at tack {} a face of the joint does not reach the joint's cross-section there", .tack + 1)]
     OffSection { tack: usize },
     /// At tack `tack` the faces' nearest points in the joint's section did not settle: their
     /// distance is not known, so no gap is claimed.
-    #[error("at tack {tack} the gap between the joint's faces could not be measured")]
+    #[error("at tack {} the gap between the joint's faces could not be measured", .tack + 1)]
     GapUnsettled { tack: usize },
     /// Tack `tack` lies wholly inside the parts.
-    #[error("tack {tack} lies wholly inside the parts")]
+    #[error("tack {} lies wholly inside the parts", .tack + 1)]
     Buried { tack: usize },
     /// At tack `tack` the parts stand `gap` apart, wider than the tack's radius `bridges`; or, `gap`
     /// negative, the joint's path lies that deep inside a part, past the zone tolerance.
@@ -120,6 +121,26 @@ pub enum TackRefusal {
     /// A placement call refused its numbers, in the kernel's words.
     #[error(transparent)]
     Placement(#[from] affine::AffineRefused),
+}
+
+impl TackRefusal {
+    /// Whether one tack is refused at its place, which says nothing of the others.
+    pub(crate) fn of_one_tack(&self) -> bool {
+        matches!(self, Self::NoNormal { .. } | Self::OffSection { .. } | Self::GapUnsettled { .. } | Self::Buried { .. } | Self::Gap { .. })
+    }
+
+    /// The refusal with its tack counted on from the `before` tacks of the joints laid before.
+    pub(crate) fn counted_on(mut self, before: usize) -> Self {
+        if let Self::NoNormal { tack }
+        | Self::OffSection { tack }
+        | Self::GapUnsettled { tack }
+        | Self::Buried { tack }
+        | Self::Gap { tack, .. } = &mut self
+        {
+            *tack += before;
+        }
+        self
+    }
 }
 
 type Result<T> = std::result::Result<T, TackRefusal>;
@@ -141,7 +162,7 @@ pub enum TackPlacement {
 }
 
 impl TackPlacement {
-    fn length(&self) -> f64 {
+    pub(crate) fn length(&self) -> f64 {
         match *self {
             Self::Pitch { length, .. } | Self::Count { length, .. } | Self::Points { length, .. } => length,
         }
@@ -152,7 +173,7 @@ impl TackPlacement {
 /// both may be faces of one part).
 #[derive(Debug, Clone)]
 pub struct TackJoint<'a> {
-    /// The joint's path: lines and arcs, end to end, as the kernel gives an edge's pieces.
+    /// The joint's path: lines, arcs and free curves, end to end, as the kernel gives an edge's pieces.
     pub path: Vec<Curve>,
     pub faces: [(&'a Body, usize); 2],
 }
@@ -184,8 +205,42 @@ pub enum TackNotice {
     Overlap { tack: usize },
     /// Tack `tack`'s point lay `distance` off the joint and was moved onto it.
     Moved { tack: usize, distance: f64 },
+    /// Tack `tack` would have run into another part standing on the joint and was moved `by` along it.
+    Beside { tack: usize, by: f64 },
+    /// Another part stands in tack `tack`, with no free place on the joint beside it: that part cuts it.
+    PartCut { tack: usize },
+    /// Tack `tack` would have lain over an opening in the joint (a hole, a slot, a notch, a rolled tube's
+    /// slit) and was moved `by` along it, off the opening.
+    OffOpening { tack: usize, by: f64 },
+    /// Tack `tack` of a floating weld would have run into a bend of its path tighter than it is wide: it was
+    /// moved `by` along the path to one side of it, and is `length` long there where no stretch it lay on is
+    /// long enough for it. (Round a sharp corner it bends, and nothing is told: AlexanderMech, 24 Dec 2026.)
+    Corner { tack: usize, by: f64, length: Option<f64> },
+    /// Tack `tack` reaches past a corner or a bend it could not be bent round: all around parts it was moved `by`
+    /// along the joint to one side of it; on a sketch it runs straight on past it (`None`).
+    NotRound { tack: usize, by: Option<f64> },
+    /// `left` tacks of a row over an opening in the joint are left out; `tack` the row's first.
+    Opening { tack: usize, left: usize },
     /// At tack `tack` the parts stand `gap` apart; the tack bridges it.
     Gap { tack: usize, gap: f64 },
+}
+
+impl TackNotice {
+    /// The notice with its tack counted on from the `before` tacks of the joints laid before.
+    pub(crate) fn counted_on(mut self, before: usize) -> Self {
+        let (Self::Cut { tack, .. }
+        | Self::Overlap { tack }
+        | Self::Moved { tack, .. }
+        | Self::Beside { tack, .. }
+        | Self::PartCut { tack }
+        | Self::OffOpening { tack, .. }
+        | Self::Corner { tack, .. }
+        | Self::NotRound { tack, .. }
+        | Self::Opening { tack, .. }
+        | Self::Gap { tack, .. }) = &mut self;
+        *tack += before;
+        self
+    }
 }
 
 /// The tacks of one weld.
@@ -214,11 +269,11 @@ impl Path {
         }
         let mut pieces = Vec::new();
         let mut along = 0.0;
-        for (i, piece) in path.iter().enumerate() {
+        for piece in path {
             let length = match *piece {
                 Curve::Line { start, end } => len(sub(end, start)),
                 Curve::Arc { radius, start, end, .. } => radius * (end - start),
-                Curve::Nurbs { .. } => return Err(TackRefusal::NotLineOrArc { piece: i }),
+                Curve::Nurbs { .. } => curves::arc_length(&record(piece)?, None).map_err(refused)?,
             };
             if !length.is_finite() || length < tol {
                 return bad("a joint piece of no length, or not finite");
@@ -261,6 +316,7 @@ impl Path {
 
     /// The path's nearest place to `p` (how far along it) and its distance from `p`.
     fn nearest(&self, p: [f64; 3]) -> Result<(f64, f64)> {
+        let tol = profiles::zone_tolerance()?;
         let mut best = (0.0, f64::INFINITY);
         for (begun, curve, length) in &self.pieces {
             let k = match *curve {
@@ -282,7 +338,17 @@ impl Path {
                     };
                     radius * turned
                 }
-                Curve::Nurbs { .. } => continue,
+                Curve::Nurbs { ref knots, .. } => {
+                    let free = record(curve)?;
+                    let Some(near) = curves::closest_point(&free, p, tol).map_err(refused)? else { continue };
+                    let start = knots.first().copied().unwrap_or(0.0);
+                    // (no length to measure up to the curve's own start)
+                    if len(sub(near.point, point(curve, 0.0)?.0)) <= tol {
+                        0.0
+                    } else {
+                        curves::arc_length(&free, Some([start, near.parameter])).map_err(refused)?
+                    }
+                }
             };
             let d = len(sub(p, self.at(begun + k)?.0));
             if d < best.1 {
@@ -307,8 +373,29 @@ fn point(curve: &Curve, k: f64) -> Result<([f64; 3], [f64; 3])> {
             let t = affine::apply_point(&affine::rotation([0.0; 3], axis, turn + FRAC_PI_2)?, reference);
             Ok((p, t))
         }
-        Curve::Nurbs { .. } => bad("a free-form joint piece"),
+        Curve::Nurbs { .. } => {
+            let at = curves::point_at_arc_length(&record(curve)?, None, false, k).map_err(refused)?;
+            match at.tangent {
+                Some(tangent) => Ok((at.point, tangent)),
+                None => bad("a joint piece that turns back on itself"),
+            }
+        }
     }
+}
+
+/// Free joint piece `curve` in the form the kernel's curve queries take.
+fn record(curve: &Curve) -> Result<RecordCurve> {
+    match curve {
+        Curve::Nurbs { points, knots, .. } => {
+            let homogeneous = points.iter().map(|&[x, y, z, w]| [x * w, y * w, z * w, w]).collect();
+            Ok(RecordCurve::RationalSpline { knots: knots.clone(), homogeneous })
+        }
+        Curve::Line { .. } | Curve::Arc { .. } => bad("a joint piece that is no free curve"),
+    }
+}
+
+fn refused(why: curves::CurveRefused) -> TackRefusal {
+    TackRefusal::Profile(profiles::ProfileRefused(why.0))
 }
 
 /// Where the tacks start and end along a path of `length` (Pitch and Count; Points need the
@@ -349,20 +436,132 @@ pub fn tack_spans(length: f64, placement: &TackPlacement) -> Result<(Vec<[f64; 2
         }
         TackPlacement::Points { .. } => return bad("tacks at points are placed by tack_weld"),
     };
-    Ok(clip(length, starts.into_iter().map(|s| [s, s + l]).collect()))
+    Ok(clip([0.0, length], starts.into_iter().map(|s| [s, s + l]).collect()))
 }
 
-/// The spans cut to `[0, length]`, in their order, with a notice for each one cut and each one
+/// The tacks along one path: where each starts and ends, and what to tell of them.
+pub(crate) type LaidTacks = (Vec<[f64; 2]>, Vec<TackNotice>);
+
+/// Where tacks of `length` at `points` lie along `paths` (a floating weld's, W89): for each path the
+/// tacks of the points nearest it, in the points' order. A tack runs on past an end of the paths that `on` names.
+///
+/// # Errors
+/// As [`tack_weld`]'s for its path and its points.
+pub(crate) fn point_spans(paths: &[Vec<Curve>], on: &[bool], length: f64, points: &[[f64; 3]]) -> Result<Vec<LaidTacks>> {
+    let tol = profiles::zone_tolerance()?;
+    let paths = paths.iter().map(|path| Path::new(path, tol)).collect::<Result<Vec<_>>>()?;
+    at_points(&paths, on, length, points, tol)
+}
+
+/// [`point_spans`] on `paths` already laid out. A path that closes has no end to cut a tack at.
+fn at_points(paths: &[Path], on: &[bool], l: f64, points: &[[f64; 3]], tol: f64) -> Result<Vec<LaidTacks>> {
+    if points.is_empty() || points.len() > MAX_TACKS || !(l.is_finite() && l > 0.0) {
+        return bad("tacks at no points or too many, or a tack length that is not finite and positive");
+    }
+    let mut placed: Vec<LaidTacks> = paths.iter().map(|_| LaidTacks::default()).collect();
+    for (i, &p) in points.iter().enumerate() {
+        if !p.iter().all(|c| c.is_finite()) {
+            return bad("a tack point that is not finite");
+        }
+        let mut near: Option<(usize, f64, f64)> = None;
+        for (k, path) in paths.iter().enumerate() {
+            let (s, distance) = path.nearest(p)?;
+            if near.is_none_or(|(_, _, d)| distance < d) {
+                near = Some((k, s, distance));
+            }
+        }
+        let Some((k, s, distance)) = near else { return bad("a tack joint with no path") };
+        if distance > l {
+            return Err(TackRefusal::PointOffJoint { point: i, distance });
+        }
+        let Some((spans, moved)) = placed.get_mut(k) else { continue };
+        if distance > tol {
+            moved.push(TackNotice::Moved { tack: spans.len(), distance });
+        }
+        spans.push([s - l / 2.0, s + l / 2.0]);
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for (k, (path, (spans, moved))) in paths.iter().zip(placed).enumerate() {
+        let past = if on.get(k) == Some(&true) || path.closed(tol)? { l } else { 0.0 };
+        let (spans, mut told) = clip([-past, path.length + past], spans);
+        told.extend(moved);
+        out.push((spans, told));
+    }
+    Ok(out)
+}
+
+/// `spans` along a path that closes, `round` long, each longer than that cut about its middle to all of the path
+/// but [`TOUCH`] (the tack goes all round, its two ends beside each other), and told.
+pub(crate) fn cut_to_ring(spans: &mut [[f64; 2]], round: f64) -> Vec<TackNotice> {
+    let most = round - TOUCH;
+    let mut told = Vec::new();
+    for (tack, span) in spans.iter_mut().enumerate() {
+        let [a, b] = *span;
+        if most > 0.0 && b - a > most {
+            *span = [(a + b - most) / 2.0, (a + b + most) / 2.0];
+            told.push(TackNotice::Cut { tack, length: most });
+        }
+    }
+    told
+}
+
+/// How far a tack may read past an end or another tack and still lie at it (mm): the rounding of a
+/// row's own numbers (a last tack of 10.0 was told cut to 10.00, B49-8).
+const HAIR: f64 = 1e-9;
+
+/// The length of a joint's `path`.
+///
+/// # Errors
+/// As [`tack_weld`]'s for its path.
+pub(crate) fn path_length(path: &[Curve]) -> Result<f64> {
+    Ok(Path::new(path, profiles::zone_tolerance()?)?.length)
+}
+
+/// The point halfway along `path` and its tangent there.
+///
+/// # Errors
+/// As [`tack_weld`]'s for its path.
+pub(crate) fn halfway(path: &[Curve]) -> Result<([f64; 3], [f64; 3])> {
+    let path = Path::new(path, profiles::zone_tolerance()?)?;
+    path.at(path.length / 2.0)
+}
+
+/// The point `s` along `path`.
+///
+/// # Errors
+/// As [`tack_weld`]'s for its path.
+pub(crate) fn point_along(path: &[Curve], s: f64) -> Result<[f64; 3]> {
+    Ok(Path::new(path, profiles::zone_tolerance()?)?.at(s)?.0)
+}
+
+/// How far along `path` its place nearest `p` lies.
+///
+/// # Errors
+/// As [`tack_weld`]'s for its path.
+pub(crate) fn place_along(path: &[Curve], p: [f64; 3]) -> Result<f64> {
+    Ok(Path::new(path, profiles::zone_tolerance()?)?.nearest(p)?.0)
+}
+
+/// Whether `path` ends where it starts (a ring).
+///
+/// # Errors
+/// As [`tack_weld`]'s for its path.
+pub(crate) fn runs_closed(path: &[Curve]) -> Result<bool> {
+    let tol = profiles::zone_tolerance()?;
+    Path::new(path, tol)?.closed(tol)
+}
+
+/// The spans cut to `[low, high]`, in their order, with a notice for each one cut and each one
 /// that overlaps another (whatever their order); a span left with no length is dropped.
-fn clip(length: f64, spans: Vec<[f64; 2]>) -> (Vec<[f64; 2]>, Vec<TackNotice>) {
+pub(crate) fn clip([low, high]: [f64; 2], spans: Vec<[f64; 2]>) -> LaidTacks {
     let mut notices = Vec::new();
     let mut out: Vec<[f64; 2]> = Vec::new();
     for [a, b] in spans {
-        let span = [a.max(0.0), b.min(length)];
+        let span = [a.max(low), b.min(high)];
         if span[1] <= span[0] {
             continue;
         }
-        if span != [a, b] {
+        if span[0] - a > HAIR || b - span[1] > HAIR {
             notices.push(TackNotice::Cut { tack: out.len(), length: span[1] - span[0] });
         }
         out.push(span);
@@ -374,7 +573,7 @@ fn clip(length: f64, spans: Vec<[f64; 2]>) -> (Vec<[f64; 2]>, Vec<TackNotice>) {
     let mut farthest = f64::NEG_INFINITY;
     for (k, &i) in order.iter().enumerate() {
         let [a, b] = out[i];
-        if a < farthest || order.get(k + 1).is_some_and(|&j| out[j][0] < b) {
+        if a < farthest - HAIR || order.get(k + 1).is_some_and(|&j| out[j][0] < b - HAIR) {
             notices.push(TackNotice::Overlap { tack: i });
         }
         farthest = farthest.max(b);
@@ -388,38 +587,24 @@ fn clip(length: f64, spans: Vec<[f64; 2]>) -> (Vec<[f64; 2]>, Vec<TackNotice>) {
 /// # Errors
 ///
 /// [`TackRefusal::Invalid`] for input out of range (see [`tack_spans`]), a path whose pieces do
-/// not meet, or more points than [`MAX_TACKS`]; [`TackRefusal::NotLineOrArc`];
+/// not meet, or more points than [`MAX_TACKS`];
 /// [`TackRefusal::PointOffJoint`]; [`TackRefusal::NoNormal`]; [`TackRefusal::OffSection`];
 /// [`TackRefusal::GapUnsettled`]; [`TackRefusal::Buried`]; [`TackRefusal::Gap`]; the errors of
 /// the kernel calls otherwise.
 pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> {
+    tacks_at(joint, &[], laid_along(&joint.path, placement)?, RADIUS)
+}
+
+/// Where the tacks of `placement` lie along `path`.
+///
+/// # Errors
+/// As [`tack_weld`]'s for its path and its placement.
+pub(crate) fn laid_along(path: &[Curve], placement: &TackPlacement) -> Result<LaidTacks> {
     let tol = profiles::zone_tolerance()?;
-    let path = Path::new(&joint.path, tol)?;
+    let path = Path::new(path, tol)?;
     let l = placement.length();
-    let (spans, mut notices) = match placement {
-        TackPlacement::Points { points, .. } => {
-            if points.is_empty() || points.len() > MAX_TACKS || !(l.is_finite() && l > 0.0) {
-                return bad("tacks at no points or too many, or a tack length that is not finite and positive");
-            }
-            let mut moved = Vec::new();
-            let mut spans = Vec::new();
-            for (i, &p) in points.iter().enumerate() {
-                if !p.iter().all(|c| c.is_finite()) {
-                    return bad("a tack point that is not finite");
-                }
-                let (s, distance) = path.nearest(p)?;
-                if distance > l {
-                    return Err(TackRefusal::PointOffJoint { point: i, distance });
-                }
-                if distance > tol {
-                    moved.push(TackNotice::Moved { tack: i, distance });
-                }
-                spans.push([s - l / 2.0, s + l / 2.0]);
-            }
-            let (spans, mut notices) = clip(path.length, spans);
-            notices.extend(moved);
-            (spans, notices)
-        }
+    Ok(match placement {
+        TackPlacement::Points { points, .. } => at_points(std::slice::from_ref(&path), &[], l, points, tol)?.pop().unwrap_or_default(),
         // a ring has no ends (pg2): the tacks spread evenly round it, not first and last side by
         // side at its seam
         &TackPlacement::Count { count, .. } if path.closed(tol)? => {
@@ -427,7 +612,7 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
                 return bad("a tack count of none or more than the most tacks, or a tack length that is not finite and positive");
             }
             let pitch = path.length / count as f64;
-            clip(path.length, (0..count).map(|i| [i as f64 * pitch, i as f64 * pitch + l]).collect())
+            clip([0.0, path.length], (0..count).map(|i| [i as f64 * pitch, i as f64 * pitch + l]).collect())
         }
         _ => tack_spans(path.length, placement)?,
     };
@@ -442,7 +627,16 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
     }
     // stable: per tack, cut before overlap before moved before gap
     notices.sort_by_key(|n| match *n {
-        TackNotice::Cut { tack, .. } | TackNotice::Overlap { tack } | TackNotice::Moved { tack, .. } | TackNotice::Gap { tack, .. } => tack,
+        TackNotice::Cut { tack, .. }
+        | TackNotice::Overlap { tack }
+        | TackNotice::Moved { tack, .. }
+        | TackNotice::Beside { tack, .. }
+        | TackNotice::PartCut { tack }
+        | TackNotice::OffOpening { tack, .. }
+        | TackNotice::Corner { tack, .. }
+        | TackNotice::NotRound { tack, .. }
+        | TackNotice::Opening { tack, .. }
+        | TackNotice::Gap { tack, .. } => tack,
     });
     let places = spans.iter().map(|&[a, b]| Ok([path.at(a)?.0, path.at(b)?.0])).collect::<Result<_>>()?;
     Ok(Tacks { bodies, length: spans.iter().map(|[a, b]| b - a).sum(), notices, places })
@@ -466,22 +660,27 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
         let n = body.face_normal_at(face, p.into())?.ok_or(TackRefusal::NoNormal { tack: i })?;
         Ok([n.x, n.y, n.z])
     };
+    // (a free curve is fitted to the two faces, a hair in or out of them)
+    let slack = if matches!(path.piece(s), Some(Curve::Nurbs { .. })) { TOUCH } else { tol };
+    let mut touching = [None; 2];
     for (k, &(body, face)) in joint.faces.iter().enumerate() {
         let near = body.closest_to_point(&[face], &[], on)?.ok_or(TackRefusal::NoNormal { tack: i })?;
+        touching[k] = (near.distance <= slack).then_some(near.to);
         // the path behind a face's outward normal: inside that part
-        if affine::distance_along(near.to, normal(k, near.to)?, on) < -tol {
-            return Err(TackRefusal::Gap { tack: i, gap: -near.distance, bridges: r });
+        if affine::distance_along(near.to, normal(k, near.to)?, on) < -slack {
+            return Err(TackRefusal::Gap { tack: i, gap: -near.distance, bridges: RADIUS });
         }
     }
     let [(a, face_a), (b, face_b)] = joint.faces;
-    let (feet, gap) = match a.nearest_in_section(face_a, b, face_b, on, t, tol)? {
-        SectionNearest::Found { points, gap } => (points, gap),
-        SectionNearest::NoAnswer => return Err(TackRefusal::NoNormal { tack: i }),
-        SectionNearest::OffSection => return Err(TackRefusal::OffSection { tack: i }),
-        SectionNearest::Unsettled => return Err(TackRefusal::GapUnsettled { tack: i }),
+    let (feet, gap) = match (a.nearest_in_section(face_a, b, face_b, on, t, tol)?, touching) {
+        (SectionNearest::Found { points, gap }, _) => (points, gap),
+        (_, [Some(on_a), Some(on_b)]) => ([on_a, on_b], 0.0),
+        (SectionNearest::NoAnswer, _) => return Err(TackRefusal::NoNormal { tack: i }),
+        (SectionNearest::OffSection, _) => return Err(TackRefusal::OffSection { tack: i }),
+        (SectionNearest::Unsettled, _) => return Err(TackRefusal::GapUnsettled { tack: i }),
     };
-    if gap > r {
-        return Err(TackRefusal::Gap { tack: i, gap, bridges: r });
+    if gap > RADIUS {
+        return Err(TackRefusal::Gap { tack: i, gap, bridges: RADIUS });
     }
     let normals = [normal(0, feet[0])?, normal(1, feet[1])?];
     let p = add(scale(feet[0], 0.5), scale(feet[1], 0.5));

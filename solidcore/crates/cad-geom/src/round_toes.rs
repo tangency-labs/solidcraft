@@ -91,7 +91,12 @@ pub fn rounded(end: &RunOut, face: &dyn Fn(f64) -> Vec3, steps: usize) -> Option
             return None;
         }
         let from_end = (b * f - d) / square;
-        Some((from_end, (b * d - f) / square, q, end.at + back * from_end))
+        Some((
+            from_end,
+            (b * d - f) / square,
+            q,
+            end.at + back * from_end,
+        ))
     };
     // an arc touches both slopes as far from their corner
     let (from_end, from_place, ..) = corner(0.5 - 2.0 * SLOPE)?;
@@ -117,7 +122,11 @@ pub fn rounded(end: &RunOut, face: &dyn Fn(f64) -> Vec3, steps: usize) -> Option
     let weight = 0.5 * end.at.dist(q) / from_end;
     let points = (0..=steps).map(|k| {
         let u = k as f64 / steps as f64;
-        let (a, b, c) = ((1.0 - u) * (1.0 - u), 2.0 * u * (1.0 - u) * weight, u * u);
+        let (a, b, c) = (
+            (1.0 - u) * (1.0 - u),
+            2.0 * u * (1.0 - u) * weight,
+            u * u,
+        );
         (end.at * a + corner * b + q * c) * (1.0 / (a + b + c))
     });
     Some((points.collect(), v))
@@ -145,25 +154,11 @@ mod tests {
             Vec3::new(10.0 * far * t.det_cos(), -10.0 * sin, 10.0 * cos - 10.0)
         };
         let along = SKIN.run_out(&ring, 0.0, 2.0).unwrap();
-        assert!(
-            along.at.dist(Vec3::new(7.23599, 0.0, 0.0)) < 1e-4,
-            "{along:?}"
-        );
-        assert!(
-            along.away.dist(Vec3::new(1.0, 0.0, 0.0)) < 1e-4,
-            "{along:?}"
-        );
-        let round = SKIN
-            .run_out(&ring, std::f64::consts::FRAC_PI_2, 2.0)
-            .unwrap();
-        assert!(
-            round.at.dist(Vec3::new(0.0, -6.6212, -2.5057)) < 1e-3,
-            "{round:?}"
-        );
-        assert!(
-            round.away.dist(Vec3::new(0.0, -0.74943, -0.66212)) < 1e-3,
-            "{round:?}"
-        );
+        assert!(along.at.dist(Vec3::new(7.23599, 0.0, 0.0)) < 1e-4, "{along:?}");
+        assert!(along.away.dist(Vec3::new(1.0, 0.0, 0.0)) < 1e-4, "{along:?}");
+        let round = SKIN.run_out(&ring, std::f64::consts::FRAC_PI_2, 2.0).unwrap();
+        assert!(round.at.dist(Vec3::new(0.0, -6.6212, -2.5057)) < 1e-3, "{round:?}");
+        assert!(round.away.dist(Vec3::new(0.0, -0.74943, -0.66212)) < 1e-3, "{round:?}");
     }
 
     /// Along a bar a strip rises at 45 degrees from its toe, 6 root 2 = 8.4853 wide. A toe run out 2 turns 45
@@ -182,10 +177,7 @@ mod tests {
         assert_eq!(points.len(), 5);
         assert!((v - 2.0 / 72.0_f64.sqrt()).abs() < 1e-6, "{v}");
         assert!(points[0].dist(Vec3::new(2.0, 0.0, 0.0)) < 1e-9);
-        assert!(
-            points[2].dist(Vec3::new(0.1522, 0.0, 0.3675)) < 1e-3,
-            "{points:?}"
-        );
+        assert!(points[2].dist(Vec3::new(0.1522, 0.0, 0.3675)) < 1e-3, "{points:?}");
         assert!(points[4].dist(Vec3::new(-(2.0_f64.sqrt()), 0.0, 2.0_f64.sqrt())) < 1e-5);
         assert!(rounded(&end(5.0), &face, 4).is_none());
     }

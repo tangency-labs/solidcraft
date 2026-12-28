@@ -186,6 +186,8 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             } else {
                 symbol
             };
+            // a hole with no part under it, filled shut: no plug's sign (W135)
+            let symbol = if holes.get(&record.id) == Some(&true) { symbol.as_hole_shut() } else { symbol };
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
             // The tie is found from the parts its picks name, so a change to any other leaves it;
@@ -422,7 +424,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // the weld the open panel edits shows the panel's symbol as it stands, not the saved one
     // (W3: Both redrew the panel's symbol, and this one only after Done)
     let live = match app.dialog.as_ref().map(|d| &d.kind) {
-        Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::record(&state.panel).ok()).map(|(id, symbol)| {
+        Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::drawn(&state.panel).ok()).map(|(id, symbol)| {
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());
             (id, symbol, crate::weld_panel::symbol::convention(&state.panel), look)

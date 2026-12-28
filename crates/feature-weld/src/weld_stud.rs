@@ -65,7 +65,7 @@ pub enum StudRefusal {
     OffFace { gap: f64, by: f64 },
     /// The collar reaches past the edge of the face the stud stands on; `fits` is the largest outer
     /// diameter that stays on it.
-    #[error("the collar reaches past the face's edge: an outer diameter of at most {fits} fits")]
+    #[error("the stud stands {:.2} mm from the edge of the face, too near for its collar: move it in, or make it thinner", .fits / 2.0)]
     CollarPastEdge { fits: f64 },
     /// The stud's foot lies outside the face it stands on.
     #[error("the stud's foot lies outside the face: pick the face it stands on")]

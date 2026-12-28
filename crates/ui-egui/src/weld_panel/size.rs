@@ -112,7 +112,7 @@ fn placeholder<'a>(weld_type: WeldType, letter: &str, leg: &'a str) -> &'a str {
         (WeldType::Butt, "s") => "3",
         (WeldType::Butt, "o") => "2",
         (WeldType::Butt, "w") => "4",
-        (WeldType::Surfacing, "w") => "6",
+        (WeldType::Surfacing, "w") => "10",
         (WeldType::Surfacing, "n") => "1",
         (WeldType::Edge, "w") => "both edges",
         (WeldType::Surfacing, "o") => "half a row",
@@ -340,6 +340,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                     return;
                 }
                 WeldType::Edge => "A cap over plate edges whose tops are the sketch: type its width w.",
+                WeldType::Tack if state.tack_mode == 2 => "Domes standing on the sketch at the points clicked.",
                 WeldType::Tack => "Domes laid along the sketch, by pitch or count.",
                 _ => "A layer over each contour picked, its holes left out.",
             };
@@ -397,7 +398,10 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 render(sink, [Field::hint("size_stud", "The stud's size comes from the stud part picked.")]);
             }
             WeldType::Stud => {
-                render(sink, [Field::hint("size_stud", "No stud part picked: a stud of this diameter is placed at the click.")]);
+                render(
+                    sink,
+                    [Field::hint("size_stud", "Each click on a plate gets the collar of a stud of this diameter; the stud itself is not made.")],
+                );
             }
             WeldType::Surfacing if state.surfacing_rows => {
                 // what one bead lays with this process and position, from the standard

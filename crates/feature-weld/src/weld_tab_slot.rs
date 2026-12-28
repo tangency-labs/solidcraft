@@ -182,6 +182,43 @@ impl TabInSlot {
         Ok(extrude_planar_regions(&self.plane, regions, start, end)?)
     }
 
+    /// This slot as if the root gap asked, `gap`, lay round the tabs in it: its wall in `plate` and their sides each half the
+    /// difference off where they are. The parts stay.
+    /// shortcut: by the narrowest place round this tab; upgrade when one off its slot's middle is to have one gap all round.
+    ///
+    /// # Errors
+    /// [`SlotRefusal::Invalid`] for an outline the kernel does not offset (a free-form one); the kernel's failure.
+    pub(crate) fn at_gap(&self, plate: &Body, gap: f64) -> Result<Self> {
+        let zone = zone()?;
+        let half = (gap - affine::loop_distance(&self.tab.outer, &self.hole.outer, zone).unwrap_or(0.0)) / 2.0;
+        // (outward: to the right of a loop that turns to the left)
+        let moved = |outline: &Loop2, out: f64| -> Result<Loop2> {
+            let right = if affine::loop_signed_area(outline)?.sign() == Some(false) { -out } else { out };
+            // (a free curve is moved as one curve of its kind: each half of it lies some ten times nearer the true offset)
+            let halved = |seg: &Seg2| match seg {
+                Seg2::Line { .. } | Seg2::Arc { .. } => vec![*seg],
+                free => <[Seg2; 2]>::from(free.split_half()).to_vec(),
+            };
+            let outline = Loop2 { segs: outline.segs.iter().flat_map(halved).collect() };
+            let segs = solidcraft_kernel::offset_loop(&outline, right)
+                .map_err(|_| SlotRefusal::Invalid("the root gap asked cannot be laid round a tab of this shape: leave it empty for the gap the parts have"))?;
+            Ok(Loop2 { segs: segs.into_iter().flatten().collect() })
+        };
+        let mut slot = self.clone();
+        slot.hole.outer = moved(&self.hole.outer, half)?;
+        slot.tab.outer = moved(&self.tab.outer, -half)?;
+        for other in &mut slot.others {
+            other.outer = moved(&other.outer, -half)?;
+        }
+        // the walls a face on top is laid beside
+        let (wide, narrow, op) = if half > 0.0 { (&slot.hole, &self.hole, BoolOp::Cut) } else { (&self.hole, &slot.hole, BoolOp::Union) };
+        let strip = planar_regions_boolean(std::slice::from_ref(wide), std::slice::from_ref(narrow), BoolOp::Cut, zone)?;
+        if !strip.is_empty() {
+            slot.walls = boolean(self.walls.as_ref().unwrap_or(plate), &self.under(&strip, [0.0, self.depth])?, op)?;
+        }
+        Ok(slot)
+    }
+
     /// The slot less all that stands in it, as regions of the top plane.
     fn clearance(&self) -> Result<Vec<Region2>> {
         let mut stands = vec![self.tab.clone()];
@@ -316,7 +353,13 @@ const OFF_EDGE: f64 = 0.05;
 ///
 /// # Errors
 /// The kernel's failure reading the faces.
-pub fn tab_in_slot_by_edge(edge_part: &Body, edge_faces: &[usize], points: &[Vec3], q: [f64; 3], other: &Body) -> Result<Option<(TabInSlot, bool)>> {
+pub fn tab_in_slot_by_edge(
+    edge_part: &Body,
+    edge_faces: &[usize],
+    points: &[Vec3],
+    q: [f64; 3],
+    other: &Body,
+) -> Result<Option<(TabInSlot, bool)>> {
     let zone = zone()?;
     // (another tab's slot that cannot be read from here does not hide the one clicked)
     let mut failed = None;
@@ -441,20 +484,10 @@ fn run_out(face: Option<EdgeFace>) -> f64 {
 /// One side of the tab's top, in space.
 #[derive(Debug, Clone, Copy)]
 enum Side {
-    Line {
-        a: [f64; 3],
-        b: [f64; 3],
-    },
+    Line { a: [f64; 3], b: [f64; 3] },
     /// From `a` by `turn` (positive) about `axis`, the top's normal (`left`) or back along it.
     /// `bulges`: the centre lies on the tab's side.
-    Arc {
-        a: [f64; 3],
-        centre: [f64; 3],
-        axis: [f64; 3],
-        turn: f64,
-        left: bool,
-        bulges: bool,
-    },
+    Arc { a: [f64; 3], centre: [f64; 3], axis: [f64; 3], turn: f64, left: bool, bulges: bool },
 }
 
 impl Side {

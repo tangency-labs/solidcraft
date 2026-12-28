@@ -574,6 +574,8 @@ impl SolveApp {
         }
         if self.deferred.is_none() && !self.deferred_queue.is_empty() {
             let (id, params, serial) = self.deferred_queue.remove(0);
+            // (one a frame: the next one, or the end of what this one starts, comes with the next frame, moved mouse or not)
+            ctx.request_repaint();
             let param_changes = (id == "parameters.change").then(|| params.clone());
             let r = self.run_heavy_as(&id, params, serial);
             if let Some(params) = param_changes

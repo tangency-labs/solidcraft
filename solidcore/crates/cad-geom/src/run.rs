@@ -227,14 +227,16 @@ pub fn riser(
                     .then(|| (k, to, straight(points, tol).is_some()))
             })?;
             if flat {
-                return (!climbs([at, to], [height(at), height(to)])).then(|| (at, sub(to, at)));
+                return (!climbs([at, to], [height(at), height(to)]))
+                    .then(|| (at, sub(to, at)));
             }
             passed.push(k);
             at = to;
         }
     };
     let (low, foot) = flat_from(run_low, high)?;
-    let step = flat_from(high, run_low).is_some_and(|(_, next)| dot(next, foot) < 0.0);
+    let step = flat_from(high, run_low)
+        .is_some_and(|(_, next)| dot(next, foot) < 0.0);
     Some(Riser { low, step })
 }
 
@@ -634,11 +636,7 @@ mod tests {
             assert_eq!((found.low, found.step), (cut[0], false));
             let foot = ([end, cut[0]], [-deep; 2]);
             let (run, off, at) = foot_out_of_face(foot, (cut, gap), FLOOR, &web, 1e-6).unwrap();
-            for (got, want) in [
-                (run[0], end),
-                (run[1], [from, 0.0, -deep]),
-                (at, [from, 0.0, 0.0]),
-            ] {
+            for (got, want) in [(run[0], end), (run[1], [from, 0.0, -deep]), (at, [from, 0.0, 0.0])] {
                 (0..3).for_each(|k| close(got[k], want[k]));
             }
             for g in off {
@@ -647,18 +645,9 @@ mod tests {
         }
         // touching, the part over the face has no foot to give
         let cut = [[5.0, 0.0, 0.0], [0.0, 0.0, 5.0]];
-        let web = edges(&[
-            cut[0],
-            [120.0, 0.0, 0.0],
-            [120.0, 0.0, 50.0],
-            [0.0, 0.0, 50.0],
-            cut[1],
-        ]);
+        let web = edges(&[cut[0], [120.0, 0.0, 0.0], [120.0, 0.0, 50.0], [0.0, 0.0, 50.0], cut[1]]);
         let foot = ([cut[0], [120.0, 0.0, 0.0]], [0.0; 2]);
-        assert_eq!(
-            foot_out_of_face(foot, (cut, [0.0, 5.0]), FLOOR, &web, 1e-6),
-            None
-        );
+        assert_eq!(foot_out_of_face(foot, (cut, [0.0, 5.0]), FLOOR, &web, 1e-6), None);
     }
 
     /// A bar 10 thick and 40 long, cut square, lying 20 degrees off the face with its heel 12 under it. Its end

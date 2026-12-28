@@ -3,9 +3,7 @@
 use solidcraft_geom::Seg2Geom as _;
 use solidcraft_kernel::{Body, BoolOp, boolean};
 
-use super::{
-    BELOW_REACH, NEIGHBOUR_REACH, Picked, SQUARE_FACE, TOUCH, TabInSlot, arr, box_beyond, boxes_beyond, cross, dot, named, vadd, vscale, vsub,
-};
+use super::{BELOW_REACH, NEIGHBOUR_REACH, Picked, SQUARE_FACE, TOUCH, TabInSlot, arr, box_beyond, boxes_beyond, cross, dot, named, vadd, vscale, vsub};
 use crate::weld_tab_slot::tab_in_slot_by_edge;
 
 /// A flush tab in a slot, and which part its plate is.

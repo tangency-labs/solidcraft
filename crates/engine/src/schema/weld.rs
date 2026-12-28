@@ -775,6 +775,97 @@ mod tests {
         }
     }
 
+    /// An edge weld on two sketch lines that meet shows the other shape of its corner, as one on parts does.
+    #[test]
+    fn a_weld_on_a_sketch_has_its_ghost_corner_w493() {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let lines = s.execute("sketch.line", &json!({"points":[[0, 0], [40, 0], [40, 40]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let path = json!({"sketch":sketch,"curves":lines["curves"]});
+        s.execute("weld.create", &json!({"weld_type":"edge","size":{"w":8},"face":"flat","path":path})).unwrap();
+        let world = s.world_state().unwrap();
+        let ghosts = crate::weld_beads::weld_corner_ghosts(&s.doc.welds[0].settings, &world, &[([40.0, 0.0, 0.0], "wrapped")]);
+        assert_eq!(ghosts.len(), 1);
+    }
+
+    /// W878: a weld replaced without its root insert named, as the Weld panel does, keeps it with its note; `null` takes
+    /// it off, and so does a joint that cannot have one.
+    #[test]
+    fn a_replaced_weld_keeps_its_root_insert_w878() {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 0], [40, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let weld = json!({"weld_type":"butt","groove":"v","size":{"t":6},"root_insert":"consumable","root_insert_note":"3 mm 308L",
+            "path":{"sketch":sketch,"curves":line["curves"]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].clone();
+        let mut again = weld.clone();
+        again["replace"] = id;
+        again.as_object_mut().unwrap().retain(|key, _| !key.starts_with("root_insert"));
+        let has = |s: &Session| (s.doc.welds[0].settings.root_insert.clone(), s.doc.welds[0].settings.root_insert_note.clone());
+        s.execute("weld.create", &again).unwrap();
+        assert_eq!(has(&s), (Some("consumable".into()), Some("3 mm 308L".into())));
+        assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().tail.as_deref(), Some("consumable insert 3 mm 308L"));
+        // (an X on a sketch is welded on both faces: no insert there)
+        let mut double = again.clone();
+        double["groove"] = json!("x");
+        s.execute("weld.create", &double).unwrap();
+        assert_eq!(has(&s), (None, None));
+        s.execute("edit.undo", &json!({})).unwrap();
+        again["root_insert"] = json!(null);
+        s.execute("weld.create", &again).unwrap();
+        assert_eq!(has(&s), (None, None));
+    }
+
+    /// W89: tacks at points of a sketch with no curve named stand on its plane, along its x axis: two
+    /// 10 long at (10, 20) and (40, 20), half ellipsoids ½ · 4/3 π · 5 · r², r a tack's radius 3√2.
+    /// Beside a curve named they stand on it. A point off the sketch's plane, no point, and a pitch
+    /// with no curve are refused. A contour's layer with a row width is bead rows, under the smooth
+    /// 20 · 10 · 2 = 400.
+    #[test]
+    fn weld_floating_tacks_at_sketch_points_and_rows() {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 50], [40, 50]]})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[0, 0], [20, 0], [20, 10], [0, 10], [0, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let tacks = |path: serde_json::Value, points: &[[f64; 3]]| {
+            let points: Vec<_> = points.iter().map(|p| json!({"point":p})).collect();
+            json!({"weld_type":"tack","tack_mode":"points","size":{"l":10},"path":path,"picks":{"point":points}})
+        };
+        let mut beads = |weld: serde_json::Value| -> Vec<(f64, [f64; 4])> {
+            let id = s.execute("weld.create", &weld).unwrap_or_else(|e| panic!("{weld}: {e}"))["id"].as_u64().unwrap();
+            let number = s.doc.welds.iter().find(|w| w.id == id).unwrap().number;
+            let shown = s.with_weld_beads(s.world_state().unwrap());
+            let beads = shown.bodies.iter().filter(|b| b.name.starts_with(&format!("W{number} ")));
+            beads
+                .map(|b| {
+                    let bounds = b.body.exact_bounds().unwrap();
+                    (b.body.volume_at(1e-9).unwrap(), [bounds.min.x, bounds.max.x, bounds.min.z, bounds.max.z])
+                })
+                .collect()
+        };
+        let dome = 0.5 * 4.0 / 3.0 * std::f64::consts::PI * 5.0 * 18.0;
+        let stands = |got: &[(f64, [f64; 4])], from: &[f64]| {
+            got.len() == from.len()
+                && got.iter().zip(from).all(|((v, [x0, x1, z0, _]), from)| {
+                    (v - dome).abs() < 1e-6 * dome && (x0 - from).abs() < 1e-3 && (x1 - from - 10.0).abs() < 1e-3 && *z0 > -1e-9
+                })
+        };
+        let alone = json!({"sketch":sketch});
+        let got = beads(tacks(alone.clone(), &[[10.0, 20.0, 0.0], [40.0, 20.0, 0.0]]));
+        assert!(stands(&got, &[5.0, 35.0]), "on the sketch alone: {got:?}");
+        let got = beads(tacks(json!({"sketch":sketch,"curves":line["curves"]}), &[[20.0, 50.0, 0.0]]));
+        assert!(stands(&got, &[15.0]), "on the line: {got:?}");
+        let got = beads(json!({"weld_type":"surfacing","size":{"t":2,"w":5},"path":{"sketch":sketch,"profiles":[0]}}));
+        assert!(matches!(got[..], [(v, [_, _, z0, z1])] if v > 200.0 && v < 400.0 && z0.abs() < 1e-6 && (z1 - 2.0).abs() < 1e-6), "rows: {got:?}");
+        let pitched = json!({"weld_type":"tack","path":alone});
+        for bad in [tacks(alone.clone(), &[[10.0, 20.0, 5.0]]), tacks(alone.clone(), &[]), pitched] {
+            assert!(s.execute("weld.create", &bad).is_err(), "{bad}");
+        }
+    }
+
     /// A floating weld laid in lengths and round a contour (T79): From/To 20 long and two lengths
     /// of 10 of a fillet 18 mm² in section along 40 mm; a contour of 20 by 10 picked whole, filled
     /// 2 thick by a surfacing weld and welded round inside by a fillet of legs 3 (4.5 mm² × 60,

@@ -16,7 +16,25 @@ use crate::weld_symbol_place::Tie;
 pub fn float_path(s: &WeldSettings, state: &ModelState) -> Option<Result<FloatPath, WeldBuildRefusal>> {
     let path = s.path.as_ref()?;
     let chained = state.sketch(path.sketch).filter(|_| s.tangent_chain).map(|solved| chained_path(path, &solved.sketch));
-    Some(crate::eval::weld_path(state, chained.as_ref().unwrap_or(path)).map_err(|e| WeldBuildRefusal::Path(e.to_string())))
+    let found = crate::eval::weld_path(state, chained.as_ref().unwrap_or(path)).map_err(|e| WeldBuildRefusal::Path(e.to_string()));
+    Some(found.and_then(|found| if path.names_nothing() { through_points(s, state, found) } else { Ok(found) }))
+}
+
+/// `found` with the paths of tacks at points of a sketch, no curve picked (W89): a line of its own
+/// through each point, a tack long along the sketch's x axis. A point off the sketch's plane that is
+/// none of its 3D curves' (another sketch's, or one deleted since) is refused.
+fn through_points(s: &WeldSettings, state: &ModelState, mut found: FloatPath) -> Result<FloatPath, WeldBuildRefusal> {
+    let on = s.path.as_ref().and_then(|path| state.sketch(path.sketch));
+    let (Some(on), Some(&length)) = (on, s.size.get("l")) else { return Ok(found) };
+    let half = on.plane.x * (length / 2.0);
+    for p in s.picks.get("point").into_iter().flatten().filter_map(|pick| pick.point) {
+        let p = Vec3::new(p[0], p[1], p[2]);
+        if on.plane.height(p).abs() > crate::weld_build::TOUCH && point_of(on, p).is_none() {
+            return Err(WeldBuildRefusal::Picks("a point of these tacks is off their sketch's plane: click points of one sketch"));
+        }
+        found.paths.push(vec![solidcraft_kernel::PathSeg::Line { a: p - half, b: p + half }]);
+    }
+    Ok(found)
 }
 
 /// `path` with Tangent Chain on (FP06, FP30): each curve it names brings every curve of `sketch`

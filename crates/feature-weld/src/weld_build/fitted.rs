@@ -17,13 +17,7 @@ const ASKED_AT: f64 = direct::TOE_ASKED;
 /// a joint that does not take `size` itself. Between two flat faces the leg ends where the lower face does
 /// ([`leg_room`]); else, and on a round part, it is searched for, up from the thinner sheet's thickness.
 /// `None` where the size is not what stops the bead, or none fits.
-pub(super) fn largest(
-    pick: &FilletPick,
-    parts: &[(&str, &Body)],
-    size: FilletSize,
-    face: FilletFace,
-    run_out: Option<f64>,
-) -> Option<(FilletSize, f64)> {
+pub(super) fn largest(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace, run_out: Option<f64>) -> Option<(FilletSize, f64)> {
     let (pair, on) = joint_faces(pick, parts)?;
     let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
     let (first, second) = (surface(0)?, surface(1)?);

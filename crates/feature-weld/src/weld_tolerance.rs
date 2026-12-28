@@ -114,17 +114,13 @@ pub struct Sizes {
     /// A fillet's throat a; from its leg when not given.
     pub a: Option<f64>,
     /// The weld's own size across a gap, past which it is refused (Q227): an edge cap's height, a
-    /// fusion zone's depth, a stud collar's height. A fillet's leg gives its
+    /// fusion zone's depth, a stud collar's height, a projection's height. A fillet's leg gives its
     /// throat when `a` is not given; a fillet's gap is refused past its standard instead (29 Nov).
     pub reach: Option<f64>,
     /// The shorter leg of an angle (ISO 13920 Table 2); 400 mm or less when not given.
     pub l: Option<f64>,
     /// A circumferential joint of tubes (ISO 5817 5072, AWS girth welds).
     pub tube: bool,
-    /// The weld's quality names ISO 13919-1 (beam welds): its own misalignment row in an ISO document.
-    pub beam: bool,
-    /// A fillet on the ends of two sheets, corner to corner, both of 11 gauge or thinner (AWS D1.3 Figure 5.2A).
-    pub corner: bool,
     /// A fillet's face width between its toes (ISO 5817's b, AWS D1.1's W).
     pub b: Option<f64>,
 }
@@ -167,8 +163,6 @@ const ISO_10042_GAP: &str = "ISO 10042:2018 Table 1 row 3.2 (617)";
 const AWS_GAP: &str = "AWS D1.1:2025 7.21.1 (2000: 5.22.1)";
 /// AWS D1.1 7.21.1's 1/16 in (1.6 mm): a fillet's root opening up to it needs no larger leg.
 const AWS_FILLET_GAP_SILENT: f64 = 1.6;
-/// The thickest sheet (mm) of [`AWS_SHEET_CORNER_GAP`]: 11 gauge (D1.3 Table D.1).
-pub(crate) const AWS_SHEET_CORNER_MAX: f64 = 3.04;
 /// AWS D1.1 7.21.1's 3/16 in [5 mm]: the most root opening a fillet may have.
 const AWS_FILLET_GAP_MAX: f64 = 5.0;
 const ISO_5817_CONVEXITY: &str = "ISO 5817:2023 Table 1 row 1.10 (503)";
@@ -271,7 +265,6 @@ fn convexity_aws(w: f64) -> f64 {
         3.0 * inch / 16.0
     }
 }
-
 /// ISO 5817 row 3.1 (linear misalignment) at `level`: plates (5071) or tubes (5072); ISO 10042
 /// row 3.1 (507) for `aluminium`, plates and longitudinal welds or circumferential welds, not split
 /// by thickness.

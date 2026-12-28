@@ -6,8 +6,9 @@
 use solidcraft_kernel::{Body, FaceSurface, PointClass, face_surface, union_all};
 
 use super::{
-    BuiltWeld, FilletPick, OFF_JOINT, Result, TOUCH, WeldNotice, arr, bar_ends, box_beyond, cross, dot, face_at, fillet_faces, fillet_size,
-    foot_loop, in_order_of, joint_faces, lying_of, on_face, open_foot, rings, row_of, run_length, side_joint, to_segment, vadd, vscale, vsub, vunit,
+    BuiltWeld, FilletPick, OFF_JOINT, Result, TOUCH, WeldNotice, arr, bar_ends, box_beyond, cross, dot, face_at, fillet_faces,
+    fillet_size, foot_loop, in_order_of, joint_faces, lying_of, on_face, open_foot, rings, row_of, run_length, side_joint, to_segment, vadd,
+    vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 

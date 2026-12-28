@@ -21,6 +21,8 @@ pub const MIN_DIMENSION_MM: f64 = 1e-6;
 pub const MAX_DIMENSION_MM: f64 = 100_000.0;
 /// A single line of complementary information, in UTF-8 bytes.
 pub const MAX_TAIL_BYTES: usize = 512;
+/// What the tail says of a hole welded shut (AlexanderMech, 21 Dec, W135).
+const HOLE_SHUT: &str = "hole welded shut";
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("welding symbol: {0}")]
@@ -326,6 +328,25 @@ impl Weld {
                 side.size = d.map(Size::Nominal);
             }
         }
+        self
+    }
+
+    /// A plug's symbol drawn as that of a hole welded shut, with no part under it. A plug joins a
+    /// second part (ISO/TR 25901-1:2016 2.1.6.12), so this is the basic welding symbol, with no
+    /// elementary symbol on the line (ISO 2553:2019 4.2), and the words after what the tail says.
+    /// Other kinds are kept.
+    #[must_use]
+    pub fn as_hole_shut(mut self) -> Self {
+        if ![&self.arrow_side, &self.other_side].into_iter().flatten().any(|side| side.kind == Kind::Plug) {
+            return self;
+        }
+        (self.arrow_side, self.other_side) = (None, None);
+        self.tail = Some(match self.tail {
+            None => HOLE_SHUT.into(),
+            Some(tail) if tail.len() + HOLE_SHUT.len() < MAX_TAIL_BYTES => format!("{tail}/{HOLE_SHUT}"),
+            // (no room left: what was typed is kept)
+            Some(tail) => tail,
+        });
         self
     }
 

@@ -7,12 +7,13 @@ use cad_geom::plate_layout::clip_half_plane;
 use cad_geom::track::Track;
 use solidcraft_kernel::api::{Region2, Vec2};
 use solidcraft_kernel::bead::End;
-use solidcraft_kernel::{Body, BoolOp, EdgeCurveKind};
+use solidcraft_kernel::{Body, BoolOp, EdgeCurveKind, extrude_planar_regions};
 
 use super::corners::{Meeting, number};
 use super::{
-    FilletFace, FilletPick, FilletSize, Ring, TOUCH, all_touch, around_picks, arr, cross, direct, dot, end_shapes, far_pick, fillet_faces,
-    fillet_in_passes, fillet_joints, fillet_size, joint_faces, picked, ring_at, ring_foot, straight_section, vadd, vscale, vunit,
+    FilletFace, FilletPick, FilletSize, Ring, StraightCorner, TOUCH, all_touch, around_picks, arr, cross, direct, dot, end_shapes, far_pick,
+    fillet_faces, fillet_in_passes, fillet_joints, fillet_size, joint_faces, picked, ring_at, ring_foot, straight_corner, straight_section, vadd,
+    vscale, vunit, with_far_corner,
 };
 use crate::weld::WeldSettings;
 use crate::weld_fillet::Fillet;
@@ -226,6 +227,73 @@ pub(super) fn united<'b>(beads: impl Iterator<Item = &'b Body>) -> Vec<Body> {
         out.push(bead);
     }
     out
+}
+
+/// One joint beside such a bend, or the bend: a bead can be made along any stretch of it.
+enum Joint {
+    Straight(StraightCorner),
+    Round(Bend),
+}
+
+/// The joints of a fillet round a bend tighter than its leg, one by one, for its lengths ([`cut_from_whole`]).
+pub(super) struct Apart {
+    size: FilletSize,
+    face: FilletFace,
+    /// The straight ones first, as [`joined`] takes them. None where one of them is not read so.
+    joints: Vec<Joint>,
+    /// The axis of each such bend, where it meets the flat face, and how long the leg is on that face.
+    pub(super) bends: Vec<([f64; 3], f64)>,
+}
+
+impl Apart {
+    /// The joints of `s`, a fillet on one side. `None` for a fillet round no such bend.
+    pub(super) fn of(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Self> {
+        if !cut_from_whole(s, parts) {
+            return None;
+        }
+        let (size, (face, _)) = (fillet_size(s).ok()?, fillet_faces(s));
+        let mut picks = joints(s, parts)?;
+        if s.side == "other" && !s.all_around {
+            picks = with_far_corner(picks, parts).iter().map(|pick| far_pick(pick, parts)).collect::<Option<Vec<FilletPick>>>()?;
+        }
+        let tight = |pick: &FilletPick| bend(pick, parts).filter(|bend| bend.tight(size, face));
+        let bends = picks.iter().filter_map(tight).map(|bend| (bend.ring.centre, bend.legs(size, face)[0])).collect();
+        let read = |pick: &FilletPick| {
+            if let Some(bend) = tight(pick) {
+                return Some(Joint::Round(bend));
+            }
+            let (pair, on) = joint_faces(pick, parts)?;
+            straight_corner(pair, on, parts, size, face, None, false).map(Joint::Straight)
+        };
+        // (a root fused deeper is only on the whole bead)
+        let all: Option<Vec<Joint>> = if s.size.contains_key("s") { None } else { picks.iter().map(read).collect() };
+        let mut joints = all.unwrap_or_default();
+        joints.sort_by_key(|joint| matches!(joint, Joint::Round(_)));
+        Some(Self { size, face, joints, bends })
+    }
+
+    /// The start, the middle and the end of each joint, on its root.
+    pub(super) fn places(&self) -> Vec<[[f64; 3]; 3]> {
+        let of = |joint: &Joint| match joint {
+            Joint::Straight(c) => [c.from, 0.5 * (c.from + c.to), c.to].map(|t| vadd(c.root, vscale(c.along, t))),
+            Joint::Round(Bend { ring, arc: [a, b], .. }) => [*a, 0.5 * (a + b), *b].map(|t| ring_foot(ring.centre, ring.radius, ring.y, ring.z, t).0),
+        };
+        self.joints.iter().map(of).collect()
+    }
+
+    /// The bead along joint `k`, square ended, `from` and `to` as shares of the joint's length.
+    pub(super) fn bead(&self, parts: &[(&str, &Body)], k: usize, [from, to]: [f64; 2]) -> Option<Body> {
+        match self.joints.get(k)? {
+            Joint::Straight(c) => {
+                let at = |t: f64| c.from + t * (c.to - c.from);
+                extrude_planar_regions(&c.frame, std::slice::from_ref(&c.region), at(from), at(to)).ok()
+            }
+            Joint::Round(bend) => {
+                let [a, b] = bend.arc;
+                turned_along(bend, parts, self.size, self.face, [from, to].map(|t| a + t * (b - a)))
+            }
+        }
+    }
 }
 
 /// The joints the fillet `s` is laid on, its arrow side's.

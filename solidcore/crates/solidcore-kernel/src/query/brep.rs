@@ -2903,8 +2903,8 @@ mod tests {
     fn a_ray_that_meets_one_face_at_its_edge_is_classed_by_the_edge_k360() {
         let mut k = Kernel::default();
         let half = Vec3::new(5.0, 5.0, 5.0);
-        let mut b =
-            crate::primitive::api_primitives::create_box(&mut k, -half, 10.0, 10.0, 10.0).unwrap();
+        let mut b = crate::primitive::api_primitives::create_box(&mut k, -half, 10.0, 10.0, 10.0)
+            .unwrap();
         let query = BrepQuery::of_brep(&b);
         let outside = b.infinite_region();
         let normals = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];

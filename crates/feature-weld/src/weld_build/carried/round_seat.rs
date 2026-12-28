@@ -11,8 +11,8 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, boolean, edge_circle, face_su
 
 use super::super::{all_touch, edges_close};
 use super::{
-    By, DEFAULT_REACH_MM, GAP_SLACK, OFF_JOINT, Open, P3, Picked, TOUCH, arr, axis_at, box_beyond, boxes_beyond, distance_within, distances, dot,
-    edge_samples, named, nearest_point, on_face, others_near, to_segment, vadd, vscale, vsub, vunit,
+    By, DEFAULT_REACH_MM, GAP_SLACK, OFF_JOINT, Open, P3, Picked, TOUCH, arr, axis_at, box_beyond, boxes_beyond, distance_within,
+    distances, dot, edge_samples, named, nearest_point, on_face, others_near, to_segment, vadd, vscale, vsub, vunit,
 };
 use crate::weld_plug::{curved_openings, inner_point};
 use crate::weld_surfacing::whole_face;
@@ -23,8 +23,8 @@ pub(super) enum Seat {
     /// `way` from `at`, a point of the axis of the bar in it, `thick` its radius.
     Hole { faces: Vec<usize>, radius: f64, at: P3, way: P3, span: [f64; 2], thick: f64 },
     /// The curved foot `faces`, a point `inside` each, over the part `under`, `most` off it at its widest; the way its round
-    /// wall runs down to it.
-    Foot { faces: Vec<usize>, inside: Vec<Vec3>, under: Box<Body>, most: f64, down: Option<P3> },
+    /// wall runs down to it. `arcs`: it runs out at both ends in a circular arc, as under a square branch.
+    Foot { faces: Vec<usize>, inside: Vec<Vec3>, under: Box<Body>, most: f64, down: Option<P3>, arcs: bool },
 }
 
 /// The first joint picked in `line` that is open so. `None` too where the parts are as near as parts that touch.
@@ -173,7 +173,7 @@ fn foot(line: &[Picked], [a, b]: [usize; 2], around: bool, parts: &[(&str, &Body
             FaceSurface::Cylinder { axis, .. } => Some(vscale(arr(axis.vec()), dot(arr(axis.vec()), n).signum())),
             _ => None,
         });
-        let seat = Seat::Foot { faces, inside, under: Box::new(under.clone()), most, down };
+        let seat = Seat::Foot { faces, inside, under: Box::new(under.clone()), most, down, arcs };
         Some(Open { gap, pair: [a, b], by: By::Seat(seat) })
     })
 }

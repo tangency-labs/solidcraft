@@ -272,7 +272,8 @@ impl Rip {
 /// Whether `s` is picked on such ends alone, at a seam that [`Lean`] lays.
 fn lean_rip(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let whole = WeldSettings { extent: None, spans: None, ..s.clone() };
-    lean::takes(&whole, true) && Rip::picked(&whole, parts).is_some_and(|rip| parts.get(rip.part).is_some_and(|(_, body)| rip.lean(body).is_some()))
+    lean::takes(&whole, true)
+        && Rip::picked(&whole, parts).is_some_and(|rip| parts.get(rip.part).is_some_and(|(_, body)| rip.lean(body).is_some()))
 }
 
 /// The weld `s` picked on the two walls' ends at the open seam over a corner between bends, and on nothing else: the seam's own part
@@ -547,6 +548,7 @@ impl Seam<'_> {
         SeamBead { skin, toe, face }
     }
 
+
     /// The face `s` asks for here, what cannot be is told. The one place that chooses it.
     fn bead(&self, s: &WeldSettings, told: &mut Vec<WeldNotice>) -> SeamBead {
         let ([inner, skin], from) = ([self.inner, self.skin], self.from());
@@ -731,6 +733,23 @@ pub(in crate::weld_build) fn one_run(s: &WeldSettings, parts: &[(&str, &Body)]) 
         _ => return false,
     };
     up && faces.iter().all(|on| on.iter().any(|f| ends.iter().any(|end| end.face == *f)))
+}
+
+/// Whether `s` is picked on corners between bends with an open seam over each, with or without the walls' ends there, and on nothing else:
+/// each is welded once, right through or from its root, the same from either side.
+pub(in crate::weld_build) fn once(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let Some(named) = super::named(s, parts) else { return false };
+    let Some((_, body)) = parts.get(named.part) else { return false };
+    let faces = faces_of(s, parts, &named.edges, &named.rest);
+    let mut ends = Vec::new();
+    for corner in &named.corners {
+        match any_over(body, &named.edges, corner.bends.map(|k| &named.arms[k]), &faces.concat()) {
+            Some(Ok(seam)) => ends.extend(seam.ends.map(|end| end.face)),
+            Some(Err(Some(lean))) => ends.extend(lean.ends.map(|end| end.face)),
+            _ => return false,
+        }
+    }
+    faces.iter().all(|on| on.iter().any(|f| ends.contains(f)))
 }
 
 /// The corner of `part` (its place in the parts) between the bends `arms` and the seam over it as one weld, where picks in

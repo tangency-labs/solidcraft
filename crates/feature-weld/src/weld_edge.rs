@@ -919,7 +919,13 @@ impl EndSite {
 /// What a tapered or rounded `end` cuts from a bead `height` high: all above its fall, over the
 /// length `need`, to the base at the bead's end `at`; `out` the unit way out of the bead there, `n`
 /// up from the base and `s` across, between the toes `lo` and `hi`, with `margin` more all round.
-pub(crate) fn end_tool(end: EdgeEnd, [need, height]: [f64; 2], [at, out, s, n]: [[f64; 3]; 4], [lo, hi]: [f64; 2], margin: f64) -> Result<Body> {
+pub(crate) fn end_tool(
+    end: EdgeEnd,
+    [need, height]: [f64; 2],
+    [at, out, s, n]: [[f64; 3]; 4],
+    [lo, hi]: [f64; 2],
+    margin: f64,
+) -> Result<Body> {
     // in the plane of `out` and n at offset o: u along `out` from the end, z along n
     let q = |o: f64, u: f64, z: f64| add(add(add(at, scale(s, o)), scale(out, u)), scale(n, z));
     let (from, wide) = (lo - margin, hi - lo + 2.0 * margin);
@@ -1105,7 +1111,7 @@ fn edge_weld_laid(
     let mut far = 1.0;
     for p in plates {
         let b = p.body.exact_bounds()?;
-        far += (b.max.x - b.min.x) + (b.max.y - b.min.y) + (b.max.z - b.min.z);
+        far += cad_geom::space_points::sides(b.min, b.max);
     }
     let left = |t: [f64; 3]| affine::apply_point(&quarter, t);
 

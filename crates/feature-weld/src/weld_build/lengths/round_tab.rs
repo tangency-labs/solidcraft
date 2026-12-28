@@ -9,7 +9,9 @@ use solidcraft_kernel::Body;
 
 use super::{ALONG, Path, Placement, Whole, first_pick, lay, off_bead, picked, placement, whole, whole_of};
 use crate::weld::WeldSettings;
-use crate::weld_build::{BuiltWeld, WeldTask, across_a_butt, corner_of, face_round_a_tab, out_of_parts, round_groove, slots};
+use crate::weld_build::{
+    BuiltWeld, WeldTask, across_a_butt, corner_of, face_round_a_tab, out_of_parts, round_groove, slots,
+};
 use crate::weld_tab_slot::{TabInSlot, slot_cap_beside, slot_groove};
 
 /// The lengths of the butt weld `s` laid so, `built` the weld whole. `None` where it is no such weld, or one of them does
@@ -26,7 +28,7 @@ pub(super) fn laid(s: &WeldSettings, parts: &[(&str, &Body)], (task, curved): (&
     }
     let fill = WeldSettings { face: "flat".to_owned(), blend_toes: false, ..whole_of(s) };
     let fill = whole(&fill, parts, task, curved).ok()?;
-    let mut made = lay(s, parts, &fill.bodies, &built.notices, &built.paths, 0.0, false, None).ok()?;
+    let mut made = lay(s, parts, Some((task, curved)), &fill.bodies, &built.notices, &built.paths, 0.0, false, None).ok()?;
 
     let Placement { paths, spans, .. } = placed(s, parts, built, (0.0, false, None))?;
     let mut fills = std::mem::take(&mut made.bodies);

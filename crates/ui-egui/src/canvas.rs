@@ -3126,7 +3126,11 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             base_dot: false,
         };
         let id = egui::Id::unique("sc_weld_extent_length");
-        drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
+        let drawn = drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
+        // (the size's arrow takes the shared name after this)
+        if let Some((head, ..)) = drawn {
+            crate::scenario::publish_handle("sc_weld_extent_length", head);
+        }
     }
 }
 

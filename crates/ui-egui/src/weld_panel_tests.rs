@@ -778,6 +778,23 @@ fn a_plug_filled_partly_has_its_depth_in_the_panel_and_on_its_symbol() {
     assert_eq!(size(&state), Some(Size::Nominal(4.0)));
 }
 
+/// W135: a hole filled shut is drawn with the basic symbol and words in the tail; the symbol saved
+/// stays the plug's.
+#[test]
+fn a_hole_welded_shut_is_drawn_without_the_plug_s_sign_and_saved_with_it() {
+    use solidcraft_feature_weld::symbol_drawing::Kind;
+    let mut state = WeldPanelState::default();
+    state.pick_type(WeldType::Plug);
+    let saved = symbol::record(&state).unwrap();
+    assert_eq!(saved.arrow_side.as_ref().map(|side| side.kind), Some(Kind::Plug));
+    assert_eq!(symbol::drawn(&state).unwrap(), saved, "over a part: the plug");
+    state.hole_shut = true;
+    assert_eq!(symbol::record(&state).unwrap(), saved);
+    let drawn = symbol::drawn(&state).unwrap();
+    assert!(drawn.arrow_side.is_none() && drawn.other_side.is_none());
+    assert!(drawn.tail.as_deref().is_some_and(|tail| tail.ends_with("hole welded shut")), "{:?}", drawn.tail);
+}
+
 #[test]
 fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
     let mut state = WeldPanelState {
@@ -1150,6 +1167,25 @@ fn weld_equal_leg_hint_uses_the_parsed_number_and_hides_for_expressions() {
     for input in ["plate/2", "3 mm", "NaN", "inf", "", "-1"] {
         state.size.z = input.into();
         assert!(sections::size::leg_hint(&state).is_none(), "{input}");
+    }
+}
+
+/// B15-U4, W391: the leg box takes the throat's own weld: 3 / cos 30° in a 60 degree corner, a sheet's 1.41
+/// as 1.994; a box that says the same size already stays as written.
+#[test]
+fn switching_between_throat_and_leg_keeps_the_weld_s_size() {
+    let mut state = WeldPanelState::default();
+    for (throat, per_throat, before, want) in [
+        ("3", std::f64::consts::SQRT_2, "4.2", "4.2"),
+        ("3", 1.154_700_538, "4.2", "3.464"),
+        ("1.41", std::f64::consts::SQRT_2, "4.2", "1.994"),
+        ("1.41", std::f64::consts::SQRT_2, "2", "2"),
+        ("1.41", 1.154_700_538, "2", "1.628"),
+        ("plate/2", std::f64::consts::SQRT_2, "8", "8"),
+    ] {
+        (state.size.a, state.size.z, state.leg_per_throat) = (throat.into(), before.into(), per_throat);
+        sections::size::carry_size(&mut state);
+        assert_eq!(state.size.z, want, "a {throat}, {per_throat} times");
     }
 }
 

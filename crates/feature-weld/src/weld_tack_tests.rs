@@ -2,8 +2,8 @@
 //! to end, one tack in the middle, a short joint, tacks that overlap in any order, a tack rounded
 //! past the end, input refused); the domes on a T joint, a thin stem, a butt joint and a tube
 //! standing on a plate against their volumes (the tube's tack meeting it along its length), the
-//! parts unchanged; picked points moved onto the joint or refused; free-form and broken paths
-//! refused; tacks on a joint found between two parts (as on its drawn path, and following the
+//! parts unchanged; picked points moved onto the joint or refused; a free curve tacked as a
+//! line is, broken paths refused; tacks on a joint found between two parts (as on its drawn path, and following the
 //! parts turned, moved and read back; a joint naming a third part refused); tacks bridging a gap
 //! with a notice (found or drawn, a butt's gap evenly, following the parts moved), the gap the
 //! parts' distance wherever the path is drawn, a tack held at its place where the gap widens along
@@ -75,6 +75,19 @@ fn count_and_length_run_from_end_to_end_and_one_tack_sits_in_the_middle() {
     assert_eq!(spans, vec![[90.0, 110.0]]);
 }
 
+/// B49-8: a row whose last tack ends a rounding past the joint's end (3 · (96.3 / 3) + 10 against 106.3)
+/// is not told cut, nor tacks end to end (20 long every 20) told to overlap.
+#[test]
+fn a_row_that_ends_at_the_joint_s_end_is_not_told_cut() {
+    for count in [4, 7] {
+        let (spans, notices) = tack_spans(106.3, &TackPlacement::Count { count, length: 10.0 }).unwrap();
+        assert_eq!(spans.len(), count);
+        assert!(notices.is_empty(), "{count}: {notices:?}");
+    }
+    let (spans, notices) = tack_spans(100.0, &TackPlacement::Pitch { length: L, pitch: 20.0 }).unwrap();
+    assert_eq!((spans.len(), notices.len()), (5, 0), "{notices:?}");
+}
+
 #[test]
 fn a_joint_shorter_than_a_tack_gets_one_tack_cut_to_it() {
     let (spans, notices) = tack_spans(15.0, &TackPlacement::Pitch { length: L, pitch: 50.0 }).unwrap();
@@ -91,9 +104,9 @@ fn tacks_closer_than_their_length_overlap_with_a_notice() {
 
 #[test]
 fn overlaps_are_found_whatever_the_order_of_the_tacks() {
-    let (_, notices) = clip(200.0, vec![[150.0, 170.0], [30.0, 50.0]]);
+    let (_, notices) = clip([0.0, 200.0], vec![[150.0, 170.0], [30.0, 50.0]]);
     assert!(notices.is_empty(), "{notices:?}");
-    let (spans, notices) = clip(300.0, vec![[0.0, 100.0], [200.0, 210.0], [50.0, 60.0]]);
+    let (spans, notices) = clip([0.0, 300.0], vec![[0.0, 100.0], [200.0, 210.0], [50.0, 60.0]]);
     assert_eq!(spans, vec![[0.0, 100.0], [200.0, 210.0], [50.0, 60.0]]);
     assert_eq!(notices, vec![TackNotice::Overlap { tack: 0 }, TackNotice::Overlap { tack: 2 }]);
 }
@@ -323,13 +336,24 @@ fn tacks_follow_a_tube_standing_on_a_plate() {
 }
 
 #[test]
-fn free_form_and_broken_paths_are_refused() {
-    let (plate, stem, _) = tee(8.0);
+fn a_free_curve_takes_tacks_as_a_line_does_and_broken_paths_are_refused() {
+    let (plate, stem, path) = tee(8.0);
+    // the joint's own line as one cubic: the same tacks, by pitch and at a point 25 along
+    let points = [-100.0, -40.0, 60.0, 100.0].map(|x| [x, -4.0, 0.0, 1.0]).to_vec();
+    let free = vec![Curve::Nurbs { degree: 3, points, knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0] }];
+    let own = [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))];
+    let at = TackPlacement::Points { length: L, points: vec![[-75.0, -4.0, 0.0]] };
+    for placement in [TackPlacement::Pitch { length: L, pitch: 50.0 }, at] {
+        let lay = |path: &[Curve]| tack_weld(&TackJoint { path: path.to_vec(), faces: own }, &placement).unwrap();
+        let (line, free) = (lay(&path), lay(&free));
+        assert_eq!((free.bodies.len(), free.notices.len()), (line.bodies.len(), 0));
+        for (a, b) in free.places.iter().zip(&line.places) {
+            assert!((0..2).all(|k| len(sub(a[k], b[k])) < 1e-4), "{a:?} {b:?}");
+        }
+        free.bodies.iter().for_each(|tack| near(vol(tack), quarter(L), "a tack on a free curve"));
+    }
     let faces = [(&plate, 0), (&stem, 0)];
-    let spline = Curve::Nurbs { degree: 1, points: vec![[0.0, -4.0, 0.0, 1.0], [10.0, -4.0, 0.0, 1.0]], knots: vec![0.0, 0.0, 1.0, 1.0] };
     let placement = TackPlacement::Count { count: 1, length: L };
-    let got = tack_weld(&TackJoint { path: vec![line([-10.0, -4.0, 0.0], [0.0, -4.0, 0.0]), spline], faces }, &placement);
-    assert!(matches!(got, Err(TackRefusal::NotLineOrArc { piece: 1 })), "{got:?}");
     let broken = vec![line([-50.0, -4.0, 0.0], [0.0, -4.0, 0.0]), line([1.0, -4.0, 0.0], [50.0, -4.0, 0.0])];
     let got = tack_weld(&TackJoint { path: broken, faces }, &placement);
     assert_eq!(got.err(), Some(TackRefusal::Invalid("joint pieces that do not meet end to end")));

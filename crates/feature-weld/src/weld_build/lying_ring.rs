@@ -26,8 +26,9 @@ use crate::weld_groove::MARK_HEIGHT;
 
 type P3 = [f64; 3];
 
-const NO_ROOM: WeldBuildRefusal =
-    WeldBuildRefusal::WrongJoint("no fillet fits on this side of the ring: the flat face ends beside it, or the ring is too narrow inside");
+const NO_ROOM: WeldBuildRefusal = WeldBuildRefusal::WrongJoint(
+    "no fillet fits on this side of the ring: the flat face ends beside it, or the ring is too narrow inside",
+);
 
 /// A ring lying on a flat face.
 pub(super) struct Lying {
@@ -93,8 +94,7 @@ pub(super) fn found(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Vec<Lyin
         // the side the face was clicked on, else the wire
         let side = [clicked, wire.at].into_iter().flatten().map(|q| out(q).0 - major).find(|d| d.abs() > 1e-6);
         let side = side.map_or(1.0, f64::signum);
-        let start =
-            wire.at.and_then(|q| vunit(out(q).1)).or_else(|| vunit(cross(n, [1.0, 0.0, 0.0]))).or_else(|| vunit(cross(n, [0.0, 1.0, 0.0])))?;
+        let start = wire.at.and_then(|q| vunit(out(q).1)).or_else(|| vunit(cross(n, [1.0, 0.0, 0.0]))).or_else(|| vunit(cross(n, [0.0, 1.0, 0.0])))?;
         // (a wire's skin may be in several pieces)
         let foot = vsub(centre, vscale(n, minor));
         let same = |r: &Lying| {
@@ -182,20 +182,6 @@ impl Lying {
     }
 }
 
-struct Section {
-    region: Region2,
-    /// How far out from under the wire's middle the bead reaches along the flat face.
-    reach: f64,
-    /// A point of the bead just out of its corner: up off the face, out from the axis.
-    inside: [f64; 2],
-    /// The wire's middle and its radius.
-    wire: (Vec2, f64),
-    /// Its toes on the flat face and up the wire, the corner its legs are measured from, and its face as laid.
-    toes: [Vec2; 2],
-    corner: Vec2,
-    face: FilletFace,
-}
-
 impl Section {
     /// It in one with the root of a penetration `asked`, no deeper than its two parts hold, and what the user is told of
     /// the one asked. `walls`: how thick the flat face's part is, and the wire's own wall, each with its part's name.
@@ -223,6 +209,20 @@ impl Section {
             Err(why) => (self, Some(why)),
         }
     }
+}
+
+struct Section {
+    region: Region2,
+    /// How far out from under the wire's middle the bead reaches along the flat face.
+    reach: f64,
+    /// A point of the bead just out of its corner: up off the face, out from the axis.
+    inside: [f64; 2],
+    /// The wire's middle and its radius.
+    wire: (Vec2, f64),
+    /// Its toes on the flat face and up the wire, the corner its legs are measured from, and its face as laid.
+    toes: [Vec2; 2],
+    corner: Vec2,
+    face: FilletFace,
 }
 
 /// The fillet of `s` along each ring its picks name ([`found`]), on the side clicked, the other one, or

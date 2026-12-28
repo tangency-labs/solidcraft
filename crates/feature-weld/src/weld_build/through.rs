@@ -72,12 +72,7 @@ struct Level {
 
 /// The fillet `s` round a part in an opening. `None` for any other weld, and where a bead of it does not
 /// build so: the other builders take the parts as they are.
-pub(super) fn fillet(
-    s: &WeldSettings,
-    parts: &[(&str, &Body)],
-    task: Option<&WeldTask>,
-    curved: bool,
-) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+pub(super) fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
     // (a plate between walls picked one by one: over its rounded corners)
     if !s.all_around
         && let Some((built, _)) = over_rounds(s, parts, curved)
@@ -256,6 +251,23 @@ fn over_rounds(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) -> Optio
     Some((built, count))
 }
 
+/// Tells how many corners of a plate in a duct the beads `built` of the fillet `s`, its walls picked one by one, leave
+/// bare between two of them: rounded too wide or cut off, the plate lets the weld stop there and start again on the
+/// next wall (B33-7). All around has its own words for it ([`EACH_WALL`]).
+pub(super) fn corners_told(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) {
+    let Some((_, corners)) = open_corners(s, parts) else { return };
+    let bare = corners.iter().filter(|corner| built.bodies.iter().all(|bead| distance_within(bead, corner.spot, TOUCH) > TOUCH)).count();
+    if bare == 0 {
+        return;
+    }
+    let told = WeldNotice::Curved(format!(
+        "{bare} rounded or cut-off corner(s) of the plate between the walls picked stay bare: the weld stops there and starts again on the next wall."
+    ));
+    if !built.notices.contains(&told) {
+        built.notices.push(told);
+    }
+}
+
 /// The beads on the sides `s` asks for, each round the joint: `arrow` on the face picked, `other` on the
 /// far one. `None` where the one picked does not build.
 fn sides(
@@ -393,17 +405,20 @@ fn rim(body: &Body, face: usize, root: P3) -> Option<Vec<(usize, Vec<P3>)>> {
 /// The points of `rim`, each once, in the plane of the face: out from the side of `at` and along it.
 fn outline(rim: &[(usize, Vec<P3>)], at: &Corner) -> Vec<[f64; 2]> {
     let along = cross(at.m, at.out);
-    rim.iter().flat_map(|(_, pts)| &pts[..pts.len() - 1]).map(|&p| vsub(p, at.root)).map(|off| [dot(off, at.out), dot(off, along)]).collect()
+    rim.iter()
+        .flat_map(|(_, pts)| &pts[..pts.len() - 1])
+        .map(|&p| vsub(p, at.root))
+        .map(|off| [dot(off, at.out), dot(off, along)])
+        .collect()
 }
 
 /// Whether the part with the side of `at` lies within `rim`, however open that is at a side. Else the rim is the
 /// outline of a plate between the part's walls.
 fn within(rim: &[(usize, Vec<P3>)], at: &Corner) -> bool {
     let points = outline(rim, at);
-    let ahead = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .filter(|(p, q)| (p[1] > 0.0) != (q[1] > 0.0) && p[0] + (q[0] - p[0]) * p[1] / (p[1] - q[1]) > -PAST);
+    let ahead = points.iter().zip(points.iter().cycle().skip(1)).filter(|(p, q)| {
+        (p[1] > 0.0) != (q[1] > 0.0) && p[0] + (q[0] - p[0]) * p[1] / (p[1] - q[1]) > -PAST
+    });
     ahead.count() % 2 == 1
 }
 

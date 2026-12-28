@@ -3464,8 +3464,8 @@ pub fn joints_found_between(
         let (at, normal, _) = plane.is_planar();
         let (from, to) = ((start - at).dot(normal), (end - at).dot(normal));
         let one_side = from * to > 0.0 && from.abs().min(to.abs()) > off;
-        let climbs =
-            from.abs().max(to.abs()) > off && (from - to).abs() >= 0.25 * start.distance(end);
+        let climbs = from.abs().max(to.abs()) > off
+            && (from - to).abs() >= 0.25 * start.distance(end);
         Ok(one_side || climbs)
     };
     for (on, face, (other, other_face)) in [(a, f, (b, g)), (b, g, (a, f))] {
@@ -5569,9 +5569,7 @@ fn kept_with_gaps<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        keeps_material, kept_with_gaps, overlap_in_part, turned_gap, Profile, Rod, WallCut,
-    };
+    use super::{keeps_material, kept_with_gaps, overlap_in_part, turned_gap, Profile, Rod, WallCut};
 
     /// A gap is told only between stretches that are kept: an end facing a stretch that is no
     /// joint is where the bead stops (`CodeRabbit` on #29090).

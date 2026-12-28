@@ -115,17 +115,7 @@ pub(crate) fn floors_under(top: &Body, below: &Body, parts: &[&Body], wall: usiz
     {
         let gaps = [floor.gap, gap].into_iter().filter(|gap| *gap > tol).collect();
         let on = vec![floor.part, tilted];
-        return Ok(Some(Floors {
-            hole,
-            pieces: vec![whole],
-            down: Vec::new(),
-            raised,
-            on,
-            gaps,
-            lower: Vec::new(),
-            run_over: Vec::new(),
-            open: Vec::new(),
-        }));
+        return Ok(Some(Floors { hole, pieces: vec![whole], down: Vec::new(), raised, on, gaps, lower: Vec::new(), run_over: Vec::new(), open: Vec::new() }));
     }
     if found.is_empty() || (found.len() < 2 && !deeper) {
         return Ok(None);

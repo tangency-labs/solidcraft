@@ -31,3 +31,9 @@ pub(super) fn stopped(fill: &RevolvedFill, mut built: BuiltWeld) -> Result<Built
     }
     Ok(built)
 }
+
+/// Whether `notice` says a hole or a notch interrupts the whole joint: lengths laid along the beads left of
+/// it are clear of it.
+pub(super) fn tells(notice: &WeldNotice) -> bool {
+    matches!(notice, WeldNotice::Groove(note) if note.text.starts_with("a hole or a notch interrupts the seam"))
+}

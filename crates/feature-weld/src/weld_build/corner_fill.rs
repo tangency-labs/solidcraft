@@ -32,7 +32,7 @@ mod round;
 pub(super) use cut_wall::wall_feet;
 
 mod seam;
-pub(super) use seam::{one_run, rip_alone};
+pub(super) use seam::{once, one_run, rip_alone};
 
 mod sharp;
 pub(super) use sharp::sharp;

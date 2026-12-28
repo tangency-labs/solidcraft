@@ -383,13 +383,7 @@ fn an_opening_of_the_other_body_under_a_toe_keeps_the_legs_asked() {
     use solidcore::boolean::api_brep::boolean_difference;
     let mut k = kernel();
     let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
-    for (from, to) in [
-        (40.0, 60.0),
-        (51.0, 52.0),
-        (49.5, 50.5),
-        (20.0, 80.0),
-        (60.0, 101.0),
-    ] {
+    for (from, to) in [(40.0, 60.0), (51.0, 52.0), (49.5, 50.5), (20.0, 80.0), (60.0, 101.0)] {
         let (web, side, base, _) = tee(&mut k);
         let cut = block(&mut k, [-1.0, from, -1.0], [31.0, to - from, 12.0]);
         let base = boolean_difference(&mut k, base, cut).unwrap();
@@ -449,12 +443,7 @@ fn a_bead_ends_along_the_side_of_a_plate_crossed_at_an_angle() {
     ] {
         // the web's foot from y -20 to 120, 10 along x, its sides through (30, 0) and (40, 0)
         let at = |x: f64, y: f64| [x + lean * y, y, 10.0];
-        let corners = [
-            at(30.0, -20.0),
-            at(40.0, -20.0),
-            at(40.0, 120.0),
-            at(30.0, 120.0),
-        ];
+        let corners = [at(30.0, -20.0), at(40.0, -20.0), at(40.0, 120.0), at(30.0, 120.0)];
         let sides: Vec<Curve> = (0..4)
             .map(|j| line(corners[j], corners[(j + 1) % 4]))
             .collect();
@@ -485,16 +474,11 @@ fn a_bead_ends_along_the_side_of_a_plate_crossed_at_an_angle() {
         assert!(state(&k, &web, &base) == before, "a part changed");
         assert!(notices.is_empty(), "lean {lean}, x {x}: {notices:?}");
         let points = tessellate_boundaries(&k, &body, 2.0).unwrap().points;
-        assert!(points
-            .iter()
-            .all(|p| (-SLACK..=100.0 + SLACK).contains(&p.y)));
+        assert!(points.iter().all(|p| (-SLACK..=100.0 + SLACK).contains(&p.y)));
         let stretch = (1.0 + lean * lean).sqrt();
         for y in [0.0, 100.0] {
             let toe = Point3::new(x + lean * y + way * LEG * stretch, y, 10.0);
-            assert!(
-                points.iter().any(|p| p.distance(toe) < 2.0 * SLACK),
-                "{toe:?}"
-            );
+            assert!(points.iter().any(|p| p.distance(toe) < 2.0 * SLACK), "{toe:?}");
         }
         let (v, want) = (volume(&k, &mut body, ACCURACY), 1800.0 * stretch);
         assert!((v - want).abs() <= 1e-5 * want, "{v} not {want}");
@@ -565,11 +549,7 @@ fn a_tapered_end_s_toe_between_two_parts_is_read_under_its_leg_law() {
             .unwrap_or_else(|e| panic!("cut from y {from}: {e:?}"));
         assert_eq!(read.past, open, "cut from y {from}: {read:?}");
         let places = read.places.unwrap_or_default();
-        assert_eq!(
-            places.len(),
-            usize::from(open),
-            "cut from y {from}: {places:?}"
-        );
+        assert_eq!(places.len(), usize::from(open), "cut from y {from}: {places:?}");
         for p in places {
             assert!(
                 (27.59..=30.0 + SLACK).contains(&p.x)
@@ -753,10 +733,7 @@ fn a_toe_past_the_plate_s_edge_along_a_slanted_joint_gets_the_leg_that_fits() {
             .toes_on_bodies(&k, [&web, &base], [LEG, asked], &[])
             .unwrap_err();
         leg = err.fit().unwrap().size;
-        assert!(
-            (leg - fits).abs() < 1e-3,
-            "legs of {asked}: {leg} not {fits}"
-        );
+        assert!((leg - fits).abs() < 1e-3, "legs of {asked}: {leg} not {fits}");
     }
     let (v, at) = told(&mut k, (web, side), (base, top), &joint, leg).unwrap();
     assert!((v - 2496.0).abs() <= 0.25, "{v}");
@@ -950,7 +927,10 @@ fn a_tee_has_one_joint_and_a_web_above_its_base_none() {
     let mut ends = [over.min(), over.max()].map(|t| joint.curve.evaluate_point(&k, t).unwrap());
     ends.sort_by(|p, q| p.y.total_cmp(&q.y));
     for (end, y) in ends.iter().zip([0.0, 100.0]) {
-        assert!(end.distance(Point3::new(45.0, y, 10.0)) <= ZONE, "{ends:?}");
+        assert!(
+            end.distance(Point3::new(45.0, y, 10.0)) <= ZONE,
+            "{ends:?}"
+        );
     }
     let above = block(&mut k, [45.0, 0.0, 11.0], [10.0, 100.0, 50.0]);
     let side = face_at(&k, &above, [45.0, 50.0, 11.0], [45.0, 0.0, 36.0]);
@@ -1840,8 +1820,8 @@ fn a_slot_narrower_than_the_step_between_two_stations_cuts_the_joint() {
             let mut got = Vec::new();
             for joint in &found {
                 let over = joint.curve.natural_interval();
-                let ys =
-                    [over.min(), over.max()].map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+                let ys = [over.min(), over.max()]
+                    .map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
                 got.push((ys[1] - ys[0]).abs());
                 let Some(cut) = joint.cut_short else {
                     assert_eq!(lengths.len(), 1, "{name}: not cut short: {joint:?}");

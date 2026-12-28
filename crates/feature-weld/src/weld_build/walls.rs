@@ -10,8 +10,8 @@ use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2};
 use solidcraft_kernel::{Body, extrude_planar_regions, union_all};
 
 use super::{
-    Asking, BuiltWeld, Picked, Result, WeldNotice, arr, boxes_beyond, build_as_is, cross, dot, fillet_joints, fillet_size, joint_faces, on_face,
-    open_foot, picked, standing_first, to_segment, vadd, vscale, vsub, vunit,
+    Asking, BuiltWeld, Picked, Result, WeldNotice, arr, boxes_beyond, build_as_is, cross, dot, fillet_joints, fillet_size, joint_faces, on_face, open_foot,
+    picked, standing_first, to_segment, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletSize};
@@ -86,11 +86,6 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
     }
     super::row_not_shown(s, &mut built.notices);
     Some(Ok((built, None)))
-}
-
-/// Whether the fillet `s`, its runs picked one by one, turns at a corner where the walls stand apart ([`around`]).
-pub(super) fn turns_corners(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
-    !s.all_around && closed(s, parts).is_some()
 }
 
 /// Whether the weld `s`, all around, goes round walls that close a box.
@@ -352,4 +347,9 @@ pub(super) fn prism(outline: &[P3], m: P3, high: f64) -> Option<Body> {
     }
     let points = cad_geom::section_points::counter_clockwise(points);
     extrude_planar_regions(&plane, &[Region2 { outer: Loop2::polygon(&points), holes: Vec::new() }], 0.0, high).ok()
+}
+
+/// Whether the fillet `s`, its runs picked one by one, turns at a corner where the walls stand apart ([`around`]).
+pub(super) fn turns_corners(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    !s.all_around && closed(s, parts).is_some()
 }

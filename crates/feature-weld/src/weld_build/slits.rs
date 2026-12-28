@@ -6,8 +6,8 @@
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, extrude_planar_regions, union_all};
 
-use super::{BuiltWeld, WeldNotice};
 use super::{GAP_SLACK, StraightCorner, corner_with_openings, direct, joint_faces, level, thinner_sheet, vadd, vscale};
+use super::{BuiltWeld, WeldNotice};
 use crate::weld::WeldSettings;
 use crate::weld_fillet::{FilletFace, FilletNotice, FilletPick, FilletSize};
 use crate::weld_tolerance::{Deviation, Joint, Sizes, throat_of_legs};

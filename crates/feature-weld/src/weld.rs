@@ -183,9 +183,14 @@ impl WeldPath {
     pub const MAX_CURVES: usize = 1000;
     const MAX_ID_BYTES: usize = 256;
 
+    /// It names its sketch alone: tacks at points of the sketch with no curve picked (W89).
+    pub fn names_nothing(&self) -> bool {
+        self.curves.is_empty() && self.contours.is_empty()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let ids = || self.curves.iter().chain(self.contours.iter().flatten());
-        if ids().next().is_none() || ids().count() > Self::MAX_CURVES || self.contours.iter().any(Vec::is_empty) {
+        if ids().count() > Self::MAX_CURVES || self.contours.iter().any(Vec::is_empty) {
             return Err(format!("a weld's path needs 1 to {} sketch curves", Self::MAX_CURVES));
         }
         if ids().any(|id| id.is_empty() || id.len() > Self::MAX_ID_BYTES || id.chars().any(char::is_control)) {
@@ -1061,8 +1066,19 @@ impl WeldSettings {
         }
         if let Some(path) = &self.path {
             path.validate()?;
-            // (a seam along a guide sketch keeps the picks that name its sheets, SE16)
-            if self.weld_type != "seam" && self.picks.values().any(|group| !group.is_empty()) {
+            // tacks at points stand on the path's curves, or on its sketch alone (W89)
+            let at_points = self.weld_type == "tack" && self.tack_mode == "points";
+            if path.names_nothing() && !at_points {
+                return Err(format!("a weld's path needs 1 to {} sketch curves", WeldPath::MAX_CURVES));
+            }
+            let own = |(group, picks): (&String, &Vec<WeldPick>)| {
+                picks.is_empty() || (at_points && group == "point" && picks.iter().all(|pick| pick.point.is_some()))
+            };
+            if self.layer_within() && (!path.curves.is_empty() || self.flip_up) {
+                return Err("a layer on part of a face takes closed contours as its path, no single curves, and is not flipped up".into());
+            }
+            // (a seam along a guide sketch keeps the picks that name its sheets, SE16; a layer on part of a face, the face)
+            if self.weld_type != "seam" && !self.layer_within() && !self.picks.iter().all(own) {
                 return Err("a floating weld's path takes the place of its picks: give one or the other".into());
             }
         } else if self.angle.is_some()

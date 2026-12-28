@@ -149,17 +149,6 @@ fn a_hole_past_the_standard_s_plug_is_told_w510() {
     assert!(small.contains("15.80 mm wide") && small.contains("16.00 mm") && small.contains("4.5.5.1"), "{small}");
 }
 
-/// W583: a plug's symbol gives its hole where the parts meet (ISO 2553:2019 5.6, 5.7): r 6 is 12 round, a stadium
-/// 40 x 12 is a slot 12 wide, and a hole sunk from r 9.5 to r 5.5 at the part below is 11.
-#[test]
-fn the_width_of_a_hole_is_read_where_the_parts_meet_w583() {
-    for (tool, wide, slot) in [(round_hole(), 12.0, false), (stadium(40.0, 12.0), 12.0, true), (turned(5.0, -1.0, 10.0, T + 1.0), 11.0, false)] {
-        let top = upper(0.0, vec![tool]);
-        let read = faying_width(&top, &lower(60.0), wall(&top, IN, X)).unwrap();
-        assert!((read.0 - wide).abs() < 1e-6 && read.1 == slot, "{read:?}, not {wide}");
-    }
-}
-
 #[test]
 fn a_slot_fills_flush_and_partly() {
     let area = 28.0 * 12.0 + ROUND;
@@ -264,7 +253,7 @@ fn a_hole_in_a_round_sleeve_is_filled_to_the_sleeve_s_own_faces_w426() {
     let p = plug_weld(&sleeve, &whole, hole, &PlugStyle::default()).unwrap();
     close(volume(&p), 456.756_157);
     assert_eq!(p.gap, None);
-    let (mouth, way) = hole_mouth(&sleeve, &whole, hole).unwrap();
+    let (mouth, way) = mouth_among(&sleeve, &whole, &[], hole).unwrap();
     assert!((mouth[2] - 24.0).abs() < 0.2 && mouth[1].abs() < 1e-3 && (mouth[0] - 30.0).abs() < 1e-3 && way[2] > 0.999, "{mouth:?} {way:?}");
     assert!(matches!(plug_weld(&sleeve, &tube(33.0), hole, &PlugStyle::default()), Err(PlugRefusal::FloorShort { .. })));
     let convex = PlugStyle { face: PlugFace::Convex { height: 1.0, shape: None }, ..PlugStyle::default() };
@@ -832,8 +821,9 @@ fn a_washer_on_the_base_is_filled_over_and_a_pipe_there_is_not_w637() {
 #[ignore = "a timing: run it alone"]
 fn time_twenty_slots_with_a_tab_in_each_w521() {
     let at = |k: u32| 30.0 * f64::from(k);
-    let slotted = (0..20)
-        .fold(cuboid([-30.0, -40.0, 0.0], [600.0, 40.0, 10.0]), |plate, k| cut(plate, cuboid([at(k) - 3.3, -10.3, -1.0], [at(k) + 3.3, 10.3, 11.0])));
+    let slotted = (0..20).fold(cuboid([-30.0, -40.0, 0.0], [600.0, 40.0, 10.0]), |plate, k| {
+        cut(plate, cuboid([at(k) - 3.3, -10.3, -1.0], [at(k) + 3.3, 10.3, 11.0]))
+    });
     let tabs: Vec<Body> = (0..20).map(|k| cuboid([at(k) - 3.0, -10.0, -20.0], [at(k) + 3.0, 10.0, 10.0])).collect();
     let start = std::time::Instant::now();
     for tab in &tabs {
@@ -895,7 +885,7 @@ fn welded_round(plate: &Body, part: &Body, want: f64, pieces: usize, z: [f64; 2]
         assert_eq!(plug.body.lumps().unwrap().len(), pieces, "pieces");
         let b = plug.body.exact_bounds().unwrap();
         assert!((b.min.z - z[0]).abs() < 1e-6 && (b.max.z - z[1]).abs() < 1e-6, "z {} to {}, not {z:?}", b.min.z, b.max.z);
-        let (at, _) = hole_mouth(plate, part, wall).unwrap();
+        let (at, _) = mouth_among(plate, part, &[], wall).unwrap();
         assert!(mouth.is_none_or(|m| (0..3).all(|k| (at[k] - m[k]).abs() < 1e-6)), "the symbol at {at:?}, not {mouth:?}");
     }
 }
@@ -1124,7 +1114,8 @@ fn a_tab_in_any_plate_is_filled_round_w570() {
 /// more than 20 m from the origin: the same volumes, in one piece.
 #[test]
 fn a_part_in_a_hole_turned_moved_and_far_off_is_filled_the_same_w570() {
-    let far = |b: &Body| solidcraft_kernel::transform(b, [10_000.0, -20_000.0, 5_000.0].into(), Vec3::ZERO, [1.0, 2.0, 3.0].into(), 0.6).unwrap();
+    let far =
+        |b: &Body| solidcraft_kernel::transform(b, [10_000.0, -20_000.0, 5_000.0].into(), Vec3::ZERO, [1.0, 2.0, 3.0].into(), 0.6).unwrap();
     let slotted = || slab(10.0, vec![opening([20.6, 6.6], [0.0; 2])]);
     let tab = |z: f64| bar([20.0, 6.0], [0.0; 2], [-20.0, z]);
     let mut cases = crate::weld_motion_tests::Cases::default();
@@ -1309,4 +1300,15 @@ fn a_tab_standing_in_its_slot_is_filled_round_slottab() {
     assert!(matches!(high, Err(PlugRefusal::CrownTooHigh { fits }) if (fits - 0.4).abs() < 1e-6), "{high:?}");
     let dish = refused(PlugFace::Concave { depth: 1.0, shape: None });
     assert!(matches!(dish, Err(PlugRefusal::Dome(DomeRefusal::Holes))), "{dish:?}");
+}
+
+/// W583: a plug's symbol gives its hole where the parts meet (ISO 2553:2019 5.6, 5.7): r 6 is 12 round, a stadium
+/// 40 x 12 is a slot 12 wide, and a hole sunk from r 9.5 to r 5.5 at the part below is 11.
+#[test]
+fn the_width_of_a_hole_is_read_where_the_parts_meet_w583() {
+    for (tool, wide, slot) in [(round_hole(), 12.0, false), (stadium(40.0, 12.0), 12.0, true), (turned(5.0, -1.0, 10.0, T + 1.0), 11.0, false)] {
+        let top = upper(0.0, vec![tool]);
+        let read = faying_width(&top, &lower(60.0), wall(&top, IN, X)).unwrap();
+        assert!((read.0 - wide).abs() < 1e-6 && read.1 == slot, "{read:?}, not {wide}");
+    }
 }

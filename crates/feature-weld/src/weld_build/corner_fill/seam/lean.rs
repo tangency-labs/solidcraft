@@ -471,8 +471,11 @@ impl Lean<'_> {
         if self.up {
             told.extend(Seam::gap_over(s, inside * plan.sin, sheet + self.under));
             // (From/To and lengths run down the seam and on round the bends)
-            let points =
-                if self.corner { seam.course(&bead, corner, gap.wider, gap.top) } else { seam.straight_course(&bead, corner, gap.wider, gap.top) };
+            let points = if self.corner {
+                seam.course(&bead, corner, gap.wider, gap.top)
+            } else {
+                seam.straight_course(&bead, corner, gap.wider, gap.top)
+            };
             told.push(WeldNotice::PathLength { length: points.last().map_or(0.0, |last| last.0) });
             told.push(WeldNotice::PathCourse { points });
         }

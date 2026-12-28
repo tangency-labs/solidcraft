@@ -162,7 +162,13 @@ impl<'a> Part<'a> {
         if let Some(own) = surf.filter(Surf::round) {
             unsplit(self.body, f, &own, &mut round_it);
         }
-        let face = Rc::new(Face { surf, rims: round_it, starts: RefCell::default(), beyond: RefCell::default(), left: RefCell::default() });
+        let face = Rc::new(Face {
+            surf,
+            rims: round_it,
+            starts: RefCell::default(),
+            beyond: RefCell::default(),
+            left: RefCell::default(),
+        });
         self.faces.borrow_mut().insert(f, face.clone());
         face
     }

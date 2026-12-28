@@ -28,7 +28,10 @@ fn beside(j: &FoundJoint, parts: &[(&str, &Body)], p: &Picked, first: usize) -> 
 
 /// The joint of `rounds` that `p` names: along its own edge, else along the round end it lies on.
 pub(super) fn of_pick<'j>(rounds: &'j [FoundJoint], parts: &[(&str, &Body)], p: &Picked, first: usize) -> Option<&'j FoundJoint> {
-    rounds.iter().filter(|j| may_be_round(parts, p) && beside(j, parts, p, first)).max_by_key(|j| p.edge && p.part == first && j.edge.1 == p.index)
+    rounds
+        .iter()
+        .filter(|j| may_be_round(parts, p) && beside(j, parts, p, first))
+        .max_by_key(|j| p.edge && p.part == first && j.edge.1 == p.index)
 }
 
 /// `picked` with the flush joints of `all` that run on from them end to end, where together they close a loop.

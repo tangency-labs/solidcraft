@@ -1,7 +1,5 @@
-//! Joints a pick names beside the inside corners and flush joints
-//! ([`joint_weld_type`](super::joint_weld_type)), for the weld type the Weld panel proposes: a flush
-//! outside corner, two sheets with uneven ends, and the seams of one folded part. Each names a type
-//! whose builder takes the joint.
+//! What a flush joint says of the weld made there, for the weld type the Weld panel proposes and what a refused
+//! fillet tells: an edge weld's, or the butt weld of a flat frame's mitred corner.
 
 use solidcraft_kernel::Body;
 use solidcraft_kernel::api::Vec3;

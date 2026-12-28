@@ -122,7 +122,7 @@ pub enum StakeRefusal {
     /// The web stands `gap` under the top sheet at the path's start, as far as the zone reaches
     /// (a new weld's depth, the sheet's thickness) or further: the zone cannot reach it. (Less is
     /// built, with [`StakeNotice::Gap`].)
-    #[error("the web stands {gap} under the top sheet, out of the weld's reach: close the gap to under {reach}")]
+    #[error("the web stands {gap:.2} mm under the top sheet, out of the weld's reach: close the gap to under {reach:.2} mm")]
     WebApart { gap: f64, reach: f64 },
     /// The web reaches `by` up into the top sheet at the path's start, as far as its outer face or
     /// further: no sheet is left to weld through. (Less is built, with [`StakeNotice::Overlap`].)

@@ -107,8 +107,7 @@ pub(super) fn right_through(deep: f64) -> WeldNotice {
 }
 
 /// Told of a raised or hollow face asked on the inside of a filled corner.
-pub(super) const FLAT_INSIDE: &str =
-    "On the inside of this corner the weld is drawn flat: a raised or hollow face is laid on its outside only for now.";
+pub(super) const FLAT_INSIDE: &str = "On the inside of this corner the weld is drawn flat: a raised or hollow face is laid on its outside only for now.";
 
 /// The weld that `fill` lays in each of the layers `asked`.
 pub(super) fn in_layers((layers, told): Asked, fill: impl Fn(&WeldSettings, Layer) -> Option<BuiltWeld>) -> Option<BuiltWeld> {

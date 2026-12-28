@@ -796,6 +796,26 @@ fn a_plug_s_depth_of_filling_stands_inside_its_sign() {
     }
 }
 
+/// W135: a hole welded shut takes the basic symbol in every standard: one plain reference line, no
+/// sign on it, and the words in the tail after what it said; a fillet is kept.
+#[test]
+fn a_hole_welded_shut_has_the_basic_symbol_with_words_in_its_tail() {
+    let plug = WeldSide { kind: Kind::Plug, size: None, length_mm: None, contour: Some(Contour::Flush), ..fillet(5.0) };
+    let n = Weld { arrow_side: Some(plug), other_side: None, all_round: false, field: true, tail: None };
+    for (typed, want) in [(None, "hole welded shut"), (Some("135/WPS 12"), "135/WPS 12/hole welded shut")] {
+        let shut = Weld { tail: typed.map(str::to_owned), ..n.clone() }.as_hole_shut();
+        assert!(shut.field && shut.arrow_side.is_none() && shut.other_side.is_none());
+        for convention in [a(IdentificationLine::Below), Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
+            let d = draw(&shut, convention);
+            assert!(!d.items.iter().any(|item| matches!(item, Item::Stroke { pattern: Some(_), .. })), "no dashed line");
+            assert_eq!(d.text.iter().map(|t| (t.role, t.text.as_str())).collect::<Vec<_>>(), [(TextRole::Tail, want)]);
+        }
+    }
+    let full = "x".repeat(MAX_TAIL_BYTES);
+    assert_eq!(Weld { tail: Some(full.clone()), ..n }.as_hole_shut().tail, Some(full), "a full tail keeps what was typed");
+    assert_eq!(note().as_hole_shut(), note());
+}
+
 /// ISO 2553:2019 Table 1 No. 22: a stake weld is a narrow triangle standing on its point on the
 /// reference line; 5.13 and Table 6 No. 5.3: its size d, the width at the faying surface, to its
 /// left. A seam's symbol turns into it, its width replaced by d; a fillet is kept.

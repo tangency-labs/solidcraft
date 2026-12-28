@@ -34,9 +34,9 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, PointClass};
 
 pub use corner::corner;
-use fit::{MOST_PIECES, fair, leg_edge, off_surface};
 pub use room::slack;
 pub use section::EndShape;
+use fit::{MOST_PIECES, fair, leg_edge, off_surface};
 use section::{Flaw, Leg, Section, Sig, THIN, Tracer, rows_on};
 use stock::Part;
 use surf::Surf;
@@ -169,14 +169,7 @@ impl Hull {
 
 impl Cover {
     pub fn new(body: &Body) -> Self {
-        Cover {
-            body: body.clone(),
-            room: OnceLock::new(),
-            place: OnceLock::new(),
-            skin: OnceLock::new(),
-            skin_place: OnceLock::new(),
-            skin_boxes: OnceLock::new(),
-        }
+        Cover { body: body.clone(), room: OnceLock::new(), place: OnceLock::new(), skin: OnceLock::new(), skin_place: OnceLock::new(), skin_boxes: OnceLock::new() }
     }
 
     /// Reads the part and closes its hollow now rather than at the first bead that comes near
@@ -244,7 +237,7 @@ impl Cover {
 
     /// The part with its hollow closed, or why it could not be closed: closed once for every
     /// weld and joint of the model ([`SKINS`]).
-    fn skin(&self) -> &Result<Body, String> {
+    pub fn skin(&self) -> &Result<Body, String> {
         self.skin.get_or_init(|| {
             let kept = SKINS.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((_, skin)) = kept.iter().find(|(part, _)| part.same_shape(&self.body)) {
@@ -335,7 +328,11 @@ fn own_axis(surfs: &[Option<Surf>]) -> Option<(f64, Vec3, Vec3)> {
 fn closed(part: &Part<'_>, surfs: &[Option<Surf>]) -> Result<Body, String> {
     let body = part.body;
     let Some((radius, along, origin)) = own_axis(surfs) else { return Ok(body.clone()) };
-    let mut bore: Vec<usize> = surfs.iter().enumerate().filter_map(|(f, s)| s.is_some_and(|s| s.bored_along(along, 1e-6)).then_some(f)).collect();
+    let mut bore: Vec<usize> = surfs
+        .iter()
+        .enumerate()
+        .filter_map(|(f, s)| s.is_some_and(|s| s.bored_along(along, 1e-6)).then_some(f))
+        .collect();
     if bore.is_empty() {
         return Ok(body.clone());
     }

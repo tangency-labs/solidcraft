@@ -9,8 +9,9 @@ use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::extrude_planar_regions;
 
 use super::{
-    BuiltWeld, DEFAULT_REACH_MM, FoundJoint, GAP_SLACK, JointKind, MARK_HEIGHT, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, bevels, cross,
-    dot, find_joints, joints_between, picked, run_length, to_segment, told, touching, vadd, vscale, vsub, vunit, wants_passes,
+    BuiltWeld, DEFAULT_REACH_MM, FoundJoint, GAP_SLACK, JointKind, MARK_HEIGHT, Picked, Result, TOUCH,
+    WeldBuildRefusal, WeldNotice, bevels, cross, dot, find_joints, joints_between, picked, run_length, to_segment, told, touching, vadd, vscale, vsub, vunit,
+    wants_passes,
 };
 use crate::weld::{BACKING_ROOTS, FLARE_GROOVES, WeldSettings};
 use crate::weld_groove::Seam;
@@ -57,11 +58,9 @@ fn cut(pair: [&Body; 2], j: &FoundJoint) -> bool {
     pair.iter().any(|body| {
         let bevels = bevels(body);
         !bevels.is_empty()
-            && body
-                .edge_faces_and_points()
-                .iter()
-                .filter(|(fs, _)| fs.iter().any(|&f| bevels.contains(&(f as usize))))
-                .any(|(_, pts)| pts.windows(2).any(|w| to_segment(middle, [[w[0].x, w[0].y, w[0].z], [w[1].x, w[1].y, w[1].z]]) <= t + TOUCH))
+            && body.edge_faces_and_points().iter().filter(|(fs, _)| fs.iter().any(|&f| bevels.contains(&(f as usize)))).any(|(_, pts)| {
+                pts.windows(2).any(|w| to_segment(middle, [[w[0].x, w[0].y, w[0].z], [w[1].x, w[1].y, w[1].z]]) <= t + TOUCH)
+            })
     })
 }
 

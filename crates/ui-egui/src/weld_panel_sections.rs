@@ -102,8 +102,6 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
                 render(sink, [Field::value("builds_as", "Builds as", &read)]);
             }
             WeldType::Butt => symbol_form::groove_choice(sink, "builds_as", "Builds as", &mut state.groove),
-            // (a layer on a sketch is one smooth layer: rows are laid on parts only)
-            WeldType::Surfacing if state.floating => state.surfacing_rows = false,
             WeldType::Surfacing => {
                 let mut rows = usize::from(state.surfacing_rows);
                 render(sink, [Field::choice("builds_as", "Builds as", &mut rows, &["One smooth layer", "Separate rows"])]);
@@ -111,9 +109,7 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
             }
             WeldType::Tack => {
                 let modes = [tr!("ui.weld.tack.pitch"), tr!("ui.weld.tack.count"), tr!("ui.weld.tack.points")];
-                // (on a sketch tacks are laid by pitch or count)
-                let offered = if state.floating { &modes[..2] } else { &modes[..] };
-                render(sink, [Field::choice("builds_as", "Builds as", &mut state.tack_mode, offered)]);
+                render(sink, [Field::choice("builds_as", "Builds as", &mut state.tack_mode, &modes)]);
             }
             _ => {}
         }
@@ -189,6 +185,9 @@ fn how_to(state: &WeldPanelState) -> &'static [&'static str] {
             WeldType::Surfacing => {
                 &["1. Click inside a closed contour of the sketch, or the lines round it.", "2. More contours of the same sketch: click each one."]
             }
+            WeldType::Tack if state.tack_mode == 2 => {
+                &["1. Click the sketch points where the tacks go.", "2. Click the sketch's lines too, to lay the tacks along them."]
+            }
             _ => &["1. Click the sketch's lines, or inside a closed contour to go round it.", "2. The weld follows the sketch when it changes."],
         };
     }
@@ -230,10 +229,20 @@ fn how_to(state: &WeldPanelState) -> &'static [&'static str] {
             "1. Click the stud's foot edge or its side: it is welded to the part it stands on.",
             "2. No stud part yet: click the plate where a stud of diameter d goes.",
         ],
-        WeldType::Surfacing => &["1. Click the face to build up.", "2. More faces of the same part: click each one."],
-        WeldType::Tack if state.tack_mode == 2 => {
-            &["1. Click a face or an edge at the joint of the two parts.", "2. Click the corners or sketch points where the tacks go."]
-        }
+        WeldType::Surfacing => &[
+            "1. Click the face to build up.",
+            "2. More faces of the same part: click each one.",
+            "3. Only part of a flat face: click inside a closed contour of a sketch too.",
+        ],
+        WeldType::Interface => &[
+            "1. Click one part, then the other: any face of each.",
+            "2. The faces that touch are found. The weld covers the whole area between them, with a line round its rim.",
+        ],
+        WeldType::Tack if state.tack_mode == 2 => &[
+            "1. Click a face or an edge at the joint of the two parts.",
+            "2. Click the corners or sketch points where the tacks go.",
+            "3. With no parts: click the sketch points alone, or with the sketch's lines.",
+        ],
         WeldType::Tack => {
             &["1. Click an edge or a face at the joint of the two parts.", "2. The tacks are spread along that joint. More joints: click each one."]
         }

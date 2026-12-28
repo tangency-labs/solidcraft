@@ -6,8 +6,8 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, FillOptions};
 
 use super::{
-    BuiltWeld, DoubleGroove, GroovePick, NoGroove, Result, Stretch, TOUCH, WeldBuildRefusal, WeldNote, WeldNotice, WeldSettings, arr, butt_lengths,
-    dot, faces_beside, vsub, vunit, wall_pieces,
+    BuiltWeld, DoubleGroove, GroovePick, NoGroove, Picked, Result, Stretch, TOUCH, WeldBuildRefusal, WeldNote, WeldNotice, WeldSettings, arr,
+    butt_lengths, dot, faces_beside, vsub, vunit, wall_pieces,
 };
 use crate::weld_groove::{interrupted, rounds_outline};
 
@@ -93,6 +93,7 @@ pub(super) fn laid(
     options: &FillOptions,
     double: DoubleGroove,
     unmarked: &dyn Fn(Box<NoGroove>) -> Result<BuiltWeld>,
+    strip: Option<&Picked>,
 ) -> Option<Result<BuiltWeld>> {
     let (a, b) = (pieces(left), pieces(right));
     let notched = |pick: &GroovePick<'_>| !notch_faces(pick.part, &pick.part.edge_faces_and_points(), pick.faces).is_empty();
@@ -104,7 +105,7 @@ pub(super) fn laid(
     let picks = [&left, &right];
     // (a joint that does not read so is refused or built as its own faces say)
     let open = interrupted(picks).ok()??;
-    Some(butt_lengths(s, parts, pair, picks, options, double, unmarked, Some(&open)))
+    Some(butt_lengths(s, parts, pair, picks, options, double, unmarked, Some(&open), strip))
 }
 
 /// What of the lengths `asked` lies on the stretches `open`.

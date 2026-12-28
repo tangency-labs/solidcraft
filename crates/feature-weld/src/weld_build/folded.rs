@@ -1,3 +1,15 @@
+//! The open corners of one folded part (a tray's corner, where two walls stop a gap apart: #24180
+//! B26-8, B31-6, B39-2), read on the part as it is. The walls' edges lie side by side but on no face
+//! of each other, so [`find_joints`](crate::weld_joints::find_joints) sees no joint there, and in the
+//! part cut in halves the cut's own faces are the nearest joint.
+//!
+//! Each such corner has two joints along one line: between the walls' large faces, on the side they
+//! close in, and between the walls' two ends, in the notch on the other side. The click tells which.
+
+use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::profiles::ProfileCurve;
+use solidcraft_kernel::{Body, EdgeCurveKind, PointClass};
+
 use super::{
     BuiltWeld, NEIGHBOUR_REACH, NO_FAR_CORNER_PICK, Picked, Result, SQUARE_FACE, TOUCH, WeldBuildRefusal, WeldNotice, arr, bead_run, distance_within,
     dot, folded_gap, hem, other_side_added, picked, seam, to_segment, vadd, vscale, vsub, vunit,
@@ -5,8 +17,8 @@ use super::{
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_joints::DEFAULT_REACH_MM;
 use crate::weld_mitre::touching_mitre;
-use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::{Body, EdgeCurveKind, PointClass};
+use crate::weld_tack::{RADIUS, TackJoint};
+
 /// A straight edge between two flat faces: its place in the part's edges, its ends, its unit
 /// direction, and its faces with their outward normals.
 struct Side {
@@ -15,6 +27,7 @@ struct Side {
     along: [f64; 3],
     faces: [(usize, [f64; 3]); 2],
 }
+
 /// One joint of an open corner.
 struct Corner {
     /// The walls' two edges side by side, and at each the joint's face and the edge's other face.
@@ -28,6 +41,7 @@ struct Corner {
     /// Between the walls' large faces, not between their ends.
     walls: bool,
 }
+
 impl Corner {
     /// The two walls' large faces at the corner, whichever joint this is: the same for every pair of
     /// edges a relief cuts the seam into.
@@ -42,6 +56,35 @@ impl Corner {
     fn outside(&self, body: &Body) -> Option<Self> {
         let mitred = self.walls && touching_mitre(body, self.behind[0], body, self.behind[1]);
         mitred.then_some(Self { faces: self.behind, behind: self.faces, walls: false, ..*self })
+    }
+
+    /// The corner over the outsides of the walls whose `ends` are mitred together: the line the two outsides meet on, and
+    /// the outsides. `None` for ends that are not (W618b).
+    fn ridge(&self, body: &Body, ends: [usize; 2]) -> Option<([[f64; 3]; 2], [usize; 2])> {
+        if !touching_mitre(body, ends[0], body, ends[1]) {
+            return None;
+        }
+        let over = Self { faces: ends, walls: false, ..*self };
+        let edges = body.edge_faces_and_points();
+        let skin = |k: usize| -> Option<([[f64; 3]; 2], usize, [f64; 3])> {
+            let (faces, points) = edges.get(over.outer_edge(body, "", k)?.index?)?;
+            let face = faces.iter().map(|&f| f as usize).find(|&f| f != ends[k])?;
+            Some(([arr(*points.first()?), arr(*points.last()?)], face, body.face_plane_normal(face).ok()??.value))
+        };
+        let (([from, to], face, n), ([p, q], other, m)) = (skin(0)?, skin(1)?);
+        let way = vunit(vsub(to, from))?;
+        let along = |p: [f64; 3]| dot(vsub(p, from), way);
+        let (lo, hi) = (along(p).min(along(q)).max(0.0), along(p).max(along(q)).min(along(to)));
+        let turn = dot(n, m);
+        // from midway between the two edges out to where both planes are met
+        let at = |s: f64| {
+            let (one, two) = (vadd(from, vscale(way, s)), vadd(p, vscale(way, s - along(p))));
+            let middle = vscale(vadd(one, two), 0.5);
+            let (a, b) = (dot(vsub(one, middle), n), dot(vsub(two, middle), m));
+            let out = vadd(vscale(n, a - turn * b), vscale(m, b - turn * a));
+            vadd(middle, vscale(out, 1.0 / (1.0 - turn * turn)))
+        };
+        (hi - lo > TOUCH && turn.abs() < 1.0 - 1e-6).then(|| ([at(lo), at(hi)], [face, other]))
     }
 
     /// The point of flat face `face` beside the corner that lies farthest from it.
@@ -87,11 +130,13 @@ impl Corner {
         })
     }
 }
+
 /// The way from convex edge `side` into its face `k`: away from the front of its other face.
 fn into_face(side: &Side, k: usize) -> Option<[f64; 3]> {
     let (n, other) = (side.faces[k].1, side.faces[1 - k].1);
     vunit(vsub(vscale(n, dot(n, other)), other))
 }
+
 /// The open corners of `body` at an edge of a face in `near`: two edges side by side, farther apart
 /// than touching parts and at most `widest`, and a face at each that rises in front of the other's.
 fn corners(body: &Body, near: &[usize], widest: f64) -> Vec<Corner> {
@@ -153,6 +198,7 @@ fn corners(body: &Body, near: &[usize], widest: f64) -> Vec<Corner> {
     }
     out
 }
+
 /// Which side of corner `c` (0 or 1) `pick` names: a wall's edge at the gap or its large face, the
 /// joint between the walls; an end's face, its outer edge or the face past that edge, the one
 /// between the ends.
@@ -172,10 +218,13 @@ fn named_side(body: &Body, c: &Corner, pick: &Picked) -> Option<usize> {
             (true, true) => c.edges[k] == pick.index,
             (true, false) => outer(pick.index, f),
             (false, true) => f == pick.index,
-            (false, false) => f == pick.index || edges.iter().enumerate().any(|(e, (faces, _))| faces.contains(&(pick.index as u32)) && outer(e, f)),
+            (false, false) => {
+                f == pick.index || edges.iter().enumerate().any(|(e, (faces, _))| faces.contains(&(pick.index as u32)) && outer(e, f))
+            }
         }
     })
 }
+
 /// The open corners at most `widest` wide `picks` name on one part, and that part: every corner with both
 /// its sides picked, and the nearest one a pick left over names. `None` where a pick names no such corner,
 /// or lies nearer another part than its corner: the joint is with that part. (Both sides picked name the
@@ -183,10 +232,12 @@ fn named_side(body: &Body, c: &Corner, pick: &Picked) -> Option<usize> {
 fn named_corners(picks: &[Picked], parts: &[(&str, &Body)], widest: f64) -> Option<(usize, Vec<Corner>)> {
     named_among(picks, parts, widest, false)
 }
+
 /// [`named_corners`] for an edge or a butt weld; where they name none, those mitred corners the picks name from outside.
 fn named_seams(picks: &[Picked], parts: &[(&str, &Body)]) -> Option<(usize, Vec<Corner>)> {
     named_corners(picks, parts, DEFAULT_REACH_MM).or_else(|| named_among(picks, parts, DEFAULT_REACH_MM, true))
 }
+
 /// [`named_corners`], or with `outside` among the mitred corners from outside only ([`Corner::outside`]).
 fn named_among(picks: &[Picked], parts: &[(&str, &Body)], widest: f64, outside: bool) -> Option<(usize, Vec<Corner>)> {
     let part = picks.first()?.part;
@@ -234,6 +285,7 @@ fn named_among(picks: &[Picked], parts: &[(&str, &Body)], widest: f64, outside: 
     chosen.sort_unstable();
     Some((part, all.into_iter().enumerate().filter(|(c, _)| chosen.contains(c)).map(|(_, corner)| corner).collect()))
 }
+
 /// Whether an edge or a butt weld's `picks` name a corner of one part whose walls are mitred together, from inside or from
 /// outside.
 pub(super) fn on_mitre(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
@@ -242,12 +294,36 @@ pub(super) fn on_mitre(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
         corners.iter().map(|c| if c.walls { c.behind } else { c.faces }).any(|[e, g]| touching_mitre(body, e, body, g))
     })
 }
+
+/// The joints of the open corners a tack weld's picks name on one folded part, on the side clicked
+/// or, asked for, the other one or both. Outside walls mitred together the tacks lie over the corner.
+pub(super) fn tack_joints<'a>(s: &WeldSettings, parts: &[(&str, &'a Body)]) -> Option<Vec<TackJoint<'a>>> {
+    let mut picks = Vec::new();
+    for group in ["line", "area", "groove"] {
+        picks.extend(picked(s, group, parts).ok()?);
+    }
+    let (part, corners) = named_corners(&picks, parts, RADIUS).or_else(|| named_among(&picks, parts, RADIUS, true))?;
+    let body = parts[part].1;
+    let sides = |c: &Corner| match s.side.as_str() {
+        _ if s.both_sides => vec![c.faces, c.behind],
+        "other" => vec![c.behind],
+        _ => vec![c.faces],
+    };
+    let joint = |c: &Corner, faces: [usize; 2]| {
+        let ([start, end], faces) = c.ridge(body, faces).unwrap_or((c.line, faces));
+        TackJoint { path: vec![ProfileCurve::Line { start, end }], faces: faces.map(|f| (body, f)) }
+    };
+    Some(corners.iter().flat_map(|c| sides(c).into_iter().map(|faces| joint(c, faces))).collect())
+}
+
 /// A wall at an open corner: its part, its face and a point of its plane.
 type Wall = (usize, usize, [f64; 3]);
+
 /// Whether the picks `line` name open corners of one folded part.
 pub(super) fn names_corners(line: &[Picked], parts: &[(&str, &Body)]) -> bool {
     named_corners(line, parts, DEFAULT_REACH_MM).is_some_and(|(_, corners)| !corners.is_empty())
 }
+
 /// The fillet `s` in a folded part's corner, `built` on the side clicked, with the other side `far` gives
 /// where that, or both, is asked for; and what a corner cannot have told.
 pub(super) fn sided(s: &WeldSettings, mut built: BuiltWeld, far: impl FnOnce() -> Option<BuiltWeld>) -> BuiltWeld {
@@ -262,6 +338,7 @@ pub(super) fn sided(s: &WeldSettings, mut built: BuiltWeld, far: impl FnOnce() -
     built.notices.extend(around);
     built
 }
+
 /// The two faces of each open corner a fillet's picks `line` name, on the side they name it from (`far`: on
 /// the other one): the walls' large faces inside, their ends outside. The wall picked first (which z1 lies
 /// on) first.

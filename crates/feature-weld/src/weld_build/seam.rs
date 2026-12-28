@@ -9,7 +9,7 @@ use super::beside::place_on;
 use super::{DEFAULT_REACH_MM, Picked, TOUCH, dot, end_across, picked, to_segment, two_largest, vadd, vscale, vsub, vunit};
 use crate::weld::WeldSettings;
 use crate::weld_fillet_apart::FilletNotice;
-use crate::weld_tolerance::{AWS_SHEET_CORNER_MAX, Deviation, Family, Joint, Sizes};
+use crate::weld_tolerance::{Deviation, Joint, Sizes};
 
 type P3 = [f64; 3];
 
@@ -335,17 +335,16 @@ pub(super) fn over_its_gap(s: &WeldSettings, name: &str, one: &Body) -> Option<(
         of_face.map(|v| dot([v.x, v.y, v.z], u)).fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], t| [lo.min(t), hi.max(t)])
     };
     let gap = (reach(a.index, nb)[0] - dot(b.at?, nb)).max(reach(b.index, na)[0] - dot(a.at?, na));
-    // how thick the sheet is, and whether the face is its end
-    let sheet = |p: &Picked, n: P3, other: P3| -> Option<(f64, bool)> {
+    // how thick the sheet is
+    let sheet = |p: &Picked, n: P3, other: P3| -> Option<f64> {
         let [lo, hi] = reach(p.index, vunit(vsub(other, vscale(n, dot(other, n))))?);
         let into = vscale(n, -1.0);
         let behind = one.face_hits_by_ray(vadd(p.at?, vscale(into, TOUCH)), into).ok()?.first()?.distance + TOUCH;
-        Some(((hi - lo).min(behind), hi - lo < behind))
+        Some((hi - lo).min(behind))
     };
-    let ((ta, end_a), (tb, end_b)) = (sheet(&a, na, nb)?, sheet(&b, nb, na)?);
-    let corner = Family::of(&s.symbol_standard) == Family::Aws && end_a && end_b && ta.max(tb) <= AWS_SHEET_CORNER_MAX;
+    let (ta, tb) = (sheet(&a, na, nb)?, sheet(&b, nb, na)?);
     let asked = super::fillet_leg(s)?;
-    let sizes = Sizes { t: ta.min(tb), a: super::fillet_throat(s), reach: Some(asked), corner, ..Sizes::default() };
+    let sizes = Sizes { t: ta.min(tb), a: super::fillet_throat(s), reach: Some(asked), ..Sizes::default() };
     let band = s.tolerance(Joint::Fillet, Deviation::Gap, sizes, super::level(s))?;
     if gap <= band.silent.max(TOUCH) + super::GAP_SLACK || band.refused_past.is_some_and(|past| gap > past + super::GAP_SLACK) {
         return None;

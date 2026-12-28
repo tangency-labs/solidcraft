@@ -108,6 +108,7 @@ fn past_the_standard_s_limit_the_gap_is_refused_naming_how_far_to_close_it() {
     assert!(matches!(weld(&p, &joint(&p, 6.0), &aws()), Err(FilletRefusal::GapPastStandard { limit, .. }) if limit == 5.0));
 }
 
+
 /// A face of its own on each half, on legs grown from 6 to 8 by a gap of 2: flat beside the base, convex 1 high
 /// beside the plate. 32 mm2 and the segment 1 high over half the chord, 4 root 2 (R 4.5): 3.86390, along 40.
 #[test]

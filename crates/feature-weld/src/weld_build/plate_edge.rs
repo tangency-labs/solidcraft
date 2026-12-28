@@ -242,6 +242,7 @@ fn beside(
     (sides, turns)
 }
 
+
 /// The straight joint through `root` along the unit `along`, on the stretch `[from, to]`, its bead's legs `up` the wall and
 /// `out` on a flat face of `plate` (their unit ways, and `legs` long in that order), where the leg on the plate passes
 /// the plate's own edges. `None` where it does not, and at an edge the joint itself runs out over.

@@ -13,18 +13,21 @@
 //! Not here: a foot that slopes out of its floor by a wider gap, which the legs would have to grow by, a part that reaches on
 //! deeper below the floor beside or behind the other one, through a flat plate, or through both walls of a pipe.
 
+use super::{fillet_leg, plate_thickness};
 use solidcraft_geom::PlaneGeom as _;
 use solidcraft_kernel::api::{Plane, Vec3};
-use solidcraft_kernel::{Body, BoolOp, FaceSurface, PointClass, affine, boolean, face_surface, half_space, levels_along_direction, transform_matrix};
+use solidcraft_kernel::{
+    Body, BoolOp, FaceSurface, PointClass, affine, boolean, face_surface, half_space, levels_along_direction, transform_matrix,
+};
 
 use super::{
     Asking, BuiltWeld, GAP_SLACK, OFF_JOINT, Picked, TOUCH, WeldNotice, arr, beside, boxes_beyond, build_touching, carried, distance_within,
-    fillet_joints, fillet_size, fillet_throat, joint_faces, level, on_face, picked, run_length, sunk_under,
+    fillet_joints, fillet_size, joint_faces, level, on_face, picked, run_length, sunk_under,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletSize};
 use crate::weld_fillet_apart::FilletNotice;
-use crate::weld_joints::DEFAULT_REACH_MM;
+use crate::weld_joints::{DEFAULT_REACH_MM, max_gap};
 use crate::weld_tolerance::{Deviation, Joint, Sizes};
 
 type P3 = [f64; 3];
@@ -62,9 +65,10 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
         FilletSize::Throat(a) => a,
         FilletSize::Legs([one, two]) => one.min(two),
     };
-    // (the widest gap with which parts are welded as if they touch)
-    let sizes = Sizes { a: fillet_throat(s), ..Sizes::default() };
-    let shut = s.tolerance(Joint::Fillet, Deviation::Gap, sizes, level(s)).map_or(0.0, |band| band.silent);
+    // (the widest gap the fillet bridges)
+    let thin = line.iter().filter_map(|p| plate_thickness(parts[p.part].1)).reduce(f64::min);
+    let shut = max_gap(s, thin)?.mm;
+    let mut open = 0.0_f64;
     let mut asked = s.clone();
     let mut bodies: Vec<Body> = parts.iter().map(|&(_, body)| body.clone()).collect();
     // (each part cut off, and how deep it stands inside)
@@ -94,17 +98,19 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
         }
         asked = beside::onto(&asked, &[own], &body)?;
         cut.push((sunk.part, sunk.by));
+        open = open.max(sunk.gap);
         bodies[sunk.part] = body;
     }
     if cut.is_empty() {
         return None;
     }
+    let grown = carried::grown(&mut asked, [0.0, open], thin.unwrap_or(f64::INFINITY), fillet_leg(s)?);
     let now: Vec<(&str, &Body)> = parts.iter().zip(&bodies).map(|(&(name, _), body)| (name, body)).collect();
     let _asking = Asking::start(&now);
     let (mut built, start) = build_touching(&asked, &now, None, curved).ok()?;
     let silent = s.tolerance(Joint::Fillet, Deviation::Overlap, Sizes::default(), level(s)).map_or(0.0, |band| band.silent);
     let told = cut.iter().filter(|(_, by)| *by > silent);
-    built.notices.extend(told.map(|&(_, by)| WeldNotice::FilletApart(FilletNotice::Overlap { by })));
+    built.notices.extend(told.map(|&(_, by)| WeldNotice::FilletApart(FilletNotice::Overlap { by })).chain(grown));
     let start = start.map(|pick| cut.iter().fold(pick, |pick, &(part, _)| beside::back(pick, parts, &[part])));
     Some((built, start))
 }

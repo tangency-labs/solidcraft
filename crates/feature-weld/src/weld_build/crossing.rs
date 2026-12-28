@@ -7,6 +7,7 @@
 //! toes run on over the bars as two closed curves, one on each, and the face spans from the one to
 //! the other. The bead is a collar with that face, less both bars.
 
+use crate::weld_fillet::{ENDS_SHORTENED, row_round};
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
 use cad_geom::about_line::arc_under;
@@ -21,11 +22,11 @@ use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, FaceSurface, SurfSpec,
 use solidcraft_weld_curved::ROOT_STRIPS;
 
 use super::{
-    BLEND_OVERLAP, BuiltWeld, END_FIT, Picked, ROOT_GAP, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, face_surface, fillet_faces,
-    fillet_size, float_fill, lying, picked, row_of, toe_openings, toe_runs, vadd, vscale, vsub, vunit,
+    BLEND_OVERLAP, BuiltWeld, END_FIT, Picked, ROOT_GAP, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, face_surface,
+    fillet_faces, fillet_size, float_fill, lying, picked, row_of, toe_openings, toe_runs, vadd, vscale, vsub, vunit,
 };
 use crate::weld::WeldSettings;
-use crate::weld_fillet::{ENDS_SHORTENED, FilletFace, FilletSize, PlacedSection, row_round};
+use crate::weld_fillet::{FilletFace, FilletSize, PlacedSection};
 use crate::weld_passes::{auto_layout, check_layout, pass_limits};
 use crate::weld_tolerance::{Deviation, Joint, Sizes};
 
@@ -275,8 +276,11 @@ impl Collar<'_> {
     /// The skin of a bar, seen from the other.
     fn skin(&self, bar: usize) -> RoundSkin {
         let (_, axis, radius) = self.on.bars[bar];
-        let (crest, up) =
-            if bar == 0 { (self.on.at, self.on.out) } else { (vadd(self.on.at, vscale(self.on.out, self.on.gap)), vscale(self.on.out, -1.0)) };
+        let (crest, up) = if bar == 0 {
+            (self.on.at, self.on.out)
+        } else {
+            (vadd(self.on.at, vscale(self.on.out, self.on.gap)), vscale(self.on.out, -1.0))
+        };
         RoundSkin { crest: crest.into(), axis: axis.into(), up: up.into(), radius }
     }
 
@@ -746,7 +750,9 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing, half: Option<
     if share < 1.0 {
         let thinner = parts[on.parts[usize::from(r2 < r1)]].0;
         told.push(WeldNotice::SizeReduced { share });
-        told.push(WeldNotice::Curved(format!("The legs are {largest:.2} mm, the most that fits on the round side of {thinner}.")));
+        told.push(WeldNotice::Curved(format!(
+            "The legs are {largest:.2} mm, the most that fits on the round side of {thinner}."
+        )));
     }
     let across = |r: f64, z: f64| (r * r - (r - z) * (r - z)).sqrt();
     // past the standard's silent band both legs grow by the gap, the user told, as between flat faces
@@ -773,8 +779,9 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing, half: Option<
     if s.blend_toes {
         let asked = s.overlap.unwrap_or(BLEND_OVERLAP);
         // each toe as far as asked, else the most that fits all the way round
-        let runs = [0, 1]
-            .map(|bar| toe_runs::longest(asked, |run| (0..TOES).all(|k| collar.blended(bar, TAU * f64::from(k) / f64::from(TOES), run).is_some())));
+        let runs = [0, 1].map(|bar| {
+            toe_runs::longest(asked, |run| (0..TOES).all(|k| collar.blended(bar, TAU * f64::from(k) / f64::from(TOES), run).is_some()))
+        });
         if runs.iter().all(Option::is_some) {
             told.extend(toe_runs::told(asked, runs));
         } else {
@@ -800,7 +807,9 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing, half: Option<
     let toes = [toes(0, on.parts[0]), toes(1, on.parts[1])];
     let opened = [0, 1].map(|bar| collar.opened(bar, parts[on.parts[bar]].1));
     if toes.iter().any(|on| !on.iter().any(|on| *on)) {
-        return Err(WeldBuildRefusal::WrongJoint("a bar's round side is cut away beside the crossing, where the bead would lie: set a smaller size"));
+        return Err(WeldBuildRefusal::WrongJoint(
+            "a bar's round side is cut away beside the crossing, where the bead would lie: set a smaller size",
+        ));
     }
     let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut)?.ok_or(WeldBuildRefusal::NotBuiltYet("a fillet round these bars"));
     let (deep, unfused) = penetration(s, parts, &collar);

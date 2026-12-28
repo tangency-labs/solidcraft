@@ -93,7 +93,11 @@ impl Track {
                 off,
             } => {
                 let w = sub(p, root);
-                [dot(w, along), dot(w, way) - off, dot(w, cross(along, way))]
+                [
+                    dot(w, along),
+                    dot(w, way) - off,
+                    dot(w, cross(along, way)),
+                ]
             }
             Track::OnFlat {
                 centre,
@@ -213,13 +217,7 @@ impl Track {
             }
         }
         read.extend(between);
-        read.sort_by(|p, q| {
-            if a <= b {
-                p.0.total_cmp(&q.0)
-            } else {
-                q.0.total_cmp(&p.0)
-            }
-        });
+        read.sort_by(|p, q| if a <= b { p.0.total_cmp(&q.0) } else { q.0.total_cmp(&p.0) });
         let mut out = Vec::new();
         for w in read.windows(2) {
             let &[(mut lo, first), (mut hi, last)] = w else {
@@ -324,15 +322,10 @@ pub fn sides_across(
         .get(1..)
         .filter(|_| crossed.len().is_multiple_of(2))
         .unwrap_or_default();
-    let over = |end: f64, side: &[(f64, Option<f64>)]| matches!(side, [off, on] if end >= off.0 - tol && end <= on.0 + tol);
-    let opening = |end: f64| {
-        inner
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(<[_; 2]>::as_slice)
-            .find(|side| over(end, side))
+    let over = |end: f64, side: &[(f64, Option<f64>)]| {
+        matches!(side, [off, on] if end >= off.0 - tol && end <= on.0 + tol)
     };
+    let opening = |end: f64| inner.as_chunks::<2>().0.iter().map(<[_; 2]>::as_slice).find(|side| over(end, side));
     let first = opening(from)
         .and_then(<[_]>::last)
         .or_else(|| crossed.first());
@@ -352,27 +345,18 @@ pub fn own_sides(edges: &[Vec<[f64; 2]>], tol: f64) -> Vec<([f64; 2], [f64; 2])>
     let off = |at: [f64; 2], out: [f64; 2], p: [f64; 2]| {
         (p[0] - at[0]) * out[0] + (p[1] - at[1]) * out[1]
     };
-    for (s, bent) in edges
-        .iter()
-        .flat_map(|edge| edge.windows(2).map(move |s| (s, edge.len() > 2)))
-    {
+    for (s, bent) in edges.iter().flat_map(|edge| edge.windows(2).map(move |s| (s, edge.len() > 2))) {
         let &[p, q] = s else { continue };
         let long = length(s);
         if long <= tol {
             continue;
         }
         let (at, d) = (
-            if bent {
-                p
-            } else {
-                [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])]
-            },
+            if bent { p } else { [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])] },
             [(q[0] - p[0]) / long, (q[1] - p[1]) / long],
         );
         let ways = [[d[1], -d[0]], [-d[1], d[0]]];
-        let own = ways
-            .into_iter()
-            .find(|&out| edges.iter().flatten().all(|&c| off(at, out, c) <= tol));
+        let own = ways.into_iter().find(|&out| edges.iter().flatten().all(|&c| off(at, out, c) <= tol));
         let Some(out) = own else { continue };
         let known = |&(one, way): &([f64; 2], [f64; 2])| {
             off(one, way, p).abs() <= tol && off(one, way, q).abs() <= tol
@@ -458,21 +442,14 @@ pub fn room_along(
         rooms.extend([[a, at_a.min(most)], [b, at_b.min(most)]]);
     }
     // from each end up to the farthest place it never falls
-    let farthest = rooms
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1[1].total_cmp(&b.1[1]))?
-        .0;
+    let farthest = rooms.iter().enumerate().max_by(|a, b| a.1[1].total_cmp(&b.1[1]))?.0;
     let mut filled = raised(rooms.iter().take(farthest + 1).copied());
     let mut back = raised(rooms.iter().skip(farthest).rev().copied());
     back.reverse();
     filled.extend(back);
     let mut corners: Vec<[f64; 2]> = Vec::new();
     for p in filled {
-        if corners
-            .last()
-            .is_some_and(|last| length(&[*last, p]) <= 1e-9)
-        {
+        if corners.last().is_some_and(|last| length(&[*last, p]) <= 1e-9) {
             continue;
         }
         while let &[.., a, b] = corners.as_slice()
@@ -492,28 +469,11 @@ pub fn room_along(
 pub fn corner_at(edges: &[Vec<[f64; 2]>], at: [f64; 2], past: f64, tol: f64) -> Option<[f64; 2]> {
     let off = |p: &[f64; 2]| {
         let along = p[0] - at[0];
-        let along = if along.abs() <= tol {
-            0.0
-        } else if past * along > 0.0 {
-            along.abs()
-        } else {
-            f64::INFINITY
-        };
+        let along = if along.abs() <= tol { 0.0 } else if past * along > 0.0 { along.abs() } else { f64::INFINITY };
         (along, (p[1] - at[1]).abs())
     };
-    let corners = edges
-        .iter()
-        .flat_map(|edge| [edge.first(), edge.last()])
-        .flatten()
-        .filter(|p| off(p).0.is_finite());
-    corners
-        .min_by(|a, b| {
-            off(a)
-                .0
-                .total_cmp(&off(b).0)
-                .then(off(a).1.total_cmp(&off(b).1))
-        })
-        .copied()
+    let corners = edges.iter().flat_map(|edge| [edge.first(), edge.last()]).flatten().filter(|p| off(p).0.is_finite());
+    corners.min_by(|a, b| off(a).0.total_cmp(&off(b).0).then(off(a).1.total_cmp(&off(b).1))).copied()
 }
 
 /// The line `points`, its second measure never less than it was before; straight over a dip whose far side lies
@@ -525,13 +485,8 @@ fn raised(points: impl Iterator<Item = [f64; 2]>) -> Vec<[f64; 2]> {
     // how many of `out` there were before the dip
     let mut whole = 0;
     let goes_on = |line: &[[f64; 2]], p: [f64; 2]| {
-        let Some((&b, rest)) = line.split_last() else {
-            return false;
-        };
-        rest.iter()
-            .rev()
-            .find(|a| length(&[**a, b]) > 1e-9)
-            .is_some_and(|&a| in_line(&[a, p], &[a, b], 1e-6))
+        let Some((&b, rest)) = line.split_last() else { return false };
+        rest.iter().rev().find(|a| length(&[**a, b]) > 1e-9).is_some_and(|&a| in_line(&[a, p], &[a, b], 1e-6))
     };
     for p in points {
         if let Some(last) = before
@@ -541,10 +496,7 @@ fn raised(points: impl Iterator<Item = [f64; 2]>) -> Vec<[f64; 2]> {
             if out.get(..whole).is_some_and(|line| goes_on(line, p)) {
                 out.truncate(whole);
             } else {
-                out.push([
-                    last[0] + (p[0] - last[0]) * (high - last[1]) / (p[1] - last[1]),
-                    high,
-                ]);
+                out.push([last[0] + (p[0] - last[0]) * (high - last[1]) / (p[1] - last[1]), high]);
             }
         }
         high = high.max(p[1]);
@@ -567,16 +519,10 @@ const CHORDS: f64 = 0.258_819_045_102_520_8;
 pub fn past_room(rooms: &[[f64; 2]], most: f64, by: f64) -> Vec<[f64; 2]> {
     // how far the outline turns back towards the joint at the middle one of three corners
     let back = |corners: Option<&[[f64; 2]]>| -> f64 {
-        let Some(&[a, b, c]) = corners else {
-            return 0.0;
-        };
+        let Some(&[a, b, c]) = corners else { return 0.0 };
         let (d, e) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
         let turn = (d[1] * e[0] - d[0] * e[1]) / (length(&[a, b]) * length(&[b, c])).max(1e-9);
-        if turn > 0.0 && turn <= CHORDS {
-            turn
-        } else {
-            0.0
-        }
+        if turn > 0.0 && turn <= CHORDS { turn } else { 0.0 }
     };
     let past = rooms.windows(2).enumerate().filter_map(|(at, s)| {
         let &[p, q] = s else { return None };
@@ -584,14 +530,10 @@ pub fn past_room(rooms: &[[f64; 2]], most: f64, by: f64) -> Vec<[f64; 2]> {
         if q[0] - p[0] <= 1e-9 || p[1].min(q[1]) >= most {
             return None;
         }
-        let turn = back(at.checked_sub(1).and_then(|k| rooms.get(k..k + 3)))
-            .max(back(rooms.get(at..at + 3)));
+        let turn = back(at.checked_sub(1).and_then(|k| rooms.get(k..k + 3))).max(back(rooms.get(at..at + 3)));
         // (an eighth, and a fifth of it more)
         let k = by / long + 0.15 * turn;
-        Some([
-            0.5 * (p[0] + q[0]) - k * (q[1] - p[1]),
-            0.5 * (p[1] + q[1]) + k * (q[0] - p[0]),
-        ])
+        Some([0.5 * (p[0] + q[0]) - k * (q[1] - p[1]), 0.5 * (p[1] + q[1]) + k * (q[0] - p[0])])
     });
     past.collect()
 }
@@ -601,9 +543,7 @@ pub fn past_room(rooms: &[[f64; 2]], most: f64, by: f64) -> Vec<[f64; 2]> {
 /// again or as near, and then along the joint. `None` for fewer than two corners.
 #[must_use]
 pub fn strip_along(rooms: &[[f64; 2]], long: f64) -> Option<Vec<[f64; 2]>> {
-    let (&[first, second, ..], &[.., before, last]) = (rooms, rooms) else {
-        return None;
-    };
+    let (&[first, second, ..], &[.., before, last]) = (rooms, rooms) else { return None };
     // the corners past `end`, the nearer first; `inner`: the one before it
     let past = |end: [f64; 2], inner: [f64; 2], way: f64| {
         let rise = (end[1] - inner[1]) / (end[0] - inner[0]).abs().max(1e-9);
@@ -611,10 +551,7 @@ pub fn strip_along(rooms: &[[f64; 2]], long: f64) -> Option<Vec<[f64; 2]>> {
         // (a step at the end itself does not go on)
         let (on, rise) = if on < 1e-3 { (long, 0.0) } else { (on, rise) };
         let near = [end[0] + way * on, end[1] + rise * on];
-        [
-            Some(near),
-            (on < long).then_some([end[0] + way * long, near[1]]),
-        ]
+        [Some(near), (on < long).then_some([end[0] + way * long, near[1]])]
     };
     let mut outline = vec![[first[0] - long, -long], [last[0] + long, -long]];
     outline.extend(past(last, before, 1.0).into_iter().flatten().rev());
@@ -644,9 +581,7 @@ pub fn clipped(shape: &[[f64; 2]], at: [f64; 2], out: [f64; 2]) -> Vec<[f64; 2]>
 
 /// Whether the straight edges `a` and `b` lie on one line, within `tol`.
 fn in_line(a: &[[f64; 2]], b: &[[f64; 2]], tol: f64) -> bool {
-    let (&[p, q], &[r, s]) = (a, b) else {
-        return false;
-    };
+    let (&[p, q], &[r, s]) = (a, b) else { return false };
     let d = [q[0] - p[0], q[1] - p[1]];
     let long = (d[0] * d[0] + d[1] * d[1]).sqrt();
     let on = |c: [f64; 2]| (d[0] * (c[1] - p[1]) - d[1] * (c[0] - p[0])).abs() <= tol * long;
@@ -654,7 +589,11 @@ fn in_line(a: &[[f64; 2]], b: &[[f64; 2]], tol: f64) -> bool {
 }
 
 /// The edge [`ledge`] means: how far out its nearest place is, and the way from its one end to the other.
-fn outer_edge(edges: &[Vec<[f64; 2]>], [from, to]: [f64; 2], tol: f64) -> Option<(f64, [f64; 2])> {
+fn outer_edge(
+    edges: &[Vec<[f64; 2]>],
+    [from, to]: [f64; 2],
+    tol: f64,
+) -> Option<(f64, [f64; 2])> {
     let places = edges.iter().flatten().map(|p| p[0]);
     let mut cuts: Vec<f64> = places.filter(|t| *t > from && *t < to).collect();
     cuts.extend([from, to]);
@@ -710,9 +649,7 @@ pub fn reach_all_round(points: &[[f64; 2]]) -> f64 {
     if points.len() < 3 {
         return f64::INFINITY;
     }
-    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
-        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-    };
+    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
     // its one side and then its other, each from the points in order
     let side = |points: &mut dyn Iterator<Item = [f64; 2]>| {
         let mut kept: Vec<[f64; 2]> = Vec::new();
@@ -726,18 +663,12 @@ pub fn reach_all_round(points: &[[f64; 2]]) -> f64 {
         }
         kept
     };
-    let sides = [
-        side(&mut points.iter().copied()),
-        side(&mut points.iter().rev().copied()),
-    ];
-    let far = sides
-        .iter()
-        .flat_map(|side| side.windows(2))
-        .filter_map(|w| {
-            let &[a, b] = w else { return None };
-            let d = [b[0] - a[0], b[1] - a[1]];
-            Some((a[0] * d[1] - a[1] * d[0]).abs() / (d[0] * d[0] + d[1] * d[1]).sqrt())
-        });
+    let sides = [side(&mut points.iter().copied()), side(&mut points.iter().rev().copied())];
+    let far = sides.iter().flat_map(|side| side.windows(2)).filter_map(|w| {
+        let &[a, b] = w else { return None };
+        let d = [b[0] - a[0], b[1] - a[1]];
+        Some((a[0] * d[1] - a[1] * d[0]).abs() / (d[0] * d[0] + d[1] * d[1]).sqrt())
+    });
     far.fold(f64::INFINITY, f64::min)
 }
 
@@ -749,10 +680,7 @@ pub fn falls_to_end(edges: &[Vec<[f64; 2]>], ends: [f64; 2], toe: f64, tol: f64)
     let [from, to] = ends;
     let mut lowest: Option<f64> = None;
     for (end, way) in [(from, 1.0), (to, -1.0)] {
-        for edge in edges
-            .iter()
-            .filter(|edge| edge.iter().any(|p| p[1] > toe && way * (p[0] - end) > tol))
-        {
+        for edge in edges.iter().filter(|edge| edge.iter().any(|p| p[1] > toe && way * (p[0] - end) > tol)) {
             for s in edge.windows(2) {
                 let &[p, q] = s else { continue };
                 let (lo, hi) = (p[0].min(q[0]), p[0].max(q[0]));
@@ -801,11 +729,7 @@ impl Skin {
     /// axis through `origin` along the unit `n`. `None` where `n` has no length.
     #[must_use]
     pub fn new(origin: [f64; 3], n: [f64; 3], radius: Option<f64>) -> Option<Self> {
-        let across = if n[0].abs() < 0.9 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 1.0, 0.0]
-        };
+        let across = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
         let x = cross(n, across);
         let long = dot(x, x).sqrt();
         if long.is_nan() || long <= 1e-9 {
@@ -813,17 +737,8 @@ impl Skin {
         }
         let x = times(x, 1.0 / long);
         Some(match radius {
-            None => Skin::Flat {
-                origin,
-                x,
-                y: cross(n, x),
-            },
-            Some(radius) => Skin::Round {
-                origin,
-                axis: n,
-                x,
-                radius,
-            },
+            None => Skin::Flat { origin, x, y: cross(n, x) },
+            Some(radius) => Skin::Round { origin, axis: n, x, radius },
         })
     }
 
@@ -835,12 +750,7 @@ impl Skin {
                 let w = sub(p, origin);
                 [dot(w, x), dot(w, y), dot(w, cross(x, y))]
             }
-            Skin::Round {
-                origin,
-                axis,
-                x,
-                radius,
-            } => {
+            Skin::Round { origin, axis, x, radius } => {
                 let [angle, far, height] = turned(p, origin, axis, x);
                 [angle * radius, height, far - radius]
             }
@@ -852,17 +762,9 @@ impl Skin {
     pub fn at(&self, at: [f64; 2]) -> [f64; 3] {
         match *self {
             Skin::Flat { origin, x, y } => add(origin, add(times(x, at[0]), times(y, at[1]))),
-            Skin::Round {
-                origin,
-                axis,
-                x,
-                radius,
-            } => {
+            Skin::Round { origin, axis, x, radius } => {
                 let angle = at[0] / radius;
-                let out = add(
-                    times(x, angle.det_cos()),
-                    times(cross(axis, x), angle.det_sin()),
-                );
+                let out = add(times(x, angle.det_cos()), times(cross(axis, x), angle.det_sin()));
                 add(origin, add(times(axis, at[1]), times(out, radius)))
             }
         }
@@ -873,14 +775,9 @@ impl Skin {
     pub fn off(&self, at: [f64; 2]) -> [f64; 3] {
         match *self {
             Skin::Flat { x, y, .. } => cross(x, y),
-            Skin::Round {
-                axis, x, radius, ..
-            } => {
+            Skin::Round { axis, x, radius, .. } => {
                 let angle = at[0] / radius;
-                add(
-                    times(x, angle.det_cos()),
-                    times(cross(axis, x), angle.det_sin()),
-                )
+                add(times(x, angle.det_cos()), times(cross(axis, x), angle.det_sin()))
             }
         }
     }
@@ -910,11 +807,7 @@ impl Skin {
 /// `turn`: once round a skin that closes on itself in the first measure ([`Skin::turn`]), else 0.
 #[must_use]
 pub fn crossed(line: &[[f64; 2]], others: &[Vec<[f64; 2]>], turn: f64, tol: f64) -> Vec<f64> {
-    let shifts: &[f64] = if turn > 0.0 {
-        &[-2.0, -1.0, 0.0, 1.0, 2.0]
-    } else {
-        &[0.0]
-    };
+    let shifts: &[f64] = if turn > 0.0 { &[-2.0, -1.0, 0.0, 1.0, 2.0] } else { &[0.0] };
     let mut out = Vec::new();
     let mut before = 0.0;
     for w in line.windows(2) {
@@ -946,18 +839,13 @@ pub fn crossed(line: &[[f64; 2]], others: &[Vec<[f64; 2]>], turn: f64, tol: f64)
 /// Whether `p` lies inside the closed `line` (its last point on its first). `turn` as [`crossed`] takes it.
 #[must_use]
 pub fn encloses(line: &[[f64; 2]], p: [f64; 2], turn: f64) -> bool {
-    let shifts: &[f64] = if turn > 0.0 {
-        &[-2.0, -1.0, 0.0, 1.0, 2.0]
-    } else {
-        &[0.0]
-    };
+    let shifts: &[f64] = if turn > 0.0 { &[-2.0, -1.0, 0.0, 1.0, 2.0] } else { &[0.0] };
     shifts.iter().any(|k| {
         let u = p[0] + k * turn;
         // (how many of its sides a line from the point on the first measure's way crosses: odd inside)
         let sides = line.windows(2).filter(|w| {
             let &[a, b] = *w else { return false };
-            (a[1] > p[1]) != (b[1] > p[1])
-                && u < a[0] + (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1])
+            (a[1] > p[1]) != (b[1] > p[1]) && u < a[0] + (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1])
         });
         sides.count() % 2 == 1
     })
@@ -1103,14 +991,7 @@ mod tests {
         );
         assert!(!track.may_cross(&[[0.0; 3], [120.0, 0.0, 0.0]], true, 0.1));
         assert!(!track.holds(&[a, [10.0, -5.0, 8.0]], 0.05));
-        assert!(
-            (track
-                .length_along(&[[0.0; 3], [50.0, 0.0, 0.0]], 0.2)
-                .unwrap()
-                - 50.0)
-                .abs()
-                < 1e-12
-        );
+        assert!((track.length_along(&[[0.0; 3], [50.0, 0.0, 0.0]], 0.2).unwrap() - 50.0).abs() < 1e-12);
     }
 
     /// Round a circle of 25 the line x = 5, from y = -60 to 60, both its ends outside: crossed at
@@ -1130,7 +1011,11 @@ mod tests {
         let across = 0.2_f64.det_asin();
         let mut got = track.crossings(true, [0.0, 1.0], line(a, b)).unwrap();
         got.sort_by(f64::total_cmp);
-        close(&got, &[std::f64::consts::PI + across, TAU - across], 1e-9);
+        close(
+            &got,
+            &[std::f64::consts::PI + across, TAU - across],
+            1e-9,
+        );
         let hole = |t: f64| Some([6.0 * t.det_sin(), 25.0 + 6.0 * t.det_cos(), 0.0]);
         let mut got = track.crossings(false, [0.0, TAU], hole).unwrap();
         got.sort_by(f64::total_cmp);
@@ -1146,52 +1031,21 @@ mod tests {
     /// to 12, reaches 12. A plate 100 by 160 reaches 50 all round from its middle, a notch in one side or not.
     #[test]
     fn a_ledge_reaches_past_the_notches_in_it() {
-        let edges = |points: &[[f64; 2]]| -> Vec<Vec<[f64; 2]>> {
-            points.windows(2).map(<[_]>::to_vec).collect()
-        };
+        let edges = |points: &[[f64; 2]]| -> Vec<Vec<[f64; 2]>> { points.windows(2).map(<[_]>::to_vec).collect() };
         let ends = [0.0, 100.0];
-        let notched = edges(&[
-            [0.0, 30.0],
-            [40.0, 30.0],
-            [40.0, 10.0],
-            [60.0, 10.0],
-            [60.0, 30.0],
-            [100.0, 30.0],
-        ]);
+        let notched = edges(&[[0.0, 30.0], [40.0, 30.0], [40.0, 10.0], [60.0, 10.0], [60.0, 30.0], [100.0, 30.0]]);
         close(&[ledge(&notched, ends, 0.05)], &[30.0], 1e-9);
         let cut = edges(&[[0.0, 30.0], [75.0, 30.0], [100.0, 12.0]]);
         close(&[ledge(&cut, ends, 0.05)], &[30.0], 1e-9);
-        close(
-            &[ledge(&edges(&[[0.0, 30.0], [100.0, 12.0]]), ends, 0.05)],
-            &[12.0],
-            1e-9,
-        );
+        close(&[ledge(&edges(&[[0.0, 30.0], [100.0, 12.0]]), ends, 0.05)], &[12.0], 1e-9);
         assert_eq!(ledge(&[], ends, 0.05), f64::INFINITY);
 
         // the edge at a slant from 10 to 50, a notch in it down to 5: 10 all the same, and it runs along
         // the joint. One at 60 degrees to the joint, from 1 out at its end, ends the face across it
-        let slant = [
-            [0.0, 10.0],
-            [40.0, 26.0],
-            [40.0, 5.0],
-            [60.0, 5.0],
-            [60.0, 34.0],
-            [100.0, 50.0],
-        ];
-        close(
-            &[ledge_along(&edges(&slant), ends, 0.05).unwrap()],
-            &[10.0],
-            1e-9,
-        );
+        let slant = [[0.0, 10.0], [40.0, 26.0], [40.0, 5.0], [60.0, 5.0], [60.0, 34.0], [100.0, 50.0]];
+        close(&[ledge_along(&edges(&slant), ends, 0.05).unwrap()], &[10.0], 1e-9);
         let steep = 3.0_f64.sqrt();
-        assert_eq!(
-            ledge_along(
-                &edges(&[[100.0, 1.0], [0.0, 1.0 + 100.0 * steep]]),
-                ends,
-                0.05
-            ),
-            None
-        );
+        assert_eq!(ledge_along(&edges(&[[100.0, 1.0], [0.0, 1.0 + 100.0 * steep]]), ends, 0.05), None);
 
         // a strip 60 wide that a joint crosses at 60 degrees to its sides, the origin in its middle: 60 / sin 60 =
         // 69.282 long, each side going cot 60 = 0.57735 along the joint for each mm out; a round side is told of
@@ -1213,21 +1067,13 @@ mod tests {
             ([0.0, 60.0], [0.0, 60.0]),
             ([-9.0, 200.0], [0.0, 130.0]),
         ] {
-            close(
-                &sides_across(&two, ends, 0.05).map(|side| side.unwrap()[0]),
-                &sides,
-                1e-9,
-            );
+            close(&sides_across(&two, ends, 0.05).map(|side| side.unwrap()[0]), &sides, 1e-9);
         }
 
         let plate = [[50.0, -80.0], [50.0, 80.0], [-50.0, 80.0], [-50.0, -80.0]];
         close(&[reach_all_round(&plate)], &[50.0], 1e-9);
         let notch = [[50.0, -5.0], [35.0, -5.0], [35.0, 5.0], [50.0, 5.0]];
-        close(
-            &[reach_all_round(&[&plate[..], &notch[..]].concat())],
-            &[50.0],
-            1e-9,
-        );
+        close(&[reach_all_round(&[&plate[..], &notch[..]].concat())], &[50.0], 1e-9);
         assert_eq!(reach_all_round(&plate[..2]), f64::INFINITY);
     }
 
@@ -1235,53 +1081,18 @@ mod tests {
     /// notched one once, the notch none. A square of 10 cut along x + y = 15 keeps 100 - 12.5.
     #[test]
     fn a_plate_s_own_sides_leave_its_notches_out() {
-        let rim = [
-            [0.0, 0.0],
-            [100.0, 0.0],
-            [100.0, 30.0],
-            [80.0, 50.0],
-            [60.0, 50.0],
-            [60.0, 40.0],
-            [40.0, 40.0],
-            [40.0, 50.0],
-            [0.0, 50.0],
-        ];
-        let edges: Vec<Vec<[f64; 2]>> = (0..rim.len())
-            .map(|k| vec![rim[k], rim[(k + 1) % rim.len()]])
-            .collect();
+        let rim = [[0.0, 0.0], [100.0, 0.0], [100.0, 30.0], [80.0, 50.0], [60.0, 50.0], [60.0, 40.0], [40.0, 40.0], [40.0, 50.0], [0.0, 50.0]];
+        let edges: Vec<Vec<[f64; 2]>> = (0..rim.len()).map(|k| vec![rim[k], rim[(k + 1) % rim.len()]]).collect();
         let sides = own_sides(&edges, 1e-3);
         assert_eq!(sides.len(), 5, "{sides:?}");
         let half = std::f64::consts::FRAC_1_SQRT_2;
-        assert!(
-            sides
-                .iter()
-                .any(|(at, out)| (at[0] - 90.0).abs() < 1e-9 && (out[0] - half).abs() < 1e-9)
-        );
+        assert!(sides.iter().any(|(at, out)| (at[0] - 90.0).abs() < 1e-9 && (out[0] - half).abs() < 1e-9));
         // (a curved edge in two pieces: each with its start, a place on the curve)
-        let bent = own_sides(
-            &[
-                vec![[0.0, 0.0], [10.0, 0.0]],
-                vec![[10.0, 0.0], [6.0, 4.0], [0.0, 0.0]],
-            ],
-            1e-3,
-        );
-        assert_eq!(
-            bent.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
-            [[5.0, 0.0], [10.0, 0.0], [6.0, 4.0]]
-        );
-        let left = clipped(
-            &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
-            [7.5, 7.5],
-            [half, half],
-        );
-        let twice: f64 = (0..left.len())
-            .map(|k| (left[k], left[(k + 1) % left.len()]))
-            .map(|(p, q)| p[0] * q[1] - p[1] * q[0])
-            .sum();
-        assert!(
-            left.len() == 5 && (0.5 * twice - 87.5).abs() < 1e-9,
-            "{left:?}"
-        );
+        let bent = own_sides(&[vec![[0.0, 0.0], [10.0, 0.0]], vec![[10.0, 0.0], [6.0, 4.0], [0.0, 0.0]]], 1e-3);
+        assert_eq!(bent.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [[5.0, 0.0], [10.0, 0.0], [6.0, 4.0]]);
+        let left = clipped(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], [7.5, 7.5], [half, half]);
+        let twice: f64 = (0..left.len()).map(|k| (left[k], left[(k + 1) % left.len()])).map(|(p, q)| p[0] * q[1] - p[1] * q[0]).sum();
+        assert!(left.len() == 5 && (0.5 * twice - 87.5).abs() < 1e-9, "{left:?}");
     }
 
     /// W884: room beside a joint 100 long, 55 at most. A plate 50 wide tapering to 10 over 60 and then 10 wide: 50, 10 at
@@ -1291,12 +1102,7 @@ mod tests {
     #[test]
     fn a_plate_s_room_stays_narrow_to_its_end_w884() {
         let room = |top: &[[f64; 2]], from: f64| {
-            let rim: Vec<[f64; 2]> = [[0.0, -20.0]]
-                .iter()
-                .chain(top)
-                .chain(&[[100.0, -20.0], [0.0, -20.0]])
-                .copied()
-                .collect();
+            let rim: Vec<[f64; 2]> = [[0.0, -20.0]].iter().chain(top).chain(&[[100.0, -20.0], [0.0, -20.0]]).copied().collect();
             let edges: Vec<Vec<[f64; 2]>> = rim.windows(2).map(<[_]>::to_vec).collect();
             room_along(&edges, [from, 100.0], 55.0, 0.005)
         };
@@ -1307,98 +1113,23 @@ mod tests {
         };
         let tapered = [[0.0, 50.0], [60.0, 10.0], [100.0, 10.0]];
         same(room(&tapered, 0.0), &tapered);
-        same(
-            room(
-                &[
-                    [0.0, 50.0],
-                    [60.0, 10.0],
-                    [70.0, 10.0],
-                    [70.0, 5.0],
-                    [90.0, 5.0],
-                    [90.0, 10.0],
-                    [100.0, 10.0],
-                ],
-                0.0,
-            ),
-            &tapered,
-        );
-        same(
-            room(&[[0.0, 10.0], [50.0, 10.0], [100.0, 60.0]], 0.0),
-            &[[0.0, 10.0], [50.0, 10.0], [95.0, 55.0], [100.0, 55.0]],
-        );
+        same(room(&[[0.0, 50.0], [60.0, 10.0], [70.0, 10.0], [70.0, 5.0], [90.0, 5.0], [90.0, 10.0], [100.0, 10.0]], 0.0), &tapered);
+        same(room(&[[0.0, 10.0], [50.0, 10.0], [100.0, 60.0]], 0.0), &[[0.0, 10.0], [50.0, 10.0], [95.0, 55.0], [100.0, 55.0]]);
         // (a notch in an edge at a slant: the edge goes on over it)
-        same(
-            room(
-                &[
-                    [0.0, 10.0],
-                    [40.0, 26.0],
-                    [40.0, 5.0],
-                    [60.0, 5.0],
-                    [60.0, 34.0],
-                    [100.0, 50.0],
-                ],
-                0.0,
-            ),
-            &[[0.0, 10.0], [100.0, 50.0]],
-        );
-        same(
-            room(
-                &[
-                    [0.0, 40.0],
-                    [30.0, 40.0],
-                    [40.0, 10.0],
-                    [60.0, 10.0],
-                    [70.0, 40.0],
-                    [100.0, 40.0],
-                ],
-                0.0,
-            ),
-            &[[0.0, 40.0], [100.0, 40.0]],
-        );
-        same(
-            room(
-                &[[0.0, 40.0], [60.0, 40.0], [60.0, 10.0], [100.0, 10.0]],
-                0.0,
-            ),
-            &[[0.0, 40.0], [60.0, 40.0], [60.0, 10.0], [100.0, 10.0]],
-        );
+        same(room(&[[0.0, 10.0], [40.0, 26.0], [40.0, 5.0], [60.0, 5.0], [60.0, 34.0], [100.0, 50.0]], 0.0), &[[0.0, 10.0], [100.0, 50.0]]);
+        same(room(&[[0.0, 40.0], [30.0, 40.0], [40.0, 10.0], [60.0, 10.0], [70.0, 40.0], [100.0, 40.0]], 0.0), &[[0.0, 40.0], [100.0, 40.0]]);
+        same(room(&[[0.0, 40.0], [60.0, 40.0], [60.0, 10.0], [100.0, 10.0]], 0.0), &[[0.0, 40.0], [60.0, 40.0], [60.0, 10.0], [100.0, 10.0]]);
         assert_eq!(room(&tapered, -5.0), None);
         // (the corners a weld beside a step ends at: the one on the narrow side, and past each end the outline's own)
-        let stepped = [
-            vec![[-5.0, 40.0], [60.0, 40.0]],
-            vec![[60.0, 40.0], [60.0, 10.0]],
-            vec![[60.0, 10.0], [100.0, 10.0]],
-        ];
-        assert_eq!(
-            corner_at(&stepped, [60.0, 10.0], 0.0, 0.05),
-            Some([60.0, 10.0])
-        );
-        assert_eq!(
-            corner_at(&stepped, [0.0, 40.0], -1.0, 0.05),
-            Some([-5.0, 40.0])
-        );
-        assert_eq!(
-            corner_at(&stepped, [100.0, 10.0], 1.0, 0.05),
-            Some([100.0, 10.0])
-        );
+        let stepped = [vec![[-5.0, 40.0], [60.0, 40.0]], vec![[60.0, 40.0], [60.0, 10.0]], vec![[60.0, 10.0], [100.0, 10.0]]];
+        assert_eq!(corner_at(&stepped, [60.0, 10.0], 0.0, 0.05), Some([60.0, 10.0]));
+        assert_eq!(corner_at(&stepped, [0.0, 40.0], -1.0, 0.05), Some([-5.0, 40.0]));
+        assert_eq!(corner_at(&stepped, [100.0, 10.0], 1.0, 0.05), Some([100.0, 10.0]));
         assert_eq!(corner_at(&stepped, [30.0, 40.0], 0.0, 0.05), None);
         close(&past_room(&tapered, 45.0, 1.0)[1], &[80.0, 11.0], 1e-9);
         // (W884b: two chords of a bulge, the sine of the turn between them 0.190617: the first, 10.04988 long, 0.28735 farther)
-        close(
-            &past_room(&[[0.0, 10.0], [10.0, 9.0], [20.0, 6.0]], 45.0, 1.0)[0],
-            &[5.128_096, 10.780_964],
-            1e-5,
-        );
-        let strip = [
-            [-60.0, -60.0],
-            [160.0, -60.0],
-            [160.0, 10.0],
-            [100.0, 10.0],
-            [60.0, 10.0],
-            [0.0, 50.0],
-            [-37.5, 75.0],
-            [-60.0, 75.0],
-        ];
+        close(&past_room(&[[0.0, 10.0], [10.0, 9.0], [20.0, 6.0]], 45.0, 1.0)[0], &[5.128_096, 10.780_964], 1e-5);
+        let strip = [[-60.0, -60.0], [160.0, -60.0], [160.0, 10.0], [100.0, 10.0], [60.0, 10.0], [0.0, 50.0], [-37.5, 75.0], [-60.0, 75.0]];
         same(strip_along(&tapered, 60.0), &strip);
         assert_eq!(rim_sides(&[tapered.to_vec()], 1e-3).len(), 4);
     }
@@ -1407,18 +1138,10 @@ mod tests {
     /// down to the nose. A web whose last 20 are cut down to 5 has no nose there: the cut's upright side ends its top edge.
     #[test]
     fn a_slope_falls_to_the_joint_s_end_and_a_step_does_not() {
-        let gusset = vec![
-            vec![[80.0, 0.0], [80.0, 5.0]],
-            vec![[80.0, 5.0], [0.0, 85.0]],
-            vec![[0.0, 85.0], [0.0, 0.0]],
-        ];
+        let gusset = vec![vec![[80.0, 0.0], [80.0, 5.0]], vec![[80.0, 5.0], [0.0, 85.0]], vec![[0.0, 85.0], [0.0, 0.0]]];
         assert_eq!(falls_to_end(&gusset, [0.0, 80.0], 7.0, 0.05), Some(5.0));
         assert_eq!(falls_to_end(&gusset, [0.0, 80.0], 4.9, 0.05), None);
-        let web = vec![
-            vec![[0.0, 40.0], [60.0, 40.0]],
-            vec![[60.0, 40.0], [60.0, 5.0]],
-            vec![[60.0, 5.0], [80.0, 5.0]],
-        ];
+        let web = vec![vec![[0.0, 40.0], [60.0, 40.0]], vec![[60.0, 40.0], [60.0, 5.0]], vec![[60.0, 5.0], [80.0, 5.0]]];
         assert_eq!(falls_to_end(&web, [0.0, 80.0], 7.0, 0.05), None);
     }
 
@@ -1430,11 +1153,7 @@ mod tests {
         let flat = Skin::new([3.0, 0.0, 2.0], [0.0, 0.0, 1.0], None).unwrap();
         let line = |a: [f64; 3], b: [f64; 3]| flat.drawn(&[a, b], 0.05).unwrap();
         let toe = line([0.0, 4.0, 2.0], [30.0, 4.0, 2.0]);
-        let sides = [
-            line([12.0, 0.0, 2.0], [12.0, 9.0, 2.0]),
-            line([17.0, 9.0, 2.0], [17.0, 3.0, 2.0]),
-            line([20.0, 5.0, 2.0], [20.0, 9.0, 2.0]),
-        ];
+        let sides = [line([12.0, 0.0, 2.0], [12.0, 9.0, 2.0]), line([17.0, 9.0, 2.0], [17.0, 3.0, 2.0]), line([20.0, 5.0, 2.0], [20.0, 9.0, 2.0])];
         let mut got = crossed(&toe, &sides, flat.turn(), 0.05);
         got.sort_by(f64::total_cmp);
         close(&got, &[12.0, 17.0], 1e-9);
@@ -1449,41 +1168,19 @@ mod tests {
         let on = |angle: f64, z: f64| {
             let start = round.at([0.0, 0.0]);
             let side = cross([0.0, 0.0, 1.0], start);
-            add(
-                add(times(start, angle.det_cos()), times(side, angle.det_sin())),
-                [0.0, 0.0, z],
-            )
+            add(add(times(start, angle.det_cos()), times(side, angle.det_sin())), [0.0, 0.0, z])
         };
         let quarter = std::f64::consts::FRAC_PI_2;
-        let toe: Vec<[f64; 3]> = (0..=20)
-            .map(|k| on(quarter * (f64::from(k) / 10.0 - 1.0), 5.0))
-            .collect();
+        let toe: Vec<[f64; 3]> = (0..=20).map(|k| on(quarter * (f64::from(k) / 10.0 - 1.0), 5.0)).collect();
         let toe = round.drawn(&toe, 0.05).unwrap();
         let slot = round.drawn(&[on(0.0, 0.0), on(0.0, 9.0)], 0.05).unwrap();
         let got = crossed(&toe, &[slot], round.turn(), 0.05);
-        assert!(
-            !got.is_empty() && got.iter().all(|t| (t - 10.0 * quarter).abs() < 1e-9),
-            "{got:?}"
-        );
-        close(
-            &round.off([10.0 * quarter, 3.0]),
-            &times(on(quarter, 0.0), 0.1),
-            1e-9,
-        );
+        assert!(!got.is_empty() && got.iter().all(|t| (t - 10.0 * quarter).abs() < 1e-9), "{got:?}");
+        close(&round.off([10.0 * quarter, 3.0]), &times(on(quarter, 0.0), 0.1), 1e-9);
 
         // a square of 4 about (1, 2) holds its middle and not a point 3 beside it, but once a turn of 20 on
-        let square = [
-            [-1.0, 0.0],
-            [3.0, 0.0],
-            [3.0, 4.0],
-            [-1.0, 4.0],
-            [-1.0, 0.0],
-        ];
-        assert!(
-            encloses(&square, [1.0, 2.0], 0.0)
-                && !encloses(&square, [4.0, 2.0], 0.0)
-                && !encloses(&square, [1.0, 5.0], 0.0)
-        );
+        let square = [[-1.0, 0.0], [3.0, 0.0], [3.0, 4.0], [-1.0, 4.0], [-1.0, 0.0]];
+        assert!(encloses(&square, [1.0, 2.0], 0.0) && !encloses(&square, [4.0, 2.0], 0.0) && !encloses(&square, [1.0, 5.0], 0.0));
         assert!(encloses(&square, [21.0, 2.0], 20.0) && !encloses(&square, [21.0, 2.0], 0.0));
     }
 
@@ -1506,10 +1203,7 @@ mod tests {
             1e-12,
         );
         let of = pieces(vec![1.0, 1.5], None, 0.001);
-        assert_eq!(
-            stretches(&of, &[true, true], true, 0.001),
-            [[1.0, 1.0 + TAU]]
-        );
+        assert_eq!(stretches(&of, &[true, true], true, 0.001), [[1.0, 1.0 + TAU]]);
         assert_eq!(pieces(Vec::new(), None, 0.001), [[0.0, TAU]]);
     }
 }
