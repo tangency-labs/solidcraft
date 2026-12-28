@@ -134,12 +134,16 @@ fn cutting_away_a_lids_local_edge_gap_remeasures_both_surviving_pieces() {
                 // this reader detects the very short defect between its measurement sites.
                 let part = if covered {
                     let mut record = part.record().clone();
-                    let front = record.edges.iter().position(|e| {
-                        e.vertices.iter().all(|&v| {
-                            let p = record.vertices[v as usize].point;
-                            p[1] == 0.0 && p[2] == 40.0
+                    let front = record
+                        .edges
+                        .iter()
+                        .position(|e| {
+                            e.vertices.iter().all(|&v| {
+                                let p = record.vertices[v as usize].point;
+                                p[1] == 0.0 && p[2] == 40.0
+                            })
                         })
-                    }).unwrap_or_else(|| panic!("{case}: missing front lid edge"));
+                        .unwrap_or_else(|| panic!("{case}: missing front lid edge"));
                     let edge = &mut record.edges[front];
                     edge.tolerance = 0.2;
                     let ends = edge.vertices;
@@ -155,10 +159,7 @@ fn cutting_away_a_lids_local_edge_gap_remeasures_both_surviving_pieces() {
                 let (part, tool) = if mirrored {
                     // x -> 40 - x. Body matrices use row vectors: translation is the last row.
                     let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 0.0, 0.0, 1.0]];
-                    (
-                        solidcraft_kernel_solidcore::transform_matrix(&part, mirror)?,
-                        solidcraft_kernel_solidcore::transform_matrix(&tool, mirror)?,
-                    )
+                    (solidcraft_kernel_solidcore::transform_matrix(&part, mirror)?, solidcraft_kernel_solidcore::transform_matrix(&tool, mirror)?)
                 } else {
                     (part, tool)
                 };
