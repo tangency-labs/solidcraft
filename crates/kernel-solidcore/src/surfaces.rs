@@ -2863,6 +2863,10 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
             Ok(_) | Err(_) => {}
         }
     }
+    // (work cancelled in one of these attempts is no refusal of the walls)
+    if crate::blend::cancelled() {
+        return Err(KernelError::Stopped("thicken: cancelled".into()));
+    }
     // (one its check refuses is refused where the feature ends, with the check's reason)
     made.map(|(made, _)| made)
 }
@@ -9045,6 +9049,48 @@ mod tests {
                     assert!(made.validity().is_empty() && !made.is_surface(), "{case}");
                     assert_eq!((made.face_count(), made.edge_count()), (11, 27), "{case}");
                 }
+            }
+        }
+    }
+
+    /// The two floors above, 0.003 to 0.02 degrees off flat, and the wall on their edge sewn into
+    /// one sheet and thickened by 1 mm, half each way, cancelled after each tenth of the times the
+    /// work asks whether it was: the answer is the cancel, never a refusal of the walls (#43010).
+    #[test]
+    fn a_cancel_while_nearly_flat_floors_thicken_is_passed_on() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct After(usize, AtomicUsize);
+        impl crate::watch::Watch for After {
+            fn cancelled(&self) -> bool {
+                self.1.fetch_add(1, Ordering::Relaxed) >= self.0
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let upright = face([[0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [0.0, 60.0, 22.0], [0.0, 0.0, 22.0]]);
+        let left = face([[-50.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [-50.0, 60.0, 0.0]]);
+        for degrees in [0.003_f64, 0.01, 0.02] {
+            let (sin, cos) = cad_geom::det::sin_cos(-degrees.to_radians());
+            let right = face([[0.0, 0.0, 0.0], [50.0 * cos, 0.0, 50.0 * sin], [50.0 * cos, 60.0, 50.0 * sin], [0.0, 60.0, 0.0]]);
+            let sheet = stitch_sheets_straight_on(&[&left, &right, &upright], 0.0).unwrap();
+            let run = |after: usize| {
+                let watch = Arc::new(After(after, AtomicUsize::new(0)));
+                let made = crate::watch::watching(watch.clone(), || thicken(&sheet, 1.0, true));
+                (made, watch.1.load(Ordering::Relaxed))
+            };
+            let (whole, asked) = run(usize::MAX);
+            assert!(measure(&whole.unwrap()).unwrap().volume > 7_000.0 && asked > 0, "{degrees} degrees: asked {asked} times");
+            for tenth in 0..10 {
+                let (made, _) = run(asked * tenth / 10);
+                let said = made.map(|b| b.face_count()).map_err(|e| e.to_string());
+                assert!(said.as_ref().is_err_and(|e| e.contains("cancelled")), "{degrees} degrees, {tenth} tenths of {asked}: {said:?}");
             }
         }
     }
