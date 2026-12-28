@@ -591,10 +591,7 @@ impl ButtonGuard {
                 self.suppressed[slot] = false;
                 return false;
             }
-            if recent && !ctx.input(|i| i.pointer.button_down(*button)) {
-                return false;
-            }
-            true
+            !(recent && !ctx.input(|i| i.pointer.button_down(*button)))
         });
     }
 }

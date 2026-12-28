@@ -19,10 +19,18 @@ use std::ops::Range;
 
 use solidcraft_geom::json_ser;
 
-/// Stream compact JSON into `writer` through the workspace's single canonical serializer.
+/// Stream compact JSON into `sink` in bounded chunks through the workspace's single canonical
+/// serializer without buffering the full serialized document in memory.
 #[inline(always)]
-pub fn write_compact<T: ?Sized + serde::Serialize>(writer: &mut dyn Write, value: &T) -> serde_json::Result<()> {
-    json_ser::write_compact_dyn(writer, &value)
+pub fn stream_compact<T: ?Sized + serde::Serialize>(sink: Box<dyn Write>, value: &T) -> serde_json::Result<()> {
+    json_ser::stream_compact_dyn(sink, &value)
+}
+
+/// Stream compact JSON into a [`json_ser::JsonSink`] in bounded chunks, allowing direct
+/// interception of floats and numeric slices and immediate early abort on sink errors.
+#[inline(always)]
+pub fn stream_sink<S: json_ser::JsonSink + 'static, T: ?Sized + serde::Serialize>(sink: S, value: &T) -> serde_json::Result<()> {
+    json_ser::stream_sink_dyn(Box::new(sink), &value)
 }
 
 #[inline(never)]
@@ -438,5 +446,69 @@ mod tests {
         let got2 = to_compact_json(&r2).unwrap();
         assert_eq!(got2, r#"{"kind":"fast_mode","note":"hi","doubled":0,"type":"empty","adj":{"t":"unit"}}"#);
         assert_eq!(serde_json::from_str::<Value>(&got2).unwrap(), serde_json::from_str::<Value>(&serde_json::to_string(&r2).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn derive_serialize_json_edge_cases_and_declaration_order() {
+        use solidcraft_derive::SerializeJson;
+
+        // 1. Variant-level `#[serde(untagged)]` among unit variants must serialize as `null`, not `"Other"`.
+        #[derive(SerializeJson)]
+        enum MixedUnitUntagged {
+            Named,
+            #[serde(untagged)]
+            Other,
+        }
+        assert_eq!(to_compact_json(&MixedUnitUntagged::Named).unwrap(), "\"Named\"");
+        assert_eq!(to_compact_json(&MixedUnitUntagged::Other).unwrap(), "null");
+        assert_eq!(serde_json::to_string(&MixedUnitUntagged::Other).unwrap(), "null");
+
+        // 2. Raw-identifier variants strip `r#` before applying `rename_all` (explicit `rename` unchanged).
+        #[derive(SerializeJson)]
+        #[serde(rename_all = "snake_case")]
+        #[allow(non_camel_case_types)]
+        enum RawUnit {
+            r#type,
+            #[serde(rename = "custom")]
+            r#match,
+        }
+        assert_eq!(to_compact_json(&RawUnit::r#type).unwrap(), "\"type\"");
+        assert_eq!(to_compact_json(&RawUnit::r#match).unwrap(), "\"custom\"");
+
+        #[derive(SerializeJson)]
+        #[serde(tag = "k", rename_all = "snake_case")]
+        #[allow(non_camel_case_types)]
+        enum RawTagged {
+            r#type { v: i32 },
+        }
+        assert_eq!(to_compact_json(&RawTagged::r#type { v: 3 }).unwrap(), r#"{"k":"type","v":3}"#);
+
+        // 3. Internally-tagged newtype variant with `serialize_with` turning a scalar into an object.
+        fn ser_scalar_as_obj<S: serde::Serializer>(v: &u32, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut m = s.serialize_map(Some(1))?;
+            m.serialize_entry("val", v)?;
+            m.end()
+        }
+
+        #[derive(SerializeJson)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum TaggedNewtypeWith {
+            Wrapped(#[serde(serialize_with = "ser_scalar_as_obj")] u32),
+        }
+        let wrapped = TaggedNewtypeWith::Wrapped(42);
+        assert_eq!(to_compact_json(&wrapped).unwrap(), r#"{"kind":"wrapped","val":42}"#);
+        assert_eq!(serde_json::to_string(&wrapped).unwrap(), r#"{"kind":"wrapped","val":42}"#);
+
+        // 4. Foreign serializer (`serde_json::to_string`) preserves exact declaration order (`z`, `a`, `n`).
+        #[derive(SerializeJson)]
+        struct Ordered {
+            z: i32,
+            a: String,
+            n: bool,
+        }
+        let ord = Ordered { z: 1, a: "hi\n\"q\"".into(), n: true };
+        assert_eq!(to_compact_json(&ord).unwrap(), r#"{"z":1,"a":"hi\n\"q\"","n":true}"#);
+        assert_eq!(serde_json::to_string(&ord).unwrap(), r#"{"z":1,"a":"hi\n\"q\"","n":true}"#);
     }
 }

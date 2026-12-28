@@ -21,18 +21,68 @@ use serde::ser::{
     self, Error as _, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple, SerializeTupleStruct,
     SerializeTupleVariant, Serializer,
 };
+use serde_json::ser::{CompactFormatter, Formatter};
 use serde_json::{Error, Value};
 
 const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+const REPLAY_MAX_DEPTH: usize = 128;
 
 /// Re-exported `serde_json::Error` so crates deriving `SerializeJson` need no direct `serde_json` dep.
 pub type JsonError = Error;
 
+/// Streaming consumer for [`stream_sink_dyn`].
+///
+/// Receives compact JSON bytes in bounded chunks and may optionally intercept floats or numeric
+/// slices directly (avoiding float-to-ASCII formatting and string re-parsing while inspecting the
+/// exact in-memory values, including non-finite `NaN`/`Infinity`).
+pub trait JsonSink {
+    /// Receive the next chunk of compact JSON bytes.
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Inspect an `f64` before formatting. Return `Ok(true)` if handled without emitting JSON text,
+    /// `Ok(false)` to emit standard JSON text, or `Err` to abort immediately.
+    fn on_f64(&mut self, _v: f64) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Inspect an `f32` before formatting. Defaults to delegating to [`Self::on_f64`].
+    fn on_f32(&mut self, v: f32) -> Result<bool, Error> {
+        self.on_f64(f64::from(v))
+    }
+
+    /// Inspect a whole `&[f64]` array before formatting `[...]`. Return `Ok(true)` if handled.
+    fn on_f64_slice(&mut self, _slice: &[f64]) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Inspect a whole `&[u32]` array before formatting `[...]`. Return `Ok(true)` if handled.
+    fn on_u32_slice(&mut self, _slice: &[u32]) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Called once after all buffered bytes have been flushed.
+    fn finish(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+struct WriteSink(Box<dyn Write>);
+
+impl JsonSink for WriteSink {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.0.write_all(bytes).map_err(Error::io)
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        self.0.flush().map_err(Error::io)
+    }
+}
+
 struct OutBuf {
     buf: Vec<u8>,
     spans: Option<Vec<Range<usize>>>,
-    sink: Option<Box<dyn Write>>,
-    sink_err: Option<io::Error>,
+    sink: Option<Box<dyn JsonSink>>,
+    sink_err: Option<Error>,
     skip_next_unit: bool,
 }
 
@@ -41,26 +91,36 @@ impl OutBuf {
         Self { buf: Vec::new(), spans: track_spans.then(Vec::new), sink: None, sink_err: None, skip_next_unit: false }
     }
 
-    fn new_streaming(sink: Box<dyn Write>) -> Self {
+    fn new_streaming(sink: Box<dyn JsonSink>) -> Self {
         Self { buf: Vec::with_capacity(16 * 1024), spans: None, sink: Some(sink), sink_err: None, skip_next_unit: false }
+    }
+
+    fn check_aborted(&self) -> Result<(), Error> {
+        if self.sink_err.is_some() { Err(Error::custom("streaming JSON sink failed")) } else { Ok(()) }
     }
 
     fn maybe_flush(&mut self) {
         if self.sink.is_some() && self.buf.len() >= 16 * 1024 {
-            self.flush_sink();
+            let _ = self.flush_sink();
         }
     }
 
-    fn flush_sink(&mut self) {
+    fn flush_sink(&mut self) -> Result<(), Error> {
         if let Some(sink) = self.sink.as_mut() {
+            if self.sink_err.is_some() {
+                self.buf.clear();
+                return Err(Error::custom("streaming JSON sink failed"));
+            }
             if !self.buf.is_empty()
-                && self.sink_err.is_none()
-                && let Err(err) = sink.write_all(&self.buf)
+                && let Err(err) = sink.write_bytes(&self.buf)
             {
+                self.buf.clear();
                 self.sink_err = Some(err);
+                return Err(Error::custom("streaming JSON sink failed"));
             }
             self.buf.clear();
         }
+        Ok(())
     }
 }
 
@@ -78,7 +138,7 @@ impl OutGuard {
         Self { active: true }
     }
 
-    fn push_streaming(sink: Box<dyn Write>) -> Self {
+    fn push_streaming(sink: Box<dyn JsonSink>) -> Self {
         ACTIVE_OUT.with(|s| s.borrow_mut().push(OutBuf::new_streaming(sink)));
         Self { active: true }
     }
@@ -107,6 +167,22 @@ fn with_out<R>(f: impl FnOnce(&mut OutBuf) -> R) -> Option<R> {
             o.maybe_flush();
             r
         })
+    })
+}
+
+fn with_out_result(f: impl FnOnce(&mut OutBuf) -> Result<(), Error>) -> Result<(), Error> {
+    ACTIVE_OUT.with(|s| {
+        let mut stack = s.borrow_mut();
+        let Some(o) = stack.last_mut() else {
+            return Ok(());
+        };
+        o.check_aborted()?;
+        let res = f(o);
+        if res.is_ok() {
+            o.maybe_flush();
+            o.check_aborted()?;
+        }
+        res
     })
 }
 
@@ -155,24 +231,31 @@ pub fn to_compact_json_dyn(value: &dyn EmitJson) -> Result<String, Error> {
     String::from_utf8(bytes).map_err(|why| Error::io(io::Error::other(why)))
 }
 
-/// Stream compact JSON for `value` into `writer`.
-#[inline(never)]
-pub fn write_compact_dyn(writer: &mut dyn Write, value: &dyn EmitJson) -> Result<(), Error> {
-    let bytes = to_compact_bytes_dyn(value)?;
-    writer.write_all(&bytes).map_err(Error::io)
-}
-
 /// Stream compact JSON for `value` into `sink` in bounded chunks without buffering the full
 /// serialized document in memory.
 #[inline(never)]
 pub fn stream_compact_dyn(sink: Box<dyn Write>, value: &dyn EmitJson) -> Result<(), Error> {
+    stream_sink_dyn(Box::new(WriteSink(sink)), value)
+}
+
+/// Stream compact JSON for `value` into a [`JsonSink`] in bounded chunks, allowing direct
+/// interception of floats and numeric slices and immediate early abort on sink errors.
+#[inline(never)]
+pub fn stream_sink_dyn(sink: Box<dyn JsonSink>, value: &dyn EmitJson) -> Result<(), Error> {
     let guard = OutGuard::push_streaming(sink);
     let res = value.emit_json();
     let mut out = guard.finish();
-    out.flush_sink();
+    if let Some(err) = out.sink_err.take() {
+        return Err(err);
+    }
     res?;
-    if let Some(err) = out.sink_err {
-        return Err(Error::io(err));
+    if out.flush_sink().is_err()
+        && let Some(err) = out.sink_err.take()
+    {
+        return Err(err);
+    }
+    if let Some(mut sink) = out.sink.take() {
+        sink.finish()?;
     }
     Ok(())
 }
@@ -346,28 +429,180 @@ pub fn write_u128(v: u128) {
     let _ = with_out(|o| push_u128(&mut o.buf, v));
 }
 
-/// Emit an `f32` matching `serde_json` (`null` if non-finite, `ryu` otherwise).
-#[inline(never)]
-pub fn write_f32(v: f32) {
-    let _ = with_out(|o| {
-        if v.is_finite() {
-            let _ = serde_json::to_writer(&mut o.buf, &v);
-        } else {
-            o.buf.extend_from_slice(b"null");
-        }
-    });
+fn push_f32(buf: &mut Vec<u8>, v: f32) {
+    if v.is_finite() {
+        let _ = CompactFormatter.write_f32(buf, v);
+    } else {
+        buf.extend_from_slice(b"null");
+    }
 }
 
-/// Emit an `f64` matching `serde_json` (`null` if non-finite, `ryu` otherwise).
+fn push_f64(buf: &mut Vec<u8>, v: f64) {
+    if v.is_finite() {
+        let _ = CompactFormatter.write_f64(buf, v);
+    } else {
+        buf.extend_from_slice(b"null");
+    }
+}
+
+/// Emit an `f32` matching `serde_json` (`null` if non-finite, `CompactFormatter` otherwise),
+/// notifying any active [`JsonSink`] before conversion so validation sinks see non-finite values.
 #[inline(never)]
-pub fn write_f64(v: f64) {
-    let _ = with_out(|o| {
-        if v.is_finite() {
-            let _ = serde_json::to_writer(&mut o.buf, &v);
-        } else {
-            o.buf.extend_from_slice(b"null");
+pub fn write_f32(v: f32) -> Result<(), Error> {
+    with_out_result(|o| {
+        if o.sink.is_some() {
+            o.flush_sink()?;
+            if let Some(sink) = o.sink.as_mut() {
+                match sink.on_f32(v) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(err) => {
+                        o.sink_err = Some(err);
+                        return Err(Error::custom("streaming JSON sink failed"));
+                    }
+                }
+            }
         }
-    });
+        push_f32(&mut o.buf, v);
+        Ok(())
+    })
+}
+
+/// Emit an `f64` matching `serde_json` (`null` if non-finite, `CompactFormatter` otherwise),
+/// notifying any active [`JsonSink`] before conversion so validation sinks see non-finite values.
+#[inline(never)]
+pub fn write_f64(v: f64) -> Result<(), Error> {
+    with_out_result(|o| {
+        if o.sink.is_some() {
+            o.flush_sink()?;
+            if let Some(sink) = o.sink.as_mut() {
+                match sink.on_f64(v) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(err) => {
+                        o.sink_err = Some(err);
+                        return Err(Error::custom("streaming JSON sink failed"));
+                    }
+                }
+            }
+        }
+        push_f64(&mut o.buf, v);
+        Ok(())
+    })
+}
+
+/// Emit an entire `&[f64]` JSON array with a single buffer borrow (and direct [`JsonSink`] fast
+/// path when streaming).
+#[inline(never)]
+pub fn write_f64_slice(slice: &[f64]) -> Result<(), Error> {
+    with_out_result(|o| {
+        if o.sink.is_some() {
+            o.flush_sink()?;
+            if let Some(sink) = o.sink.as_mut() {
+                match sink.on_f64_slice(slice) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(err) => {
+                        o.sink_err = Some(err);
+                        return Err(Error::custom("streaming JSON sink failed"));
+                    }
+                }
+            }
+            o.buf.push(b'[');
+            for (i, &v) in slice.iter().enumerate() {
+                if i > 0 {
+                    o.buf.push(b',');
+                }
+                push_f64(&mut o.buf, v);
+                if o.buf.len() >= 16 * 1024 {
+                    o.flush_sink()?;
+                }
+            }
+            o.buf.push(b']');
+            return Ok(());
+        }
+        o.buf.reserve(slice.len().saturating_mul(12).saturating_add(2));
+        o.buf.push(b'[');
+        for (i, &v) in slice.iter().enumerate() {
+            if i > 0 {
+                o.buf.push(b',');
+            }
+            push_f64(&mut o.buf, v);
+        }
+        o.buf.push(b']');
+        Ok(())
+    })
+}
+
+/// Emit an entire `&[u32]` JSON array with a single buffer borrow (and direct [`JsonSink`] fast
+/// path when streaming).
+#[inline(never)]
+pub fn write_u32_slice(slice: &[u32]) -> Result<(), Error> {
+    with_out_result(|o| {
+        if o.sink.is_some() {
+            o.flush_sink()?;
+            if let Some(sink) = o.sink.as_mut() {
+                match sink.on_u32_slice(slice) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(err) => {
+                        o.sink_err = Some(err);
+                        return Err(Error::custom("streaming JSON sink failed"));
+                    }
+                }
+            }
+            o.buf.push(b'[');
+            for (i, &v) in slice.iter().enumerate() {
+                if i > 0 {
+                    o.buf.push(b',');
+                }
+                push_u64(&mut o.buf, u64::from(v));
+                if o.buf.len() >= 16 * 1024 {
+                    o.flush_sink()?;
+                }
+            }
+            o.buf.push(b']');
+            return Ok(());
+        }
+        o.buf.reserve(slice.len().saturating_mul(6).saturating_add(2));
+        o.buf.push(b'[');
+        for (i, &v) in slice.iter().enumerate() {
+            if i > 0 {
+                o.buf.push(b',');
+            }
+            push_u64(&mut o.buf, u64::from(v));
+        }
+        o.buf.push(b']');
+        Ok(())
+    })
+}
+
+/// `#[serde(serialize_with = "...")]` helper for `&[f64]` / `Arc<[f64]>` / `Vec<f64>` fields.
+/// Borrows the output buffer once for the entire slice under [`JsonOutSerializer`] and falls back
+/// to standard `Serialize` for any other serializer.
+#[inline]
+pub fn serialize_f64_slice<S: Serializer>(slice: &[f64], serializer: S) -> Result<S::Ok, S::Error> {
+    if core::any::type_name::<S>() == core::any::type_name::<JsonOutSerializer>() && has_active_out() {
+        write_f64_slice(slice).map_err(S::Error::custom)?;
+        let _ = with_out(|o| o.skip_next_unit = true);
+        serializer.serialize_unit()
+    } else {
+        slice.serialize(serializer)
+    }
+}
+
+/// `#[serde(serialize_with = "...")]` helper for `&[u32]` / `Arc<[u32]>` / `Vec<u32>` fields.
+/// Borrows the output buffer once for the entire slice under [`JsonOutSerializer`] and falls back
+/// to standard `Serialize` for any other serializer.
+#[inline]
+pub fn serialize_u32_slice<S: Serializer>(slice: &[u32], serializer: S) -> Result<S::Ok, S::Error> {
+    if core::any::type_name::<S>() == core::any::type_name::<JsonOutSerializer>() && has_active_out() {
+        write_u32_slice(slice).map_err(S::Error::custom)?;
+        let _ = with_out(|o| o.skip_next_unit = true);
+        serializer.serialize_unit()
+    } else {
+        slice.serialize(serializer)
+    }
 }
 
 /// Emit an escaped JSON string matching `serde_json`.
@@ -421,16 +656,16 @@ pub fn raw_bool(prefix: &[u8], v: bool) {
 
 /// Emit a pre-formatted field prefix and `f64` value.
 #[inline(never)]
-pub fn raw_f64(prefix: &[u8], v: f64) {
+pub fn raw_f64(prefix: &[u8], v: f64) -> Result<(), Error> {
     write_raw_bytes(prefix);
-    write_f64(v);
+    write_f64(v)
 }
 
 /// Emit a pre-formatted field prefix and `f32` value.
 #[inline(never)]
-pub fn raw_f32(prefix: &[u8], v: f32) {
+pub fn raw_f32(prefix: &[u8], v: f32) -> Result<(), Error> {
     write_raw_bytes(prefix);
-    write_f32(v);
+    write_f32(v)
 }
 
 /// Emit a pre-formatted field prefix and `u64` value.
@@ -463,16 +698,16 @@ pub fn field_bool(first: &mut bool, key_colon: &[u8], v: bool) {
 
 /// Emit a primitive `f64` field.
 #[inline(never)]
-pub fn field_f64(first: &mut bool, key_colon: &[u8], v: f64) {
+pub fn field_f64(first: &mut bool, key_colon: &[u8], v: f64) -> Result<(), Error> {
     field_key_raw(first, key_colon);
-    write_f64(v);
+    write_f64(v)
 }
 
 /// Emit a primitive `f32` field.
 #[inline(never)]
-pub fn field_f32(first: &mut bool, key_colon: &[u8], v: f32) {
+pub fn field_f32(first: &mut bool, key_colon: &[u8], v: f32) -> Result<(), Error> {
     field_key_raw(first, key_colon);
-    write_f32(v);
+    write_f32(v)
 }
 
 /// Emit a primitive `u64` field.
@@ -501,13 +736,13 @@ pub fn skipped_variant_err() -> Error {
     Error::custom("cannot serialize skipped variant")
 }
 
-/// Flatten a serialized struct/map (or `Option::None` -> `null`) into the current JSON object,
+/// Flatten a serialized struct/map emitted by `emit` (or `null`) into the current JSON object,
 /// preserving raw fragment spans if active.
 #[inline(never)]
-pub fn flatten_field(first: &mut bool, value: &dyn EmitJson) -> Result<(), Error> {
+pub fn flatten_fn(first: &mut bool, emit: &mut dyn FnMut() -> Result<(), Error>) -> Result<(), Error> {
     let track = ACTIVE_OUT.with(|s| s.borrow().last().is_some_and(|o| o.spans.is_some()));
     let guard = OutGuard::push(track);
-    value.emit_json()?;
+    emit()?;
     let inner_out = guard.finish();
     let bytes = inner_out.buf.as_slice();
     if bytes == b"null" {
@@ -520,7 +755,7 @@ pub fn flatten_field(first: &mut bool, value: &dyn EmitJson) -> Result<(), Error
     if body.is_empty() {
         return Ok(());
     }
-    let _ = with_out(|o| {
+    with_out_result(|o| {
         if *first {
             *first = false;
         } else {
@@ -535,8 +770,22 @@ pub fn flatten_field(first: &mut bool, value: &dyn EmitJson) -> Result<(), Error
                 }
             }
         }
-    });
-    Ok(())
+        Ok(())
+    })
+}
+
+/// Flatten a serialized struct/map emitted by `emit` after at least one field has already been written.
+#[inline(never)]
+pub fn flatten_fn_after(emit: &mut dyn FnMut() -> Result<(), Error>) -> Result<(), Error> {
+    let mut first = false;
+    flatten_fn(&mut first, emit)
+}
+
+/// Flatten a serialized struct/map (or `Option::None` -> `null`) into the current JSON object,
+/// preserving raw fragment spans if active.
+#[inline(never)]
+pub fn flatten_field(first: &mut bool, value: &dyn EmitJson) -> Result<(), Error> {
+    flatten_fn(first, &mut || value.emit_json())
 }
 
 /// Flatten a serialized struct/map after at least one field has already been written.
@@ -553,7 +802,8 @@ pub trait DirectJson {
 }
 
 /// Emit a direct `#[derive(SerializeJson)]` value: writes directly into the active buffer when
-/// `S` is [`JsonOutSerializer`], otherwise falls back losslessly through [`serde_json::Value`].
+/// `S` is [`JsonOutSerializer`], otherwise replays the captured compact JSON bytes directly into
+/// `serializer` in exact declaration order.
 #[inline]
 pub fn serialize_direct<S: Serializer>(serializer: S, value: &dyn DirectJson) -> Result<S::Ok, S::Error> {
     if core::any::type_name::<S>() == core::any::type_name::<JsonOutSerializer>() && has_active_out() {
@@ -561,18 +811,173 @@ pub fn serialize_direct<S: Serializer>(serializer: S, value: &dyn DirectJson) ->
         let _ = with_out(|o| o.skip_next_unit = true);
         serializer.serialize_unit()
     } else {
-        let val = capture_direct_fallback(value).map_err(S::Error::custom)?;
-        val.serialize(serializer)
+        let bytes = capture_direct_bytes(value).map_err(S::Error::custom)?;
+        CompactJsonReplay { bytes: &bytes, depth: 0 }.serialize(serializer)
     }
 }
 
 #[inline(never)]
-fn capture_direct_fallback(value: &dyn DirectJson) -> Result<Value, Error> {
+fn capture_direct_bytes(value: &dyn DirectJson) -> Result<Vec<u8>, Error> {
     let guard = OutGuard::push(false);
     value.write_direct_json()?;
-    let bytes = guard.finish().buf;
-    let text = std::str::from_utf8(&bytes).map_err(|why| Error::io(io::Error::new(io::ErrorKind::InvalidData, why)))?;
-    serde_json::from_str(text)
+    Ok(guard.finish().buf)
+}
+
+struct CompactJsonReplay<'a> {
+    bytes: &'a [u8],
+    depth: usize,
+}
+
+fn replay_string_end(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = start.checked_add(1)?;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'\\' => i = i.checked_add(2)?,
+            b'"' => return i.checked_add(1),
+            _ => i = i.checked_add(1)?,
+        }
+    }
+    None
+}
+
+fn replay_value_end(b: &[u8], start: usize) -> Option<usize> {
+    let first = *b.get(start)?;
+    match first {
+        b'"' => replay_string_end(b, start),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = start;
+            while let Some(&c) = b.get(i) {
+                match c {
+                    b'"' => {
+                        i = replay_string_end(b, i)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth = depth.checked_add(1)?,
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 {
+                            return i.checked_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+                i = i.checked_add(1)?;
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while let Some(&c) = b.get(i) {
+                if matches!(c, b',' | b'}' | b']' | b':' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                i = i.checked_add(1)?;
+            }
+            (i > start).then_some(i)
+        }
+    }
+}
+
+fn decode_json_str(raw: &[u8]) -> Result<std::borrow::Cow<'_, str>, Error> {
+    if raw.len() < 2 || raw.first() != Some(&b'"') || raw.last() != Some(&b'"') {
+        return Err(Error::custom("malformed compact JSON string"));
+    }
+    let inner = raw.get(1..raw.len() - 1).unwrap_or_default();
+    if !inner.contains(&b'\\') {
+        let s = std::str::from_utf8(inner).map_err(|why| Error::io(io::Error::new(io::ErrorKind::InvalidData, why)))?;
+        return Ok(std::borrow::Cow::Borrowed(s));
+    }
+    let owned: String = serde_json::from_slice(raw)?;
+    Ok(std::borrow::Cow::Owned(owned))
+}
+
+impl Serialize for CompactJsonReplay<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.depth > REPLAY_MAX_DEPTH {
+            return Err(S::Error::custom("JSON replay depth limit exceeded"));
+        }
+        let b = self.bytes;
+        let Some(&first) = b.first() else {
+            return Err(S::Error::custom("empty compact JSON value"));
+        };
+        match first {
+            b'n' if b == b"null" => serializer.serialize_unit(),
+            b't' if b == b"true" => serializer.serialize_bool(true),
+            b'f' if b == b"false" => serializer.serialize_bool(false),
+            b'"' => {
+                let s = decode_json_str(b).map_err(S::Error::custom)?;
+                serializer.serialize_str(&s)
+            }
+            b'[' => {
+                if b.last() != Some(&b']') {
+                    return Err(S::Error::custom("unterminated compact JSON array"));
+                }
+                let inner = b.get(1..b.len() - 1).unwrap_or_default();
+                let mut seq = serializer.serialize_seq(None)?;
+                let mut i = 0;
+                while i < inner.len() {
+                    let end = replay_value_end(inner, i).ok_or_else(|| S::Error::custom("malformed compact JSON array element"))?;
+                    let elem = inner.get(i..end).unwrap_or_default();
+                    seq.serialize_element(&CompactJsonReplay { bytes: elem, depth: self.depth + 1 })?;
+                    i = end;
+                    if inner.get(i) == Some(&b',') {
+                        i += 1;
+                    }
+                }
+                seq.end()
+            }
+            b'{' => {
+                if b.last() != Some(&b'}') {
+                    return Err(S::Error::custom("unterminated compact JSON object"));
+                }
+                let inner = b.get(1..b.len() - 1).unwrap_or_default();
+                let mut map = serializer.serialize_map(None)?;
+                let mut i = 0;
+                while i < inner.len() {
+                    let key_end = replay_string_end(inner, i).ok_or_else(|| S::Error::custom("malformed compact JSON object key"))?;
+                    let key_raw = inner.get(i..key_end).unwrap_or_default();
+                    let key = decode_json_str(key_raw).map_err(S::Error::custom)?;
+                    if inner.get(key_end) != Some(&b':') {
+                        return Err(S::Error::custom("expected ':' after compact JSON object key"));
+                    }
+                    let val_start = key_end + 1;
+                    let val_end = replay_value_end(inner, val_start).ok_or_else(|| S::Error::custom("malformed compact JSON object value"))?;
+                    let val = inner.get(val_start..val_end).unwrap_or_default();
+                    map.serialize_entry(&*key, &CompactJsonReplay { bytes: val, depth: self.depth + 1 })?;
+                    i = val_end;
+                    if inner.get(i) == Some(&b',') {
+                        i += 1;
+                    }
+                }
+                map.end()
+            }
+            b'-' | b'0'..=b'9' => {
+                let text = std::str::from_utf8(b).map_err(S::Error::custom)?;
+                if b.iter().any(|&c| matches!(c, b'.' | b'e' | b'E')) {
+                    let v: f64 = text.parse().map_err(S::Error::custom)?;
+                    serializer.serialize_f64(v)
+                } else if first == b'-' {
+                    if let Ok(v) = text.parse::<i64>() {
+                        serializer.serialize_i64(v)
+                    } else if let Ok(v) = text.parse::<i128>() {
+                        serializer.serialize_i128(v)
+                    } else {
+                        let v: f64 = text.parse().map_err(S::Error::custom)?;
+                        serializer.serialize_f64(v)
+                    }
+                } else if let Ok(v) = text.parse::<u64>() {
+                    serializer.serialize_u64(v)
+                } else if let Ok(v) = text.parse::<u128>() {
+                    serializer.serialize_u128(v)
+                } else {
+                    let v: f64 = text.parse().map_err(S::Error::custom)?;
+                    serializer.serialize_f64(v)
+                }
+            }
+            _ => Err(S::Error::custom("unexpected compact JSON token")),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -647,13 +1052,11 @@ impl Serializer for JsonOutSerializer {
     }
 
     fn serialize_f32(self, v: f32) -> Result<(), Error> {
-        write_f32(v);
-        Ok(())
+        write_f32(v)
     }
 
     fn serialize_f64(self, v: f64) -> Result<(), Error> {
-        write_f64(v);
-        Ok(())
+        write_f64(v)
     }
 
     fn serialize_char(self, v: char) -> Result<(), Error> {
@@ -1389,5 +1792,49 @@ mod tests {
         let got = to_compact_json_dyn(&vals).unwrap_or_default();
         let want = serde_json::to_string(&vals).unwrap_or_default();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn batched_numeric_slices_match_serde_json_and_stream_sink_aborts_early() {
+        #[derive(serde::Serialize)]
+        struct MeshSlice {
+            #[serde(serialize_with = "serialize_f64_slice")]
+            pts: Vec<f64>,
+            #[serde(serialize_with = "serialize_u32_slice")]
+            tris: Vec<u32>,
+        }
+        let m = MeshSlice { pts: vec![0.0, -0.0, 1.25, -42.5, 1e-12, 1e20], tris: vec![0, 1, 2, 100_000] };
+        assert_eq!(to_compact_json_dyn(&m).unwrap(), serde_json::to_string(&m).unwrap());
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"pts":[0.0,-0.0,1.25,-42.5,1e-12,1e+20],"tris":[0,1,2,100000]}"#);
+
+        struct RejectNonFinite {
+            seen_bytes: std::rc::Rc<std::cell::Cell<usize>>,
+        }
+        impl JsonSink for RejectNonFinite {
+            fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+                self.seen_bytes.set(self.seen_bytes.get() + bytes.len());
+                Ok(())
+            }
+            fn on_f64(&mut self, v: f64) -> Result<bool, Error> {
+                if !v.is_finite() {
+                    return Err(Error::custom("non-finite"));
+                }
+                Ok(true)
+            }
+            fn on_f64_slice(&mut self, slice: &[f64]) -> Result<bool, Error> {
+                for &v in slice {
+                    if !v.is_finite() {
+                        return Err(Error::custom("non-finite in slice"));
+                    }
+                }
+                Ok(true)
+            }
+        }
+        let bad = MeshSlice { pts: vec![1.0, f64::NAN, 2.0], tris: vec![0; 10_000] };
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let err = stream_sink_dyn(Box::new(RejectNonFinite { seen_bytes: std::rc::Rc::clone(&seen) }), &bad).unwrap_err();
+        assert!(err.to_string().contains("non-finite in slice"), "{err}");
+        // Aborted before formatting the 10,000-element `tris` array.
+        assert!(seen.get() < 128, "sink should abort early, saw {} bytes", seen.get());
     }
 }

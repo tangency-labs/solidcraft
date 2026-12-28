@@ -53,6 +53,7 @@ pub fn client_name(id: &str) -> &str {
         "zed" => "Zed",
         "vscode" => "VS Code",
         "muse" => "Muse Code",
+        "atomcode" => "AtomCode",
         other => other,
     }
 }

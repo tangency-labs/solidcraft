@@ -70,11 +70,11 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
 /// `a == b` and identical negative-zero positions are identical to the bit (`==` rejects `NaN`
 /// and distinguishes every other float value).
 ///
-/// Shares [`crate::json_layout::write_compact`] so `SurfaceSheet` does not monomorphize a separate
-/// `serde::Serializer`.
+/// Shares [`crate::json_layout::stream_sink`] so `SurfaceSheet` does not monomorphize a separate
+/// `serde::Serializer` and checks floats directly without buffering or ASCII formatting.
 struct NegZeroWriter {
     seen: usize,
-    neg_zeros: Vec<usize>,
+    neg_zeros: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
     in_str: bool,
     escape: bool,
     in_num: bool,
@@ -84,8 +84,8 @@ struct NegZeroWriter {
 }
 
 impl NegZeroWriter {
-    fn new() -> Self {
-        Self { seen: 0, neg_zeros: Vec::new(), in_str: false, escape: false, in_num: false, num_buf: [0; 64], num_len: 0, num_is_float: false }
+    fn new(neg_zeros: std::rc::Rc<std::cell::RefCell<Vec<usize>>>) -> Self {
+        Self { seen: 0, neg_zeros, in_str: false, escape: false, in_num: false, num_buf: [0; 64], num_len: 0, num_is_float: false }
     }
     fn flush_number(&mut self) {
         if !self.in_num {
@@ -94,7 +94,7 @@ impl NegZeroWriter {
         self.in_num = false;
         if self.num_is_float {
             if self.num_buf.get(..self.num_len) == Some(b"-0.0") {
-                self.neg_zeros.push(self.seen);
+                self.neg_zeros.borrow_mut().push(self.seen);
             }
             self.seen += 1;
         }
@@ -103,8 +103,8 @@ impl NegZeroWriter {
     }
 }
 
-impl std::io::Write for NegZeroWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+impl solidcraft_geom::json_ser::JsonSink for NegZeroWriter {
+    fn write_bytes(&mut self, bytes: &[u8]) -> serde_json::Result<()> {
         for &b in bytes {
             if self.in_str {
                 if self.escape {
@@ -141,20 +141,47 @@ impl std::io::Write for NegZeroWriter {
                 }
             }
         }
-        Ok(bytes.len())
+        Ok(())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn on_f64(&mut self, v: f64) -> serde_json::Result<bool> {
+        self.flush_number();
+        if v == 0.0 && v.is_sign_negative() {
+            self.neg_zeros.borrow_mut().push(self.seen);
+        }
+        self.seen += 1;
+        Ok(true)
+    }
+
+    fn on_f64_slice(&mut self, slice: &[f64]) -> serde_json::Result<bool> {
+        self.flush_number();
+        let mut out = self.neg_zeros.borrow_mut();
+        for &v in slice {
+            if v == 0.0 && v.is_sign_negative() {
+                out.push(self.seen);
+            }
+            self.seen += 1;
+        }
+        Ok(true)
+    }
+
+    fn on_u32_slice(&mut self, _slice: &[u32]) -> serde_json::Result<bool> {
+        self.flush_number();
+        Ok(true)
+    }
+
+    fn finish(&mut self) -> serde_json::Result<()> {
         self.flush_number();
         Ok(())
     }
 }
 
 fn neg_zero_positions<T: serde::Serialize>(value: &T) -> Option<Vec<usize>> {
-    let mut writer = NegZeroWriter::new();
-    crate::json_layout::write_compact(&mut writer, value).ok()?;
-    writer.flush_number();
-    Some(writer.neg_zeros)
+    let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let writer = NegZeroWriter::new(std::rc::Rc::clone(&out));
+    crate::json_layout::stream_sink(writer, value).ok()?;
+    let res = std::mem::take(&mut *out.borrow_mut());
+    Some(res)
 }
 
 /// A JSON object of these values, moved in. `json!` copies the values it is given: a large
@@ -539,6 +566,9 @@ impl Writer {
         }
         if let Some(issue) = &b.repair_issue {
             r["repair_issue"] = crate::json_layout::to_value(issue.as_ref()).ok()?;
+        }
+        if let Some(inputs) = &b.mesh_inputs {
+            r["mesh_inputs"] = serde_json::to_value(inputs.as_ref()).ok()?;
         }
         // The kernel body's own encoding keeps no colour names: the file's names for its paint.
         if let Some(paint) = b.body.paint() {
@@ -1015,6 +1045,10 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
+            let own_distances = crate::pick_distances::kinds(&doc.features);
+            if !own_distances.is_empty() {
+                records["own_distances"] = json!(own_distances);
+            }
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
@@ -1272,6 +1306,10 @@ impl SavedModel {
                 let issue: kernel::ImportIssue = decode(issue).map_err(|_| bad("saved model: repair issue"))?;
                 b.repair_issue = Some(Arc::new(issue));
             }
+            if let Some(inputs) = r.get("mesh_inputs") {
+                let inputs: crate::lineage::MeshInputs = decode(inputs).map_err(|_| bad("saved model: mesh inputs"))?;
+                b.mesh_inputs = Some(Arc::new(inputs));
+            }
             if let Some(names) = r.get("paint_names")
                 && let Some(paint) = b.body.paint()
             {
@@ -1459,6 +1497,7 @@ impl SavedModel {
                     None => BTreeMap::new(),
                 },
                 first_box_pick: false,
+                exact_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
@@ -1695,6 +1734,15 @@ impl SavedModel {
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
     }
 
+    /// Whether the build that computed this model reads the distances `doc`'s features have beside
+    /// their one ([`crate::SavedWith`]) as this one does: it lists the kinds of features it read them
+    /// of. An older build keeps them in the file and builds by the one distance: its bodies are not
+    /// what the design says, and are neither adopted nor kept as saved.
+    pub fn reads_own_distances(&self, doc: &Document) -> bool {
+        let kinds = crate::pick_distances::kinds(&doc.features);
+        self.records.get("own_distances").map_or(kinds.is_empty(), |read| *read == json!(kinds))
+    }
+
     /// Whether this model was saved while the checks of its features or imports still ran
     /// ([`Model::saved_unchecked`]): a file writes it as another build's model, and an open never
     /// compares a rebuild with it.
@@ -1731,6 +1779,14 @@ impl SavedModel {
                 .ok_or_else(|| bad("saved model: state")),
             None => Ok(Arc::new(ModelState::default())),
         }
+    }
+
+    /// How long the features whose state the file left out took to evaluate (ms), one whose time is not
+    /// known as 100 ms: about what [`Model::adopt`] takes to evaluate them again.
+    pub fn left_out_ms(&self) -> f64 {
+        let features = self.records.get("features").and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
+        let left_out = features.iter().filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("state").is_none());
+        left_out.map(|f| f.get("ms").and_then(Json::as_f64).filter(|t| t.is_finite() && *t > 0.0).unwrap_or_else(|| crate::eval::cost_ms(0.0))).sum()
     }
 
     /// The state after each feature, by its place in the timeline: `None` for one the file has no
@@ -1793,6 +1849,18 @@ impl SavedModel {
     /// it is what the design shows and is kept whatever it costs, so there is nothing sound left
     /// to keep.
     pub fn thinned_without(&self, pieces: &[Vec<(usize, usize)>], budget: usize, unusable: &[bool]) -> Option<(SavedModel, Vec<usize>, usize)> {
+        self.thinned_within(pieces, usize::MAX, budget, unusable)
+    }
+
+    /// [`Self::thinned_without`] whose bodies also take at most `body_budget` of the `budget` bytes: a
+    /// file has a limit of its own for them (#41291).
+    pub fn thinned_within(
+        &self,
+        pieces: &[Vec<(usize, usize)>],
+        body_budget: usize,
+        budget: usize,
+        unusable: &[bool],
+    ) -> Option<(SavedModel, Vec<usize>, usize)> {
         let list = |key: &str| self.records.get(key).and_then(Json::as_array);
         let (features, states, model_bodies) = (list("features")?, list("states")?, list("model_bodies")?);
         let (names, sketches) = (list("names")?, list("sketches")?);
@@ -1864,6 +1932,8 @@ impl SavedModel {
         let named_faces = list("named_faces")?.clone();
         let mut used =
             [&surface_sheets, &threads, &key_sets, &named_faces].iter().flat_map(|l| bytes(l.as_slice())).fold(0usize, |t, b| t.saturating_add(b));
+        // Of those, what the bodies take.
+        let mut bodies_used = 0usize;
         // Per model body: whether it, or a body its rounds were made on, cannot be stored.
         let any_unusable = unusable.contains(&true);
         let bad: Vec<bool> =
@@ -1899,11 +1969,12 @@ impl SavedModel {
                     records = records.saturating_add(*sketch_bytes.get(k)?);
                 }
             }
-            let total = adds.values().fold(used.saturating_add(records), |t, b| t.saturating_add(*b));
-            if total > budget && s != last {
+            let added = adds.values().fold(0usize, |t, b| t.saturating_add(*b));
+            let (total, bodies) = (used.saturating_add(records).saturating_add(added), bodies_used.saturating_add(added));
+            if (total > budget || bodies > body_budget) && s != last {
                 continue;
             }
-            used = total;
+            (used, bodies_used) = (total, bodies);
             stored.extend(adds.into_keys());
             for &m in state_bodies.get(s)? {
                 *kept_bodies.get_mut(m)? = true;
@@ -2018,6 +2089,9 @@ impl SavedModel {
         }
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
+        }
+        if let Some(kinds) = self.records.get("own_distances") {
+            records["own_distances"] = kinds.clone();
         }
         if let Some(version) = self.records.get("move_records") {
             records["move_records"] = version.clone();
@@ -2145,6 +2219,9 @@ impl Model {
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));
+        }
+        if !saved.reads_own_distances(doc) {
+            return Err(bad("saved model: distances of their own need reevaluation"));
         }
         // A model saved before a modelled tapped hole kept its thread record lists none.
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {

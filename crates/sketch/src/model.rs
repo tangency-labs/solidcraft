@@ -1243,6 +1243,10 @@ pub struct Sketch {
     /// Next number per id prefix (`l` → l1, l2…).
     #[serde(default)]
     counters: std::collections::BTreeMap<String, u64>,
+    /// Points, by id, that a rebuilt offset's curve no longer uses, until
+    /// [`Sketch::drop_offset_leftovers`] removes them. Not saved.
+    #[serde(skip)]
+    pub(crate) offset_leftovers: std::collections::BTreeSet<String>,
     /// Display options (Sketch Palette).
     #[serde(default, skip_serializing_if = "is_default_view")]
     pub view: SketchView,
@@ -1270,6 +1274,7 @@ impl Sketch {
             plane_translation: _, // Already included in the resolved frame.
             equations,
             counters: _,
+            offset_leftovers: _,
             view: _,
             frame,
         } = self;
@@ -1327,6 +1332,7 @@ impl Sketch {
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
+            offset_leftovers: Default::default(),
             view: SketchView::default(),
         }
     }
@@ -1357,6 +1363,11 @@ impl Sketch {
         }
         self.links.truncate(mark.links);
         self.counters = mark.counters;
+        // A dropped point's id can be given again.
+        if !self.offset_leftovers.is_empty() {
+            let points = &self.points;
+            self.offset_leftovers.retain(|id| points.iter().any(|p| p.id == *id));
+        }
     }
 
     /// A new unused id with the given prefix (`l` → `l3`).
@@ -1527,7 +1538,7 @@ impl Sketch {
 
     /// The id a new entity gets: `id` if it is free, else a fresh one with `prefix`. `taken`, when
     /// given, holds every id the sketch has (a [`SketchBatch`]'s).
-    fn new_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
+    pub(crate) fn new_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
         match id {
             Some(i) if taken.map_or_else(|| self.id_taken(i), |t| t.contains(i)) => Err(SketchError::Duplicate(i.into())),
             Some("") => Err(SketchError::Invalid("empty id".into())),
@@ -2648,11 +2659,18 @@ impl Sketch {
             v.extend(f.radii.iter().map(|(c, _)| n + c));
             v
         });
-        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
-            let (mut v, curves) = c.kind.indices();
-            v.extend(curves.into_iter().flat_map(curve_nodes));
-            v
-        }));
+        let held_constraints = self.held_mask();
+        let edges = own.chain(groups).chain(
+            self.constraints
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| !c.driven && !held_constraints.as_ref().is_some_and(|h| h.get(*i).copied().unwrap_or(false)))
+                .map(|(_, c)| {
+                    let (mut v, curves) = c.kind.indices();
+                    v.extend(curves.into_iter().flat_map(curve_nodes));
+                    v
+                }),
+        );
         for e in edges {
             let mut join = e.iter().copied().filter(|&v| free(v));
             let first = if e.iter().any(|v| seed.get(*v).copied().unwrap_or(false)) { Some(held) } else { join.next() };
@@ -3366,6 +3384,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Points held on one of the curves `which` exactly at one of its ends, and that end: a point
@@ -3545,6 +3564,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Resolve a point reference: a point id (`origin`, `l1.end`, `p3`) or `<curve>.start|end|center`.

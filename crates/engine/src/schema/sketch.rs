@@ -105,6 +105,12 @@ pub struct FinishResult {
     /// Features that worked when the sketch was opened and fail after finishing the edit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<super::edit::FailingFeature>,
+    /// The features whose warning the edit gave, changed or ended since the sketch was opened,
+    /// such as a joined wall left floating. The entries that are a text are about the design: a
+    /// body kept as it was saved, or the pieces of a body to check. Absent when there is nothing
+    /// to say, and for a sketch just created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<super::edit::ReplyWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

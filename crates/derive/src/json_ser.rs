@@ -344,8 +344,8 @@ fn emit_field_value_stmt(key_lit: &LitByteStr, expr: Tokens, ty: &Type, ser_with
     match prim_kind(ty) {
         Some(PrimKind::Str) => quote!(#js::field_str(&mut __first, #key_lit, #expr);),
         Some(PrimKind::Bool) => quote!(#js::field_bool(&mut __first, #key_lit, *#expr);),
-        Some(PrimKind::F64) => quote!(#js::field_f64(&mut __first, #key_lit, *#expr);),
-        Some(PrimKind::F32) => quote!(#js::field_f32(&mut __first, #key_lit, *#expr);),
+        Some(PrimKind::F64) => quote!(#js::field_f64(&mut __first, #key_lit, *#expr)?;),
+        Some(PrimKind::F32) => quote!(#js::field_f32(&mut __first, #key_lit, *#expr)?;),
         Some(PrimKind::U64) => quote!(#js::field_u64(&mut __first, #key_lit, *#expr as u64);),
         Some(PrimKind::I64) => quote!(#js::field_i64(&mut __first, #key_lit, *#expr as i64);),
         None => quote!(#js::field_val(&mut __first, #key_lit, #expr)?;),
@@ -363,8 +363,8 @@ fn emit_raw_field_value_stmt(prefix_lit: &LitByteStr, expr: Tokens, ty: &Type, s
     match prim_kind(ty) {
         Some(PrimKind::Str) => quote!(#js::raw_str(#prefix_lit, #expr);),
         Some(PrimKind::Bool) => quote!(#js::raw_bool(#prefix_lit, *#expr);),
-        Some(PrimKind::F64) => quote!(#js::raw_f64(#prefix_lit, *#expr);),
-        Some(PrimKind::F32) => quote!(#js::raw_f32(#prefix_lit, *#expr);),
+        Some(PrimKind::F64) => quote!(#js::raw_f64(#prefix_lit, *#expr)?;),
+        Some(PrimKind::F32) => quote!(#js::raw_f32(#prefix_lit, *#expr)?;),
         Some(PrimKind::U64) => quote!(#js::raw_u64(#prefix_lit, *#expr as u64);),
         Some(PrimKind::I64) => quote!(#js::raw_i64(#prefix_lit, *#expr as i64);),
         None => quote!(#js::raw_val(#prefix_lit, #expr)?;),
@@ -434,35 +434,36 @@ fn gen_named_object(
         let val_expr = access(ident);
 
         if fa.flatten {
-            if fa.serialize_with.is_some() {
-                return Err(syn::Error::new_spanned(field, "`flatten` with `serialize_with` is not supported by `SerializeJson`"));
-            }
             flush_open(&mut pending_open, &mut stmts);
+            let flatten_call = |after: bool| {
+                if let Some(sw) = &fa.serialize_with {
+                    if after {
+                        quote!(#js::flatten_fn_after(&mut || #sw(#val_expr, #js::JsonOutSerializer))?;)
+                    } else {
+                        quote!(#js::flatten_fn(&mut __first, &mut || #sw(#val_expr, #js::JsonOutSerializer))?;)
+                    }
+                } else if after {
+                    quote!(#js::flatten_field_after(#val_expr)?;)
+                } else {
+                    quote!(#js::flatten_field(&mut __first, #val_expr)?;)
+                }
+            };
             match state {
                 FirstState::AlwaysTrue => {
                     stmts.push(quote!(let mut __first = true;));
                     state = FirstState::Runtime;
-                    let stmt = if let Some(pred) = &fa.skip_serializing_if {
-                        quote!(if !#pred(#val_expr) { #js::flatten_field(&mut __first, #val_expr)?; })
-                    } else {
-                        quote!(#js::flatten_field(&mut __first, #val_expr)?;)
-                    };
+                    let call = flatten_call(false);
+                    let stmt = if let Some(pred) = &fa.skip_serializing_if { quote!(if !#pred(#val_expr) { #call }) } else { call };
                     stmts.push(stmt);
                 }
                 FirstState::AlwaysFalse => {
-                    let stmt = if let Some(pred) = &fa.skip_serializing_if {
-                        quote!(if !#pred(#val_expr) { #js::flatten_field_after(#val_expr)?; })
-                    } else {
-                        quote!(#js::flatten_field_after(#val_expr)?;)
-                    };
+                    let call = flatten_call(true);
+                    let stmt = if let Some(pred) = &fa.skip_serializing_if { quote!(if !#pred(#val_expr) { #call }) } else { call };
                     stmts.push(stmt);
                 }
                 FirstState::Runtime => {
-                    let stmt = if let Some(pred) = &fa.skip_serializing_if {
-                        quote!(if !#pred(#val_expr) { #js::flatten_field(&mut __first, #val_expr)?; })
-                    } else {
-                        quote!(#js::flatten_field(&mut __first, #val_expr)?;)
-                    };
+                    let call = flatten_call(false);
+                    let stmt = if let Some(pred) = &fa.skip_serializing_if { quote!(if !#pred(#val_expr) { #call }) } else { call };
                     stmts.push(stmt);
                 }
             }
@@ -574,8 +575,8 @@ fn emit_bare_value_stmt(expr: Tokens, ty: &Type, ser_with: Option<&syn::ExprPath
     match prim_kind(ty) {
         Some(PrimKind::Str) => quote!(#js::write_str(#expr);),
         Some(PrimKind::Bool) => quote!(#js::write_bool(*#expr);),
-        Some(PrimKind::F64) => quote!(#js::write_f64(*#expr);),
-        Some(PrimKind::F32) => quote!(#js::write_f32(*#expr);),
+        Some(PrimKind::F64) => quote!(#js::write_f64(*#expr)?;),
+        Some(PrimKind::F32) => quote!(#js::write_f32(*#expr)?;),
         Some(PrimKind::U64) => quote!(#js::write_u64(*#expr as u64);),
         Some(PrimKind::I64) => quote!(#js::write_i64(*#expr as i64);),
         None => quote!(#js::emit_val(#expr)?;),
@@ -611,20 +612,22 @@ fn gen_named_fields_body(named: &syn::FieldsNamed, rename_all: RenameRule, acces
         let val_expr = access(ident);
 
         if fa.flatten {
-            if fa.serialize_with.is_some() {
-                return Err(syn::Error::new_spanned(field, "`flatten` with `serialize_with` is not supported by `SerializeJson`"));
-            }
+            let call = if let Some(sw) = &fa.serialize_with {
+                quote!(#js::flatten_fn(&mut __first, &mut || #sw(#val_expr, #js::JsonOutSerializer))?;)
+            } else {
+                quote!(#js::flatten_field(&mut __first, #val_expr)?;)
+            };
             let stmt = if let Some(pred) = &fa.skip_serializing_if {
                 quote! {
                     #(#f_cfgs)*
                     if !#pred(#val_expr) {
-                        #js::flatten_field(&mut __first, #val_expr)?;
+                        #call
                     }
                 }
             } else {
                 quote! {
                     #(#f_cfgs)*
-                    #js::flatten_field(&mut __first, #val_expr)?;
+                    #call
                 }
             };
             stmts.push(stmt);
@@ -797,7 +800,16 @@ pub(crate) fn expand_serialize_json(input: &DeriveInput) -> syn::Result<Tokens> 
         }
         Data::Enum(de) => {
             // Fast path for pure unit-variant externally-tagged enums: compact match -> serialize_str.
-            let all_unit = ca.tag.is_none() && !ca.untagged && de.variants.iter().all(|v| matches!(v.fields, Fields::Unit));
+            // Variant-level `#[serde(untagged)]` writes `null`, so exclude enums containing one.
+            let mut all_unit = ca.tag.is_none() && !ca.untagged;
+            if all_unit {
+                for v in &de.variants {
+                    if !matches!(v.fields, Fields::Unit) || parse_variant_attrs(&v.attrs)?.untagged {
+                        all_unit = false;
+                        break;
+                    }
+                }
+            }
             if all_unit {
                 let mut arms = Vec::new();
                 for v in &de.variants {
@@ -810,7 +822,9 @@ pub(crate) fn expand_serialize_json(input: &DeriveInput) -> syn::Result<Tokens> 
                             Self::#v_id => return Err(::serde::ser::Error::custom("cannot serialize skipped variant")),
                         });
                     } else {
-                        let v_name = va.rename.unwrap_or_else(|| ca.rename_all.apply_variant(&v_id.to_string()));
+                        let raw_name = v_id.to_string();
+                        let clean_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
+                        let v_name = va.rename.unwrap_or_else(|| ca.rename_all.apply_variant(clean_name));
                         arms.push(quote! {
                             #(#v_cfgs)*
                             Self::#v_id => #v_name,
@@ -834,7 +848,9 @@ pub(crate) fn expand_serialize_json(input: &DeriveInput) -> syn::Result<Tokens> 
                 let va = parse_variant_attrs(&v.attrs)?;
                 let v_cfgs: Vec<&Attribute> = v.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
                 let v_id = &v.ident;
-                let v_name = va.rename.unwrap_or_else(|| ca.rename_all.apply_variant(&v_id.to_string()));
+                let raw_name = v_id.to_string();
+                let clean_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
+                let v_name = va.rename.unwrap_or_else(|| ca.rename_all.apply_variant(clean_name));
                 let is_untagged = ca.untagged || va.untagged;
 
                 if va.skip {
@@ -918,11 +934,18 @@ pub(crate) fn expand_serialize_json(input: &DeriveInput) -> syn::Result<Tokens> 
                             }
                             Fields::Unnamed(u) if u.unnamed.len() == 1 => {
                                 let prefix_lit = raw_lit(&tag_prefix);
+                                let f = &u.unnamed[0];
+                                let fa = parse_field_attrs(&f.attrs)?;
+                                let flatten_stmt = if let Some(sw) = fa.serialize_with.as_ref() {
+                                    quote!(#js::flatten_fn_after(&mut || #sw(__v0, #js::JsonOutSerializer))?;)
+                                } else {
+                                    quote!(#js::flatten_field_after(__v0)?;)
+                                };
                                 quote! {
                                     #(#v_cfgs)*
                                     Self::#v_id(__v0) => {
                                         #js::write_raw_bytes(#prefix_lit);
-                                        #js::flatten_field_after(__v0)?;
+                                        #flatten_stmt
                                         #js::end_obj();
                                     }
                                 }

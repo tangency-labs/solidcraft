@@ -57,8 +57,8 @@ pub struct GroupParams {
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
     /// The curves of the group, by id; a member spline brings its guide lines, and any curve of a
-    /// text brings the whole text. Refused: curves already in a group, projected curves, text on
-    /// a path without its path, offset outputs and pattern geometry.
+    /// text or sketch pattern brings the whole text or pattern. Refused: curves already in a
+    /// group, projected curves, text on a path without its path and offset outputs.
     pub curves: NameList,
     /// fixed (default) or free.
     #[serde(default)]
@@ -224,8 +224,8 @@ pub struct GroupCloseResult {
     /// The ids of the curves drawn while it was open that became members.
     pub added: Vec<String>,
     /// The ids of the curves drawn while it was open that cannot be members (projected curves,
-    /// offset outputs, pattern geometry, text on a path outside the group, curves of another
-    /// group): they stay outside it.
+    /// offset outputs, patterns spanning outside the group, text on a path outside the group,
+    /// curves of another group): they stay outside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
     /// The sketch's degrees of freedom after the command.

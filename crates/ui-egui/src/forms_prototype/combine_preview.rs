@@ -65,16 +65,31 @@ mod browser {
     }
 
     struct BoundedBytes {
-        bytes: Vec<u8>,
+        bytes: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
         limit: usize,
+    }
+
+    impl BoundedBytes {
+        fn new(bytes: Vec<u8>, limit: usize) -> Self {
+            Self { bytes: std::rc::Rc::new(std::cell::RefCell::new(bytes)), limit }
+        }
+
+        fn shared(&self) -> Self {
+            Self { bytes: std::rc::Rc::clone(&self.bytes), limit: self.limit }
+        }
+
+        fn into_bytes(self) -> Vec<u8> {
+            std::rc::Rc::into_inner(self.bytes).map(std::cell::RefCell::into_inner).unwrap_or_default()
+        }
     }
 
     impl std::io::Write for BoundedBytes {
         fn write(&mut self, source: &[u8]) -> std::io::Result<usize> {
-            if source.len() > self.limit.saturating_sub(self.bytes.len()) {
+            let mut bytes = self.bytes.try_borrow_mut().map_err(|_| std::io::Error::other(SOURCE_LIMIT))?;
+            if source.len() > self.limit.saturating_sub(bytes.len()) {
                 return Err(std::io::Error::other(SOURCE_LIMIT));
             }
-            self.bytes.extend_from_slice(source);
+            bytes.extend_from_slice(source);
             Ok(source.len())
         }
 
@@ -114,22 +129,25 @@ mod browser {
             if document.len() > Self::MAX_REQUEST {
                 return Err(SOURCE_LIMIT.into());
             }
-            let mut wire = BoundedBytes { bytes: vec![0; 4], limit: Self::MAX_REQUEST };
+            let mut wire = BoundedBytes::new(vec![0; 4], Self::MAX_REQUEST);
             let input = Input { document, params, validation: session.validation(), param_check: session.param_check.name().to_owned() };
-            doc::json_layout::write_compact(&mut wire, &input).map_err(|_| SOURCE_LIMIT.to_owned())?;
-            let size = u32::try_from(wire.bytes.len() - 4).map_err(|error| error.to_string())?;
-            wire.bytes.get_mut(..4).ok_or("missing Form preview header")?.copy_from_slice(&size.to_le_bytes());
+            doc::json_layout::stream_compact(Box::new(wire.shared()), &input).map_err(|_| SOURCE_LIMIT.to_owned())?;
+            {
+                let mut bytes = wire.bytes.try_borrow_mut().map_err(|_| SOURCE_LIMIT.to_owned())?;
+                let size = u32::try_from(bytes.len() - 4).map_err(|error| error.to_string())?;
+                bytes.get_mut(..4).ok_or("missing Form preview header")?.copy_from_slice(&size.to_le_bytes());
+            }
             recovery::write_form_preview_source(session, &mut wire).map_err(|_| SOURCE_LIMIT.to_owned())?;
-            Ok(wire.bytes)
+            Ok(wire.into_bytes())
         }
 
         pub fn run(bytes: &[u8]) -> Result<Vec<u8>, String> {
             let outcome = Self::compute(bytes);
-            let mut wire = BoundedBytes { bytes: Vec::new(), limit: Self::MAX_REPLY };
-            if doc::json_layout::write_compact(&mut wire, &outcome).is_err() {
+            let wire = BoundedBytes::new(Vec::new(), Self::MAX_REPLY);
+            if doc::json_layout::stream_compact(Box::new(wire.shared()), &outcome).is_err() {
                 return doc::json_layout::to_compact_bytes(&Err::<Self, _>(DISPLAY_LIMIT)).map_err(|error| error.to_string());
             }
-            Ok(wire.bytes)
+            Ok(wire.into_bytes())
         }
 
         fn compute(bytes: &[u8]) -> BrowserPreviewOutcome {
@@ -669,6 +687,12 @@ mod tests {
         assert!(!combined.is_empty(), "the actual combined CAD result still renders");
         assert_ne!(combined, before, "the combined result, not the tinted source surface, is drawn");
         assert!(replaced.iter().any(|name| name == "Base"), "the main view hides the body the result replaces: {replaced:?}");
+        let lit = |app: &SolveApp| crate::viewport::build_highlight(app).merged().tris;
+        let plain = lit(&app);
+        app.session.execute("inspect.zebra", &json!({})).unwrap();
+        assert_eq!(lit(&app), plain, "Zebra does not light the source surface's faces over the result");
+        app.session.execute("inspect.zebra", &json!({"clear":true})).unwrap();
+        assert!(app.session.analysis.is_none());
         app.forms_prototype.show_combination = false;
         let (restored, _) = draw(&mut app);
         assert_eq!(restored, before, "the source surface and its tints return when the combined preview is hidden");

@@ -44,15 +44,16 @@ struct Outline {
 }
 
 struct BoundedBytes {
-    bytes: Vec<u8>,
+    bytes: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
     limit: usize,
 }
 impl std::io::Write for BoundedBytes {
     fn write(&mut self, source: &[u8]) -> std::io::Result<usize> {
-        if source.len() > self.limit.saturating_sub(self.bytes.len()) {
+        let mut bytes = self.bytes.try_borrow_mut().map_err(|_| std::io::Error::other(TOO_LARGE))?;
+        if source.len() > self.limit.saturating_sub(bytes.len()) {
             return Err(std::io::Error::other(TOO_LARGE));
         }
-        self.bytes.extend_from_slice(source);
+        bytes.extend_from_slice(source);
         Ok(source.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -60,10 +61,11 @@ impl std::io::Write for BoundedBytes {
     }
 }
 fn encode(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, String> {
-    let mut out = BoundedBytes { bytes: Vec::new(), limit };
-    solidcraft_engine::doc::json_layout::write_compact(&mut out, value)
+    let bytes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let out = BoundedBytes { bytes: std::rc::Rc::clone(&bytes), limit };
+    solidcraft_engine::doc::json_layout::stream_compact(Box::new(out), value)
         .map_err(|error| if error.is_io() { TOO_LARGE.to_owned() } else { error.to_string() })?;
-    Ok(out.bytes)
+    Ok(std::rc::Rc::into_inner(bytes).map(std::cell::RefCell::into_inner).unwrap_or_default())
 }
 
 impl BrowserGearPreview {
@@ -164,6 +166,7 @@ impl BrowserGearPreview {
             ..GpuScene::default()
         };
         built.replaced = self.replaced;
+        built.casts = None;
         built.outlines = self
             .outlines
             .into_iter()

@@ -161,9 +161,9 @@ enum EnvelopeParam {
 pub struct InsertStepKeys {
     // Optional in the type and required in the schema (`insert_step_schema`): left out, the
     // handler refuses the call with its own message.
-    /// The file to insert: `.step`, `.stp`, `.stpz` or `.step.gz` (a packed STEP file), `.igs`,
-    /// `.iges`, `.fcstd` or `.3dm` (any case), not blank and fewer than 4096 UTF-8 bytes; also
-    /// accepts files an installed importer reads.
+    /// The file to insert: `.step`, `.stp`, `.stpz` or `.step.gz` (a packed STEP file), `.stpx`
+    /// (STEP XML), `.igs`, `.iges`, `.fcstd` or `.3dm` (any case), not blank and fewer than 4096
+    /// UTF-8 bytes; also accepts files an installed importer reads.
     #[serde(default, deserialize_with = "path_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
@@ -406,8 +406,8 @@ pub struct StepInserted {
     /// absent when its solids came in alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
-    /// FreeCAD only, with `history: features` or `sketches`: the ids of the features the rebuild
-    /// added (with `sketches`, the sketches).
+    /// FreeCAD, with `history: features` or `sketches`: the ids of the features the rebuild added
+    /// (with `sketches`, the sketches). STEP XML with more than one part file: every Import feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
     /// The program the file's header names as writing it.
@@ -467,6 +467,11 @@ pub struct StepInserted {
     /// why. Only when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_bodies: Vec<SurfaceBody>,
+    /// For each part the file gives several shapes of, naming all but one as alternatives (a mesh
+    /// `LOD_1` beside the exact solid): every shape, and which one the part's bodies come from.
+    /// Only for a STEP file that names alternatives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub representations: Vec<StepRepresentation>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -513,6 +518,51 @@ pub struct SurfaceBody {
     /// Why no solid could be made of it, as the import's warning says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// One shape of a part a STEP file gives several shapes of.
+#[derive(Debug, solidcraft_derive::SerializeJson, serde::Deserialize, JsonSchema)]
+pub struct StepRepresentation {
+    /// The part's name in the file.
+    pub part: String,
+    /// The shape's own name in the file (`LOD_1`); left out when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// What the shape is made of.
+    pub kind: RepresentationKind,
+    /// Whether it came in.
+    pub status: RepresentationStatus,
+}
+
+/// What a shape of a STEP file is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::SerializeJson, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepresentationKind {
+    /// Exact solids or surfaces.
+    Exact,
+    /// Triangles only.
+    Tessellated,
+}
+
+/// Whether a shape of a STEP file came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::SerializeJson, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepresentationStatus {
+    /// The part's bodies were made of it.
+    Used,
+    /// It shows the same part once more, and is not in the design.
+    LeftOut,
+}
+
+impl From<&solidcraft_kernel::PartShape> for StepRepresentation {
+    fn from(shape: &solidcraft_kernel::PartShape) -> Self {
+        Self {
+            part: shape.part.clone(),
+            name: Some(shape.name.clone()).filter(|name| !name.is_empty()),
+            kind: if shape.tessellated { RepresentationKind::Tessellated } else { RepresentationKind::Exact },
+            status: if shape.used { RepresentationStatus::Used } else { RepresentationStatus::LeftOut },
+        }
+    }
 }
 
 #[cfg(test)]

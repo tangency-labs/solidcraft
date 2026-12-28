@@ -1349,6 +1349,12 @@ fn measure_thickness(
         let chosen: Vec<usize> = order.iter().copied().take(affordable).collect();
         over_budget += order.len() - chosen.len();
         let position = |i: usize| mesh.positions.get(i).copied();
+        // Whether the ray from `p` along `d` runs along face `g`, not the point's `own`, to where it
+        // is said to meet it `s` further on (a hole's wall, from the hole's rim): such a face is not
+        // the other side of a wall, wherever along it rounding puts the meeting.
+        let along = |g: usize, own: u32, p: Vec3, d: Vec3, s: f64| {
+            g as u32 != own && q.face_contains(g, p, accept) && q.face_contains(g, p + d * (0.5 * s), accept)
+        };
         let mut inward: std::collections::HashMap<usize, (Vec3, Vec3)> = std::collections::HashMap::new();
         let mut exact: Vec<usize> = Vec::new();
         let mut answered = 0usize;
@@ -1373,11 +1379,7 @@ fn measure_thickness(
                     continue;
                 }
                 answered += 1;
-                let along = |m: &&(f64, usize, Vec3)| {
-                    let (s, g, _) = **m;
-                    g as u32 != own && q.face_contains(g, p, accept) && q.face_contains(g, p + d * (0.5 * s), accept)
-                };
-                if let (Some((s, _, _)), Some(slot)) = (meets.iter().find(|m| !along(m)), thickness.get_mut(i)) {
+                if let (Some((s, _, _)), Some(slot)) = (meets.iter().find(|(s, g, _)| !along(*g, own, p, d, *s)), thickness.get_mut(i)) {
                     *slot = *s;
                 }
             }
@@ -1408,7 +1410,13 @@ fn measure_thickness(
             let rays: Vec<(Vec3, Vec3)> = group.iter().map(|(_, r)| *r).collect();
             spent[1] += rays.len();
             for ((i, _), hit) in group.iter().zip(b.body.fire_rays(&rays)) {
+                let runs_along = |hit: &solidcraft_kernel::RayPick| {
+                    let (Some((d, p)), Some(&own)) = (way(*i), face.get(*i)) else { return false };
+                    along(hit.face, own, p, d, hit.depth + start)
+                };
                 match (hit, thickness.get_mut(*i)) {
+                    // Only the first meeting is told here: every one along the ray is looked at below.
+                    (Ok(Some(hit)), _) if runs_along(&hit) => on_surface.push(*i),
                     (Ok(Some(hit)), Some(slot)) if hit.depth.is_finite() => *slot = hit.depth + start,
                     (Ok(_), _) => {}
                     (Err(_), _) => on_surface.push(*i),
@@ -1420,10 +1428,11 @@ fn measure_thickness(
             if solidcraft_doc::progress::cancelled() {
                 break;
             }
-            let Some((d, p)) = way(i) else { continue };
+            let (Some((d, p)), Some(&own)) = (way(i), face.get(i)) else { continue };
             spent[2] += 1;
             let Ok(hits) = b.body.face_hits_by_ray([p.x, p.y, p.z], [d.x, d.y, d.z]) else { continue };
-            if let (Some(hit), Some(slot)) = (hits.iter().find(|h| h.distance > accept), thickness.get_mut(i)) {
+            let other_side = |h: &&solidcraft_kernel::api::FaceHit| h.distance > accept && !along(h.face, own, p, d, h.distance);
+            if let (Some(hit), Some(slot)) = (hits.iter().find(other_side), thickness.get_mut(i)) {
                 *slot = hit.distance;
             }
         }
@@ -3689,6 +3698,87 @@ mod tests {
             assert!(measured > 0, "multi-feature ball mode must measure points: {out}");
             assert!(below_min > 0, "multi-feature ball mode must find 0.2 mm fins: {out}");
             assert!((thinnest - 0.2).abs() < 1e-3, "thinnest must be ~0.2 mm, got {thinnest}: {out}");
+        }
+    }
+
+    /// The thickness checks of a 40 x 20 x 5 plate with what `steps` do to it, upright and then turned
+    /// about each of `axes` by each of `angles` degrees: how many points were measured, how many are
+    /// under 1 mm, and the thinnest.
+    fn turned_thicknesses(steps: &[(&str, Value)], axes: &[[i32; 3]], angles: impl Iterator<Item = u32> + Clone) -> Vec<(String, u64, u64, f64)> {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"})).unwrap();
+        for (command, params) in steps {
+            s.execute(command, params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        }
+        let read = |s: &mut Session, what: String| {
+            let b = thickness_of(s, json!({}));
+            let count = |key: &str| b[key].as_u64().unwrap();
+            (what, count("measured"), count("below_min"), b["thinnest"]["thickness"].as_f64().unwrap())
+        };
+        let mut all = vec![read(&mut s, "upright".into())];
+        for axis in axes {
+            for angle in angles.clone() {
+                let turn = json!({"bodies": ["Plate"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")});
+                s.execute("solid.move", &turn).unwrap();
+                all.push(read(&mut s, format!("{angle} deg about {axis:?}")));
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+        }
+        all
+    }
+
+    /// #41970: turning a part doesn't change its walls. A ray from a hole's rim runs along the hole's
+    /// wall; turned, rounding lets it meet that wall somewhere on the way, and the plate came out
+    /// 0.0036 mm thick at 39° about X, 2.725 mm at 21° about Y, and too thin at 25 angles in all.
+    #[test]
+    fn a_plate_with_a_hole_is_as_thick_at_every_angle() {
+        let hole = [("solid.hole", json!({"position": [10, 10, 5], "diameter": 6}))];
+        let angles = (1..=90).chain((100..360).step_by(10));
+        for (at, measured, below, thinnest) in turned_thicknesses(&hole, &[[1, 0, 0], [0, 1, 0]], angles) {
+            assert!(measured == 233 && below == 0 && (thinnest - 5.0).abs() < 1e-9, "{at}: {measured} measured, {below} below, {thinnest}");
+        }
+    }
+
+    /// A wall that really is thin is still found beside a ray that runs along another face (#41970),
+    /// at every angle: 0.3 and 0.01 mm of plate between a hole and the plate's side, which the rays
+    /// from the hole's rim run along as well. The display mesh's points on the hole read a little more.
+    #[test]
+    fn a_thin_wall_beside_a_hole_is_found_at_every_angle() {
+        for (x, wall) in [(3.3, 0.3), (3.01, 0.01)] {
+            let hole = [("solid.hole", json!({"position": [x, 10, 5], "diameter": 6}))];
+            let all = turned_thicknesses(&hole, &[[1, 0, 0], [0, 1, 0]], (3..=90).step_by(3));
+            let (_, measured, below, upright) = all[0].clone();
+            assert!(upright >= wall - 1e-9 && upright < wall + 0.002 && below > 0, "{wall}: {upright}, {below} below");
+            for (at, m, b, thinnest) in &all {
+                assert!((*m, *b) == (measured, below) && (thinnest - upright).abs() < 1e-9, "{wall}, {at}: {m}, {b}, {thinnest}, upright {upright}");
+            }
+        }
+    }
+
+    /// The same for faces a ray nearly runs along, and for bodies with a round, whose rays go to the
+    /// kernel's general ray fire (#41970). The plate is 5 mm thick with a hole that widens by 0.044 or
+    /// 0.01 mm over it, and with a rounded corner. With a 1 mm round on the rim of a second hole it is
+    /// 4 mm thick there: at that hole's wall the round begins 1 mm under the top. It came out 2.725 mm,
+    /// upright as well. A ray up that wall only touches the round, so rounding may let a turned one
+    /// pass it; the plate's 5 mm is then the thinnest found.
+    #[test]
+    fn a_plate_with_tapered_or_rounded_edges_is_as_thick_at_every_angle() {
+        let hole = |x: i32| ("solid.hole", json!({"position": [x, 10, 5], "diameter": 6}));
+        let taper = |radius: f64| ("solid.cone", json!({"radius": radius, "top_radius": 3, "height": 5, "base": [10, 10, 0], "operation": "cut"}));
+        let round = |edge: [f64; 3], radius: i32| ("solid.fillet", json!({"edges": [edge], "radius": radius}));
+        for (what, steps, wall) in [
+            ("a taper of 0.044", vec![taper(3.044)], 5.0),
+            ("a taper of 0.01", vec![taper(3.01)], 5.0),
+            ("a rounded corner", vec![hole(10), round([40.0, 0.0, 2.5], 2)], 5.0),
+            ("a rounded rim", vec![hole(10), hole(30), round([33.0, 10.0, 5.0], 1)], 4.0),
+        ] {
+            for (at, measured, below, thinnest) in turned_thicknesses(&steps, &[[1, 0, 0], [0, 1, 0]], [9, 21, 30, 39, 45, 62, 78].into_iter()) {
+                let most = if at == "upright" { wall } else { 5.0 };
+                assert!(
+                    measured > 0 && below == 0 && thinnest > wall - 1e-6 && thinnest < most + 1e-6,
+                    "{what}, {at}: {measured}, {below}, {thinnest}, wanted {wall}"
+                );
+            }
         }
     }
 }

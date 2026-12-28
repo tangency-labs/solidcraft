@@ -22,13 +22,21 @@ pub struct Env {
     pub local_appdata: Option<PathBuf>,
     pub xdg_config: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
+    pub atomcode_home: Option<PathBuf>,
 }
 
 impl Env {
     pub fn from_process() -> Env {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = var("HOME").or_else(|| var("USERPROFILE"));
-        Env { home, appdata: var("APPDATA"), local_appdata: var("LOCALAPPDATA"), xdg_config: var("XDG_CONFIG_HOME"), codex_home: var("CODEX_HOME") }
+        Env {
+            home,
+            appdata: var("APPDATA"),
+            local_appdata: var("LOCALAPPDATA"),
+            xdg_config: var("XDG_CONFIG_HOME"),
+            codex_home: var("CODEX_HOME"),
+            atomcode_home: var("ATOMCODE_HOME"),
+        }
     }
 
     /// `$XDG_CONFIG_HOME`, else `~/.config`.
@@ -60,12 +68,15 @@ enum Shape {
     Codex,
     /// Muse Code: `"mcpServers"` with `"type": "stdio"`; a new file also needs `"schema_version": 1`.
     Muse,
+    /// AtomCode's `mcp.json`: as `McpServers`. An older file may name the list `"servers"`, and
+    /// AtomCode refuses a file that has both, so that list is used when it is there.
+    AtomCode,
 }
 
 impl Shape {
     fn list_key(self) -> &'static str {
         match self {
-            Shape::McpServers | Shape::ClaudeCode | Shape::Copilot | Shape::Muse => "mcpServers",
+            Shape::McpServers | Shape::ClaudeCode | Shape::Copilot | Shape::Muse | Shape::AtomCode => "mcpServers",
             Shape::VsCode => "servers",
             Shape::Zed => "context_servers",
             Shape::OpenCode => "mcp",
@@ -75,7 +86,7 @@ impl Shape {
 
     fn entry(self, exe: &str, args: &[&str]) -> Value {
         match self {
-            Shape::McpServers | Shape::Zed | Shape::Codex => json!({"command": exe, "args": args}),
+            Shape::McpServers | Shape::Zed | Shape::Codex | Shape::AtomCode => json!({"command": exe, "args": args}),
             Shape::ClaudeCode | Shape::VsCode | Shape::Muse => json!({"type": "stdio", "command": exe, "args": args}),
             Shape::Copilot => json!({"type": "local", "command": exe, "args": args, "tools": ["*"]}),
             Shape::OpenCode => {
@@ -95,7 +106,7 @@ struct Target {
 
 /// The names `--client` takes.
 pub const CLIENTS: &[&str] =
-    &["opencode", "claude-desktop", "claude-code", "cursor", "codex", "gemini", "copilot", "windsurf", "zed", "vscode", "muse"];
+    &["opencode", "claude-desktop", "claude-code", "cursor", "codex", "gemini", "copilot", "windsurf", "zed", "vscode", "muse", "atomcode"];
 
 /// The server entries to write: `solidcraft`, and `solidcraft-live` with `--live`.
 fn servers(live: bool) -> Vec<(&'static str, Vec<&'static str>)> {
@@ -258,6 +269,9 @@ fn detect(env: &Env, only: Option<&str>) -> Vec<Target> {
         // Muse Code reads `$XDG_CONFIG_HOME/muse/settings.json`, else `~/.config/muse/settings.json`,
         // on every system: https://meta-models.github.io/muse-code-sdk/next/guides/extend/mcp-servers/
         add(&mut v, "muse", env.config_home().map(|c| c.join("muse")), "settings.json", Shape::Muse);
+    }
+    if want("atomcode") {
+        add(&mut v, "atomcode", env.atomcode_home.clone().or_else(|| env.in_home(".atomcode")), "mcp.json", Shape::AtomCode);
     }
     v
 }
@@ -515,12 +529,12 @@ enum Mode {
 /// Set the entries in the JSON text, in the object under the top-level `list_key`.
 fn edit_json(text: &mut String, shape: Shape, exe: &str, live: bool, mode: Mode) -> Result<Vec<(&'static str, Change)>, String> {
     let mut out = Vec::new();
-    let key = shape.list_key();
     if text.trim().is_empty() {
         // Muse Code refuses to start with a settings file that has no `schema_version`.
         *text = if shape == Shape::Muse { "{\n  \"schema_version\": 1\n}\n".into() } else { "{}\n".into() };
     }
     let root = root_object(text)?;
+    let key = if shape == Shape::AtomCode && root.members.iter().any(|m| m.key == "servers") { "servers" } else { shape.list_key() };
     // The list object: found, or created holding nothing yet.
     let list_open = match root.members.iter().find(|m| m.key == key) {
         Some(m) if text.as_bytes().get(m.val.0) == Some(&b'{') => m.val.0,
@@ -1090,7 +1104,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&h);
         std::fs::create_dir_all(h.join(".cursor")).unwrap();
         std::fs::create_dir_all(h.join(".gemini")).unwrap();
-        let env = Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None };
+        let env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
         let q = quiet(&env, EXE, false);
         assert_eq!(q.added, ["cursor", "gemini"]);
         let t = std::fs::read_to_string(h.join(".cursor/mcp.json")).unwrap();
@@ -1111,7 +1126,8 @@ mod tests {
         let h = std::env::temp_dir().join(format!("solidcraft-later-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&h);
         std::fs::create_dir_all(h.join(".cursor")).unwrap();
-        let env = Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None };
+        let env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
         // The start-up registration sets up what is there.
         assert_eq!(quiet(&env, EXE, false).added, ["cursor"]);
         // Muse Code is installed afterwards: the next look finds it, not yet set up.
@@ -1147,6 +1163,37 @@ mod tests {
         assert_eq!(c, [("solidcraft", Change::Added)]);
         let v: Value = serde_json::from_str(&t).unwrap();
         assert_eq!((v["schema_version"].clone(), v["model"].clone()), (json!(1), json!("x")));
+    }
+
+    #[test]
+    fn atomcode_is_found_in_its_home_folder() {
+        let h = config_dir("atomcode");
+        std::fs::create_dir_all(h.join(".atomcode")).unwrap();
+        std::fs::create_dir_all(h.join("moved")).unwrap();
+        let mut env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
+        for file in [".atomcode/mcp.json", "moved/mcp.json"] {
+            assert_eq!(quiet(&env, EXE, false).added, ["atomcode"], "{file}");
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(h.join(file)).unwrap()).unwrap();
+            assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+            // ATOMCODE_HOME takes the place of ~/.atomcode.
+            env.atomcode_home = Some(h.join("moved"));
+        }
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn an_atomcode_file_never_gets_a_second_server_list() {
+        for list in ["servers", "mcpServers"] {
+            let src = format!("{{\n  // mine\n  \"{list}\": {{\n    \"other\": {{\"command\": \"o\"}}\n  }}\n}}\n");
+            let (mut t, c) = edit(&src, Shape::AtomCode);
+            assert_eq!(c, [("solidcraft", Change::Added)], "{list}");
+            let v: Value = serde_json::from_str(&t.replace("// mine", "")).unwrap();
+            assert_eq!(v, json!({list: {"other": {"command": "o"}, "solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+            // Removing gives back the file as it was.
+            assert_eq!(edit_json(&mut t, Shape::AtomCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+            assert_eq!(t, src);
+        }
     }
 
     #[test]

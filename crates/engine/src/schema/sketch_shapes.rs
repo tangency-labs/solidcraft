@@ -178,7 +178,10 @@ fn snap_form(v: &Value) -> Option<bool> {
         .and_then(|t| t.strip_prefix("on:"))
         .and_then(|t| t.rsplit_once(':'))
         .is_some_and(|(_, xy)| matches!(numbers(xy)[..], [x, y] if x.is_finite() && y.is_finite()));
-    Some(vertex || edge || mid || on)
+    let sketch = text.and_then(|t| t.strip_prefix("sketch:")).and_then(|t| t.split_once(':')).is_some_and(|(id, tail)| {
+        id.parse::<u64>().is_ok() && tail.strip_prefix("p:").or_else(|| tail.strip_prefix("mid:")).is_some_and(|s| !s.is_empty())
+    });
+    Some(vertex || edge || mid || on || sketch)
 }
 
 /// `sketch.point`'s `point`: `[x, y]` (numbers, or text expressions over the design's parameters;

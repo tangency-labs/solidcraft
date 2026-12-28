@@ -51,7 +51,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 /// The two sides `a` and `b` of a call.
-fn sides(s: &Session, p: &Value, cmd: &str) -> Result<(ContactSide, ContactSide)> {
+pub(super) fn sides(s: &Session, p: &Value, cmd: &str) -> Result<(ContactSide, ContactSide)> {
     let st = s.world_state()?;
     let side = |k: &str| -> Result<ContactSide> {
         let v =
@@ -66,7 +66,7 @@ fn sides(s: &Session, p: &Value, cmd: &str) -> Result<(ContactSide, ContactSide)
 }
 
 /// A side as the design shows it now.
-fn side_info(s: &Session, st: &solidcraft_doc::ModelState, side: &ContactSide) -> ContactSideInfo {
+pub(super) fn side_info(s: &Session, st: &solidcraft_doc::ModelState, side: &ContactSide) -> ContactSideInfo {
     match side {
         ContactSide::Body(name) => ContactSideInfo { body: Some(name.clone()), occurrence: None, name: name.clone(), found: st.body(name).is_some() },
         // Its body is gone, and the name now belongs to another body: matches nothing.
@@ -93,6 +93,7 @@ fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.intended_contact.add";
+    super::clash_review::follow_names(s)?;
     let (a, b) = sides(s, p, cmd)?;
     let reason = p
         .get("reason")
@@ -111,12 +112,24 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let st = s.world_state()?;
     let shown = info(s, &st, &contact);
-    let list = &mut s.doc_mut().assembly.intended_contacts;
+    // The pair is accepted, so it is no longer to be fixed or open (#39281).
+    let review = &s.doc.assembly.clash_review;
+    let (kept, undone) = (!review.is_empty(), review.decisions.iter().any(|d| d.is_pair(&contact.a, &contact.b)));
+    let (a, b) = (contact.a.clone(), contact.b.clone());
+    let assembly = &mut s.doc_mut().assembly;
+    if undone {
+        assembly.clash_review.decisions.retain(|d| !d.is_pair(&a, &b));
+    }
+    let list = &mut assembly.intended_contacts;
     match at.and_then(|i| list.get_mut(i)) {
         Some(old) => old.reason = contact.reason,
         None => list.push(contact),
     }
     let count = list.len();
+    // A design that keeps its clash reviews notes how the pair clashed when it was accepted.
+    if kept {
+        super::clash_review::note_values(s, &a, &b, None, cmd)?;
+    }
     reply(cmd, IntendedContactSaved { contact: shown, replaced: at.is_some(), count, param_warnings: Vec::new() })
 }
 
@@ -144,28 +157,36 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (a, b) = (side("a")?, side("b")?);
     let st = s.world_state()?;
-    let saved = &s.doc.assembly.intended_contacts;
-    // First each side as `add` takes it (a live body's name before an occurrence's), so removing
-    // what was added takes that contact and not another the same text could name; a side the
-    // design no longer has is matched by what was saved. Then, if that finds nothing, every
-    // side by what was saved.
-    let (live_a, live_b) = (side_of(s, &st, a, "a", cmd).ok(), side_of(s, &st, b, "b", cmd).ok());
-    let names = |v: &Value, live: &Option<ContactSide>, side: &ContactSide| match live {
-        Some(x) => x == side,
-        None => names_side(s, v, side),
-    };
-    let at = saved
-        .iter()
-        .position(|c| (names(a, &live_a, &c.a) && names(b, &live_b, &c.b)) || (names(a, &live_a, &c.b) && names(b, &live_b, &c.a)))
-        .or_else(|| {
-            saved.iter().position(|c| (names_side(s, a, &c.a) && names_side(s, b, &c.b)) || (names_side(s, a, &c.b) && names_side(s, b, &c.a)))
-        })
+    let at = saved_pair(s, &st, [a, b], cmd, s.doc.assembly.intended_contacts.iter().map(|c| (&c.a, &c.b)))
         .ok_or_else(|| bad(cmd, "that pair is not saved as an intended contact (assembly.intended_contact.list lists them)"))?;
     let list = &mut s.doc_mut().assembly.intended_contacts;
     let removed = list.remove(at);
     let count = list.len();
     let removed = info(s, &st, &removed);
     reply(cmd, IntendedContactRemoved { removed, count, param_warnings: Vec::new() })
+}
+
+/// Where in `saved` the pair is that `a` and `b`, as `remove` is given them, name.
+pub(super) fn saved_pair<'x>(
+    s: &Session,
+    st: &solidcraft_doc::ModelState,
+    [a, b]: [&Value; 2],
+    cmd: &str,
+    saved: impl Iterator<Item = (&'x ContactSide, &'x ContactSide)> + Clone,
+) -> Option<usize> {
+    // First each side as `add` takes it (a live body's name before an occurrence's), so removing
+    // what was added takes that contact and not another the same text could name; a side the
+    // design no longer has is matched by what was saved. Then, if that finds nothing, every
+    // side by what was saved.
+    let (live_a, live_b) = (side_of(s, st, a, "a", cmd).ok(), side_of(s, st, b, "b", cmd).ok());
+    let names = |v: &Value, live: &Option<ContactSide>, side: &ContactSide| match live {
+        Some(x) => x == side,
+        None => names_side(s, v, side),
+    };
+    saved
+        .clone()
+        .position(|(x, y)| (names(a, &live_a, x) && names(b, &live_b, y)) || (names(a, &live_a, y) && names(b, &live_b, x)))
+        .or_else(|| saved.clone().position(|(x, y)| (names_side(s, a, x) && names_side(s, b, y)) || (names_side(s, a, y) && names_side(s, b, x))))
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
