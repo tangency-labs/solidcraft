@@ -428,7 +428,7 @@ enum Search {
 
 fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, search: Search) -> Result<BodyDistance> {
     let slack = 2.0 * (a.chord + b.chord);
-    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
+    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false, unproved: 0.0 };
     if a.body.is_mesh() || b.body.is_mesh() {
         return Ok(mesh);
     }
@@ -463,7 +463,7 @@ fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, sear
                     for Pair { distance, on_a, on_b } in std::iter::once(settled).chain(more) {
                         // Whether a point is on its face is the dear part: asked only of a nearer pair.
                         if best.is_none_or(|bd| distance < bd.distance) && holds(a, xa, on_a)? && holds(b, xb, on_b)? {
-                            best = Some(BodyDistance { distance, from: on_a, to: on_b, exact: true });
+                            best = Some(BodyDistance { distance, from: on_a, to: on_b, exact: true, unproved: 0.0 });
                             if distance <= contact_tol {
                                 break 'search;
                             }
@@ -691,7 +691,8 @@ pub use solidcraft_kernel_api::body_values::Members;
 /// # Errors
 ///
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
-/// closest points or refuses the solve.
+/// closest points or refuses the solve; [`KernelError::Stopped`] and [`KernelError::Internal`]
+/// where the solve was stopped or failed inside the kernel.
 pub fn edges_closest(a: &Body, edges: &[usize], b: &Body, to: Members) -> Result<Option<BodyDistance>> {
     let (Some(form_a), Some(form_b)) = (exact_body(a)?, exact_body(b)?) else { return Ok(None) };
     let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
@@ -701,10 +702,15 @@ pub fn edges_closest(a: &Body, edges: &[usize], b: &Body, to: Members) -> Result
         let curve = ops_a.edge_curve(order_a, edge).map_err(|e| failed(&e))?;
         let c = ops_b.closest_to_curve(order_b, faces, to_edges, &curve).map_err(|e| failed(&e))?;
         let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
-        let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true };
-        if best.is_none_or(|bd| found.distance < bd.distance) {
-            best = Some(found);
-        }
+        let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: c.unproved };
+        best = Some(match best {
+            None => found,
+            Some(bd) => {
+                let least = (found.distance - found.unproved).min(bd.distance - bd.unproved);
+                let near = if found.distance < bd.distance { found } else { bd };
+                BodyDistance { unproved: near.distance - least, ..near }
+            }
+        });
     }
     Ok(best)
 }
@@ -713,7 +719,8 @@ pub fn edges_closest(a: &Body, edges: &[usize], b: &Body, to: Members) -> Result
 /// boundary curves and vertices. `None` for a mesh body, whose triangles are its geometry.
 ///
 /// # Errors
-/// [`KernelError::Failed`] when the kernel cannot take either body or answer the solve.
+/// [`KernelError::Failed`] when the kernel cannot take either body or answer the solve; stops and
+/// failures inside the kernel as [`edges_closest`].
 pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Result<Option<BodyDistance>> {
     if a.is_mesh() || b.is_mesh() {
         return Ok(None);
@@ -721,7 +728,7 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     let (Some(form_a), Some(form_b)) = (exact_body(a)?, exact_body(b)?) else { return Ok(None) };
     let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
     let c = ops_a.closest_faces(order_a, faces, ops_b, order_b, to).map_err(|e| failed(&e))?;
-    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 impl Body {
@@ -785,20 +792,21 @@ impl Body {
 /// # Errors
 ///
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
-/// closest point or refuses the solve.
+/// closest point or refuses the solve; stops and
+/// failures inside the kernel as [`edges_closest`].
 pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistance>> {
     // A body another kernel holds: its kernel's nearest point, when it gives one, so no record
     // is made.
     if let Some(given) = b.held_closest_to_point(p, to) {
         let found = given?.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true }));
+        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true, unproved: 0.0 }));
     }
     let Some(form_b) = exact_body(b)? else { return Ok(None) };
     let (ops_b, order_b) = &*form_b;
     let (faces, edges) = members(to);
     let c = ops_b.closest_to_point(order_b, faces, edges, [p.x, p.y, p.z]).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 /// The point of `b` farthest from `p`, on its exact vertices, edges and trimmed faces; `from` is
@@ -812,7 +820,7 @@ pub fn point_farthest(p: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
     let Some(form) = exact_body(b)? else { return Ok(None) };
     let (ops, _) = &*form;
     let found = ops.farthest_from_point([p.x, p.y, p.z]).map_err(|e| failed(&e))?;
-    Ok(found.map(|c| BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(found.map(|c| BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 /// For each of `points`, its distance to every face of `b`, in face order, as [`point_closest`]
@@ -842,14 +850,15 @@ pub(crate) fn points_to_every_face(points: &[Vec3], b: &Body) -> Result<Option<V
 ///
 /// # Errors
 ///
-/// [`KernelError::Failed`] when the kernel cannot take the body or measure the segment.
+/// [`KernelError::Failed`] when the kernel cannot take the body or measure the segment; stops and
+/// failures inside the kernel as [`edges_closest`].
 pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Result<Option<BodyDistance>> {
     let Some(form) = exact_body(body)? else { return Ok(None) };
     let (ops, order) = &*form;
     let (faces, edges) = members(to);
     let c = ops.closest_to_segment(order, faces, edges, start.into(), end.into()).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
-    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 /// Certified non-boolean test for whether two solid B-rep bodies share no interior volume
@@ -1359,8 +1368,15 @@ fn members<'a>(to: Members<'a>) -> (&'a [usize], &'a [usize]) {
     }
 }
 
+/// A measurement's error `e`: a panic the kernel caught and work that was stopped keep their kinds,
+/// so a caller that goes on without the measurement where it is refused passes them on; the rest is
+/// [`KernelError::Failed`].
 fn failed(e: &solidcore_ops::Error) -> KernelError {
-    KernelError::Failed(format!("measure: {e}"))
+    match e {
+        solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("measure: {message}")),
+        e if crate::body::ops_stopped(e) => KernelError::Stopped(format!("measure: {e}")),
+        e => KernelError::Failed(format!("measure: {e}")),
+    }
 }
 
 #[cfg(test)]
