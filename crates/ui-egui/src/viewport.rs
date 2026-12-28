@@ -6398,7 +6398,7 @@ fn advance_spline_interval_finish_with_budget(app: &mut SolveApp, repaint: &egui
     if finish.session != app.session.uid || finish.revision != app.session.revision || Some(finish.sketch) != app.session.active_sketch {
         return;
     }
-    if advance_spline_interval(app, finish.pointer, finish.local, &mut finish.drag, repaint, true, budget) {
+    if advance_spline_interval(app, finish.pointer, finish.local, &mut finish.drag, repaint, true, false, budget) {
         finish.revision = app.session.revision;
         app.viewport.spline_interval_finish = Some(finish);
     } else {
@@ -6968,13 +6968,16 @@ fn advance_spline_interval(
     drag: &mut AltSplineDrag,
     repaint: &egui::Context,
     finishing: bool,
+    release: bool,
     budget: std::time::Duration,
 ) -> bool {
     let AltSplineDrag::Curve { curve, span, search, depth } = drag else { return false };
     // Egui has already collected pointer events for this frame. Take one work slice for the
     // latest position even if it asks the viewport to run another layout pass.
     let frame = repaint.cumulative_frame_nr();
-    if app.viewport.spline_interval_frame == Some(frame) {
+    // A pointer-up needs one slice at its own position even if a live move already used this
+    // frame. Later finishing slices still obey the one-slice-per-frame limit.
+    if app.viewport.spline_interval_frame == Some(frame) && !release {
         repaint.request_repaint();
         return true;
     }
@@ -7019,7 +7022,7 @@ fn release_alt_spline_curve_drag(
     repaint: &egui::Context,
     budget: std::time::Duration,
 ) {
-    let more = advance_spline_interval(app, pointer, local, &mut drag, repaint, true, budget);
+    let more = advance_spline_interval(app, pointer, local, &mut drag, repaint, true, true, budget);
     if more {
         queue_spline_interval_finish(app, drag, pointer, local);
     } else {
@@ -7105,7 +7108,7 @@ fn update_alt_spline_drag(app: &mut SolveApp, proj: &Proj, pointer: Pos2, drag: 
             let _ = drag_spline_point(app, handle, target, fixed, *depth, repaint);
         }
         AltSplineDrag::Curve { .. } => {
-            advance_spline_interval(app, pointer, at, drag, repaint, false, spline_interval_drag::FRAME_BUDGET);
+            advance_spline_interval(app, pointer, at, drag, repaint, false, false, spline_interval_drag::FRAME_BUDGET);
         }
         AltSplineDrag::Circle { curve, fit_point, acceleration, interval, depth } => {
             let sid = match crate::sketch_view::active_sketch(app) {
@@ -21998,6 +22001,74 @@ mod tests {
         assert!(app.viewport.spline_interval_finish.is_none(), "released interval search eventually completes");
         assert!(!app.session.live_drag_open(), "queued interval refinements close the single live gesture");
         assert_eq!(app.session.undo.len(), depth + 1, "the whole drag remains one undo step");
+    }
+
+    #[test]
+    fn released_curve_drag_applies_a_release_result_before_a_new_input_changes_revision() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let drawn = session.execute("sketch.spline.fit_point", &json!({"points": [[0., 0.], [10., 12.], [20., -4.], [30., 8.]]})).unwrap();
+        let curve = drawn["curves"][0].as_str().unwrap().to_string();
+        session.execute("sketch.spline.convert_to_polynomial", &json!({"curve": curve.clone()})).unwrap();
+        session.execute("sketch.spline.change_differentiability", &json!({"curves": [curve.clone()], "differentiability": 1})).unwrap();
+        let sketch_id = session.active_sketch.unwrap();
+        let mut app = SolveApp::new(session, crate::Services::default());
+        app.fit_view();
+        app.set_origin_shown(false);
+        app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let proj = projection(&app, rect);
+        let (pointer, release_pointer, initial_interval) = {
+            let sketch = app.session.doc.sketch(sketch_id).unwrap();
+            let curve_index = sketch.curve_index(&curve).unwrap();
+            let interval = sketch.fit_point_parameters(curve_index).unwrap()[1] - sketch.fit_point_parameters(curve_index).unwrap()[0];
+            let span = sketch.exact_segs(curve_index).unwrap()[0];
+            let point = span.point_at(0.5);
+            let release = span.point_at(0.75);
+            (proj.to_screen(Vec3::new(point.x, point.y, 0.0)).unwrap(), proj.to_screen(Vec3::new(release.x, release.y, 0.0)).unwrap(), interval)
+        };
+        let depth = app.session.undo.len();
+        let mut drag = begin_alt_spline_drag(&mut app, &proj, pointer, depth).expect("the selected C1 spline span can be dragged");
+        assert!(matches!(&drag, AltSplineDrag::Curve { .. }));
+        let live_interval = initial_interval * 1.25;
+        app.session
+            .execute("sketch.spline.parameter_interval", &json!({"curve": curve.clone(), "span": 0, "interval": live_interval, "live": true}))
+            .unwrap();
+        let pointer_local = pointer_sketch_local(&app, &proj, pointer).expect("the live pointer lies on the sketch plane");
+        let release_local = pointer_sketch_local(&app, &proj, release_pointer).expect("the release pointer lies on the sketch plane");
+        let ctx = crate::fonts::test_context();
+
+        assert!(advance_spline_interval(&mut app, pointer, pointer_local, &mut drag, &ctx, false, false, std::time::Duration::ZERO));
+        release_alt_spline_curve_drag(&mut app, drag, release_pointer, release_local, &ctx, std::time::Duration::ZERO);
+        let pending = app.viewport.spline_interval_finish.as_ref().expect("the remaining refinement stays queued");
+        assert!(matches!(&pending.drag, AltSplineDrag::Curve { search, .. } if search.cursor_state() == Some((release_pointer, true))));
+        let curve_index = app.session.doc.sketch(sketch_id).unwrap().curve_index(&curve).unwrap();
+        let release_interval = app.session.doc.sketch(sketch_id).unwrap().fit_point_parameters(curve_index).unwrap()[1]
+            - app.session.doc.sketch(sketch_id).unwrap().fit_point_parameters(curve_index).unwrap()[0];
+        assert!(
+            (release_interval - initial_interval).abs() <= initial_interval * 1e-9,
+            "the release-position candidate is applied before refinement remains queued"
+        );
+
+        app.session.execute("sketch.drag_end", &json!({})).unwrap();
+        let next_input_interval = initial_interval * 1.1;
+        app.session
+            .execute("sketch.spline.parameter_interval", &json!({"curve": curve.clone(), "span": 0, "interval": next_input_interval}))
+            .unwrap();
+        let next_input_revision = app.session.revision;
+        let mut output = ctx
+            .run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() }, |ui| {
+                advance_spline_interval_finish_with_budget(&mut app, ui.ctx(), std::time::Duration::ZERO)
+            });
+        output.textures_delta.clear();
+
+        assert!(app.viewport.spline_interval_finish.is_none(), "the stale refinement is discarded after the new input");
+        let curve_index = app.session.doc.sketch(sketch_id).unwrap().curve_index(&curve).unwrap();
+        let final_interval = app.session.doc.sketch(sketch_id).unwrap().fit_point_parameters(curve_index).unwrap()[1]
+            - app.session.doc.sketch(sketch_id).unwrap().fit_point_parameters(curve_index).unwrap()[0];
+        assert!((final_interval - next_input_interval).abs() <= next_input_interval * 1e-9, "discarding refinement preserves the newer input");
+        assert_eq!(app.session.revision, next_input_revision, "discarding refinement does not write over the newer input");
+        assert!(!app.session.live_drag_open(), "the next input ended the released drag");
     }
 
     #[test]

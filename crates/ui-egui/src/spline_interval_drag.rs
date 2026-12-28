@@ -142,6 +142,21 @@ impl IntervalSearch {
             }
         }
 
+        // The release pointer can arrive after a live move already used this frame's budget.
+        // Seed its cursor from cached valid intervals before bounded refinement, so a later input
+        // can discard only optional refinement, never the first result for the released position.
+        if finishing && cursor.samples.is_empty() {
+            for interval in [current, self.start] {
+                let key = interval.to_bits();
+                let Some((point, scale)) = self.closest_on_trial(key, local) else { continue };
+                let Some(distance) = self.cursor_distance(point, local).filter(|distance| distance.is_finite()) else { continue };
+                cursor.samples.insert(key, distance);
+                if !self.collinear && point.dist(local) <= 1e-8 * (1.0 + scale) {
+                    cursor.near_hits.insert(key);
+                }
+            }
+        }
+
         let deadline = Instant::now() + budget;
         let mut more = true;
         while Instant::now() < deadline {
@@ -238,7 +253,8 @@ impl IntervalSearch {
                 break;
             }
         }
-        let interval = self.straight_trial(&cursor).or_else(|| self.best_trial(&cursor)).map(f64::from_bits);
+        let interval =
+            self.straight_trial(&cursor).or_else(|| self.best_trial(&cursor)).or_else(|| finishing.then_some(current.to_bits())).map(f64::from_bits);
         more |= !cursor.finishing && !self.collinear;
         self.cursor = Some(cursor);
         SearchUpdate { interval, more }
