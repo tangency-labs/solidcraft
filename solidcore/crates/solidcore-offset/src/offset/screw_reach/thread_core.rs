@@ -601,9 +601,9 @@ mod tests {
         open: &[FaceId],
         t: f64,
     ) -> Result<Option<(Brep, Vec<FaceId>)>> {
-        Ok(rod_inset(k, body, open, t)?.and_then(|inset| match inset {
-            RodInset::Core(core, openings) => Some((core, openings)),
-            RodInset::Cavity(_) => None,
+        Ok(rod_inset(k, body, open, t)?.map(|inset| match inset {
+            RodInset::Core(core, openings) => (core, openings),
+            RodInset::Cavity(_) => panic!("a ridge's cavity, not a core"),
         }))
     }
 

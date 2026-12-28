@@ -17,10 +17,14 @@
 //! **What is built.** The inset is what the caps' insets cut from two solids united: the
 //! cylinder of the sunk root land, and the ridge between the two moved flanks. A screw motion
 //! carries a moved flank along itself, so the ridge is the screw sweep of its section: the two
-//! flanks' meridian curves, fitted within a part of the body's tolerance and certified
-//! ([`ScrewOffsetSection::approximate_meridian`]), from their crossing down to a line inside
-//! the cylinder. It runs past both caps' insets, so its own ends are cut away. The body's faces
-//! are not intersected with each other, and no face is made of the crest.
+//! flanks' meridian curves from their crossing down to a line inside the cylinder. It runs past
+//! both caps' insets, so its own ends are cut away. The body's faces are not intersected with
+//! each other, and no face is made of the crest.
+//!
+//! **How close it is.** Each flank's face is defined as the sweep of a cubic that is proved to
+//! lie within a thousandth of the body's tolerance ([`SECTION_SHARE`]) of the exact offset's
+//! section ([`ScrewOffsetSection::approximate_meridian`]). The motion is rigid, so the face lies
+//! as close to the exact offset, and its net within half the tolerance of the sweep.
 //!
 //! An opened cap is not inset: the cavity ends on its plane.
 //!
@@ -45,6 +49,8 @@ use crate::topology::brep::{p1 as bp1, p2 as bp2};
 use crate::topology::{Brep, FaceId};
 
 const OP: &str = "offset::screw_reach::thread_ridge";
+/// The share of the body's tolerance that a flank's fitted section may stray from the exact one.
+const SECTION_SHARE: f64 = 1e-3;
 
 /// One flank of the ridge an inset leaves.
 #[derive(Clone, Copy)]
@@ -65,6 +71,10 @@ pub(super) struct Ridge {
     sides: [Side; 2],
     feet: [Point2; 2],
     edge: Point2,
+    /// The enclosure of the edge's radius.
+    edge_radius: Ivl,
+    /// The enclosure of the heights of the whole section, both flanks from foot to edge.
+    heights: Ivl,
 }
 
 impl Ridge {
@@ -78,8 +88,8 @@ impl Ridge {
     pub(super) fn left(band: &Band, root: f64, t: f64, tolerance: f64) -> Result<Option<Self>> {
         let [SectionBoundary::Cylinder { index: 0, .. }, SectionBoundary::Crossing {
             winding,
+            radius: edge_radius,
             sources: tips,
-            ..
         }] = band.surviving_section(1.0)?
         else {
             return Ok(None);
@@ -102,6 +112,7 @@ impl Ridge {
         };
         let mut sides = Vec::new();
         let mut points = Vec::new();
+        let mut heights: Option<Ivl> = None;
         for (flank, lift) in order {
             let (Some(tip), Some(foot), Some(wall)) =
                 (tips.get(flank), feet.get(flank), band.flanks.get(flank))
@@ -119,9 +130,21 @@ impl Ridge {
                 Ok(Point2::new(p.x, p.y + lift))
             };
             points.push([at(side.from)?, at(side.to)?]);
+            // enclosed in parts, which keeps each part's chart regular and the hull close
+            let part = |i: u32| side.from + (side.to - side.from) * (f64::from(i) / 16.0);
+            for i in 0..16 {
+                let ends = Ivl::from(part(i)).hull(Ivl::from(part(i + 1)));
+                let bounds = wall
+                    .section
+                    .meridian_bounds(ends.lo, ends.hi, wall.radial)?;
+                let height = bounds.height + Ivl::from(lift);
+                heights = Some(heights.map_or(height, |all| all.hull(height)));
+            }
             sides.push(side);
         }
-        let (&[low, high], &[lower, upper]) = (sides.as_slice(), points.as_slice()) else {
+        let (&[low, high], &[lower, upper], Some(heights)) =
+            (sides.as_slice(), points.as_slice(), heights)
+        else {
             return Err(bad("a thread ridge has two flanks"));
         };
         let feet = [lower[0], upper[0]].map(|p| Point2::new(foot, p.y));
@@ -137,12 +160,14 @@ impl Ridge {
             sides: [low, high],
             feet,
             edge,
+            edge_radius,
+            heights,
         }))
     }
 
-    /// How far the ridge's edge stands out from the axis.
+    /// How far the ridge's edge stands out from the axis at most.
     pub(super) const fn edge_radius(&self) -> f64 {
-        self.edge.x
+        self.edge_radius.hi
     }
 
     /// The section as the closed profile of a screw sweep in the half-plane of the band's
@@ -174,6 +199,7 @@ impl Ridge {
                 ends,
                 side.lift + lift,
                 tolerance,
+                k.cancel_token(),
             )?;
             let mut curve = Curve::from(curve);
             if (side.from < side.to) != outwards {
@@ -220,10 +246,13 @@ pub(super) fn cavity(
     }
     let root = rod.radius - t;
     let pitch = band.pitch;
-    // The sweep starts where its whole section is past one cap's inset, by an eighth of a
-    // pitch, and ends where it is past the other's: the turn before the first would lie past
-    // that cap as well. A left-handed thread's sweep runs down the axis.
-    let [bottom, top] = ridge.feet.map(|p| p.y);
+    // The sweep starts where its whole section, every height of it enclosed, is past one cap's
+    // inset by an eighth of a pitch, and ends where it is past the other's: the turn before the
+    // first would lie past that cap as well. A left-handed thread's sweep runs down the axis.
+    let Ivl {
+        lo: bottom,
+        hi: top,
+    } = ridge.heights;
     let margin = 0.125 * pitch;
     let (lift, run) = if motion.pitch() > 0.0 {
         let lift = ((low - margin - top) / pitch).floor() * pitch;
@@ -233,7 +262,7 @@ pub(super) fn cavity(
         (lift, top + lift - (low - margin))
     };
     k.check_cancelled(OP)?;
-    let profile = ridge.profile(k, band, motion, lift, tolerance * 0.125)?;
+    let profile = ridge.profile(k, band, motion, lift, tolerance * SECTION_SHARE)?;
     let swept = screw_sweep_with(
         k,
         &profile,
@@ -253,8 +282,10 @@ pub(super) fn cavity(
         bp2::set_tolerance(k, &mut made, tolerance, false, true)?;
         Ok(made)
     };
-    // the sweep lies within four pitches of the insets of the caps, so on the whole cylinder
-    let core = cylinder(root, low - 4.0 * pitch, high + 4.0 * pitch)?;
+    // the sweep starts and ends within two pitches and its section's height of the insets of the
+    // caps, so its foot lies inside this cylinder all along
+    let past = top - bottom + 2.0 * pitch;
+    let core = cylinder(root, low - past, high + past)?;
     let between = cylinder(ridge.edge_radius() + pitch, low, high)?;
     let united = boolean_union(k, core, swept)?;
     k.check_cancelled(OP)?;
@@ -378,7 +409,14 @@ mod tests {
                         SurfaceKind::Cone(c) => {
                             assert!((c.canonical().radius - (root() - wall)).abs() < 1e-12);
                         }
-                        _ => flanks += 1,
+                        SurfaceKind::BSpline(_) => {
+                            // a wall of the thread's own motion, not a fitted net
+                            let surface = cavity.face(f).unwrap().surface.as_ref().unwrap();
+                            let sweep = surface.kept_sweep().unwrap();
+                            assert!(sweep.screw().unwrap().pitch() == pitch && !sweep.is_label());
+                            flanks += 1;
+                        }
+                        other => panic!("wall {wall}: {other:?}"),
                     }
                 }
                 assert_eq!((flanks, caps), (2, 2), "wall {wall}, pitch {pitch}");

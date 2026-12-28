@@ -28229,8 +28229,14 @@ fn ridge_left(wall: f64) -> (f64, f64) {
 /// 0.65 P = 0.812. The flanks' insets meet in a sharp edge below the crest's inset, so the
 /// cavity is the root's inset, the cylinder of radius `R - t`, and on it the ridge between
 /// those two flanks ([`ridge_left`]), cut by the caps' insets. Closed and with a cap open, the
-/// test checks the volume removed, that no face of the cavity comes of the crest, and that the
-/// cavity has one flank face on each side of the ridge.
+/// test checks the volume removed, the cavity's faces, edges and vertices, that none of its
+/// faces comes of the crest, and that the ridge's edge stands where the moved flanks cross.
+///
+/// The root's inset is one band winding up between the ridge's turns, cut where the cylinder's
+/// seam, a quarter turn from the thread's section, crosses it. There a turn of the band has its
+/// middle at `(k + 1/4) P` and its half width is `P / 2` less the ridge's: 0.283 for the wall
+/// 0.21875 and 0.409 for 0.4375. Between the cavity's ends that is eight turns, k = 0 to 7, so
+/// nine pieces, and with the top open a ninth turn from 9.904.
 ///
 /// The crest's edges were offset onto each other, and Shell refused the rod after minutes: "an
 /// edge of its offset closes to nothing".
@@ -28240,11 +28246,11 @@ fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
 
     all_fixes();
     let root = 4.0 - 5.0 * det::sqrt(3.0) / 16.0 * 1.25;
-    for (what, wall, low, high, opened) in [
-        ("0.21875", 0.21875, 0.21875, 10.0 - 0.21875, None),
-        ("0.4375", 0.4375, 0.4375, 10.0 - 0.4375, None),
-        ("bottom open", 0.4375, 0.0, 10.0 - 0.4375, Some(0.0)),
-        ("top open", 0.4375, 0.4375, 10.0, Some(10.0)),
+    for (what, wall, low, high, opened, pieces) in [
+        ("0.21875", 0.21875, 0.21875, 10.0 - 0.21875, None, 9),
+        ("0.4375", 0.4375, 0.4375, 10.0 - 0.4375, None, 9),
+        ("bottom open", 0.4375, 0.0, 10.0 - 0.4375, Some(0.0), 9),
+        ("top open", 0.4375, 0.4375, 10.0, Some(10.0), 10),
     ] {
         let b = m8_rod(true, false);
         let o = order(&b);
@@ -28294,13 +28300,29 @@ fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
         let caps = if open.is_empty() { 2 } else { 1 };
         assert_eq!(after.1, before.1 + caps, "{what}: the caps");
         let near = after.0.iter().filter(|r| (*r - inner).abs() < 1e-9).count();
-        assert!(near > 0, "{what}: the root's inset");
+        assert_eq!(near, pieces, "{what}: the root's inset");
         assert_eq!(near + before.0.len(), after.0.len(), "{what}: no crest");
         if open.is_empty() {
-            // the cavity's boundary is a sphere's: Euler's V - E + F = 2
+            // n pieces of the root's band, two flanks and two caps. The band has n - 1 cuts,
+            // whose ends and its four corners on the caps are the 2 n + 2 vertices of its
+            // outline, of as many edges. The ridge's edge adds one edge and two vertices, and
+            // the flanks four lines on the caps.
             let added = b.counts().unwrap();
-            let [f, e, v] = [0, 1, 2].map(|i| added[i] as i64 - counts[i] as i64);
-            assert_eq!(v - e + f, 2, "{what}: {f} faces, {e} edges, {v} vertices");
+            let added = [0, 1, 2].map(|i| added[i] - counts[i]);
+            assert_eq!(
+                added,
+                [pieces + 4, 3 * pieces + 6, 2 * pieces + 4],
+                "{what}"
+            );
+        }
+        // the sharp edge stands at the flanks' crossing: it ends on both ends of the cavity
+        let (record, _) = b.to_record().unwrap();
+        for z in [low, high] {
+            let ends = record.vertices.iter().filter(|v| {
+                let [x, y, h] = v.point;
+                (det::sqrt(x * x + y * y) - edge).abs() < 1e-6 && (h - z).abs() < 1e-6
+            });
+            assert_eq!(ends.count(), 1, "{what}: the edge's end at {z}");
         }
     }
 }

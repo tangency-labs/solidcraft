@@ -415,8 +415,8 @@ band between the sunk root and the flanks' one crossing survives (`section_order
 `Band::surviving_section`), and the crossing lies below the sunk crest. A screw motion carries a
 moved flank along itself, so what is left of the ridge is the screw sweep of its section, and the
 cavity is built from that and not from offset faces (`screw_reach/thread_ridge.rs`): the two
-flanks' meridian curves, each a cubic spline whose distance from the exact section is certified
-(`screw_offset.rs`, `approximate_meridian`), swept past both ends, united with the cylinder of the
+flanks' meridian curves, each a cubic spline certified to lie within a thousandth of the body's
+tolerance of the exact section (`screw_offset.rs`, `approximate_meridian`), swept past both ends, united with the cylinder of the
 sunk root and cut at the insets of the caps, or at a cap itself where it is open
 (`a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves`, `solidcore-ops/src/offset/tests.rs`). The
 scope is the rod above without other faces; one with a socket or a bore in its end takes the

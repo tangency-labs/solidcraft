@@ -25,6 +25,7 @@ use crate::blend::fillet_section::interval::box3::{
 };
 use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError};
+use crate::kernel::CancelToken;
 use crate::math::{det, Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 
@@ -36,6 +37,11 @@ const MAX_MERIDIAN_SPANS: u32 = 1024;
 
 fn bad(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
+}
+
+/// Stops a budgeted search when the operation is cancelled.
+fn cancelled(cancel: Option<&CancelToken>) -> Result<()> {
+    cancel.map_or(Ok(()), |token| token.check(OP))
 }
 
 fn finite(v: Vec3) -> bool {
@@ -883,8 +889,9 @@ impl ScrewOffsetSection {
     ///
     /// # Errors
     /// Those of [`Self::meridian`] and of the regularity certificate, an interval that is not
-    /// finite and ascending, and a fit not certified within `tolerance` in
-    /// [`MAX_MERIDIAN_SPANS`] spans.
+    /// finite and ascending, a fit not certified within `tolerance` in
+    /// [`MAX_MERIDIAN_SPANS`] spans, and a cancellation of `cancel`, checked for each fit and
+    /// each cell of its certificate.
     pub fn approximate_meridian(
         &self,
         domain: [f64; 2],
@@ -892,6 +899,7 @@ impl ScrewOffsetSection {
         ends: [Point2; 2],
         lift: f64,
         tolerance: f64,
+        cancel: Option<&CancelToken>,
     ) -> Result<(BSplineCurve, f64)> {
         if !tolerance.is_finite() || tolerance <= 0.0 {
             return Err(bad("a section tolerance must be finite and positive"));
@@ -901,6 +909,7 @@ impl ScrewOffsetSection {
         self.certify_regular(from, to)?;
         let mut spans = 1_u32;
         while spans <= MAX_MERIDIAN_SPANS {
+            cancelled(cancel)?;
             let mut knots = vec![from];
             for i in 1..spans {
                 knots.push(from + width * (f64::from(i) / f64::from(spans)));
@@ -918,7 +927,9 @@ impl ScrewOffsetSection {
                 let behind = Point2::new(end.x - q.tangent.x * third, end.y - q.tangent.y * third);
                 pieces.push([start, ahead, behind, end]);
             }
-            if let Some(bound) = self.meridian_fit_bound(&knots, &pieces, radial, tolerance)? {
+            if let Some(bound) =
+                self.meridian_fit_bound(&knots, &pieces, radial, (tolerance, cancel))?
+            {
                 let (curve, rounding) = self.meridian_curve(&knots, &pieces, radial, lift)?;
                 let bound = (Ivl::from(bound) + Ivl::from(rounding)).hi;
                 if bound <= tolerance {
@@ -939,7 +950,7 @@ impl ScrewOffsetSection {
         knots: &[f64],
         pieces: &[[Point2; 4]],
         radial: Vec3,
-        tolerance: f64,
+        (tolerance, cancel): (f64, Option<&CancelToken>),
     ) -> Result<Option<f64>> {
         let mix = |a: Ivl, b: Ivl, t: Ivl| a + (b - a) * t;
         let mut bound = 0.0_f64;
@@ -959,6 +970,7 @@ impl ScrewOffsetSection {
             };
             let mut pending = vec![(a, b, 0_u32)];
             while let Some((lo, hi, depth)) = pending.pop() {
+                cancelled(cancel)?;
                 let Some(left) = budget.checked_sub(1) else {
                     return Ok(None);
                 };
@@ -1255,7 +1267,7 @@ mod tests {
         let ends = [from, to].map(|x| Point2::new(exact(x).x, exact(x).z));
         for tolerance in [1e-5, 1e-9] {
             let (curve, bound) = section
-                .approximate_meridian([from, to], radial, ends, lift, tolerance)
+                .approximate_meridian([from, to], radial, ends, lift, tolerance, None)
                 .unwrap();
             assert!(bound <= tolerance);
             for i in 0..=1000 {
@@ -1268,11 +1280,29 @@ mod tests {
         // an end given farther off than the tolerance is no fit of the section
         let apart = [Point2::new(ends[0].x + 1e-3, ends[0].y), ends[1]];
         assert!(section
-            .approximate_meridian([from, to], radial, apart, lift, 1e-5)
+            .approximate_meridian([from, to], radial, apart, lift, 1e-5, None)
             .is_err());
-        assert!(section
-            .approximate_meridian([to, from], radial, ends, lift, 1e-5)
-            .is_err());
+        for (domain, tolerance) in [
+            ([to, from], 1e-5),
+            ([from, f64::NAN], 1e-5),
+            ([from, f64::INFINITY], 1e-5),
+            ([from, to], 0.0),
+            ([from, to], f64::NAN),
+        ] {
+            assert!(section
+                .approximate_meridian(domain, radial, ends, lift, tolerance, None)
+                .is_err());
+        }
+        // a cancelled token stops the fit, and a fit that is under way stops in its certificate
+        for polls in [0, 3] {
+            let token = CancelToken::after_polls(polls);
+            let stopped =
+                section.approximate_meridian([from, to], radial, ends, lift, 1e-9, Some(&token));
+            assert!(
+                stopped.is_err_and(|e| e.is_cancelled()),
+                "after {polls} polls"
+            );
+        }
     }
 
     #[test]
