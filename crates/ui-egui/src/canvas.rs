@@ -3864,7 +3864,7 @@ fn radius_spline_handles(
         let Some(radii) = std::iter::once(radius.as_str()).chain(exprs.iter().map(String::as_str)).map(eval).collect::<Option<Vec<f64>>>() else {
             return false;
         };
-        let spline = solidcraft_engine::doc::FilletStyle::spline(&knots, radii);
+        let spline = solidcraft_engine::doc::FilletStyle::spline(&knots, radii, Default::default());
         let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
         // Where the command starts it: an edited fillet's saved start at neither end too (#34073).
         let start = crate::dialogs::fillet_start(d, Some((a0, b0))).unwrap_or(a0);

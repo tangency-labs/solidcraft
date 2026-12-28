@@ -177,6 +177,7 @@ fn build_with_law(k: &Kernel, law: &BSplineCurve, pts: &[TsectPnt]) -> Result<Ro
         law,
         points: pts,
         range: None,
+        touch: true,
     };
     let s = g.build_given_ball(
         k,

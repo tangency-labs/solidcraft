@@ -375,7 +375,11 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
             def.offset(0).unwrap_or(f64::NAN),
             def.offset(1).unwrap_or(f64::NAN),
         ],
-        law: def.law().map(GnLaw::of).transpose()?,
+        // (a round square to its edge: the circle about the ball's centre, no touch circle)
+        law: def
+            .law()
+            .map(|curve| GnLaw::of_section(curve, !def.is_square_to_edge()))
+            .transpose()?,
         side: [
             def.side(0).unwrap_or(f64::NAN),
             def.side(1).unwrap_or(f64::NAN),
@@ -1009,7 +1013,10 @@ fn partials_on(
     let sum = match (&d.form, &mut d.area) {
         (Some(form), _) => form_over(&e, form, d.n, t, lk)?,
         (None, Some(cells)) => equal_area_over(k, cells, &e, d.n, d.r, t, lk)?,
-        (None, None) => arc_over(&e, t, lk, d.def.order() == 0, d.law.is_some())?,
+        (None, None) => {
+            let touch = matches!(d.law, Some(GnLaw::Curve { touch: true, .. }));
+            arc_over(&e, t, lk, d.def.order() == 0, touch)?
+        }
     };
 
     // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other

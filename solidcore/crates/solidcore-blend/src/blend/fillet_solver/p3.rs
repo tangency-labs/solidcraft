@@ -562,6 +562,7 @@ impl FilletSolver {
                         };
                         // Not upstream (tangency-labs/solidcore#3486): see `law_station`.
                         let station = law_station(k, curve, foot.start.param(0)?, srf_pt)?;
+                        let station = var_rad.square_station(k, station, current, srf_pt)?;
                         // Parameter gets stored in here:
                         next.user_doubles[0] = station;
                         // Status ignored upstream; reported as for the call above (UB-252).

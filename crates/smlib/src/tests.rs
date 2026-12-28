@@ -214,9 +214,13 @@ const ANSWERING: &[&str] = &[
     "blend_setback_open",
     "blend_setback_open_edges",
     "fillet_variable",
+    "fillet_variable_as",
     "fillet_variable_edge",
+    "fillet_variable_edge_as",
     "fillet_variable_chain",
+    "fillet_variable_chain_as",
     "fillet_variable_chain_edges",
+    "fillet_variable_chain_edges_as",
     "fillet_measured_chain",
     "fillet_measured_chain_edges",
     "hold_line_radii",
@@ -434,6 +438,11 @@ fn every_entry_point_answers() {
     says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    let square = crate::RoundSection::SquareToEdge;
+    says("fillet_variable_as", a.fillet_variable_as(edge[0], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0], square));
+    says("fillet_variable_edge_as", a.fillet_variable_edge_as(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0], square));
+    says("fillet_variable_chain_as", a.fillet_variable_chain_as(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0], square));
+    says("fillet_variable_chain_edges_as", a.fillet_variable_chain_edges_as(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0], square));
     says("fillet_measured_chain", a.fillet_measured_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_measured_chain_edges", a.fillet_measured_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     let hold = [p(0.0, 8.0, 10.0), p(10.0, 8.0, 10.0)];

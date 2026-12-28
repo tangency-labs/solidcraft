@@ -175,7 +175,13 @@ fn write_procedural_blend(
 ) -> Result<()> {
     let def = pb.definition();
     let ascii = is_ascii(db);
-    let has_law = i32::from(def.law.is_some());
+    // (not the fork's: 2, a law whose section is square to the leader, a round square to its
+    // edge; a reader from before reads it as a law)
+    let has_law = match (&def.law, def.square_to_edge) {
+        (None, _) => 0,
+        (Some(_), false) => 1,
+        (Some(_), true) => 2,
+    };
     let swapped = i32::from(def.swapped);
     let [side0, side1] = def.sides;
     let [r0, r1] = def.stored_offsets()?;

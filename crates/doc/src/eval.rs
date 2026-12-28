@@ -1917,6 +1917,20 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
     Some(format!("the radius tapers to the room on {n} of {} edges, down to {} mm", tapers.len(), show_mm(low)))
 }
 
+/// What the refusal of a round square to its edge ends with where the kernel failed to build it
+/// ([`square_round_refused`]). The Fillet dialog knows such a refusal by these words.
+pub const SQUARE_ROUND_NOT_BUILT: &str =
+    "; a radius measured square to the edge can't be built here, but the rolling ball may work (`section`: rolling_ball)";
+
+/// `e`, refusing a round of the law `law`, naming the other way to measure its radius where the
+/// kernel failed on a round square to its edge: the kernel names no size to change then, and the
+/// rolling ball builds on edges this round does not. A round stopped by the user, a radius too
+/// large and an input that is wrong either way keep their words.
+fn square_round_refused(e: kernel::KernelError, law: &kernel::RadiusSpline) -> kernel::KernelError {
+    let failed = e.failed_words().is_some() && !matches!(e, kernel::KernelError::Stopped(_));
+    if failed && !law.section.is_rolling_ball() { e.failed_and(SQUARE_ROUND_NOT_BUILT) } else { e }
+}
+
 /// A round of `edges` with the radius `law` from the end nearest `start`, one blend at a time,
 /// each blend's lineage over the one before: the result and the lineage of what the last blend
 /// started from. With `tangent_chain`, each picked edge's open tangent chain takes the law
@@ -1967,7 +1981,7 @@ fn law_by_law(
                 let made = match kernel::fillet_variable_spline(&b.body, p, start, law) {
                     Ok(made) => made,
                     Err(f @ kernel::KernelError::Internal(_)) => return Err(f.into()),
-                    Err(_) => return Err(e.into()),
+                    Err(_) => return Err(square_round_refused(e, law).into()),
                 };
                 append_warning(
                     warning,
@@ -1978,7 +1992,7 @@ fn law_by_law(
                 );
                 made
             }
-            None => kernel::fillet_variable_spline(&b.body, p, start, law)?,
+            None => kernel::fillet_variable_spline(&b.body, p, start, law).map_err(|e| square_round_refused(e, law))?,
         };
         taken.extend(picked);
         let next = Traced::step(made, &[&b]);
@@ -16019,6 +16033,21 @@ pub(crate) fn val_with(vals: &BTreeMap<String, Value>, e: &str, k: Kind, members
 mod largest_fit_tests {
     use super::*;
 
+    /// A round square to its edge the kernel failed on names the rolling ball; the rolling
+    /// ball's own failure, a radius too large and a round the user stopped keep their words.
+    #[test]
+    fn a_square_round_that_fails_names_the_rolling_ball() {
+        let ball = kernel::RadiusSpline::of_points(&[(0.0, 1.0), (1.0, 2.0)], false).unwrap();
+        let square = kernel::RadiusSpline { section: kernel::RoundSection::SquareToEdge, ..ball.clone() };
+        let failed = || kernel::KernelError::Failed("why".into());
+        let said = square_round_refused(failed(), &square).to_string();
+        assert_eq!(said, format!("{}{SQUARE_ROUND_NOT_BUILT}", failed()));
+        assert_eq!(square_round_refused(failed(), &ball), failed());
+        for other in [kernel::KernelError::TooLarge("why".into()), kernel::KernelError::Stopped("why".into())] {
+            assert_eq!(square_round_refused(other.clone(), &square), other);
+        }
+    }
+
     const WHY: &str = "the fillet is larger than the faces beside its edges allow; the largest radius that fits is 1.6 mm";
 
     /// Nothing smaller builds: the unverified estimate is gone, and the message says what the
@@ -21927,21 +21956,21 @@ fn blend_raw(
             gone = removed;
             (b, input)
         }
-        FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, start, mid, smooth }, tangent_chain, .. } => {
+        FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, start, mid, smooth, section }, tangent_chain, .. } => {
             let r2 = val(vals, radius2, Kind::Length)?;
             let mut pts = vec![(0.0, r), (1.0, r2)];
             for (t, e) in mid {
                 pts.push((*t, val(vals, e, Kind::Length)?));
             }
-            let law = kernel::RadiusSpline::of_points(&pts, *smooth)?;
+            let law = kernel::RadiusSpline { section: *section, ..kernel::RadiusSpline::of_points(&pts, *smooth)? };
             law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
         }
-        FeatureKind::Fillet { style: crate::FilletStyle::Spline { start, knots, radii }, tangent_chain, .. } => {
+        FeatureKind::Fillet { style: crate::FilletStyle::Spline { start, knots, radii, section }, tangent_chain, .. } => {
             let mut values = vec![r];
             for e in radii {
                 values.push(val(vals, e, Kind::Length)?);
             }
-            let law = crate::FilletStyle::spline(knots, values);
+            let law = crate::FilletStyle::spline(knots, values, *section);
             law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
         }
         FeatureKind::Fillet { fit: crate::FilletFit::Taper, .. } => {
@@ -46952,6 +46981,7 @@ mod chain_tests {
                     start: crate::Position(Vec3::new(-15.0, -20.0, 10.0)),
                     mid: Vec::new(),
                     smooth: false,
+                    section: Default::default(),
                 };
             }
             build(variable)

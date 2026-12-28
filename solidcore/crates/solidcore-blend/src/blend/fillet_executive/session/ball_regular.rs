@@ -45,6 +45,7 @@ use std::collections::HashMap;
 
 use crate::blend::fillet_exact::{ball_zone_state, CollapsedBallZone};
 use crate::blend::fillet_executive::session::SolverObject;
+use crate::blend::fillet_law::RoundSection;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
 };
@@ -471,6 +472,69 @@ fn edge_curvature_toward_ball(j: &FaceJet) -> f64 {
     }
 }
 
+/// Not the fork's: the face's normal curvature toward the ball along `dir`, a direction in
+/// its tangent plane (`dir` taken into it): for a round square to its edge
+/// ([`RoundSection::SquareToEdge`]) the curvature of the face's section in the plane square
+/// to the edge, along which the section's circle touches it (the face's normal lies in that
+/// plane where the round is built). `None` where `dir` has no part in the tangent plane.
+fn curvature_toward_ball_along(j: &FaceJet, dir: Vec3) -> Option<f64> {
+    // the tangent (a, b) in the face's parameters whose image is nearest `dir`
+    let (bu, bv) = (j.su.dot(dir), j.sv.dot(dir));
+    let det = j.e * j.g - j.f * j.f;
+    if !(det.abs() > EFF_ZERO) {
+        return None;
+    }
+    let a = (j.g * bu - j.f * bv) / det;
+    let b = (j.e * bv - j.f * bu) / det;
+    let first = j.e * a * a + 2.0 * j.f * a * b + j.g * b * b;
+    if !(first > EFF_ZERO) {
+        return None;
+    }
+    Some((j.l * a * a + 2.0 * j.m * a * b + j.nn * b * b) / first)
+}
+
+/// Not the fork's: how far a round square to its edge is from folding at a station
+/// ([`RoundSection::SquareToEdge`]). Its sections lie in the planes square to the edge, which
+/// turn about the edge's polar axis: the round is regular while every point of the section
+/// stays on the edge's side of that axis, `1 - (p - E) . K > 0` with `K` the edge's curvature
+/// vector at `E`, whatever the law does (a straight edge, `K = 0`, never folds). The least of
+/// that over the section's arc, from `s0` to `s1` about `centre`; `None` for a degenerate arc.
+fn square_section_progress(ac: &[Vec3; 4], centre: Vec3, s0: Vec3, s1: Vec3) -> Option<f64> {
+    let [e, d1, d2, _] = *ac;
+    let speed2 = d1.length_squared();
+    if !(speed2 > EFF_ZERO) {
+        return None;
+    }
+    // the curvature vector: the part of C'' square to C', over |C'|^2
+    let kv = (d2 - d1 * (d2.dot(d1) / speed2)) / speed2;
+    let e1_raw = s0 - centre;
+    let rho = e1_raw.length();
+    if !(rho > EFF_ZERO) {
+        return None;
+    }
+    let e1 = e1_raw / rho;
+    let q = s1 - centre;
+    let e2_raw = q - e1 * q.dot(e1);
+    let de2 = e2_raw.length();
+    if !(de2 > EFF_ZERO * rho) {
+        return None;
+    }
+    let e2 = e2_raw / de2;
+    let phi = det::atan2(q.dot(e2), q.dot(e1));
+    // the most of (p - E) . K over the arc p = centre + rho (cos t e1 + sin t e2), t in [0, phi]
+    let (da, db) = (e1.dot(kv), e2.dot(kv));
+    let mut most = da;
+    let at_end = da * det::cos(phi) + db * det::sin(phi);
+    if at_end > most {
+        most = at_end;
+    }
+    let star = det::atan2(db, da);
+    if star > 0.0 && star < phi {
+        most = f64::sqrt(da * da + db * db);
+    }
+    Some(1.0 - (centre - e).dot(kv) - rho * most)
+}
+
 /// `sm_LargestCurvatureTowardBall`: the largest root `k` of
 /// `(L - k E)(N - k G) - (M - k F)^2 = 0`.
 fn largest_curvature_toward_ball(j: &FaceJet) -> f64 {
@@ -559,6 +623,10 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let mut station = BallStation::default();
     let law = ball_law(k, solver, pnt)?;
     let (ball, on_edge, ar, ac) = (law.ball, law.on_edge, law.r, law.c);
+    // (not the fork's: a round square to its edge is the circles in the planes square to the
+    // edge, not the balls' envelope, and has its own regularity)
+    let square = matches!(solver, SolverObject::VariableRadius(vr)
+        if vr.law.section == RoundSection::SquareToEdge);
     let fsg_circular = solver
         .base()
         .fillet_surface_generator()
@@ -660,7 +728,14 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let focal = 1.0e-6;
     station.enclosed = BIG_DOUBLE;
     for (jet, &offset) in jets.iter().zip(&offsets) {
-        let kk = if jet.edge {
+        let along_section = if square && on_edge && !jet.edge {
+            curvature_toward_ball_along(jet, jet.n.cross(ac[1]))
+        } else {
+            None
+        };
+        let kk = if let Some(kk) = along_section {
+            kk
+        } else if jet.edge {
             edge_curvature_toward_ball(jet)
         } else {
             largest_curvature_toward_ball(jet)
@@ -686,6 +761,16 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     }
     // a focal station, or contacts that meet, judge nothing further
     if station.enclosed <= focal || !(chord.length() > approx_tol) {
+        return Ok(station);
+    }
+
+    if square && on_edge {
+        if let Some(progress) = square_section_progress(&ac, c, j0.s, j1.s) {
+            station.progress = progress;
+            if !(station.progress > 0.0) {
+                station.check = BallCheck::Regressive;
+            }
+        }
         return Ok(station);
     }
 

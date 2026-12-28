@@ -4889,6 +4889,16 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // `radius` stays the fillet's nominal radius (the first edge's, with `edge_radii`).
+    // What a variable radius measures: the rolling ball's (the default) or the circle square to
+    // the edge.
+    let section = match str_(p, "section").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("rolling_ball") => solidcraft_kernel::RoundSection::RollingBall,
+        Some("square_to_edge") => solidcraft_kernel::RoundSection::SquareToEdge,
+        Some(o) => return Err(bad(cmd, format!("unknown section `{o}` (rolling_ball or square_to_edge)"))),
+    };
+    if !section.is_rolling_ball() && !matches!(kind.as_deref(), Some("variable" | "spline")) {
+        return Err(bad(cmd, "`section`: square_to_edge is for a radius that varies along the edge (`type`: variable or spline)"));
+    }
     let radius = if full_round {
         Expr::default()
     } else {
@@ -4935,7 +4945,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 mid.push((t, r.into()));
             }
             let smooth = p.get("smooth").and_then(Value::as_bool).unwrap_or(false);
-            solidcraft_doc::FilletStyle::Variable { radius2, start: Position(start), mid, smooth }
+            solidcraft_doc::FilletStyle::Variable { radius2, start: Position(start), mid, smooth, section }
         }
         Some("spline") => {
             let start = p
@@ -4967,7 +4977,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                     "a spline fillet needs `radii` (the control radii after `radius`) and `knots` (as many as all control radii, the degree 1…3 and one more)",
                 ));
             }
-            solidcraft_doc::FilletStyle::Spline { start: Position(start), knots, radii }
+            solidcraft_doc::FilletStyle::Spline { start: Position(start), knots, radii, section }
         }
         Some(o) => {
             return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, full_round, variable, spline or curvature)")));

@@ -8,5 +8,6 @@
 
 pub mod p1;
 pub mod p2;
+pub(crate) mod square_plane_round;
 pub mod surface_surface;
 pub mod touch_circle;

@@ -250,6 +250,11 @@ fn fillet_corner_tip(levels: solidcraft_ui_intent::continuity::Levels) -> String
 /// radius and narrow it only where the faces run out.
 const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
 
+/// What a variable radius measures (`section`): the rolling ball's (the default, not sent), or
+/// the circle square to the edge.
+const FILLET_SECTIONS: [(&str, &str); 2] =
+    [("ui.fillet_section_rolling_ball", "rolling_ball"), ("ui.fillet_section_square_to_edge", "square_to_edge")];
+
 /// A chamfer's Corners choices, the default first: (label, `solid.chamfer`'s `corner`).
 const CHAMFER_CORNERS: [(&str, &str); 2] = [("ui.chamfer_corner_mitre", "mitre"), ("ui.chamfer_corner_chamfer", "chamfer")];
 
@@ -280,7 +285,7 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
     match key {
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
-        "swap_ends" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
+        "swap_ends" | "section" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
         "tangent_chain" | "overflow" => extra.get("type").and_then(Value::as_str) != Some("full_round"),
         "fit" => constant,
         "corner" => constant && exact,
@@ -398,6 +403,11 @@ fn fillet_fit_rows(app: &SolveApp, host: &mut impl ToolBody, extra: &mut serde_j
         };
         render(host, [Field::value("applied_radius", "Applied Radius", &shown)]);
     }
+}
+
+/// What a variable or spline radius measures: the rolling ball's or the circle square to the edge.
+fn fillet_section_choice(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
+    fillet_choice(host, extra, "fi_section", "ui.fillet_section", "section", &FILLET_SECTIONS, tr!("ui.fillet_section_tip"));
 }
 
 /// An explicit choice updates exactly its command parameter. Defaults are omitted.
@@ -794,6 +804,7 @@ fn variable_fillet_rows(
             fields.push(Field::positive(id, if i + 1 == count { "End Radius" } else { "Control Radius" }, value, ""));
         }
         let enter = render(host, [Field::section("spline_radius", "Variable Radius", true, fields)]);
+        fillet_section_choice(host, extra);
         if swap != prior_swap {
             extra.insert("swap_ends".into(), json!(swap));
         }
@@ -834,6 +845,7 @@ fn variable_fillet_rows(
         Field::toggle("smooth", "ui.fillet_smooth_radius", &mut smooth),
     ]);
     let enter = render(host, [Field::section("variable_radius", "Variable Radius", true, fields)]);
+    fillet_section_choice(host, extra);
     if let Some(i) = removed.iter().position(|remove| *remove) {
         mids.remove(i);
         station_ids.remove(i);
@@ -4972,6 +4984,18 @@ mod tests {
             crate::dialogs::fillet_plain_error("the fillet is larger than the faces beside its edges allow", true),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_too_large").to_string()))
         );
+        // A round square to its edge the kernel failed on is told the other way to measure its
+        // radius; one too large for its faces is still told of the radius.
+        let square = solidcraft_engine::doc::SQUARE_ROUND_NOT_BUILT;
+        for (refused, id) in [
+            ("the operation failed: SMLib variable fillet: operation: the blend failed (status 1001): x", "ui.fillet_error_square_to_edge"),
+            ("the fillet is larger than the faces beside its edges allow", "ui.fillet_error_too_large"),
+        ] {
+            assert_eq!(
+                crate::dialogs::fillet_plain_error(&format!("{refused}{square}"), true),
+                Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id(id).to_string()))
+            );
+        }
         // One that no smaller radius builds either is not told to try a smaller radius: the kernel
         // tried them down to its least.
         let none = "the fillet is larger than the faces beside its edges allow; no smaller radius builds either \

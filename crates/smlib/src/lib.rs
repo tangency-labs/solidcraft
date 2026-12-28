@@ -44,6 +44,7 @@ pub use ops::Overflow;
 pub use ops::OverflowScope;
 pub use ops::PairedRiserScope;
 pub use ops::PickedFace;
+pub use ops::RoundSection;
 pub use ops::Turn;
 pub use ops::chamfer_corner;
 pub use ops::chamfer_corner_scope;

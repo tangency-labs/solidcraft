@@ -126,7 +126,7 @@ fn dialog_spline(h: &Harness) -> kernel::RadiusSpline {
     let rest: Vec<String> = d.extra["radii"].as_array().unwrap().iter().map(|r| r.as_str().map_or_else(|| r.to_string(), str::to_owned)).collect();
     let values =
         std::iter::once(radius).chain(&rest).map(|e| h.app.session.doc.eval(e, solidcraft_engine::doc::expr::Kind::Length).unwrap()).collect();
-    FilletStyle::spline(&knots, values)
+    FilletStyle::spline(&knots, values, Default::default())
 }
 
 /// A point `r` into the box from the top edge at y (0 or 30), x = 40 u.
