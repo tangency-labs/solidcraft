@@ -1764,3 +1764,10 @@ Each entry says:
 - **Only** where that makes one valid body. A chamfer that would run into a hole beside the edge is still refused.
 - **Decided:** scx, its rule since early December for rounds and chamfers alike; confirmed 2026-12-27.
 - **Tests:** engine `a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone`.
+
+### 208. A body the saved design lacks is left out on opening, as main does it (main #37589, #39791)
+- **Before:** where this version's rebuild made a body the saved design did not have (a piece a cut leaves, a second solid a join no longer loses), the design opened with that body shown and a message.
+- **Now:** the design opens with the bodies it was saved with. The new body is left out by one Remove feature after the step that makes it, the message names it and the step, and Undo shows it. The same goes for a copy a configuration or a folder suppresses: the rebuilt body it stands for is not shown a second time.
+- **Why:** a saved design opens as it was saved (decisions 97 and 180); this was the one case that did not.
+- **Decided:** this port, 2026-12-28, taking main's rule.
+- **Tests:** engine `a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened`, `a_cut_saved_without_its_piece_opens_as_saved_and_says_so`; main's in `cmd/open_kept_tests.rs`.

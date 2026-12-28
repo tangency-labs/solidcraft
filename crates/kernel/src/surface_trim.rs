@@ -389,6 +389,23 @@ pub(crate) fn stop_extension(long: &Body, original: &Body, inside: &[Vec3], targ
     }
 }
 
+/// Whether `target`, as it is, parts the surface body `surface`: it runs through it, rather than
+/// ending on it or touching it. `false` where `target` is a mesh or lies apart from it.
+pub(crate) fn crosses_body_interior(surface: &Body, target: &Body) -> Result<bool> {
+    let _span = solidcraft_profile::span("kernel", "crosses_body_interior");
+    if target.is_mesh() || crate::apart(surface, target)? {
+        return Ok(false);
+    }
+    let sheet;
+    let boundary = if target.is_surface() {
+        target
+    } else {
+        sheet = crate::surfaces::as_surface(target)?;
+        &sheet
+    };
+    Ok(split_sheet_where_it_cuts(surface, boundary)?.is_some_and(|parts| parts.len() > surface.shell_count()))
+}
+
 /// The seeds of an extension's stop: the faces of `long` the points `inside` lie on (within
 /// `tol`).
 fn seeds_of(long: &Body, inside: &[Vec3], tol: f64) -> Result<Vec<FaceId>> {

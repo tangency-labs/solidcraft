@@ -63,6 +63,21 @@ pub fn triangulate_planar(loops: &[Vec<[f64; 2]>]) -> Result<PlanarFill, TessRef
     fill(&loops)
 }
 
+/// `mesh`, a display mesh, thinned to at most `max_triangles` triangles by the least of `fractions`
+/// (parts of its longest side) that gets there and that `accept` takes: its faces' outlines and flat
+/// faces only, every face kept, the surface within that fraction. `planar` says what is known of a
+/// face's exact surface. `None` where no fraction gets there, or the mesh is not closed. For drawing
+/// only.
+pub fn thin_mesh_to_fit(
+    mesh: &solidcraft_values::Mesh,
+    max_triangles: usize,
+    fractions: &[f64],
+    planar: &dyn Fn(u32) -> Option<bool>,
+    accept: &dyn Fn(&solidcraft_values::Mesh) -> bool,
+) -> Option<solidcraft_values::Mesh> {
+    crate::feature_simplify::thin_mesh_to_fit(mesh, max_triangles, fractions, planar, &|loops| triangulate_planar(loops).ok(), accept)
+}
+
 /// A polygon's closed loop as scx's line segments.
 fn polygon(lp: &[[f64; 2]]) -> Vec<Segment> {
     let lp = loop_points(lp);

@@ -1,5 +1,5 @@
 //! Native qualification for a non-destructive split of refined Form material.
-use super::{Definition, FittedSource, convert_source, passes_check, weld_native};
+use super::{Definition, FittedSource, StarFit, convert_once, convert_source, passes_check, weld_native};
 use crate::{DocError, FeatureId, Result, kernel};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +15,7 @@ pub fn prepare_refined_unweld(definition: &Definition, edges: &[[usize; 2]], tol
     if !report.trimmed_roots || original.is_surface() || original.shell_count() != 1 || !passes_check(&original) {
         return Err(invalid("refined Unweld requires one closed native solid with fitted leaf charts"));
     }
+    let fitted_at = report.tolerance_mm;
     let old_sheets = sheets(&fitted)?;
     if report.patch_roots.iter().copied().collect::<BTreeSet<_>>().len() != original.face_count() || old_sheets.len() != original.face_count() {
         return Err(invalid("refined Unweld requires one original native face per logical owner"));
@@ -25,7 +26,8 @@ pub fn prepare_refined_unweld(definition: &Definition, edges: &[[usize; 2]], tol
         part
     });
     let qualify_half = |part: &Definition, index: usize| {
-        let (body, report, source) = convert_source(part, tolerance)?;
+        // The whole Form's own fit, so that the halves keep its faces.
+        let (body, report, source) = convert_once(part, fitted_at, false, StarFit::Independent, &mut false)?;
         if !report.trimmed_roots || source.fit.patches != fitted.fit.patches || !body.is_surface() || !passes_check(&body) {
             return Err(invalid("refined Unweld changed a retained surface or did not produce a valid open skin"));
         }

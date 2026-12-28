@@ -226,6 +226,38 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcraft_values::Plane
     crate::offset_backend::draft_of(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
 }
 
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several
+/// solids that touch: where two of its faces lie on each other, a point names either (main's
+/// #41893). `None` where which of the healed body's faces they are is not known.
+///
+/// # Errors
+/// A face number past the body's faces; those of [`offset_faces`].
+pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<Body>> {
+    use crate::history::FaceOrigin;
+    let _span = solidcraft_profile::span("kernel", "offset_faces");
+    b.require_brep("offset faces")?;
+    if !(distance.is_finite() && distance.abs() <= 1e6) {
+        return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
+    }
+    if let Some(&face) = faces.iter().find(|&&f| f >= b.face_count()) {
+        return Err(KernelError::Invalid(format!("offset faces: no face {}", solidcraft_values::numbering::shown(face))));
+    }
+    let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
+    // The healed body's own faces: with nothing to heal, its history can be the body's own over
+    // another one.
+    let numbers: Vec<usize> = if healed.same(b) {
+        faces.to_vec()
+    } else {
+        let Some(made) = healed.history() else { return Ok(None) };
+        let wanted =
+            |origins: &[FaceOrigin]| origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 0, face } if faces.contains(face)));
+        made.faces.iter().enumerate().filter(|(_, f)| wanted(&f.origins)).map(|(i, _)| i).collect()
+    };
+    let chosen = crate::offset::with_same_surface(&healed, &numbers);
+    let (moved, _) = crate::offset_backend::offset_faces_warned(&healed, &chosen, distance)?;
+    offset_carried(b, &healed, moved, &chosen, distance).map(Some)
+}
+
 /// Move the faces at the given points along their outward normals by `distance` (negative: into
 /// the body), scx's offset of faces: the faces around them are extended or trimmed to meet them.
 /// The lines `b`'s faces were split along on purpose stay on the result, as a shell's do.
@@ -268,7 +300,13 @@ fn offset_faces_warned(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Ve
     crate::offset_backend::one_meant("offset faces", &healed, &chosen, at, &moved, |second| {
         crate::offset_backend::offset_faces(&healed, &[second], distance)
     })?;
-    let extended = crate::surface_kind::rounds_grown(&healed, &chosen, &moved)?;
+    Ok((offset_carried(b, &healed, moved, &chosen, distance)?, warnings))
+}
+
+/// `moved`, made from `healed`, `b` healed, by moving its faces `chosen` by `distance`, with what `b`
+/// holds: its history over `b`, `b`'s split lines and the rounds extended.
+fn offset_carried(b: &Body, healed: &Body, moved: Body, chosen: &[usize], distance: f64) -> Result<Body> {
+    let extended = crate::surface_kind::rounds_grown(healed, chosen, &moved)?;
     // Where the moved flat faces lie now: a kept face that comes to lie level with one can't be
     // told from it by its plane, so it is named by nothing.
     let landed: Vec<_> = chosen
@@ -276,7 +314,6 @@ fn offset_faces_warned(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Ve
         .filter_map(|&face| healed.planar_face(face))
         .filter_map(|p| solidcraft_values::Plane::new(p.origin + p.normal() * distance, p.x, p.y))
         .collect();
-    let moved =
-        crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]).with_unmoved_planar_sources(b, &landed);
-    Ok((moved.with_rounds_extended(extended), warnings))
+    let moved = crate::record::after(moved, healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]).with_unmoved_planar_sources(b, &landed);
+    Ok(moved.with_rounds_extended(extended))
 }

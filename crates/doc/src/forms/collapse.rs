@@ -1,6 +1,6 @@
 //! Qualify one refined free-edge collapse against the original native charts.
 use super::scx_read;
-use super::{Definition, FittedSource, convert_source, passes_check, stitched_roots};
+use super::{Definition, FittedSource, convert_source, passes_check, sew, stitched_roots};
 use crate::{DocError, Result, kernel};
 use scx_surface::Surface;
 use solidcraft_feature_forms::hierarchy::BoundaryCollapse;
@@ -49,7 +49,7 @@ fn candidate(definition: &Definition, vertices: [usize; 2]) -> Result<Definition
     Ok(candidate)
 }
 
-pub(super) fn stitch(source: &mut FittedSource, site: BoundaryCollapse) -> Result<(kernel::Body, Vec<usize>)> {
+pub(super) fn stitch(source: &mut FittedSource, site: BoundaryCollapse, refused: &mut bool) -> Result<(kernel::Body, Vec<usize>)> {
     if !source.trimmed_roots {
         return Err(invalid("refined Collapse requires fitted original leaf charts"));
     }
@@ -75,13 +75,13 @@ pub(super) fn stitch(source: &mut FittedSource, site: BoundaryCollapse) -> Resul
     if !matches!(new.surface(0), Some(Surface::Plane(_))) {
         return Err(invalid("refined Collapse could not retain exact planar support"));
     }
-    let original = kernel::stitch(&source.sheets.iter().collect::<Vec<_>>(), 1e-7)?;
+    let original = sew(&source.sheets, refused)?;
     let original_owners = stitched_roots(&original, &source.sheets, owners)?;
     if !original.is_surface() || original.shell_count() != 1 || !passes_check(&original) {
         return Err(invalid("refined Collapse requires one valid open native skin"));
     }
     *source.sheets.get_mut(operand).ok_or_else(|| invalid("missing Collapse sheet slot"))? = triangle;
-    let body = kernel::stitch(&source.sheets.iter().collect::<Vec<_>>(), 1e-7)?;
+    let body = sew(&source.sheets, refused)?;
     let face_owners = stitched_roots(&body, &source.sheets, owners)?;
     if !body.is_surface() || body.shell_count() != 1 || !passes_check(&body) || face_owners.len() != original_owners.len() {
         return Err(invalid("refined Collapse did not retain one valid open native skin"));

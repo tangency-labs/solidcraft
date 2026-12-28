@@ -1977,6 +1977,59 @@ impl PathSeg {
             }
         }
     }
+
+    /// [`PathSeg::points_after_start`], with the exact points at which the segment crosses the
+    /// `planes` (an origin and a normal each) between its ends, in order along it (main's #35852):
+    /// the same points where it crosses none of them, and for a straight segment.
+    pub fn points_after_start_at_planes(&self, tol: f64, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+        self.with_plane_crossings(self.points_after_start(tol), planes)
+    }
+
+    /// `points`, evenly spaced in the segment's own parameter after its start, the last its end,
+    /// with its crossings of `planes`. One a millionth of the segment or less from a point takes
+    /// that point's place where it is nearer the plane, but for its end's.
+    pub(crate) fn with_plane_crossings(&self, mut points: Vec<Vec3>, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+        const SAME: f64 = 1e-6;
+        let steps = points.len();
+        let mut at: Vec<(f64, Vec3, (Vec3, Vec3))> =
+            planes.iter().flat_map(|&(o, n)| self.plane_crossings(o, n).into_iter().map(move |(t, p)| (t, p, (o, n)))).collect();
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        at.dedup_by(|a, b| a.0 - b.0 <= 1e-9);
+        // From the last, so a place found stays the place.
+        for (t, p, (origin, normal)) in at.into_iter().rev() {
+            let off = |q: Vec3| (q - origin).dot(normal).abs();
+            let place = t * steps as f64;
+            let near = place.round();
+            if (place - near).abs() <= SAME * steps as f64 && near >= 1.0 && near < steps as f64 {
+                if let Some(q) = points.get_mut(near as usize - 1).filter(|q| off(p) < off(**q)) {
+                    *q = p;
+                }
+            } else if (place.floor() as usize) < steps {
+                points.insert(place.floor() as usize, p);
+            }
+        }
+        points
+    }
+
+    /// Where a curved segment meets the plane through `origin` square to `normal` between its ends:
+    /// how far along its own parameter (0 to 1) and the point. None for a straight segment, whose
+    /// ends give every point of it, one that lies in the plane, and one scx has no exact curve of
+    /// or no answer for, which keeps its points as they are.
+    fn plane_crossings(&self, origin: Vec3, normal: Vec3) -> Vec<(f64, Vec3)> {
+        if matches!(self, PathSeg::Line { .. } | PathSeg::Curve { seg: Seg2::Line { .. }, .. }) {
+            return Vec::new();
+        }
+        let found = crate::scx::ops::sweeps::path_curve(self)
+            .map_err(|e| e.to_string())
+            .and_then(|(curve, over)| crate::route::curves::plane_parameters(&curve, over, origin, normal).map_err(|e| e.to_string()));
+        match found {
+            Ok(found) => found.into_iter().filter(|(t, _)| *t > 1e-12 && *t < 1.0 - 1e-12).collect(),
+            Err(e) => {
+                log::debug!("a rail's crossings of a section's plane: {e}");
+                Vec::new()
+            }
+        }
+    }
 }
 
 /// An scx point as the kernel's.
@@ -2051,10 +2104,16 @@ pub fn sweep_whole_sides(
 /// The path as a polyline: its first point, then each segment's points (arcs within 0.01 mm of
 /// their chords).
 pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
+    path_polyline_at_planes(path, &[])
+}
+
+/// [`path_polyline`], also inserting exact interior crossing points where curved segments meet
+/// any plane `(origin, normal)` in `planes` (#35852).
+pub fn path_polyline_at_planes(path: &[PathSeg], planes: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>> {
     let first = path.first().map(PathSeg::start).ok_or_else(|| KernelError::Invalid("the path needs 1…1000 segments".into()))?;
     let mut pts = vec![first];
     for seg in path {
-        pts.extend(seg.points_after_start(1e-2));
+        pts.extend(seg.points_after_start_at_planes(1e-2, planes));
     }
     Ok(pts)
 }

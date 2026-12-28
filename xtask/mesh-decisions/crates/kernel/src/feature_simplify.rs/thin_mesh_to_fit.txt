@@ -1,0 +1,1 @@
+thins a display mesh for the view navigator's picture (main's #30082, c37): display only, decides nothing a model depends on

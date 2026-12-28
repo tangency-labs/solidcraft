@@ -354,6 +354,43 @@ fn flawed_imports_package_without_history_as_they_are() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A flawed import reads the same whoever reads its file (#41932). The insert reads it outside any
+/// feature, and the timeline takes that read while it is among the few kept ones. Once it is not,
+/// as in the next session, the rebuild reads the file itself: that read left the check of the
+/// repaired part to the end of the feature, which refused it, and the body was gone.
+///
+/// The stepped block without one of its faces, one vertex 1 µm above its edges' ends.
+#[test]
+fn a_flawed_import_is_kept_when_the_rebuild_reads_its_file_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let block = include_str!("../../../tests/step-regressions/stepped_block_wide_lens.step");
+    let mut open = block.to_string();
+    for (from, to) in [("#167,#179,#191", "#167,#191"), ("#8 = CARTESIAN_POINT('',(0.0,10.0,0.0))", "#8 = CARTESIAN_POINT('',(0.0,10.0,0.001))")] {
+        assert_eq!(open.matches(from).count(), 1, "{from}");
+        open = open.replace(from, to);
+    }
+    let mut s = inserted(dir.path(), &open);
+    let design = dir.path().join("open.sc");
+    s.execute("file.save", &json!({"path": design})).unwrap();
+    let mut reopened = crate::session();
+    reopened.execute("doc.open", &json!({"path": design})).unwrap();
+    let still = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    for (which, s) in [("inserted", &mut s), ("reopened", &mut reopened)] {
+        let was = s.model.state();
+        let said: Vec<_> = s.model.results.iter().map(|r| r.warning.clone()).collect();
+        solidcraft_kernel::forget_recent_step_imports();
+        s.execute("timeline.compute_all", &json!({})).unwrap();
+        for r in &s.model.results {
+            assert!(r.error.is_none(), "{which}: {:?}", r.error);
+        }
+        let now = s.model.state();
+        assert_eq!((was.bodies.len(), now.bodies.len()), (1, 1), "{which}");
+        assert!(now.bodies[0].body.is_surface(), "{which}: the block is open");
+        assert!(now.bodies[0].body.is_moved_from(&was.bodies[0].body, &still), "{which}: the same faces, edges and vertices");
+        assert_eq!(s.model.results.iter().map(|r| r.warning.clone()).collect::<Vec<_>>(), said, "{which}");
+    }
+}
+
 /// `loose-step-part-0.69.0.sc`, saved by SolidCraft 0.69.0 (`file.insert_step`), and
 /// `loose-step-part-0.70.0.sc`, the same design opened and saved again by 0.70.0: a 9 x 7.2 x
 /// 3.6 mm box with a hole of radius 1.5 through it, two of its corners 0.7 mm off their edges.

@@ -151,7 +151,7 @@ fn changed_face(why: &NetRefused, untrims_whole: bool) -> String {
             format!("it is now a {kind} surface, which has no control net to edit")
         }
         NetRefused::Trimmed => {
-            let now = "it is now trimmed: an upstream feature cut or split it inside its surface, or now keeps a cut that was lost before";
+            let now = "it is now trimmed: an upstream feature cut or split it inside its surface, Convert to NURBS put it on a surface larger than the face, or it now keeps a cut that was lost before";
             if untrims_whole {
                 format!(
                     "{now}. Edit Face takes only a whole face: use Untrim on it with Restore outer boundary, edit the new body that makes, then cut that body again"
@@ -347,7 +347,10 @@ mod tests {
         let plane = refused(NetEditRefused::Net { face: 0, why: NetRefused::NotSpline { kind: "plane" } }, &base, &field, &now);
         assert!(matches!(&plane, DocError::Invalid(w) if w.contains("now a plane surface") && w.contains("no control net to edit")), "{plane:?}");
         let trimmed = refused(NetEditRefused::Net { face: 0, why: NetRefused::Trimmed }, &base, &field, &now);
-        assert!(matches!(&trimmed, DocError::Invalid(w) if w.contains("now trimmed") && !w.contains("Untrim")), "{trimmed:?}");
+        assert!(
+            matches!(&trimmed, DocError::Invalid(w) if w.contains("now trimmed") && w.contains("Convert to NURBS") && !w.contains("Untrim")),
+            "{trimmed:?}"
+        );
         // Where Untrim makes the face whole again as a body Edit Face takes, the message says so.
         let sheet = NetNow { untrims_whole: true, ..now.clone() };
         let sheet = refused(NetEditRefused::Net { face: 0, why: NetRefused::Trimmed }, &base, &field, &sheet);

@@ -1,0 +1,1 @@
+the points touching_faces asks at: the middles and near-corners of a face's larger triangles; decides nothing itself (main's #41893, c37)

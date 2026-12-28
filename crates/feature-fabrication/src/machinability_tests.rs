@@ -11,7 +11,7 @@ use solidcraft_kernel::{Body, extrude};
 use solidcraft_math::det::DetMath;
 use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
-use super::{Report, analyse};
+use super::{Report, SAG, analyse, boundary, farthest};
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -166,6 +166,26 @@ fn an_overhang_is_an_undercut_but_the_stocks_underside_is_not() {
     assert!(!faces.contains(&floor), "{r:?}");
     // From above and below, each face faces one of the setups.
     assert!(run(&body, &[Vec3::Z, -Vec3::Z]).undercuts.is_empty());
+}
+
+/// A shadow ray is followed as far as the body can reach (#41968): from its edges, about a sphere's
+/// centre, and without a limit where a face can lie anywhere.
+#[test]
+fn a_shadow_ray_goes_as_far_as_the_body() {
+    let far = |body: &Body| {
+        let query = Query::of(body);
+        let view = body.view().unwrap();
+        let samples: Vec<Vec<Vec3>> =
+            (0..view.edge_count()).map(|e| query.edge_points(e, SAG).unwrap_or_default().into_iter().map(|(_, p)| p).collect()).collect();
+        let bounds: Vec<Vec<Vec3>> = (0..view.face_count()).map(|f| boundary(&view, f, &samples)).collect();
+        farthest(&view, &samples, &bounds)
+    };
+    // The block's corners are up to √(10² + 10² + 2²) = 14.28 mm apart.
+    let wall = far(&quarter_hollow());
+    assert!(wall > 14.28 && wall < 100.0, "{wall}");
+    let ball = far(&solidcraft_kernel::sphere(Vec3::ZERO, 40.0).unwrap());
+    assert!(ball > 80.0 && ball < 1000.0, "{ball}");
+    assert_eq!(far(&solidcraft_kernel::torus(Vec3::ZERO, 5.0, 1.0).unwrap()), f64::INFINITY);
 }
 
 #[test]

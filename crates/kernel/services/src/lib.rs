@@ -22,6 +22,8 @@ pub use scx_forms::subdivision as form_subdivision;
 pub use scx_forms::view_queries as forms_view_queries;
 /// The Forms fits that hold boundary tangents (the shared tangent plane at a star point).
 pub mod form_fit;
+/// A Form sheet's controls offset so that its limit surface is (main's #40710; scx has none).
+pub mod form_offset;
 /// Forms Pull's landing and offset proof: main's interface, unported (scx has no Pull maths).
 pub mod form_pull;
 /// Display levels of detail for triangle meshes (scx-mesh `levels`).

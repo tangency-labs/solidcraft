@@ -73,6 +73,10 @@ serde_json = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 signal-hook = { workspace = true, default-features = false }
 
+[build-dependencies]
+# The model cache's key (evaluation_source.rs).
+sha2 = { workspace = true }
+
 [dev-dependencies]
 scx-nurbs = { workspace = true }
 scx-num = { workspace = true }
@@ -81,6 +85,8 @@ scx-num = { workspace = true }
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Snapshot tests decode the pictures to compare them with a tolerance.
 image = { workspace = true }
+# Evaluation-source digest unit tests (evaluation_source.rs).
+sha2 = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
 wat = { workspace = true }

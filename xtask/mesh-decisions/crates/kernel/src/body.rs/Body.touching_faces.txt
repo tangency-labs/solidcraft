@@ -1,0 +1,1 @@
+where on a face to ask whether another solid's face lies on it, and only for a pair scx_bodyq::flush_contact covers or leaves open: each point is moved onto the exact face, and the exact faces near it and their normals decide (main's #41893, c37)

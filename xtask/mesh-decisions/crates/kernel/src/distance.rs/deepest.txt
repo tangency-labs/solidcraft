@@ -1,0 +1,1 @@
+where to ask how deep a shared part lies: its display mesh's nodes beside its corners and a point in each face; every depth is the exact distance to the solid's faces (main's #39045, c37)

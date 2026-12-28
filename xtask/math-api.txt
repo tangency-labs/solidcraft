@@ -1243,12 +1243,14 @@ crates/math/src/plane_geom.rs:farthest_from_plane_in_box seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:flush_gap seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:gap_of_levels seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:gap_to_plane seeded 2026-12-18 (c13)
+crates/math/src/plane_geom.rs:gaps_beside_segment scx has no equivalent: PF10643
 crates/math/src/plane_geom.rs:lowest_point seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:lowest_point_in_box seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:normals_aligned app-only, no scx row: #33027 is app-only (scx ruling, 2026-12-26): finding a sketch's flat face
 crates/math/src/plane_geom.rs:point_on_both seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:point_on_both_in_box seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:same_cut seeded 2026-12-18 (c13)
+crates/math/src/plane_geom.rs:segment_on_plane scx has no equivalent: PF10643
 crates/math/src/plane_geom.rs:slab_clip_masks app-only, no scx row: #33859 is app-only (scx ruling, 2026-12-26): how Split Body parts a sheet's blank by a plane
 crates/math/src/plane_geom.rs:slab_depths app-only, no scx row: #37377 is app-only (scx ruling, 2026-12-26): a lap tab lying on a wall
 crates/math/src/plane_geom.rs:transverse_cut app-only, no scx row: #33859 is app-only (scx ruling, 2026-12-26): how Split Body parts a sheet's blank by a plane
@@ -1334,6 +1336,7 @@ crates/math/src/sketch.rs:circle_edge_gap_slopes seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:circles_touch scx has no equivalent: PF10006
 crates/math/src/sketch.rs:closed_arc_circle seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:corner_at_width seeded 2026-12-18 (c13)
+crates/math/src/sketch.rs:crossing_along scx has no equivalent: PF10643
 crates/math/src/sketch.rs:end_passed seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:extent_along seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:far_edge_from_point seeded 2026-12-18 (c13)
@@ -1346,6 +1349,7 @@ crates/math/src/sketch.rs:line_meets_circle seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:line_touches_circle scx has no equivalent: PF10006
 crates/math/src/sketch.rs:loop_corners_onto_lines scx has no equivalent: PF7808
 crates/math/src/sketch.rs:loop_ends_onto_line seeded 2026-12-18 (c13)
+crates/math/src/sketch.rs:loop_with_lines_moved scx has no equivalent: PF10643
 crates/math/src/sketch.rs:outline_bends scx has no equivalent: PF7808
 crates/math/src/sketch.rs:outline_turns scx has no equivalent: PF7808
 crates/math/src/sketch.rs:plane_dir_to_world seeded 2026-12-18 (c13)
@@ -1370,9 +1374,11 @@ crates/math/src/sketch.rs:seg_start_tangent seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:seg_with_end_at seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:segs_may_meet app-only, no scx row: #34245 is app-only (scx ruling, 2026-12-23): a quick test before curves are intersected
 crates/math/src/sketch.rs:segs_reach seeded 2026-12-18 (c13)
+crates/math/src/sketch.rs:side_lines scx has no equivalent: PF10643
 crates/math/src/sketch.rs:slid_along seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:turns_in_within scx has no equivalent: PF7808
 crates/math/src/sketch.rs:width_across seeded 2026-12-18 (c13)
+crates/math/src/sketch.rs:with_corner scx has no equivalent: PF10643
 crates/math/src/space_section.rs:points_on_one_line app-only, no scx row: #33026 is app-only (scx ruling, 2026-12-26): a 3D sketch curve known only as points
 crates/math/src/split_curve.rs:ArcPiece scx has no equivalent: PF7808
 crates/math/src/split_curve.rs:JoinedArcs scx has no equivalent: PF7808

@@ -1,6 +1,7 @@
 //! Contracts and result types for the control-net edits in `cmd/net_edits.rs`: Rebuild Surface
 //! (`surface.rebuild`), the B-spline faces of a body refitted to a degree and a number of spans
-//! within a tolerance.
+//! within a tolerance; and Convert to NURBS (`surface.convert_to_nurbs`), faces put on their exact
+//! NURBS forms.
 //!
 //! The handler reads its parameters with the same functions as the contract ([`rebuild_faces`],
 //! [`net_counts`], [`net_continuity`]), so a key fails with one message either way. Whether a face
@@ -271,6 +272,68 @@ pub struct RebuildResult {
     pub tolerance_mm: f64,
     pub faces: Vec<RebuiltFace>,
     pub edges: Vec<RebuiltEdge>,
+}
+
+/// Convert faces of one body to their exact NURBS forms (`surface.convert_to_nurbs`): a plane,
+/// cylinder, cone, sphere or torus face put on the B-spline surface it is, its edges and names
+/// kept: on the net a freeform surface.edit_face moves where the face can be all of that net, else
+/// trimmed on its box (`trimmed` in the reply says which). One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConvertParams {
+    /// The body the faces are on; else the body the picks find (all on one body).
+    #[serde(default, deserialize_with = "body")]
+    #[schemars(schema_with = "body_schema")]
+    pub body: Option<String>,
+    pub faces: RebuildFaces,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+/// One converted face.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct ConvertedFace {
+    /// The face's index in the body (the same before and after).
+    pub face: usize,
+    /// The face's persistent name (`model.faces`), when it has one.
+    pub face_name: Option<String>,
+    /// What its surface was: `plane`, `cylinder`, `cone`, `sphere`, `torus`, ..., or `spline` /
+    /// `rational_spline` for a face that was on a B-spline surface already; null where its net
+    /// is too large to read.
+    pub was: Option<String>,
+    /// What it is now: `spline` or `rational_spline` (`model.control_net` reads its net); null
+    /// where its net is too large to read.
+    pub now: Option<String>,
+    /// Whether it was on a B-spline surface already and is left as it is.
+    pub already: bool,
+    /// Always true: the surface is the face's own, written as a B-spline, not a fit of it, so no
+    /// point of the face moved.
+    pub exact: bool,
+    /// Whether the face is trimmed on its surface now: a flat face on the rectangle around it (a
+    /// hole, five edges, two edges that run on smoothly at a corner), a round one that is part of
+    /// its surface. The net edits refuse a trimmed face, and so
+    /// does a `surface.edit_face` of it later in the timeline; null where its net is too large to
+    /// read.
+    pub trimmed: Option<bool>,
+    /// The degree along u and v of the surface it is on now; null where its net is too large to
+    /// read.
+    pub degree: Option<Uv<usize>>,
+    /// The spans along u and v of that surface (the knot intervals of non-zero length); null
+    /// where its net is too large to read.
+    pub spans: Option<Uv<usize>>,
+    /// The face's exact area before and after, in mm²; null where the kernel gives none.
+    pub area_mm2_before: Option<f64>,
+    pub area_mm2_after: Option<f64>,
+}
+
+/// What `surface.convert_to_nurbs` returns: [`FeatureResult`]'s fields, plus each picked face.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConvertResult {
+    #[serde(flatten)]
+    pub feature: FeatureResult,
+    /// The body converted.
+    pub body: String,
+    pub faces: Vec<ConvertedFace>,
 }
 
 // ---- Surface from Net (`surface.from_net`) ---------------------------------------------------

@@ -1030,6 +1030,84 @@ fn a_socket_is_blocked_by_a_rib_in_its_path_and_not_by_a_wall_beside_it() {
     }
 }
 
+/// A 10 mm pin on the origin along Z and one body made by `other`, both turned about the origin by
+/// `about_y` and then `about_x` degrees; with a point on the pin's top edge, turned with them. The
+/// edge lies in the plane z = 10 before the turns.
+fn pin_and_a_body_turned(other: (&str, Value), about_y: f64, about_x: f64) -> (Session, [f64; 3]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Pin"}));
+    let (command, mut made) = other;
+    made["operation"] = json!("new");
+    made["body_name"] = json!("Other");
+    run(&mut s, command, made);
+    for (axis, angle) in [([0, 1, 0], about_y), ([1, 0, 0], about_x)] {
+        if angle != 0.0 {
+            let turn = json!({"bodies": ["Pin", "Other"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")});
+            run(&mut s, "solid.move", turn);
+        }
+    }
+    let ((sin_y, cos_y), (sin_x, cos_x)) = (about_y.to_radians().det_sin_cos(), about_x.to_radians().det_sin_cos());
+    // (0, 5, 10) about Y, then about X.
+    let (x, z) = (10.0 * sin_y, 10.0 * cos_y);
+    (s, [x, 5.0 * cos_x - z * sin_x, 5.0 * sin_x + z * cos_x])
+}
+
+/// Checks that `Other` first comes into the socket's way `want` mm along its axis, whatever else
+/// `extra` asks for, and that a socket a little shorter than that is clear of it.
+fn check_first_met(what: &str, s: &mut Session, edge: [f64; 3], diameter: f64, extra: &Value, want: f64) {
+    let mut reach = |length: f64| {
+        let mut p = json!({"edge": edge, "diameter": diameter, "length": length, "ignore": ["Pin"]});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(s, "inspect.socket_reach", p)
+    };
+    let met = reach(60.0);
+    let rows = met["blocked"].as_array().cloned().unwrap_or_default();
+    assert!(rows.len() == 1 && rows[0]["body"] == "Other" && met["unchecked"] == json!([]), "{what}: {met}");
+    assert!((f(&rows[0]["from_mm"]) - want).abs() < 1e-5, "{what}: wanted {want}: {met}");
+    let short = reach(want - 0.01);
+    assert_eq!((&short["clear"], &short["blocked"]), (&json!(true), &json!([])), "{what}, {} mm long: {short}", want - 0.01);
+}
+
+/// #41972: how far away a part in the socket's way is doesn't change when the assembly is turned: a
+/// plate 30 mm over the edge is 30 mm away at every tilt and for every socket. It came out nearer by
+/// the socket's radius times the sine of twice the tilt, down to 0.
+#[test]
+fn a_part_in_a_tilted_sockets_way_is_as_far_as_in_an_upright_ones() {
+    let plate = || ("solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 40]}));
+    for (about_y, about_x) in [(0, 0), (5, 0), (15, 0), (30, 0), (45, 0), (60, 0), (75, 0), (90, 0), (45, 30), (20, 65)] {
+        let (mut s, edge) = pin_and_a_body_turned(plate(), about_y.into(), about_x.into());
+        let diameters: &[f64] = if about_y == 45 { &[8.0, 14.0, 20.0, 40.0, 60.0] } else { &[20.0] };
+        for &diameter in diameters {
+            check_first_met(&format!("turned {about_y} and {about_x}, {diameter} wide"), &mut s, edge, diameter, &json!({}), 30.0);
+        }
+    }
+    // From the other side, down past the pin: a plate whose top is 30 mm under the edge.
+    let under = ("solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, -25]}));
+    let (mut s, edge) = pin_and_a_body_turned(under, 45.0, 30.0);
+    check_first_met("flipped", &mut s, edge, 20.0, &json!({"flip": true}), 30.0);
+}
+
+/// The same for round parts, upright and tilted (#41972). A 20 mm socket meets the lowest point of a
+/// ball, of a bar lying across and of a cone's tip where that is within 10 mm of its axis, and else
+/// the part where the socket's side cuts it: a ball of radius 8 whose centre is 14 mm off the axis
+/// reaches √(8² − 4²) under its centre there, a bar of radius 5 that lies 12 mm off √(5² − 2²).
+#[test]
+fn a_round_part_in_a_tilted_sockets_way_is_met_where_its_surface_is() {
+    let bar = |x: f64| json!({"radius": 5, "height": 60, "base": [x, -30, 40], "axis": [0, 1, 0]});
+    for (what, command, made, want) in [
+        ("a ball", "solid.sphere", json!({"radius": 8, "center": [6, 0, 40]}), 22.0),
+        ("a ball beside", "solid.sphere", json!({"radius": 8, "center": [14, 0, 40]}), 30.0 - 48.0_f64.sqrt()),
+        ("a bar", "solid.cylinder", bar(0.0), 25.0),
+        ("a bar beside", "solid.cylinder", bar(12.0), 30.0 - 21.0_f64.sqrt()),
+        ("a cone", "solid.cone", json!({"radius": 12, "height": 18, "base": [3, 0, 48], "axis": [0, 0, -1]}), 20.0),
+    ] {
+        for (about_y, about_x) in [(0.0, 0.0), (45.0, 30.0)] {
+            let (mut s, edge) = pin_and_a_body_turned((command, made.clone()), about_y, about_x);
+            check_first_met(&format!("{what}, turned {about_y} and {about_x}"), &mut s, edge, 20.0, &json!({}), want);
+        }
+    }
+}
+
 /// Socket Reach over a bolt head with mesh bodies about: one far from the socket's space is
 /// left out, as a solid there would be; one in its way cannot be measured, so the socket is not
 /// reported clear and the body is listed as unchecked.

@@ -11812,8 +11812,9 @@ fn a_bar_across_a_block_with_rounded_corners_loses_no_piece() {
 /// built it at that commit, 3700 mm³ and the piece past the bar gone. It opens as saved.
 ///
 /// Test change (r45): main refuses the cut as having lost a piece. scx builds both, so the piece the
-/// file lacks is shown and said. The block is 39 x 37 x 5 and the bar 15 wide, from 20 to 35 along it:
-/// 20 x 37 x 5 = 3700 stays on one side and 4 x 37 x 5 = 740 on the other, to the corners' 4 decimals.
+/// file lacks is said and, since #37589 (pin 1551075095), left out until Undo. The block is 39 x 37 x 5
+/// and the bar 15 wide, from 20 to 35 along it: 20 x 37 x 5 = 3700 stays on one side and 4 x 37 x 5 = 740
+/// on the other, to the corners' 4 decimals.
 #[test]
 fn a_cut_saved_without_its_piece_opens_as_saved_and_says_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bar-across-a-block-lost-a-piece-1ec9d702dd.sc");
@@ -11822,7 +11823,9 @@ fn a_cut_saved_without_its_piece_opens_as_saved_and_says_so() {
     let volume = |s: &mut Session| -> f64 { measure(s)["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum() };
     assert!((volume(&mut s) - 3700.01).abs() < 0.01, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("A (1) (739.995 mm³) was not in the design when it was saved"), "{said}");
+    assert!(said.contains("This version also builds A (1) (") && said.contains("which the saved design didn't have"), "{said}");
+    assert!((volume(&mut s) - 3700.01).abs() < 0.01, "still as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
     assert!((volume(&mut s) - 4440.0).abs() < 0.05, "both pieces: {}", volume(&mut s));
 }
 

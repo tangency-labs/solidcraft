@@ -71,7 +71,7 @@ pub use profiles::{ProfileCurve, ProfileRefused};
 pub use projection::ProjectionRefused;
 pub use query::{
     AreaSample, AreaSamples, AxialExtent, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, QueryRefused, SurfacePoint,
-    TrimmedFace, WallLimits, WallRelation, WallSide,
+    TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
 };
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, SectionRegion};
 pub use runtime::{ErrorClass, FailureCode};

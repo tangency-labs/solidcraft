@@ -70,7 +70,7 @@ pub(super) fn evaluation() -> String {
 /// [`evaluation`] with the scx key given.
 pub(super) fn evaluation_on(scx_key: &str) -> String {
     let scx = scx_key.replace([' ', '/'], "-");
-    format!("{}+{scx}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
+    format!("{}+{scx}/{}-{}", crate::evaluation_source(), std::env::consts::ARCH, std::env::consts::OS)
 }
 
 pub(super) fn identity() -> Value {
@@ -940,9 +940,8 @@ fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && (own || before_scx) && is("document", &digest(document))) {
         return None;
     }
-    let ours = own
-        && is("evaluation", &evaluation())
-        && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
+    let ours =
+        own && is("evaluation", &evaluation()) && source_trusted(crate::evaluation_source(), cfg!(any(test, feature = "trust-unknown-source")));
     Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
 }
 
@@ -1085,7 +1084,7 @@ thread_local! {
 /// build trusts no cache (its source could not be hashed) or its kernel keeps none.
 pub fn import_store_identity() -> Option<String> {
     let kernel = solidcraft_kernel::persistent_cache_backend()?;
-    if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
+    if !source_trusted(crate::evaluation_source(), cfg!(any(test, feature = "trust-unknown-source"))) {
         return None;
     }
     Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())

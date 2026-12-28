@@ -4,7 +4,7 @@
 
 use solidcraft_geom::bspline::CurveN;
 use solidcraft_geom::prelude::*;
-use solidcraft_values::Vec3;
+use solidcraft_values::{Plane, Seg2, Vec3};
 
 use crate::{KernelError, Result};
 
@@ -96,4 +96,97 @@ pub(crate) fn loft_curve(c: &CurveN<4>) -> Result<scx_nurbs::NurbsCurve<3>> {
     let points = c.ctrl.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]).collect();
     let weights = rational.then(|| c.ctrl.iter().map(|h| h[3]).collect());
     scx_nurbs::NurbsCurve::new(knots, points, weights).map_err(|e| bad(&e))
+}
+
+/// Whether each of `rails` meets each of the planar `sections`, in loft order, as a loft along them
+/// needs: it crosses each section's plane within the loft's rail tolerance of the section's curves
+/// ([`crate::loft_shape::rail_tolerance`]), each at or after the one before, run one way or the
+/// other. The refusal of a rail that runs neither way is that of the way that got further.
+///
+/// # Errors
+/// The refusal of a rail that misses a section, by the numbers of both.
+pub fn loft_rails_meet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>]) -> Result<()> {
+    let size = crate::loft_shape::sections_size(sections.iter().map(|(p, s)| (p, s.as_slice())));
+    let tol = crate::scx::with_cx(|cx| crate::loft_shape::rail_tolerance(cx, size))
+        .map_err(|e| crate::loft_shape::make_error("a loft's rails", e))?
+        .length()
+        .mm();
+    for (which, rail) in rails.iter().enumerate() {
+        let back: Vec<Vec3> = rail.iter().rev().copied().collect();
+        let (Err((far, first)), Err((further, second))) = (passes(rail, sections, tol, which), passes(&back, sections, tol, which)) else {
+            continue;
+        };
+        return Err(if further > far { second } else { first });
+    }
+    Ok(())
+}
+
+/// Whether the polyline `rail` (number `which`) passes the `sections` in their order; else how many
+/// it passes and why it misses the next.
+fn passes(rail: &[Vec3], sections: &[(Plane, Vec<Seg2>)], tol: f64, which: usize) -> std::result::Result<(), (usize, KernelError)> {
+    let mut from = 0.0f64;
+    for (k, (plane, segs)) in sections.iter().enumerate() {
+        // Where the rail is on the section's plane, at or after the section before: a crossing
+        // between two points, or a point within the tolerance.
+        let height = |p: Vec3| (p - plane.origin).dot(plane.normal());
+        let mut on: Vec<(f64, Vec3)> = Vec::new();
+        for (i, w) in rail.windows(2).enumerate() {
+            let [a, b] = w else { continue };
+            let (h, j) = (height(*a), height(*b));
+            let mut at = |u: f64| on.push((i as f64 + u, *a + (*b - *a) * u));
+            if h.abs() <= tol {
+                at(0.0);
+            }
+            if h * j < 0.0 {
+                at(h / (h - j));
+            }
+            if j.abs() <= tol {
+                at(1.0);
+            }
+        }
+        let mut least = f64::INFINITY;
+        let mut met = None;
+        for (at, p) in on.into_iter().filter(|(at, _)| *at >= from) {
+            let away = crate::loft_shape::off_section(plane, segs, p);
+            least = least.min(away);
+            if away <= tol {
+                met = Some(at);
+                break;
+            }
+        }
+        let Some(at) = met else {
+            let (rail, section) = (which + 1, k + 1);
+            let why = if least.is_finite() {
+                format!("guide rail {rail} crosses section {section}'s plane {least:.3} mm from its curves: {}", crate::loft_shape::RAIL_OUTSIDE)
+            } else {
+                format!("guide rail {rail} does not reach section {section}: a rail has to run from the first section to the last, through every one")
+            };
+            return Err((k, KernelError::Invalid(why)));
+        };
+        from = at;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod meet_tests {
+    use super::*;
+    use solidcraft_values::Vec2;
+
+    /// Three 20 x 10 rectangles at heights 0, 10 and 20. A rail up their side x = 10 meets them run
+    /// either way, one 1 mm beside it misses the first, one that ends at 15 does not reach the third.
+    #[test]
+    fn a_rail_meets_every_section_or_says_which_it_misses() {
+        let v = |x: f64, z: f64| Vec3::new(x, 0.0, z);
+        let corners = [Vec2::new(-10.0, -5.0), Vec2::new(10.0, -5.0), Vec2::new(10.0, 5.0), Vec2::new(-10.0, 5.0)];
+        let segs: Vec<Seg2> = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
+        let sections: Vec<(Plane, Vec<Seg2>)> = [0.0, 10.0, 20.0]
+            .map(|z| (Plane::new(Vec3::new(0.0, 0.0, z), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)).unwrap(), segs.clone()))
+            .to_vec();
+        loft_rails_meet(&sections, &[vec![v(10.0, 0.0), v(10.0, 20.0)], vec![v(10.0, 20.0), v(12.0, 15.0), v(10.0, 10.0), v(10.0, 0.0)]]).unwrap();
+        let beside = loft_rails_meet(&sections, &[vec![v(11.0, 0.0), v(11.0, 20.0)]]).unwrap_err().to_string();
+        assert!(beside.contains("guide rail 1") && beside.contains("1.000 mm"), "{beside}");
+        let short = loft_rails_meet(&sections, &[vec![v(10.0, 0.0), v(10.0, 15.0)]]).unwrap_err().to_string();
+        assert!(short.contains("does not reach section 3"), "{short}");
+    }
 }

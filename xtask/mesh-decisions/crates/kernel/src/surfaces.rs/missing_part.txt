@@ -1,0 +1,1 @@
+where to ask whether a thickened wall holds its sheet: the middles of each face's larger triangles, moved onto the exact face; the exact inside test and exact distances decide (main's #41938, c37)

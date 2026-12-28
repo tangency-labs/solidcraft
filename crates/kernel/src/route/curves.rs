@@ -200,6 +200,24 @@ pub fn plane_crossings(curve: &Curve, interval: [f64; 2], plane: &Plane) -> Resu
         .collect())
 }
 
+/// The isolated points where `curve` over `interval` meets the plane through `origin` square to
+/// `normal`: how far along the interval (0 to 1) and the point.
+pub(crate) fn plane_parameters(curve: &Curve, interval: [f64; 2], origin: Vec3, normal: Vec3) -> Result<Vec<(f64, Vec3)>, CurveRefused> {
+    let normal = UnitVec3::checked(x3(normal)).ok_or_else(|| refused("the plane has no normal"))?;
+    let over = extent(interval)?;
+    let (mut budget, stop) = work();
+    let prop = Property::Plane { origin: p3(origin), normal };
+    let zeros = curve.property_zeros(over, prop, ZONE, &mut budget, &stop).map_err(refused)?;
+    let share = |t: f64| (t - over.min()) / over.length();
+    Ok(zeros
+        .into_iter()
+        .filter_map(|z| match z {
+            Zero::At(t) | Zero::Near(t) => Some((share(t), v3(curve.point(t)))),
+            Zero::Along(_) => None,
+        })
+        .collect())
+}
+
 /// Where `a` and `b`, each over its own range, cross within `tolerance`: in space, or as seen
 /// along the direction `along` (a meet reported at the middle of the parameters that hold it).
 pub fn crossings(a: &Curve, b: &Curve, along: Option<[f64; 3]>, tolerance: f64) -> Result<Vec<Crossing>, CurveRefused> {

@@ -7,7 +7,7 @@
 //! What is here is main's interface, so main's Pull command builds unchanged: its plain values
 //! (moved as main has them) and its functions. Those that can refuse refuse as unported; the
 //! others answer nothing, as main's own no-kernel build answers them, and are never reached past
-//! [`unported`].
+//! [`unported`]. Only [`pull::point_normals`] answers: scx has it, and Thicken's tests use it.
 
 use solidcraft_values::Vec3;
 
@@ -162,12 +162,17 @@ pub mod pull {
         Err(PullUnported("pull"))
     }
 
-    /// Unported.
+    /// The Form's unit normal at each of `points`, weighted by the areas of the faces round it;
+    /// `None` for a point no face uses or whose faces cancel out (scx's
+    /// `scx_forms::cage::pull::point_normals`).
     ///
     /// # Errors
-    /// [`PullUnported`], always.
-    pub fn point_normals(_points: &[Vec3], _faces: &[Vec<usize>]) -> Result<Vec<Option<Vec3>>, PullUnported> {
-        Err(PullUnported("point normals"))
+    /// scx's refusal of a cage past its budget, a face of fewer than three corners, an index past
+    /// the points or a corner that is not finite.
+    pub fn point_normals(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Option<Vec3>>, crate::FormsError> {
+        let points: Vec<_> = points.iter().map(|p| scx_num::vector3d::Point3::new(p.x, p.y, p.z)).collect();
+        let normals = scx_forms::cage::pull::point_normals(&points, faces)?;
+        Ok(normals.into_iter().map(|n| n.map(|n| Vec3::new(n.x, n.y, n.z))).collect())
     }
 
     /// Unported: nothing.

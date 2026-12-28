@@ -6,7 +6,8 @@ use super::*;
 /// cylinders back.
 ///
 /// Test change (r45): 0.000001 mm is a tenth of scx's resolution, so the two only touch along a line and stay
-/// two bodies, each whole. No step fails; the note names the cylinder that the saved design lacked.
+/// two bodies, each whole. No step fails; the note names the cylinder that the saved design lacked. Since
+/// #37589 (pin 1551075095) a body the saved design lacked is left out until Undo, as main does it.
 #[test]
 fn a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/join-touching-cylinders-0.70.0.sc");
@@ -19,7 +20,11 @@ fn a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened() {
     assert!(rel(bodies[0]["volume_mm3"].as_f64().unwrap(), one) < 1e-9, "opened as saved: {m}");
     let said = s.settle_recheck(true).join(" ");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}, said: {said}", s.model.results);
-    assert!(said.contains("A (1) (") && said.contains("was not in the design when it was saved"), "{said}");
+    assert!(said.contains("This version also builds A (1) (") && said.contains("which the saved design didn't have"), "{said}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let kept = m["bodies"].as_array().unwrap();
+    assert!(kept.len() == 1 && rel(kept[0]["volume_mm3"].as_f64().unwrap(), one) < 1e-9, "still as saved: {m}");
+    run(&mut s, "edit.undo", json!({}));
     let m = run(&mut s, "inspect.measure", json!({}));
     let volumes: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
     assert_eq!(volumes.len(), 2, "{m}");

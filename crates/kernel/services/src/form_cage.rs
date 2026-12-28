@@ -1,8 +1,10 @@
 //! Subdivision control cages: scx-forms `cage`, and main's later cage services that scx does not
 //! have. Those keep main's interface: [`bridge_rings`] answers a bridge of one row of faces, which
 //! has no rings, and refuses more; [`interpolate`] refuses. [`on_one_line`] reads the given points
-//! only.
+//! only. [`offset_aims`], [`bound_aims`] and [`offset_limit`] are main's maths
+//! ([`crate::form_offset`]) on SolidCraft's vectors.
 
+pub use crate::form_offset::OffsetRefused;
 pub use scx_forms::cage::*;
 
 use solidcraft_values::Vec3;
@@ -91,6 +93,46 @@ pub fn on_one_line(corners: &[Vec3]) -> Result<bool, CageUnported> {
         let [x, y, z] = local(start, p);
         length([ay * z - az * y, az * x - ax * z, ax * y - ay * x]) <= 1e-6 * size * size
     }))
+}
+
+fn vectors(points: &[Vec3]) -> Vec<scx_num::vector3d::Vec3> {
+    points.iter().map(|p| scx_num::vector3d::Vec3::new(p.x, p.y, p.z)).collect()
+}
+
+fn from_vectors(vectors: Vec<scx_num::vector3d::Vec3>) -> Vec<Vec3> {
+    vectors.into_iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()
+}
+
+/// Where Thicken aims the limit point of each of the first `count` points of a subdivided cage's
+/// limit points: along the normal, or the mitre of two sides that the fully sharp edges `sharp`
+/// part ([`crate::form_offset::offset_aims`]).
+///
+/// # Errors
+/// [`OffsetRefused`]: a distance or point that is not finite, a cage past the budget, a face or
+/// point without a normal.
+pub fn offset_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], count: usize, distance: f64) -> Result<Vec<Vec3>, OffsetRefused> {
+    if points.len() > scx_forms::subdivision::MAX_STEP_POINTS {
+        return Err(OffsetRefused("control normal budget exceeded"));
+    }
+    crate::form_offset::offset_aims(&vectors(points), faces, sharp, count, distance).map(from_vectors)
+}
+
+/// The aims of a sheet's controls kept within what its cage allows
+/// ([`crate::form_offset::bound_aims`]).
+///
+/// # Errors
+/// [`OffsetRefused`]: as [`offset_aims`], and an aim count other than the points'.
+pub fn bound_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>, OffsetRefused> {
+    crate::form_offset::bound_aims(&vectors(points), faces, sharp, &vectors(aims), distance).map(from_vectors)
+}
+
+/// A sheet's controls moved so that its limit points move by `aims`; `rows` is its limit-point
+/// map ([`crate::form_offset::offset_limit`]).
+///
+/// # Errors
+/// [`OffsetRefused`]: a number that is not finite, and rows or aims that do not fit the controls.
+pub fn offset_limit(points: &[Vec3], rows: &[Vec<(usize, f64)>], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>, OffsetRefused> {
+    crate::form_offset::offset_limit(&vectors(points), rows, &vectors(aims), distance).map(from_vectors)
 }
 
 #[cfg(test)]

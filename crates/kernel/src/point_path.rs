@@ -100,6 +100,31 @@ impl PathPiece {
         }
     }
 
+    /// [`PathPiece::points`], with the piece's crossings of `planes`.
+    fn points_at_planes(&self, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+        let points = self.points();
+        let spans = match self.spans() {
+            Ok(Some(spans)) if !planes.is_empty() => spans,
+            _ => return points,
+        };
+        let mut out: Vec<Vec3> = points.first().copied().into_iter().collect();
+        if let PathPiece::Spline { .. } = self {
+            // A spline's points are as many on each of its spans.
+            let each = catmull_rom::SPAN_SAMPLES;
+            if points.len() != spans.len() * each + 1 {
+                return points;
+            }
+            for (span, own) in spans.iter().zip(points.get(1..).unwrap_or_default().chunks(each)) {
+                out.extend(span.with_plane_crossings(own.to_vec(), planes));
+            }
+        } else {
+            for s in &spans {
+                out.extend(s.points_after_start_at_planes(1e-2, planes));
+            }
+        }
+        out
+    }
+
     /// The piece the other way round.
     pub fn reversed(self) -> PathPiece {
         match self {
@@ -155,6 +180,21 @@ impl PointPath {
         let mut chain: Vec<Vec3> = Vec::new();
         for p in &self.pieces {
             let pts = p.points();
+            if chain.is_empty() {
+                chain = pts;
+            } else {
+                chain.extend(pts.into_iter().skip(1));
+            }
+        }
+        chain
+    }
+
+    /// [`PointPath::points`], with the exact points at which its curved pieces cross the `planes`
+    /// (an origin and a normal each) between their points (main's #35852).
+    pub fn points_at_planes(&self, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+        let mut chain: Vec<Vec3> = Vec::new();
+        for p in &self.pieces {
+            let pts = p.points_at_planes(planes);
             if chain.is_empty() {
                 chain = pts;
             } else {
@@ -1073,5 +1113,69 @@ mod past_face_tests {
         assert!(e.contains("not flat"), "{e}");
         let round = on(Vec2::new(-2.0, 5.0), Vec2::new(2.0, 5.0)).unwrap();
         assert!(!round.is_empty() && round.iter().all(|p| p.whole.is_some() && !p.cut), "{round:?}");
+    }
+}
+
+#[cfg(test)]
+mod plane_crossing_tests {
+    use super::*;
+    use solidcraft_values::{Seg2, Vec2};
+
+    const FAR: (Vec3, Vec3) = (Vec3::new(50.0, 0.0, 0.0), Vec3::X);
+
+    fn has(points: &[Vec3], at: Vec3) -> bool {
+        points.iter().any(|p| p.dist(at) < 1e-9)
+    }
+
+    fn cubic(p: [[f64; 2]; 4]) -> PathSeg {
+        let [p0, p1, p2, p3] = p.map(|[x, y]| Vec2::new(x, y));
+        PathSeg::Curve { plane: Plane::XY, seg: Seg2::Cubic { p0, p1, p2, p3 } }
+    }
+
+    /// Main's #35852: a rail's points have the exact places it crosses the sections' planes among
+    /// them. A cubic from x = 4 to 10 at x = 6; an arc of radius 10 at x = 5, where y is the root of
+    /// 75; an S that crosses y = 0 three times. A plane that misses, or only meets an end, changes no
+    /// point.
+    #[test]
+    fn a_rails_points_have_its_crossings_of_the_planes() {
+        let on_plane = |seg: &PathSeg, plane: (Vec3, Vec3)| -> Vec<Vec3> {
+            let plain = seg.points_after_start(1e-2);
+            let with = seg.points_after_start_at_planes(1e-2, &[plane]);
+            assert!(plain.iter().all(|p| has(&with, *p)), "every point stays");
+            with.into_iter().filter(|p| (*p - plane.0).dot(plane.1).abs() < 1e-9).collect()
+        };
+        let one = cubic([[4.0, 3.0], [6.0, 3.0], [8.0, 1.0], [10.0, 0.0]]);
+        assert_eq!(on_plane(&one, (Vec3::new(6.0, 0.0, 0.0), Vec3::X)).len(), 1);
+        let s = cubic([[0.0, 1.0], [3.0, -4.0], [7.0, 4.0], [10.0, -1.0]]);
+        let crossed = on_plane(&s, (Vec3::ZERO, Vec3::Y));
+        assert_eq!(crossed.len(), 3, "{crossed:?}");
+        assert!(crossed.windows(2).all(|w| w[0].x < w[1].x), "in order along it: {crossed:?}");
+        let arc = PathSeg::Arc { a: Vec3::new(10.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::Z, angle: std::f64::consts::FRAC_PI_2 };
+        assert!(has(&on_plane(&arc, (Vec3::new(5.0, 0.0, 0.0), Vec3::X)), Vec3::new(5.0, 75.0f64.sqrt(), 0.0)));
+        let line = PathSeg::Line { a: Vec3::new(0.1, 0.2, 0.0), b: Vec3::new(7.3, 0.4, 0.0) };
+        for seg in [&one, &s, &arc, &line] {
+            assert_eq!(seg.points_after_start_at_planes(1e-2, &[FAR]), seg.points_after_start(1e-2));
+        }
+        assert_eq!(one.points_after_start_at_planes(1e-2, &[(Vec3::new(10.0, 0.0, 0.0), Vec3::X)]), one.points_after_start(1e-2));
+    }
+
+    /// A drawn spline crosses x = 5 between its points too, and a rail that only touches y = 0, at
+    /// its middle, keeps its point there.
+    #[test]
+    fn a_drawn_spline_and_a_touching_rail_have_their_place_on_the_plane() {
+        let path = PointPath {
+            pieces: vec![PathPiece::Spline { fit: vec![Vec3::ZERO, Vec3::new(4.0, 3.0, 0.0), Vec3::new(11.0, 1.0, 2.0)], reversed: false }],
+        };
+        let plane = (Vec3::new(5.0, 0.0, 0.0), Vec3::X);
+        let (plain, with) = (path.points(), path.points_at_planes(&[plane]));
+        assert_eq!(path.points_at_planes(&[]), plain);
+        assert_eq!(path.points_at_planes(&[FAR]), plain);
+        assert!(with.iter().any(|p| (p.x - 5.0).abs() < 1e-9), "{with:?}");
+        assert!(plain.iter().all(|p| has(&with, *p)));
+
+        let ctrl = [[0.0, 1.0], [5.0, -1.0], [10.0, 1.0]].map(|[x, y]| HPoint::weighted(Vec3::new(x, y, 0.0), 1.0));
+        let touching = PathSeg::Bezier(SpaceBezier::new(&ctrl).unwrap());
+        let rail = crate::path_polyline_at_planes(&[touching], &[(Vec3::ZERO, Vec3::Y)]).unwrap();
+        assert!(rail.iter().any(|p| p.y.abs() < 1e-12 && (p.x - 5.0).abs() < 1e-9), "{rail:?}");
     }
 }

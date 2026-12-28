@@ -424,20 +424,35 @@ pub(crate) fn shown(list: Vec<Connector>, reversed: bool) -> Vec<LoftShown> {
 }
 
 /// Where a guide rail runs, for one that misses a section's curves.
-const RAIL_OUTSIDE: &str = "a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)";
+pub(crate) const RAIL_OUTSIDE: &str = "a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)";
+
+/// How far `p`, seen square to `plane`, is from the curves `segs` drawn on it.
+pub(crate) fn off_section(plane: &Plane, segs: &[Seg2], p: Vec3) -> f64 {
+    /// How near the section's curves are followed (mm): a refusal shows thousandths.
+    const CHORD: f64 = 1e-5;
+    let hit = plane.to_local(p);
+    let mut least = f64::INFINITY;
+    for line in segs.iter().map(|s| s.polyline(CHORD)) {
+        for piece in line.windows(2) {
+            let [p, q] = piece else { continue };
+            let along = *q - *p;
+            let square = along.dot(along);
+            let t = if square > 0.0 { ((hit - *p).dot(along) / square).clamp(0.0, 1.0) } else { 0.0 };
+            least = least.min(hit.dist(*p + along * t));
+        }
+    }
+    least
+}
 
 /// scx's refusal `e` of a rail that crosses a section's plane away from its curves, with how far
 /// away (#36713): the least distance from a crossing of the rail with the plane to the section's
 /// curves. `None` for any other refusal, or a rail that nowhere meets the plane.
 pub(crate) fn rail_off_section(e: &scx_make::MakeError, sections: &[(&Plane, &[Seg2])], rails: &[Vec<Vec3>]) -> Option<KernelError> {
-    /// How near the section's curves are followed (mm): the refusal shows thousandths.
-    const CHORD: f64 = 1e-5;
     let scx_make::MakeError::Loft(scx_make::loft::LoftError::Refused(LoftRefusal::OffSection { rail, section })) = e else { return None };
     let (plane, segs) = sections.get(*section)?;
     let points = rails.get(*rail)?;
     let normal = plane.normal();
     let height = |p: Vec3| (p - plane.origin).dot(normal);
-    let outline: Vec<Vec<Vec2>> = segs.iter().map(|s| s.polyline(CHORD)).collect();
     let mut least = f64::INFINITY;
     for w in points.windows(2) {
         let [a, b] = w else { continue };
@@ -446,14 +461,7 @@ pub(crate) fn rail_off_section(e: &scx_make::MakeError, sections: &[(&Plane, &[S
             continue;
         }
         let part = if h == k { 0.0 } else { h / (h - k) };
-        let hit = plane.to_local(*a + (*b - *a) * part);
-        for piece in outline.iter().flat_map(|line| line.windows(2)) {
-            let [p, q] = piece else { continue };
-            let along = *q - *p;
-            let square = along.dot(along);
-            let t = if square > 0.0 { ((hit - *p).dot(along) / square).clamp(0.0, 1.0) } else { 0.0 };
-            least = least.min(hit.dist(*p + along * t));
-        }
+        least = least.min(off_section(plane, segs, *a + (*b - *a) * part));
     }
     least.is_finite().then(|| {
         KernelError::Invalid(format!("guide rail {} crosses section {}'s plane {least:.3} mm from its curves: {RAIL_OUTSIDE}", rail + 1, section + 1))

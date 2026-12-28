@@ -99,7 +99,7 @@ crates/engine/src/cmd/features.rs::a_tube_saved_with_the_old_auto_turn_keeps_its
 crates/engine/src/cmd/features.rs::pattern_copies_move_their_corner_styles_with_their_edges D162+PF8801 the set-back patch is fitted: a turned copy may differ within 1e-6 mm over the patch
 crates/engine/src/cmd/features.rs::rim_rounds_mitre_at_inside_and_outside_corners_by_default PF4667 the full check too, not only the per-feature one
 crates/engine/src/cmd/features.rs::setback_at_a_turn_under_the_default_turn_is_the_swept_patch_not_the_mitre D93+PF5890+PF8521 forced Mitre with a Setback pick was the closed-form mitre (8 faces); it refuses by name (explicit_turn), the closed form kept on the plain Mitre turn; the sharp upright is a side of the fill: 14 faces for 13
-crates/engine/src/cmd/features_more_tests.rs::a_cut_saved_without_its_piece_opens_as_saved_and_says_so unknown the cut builds with the piece the file lacks, and says so
+crates/engine/src/cmd/features_more_tests.rs::a_cut_saved_without_its_piece_opens_as_saved_and_says_so D208 the cut builds with the piece the file lacks, which is left out until Undo
 crates/engine/src/cmd/features_more_tests.rs::a_draft_angle_of_zero_sets_an_upright_wall_upright_and_a_right_angle_is_refused D95+PF5888 main refuses a 0 draft; scx stands the face upright (an upright wall unchanged); small drafts change the volume by 20^3·tan|θ|/2
 crates/engine/src/cmd/features_more_tests.rs::a_fillet_saved_on_a_piece_of_a_tapered_side_that_is_whole_now_asks_for_its_edge_again PF5388 opening the design marks the name that no longer says which edge it is, so the error quotes it marked
 crates/engine/src/cmd/features_more_tests.rs::a_refused_coil_names_the_value_at_fault unknown the coil of 900 revolutions builds, with its volume by Pappus
@@ -140,8 +140,10 @@ crates/engine/src/cmd/motion_tests.rs::contact_check_decides_a_spline_shell_by_i
 crates/engine/src/cmd/open_kept_tests.rs::a_body_an_older_version_kept_hides_one_that_came_out_differently D180 our words, and one undo step to the rebuilt body
 crates/engine/src/cmd/open_kept_tests.rs::a_body_renamed_before_the_rebuild_ended_is_there_once_under_its_new_name D180 a body that came out differently is said in our words
 crates/engine/src/cmd/open_kept_tests.rs::a_boss_on_a_moved_face_follows_to_the_rebuilt_body_after_a_save_and_an_open D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
+crates/engine/src/cmd/open_kept_tests.rs::a_configuration_shows_the_same_bodies_whichever_row_an_older_version_saved D180 nothing is said of a copy that stays and is proved the same
 crates/engine/src/cmd/open_kept_tests.rs::a_configuration_that_leaves_an_older_versions_copy_out_still_does D180 only a body that came out differently is said
 crates/engine/src/cmd/open_kept_tests.rs::a_drawing_of_an_older_versions_copy_keeps_its_dimension D180 nothing is said where the two are the same
+crates/engine/src/cmd/open_kept_tests.rs::a_folder_with_two_copies_of_an_older_version_leaves_both_out D180 nothing is said of a copy that stays and is proved the same
 crates/engine/src/cmd/open_kept_tests.rs::a_kept_body_that_builds_again_beside_the_window_stays_the_only_one D180 the copy proved the same is left out, with no undo step
 crates/engine/src/cmd/open_kept_tests.rs::a_kept_body_that_builds_again_stays_the_only_one D180 the copy proved the same is left out, with no undo step
 crates/engine/src/cmd/open_kept_tests.rs::a_kept_body_that_contains_others_is_there_once_when_it_builds_again D180 a body that came out differently is said in our words, with one undo step
@@ -155,6 +157,7 @@ crates/engine/src/cmd/open_saved_model.rs::a_hollow_plate_with_its_faces_in_anot
 crates/engine/src/cmd/open_saved_model.rs::a_loose_tolerance_hides_no_changed_face_and_makes_none_up D97 main also asks that its finer second comparison is taken, and for its words; the one comparison here has... r45: the 0.678 mm in the file is held to 0.5 mm as the file states it; scx reads half of it; the other order of faces is made by stitching the other way round
 crates/engine/src/cmd/open_saved_model.rs::a_shell_written_inside_out_is_read_the_right_way_out D191 a shell whose faces all point in is turned right as the file is read.
 crates/engine/src/cmd/open_saved_model.rs::an_edit_while_the_rebuild_is_pending_keeps_the_saved_shape_as_the_same_edit_after_it_does D100 the pinned gap (APP-25) is closed by main's #36535: the saved shape is kept either way
+crates/engine/src/cmd/open_saved_model.rs::domed_pads_in_a_flat_side_are_told_from_it_by_a_few_points D97 the port compares shapes geometrically, so there is no count of rim points to check
 crates/engine/src/cmd/open_saved_model.rs::reordered_faces_compare_equal D97 this also counted the old comparison's exact solves a point; that comparison is gone, the outcome stays
 crates/engine/src/cmd/parting_draft_tests.rs::a_fillet_s_unchecked_faces_are_listed_with_the_fillet_to_move_before unknown scx bounds this round's normals, so it has too little draft (0° where it meets the side y = 15) instead...
 crates/engine/src/cmd/parting_draft_tests.rs::a_nearly_square_refusal_is_not_run_again_certified D16 no refusal is run again certified on scx, so the refused round takes no build more than the square sides...
@@ -265,13 +268,14 @@ crates/engine/src/tests/flush_side_that_dips.rs::combined unknown the overlap li
 crates/engine/src/tests/imported_ball_pocket_saved.rs::an_import_whose_ball_pocket_was_the_rest_of_the_ball_is_said unknown scx cannot read the wrong saved body and says so; the pocket is rebuilt right at once, by the block, ball and cap
 crates/engine/src/tests/join_beside_chamfered_bore.rs::joins_beside_a_chamfered_bore_saved_by_0_70_0_compute_again D97 the missing face is a measured difference: the saved body is kept and said; the join has three faces more
 crates/engine/src/tests/join_copies_saved.rs::a_pattern_0_71_0_split_two_bodies_with_opens_with_nothing_to_check unknown the port says of a design saved on solidcore that it is rebuilt on scx; nothing else may be said
-crates/engine/src/tests/join_touching_cylinders_saved.rs::a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened unknown an overlap of a tenth of scx's resolution is a touch along a line: two whole bodies, the second said
+crates/engine/src/tests/join_touching_cylinders_saved.rs::a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened D208 the second whole body is made again by scx, and is left out until Undo
 crates/engine/src/tests/lid_block_cavity_saved.rs::an_inside_out_cavity_saved_by_0_69_0_is_taken_away_when_opened unknown scx takes a shell inside another for a cavity however its faces were written, so the volume is right from the start
 crates/engine/src/tests/loft_between_sizes_saved.rs::a_loft_whose_walls_cross_however_they_are_made_is_refused unknown scx's words for the same refusal
 crates/engine/src/tests/lost_piece_beside_rounded_bore_saved.rs::an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported D97 the step builds both pieces; the saved one is kept and said, Undo shows both
 crates/engine/src/tests/lost_piece_beside_rounded_bore_saved.rs::an_intersection_beside_a_rounded_bore_never_loses_a_piece unknown the two pieces are 0.0032 mm apart, so they are two bodies with the same volume in all
 crates/engine/src/tests/nudge_slivers.rs::rounds_that_overlap_are_still_refused D39 the rounds were the slab's two long top edges at 2, over half its 3.5 mm thickness, which rule B now...
 crates/engine/src/tests/offset_blunt_rounds_saved.rs::a_shell_beside_a_short_flat_saved_by_0_70_0_is_kept_and_refused_on_undo unknown the refusal names the wall at which the flat closes, 0.963
+crates/engine/src/tests/offset_crease_at_a_corner_saved.rs::a_wall_beside_a_fold_that_is_all_but_flat_is_refused_or_right PF10432 main took the file out with #41177; scx refuses this move or builds it right
 crates/engine/src/tests/offset_flanged_plate.rs::a_lost_bore_is_seen_where_another_holes_outline_makes_up_for_it D169 the corner round follows the side, keeping its radius
 crates/engine/src/tests/offset_flanged_plate.rs::a_lug_saved_with_its_bore_keeps_it D169 the corner round follows the side, so the saved lug comes out differently and says so
 crates/engine/src/tests/offset_flanged_plate.rs::a_side_that_would_take_the_tip_past_its_bore_is_refused_where_it_cannot_cut_the_tip D169 scx can cut the tip, so the move is made with the bore whole and the corner round moved along

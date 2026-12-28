@@ -7347,6 +7347,86 @@ mod tests {
             }
         }
     }
+
+    /// A plate with a wall of 5.07 that leans over it by 139.561 degrees, 40 wide, its foot along X,
+    /// and a countersunk hole square to the wall, or to the plate, whose mouth of radius 2.699 is
+    /// 2.754 from the foot: in the wall it cuts the top edge. `first` is made before the hole, which is
+    /// then cut on out of its mouth, `after` after it.
+    fn beside_a_countersink(in_wall: bool, first: impl Fn(&Body) -> Result<Body>, after: impl Fn(&Body) -> Result<Body>) -> f64 {
+        let (top, out) = ((3.858761637540225, 3.2885952357576453), (-0.6486381135616657, 0.7610969699290384));
+        let outline = [(-60.0, -22.0), (15.858761637540224, -22.0), (15.858761637540224, top.1), top, (0.0, 0.0), (-60.0, 0.0)];
+        let region = |points: &[(f64, f64)]| Region2 {
+            outer: Loop2::polygon(&points.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>()),
+            holes: vec![],
+        };
+        let part = crate::extrude(&Plane::YZ, &[region(&outline)], 0.0, 40.0).unwrap().remove(0);
+        let part = first(&part).unwrap();
+        // the mouth's middle, 2.754 from the foot along the face, and the way out of it
+        let (y, z, out) = if in_wall { (2.754 * out.1, -2.754 * out.0, out) } else { (-2.754, 0.0, (0.0, 1.0)) };
+        let half = Plane { origin: Vec3::new(4.874, y, z), x: Vec3::X, y: Vec3::new(0.0, out.0, out.1) };
+        let sunk = region(&[(0.0, -1.781), (1.969, -1.781), (1.969, -1.029), (2.699, 0.0), (2.699, 20.0), (0.0, 20.0)]);
+        let sunk = crate::revolve(&half, &[sunk], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+        let part = crate::boolean(&part, &sunk, crate::BoolOp::Cut).unwrap().unwrap();
+        let made = after(&part).unwrap();
+        crate::check_kept(&made).unwrap();
+        crate::measure(&made).unwrap().volume
+    }
+
+    /// solidcraft#40756: a chamfer or a round whose contact line crosses a countersink's mouth has the
+    /// mouth itself as its opening, as where the hole is made after it. It was cut with the
+    /// countersink's cone run on out of the wall, which goes on widening: 8.350 mm³ too small here.
+    #[test]
+    fn a_blend_over_a_countersink_opens_as_wide_as_its_mouth() {
+        let foot = [Vec3::new(2.0, 0.0, 0.0)];
+        let equal = |b: &Body| chamfer_carrying_face(b, &foot, 4.631);
+        let two = |b: &Body| chamfer_sides_carrying_face(b, &foot, 4.631, ChamferSide::Distance(3.5), false);
+        let angle = |b: &Body| chamfer_sides_carrying_face(b, &foot, 4.631, ChamferSide::Angle(0.35), false);
+        let round = |b: &Body| fillet_removing(b, &foot, 12.573, FilletTurn::Mitre).map(|(b, _)| b);
+        let g2 = |b: &Body| fillet_g2(b, &foot, 12.573);
+        let ways: [(&str, &dyn Fn(&Body) -> Result<Body>); 5] =
+            [("equal", &equal), ("two distances", &two), ("angle", &angle), ("round", &round), ("G2 round", &g2)];
+        for in_wall in [true, false] {
+            for (name, blend) in ways {
+                let before = beside_a_countersink(in_wall, blend, |b| Ok(b.clone()));
+                let after = beside_a_countersink(in_wall, |b| Ok(b.clone()), blend);
+                assert!((after - before).abs() < 1e-5, "{name}, in the wall {in_wall}: {after} against {before}");
+            }
+        }
+        // worked out by hand: the chamfer's section, a triangle, times 40, less the part of the
+        // mouth's column in it
+        let plain = beside_a_countersink(true, |b| Ok(b.clone()), |b| Ok(b.clone()));
+        let added = beside_a_countersink(true, |b| Ok(b.clone()), equal) - plain;
+        assert!((added - (40.0 * 6.955_399 - 16.091_1)).abs() < 1e-2, "{added}");
+    }
+
+    /// The same where the foot is picked with an edge beside a strip of floor narrower than the
+    /// chamfer, so that the two are refused together and built one after the other.
+    #[test]
+    fn a_chamfer_over_a_countersink_picked_with_another_edge_opens_as_wide_as_its_mouth() {
+        let picks = [Vec3::new(2.0, 0.0, 0.0), Vec3::new(20.0, -50.0, -8.0)];
+        let equal = |b: &Body| chamfer_carrying_face(b, &picks, 4.631);
+        let two = |b: &Body| chamfer_sides_carrying_face(b, &picks, 4.631, ChamferSide::Distance(3.5), false);
+        let angle = |b: &Body| chamfer_sides_carrying_face(b, &picks, 4.631, ChamferSide::Angle(0.35), false);
+        let ways: [(&str, &dyn Fn(&Body) -> Result<Body>); 3] = [("equal", &equal), ("two distances", &two), ("angle", &angle)];
+        // a pocket in the plate, and a slot that leaves 2 of its floor along the walls
+        let pocketed = |b: &Body| {
+            let pocket = crate::box_solid(Vec3::new(5.0, -50.0, -8.0), Vec3::new(35.0, -30.0, 1.0))?;
+            let slot = crate::box_solid(Vec3::new(5.0, -48.0, -30.0), Vec3::new(35.0, -32.0, -7.0))?;
+            let b = crate::boolean(b, &pocket, crate::BoolOp::Cut)?.unwrap();
+            Ok(crate::boolean(&b, &slot, crate::BoolOp::Cut)?.unwrap())
+        };
+        for in_wall in [true, false] {
+            for (name, chamfer) in ways {
+                let before = beside_a_countersink(in_wall, |b| chamfer(&pocketed(b)?), |b| Ok(b.clone()));
+                let after = beside_a_countersink(in_wall, pocketed, |b| {
+                    let made = chamfer(b)?;
+                    assert!(made.history().is_some(), "{name}, in the wall {in_wall}: no face says where it came from");
+                    Ok(made)
+                });
+                assert!((after - before).abs() < 1e-4, "{name}, in the wall {in_wall}: {after} against {before}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

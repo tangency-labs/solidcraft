@@ -213,6 +213,7 @@ impl Profile {
             mesh,
             report: super::ConversionReport {
                 sampled_deviation_mm: maximum,
+                tolerance_mm: tolerance,
                 subdivision_level: 0,
                 patches: patch.face_count(),
                 patch_roots: roots.unwrap_or_else(|| vec![0; patch.face_count()]),

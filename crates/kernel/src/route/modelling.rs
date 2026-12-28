@@ -635,6 +635,23 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     checked("offset faces", held_one(b, OpKind::OffsetFaces, |k, o| k.offset_faces(o.h, at, distance)))
 }
 
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several
+/// solids that touch (main's #41893): where two of its faces lie on each other, a point names
+/// either. `None` where the caller has to name them by points: a body another kernel holds, or
+/// faces that can't be followed onto the healed body.
+///
+/// # Errors
+/// A face number past the body's faces; scx's refusal (neighbours that cannot follow).
+pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<Body>> {
+    if !scx_runs() {
+        return Ok(None);
+    }
+    match crate::polyhedron::offset_faces_numbered(b, faces, distance)? {
+        Some(moved) => checked("offset faces", Ok(moved)).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// [`offset_faces`] for the Offset Face feature, which shows what the move used up as typed notes
 /// ([`crate::take_feature_notes`]).
 pub fn offset_faces_said(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {

@@ -65,6 +65,17 @@ impl FaceNet {
         }
         i.checked_mul(cols).and_then(|row| row.checked_add(j)).and_then(|n| self.points.get(n)).copied()
     }
+
+    /// The spans along u and v: the knot intervals of non-zero length in the surface's own
+    /// domain, which runs from the knot at index `degree` to the one at index `count` (the knots
+    /// past them, in an unclamped vector, bound no part of the surface).
+    pub fn spans(&self) -> [usize; 2] {
+        let along = |knots: &[f64], degree: usize, count: usize| {
+            knots.get(degree..=count).map_or(0, |own| own.iter().zip(own.iter().skip(1)).filter(|(a, b)| a < b).count())
+        };
+        let ([u, v], [p, q], [m, n]) = (&self.knots, self.degree, self.count);
+        [along(u, p, m), along(v, q, n)]
+    }
 }
 
 /// Why a kernel does not read a face's control net, or why an edit of it would not take the face
@@ -792,6 +803,195 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
     let report = edited(&made.report, ids)?;
     let done = crate::scx::made(made.done.body, &made.done.changes, &[held]).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
     Ok((crate::Body::held(done).with_kernel_history(&[body]).with_color(body.color()), report))
+}
+
+/// What a conversion to NURBS did to one face ([`convert_to_nurbs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaceConverted {
+    /// The face, by its index in the body's face order.
+    pub face: usize,
+    /// What its surface was (`plane`, `cylinder`, `cone`, `sphere`, `torus`, `spline`, ...).
+    pub was: &'static str,
+    /// What it is now (`spline` or `rational_spline`); `was` for a face that was on a B-spline
+    /// surface already and is left as it is.
+    pub now: &'static str,
+}
+
+impl FaceConverted {
+    /// Whether the face was on a B-spline surface already, and is unchanged.
+    pub fn already(&self) -> bool {
+        self.was == self.now
+    }
+}
+
+/// Why a kernel made no conversion to NURBS ([`convert_to_nurbs`]).
+/// A face is named as people count it, from 1, with its index beside it, as `face_numbers` in the
+/// design crate words it.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConvertRefused {
+    /// No face was asked for.
+    #[error("no face was asked for")]
+    NoFaces,
+    /// The body has no face of that index.
+    #[error("the body has no face {number} (index {face}; it has {faces})", number = .face.saturating_add(1))]
+    NoFace { face: usize, faces: usize },
+    /// The face is a blend or a sweep by its definition: its net only stands in for that
+    /// definition, so it is not the face's exact surface.
+    #[error("face {number} (index {face}) is a {kind} by its definition, which has no exact NURBS form", number = .face.saturating_add(1))]
+    Definition { face: usize, kind: &'static str },
+    /// The face's surface has no exact NURBS form the kernel holds.
+    #[error("face {number} (index {face}) is a {kind} surface with no exact NURBS form", number = .face.saturating_add(1))]
+    NoForm { face: usize, kind: &'static str },
+    /// The converted body fails tests of the kernel's check that the body passed, so the next
+    /// operation on it would be refused: the tests, by the kernel's names.
+    #[error(
+        "the converted body would fail the kernel's check, and the next feature on it would be refused ({0}): convert fewer faces, or repair the body first"
+    )]
+    Check(String),
+    /// The body has no exact faces (a mesh body).
+    #[error("the body has no exact faces")]
+    NoRecord,
+    /// The kernel's failure, in its words.
+    #[error("{0}")]
+    Failed(String),
+    /// The work was stopped (cancelled, out of fuel), in the kernel's words.
+    #[error("{0}")]
+    Stopped(String),
+}
+
+impl ConvertRefused {
+    /// The refusal's stable code, for a reply a client reads.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            ConvertRefused::NoFaces => "no_faces",
+            ConvertRefused::NoFace { .. } => "no_face",
+            ConvertRefused::Definition { .. } => "definition",
+            ConvertRefused::NoForm { .. } => "no_form",
+            ConvertRefused::Check(_) => "check",
+            ConvertRefused::NoRecord => "no_record",
+            ConvertRefused::Failed(_) => "failed",
+            ConvertRefused::Stopped(_) => "stopped",
+        }
+    }
+}
+
+/// `body` with the faces `faces` names (each by its index in the body's face order; a repeat is
+/// one) on their exact NURBS forms (main's #34892): a plane, cylinder, cone, sphere, torus, turned
+/// or extruded face put on the B-spline surface it is, the same faces, edges, vertices and loops in
+/// the same order, every point where it was. The images are scx's (`scx_bodyq::nurbs_twin_of`), each
+/// over the face's own parameter box, so a face trimmed inside that box stays trimmed. A face on a
+/// B-spline surface already is left as it is. With the result, what was done to each face, in the
+/// order asked. The result counts in the Offset family, as the net edits do: it changes the surfaces
+/// of a body's faces in place.
+///
+/// # Errors
+/// [`ConvertRefused`]: no faces, no such face, a blend or sweep face, a face with no exact NURBS
+/// form, a result that fails the kernel's check where the body passed it, a mesh body, the kernel's
+/// failure.
+pub fn convert_to_nurbs(body: &crate::Body, faces: &[usize]) -> Result<(crate::Body, Vec<FaceConverted>), ConvertRefused> {
+    use crate::history::{BodyHistory as _, Change, History};
+    use crate::validation::{Checked, failing_check};
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    if body.is_mesh() {
+        return Err(ConvertRefused::NoRecord);
+    }
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => ConvertRefused::Stopped(words),
+        e => ConvertRefused::Failed(e.to_string()),
+    };
+    let brep = body.scx().map_err(failed)?;
+    let count = body.face_count();
+    let mut asked: Vec<(usize, scx_brep::FaceId)> = Vec::new();
+    for &face in faces {
+        let id = body.face_id(face).ok().filter(|_| face < count).ok_or(ConvertRefused::NoFace { face, faces: count })?;
+        if !asked.iter().any(|&(f, _)| f == face) {
+            asked.push((face, id));
+        }
+    }
+    if asked.is_empty() {
+        return Err(ConvertRefused::NoFaces);
+    }
+    for &(face, id) in &asked {
+        // The net of a blend's or a sweep's face only stands in for its definition.
+        let Some(Surface::Procedural(p)) = brep.face(id).map(|f| f.surface()) else { continue };
+        match p.definition() {
+            scx_surface::Definition::Blend(_) => return Err(ConvertRefused::Definition { face, kind: "blend" }),
+            scx_surface::Definition::Sweep(_) => return Err(ConvertRefused::Definition { face, kind: "sweep" }),
+            _ => {}
+        }
+    }
+    let ids: Vec<scx_brep::FaceId> = asked.iter().map(|&(_, id)| id).collect();
+    let was: Vec<&'static str> = asked.iter().map(|&(_, id)| held_kind(brep, id)).collect();
+    if crate::watch::stopped() {
+        return Err(ConvertRefused::Stopped("cancelled".into()));
+    }
+    let twin = scx_bodyq::nurbs_twin_of(brep, &ids).map_err(|e| match e {
+        scx_bodyq::TwinError::Image { face, .. } => match body.face_index(face) {
+            Some(index) => ConvertRefused::NoForm { face: index, kind: held_kind(brep, face) },
+            None => ConvertRefused::Failed(e.to_string()),
+        },
+        e => ConvertRefused::Failed(e.to_string()),
+    })?;
+    for (id, why) in &twin.kept {
+        if let Some((at, &(face, _))) = asked.iter().enumerate().find(|(_, (_, asked))| asked == id)
+            && !matches!(why, scx_bodyq::Kept::Nurbs)
+        {
+            return Err(ConvertRefused::NoForm { face, kind: was.get(at).copied().unwrap_or("procedural") });
+        }
+    }
+    let report: Vec<FaceConverted> =
+        asked.iter().zip(&was).map(|(&(face, id), &was)| FaceConverted { face, was, now: held_kind(&twin.body, id) }).collect();
+    if report.iter().all(FaceConverted::already) {
+        let history = History::identity(body);
+        return Ok((body.clone().with_history(history, &[body]).map_err(failed)?, report));
+    }
+    let result = crate::Body::of_brep(twin.body);
+    let same = |a: &crate::scx::Ids, b: &crate::scx::Ids| a.faces == b.faces && a.edges == b.edges;
+    if !result.ids().zip(body.ids()).is_some_and(|(a, b)| same(a, b)) {
+        return Err(ConvertRefused::Failed("the converted body's faces or edges are not the input's".into()));
+    }
+    if let Checked::Failed(after) = failing_check(&result).map_err(failed)?
+        && !matches!(failing_check(body).map_err(failed)?, Checked::Failed(_))
+    {
+        return Err(ConvertRefused::Check(after.to_string()));
+    }
+    let mut history = History::identity(body);
+    for r in report.iter().filter(|r| !r.already()) {
+        if let Some(f) = history.faces.get_mut(r.face) {
+            f.change = Change::Modified;
+        }
+    }
+    let result = result
+        .with_history(history, &[body])
+        .map_err(failed)?
+        .with_color(body.color())
+        .with_paint(body.paint().cloned())
+        .with_material(body.material().cloned())
+        .with_face_sources(body.face_sources().map(|s| std::sync::Arc::new(s.to_vec())))
+        .inherit_split_lines(&[body])
+        .inherit_regularization_protection(body);
+    Ok((result, report))
+}
+
+/// The name of the kind of surface face `face` lies on for [`FaceConverted`]: as [`kind`]'s, with a
+/// B-spline surface told by whether it is rational and a surface held by its definition by that.
+fn held_kind(body: &scx_brep::Brep, face: scx_brep::FaceId) -> &'static str {
+    use scx_surface::Definition;
+    match body.face(face).map(|f| f.surface()) {
+        Some(Surface::Nurbs(n)) if n.weights().is_some() => "rational_spline",
+        Some(Surface::Procedural(p)) => match p.definition() {
+            Definition::Revolution(_) => "revolution",
+            Definition::Extrusion(_) => "extrusion",
+            Definition::Sweep(_) => "sweep",
+            Definition::Blend(_) => "blend",
+            Definition::Offset(_) => "offset",
+            Definition::DraftWall(_) => "draft wall",
+            Definition::InVolume(_) => "reshaped",
+            _ => "procedural",
+        },
+        _ => kind(body, face),
+    }
 }
 
 /// The refusal of an edit of no face.
@@ -1877,5 +2077,92 @@ mod soft_point_tests {
             assert!(soft_points([2, 2], &[], picks, falloff, FieldLocks::default()).is_err());
         }
         assert!(soft_points([0, 2], &[], &[[0, 0]], falloff, FieldLocks::default()).is_err());
+    }
+}
+
+/// Convert to NURBS (main's #34892), on scx.
+#[cfg(test)]
+mod convert_tests {
+    use super::*;
+    use solidcraft_values::Vec3;
+
+    /// A full circle as four rational quadratic quarter arcs has 9 points and each inner knot
+    /// twice: 4 spans, a repeated knot bounding no span of its own. A periodic cubic of 4 spans
+    /// has 7 points on the 11 knots -3..=7: its domain is 0 to 4, so the 3 intervals before and
+    /// after it are not spans. A knot vector shorter than its count says has none.
+    #[test]
+    fn spans_are_the_intervals_of_the_surface_s_own_domain() {
+        let mut net = FaceNet {
+            rational: true,
+            trimmed: false,
+            same_sense: Some(true),
+            degree: [2, 3],
+            count: [9, 7],
+            knots: [vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0], (-3..=7).map(f64::from).collect()],
+            clamped: [true, false],
+            periodic: [false, true],
+            domain: [[0.0, 4.0], [0.0, 4.0]],
+            points: vec![[0.0; 3]; 63],
+            weights: Some(vec![1.0; 63]),
+            ties: Vec::new(),
+            editable: Err(NetRefused::Periodic),
+        };
+        assert_eq!(net.spans(), [4, 4]);
+        net.knots[0].truncate(5);
+        assert_eq!(net.spans(), [0, 4]);
+    }
+
+    /// A 1 x 2 x 3 box's faces are planes: one put on its spline is polynomial, bilinear and the
+    /// only one changed, the body keeps its colour, split lines (and with them its regularization
+    /// protection) and its volume of 6 mm³. Converted again, it is left as it is.
+    #[test]
+    fn a_conversion_keeps_the_body_s_colour_split_lines_and_volume() {
+        let line = vec![Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0)];
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0))
+            .unwrap()
+            .with_color(Some([0.25, 0.5, 0.75]))
+            .with_split_lines(Some(std::sync::Arc::new(vec![line.clone()])));
+        let (c, report) = convert_to_nurbs(&b, &[0, 0]).unwrap();
+        assert_eq!(report, [FaceConverted { face: 0, was: "plane", now: "spline" }]);
+        assert!(!report[0].already());
+        assert_eq!(c.color(), Some([0.25, 0.5, 0.75]));
+        assert_eq!(c.split_lines().map(|l| l.as_slice()), Some(&[line][..]));
+        assert_eq!(c.regularization_protected, b.regularization_protected);
+        assert_eq!((c.face_count(), c.edge_count()), (6, 12));
+        assert!((crate::measure_mass(&c).unwrap().volume - 6.0).abs() < 1e-9);
+        assert_eq!(face_net(&c, 1, MAX_NET_POINTS), Err(NetRefused::NotSpline { kind: "plane" }));
+        let net = face_net(&c, 0, MAX_NET_POINTS).unwrap();
+        assert_eq!((net.rational, net.degree, net.spans()), (false, [1, 1], [1, 1]));
+        let history = c.history().unwrap();
+        assert!(history.faces.iter().enumerate().all(|(i, f)| (f.change == crate::history::Change::Modified) == (i == 0)));
+        let (_, again) = convert_to_nurbs(&c, &[0]).unwrap();
+        assert!(again.iter().all(FaceConverted::already), "{again:?}");
+    }
+
+    /// Every face of a cylinder of radius 10, 20 high: its side is rational, its volume 2000 π mm³.
+    #[test]
+    fn a_cylinder_s_side_is_a_rational_spline_of_the_same_solid() {
+        let b = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+        let all: Vec<usize> = (0..b.face_count()).collect();
+        let (c, report) = convert_to_nurbs(&b, &all).unwrap();
+        for r in &report {
+            let want = if r.was == "cylinder" { "rational_spline" } else { "spline" };
+            assert_eq!(r.now, want, "{r:?}");
+        }
+        assert!(report.iter().any(|r| r.was == "cylinder"));
+        let (got, want) = (crate::measure_mass(&c).unwrap().volume, 2000.0 * std::f64::consts::PI);
+        assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+    }
+
+    /// What cannot be converted is refused by its own code: no faces, a face past the last, a mesh.
+    #[test]
+    fn what_has_no_conversion_is_refused_by_its_code() {
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        assert_eq!(convert_to_nurbs(&b, &[]).unwrap_err().code(), "no_faces");
+        let past = convert_to_nurbs(&b, &[6]).unwrap_err();
+        assert_eq!((past.clone(), past.code()), (ConvertRefused::NoFace { face: 6, faces: 6 }, "no_face"));
+        let points = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let mesh = crate::mesh_body(&points, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        assert_eq!(convert_to_nurbs(&mesh, &[0]).unwrap_err().code(), "no_record");
     }
 }

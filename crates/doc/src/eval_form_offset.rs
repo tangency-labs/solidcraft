@@ -58,12 +58,12 @@ fn fitted_again(
     // Without the Form's placement the fits keep their stitching's history.
     let mut definition = definition.clone();
     let frame = crate::mat_mul(&mb.support_frame(), &std::mem::take(&mut definition.placement).matrix());
-    let own = crate::forms::convert(&definition, tolerance)?.0;
+    let (own, report) = crate::forms::convert(&definition, tolerance)?;
     if !mb.body.is_moved_from(&own, &frame) {
         return Ok(Err("it is not the body the Form finishes as, moved or turned as a whole".into()));
     }
-    let refit = match crate::forms::convert_with(&definition, tolerance, StarFit::SharedTangentPlane) {
-        Ok((refit, _)) => refit,
+    let refit = match crate::forms::convert_with(&definition, report.tolerance_mm, StarFit::SharedTangentPlane) {
+        Ok((refit, ..)) => refit,
         Err(error) if crate::progress::cancelled() => return Err(error),
         Err(error) => return Ok(Err(error.to_string())),
     };

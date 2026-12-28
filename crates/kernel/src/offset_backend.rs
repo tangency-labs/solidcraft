@@ -163,6 +163,13 @@ fn blend_words(b: Option<&Body>, face: FaceId, why: &OffsetUnsupported) -> (Stri
             ),
             face,
         ),
+        OffsetUnsupported::Blend { why: BlendWhy::Ball, .. } => (
+            format!(
+                "{} is the ball where rounds meet, and they would not all end with its radius: pick the rounds without the ball, or pick every round that meets in it",
+                face_named(b, face)
+            ),
+            face,
+        ),
         why => (why.to_string(), face),
     }
 }

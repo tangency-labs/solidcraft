@@ -492,6 +492,53 @@ fn runs_down_its_face(brep: &scx_brep::Brep, id: EdgeId) -> bool {
     }
 }
 
+/// The edges of a body the points `at` pick, one per point (main's #38869): each the edge nearest its
+/// point ([`edge_near`]), but at a point where a face's own seam ends on an open edge of the sheet
+/// (where a round tube's seam meets its rim, [r, 0, h]) that open edge, as [`rim_at_seam_end`] finds
+/// it. Such a point stays on the seam where another of the points picks the same seam along its length
+/// or at its other end: the rims at its two ends are no one chain.
+pub(crate) fn edges_picked(body: &Body, at: &[Vec3]) -> Vec<Option<usize>> {
+    let on = body.size() * 1e-9 + 1e-9;
+    let nearest: Vec<Option<usize>> = at.iter().map(|p| edge_near(body, *p)).collect();
+    let rims: Vec<Option<usize>> = nearest.iter().zip(at).map(|(e, p)| rim_at_seam_end(body, on, *p, (*e)?)).collect();
+    let along = |seam: usize| {
+        let mut on_seam = nearest.iter().zip(&rims).zip(at).filter(|((e, _), _)| **e == Some(seam)).map(|((_, rim), p)| (rim, *p));
+        let Some((rim, first)) = on_seam.next() else { return false };
+        rim.is_none() || on_seam.any(|(rim, p)| rim.is_none() || p.dist(first) > 2.0 * on)
+    };
+    nearest
+        .iter()
+        .zip(&rims)
+        .map(|(e, rim)| match (*e, *rim) {
+            (Some(seam), Some(rim)) if !along(seam) => Some(rim),
+            _ => *e,
+        })
+        .collect()
+}
+
+/// The edge of `body` a pick at `p` takes instead of `taken`, the edge found nearest it: where
+/// `taken` is a face's own seam and `p` is at its end (within `on`), the first open edge of that face
+/// (used once) that ends there too. `None` where the pick stays: also where the seam ends on an edge
+/// between two faces, as a coil's does on its end section, since a path along the seam is picked by
+/// its end there.
+fn rim_at_seam_end(body: &Body, on: f64, p: Vec3, taken: usize) -> Option<usize> {
+    let held = body.scx_held().ok()?;
+    let brep = held.brep();
+    let ends_here = |e: scx_brep::Edge<'_>| {
+        let at = |v: scx_brep::VertexId| brep.vertex(v).is_some_and(|v| crate::loft_shape::sp(v.point()).dist(p) <= on);
+        e.ends().into_iter().any(at)
+    };
+    let faces = |e: scx_brep::Edge<'_>| -> Vec<FaceId> { e.uses().map(|u| u.face().id()).collect() };
+    let seam = brep.edge(*held.ids().edges.get(taken)?)?;
+    let around = faces(seam);
+    let &[face, _, ..] = around.as_slice() else { return None };
+    if around.iter().any(|f| *f != face) || !ends_here(seam) {
+        return None;
+    }
+    // (another sheet of the body can have an edge that ends there too)
+    held.ids().edges.iter().position(|&id| brep.edge(id).is_some_and(|e| faces(e).as_slice() == [face] && ends_here(e)))
+}
+
 /// A chain of a body's edges: each edge (its index in the body's edge order) and whether the
 /// chain runs along it.
 pub(crate) type Chain = Vec<(usize, bool)>;
@@ -542,14 +589,14 @@ pub(crate) fn picked_whole_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, boo
     chained(body, picked_edges(body, at, true)?)
 }
 
-/// The edges of `body` nearest the points `at`, each once, in pick order; with `whole`, each
+/// The edges of `body` the points `at` pick ([`edges_picked`]), each once, in pick order; with `whole`, each
 /// with the other pieces of the edge the user sees after it. An edge in so many pieces that the
 /// gathering stopped at its limit ([`crate::topo::MAX_PIECES`]) may not be whole: only its
 /// picked piece is taken.
 fn picked_edges(body: &Body, at: &[Vec3], whole: bool) -> Result<Vec<usize>> {
     let mut edges: Vec<usize> = Vec::new();
-    for p in at {
-        let e = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
+    for (p, e) in at.iter().zip(edges_picked(body, at)) {
+        let e = e.ok_or_else(|| invalid(format!("no edge at {p}")))?;
         let pieces = if whole {
             match crate::topo::whole_edge(body, e) {
                 one if one.len() == 1 => crate::topo::whole_rim(body, e),
@@ -1741,7 +1788,79 @@ fn stitch_using(bodies: &[&Body], gap: Option<f64>) -> Result<Body> {
 /// A surface body thickened into a solid: offset along the faces' normals by `thickness`
 /// (negative: against them), or by half each way when `symmetric` (scx's thicken). A body of
 /// several sheets is thickened sheet by sheet and the walls united ([`thicken_sheet_by_sheet`]).
+/// A wall that leaves a part of the sheet out is refused ([`with_every_face`]).
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    let wall = thicken_as_built(body, thickness, symmetric)?;
+    if body.is_surface() { with_every_face(body, thickness, symmetric, wall) } else { Ok(wall) }
+}
+
+/// `wall`, thickened from `sheet` by `thickness` (half each way where `symmetric`), or its refusal
+/// where part of the sheet is left out of it (main's #41938: a floor beside one with walls went
+/// missing from a valid solid). To one side the sheet is the wall's own skin, half each way it runs
+/// through the middle, so no point of it is ever outside a whole wall. One that reads as outside is
+/// no proof: the part is missing only where the wall's skins aren't on both sides of it either. A
+/// wall that can't be asked passes: nothing shows it is wrong.
+fn with_every_face(sheet: &Body, thickness: f64, symmetric: bool, wall: Body) -> Result<Body> {
+    match missing_part(sheet, thickness, symmetric, &wall) {
+        Ok(None) => Ok(wall),
+        Ok(Some(at)) => {
+            let mm = crate::blend::trimmed_mm;
+            Err(failed(format!(
+                "thicken: the wall would be missing the part of the sheet at ({}, {}, {}) mm: unstitch the sheet, thicken its faces one by one, then join them with Combine",
+                mm(at.x),
+                mm(at.y),
+                mm(at.z)
+            ))
+            .at(crate::failure::location::Site::point(at)))
+        }
+        Err(stopped) if crate::watch::stopped() => Err(stopped),
+        Err(_) => Ok(wall),
+    }
+}
+
+/// A point of `sheet` whose part of it `wall` leaves out, as [`with_every_face`] asks for it: of the
+/// point inside each face and the middles of its larger triangles, moved onto the face.
+fn missing_part(sheet: &Body, thickness: f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
+    /// How many triangles' middles of each face are asked for.
+    const ASKED_A_FACE: usize = 8;
+    let tolerance = crate::display_tolerance(sheet.size());
+    let mesh = sheet.mesh(&tolerance)?;
+    let mut asked: Vec<(usize, Vec3)> = Vec::new();
+    for face in 0..sheet.face_count() {
+        asked.push((face, sheet.point_inside_face(face)?));
+        let mut own: Vec<(f64, Vec3)> = mesh
+            .triangles
+            .iter()
+            .zip(&mesh.tri_face)
+            .filter(|(_, f)| usize::try_from(**f).is_ok_and(|f| f == face))
+            .filter_map(|(t, _)| mesh.tri(t))
+            .map(|[a, b, c]| ((b - a).cross(c - a).len(), (a + b + c) / 3.0))
+            .collect();
+        own.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let middles: Vec<[f64; 3]> = own.iter().take(ASKED_A_FACE).map(|(_, p)| [p.x, p.y, p.z]).collect();
+        let on_face = sheet.closest_to_points(&[face], &middles)?;
+        asked.extend(on_face.into_iter().flatten().map(|near| (face, Vec3::from(near.to))));
+    }
+    let classes = wall.classify_points(&asked.iter().map(|(_, at)| *at).collect::<Vec<_>>())?;
+    let skin: Vec<usize> = (0..wall.face_count()).collect();
+    let parts = if symmetric { [0.5, -0.5] } else { [0.0, 1.0] };
+    for ((face, at), _) in asked.into_iter().zip(classes).filter(|(_, class)| *class == crate::PointClass::Outside) {
+        // (no normal at a pole or an apex: the face's other points say)
+        let Some(normal) = sheet.face_normal_at(face, at)? else { continue };
+        let skins = parts.map(|part| {
+            let p = at + normal * (part * thickness);
+            [p.x, p.y, p.z]
+        });
+        let near = wall.closest_to_points(&skin, &skins)?;
+        if !near.iter().all(|near| near.is_some_and(|near| near.distance <= 0.1 * thickness.abs())) {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// [`thicken`] without the look at what it left out.
+fn thicken_as_built(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     if thickness.is_finite() && thickness.abs() > 1e6 {
         return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
@@ -2714,6 +2833,23 @@ pub fn space_loft_section_closed(sec: &SpaceLoftSection) -> bool {
             path.segs_by_piece().ok().and_then(|segs| Some(segs.first()?.0.start().dist(segs.last()?.0.end()) <= 1e-6)).unwrap_or(false)
         }
     }
+}
+
+/// Whether a section's ends meet as its curves meet each other: a 3D path's within
+/// [`crate::PATH_JOIN`], where the path goes further from its start than that; a planar one's as
+/// [`space_loft_section_closed`] says. Wider than that for a path: for a loft whose other sections
+/// say it is one of closed sections, so that a loft of open sections stays one (main's #37918).
+#[must_use]
+pub fn space_loft_section_meets(sec: &SpaceLoftSection) -> bool {
+    let SpaceLoftSection::Space(path) = sec else { return space_loft_section_closed(sec) };
+    if space_loft_section_closed(sec) {
+        return true;
+    }
+    let Ok(segs) = path.segs_by_piece() else { return false };
+    let (Some((first, _)), Some((last, _))) = (segs.first(), segs.last()) else { return false };
+    let start = first.start();
+    let near = |p: Vec3| p.dist(start) <= crate::PATH_JOIN;
+    near(last.end()) && segs.iter().any(|(s, _)| s.along(0.5).is_some_and(|(p, _)| !near(p)))
 }
 
 /// Whether the ends of an ordered planar section meet, at the sketch chain's join tolerance.
@@ -4541,6 +4677,59 @@ mod tests {
         let got = measure(&wall).unwrap().volume;
         assert!(rel(got, volume) < 1e-9, "{got} vs {volume}");
         assert_eq!((wall.face_count(), wall.shell_count(), wall.material_region_count()), topology);
+    }
+
+    /// Two square floors of side s beside each other, the second with a wall of height h up from
+    /// each of its two edges square to their seam, thickened by t half each way (#41938: the first
+    /// floor was left out, s²t too little, without a word). Half each way the mitres cancel along both
+    /// creases: V = 2(s² + sh)t. A refusal that names the missing part is as true.
+    #[test]
+    fn thicken_two_floors_half_each_way_leaves_neither_out() {
+        for s in [30.0, 50.0, 400.0] {
+            let h = 0.4 * s;
+            let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+            let faces = [
+                open_rectangle(Vec3::ZERO, y, x, s, s),
+                open_rectangle(x * s, y, x, s, s),
+                open_rectangle(x * s, x, z, s, h),
+                open_rectangle(Vec3::new(s, s, 0.0), x, z, s, h),
+            ];
+            let sheet = stitch(&faces.iter().rev().collect::<Vec<_>>(), 1e-6).unwrap();
+            assert_eq!((sheet.face_count(), sheet.shell_count()), (4, 1), "side {s}");
+            for t in [0.01 * s, 0.04 * s] {
+                match thicken(&sheet, t, true) {
+                    Ok(wall) => {
+                        let (v, want) = (measure(&wall).unwrap().volume, 2.0 * (s * s + s * h) * t);
+                        assert!(rel(v, want) < 1e-9 && wall.validity().is_empty(), "side {s}, by {t}: {v}, not {want}");
+                    }
+                    Err(e) => assert!(e.to_string().contains("missing the part of the sheet"), "side {s}, by {t}: {e}"),
+                }
+            }
+        }
+    }
+
+    /// #38869, review: where a tube's seam meets its rim, (5, 0, 10), the tube's own rim is taken, not an
+    /// open edge of another sheet that ends there too; with a pick along the seam, the seam stays.
+    #[test]
+    fn a_seams_end_takes_the_rim_of_its_own_face() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let tube = extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let (at, middle) = (Vec3::new(5.0, 0.0, 10.0), Vec3::new(5.0, 0.0, 5.0));
+        let fin = open_rectangle(at, Vec3::X, Vec3::Z, 4.0, 4.0);
+        for others in [vec![], vec![&fin]] {
+            let sheets: Vec<&scx_brep::Brep> = std::iter::once(&tube).chain(others).map(|b| b.scx().unwrap()).collect();
+            let (both, _) = scx_brep::compound(&sheets, &scx_brep::Document::default()).unwrap();
+            let body = Body::of_brep(both);
+            let seam = edge_near(&body, middle).unwrap();
+            assert_eq!(edges_picked(&body, &[middle]), vec![Some(seam)]);
+            let rim = rim_at_seam_end(&body, 1e-8, at, seam).unwrap();
+            // The tube's own rim: a closed edge, its middle across the tube.
+            let far = crate::curvature_comb::edge_middle(&body, rim).unwrap().unwrap();
+            assert!(far.dist(Vec3::new(-5.0, 0.0, 10.0)) < 1e-9, "{far:?}");
+            assert_eq!(rim_at_seam_end(&body, 1e-8, middle, seam), None);
+            let both = edges_picked(&body, &[at, middle]);
+            assert!(both.iter().zip([at, middle]).all(|(e, p)| *e == edge_near(&body, p)), "{both:?}");
+        }
     }
 
     /// Each outward-facing rectangle stops g short of every edge. A centred wall mitres

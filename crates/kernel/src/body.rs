@@ -796,6 +796,31 @@ pub(crate) fn coarse_tolerance(span: f64) -> f64 {
     (span * 0.01).clamp(1e-3, 1.0)
 }
 
+/// Points across face `face` of `mesh`, its largest triangles first: each one's middle, then a
+/// little inside each of its corners and sides, where a strip of the face may lie by itself.
+fn points_across(mesh: &Mesh, face: usize) -> Vec<Vec3> {
+    const TRIANGLES: usize = 64;
+    let area = |[a, b, c]: &[Vec3; 3]| (*b - *a).cross(*c - *a).len();
+    let mut own: Vec<[Vec3; 3]> = mesh
+        .triangles
+        .iter()
+        .zip(&mesh.tri_face)
+        .filter(|(_, f)| usize::try_from(**f).is_ok_and(|f| f == face))
+        .filter_map(|(t, _)| mesh.tri(t))
+        .collect();
+    own.sort_by(|x, y| area(y).total_cmp(&area(x)));
+    own.truncate(TRIANGLES);
+    let middle = |[a, b, c]: &[Vec3; 3]| (*a + *b + *c) / 3.0;
+    let mut out: Vec<Vec3> = own.iter().map(middle).collect();
+    for share in [0.5, 0.02, 0.0002] {
+        for t in &own {
+            let (m, [a, b, c]) = (middle(t), *t);
+            out.extend([a, b, c, (a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0].map(|p| p + (m - p) * share));
+        }
+    }
+    out
+}
+
 /// The tolerance a body of size `size` is displayed at: a chord of a thousandth of it, at least
 /// a micron, and [`DISPLAY_ANGLE`]. The display mesh (`ModelBody::mesh`) and the viewport's plan
 /// at Normal quality are made at it.
@@ -4347,6 +4372,107 @@ impl Body {
         }
         let regions = self.material_region_count();
         self.parts(&(0..regions).map(|k| vec![k]).collect::<Vec<_>>())
+    }
+
+    /// Each face against the faces of the body's other solids, in face order (main's #41893): a
+    /// body of several solids that touch, as a STEP file's stacked blocks, has faces that lie on
+    /// each other there, where a point names either. Which do is scx's own answer, over their whole
+    /// overlap (`scx_bodyq::flush_contact`); a pair it leaves open is told by the points tried.
+    /// `None` where a face lies between two solids or bounds none.
+    ///
+    /// # Errors
+    /// A mesh body; scx's errors; a face of which some part is clear of the other solids, where no
+    /// point tried is.
+    pub fn touching_faces(&self) -> Result<Option<Vec<solidcraft_kernel_api::TouchingFace>>> {
+        use solidcraft_kernel_api::TouchingFace;
+        const WHAT: &str = "faces of touching solids";
+        self.require_brep(WHAT)?;
+        let count = self.face_count();
+        let mut solid: Vec<Option<usize>> = vec![None; count];
+        for (k, faces) in self.lump_faces().unwrap_or_default().iter().enumerate() {
+            for &f in faces {
+                match solid.get_mut(f) {
+                    Some(of @ None) => *of = Some(k),
+                    _ => return Ok(None),
+                }
+            }
+        }
+        if solid.contains(&None) {
+            return Ok(None);
+        }
+        let lumps = self.lumps()?;
+        // For each face, the area other solids' faces cover, and the faces that may lie on it.
+        let (mut covered, mut open) = (vec![0.0f64; count], vec![Vec::<usize>::new(); count]);
+        let index = |f: FaceId| self.face_index(f).ok_or_else(|| KernelError::Internal(format!("{WHAT}: a face the body does not have")));
+        for [i, j] in crate::ops::overlapping_piece_pairs(&lumps) {
+            let (Some(a), Some(b)) = (lumps.get(i), lumps.get(j)) else { continue };
+            let (mut budget, stop) = work();
+            // A part keeps its faces' ids.
+            let met = scx_bodyq::flush_contact(a.scx()?, b.scx()?, &mut budget, &stop).map_err(|e| bodyq_error(WHAT, e))?;
+            for flush in &met.flush {
+                for f in [index(flush.a)?, index(flush.b)?] {
+                    if let Some(c) = covered.get_mut(f) {
+                        *c += flush.area;
+                    }
+                }
+            }
+            for pair in &met.unsettled {
+                let (f, g) = (index(pair.a)?, index(pair.b)?);
+                for (f, g) in [(f, g), (g, f)] {
+                    if let Some(near) = open.get_mut(f) {
+                        near.push(g);
+                    }
+                }
+            }
+        }
+        let tol = self.tolerance();
+        let mut mesh = None;
+        let mut out = Vec::with_capacity(count);
+        for face in 0..count {
+            let inside = self.point_inside_face(face).ok();
+            let (area, may) = (covered.get(face).copied().unwrap_or(0.0), open.get(face).map(Vec::as_slice).unwrap_or_default());
+            if area <= 0.0 && may.is_empty() {
+                let point = inside.map(|p| [p.x, p.y, p.z]);
+                out.push(TouchingFace { free: point, point, touched: false });
+                continue;
+            }
+            if mesh.is_none() {
+                mesh = Some(self.mesh(&display_tolerance(self.size()))?);
+            }
+            let tried = mesh.as_ref().map(|m| points_across(m, face)).unwrap_or_default();
+            let (mut free, mut point, mut touched) = (None, None, area > 0.0);
+            for p in inside.into_iter().chain(tried) {
+                if crate::watch::cancelled() {
+                    return Err(crate::watch::cancelled_error(WHAT));
+                }
+                // The exact point of the face there: a mesh point of a curved face lies off it.
+                let Some(near) = self.closest_to_point(&[face], &[], [p.x, p.y, p.z])? else { continue };
+                let on = Vec3::new(near.to[0], near.to[1], near.to[2]);
+                let other = |g: usize| solid.get(g) != solid.get(face);
+                let there: Vec<usize> = self.faces_within(on, tol)?.into_iter().map(|(g, _)| g).filter(|&g| other(g)).collect();
+                point = point.or(Some(near.to));
+                if there.is_empty() {
+                    free = Some(near.to);
+                } else if !touched && there.iter().any(|g| may.contains(g)) {
+                    let normal = self.face_normal_at(face, on)?;
+                    for &g in there.iter().filter(|g| may.contains(g)) {
+                        let facing = normal.zip(self.face_normal_at(g, on)?);
+                        touched |= facing.is_some_and(|(m, n)| m.dot(n) < 0.0 && m.cross(n).len() < 1e-2);
+                    }
+                }
+                if free.is_some() && (touched || may.is_empty()) {
+                    break;
+                }
+            }
+            if free.is_none() && may.is_empty() && self.face_area(face)?.is_some_and(|whole| area < whole * (1.0 - 1e-6)) {
+                return Err(KernelError::Failed(format!(
+                    "{WHAT}: part of face {} is clear of the solid beside it, but no point of that part was found",
+                    solidcraft_values::numbering::shown(face)
+                )));
+            }
+            out.push(TouchingFace { free, point: free.or(point), touched });
+        }
+        Ok(Some(out))
     }
 
     /// How the body's lumps meet (`Brep::region_contacts`).

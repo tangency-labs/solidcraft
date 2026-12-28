@@ -53,6 +53,10 @@ sha2 = { workspace = true }
 url = { workspace = true }
 percent-encoding = { workspace = true }
 
+[build-dependencies]
+# The model cache's key (../solidcraft-cli/evaluation_source.rs).
+sha2 = { workspace = true }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
 wasm-bindgen = { workspace = true }

@@ -1297,6 +1297,53 @@ impl Document {
         picked.nth(before).or_else(|| if before == 0 { self.occurrence_of(component) } else { None })
     }
 
+    /// The pattern of components that placed each copy, by the copy's id.
+    pub(crate) fn pattern_copy_owners(&self) -> std::collections::HashMap<u64, u64> {
+        self.features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().map(move |copy| (*copy, f.id))),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// For each component the pattern `feature` lists, whether the placement it copied it from is gone
+    /// (#41887). [`Document::pattern_seed_at`] then gives a copy: the component's first placement is
+    /// one a pattern made, or the pattern's `seeds` name one of its own copies or a copy made from
+    /// those. Copying that would move the copies on at every rebuild. A copy another pattern made can
+    /// be named, as by an edit of `seeds`. `owners`: [`Document::pattern_copy_owners`]. Empty for a
+    /// pattern that lists no component.
+    pub(crate) fn pattern_seeds_lost(&self, feature: &crate::Feature, owners: &std::collections::HashMap<u64, u64>) -> Vec<bool> {
+        let crate::FeatureKind::Pattern { components, seeds, .. } = &feature.kind else { return Vec::new() };
+        (0..components.len())
+            .map(|listing| {
+                let Some(seed) = self.pattern_seed_at(components, seeds, listing) else { return false };
+                let Some(maker) = owners.get(&seed.id) else { return false };
+                !seeds.contains(&seed.id) || self.pattern_copies_from(*maker, feature.id, owners)
+            })
+            .collect()
+    }
+
+    /// Whether the pattern `id` is `from` or copies, directly or through other patterns, what it placed.
+    fn pattern_copies_from(&self, id: u64, from: u64, owners: &std::collections::HashMap<u64, u64>) -> bool {
+        let mut stack = vec![id];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if id == from {
+                return true;
+            }
+            if visited.insert(id)
+                && let Some(crate::FeatureKind::Pattern { features, seeds, .. }) = self.feature(id).map(|f| &f.kind)
+            {
+                stack.extend(features.iter().map(|f| f.0));
+                stack.extend(seeds.iter().filter_map(|seed| owners.get(seed)));
+            }
+        }
+        false
+    }
+
     /// Whether a pattern of `components` lists one of them more than once (#34451): its copies are
     /// then told apart by their block, not by their component.
     pub fn lists_a_component_twice(components: &[u64]) -> bool {
@@ -1335,7 +1382,8 @@ impl Document {
     /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
     /// component; for a chained pattern (no `components`, so no `seeds`), the one the placement it
     /// copies follows (else the one the component pattern it copies names); else the first
-    /// placement of its component.
+    /// placement of its component. Copies whose seed is gone, and those a chained pattern
+    /// made of them, follow nothing and are left out.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -1347,17 +1395,27 @@ impl Document {
             by_id.insert(o.id, o.component);
             first_of.entry(o.component).or_insert(o.id);
         }
+        let owners = self.pattern_copy_owners();
+        if owners.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        // The patterns that lost a seed, and the ones that copy them.
+        let mut stopped = std::collections::HashSet::new();
         let mut out = std::collections::BTreeMap::new();
         // Each component pattern's placements, its seeds and its copies, in the order
         // `reconcile_component_patterns` gathers them: a chained pattern copies them in this order.
         let mut placed_by: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
         for (index, feature) in self.features.iter().enumerate() {
-            if index >= marker || feature.suppressed {
-                continue;
-            }
             let crate::FeatureKind::Pattern { occurrences, seeds, components, features, .. } = &feature.kind else {
                 continue;
             };
+            let lost = self.pattern_seeds_lost(feature, &owners);
+            if lost.contains(&true) || features.iter().any(|f| stopped.contains(&f.0)) {
+                stopped.insert(feature.id);
+            }
+            if index >= marker || feature.suppressed || (components.is_empty() && stopped.contains(&feature.id)) {
+                continue;
+            }
             if !self.is_component_pattern(feature.id) {
                 continue;
             }
@@ -1427,6 +1485,9 @@ impl Document {
                     (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| (o.id, o.component))).collect();
                 for (i, &copy_id) in occurrences.iter().enumerate() {
                     let Some(&Some((seed_id, component))) = i.checked_div(per).and_then(|listing| listed.get(listing)) else { continue };
+                    if i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
+                        continue;
+                    }
                     if seed_id != copy_id && by_id.get(&copy_id) == Some(&component) {
                         out.entry(copy_id).or_insert(seed_id);
                     }
@@ -1435,7 +1496,10 @@ impl Document {
             }
             // A chained pattern's lineage is walked once per component, not once per copy.
             let mut chained = std::collections::HashMap::new();
-            for &copy_id in occurrences {
+            for (i, &copy_id) in occurrences.iter().enumerate() {
+                if i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
+                    continue;
+                }
                 let Some(&comp) = by_id.get(&copy_id) else { continue };
                 let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
                 // A chained pattern's copies follow the placement its source pattern copies.
