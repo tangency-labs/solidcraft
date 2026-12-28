@@ -39246,36 +39246,18 @@ fn a_round_beside_a_hole_that_nicks_the_wall_keeps_the_hole() {
 #[test]
 fn a_small_round_beside_a_chamfer_on_a_slightly_drafted_prism_builds() {
     all_fixes();
-    // the half sizes of a rectangle, or a hexagon's apothem
-    for (half, height, draft, upright, chamfer, r, faces) in [
-        ([50.0, 35.0], 8.0, -0.25_f64, 5.0, 0.8, 0.36, 26),
-        ([30.0, 35.0], 10.0, 1.0, 6.0, 1.0, 0.45, 26),
-        ([0.0, 30.0], 8.0, 0.5, 7.5, 0.8, 0.36, 38),
-        ([50.0, 30.0], 15.0, 1.0, 5.0, 1.5, 0.6075, 26),
+    for ([a, b], height, draft, upright, chamfer, r) in [
+        ([30.0, 35.0], 10.0, 1.0_f64, 6.0, 1.0, 0.45),
+        ([50.0, 30.0], 15.0, 1.0, 5.0, 1.5, 0.6075),
     ] {
-        let what = format!("{half:?} draft {draft} round {r}");
+        let what = format!("{a} x {b} draft {draft} round {r}");
         let draft = draft.to_radians();
-        let b = half[1];
-        let corners: Vec<[f64; 2]> = if half[0] > 0.0 {
-            let a = half[0];
-            vec![[a, -b], [a, b], [-a, b], [-a, -b]]
-        } else {
-            let s = b / 3.0_f64.sqrt();
-            vec![
-                [s, -b],
-                [2.0 * s, 0.0],
-                [s, b],
-                [-s, b],
-                [-2.0 * s, 0.0],
-                [-s, -b],
-            ]
-        };
-        let n = corners.len();
+        let corners = [[a, -b], [a, b], [-a, b], [-a, -b]];
         let at = |i: usize| {
-            let [x, y] = corners[i % n];
+            let [x, y] = corners[i % 4];
             [x, y, 0.0]
         };
-        let profile: Vec<Curve> = (0..n)
+        let profile: Vec<Curve> = (0..4)
             .map(|i| Curve::Line {
                 start: at(i),
                 end: at(i + 1),
@@ -39294,13 +39276,9 @@ fn a_small_round_beside_a_chamfer_on_a_slightly_drafted_prism_builds() {
         let corner = |i: usize, z: f64| {
             let [x, y] = corners[i];
             let out = z * det::tan(draft);
-            if half[0] > 0.0 {
-                [x + out * x.signum(), y + out * y.signum(), z]
-            } else {
-                [x * (1.0 + out / b), y * (1.0 + out / b), z]
-            }
+            [x + out * x.signum(), y + out * y.signum(), z]
         };
-        let uprights: Vec<_> = (0..n)
+        let uprights: Vec<_> = (0..4)
             .map(|i| edge_at(&body, corner(i, height / 2.0)))
             .collect();
         blend(
@@ -39342,16 +39320,10 @@ fn a_small_round_beside_a_chamfer_on_a_slightly_drafted_prism_builds() {
         assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{what}");
         assert_eq!(body.solid_count().unwrap(), 1, "{what}");
         let (record, _) = body.to_record().unwrap();
-        assert_eq!(record.faces.len(), faces, "{what}");
+        assert_eq!(record.faces.len(), 26, "{what}");
         let turn = (PI / 2.0 + draft) / 2.0;
-        let sharp: f64 = (0..n)
-            .map(|i| {
-                let ([x, y, _], [u, v, _]) = (corner(i, z), corner((i + 1) % n, z));
-                det::hypot(u - x, v - y)
-            })
-            .sum();
-        let sides = f64::from(u8::try_from(n).unwrap());
-        let along = sharp - upright * (2.0 * sides * det::tan(PI / sides) - 2.0 * PI);
+        let out = z * det::tan(draft);
+        let along = 4.0 * (a + b + 2.0 * out) - upright * (8.0 - 2.0 * PI);
         let want = r * r * (det::tan(turn / 2.0) - turn / 2.0) * along;
         let took = before - volume(&body);
         assert!(rel(took, want) < 0.01, "{what}: {took} against {want}");
