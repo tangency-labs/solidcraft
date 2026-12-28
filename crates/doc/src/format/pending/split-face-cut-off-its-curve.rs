@@ -2,9 +2,10 @@
 //! where the cut would also run across the faces away from the curve (a curve that goes more than
 //! about a quarter turn round a cylinder to each side). A split by a sketch saved before this
 //! change with no direction gets `cuts_off_curve`, so it rebuilds with the pieces it was saved
-//! with, now with a warning where the cut leaves the curve. The last release opens a design with
-//! this change with a warning about the newer format: it makes such a cut without a word, as it
-//! always did, and keeps the field it cannot read.
+//! with, now with a warning where the cut leaves the curve. The step sees the split alone, so
+//! `Document::from_json` takes the field off again where the sketch's planar curves split. The last
+//! release opens a design with this change with a warning about the newer format: it makes such a
+//! cut without a word, as it always did, and keeps the field it cannot read.
 use serde_json::Value;
 
 /// Each feature by itself; one it changes has this word (see `README.md`).

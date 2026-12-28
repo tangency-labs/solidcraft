@@ -3215,7 +3215,7 @@ pub(crate) fn derive_feature_bodies(f: &Feature, before: &ModelState, after: &Mo
 /// no planar curves to split with (construction geometry aside) and has 3D curves. A sketch
 /// with planar curves splits with them, as it always has.
 fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
-    st.sketch(id).is_some_and(|ss| !ss.sketch.wires.is_empty() && ss.sketch.curves.iter().all(|c| c.construction))
+    st.sketch(id).is_some_and(|ss| ss.sketch.splits_with_wires())
 }
 
 /// The 3D sketch curve `w` as its exact segments end to end: a drawn arc as its arc, a drawn
@@ -3249,18 +3249,13 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
 }
 
 /// What to do with a closed 3D curve one cut can't follow.
-const SPLIT_IN_PARTS: &str = "Split the faces along a plane that crosses the curve first, then split each part along its own part of the curve";
+const SPLIT_IN_PARTS: &str = "First split the faces along one or more planes that cut the curve into parts, each going no more than about a \
+     quarter turn round, then split along each part as a 3D curve of its own";
 
 /// What a split by 3D curve `id` does away from the curve, in words; `p` is where it does.
 fn split_stray_note(id: &str, stray: &kernel::api::CutStray, p: Vec3) -> String {
-    let why = if stray.turned {
-        format!("3D curve `{id}` goes too far round the faces to be cut in one direction")
-    } else if stray.on_faces {
-        format!("closed 3D curve `{id}` can't be cut in one direction along itself only")
-    } else {
-        format!("closed 3D curve `{id}` is up to {:.3} mm off the faces, so it is swept through them", stray.off)
-    };
-    format!("{why}: the cut also runs where the curve is not, at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
+    let why = if stray.turned { "goes too far round the faces to be cut in one direction" } else { "is swept through the faces in one direction" };
+    format!("3D curve `{id}` {why}: the cut also runs where the curve is not, at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
 }
 
 /// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
@@ -42398,7 +42393,12 @@ fn eval_feature_kind(
                     ));
                 }
                 if !undirected.is_empty() {
-                    for stray in kernel::curves3d_strays(&mb.body, &picked, &split_tool, &nb)? {
+                    let strays = match kernel::curves3d_strays(&mb.body, &picked, &split_tool, &nb) {
+                        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                        // The split is made: a look at it that fails takes nothing away.
+                        other => other.unwrap_or_default(),
+                    };
+                    for stray in strays {
                         // Saved to cut wherever its sweep meets the faces: only a curve that turns
                         // too far round them does anything else.
                         if *swept_through && !stray.turned {
@@ -42408,7 +42408,9 @@ fn eval_feature_kind(
                         // Where the body is shown, not in the frame it is stored in.
                         let at = crate::apply_point(&body_world(doc, &mb), stray.at);
                         let note = split_stray_note(id, &stray, at);
-                        if stray.closed && stray.on_faces && !*cuts_off_curve {
+                        // Where the faces face the sweep all along the curve, they are cut along
+                        // it and elsewhere, which can be what the picks ask for.
+                        if stray.closed && stray.turned && !*cuts_off_curve {
                             return Err(DocError::Invalid(format!("Split Face: {note}. {SPLIT_IN_PARTS}")));
                         }
                         partial_splits.push(note);

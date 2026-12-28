@@ -7411,11 +7411,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *swept_through = true;
         }
-        // So does one saved before a cut that leaves its closed 3D curve was refused.
+        // So does one saved before a cut that leaves its closed 3D curve was refused, by the sketch it has.
         if let (
-            FeatureKind::SplitFace { cuts_off_curve: true, .. },
-            FeatureKind::SplitFace { sketch: Some(_), direction: None, cuts_off_curve, .. },
+            FeatureKind::SplitFace { cuts_off_curve: true, sketch: was, .. },
+            FeatureKind::SplitFace { sketch: now @ Some(_), direction: None, cuts_off_curve, .. },
         ) = (&old.kind, &mut kind)
+            && was == now
         {
             *cuts_off_curve = true;
         }

@@ -4,7 +4,9 @@
 use solidcore::geom::curve_sweep as k;
 use solidcore::geom::vector3d::Vec3;
 
-pub use k::{inside, span_on_faces, Crossing, Lie, SweepRefusal, ALONG_FACE};
+use crate::{Body, Error, Order, Result};
+
+pub use k::{span_on_faces, Crossing, SweepRefusal, ALONG_FACE};
 
 fn vec([x, y, z]: [f64; 3]) -> Vec3 {
     Vec3::new(x, y, z)
@@ -34,43 +36,147 @@ pub fn sweep_direction(
     samples: &[Sample],
     given: Option<[f64; 3]>,
 ) -> Result<[f64; 3], SweepRefusal> {
-    k::sweep_direction(&kernel_samples(samples), given.map(vec)).map(arr)
-}
-
-fn kernel_samples(samples: &[Sample]) -> Vec<k::Sample> {
-    samples
+    let samples: Vec<k::Sample> = samples
         .iter()
         .map(|s| k::Sample {
             at: vec(s.at),
             feet: s.feet.iter().map(|(p, n)| (vec(*p), vec(*n))).collect(),
         })
-        .collect()
-}
-
-/// How a curve lies to the faces it splits under the unit sweep `dir` ([`k::lie`]); `None` where a
-/// sample has no foot on them.
-#[must_use]
-pub fn lie(samples: &[Sample], dir: [f64; 3]) -> Option<Lie> {
-    k::lie(&kernel_samples(samples), vec(dir))
-}
-
-/// The first of `points`, points of an edge a split made, that is off all of `curves`, polylines
-/// within `chord` of curves that lie within `off` of the faces of a body of size `size`
-/// ([`k::off_curves`]).
-#[must_use]
-pub fn off_curves(
-    points: &[[f64; 3]],
-    curves: &[Vec<[f64; 3]>],
-    chord: f64,
-    off: f64,
-    size: f64,
-) -> Option<[f64; 3]> {
-    let points: Vec<Vec3> = points.iter().copied().map(vec).collect();
-    let curves: Vec<Vec<Vec3>> = curves
-        .iter()
-        .map(|c| c.iter().copied().map(vec).collect())
         .collect();
-    k::off_curves(&points, &curves, chord, off, size).map(arr)
+    k::sweep_direction(&samples, given.map(vec)).map(arr)
+}
+
+/// A curve in space that split faces, as [`Body::stray_cuts`] looks at it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitCurve {
+    /// Points along the curve, end to end.
+    pub points: Vec<[f64; 3]>,
+    /// The furthest a point of the curve is from the polyline through them.
+    pub chord: f64,
+    /// The unit direction it was swept along.
+    pub along: [f64; 3],
+}
+
+/// An edge a split made, by its number in the result, and the faces of the body before it that
+/// it runs across.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cut {
+    /// The edge in the split body.
+    pub edge: usize,
+    /// The faces it was cut across, of the body that was split.
+    pub faces: Vec<usize>,
+}
+
+/// A curve whose cut also runs where no curve is ([`k::Stray`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stray {
+    /// Which curve.
+    pub curve: usize,
+    /// A point of the cut that is on no curve.
+    pub at: [f64; 3],
+    /// The curve is closed.
+    pub closed: bool,
+    /// One direction can't cut the face along the curve: the face turns away from it.
+    pub turned: bool,
+}
+
+/// How many points inside each edge are looked at.
+const EDGE_LOOKS: usize = 7;
+
+impl Body {
+    /// Which of `curves`, swept to split the faces `faces` of this body, also cut them where no
+    /// curve is: `split` is the result and `cuts` the edges the split made. Each curve at most once,
+    /// in their order, first where one direction can't cut the face along it ([`k::stray`]). It
+    /// finds wrong cuts and does not prove the others right.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a curve with a number that is not finite, and stopped work. An edge the
+    /// kernel can't read is passed over; where it can't say whether a curve's point is on a face,
+    /// the point is taken not to be, and a face with no normal there not to turn away.
+    pub fn stray_cuts(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        curves: &[SplitCurve],
+        split: (&Body, &Order),
+        cuts: &[Cut],
+    ) -> Result<Vec<Stray>> {
+        let curves = curves
+            .iter()
+            .map(|c| self.laid(order, faces, c))
+            .collect::<Result<Vec<_>>>()?;
+        // The number each curve has among those that could be read.
+        let (numbers, laid): (Vec<usize>, Vec<k::Laid>) = curves
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some((i, c?)))
+            .unzip();
+        let mut out: Vec<Stray> = Vec::new();
+        for cut in cuts {
+            let points = unless_stopped(split.0.edge_points(split.1, cut.edge, EDGE_LOOKS))?;
+            let Some(points) = points else { continue };
+            let points: Vec<Vec3> = points.into_iter().map(vec).collect();
+            for s in k::stray(&points, &cut.faces, &laid) {
+                let Some(curve) = numbers.get(s.curve).copied() else {
+                    continue;
+                };
+                let found = Stray {
+                    curve,
+                    at: arr(s.at),
+                    closed: s.closed,
+                    turned: s.turned,
+                };
+                match out.iter_mut().find(|o| o.curve == curve) {
+                    Some(o) if found.turned && !o.turned => *o = found,
+                    Some(_) => {}
+                    None => out.push(found),
+                }
+            }
+        }
+        out.sort_by_key(|s| s.curve);
+        Ok(out)
+    }
+
+    /// `curve` with the faces among `faces` each point along it is on.
+    fn laid(&self, order: &Order, faces: &[usize], curve: &SplitCurve) -> Result<Option<k::Laid>> {
+        let finite = |p: &[f64; 3]| p.iter().all(|x| x.is_finite());
+        if !(curve.points.iter().all(finite) && finite(&curve.along) && curve.chord.is_finite()) {
+            return Err(Error::Argument);
+        }
+        let points: Vec<Vec3> = curve.points.iter().copied().map(vec).collect();
+        let (points, near) = k::laid(&points);
+        // A curve with no extent lies nowhere.
+        if near <= 0.0 {
+            return Ok(None);
+        }
+        let mut feet = Vec::new();
+        for (i, p) in points.iter().enumerate() {
+            for f in faces {
+                let foot = unless_stopped(self.point_on_face(order, *f, arr(*p), near))?;
+                feet.extend(foot.flatten().map(|at| (i, *f, at)));
+            }
+        }
+        let asked: Vec<(usize, [f64; 3])> = feet.iter().map(|(_, f, at)| (*f, *at)).collect();
+        let normals = unless_stopped(self.face_normals_at_points(order, &asked))?;
+        let mut normals = normals.unwrap_or_default().into_iter();
+        let mut on: Vec<(Vec3, Vec<k::Foot>)> = points.into_iter().map(|p| (p, vec![])).collect();
+        for (i, face, at) in feet {
+            let normal = normals.next().flatten().map(|n| vec(n.value));
+            let at = vec(at);
+            if let Some((_, feet)) = on.get_mut(i) {
+                feet.push(k::Foot { face, at, normal });
+            }
+        }
+        Ok(k::Laid::new(&on, vec(curve.along), curve.chord))
+    }
+}
+
+/// What the kernel answered, `None` where it could not; stopped work is passed on.
+fn unless_stopped<T>(answer: Result<T>) -> Result<Option<T>> {
+    match answer {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        other => Ok(other.ok()),
+    }
 }
 
 /// A line swept along a direction: the plane strip through `origin` spanned by the unit `u`

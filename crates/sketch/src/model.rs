@@ -1253,6 +1253,13 @@ pub struct Sketch {
 }
 
 impl Sketch {
+    /// Whether a split by this sketch is by its 3D curves where none are named: it has some, and no
+    /// planar curves but construction geometry.
+    #[must_use]
+    pub fn splits_with_wires(&self) -> bool {
+        !self.wires.is_empty() && self.curves.iter().all(|c| c.construction)
+    }
+
     /// Everything of the sketch a numerical solve's residuals can read besides its constraints
     /// (which a solve reads through its residual blocks, with the values it is solving for), as
     /// text that tells any two such states apart: for remembering the solver's runs

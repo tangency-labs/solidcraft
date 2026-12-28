@@ -475,7 +475,7 @@ fn a_loop_too_far_round_a_cylinder_strays() {
     let points: Vec<Vec3> = wire.iter().map(PathSeg::start).collect();
     let (_, strays) = split_undirected(&b, back, vec![wire]);
     let [s] = strays[..] else { panic!("{strays:?}") };
-    assert!(s.wire == 0 && s.closed && s.on_faces && s.turned && s.off < 0.01, "{s:?}");
+    assert!(s.wire == 0 && s.closed && s.turned, "{s:?}");
     let nearest = points.iter().map(|p| (*p - s.at).len()).fold(f64::INFINITY, f64::min);
     assert!(nearest > 1.0 && ((s.at.x * s.at.x + s.at.y * s.at.y).sqrt() - 20.0).abs() < 1e-3, "{s:?} {nearest}");
     // Beside a loop that cuts rightly, only the one that strays is named.
@@ -521,4 +521,19 @@ fn a_cut_swept_through_by_design_does_not_stray() {
     let tool = SplitTool::Plane(Plane::XY.offset(30.0));
     let split = split_faces(&b, &[face], &tool).unwrap();
     assert_eq!(curves3d_strays(&b, &[face], &tool, &split).unwrap(), []);
+}
+
+/// A 184° flat arc is run on right round the wall and halves it, as a 120° one does: that the wall
+/// turns away at its last 2° changes nothing, so it is not named.
+#[test]
+fn an_arc_past_half_a_turn_does_not_stray() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 20.0, 60.0).unwrap();
+    for degrees in [120.0f64, 184.0] {
+        let u = 0.5 * degrees.to_radians();
+        let a = Vec3::new(-20.0 * u.det_cos(), 20.0 * u.det_sin(), 30.0);
+        let arc = vec![PathSeg::Arc { a, center: Vec3::new(0.0, 0.0, 30.0), axis: Vec3::Z, angle: 2.0 * u }];
+        let (split, strays) = split_undirected(&b, Vec3::new(-20.0, 0.0, 5.0), vec![arc]);
+        assert_eq!(areas(&split).iter().filter(|a| rel(**a, 1200.0 * PI) < 1e-6).count(), 2, "{degrees}: {:?}", areas(&split));
+        assert_eq!(strays, [], "{degrees}");
+    }
 }

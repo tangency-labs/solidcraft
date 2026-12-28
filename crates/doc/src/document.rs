@@ -11110,12 +11110,30 @@ impl Document {
                 crate::frame_corners::read_coped(corner, corners, coped);
             }
         }
+        d.clear_planar_cuts_off_curve();
         // A design from elsewhere may nest groups too deep, loop, or name things that are gone.
         if let Some((groups, order)) = d.browser_pruned() {
             (d.browser_groups, d.browser_order) = (groups, order);
         }
         Ok(d)
     }
+    /// `cuts_off_curve` off for the splits by a sketch's planar curves: the format step sets it by the
+    /// split alone, and sees no sketch. Kept, it would let the split take a 3D curve later that a
+    /// new split refuses.
+    fn clear_planar_cuts_off_curve(&mut self) {
+        let by_wires: std::collections::HashSet<u64> = self
+            .features
+            .iter()
+            .filter(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if sketch.splits_with_wires()))
+            .map(|f| f.id)
+            .collect();
+        for f in &mut self.features {
+            if let FeatureKind::SplitFace { sketch: Some(sketch), wires, cuts_off_curve, .. } = &mut f.kind {
+                *cuts_off_curve &= !wires.is_empty() || by_wires.contains(&sketch.0);
+            }
+        }
+    }
+
     /// What this design holds that a plain JSON design can't carry: binary data, which only a
     /// container keeps, as parts of their own. Empty when the design saves as JSON whole.
     pub fn binary_data(&self) -> Vec<&'static str> {

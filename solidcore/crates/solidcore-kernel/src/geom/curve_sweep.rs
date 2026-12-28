@@ -65,7 +65,6 @@ pub fn sweep_direction(samples: &[Sample], given: Option<Vec3>) -> Result<Vec3, 
                 .and_then(|(_, n)| n.unitize().ok())
         })
         .collect();
-    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
     if normals.is_empty() {
         // No face under the curve to measure against: a given direction stands as it is.
         return match given {
@@ -141,85 +140,234 @@ pub fn slant(normal: Vec3, dir: Vec3) -> f64 {
     normal.dot(dir).abs()
 }
 
-/// How a curve lies to the faces it splits, over all its samples ([`lie`]).
+fn finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// The share of a curve's extent it may lie off a face and still be taken as drawn on it.
+const ON_FACE: f64 = 1e-3;
+
+/// The share of a curve's extent within which a point is on its swept sheet.
+const ON_SHEET: f64 = 1e-4;
+
+/// The pieces [`laid`] has a curve's points in, at most this share of its extent long.
+const PIECE: f64 = 1.0 / 64.0;
+
+/// The largest distance of `points` from the first of them: at least half their extent, at most
+/// all of it. 0 for none.
+fn extent<'a>(points: impl IntoIterator<Item = &'a Point3>) -> f64 {
+    let mut points = points.into_iter();
+    let Some(first) = points.next() else {
+        return 0.0;
+    };
+    points.map(|p| p.distance(*first)).fold(0.0, f64::max)
+}
+
+/// The polyline `points` with every segment cut into pieces short beside its extent, so that what
+/// a long segment lies on is seen along it, and how far from a face a point of it may be to count
+/// as on the face.
+#[must_use]
+pub fn laid(points: &[Point3]) -> (Vec<Point3>, f64) {
+    let size = extent(points);
+    let mut out: Vec<Point3> = points.first().copied().into_iter().collect();
+    for w in points.windows(2) {
+        let [a, b] = w else { continue };
+        let pieces = (a.distance(*b) / (PIECE * size)).ceil().clamp(1.0, 128.0) as u32;
+        out.extend((1..pieces).map(|i| *a + (*b - *a) * (f64::from(i) / f64::from(pieces))));
+        out.push(*b);
+    }
+    (out, ON_FACE * size)
+}
+
+/// A face a curve's point lies on.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Lie {
-    /// The furthest a sample is from the faces.
-    pub off: f64,
-    /// At some sample the face turns away from the sweep: its normal there is within
-    /// [`ALONG_FACE`] of square to the direction, or points against it.
+pub struct Foot {
+    /// Which face.
+    pub face: usize,
+    /// The face's point nearest the curve's.
+    pub at: Point3,
+    /// The face's normal there, where it has one.
+    pub normal: Option<Vec3>,
+}
+
+/// A stretch of a curve between two points of its polyline.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    ends: [Point3; 2],
+    /// Where the stretch is on the faces.
+    on: Option<On>,
+}
+
+/// How a stretch of a curve lies on the faces.
+#[derive(Clone, Copy, Debug)]
+struct On {
+    /// The furthest an end is from them.
+    off: f64,
+    /// The faces turn away from the sweep there: at an end the normal of every face it is on is
+    /// within [`ALONG_FACE`] of square to the direction, or points against it.
+    turned: bool,
+}
+
+/// A swept curve and how it lies on the faces it splits, to look over the cut it made
+/// ([`stray`]).
+#[derive(Clone, Debug)]
+pub struct Laid {
+    pieces: Vec<Piece>,
+    along: Vec3,
+    closed: bool,
+    /// The faces some stretch of it is on.
+    faces: Vec<usize>,
+    /// The first point and the furthest another is from it.
+    ball: (Point3, f64),
+    /// The radius a face may have where it turns past the sweep.
+    radius: f64,
+    /// How far a point may be from the sheet and still be on it.
+    slack: f64,
+}
+
+impl Laid {
+    /// The curve through `points`, each with the faces it is on (none where it is off them), no
+    /// point of the curve further than `chord` from its polyline, swept along the unit `along`.
+    #[must_use]
+    pub fn new(points: &[(Point3, Vec<Foot>)], along: Vec3, chord: f64) -> Option<Self> {
+        let ((first, _), (last, _)) = (points.first()?, points.last()?);
+        let on = |(p, feet): &(Point3, Vec<Foot>)| {
+            let off = feet.iter().map(|f| f.at.distance(*p)).reduce(f64::min)?;
+            let away = |n: Vec3| n.unitize().is_ok_and(|n| n.dot(along) < ALONG_FACE);
+            Some(On {
+                off,
+                turned: feet.iter().all(|f| f.normal.is_some_and(away)),
+            })
+        };
+        let mut faces = Vec::new();
+        let mut pieces = Vec::with_capacity(points.len());
+        for w in points.windows(2) {
+            let [a, b] = w else { continue };
+            let both = on(a).zip(on(b)).map(|(a, b)| On {
+                off: a.off.max(b.off),
+                turned: a.turned || b.turned,
+            });
+            if both.is_some() {
+                let shared = |f: &&Foot| b.1.iter().any(|g| g.face == f.face);
+                faces.extend(a.1.iter().filter(shared).map(|f| f.face));
+            }
+            pieces.push(Piece {
+                ends: [a.0, b.0],
+                on: both,
+            });
+        }
+        faces.sort_unstable();
+        faces.dedup();
+        let size = extent(points.iter().map(|p| &p.0));
+        let lying = points.iter().filter(|p| !p.1.is_empty()).map(|p| &p.0);
+        Some(Self {
+            pieces,
+            along,
+            closed: closes(*first, *last),
+            faces,
+            ball: (*first, size),
+            radius: extent(lying),
+            slack: chord + ON_SHEET * size,
+        })
+    }
+
+    /// How far errors can move the cut along a stretch `off` from the faces. With the error
+    /// `e = off + slack` it is up to `e / ALONG_FACE` where the sweep crosses a face at 1° or more
+    /// (see [`ALONG_FACE`]). Where a face of radius `r` turns past the sweep, it falls away from
+    /// it by `s² / 2r` over a distance `s`, so there the cut moves by up to `sqrt(2re)`; a face
+    /// that turns that far along the curve has a radius of about the curve's extent on the faces
+    /// at most, which is taken for `r`.
+    fn reach(&self, off: f64) -> f64 {
+        let e = off + self.slack;
+        e / ALONG_FACE + (2.0 * self.radius * e).sqrt() + self.slack
+    }
+
+    /// Whether errors alone can put the cut along the curve at `p`.
+    fn by(&self, p: Point3) -> bool {
+        let off = self.pieces.iter().filter_map(|s| s.on);
+        let most = self.reach(off.map(|on| on.off).fold(0.0, f64::max));
+        p.distance(self.ball.0) <= self.ball.1 + most
+            && self.pieces.iter().any(|s| {
+                let [a, b] = s.ends;
+                let reach = self.reach(s.on.map_or(0.0, |on| on.off));
+                segment_point_distance(a, b, p).0 <= reach
+            })
+    }
+
+    /// The stretches of the curve whose sweep passes `p`.
+    fn sweeping(&self, p: Point3) -> impl Iterator<Item = &Piece> + '_ {
+        let seen = move |q: Point3| q - self.along * q.dot(self.along);
+        let p = seen(p);
+        self.pieces.iter().filter(move |s| {
+            let [a, b] = s.ends;
+            segment_point_distance(seen(a), seen(b), p).0 <= self.slack
+        })
+    }
+}
+
+/// A cut that runs where its curve is not ([`stray`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stray {
+    /// Which curve's sweep made it.
+    pub curve: usize,
+    /// A point of the cut that is on no curve.
+    pub at: Point3,
+    /// The curve is closed.
+    pub closed: bool,
+    /// The faces turn away from the sweep along the curve, and the cut is across one the curve is
+    /// on: one direction can't cut that face along the curve.
     pub turned: bool,
 }
 
-/// How the curve sampled at `samples` lies to the faces under the unit sweep `dir`: each sample
-/// read at the foot nearest it. `None` for no samples, a sample with no foot, or numbers that are
-/// not finite.
-#[must_use]
-pub fn lie(samples: &[Sample], dir: Vec3) -> Option<Lie> {
-    if samples.is_empty() {
-        return None;
-    }
-    let mut out = Lie {
-        off: 0.0,
-        turned: false,
-    };
-    for s in samples {
-        let (off, n) = s
-            .feet
-            .iter()
-            .map(|(p, n)| (s.at.distance(*p), n))
-            .min_by(|a, b| a.0.total_cmp(&b.0))?;
-        let along = n.unitize().ok()?.dot(dir);
-        if !(off.is_finite() && along.is_finite()) {
-            return None;
-        }
-        out.off = out.off.max(off);
-        out.turned |= along < ALONG_FACE;
-    }
-    Some(out)
-}
-
-/// The parameters [`off_curves`] reads an edge at: seven, evenly spaced inside its interval.
-#[must_use]
-pub fn inside([from, to]: [f64; 2]) -> [f64; 7] {
-    [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875].map(|s| from + (to - from) * s)
-}
-
-/// The first of `points`, points of an edge a split made, that is further from all of `curves` than
-/// errors can move the cut along a curve: a cut that runs where no curve is.
+/// Which of `curves` made a cut where no curve is. `cut` are points of an edge the split made
+/// across `faces`.
 ///
-/// Each of `curves` is a polyline no point of its curve is further than `chord` from, and `off` is
-/// the furthest a curve was found from the faces, so together an error `e = off + chord`. Where the
-/// sweep crosses a face at 1° or more that moves the cut by up to `e / ALONG_FACE` (see
-/// [`ALONG_FACE`]). Where a face of radius `ρ` turns past the sweep it falls away from it by
-/// `s² / 2ρ` over a distance `s`, so there the cut moves by up to `sqrt(2ρe)`. A face that turns
-/// that far within a body of size `size` has a radius of about that at most, and `size` is taken
-/// for `ρ`. A point is given only past both together. `None` where every point is that near a
-/// curve, which does not say that the edge is between them.
+/// A point counts where it is further from every curve than errors can move the cut along it
+/// ([`Laid`]), and was swept there from a stretch of a curve that is on the faces. A stretch off the
+/// faces is meant to be swept onto them, and an open curve is run on past its ends and through to
+/// the far side, so for an open one a point counts only where the stretch it was swept from is
+/// one where the face has turned away.
+///
+/// This finds a wrong cut by a point of it. That it finds none does not say the cut is right.
 #[must_use]
-pub fn off_curves(
-    points: &[Point3],
-    curves: &[Vec<Point3>],
-    chord: f64,
-    off: f64,
-    size: f64,
-) -> Option<Point3> {
-    let e = off + chord;
-    let reach = e / ALONG_FACE + (2.0 * size * e).sqrt() + chord;
-    let near = |p: Point3| {
-        curves
-            .iter()
-            .flat_map(|c| c.windows(2))
-            .filter_map(|w| match w {
-                [a, b] => Some(segment_point_distance(*a, *b, p).0),
-                _ => None,
-            })
-            .fold(f64::INFINITY, f64::min)
+pub fn stray(cut: &[Point3], faces: &[usize], curves: &[Laid]) -> Vec<Stray> {
+    let far: Vec<Point3> = cut
+        .iter()
+        .copied()
+        .filter(|p| finite(*p) && !curves.iter().any(|c| c.by(*p)))
+        .collect();
+    if far.is_empty() {
+        return Vec::new();
+    }
+    let made = |c: &Laid| cut.iter().all(|p| c.sweeping(*p).next().is_some());
+    let made: Vec<(usize, &Laid)> = curves
+        .iter()
+        .enumerate()
+        .filter(|&(_, c)| made(c))
+        .collect();
+    let meant = |p: Point3| {
+        let mut pieces = made.iter().flat_map(|(_, c)| c.sweeping(p));
+        pieces.any(|s| s.on.is_none())
     };
-    points.iter().copied().find(|p| {
-        let d = near(*p);
-        d.is_finite() && d > reach
-    })
+    let far: Vec<Point3> = far.into_iter().filter(|p| !meant(*p)).collect();
+    made.iter()
+        .filter_map(|(curve, c)| {
+            let from_turned =
+                |p: &&Point3| c.sweeping(**p).any(|s| s.on.is_some_and(|on| on.turned));
+            let across = faces.iter().any(|f| c.faces.contains(f));
+            let at = if c.closed {
+                far.first()
+            } else {
+                far.iter().filter(|_| across).find(from_turned)
+            };
+            Some(Stray {
+                curve: *curve,
+                at: *at?,
+                closed: c.closed,
+                turned: across && c.pieces.iter().any(|s| s.on.is_some_and(|on| on.turned)),
+            })
+        })
+        .collect()
 }
 
 /// The heights `span` along the sweep `dir`, told along the axis of a cylinder whose reference
@@ -1121,71 +1269,168 @@ mod tests {
         assert_eq!(loop_turn(&square, Vec3::ZERO), None);
     }
 
-    /// A curve on a cylinder of radius 1 about z, swept along x: at 60° round, the normal leans
-    /// cos 60° = 0.5 to the sweep; at 89.5° sin 0.5° = 0.0087, under sin 1°, so the wall has
-    /// turned away, as it has at 120°, where the normal points against the sweep.
+    /// Points on a wall of radius 20 about z, `degrees` round it at height `z`, on face 0.
+    fn on_wall(points: &[(f64, f64)]) -> Vec<(Point3, Vec<Foot>)> {
+        points
+            .iter()
+            .map(|(degrees, z)| {
+                let (s, c) = det::sin_cos(degrees.to_radians());
+                let at = Vec3::new(20.0 * c, 20.0 * s, *z);
+                let normal = Some(Vec3::new(c, s, 0.0));
+                (
+                    at,
+                    vec![Foot {
+                        face: 0,
+                        at,
+                        normal,
+                    }],
+                )
+            })
+            .collect()
+    }
+
+    /// The ellipse `half` degrees round to each side of +x and 12 up and down, in 1° steps or less.
+    fn wall_loop(half: f64) -> Vec<(Point3, Vec<Foot>)> {
+        let points: Vec<(f64, f64)> = (0..=720)
+            .map(|i| {
+                let (s, c) = det::sin_cos(f64::from(i % 720) * PI / 360.0);
+                (half * c, 12.0 * s)
+            })
+            .collect();
+        on_wall(&points)
+    }
+
+    fn wall_point(degrees: f64, z: f64) -> Point3 {
+        on_wall(&[(degrees, z)])[0].0
+    }
+
+    /// A loop 100° to each side of the sweep: its end at z = 0 is also swept onto the wall at 80°,
+    /// inside the loop, whose edge is at z = 12 sqrt(1 - 0.64) = 7.2 there. That cut is the
+    /// loop's and is on no curve. One on the loop is not named, nor is one the sheet can't have made.
     #[test]
-    fn a_curve_turns_away_where_the_faces_do() {
-        // cos and sin of 0°, 60°, 89.5° and 120°.
-        let at = |c: f64, s: f64| Sample {
-            at: Vec3::new(c, s, 0.0) * 1.25,
-            feet: vec![
-                (Vec3::new(-c, -s, 0.0), Vec3::new(-c, -s, 0.0)),
-                (Vec3::new(c, s, 0.0), Vec3::new(c, s, 0.0)),
-            ],
+    fn a_loop_past_a_quarter_turn_strays() {
+        let wide = Laid::new(&wall_loop(100.0), Vec3::X, 1e-3).unwrap();
+        let curves = [wide];
+        let strayed = stray(&[wall_point(80.0, 0.0)], &[0], &curves);
+        let want = Stray {
+            curve: 0,
+            at: wall_point(80.0, 0.0),
+            closed: true,
+            turned: true,
         };
-        let (front, side) = (at(1.0, 0.0), at(0.5, 0.866_025_403_784_438_6));
-        let l = lie(&[front.clone(), side.clone()], Vec3::X).unwrap();
-        assert!((l.off - 0.25).abs() < 1e-12 && !l.turned, "{l:?}");
-        for (c, s) in [
-            (0.008_726_535_498_373_935, 0.999_961_923_064_171_2),
-            (-0.5, 0.866_025_403_784_438_6),
-        ] {
-            assert!(lie(&[front.clone(), at(c, s)], Vec3::X).unwrap().turned);
+        assert_eq!(strayed, [want]);
+        assert_eq!(stray(&[wall_point(80.0, 7.2)], &[0], &curves), []);
+        assert_eq!(stray(&[wall_point(0.0, 30.0)], &[0], &curves), []);
+        // Swept through to the far side it is a stray too: that is the same wall.
+        assert!(stray(&[wall_point(180.0, 12.0)], &[0], &curves)[0].turned);
+        // Across a face the curve is not on, one direction may be all that was asked for.
+        assert!(!stray(&[wall_point(180.0, 12.0)], &[1], &curves)[0].turned);
+        // 80° to each side the wall faces the sweep all along the loop.
+        let curves = [Laid::new(&wall_loop(80.0), Vec3::X, 1e-3).unwrap()];
+        assert!(!stray(&[wall_point(180.0, 12.0)], &[0], &curves)[0].turned);
+    }
+
+    /// Where a point of the curve is on two faces, one that faces the sweep is enough: a rim is cut
+    /// along a flat face, whatever the wall beside it does.
+    #[test]
+    fn a_rim_does_not_turn_away() {
+        let mut rim = wall_loop(100.0);
+        for (p, feet) in &mut rim {
+            feet.push(Foot {
+                face: 1,
+                at: *p,
+                normal: Some(Vec3::X),
+            });
         }
-        assert_eq!(lie(&[], Vec3::X), None);
-        let lost = Sample {
-            at: Vec3::X,
-            feet: vec![],
+        let curves = [Laid::new(&rim, Vec3::X, 1e-3).unwrap()];
+        assert!(!stray(&[wall_point(180.0, 12.0)], &[0], &curves)[0].turned);
+    }
+
+    /// The part of a loop above the wall's end is swept onto it on purpose; the part on the wall is
+    /// looked at as before.
+    #[test]
+    fn a_loop_partly_off_the_faces_is_looked_at_where_it_is_on_them() {
+        let mut wide = wall_loop(100.0);
+        for (p, feet) in &mut wide {
+            if p.z > 5.0 {
+                feet.clear();
+            }
+        }
+        let curves = [Laid::new(&wide, Vec3::X, 1e-3).unwrap()];
+        assert!(stray(&[wall_point(80.0, 0.0)], &[0], &curves)[0].turned);
+        assert_eq!(stray(&[wall_point(180.0, 12.0)], &[0], &curves), []);
+    }
+
+    /// An open arc is run on right round the wall: 92° to each side it still cuts along itself and
+    /// its continuation. One that rises as it goes round is swept from past the turn onto the wall
+    /// at another height: 100° round at z = 10 falls on 80°, where the curve is at z = 8.
+    #[test]
+    fn an_open_curve_strays_only_from_where_the_wall_has_turned() {
+        let arc = |half: f64, rise: f64| {
+            let points: Vec<(f64, f64)> = (-200..=200)
+                .map(|i| (half * f64::from(i) / 200.0, rise * f64::from(i) / 200.0))
+                .collect();
+            [Laid::new(&on_wall(&points), Vec3::X, 1e-3).unwrap()]
         };
-        assert_eq!(lie(&[front, lost], Vec3::X), None);
+        for degrees in [100.0, 135.0, 180.0] {
+            assert_eq!(
+                stray(&[wall_point(degrees, 0.0)], &[0], &arc(92.0, 0.0)),
+                []
+            );
+        }
+        let found = stray(&[wall_point(80.0, 10.0)], &[0], &arc(100.0, 10.0));
+        assert!(
+            matches!(
+                found[..],
+                [Stray {
+                    closed: false,
+                    turned: true,
+                    ..
+                }]
+            ),
+            "{found:?}"
+        );
+        assert_eq!(stray(&[wall_point(80.0, 8.0)], &[0], &arc(100.0, 10.0)), []);
     }
 
-    /// Off a line along x by `off` = 0.01, a sweep 1° from the face moves the crossing 0.01 / sin 1°
-    /// = 0.573: a cut 0.5 away may be the curve's own, one 0.7 away is not. The nearest of several
-    /// curves counts, and so does a curve's end.
+    /// The error that can move a cut is each curve's own, and the size is the curve's: 0.02 off the
+    /// wall one loop's cut may be some 2 mm away, and a second loop on the wall keeps its 1 mm.
     #[test]
-    fn a_cut_is_off_the_curves_only_past_what_the_sweep_can_move_it() {
-        let x = |t: f64| Vec3::new(t, 0.0, 0.0);
-        let line = vec![x(0.0), x(5.0), x(10.0)];
-        let p = |y: f64| Vec3::new(3.0, y, 0.0);
-        let one = std::slice::from_ref(&line);
-        assert_eq!(off_curves(&[p(0.0), p(0.5)], one, 0.0, 0.01, 0.0), None);
-        assert_eq!(
-            off_curves(&[p(0.5), p(0.7)], one, 0.0, 0.01, 0.0),
-            Some(p(0.7))
-        );
-        let beside = vec![Vec3::new(0.0, 0.7, 0.0), Vec3::new(10.0, 0.7, 0.0)];
-        assert_eq!(
-            off_curves(&[p(0.7)], &[line.clone(), beside], 0.0, 0.01, 0.0),
-            None
-        );
-        assert_eq!(off_curves(&[x(11.0)], one, 0.0, 0.01, 0.0), Some(x(11.0)));
-        // A polyline 0.01 from its curve allows for that too: (0.01 + 0.01) / sin 1° + 0.01 = 1.156.
-        assert_eq!(off_curves(&[p(1.1)], one, 0.01, 0.01, 0.0), None);
-        assert_eq!(off_curves(&[p(1.2)], one, 0.01, 0.01, 0.0), Some(p(1.2)));
-        // On a wall of radius 50 that turns past the sweep the same error moves it sqrt(2 · 50 · 0.01)
-        // = 1 more: 1.573 in all.
-        assert_eq!(off_curves(&[p(1.5)], one, 0.0, 0.01, 50.0), None);
-        assert_eq!(off_curves(&[p(1.6)], one, 0.0, 0.01, 50.0), Some(p(1.6)));
-        // No curve to be off, and a point that is no number.
-        assert_eq!(off_curves(&[p(1.0)], &[], 0.0, 0.0, 0.0), None);
-        assert_eq!(off_curves(&[p(f64::NAN)], one, 0.0, 0.0, 0.0), None);
+    fn a_curve_off_the_faces_does_not_hide_another() {
+        let mut rough = wall_loop(20.0);
+        for (p, _) in &mut rough {
+            *p = Vec3::new(p.x, p.y, p.z + 40.0) + Vec3::X * 0.02;
+        }
+        let of = |p: &[(Point3, Vec<Foot>)]| Laid::new(p, Vec3::X, 1e-3).unwrap();
+        let curves = [of(&wall_loop(100.0)), of(&rough)];
+        let (wide, off) = (curves[0].reach(0.0), curves[1].reach(0.0));
+        assert!(wide > 0.5 && wide < 1.5 && off < wide, "{wide} {off}");
+        assert!(stray(&[wall_point(80.0, 0.0)], &[0], &curves)[0].turned);
+        // A tenth the size, a tenth the limit but for the chord.
+        let small: Vec<_> = wall_loop(100.0)
+            .into_iter()
+            .map(|(p, feet)| {
+                (
+                    p * 0.1,
+                    feet.into_iter()
+                        .map(|f| Foot {
+                            at: f.at * 0.1,
+                            ..f
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let small = Laid::new(&small, Vec3::X, 1e-4).unwrap();
+        assert!((small.reach(0.0) * 10.0 - wide).abs() < 1e-9 * wide);
     }
 
     #[test]
-    fn an_edge_is_read_inside_its_interval() {
-        let t = inside([2.0, 10.0]);
-        assert_eq!(t, [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+    fn a_long_line_is_looked_at_along_it() {
+        let (points, near) = laid(&[Vec3::ZERO, Vec3::X * 64.0, Vec3::X * 64.0]);
+        assert_eq!((points.len(), near), (66, 0.064));
+        assert_eq!(points[1], Vec3::X);
+        assert_eq!(laid(&[]).0, []);
+        assert_eq!(laid(&[Vec3::X, Vec3::X]).0.len(), 2);
     }
 }

@@ -1231,7 +1231,7 @@ fn a_loop_too_far_round_a_wall_is_refused() {
         let n = s.doc.features.len();
         let r = s.execute("solid.split_face", &json!({"faces": [at], "body": "B", "sketch": "W"}));
         let said = r.as_ref().err().map(ToString::to_string).unwrap_or_default();
-        assert!(said.contains("too far round the faces") && said.contains("Split the faces along a plane"), "{middle}: {r:?}");
+        assert!(said.contains("too far round the faces") && said.contains("First split the faces along"), "{middle}: {r:?}");
         assert_eq!(s.doc.features.len(), n);
         assert_eq!(wall_pieces(&mut s).len(), 1, "nothing was split");
     }
@@ -1315,6 +1315,125 @@ fn a_helix_round_a_wall_is_split_with_a_warning() {
     run(&mut s, "sketch.finish", json!({}));
     let r = run(&mut s, "solid.split_face", json!({"faces": [on_wall(45.0)], "body": "B", "sketch": "L"}));
     assert!(r["warning"].is_null(), "{r}");
+}
+
+/// `W`, a closed 3D spline round the circle of radius `r` about z at height `z`.
+fn circle_3d(s: &mut Session, r: f64, z: f64) {
+    let points: Vec<[f64; 3]> = (0..=72)
+        .map(|i| {
+            let u = f64::from(i % 72) * 5f64.to_radians();
+            [r * u.det_cos(), r * u.det_sin(), z]
+        })
+        .collect();
+    run(s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    run(s, "sketch.spline3d", json!({"points": points}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A 3D curve along the foot of a round boss, or the rim of a round pocket, with the flat face it is
+/// on and the one behind both picked, divides the one behind: a disc of 64π = 201.06 mm² there. Flat
+/// faces never turn away from the sweep, so it isn't refused; it says the cut is off the curve.
+#[test]
+fn an_edge_of_a_boss_or_pocket_still_splits_the_face_behind() {
+    for (corner, height, base, operation, back) in [([-30, -30, -10], 10, [0, 0, 0], "join", -10.0), ([-30, -30, -20], 20, [0, 0, -10], "cut", -20.0)]
+    {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 60, "width": 60, "height": height, "body_name": "B"}));
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": 8, "height": 10, "operation": operation, "targets": ["B"]}));
+        circle_3d(&mut s, 8.0, 0.0);
+        let r = run(&mut s, "solid.split_face", json!({"faces": [[25, 25, 0], [25, 25, back]], "body": "B", "sketch": "W"}));
+        let said = r["warning"].as_str().unwrap_or_default();
+        assert!(said.contains("does not cross 1 of the 2") && said.contains("also runs where the curve is not"), "{operation}: {said}");
+        assert!(!said.contains("too far round"), "{operation}: {said}");
+        let a = body_faces(&mut s, "B");
+        let discs = a.iter().filter(|x| (**x - 64.0 * std::f64::consts::PI).abs() < 0.01).count();
+        assert_eq!(discs, 2, "{operation}: the boss's top or pocket's floor, and the new one: {a:?}");
+    }
+}
+
+/// The loop 100° to each side, moved up so that it runs over the wall's top edge: what is left of
+/// it on the wall can't be cut in one direction either, so it is refused, not cut wrongly without a word.
+#[test]
+fn a_wide_loop_over_the_edge_of_the_wall_is_refused() {
+    let mut s = round_wall();
+    let points: Vec<[f64; 3]> = (0..=72)
+        .map(|i| {
+            let t = std::f64::consts::TAU * f64::from(i % 72) / 72.0;
+            let [x, y, _] = on_wall(180.0 + 100.0 * t.det_cos());
+            [x, y, 55.0 + 12.0 * t.det_sin()]
+        })
+        .collect();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.spline3d", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = s.execute("solid.split_face", &json!({"faces": [[-20, 0, 10]], "body": "B", "sketch": "W"}));
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains("too far round the faces")), "{r:?}");
+}
+
+/// What counts as off the curve goes by the curve and the wall, not by the body: a wide loop on a pin
+/// of diameter 10 is refused on a plate of 2000 × 2000 as on a small one, and a 70° loop still cuts
+/// its π · 5 · (70° in radians) · 4 = 76.76 mm² without a word.
+#[test]
+fn a_loop_on_a_small_pin_on_a_large_plate_is_looked_at() {
+    for (size, half, refused) in [(60.0, 100.0, true), (2000.0, 100.0, true), (2000.0, 70.0, false)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-size / 2.0, -size / 2.0, -10], "length": size, "width": size, "height": 10, "body_name": "B"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 5, "height": 20, "operation": "join", "targets": ["B"]}));
+        let points: Vec<[f64; 3]> = (0..=72)
+            .map(|i| {
+                let t = std::f64::consts::TAU * f64::from(i % 72) / 72.0;
+                let u = (180.0 + half * t.det_cos()).to_radians();
+                [5.0 * u.det_cos(), 5.0 * u.det_sin(), 10.0 + 4.0 * t.det_sin()]
+            })
+            .collect();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        run(&mut s, "sketch.spline3d", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        let r = s.execute("solid.split_face", &json!({"faces": [[-5, 0, 18]], "body": "B", "sketch": "W"}));
+        if refused {
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("too far round the faces")), "{size}: {r:?}");
+        } else {
+            assert!(r.as_ref().is_ok_and(|r| r["warning"].is_null()), "{r:?}");
+            let a = body_faces(&mut s, "B");
+            assert!(a.iter().any(|x| (x - 76.76).abs() < 0.05), "{a:?}");
+        }
+    }
+}
+
+/// A split by planar curves saved before is marked as an old one by the format step, which sees no
+/// sketch; opened, it is not, so an edit to a wide 3D curve is refused as a new split is. One by a
+/// 3D curve keeps the mark with its own sketch and loses it with another.
+#[test]
+fn an_old_split_by_planar_curves_does_not_take_a_wide_loop() {
+    let mark = |s: &Session| {
+        let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for f in doc["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "split_face") {
+            f["cuts_off_curve"] = Value::Bool(true);
+        }
+        crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+    };
+    let marked = |s: &Session| s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { cuts_off_curve: true, .. }));
+    for planar in [true, false] {
+        let mut s = round_wall();
+        if planar {
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "First"}));
+            run(&mut s, "sketch.line", json!({"points": [[-30, 50], [30, 50]]}));
+            run(&mut s, "sketch.finish", json!({}));
+        } else {
+            loop_on_the_wall(&mut s, "First", 180.0, 40.0, 72);
+        }
+        loop_on_the_wall(&mut s, "Wide", 180.0, 100.0, 72);
+        run(&mut s, "solid.split_face", json!({"faces": [on_wall(180.0)], "body": "B", "sketch": "First"}));
+        let mut s = mark(&s);
+        assert_eq!(marked(&s), !planar);
+        let id = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let params = json!({"faces": [on_wall(180.0)], "body": "B", "sketch": "Wide"});
+        let r = s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.split_face", "params": params}));
+        assert!(r.is_err() || s.model.result(id).unwrap().error.is_some(), "planar {planar}: {r:?}");
+    }
 }
 
 /// The loop 100° to each side of -x as the 0.75.0 and 0.76.0 releases split and saved it, the wall
