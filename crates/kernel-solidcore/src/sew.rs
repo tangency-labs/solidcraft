@@ -1845,7 +1845,7 @@ fn uses_of<'a>(
         .collect()
 }
 
-fn domain_of(surface: &b::Surface, pcs: &[Vec<Curve2>]) -> Option<[[f64; 2]; 2]> {
+pub(crate) fn domain_of(surface: &b::Surface, pcs: &[Vec<Curve2>]) -> Option<[[f64; 2]; 2]> {
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for c in pcs.iter().flatten() {
         let points: Vec<[f64; 2]> = match c {
