@@ -193,7 +193,8 @@ fn a_nut_picked_by_the_centre_of_a_hole_with_its_bolt_sits_under_the_plate() {
 
 /// An M4 bolt's shank has a radius of 2 mm, the longest step the search for a hole takes from the
 /// point, so a nut picked by the centre of the hole's far rim took the bolt for the hole: it sat at
-/// the bolt's head, as M3 where no size was given. It sits under the plate, as with the rim picked.
+/// an end of the bolt, as M3 where no size was given. It sits under the plate, as with the rim picked,
+/// also where the point is a little beside the axis.
 #[test]
 fn an_m4_nut_picked_by_the_centre_of_a_hole_with_its_bolt_sits_under_the_plate() {
     for (thick, length) in [(6.0, 16), (9.0, 25), (25.0, 40)] {
@@ -208,9 +209,9 @@ fn an_m4_nut_picked_by_the_centre_of_a_hole_with_its_bolt_sits_under_the_plate()
             run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M4", "length": length, "at": [[x + 2.25, 11.0, thick]]}));
         }
         // An M4 hex nut is 3.2 mm high (ISO 4032).
-        for (name, x, size) in [("Unsized", 17.0, None), ("Sized", 43.0, Some("M4"))] {
+        for (name, x, off, size) in [("Unsized", 17.0, 0.0, None), ("Sized", 43.0, 0.0, Some("M4")), ("Beside", 17.0, 0.05, None)] {
             let nut = |at: Value, name: &str| json!({"family": "hex_nut", "size": size, "at": [at], "name": name});
-            let inserted = run(&mut s, "parts.insert", nut(json!([x, 11.0, 0.0]), name));
+            let inserted = run(&mut s, "parts.insert", nut(json!([x + off, 11.0, 0.0]), name));
             assert_eq!(inserted["size"], "M4", "{thick} mm, {name}");
             let (lo, hi) = bounds(&s, name);
             assert!(hi[2].abs() < 1e-3 && (lo[2] + 3.2).abs() < 1e-3, "{thick} mm, {name}: {lo:?} to {hi:?}");
@@ -219,7 +220,7 @@ fn an_m4_nut_picked_by_the_centre_of_a_hole_with_its_bolt_sits_under_the_plate()
     }
 }
 
-/// A pick beside a shaft still seats the part on the shaft. Only a pick inside it, on its axis, does not.
+/// A pick beside a shaft still seats the part on the shaft. Only a pick deep inside it does not.
 #[test]
 fn a_pick_beside_a_shaft_still_finds_the_shaft() {
     let mut s = crate::session();
