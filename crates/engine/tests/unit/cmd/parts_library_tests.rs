@@ -153,7 +153,9 @@ fn a_nut_picked_by_the_centre_of_a_hole_with_its_bolt_sits_under_the_plate() {
     assert!(refused.as_ref().is_err_and(|e| e.contains("no cylindrical face there")), "{refused:?}");
     // An M8 hex nut is 6.8 mm high (ISO 4032), below the rim it is picked at.
     for (name, x, rim) in [("Plain", 12.0, 0.0), ("Stepped", 52.0, 4.0)] {
-        run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M8", "at": [[x, 12.0, rim]], "name": name}));
+        // no size: the hole gives it, as it does by its rim
+        let nut = run(&mut s, "parts.insert", json!({"family": "hex_nut", "at": [[x, 12.0, rim]], "name": name}));
+        assert_eq!(nut["size"], "M8", "{name}");
         let (lo, hi) = bounds(&s, name);
         assert!((hi[2] - rim).abs() < 1e-3 && (lo[2] - (rim - 6.8)).abs() < 1e-3, "{name}: {lo:?} to {hi:?}");
         assert!((lo[0] + hi[0] - 2.0 * x).abs() < 1e-3 && (lo[1] + hi[1] - 24.0).abs() < 1e-3, "{name}: {lo:?} to {hi:?}");

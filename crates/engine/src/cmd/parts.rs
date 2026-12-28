@@ -2831,7 +2831,15 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
     } else if p.get("at").is_some_and(|v| !v.is_null()) {
         let at = hole_picks(p, cmd)?.first().copied().ok_or_else(none)?;
         let scene = hole_scene(s);
-        let (wall, _) = hole_wall_in(scene.as_ref(), at)?.ok_or_else(|| bad(cmd, "the point at `at` is on no hole: give `size`"))?;
+        let found = match hole_wall_in(scene.as_ref(), at)? {
+            Some(found) => Some(found),
+            // The centre of a hole that something stands in, as `insert` seats the part there.
+            None if super::joints::placement_at(s, at).is_some_and(|path| outward_normal(s, &path, at).is_none()) => {
+                hole_centred_at(scene.as_ref(), at)?
+            }
+            None => None,
+        };
+        let (wall, _) = found.ok_or_else(|| bad(cmd, "the point at `at` is on no hole: give `size`"))?;
         // By `at` a tapped hole sizes a part without a thread of its own by its diameter, as before.
         (2.0 * wall.radius, screw_at(s, &wall).filter(|t| !t.1 || screws_into(family)))
     } else {
@@ -3774,6 +3782,13 @@ fn hole_centred_at(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWal
             continue;
         }
         for face in 0..b.body.face_count() {
+            // Its rims are asked for only where `a` is on its axis: that question reads the whole body.
+            let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, .. }) = solidcraft_kernel::face_surface(&b.body, face) else {
+                continue;
+            };
+            if cad_geom::vec_geom::line_point_distance(origin, axis.vec(), a) > 2.0 * tol {
+                continue;
+            }
             let Some(c) = solidcraft_kernel::cylinder_between_rims(&b.body, face).filter(|c| c.internal) else { continue };
             let near =
                 cad_geom::cylinder::rim_centred_near(a.into(), c.axis_point.into(), Vec3::from(c.axis).into(), c.radius, [c.start, c.end], tol);
