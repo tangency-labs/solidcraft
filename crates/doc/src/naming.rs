@@ -1916,6 +1916,20 @@ pub fn vertex_names(b: &ModelBody) -> Vec<String> {
     vertex_name_index(b).names.clone()
 }
 
+/// Name a picked B-rep point only when exactly one vertex occupies it and the
+/// incident faces identify that vertex by history. A pick radius is not evidence
+/// of identity: a different corner may be very close, or even coincident.
+pub fn exact_vertex_name_at(b: &ModelBody, point: Vec3) -> Option<String> {
+    let vertices = vertex_name_index(b);
+    let mut at = vertices.names.iter().enumerate().filter(|(i, _)| b.body.vertex_point(*i) == Some(point));
+    let (index, name) = at.next()?;
+    if at.next().is_some() || name.is_empty() {
+        return None;
+    }
+    let hit = locate_vertex(b, name, point).ok()?;
+    (hit.verified && hit.vertex == index).then(|| name.clone())
+}
+
 /// Names of `body`'s vertices from `incident` face indices and face names `faces`.
 pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u32>], faces: &[String]) -> Vec<String> {
     let mut names: Vec<String> = incident

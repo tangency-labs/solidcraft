@@ -9701,6 +9701,113 @@ fn a_chip_lights_its_face_by_name_after_the_faces_are_renumbered() {
     assert!(context::current_sels(&app.session, &entry, &mut names).is_empty());
 }
 
+/// #43290: a cut keeps the body and one corner, but removes the other.
+#[test]
+fn vertex_pills_follow_the_cut_in_the_box_queue_and_transcript() {
+    use cad_values::Vec3;
+    use solidcraft_engine::{Sel, Session};
+    let (mut app, script, ctx) = app_with_script();
+    app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    *app.agent_chat.attach_selection = false;
+    let corners = [Vec3::new(40.0, 30.0, 20.0), Vec3::ZERO].map(|point| Sel::Vertex { body: "Body1".into(), point });
+    control(&mut app, &ctx, &json!({"open": true})).unwrap();
+    // The first message is sent, the second waits behind it and the third is still being typed.
+    for n in 0..3 {
+        app.agent_chat.input = "Compare ".into();
+        for corner in &corners {
+            let at = app.agent_chat.input.chars().count();
+            pick_pill(&mut app, at, std::slice::from_ref(corner));
+            app.agent_chat.input.push(' ');
+        }
+        if n < 2 {
+            let text = std::mem::take(&mut app.agent_chat.input);
+            send(&mut app, &ctx, text);
+        }
+    }
+    let at = app.agent_chat.items.iter().position(|i| matches!(i, Item::User { .. })).unwrap();
+    let Item::User { text, context: original, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+    let (text, original) = (text.clone(), original.clone());
+    let check = |app: &mut SolveApp, cut: bool| {
+        refresh_gone(app);
+        let flags = [cut, false];
+        assert_eq!(app.agent_chat.gone.sent[&at], flags);
+        assert_eq!(app.agent_chat.gone.pending[0], flags);
+        assert_eq!(app.agent_chat.gone.pills, flags);
+        assert_eq!(app.agent_chat.gone.historical, flags);
+        let picked = composer_context_json(app);
+        assert_eq!(picked[0]["items"][0]["names"] == json!([]), cut);
+        assert_eq!(picked[0]["items"][0]["detail"].as_str().unwrap().contains("historical point only"), cut);
+        assert_ne!(picked[1]["items"][0]["names"], json!([]));
+        for (i, corner) in corners.iter().enumerate() {
+            let group = (i + 1) as u32;
+            for hover in [
+                panel::Hovered::Pill(app.agent_chat.pills[i].id),
+                panel::Hovered::Group { sent: true, at, group },
+                panel::Hovered::Group { sent: false, at: 0, group },
+            ] {
+                app.agent_chat.hovered = Some(hover);
+                light_hovered(app);
+                let expected = if flags[i] { &[][..] } else { std::slice::from_ref(corner) };
+                assert_eq!(hovered_chip(app), expected);
+            }
+        }
+        let Item::User { text: shown, context: saved, .. } = &app.agent_chat.items[at] else { panic!("sent item") };
+        assert_eq!((shown, saved), (&text, &original));
+    };
+    check(&mut app, false);
+    app.run("solid.box", json!({"operation":"cut","targets":["Body1"],"length":10,"width":10,"height":10,"corner":[35,25,15]})).unwrap();
+    check(&mut app, true);
+    app.run("edit.undo", json!({})).unwrap();
+    check(&mut app, false);
+    app.run("edit.redo", json!({})).unwrap();
+    check(&mut app, true);
+
+    // A close and reopen of the panel leaves both markers and their message intact.
+    control(&mut app, &ctx, &json!({"open": false})).unwrap();
+    control(&mut app, &ctx, &json!({"open": true})).unwrap();
+    check(&mut app, true);
+    // Reopen the design bytes against the retained conversation. Chat is not part of the design file.
+    let bytes = app.session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).unwrap();
+    for reuse in [false, true] {
+        let reopened = Session::opened_container_at(&bytes, "corners.sc", Default::default(), reuse).unwrap().0;
+        let running = std::mem::replace(&mut app.session, reopened);
+        check(&mut app, true);
+        app.session = running;
+    }
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    let prompt = script.calls().pop().expect("queued follow-up");
+    assert_eq!(prompt.matches("historical point only").count(), 1, "{prompt}");
+}
+
+#[test]
+fn vertex_pills_reject_coincident_replacements_and_legacy_points() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let (mut app, _script, _ctx) = app_with_script();
+    app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let pick = Sel::Vertex { body: "Body1".into(), point: Vec3::new(40.0, 30.0, 20.0) };
+    let capture = |app: &mut SolveApp| context::describe(&mut app.session, std::slice::from_ref(&pick)).items.remove(0);
+    let original = capture(&mut app);
+    let almost = Sel::Vertex { body: "Body1".into(), point: Vec3::new(39.999, 30.0, 20.0) };
+    let near = context::describe(&mut app.session, &[almost]);
+    assert!(near.items[0].names.is_empty(), "a nearby point is not a vertex");
+    let mut legacy = original.clone();
+    legacy.names.clear();
+    let mut cache = None;
+    let mut hover = |app: &SolveApp, item: &context::Entry| lit(&mut cache, &app.session, std::iter::once(item));
+    assert_eq!(hover(&app, &original).as_slice(), std::slice::from_ref(&pick));
+    assert!(hover(&app, &legacy).is_empty(), "a saved coordinate alone proves nothing");
+    // A narrower extension reaches the same point from inside the notch. Its end face is new.
+    app.run("solid.box", json!({"operation":"cut","targets":["Body1"],"length":10,"width":10,"height":10,"corner":[35,25,15]})).unwrap();
+    app.run("solid.box", json!({"operation":"join","targets":["Body1"],"length":6,"width":3,"height":3,"corner":[34,27,17]})).unwrap();
+    let replacement = capture(&mut app);
+    assert_eq!(hover(&app, &replacement).as_slice(), std::slice::from_ref(&pick), "fresh pick");
+    assert!(!original.same_item(&replacement));
+    assert!(hover(&app, &original).is_empty());
+    assert!(hover(&app, &legacy).is_empty());
+}
+
 /// Editing a queued message: the marks that are left keep their groups (numbered 1, 2, ... again), a
 /// mark that was taken out drops its picks as in the message box, a mark typed by hand stands for
 /// nothing, and what Attach selection added (never placed) stays.

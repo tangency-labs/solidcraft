@@ -241,12 +241,16 @@ impl std::fmt::Debug for Picture {
 /// again when the design or the chips change, or a section's cut face they name comes or goes.
 #[derive(Default)]
 pub struct Gone {
-    /// The design (its session and address) and the chips' version the flags below are for.
-    key: Option<(u64, usize, u64)>,
+    /// The design (session, address and revision) and the chips' version the flags below are for.
+    key: Option<(u64, usize, u64, u64)>,
     /// Per sent message (its place in the conversation): a flag per chip.
     pub sent: std::collections::HashMap<usize, Vec<bool>>,
     /// A flag per pill in the box (parallel to [`AgentChat::pills`]): one of its items has gone.
     pub pills: Vec<bool>,
+    /// Per queued message, in the same order as its context items.
+    pending: Vec<Vec<bool>>,
+    /// Which composer pills include an unresolved body vertex.
+    historical: Vec<bool>,
     /// The chips that name a cut face, which [`crate::cut_face`] looks for in the design as it is,
     /// each with whether the flags above count it as gone.
     cuts: Vec<(context::Entry, bool)>,
@@ -2783,6 +2787,7 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
         }
         // The text already carries the selection and quotes, so there is no context to show again;
         // what the user asked stays as typed.
+        chat.chips_version += 1;
         chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new(), request: Some(request) });
     }
     if !chat.pending.is_empty() {
@@ -2997,7 +3002,7 @@ fn switched_design_note(prev_name: &str, now_name: &str, now_path: Option<&str>)
 /// Work out again which chips point at things that have left the design, when the design or the
 /// chips changed since last time.
 pub fn refresh_gone(app: &mut SolveApp) {
-    let key = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize, app.agent_chat.chips_version);
+    let key = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize, app.session.revision, app.agent_chat.chips_version);
     let gone = &app.agent_chat.gone;
     if gone.key == Some(key) && gone.cuts.iter().all(|(e, gone)| context::cut_is_gone(&app.session, e) == *gone) {
         return;
@@ -3011,12 +3016,25 @@ pub fn refresh_gone(app: &mut SolveApp) {
             sent.insert(n, context.items.iter().map(|e| context::is_gone(&app.session, e, &mut names)).collect());
         }
     }
-    let pills = app.agent_chat.pills.iter().map(|p| p.context.items.iter().any(|e| context::is_gone(&app.session, e, &mut names))).collect();
+    let mut flags = |c: &Context| c.items.iter().map(|e| context::is_gone(&app.session, e, &mut names)).collect::<Vec<_>>();
+    let pending = app.agent_chat.pending.iter().map(|p| flags(&p.context)).collect();
+    let (pills, historical) = app
+        .agent_chat
+        .pills
+        .iter()
+        .map(|p| {
+            let gone = flags(&p.context);
+            (gone.contains(&true), context::historical_vertex(&p.context, &gone, None))
+        })
+        .unzip();
     let messages = app.agent_chat.items.iter().filter_map(|item| if let Item::User { context, .. } = item { Some(context) } else { None });
-    let entries = messages.chain(app.agent_chat.pills.iter().map(|p| &p.context)).flat_map(|c| &c.items);
+    let entries = messages
+        .chain(app.agent_chat.pending.iter().map(|p| &p.context))
+        .chain(app.agent_chat.pills.iter().map(|p| &p.context))
+        .flat_map(|c| &c.items);
     let cuts = entries.filter(|e| e.sels.first().is_some_and(|x| x.cut().is_some()));
     let cuts = cuts.map(|e| (e.clone(), context::cut_is_gone(&app.session, e))).collect();
-    app.agent_chat.gone = Gone { key: Some(key), sent, pills, cuts };
+    app.agent_chat.gone = Gone { key: Some(key), sent, pills, pending, historical, cuts };
 }
 
 /// What the open chat's chips name of a section's cut, as far as it is not known to be gone.
@@ -3081,7 +3099,7 @@ pub(crate) fn lit<'a>(
     use std::hash::{Hash, Hasher};
     let entries: Vec<&context::Entry> = entries.collect();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (session.uid, Arc::as_ptr(&session.doc) as usize).hash(&mut hasher);
+    (session.uid, Arc::as_ptr(&session.doc) as usize, session.revision).hash(&mut hasher);
     for e in &entries {
         // What it stands for too: two entries that read the same can point at different things
         // (an entry without persistent names lights its selection as it was picked). `Sel` holds
@@ -3201,6 +3219,8 @@ pub(crate) fn composer_context_json(app: &SolveApp) -> Vec<Value> {
                 .items
                 .iter()
                 .map(|i| {
+                    let mut i = i.clone();
+                    i.resolve_vertex_for_agent(&app.session);
                     json!({
                         "label": i.label,
                         "detail": i.detail,
@@ -3364,6 +3384,7 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     if app.agent_chat.state() == State::Busy {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
+        chat.chips_version += 1;
         chat.pending.push(Pending { text, image, context, files, quotes, request: None });
         return;
     }
@@ -3415,7 +3436,7 @@ fn submit(
     // The agent gets the quoted text as blockquotes and the selection as text after the message;
     // the conversation shows compact pills and chips.
     let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
-    let text = context::with_context(&prompt, &context);
+    let text = context::with_context(&app.session, &prompt, context);
     match app.agent_chat.state() {
         State::Ready => start_turn_with(app, text, image, at, files, Some(request), interrupted.then_some(INTERRUPT_NOTE)),
         s => {
@@ -3656,6 +3677,7 @@ pub fn remove_pending(app: &mut SolveApp, index: usize) {
     let chat = &mut app.agent_chat;
     if index < chat.pending.len() {
         chat.pending.remove(index);
+        chat.chips_version += 1;
     }
     chat.pending_edit = None;
 }
@@ -5110,7 +5132,7 @@ fn after_turn_background(
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
     let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
-    let text = context::with_context(&prompt, &context);
+    let text = context::with_context(session, &prompt, context);
     let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
     start_turn_with_on(chat, session, None, text, image, at, files, Some(request), interrupted.then_some(INTERRUPT_NOTE), view_png);
 }
