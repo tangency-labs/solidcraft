@@ -6567,3 +6567,92 @@ fn a_chamfer_whose_band_never_comes_to_its_end_does_not_take_the_end_off() {
         }
     }
 }
+
+/// The same where the band goes round so much of the cylinder that its box holds the end it never
+/// comes to (tangency-labs/solidcraft#39951). On the edge at +x, at the cylinder's seam, the retry
+/// with one offset traced a band from the top round to the top again: the trim took the foot off
+/// with most of the part, 158,908 of 263,448 mm3 for the chamfer. That band is refused, with the
+/// kernel's own choices and with every fix on (which refuse the chamfer sooner).
+///
+/// What may come off, by sections square to the edge: a chamfer of s takes at most s^2 / 2 of each,
+/// over an edge of 73.08 here 9,076. The rounds of 13.73 and 15.26 take 2,496 and 3,686: the area
+/// between the flat, the cylinder and the ball; a tenth more is allowed. The round of 8.57 fits
+/// nowhere at the foot (no ball inside the cylinder touches it and the flat beside the edge there).
+#[test]
+fn a_blend_whose_band_goes_round_the_part_does_not_take_the_end_off_it_never_comes_to() {
+    // the radius, the height, the flat's y at the foot and at the top, the size, the most it takes
+    for (r, height, foot, top, kind, size, most) in [
+        (
+            38.4270,
+            69.6298,
+            -11.1720,
+            -29.3432,
+            Blend::Chamfer,
+            15.7600,
+            9_076.0,
+        ),
+        (
+            25.6883,
+            17.5253,
+            9.3395,
+            -4.7532,
+            Blend::Round,
+            13.7343,
+            2_746.0,
+        ),
+        (
+            25.6883,
+            17.5253,
+            9.3395,
+            -4.7532,
+            Blend::Round,
+            15.2603,
+            4_055.0,
+        ),
+        (15.8819, 14.3993, 7.0674, -0.5755, Blend::Round, 8.5742, 0.0),
+    ] {
+        // the flat a height more at each end; what lies before it goes
+        let cut = [
+            [2.0 * foot - top, -height],
+            [2.0 * top - foot, 2.0 * height],
+            [-9.0 * (r + height), 2.0 * height],
+            [-9.0 * (r + height), -height],
+        ];
+        let sides: Vec<sweep::Curve> = (0..4)
+            .map(|i| {
+                let [start, end] = [cut[i], cut[(i + 1) % 4]].map(|[y, z]| [-2.0 * r, y, z]);
+                sweep::Curve::Line { start, end }
+            })
+            .collect();
+        let middle = f64::midpoint(foot, top);
+        let x = det::sqrt(r * r - middle * middle);
+        for (x, fixed) in [(x, false), (-x, false), (x, true), (-x, true)] {
+            if fixed {
+                all_fixes();
+            } else {
+                session::set_thread_fixes([]).unwrap();
+            }
+            let what = format!("radius {r}, {kind:?} {size}, the edge at x = {x}, fixed {fixed}");
+            let corner = sweep::DraftCorner::default();
+            let tool = sweep::extrude(&sides, [1.0, 0.0, 0.0], 4.0 * r, 0.0, corner, true);
+            let b = with_tool(
+                make_cylinder([0.0; 3], r, height).unwrap(),
+                tool.unwrap(),
+                BooleanOp::Subtract,
+            );
+            let whole = volume(&b);
+            let edge = edge_at(&b, [x, middle, height / 2.0]);
+            let made = blend(&b, kind, &[edge], &[size], &[], Corners::Filled);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let off = whole - volume(&b);
+            if made.is_ok() {
+                assert!(off > 0.0 && off <= most, "{what}: {off} came off");
+            } else {
+                assert!(off.abs() < 1e-9 * whole, "{what}: refused, {off} off");
+                // the chamfer on the edge away from the seam builds
+                let builds = x < 0.0 && !fixed && kind == Blend::Chamfer;
+                assert!(!builds, "{what}: {made:?}");
+            }
+        }
+    }
+}

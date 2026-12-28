@@ -5224,6 +5224,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 end_face: FilletObject::Topology(FilletBody::Target, EntityRef::Face(end_face)),
                 section,
                 ends_on: Vec::new(),
+                cut_along: None,
             });
             Ok(())
         };

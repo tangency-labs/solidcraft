@@ -1193,13 +1193,15 @@ continued lies in the body past the valley, under that face. The blend is then b
 face its section reaches there and trimmed at its crease with each, as past a ridge, where E
 continued lies outside the body. A face the edge's direction runs along (within half a
 degree), or enters the body through, is a wall that stands on the end: E cuts the blend under it.
-What the trim takes off beyond the end must lie straight out from the blend along the edge. A band
-that turns back before it comes to the end would take all of the body past it with the end face, and
-is refused.
+What the trim takes off beyond the end must lie straight out from the blend along the edge, and a
+face there that goes whole must lie, seen along the edge, on the edge's side of the line between the
+rails' ends at the end's cut. A band that turns back before it comes to the end has no edge on that
+cut: it would take all of the body past it with the end face, and is refused.
 Tests: `blend_room.rs` `an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`,
 `an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one`,
 `a_corner_face_s_ridge_higher_than_the_edge_goes_with_the_chamfer`,
-`a_chamfer_whose_band_never_comes_to_its_end_does_not_take_the_end_off`.
+`a_chamfer_whose_band_never_comes_to_its_end_does_not_take_the_end_off`,
+`a_blend_whose_band_goes_round_the_part_does_not_take_the_end_off_it_never_comes_to`.
 
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
