@@ -150,6 +150,13 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
             let j = crate::name_lookup::locate_edge(b, other, pick)
                 .ok()
                 .map(|hit| hit.edge)
+                // A number from past the naming limit counts only at a point on its edge: the corner.
+                .or_else(|| {
+                    [e.first(), e.last()]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|end| crate::name_lookup::formerly_numbered_edge(b, other, *end).ok().flatten())
+                })
                 .filter(|j| *j != i)
                 .ok_or_else(|| gone(&format!("the edge `{other}`")))?;
             let f = m.edges.get(j).ok_or_else(bad)?;

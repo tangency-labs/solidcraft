@@ -2582,6 +2582,70 @@ fn a_reopened_body_counts_in_the_naming_depth_as_it_stands() {
     assert!(names(&m).iter().all(|n| !n.starts_with("Last:face:")), "{:?}", names(&m));
 }
 
+/// What was picked past the naming limit by the numbers of a part's faces is still found once enough
+/// features before it are gone and its faces have names again (#26838: Extract to File takes a whole
+/// component's history out). Each number finds the face, edge or corner it found before where the
+/// pick is on it, and nothing elsewhere: the order of the faces may have changed. Past the limit a
+/// face has no other name, on a part with a coil in it.
+#[test]
+fn numbers_picked_past_the_naming_limit_still_find_their_faces_edges_and_corners() {
+    use crate::naming::{edge_names, face_names, locate_edge, locate_face, vertex_names};
+    let mut doc = Document::new("back under the limit");
+    boxed(&mut doc, 0, "Far", -500.0, &["Far"]);
+    for i in 1..crate::naming::MAX_DEPTH {
+        add_in(&mut doc, 0, &format!("Far {i}"), serde_json::json!({"type": "move", "bodies": ["Far"], "translate": ["0", "0", "0.01"]}));
+    }
+    let coil = serde_json::json!({"type": "coil", "base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "diameter": "6", "pitch": "4", "turns": "1", "section_size": "2", "section": "square", "operation": "new_body"});
+    add_in(&mut doc, 0, "Coil", coil);
+    let id = doc.find_feature("Coil").unwrap().id;
+    doc.feature_mut(id).unwrap().body_names = vec!["Part".into()];
+    let foot = serde_json::json!({"type": "box", "corner": [-10.0, -10.0, -4.0], "length": "20", "width": "20", "height": "4", "operation": "join"});
+    add_in(&mut doc, 0, "Foot", foot);
+
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let before = m.state();
+    let part = before.body("Part").unwrap();
+    let (faces, edges, corners) = (face_names(part), edge_names(part), vertex_names(part));
+    assert!(faces.iter().all(|n| n.starts_with("Part:face:")), "{faces:?}");
+    let mesh = part.mesh();
+    let middle = |e: usize| mesh.edges[e][mesh.edges[e].len() / 2];
+    let on = |k: usize| {
+        let t = mesh.tri_face.iter().position(|f| *f as usize == k).unwrap();
+        mesh.positions[mesh.triangles[t][0] as usize]
+    };
+
+    doc.features.retain(|f| !f.name.starts_with("Far"));
+    m.evaluate(&doc);
+    no_errors(&m);
+    let after = m.state();
+    let part = after.body("Part").unwrap();
+    assert!(face_names(part).iter().all(|n| !n.starts_with("Part:face:")), "{:?}", face_names(part));
+    let away = Vec3::new(300.0, 0.0, 0.0);
+    for (k, name) in faces.iter().enumerate() {
+        let hit = locate_face(&after, name, on(k)).unwrap_or_else(|| panic!("the face `{name}`"));
+        assert_eq!((hit.face, hit.on_point), (k, true), "{name}");
+        assert!(locate_face(&after, name, away).is_none(), "{name}");
+    }
+    for (e, name) in edges.iter().enumerate() {
+        let hit = locate_edge(part, name, middle(e)).unwrap_or_else(|why| panic!("the edge `{name}`: {why}"));
+        assert_eq!((hit.edge, hit.on_point, hit.verified), (e, true, false), "{name}");
+        assert!(locate_edge(part, name, away).is_err(), "{name}");
+    }
+    for (v, name) in corners.iter().enumerate() {
+        let at = part.body.vertex_point(v).unwrap();
+        let hit = crate::name_lookup::locate_vertex(part, name, at).unwrap_or_else(|why| panic!("the corner `{name}`: {why}"));
+        assert_eq!((hit.vertex, hit.on_point, hit.verified), (v, true, false), "{name}");
+        assert!(crate::name_lookup::locate_vertex(part, name, away).is_err(), "{name}");
+    }
+    // A number of another part, and one past the last face, find nothing.
+    for name in ["Other:face:0", "Part:face:99"] {
+        assert!((0..faces.len()).all(|k| locate_face(&after, name, on(k)).is_none()), "{name}");
+        assert!((0..edges.len()).all(|e| locate_edge(part, &format!("{name}|{}", faces[0]), middle(e)).is_err()), "{name}");
+    }
+}
+
 /// A face of a tool without roles (a coil's end) is named after whatever body it lies on, read or
 /// not: a bevel of its edge, stored by that name, is not kept once another body names the face.
 #[test]

@@ -3191,6 +3191,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Past 400 features the faces of a part with a coil in it are named by number. A joint picked on
+    /// such a part holds when Extract to File takes another component's history out, though that
+    /// brings the part back under the limit, where its faces have names (#26838).
+    #[test]
+    fn extract_keeps_a_joint_on_a_part_past_the_naming_limit() {
+        let dir = folder("past-the-limit");
+        let mut s = Session::default();
+        let early = run(&mut s, "component.create", json!({"name": "Early"}))["component"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        // Added together, so that the design is computed once: ten features in Early, the rest at the root.
+        for i in 0..400 {
+            let kind = json!({"type": "box", "corner": [15 * (i % 20), 100 + 15 * (i / 20), 0], "length": "10", "width": "10", "height": "10", "operation": "new_body"});
+            let id = s.doc_mut().add_feature(serde_json::from_value(kind).unwrap(), Some(&format!("Spacer {i}"))).unwrap();
+            s.doc_mut().feature_mut(id).unwrap().component = if i < 10 { early } else { 0 };
+        }
+        let cleat = run(&mut s, "component.create", json!({"name": "Cleat"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.coil", json!({"diameter": 10, "pitch": 3, "height": 10, "section_size": 1, "body_name": "CleatBody"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 4, "corner": [-10, -10, -3.8], "operation": "join"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let lid = run(&mut s, "component.create", json!({"name": "Lid", "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [50, 0, 0], "body_name": "LidBody"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Hold", "type": "rigid", "a": {"occurrence": cleat, "edge": [10, 0, -3.8], "corner": [10, 10, -3.8]}, "b": {"occurrence": lid, "face": [55, 5, 2]}}),
+        );
+        let saved = json!(s.doc.assembly.joints[0].a.snap);
+        for key in ["edge", "corner"] {
+            assert!(saved[key].as_str().is_some_and(|name| name.starts_with("CleatBody:face:")), "past the limit: {saved}");
+        }
+        let lid_at = |s: &Session| {
+            let b = solidcraft_kernel::measure(&s.world_state().unwrap().body("LidBody").unwrap().body).unwrap().bbox;
+            [b.min, b.max]
+        };
+        let held = lid_at(&s);
+
+        let out = run(&mut s, "component.extract", json!({"component": "Early", "path": dir.join("early.solidcraft")}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        let solved = run(&mut s, "joint.solve", json!({}));
+        assert_eq!(solved["errors"], json!([]), "{solved}");
+        for (now, then) in lid_at(&s).into_iter().zip(held) {
+            assert!(now.dist(then) < 1e-6, "the lid stays where the joint held it: {now:?}, not {then:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A part design: a box sized by a parameter `w`, saved at `path`.
     fn save_part(path: &Path, w: &str) {
         let mut part = Session::default();

@@ -460,6 +460,19 @@ pub(crate) fn is_own_number(b: &ModelBody, name: &str) -> bool {
     number.is_some_and(|k| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// The numbers of `b`'s faces, in their order, for a reference made by them while `b` was past
+/// [`MAX_DEPTH`]: with fewer features before it now (Extract to File takes a component's history
+/// out, or early features are deleted), its faces are named as any body's, and say nothing of their
+/// numbers. `None` where a face is named by its number today: that is what a number means there.
+pub(crate) fn former_numbers(b: &ModelBody) -> Option<Vec<String>> {
+    let faces = face_names(b);
+    if faces.iter().any(|name| is_own_number(b, name)) {
+        return None;
+    }
+    let body = &numbered_body(b).name;
+    Some((0..faces.len()).map(|k| by_number(body, k)).collect())
+}
+
 /// The numbers `b`'s faces answer to beside their names (see [`numbered_too`]), in their order;
 /// `None` for a body whose faces do not.
 fn answering_numbers(b: &ModelBody) -> Option<Vec<String>> {
