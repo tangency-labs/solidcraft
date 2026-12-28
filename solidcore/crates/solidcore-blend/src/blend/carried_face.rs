@@ -27,7 +27,9 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as KnotSide;
 use crate::prism::profile::{Loop2, Region2, Seg2};
 use crate::prism::section::plane_section_regions;
-use crate::query::api_queries::{face_get_boundary_loops, face_internal_point};
+use crate::query::api_queries::{
+    edge_closest_point, face_get_boundary_loops, face_internal_point,
+};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::cone::Cone;
 use crate::surface::implicit::AnalyticSupport;
@@ -2157,30 +2159,51 @@ pub fn rolled_edge_samples(
     Ok(out)
 }
 
-/// The angle in radians from a face's normal past which a round beside the face has rolled off it
-/// ([`any_sample_tilted_from_face`]). A round rolls onto a sharp edge from the first hair past the
-/// face (tangency-labs/solidcraft#41435), so this only has to stand clear of the rounding of an
-/// exact fit's normals. At that angle a round is larger than its face by a ten-thousandth of its
-/// radius.
+/// The angle in radians from a face's normal past which a round that rests on one of the face's
+/// edges has rolled off it ([`any_sample_tilted_from_face`]). A round rolls onto a sharp edge from
+/// the first hair past the face (tangency-labs/solidcraft#41435), so this only has to stand clear
+/// of the rounding of an exact fit's normals. At that angle a round is larger than its face by a
+/// ten-thousandth of its radius.
 const ROLLED_OFF_RAD: f64 = 1.0e-4;
 
-/// Whether any `(point, normal)` in `samples` meets `face` on `body` at an angle past
-/// [`ROLLED_OFF_RAD`] from `face`'s outward normal at `point`.
+/// How near an edge of the face a round's contact counts as resting on it.
+const ON_EDGE: f64 = 1.0e-5;
+
+/// Whether any `(point, normal)` in `samples` meets `face` on `body` at an angle past half the
+/// kernel's angle tolerance from `face`'s outward normal at `point` (`0.25°`), or past
+/// [`ROLLED_OFF_RAD`] with `point` on an edge of `face`. A round that rolls on over a bend of less
+/// than `0.25°` touches the face beyond it, clear of the bend, and has not rolled off.
 ///
 /// # Errors
-/// Those of the topology and surface queries.
+/// Those of the topology, curve and surface queries.
 pub fn any_sample_tilted_from_face(
     k: &Kernel,
     body: &Brep,
     face: FaceId,
     samples: &[(Point3, Vec3)],
 ) -> Result<bool> {
-    let cos_bound = crate::math::det::cos(ROLLED_OFF_RAD);
+    let cos_bound = crate::math::det::cos(0.25_f64.to_radians());
+    let cos_on_edge = crate::math::det::cos(ROLLED_OFF_RAD);
     for &(p, bn) in samples {
-        if let Some(on) = face_normal_at(k, body, face, p, 1e-2)? {
-            if bn.dot(on) < cos_bound {
-                return Ok(true);
-            }
+        let Some(on) = face_normal_at(k, body, face, p, 1e-2)? else {
+            continue;
+        };
+        let cos = bn.dot(on);
+        if cos < cos_bound || (cos < cos_on_edge && on_an_edge_of(k, body, face, p)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `p` lies on an edge of `face`, within [`ON_EDGE`].
+///
+/// # Errors
+/// Those of the topology and curve queries.
+fn on_an_edge_of(k: &Kernel, body: &Brep, face: FaceId, p: Point3) -> Result<bool> {
+    for e in face_p4::edges(body, face, None, false, None)? {
+        if edge_closest_point(k, body, e, p)?.closest.distance <= ON_EDGE {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -2191,7 +2214,6 @@ mod tests {
     use super::*;
     use crate::curve::curve::Curve;
     use crate::primitive::api_curves::create_line_segment;
-    use crate::query::api_queries::edge_closest_point;
     use crate::sweep::api_brep::create_taper_extrude;
 
     /// The prism of the polygon `pts` (in xy, counter-clockwise) from z = 0 to `h`.
