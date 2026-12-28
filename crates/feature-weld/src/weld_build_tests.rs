@@ -6250,6 +6250,38 @@ fn a_plug_weld_s_sides_and_holes_share_one_size_or_have_none() {
     }
 }
 
+/// A plug's symbol points at the wall of a hole it fills, 6 from the axis of a 12 mm one, at the
+/// height it was picked: where it was picked on that wall, else the point of the filled holes'
+/// walls nearest the pick. `holed`'s plate is 8 thick, its holes at x -15 and 15.
+#[test]
+fn a_plug_weld_s_arrow_stands_on_a_hole_it_fills() {
+    let parts = holed(&[-15.0, 15.0]);
+    let wall = parts[0].face_hits_by_ray([15.0, 0.0, 4.0], [1.0, 0.0, 0.0]).unwrap()[0];
+    let pick = face("top", wall.face, wall.point);
+    let named = [("top", &parts[0]), ("below", &parts[1])];
+    let s = saved("plug", &[("h", 1.0)], vec![("hole", vec![pick])], |s| s.face = "flat".into());
+    let beads = build_weld(&s, &named).unwrap().bodies;
+    let stands = |at: [f64; 3]| {
+        let mut s = s.clone();
+        s.picks.get_mut("hole").unwrap()[0].face = Some(at);
+        crate::weld_symbol_place::plug_tie(&s, &beads).unwrap().run[0]
+    };
+    for (picked, want) in [
+        ([21.0, 0.0, 4.0], [21.0, 0.0, 4.0]),
+        // by the other hole; above the plate; under it
+        ([-15.0, 0.0, 4.0], [9.0, 0.0, 4.0]),
+        ([15.0, 30.0, 50.0], [15.0, 6.0, 8.0]),
+        ([15.0, -30.0, -50.0], [15.0, -6.0, 0.0]),
+    ] {
+        let got = stands(picked);
+        assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-6), "{picked:?}: {got:?}, not {want:?}");
+    }
+    // picked on the axis: any point of the wall there
+    let [x, y, z] = stands([15.0, 0.0, 4.0]);
+    assert!(((x - 15.0) * (x - 15.0) + y * y - 36.0).abs() < 1e-6 && (z - 4.0).abs() < 1e-6, "{x} {y} {z}");
+    assert!(crate::weld_symbol_place::plug_tie(&s, []).is_none(), "no round hole");
+}
+
 #[test]
 fn a_plate_with_several_holes_takes_the_hole_nearest_the_click() {
     let parts = holed(&[-15.0, 15.0]);

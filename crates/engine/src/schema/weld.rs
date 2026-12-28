@@ -404,7 +404,7 @@ mod tests {
         let sizes = |s: &Session| {
             let world = s.world_state().unwrap();
             // (read from the hole's cylinder: to a millionth)
-            s.weld_plug_sizes(&world).get(&id).map(|d| (d * 1e6).round() / 1e6)
+            s.weld_plug_sizes(&world).get(&id).map(|(d, _)| (d * 1e6).round() / 1e6)
         };
         let shown = |s: &Session| {
             let _ = s.with_weld_beads(s.world_state().unwrap());

@@ -6,7 +6,8 @@ use crate::Session;
 use cad_geom::det::DetMath;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldSettings};
-use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal, WeldNotice, WeldTask};
+use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal, WeldNotice, WeldTask, plug_size};
+use solidcraft_doc::weld_symbol_place::{Tie, plug_tie};
 use solidcraft_doc::{Mat, ModelBody, ModelState, apply_point};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::record::Vec3;
@@ -246,6 +247,11 @@ struct Built {
     /// design's own picture, never the world they were built on, and comparing every body of it
     /// for every weld at every frame held the window thread (pg-merge, 17 Dec).
     seen: Vec<Weak<ModelState>>,
+    /// The last world found not [`untouched`]: every body is not compared again until the beads
+    /// are built there.
+    stale: Weak<ModelState>,
+    /// Where the arrow of a plug's sized symbol stands on these beads, once asked for.
+    plug_tie: Option<Option<Tie>>,
     /// The parts of `model` the beads touch besides the picked ones ([`touched`]); the design ties
     /// them ([`solidcraft_doc::Document::weld_touches`]).
     touches: BTreeSet<String>,
@@ -314,12 +320,19 @@ fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     changed.iter().all(|c| clear(&c.body, region))
 }
 
-/// [`untouched`], remembered: a world already found so is not compared again.
+/// [`untouched`], remembered: a world already found so, or the last found not so, is not compared
+/// again.
 fn still_holds(built: &mut Built, now: &Arc<ModelState>) -> bool {
     if built.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, now))) {
         return true;
     }
+    if built.stale.upgrade().is_some_and(|w| Arc::ptr_eq(&w, now)) {
+        return false;
+    }
     let holds = untouched(built, now);
+    if !holds {
+        built.stale = Arc::downgrade(now);
+    }
     if holds && !Arc::ptr_eq(&built.model, now) {
         // the few worlds the view draws in turn; a dropped one is let go
         built.seen.retain(|w| w.strong_count() > 0);
@@ -389,6 +402,8 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
         course,
         region: Some(region),
         seen: Vec::new(),
+        stale: Weak::new(),
+        plug_tie: None,
         touches: built.touches.clone(),
     })
 }
@@ -914,7 +929,20 @@ fn keep_rebuilt(
     let course = course(&weld.settings, model);
     held.built.insert(
         weld.id,
-        Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, notices, course, region, failed, seen: Vec::new(), touches },
+        Built {
+            model: model.clone(),
+            settings: weld.settings,
+            name: weld.name,
+            beads,
+            notices,
+            course,
+            region,
+            failed,
+            seen: Vec::new(),
+            stale: Weak::new(),
+            plug_tie: None,
+            touches,
+        },
     );
 }
 
@@ -979,7 +1007,20 @@ impl Session {
             }
             held.built.insert(
                 id,
-                Built { model, settings: weld.settings.clone(), name, beads, notices, course, region, failed: None, seen: Vec::new(), touches },
+                Built {
+                    model,
+                    settings: weld.settings.clone(),
+                    name,
+                    beads,
+                    notices,
+                    course,
+                    region,
+                    failed: None,
+                    seen: Vec::new(),
+                    stale: Weak::new(),
+                    plug_tie: None,
+                    touches,
+                },
             );
             held.shown = None;
         }
@@ -1002,13 +1043,14 @@ impl Session {
         (!held.early.contains(&id)).then(|| built.notices.clone())
     }
 
-    /// The hole diameter each AWS A2.4 plug weld's symbol shows on `world`, by weld id
-    /// ([`solidcraft_doc::weld_build::plug_size`]), as its beads were last built: read from what
-    /// their builder told, so the symbol says the hole the bead in the view fills, and nothing is
-    /// measured here. A weld that does not build now, is suppressed or is bodies now has none, nor
+    /// The hole diameter each AWS A2.4 plug weld's symbol shows on `world`
+    /// ([`solidcraft_doc::weld_build::plug_size`]), and where its arrow stands at such a hole
+    /// ([`plug_tie`]), by weld id: as its beads were last built, so the symbol says the hole the
+    /// bead in the view fills. The diameter is what their builder told; the arrow's point is found
+    /// on them once. A weld that does not build now, is suppressed or is bodies now has none, nor
     /// one whose beads the view would build again on `world` (a part near them changed since, or
     /// they were built for a scratch copy of this session, which shares the beads) until it has.
-    pub fn weld_plug_sizes(&self, world: &Arc<ModelState>) -> BTreeMap<u64, f64> {
+    pub fn weld_plug_sizes(&self, world: &Arc<ModelState>) -> BTreeMap<u64, (f64, Option<Tie>)> {
         let mut sizes = BTreeMap::new();
         let aws = |w: &&solidcraft_doc::weld::WeldRecord| w.settings.symbol_standard == "aws_a2_4_2020" && !w.suppressed;
         if !self.doc.welds.iter().any(|w| aws(&w)) {
@@ -1018,10 +1060,11 @@ impl Session {
         let held = &mut *held;
         for weld in self.doc.welds.iter().filter(aws) {
             let Some(built) = held.built.get_mut(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none()) else { continue };
-            let Some(size) = solidcraft_doc::weld_build::plug_size(&built.notices) else { continue };
+            let Some(size) = plug_size(&built.notices) else { continue };
             let same = built.settings == weld.settings || shape_of(&built.settings) == shape_of(&weld.settings);
             if same && !held.early.contains(&weld.id) && still_holds(built, world) {
-                sizes.insert(weld.id, size);
+                let (beads, kept) = (built.beads.iter().flatten(), &mut built.plug_tie);
+                sizes.insert(weld.id, (size, *kept.get_or_insert_with(|| plug_tie(&weld.settings, beads.map(|b| &b.body)))));
             }
         }
         for id in self.converted_among(|id| sizes.contains_key(&id)) {
@@ -1213,6 +1256,8 @@ impl Session {
                     region: None,
                     failed: None,
                     seen: Vec::new(),
+                    stale: Weak::new(),
+                    plug_tie: None,
                     touches,
                 },
             );

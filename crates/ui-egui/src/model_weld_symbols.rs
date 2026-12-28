@@ -29,7 +29,7 @@ use cad_values::Vec3;
 use egui::{FontFamily, FontId, Pos2, Shape, Stroke, vec2};
 use solidcraft_engine::doc::weld::{WeldRecord, WeldSettings};
 use solidcraft_engine::doc::weld_path::float_tie;
-use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, Tie, spot_ties, weld_tie};
+use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Placement, Resolved, Tie, spot_ties, weld_tie};
 use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Body;
@@ -99,8 +99,10 @@ thread_local! {
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The welds of [`unsized_worked`], the hole diameter of each plug weld, and the welds so sized.
-type PlugsSized = (Arc<Vec<Shown>>, BTreeMap<u64, f64>, Arc<Vec<Shown>>);
+/// Each plug weld's hole diameter and where its arrow stands, by weld id.
+type PlugSizes = BTreeMap<u64, (f64, Option<Tie>)>;
+/// The welds of [`unsized_worked`], what sizes each plug weld, and the welds so sized.
+type PlugsSized = (Arc<Vec<Shown>>, PlugSizes, Arc<Vec<Shown>>);
 
 /// One symbol as it was drawn last (screen).
 #[derive(Clone, Copy)]
@@ -170,7 +172,12 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     if let Some(hit) = PLUGS_SIZED.with(|c| c.borrow().as_ref().filter(same).map(|(.., sized)| sized.clone())) {
         return hit;
     }
-    let size = |w: &Shown| Shown { symbol: w.symbol.clone().with_plug_size(w.convention, plugs.get(&w.id).copied()), ..w.clone() };
+    // a sized plug's arrow stands at a hole of that size its bead fills, wherever it was picked
+    let size = |w: &Shown| {
+        let Some(&(d, tie)) = plugs.get(&w.id) else { return w.clone() };
+        let place = tie.map(|tie| Stand { at: tie.resolve(&Placement { offset: w.offset, along: None }), tie }).or(w.place);
+        Shown { symbol: w.symbol.clone().with_plug_size(w.convention, Some(d)), place, ..w.clone() }
+    };
     let sized: Arc<Vec<Shown>> = Arc::new(welds.iter().map(size).collect());
     PLUGS_SIZED.with(|c| *c.borrow_mut() = Some((welds, plugs, sized.clone())));
     sized
@@ -207,15 +214,8 @@ fn unsized_worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             // the plate beside it among them (its broken arrow line).
             let named: BTreeSet<&str> = record.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).collect();
             let read: Vec<(&str, &Body)> = if named.len() < 2 { parts } else { parts.into_iter().filter(|(n, _)| named.contains(n)).collect() };
-            // a plug's arrow stands on the hole its picks' names find now, the one its bead fills and
-            // its size tells: the plate moved, another hole can be where it was picked
-            let followed = (record.settings.weld_type == "plug").then(|| {
-                let bodies: Vec<_> = state.bodies.iter().collect();
-                solidcraft_engine::doc::weld_follow::follow_picks(&record.settings, &bodies).ok()
-            });
-            let followed = followed.flatten().map(|settings| WeldRecord { settings, ..record.clone() });
             // a floating weld (T79) is drawn on its sketch path
-            let place = tie_of(followed.as_ref().unwrap_or(record), &read).or_else(|| float_tie(&record.settings, &state)).map(stand);
+            let place = tie_of(record, &read).or_else(|| float_tie(&record.settings, &state)).map(stand);
             let spots = spot_ties(&record.settings).into_iter().map(stand).collect();
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
             let look = record.settings.symbol_look.clone().unwrap_or_default();
@@ -447,7 +447,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             // the panel's hole diameter only while it is the saved weld's, at whose hole the arrow
             // stands: a plug picked on another hole has none here until Done
             let saved = app.session.weld_plug_sizes(&crate::open_meshing::still_world(app)).get(&id).copied();
-            let size = state.panel.plug_size.filter(|d| saved.is_some_and(|s| (s - d).abs() < 1e-6));
+            let size = state.panel.plug_size.filter(|d| saved.is_some_and(|(s, _)| (s - d).abs() < 1e-6));
             let symbol = symbol.with_plug_size(crate::weld_panel::symbol::convention(&state.panel), size);
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());

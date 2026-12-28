@@ -2430,9 +2430,41 @@ fn an_aws_plug_welds_symbol_is_sized_by_the_hole_where_its_part_stands() {
     assert!((bead.max.x - bead.min.x - 12.0).abs() < 1e-6 && (bead.min.x - 34.0).abs() < 1e-6, "the 12 mm hole is filled: {bead:?}");
     let caption = |h: &Harness| crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
     assert_eq!(caption(&h), "W1 12 ⊓");
+    // picked at (40, 38): the arrow is on the filled hole's wall there, 6 from its axis at x = 40
+    let arrow = places(&h)[0].1.expect("it stands somewhere").arrow;
+    assert!((arrow[0] - 40.0).abs() < 1e-6 && (arrow[1] - 36.0).abs() < 1e-6, "{arrow:?}");
     let id = h.app.session.doc.welds[0].id;
     h.app.run("weld.to_bodies", json!({"ids": [id]})).unwrap();
     assert_eq!(caption(&h), "W1 ⊓", "bodies now: no bead to tell its hole");
+}
+
+/// Picked by its 12 mm hole's wall and by the plate below through the 8 mm hole beside it, a plug
+/// weld fills the 12 mm one: its symbol says 12 there, not at the 8 mm hole.
+#[test]
+fn an_aws_plug_welds_symbol_stands_at_the_hole_it_fills_of_two_picked() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 5, "body_name": "Base"})).unwrap();
+    let plate = json!({"length": 60, "width": 60, "height": 8, "corner": [0, 0, 5], "operation": "new", "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    for (x, d) in [(20, 12), (40, 8)] {
+        let hole = json!({"position": [x, 30, 13], "direction": [0, 0, -1], "diameter": d, "depth": 8, "targets": ["Plate"]});
+        h.app.run("solid.hole", hole).unwrap();
+    }
+    let state = h.app.session.model.state();
+    let wall = state.body("Plate").unwrap().body.face_hits_by_ray([20.0, 30.0, 9.0], [1.0, 0.0, 0.0]).unwrap()[0];
+    let floor = state.body("Base").unwrap().body.face_hits_by_ray([40.0, 30.0, 40.0], [0.0, 0.0, -1.0]).unwrap()[0];
+    let picks = json!({
+        "hole": [{"face": wall.point, "body": "Plate", "index": wall.face}],
+        "area": [{"face": floor.point, "body": "Base", "index": floor.face}],
+    });
+    h.app.run("weld.create", json!({"weld_type": "plug", "face": "flat", "picks": picks, "symbol_standard": "aws_a2_4_2020"})).unwrap();
+    crate::open_meshing::shown_world(&h.app);
+    let caption = crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+    assert_eq!(caption, "W1 12 ⊓");
+    // the wall of the hole at x = 20 nearest x = 40
+    let arrow = places(&h)[0].1.expect("it stands somewhere").arrow;
+    assert!((arrow[0] - 26.0).abs() < 1e-6 && (arrow[1] - 30.0).abs() < 1e-6, "{arrow:?}");
 }
 
 /// Its plates moved together until an 8 mm hole is where its 12 mm hole was picked, a plug weld's
