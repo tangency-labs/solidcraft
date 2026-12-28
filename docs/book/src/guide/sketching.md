@@ -856,6 +856,9 @@ In a 2D sketch, pick a line and a circular arc in either order and choose **Equa
 match the line to the length along the arc. For example, a fixed semicircle of radius
 5 mm makes a free line about 15.708 mm long. Fix the line instead and the arc adjusts.
 Picking two arcs, two circles, or a circle and an arc still matches their radii.
+If you copy just the line and paste it back into the same sketch, the copy stays
+equal to the original arc. If you delete the arc or replace it with a full circle
+before pasting, the line pastes without that constraint.
 
 Coincident accepts an exact selection of two points or a point and a curve. Midpoint
 accepts one point and one line, in either selection order, or two lines: the second line
