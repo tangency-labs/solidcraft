@@ -13,10 +13,32 @@
 //! any round with corners inside its edge. After it the seam goes back to its ruling
 //! ([`TurnedRim::seams_back`]), where a later round of the wall's other rim starts its law.
 //!
+//! The same turn starts a law where it is asked to start ([`start_rim_at`]): a variable round of a
+//! closed edge runs its law from the edge's point nearest its start point, as it does from the end
+//! nearest it on an open edge. Laid from the edge's vertex, the law began where the seam happened to
+//! be (a cylinder's at 35.1 degrees from its X axis), whatever start was given. So the seams are
+//! turned until the vertex lies at that point, and the law is laid from there unchanged, in the
+//! edge's own direction and the rim's own parameter, turned with it, as on a body whose seam lies
+//! there. A law of one radius, a rim whose vertex is as near the start as any point of it, and an
+//! open edge are laid as they are, and so is a law whose start point lies so near the vertex that,
+//! started there, it changes no radius by more than the vertex's tolerance: turned by a hair, the
+//! wall's seam would go back a hair from the round's own vertex. A rim turned so builds a round no
+//! earlier version built,
+//! so there is no round to keep by trying it as it closes first: a law that turns where it closes
+//! and has a corner inside the rim is turned on by a quarter first ([`turn_rim`]), its corner where
+//! it closes built inside the edge as any other, and joined as it closes only where that fails.
+//! Joined in one section where the round's two ends nearly coincide, the round as it closes builds
+//! at some places of a rim and not at others, and where it builds it is off its balls by up to some
+//! hundredths of a mm3.
+//!
 //! | Rust                      | What                                                       |
 //! |---------------------------|------------------------------------------------------------|
 //! | [`turn_rim`]              | the seams beside a rim turned, and the rim with its law    |
+//! | [`start_rim_at`], [`RimStart`] | the seams turned so the law starts at the start point |
+//! | [`smooth_quarter`]        | where [`turn_rim`] puts the vertex for a law               |
 //! | [`TurnedRim`]             | the rim after the turn, and the surfaces to put back       |
+//! | `turned_to` (private)     | the seams turned so the vertex lies at a point of the rim  |
+//! | `steepest_slope` (private) | a bound on a law's slope, the share it is turned by       |
 //! | `smooth_place` (private)  | where on the edge the vertex goes                          |
 //! | `one_placed` (private)    | whether two surfaces are one, their seams on one ruling    |
 //!
@@ -24,8 +46,10 @@
 //! ([`FilletLaw::along_arc_length`] declines it), so the rim must have the same parameter after
 //! the turn as before it. A circle's is that of its rational form, four quarter arcs: a turn by
 //! quarters gives it exactly, by any other angle it does not. So only quarters are taken, and a
-//! law with a corner on each of them is declined. The turned rim is read back from the body and
-//! must be the whole circle, or the turn is declined.
+//! law with a corner on each of them is declined. (A law started at the start point turns by any
+//! angle: it is laid along the turned rim's own parameter from the new vertex, as on a body whose
+//! seam lies there.) The turned rim is read back from the body and must be the whole circle, or
+//! the turn is declined.
 //!
 //! A law with no corner inside the edge is declined too. It runs along the rim's length, and the
 //! turn would give it a corner inside, so that it ran in the parameter instead: another round
@@ -45,6 +69,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::query::edge::closest_point;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::{angle_about, turn_seam, turned_by};
 use crate::topology::face::p4 as face4;
@@ -68,8 +93,12 @@ pub struct RadiiLaw<'a> {
 pub struct TurnedRim {
     /// The rim's edge: the one it was, or a piece of it that took over the rest.
     pub edge: EdgeId,
-    /// The law along it: at every point of the rim the radius it had there.
+    /// The law along it: at every point of the rim the radius it had there ([`turn_rim`]), or
+    /// the law as given, from the turned vertex on ([`start_rim_at`]).
     pub law: FilletLaw,
+    /// The law runs from the turned edge's end ([`FilletLaw::of_radii`]): the edge runs the other
+    /// way round from the rim it was, or the law did from the rim's end.
+    pub reversed: bool,
     /// The turns made.
     turns: Vec<Turn>,
 }
@@ -146,13 +175,157 @@ pub fn turn_rim(
     let (Some(before), Some(v)) = (Circle::of(k, b, rim)?, edge::start_vertex(b, rim)?) else {
         return Ok(None);
     };
-    let unit = Extent1d::from_min_max(0.0, 1.0);
-    let corners =
-        FilletLaw::of_radii(degree, knots, radii, reversed)?.corner_parameters(&unit, false)?;
-    let Some(at) = smooth_place(&corners) else {
+    let Some(at) = smooth_quarter(law)? else {
         return Ok(None);
     };
     let (to, along) = before.at(k, b, rim, at)?;
+    let Some((edge, backwards, turns)) = turned_to(k, b, rim, &before, v, (to, along))? else {
+        return Ok(None);
+    };
+    let (knots, radii) = FilletLaw::radii_from(degree, knots, radii, reversed, at)?;
+    Ok(Some(TurnedRim {
+        edge,
+        law: FilletLaw::of_radii(degree, &knots, &radii, backwards)?,
+        reversed: backwards,
+        turns,
+    }))
+}
+
+/// The share of a closed edge at which [`turn_rim`] puts the edge's vertex for `law`
+/// (`smooth_place`): the quarter farthest from the law's corners inside the edge and where it
+/// closes. `None` where it has no corner inside the edge or one within [`CLEAR`] of every quarter,
+/// and [`turn_rim`] does not turn the rim. The rim itself is not read.
+///
+/// # Errors
+/// Those of the law and of its corners.
+pub fn smooth_quarter(law: RadiiLaw<'_>) -> Result<Option<f64>> {
+    let unit = Extent1d::from_min_max(0.0, 1.0);
+    let corners = FilletLaw::of_radii(law.degree, law.knots, law.radii, law.reversed)?
+        .corner_parameters(&unit, false)?;
+    Ok(smooth_place(&corners))
+}
+
+/// Where a closed rim's radius law starts ([`start_rim_at`]).
+#[derive(Debug)]
+pub enum RimStart {
+    /// Laid as it is, from the edge's vertex: an open edge, a law of one radius, a vertex as near
+    /// the start point as any point of the edge, or one so near the edge's point nearest it that
+    /// the law started there changes no radius by more than the vertex's tolerance.
+    AsLaid,
+    /// Laid from the rim's point nearest the start point, where the turned seams put its vertex.
+    Turned(Box<TurnedRim>),
+    /// Not laid: the start point asks for another place than the vertex, and the edge is no
+    /// whole circle whose seams can be turned there (see [`turn_rim`]).
+    Unturned,
+}
+
+/// Where the variable round of `rim` by `law` starts: a closed edge's law starts at the edge's
+/// point nearest `start` (see the module). Where that is another place than the vertex, the seams
+/// that end at the vertex are turned so that it lies there ([`TurnedRim`], with the law laid from
+/// it in the rim's own direction), the caller to put them back after the round
+/// ([`TurnedRim::seams_back`]); [`RimStart::Unturned`], with the body left turned or not, where
+/// they cannot be: the caller runs this under a rollback, as it must for an error.
+///
+/// # Errors
+/// Those of reading the rim and its nearest point, of the turns and of the law.
+pub fn start_rim_at(
+    k: &mut Kernel,
+    b: &mut Brep,
+    rim: EdgeId,
+    start: Point3,
+    law: RadiiLaw<'_>,
+) -> Result<RimStart> {
+    let RadiiLaw {
+        degree,
+        knots,
+        radii,
+        reversed,
+    } = law;
+    // a law of one radius is the same from every place
+    let (_, kept) = FilletLaw::without_idle_ends(degree, knots, radii);
+    let one_radius = kept.iter().all(|&r| Some(&r) == kept.first());
+    if !edge::is_closed(b, rim)? || one_radius {
+        return Ok(RimStart::AsLaid);
+    }
+    let Some(v) = edge::start_vertex(b, rim)? else {
+        return Ok(RimStart::Unturned);
+    };
+    let Some(nearest) = closest_point(k, b, rim, start)? else {
+        return Ok(RimStart::Unturned);
+    };
+    let Some(curve) = edge::curve(b, rim)? else {
+        return Ok(RimStart::Unturned);
+    };
+    let values = curve.evaluate(k, nearest.parameter, 1, false, false)?;
+    let (Some(&to), Some(&along)) = (values.first(), values.get(1)) else {
+        return Ok(RimStart::Unturned);
+    };
+    let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
+    // (a start on a circle's axis is as near every point of it, its vertex too)
+    if vertex::point(b, v)?.distance(start) <= to.distance(start) + within {
+        return Ok(RimStart::AsLaid);
+    }
+    // the law started there is the law laid from the vertex turned by the share of the rim between
+    // them, the short way round, which changes no radius by more than the law's steepest slope times
+    // that share: within the vertex's tolerance it is the same round
+    let interval = b.edge(rim)?.interval;
+    let share = (nearest.parameter - interval.min()) / interval.length();
+    if steepest_slope(degree, knots, radii) * share.min(1.0 - share) <= within {
+        return Ok(RimStart::AsLaid);
+    }
+    let Some(before) = Circle::of(k, b, rim)? else {
+        return Ok(RimStart::Unturned);
+    };
+    let Some((edge, backwards, turns)) = turned_to(k, b, rim, &before, v, (to, along))? else {
+        return Ok(RimStart::Unturned);
+    };
+    let reversed = reversed != backwards;
+    Ok(RimStart::Turned(Box::new(TurnedRim {
+        edge,
+        law: FilletLaw::of_radii(degree, knots, radii, reversed)?,
+        reversed,
+        turns,
+    })))
+}
+
+/// A bound on how steeply the law of `degree`, `knots` and `radii` (as [`FilletLaw::of_radii`] takes
+/// them) changes its radius along the share of its edge: the largest of its derivative's control
+/// radii, `degree (r[i + 1] - r[i]) / (knots[i + degree + 1] - knots[i + 1])`, which the derivative,
+/// a B-spline too, lies between. A pair over knots that coincide, which carries no span, is left
+/// out; not a number where a radius or a knot is not finite, which lays no law as it was.
+fn steepest_slope(degree: usize, knots: &[f64], radii: &[f64]) -> f64 {
+    let p = degree as f64;
+    radii
+        .iter()
+        .zip(radii.iter().skip(1))
+        .enumerate()
+        .filter_map(|(i, (r0, r1))| {
+            let last = i.checked_add(degree)?.checked_add(1)?;
+            let span = knots.get(last)? - knots.get(i.checked_add(1)?)?;
+            (span != 0.0).then(|| (p * (r1 - r0) / span).abs())
+        })
+        .fold(0.0, |most, slope| {
+            if slope.is_nan() || slope > most {
+                slope
+            } else {
+                most
+            }
+        })
+}
+
+/// The seams that end at the vertex `v` of `rim`, the whole circle `before`, turned so that the
+/// vertex lies at `to`, the rim's point there running along `along`: the rim as the body then has
+/// it, whether it runs the other way round from `along` there, and the turns made. `None` where
+/// the seams cannot be turned so ([`seams_through`]), or the turned rim read back is not the same
+/// circle whole, starting at `to`, the body then left turned.
+fn turned_to(
+    k: &mut Kernel,
+    b: &mut Brep,
+    rim: EdgeId,
+    before: &Circle,
+    v: VertexId,
+    (to, along): (Point3, Vec3),
+) -> Result<Option<(EdgeId, bool, Vec<Turn>)>> {
     let Some(turns) = seams_through(k, b, rim, v, to)? else {
         return Ok(None);
     };
@@ -204,13 +377,7 @@ pub fn turn_rim(
     {
         return Ok(None);
     }
-    let backwards = direction.dot(along) < 0.0;
-    let (knots, radii) = FilletLaw::radii_from(degree, knots, radii, reversed, at)?;
-    Ok(Some(TurnedRim {
-        edge: e,
-        law: FilletLaw::of_radii(degree, &knots, &radii, backwards)?,
-        turns: made,
-    }))
+    Ok(Some((e, direction.dot(along) < 0.0, made)))
 }
 
 /// A closed edge's whole circle.

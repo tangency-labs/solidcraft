@@ -1433,6 +1433,17 @@ Each cause is decided from its own geometry, before the construction that it wou
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
+- **Where a closed edge's law starts.** A variable round runs its law from its edge's end nearest
+  the start point. A closed edge's one vertex is only where the wall's seam ends, so its law starts
+  at the edge's point nearest the start point, in the edge's own direction: on a circular rim whose
+  wall is a surface of revolution the seams there are turned until the vertex lies at that point,
+  the law is laid from it in the turned rim's parameter, and the seams go back to their rulings
+  after the round (`closed_rim::start_rim_at`). Such a round is one no earlier version built, so a
+  law that turns where the rim closes and has a corner inside it is turned on by a quarter first
+  (below), and joined as it closes only where that fails. A law of one radius, a rim whose vertex
+  is as near the start point as any point of it (a start point on its axis), and a start so near the
+  vertex that the law started there changes no radius by more than the vertex's tolerance are laid
+  from the vertex. Any other closed edge whose start point lies elsewhere is refused, saying so.
 - **A closed edge's law ending at another radius.** A variable round of a closed edge ends twice at
   its one vertex: with a ball of the law's radius at the edge's start and one of its radius at the
   edge's end. Where the two balls are not one within the body's intersection tolerance (the Join's
@@ -1448,7 +1459,7 @@ Each cause is decided from its own geometry, before the construction that it wou
   is turned until the vertex lies where the law is smooth, the law is read on from there, the
   corner is built as any inside the edge, and the seam goes back to its ruling
   (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
-  before keeps its result. Not every such rim builds so yet: a hole's rim, the inner rim of a half
+  before keeps its result; on a rim turned for its start point it runs first (above). Not every such rim builds so yet: a hole's rim, the inner rim of a half
   torus, a revolved spline wall's rim, and some rims of cylinders and revolved arcs are still
   refused (#29647). A law with no corner inside the edge is not turned: it runs along the
   rim's length, and with a corner inside it would run in the edge's parameter. It and any other
