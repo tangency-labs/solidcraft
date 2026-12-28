@@ -105,7 +105,7 @@ fn a_flange_on_an_end_cut_at_a_slant_through_reliefs_is_as_drawn_or_refused() {
 /// box and the sheet share, no more and no less, with that flange on either side and on both.
 #[test]
 fn a_cut_through_a_relief_that_runs_into_another_bend_takes_what_it_shares_with_the_sheet() {
-    for sides in [&[0.0][..], &[40.0], &[0.0, 40.0]] {
+    for sides in [&[][..], &[0.0], &[40.0], &[0.0, 40.0]] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
@@ -148,37 +148,71 @@ fn a_cut_into_a_bend_relief_saved_by_0_72_0_opens_as_saved_and_stops_at_the_cut_
     assert!((got[0] - want[0]).abs() < 1e-6 * want[0] && (got[1] - 58.0).abs() < 1e-6, "rebuilt: {got:?}, not {want:?}");
 }
 
-/// Holes through a bend beside its relief, and the end cut off square through that relief: each takes
-/// what it shares with the sheet, in any order, and nothing comes back past the cut. The holes are one
-/// through the bend, one that also opens into the relief, and three of which the last parts the flange.
+/// A slot, a bore or a notch that runs into a relief, from the bend's side of it, from its other side or
+/// past its bottom, leaves the sheet running on past the relief: a flange on the end beside it then gives
+/// the part it gives when it is made first. The relief is 2.5 wide and 6.25 deep and ends where the
+/// first flange, set back 6 or 12, starts; at 12 the cuts are clear of the second flange's bend.
 #[test]
-fn holes_through_a_bend_and_a_cut_through_its_relief_take_what_they_share_with_the_sheet() {
-    let hole = |[x, y, r]: [f64; 3]| ("solid.cylinder", json!({"radius": r, "height": 90, "base": [x, y, -30], "axis": "Z"}));
-    let end = ("solid.box", json!({"corner": [58, -60, -60], "length": 200, "width": 160, "height": 120}));
-    let as_op = |(name, params): &(&'static str, Value), op: &str| {
-        let mut params = params.clone();
-        params["operation"] = json!(op);
-        (*name, params)
+fn a_flange_after_a_cut_that_joins_a_bend_relief_is_as_if_made_before_it() {
+    let slot = |x: f64, width: f64, y: f64, depth: f64| {
+        ("solid.box", json!({"corner": [x, y, -60], "length": width, "width": depth, "height": 120, "operation": "cut"}))
     };
-    for holes in [&[[45.0, 0.0, 3.0]][..], &[[55.5, 1.0, 3.0]], &[[33.7, -0.4, 3.5], [38.7, 0.6, 3.7], [34.1, -3.4, 5.5]]] {
+    let bore = |x: f64, y: f64| ("solid.cylinder", json!({"radius": 1.5, "height": 120, "base": [x, y, -60], "axis": "Z", "operation": "cut"}));
+    let from_outside = |x: f64| slot(x, 2.0, -10.0, 12.928);
+    let cuts =
+        [(6, from_outside(5.868)), (6, from_outside(6.0)), (6, bore(7.344, 2.34)), (12, slot(9.0, 1.5, 2.0, 2.0)), (12, slot(10.0, 1.0, 5.0, 8.0))];
+    for (relief_at, (what, params)) in cuts {
+        for setback in [0.0, 3.0] {
+            let end = json!({"type": "edge", "edges": [[0, 25, 2.5]], "height": 8, "start_setback": setback, "end_setback": setback});
+            let part = |cut_first: bool| {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+                let first = json!({"type": "edge", "edges": [[20, 0, 2.5]], "height": 15, "start_setback": relief_at, "end_setback": relief_at});
+                run(&mut s, "sheet.flange", first);
+                if cut_first {
+                    run(&mut s, what, params.clone());
+                    run(&mut s, "sheet.flange", end.clone());
+                } else {
+                    run(&mut s, "sheet.flange", end.clone());
+                    run(&mut s, what, params.clone());
+                }
+                volume_of_all(&mut s)
+            };
+            let (after, before) = (part(true), part(false));
+            assert!((after - before).abs() < 1e-3, "{what} {params}, set back {setback}: {after}, not {before}");
+        }
+    }
+}
+
+/// Holes through a bend beside its relief, and the end cut off square through that relief: the end's cut
+/// takes what the cutting box shares with the sheet, nothing stays past it, and every order gives the
+/// same part. The holes are one through the bend, one that also opens into the relief, and three of which
+/// the last parts the flange.
+#[test]
+fn holes_through_a_bend_and_a_cut_through_its_relief_give_one_part_in_any_order() {
+    for holes in [&[[45.0, 5.0, 3.0]][..], &[[55.5, 5.0, 3.0]], &[[33.7, 5.0, 3.5], [38.7, 6.0, 3.7], [34.1, 3.2, 5.473]]] {
         let mut volumes = Vec::new();
         for first in 0..=holes.len() {
-            let mut tools: Vec<_> = holes.iter().map(|h| hole(*h)).collect();
-            tools.insert(first, end.clone());
             let mut s = sheet(3.0);
-            for tool in &tools {
-                let before = volume_of_all(&mut s);
-                let (name, new) = as_op(tool, "new");
-                run(&mut s, name, new);
-                let shared = run(&mut s, "inspect.interference", json!({}));
-                let shared: f64 = shared["interferences"].as_array().unwrap().iter().map(|p| p["volume_mm3"].as_f64().unwrap()).sum();
-                run(&mut s, "edit.undo", json!({}));
-                let (name, cut) = as_op(tool, "cut");
-                run(&mut s, name, cut);
-                let took = before - volume_of_all(&mut s);
-                assert!(shared > 0.0 && (took - shared).abs() < 0.05, "{holes:?}, end cut at {first}: {name} took {took}, not {shared}");
-            }
-            assert!((size(&mut s)[1] - 58.0).abs() < 1e-6, "{holes:?}, end cut at {first}: reach {}", size(&mut s)[1]);
+            let drill = |s: &mut Session, holes: &[[f64; 3]]| {
+                for [x, y, r] in holes {
+                    run(s, "solid.cylinder", json!({"radius": r, "height": 90, "base": [x, y, -30], "axis": "Z", "operation": "cut"}));
+                }
+            };
+            drill(&mut s, &holes[..first]);
+            let before = volume_of_all(&mut s);
+            run(&mut s, "solid.box", json!({"corner": [58, -60, -60], "length": 200, "width": 160, "height": 120, "operation": "new"}));
+            let shared = run(&mut s, "inspect.interference", json!({}));
+            let shared: f64 = shared["interferences"].as_array().unwrap().iter().map(|p| p["volume_mm3"].as_f64().unwrap()).sum();
+            run(&mut s, "edit.undo", json!({}));
+            cut_end(&mut s, 58.0);
+            let took = before - volume_of_all(&mut s);
+            assert!(shared > 0.0 && (took - shared).abs() < 1e-2, "{holes:?}, end cut after {first}: took {took}, not {shared}");
+            drill(&mut s, &holes[first..]);
+            assert!((size(&mut s)[1] - 58.0).abs() < 1e-6, "{holes:?}, end cut after {first}: reach {}", size(&mut s)[1]);
             volumes.push(volume_of_all(&mut s));
         }
         assert!(volumes.iter().all(|v| (v - volumes[0]).abs() < 0.05), "{holes:?}: {volumes:?}");

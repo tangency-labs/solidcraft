@@ -359,9 +359,9 @@ pub struct Trim {
     pub joint: usize,
     pub region: Region2,
     pub line: [Vec2; 2],
-    /// Whether this is the slot of a bend's relief, beside the bend's end, and not the band under
-    /// the bend or a rip's cut.
-    pub slot: bool,
+    /// For the slot of a bend's relief: the stretch of the bend's band past the slot. The slot is
+    /// cut only while the panel runs on there. `None` for the band under the bend and a rip's cut.
+    pub slot: Option<Region2>,
 }
 
 /// How far a joint that closes a loop is from fitting: laid out through the rest of the loop,
