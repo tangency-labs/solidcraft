@@ -81,7 +81,7 @@ fn point_ref(v: &Value) -> std::result::Result<PointRef<'_>, String> {
         Ok(GeoForm::Point(p)) => Ok(PointRef::Fixed(p)),
         Ok(GeoForm::ConstructPoint(name)) => Ok(PointRef::Named(name)),
         Ok(GeoForm::Saved(saved)) => match saved {
-            GeoRef::Vertex { at, edges } => Ok(PointRef::Vertex { at, edges, given: v }),
+            GeoRef::Vertex { at, edges, .. } => Ok(PointRef::Vertex { at, edges, given: v }),
             GeoRef::Point { p } => Ok(PointRef::Fixed(p)),
             GeoRef::Origin => Ok(PointRef::Fixed(Vec3::ZERO)),
             GeoRef::ConstructPoint { feature } => Ok(PointRef::Construction(feature.0)),

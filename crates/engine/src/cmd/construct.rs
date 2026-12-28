@@ -366,7 +366,7 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         Ok(GeoForm::Saved(g)) => g,
         Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None, body: None },
         Ok(GeoForm::Edge(at)) => GeoRef::Edge { at, name: None },
-        Ok(GeoForm::Vertex(at)) => GeoRef::Vertex { at, edges: None },
+        Ok(GeoForm::Vertex(at)) => GeoRef::Vertex { at, edges: None, gone: None },
         Ok(GeoForm::Sketch { sketch, part }) => {
             let sketch = sketch_id(s, Some(sketch), cmd, what)?;
             match part {

@@ -22,6 +22,19 @@ use crate::eval::{ModelBody, ModelState};
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
 
+/// What stands in for a picked corner that is gone, in a design from before such a corner asked to be
+/// picked again (#42922). A corner picked since has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoneCorner {
+    /// The corner nearest the pick, as 0.75.0 took it. `format/pending/corners-gone-stay.rs` marks
+    /// every corner of an older design so, whether it is gone or not.
+    Nearest,
+    /// The corner at the pick, which is where [`GoneCorner::Nearest`] had it when the design was first
+    /// edited ([`GoneCorners::settle`]).
+    Here,
+}
+
 /// Something picked to build construction geometry from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -34,11 +47,14 @@ pub enum GeoRef {
     /// The design origin.
     Origin,
     /// A body vertex: where the edges named `edges` meet (the end they share), else the one
-    /// nearest `at`.
+    /// nearest `at` when it has no names. `gone`: what stands in for it once that corner is gone, in
+    /// a design saved before one that is gone asked to be picked again.
     Vertex {
         at: Vec3,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         edges: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gone: Option<GoneCorner>,
     },
     /// A body edge: the one named `name`, else the one nearest `at`.
     Edge {
@@ -746,7 +762,7 @@ fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
     if names.len() < 2 || names.len() > MAX_VERTEX_EDGES {
         return None;
     }
-    if let Some(v) = named_vertex_of(bodies(st), at, names, point_tolerance) {
+    if let Some(v) = named_vertex_of(bodies(st), at, names, point_tolerance, corner_edge) {
         return Some(v);
     }
     let ends_of = |b: &ModelBody, edge: usize| {
@@ -776,8 +792,15 @@ fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
     }
 }
 
-/// [`named_vertex`] among `bodies` alone, two ends within `tol` of each other being one point.
-fn named_vertex_of<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, at: Vec3, names: &[String], tol: impl Fn(Vec3) -> f64) -> Option<Vec3> {
+/// [`named_vertex`] among `bodies` alone, two ends within `tol` of each other being one point, each
+/// name looked up by `edge` ([`corner_edge`]).
+fn named_vertex_of<'a>(
+    bodies: impl Iterator<Item = &'a ModelBody> + Clone,
+    at: Vec3,
+    names: &[String],
+    tol: impl Fn(Vec3) -> f64,
+    edge: fn(&ModelBody, &str, Vec3) -> Option<crate::name_lookup::EdgeHit>,
+) -> Option<Vec3> {
     if names.len() < 2 || names.len() > MAX_VERTEX_EDGES {
         return None;
     }
@@ -789,7 +812,7 @@ fn named_vertex_of<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, at: 
             // edge of any body through that corner, such as another body's edge running past
             // it, so a vertex took that edge's end (#8650).
             bodies.clone().find_map(|b| {
-                let hit = corner_edge(b, n, at)?;
+                let hit = edge(b, n, at)?;
                 let [v0, v1] = b.body.topology().edge_vertices(hit.edge)?;
                 let p0 = b.body.vertex_point(v0 as usize)?;
                 let p1 = b.body.vertex_point(v1 as usize)?;
@@ -872,23 +895,24 @@ fn corner_edge(b: &ModelBody, name: &str, at: Vec3) -> Option<crate::name_lookup
     crate::name_lookup::locate_edge(b, name, at).ok().filter(|hit| !crate::name_lookup::beside_another_number(b, hit.edge, name))
 }
 
+/// [`corner_edge`] as 0.75.0 took it: also the same edge of a face with another number.
+fn any_edge(b: &ModelBody, name: &str, at: Vec3) -> Option<crate::name_lookup::EdgeHit> {
+    crate::name_lookup::locate_edge(b, name, at).ok()
+}
+
 /// What a step says when a corner it picked was taken for one whose sketch sides were drawn
 /// again, and another corner could fit ([`redrawn_corner`]).
 pub(crate) fn redrawn_corner_note(ctx: &Ctx, refs: &[&GeoRef]) -> Option<String> {
-    let corner = refs.iter().find_map(|g| {
-        let GeoRef::Vertex { at, edges: Some(names) } = g else { return None };
-        if named_vertex(ctx.st, *at, names).is_some() {
+    let corner = corners(refs).into_iter().filter(|(_, _, gone)| gone.is_none()).find_map(|(at, names, _)| {
+        if named_vertex(ctx.st, at, names).is_some() {
             return None;
         }
-        lost_edge(ctx.st, *at, names)?;
-        redrawn_corner(ctx, names, *at).filter(|(_, sure)| !sure).map(|(v, _)| v)
+        lost_edge(ctx.st, at, names)?;
+        redrawn_corner(ctx, names, at).filter(|(_, sure)| !sure).map(|(v, _)| v)
     })?;
-    let mm = |x: f64| (x * 1000.0).round() / 1000.0 + 0.0;
     Some(format!(
-        "the sketch sides at a picked corner were drawn again and more than one corner could be it: took the one at ({}, {}, {}) mm, check it",
-        mm(corner.x),
-        mm(corner.y),
-        mm(corner.z)
+        "the sketch sides at a picked corner were drawn again and more than one corner could be it: took the one at {}, check it",
+        shown_point(corner)
     ))
 }
 
@@ -1051,36 +1075,183 @@ pub fn sketch_line(st: &ModelState, sketch: u64, curve: &str) -> Result<(Vec3, V
     }
 }
 
+/// Where the corner is whose edges are named `names`, else what stands in for it (`gone`).
+fn vertex_point(ctx: &Ctx, at: Vec3, names: Option<&[String]>, gone: Option<GoneCorner>) -> Result<Vec3> {
+    let Some(names) = names else { return nearest_vertex(ctx.st, at, anywhere).ok_or_else(|| bad("there is no vertex")) };
+    if gone == Some(GoneCorner::Nearest) {
+        return named_vertex_of(bodies(ctx.st), at, names, point_tolerance, any_edge)
+            .or_else(|| nearest_vertex(ctx.st, at, anywhere))
+            .ok_or_else(|| bad("there is no vertex"));
+    }
+    if let Some(v) = named_vertex(ctx.st, at, names) {
+        return Ok(v);
+    }
+    // An edge of the corner that is gone (its feature suppressed or deleted) takes the
+    // corner with it: only a vertex still at the pick stands in, never one elsewhere.
+    let lost = lost_edge(ctx.st, at, names);
+    if lost.is_some()
+        && gone.is_none()
+        && let Some((v, _)) = redrawn_corner(ctx, names, at)
+    {
+        return Ok(v);
+    }
+    let near = if gone == Some(GoneCorner::Here) {
+        at_place
+    } else if lost.is_some() {
+        at_pick
+    } else {
+        anywhere
+    };
+    nearest_vertex(ctx.st, at, near).ok_or_else(|| lost.map_or_else(|| bad("there is no vertex"), |name| gone_corner(name, at)))
+}
+
+/// How far from the point asked for a corner of `b` may lie to stand in for one that is gone: at the
+/// pick of a user, at a place written down ([`GoneCorner::Here`]), or wherever it is.
+fn at_pick(b: &ModelBody, _: Vec3) -> f64 {
+    (b.body.size() * 1e-3).max(1e-3)
+}
+
+fn at_place(_: &ModelBody, at: Vec3) -> f64 {
+    point_tolerance(at)
+}
+
+fn anywhere(_: &ModelBody, _: Vec3) -> f64 {
+    f64::INFINITY
+}
+
+/// The corner nearest `at` of any body, no further from it than `near` says.
+fn nearest_vertex(st: &ModelState, at: Vec3, near: fn(&ModelBody, Vec3) -> f64) -> Option<Vec3> {
+    let mut best: Option<(f64, Vec3)> = None;
+    for b in bodies(st) {
+        let Ok(ends) = b.body.edge_ends((b.body.size() * 1e-3).max(1e-3)) else { continue };
+        for v in ends.into_iter().flatten() {
+            let d = v.dist(at);
+            if d <= near(b, at) && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, v));
+            }
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+/// The corner picked at `at` is gone, with its edge `name`: it says which corner to pick again.
+fn gone_corner(name: &str, at: Vec3) -> DocError {
+    DocError::reselect_described(name, format!("the corner at {}", shown_point(at)))
+}
+
+fn shown_point(p: Vec3) -> String {
+    let mm = |x: f64| (x * 1000.0).round() / 1000.0 + 0.0;
+    format!("({}, {}, {}) mm", mm(p.x), mm(p.y), mm(p.z))
+}
+
+/// What a step says of a corner of an older design that is gone, while another place stands in for it
+/// ([`GoneCorner`]).
+pub(crate) fn gone_corner_note(ctx: &Ctx, refs: &[&GeoRef]) -> Option<String> {
+    let place = corners(refs).into_iter().find_map(|(at, names, gone)| {
+        let stands = vertex_point(ctx, at, Some(names), Some(gone?)).ok()?;
+        let found = named_vertex(ctx.st, at, names);
+        found.is_none_or(|v| v.dist(stands) > point_tolerance(stands)).then_some(stands)
+    })?;
+    Some(format!("a corner this was picked on is gone: it keeps its place at {} for now, pick the corner again", shown_point(place)))
+}
+
+/// [`gone_corner_note`] for the corners a construction plane picks, its base planes' too.
+pub(crate) fn plane_gone_corner_note(ctx: &Ctx, plane: &PlaneRef) -> Option<String> {
+    let mut plane = plane.clone();
+    gone_corner_note(ctx, &plane.refs_mut().iter().map(|g| &**g).collect::<Vec<_>>())
+}
+
+/// Whether a construction plane picks a corner that has a stand-in ([`GoneCorner`]).
+pub(crate) fn plane_has_gone_corners(plane: &PlaneRef) -> bool {
+    let mut plane = plane.clone();
+    plane.refs_mut().iter().any(|g| matches!(g, GeoRef::Vertex { gone: Some(_), .. }))
+}
+
+/// The corners with edge names among `refs`.
+fn corners<'a>(refs: &[&'a GeoRef]) -> Vec<(Vec3, &'a [String], Option<GoneCorner>)> {
+    refs.iter()
+        .filter_map(|g| match g {
+            GeoRef::Vertex { at, edges: Some(names), gone } => Some((*at, names.as_slice(), *gone)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The references a construction feature is built on.
+fn construction_refs_mut(kind: &mut FeatureKind) -> Vec<&mut GeoRef> {
+    match kind {
+        FeatureKind::ConstructionPlane { plane } => plane.refs_mut(),
+        FeatureKind::ConstructionAxis { def, .. } => def.refs_mut(),
+        FeatureKind::ConstructionPoint { def } => def.refs_mut(),
+        _ => Vec::new(),
+    }
+}
+
+/// Where the corners stand that a design's construction features were picked on and that have the
+/// nearest one for them once they are gone ([`GoneCorner::Nearest`]), as the design was opened.
+#[derive(Clone, Default)]
+pub struct GoneCorners {
+    /// Each such feature as it is saved, and with its places written down.
+    settled: BTreeMap<u64, (FeatureKind, FeatureKind)>,
+}
+
+impl GoneCorners {
+    /// Notes the places of the features of `doc` not noted yet that `model`, `doc` evaluated, has a
+    /// result for.
+    pub fn note(&mut self, doc: &Document, model: &crate::Model) {
+        for f in doc.features.iter().filter(|f| f.kind.is_construction()) {
+            let mut kind = f.kind.clone();
+            let mut refs = construction_refs_mut(&mut kind);
+            refs.retain(|g| matches!(g, GeoRef::Vertex { gone: Some(GoneCorner::Nearest), .. }));
+            if refs.is_empty() || self.settled.get(&f.id).is_some_and(|(saved, _)| *saved == f.kind) {
+                continue;
+            }
+            let Some(r) = model.result(f.id).filter(|r| r.error.is_none() && !(r.skipped || r.stale || r.is_unkept())) else { continue };
+            let Ok(st) = crate::eval::construction_state(doc, &r.state, f.component) else { continue };
+            let vals = BTreeMap::new();
+            let ctx = Ctx { doc, vals: &vals, st: &st, depth: 0, component: f.component };
+            for g in refs {
+                settle_corner(&ctx, g);
+            }
+            self.settled.insert(f.id, (f.kind.clone(), kind));
+        }
+    }
+
+    /// Writes the places noted into `edited`, the design after an edit: from here on a corner that is
+    /// gone stays at its place, or asks to be picked again. One that is where its edges meet needs no
+    /// stand-in any more. A feature that was picked anew is left as it is. Whether `edited` was changed.
+    pub fn settle(&self, edited: &mut std::sync::Arc<Document>) -> bool {
+        let settled = |f: &crate::Feature| self.settled.get(&f.id).filter(|(saved, _)| *saved == f.kind).map(|(_, settled)| settled);
+        if self.settled.is_empty() || !edited.features.iter().any(|f| settled(f).is_some_and(|kind| *kind != f.kind)) {
+            return false;
+        }
+        for f in &mut std::sync::Arc::make_mut(edited).features {
+            if let Some(kind) = settled(f) {
+                f.kind = kind.clone();
+            }
+        }
+        true
+    }
+}
+
+/// Writes down where the corner `g` stands that is gone, or that it needs no stand-in.
+fn settle_corner(ctx: &Ctx, g: &mut GeoRef) {
+    let GeoRef::Vertex { at, edges: Some(names), gone } = g else { return };
+    let Ok(place) = vertex_point(ctx, *at, Some(names), *gone) else { return };
+    match vertex_point(ctx, *at, Some(names), None) {
+        Ok(v) if v.dist(place) <= point_tolerance(place) => *gone = None,
+        // Its edges meet elsewhere now: it doesn't move there, and keeps its warning.
+        Ok(_) if named_vertex(ctx.st, *at, names).is_some() => {}
+        _ => (*at, *gone) = (place, Some(GoneCorner::Here)),
+    }
+}
+
 /// A reference as a point.
 pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     match g {
         GeoRef::Point { p } => Ok(*p),
         GeoRef::Origin => Ok(Vec3::ZERO),
-        GeoRef::Vertex { at, edges } => {
-            if let Some(v) = edges.as_deref().and_then(|names| named_vertex(ctx.st, *at, names)) {
-                return Ok(v);
-            }
-            // An edge of the corner that is gone (its feature suppressed or deleted) takes the
-            // corner with it: only a vertex still at the pick stands in, never one elsewhere.
-            let lost = edges.as_deref().and_then(|names| lost_edge(ctx.st, *at, names));
-            if lost.is_some()
-                && let Some((v, _)) = edges.as_deref().and_then(|names| redrawn_corner(ctx, names, *at))
-            {
-                return Ok(v);
-            }
-            let mut best: Option<(f64, Vec3)> = None;
-            for b in bodies(ctx.st) {
-                let tol = (b.body.size() * 1e-3).max(1e-3);
-                let Ok(ends) = b.body.edge_ends(tol) else { continue };
-                for v in ends.into_iter().flatten() {
-                    let d = v.dist(*at);
-                    if (lost.is_none() || d <= tol) && best.is_none_or(|(bd, _)| d < bd) {
-                        best = Some((d, v));
-                    }
-                }
-            }
-            best.map(|(_, v)| v).ok_or_else(|| lost.map_or_else(|| bad("there is no vertex"), |n| DocError::reselect(n.as_str())))
-        }
+        GeoRef::Vertex { at, edges, gone } => vertex_point(ctx, *at, edges.as_deref(), *gone),
         GeoRef::ConstructPoint { feature } => match construct(ctx, *feature)? {
             ConstructGeom::Point(p) => Ok(*p),
             _ => Err(bad(format!("`{}` is not a point", ctx.doc.feature_label(feature.0)))),
@@ -1635,7 +1806,7 @@ pub fn measured_vertex(doc: &Document, st: &ModelState, at: Vec3, edges: Option<
     if let Some(names) = edges {
         let found: Vec<(&ModelBody, Vec3, f64)> = bodies(st)
             .filter_map(|b| {
-                let vertex = named_vertex_of(std::iter::once(b), at, names, |_| crate::name_lookup::on_tolerance(b))?;
+                let vertex = named_vertex_of(std::iter::once(b), at, names, |_| crate::name_lookup::on_tolerance(b), corner_edge)?;
                 Some((b, vertex, vertex.dist(at)))
             })
             .collect();
@@ -2898,7 +3069,7 @@ impl GeoRef {
                     found.into_iter().find(|(d, tie, _)| d - nearest <= nearest_tie.max(*tie)).map(|(_, _, n)| n)
                 });
             }
-            GeoRef::Vertex { at, edges: edges @ None } => {
+            GeoRef::Vertex { at, edges: edges @ None, .. } => {
                 for b in bodies(st) {
                     let tol = (b.body.size() * 1e-3).max(1e-3);
                     let topology = b.body.topology();

@@ -5300,7 +5300,9 @@ mod tests {
             if vertex {
                 let at: solidcraft_kernel::api::Vec3 = serde_json::from_value(point).unwrap();
                 feature.kind = crate::doc::FeatureKind::ConstructionPoint {
-                    def: crate::doc::construct::PointDef::At { point: crate::doc::construct::GeoRef::Vertex { at, edges: Some(vec![edge]) } },
+                    def: crate::doc::construct::PointDef::At {
+                        point: crate::doc::construct::GeoRef::Vertex { at, edges: Some(vec![edge]), gone: None },
+                    },
                 };
             }
             s.refresh();

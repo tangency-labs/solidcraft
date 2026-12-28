@@ -21048,7 +21048,9 @@ pub(in crate::eval) mod construction_state {
             let m = &placements[k % parts];
             let kind = if k % 2 == 0 {
                 let at = crate::apply_point(m, Vec3::new(0.0, 6.0, 4.0));
-                FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at, edges: None } } }
+                FeatureKind::ConstructionPoint {
+                    def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at, edges: None, gone: None } },
+                }
             } else {
                 let at = crate::apply_point(m, Vec3::new(0.0, 3.0, 0.0));
                 FeatureKind::ConstructionAxis {

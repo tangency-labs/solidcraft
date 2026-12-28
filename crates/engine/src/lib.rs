@@ -1815,6 +1815,8 @@ pub struct Session {
     /// a drawing step's undo puts them back even when they had no numbers before
     /// ([`solidcraft_doc::bom::renumbered_views`]). Cleared as each outermost command starts.
     pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
+    /// Where the picked corners stand that are gone, for the first edit to write down.
+    gone_corners: solidcraft_doc::construct::GoneCorners,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
     /// The commands that leave the evaluation of their change to the next command that reads
@@ -3344,6 +3346,7 @@ impl Session {
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            gone_corners: Default::default(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],
@@ -6947,6 +6950,10 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
+        if outermost {
+            // Before the edit: a command may evaluate its own.
+            self.gone_corners.note(&self.doc, &self.model);
+        }
         let before_inspection_picks = outermost.then(|| (self.control_nets.clone(), self.comb.clone()));
         let track_copy_appearances = outermost
             && live.is_none()
@@ -7152,6 +7159,18 @@ impl Session {
         let result = match r {
             Ok((v, live_edit)) => {
                 let mut v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
+                if changed
+                    && live_edit.is_none()
+                    && (spec.undoable || frames::inner_undoable())
+                    && self.replacements == replacements
+                    && *self.doc != *before.doc
+                {
+                    let mut edited = self.doc.clone();
+                    if self.gone_corners.settle(&mut edited) {
+                        self.forget_document_caches();
+                        self.doc = edited;
+                    }
+                }
                 if changed && *self.doc != *before.doc && self.replacements == replacements && !matches!(spec.id, "file.save" | "file.save_as") {
                     self.commit_design_token();
                 }
@@ -7793,6 +7812,7 @@ impl Session {
             view_context: self.view_context.clone(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            gone_corners: self.gone_corners.clone(),
             sketch_finish_sequence: self.sketch_finish_sequence,
             sketch_finish_pending: self.sketch_finish_pending,
             leaves_evaluation: &[],
@@ -8099,6 +8119,7 @@ impl Session {
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            gone_corners: self.gone_corners.clone(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],

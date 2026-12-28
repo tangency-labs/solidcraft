@@ -41681,6 +41681,14 @@ fn eval_feature_kind(
                     pl
                 }
             };
+            if crate::construct::plane_has_gone_corners(plane) {
+                let framed = construction_planes_in_frame(doc, st, f.component, plane)?;
+                let cst = construction_state(doc, st, f.component)?;
+                let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                if let Some(note) = crate::construct::plane_gone_corner_note(&ctx, &framed) {
+                    append_warning(warning, note);
+                }
+            }
             if let Some(note) = Document::at_angle_precision_note(vals, plane) {
                 append_warning(warning, note);
             }
@@ -41701,6 +41709,9 @@ fn eval_feature_kind(
             if let Some(note) = crate::construct::redrawn_corner_note(&ctx, &def.refs()) {
                 append_warning(warning, note);
             }
+            if let Some(note) = crate::construct::gone_corner_note(&ctx, &def.refs()) {
+                append_warning(warning, note);
+            }
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
@@ -41715,6 +41726,9 @@ fn eval_feature_kind(
             let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
             let p = crate::construct::resolve_point(&ctx, def)?;
             if let Some(note) = crate::construct::redrawn_corner_note(&ctx, &def.refs()) {
+                append_warning(warning, note);
+            }
+            if let Some(note) = crate::construct::gone_corner_note(&ctx, &def.refs()) {
                 append_warning(warning, note);
             }
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
@@ -44428,7 +44442,7 @@ fn unique_body_name(st: &ModelState, base: &str) -> String {
 /// it, other components' bodies where they are placed. In the root, every placement of a
 /// component (its pasted instances too) is there, where the design has it: the viewport shows
 /// the same, but for the copies a flexible occurrence of a linked subassembly has in a pose.
-fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
+pub(crate) fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
     if comp == 0 && !doc.occurrences.is_empty() {
         // Where the design has each body: what is built on it must not depend on the pose a
         // flexible subassembly stands in (`Document::placements_as_designed`).

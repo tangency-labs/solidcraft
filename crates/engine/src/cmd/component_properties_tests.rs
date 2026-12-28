@@ -1872,10 +1872,10 @@ fn an_edge_picked_on_the_second_placement_is_that_placements() {
     assert!((got["axis"]["origin"][0].as_f64().unwrap() - 100.0).abs() < 1e-9, "{got}");
     near(about(&mut s, json!(first), edge)["moment_g_mm2"].as_f64().unwrap(), 1462.0 + 10.32 * (80.0 * 80.0 + 25.0));
     // The corner at the origin and the same one of the second, saved by the same edge names.
-    let mut corner = solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::ZERO, edges: None };
+    let mut corner = solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::ZERO, edges: None, gone: None };
     corner.name_picks(&s.world_state().unwrap());
     for x in [0.0, 100.0] {
-        if let solidcraft_doc::construct::GeoRef::Vertex { at, edges } = &mut corner {
+        if let solidcraft_doc::construct::GeoRef::Vertex { at, edges, .. } = &mut corner {
             assert!(edges.is_some());
             *at = Vec3::new(x, 0.0, 0.0);
         }
@@ -1973,7 +1973,7 @@ fn a_saved_pick_is_the_exact_one_of_two_placements_that_nearly_touch() {
     let cube = run(&mut s, "component.create", json!({"name": "Cube", "grounded": false}));
     run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
     run(&mut s, "component.activate", json!({"component": "root"}));
-    let corner = saved(&s, solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::new(1.0, 0.0, 0.0), edges: None });
+    let corner = saved(&s, solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::new(1.0, 0.0, 0.0), edges: None, gone: None });
     assert!(corner["edges"].is_array(), "{corner}");
     for out in [0.0, 1e6] {
         if out > 0.0 {
@@ -2036,7 +2036,7 @@ fn a_saved_pick_of_a_deleted_placement_is_refused() {
     };
     // Each on the placement 100 mm along X, the one that is deleted.
     let edge = saved(GeoRef::Edge { at: Vec3::new(0.0, 10.0, 0.0), name: None }, [100.0, 10.0, 0.0], None);
-    let corner = saved(GeoRef::Vertex { at: Vec3::ZERO, edges: None }, [100.0, 0.0, 0.0], None);
+    let corner = saved(GeoRef::Vertex { at: Vec3::ZERO, edges: None, gone: None }, [100.0, 0.0, 0.0], None);
     let wall = |body| saved(GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None }, [125.0, 50.0, 10.0], body);
     let copy =
         |s: &mut Session, x: f64| run(s, "occurrence.copy", json!({"component": part["component"], "translate": [x, 0, 0]}))["occurrence"].clone();
@@ -2104,7 +2104,7 @@ fn a_saved_pick_is_not_the_next_placements_that_got_its_bodys_name() {
         let wall = GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None };
         let mut picks = vec![
             (json!({"axis": saved(&s, GeoRef::Edge { at: Vec3::new(0.0, 10.0, 0.0), name: None })}), "edge", 0.0),
-            (json!({"point": saved(&s, GeoRef::Vertex { at: Vec3::ZERO, edges: None })}), "vertex", 0.0),
+            (json!({"point": saved(&s, GeoRef::Vertex { at: Vec3::ZERO, edges: None, gone: None })}), "vertex", 0.0),
             (json!({"axis": saved(&s, wall.clone())}), "face", 20.0),
         ];
         for capture in [false, true] {
@@ -2175,7 +2175,7 @@ fn saved_on_placement(s: &Session, x: f64, label: &str) -> [(&'static str, Value
         pick
     };
     let edge = saved(GeoRef::Edge { at: Vec3::new(40.0, 10.0, 0.0), name: None }, [40.0, 10.0, 0.0], "Block");
-    let corner = saved(GeoRef::Vertex { at: Vec3::new(40.0, 0.0, 0.0), edges: None }, [40.0, 0.0, 0.0], "Block");
+    let corner = saved(GeoRef::Vertex { at: Vec3::new(40.0, 0.0, 0.0), edges: None, gone: None }, [40.0, 0.0, 0.0], "Block");
     let wall = saved(GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None }, [25.0, 50.0, 10.0], "Pin");
     [("edge", json!({"axis": edge})), ("vertex", json!({"point": corner})), ("face", json!({"axis": wall}))]
 }
@@ -2312,7 +2312,7 @@ fn inertia_about_something_gone_or_without_an_axis_gives_the_reason() {
         serde_json::to_value(&pick).unwrap()
     };
     let edge = named(solidcraft_doc::construct::GeoRef::Edge { at: Vec3::new(20.0, 0.0, 0.0), name: None });
-    let vertex = named(solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::ZERO, edges: None });
+    let vertex = named(solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::ZERO, edges: None, gone: None });
     assert!(edge["name"].is_string() && vertex["edges"].is_array(), "{edge} {vertex}");
     near(about_axis(&mut s, edge.clone()).0, 1720.0);
     run(&mut s, "component.properties", json!({"component": "root", "about": {"point": vertex}}));
