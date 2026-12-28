@@ -184,12 +184,15 @@ pub struct MidsurfacePair {
     /// A point (mm, world coordinates) where the wall is `thickness` thick: for a drafted wall
     /// the centroid of its sheet before the joints, where its mean holds; for a flat wall a point
     /// of its mid-plane, for a round one a point of its axis. With `thickness_gradient` it gives
-    /// the thickness anywhere on the sheet.
+    /// the thickness anywhere on the sheet, except of a round wall whose two faces' axes lie apart
+    /// (its `thinnest` and `thickest` differ).
     pub thickness_origin: [f64; 3],
     /// How the thickness changes across the sheet, mm per mm (a vector in world coordinates):
     /// the wall at a point `p` of the sheet (on its plane, such as a mesh node of the
     /// mid-surface) is `thickness + thickness_gradient · (p - thickness_origin)` thick.
-    /// `[0, 0, 0]` for a flat or round wall. For a drafted wall it lies in the sheet, square to
+    /// `[0, 0, 0]` for a flat or round wall. A round wall whose `thinnest` and `thickest` differ
+    /// (its two faces' axes lie apart) is not that thick at every point: the formula then gives only
+    /// the one thickness its sheet is made for, and the two bound the wall. For a drafted wall it lies in the sheet, square to
     /// the line where the two faces' planes meet, pointing the way the wall gets thicker (away
     /// from that line), and is `2 tan(draft / 2)` long: it is linear across the sheet, so this
     /// is exact, and an FE shell model reads its element or node thicknesses from it (the mean

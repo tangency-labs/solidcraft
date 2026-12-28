@@ -63,6 +63,10 @@ pub struct FacingCylinders {
     pub apart: f64,
 }
 
+/// The largest sine of the angle between two axes some way apart that are taken for parallel: they
+/// come closer or part by no more than a micrometre along a kilometre.
+const PARALLEL: f64 = 1e-9;
+
 fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
@@ -82,8 +86,8 @@ pub fn facing_cylinders(
     facing_cylinders_within(kernel, a, b, 0.0)
 }
 
-/// [`facing_cylinders`], the two axes taken for a wall's when they are parallel and no more than
-/// `apart` from each other (never less than the zone tolerance): [`FacingCylinders::apart`] says
+/// [`facing_cylinders`], the two axes also taken for a wall's when they are parallel and no more
+/// than `apart` from each other (never less than the zone tolerance): [`FacingCylinders::apart`] says
 /// how far they are, and so how far the wall departs from its thickness. `Ok(None)` also when the
 /// axes are as far apart as the radii differ, where the two cylinders touch or cross.
 ///
@@ -125,6 +129,10 @@ pub fn facing_cylinders_within(
         return Ok(None);
     }
     let between = if between > tol.zone_tol_3d {
+        // Tilted axes come further apart along the wall, so what they are here would bound nothing.
+        if ua.cross(ub).length() > PARALLEL {
+            return Ok(None);
+        }
         between
     } else {
         0.0
@@ -380,6 +388,13 @@ mod tests {
             let touching = cylinder([8.0 + off, 8.0, 0.0], [0.0, 0.0, 1.0], 8.0, true);
             let read = facing_cylinders_within(&k, &touching, &inside, 10.0).unwrap();
             assert_eq!(read, None, "{off}");
+        }
+        // Tilted by 0.23 degrees, within the angular tolerance: 0.01 apart at one end, the axes are
+        // 0.11 apart 25 further on, so the wall has no such bound and is not paired.
+        let straight = cylinder([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, true);
+        let tilted = cylinder([0.01, 0.0, 0.0], [0.004, 0.0, 1.0], 8.0, false);
+        for (a, b) in [(&straight, &tilted), (&tilted, &straight)] {
+            assert_eq!(facing_cylinders_within(&k, a, b, 0.02).unwrap(), None);
         }
         for bad in [-1.0, f64::NAN, f64::INFINITY] {
             assert!(within(bad).is_err(), "{bad}");
