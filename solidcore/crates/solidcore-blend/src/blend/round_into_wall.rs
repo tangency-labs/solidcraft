@@ -67,6 +67,12 @@
 //! its own slope, their common part where the walls bound a convex piece of material, their
 //! union where the run wraps round a gap.
 //!
+//! An earlier round between two such walls (a rib whose top had a side rounded first,
+//! tangency-labs/solidcraft#43422) parts their feet by an arc on the face. The two are the walls
+//! of one solid all the same, so their runs are one ([`rounds_between`]), and the round is
+//! carried on with them as the cylinder it is ([`RoundedCorner`]). Taken apart, a wall's column
+//! would hold all that lies behind that wall alone, past the rib's top too.
+//!
 //! Where the two meet on one face. The feet of the walls ruled along the normal are settled
 //! first: they are accounted for where each of their chains closes into a loop or is a
 //! cylinder's foot carried on, and the loops and cylinders are then planned beside the runs of
@@ -93,6 +99,7 @@
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
 //! | [`HalfSpace`] | one planar wall of an open run, carried on along its slope           |
+//! | [`RoundedCorner`] | an earlier round between two such walls, carried on with them    |
 //! | [`plan_on_spheres`] | each wall loop on a sphere a picked edge's round can run into  |
 //! | [`SphereWall`] | the box round the loop and how far the wall is carried on           |
 //! | [`sphere_faces`] | the faces of the wall's solid on the sphere, and their outline    |
@@ -214,6 +221,9 @@ pub struct WallColumn {
     /// all the run's half-spaces together (the walls of one solid). Empty for a loop and for a
     /// cylinder carried on ([`Self::open_ends`]).
     pub half_spaces: Vec<HalfSpace>,
+    /// The earlier rounds between two walls of [`Self::half_spaces`], carried on with them
+    /// (tangency-labs/solidcraft#43422). Only in a run whose walls bound a convex piece.
+    pub rounded: Vec<RoundedCorner>,
     /// How [`Self::half_spaces`] make the walls' material: `true` where it is their common
     /// part (the walls bound a convex piece of material, an overhang with its end), `false`
     /// where it is their union (the run wraps round a gap in the material, a window's sides).
@@ -252,6 +262,9 @@ impl WallColumn {
     fn gives_back(&self, p: Point3) -> bool {
         let too_deep = (p - self.at).dot(self.up) < -(self.above + self.tolerance);
         if too_deep || !self.covers(p, self.tolerance) {
+            return false;
+        }
+        if self.rounded.iter().any(|r| r.lacks(p, self.tolerance)) {
             return false;
         }
         let Some(own) = self.beside.filter(|_| self.leans()) else {
@@ -297,6 +310,23 @@ impl WallColumn {
         self.half_spaces
             .iter()
             .any(|h| -h.slope.dot(self.up) < 1.0 - LEANS)
+    }
+
+    /// The profiles whose sweeps, each along its direction by its length, make the walls'
+    /// material together (as [`Self::convex`] says): one for each earlier round with the two
+    /// walls it lies between ([`Self::rounded`]), and one for each wall beside no such round.
+    pub fn walls_swept(&self) -> Vec<(&[WallPiece], Vec3, f64)> {
+        let rounds = self
+            .rounded
+            .iter()
+            .map(|r| (r.pieces.as_slice(), r.slope, r.length));
+        let plain = self
+            .half_spaces
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.rounded.iter().any(|r| r.walls.contains(i)))
+            .map(|(_, h)| (h.pieces.as_slice(), h.slope, h.length));
+        rounds.chain(plain).collect()
     }
 
     /// Whether the column is of walls whose feet close no loop on the face: a foot left open,
@@ -346,6 +376,38 @@ impl HalfSpace {
             }
             _ => true,
         }
+    }
+}
+
+/// An earlier round between two planar walls of an open run, carried on through the face with them
+/// ([`WallColumn::rounded`]): the walls' common material less what the round took off their
+/// corner, as a profile square to the round's axis (a line in the one wall, the round's arc, a
+/// line in the other, and closed far behind them), swept along the axis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundedCorner {
+    /// The two walls, by their places in [`WallColumn::half_spaces`].
+    pub walls: [usize; 2],
+    /// The profile's sides, end to end.
+    pub pieces: Vec<WallPiece>,
+    /// The round's axis, down through the face (unit).
+    pub slope: Vec3,
+    /// How far the profile is swept along [`Self::slope`].
+    pub length: f64,
+    /// A point of the round's axis.
+    center: Point3,
+    /// The round's radius.
+    radius: f64,
+    /// In the profile's plane, from the round into each wall, along the wall (unit).
+    along: [Vec3; 2],
+}
+
+impl RoundedCorner {
+    /// Whether `p` lies in the corner the round took off, further than `by` from the round: past
+    /// the round on its outside, between the lines where it meets the two walls.
+    fn lacks(&self, p: Point3, by: f64) -> bool {
+        let v = p - self.center;
+        let across = v - self.slope * v.dot(self.slope);
+        self.along.iter().all(|d| across.dot(*d) < 0.0) && across.length() > self.radius + by
     }
 }
 
@@ -1019,6 +1081,168 @@ fn straight(k: &Kernel, b: &Brep, q: EdgeId) -> Result<bool> {
     }))
 }
 
+/// Whether the faces `from` and `onto` share an edge that ends at `v` and that they meet along
+/// smoothly, within [`SMOOTH_DEG`].
+fn runs_smoothly_on(
+    k: &Kernel,
+    b: &mut Brep,
+    from: FaceId,
+    onto: FaceId,
+    v: VertexId,
+) -> Result<bool> {
+    let mut smooth = false;
+    for e in face4::edges(b, from, None, false, None)? {
+        if !smooth
+            && edge::faces(b, e, None)?.contains(&onto)
+            && ends(b, e)?.is_some_and(|vs| vs.contains(&v))
+        {
+            smooth = edge::is_tangent_edge(k, b, e, SMOOTH_DEG, false)?;
+        }
+    }
+    Ok(smooth)
+}
+
+/// What an earlier round that carries a planar wall's foot on leads to ([`rounds_between`]).
+#[derive(Debug, Clone, Copy)]
+enum Between {
+    /// Another planar wall, which it meets as smoothly: its foot, and the round, a circular
+    /// cylinder about the line through `origin` along `axis`.
+    Round {
+        other: EdgeId,
+        origin: Point3,
+        axis: Vec3,
+        radius: f64,
+    },
+    /// Another wall in a way that is not carried on: the round is no circular cylinder, or the next
+    /// wall is curved too or meets the round at an angle. `other`: its foot, where it is a planar
+    /// wall's.
+    Other { other: Option<EdgeId> },
+}
+
+/// The earlier rounds between the feet `open` of planar walls on face `f`
+/// (tangency-labs/solidcraft#43422): each foot that such a round carries on ([`smooth_feet`]) to
+/// another wall on the face, with what it leads to and the round's own feet. A round between two
+/// of `open` is found once.
+///
+/// Only a round within [`REACH`] sizes of an edge of `picked` on the face: past that the blend
+/// does not come to it.
+fn rounds_between(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    open: &[Foot],
+    picked: &[EdgeId],
+    size: f64,
+) -> Result<Vec<(EdgeId, Between, Vec<EdgeId>)>> {
+    let mut found: Vec<(EdgeId, Between, Vec<EdgeId>)> = Vec::new();
+    let on_face = face4::edges(b, f, None, false, None)?;
+    for &(g, w) in open {
+        let rounds = smooth_feet(k, b, f, &[(g, w)], picked)?;
+        if rounds.is_empty() {
+            continue;
+        }
+        for v in ends(b, g)?.into_iter().flatten() {
+            // the round's feet from `v` on, one after the other
+            let (mut at, mut wall) = (v, w);
+            let mut arcs: Vec<Foot> = Vec::new();
+            loop {
+                let mut next = None;
+                for &(e, round) in &rounds {
+                    if !arcs.iter().any(|&(a, _)| a == e) {
+                        if let Some([s, t]) = ends(b, e)? {
+                            if s == at || t == at {
+                                next = Some((e, round, if s == at { t } else { s }));
+                            }
+                        }
+                    }
+                }
+                let Some((e, round, onto)) = next else {
+                    break;
+                };
+                arcs.push((e, round));
+                (at, wall) = (onto, round);
+            }
+            let feet: Vec<EdgeId> = arcs.iter().map(|&(e, _)| e).collect();
+            if arcs.is_empty()
+                || found
+                    .iter()
+                    .any(|(_, _, seen)| seen.iter().any(|e| feet.contains(e)))
+            {
+                continue;
+            }
+            let mut near = f64::INFINITY;
+            for &e in &feet {
+                for i in 0..=SAMPLES {
+                    let p = edge_point(k, b, e, f64::from(i) / f64::from(SAMPLES))?;
+                    for &q in picked {
+                        if edge::faces(b, q, None)?.contains(&f) {
+                            near = near.min(edge_closest_point(k, b, q, p)?.closest.distance);
+                        }
+                    }
+                }
+            }
+            if near > REACH * size {
+                continue;
+            }
+            // the wall past the round, where there is one: none where the round ends on a picked
+            // edge, or where the face itself ends
+            let mut past = None;
+            for &e in &on_face {
+                if feet.contains(&e)
+                    || picked.contains(&e)
+                    || !ends(b, e)?.is_some_and(|vs| vs.contains(&at))
+                    || !is_concave_edge(k, b, e)?
+                {
+                    continue;
+                }
+                past = Some((e, open.iter().find(|&&(o, _)| o == e).map(|&(_, w)| w)));
+            }
+            let Some((other, onto)) = past else {
+                continue;
+            };
+            let mut one: Option<(Point3, Vec3, f64)> = None;
+            let mut circular = true;
+            for &(_, round) in &arcs {
+                let Some(Ruling::Axis {
+                    origin,
+                    axis,
+                    radius,
+                }) = exact_ruling(k, b, round)?
+                else {
+                    circular = false;
+                    break;
+                };
+                match one {
+                    None => one = Some((origin, axis, radius)),
+                    Some((o, d, r)) => {
+                        let off = origin - o;
+                        circular &= axis.cross(d).length() <= SAME_WALL
+                            && (off - d * off.dot(d)).length() <= SAME_WALL * (1.0 + r)
+                            && (radius - r).abs() <= SAME_WALL * (1.0 + r);
+                    }
+                }
+            }
+            let between = match (one, onto) {
+                (Some((origin, axis, radius)), Some(onto))
+                    if circular && runs_smoothly_on(k, b, wall, onto, at)? =>
+                {
+                    Between::Round {
+                        other,
+                        origin,
+                        axis,
+                        radius,
+                    }
+                }
+                _ => Between::Other {
+                    other: onto.map(|_| other),
+                },
+            };
+            found.push((g, between, feet));
+        }
+    }
+    Ok(found)
+}
+
 /// The edges of face `f` that carry the feet of `run` on smoothly past its ends, on curved faces
 /// tangent to the run's wall and then to each other (an earlier round of the wall's edge, in
 /// one piece or several), each with its curved face: the wall's solid runs on over them, so the
@@ -1043,7 +1267,6 @@ fn smooth_feet(
         }
     }
     while let Some((g, wall, o, out)) = from.pop() {
-        let on_wall = face4::edges(b, wall, None, false, None)?;
         for v in ends(b, g)?.into_iter().flatten() {
             for &next in &on_face {
                 if picked.contains(&next)
@@ -1060,16 +1283,7 @@ fn smooth_feet(
                 }
                 // the same round's foot in a further piece, or a curved face that shares a
                 // smooth edge with the wall at the foot's end
-                let mut smooth = round == wall;
-                for &e in &on_wall {
-                    if !smooth
-                        && edge::faces(b, e, None)?.contains(&round)
-                        && ends(b, e)?.is_some_and(|vs| vs.contains(&v))
-                    {
-                        smooth = edge::is_tangent_edge(k, b, e, SMOOTH_DEG, false)?;
-                    }
-                }
-                if !smooth {
+                if round != wall && !runs_smoothly_on(k, b, wall, round, v)? {
                     continue;
                 }
                 let Some(WallPiece::Nurbs { points, .. }) = nurbs_of(k, b, next, false)? else {
@@ -1272,7 +1486,8 @@ const SMOOTH_DEG: f64 = 0.1;
 /// Not the fork's (T-7242): the column of an open run of planar walls standing on face `f`
 /// (outward normal `up`) at any slope, each carried on through `f` along its own slope: a
 /// [`WallColumn`] with [`WallColumn::half_spaces`]. The box cut above the face goes round the
-/// feet and far enough into the walls' side for the blend. `None` where no foot is within
+/// feet and far enough into the walls' side for the blend. `rounds`: the earlier rounds between the
+/// face's walls ([`rounds_between`]), those between two of `run` carried on with it. `None` where no foot is within
 /// [`REACH`] sizes of a picked edge of `f`, a foot is not straight, or a wall lies along `f`
 /// (no slope through it).
 #[allow(clippy::too_many_arguments)]
@@ -1282,6 +1497,7 @@ fn half_space_column(
     f: FaceId,
     up: Vec3,
     run: &[Foot],
+    rounds: &[(EdgeId, Between, Vec<EdgeId>)],
     picked: &[EdgeId],
     size: f64,
     below: f64,
@@ -1335,6 +1551,30 @@ fn half_space_column(
             b: z + into * width,
         });
         walls.push((a, z, d, s, through, into));
+    }
+    // the earlier rounds between two of the walls, with their own feet inside the outlines
+    let mut between = Vec::new();
+    for (g, to, arcs) in rounds {
+        let Between::Round {
+            other,
+            origin,
+            axis,
+            radius,
+        } = *to
+        else {
+            continue;
+        };
+        let place = |e: EdgeId| run.iter().position(|&(r, _)| r == e);
+        let (Some(i), Some(j)) = (place(*g), place(other)) else {
+            continue;
+        };
+        for &e in arcs {
+            if let Some(arc) = nurbs_of(k, b, e, false)? {
+                outline.push(arc.clone());
+                feet.push(arc);
+            }
+        }
+        between.push(([i, j], origin, axis, radius));
     }
     if near > REACH * size {
         return Ok(None);
@@ -1397,6 +1637,65 @@ fn half_space_column(
         .map(|c| (*c - at).length())
         .fold(0.0_f64, f64::max);
     let wide = 4.0 * reach + width;
+    let mut rounded = Vec::new();
+    for (pair, origin, axis, radius) in between {
+        let [Some(from), Some(onto)] = pair.map(|i| walls.get(i).map(|w| -w.5)) else {
+            return Ok(None);
+        };
+        let deep = -axis.dot(up);
+        let (slope, through) = if deep < 0.0 {
+            (-axis, -deep)
+        } else {
+            (axis, deep)
+        };
+        let turn = from.cross(onto);
+        let sine = turn.length();
+        // the round runs down through the face, and the walls are not one plane or two facing ones
+        if !convex || through < 1e-3 || sine < 1e-2 {
+            return Ok(None);
+        }
+        let turn = turn / sine;
+        // the axis where it passes the face, and the ways from the round along each wall
+        let center = origin + slope * ((origin - at).dot(up) / through);
+        let along = [-turn.cross(from), turn.cross(onto)];
+        let far = wide / sine;
+        let corners = [
+            from * radius + along[0] * far,
+            from * radius,
+            onto * radius,
+            onto * radius + along[1] * far,
+            from * radius + (along[0] + along[1]) * far,
+        ];
+        // started back along the axis until every corner is above the face, and swept past ABOVE
+        // sizes below it for every corner
+        let (low, high) = corners.iter().fold((0.0_f64, 0.0_f64), |(low, high), c| {
+            (low.min(c.dot(up)), high.max(c.dot(up)))
+        });
+        let back = (size - low) / through;
+        let start = center - slope * back;
+        let [p0, p1, p2, p3, p4] = corners.map(|c| start + c);
+        rounded.push(RoundedCorner {
+            walls: pair,
+            pieces: vec![
+                WallPiece::Line { a: p0, b: p1 },
+                WallPiece::Arc {
+                    center: start,
+                    axis: turn,
+                    reference: from,
+                    radius,
+                    sweep: crate::math::det::atan2(sine, from.dot(onto)),
+                },
+                WallPiece::Line { a: p2, b: p3 },
+                WallPiece::Line { a: p3, b: p4 },
+                WallPiece::Line { a: p4, b: p0 },
+            ],
+            slope,
+            length: back + (ABOVE * size + high + size) / through,
+            center,
+            radius,
+            along,
+        });
+    }
     let mut half_spaces = Vec::new();
     for (a, z, d, s, through, into) in walls {
         // started back along the slope until every corner is above the face, swept past
@@ -1439,6 +1738,7 @@ fn half_space_column(
         outside: false,
         open_ends: None,
         half_spaces,
+        rounded,
         convex,
     }))
 }
@@ -1806,12 +2106,32 @@ pub fn plan(
                 .map(|c| (*c - origin).dot(up))
                 .fold(0.0_f64, f64::max)
                 + size;
-            for run in runs(b, &open)? {
+            // (SolidCraft #43422) the runs an earlier round lies between are one run. Where what lies
+            // between is not carried on, neither is planned: a wall's column alone would give back
+            // what lies past the other wall
+            let rounds = rounds_between(k, b, f, &open, picked, size)?;
+            let mut grouped = runs(b, &open)?;
+            for (g, between, _) in &rounds {
+                let other = match *between {
+                    Between::Round { other, .. } => Some(other),
+                    Between::Other { other } => other,
+                };
+                let (met, mut rest): (Vec<_>, Vec<_>) = grouped
+                    .into_iter()
+                    .partition(|run| run.iter().any(|&(e, _)| e == *g || Some(e) == other));
+                if matches!(between, Between::Round { .. }) {
+                    rest.push(met.into_iter().flatten().collect());
+                }
+                grouped = rest;
+            }
+            for run in grouped {
                 let leans = run.iter().any(|foot| leaning.contains(foot));
                 if !(leans || (square_runs && run_meets_picked(b, &run, f, picked)?)) {
                     continue;
                 }
-                if let Some(column) = half_space_column(k, b, f, up, &run, picked, size, below)? {
+                if let Some(column) =
+                    half_space_column(k, b, f, up, &run, &rounds, picked, size, below)?
+                {
                     columns.push(column);
                 }
             }
@@ -1904,6 +2224,7 @@ pub fn plan(
                     outside,
                     open_ends: None,
                     half_spaces: Vec::new(),
+                    rounded: Vec::new(),
                     convex: true,
                 });
             }
@@ -1936,6 +2257,7 @@ pub fn plan(
                     outside: true,
                     open_ends: Some(open_ends),
                     half_spaces: Vec::new(),
+                    rounded: Vec::new(),
                     convex: true,
                 });
             }
