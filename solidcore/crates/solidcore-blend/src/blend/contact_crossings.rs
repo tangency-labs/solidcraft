@@ -88,7 +88,8 @@ const NEWTON_STEPS: u32 = 40;
 /// exactly (tangent within the Join budget).
 struct Side {
     faces: Vec<FaceId>,
-    /// For each of `faces`, how many edges it was reached across (0 the edge's own face).
+    /// For each of `faces`, how far it is from the edge's own face (0): two for each edge it was
+    /// reached across, and one more where the first of them is no seam.
     steps: Vec<u32>,
     /// For each of `faces`, the box no point of it is outside ([`whole_face_box`]), `None` where
     /// it is not found; empty until [`Side::find_boxes`].
@@ -219,14 +220,17 @@ fn whole_face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Extent3d> {
 
 /// Takes from each side the faces the other reaches across fewer edges ([`Side::steps`]; its own
 /// face in none): where the sides' seams lead round the body to each other's faces, a face is on
-/// the side of the edge it is nearer to. One reached across as many from both stays on both.
-fn keep_apart(sides: &mut [Side; 2]) {
+/// the side of the edge it is nearer to. One reached across as many from both stays on both,
+/// unless the edge itself is `smooth` (it turns by less than [`ROLL_TANGENCY_DEG`]): then one side
+/// can reach across a crease of that same turn what the other reaches across seams alone, and
+/// both contacts could be the one point on it. It is then the side's that crosses seams alone.
+fn keep_apart(sides: &mut [Side; 2], smooth: bool) {
     let [s0, s1] = sides;
     let reach = |s: &Side| -> Vec<(FaceId, u32)> {
         s.faces
             .iter()
             .copied()
-            .zip(s.steps.iter().copied())
+            .zip(s.steps.iter().map(|&n| if smooth { n } else { n / 2 }))
             .collect()
     };
     let (r0, r1) = (reach(s0), reach(s1));
@@ -319,7 +323,8 @@ fn crossings_and_roll(
     {
         return Ok((Some(Vec::new()), Vec::new()));
     }
-    keep_apart(&mut sides);
+    let smooth = tangent_beyond(k, b, e, f0, ROLL_TANGENCY_DEG)?.is_some();
+    keep_apart(&mut sides, smooth);
     for side in &mut sides {
         side.find_boxes(k, b)?;
     }
@@ -334,16 +339,31 @@ fn crossings_and_roll(
         return Ok((None, Vec::new()));
     }
     let ball = |b: &mut Brep, t: f64| -> Result<Option<[Contact; 2]>> {
-        ball_at(k, b, &curve, t, radius, convex, &sides)
+        Ok(match ball_at(k, b, &curve, t, radius, convex, &sides)? {
+            Ball::Touches(contacts) => Some(contacts),
+            Ball::PastTheFaces | Ball::Unsolved => None,
+        })
     };
     let mut out = Vec::new();
     let mut rolled: Vec<(EdgeId, f64)> = Vec::new();
     let mut previous: Option<(f64, [Contact; 2])> = None;
+    // whether the ball touched both sides at stations before, and no longer does
+    let mut past_the_faces = false;
     for i in 0..=STATIONS {
         let t = ivl.evaluate(f64::from(i) / f64::from(STATIONS));
-        let Some(contacts) = ball(b, t)? else {
-            return Ok((None, rolled));
+        // at the edge's ends a contact may lie past the sides' faces, where the body ends on a
+        // face that leans over them: the ball is followed where it touches both
+        let contacts = match ball_at(k, b, &curve, t, radius, convex, &sides)? {
+            Ball::Touches(contacts) => contacts,
+            Ball::PastTheFaces => {
+                past_the_faces = previous.is_some();
+                continue;
+            }
+            Ball::Unsolved => return Ok((None, rolled)),
         };
+        if past_the_faces {
+            return Ok((None, rolled));
+        }
         // a contact on a face across a crease steeper than the default roll-over angle: the
         // pieces roll over that crease
         for (side, contact) in sides.iter().zip(&contacts) {
@@ -383,6 +403,17 @@ fn crossings_and_roll(
                         hi = mid;
                     }
                 }
+                // a face holds a contact up to the tolerance past its edge: the crossing is where
+                // the contact is on the seam
+                let shared: Vec<EdgeId> = side
+                    .seams
+                    .iter()
+                    .filter(|(_, fs)| fs.contains(&was.face) && fs.contains(&now.face))
+                    .map(|&(g, _)| g)
+                    .collect();
+                if let Some(on) = crossing_on_seam(k, b, &ball, rail, &shared, (tp, t))? {
+                    (lo, hi) = (on, on);
+                }
                 // the seam's turn where the contact crosses it, not only where the tangency
                 // test samples it: the two faces' normals at the last contact on the earlier
                 // face, within the Join's budget
@@ -393,6 +424,9 @@ fn crossings_and_roll(
             }
         }
         previous = Some((t, contacts));
+    }
+    if previous.is_none() {
+        return Ok((None, rolled));
     }
     // a crossing within the tolerance of an end is the end's own section, and so is one so near
     // it that the piece up to it could not be proved on its face
@@ -419,6 +453,94 @@ fn crossings_and_roll(
     out.sort_by(|a, c| a.0.total_cmp(&c.0));
     out.dedup_by(|a, c| (a.0 - c.0).abs() <= tol);
     Ok((Some(out), rolled))
+}
+
+/// The parameter within `span` at which rail `rail`'s contact of the ball `ball` is on the one of
+/// the edges `seams` it passes: where its offset from the seam, square to it, turns round. `None`
+/// where a ball or a nearest point is not found, or the contact is on the same side of the seam at
+/// both ends of `span`.
+///
+/// # Errors
+/// Those of the ball, the drops and the evaluations.
+fn crossing_on_seam(
+    k: &Kernel,
+    b: &mut Brep,
+    ball: &impl Fn(&mut Brep, f64) -> Result<Option<[Contact; 2]>>,
+    rail: usize,
+    seams: &[EdgeId],
+    span: (f64, f64),
+) -> Result<Option<f64>> {
+    let (mut lo, mut hi) = span;
+    let contact = |b: &mut Brep, t: f64| -> Result<Option<Point3>> {
+        Ok(ball(b, t)?.and_then(|at| at.get(rail).map(|c| c.point)))
+    };
+    let (Some(first), Some(last)) = (contact(b, lo)?, contact(b, hi)?) else {
+        return Ok(None);
+    };
+    for &seam in seams {
+        let Some(before) = offset_from_edge(k, b, seam, first)? else {
+            continue;
+        };
+        let Some(after) = offset_from_edge(k, b, seam, last)? else {
+            continue;
+        };
+        if before.dot(after) >= 0.0 {
+            continue;
+        }
+        for _ in 0..BISECTIONS {
+            let mid = 0.5 * (lo + hi);
+            let Some(p) = contact(b, mid)? else {
+                return Ok(None);
+            };
+            let Some(offset) = offset_from_edge(k, b, seam, p)? else {
+                return Ok(None);
+            };
+            if offset.dot(before) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return Ok(Some(0.5 * (lo + hi)));
+    }
+    Ok(None)
+}
+
+/// The offset of `p` from its nearest point on edge `e`, square to the edge there; `None` where
+/// the drop fails, the edge has no direction there, or `p` lies past an end of the edge.
+///
+/// # Errors
+/// Those of the drop and the evaluation.
+fn offset_from_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3) -> Result<Option<Vec3>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let near = curve.drop_point(
+        k,
+        &edge::interval(b, e)?,
+        p,
+        None,
+        crate::math::BIG_DOUBLE,
+        None,
+        crate::geom::global_solver::SolverOperation::Minimize,
+    )?;
+    if !near.success {
+        return Ok(None);
+    }
+    let at = curve.evaluate(k, near.parameter, 1, true, false)?;
+    let (Some(&q), Some(&d)) = (at.first(), at.get(1)) else {
+        return Ok(None);
+    };
+    let Ok(along) = d.unitize() else {
+        return Ok(None);
+    };
+    // only past an end does the nearest point leave an offset along the edge
+    let offset = p - q;
+    let past = offset.dot(along);
+    if past.abs() > b.tolerance() {
+        return Ok(None);
+    }
+    Ok(Some(offset - along * past))
 }
 
 /// How far, in gaps, a piece's rail must come clear of the face it ends on before the rest of it
@@ -699,6 +821,7 @@ fn side_of(
         0.0
     };
     let mut creases = Vec::new();
+    let smooth = neighbours.seams(k, b, face, budget_deg)?;
     for across in rolls.iter().filter(|a| a.edge != e) {
         let beyond = across.beyond;
         let reached = across.crease.is_none_or(|turn| turn < half_own);
@@ -706,22 +829,38 @@ fn side_of(
             continue;
         }
         faces.push(beyond);
-        steps.push(1);
+        steps.push(if smooth.iter().any(|&(g, _)| g == across.edge) {
+            2
+        } else {
+            3
+        });
         if let Some(turn) = across.crease {
             creases.push((across.edge, beyond, turn));
         }
     }
     let mut seams = Vec::new();
-    let mut at = 0;
-    while let Some(&f) = faces.get(at) {
-        let next_step = steps.get(at).copied().unwrap_or(0).saturating_add(1);
-        at += 1;
+    // the nearest face first, as a first step may count more than one across a seam: each face
+    // then keeps the least steps to it
+    let mut done = Vec::new();
+    while let Some((at, f, step)) = faces
+        .iter()
+        .zip(&steps)
+        .enumerate()
+        .filter(|(at, _)| !done.contains(at))
+        .min_by_key(|(at, (_, step))| (**step, *at))
+        .map(|(at, (&f, &step))| (at, f, step))
+    {
+        done.push(at);
+        let next_step = step.saturating_add(2);
         for &(g, beyond) in neighbours.seams(k, b, f, budget_deg)?.iter() {
             if g == e || seams.iter().any(|&(s, _)| s == g) {
                 continue;
             }
             seams.push((g, [f, beyond]));
-            if !faces.contains(&beyond) && faces.len() < 16 {
+            let known = faces.iter().position(|&x| x == beyond);
+            if let Some(step) = known.and_then(|i| steps.get_mut(i)) {
+                *step = next_step.min(*step);
+            } else if faces.len() < 16 {
                 faces.push(beyond);
                 steps.push(next_step);
                 // a face reached across a seam from one past a crease lies past that crease
@@ -821,9 +960,19 @@ fn tangent_beyond(
     Ok(edge::faces(b, g, None)?.into_iter().find(|&f| f != face))
 }
 
+/// The ball at one parameter of an edge ([`ball_at`]).
+enum Ball {
+    /// It touches a face of each side.
+    Touches([Contact; 2]),
+    /// One side has no face that holds its contact: none holds a foot of the ball's centre, or the
+    /// ball does not reach the nearest foot held.
+    PastTheFaces,
+    /// It is not found: the solve does not converge, or an edge or a face has no direction there.
+    Unsolved,
+}
+
 /// The ball of radius `radius` at `t` along `curve`, on `sides`, by Newton's method on the
-/// contacts' tangent planes; `None` where it does not converge or a side has no face holding
-/// its contact.
+/// contacts' tangent planes.
 #[allow(clippy::too_many_arguments)]
 fn ball_at(
     k: &Kernel,
@@ -833,13 +982,13 @@ fn ball_at(
     radius: f64,
     convex: bool,
     sides: &[Side; 2],
-) -> Result<Option<[Contact; 2]>> {
+) -> Result<Ball> {
     let pv = curve.evaluate(k, t, 1, true, false)?;
     let (Some(&p), Some(&d)) = (pv.first(), pv.get(1)) else {
-        return Ok(None);
+        return Ok(Ball::Unsolved);
     };
     let Ok(tangent) = d.unitize() else {
-        return Ok(None);
+        return Ok(Ball::Unsolved);
     };
     let tol = b.tolerance().max(1e-9);
     // the ball's centre stands into the material from a convex edge, out of it from a concave
@@ -849,10 +998,10 @@ fn ball_at(
     let mut feet = [p; 2];
     for (rail, side) in sides.iter().enumerate() {
         let Some(&face) = side.faces.first() else {
-            return Ok(None);
+            return Ok(Ball::Unsolved);
         };
         let Some((foot, n)) = foot_on(k, b, face, p)? else {
-            return Ok(None);
+            return Ok(Ball::Unsolved);
         };
         if let (Some(fs), Some(ns)) = (feet.get_mut(rail), normals.get_mut(rail)) {
             *fs = foot.0;
@@ -873,14 +1022,14 @@ fn ball_at(
                 tangent.dot(p - Point3::default()),
             ],
         ) else {
-            return Ok(None);
+            return Ok(Ball::Unsolved);
         };
         let moved = (next - centre).length();
         centre = next;
         let mut found = [None, None];
         for (rail, side) in sides.iter().enumerate() {
             let Some((contact, n)) = nearest_contact(k, b, side, centre, radius)? else {
-                return Ok(None);
+                return Ok(Ball::PastTheFaces);
             };
             if let (Some(slot), Some(fs), Some(ns)) = (
                 found.get_mut(rail),
@@ -893,7 +1042,7 @@ fn ball_at(
             }
         }
         let [Some(c0), Some(c1)] = found else {
-            return Ok(None);
+            return Ok(Ball::Unsolved);
         };
         contacts = Some([c0, c1]);
         if moved <= 1e-3 * tol {
@@ -901,14 +1050,19 @@ fn ball_at(
         }
     }
     let Some(cs) = contacts else {
-        return Ok(None);
+        return Ok(Ball::Unsolved);
     };
     for c in &cs {
         if ((centre - c.point).length() - radius).abs() > tol {
-            return Ok(None);
+            // the nearest foot held is out of the ball's reach, or the ball cuts into a face
+            return Ok(if (centre - c.point).length() > radius {
+                Ball::PastTheFaces
+            } else {
+                Ball::Unsolved
+            });
         }
     }
-    Ok(Some(cs))
+    Ok(Ball::Touches(cs))
 }
 
 /// The contact of the ball of radius `radius` about `centre` on `side`, and its face's normal
