@@ -220,7 +220,8 @@ fn find_pairs(app: &mut SolveApp, o: &mut MidOpts, body: &str) {
 /// The faces of `body`, as the analysis reads it, that the two points of a card lie on, by their
 /// indices; `None` when one lies on none.
 fn faces_at(app: &SolveApp, body: &str, points: &Value) -> Option<[u64; 2]> {
-    let body = &app.session.model.state().body(body)?.body;
+    let state = app.session.model.state();
+    let body = &state.body(body)?.body;
     let face = |at: &Value| {
         let [x, y, z] = at.as_array()?.as_slice() else { return None };
         let face = solidcraft_engine::doc::midsurface::face_at(body, [x.as_f64()?, y.as_f64()?, z.as_f64()?])?;
