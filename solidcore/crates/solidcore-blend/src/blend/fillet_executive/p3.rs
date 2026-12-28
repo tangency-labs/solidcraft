@@ -720,11 +720,21 @@ pub struct FilletExecutive<O> {
     /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
     /// (`FilletSession::set_concave_overflow_trim`).
     pub concave_overflow_trim: bool,
+    /// Not upstream (#32426; `false` from the constructor): an open concave round is trimmed by
+    /// the rim beside its end wall (`FilletSession::set_end_rim_trim`).
+    pub end_rim_trim: bool,
+    /// Not upstream (`false` from the constructor): a rail left its face across such a rim with
+    /// [`Self::end_rim_trim`] off (`FilletSession::passed_end_rim`).
+    pub passed_end_rim: bool,
     /// A lone round bigger than a face beside its edge keeps that face's far edge, ending on
     /// it, where it rolled past it on the face continued and swallowed it (#30466); off (the
     /// default, so a session nobody asks rolls past, as designs saved before the option do):
     /// rolls past (`FilletSession::set_keep_edges`).
     pub keep_edges: bool,
+    /// Not upstream (tangency-labs/solidcraft#41793; `false` from the constructor): a round asked
+    /// to keep the edges ([`Self::keep_edges`]) takes material past a far edge of its faces, no
+    /// ball ending on it (`FilletSession::rolled_past_a_rim`).
+    pub rolled_past_a_rim: bool,
     /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End whose two side edges lie on
     /// two faces meeting at the vertex along a straight notch edge is built split along the
     /// notch's line, each part of its cap on its own face
@@ -3649,6 +3659,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             index += 1;
             let judged = access.geometry_rails_fit_judged(k, solver, self)?;
             let continued = !judged.continued_cliffs.is_empty();
+            self.passed_end_rim |= judged.end_rim_passed;
             if judged.concave_overflow_trim {
                 self.took_concave_overflow_trim = true;
             }
@@ -5316,6 +5327,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if worst.check == BallCheck::Regular {
             return Ok(());
         }
+        // (not the fork's, SolidCraft #40882) The ball is refused at its own radius, so a
+        // radius at or past that one bounds nothing: the judge's section may lie anywhere.
+        // A size dropped here leaves the fit unknown: 0 would note that none builds.
+        let fit_unknown = worst.ball && !worst.law && worst.works >= worst.radius;
+        if worst.ball && !worst.law {
+            if fit_unknown {
+                worst.works = 0.0;
+            }
+            if worst.fits >= worst.radius {
+                worst.fits = BIG_DOUBLE;
+            }
+        }
         let g = |x: f64| c_general(x, 0, 7);
         let works = if worst.works > 0.0 {
             format!(": a radius below {} fits", g(worst.works))
@@ -5396,7 +5419,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // or where f_tt first reaches 0 (open: less the fit margin); none where no radius is
         // regular there
         if let Some((solver, const_radius)) = worst_solver {
-            if worst.ball && !worst.law {
+            if worst.ball && !worst.law && !fit_unknown {
                 if let Some(fit) = access.creation_solver_fit(solver)? {
                     // where h(r) reaches 0 the face's offset collapses: closed, unless the
                     // ball's zone at that radius is open at an end of the edge (#2401), which
