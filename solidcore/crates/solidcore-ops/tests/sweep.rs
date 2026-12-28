@@ -6116,7 +6116,7 @@ fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
             assert_eq!(record.shells.len(), 1, "{case}");
             let exact = theta / 2.0 * (25.0 - 4.0);
             let mut rings = 0;
-            for f in 0..record.faces.len() {
+            for (f, face) in record.faces.iter().enumerate() {
                 let Some(n) = body.face_plane_normal(&order, f).unwrap() else {
                     continue;
                 };
@@ -6125,7 +6125,7 @@ fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
                     continue; // an end cap
                 }
                 rings += 1;
-                for ring in &record.faces[f].loops {
+                for ring in &face.loops {
                     let Loop::Edges { edges } = ring else {
                         panic!("{case}, face {f}: a vertex loop");
                     };
