@@ -63,6 +63,7 @@ pub mod facet_side;
 pub mod facing;
 pub mod failure_limit;
 pub mod flat_loop;
+pub mod flat_place;
 pub mod forms;
 pub mod frame;
 pub mod half_spaces;

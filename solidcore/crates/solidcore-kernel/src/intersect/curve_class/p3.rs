@@ -116,6 +116,8 @@
 //!   whose stub still names `curve.curve_p2`) is [`curve_is_degenerate`] here for the one
 //!   case this file needs (an explicit tolerance).
 
+use cad_geom::interval::{atan2_enclosed, ATAN2_ERR};
+
 use crate::curve::curve::p2::{Curve, CurveKind, CurvePieces};
 use crate::error::{ignore_status, EntityRef, Result, SolidError};
 use crate::geom::certified::{next_down, next_up};
@@ -3762,60 +3764,6 @@ impl PlaneFrame {
             angle_err: 3.0 * eps / radius + ATAN2_ERR + 4.0 * self.skew,
         })
     }
-}
-
-/// The bound [`atan2_enclosed`] is within: `64 u`.
-const ATAN2_ERR: f64 = 64.0 * ROUNDOFF;
-
-/// `tan(π/8)` (rounded): [`atan2_enclosed`] reduces a ratio above it about `π/4`.
-const TAN_PI_8: f64 = 0.414_213_562_373_095_03;
-
-/// Not upstream (#18065): `atan2(y, x)` within [`ATAN2_ERR`] (`64 u`) of the true angle, in
-/// `[-π, π]` with `atan2`'s signs, computed from basic operations only (each correctly
-/// rounded, IEEE 754), so the bound does not rest on the platform's libm, whose accuracy
-/// Rust does not specify. `None` when either is not finite or both are zero.
-///
-/// **Method.** With `z = min / max` of `|x|`, `|y|` in `[0, 1]`, `atan z` is
-/// `π/4 + atan w`, `w = (z - 1) / (z + 1)`, when `z > tan(π/8)`, else `atan w`, `w = z`; so
-/// `|w| ≤ tan(π/8) < 0.4143`. `atan w` is its Taylor series `Σ (-1)^k w^(2k+1) / (2k+1)`
-/// to `k = 21` (Horner in `w²`); then `π/2 -` for `|y| > |x|`, `π -` for `x < 0`, and `y`'s
-/// sign.
-///
-/// **Bound** (`u` the unit roundoff; atan is 1-Lipschitz): the ratio `z` rounded, `u`
-/// (plus `2^-1074` should it be subnormal); `w` in three roundings, `γ3 |w| ≤ 1.25 u`; the
-/// series' remainder, alternating and decreasing, below its first omitted term
-/// `0.4143^45 / 45 < 0.01 u`; Horner over 22 coefficients (each rounded) at `w² ≤ 0.1717`,
-/// `γ_46 Σ|c_k| w^2k ≤ 46.1 u · 1.21` plus `0.25 u` for `w²`'s own rounding, times
-/// `|w|` and that product's rounding, `≤ 24 u`; `π/4`, `π/2`, `π` as doubles, `0.5 u`,
-/// `u`, `2 u`; the three additions, each below `u` times its result (at most `3π/8`,
-/// `π/2`, `π`), `≤ 5.9 u`. In all below `37 u`, counted as `64 u`.
-fn atan2_enclosed(y: f64, x: f64) -> Option<f64> {
-    use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-    if !(x.is_finite() && y.is_finite()) || (x == 0.0 && y == 0.0) {
-        return None;
-    }
-    let (ax, ay) = (x.abs(), y.abs());
-    let swap = ay > ax;
-    let z = if swap { ax / ay } else { ay / ax };
-    let (base, w) = if z > TAN_PI_8 {
-        (FRAC_PI_4, (z - 1.0) / (z + 1.0))
-    } else {
-        (0.0, z)
-    };
-    // the bound's premise, checked (it holds for every `z` in `[0, 1]`; a NaN refuses)
-    if w.abs().partial_cmp(&0.4143) != Some(core::cmp::Ordering::Less) {
-        return None;
-    }
-    let w2 = w * w;
-    let mut p = 0.0_f64;
-    for k in (0..22_u32).rev() {
-        let c = 1.0 / f64::from(2 * k + 1);
-        p = p * w2 + if k % 2 == 0 { c } else { -c };
-    }
-    let a = base + w * p;
-    let a = if swap { FRAC_PI_2 - a } else { a };
-    let a = if x < 0.0 { PI - a } else { a };
-    Some(if y.is_sign_negative() { -a } else { a })
 }
 
 /// Not upstream (#18065): a lower bound of `cos x` for `0 ≤ x < π/2`, from basic operations

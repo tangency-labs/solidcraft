@@ -66,8 +66,19 @@ pub enum DevelopFailure {
         /// The source cone's radius at the point, `r(v)`.
         radius: f64,
     },
-    /// The flat point is a cone's apex, the flat's origin: no angle round the axis is its.
+    /// The flat point is a cone's apex, the flat's origin: no angle round the axis is its. Or a
+    /// flat curve reaches it, or comes nearer to it than the bound asked, where the fold turns
+    /// without limit.
     AtApex,
+    /// A flat curve to fold onto a cone meets the ray from the apex away from the anchor, or comes
+    /// nearer to it than the bound asked: a flat point there has two places on the cone, one each
+    /// way round.
+    BehindApexCut,
+    /// A curve to fold lies out of the flat: `off` is its farthest coordinate from it.
+    OffFlat {
+        /// The coordinate, along the flat's normal.
+        off: f64,
+    },
     /// An edge to be laid onto another has no length: its two ends are one point.
     EdgeNoLength,
     /// Two images of one edge, to be laid end on end, differ in length by more than their
@@ -247,10 +258,12 @@ impl DevelopFailure {
             | Self::NotSpline
             | Self::CurvatureNotZero { .. }
             | Self::Crease { .. }
+            | Self::OffFlat { .. }
             | Self::SegmentCrossesLoop { .. } => ErrorKind::InvalidInput,
             Self::NeutralRadius { .. }
             | Self::PastApex { .. }
             | Self::BehindApex { .. }
+            | Self::BehindApexCut
             | Self::OffSurface { .. }
             | Self::PastFocal { .. } => ErrorKind::OutsideDomain,
             Self::DegenerateAxes | Self::AtApex | Self::EdgeNoLength | Self::Singular { .. } => {
@@ -297,6 +310,10 @@ impl core::fmt::Display for DevelopFailure {
                 "the point lies behind the cone's apex: its radius there is {radius}"
             ),
             Self::AtApex => f.write_str("the point is the cone's apex, which has no angle"),
+            Self::BehindApexCut => {
+                f.write_str("the flat curve runs behind the cone's apex, seen from the anchor")
+            }
+            Self::OffFlat { off } => write!(f, "the curve to fold lies {off} out of the flat"),
             Self::EdgeNoLength => f.write_str("the edge to lay onto another has no length"),
             Self::EdgesDiffer { from, to, allowed } => write!(
                 f,

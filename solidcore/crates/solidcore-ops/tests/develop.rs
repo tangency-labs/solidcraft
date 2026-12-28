@@ -14,6 +14,7 @@ use solidcore_ops::datum::face_foot_and_normal;
 use solidcore_ops::develop::{chart_jacobian, chart_param, chart_point, flatten_curves};
 use solidcore_ops::develop::{flatten, flatten_faces, DevelopRefusal, Flat, FlatEdge, Placement};
 use solidcore_ops::develop::{fold, fold_point, fold_sew, Development};
+use solidcore_ops::develop::{smooth_pieces, wrap_curves};
 use solidcore_ops::develop::{tangent_cylinder, tangent_plane, AxisSide};
 use solidcore_ops::label::form_turns;
 use solidcore_ops::prism::region_area;
@@ -894,5 +895,114 @@ fn curves_lie_flat_each_as_its_class_gives() {
     assert!(matches!(
         flatten_curves(&cone, 0.0, &[], 0.0),
         Err(Error::Argument)
+    ));
+}
+
+/// A flat line on a cylinder of radius 20, its flat's point (3, -2) at (20, 0, 5).
+fn wrapped_on_20(
+    curves: &[(Curve, [f64; 2])],
+    normal: f64,
+) -> solidcore_ops::Result<solidcore_ops::develop::Wrapped> {
+    let place = cad_geom::flat_place::FlatPlace {
+        at: [20.0, 0.0, 5.0],
+        normal: [normal, 0.0, 0.0],
+        from: [3.0, -2.0],
+        angle: 0.0,
+        flip: false,
+    };
+    let surface = Surface::Cylinder {
+        frame: Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        },
+        radius: 20.0,
+    };
+    wrap_curves(&surface, &place, curves, 1e-6)
+}
+
+fn flat_line(a: [f64; 2], b: [f64; 2]) -> (Curve, [f64; 2]) {
+    let ([ax, ay], [bx, by]) = (a, b);
+    let curve = Curve::Line {
+        start: [ax, ay, 0.0],
+        end: [bx, by, 0.0],
+    };
+    (curve, [0.0, 1.0])
+}
+
+/// A record curve's point at a share of its span.
+fn at_share(curve: &Curve, [a, b]: [f64; 2], s: f64) -> [f64; 3] {
+    let t = if s < 1.0 { a + (b - a) * s } else { b };
+    let pieces = smooth_pieces(curve, [a, b]).unwrap();
+    let piece = pieces.iter().find(|p| t <= p.span()[1]).unwrap();
+    let (p, _) = piece.at(t).unwrap();
+    [p.x, p.y, p.z]
+}
+
+fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let [x, y, z] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    (x * x + y * y + z * z).sqrt()
+}
+
+/// A slanted flat line wrapped round is the helix the kernel's own helix constructor makes (its
+/// tolerance a millionth of its size), and the curves of a chain meet.
+#[test]
+fn a_wrapped_line_is_the_kernels_helix() {
+    // 1.25 turns, 30 up.
+    let far = 2.5 * PI * 20.0;
+    let lines = [
+        flat_line([3.0, -7.0], [3.0 + far, 23.0]),
+        flat_line([3.0 + far, 23.0], [3.0 + far, 25.0]),
+    ];
+    let made = wrapped_on_20(&lines, 1.0).unwrap();
+    assert!(made.bound <= 1e-6);
+    assert!((made.u[1] - made.u[0] - 2.5 * PI).abs() < 1e-12);
+    let [(curve, span), (ruling, up)] = &made.curves[..] else {
+        panic!("{made:?}");
+    };
+    let one = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let helix = solidcore_ops::curve::helix(&one, 30.0, 20.0, 20.0, 1.25, true).unwrap();
+    let Curve::Spline { knots, .. } = &helix else {
+        panic!("{helix:?}");
+    };
+    let all = [knots[0], knots[knots.len() - 1]];
+    for i in 0..=50 {
+        // The height goes evenly along both.
+        let [x, y, z] = at_share(&helix, all, f64::from(i) / 50.0);
+        let got = at_share(curve, *span, z / 30.0);
+        assert!(apart(got, [x, y, z]) < 1e-4, "{got:?} {:?}", [x, y, z]);
+    }
+    assert!(matches!(ruling, Curve::Line { .. }));
+    assert!(apart(at_share(curve, *span, 1.0), at_share(ruling, *up, 0.0)) < 1e-12);
+}
+
+/// From inside a hole the flat's right is the other way round, and a refusal names the kernel's
+/// reason.
+#[test]
+fn a_wrap_reads_from_the_faces_side_and_refuses_by_name() {
+    let line = [flat_line([3.0, -2.0], [13.0, 1.0])];
+    for side in [1.0, -1.0] {
+        let made = wrapped_on_20(&line, side).unwrap();
+        let (curve, span) = &made.curves[0];
+        let u = side * 0.5_f64;
+        let want = [20.0 * u.cos(), 20.0 * u.sin(), 8.0];
+        assert!(apart(at_share(curve, *span, 1.0), want) < 1e-9);
+    }
+    assert!(matches!(wrapped_on_20(&[], 1.0), Err(Error::Argument)));
+    let raised = Curve::Line {
+        start: [0.0, 0.0, 0.0],
+        end: [1.0, 0.0, 2.0],
+    };
+    assert!(matches!(
+        wrapped_on_20(&[(raised, [0.0, 1.0])], 1.0),
+        Err(Error::Develop(DevelopRefusal {
+            face: None,
+            why: DevelopFailure::OffFlat { .. }
+        }))
     ));
 }

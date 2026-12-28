@@ -1,10 +1,12 @@
 //! solidcore's developable surfaces ([`Developables`]): each the solidcore-ops call
 //! (`solidcore_ops::develop`), its refusal named by the kernel's reason.
 
+use cad_geom::flat_place::FlatPlace;
 use solidcore_ops::develop as ops;
 use solidcore_ops::develop::DevelopFailure;
 use solidcore_record::brep::{Curve, Curve2, Surface};
 use solidcore_record::{Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::developables::Wrapped;
 use solidcraft_kernel_api::{DevelopRefused, Developables, FlatEdge};
 
 use super::Solidcore;
@@ -25,6 +27,7 @@ fn failure(why: DevelopFailure) -> DevelopRefused {
         DevelopFailure::Radius { .. } | DevelopFailure::NeutralRadius { .. } => DevelopRefused::Radius,
         DevelopFailure::HalfAngle { .. } => DevelopRefused::HalfAngle,
         DevelopFailure::BehindApex { .. } | DevelopFailure::PastApex { .. } | DevelopFailure::AtApex => DevelopRefused::Apex,
+        DevelopFailure::BehindApexCut => DevelopRefused::BehindApex,
         DevelopFailure::NotCertified { .. } => DevelopRefused::NotCertified,
         DevelopFailure::NotFinite => DevelopRefused::NotFinite,
         // The chart of a plane, a cylinder or a cone and curves of its parameters meet none of
@@ -51,7 +54,8 @@ fn failure(why: DevelopFailure) -> DevelopRefused {
         | DevelopFailure::SegmentCrossesLoop { .. }
         | DevelopFailure::PastFocal { .. }
         | DevelopFailure::KnotLine { .. }
-        | DevelopFailure::NoCertifiedReach { .. } => DevelopRefused::Unreadable,
+        | DevelopFailure::NoCertifiedReach { .. }
+        | DevelopFailure::OffFlat { .. } => DevelopRefused::Unreadable,
     }
 }
 
@@ -83,6 +87,11 @@ impl Developables for Solidcore {
 
     fn flatten_curves(&self, surface: &Surface, depth: f64, curves: &[Curve2], target: f64) -> Result<Vec<FlatEdge>, DevelopRefused> {
         Ok(ops::flatten_curves(surface, depth, curves, target).map_err(refused)?.into_iter().map(flat_edge).collect())
+    }
+
+    fn wrap_curves(&self, surface: &Surface, place: &FlatPlace, curves: &[(Curve, [f64; 2])], target: f64) -> Result<Wrapped, DevelopRefused> {
+        let ops::Wrapped { curves, bound, u } = ops::wrap_curves(surface, place, curves, target).map_err(refused)?;
+        Ok(Wrapped { curves, bound, u })
     }
 
     fn smooth_pieces(&self, curve: &Curve, span: [f64; 2]) -> Option<Vec<ops::Smooth>> {

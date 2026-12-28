@@ -257,7 +257,7 @@ fn refusal(e: DevelopRefused) -> PanelRefusal {
     match e {
         DevelopRefused::Radius => PanelRefusal::RollRadius,
         DevelopRefused::HalfAngle => PanelRefusal::ConeHalfAngle,
-        DevelopRefused::Apex => PanelRefusal::ConeApex,
+        DevelopRefused::Apex | DevelopRefused::BehindApex => PanelRefusal::ConeApex,
         DevelopRefused::NotCertified => PanelRefusal::ConeSpiral,
         DevelopRefused::NotFinite => PanelRefusal::NotFinite,
         DevelopRefused::Unreadable | DevelopRefused::NoKernel => PanelRefusal::ChartRefused,
