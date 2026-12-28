@@ -9,7 +9,7 @@ use cad_geom::{affine, det, vector};
 use cad_values::Vec3;
 use egui::{Id, Painter, Pos2, Stroke};
 use solidcraft_manipulation::surface::Scene;
-use solidcraft_manipulation::{Resolver, Sample, Snap, SpanMap};
+use solidcraft_manipulation::{ResolveError, Resolver, Sample, Snap, SpanMap};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::manipulation::surface::Location;
 use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit, Frame, ManipulationSet, Motion, Operation, TurnDomain};
@@ -418,9 +418,9 @@ impl Drag {
             })
     }
 
-    fn resolve_sample(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, solidcraft_manipulation::ResolveError> {
+    fn resolve_sample(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, ResolveError> {
         let DragResolver::Linear(resolver) = &mut self.resolver else {
-            return Err(solidcraft_manipulation::ResolveError::InvalidOperation);
+            return Err(ResolveError::InvalidOperation);
         };
         if let Some(span) = &self.span {
             resolver.resolve_endpoint(sample, span.map, snap, |end| (span.nearest)(end))
@@ -436,44 +436,43 @@ impl Drag {
             self.stop()?;
             return Err("capture lost".into());
         }
-        // A projected pivot may unproject a fraction off the axis.
-        // Never infer an arbitrary direction from that rounding error.
-        if point == self.mark.pivot() && matches!(self.operation.motion, Motion::Turn { .. }) {
-            if commit {
-                return Err(solidcraft_manipulation::ResolveError::Unavailable.to_string());
-            }
-            return Ok(self.last.clone());
-        }
-        let value = if let (DragResolver::Surface { scene, offset }, Motion::Surface(surface)) = (&self.resolver, &self.operation.motion) {
+        let resolved = if let (DragResolver::Surface { scene, offset }, Motion::Surface(surface)) = (&self.resolver, &self.operation.motion) {
             let at = point + *offset;
-            let snap = hover.map(|app| self.surface_snap(index, app, at)).transpose()?.flatten();
-            match scene.drag_location(surface, sample(&self.proj, at), snap.as_ref().map(|(id, point)| (id, *point))) {
-                Ok(location) if surface.accepts(&location) => Candidate::Surface(location),
-                Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit => return Ok(self.last.clone()),
-                Err(error) => return Err(error.to_string()),
-                Ok(_) => return Err("invalid surface candidate".into()),
-            }
+            let attachment = hover.map(|app| self.surface_snap(index, app, at)).transpose()?.flatten();
+            scene
+                .drag_location(surface, sample(&self.proj, at), attachment.as_ref().map(|(id, point)| (id, *point)))
+                .and_then(|location| surface.accepts(&location).then_some(Candidate::Surface(location)).ok_or(ResolveError::InvalidOperation))
+        } else if matches!(self.operation.motion, Motion::Turn { .. }) && point == self.mark.pivot() {
+            // Rounding near the projected pivot can produce an arbitrary angle.
+            Err(ResolveError::Unavailable)
+        } else if let Some(value) = hover.and_then(|app| self.woken(index, app, point)) {
+            Ok(value)
         } else {
-            match hover.and_then(|app| self.woken(index, app, point)) {
-                Some(value) => value,
-                None => match self.resolve_sample(sample(&self.proj, point), snap) {
-                    Ok(value) => value,
-                    // On the axis there is no angle. Keep the last published
-                    // value and capture, without creating an edit or sequence.
-                    Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit && matches!(self.operation.motion, Motion::Turn { .. }) => {
-                        return Ok(self.last.clone());
-                    }
-                    Err(error) => return Err(error.to_string()),
-                },
+            self.resolve_sample(sample(&self.proj, point), snap)
+        };
+        let (value, mark) = match resolved {
+            Ok(value) => {
+                let display = match (&self.span, &value) {
+                    (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(*n).ok_or("invalid span")?),
+                    _ => value.clone(),
+                };
+                let Some(mark) = project(&self.proj, &self.operation, display, self.zero).filter(|m| m.grip().is_some()) else {
+                    self.stop()?;
+                    return Err("projection unavailable".into());
+                };
+                (value, Some(mark))
             }
-        };
-        let display = match (&self.span, &value) {
-            (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(*n).ok_or("invalid span")?),
-            _ => value.clone(),
-        };
-        let Some(mark) = project(&self.proj, &self.operation, display, self.zero).filter(|m| m.grip().is_some()) else {
-            self.stop()?;
-            return Err("projection unavailable".into());
+            // A geometric miss consumes no live edit or sequence number.
+            Err(ResolveError::Unavailable) if !commit => return Ok(self.last.clone()),
+            // A release can hold a published value, but an attachment must
+            // resolve against the release sample.
+            Err(ResolveError::Unavailable)
+                if self.sequence == 0 || matches!(&self.last, Candidate::Surface(location) if location.attachment.is_some()) =>
+            {
+                return Err(ResolveError::Unavailable.to_string());
+            }
+            Err(ResolveError::Unavailable) => (self.last.clone(), None),
+            Err(error) => return Err(error.to_string()),
         };
         let sequence = self.sequence.checked_add(1).ok_or("sequence overflow")?;
         let capture = self.capture;
@@ -483,7 +482,9 @@ impl Drag {
         )?;
         self.active = !commit;
         self.last = value.clone();
-        self.mark = mark;
+        if let Some(mark) = mark {
+            self.mark = mark;
+        }
         self.sequence = sequence;
         Ok(value)
     }
