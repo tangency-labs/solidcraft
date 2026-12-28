@@ -2125,7 +2125,8 @@ impl SurfaceIntersector<'_> {
             ));
         }
         self.knot_departure = None;
-        let prev_tsp = self.point(prev)?.clone();
+        self.start_past_line = None;
+        let mut prev_tsp = self.point(prev)?.clone();
         self.point(next)?;
         let s0 = SrfIndex::First;
         let s1 = SrfIndex::Second;
@@ -2335,6 +2336,7 @@ impl SurfaceIntersector<'_> {
             eval_sides = came_sides;
             res.clipped = true;
         } else if let Some((arriving, mut departing)) = smooth_knot {
+            self.start_past_line = None;
             res.clipped = true;
             let knot_deviation = arriving.deviation;
             let mut step = self.check_next_span(k, prev, next, &prev_tsp, arriving, res)?;
@@ -2345,6 +2347,10 @@ impl SurfaceIntersector<'_> {
                 self.knot_departure = Some((next, departing));
             }
             return Ok(step);
+        }
+
+        if let Some(on_line) = self.start_past_line.take() {
+            self.start_as_past_the_line(k, prev, &mut prev_tsp, on_line, next_uvs)?;
         }
 
         // set NextTSP values given its surface UV values (a next point: with the
@@ -2377,6 +2383,41 @@ impl SurfaceIntersector<'_> {
         }
 
         self.check_next_span(k, prev, next, &prev_tsp, next_tsp, res)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40680): gives the start `prev` of a trace the
+    /// derivatives the curve has at `on_line`, just past a `C0` knot line within the tolerance of
+    /// it, which the first step to `next_uvs` runs over ([`Self::cross_knot_line`]). The surface's
+    /// speed jumps on the line, and with its own from before it the whole first span bends its UV
+    /// curve from the one to the other, which the check of the curve refuses as a cusp. The point
+    /// itself stays where it is. Only a trace's first point: one after a span ends that span too.
+    fn start_as_past_the_line(
+        &mut self,
+        k: &Kernel,
+        prev: TsectId,
+        prev_tsp: &mut TsectPnt,
+        on_line: [Point2; 2],
+        next_uvs: [Point2; 2],
+    ) -> Result<()> {
+        if self.curve_points.len() > 1 {
+            return Ok(());
+        }
+        let lines = self.trace_knot_lines(k)?;
+        // the sides of the line the step goes to
+        let sides = Self::arriving_sides(&lines, next_uvs, on_line);
+        let mut past = prev_tsp.clone();
+        past.point_type = IntersectionPointType::Unknown;
+        let placed =
+            self.compute_point_values_on(k, on_line, &mut past, Some(prev_tsp), None, sides);
+        if ignored(placed)?.is_none() || past.point_type != IntersectionPointType::Crossing {
+            return Ok(());
+        }
+        for s in [SrfIndex::First, SrfIndex::Second] {
+            *prev_tsp.uv_deriv_mut(s) = past.uv_deriv(s);
+        }
+        *prev_tsp.crv_deriv_mut() = past.crv_deriv();
+        *self.point_mut(prev)? = prev_tsp.clone();
+        Ok(())
     }
 
     /// Where a crossing step traverses a smooth C0 line, solve on the line itself. The
@@ -3339,7 +3380,9 @@ impl SurfaceIntersector<'_> {
     ///
     /// Where `prev_tsp` is on no line of either surface, every line within the tolerance of it is
     /// passed over: it is where a trace starts, a touch just beside a line, and a corner there
-    /// would leave the same span too short for an edge.
+    /// would leave the same span too short for an edge. The first such crossing is kept in
+    /// `start_past_line`, for the trace to start with the speed it has past the line
+    /// ([`Self::start_as_past_the_line`]).
     fn cross_knot_line(
         &mut self,
         k: &Kernel,
@@ -3420,6 +3463,9 @@ impl SurfaceIntersector<'_> {
                                 break;
                             }
                         }
+                    }
+                    if passed_over && prev_on_none && self.start_past_line.is_none() {
+                        self.start_past_line = Some(on_uvs);
                     }
                     if !passed_over
                         && line.jumps_at(k, self.surface(srf), on_uv)?
@@ -5658,6 +5704,43 @@ mod tests {
             Some(true)
         );
         assert!(si.start_points().is_empty());
+    }
+
+    /// A step that still lies on a side of the domain and crosses it ends the trace, also where the
+    /// trace starts along the side and bends in from it (tangency-labs/solidcraft#36044, open again
+    /// with #40985 taken out).
+    #[test]
+    fn a_step_on_a_side_that_crosses_it_is_done() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        // `u` and its derivative at the first point of the trace and at the step's end
+        let done = |from: (f64, f64), to: (f64, f64)| {
+            let mut si = intersector(k, &a, &b);
+            let point = |si: &_, (u, du): (f64, f64), at: f64| {
+                let mut p = crossing(si, u, at);
+                p.uv_pos_mut(SrfIndex::First).x = u;
+                p.uv_deriv_mut(SrfIndex::First).x = du;
+                p.uv_pos_mut(SrfIndex::Second).x = 0.5;
+                p
+            };
+            let first = point(&si, from, 0.25);
+            let first = si.alloc_point(first);
+            si.add_point_to_curve(first).expect("curve");
+            let next = point(&si, to, 0.2501);
+            let next = si.alloc_point(next);
+            si.test_point(k, next).expect("test")
+        };
+        // along the side, then in, with the point still on it
+        assert_eq!(done((0.0, 0.0), (0.0, 1.0)), Some(true));
+        assert_eq!(done((1.0, 0.0), (1.0, -1.0)), Some(true));
+        // the tangent pointed in already
+        assert_eq!(done((0.0, 1.0), (0.0, 1.0)), Some(true));
+        // moved off the side, within the tolerance of it
+        assert_eq!(done((0.0, 0.0), (1.0e-10, 1.0)), Some(true));
+        // out over the side, from the inside to it, and over a seam
+        assert_eq!(done((0.0, 0.0), (0.0, -1.0)), Some(true));
+        assert_eq!(done((0.5, 1.0), (1.0, 1.0)), Some(true));
+        assert_eq!(done((1.0, 0.0), (0.0, 1.0)), Some(true));
     }
 
     #[test]
