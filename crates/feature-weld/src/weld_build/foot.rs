@@ -168,6 +168,29 @@ pub(super) fn around(
     level: Level,
 ) -> Option<Result<BuiltWeld>> {
     let size = wall_first(size, picks, parts);
+    let feet = feet_of(picks, parts)?;
+    let ask = asks(size, face, run_out);
+    let needs = |foot: &Foot| {
+        let flat = Ask { size, bow: 0.0, run_out: None };
+        leans_away(foot, size) || plan(s, foot, &flat, 0.0, None).is_some_and(|p| !on_floor(foot, &p))
+    };
+    if run_out.is_none() && !feet.iter().any(needs) {
+        return None;
+    }
+    let _span = solidcraft_profile::span("weld", "fillet_round_foot");
+    let built = all(s, parts, &feet, &ask, face, level);
+    if built.is_ok() || run_out.is_some() {
+        return Some(built);
+    }
+    // an upright foot goes on to the kernel's bead, a leaning one is laid at the size that fits
+    let leans = |foot: &Foot, n: P3| legs(n, foot.m, size).is_some_and(|(up, [wall, _])| wall * lean(up, n, foot.m) < -LEANS_AWAY);
+    let own = feet.iter().any(|foot| foot.runs.iter().flat_map(|run| run.normals).any(|n| leans(foot, n)));
+    own.then(|| built.map_err(|why| smaller(s, &feet, size).unwrap_or(why)))
+}
+
+/// The feet `picks`' joints go all around, each once. `None` where a foot is not read ([`read`]) or has
+/// a side that is no joint of the weld.
+fn feet_of<'p>(picks: &[FilletPick], parts: &[(&str, &'p Body)]) -> Option<Vec<Foot<'p>>> {
     let mut feet: Vec<FootLoop> = Vec::new();
     let mut taken = Vec::new();
     // (whichever face comes first: the picks are in the order clicked, the foot's joints wall first)
@@ -189,24 +212,46 @@ pub(super) fn around(
             feet.push(foot);
         }
     }
-    let feet: Vec<Foot> = feet.iter().map(|f| read(f.part, f.m, walked(f)?, parts)).collect::<Option<_>>()?;
-    let ask = asks(size, face, run_out);
-    let needs = |foot: &Foot| {
-        let flat = Ask { size, bow: 0.0, run_out: None };
-        leans_away(foot, size) || plan(s, foot, &flat, 0.0, None).is_some_and(|p| !on_floor(foot, &p))
-    };
-    if run_out.is_none() && !feet.iter().any(needs) {
+    feet.iter().map(|f| read(f.part, f.m, walked(f)?, parts)).collect()
+}
+
+/// Whether the fillet of `s` goes round a rounded corner of a foot that leans, and is this builder's: all
+/// around it (ticked, or the edges picked close the loop themselves), or along a row of its edges that fits.
+/// Its rounded corners cut the floor in ellipses, which sent it to the curved builder, whose legs are a
+/// square corner's on every side: half the throat asked where the wall leans away 45 degrees (B17-12). A
+/// leaning round tube has no flat side, and stays that builder's.
+pub(super) fn leans(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    leaning(s, parts).unwrap_or(false)
+}
+
+fn leaning(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<bool> {
+    let (face, second) = super::fillet_faces(s);
+    if s.weld_type != "fillet" || s.side == "other" || second.is_some() {
         return None;
     }
-    let _span = solidcraft_profile::span("weld", "fillet_round_foot");
-    let built = all(s, parts, &feet, &ask, face, level);
-    if built.is_ok() || run_out.is_some() {
-        return Some(built);
+    let size = super::fillet_size(s).ok()?;
+    let sided = |foot: &Foot, size: FilletSize| foot.runs.iter().any(|run| run.bend.is_none()) && leans_away(foot, size);
+    if s.all_around || super::fillet_picks_closed(s, parts) {
+        let picks = super::around_feet(s, parts).filter(|feet| !feet.open)?.picks;
+        let size = wall_first(size, &picks, parts);
+        return Some(feet_of(&picks, parts)?.iter().any(|foot| sided(foot, size)));
     }
-    // an upright foot goes on to the kernel's bead, a leaning one is laid at the size that fits
-    let leans = |foot: &Foot, n: P3| legs(n, foot.m, size).is_some_and(|(up, [wall, _])| wall * lean(up, n, foot.m) < -LEANS_AWAY);
-    let own = feet.iter().any(|foot| foot.runs.iter().flat_map(|run| run.normals).any(|n| leans(foot, n)));
-    own.then(|| built.map_err(|why| smaller(s, &feet, size).unwrap_or(why)))
+    // (as [`along`] is asked)
+    if s.blend_toes || s.size.contains_key("s") || super::end_shapes(s) != [End::Square; 2] {
+        return None;
+    }
+    let line = super::picked(s, "line", parts).ok()?;
+    let picks = super::fillet_joints(&line, parts).0;
+    if !super::corners::under_leaning_walls(&picks, parts) {
+        return None;
+    }
+    let size = wall_first(size, &picks, parts);
+    let ask = asks(size, face, None);
+    let (feet, _) = rows(&picks, parts, size, &ask)?;
+    let rounded = |foot: &Foot| foot.runs.iter().any(|run| run.bend.is_some());
+    let shares = if ask(1.0).bow == 0.0 { &SHARES[..1] } else { &SHARES[..] };
+    let fits = |foot: &Foot| shares.iter().any(|&k| fitted(s, foot, &ask(k)).is_some());
+    Some(feet.iter().any(|foot| rounded(foot) && sided(foot, size)) && feet.iter().all(fits))
 }
 
 /// The refusal naming the size that fits round all of `feet`, a flat bead's, for the weld to be laid
@@ -277,6 +322,38 @@ pub(super) fn along(
 ) -> Option<BuiltWeld> {
     let size = wall_first(size, picks, parts);
     let ask = asks(size, face, None);
+    let (feet, stopped) = rows(picks, parts, size, &ask)?;
+    let _span = solidcraft_profile::span("weld", "fillet_along_foot");
+    let mut built = all(s, parts, &feet, &ask, face, level).ok()?;
+    if stopped {
+        built.notices.push(WeldNotice::Curved(STOPS_SHORT.to_owned()));
+    }
+    Some(built)
+}
+
+/// The bead along the upright edges `picks` name, one body for each row of them that meets end to end, for a row
+/// the kernel's bead refuses (an angle lying on a plate, whose sides end where its bend starts: B3-2). `None`
+/// where it does not fit, and for blended toes and a face on each half.
+pub(super) fn upright(s: &WeldSettings, parts: &[(&str, &Body)], picks: &[FilletPick], level: Level) -> Option<BuiltWeld> {
+    let (face, None) = super::fillet_faces(s) else { return None };
+    if s.blend_toes {
+        return None;
+    }
+    let size = wall_first(super::fillet_size(s).ok()?, picks, parts);
+    let ask = asks(size, face, None);
+    let (feet, stopped) = end_to_end(picks, parts, &ask)?;
+    if stopped { None } else { all(s, parts, &feet, &ask, face, level).ok() }
+}
+
+/// The feet's edges `picks` name in rows end to end, for [`along`], and whether a free end was stopped short.
+/// `None` for the picks it does not take.
+fn rows<'p>(picks: &[FilletPick], parts: &[(&str, &'p Body)], size: FilletSize, ask: &dyn Fn(f64) -> Ask) -> Option<(Vec<Foot<'p>>, bool)> {
+    let (feet, stopped) = end_to_end(picks, parts, ask)?;
+    (stopped || feet.iter().any(|f| leans_away(f, size))).then_some((feet, stopped))
+}
+
+/// [`rows`], whether or not a wall leans or an end was stopped.
+fn end_to_end<'p>(picks: &[FilletPick], parts: &[(&str, &'p Body)], ask: &dyn Fn(f64) -> Ask) -> Option<(Vec<Foot<'p>>, bool)> {
     let mut left: Vec<(FootEdge, FilletPick)> = Vec::new();
     for pick in picks {
         let edge = foot_edge(pick, parts)?;
@@ -315,12 +392,7 @@ pub(super) fn along(
     if feet.iter().all(|f| f.runs.len() < 2) {
         return None;
     }
-    let _span = solidcraft_profile::span("weld", "fillet_along_foot");
-    let mut built = all(s, parts, &feet, &ask, face, level).ok()?;
-    if stopped {
-        built.notices.push(WeldNotice::Curved(STOPS_SHORT.to_owned()));
-    }
-    Some(built)
+    Some((feet, stopped))
 }
 
 fn near(a: P3, b: P3) -> bool {

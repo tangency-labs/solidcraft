@@ -1,0 +1,297 @@
+//! Fillets along a cylinder that touches a flat face (a rod lying on a plate, a sheet's bend, the
+//! bends round a tray's foot) with more than their plain square-ended prism ([`super::LyingRun`]):
+//! tapered or rounded ends, a face on each half, and From/To or intermittent lengths with shaped
+//! ends (W378). The parts share no edge there, so the general builder takes none of it, and refused
+//! it as parts that stand apart.
+//!
+//! The ends are those of a floating weld ([`crate::weld_float`]), and so of a fillet on parts that
+//! meet in a corner: tapered, a 45 degree ramp down to the joint's line as long as the bead is high;
+//! rounded, down to it within half an ellipsoid as large as the bead reaches from it.
+
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel::bead::{self, BeadFace, End, Size};
+use solidcraft_kernel::{Body, BoolOp, FaceSurface, affine, boolean, face_surface, half_space, profiles, union_all};
+
+use super::{
+    BuiltWeld, LyingRun, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, end_shapes, far_pick, fillet_faces, fillet_joints,
+    fillet_size, joint_faces, lying_of, picked, round_corners, runs_meeting, sections_told, start_pick, vadd, vscale, vsub,
+};
+use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, Row, from_start, placed_sections, row_spans};
+
+const HALF_RUNS_IN: WeldBuildRefusal = WeldBuildRefusal::Picks(
+    "a half of this face would run into a part, or bulge past half a circle: give it less height or depth, or the weld longer legs",
+);
+
+/// Whether `pick` names a joint of a flat face and the outside of a cylinder that lies along it and
+/// touches it: read as [`super::lying_run`] reads one with no corner at its root.
+pub(super) fn lies(pick: &FilletPick, parts: &[(&str, &Body)]) -> bool {
+    let Some((pair, on)) = joint_faces(pick, parts) else { return false };
+    let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
+    let (flat, origin, axis, radius) = match (surface(0), surface(1)) {
+        (Some(FaceSurface::Plane { .. }), Some(FaceSurface::Cylinder { origin, axis, radius })) => (0, origin, axis, radius),
+        (Some(FaceSurface::Cylinder { origin, axis, radius }), Some(FaceSurface::Plane { .. })) => (1, origin, axis, radius),
+        _ => return false,
+    };
+    let n = on[flat].2;
+    dot(arr(axis.vec()), n).abs() < 1e-6 && dot(vsub(arr(origin), pair[flat]), n) > 0.95 * radius
+}
+
+/// Whether every one of `picks` is such a joint ([`lies`]), on the other side with `far`.
+pub(super) fn all(picks: &[FilletPick], parts: &[(&str, &Body)], far: bool) -> bool {
+    picks.iter().all(|pick| if far { far_pick(pick, parts).is_some_and(|pick| lies(&pick, parts)) } else { lies(pick, parts) })
+}
+
+/// Whether the lengths of `s` (From/To, intermittent) are laid here, with their shaped ends: along
+/// one such joint. Any other's are cut from the whole bead ([`super::lengths`]).
+pub(super) fn lays_lengths(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    if s.all_around || s.blend_toes || end_shapes(s) == [End::Square; 2] {
+        return false;
+    }
+    let Ok(line) = picked(s, "line", parts) else { return false };
+    matches!(fillet_joints(&line, parts).0[..], [one] if lies(&one, parts))
+}
+
+/// The lines the fillet `s` runs along where it goes on round the corners between such joints (a
+/// tray's bends, their reliefs between them), each carried on to the corner points: one course
+/// round them all. `None` where no two of them meet.
+pub(super) fn course(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<[[f64; 3]; 2]>> {
+    if s.all_around || s.blend_toes {
+        return None;
+    }
+    let found = fillet_joints(&picked(s, "line", parts).ok()?, parts).0;
+    let far = s.side == "other";
+    if found.len() < 2 || !all(&found, parts, far) {
+        return None;
+    }
+    let (size, faces) = (fillet_size(s).ok()?, fillet_faces(s));
+    let of = |pick: &FilletPick| lying_of(&if far { far_pick(pick, parts)? } else { *pick }, parts, size, faces);
+    let mut runs: Vec<Option<LyingRun>> = found.iter().map(|pick| of(pick).map(Some)).collect::<Option<_>>()?;
+    let corners = runs_meeting(&mut runs);
+    if corners.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<[[f64; 3]; 2]> = runs.iter().flatten().map(|run| run.line()).collect();
+    for (i, e, j, f, p) in corners {
+        lines[i][e] = p;
+        lines[j][f] = p;
+    }
+    Some(lines)
+}
+
+/// The fillets along `picks`, each of `sizes`, their face's one arc or two halves `faces`, their free
+/// ends shaped as `ends`: joined round the corners they meet at where `join`. With `row` (one joint
+/// only) its lengths, each with the shaped ends. `start`, `order`, `second` as in
+/// [`super::fillet_side`]; the start chosen afresh comes back for the weld to save.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn laid(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    order: &[usize],
+    picks: &[FilletPick],
+    sizes: &[FilletSize],
+    faces: (FilletFace, Option<FilletFace>),
+    ends: [End; 2],
+    row: Option<&Row>,
+    start: Option<(&Body, usize)>,
+    second: bool,
+    join: bool,
+) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let _span = solidcraft_profile::span("weld", "lying_shaped");
+    let among: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
+    let mut runs: Vec<Option<LyingRun>> =
+        picks.iter().zip(sizes).map(|(pick, &size)| lying_of(pick, parts, size, faces).map(Some)).collect::<Option<_>>().ok_or(HALF_RUNS_IN)?;
+    let mut notices = Vec::new();
+    let mut square = false;
+    if let (Some(row), [Some(run)]) = (row, &runs[..]) {
+        let length = run.to - run.from;
+        let mut told = Vec::new();
+        let laid = row_spans(row, length, 1, &mut told)?;
+        let line = run.line().map(Vec3::from);
+        let (laid, chosen, path, turned) = from_start(start, &among, laid, line)?;
+        notices.extend(told.into_iter().map(WeldNotice::Fillet));
+        notices.push(WeldNotice::PathLength { length });
+        let path = path.map(arr);
+        if s.extent.is_some() {
+            notices.push(WeldNotice::PathRun { ends: path });
+        }
+        if s.spans.is_some() {
+            notices.push(sections_told(path, placed_sections(&laid, line, length, turned), second));
+        }
+        let shapes = if turned { [ends[1], ends[0]] } else { ends };
+        let mut bodies = Vec::new();
+        for l in laid.iter().filter(|l| !l.skip) {
+            let [from, to] = l.span.map(|t| run.from + t * length);
+            let own = [l.ends[0].unwrap_or(shapes[0]), l.ends[1].unwrap_or(shapes[1])];
+            bodies.push(LyingRun { from, to, ends: own, ..run.clone() }.built(&mut square).ok_or(HALF_RUNS_IN)?);
+        }
+        notices.extend(square.then(ends_square));
+        return Ok((BuiltWeld { bodies, notices }, chosen.and_then(|st| start_pick(parts, order, st))));
+    }
+
+    let corners = if join { runs_meeting(&mut runs) } else { Vec::new() };
+    // the runs that meet, by the first of them, and the ends each group has left
+    let mut group: Vec<usize> = (0..runs.len()).collect();
+    let mut free = vec![[true; 2]; runs.len()];
+    for &(i, e, j, f, _) in &corners {
+        free[i][e] = false;
+        free[j][f] = false;
+        let (one, other) = (group[i].min(group[j]), group[i].max(group[j]));
+        group.iter_mut().filter(|g| **g == other).for_each(|g| *g = one);
+    }
+    let mut chosen = None;
+    let mut closed = false;
+    let firsts: Vec<usize> = (0..runs.len()).filter(|&i| group[i] == i).collect();
+    for first in firsts {
+        let tips: Vec<(usize, usize, [f64; 3])> = (0..runs.len())
+            .filter(|&i| group[i] == first)
+            .flat_map(|i| [0, 1].map(|e| (i, e)))
+            .filter(|&(i, e)| free[i][e])
+            .filter_map(|(i, e)| Some((i, e, runs[i].as_ref()?.end(e).0)))
+            .collect();
+        let [(a, at_a, p), (b, at_b, q)] = tips[..] else {
+            closed = true;
+            continue;
+        };
+        // which end is the start's matters where the two differ only (W123)
+        let mut turned = false;
+        if ends[0] != ends[1] {
+            let (_, st, _, other) = from_start(start, &among, Vec::new(), [Vec3::from(p), Vec3::from(q)])?;
+            turned = other;
+            chosen = chosen.or(st);
+        }
+        for (i, e, last) in [(a, at_a, turned), (b, at_b, !turned)] {
+            if let Some(run) = runs[i].as_mut() {
+                run.ends[e] = ends[usize::from(last)];
+            }
+        }
+    }
+    let mut made = Vec::with_capacity(runs.len());
+    for run in runs.iter().flatten() {
+        made.push(Some(run.built(&mut square).ok_or(HALF_RUNS_IN)?));
+    }
+    if closed && ends != [End::Square; 2] {
+        notices.push(WeldNotice::Curved("This weld runs all the way round: it has no ends to taper or round.".to_owned()));
+    }
+    notices.extend(square.then(ends_square));
+    let bodies = round_corners(&runs, made, corners);
+    Ok((BuiltWeld { bodies, notices }, chosen.and_then(|st| start_pick(parts, order, st))))
+}
+
+fn ends_square() -> WeldNotice {
+    WeldNotice::Curved("The ends of this bead are square: tapered or rounded ends do not build at its size here.".to_owned())
+}
+
+/// The equal or own legs of a face of two halves `faces` for `size`, between legs at the angle
+/// `wedge`, as the kernel's bead has them on parts that meet in a corner: a throat's legs grow by a
+/// concave half's dip. `None` for a half past the kernel's bound.
+pub(super) fn legs_of_halves(size: FilletSize, wedge: f64, faces: [FilletFace; 2]) -> Option<[f64; 2]> {
+    let halves = faces.map(|face| match face {
+        FilletFace::Flat => 0.0,
+        FilletFace::Convex { height } => height,
+        FilletFace::Concave { depth } => -depth,
+    });
+    let face = if halves == [0.0; 2] { BeadFace::Arc(0.0) } else { BeadFace::Halves(halves) };
+    let size = match size {
+        FilletSize::Throat(a) => Size::Throat(a),
+        FilletSize::Legs(legs) => Size::Legs(legs),
+    };
+    bead::legs_and_throat(size, wedge, face).map(|(legs, _)| legs)
+}
+
+/// `region`, a section with a flat face from toe to toe (`toes`, the first leg's first), with that
+/// face in two halves, each its own of `faces` over its half of the line. `None` where a half
+/// runs into the flat part (y under 0) or the cylinder of `radius` round `centre`.
+pub(super) fn halved(region: &Region2, toes: [Vec2; 2], faces: [FilletFace; 2], centre: Vec2, radius: f64) -> Option<Region2> {
+    const SAME: f64 = 1e-6;
+    let outer = region.outer.ccw();
+    let near = |p: Vec2, q: Vec2| p.dist(q) <= SAME;
+    let (at, turned) = outer.segs.iter().enumerate().find_map(|(k, seg)| match *seg {
+        Seg2::Line { a, b } if near(a, toes[0]) && near(b, toes[1]) => Some((k, false)),
+        Seg2::Line { a, b } if near(a, toes[1]) && near(b, toes[0]) => Some((k, true)),
+        _ => None,
+    })?;
+    let middle = toes[0].lerp(toes[1], 0.5);
+    let ([p, q], faces) = if turned { ([toes[1], toes[0]], [faces[1], faces[0]]) } else { (toes, faces) };
+    // (the loop runs counter-clockwise: out of the section is on the right)
+    let half = |a: Vec2, b: Vec2, face: FilletFace| match face {
+        FilletFace::Flat => Some(Seg2::Line { a, b }),
+        FilletFace::Convex { height } => cad_geom::circle_points::arc_round(a, b, a.lerp(b, 0.5), height),
+        FilletFace::Concave { depth } => cad_geom::circle_points::arc_round(b, a, a.lerp(b, 0.5), depth).map(|arc| arc.reversed()),
+    };
+    let halves = [half(p, middle, faces[0])?, half(middle, q, faces[1])?];
+    let clear = |v: Vec2| v.y >= -SAME && v.dist(centre) >= radius - SAME;
+    if !halves.iter().flat_map(|seg| seg.polyline(1e-3)).all(clear) {
+        return None;
+    }
+    let mut segs = outer.segs;
+    drop(segs.splice(at..=at, halves));
+    Some(Region2 { outer: Loop2 { segs }, holes: region.holes.clone() })
+}
+
+impl LyingRun {
+    /// The line it lies along, on the flat face, its start first.
+    fn line(&self) -> [[f64; 3]; 2] {
+        [self.end(0).0, self.end(1).0]
+    }
+
+    /// Its bead with its shaped ends; with square ones, `square` set, where the kernel builds none.
+    fn built(&self, square: &mut bool) -> Option<Body> {
+        if self.ends == [End::Square; 2] {
+            return self.prism();
+        }
+        self.shaped().or_else(|| {
+            *square = true;
+            self.prism()
+        })
+    }
+
+    fn shaped(&self) -> Option<Body> {
+        // the arcs of a face read to a hundredth, added so none of it is missed (as `weld_float`)
+        const SAGITTA: f64 = 0.01;
+        let (x, y) = (arr(self.frame.x), arr(self.frame.y));
+        let along = cross(x, y);
+        let place = |v: Vec2, t: f64| vadd(vadd(arr(self.frame.origin), vscale(along, t)), vadd(vscale(x, v.x), vscale(y, v.y)));
+        let far = self.region.outer.segs.iter().flat_map(|seg| seg.polyline(SAGITTA)).map(|p| p.dist(self.root)).fold(0.0, f64::max);
+        let reach = far + SAGITTA;
+        let round = |end: End| if end == End::Round { reach.min(0.5 * (self.to - self.from)) } else { 0.0 };
+        let (from, to) = (self.from + round(self.ends[0]), self.to - round(self.ends[1]));
+        let part = |from: f64, to: f64| LyingRun { from, to, ..self.clone() }.prism();
+        let mut pieces = Vec::new();
+        if to - from > TOUCH {
+            pieces.push(part(from, to)?);
+        }
+        for (end, tip, way) in [(self.ends[0], self.from, 1.0), (self.ends[1], self.to, -1.0)] {
+            let l = round(end);
+            if l <= 0.0 {
+                continue;
+            }
+            // within half an ellipsoid round the joint's line that ends at the tip; the bead runs on
+            // a little past the tip, so the ellipsoid alone ends it
+            let (inner, past) = (tip + way * l, tip - way * 0.1 * l);
+            let bead = part(inner.min(past), inner.max(past))?;
+            let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
+            let [px, py, pz] = place(self.root, inner);
+            let ball = profiles::ball([0.0; 3], 1.0, Some(&[axis(along, l), axis(x, reach), axis(y, reach), [px, py, pz, 1.0]])).ok()?;
+            pieces.push(boolean(&bead, &ball, BoolOp::Intersect).ok()??);
+        }
+        let mut whole = match &pieces[..] {
+            [one] => one.clone(),
+            several => union_all(&several.iter().collect::<Vec<_>>()).ok()?,
+        };
+        // out of the joint, square to the line from toe to toe: how high the bead stands
+        let [p, q] = self.toes;
+        let out = cad_geom::section_points::off_root(p, q, self.root)?;
+        let (low, _) = affine::region_extent_along(&self.region, out, 1e-6)?;
+        let raised = vadd(vscale(x, out.x), vscale(y, out.y));
+        for (end, tip, way) in [(self.ends[0], self.from, -1.0), (self.ends[1], self.to, 1.0)] {
+            if end == End::Taper {
+                let steep = vscale(vadd(vscale(along, way), raised), -1.0);
+                let plane = Plane::from_normal(place(out * low, tip).into(), steep)?;
+                whole = half_space(&whole, &plane, true).ok()?.0?;
+            }
+        }
+        Some(whole)
+    }
+}

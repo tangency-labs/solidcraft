@@ -187,7 +187,7 @@ fn close<'p>(
 }
 
 /// The edges of a foot that meet end to end from edge `start`.
-fn ring(edges: &[open_foot::LevelEdge], start: usize) -> Vec<usize> {
+pub(super) fn ring(edges: &[open_foot::LevelEdge], start: usize) -> Vec<usize> {
     let mut round = vec![start];
     let mut i = 0;
     while let Some(&k) = round.get(i) {

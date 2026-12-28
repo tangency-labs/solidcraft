@@ -610,7 +610,8 @@ pub(super) fn told(
             let centre = vadd(origin, vscale(axis, dot(vsub(pair[i], origin), n) / dot(axis, n)));
             let v = vsub(pair[1 - i], centre);
             let y = vunit(vsub(v, vscale(n, dot(v, n))))?;
-            let length = std::f64::consts::TAU * radius;
+            // (a bend's own arc, no opening beside it)
+            let length = super::tight_bends::length(pick, parts, size, face).unwrap_or(std::f64::consts::TAU * radius);
             let laid = laid_along(bead, &Track::OnFlat { centre, n, y, radius }, length).filter(|(_, stopped)| stopped.is_some());
             let (at, stopped) = laid.unwrap_or((vadd(centre, vscale(y, radius)), None));
             (0.0, at, length, stopped)
@@ -637,6 +638,8 @@ pub(super) fn told(
     let foot = FootJoint { lean, at, bodies: [0, usize::from(!one_part)], faces: [on[0].1, on[1].1] };
     let mut notices = foot_told(&weld, &[foot], joint - 1);
     notices.retain(|n| !matches!(n, FilletNotice::ConcavityPastStandard { .. }));
+    // (blended toes run out along the parts)
+    notices.retain(|n| !(s.blend_toes && matches!(n, FilletNotice::ToeAngleUnderStandard { .. })));
     Some(Told { notices, length, stops, gap: gap(stopped) })
 }
 
@@ -649,19 +652,27 @@ fn height_fits(c: &StraightCorner, face: FilletFace) -> bool {
         FilletFace::Convex { height } => (height, true),
         FilletFace::Concave { depth } => (depth, false),
     };
-    let chord = vsub(c.toes[1], c.toes[0]);
-    let half = 0.5 * dot(chord, chord).sqrt();
-    [(c.toes[0], chord), (c.toes[1], vscale(chord, -1.0))].into_iter().all(|(toe, to)| {
-        let (Some(back), Some(to)) = (vunit(vscale(toe, -1.0)), vunit(to)) else { return false };
-        let angle = dot(back, to).clamp(-1.0, 1.0).det_acos();
-        let room = if convex { std::f64::consts::FRAC_PI_2 - angle } else { angle };
-        height <= BOUND_SHARE * half * (0.5 * room).det_tan()
-    })
+    height_room(c.toes, convex).is_some_and(|room| height <= BOUND_SHARE * room)
 }
 
-/// Whether the leg from the corner `c` to `toe` (from its root) lies on face `face` of `body` all
-/// along `span`: no edge of the face enters that rectangle, and its middle is on the face. Not
-/// sampled along the joint: a notch between two samples would pass.
+/// That most: the height at which a convex face stands square on a part at one of the `toes` (each from
+/// the root), or the depth at which a concave one runs along it there.
+pub(super) fn height_room(toes: [[f64; 3]; 2], convex: bool) -> Option<f64> {
+    let chord = vsub(toes[1], toes[0]);
+    let half = 0.5 * dot(chord, chord).sqrt();
+    let at = |toe: [f64; 3], to: [f64; 3]| {
+        let angle = dot(vunit(vscale(toe, -1.0))?, vunit(to)?).clamp(-1.0, 1.0).det_acos();
+        let room = if convex { std::f64::consts::FRAC_PI_2 - angle } else { angle };
+        Some(half * (0.5 * room).det_tan())
+    };
+    Some(at(toes[0], chord)?.min(at(toes[1], vscale(chord, -1.0))?))
+}
+
+/// Whether the leg from the corner `c` to `toe` (from its root) can be laid on face `face` of `body` along
+/// `span`: the face lies beside the joint all along it (no edge of it comes that near, and its middle is there),
+/// and nothing of the part stands where the leg lies. An opening under the leg that leaves the joint whole does
+/// not stop it: that its toe rests on the face somewhere along the joint is `c`'s to know ([`rests`]). Not
+/// sampled along the joint: an opening between two samples would pass.
 fn leg_held(body: &Body, face: usize, c: &StraightCorner, toe: [f64; 3], [from, to]: [f64; 2]) -> bool {
     let Some(way) = vunit(toe) else { return false };
     let leg = dot(toe, way);

@@ -10,6 +10,7 @@
 use std::f64::consts::{PI, SQRT_2, TAU};
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, FaceSurface, SurfSpec, extrude_planar_regions, sew_touching_traced};
 
@@ -144,6 +145,22 @@ fn crossed(bars: [Bar; 2], of: [usize; 2], parts: &[(&str, &Body)]) -> Option<Cr
     (faces_other(0) && faces_other(1)).then_some(Crossing { at, out, gap: gap.max(0.0), bars, parts: of, sine })
 }
 
+/// The end of a bar beside the crossing, where the bead stops (a mesh's outer wire, B19-1): a point of
+/// its flat end, the way out of it, the bar's axis that way, and which bar it is.
+struct WireEnd {
+    at: [f64; 3],
+    n: [f64; 3],
+    axis: [f64; 3],
+    bar: usize,
+}
+
+impl WireEnd {
+    /// How far past the end `p` lies.
+    fn past(&self, p: [f64; 3]) -> f64 {
+        dot(vsub(p, self.at), self.n)
+    }
+}
+
 /// The bead's toes and size on a crossing, worked out once for its curves.
 struct Collar<'c> {
     on: &'c Crossing,
@@ -199,6 +216,33 @@ impl Collar<'_> {
         let away = vsub(middle(t), self.on.at);
         let n = if dot(n, away) < 0.0 { vscale(n, -1.0) } else { n };
         vadd(chord, vscale(n, 4.0 * self.bow * v * (1.0 - v)))
+    }
+
+    /// The bars' ends that the toes run past: the flat faces across a bar that the line along its crest
+    /// comes out at.
+    fn ends(&self, parts: &[(&str, &Body)]) -> Vec<WireEnd> {
+        let crests = [self.on.at, vadd(self.on.at, vscale(self.on.out, self.on.gap))];
+        let toes: Vec<[f64; 3]> = (0..96).flat_map(|k| self.toes(TAU * f64::from(k) / 96.0)).collect();
+        let mut ends = Vec::new();
+        for bar in [0, 1] {
+            let (body, (_, axis, _)) = (parts[self.on.parts[bar]].1, self.on.bars[bar]);
+            for f in 0..body.face_count() {
+                let Some((n, plane)) = body.face_plane_normal(f).ok().flatten().zip(body.planar_face(f)) else { continue };
+                let (n, along) = (n.value, dot(axis, n.value));
+                if along.abs() < 1e-6 {
+                    continue;
+                }
+                let at = vadd(crests[bar], vscale(axis, dot(vsub(arr(plane.origin), crests[bar]), n) / along));
+                let end = WireEnd { at, n, axis: vscale(axis, along.signum()), bar };
+                if end.past(crests[bar]) < 0.0
+                    && toes.iter().any(|&p| end.past(p) > TOUCH)
+                    && body.point_lies_on_face(f, at.into(), TOUCH).ok().flatten().is_some()
+                {
+                    ends.push(end);
+                }
+            }
+        }
+        ends
     }
 
     /// Whether the face between the toes stays off both bars.
@@ -423,11 +467,15 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<Bui
     if !collar.clears() {
         return Err(WeldBuildRefusal::NotBuiltYet("a face that dips into the bars it runs round: set a smaller depth"));
     }
-    // both toes lie on their bars all the way round (a bar that ends too near the crossing)
-    let held =
-        |t: f64| collar.toes(t).into_iter().zip(on.parts).all(|(p, part)| parts[part].1.face_within(p.into(), 2.0 * TOUCH).ok().flatten().is_some());
-    if !(0..16).all(|k| held(TAU * f64::from(k) / 16.0)) {
-        return Err(WeldBuildRefusal::Picks("a bar ends too near the crossing for the bead to run round it: set a smaller size"));
+    // both toes lie on their bars all the way round, but where a bar ends: there the bead stops with it
+    let ends = collar.ends(parts);
+    let held = |side: usize, part: usize| {
+        let toes = (0..16).map(|k| collar.toes(TAU * f64::from(k) / 16.0)[side]);
+        let toes: Vec<Vec3> = toes.filter(|&p| ends.iter().all(|end| end.past(p) < 0.0)).map(Vec3::from).collect();
+        parts[part].1.points_within_faces(&toes, 2.0 * TOUCH).is_ok_and(|on| on.iter().all(|on| *on))
+    };
+    if !on.parts.into_iter().enumerate().all(|(side, part)| held(side, part)) {
+        return Err(WeldBuildRefusal::WrongJoint("a bar's round side is cut away beside the crossing, where the bead would lie: set a smaller size"));
     }
     let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut)?.ok_or(WeldBuildRefusal::NotBuiltYet("a fillet round these bars"));
     let mut bead = collar.tool()?;
@@ -436,8 +484,20 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<Bui
         let core = solidcraft_kernel::cylinder(vsub(on.at, vscale(on.out, reach)).into(), on.out.into(), radius, 2.0 * reach + on.gap)?;
         bead = cut(&bead, &core)?;
     }
-    for part in on.parts {
-        bead = cut(&bead, parts[part].1)?;
+    // (a bar that ends here cut out by its skin carried on, and the bead then cut off in the end's own plane:
+    // cut by the bar itself it would wrap over the end, and share that plane with it)
+    let mut stops: Vec<usize> = Vec::new();
+    for (bar, part) in on.parts.into_iter().enumerate() {
+        if !ends.iter().any(|end| end.bar == bar) {
+            bead = cut(&bead, parts[part].1)?;
+            continue;
+        }
+        stops.push(part);
+        let (_, axis, r) = on.bars[bar];
+        let centre = vadd(on.at, vscale(on.out, if bar == 0 { -r } else { on.gap + r }));
+        let long = 2.0 * (r1 + r2 + collar.legs[0] + collar.legs[1]) / on.sine;
+        let skin = solidcraft_kernel::cylinder(vsub(centre, vscale(axis, long)).into(), axis.into(), r, 2.0 * long)?;
+        bead = cut(&bead, &skin)?;
     }
     for end in &ends {
         let plane = Plane::from_normal(end.at.into(), end.n).ok_or(WeldBuildRefusal::NotBuiltYet("a fillet round these bars"))?;
@@ -470,7 +530,11 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<Bui
 /// `beads` whole, or their From/To and intermittent lengths, with what the Weld panel shows of them.
 fn lengths(s: &WeldSettings, collar: &Collar, ends: &[WireEnd], beads: Vec<Body>) -> Result<BuiltWeld> {
     const STEPS: usize = 144;
-    let middle = |k: usize| collar.face(TAU * k as f64 / STEPS as f64, 0.5);
+    // (past a bar's end the way round runs along that end)
+    let middle = |k: usize| {
+        let p = collar.face(TAU * k as f64 / STEPS as f64, 0.5);
+        ends.iter().fold(p, |p, end| vsub(p, vscale(end.axis, end.past(p).max(0.0) / dot(end.axis, end.n))))
+    };
     let mut course = vec![(0.0, middle(0))];
     for k in 1..=STEPS {
         if let Some(&(run, last)) = course.last() {

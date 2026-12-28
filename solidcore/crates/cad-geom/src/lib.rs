@@ -27,6 +27,7 @@ pub mod chord_step;
 pub mod circle_points;
 pub mod constraint;
 pub mod corner_section;
+pub mod crowned_face;
 pub mod cylinder;
 pub mod det;
 pub mod dimension;

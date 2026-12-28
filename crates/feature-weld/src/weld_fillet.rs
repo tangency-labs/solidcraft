@@ -1681,6 +1681,7 @@ fn faces_of(one: &Placed) -> Option<[(usize, usize); 2]> {
         Placed::Meet(Meet { parts: [a, b], faces: [f, g], .. }) | Placed::Between(Between { parts: [a, b], faces: [f, g], .. }) => {
             Some([(*a, *f), (*b, *g)])
         }
+        _ => None,
     }
 }
 
@@ -1969,6 +1970,7 @@ fn angle_notices(weld: &FilletWeld, size: Size, face: BeadFace, angles: &[JointA
             convexity(weld, built_width(size, face, angle), height, half, joint, notices);
         }
         notices.dedup();
+        toes(weld, size, face, (height, half), angles, notices);
     }
     let concave = match face {
         BeadFace::Arc(s) => s < 0.0,
@@ -2288,6 +2290,48 @@ fn convexity(weld: &FilletWeld, width: f64, height: f64, half: Option<u8>, joint
     let (limit, source) = convexity_limit(weld.family, weld.level, width);
     if height > limit {
         notices.push(FilletNotice::ConvexityPastStandard { joint, height, limit, source, half });
+    }
+}
+
+/// The notice, once a joint, for a convex face (or its half) of `height` that leaves a part at less than
+/// the angle the weld's level asks at the toe ([`toe_limit`]), read where the joint's faces are closest.
+fn toes(weld: &FilletWeld, size: Size, face: BeadFace, (height, half): (f64, Option<u8>), angles: &[JointAngle], notices: &mut Vec<FilletNotice>) {
+    let Some((least, source)) = toe_limit(weld.family, weld.level) else { return };
+    for &JointAngle { range, joint, .. } in angles {
+        let Some((legs, _)) = bead::legs_and_throat(size, range[0], face) else { continue };
+        let share = if half.is_some() { 0.5 } else { 1.0 };
+        let Some([first, second]) = cad_geom::crowned_face::toe_angles(legs, range[0], height, share) else { continue };
+        let degrees = match half {
+            Some(1) => first,
+            Some(_) => second,
+            None => first.min(second),
+        }
+        .to_degrees();
+        if degrees >= least - ANGLE_SLACK {
+            continue;
+        }
+        let told = notices.iter_mut().find_map(|n| match n {
+            FilletNotice::ToeAngleUnderStandard { joint: j, half: h, degrees, .. } if *j == joint && *h == half => Some(degrees),
+            _ => None,
+        });
+        if let Some(told) = told {
+            *told = (*told).min(degrees);
+            continue;
+        }
+        notices.push(FilletNotice::ToeAngleUnderStandard { joint, degrees, least, source, half });
+    }
+}
+
+/// The least angle (degrees) between a fillet weld's face and a part at the toe, and its source: ISO
+/// 5817:2023 Table 1 no. 1.12 (505, fillet welds): 110 at level B, 100 at C, 90 at D. A whole arc is lowered
+/// to keep the 90 where it is laid, a half of its own is not. ISO 10042:2018 Table 1 has no such row, and AWS
+/// documents take none.
+fn toe_limit(family: Family, level: Level) -> Option<(f64, &'static str)> {
+    match (family, level) {
+        (Family::Iso, Level::B) => Some((110.0, "ISO 5817:2023 level B (Table 1 no. 1.12)")),
+        (Family::Iso, Level::C) => Some((100.0, "ISO 5817:2023 level C (Table 1 no. 1.12)")),
+        (Family::Iso, Level::D) => Some((90.0, "ISO 5817:2023 level D (Table 1 no. 1.12)")),
+        _ => None,
     }
 }
 
@@ -2819,7 +2863,8 @@ mod tests {
         assert!(fine.notices.is_empty(), "{:?}", fine.notices);
         let high = fillet_weld(&weld(&part, pick.clone(), legs, FilletFace::Convex { height: 2.5 })).unwrap();
         assert!(
-            matches!(high.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, half: None, .. }] if (limit - (1.0 + 0.15 * 72.0_f64.sqrt())).abs() < 1e-9),
+            matches!(high.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, half: None, .. }, FilletNotice::ToeAngleUnderStandard { .. }]
+                if (limit - (1.0 + 0.15 * 72.0_f64.sqrt())).abs() < 1e-9),
             "{:?}",
             high.notices
         );
@@ -2827,6 +2872,53 @@ mod tests {
         other.other_side = true;
         let got = fillet_weld(&other).unwrap();
         assert_eq!(got.notices, vec![FilletNotice::OtherSideIsAnotherEdge { joint: 1 }]);
+    }
+
+    /// W376 (22 Dec): the toe angle of ISO 5817 level B (110 degrees) and C (100) is told, never built to.
+    /// 1 high on legs of 6 leaves the parts at 135 - 2 atan(1 / (3 √2)) = 108.475 degrees, on legs of 4 at
+    /// 135 - 2 atan(1 / (2 √2)) = 96.058, over level D's 90. Nothing for aluminium or in an AWS document. A half
+    /// 1 high spans half the chord: 135 - 2 atan(1 / (1.5 √2)) = 84.521 on legs of 6, told at D too (W516).
+    #[test]
+    fn a_convex_face_s_toe_angle_is_told_at_levels_b_and_c_w504() {
+        let part = tee();
+        let laid = |leg: f64, family, level| {
+            let pick = vec![FilletPick::Edge([45.0, 50.0, 10.0])];
+            let mut w = weld(&part, pick, FilletSize::Legs([leg, leg]), FilletFace::Convex { height: 1.0 });
+            (w.family, w.level) = (family, level);
+            let got = fillet_weld(&w).unwrap();
+            let toes = got.notices.iter().filter_map(|n| match n {
+                FilletNotice::ToeAngleUnderStandard { joint: 1, degrees, least, half: None, .. } => Some((*degrees, *least)),
+                _ => None,
+            });
+            (toes.collect::<Vec<_>>(), got.body.volume_at(1e-9).unwrap())
+        };
+        let same = |got: &[(f64, f64)], want: &[(f64, f64)]| {
+            got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 0.01 && (g.1 - w.1).abs() < 1e-9)
+        };
+        for (leg, level, want) in [
+            (6.0, Level::B, vec![(108.475, 110.0)]),
+            (6.0, Level::C, vec![]),
+            (4.0, Level::B, vec![(96.058, 110.0)]),
+            (4.0, Level::C, vec![(96.058, 100.0)]),
+            (4.0, Level::D, vec![]),
+        ] {
+            let (told, volume) = laid(leg, Family::Iso, level);
+            assert!(same(&told, &want), "legs {leg}, level {level:?}: {told:?}");
+            close(volume, laid(leg, Family::Iso, Level::D).1, "the same bead at every level");
+        }
+        for family in [Family::IsoAluminium, Family::Aws] {
+            assert!(laid(4.0, family, Level::B).0.is_empty(), "{family:?}");
+        }
+        let pick = vec![FilletPick::Edge([45.0, 50.0, 10.0])];
+        let mut half = weld(&part, pick, FilletSize::Legs([6.0, 6.0]), FilletFace::Convex { height: 1.0 });
+        (half.second, half.family, half.level) = (Some(FilletFace::Flat), Family::Iso, Level::D);
+        let got = fillet_weld(&half).unwrap();
+        assert!(
+            matches!(got.notices.as_slice(), [FilletNotice::ToeAngleUnderStandard { joint: 1, degrees, least, half: Some(1), .. }]
+                if (degrees - 84.521).abs() < 0.01 && (least - 90.0).abs() < 1e-9),
+            "{:?}",
+            got.notices
+        );
     }
 
     /// W23: a face whose first half is convex and second flat builds, its section between the
@@ -2880,7 +2972,11 @@ mod tests {
         w.level = Level::B;
         let got = fillet_weld(&w).unwrap();
         assert!(
-            matches!(got.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, height, limit, half: Some(2), .. }]
+            matches!(got.notices.as_slice(), [
+                FilletNotice::ToeAngleUnderStandard { half: Some(1), .. },
+                FilletNotice::ConvexityPastStandard { joint: 1, height, limit, half: Some(2), .. },
+                FilletNotice::ToeAngleUnderStandard { half: Some(2), .. },
+            ]
                 if (limit - (1.0 + 0.1 * 72.0_f64.sqrt())).abs() < 1e-9 && (height - 2.0).abs() < 1e-12),
             "{:?}",
             got.notices
@@ -3042,7 +3138,8 @@ mod tests {
         high.level = Level::B;
         let got = fillet_weld(&high).unwrap();
         assert!(
-            matches!(got.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, .. }] if (limit - (1.0 + 0.1 * 200.0_f64.sqrt())).abs() < 1e-9),
+            matches!(got.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, .. }, FilletNotice::ToeAngleUnderStandard { .. }]
+                if (limit - (1.0 + 0.1 * 200.0_f64.sqrt())).abs() < 1e-9),
             "{:?}",
             got.notices
         );

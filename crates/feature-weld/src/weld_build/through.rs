@@ -1,0 +1,399 @@
+//! Fillets round a part that goes into an opening of the other one, or right through it (#24180, B17-3,
+//! B33-1, B7-8, B37-10): a duct in a flange, a box section through a plate, a tab standing proud of its
+//! slot. The builders of a bead that wraps its corners know a foot that stands on a face, and here the
+//! foot lies deeper. For them alone the opening is filled and the part cut off level with the face, which
+//! is the same joint. The parts are only read and nothing moves.
+//!
+//! And all around a plate inside a duct (a baffle): the bead runs along every wall round the face clicked.
+
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcraft_kernel::{Body, BoolOp, boolean, extrude_planar_regions, half_space};
+
+use super::{
+    Asking, BuiltWeld, FilletPick, GAP_SLACK, NO_FAR_CORNER, OFF_JOINT, Result, TOUCH, WeldBuildRefusal, WeldNotice, WeldTask, arr, build_touching,
+    carried, cross, distance, distances, dot, face_at, fillet_joints, fillet_leg, joint_faces, on_face, open_foot, other_side_added, picked,
+    plate_thickness, row_of, to_segment, vadd, vscale, vsub, vunit, walls,
+};
+use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_joints::{DEFAULT_REACH_MM, max_gap};
+
+type P3 = [f64; 3];
+
+/// How far up and down a side from the face it goes through it is looked for (mm).
+const PAST: f64 = 2.0 * TOUCH;
+/// Two ends of a rim's edges this near are one (mm).
+const SAME: f64 = 1e-3;
+
+/// The corner between a side of the part that goes in and the face it comes out of.
+#[derive(Clone, Copy)]
+struct Corner {
+    /// The part that goes in and its side; the part with the opening and its face. In the parts given.
+    side: (usize, usize),
+    face: (usize, usize),
+    /// Where the side goes through the face; a point of the side above it.
+    root: P3,
+    above: P3,
+    /// Up off the face; up along the side; out from the side along the face.
+    m: P3,
+    up: P3,
+    out: P3,
+    /// Whether the side was picked before the face.
+    first: bool,
+}
+
+/// What such a fillet is built on.
+enum Through {
+    /// Every corner picked, all round one part in one opening.
+    Opening(Vec<Corner>),
+    /// A plate between walls, at the wall picked.
+    Baffle(Corner),
+}
+
+/// The parts as the builder takes them.
+struct Level {
+    asked: WeldSettings,
+    bodies: Vec<Body>,
+    told: Option<WeldNotice>,
+    /// Whether the part cut off is hollow there.
+    hollow: bool,
+}
+
+/// The fillet `s` round a part in an opening. `None` for any other weld, and where a bead of it does not
+/// build so: the other builders take the parts as they are.
+pub(super) fn fillet(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    task: Option<&WeldTask>,
+    curved: bool,
+) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    let corners = match read(s, parts)? {
+        Through::Baffle(at) => {
+            let round = |at: &Corner| -> Option<Result<BuiltWeld>> {
+                let (asked, bare) = walls_round(s, parts, at)?;
+                Some(build_touching(&asked, parts, task, curved).map(|(mut built, _)| {
+                    if bare > 0 {
+                        built.notices.push(WeldNotice::AroundSidesFlush { sides: bare });
+                    }
+                    built
+                }))
+            };
+            return sides(s, || round(&at), || behind(&at, parts).and_then(|at| round(&at)));
+        }
+        Through::Opening(corners) => corners,
+    };
+    let _span = solidcraft_profile::span("weld", "fillet_through");
+    let lay = |s: &WeldSettings, level: &Level| {
+        let now: Vec<(&str, &Body)> = parts.iter().zip(&level.bodies).map(|(&(name, _), body)| (name, body)).collect();
+        let _asking = Asking::start(&now);
+        build_touching(s, &now, None, curved).map(|(mut built, _)| {
+            built.notices.extend(level.told.clone());
+            built
+        })
+    };
+    // one side of the part: its other side is the side behind it, on the same face
+    if !(s.all_around || corners.len() > 1) {
+        let level = level(s, parts, &corners).filter(|level| !level.hollow)?;
+        return lay(&level.asked, &level).ok().map(|built| Ok((built, None)));
+    }
+    // round it: its other side is the opening's far face
+    let one = WeldSettings { both_sides: false, side: "arrow".to_owned(), ..s.clone() };
+    let round = |corners: &[Corner]| level(&one, parts, corners).map(|level| lay(&level.asked, &level));
+    let far = || corners.iter().map(|corner| behind(corner, parts)).collect::<Option<Vec<Corner>>>().and_then(|far| round(&far));
+    sides(s, || round(&corners), far)
+}
+
+/// The beads on the sides `s` asks for, each round the joint: `arrow` on the face picked, `other` on the
+/// far one. `None` where the one picked does not build.
+fn sides(
+    s: &WeldSettings,
+    arrow: impl FnOnce() -> Option<Result<BuiltWeld>>,
+    other: impl FnOnce() -> Option<Result<BuiltWeld>>,
+) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    let other = || other().unwrap_or(Err(WeldBuildRefusal::Picks(NO_FAR_CORNER)));
+    if s.side == "other" && !s.both_sides {
+        return Some(other().map(|built| (built, None)));
+    }
+    let mut built = arrow()?.ok()?;
+    if s.both_sides {
+        other_side_added(&mut built, other(), false);
+    }
+    Some(Ok((built, None)))
+}
+
+/// Why such a fillet has no other side, as [`super::no_other_side`] tells it: `Some(None)` where it has
+/// one, `None` for any other weld.
+pub(super) fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Option<&'static str>> {
+    match read(&WeldSettings { both_sides: true, ..s.clone() }, parts)? {
+        Through::Baffle(at) => Some(behind(&at, parts).is_none().then_some(NO_FAR_CORNER)),
+        Through::Opening(corners) => {
+            let level = level(s, parts, &corners)?;
+            if s.all_around || corners.len() > 1 {
+                return Some(corners.iter().any(|corner| behind(corner, parts).is_none()).then_some(NO_FAR_CORNER));
+            }
+            (!level.hollow).then_some(None)
+        }
+    }
+}
+
+/// The part and the opening the picks of `s` name. `None` for one side alone laid on the side picked:
+/// that bead has no corners to wrap.
+fn read(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Through> {
+    if s.weld_type != "fillet" || s.stretch.is_some() {
+        return None;
+    }
+    let joints = fillet_joints(&picked(s, "line", parts).ok()?, parts).0;
+    if !(s.all_around || s.both_sides || s.side == "other" || joints.len() > 1) {
+        return None;
+    }
+    let corners: Vec<Corner> = joints.iter().map(|joint| corner(joint, parts)).collect::<Option<_>>()?;
+    let first = corners.first()?;
+    if corners.iter().any(|c| c.side.0 != first.side.0 || c.face != first.face) {
+        return None;
+    }
+    let rim = rim(parts[first.face.0].1, first.face.1, first.root)?;
+    if within(&rim, first) {
+        return Some(Through::Opening(corners));
+    }
+    (s.all_around && walls_round(s, parts, first).is_some()).then_some(Through::Baffle(*first))
+}
+
+/// The corner at `joint`, where the flat side of one part goes on through the flat face of the other.
+fn corner(joint: &FilletPick, parts: &[(&str, &Body)]) -> Option<Corner> {
+    let (pair, on) = joint_faces(joint, parts)?;
+    [0, 1].into_iter().find_map(|i| {
+        let ((part, side, _), (under, face, m)) = (on[i], on[1 - i]);
+        let body = parts[part].1;
+        if part == under || body.planar_face(side).is_none() || parts[under].1.planar_face(face).is_none() {
+            return None;
+        }
+        let (_, n) = on_face(body, side, pair[i], TOUCH)?;
+        let up = vunit(vsub(m, vscale(n, dot(m, n))))?;
+        let out = vunit(vsub(n, vscale(m, dot(m, n))))?;
+        let high = dot(vsub(pair[i], pair[1 - i]), m);
+        let root = vsub(pair[i], vscale(up, high / dot(up, m)));
+        let on_side = |by: f64| on_face(body, side, vadd(root, vscale(up, by)), GAP_SLACK).map(|(p, _)| p);
+        on_side(-PAST)?;
+        let above = on_side(PAST)?;
+        let above = if high > TOUCH { pair[i] } else { above };
+        Some(Corner { side: (part, side), face: (under, face), root, above, m, up, out, first: i == 0 })
+    })
+}
+
+/// The edges of the loop of face `face` of `body` nearest `root`, end to end: the other face each lies on
+/// and its points. `None` where none is within reach, or they do not close.
+fn rim(body: &Body, face: usize, root: P3) -> Option<Vec<(usize, Vec<P3>)>> {
+    let mut left: Vec<(usize, Vec<P3>)> = body
+        .edge_faces_and_points()
+        .iter()
+        .filter(|(fs, pts)| fs.len() == 2 && pts.len() >= 2 && fs.contains(&(face as u32)))
+        .filter_map(|(fs, pts)| Some((fs.iter().map(|&f| f as usize).find(|&f| f != face)?, pts.iter().map(|&p| arr(p)).collect())))
+        .collect();
+    let off = |pts: &[P3]| pts.windows(2).map(|w| to_segment(root, [w[0], w[1]])).fold(f64::INFINITY, f64::min);
+    let (start, near) = left.iter().map(|(_, pts)| off(pts)).enumerate().min_by(|a, b| a.1.total_cmp(&b.1))?;
+    if near > DEFAULT_REACH_MM {
+        return None;
+    }
+    let meet = |p: P3, q: P3| to_segment(p, [q; 2]) < SAME;
+    let mut walk = vec![left.swap_remove(start)];
+    loop {
+        let (from, end) = (*walk.first()?.1.first()?, *walk.last()?.1.last()?);
+        if meet(from, end) {
+            return Some(walk);
+        }
+        let next = left.iter().position(|(_, pts)| [pts.first(), pts.last()].into_iter().flatten().any(|&p| meet(p, end)))?;
+        let (wall, mut pts) = left.swap_remove(next);
+        if !pts.first().is_some_and(|&p| meet(p, end)) {
+            pts.reverse();
+        }
+        walk.push((wall, pts));
+    }
+}
+
+/// The points of `rim`, each once, in the plane of the face: out from the side of `at` and along it.
+fn outline(rim: &[(usize, Vec<P3>)], at: &Corner) -> Vec<[f64; 2]> {
+    let along = cross(at.m, at.out);
+    rim.iter().flat_map(|(_, pts)| &pts[..pts.len() - 1]).map(|&p| vsub(p, at.root)).map(|off| [dot(off, at.out), dot(off, along)]).collect()
+}
+
+/// Whether the part with the side of `at` lies within `rim`: an opening round it. Else the rim is the
+/// outline of a plate between the part's walls.
+fn within(rim: &[(usize, Vec<P3>)], at: &Corner) -> bool {
+    let points = outline(rim, at);
+    let ahead = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .filter(|(p, q)| (p[1] > 0.0) != (q[1] > 0.0) && p[0] + (q[0] - p[0]) * p[1] / (p[1] - q[1]) > -PAST);
+    ahead.count() % 2 == 1
+}
+
+/// How deep the opening with `rim` goes below its face, at its shallowest wall.
+fn depth(body: &Body, rim: &[(usize, Vec<P3>)], at: &Corner) -> f64 {
+    let edges = body.edge_faces_and_points();
+    let deep = |wall: usize| {
+        let points = edges.iter().filter(|(fs, _)| fs.contains(&(wall as u32))).flat_map(|(_, pts)| pts);
+        points.map(|&p| dot(vsub(at.root, arr(p)), at.m)).fold(0.0, f64::max)
+    };
+    rim.iter().map(|&(wall, _)| deep(wall)).fold(f64::INFINITY, f64::min)
+}
+
+/// The corner of the same side at the far face of the part with the opening, or of a baffle. `None` where
+/// the side ends before that.
+fn behind(at: &Corner, parts: &[(&str, &Body)]) -> Option<Corner> {
+    let (body, holed) = (parts[at.side.0].1, parts[at.face.0].1);
+    let deep = depth(holed, &rim(holed, at.face.1, at.root)?, at);
+    let root = vsub(at.root, vscale(at.up, deep / dot(at.up, at.m)));
+    let on_side = |by: f64| on_face(body, at.side.1, vadd(root, vscale(at.up, by)), GAP_SLACK).map(|(p, _)| p);
+    on_side(PAST)?;
+    let above = on_side(-PAST)?;
+    let beside = vadd(root, vscale(at.out, distance(holed, root) + OFF_JOINT));
+    let face = holed.face_within(beside.into(), GAP_SLACK).ok().flatten()?;
+    let (_, m) = on_face(holed, face, beside, GAP_SLACK)?;
+    let turned = Corner { face: (at.face.0, face), root, above, m: vscale(at.m, -1.0), up: vscale(at.up, -1.0), ..*at };
+    (holed.planar_face(face).is_some() && dot(m, at.m) < -1.0 + 1e-9).then_some(turned)
+}
+
+/// The parts with the opening filled and the part in it cut off level with its face, the fillet `s`
+/// picked on them at `corners`. `None` where a side of the part stands further off the opening's edge than
+/// a fillet may bridge.
+fn level(s: &WeldSettings, parts: &[(&str, &Body)], corners: &[Corner]) -> Option<Level> {
+    let at = corners.first()?;
+    let ((part, _), (under, face)) = (at.side, at.face);
+    let holed = parts[under].1;
+    let plane = Plane { origin: at.root.into(), x: at.out.into(), y: cross(at.m, at.out).into() };
+    let above = half_space(parts[part].1, &plane, true).ok()?.0?;
+    let edges = open_foot::level_edges(&above, at.m, at.root);
+    let off = |pts: &[P3]| pts.windows(2).map(|w| to_segment(at.root, [w[0], w[1]])).fold(f64::INFINITY, f64::min);
+    let start = (0..edges.len()).find(|&k| off(&edges[k].4) <= GAP_SLACK)?;
+    let round = walls::ring(&edges, start);
+    let hollow = edges.iter().filter(|e| e.0 == edges[start].0).count() > round.len();
+
+    // the gap at every side of the part, not at its corners
+    let samples: Vec<Vec3> = round
+        .iter()
+        .flat_map(|&k| {
+            let pts = &edges[k].4;
+            [0.25, 0.5, 0.75].map(|t| match pts[..] {
+                [a, b] => Vec3::from(vadd(a, vscale(vsub(b, a), t))),
+                _ => Vec3::from(pts[(t * (pts.len() - 1) as f64) as usize]),
+            })
+        })
+        .collect();
+    let gaps = distances(holed, &samples);
+    let (least, most) = gaps.iter().fold((f64::INFINITY, 0.0_f64), |(least, most), &gap| (least.min(gap), most.max(gap)));
+    let mut asked = s.clone();
+    let mut told = None;
+    if most > TOUCH {
+        let thickness = [part, under].into_iter().filter_map(|i| plate_thickness(parts[i].1)).reduce(f64::min);
+        if most > max_gap(s, thickness)?.mm + GAP_SLACK {
+            return None;
+        }
+        told = carried::grown(&mut asked, [least, most], thickness.unwrap_or(f64::INFINITY), fillet_leg(s)?);
+    }
+
+    let rim = rim(holed, face, at.root)?;
+    let deep = depth(holed, &rim, at);
+    let mut points = outline(&rim, at);
+    if rim.iter().any(|(_, pts)| pts.len() > 2) {
+        // (rounded corners: the rectangle round them, the rest of which has to be the part's own metal)
+        let reach = |i: usize| points.iter().map(|p| p[i]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        let ((x0, x1), (y0, y1)) = (reach(0), reach(1));
+        points = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let along = cross(at.m, at.out);
+        let metal = |p: &[f64; 2]| on_face(holed, face, vadd(at.root, vadd(vscale(at.out, p[0]), vscale(along, p[1]))), GAP_SLACK).is_some();
+        if !points.iter().all(metal) {
+            return None;
+        }
+    }
+    let area: f64 = points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum();
+    if area < 0.0 {
+        points.reverse();
+    }
+    let points: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let plug = extrude_planar_regions(&plane, &[Region2 { outer: Loop2::polygon(&points), holes: Vec::new() }], -deep, 0.0).ok()?;
+    let filled = boolean(holed, &plug, BoolOp::Union).ok()??;
+
+    let mut sides: Vec<WeldPick> = Vec::new();
+    for corner in corners {
+        let index = above.face_within(corner.above.into(), TOUCH).ok().flatten()?;
+        if !sides.iter().any(|pick| pick.index == Some(index)) {
+            sides.push(face_pick(parts[part].0, index, corner.above));
+        }
+    }
+    let on = vadd(at.root, vscale(at.out, most + OFF_JOINT));
+    let floor = face_pick(parts[under].0, filled.face_within(on.into(), GAP_SLACK).ok().flatten()?, on);
+    // (z1 stays on the part picked first)
+    sides.insert(usize::from(at.first), floor);
+    asked.picks.insert("line".to_owned(), sides);
+    let mut bodies: Vec<Body> = parts.iter().map(|&(_, body)| body.clone()).collect();
+    (bodies[part], bodies[under]) = (above, filled);
+    started(&mut asked, parts, [part, under], &bodies);
+    Some(Level { asked, bodies, told, hollow })
+}
+
+/// The start of the weld's lengths found again on the parts changed; one on an edge that is gone is left
+/// to be chosen afresh.
+fn started(asked: &mut WeldSettings, parts: &[(&str, &Body)], changed: [usize; 2], bodies: &[Body]) {
+    let Some(start) = asked.picks.get_mut("start") else { return };
+    start.retain_mut(|pick| {
+        let Some(part) = changed.into_iter().find(|&i| pick.point.is_none() && pick.body.as_deref() == Some(parts[i].0)) else { return true };
+        let index = match (pick.edge, pick.face) {
+            (Some(q), _) => bodies[part].nearest_edge(q.into(), GAP_SLACK).ok().flatten().map(|(edge, _)| edge),
+            (None, Some(q)) => bodies[part].face_within(q.into(), GAP_SLACK).ok().flatten(),
+            (None, None) => None,
+        };
+        (pick.index, pick.name, pick.from_edges) = (index, None, None);
+        index.is_some()
+    });
+    if start.is_empty() {
+        asked.picks.remove("start");
+    }
+}
+
+fn face_pick(body: &str, index: usize, at: P3) -> WeldPick {
+    WeldPick { point: None, edge: None, face: Some(at), body: Some(body.to_owned()), index: Some(index), name: None, from_edges: None, source: None }
+}
+
+/// The fillet `s` on the arrow side picked on every wall round the face of the plate at `at`, and how many
+/// sides of that plate have none. Such a side is taken only as a corner cut off between two walls that turn
+/// (a drain hole); a shelf, or a web between two flanges, is no baffle: `None`.
+fn walls_round(s: &WeldSettings, parts: &[(&str, &Body)], at: &Corner) -> Option<(WeldSettings, usize)> {
+    let (plate, face) = at.face;
+    let rim = rim(parts[plate].1, face, at.root)?;
+    // the wall beside an edge: its part and face, a point of it, the way out from it over the plate
+    let wall = |pts: &[P3]| -> Option<((usize, usize), P3, P3)> {
+        let mid = match *pts {
+            [a, b] => vscale(vadd(a, b), 0.5),
+            _ => pts[pts.len() / 2],
+        };
+        let up = vadd(mid, vscale(at.m, PAST));
+        let (part, wall, n) = face_at(parts, up).filter(|on| on.0 != plate)?;
+        let out = vunit(vsub(n, vscale(at.m, dot(n, at.m))))?;
+        on_face(parts[plate].1, face, vadd(mid, vscale(out, OFF_JOINT)), GAP_SLACK)?;
+        Some(((part, wall), up, out))
+    };
+    let around: Vec<_> = rim.iter().map(|(_, pts)| wall(pts)).collect();
+    let count = around.len();
+    // (the way out from the next wall on from side `k`, `step` sides at a time)
+    let next = |k: usize, step: usize| (1..count).find_map(|i| around[(k + i * step) % count]).map(|(_, _, out)| out);
+    let cut = |k: usize| next(k, 1).zip(next(k, count - 1)).is_some_and(|(a, b)| dot(a, b).abs() < 0.9);
+    let bare = around.iter().filter(|wall| wall.is_none()).count();
+    if count - bare < 3 || (0..count).any(|k| around[k].is_none() && !cut(k)) {
+        return None;
+    }
+    let mut sides = vec![face_pick(parts[at.side.0].0, at.side.1, at.above)];
+    let mut seen = vec![at.side];
+    for &(of, q, _) in around.iter().flatten() {
+        if !seen.contains(&of) {
+            seen.push(of);
+            sides.push(face_pick(parts[of.0].0, of.1, q));
+        }
+    }
+    let floor = face_pick(parts[plate].0, face, vadd(at.root, vscale(at.out, OFF_JOINT)));
+    sides.insert(usize::from(at.first), floor);
+    let mut asked = WeldSettings { all_around: false, both_sides: false, side: "arrow".to_owned(), ..s.clone() };
+    if row_of(s, 0.0, false).is_none() {
+        (asked.ends, asked.last_end) = ("square".into(), None);
+    }
+    asked.picks.insert("line".to_owned(), sides);
+    Some((asked, bare))
+}

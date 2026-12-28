@@ -229,8 +229,12 @@ fn cut_first(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved:
     if s.weld_type != "fillet" || s.stretch.is_some() {
         return false;
     }
+    // (one rod or bend with shaped ends: its builder lays them, W378)
+    if super::lying::lays_lengths(s, parts) {
+        return false;
+    }
     let one = whole_of(&WeldSettings { both_sides: false, ..s.clone() });
-    if curved::chosen(&one, parts) || (curved && curved::joint(&one, parts, Some(task)).is_some()) {
+    if curved::chosen(&one, parts) || super::foot::leans(&one, parts) || (curved && curved::joint(&one, parts, Some(task)).is_some()) {
         return true;
     }
     one.all_around
@@ -712,6 +716,11 @@ fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curve
         }
         out.retain(|p| on_bead(bodies, p, true));
         return out;
+    }
+    // round the corners between bends that lie on a flat face (a tray's foot), as the bead runs: each
+    // bend's own line stops at its relief, and the bead between two would belong to neither (B32-10)
+    if let Some(lines) = super::lying::course(s, parts) {
+        return lines.into_iter().filter_map(|[a, b]| Piece::line(a, b)).collect();
     }
     let Ok(line) = picked(s, "line", parts) else { return out };
     // the other side: the corners behind the standing part, each as its two faces

@@ -156,9 +156,16 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
         bodies[open.pair[0]] = body;
     }
     let ([smallest, largest], t) = widest?;
+    let told = grown(&mut asked, [smallest, largest], t, leg);
+    Some(Ok(Closed { asked, bodies, told }))
+}
+
+/// The legs of fillet `asked` grown by a gap of `smallest` to `largest` where the standard asks it, and what the
+/// user is told of it; `t` the thinner part's thickness, `leg` the leg asked.
+pub(super) fn grown(asked: &mut WeldSettings, [smallest, largest]: [f64; 2], t: f64, leg: f64) -> Option<WeldNotice> {
     let mut told = None;
     let sizes = Sizes { t, reach: Some(leg), ..Sizes::default() };
-    if let Some(band) = s.tolerance(Joint::Fillet, Deviation::Gap, sizes, level(s))
+    if let Some(band) = asked.tolerance(Joint::Fillet, Deviation::Gap, sizes, level(asked))
         && largest > band.silent + GAP_SLACK
     {
         for (key, by) in [("a", largest / std::f64::consts::SQRT_2), ("z", largest), ("z1", largest), ("z2", largest)] {
