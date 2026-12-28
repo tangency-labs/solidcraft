@@ -4704,18 +4704,23 @@ impl SolvedSketch {
     /// The curves `ids` in order along the open chain they make, from one free end to the other,
     /// whatever order they were given in. Refused unless they join end to end into one open chain.
     pub fn chain_order(&self, ids: &[String]) -> Result<Vec<String>> {
+        Self::chain_order_in(&self.sketch, ids)
+    }
+
+    /// [`Self::chain_order`] on `sketch`, solved or as saved.
+    pub(crate) fn chain_order_in(sketch: &solidcraft_sketch::Sketch, ids: &[String]) -> Result<Vec<String>> {
         if ids.is_empty() {
             return Err(DocError::Invalid("the curves close into a loop: an open chain is needed".into()));
         }
         let tol = 1e-5;
-        let mut curve_indices = std::collections::HashMap::with_capacity(self.sketch.curves.len());
-        for (ci, curve) in self.sketch.curves.iter().enumerate() {
+        let mut curve_indices = std::collections::HashMap::with_capacity(sketch.curves.len());
+        for (ci, curve) in sketch.curves.iter().enumerate() {
             curve_indices.entry(curve.id.as_str()).or_insert(ci);
         }
         let mut ends = Vec::with_capacity(ids.len());
         for id in ids {
             let ci = curve_indices.get(id.as_str()).copied().ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
-            let segs = self.sketch.segs(ci);
+            let segs = sketch.segs(ci);
             let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return Err(DocError::Invalid(format!("curve `{id}` has no length"))) };
             ends.push((id.clone(), first.start(), last.end()));
         }
