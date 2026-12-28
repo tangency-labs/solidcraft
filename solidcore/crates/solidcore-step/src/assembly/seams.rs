@@ -900,6 +900,7 @@ impl Assembly<'_> {
         let mut splits = 0;
         let mut fi = 0;
         while fi < self.faces.len() {
+            super::go_on()?;
             let Some(face) = self.faces.get(fi) else {
                 fi += 1;
                 continue;
