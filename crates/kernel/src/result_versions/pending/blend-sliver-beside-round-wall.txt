@@ -1,0 +1,1 @@
+blend: a boolean inside the blend leaves out a touch between a flat face and a round wall that lies within the tolerance; a few results differ in the last digits
