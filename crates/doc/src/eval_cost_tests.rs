@@ -2293,6 +2293,56 @@ fn import_snapshot(model: &Model) -> (Vec<(String, u64, u64, i64, Vec<String>)>,
     (bodies, st.threads.clone())
 }
 
+/// `file.insert_step` writes the names an import's bodies took into the import once it was read, so
+/// the design's names stay as they are. The import's kept change is then found under its new
+/// definition: a later insert reads only its own file, and deleting a part reads none, also where a
+/// body's name was numbered after the deleted part's. (After a STEP file of 115 small bodies, each
+/// later insert read that file again: 120 inserts took 373 s in place of 1 s, #27421.)
+#[test]
+fn an_import_whose_names_were_written_after_its_read_is_not_read_again() {
+    // As the engine does after a command: the names the bodies took go into the design.
+    let pin = |doc: &mut Document, model: &mut Model| {
+        for r in &model.results {
+            let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == r.id).map(|b| b.name.clone()).collect();
+            doc.feature_mut(r.id).unwrap().body_names = made;
+        }
+        model.refingerprint(doc);
+    };
+    let mut doc = Document::new("inserts one after the other");
+    let mut model = Model::new();
+    let mut parts = Vec::new();
+    for (i, part) in ["PartA", "PartB", "PartC", "PartD"].into_iter().enumerate() {
+        let (comp, id) = add_imported_part(&mut doc, part, "Block", 20.0 * i as f64, 10.0);
+        parts.push((comp, id));
+        // Two cores at least, so the work ahead of the timeline runs on any machine.
+        let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(work.imports_read, 1, "{part}: only its own file is read: {work:?}");
+        assert_eq!(work.imports_prefetched, 0, "{part}: and no other is read ahead for nothing: {work:?}");
+        pin(&mut doc, &mut model);
+        let name = model.state().bodies.last().unwrap().name.clone();
+        doc.body_components.insert(name.as_str().into(), comp);
+    }
+    let names: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Block", "Block (2)", "Block (3)", "Block (4)"]);
+
+    doc.remove_component_tree(parts[0].0).unwrap();
+    let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!((work.imports_read, work.imports_prefetched), (0, 0), "the others replay: {work:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+
+    // A body the design names anew is read again under that name, never given its old one.
+    doc.feature_mut(parts[2].1).unwrap().body_names = vec!["Plate".into()];
+    model.evaluate(&doc);
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+    assert!(model.state().bodies.iter().any(|b| b.name == "Plate"));
+}
+
 /// Deleting an early independent Import component must not re-evaluate later independent Import
 /// components — both in-session and on the first edit after opening a saved design — while
 /// preserving carried face names and linked cosmetic threads. A saved import whose bodies carry a
