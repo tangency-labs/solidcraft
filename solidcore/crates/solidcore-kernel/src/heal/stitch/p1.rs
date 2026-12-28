@@ -121,6 +121,7 @@ use crate::topology::{
 use crate::{Result, SolidError};
 
 use super::p2::{ClosedGap, ClosedGapKind};
+use super::parted::JoinFirst;
 
 const OP: &str = "heal::stitch::p1";
 /// The operation of the `SM_API` entry points' `SM_ERR_INVALID_INPUT` (null arguments).
@@ -1072,6 +1073,10 @@ pub struct Stitch<'c> {
     /// Two loose copies of each known shared edge, in both directions. Only the
     /// solid stitch uses these pairs: it neither splits nor squeezes the edges.
     pub(crate) edge_pairs: Option<&'c BTreeMap<EdgeId, EdgeId>>,
+    /// Not upstream (tangency-labs/solidcraft#38412): the faces to join at their seam before any
+    /// other pair is, where more than two sheets end on one curve and the order the edges are
+    /// stored in would choose; empty by default, and then the gluing is upstream's.
+    pub join_first: Vec<JoinFirst>,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1473,6 +1478,7 @@ impl<'c> Stitch<'c> {
             strict_tolerance: false,
             keep_edge_ends: false,
             edge_pairs: None,
+            join_first: Vec::new(),
             report_gaps: None,
             pending_covers: Vec::new(),
         }

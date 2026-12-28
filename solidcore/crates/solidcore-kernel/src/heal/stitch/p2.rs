@@ -34,6 +34,8 @@
 //! - `DoStitching`'s edge gluing skips a lamina pair that crosses another lamina edge on
 //!   the same curve round it, where each face there meets that curve once (`RadialGlue`;
 //!   #2506, not upstream).
+//! - `DoStitching`'s edge gluing glues the pairs the caller asks for first
+//!   ([`Stitch::join_first`], #38412, not upstream): none by default.
 //! - `DoStitching`'s region nesting sets the void flags by nesting
 //!   (`SM_VS_NESTEDSOLID`) where the faces came in loose (no region but the infinite
 //!   one), no lamina edge is left, every shell is closed and there are more than two
@@ -57,6 +59,7 @@ use std::collections::BTreeMap;
 use super::p1::{
     sort_by_param, AdvancedStitch, DefaultStitchCallback, EdgeGlues, SplitReason, Stitch,
 };
+use super::parted::{face_pair, parameter_at};
 use crate::curve::curve::Curve;
 use crate::error::heal::HealFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure};
@@ -73,6 +76,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::topology::brep::p1::{self as bp1, SetRegionVoidType};
 use crate::topology::brep::p6::{every_shell_closed, InfiniteHalf};
+use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, RegionId, ShellId, VertexId};
 use crate::{Result, SolidError};
@@ -155,8 +159,12 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 /// seam, or a sliver whose two sides lie within the tolerance) leaves it in two
 /// directions, and gluing its two edges closes or collapses that face rather than
 /// joining two faces across the line. Where any face there meets it twice, the radial
-/// order says nothing about the pairing, and the gluing is upstream's.
-struct RadialGlue {
+/// order says nothing about the pairing, and the gluing is upstream's. Faces tangent at the
+/// line are put in order where they have parted ([`Self::parted_ways`]).
+///
+/// Where walls that touch along the line are all cut there, two ways to glue them cross nothing,
+/// and [`Self::other_way_is_right`] tells which one is taken.
+pub(super) struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
     point: crate::math::Point3,
     /// The first edge's tangent there.
@@ -168,8 +176,24 @@ struct RadialGlue {
     fast: bool,
 }
 
+/// The sine up to which [`RadialGlue`] takes two faces as tangent at the line.
+const TANGENT: f64 = 1e-3;
+
 impl RadialGlue {
-    /// Whether gluing `first` to `second` (each with its curve parameter at
+    /// The seam of edge `e`, seen at its curve parameter `t`, for [`Self::coincident`].
+    pub(super) fn at(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tolerance: f64) -> Result<Self> {
+        let pv = curve_of(b, e)?.evaluate(k, t, 1, true, true)?;
+        let point = curve_of(b, e)?.evaluate_point(k, t)?;
+        Ok(Self {
+            point,
+            axis: tangent(&pv)?,
+            tolerance,
+            fast: true,
+        })
+    }
+
+    /// Whether gluing `first` to `second` is the wrong one of two ways
+    /// ([`Self::other_way_is_right`]) or (each edge with its curve parameter at
     /// [`Self::point`]) leaves one of the `others` lamina edges on the same curve
     /// between their faces on each side round the curve. Edges in `others` that are not
     /// coincident with `first` ([`Self::coincident`]) are not on it and are left out;
@@ -205,22 +229,140 @@ impl RadialGlue {
             }
         }
         let axis = self.axis.unitize()?;
-        let start = Self::into_face(k, b, first)?.project_to_plane(axis);
-        let side = axis.cross(start);
-        // the angle round the axis from the first face to a face
-        let angle = |k: &mut Kernel, b: &mut Brep, at: (EdgeId, f64)| -> Result<f64> {
-            let w = Self::into_face(k, b, at)?.project_to_plane(axis);
-            let a = det::atan2(w.dot(side), w.dot(start));
-            Ok(if a < 0.0 { a + 2.0 * PI } else { a })
+        let mut edges = vec![first, second];
+        edges.extend(on_curve);
+        let mut ways = Vec::new();
+        for &at in &edges {
+            ways.push(Self::into_face(k, b, at)?.project_to_plane(axis));
+        }
+        let parted = self.parted_ways(k, b, axis, &edges, &ways)?;
+        if Self::other_way_is_right(axis, &ways, parted.as_deref()) {
+            return Ok(true);
+        }
+        if let Some(parted) = parted {
+            ways = parted;
+        }
+        let Some((&start, others)) = ways.split_first() else {
+            return Ok(false);
         };
-        let to_second = angle(k, b, second)?;
+        let side = axis.cross(start);
+        // the angle round the axis from the first face to each other, the second's first
+        let mut angles = others.iter().map(|w| {
+            let a = det::atan2(w.dot(side), w.dot(start));
+            if a < 0.0 {
+                a + 2.0 * PI
+            } else {
+                a
+            }
+        });
+        let to_second = angles.next().unwrap_or(0.0);
         let (mut inside, mut outside) = (false, false);
-        for at in on_curve {
-            let a = angle(k, b, at)?;
+        for a in angles {
             inside |= a > 0.0 && a < to_second;
             outside |= a > to_second;
         }
         Ok(inside && outside)
+    }
+
+    /// Whether the pair, the first two of `ways` (the directions from the edges into their faces),
+    /// is not to be glued because its faces belong with others there. `parted` are the ways read
+    /// where tangent faces have parted ([`Self::parted_ways`]).
+    ///
+    /// Two round walls that touch along a line, each cut there, leave it in two directions, one of
+    /// each wall in either. Gluing each wall to its own other half crosses nothing, and nor does
+    /// gluing one wall to the other, round the wedge of no angle between them:
+    ///
+    /// - The walls of two holes side by side bend apart. Each goes on as itself: a hole glued to
+    ///   the next one has no wall of its own, and a shell cannot offset the wedge.
+    /// - The walls of a disc and a bore that touches it from inside bend the same way, one inside
+    ///   the other. They are glued to each other, which makes the ring's outline one loop, open
+    ///   there: with each glued to itself its end faces can't be moved.
+    ///
+    /// A flat wall counts as bending apart from a round one.
+    fn other_way_is_right(axis: Vec3, ways: &[Vec3], parted: Option<&[Vec3]>) -> bool {
+        let [first, second, others @ ..] = ways else {
+            return false;
+        };
+        let in_line =
+            |a: &Vec3, c: &Vec3| a.cross(*c).length() <= TANGENT * a.length() * c.length();
+        // how far each face has bent from its direction at the line, to one side of the first's
+        let across = axis.cross(*first);
+        let bent = |i: usize| parted.and_then(|p| p.get(i)).map_or(0.0, |p| p.dot(across));
+        let nested = |i: usize, j: usize| {
+            let (a, c) = (bent(i), bent(j));
+            a * c > 0.0 && a.abs().min(c.abs()) > crate::math::EFF_ZERO_SQRT * a.abs().max(c.abs())
+        };
+        if !in_line(first, second) {
+            return false;
+        }
+        if first.dot(*second) > 0.0 {
+            let goes_on = |w: &Vec3| others.iter().any(|o| w.dot(*o) < 0.0 && in_line(w, o));
+            return !nested(0, 1) && goes_on(first) && goes_on(second);
+        }
+        let has_another_round_it = |i: usize, w: &Vec3| {
+            (2..)
+                .zip(others)
+                .any(|(j, o)| w.dot(*o) > 0.0 && in_line(w, o) && nested(i, j))
+        };
+        has_another_round_it(0, first) && has_another_round_it(1, second)
+    }
+
+    /// The directions from the edges into their faces, read where faces tangent at the edges have
+    /// parted; `None` where none of `ways`, the directions at the edges, are tangent, or no step
+    /// shows the tangent ones apart.
+    ///
+    /// The walls of two round holes that touch leave their common line in one direction, and
+    /// rounding alone puts one before the other there. They bend apart: a step `h` into them they
+    /// are `k h^2 / 2` apart, `k` how much more the one bends than the other, and the points there
+    /// give the order. The step grows from the tolerance until each such pair is further apart
+    /// than the edges may be, and stops where it leaves a face.
+    fn parted_ways(
+        &self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        axis: Vec3,
+        edges: &[(EdgeId, f64)],
+        ways: &[Vec3],
+    ) -> Result<Option<Vec<Vec3>>> {
+        const ROUNDS: u32 = 40;
+        let mut tangent = Vec::new();
+        for (i, a) in ways.iter().enumerate() {
+            for (j, c) in ways.iter().enumerate().skip(i + 1) {
+                if a.dot(*c) > 0.0 && a.cross(*c).length() <= TANGENT * a.length() * c.length() {
+                    tangent.push((i, j));
+                }
+            }
+        }
+        if tangent.is_empty() {
+            return Ok(None);
+        }
+        let mut step = 2.0 * self.tolerance;
+        for _ in 0..ROUNDS {
+            let mut stepped = Vec::new();
+            for &(e, t) in edges {
+                let eu = edge::edgeuses(b, e, None, None)?
+                    .first()
+                    .copied()
+                    .ok_or_else(|| deref("lamina edge without edge use"))?;
+                let from = curve_of(b, e)?.evaluate_point(k, t)?;
+                match evaluate_binormal_step_off(k, b, eu, t, step, &StepOffOptions::default()) {
+                    Ok(at) => stepped.push((at.point - from).project_to_plane(axis)),
+                    Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                    Err(_) => return Ok(None),
+                }
+            }
+            let parted = tangent.iter().all(|&(i, j)| {
+                stepped
+                    .get(i)
+                    .zip(stepped.get(j))
+                    .is_some_and(|(a, c)| (*a - *c).length() > 2.0 * self.tolerance)
+            });
+            if parted {
+                return Ok(Some(stepped));
+            }
+            step *= 2.0;
+        }
+        Ok(None)
     }
 
     /// The parameter of `o`'s curve at [`Self::point`] when `o` is coincident with the
@@ -230,7 +372,7 @@ impl RadialGlue {
     /// and, unless both are lines between the same vertices, stays within it over the
     /// whole edge (five samples, then the precise distance unless [`Self::fast`]). A
     /// curve that only touches `e`'s at the point is not on it.
-    fn coincident(
+    pub(super) fn coincident(
         &self,
         k: &mut Kernel,
         b: &Brep,
@@ -775,7 +917,11 @@ impl Stitch<'_> {
                     } else {
                         tol_3d
                     };
-                    vbox.expand_absolute(query_tol);
+                    // (not upstream) and by the rounding of the coordinates: at a tolerance of 0 the
+                    // box is a point, and an edge through it one unit in the last place aside,
+                    // which the test below takes, was not found
+                    let size = brep_bbox.min().length().max(brep_bbox.max().length());
+                    vbox.expand_absolute(query_tol + 16.0 * f64::EPSILON * size);
                     for object in edge_tree.objects_in_box(&vbox)? {
                         let e = object.ok_or_else(|| deref("tree object"))?;
 
@@ -1141,24 +1287,41 @@ impl Stitch<'_> {
             }
 
             // next: glue edges; because vertices have been glued, all edge pairs to be
-            // glued are connected to common vertices at both their ends.
-            // (not upstream) in one run, as the vertices' (`EdgeGlues`)
-            let vertices = bp1::vertices(b, None)?;
+            // glued are connected to common vertices at both their ends. (not upstream,
+            // #38412) The pairs asked for first go first, at every vertex, so that no
+            // other pair takes one of their edges.
+            let rounds: &[bool] = if self.join_first.is_empty() {
+                &[false]
+            } else {
+                &[true, false]
+            };
+            // (not upstream) all rounds in one run, as the vertices' (`EdgeGlues`): each glue
+            // reads the B-rep as the one before left it, and the run ends whatever they return
             let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b));
             let mut glued = Ok(());
-            for v in vertices {
-                glued = self.glue_edges_at_vertex(
-                    k,
-                    b,
-                    v,
-                    candidate_edges.is_some(),
-                    &mut cand_edges,
-                    &mut modified_faces,
-                    out,
-                    run.as_mut(),
-                );
-                if glued.is_err() {
-                    break;
+            'rounds: for &asked_only in rounds {
+                let vertices = match bp1::vertices(b, None) {
+                    Ok(vertices) => vertices,
+                    Err(err) => {
+                        glued = Err(err);
+                        break;
+                    }
+                };
+                for v in vertices {
+                    glued = self.glue_edges_at_vertex(
+                        k,
+                        b,
+                        v,
+                        asked_only,
+                        candidate_edges.is_some(),
+                        &mut cand_edges,
+                        &mut modified_faces,
+                        out,
+                        run.as_mut(),
+                    );
+                    if glued.is_err() {
+                        break 'rounds;
+                    }
                 }
             }
             let restored = run.map_or(Ok(()), |run| run.end(k, b));
@@ -1243,13 +1406,16 @@ impl Stitch<'_> {
 
     /// `DoStitching`'s edge gluing at one vertex: while a glue succeeded, rescans the
     /// vertex's edges for pairs sharing the other vertex too, within
-    /// `max(stitch tol, summed edge tolerances)`.
-    #[allow(clippy::too_many_lines)] // one upstream loop
+    /// `max(stitch tol, summed edge tolerances)`. With `asked_only` (not upstream) only
+    /// the pairs of [`Stitch::join_first`], whatever other edge lies between them round
+    /// the curve: the caller asked for them.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream loop
     fn glue_edges_at_vertex(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         v: VertexId,
+        asked_only: bool,
         restricted: bool,
         cand_edges: &mut Vec<EdgeId>,
         modified_faces: &mut Vec<FaceId>,
@@ -1304,6 +1470,10 @@ impl Stitch<'_> {
                     // skip edges that don't share common vertices on both ends
                     if edge::other_vertex(b, e, Some(v))? != edge::other_vertex(b, test_e, Some(v))?
                     {
+                        continue;
+                    }
+
+                    if asked_only && !self.asks_for(k, b, e, test_e)? {
                         continue;
                     }
 
@@ -1426,7 +1596,7 @@ impl Stitch<'_> {
 
                     // (not upstream) skip a pair that another lamina edge on the same
                     // curve lies between on both sides round it
-                    if edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
+                    if !asked_only && edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
                         let mut others = Vec::new();
                         for o in v_edges.iter().flatten().copied() {
                             if o != e
@@ -1585,6 +1755,25 @@ impl Stitch<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether [`Stitch::join_first`] asks for the edges `e` and `other` to be glued: each
+    /// bounds one face, the two are a pair of the list, and `e` runs through its point.
+    fn asks_for(&self, k: &mut Kernel, b: &Brep, e: EdgeId, other: EdgeId) -> Result<bool> {
+        let (on_e, on_other) = (edge::faces(b, e, None)?, edge::faces(b, other, None)?);
+        let (&[x], &[y]) = (on_e.as_slice(), on_other.as_slice()) else {
+            return Ok(false);
+        };
+        let pair = face_pair(x, y);
+        for join in &self.join_first {
+            let [a, c] = join.faces;
+            if face_pair(a, c) == pair
+                && parameter_at(k, b, e, join.at, self.stitch_tol_3d())?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `StitchVertexPairs` (one-list overload): glues (or, with

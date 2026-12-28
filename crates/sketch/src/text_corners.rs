@@ -270,3 +270,40 @@ fn key(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Vec<u64> {
     }
     key
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #39440: a letter of one curve and a straight top, 12 mm high. While the kernel cut such
+    /// a curve in two beside its tight ends, it did so upright and not in between, and the letter got no
+    /// corner. With its corner it extrudes in every direction, to the same area.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own directions
+    fn a_letter_with_tight_ends_gets_a_corner_that_holds_in_every_direction() {
+        let v = |x: f64, y: f64| Vec2::new(x, y) * (12.0 / 720.0);
+        let (p0, p3) = (v(0.0, 720.0), v(559.5428, 720.0));
+        let letter = vec![vec![Seg2::Cubic { p0, p1: v(548.53278, -6.69112), p2: v(11.01003, -6.69112), p3 }, Seg2::Line { a: p3, b: p0 }]];
+        let noise = 12.0 / 500.0;
+        let how = corner_for(&letter, noise, 12.0).unwrap().expect("a corner");
+        let cut = cut(&letter, noise, how).unwrap();
+        // Green's theorem: 3/20 of the cross products of the cubic's points, weighted, about the line's end
+        let (a, b, c) = (v(548.53278, -6.69112) - p0, v(11.01003, -6.69112) - p0, p3 - p0);
+        let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+        let area = (0.15 * (cross(a, b) + cross(a, c)) + 0.3 * cross(b, c)).abs();
+        let now = Loop2 { segs: cut[0].clone() }.signed_area().abs();
+        assert!((area - 103.654 / 3.0).abs() < 1e-3, "{area}");
+        // 0.71.0 made 103.654 mm³ of it 3 mm high, with its corner
+        assert!((now - area).abs() < 2e-4, "{now}, {area}");
+        let turned = |turn: f64, tilt: f64| {
+            let ((s, c), (up, flat)) = (turn.to_radians().sin_cos(), tilt.to_radians().sin_cos());
+            let at = cad_values::Vec3::new;
+            Plane { origin: Plane::XY.origin, x: at(c, s, 0.0), y: at(-s * flat, c * flat, up) }
+        };
+        for turn in [0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0, 135.0] {
+            for tilt in [0.0, 30.0, 54.735_610_317_245_35, 90.0] {
+                assert_eq!(bodies(&cut, 3.0, &turned(turn, tilt)).unwrap(), Some(1), "turned {turn}, leaning {tilt}");
+            }
+        }
+    }
+}
