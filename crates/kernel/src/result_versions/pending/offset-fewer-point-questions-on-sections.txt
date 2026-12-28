@@ -1,0 +1,1 @@
+offset: A round or chamfer asks fewer questions along its sections, also the rounds put back after a moved face; on some bodies its points move by about 1e-15 mm or come in another order
