@@ -160,7 +160,8 @@ fn polyhedron_record(points: &[[f64; 3]], faces: &[Vec<usize>]) -> r::Brep {
                 pcurve: Curve2::Spline {
                     knots: vec![0.0, 0.0, 1.0, 1.0],
                     points: vec![s0, s1],
-                },
+                }
+                .into(),
             });
         }
         out.push(r::Face {
