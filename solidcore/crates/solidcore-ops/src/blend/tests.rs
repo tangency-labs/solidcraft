@@ -652,6 +652,85 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
     assert!((tall_cc.volume(1e-9).unwrap() - tall_cx.volume(1e-9).unwrap()).abs() < 1e-6);
 }
 
+/// An elliptic cylinder (10 x 6 x 8) with its top rim chamfered by 2: the chamfer's faces are
+/// proved where they are made, so reading the body's record back proves none of them again. The
+/// record weighs every point 1, and the nets are made without weights
+/// (tangency-labs/solidcraft#36674).
+#[test]
+fn an_elliptic_rims_chamfer_is_read_back_without_a_second_proof() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use solidcore::kernel::{UpstreamFixes, WorkCounters};
+    use solidcore_record::brep::Surface;
+    crate::session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let (a, c, w) = (10.0, 6.0, std::f64::consts::FRAC_1_SQRT_2);
+    let axes = [[a, 0.0], [0.0, c], [-a, 0.0], [0.0, -c]];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (p, q) = (axes[i], axes[(i + 1) % 4]);
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [p[0], p[1], 0.0, 1.0],
+                    [p[0] + q[0], p[1] + q[1], 0.0, w],
+                    [q[0], q[1], 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let body = extrude(&profile, up, 8.0, 0.0, DraftCorner::default(), true).unwrap();
+    let rim = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]].map(|s| {
+        let q = Vec3::new(s[0] * a * w, s[1] * c * w, 8.0);
+        measure_body("rim", &body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    crate::session::certifying(true, || {
+        blend(&body, Blend::Chamfer, &rim, &[2.0], &[], Corners::Filled).unwrap();
+        let (mut record, _) = body.to_record().unwrap();
+        let mut blends = 0;
+        for f in &mut record.faces {
+            if !matches!(f.surface, Surface::Blend { .. }) {
+                continue;
+            }
+            blends += 1;
+            if let Some(Surface::Spline {
+                u_knots,
+                v_knots,
+                points,
+            }) = f.nurbs.as_deref().cloned()
+            {
+                let weigh = |p: &[f64; 3]| [p[0], p[1], p[2], 1.0];
+                f.nurbs = Some(
+                    Surface::RationalSpline {
+                        u_knots,
+                        v_knots,
+                        homogeneous: points
+                            .iter()
+                            .map(|row| row.iter().map(weigh).collect())
+                            .collect(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        assert_eq!(blends, 4, "the chamfer kept its definitions");
+        let (_, proofs) = crate::session::counted(WorkCounters::blends_recertified, || {
+            Body::from_record(&record, true).unwrap()
+        });
+        assert_eq!(proofs, 0);
+    });
+}
+
 /// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
 /// crease, the top edge is gone.
 #[test]

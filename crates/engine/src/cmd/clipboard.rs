@@ -769,19 +769,19 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
             nf.section_whole_sides = f.section_whole_sides;
-            // A pasted cut or join chooses anew which piece keeps a body's name (#29302): the
-            // original's record names faces after the original. A pasted split keeps the original's
-            // record (#39553), or none if it has none, so its pieces are named as the original's: a
-            // body pasted with it is made by the copy of its feature, any other by the same one.
-            nf.name_kept_by = match nf.kind {
-                FeatureKind::Split { .. } => f.name_kept_by.as_ref().map(|record| {
-                    let pasted = |(id, piece): &(u64, String)| {
-                        (sketches.get(id).copied().unwrap_or(*id), solidcraft_doc::remap_topology(piece, &sketches, &bodies))
-                    };
-                    record.iter().map(pasted).collect()
-                }),
-                _ => solidcraft_doc::records_kept_piece(nf).then(Vec::new),
-            };
+            // It keeps the original's record of which piece keeps a body's name (a cut's, #29302, a
+            // join's, #37253, a split's, #39553), or none if it has none, so its pieces are named as
+            // the original's: a body pasted with it is made by the copy of its feature. A cut's
+            // record names a face the cut itself made. A cut or a join pasted without the feature
+            // that made the body works on what the original left of it, and chooses anew.
+            sketches.insert(f.id, id);
+            nf.name_kept_by = f.name_kept_by.as_ref().map(|record| {
+                let pasted = |(id, piece): &(u64, String)| {
+                    (sketches.get(id).copied().unwrap_or(*id), solidcraft_doc::remap_topology(piece, &sketches, &bodies))
+                };
+                let with_body = record.iter().all(|(id, _)| sketches.contains_key(id));
+                if with_body || matches!(nf.kind, FeatureKind::Split { .. }) { record.iter().map(pasted).collect() } else { Vec::new() }
+            });
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
@@ -800,7 +800,6 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if translate.is_some_and(|t| t != Vec3::ZERO) && !left.is_empty() {
             notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
         }
-        sketches.insert(f.id, id);
         if !split.is_empty() {
             splits.push((id, split));
         }
