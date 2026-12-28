@@ -87,10 +87,10 @@ fn an_arc_side_that_curves_in_reaches_a_slanted_target_all_along_or_is_refused()
 /// and runs on straight, along (−0.8, −0.6), to the wall at (20 − 1.2 d, 10 + 0.35 d). Up to y = 18, over
 /// the wall's top: past 10 out the arc is over the line and cut off whole, and what is left of the side
 /// is the lower part of that straight piece, never on the line: refused. Up to y = 14 it is reached all
-/// along from 80 / 7 out: 44 by 14, the plane or the face's surface cutting off the sheet's corner above
-/// the line too. (A body there would run through the sheet itself.) So it does with an upright face
-/// 8 high sewn to the sheet's lower side, 352 more: the sewing keeps the straight piece known as part
-/// of the side.
+/// along from 80 / 7 out, but the plane or the face's surface also runs through the sheet's corner over
+/// the line, 72 / 7 by 3 halved, and would leave 44 by 14 without it: refused (#43244), where a right
+/// build has 616 + 15.4286 = 631.4286. The same with an upright face 8 high sewn to the sheet's lower
+/// side, 352 more: the sewing keeps the straight piece known as part of the side.
 #[test]
 fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
     let s = sheet(vec![
@@ -108,12 +108,12 @@ fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
         assert_refused(extended(&s, &at, limit));
     }
     for limit in [ExtendLimit::UpTo(&low), ExtendLimit::UpTo(&face(&under))] {
-        assert_flat_area(&extended(&s, &at, limit).unwrap(), 616.0);
+        assert_cuts_the_sheet(extended(&s, &at, limit));
     }
     let flap = crate::extrude_sheet(&Plane::XY, &[vec![line([-4.0, 0.0], [40.0, 0.0])]], 0.0, 8.0).unwrap();
     let sewn = crate::stitch(&[&s, &flap], 0.0).unwrap();
     assert!(extended(&sewn, &at, ExtendLimit::UpTo(&high)).is_err());
-    assert_flat_area(&extended(&sewn, &at, ExtendLimit::UpTo(&low)).unwrap(), 616.0 + 352.0);
+    assert_cuts_the_sheet(extended(&sewn, &at, ExtendLimit::UpTo(&low)));
 }
 
 /// An L on an arc curving out below (the circle of radius 42.5 about (20, 37.5) through (0, 0),
@@ -321,10 +321,11 @@ fn a_side_that_ends_on_its_neighbour_is_refused_up_to_what_it_cannot_fully_reach
 
 /// The same up to the line y = 22 − (x − 20) / 2, from 22 at the wall to 12 at x = 40: 12 out the side
 /// is past it all along, and the sheet right of the wall is 20 (22 + 12) / 2 = 340 in area. A plane
-/// there, and a face's surface extended, run on through the sheet left of the wall and cut its corner
-/// off above the line, from (20, 22) to (14, 25): 20 · 25 − 6 · 3 / 2 = 491. A body that turns up along
-/// the wall there cuts nothing off it: 500. One that only starts at the wall leaves the extension
-/// joined to the sheet above it at any length past 12, and is refused.
+/// there, and a face's surface extended, run on through the sheet left of the wall and would cut its
+/// corner off above the line, from (20, 22) to (14, 25), 6 · 3 / 2 = 9 of its 500: refused (#43244), where
+/// a right build has 840. A body that turns up along the wall there cuts nothing off it: 500 + 340. One
+/// that only starts at the wall leaves the extension joined to the sheet above it at any length past 12,
+/// and is refused.
 #[test]
 fn a_side_that_ends_on_its_neighbour_is_cut_all_along_by_what_it_reaches() {
     let s = straight_ell(0.0, 25.0);
@@ -332,17 +333,18 @@ fn a_side_that_ends_on_its_neighbour_is_cut_all_along_by_what_it_reaches() {
     let wall = upright(&[[20.0, 22.0], [50.0, 7.0]]);
     let face = SplitTool::Face { body: &wall, face: 0 };
     for limit in [ExtendLimit::UpTo(&plane), ExtendLimit::UpTo(&face)] {
-        assert_flat_area(&extended(&s, &[STEP], limit).unwrap(), 491.0 + 340.0);
+        assert_cuts_the_sheet(extended(&s, &[STEP], limit));
     }
     let bent = upright(&[[20.0, 30.0], [20.0, 22.0], [50.0, 7.0]]);
-    assert_area(&extended(&s, &[STEP], ExtendLimit::UpToBody(&bent)).unwrap(), 500.0 + 340.0);
+    assert_area_to_a_body(&extended(&s, &[STEP], ExtendLimit::UpToBody(&bent)).unwrap(), 500.0 + 340.0);
     assert_refused(extended(&s, &[STEP], ExtendLimit::UpToBody(&wall)));
 }
 
-/// Up to the level y = 22, which runs on through the wall beside the side: all of the sheet under it,
-/// 40 by 22, whichever way the sheet lies (turned by quarters about the origin, the plane with it). The
-/// piece kept is the one along the side picked. The kernel's own point inside the face is a twentieth
-/// of the way up the sheet, and with the wall pointing down that is past the level.
+/// Up to a body over the line y = 22 − (x − 20) / 2 that turns up along the wall beside the side: the sheet
+/// as it was, 700, and 20 by 7 in the mean over the foot, whichever way the sheet lies (turned by quarters
+/// about the origin, the body with it). The kernel's own point inside the face is a twentieth of the way
+/// up the sheet, and with the wall pointing down that is past the line. The level plane y = 22 runs on
+/// through the wall and would cut 20 by 3 off it: refused (#43244), where a right build has 940.
 #[test]
 fn a_side_that_ends_on_its_neighbour_keeps_its_own_piece_whichever_way_the_sheet_lies() {
     let ell = [[0.0, 0.0], [40.0, 0.0], [40.0, 10.0], [20.0, 10.0], [20.0, 25.0], [0.0, 25.0]];
@@ -350,20 +352,26 @@ fn a_side_that_ends_on_its_neighbour_keeps_its_own_piece_whichever_way_the_sheet
         let turned = |[x, y]: [f64; 2]| [c * x - s * y, s * x + c * y];
         let ([px, py], [nx, ny], [x, y]) = (turned([20.0, 22.0]), turned([0.0, 1.0]), turned([STEP.x, STEP.y]));
         let plane = SplitTool::Plane(Plane::from_normal(Vec3::new(px, py, 0.0), Vec3::new(nx, ny, 0.0)).unwrap());
-        let out = extended(&outline(&ell.map(turned)), &[Vec3::new(x, y, 0.0)], ExtendLimit::UpTo(&plane)).unwrap();
-        assert_flat_area(&out, 880.0);
+        let (sheet, at) = (outline(&ell.map(turned)), [Vec3::new(x, y, 0.0)]);
+        assert_cuts_the_sheet(extended(&sheet, &at, ExtendLimit::UpTo(&plane)));
+        let bent = upright(&[[20.0, 30.0], [20.0, 22.0], [50.0, 7.0]].map(turned));
+        assert_area_to_a_body(&extended(&sheet, &at, ExtendLimit::UpToBody(&bent)).unwrap(), 840.0);
     }
 }
 
-/// The L's wall 35 high, 25 of it over the foot, and the line y = 27.5 − 7 (x − 20) / 24: the side's middle is 14.5833 under it, 14
-/// square across (the line's normal is (7, 24) / 25), so the search's first length, 1.25 times that, is
-/// 17.5 and puts the side's end on the wall at 27.5, on the line itself, and the rest past it. Nothing
-/// of the side is left: the sheet is all that lies under the line, 33.3333 high at x = 0 and 21.6667 at
-/// x = 40, 40 · 27.5 = 1100 in area.
+/// The L's wall 35 high, 25 of it over the foot, and the line y = 27.5 − 7 (x − 20) / 24: the side's middle
+/// is 14.5833 under it, 14 square across (the line's normal is (7, 24) / 25), so the search's first length,
+/// 1.25 times that, is 17.5 and puts the side's end on the wall at 27.5, on the line itself, and the rest
+/// past it. Nothing of the side is left: up to a body over the line that turns up along the wall, the sheet
+/// is the wall, 20 · 35, and what lies under the line right of it, 20 (27.5 + 21.6667) / 2 = 491.6667. The
+/// plane would cut the wall off as well, over 33.3333 at x = 0 and 27.5 at x = 20, and is refused (#43244),
+/// where a right build has the same 1191.6667.
 #[test]
 fn a_side_whose_end_on_its_neighbour_is_on_the_target_is_cut_off() {
-    let out = extended(&straight_ell(0.0, 35.0), &[STEP], ExtendLimit::UpTo(&falling(27.5, 7.0 / 24.0))).unwrap();
-    assert_flat_area(&out, 1100.0);
+    let s = straight_ell(0.0, 35.0);
+    assert_cuts_the_sheet(extended(&s, &[STEP], ExtendLimit::UpTo(&falling(27.5, 7.0 / 24.0))));
+    let bent = upright(&[[20.0, 40.0], [20.0, 27.5], [44.0, 20.5]]);
+    assert_area_to_a_body(&extended(&s, &[STEP], ExtendLimit::UpToBody(&bent)).unwrap(), 700.0 + 1475.0 / 3.0);
 }
 
 /// A body over the lines (28, 30)-(28, 16)-(50, 16), 6 from the side's middle: the search's first length
@@ -379,23 +387,24 @@ fn a_side_that_ends_at_the_middle_of_its_neighbour_is_not_the_neighbour() {
 /// Stairs down from y = 40 to 25 at x = 20 and to 10 at x = 40, 60 long. Both steps' upper sides picked
 /// in one go end on the wall beside them, and need as long an extension each up to a line that falls 3
 /// in 4: 14 up to the one through (20, 39), short of the 15 at which the walls are gone. Under it the
-/// sheet right of x = 20 is 40 (39 + 9) / 2 = 960 in area; left of it the plane cuts the top's corner
-/// off from (20, 39) to (18.6667, 40), leaving 800 − 2 / 3. Up to the line through (20, 44) both would
-/// have to move 19: refused.
+/// sheet right of x = 20 is 40 (39 + 9) / 2 = 960 in area. The plane there would also cut the top's
+/// corner off, from (20, 39) to (18.6667, 40), 2 / 3 of the 800 left of it, and is refused (#43244), where
+/// a right build has 1760. Up to the line through (20, 44) both would have to move 19: refused.
 #[test]
 fn two_sides_that_end_on_their_neighbours_are_cut_all_along_or_refused() {
     let s = outline(&[[0.0, 0.0], [60.0, 0.0], [60.0, 10.0], [40.0, 10.0], [40.0, 25.0], [20.0, 25.0], [20.0, 40.0], [0.0, 40.0]]);
     let steps = [Vec3::new(30.0, 25.0, 0.0), Vec3::new(50.0, 10.0, 0.0)];
-    let out = extended(&s, &steps, ExtendLimit::UpTo(&falling(39.0, 0.75))).unwrap();
-    assert_flat_area(&out, 960.0 + 800.0 - 2.0 / 3.0);
+    assert_cuts_the_sheet(extended(&s, &steps, ExtendLimit::UpTo(&falling(39.0, 0.75))));
     assert_refused(extended(&s, &steps, ExtendLimit::UpTo(&falling(44.0, 0.75))));
 }
 
 /// The L of [`a_side_that_ends_on_its_neighbour_is_cut_all_along_by_what_it_reaches`] in a body of
 /// several faces: beside another L 100 along (700 in area), and sewn to an upright face 8 high on its
-/// lower side (320). Up to the lower line it is 831 with the other face as it was; up to the higher one
-/// it is refused, as it is alone (for the sewn body with the sewing's own words, of the length nearest
-/// the wall's top).
+/// lower side (320). By 12 it is 700 + 20 · 12 = 940 with the other face as it was. Up to the lower line it
+/// is refused as it is alone, as the plane would cut its corner off (#43244), where a right build has 840;
+/// the sewn body has that up to a body there that turns up along the wall. Up to the higher line it is
+/// refused, as it is alone (for the sewn body with the sewing's own words, of the length nearest the
+/// wall's top).
 #[test]
 fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_of_several_faces() {
     let ell = straight_ell(0.0, 25.0);
@@ -408,13 +417,16 @@ fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_of_several_faces() {
     let apart = crate::surfaces::sheet_of(apart, false, &[&ell, &beside]).unwrap();
     let flap = crate::extrude_sheet(&Plane::XY, &[vec![line([0.0, 0.0], [40.0, 0.0])]], 0.0, 8.0).unwrap();
     let sewn = crate::stitch(&[&ell, &flap], 0.0).unwrap();
-    for (body, edges, other) in [(apart, 12, 700.0), (sewn, 9, 320.0)] {
+    for (body, edges, other) in [(&apart, 12, 700.0), (&sewn, 9, 320.0)] {
         assert_eq!((body.face_count(), body.edge_count()), (2, edges), "{other}");
-        let out = extended(&body, &[STEP], ExtendLimit::UpTo(&falling(22.0, 0.5))).unwrap_or_else(|e| panic!("{other}: {e}"));
-        assert_flat_area(&out, 831.0 + other);
-        let out = extended(&body, &[STEP], ExtendLimit::UpTo(&falling(30.0, 0.5)));
+        assert_cuts_the_sheet(extended(body, &[STEP], ExtendLimit::UpTo(&falling(22.0, 0.5))));
+        let out = extended(body, &[STEP], ExtendLimit::Distance(12.0)).unwrap_or_else(|e| panic!("{other}: {e}"));
+        assert_flat_area(&out, 940.0 + other);
+        let out = extended(body, &[STEP], ExtendLimit::UpTo(&falling(30.0, 0.5)));
         assert!(out.is_err(), "{other}");
     }
+    let bent = upright(&[[20.0, 30.0], [20.0, 22.0], [50.0, 7.0]]);
+    assert_area_to_a_body(&extended(&sewn, &[STEP], ExtendLimit::UpToBody(&bent)).unwrap(), 840.0 + 320.0);
 }
 
 /// The arc from `a` through `m` to `b`.
@@ -660,19 +672,23 @@ fn a_pick_at_a_corner_takes_the_same_side_alone_and_after_another() {
 /// at the corner they share, its outline begun at each of its corners: both are as near as can be told
 /// (a billionth of the sheet's size), and the extension takes the nearer, whichever the sheet lists
 /// first. Up to a target it is that side which has to reach it: the slanted line it cannot fully
-/// reach is refused, and one it does gives 831, as with the side picked in the middle.
+/// reach is refused, and a body over one it does reach, turned up along the wall, gives 840, as with the
+/// side picked in the middle. The plane over that line would cut the wall's corner off, and is refused,
+/// where a right build has the same 840 (#43244).
 #[test]
 fn up_to_a_target_the_side_the_extension_moved_is_followed_from_a_pick_at_a_corner() {
     let mut at = [[0.0, 0.0], [40.0, 0.0], [40.0, 10.0], [20.0, 10.0], [20.0, 25.0], [0.0, 25.0]];
     let corner = [Vec3::new(40.0 - 3e-8, 10.0 - 1e-8, 0.0)];
     let (short, reached) = (falling(30.0, 0.5), falling(22.0, 0.5));
     let wall = upright(&[[20.0, 30.0], [50.0, 15.0]]);
+    let bent = upright(&[[20.0, 30.0], [20.0, 22.0], [50.0, 7.0]]);
     for _ in 0..at.len() {
         let s = outline(&at);
         for limit in [ExtendLimit::UpTo(&short), ExtendLimit::UpToBody(&wall)] {
             assert_refused(extended(&s, &corner, limit));
         }
-        assert_flat_area(&extended(&s, &corner, ExtendLimit::UpTo(&reached)).unwrap(), 831.0);
+        assert_cuts_the_sheet(extended(&s, &corner, ExtendLimit::UpTo(&reached)));
+        assert_area_to_a_body(&extended(&s, &corner, ExtendLimit::UpToBody(&bent)).unwrap(), 840.0);
         at.rotate_left(1);
     }
 }
@@ -682,8 +698,9 @@ fn up_to_a_target_the_side_the_extension_moved_is_followed_from_a_pick_at_a_corn
 /// as it was. The leg x 0…10 up to y = 30, the floor y = 0 of the slot x 36…40 between walls up to
 /// y = 70, and the base y −10…0 under both, x 0…44. The target over the leg is at y = 35 in the mean
 /// (the cubic through 35 at x = 0 and 10, its inner points 10 / 3 below and above, falling 1 in 1 at
-/// both ends), and goes on past it as the line y = 45 − x. Under it lie 10 · 45 over the leg, 20 · 10
-/// of the base alone, and over x 30…44, where the line is at 8 in the mean, 14 · 18: 902.
+/// both ends), and goes on past it as the line y = 45 − x. So it also runs through the walls beside the
+/// slot, at y = 15 to 9 and 5 to 1, and would leave 902, without the 616 of them over it: refused for that
+/// (#43244), where a right build has 1440 + 10 · 5 over the leg + 4 · 7 in the slot = 1518.
 #[test]
 fn a_spline_target_as_wide_as_one_side_reaches_the_other_that_ends_on_its_neighbours() {
     let s = outline(&[
@@ -706,6 +723,6 @@ fn a_spline_target_as_wide_as_one_side_reaches_the_other_that_ends_on_its_neighb
     let tool = SplitTool::Face { body: &wall, face: 0 };
     let (leg, floor) = (Vec3::new(5.0, 30.0, 0.0), Vec3::new(38.0, 0.0, 0.0));
     for picks in [[leg, floor], [floor, leg]] {
-        assert_area(&extended(&s, &picks, ExtendLimit::UpTo(&tool)).unwrap(), 902.0);
+        assert_cuts_the_sheet(extended(&s, &picks, ExtendLimit::UpTo(&tool)));
     }
 }
