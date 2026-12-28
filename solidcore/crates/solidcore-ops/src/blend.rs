@@ -1471,8 +1471,7 @@ fn with_joint_sides<T>(mut run: impl FnMut(JointSides) -> (Result<T>, bool)) -> 
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     match run(JointSides::Kept) {
         (Err(e), true)
-            if !trimming_at_end_rims()
-                && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+            if !in_a_last_try() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
         {
             crate::session::note_back(note);
             crate::session::failure_back(failed);
@@ -1638,6 +1637,9 @@ fn or_without_rim_reach<T>(run: impl Fn(&RimReach) -> Result<T>) -> Result<T> {
         taken: std::cell::Cell::new(false),
     };
     let first = mode(true);
+    if crate::session::is_differenced_otherwise() {
+        return run(&first);
+    }
     let refused = match run(&first) {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e)
@@ -4289,9 +4291,7 @@ fn blend_impl(
         });
         let refused = match made {
             Err(refused)
-                if setbacks.is_empty()
-                    && a_seam_can_refuse(&refused)
-                    && !trimming_at_end_rims() =>
+                if setbacks.is_empty() && a_seam_can_refuse(&refused) && !in_a_last_try() =>
             {
                 refused
             }
@@ -4605,7 +4605,7 @@ fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
         )
     };
     match noting_knot_stops(&run) {
-        (Err(refused), true) if !ends(&refused) && !trimming_at_end_rims() => {
+        (Err(refused), true) if !ends(&refused) && !in_a_last_try() => {
             match without_knot_stops(&run) {
                 Err(e) if !ends(&e) => Err(refused),
                 made => made,
@@ -5995,7 +5995,7 @@ pub fn then_at_end_rims<T, E>(
             let _ = END_RIMS.try_with(|c| c.set(before));
         }
     }
-    if END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
+    if END_RIMS.with(std::cell::Cell::get) != EndRims::Off || in_a_last_try() {
         return run();
     }
     let _restore = Restore(EndRims::Off);
@@ -6027,8 +6027,13 @@ const fn ends_the_work(e: &Error) -> bool {
     )
 }
 
-/// Whether this is the second try of [`then_at_end_rims`]: a blend's other second tries are not
-/// made inside it, so that no two of them multiply.
+/// Whether this is the second try of [`then_at_end_rims`] or of [`or_differenced_otherwise`]: a
+/// blend's other second tries are not made inside either, so that no two of them multiply.
+fn in_a_last_try() -> bool {
+    trimming_at_end_rims() || crate::session::is_differenced_otherwise()
+}
+
+/// Whether this is the second try of [`then_at_end_rims`].
 fn trimming_at_end_rims() -> bool {
     END_RIMS
         .try_with(std::cell::Cell::get)
@@ -6091,7 +6096,7 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 /// a foot round. The second try's result passes the checks every blend's does, and where it does
 /// not build the first refusal stands. A blend inside a blend is part of its try.
 fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if trace_try() != TraceTry::Outside || trimming_at_end_rims() {
+    if trace_try() != TraceTry::Outside || in_a_last_try() {
         return run();
     }
     let refused = match in_trace_try(TraceTry::First, &run) {
@@ -6166,7 +6171,7 @@ fn with_wall_rolls<T>(state: WallRolls, run: impl FnOnce() -> T) -> (T, WallRoll
 /// again: one blend more for such a failure, none otherwise. A blend inside a blend is part of
 /// its try.
 fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if wall_rolls() != WallRolls::Outside || trimming_at_end_rims() {
+    if wall_rolls() != WallRolls::Outside || in_a_last_try() {
         return run();
     }
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -6263,7 +6268,7 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 
 /// The two tries of [`or_at_a_looser_tolerance`].
 fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if tolerance_try() != ToleranceTry::Outside || trimming_at_end_rims() {
+    if tolerance_try() != ToleranceTry::Outside || in_a_last_try() {
         return run();
     }
     let refused = match in_tolerance_try(ToleranceTry::First, &run) {
@@ -15609,6 +15614,9 @@ fn variable_chain(
             &SmoothRound::as_it_comes(),
         )
     };
+    if crate::session::is_differenced_otherwise() {
+        return once();
+    }
     let run = || {
         or_with_trace_ends_closed(|| {
             divided_where_refused_as_one(body, |divides, let_by| {
@@ -15922,6 +15930,20 @@ fn fillet_variable_tried(
             &SmoothRound::as_it_comes(),
         )
     };
+    if crate::session::is_differenced_otherwise() {
+        // the way the last of these tries takes, and that alone: the rim turned, or the round as it
+        // closes where the rim has no turn
+        let turned = ClosingCorner {
+            turning: true,
+            ..ClosingCorner::default()
+        };
+        return once(
+            &turned,
+            false,
+            &RoundingLetBy::default(),
+            &SmoothRound::as_it_comes(),
+        );
+    }
     let refused = match or_with_wider_crossings(
         body,
         || or_with_corners_after_the_trim(body, || attempt(&as_it_closes), plain),
@@ -16123,7 +16145,9 @@ fn or_with_differences<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Resul
 /// ([`crate::session::differencing`]). Where that is refused too, the first refusal is the answer.
 /// A size only tried to see what fits is tried once, and so is a blend that is part of one tried
 /// this way: the whole is tried again, not each part of it. Nor is one tried so within the second
-/// try of [`then_at_end_rims`], as no other second try is.
+/// try of [`then_at_end_rims`], as no other second try is, and none of those is made within this one
+/// ([`in_a_last_try`]): a blend refused because its pieces miss each other at a corner
+/// ([`apart_at_a_corner`]) goes straight to the looser tolerance its first try ended with.
 ///
 /// # Errors
 /// Those of `attempt`; a cancellation, a stop for fuel or a body changed meanwhile at once.
@@ -16152,7 +16176,12 @@ fn or_differenced_otherwise<T>(
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     let otherwise = || {
         crate::body::expecting_unchanged(body, edits, || {
-            crate::session::differencing(spans, &attempt).0
+            let run = || crate::session::differencing(spans, &attempt).0;
+            if apart_at_a_corner(&refused) {
+                in_tolerance_try(ToleranceTry::Looser, run)
+            } else {
+                run()
+            }
         })
     };
     match crate::attempts::run("ops.blend.differenced_otherwise", otherwise) {
@@ -16491,7 +16520,7 @@ fn fillet_variable_once(
                         seam_split: false,
                     };
                     let p = Pass {
-                        laws,
+                        laws: laws.clone(),
                         ..base.clone()
                     };
                     // one pass on `b`, held to `expect`, with `after` run on what it made
@@ -16527,7 +16556,11 @@ fn fillet_variable_once(
                         let expect = blend_expect(k, b, contract)?;
                         return pass(k, b, expect, p, &|_, _| Ok(()));
                     };
-                    if !closing.turning {
+                    let as_it_closes = |k: &mut Kernel, b: &mut Brep| {
+                        let p = Pass {
+                            laws: laws.clone(),
+                            ..base.clone()
+                        };
                         let first = crate::attempts::run_nested(
                             "ops.fillet_variable.as_it_closes",
                             || {
@@ -16542,7 +16575,7 @@ fn fillet_variable_once(
                         )?;
                         // a typed refusal is passed on as it is; a failure with no reason of its own
                         // (a generic failure, or a result that is not a solid) is the corner's
-                        return Ok(match first {
+                        Ok(match first {
                             Err(error)
                                 if error.is_generic_kernel_failure()
                                     || matches!(
@@ -16562,7 +16595,10 @@ fn fillet_variable_once(
                                 })
                             }
                             other => other,
-                        });
+                        })
+                    };
+                    if !closing.turning {
+                        return as_it_closes(k, b);
                     }
                     // (#29647) the round built with the rim's vertex moved off the corner, which then lies
                     // inside the edge as any other; the seams are put back after it
@@ -16574,6 +16610,7 @@ fn fillet_variable_once(
                         reversed,
                     };
                     let mut own = None;
+                    let turns = std::cell::Cell::new(true);
                     let built = kept_or_put_back(k, &mut Stopped::default(), trim, |k, _| {
                         let made = crate::attempts::run_nested(
                             "ops.fillet_variable.turning_the_rim",
@@ -16582,6 +16619,7 @@ fn fillet_variable_once(
                                     |b| {
                                         let expect = blend_expect(k, b, contract)?;
                                         let Some(rim) = turn_rim(k, b, e, radii_law)? else {
+                                            turns.set(false);
                                             return Ok(Err(None));
                                         };
                                         let p = Pass {
@@ -16619,6 +16657,10 @@ fn fillet_variable_once(
                     // other error of the turned round may name its entities in the turned body.)
                     k.blend_face_log = left.0;
                     trim.note_back(left.1);
+                    if !turns.get() && closing.failed.borrow().is_none() {
+                        // a rim that has no turn, and the round not tried as it closes yet
+                        return as_it_closes(k, b);
+                    }
                     let cause = own.or_else(|| closing.failed.borrow().clone());
                     Ok(Err(Error::LawCornerWhereItCloses {
                         edge: corner,

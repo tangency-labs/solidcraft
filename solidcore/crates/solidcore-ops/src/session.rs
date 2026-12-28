@@ -731,6 +731,12 @@ pub(crate) fn is_differencing() -> bool {
     CONTACTS.with(|c| c.borrow().says_differenced())
 }
 
+/// Whether this thread is in a blend's second try of that kind: [`differencing`] on other spans than
+/// the first try's, the slivers alone.
+pub(crate) fn is_differenced_otherwise() -> bool {
+    CONTACTS.with(|c| c.borrow().differenced()) != DifferencedSpans::Slivers
+}
+
 /// Runs `f` with this thread's blends taking a spline face's derivatives from the differences of
 /// its control points on the spans `spans` ([`DifferencedSpans`]): its answer, and whether one of
 /// its stations was on a sliver span.
