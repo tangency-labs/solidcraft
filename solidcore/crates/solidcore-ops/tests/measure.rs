@@ -2472,8 +2472,9 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
 /// 200 square top of a plate lie 200 / 21 = 9.524 apart, the nearest 4.762 off the middle, so
 /// they pass a piece 4 square in the middle by, which left the whole body without points; its
 /// point now comes from lines across its own outline. The other 8 pieces reach the top's sides
-/// and are met. Only these two queries look again: a kernel step that leaves such a face out
-/// still does (`material_points`: 13 of the 14 faces).
+/// and are met. Every step that asks for a point of the face finds it (#36950), so the points in
+/// the material are one under each of the 14 faces: the 8 pieces round the middle one, that one,
+/// and the plate's other 5.
 #[test]
 fn a_small_piece_split_off_a_large_face_has_an_internal_point() {
     all_fixes();
@@ -2502,7 +2503,7 @@ fn a_small_piece_split_off_a_large_face_has_an_internal_point() {
     assert_eq!(made, [8]);
     let order = split.own_order();
     assert_eq!(order.faces.len(), 14);
-    assert_eq!(split.material_points(64).unwrap().len(), 13);
+    assert_eq!(split.material_points(64).unwrap().len(), 14);
 
     let points = split.face_internal_points(&order).unwrap();
     for (f, &p) in points.iter().enumerate() {
