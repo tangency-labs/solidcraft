@@ -1,0 +1,1 @@
+blend: a chamfer of two sizes, or of a distance and an angle, beside a round face that would lie elsewhere than asked is refused (#41301)

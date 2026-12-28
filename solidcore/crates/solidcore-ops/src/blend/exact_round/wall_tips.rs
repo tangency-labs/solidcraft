@@ -243,7 +243,7 @@ fn put_run(
         run.push(OrientedEdge {
             edge,
             forward: along,
-            pcurve: bare_over(out.edges.get(edge as usize)?.interval),
+            pcurve: bare_over(out.edges.get(edge as usize)?.interval).into(),
         });
     }
     if !along {
@@ -346,7 +346,7 @@ fn put(
             uses.push(OrientedEdge {
                 edge,
                 forward: u.forward,
-                pcurve,
+                pcurve: pcurve.into(),
             });
         }
         out.faces.push(Face {

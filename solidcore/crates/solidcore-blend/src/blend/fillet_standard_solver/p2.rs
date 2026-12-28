@@ -104,6 +104,10 @@
 //!   the other base is the edge use's own UV point. Upstream reads an existing curve only and
 //!   otherwise solves globally on the base, which finds a point on a closed surface's seam
 //!   once at each end of the period and refuses the two answers.
+//! - **Exact-section contacts.** A prepared chamfer or two-distance round keeps its
+//!   dimensioned feet when they select the crossing opposite the edge's local one.
+//!   Initial values on the original supports then start at those feet. The local crossing
+//!   keeps its existing initialization, including limiting tangent contacts.
 
 use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_custom_solver::{
@@ -116,10 +120,10 @@ use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletGeomId, FilletSolverId, FilletVertexType,
 };
 use crate::blend::fillet_intersector::FilletIntersector;
-use crate::blend::fillet_law::RoundSection;
+use crate::blend::fillet_law::{RoundSection, RunOn};
 use crate::blend::fillet_solver::p1::{
-    seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps, FilletSphereSolveEnfo,
-    OffsetSurfaceSlot, SeamDomain,
+    period_name_nearest, seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps,
+    FilletSphereSolveEnfo, OffsetSurfaceSlot, SeamDomain,
 };
 use crate::blend::fillet_solver::p3::{law_station, StepSolveOutcome};
 use crate::blend::fillet_solver::p4::IntersectorSolver;
@@ -523,8 +527,11 @@ impl ConstantRadiusOps for SurfaceSurfaceFs {
 /// lSurface1Index, rpSrf2Offset, rlSurface2Index, rIntervals, rPeriodicities, rGuessT)`
 /// of a solver of class `S`. Without `do_surf2_calcs` nothing is touched (`None`).
 /// Otherwise the point of `surface1` at the guess `rGuessT[surface1_index..+2]` is
-/// carried to the other rail: through the other edge use's UV trim curve (when it lies
-/// on that rail's base surface; made when missing, solidcore's, #2826) or a global point
+/// carried to the other rail. A prepared exact-section chamfer initializes both supports
+/// from its requested contacts when they select the other crossing; otherwise the other
+/// guess comes through its edge use's
+/// UV trim curve (when it lies on that rail's base surface; made when missing, solidcore's,
+/// #2826) or a global point
 /// solve on the base when there is none or that UV point is near a parametric
 /// degeneracy, then refined by a local point solve on the other
 /// offset surface inside its extended base domain. That domain becomes
@@ -639,6 +646,61 @@ pub(crate) fn edge_support_guess(
     Ok(Some(g))
 }
 
+/// The exact section's contacts at edge parameter `t`, converted to the original supports'
+/// UVs. Offsets alone do not identify their crossing: two components can have the same
+/// offsets but different distances from the edge along the faces. Drop the requested
+/// physical contacts, rather than an edge-near offset point, onto the base supports.
+/// Replacement supports in a corner or rollover have their own initialization.
+fn section_contact_guesses(
+    k: &Kernel,
+    b: &mut Brep,
+    solver: &FilletSolver,
+    surfaces: [&OffsetSurface; 2],
+    t: f64,
+) -> Result<Option<[Point2; 2]>> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+
+    let Some(feet) = solver.chamfer_section_feet else {
+        return Ok(None);
+    };
+    let [Some(u0), Some(u1)] = solver.edgeuses else {
+        return Ok(None);
+    };
+    for (u, surface) in [u0, u1].into_iter().zip(surfaces) {
+        if edgeuse::face(b, u)?.map(SurfaceId::Face) != Some(surface.base_id) {
+            return Ok(None);
+        }
+    }
+    let options = edgeuse_p3::BinormalOptions::default();
+    let e0 = edgeuse_p3::evaluate_binormal(k, b, u0, t, false, &options)?;
+    let e1 = edgeuse_p3::evaluate_binormal(k, b, u1, t, false, &options)?;
+    let mut guesses = [Point2::new(0.0, 0.0); 2];
+    for (((guess, [along, towards]), (e, other)), surface) in guesses
+        .iter_mut()
+        .zip(feet)
+        .zip([(&e0, &e1), (&e1, &e0)])
+        .zip(surfaces)
+    {
+        let tangent = e.binormal.unitize()?;
+        let inward = (other.binormal - tangent * other.binormal.dot(tangent)).unitize()?;
+        let foot = e.point + tangent * along + inward * towards;
+        let base = surface.base_surface();
+        let mut domain = base.natural_uv_domain_with_nurb(k)?;
+        solver.setup_offset_extension(k, base, &mut domain)?;
+        let dropped =
+            base.drop_point::<NoObject>(k, foot, &domain, &DropPointOptions::default())?;
+        // Without a foot the edge's own guess stands, as it did before the contacts were kept.
+        if !dropped.success {
+            return Ok(None);
+        }
+        // A drop can name either end of a periodic seam. Keep the edge use's name;
+        // moving by a full period changes no physical contact or component.
+        *guess = period_name_nearest(k, base, dropped.result_uv, e.uv)?;
+    }
+    Ok(Some(guesses))
+}
+
 /// [`constant_radius_load_initial_values`] inside the temporary change.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
@@ -664,7 +726,7 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
         at(guess_t, surface1_index, OP)?,
         at(guess_t, plus(surface1_index, 1, OP)?, OP)?,
     );
-    let pnt = offset_evaluate_point(k, surface1, uv)?;
+    let mut pnt = offset_evaluate_point(k, surface1, uv)?;
 
     let mut srf2_guess_uv = Point3::UNDEF;
 
@@ -708,11 +770,12 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
         let trimmed_eu = match other_eu {
             Some(eu) => {
                 let b = brep.as_deref().ok_or_else(need_brep)?;
-                edgeuse::uv_trim_curve(b, eu)?.0.map(|_| (b, eu))
+                edgeuse::uv_trim_curve(b, eu)?.0.map(|_| eu)
             }
             None => None,
         };
-        if let Some((b, eu)) = trimmed_eu {
+        if let Some(eu) = trimmed_eu {
+            let b = brep.as_deref_mut().ok_or_else(need_brep)?;
             // Drop pt to the filleted edge, in 3D
             let edge_id = edgeuse::edge(b, eu)?
                 .ok_or_else(|| SolidError::invalid_input(OP, "edge use without edge"))?;
@@ -767,6 +830,20 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
             let uv_curve = uv_curve
                 .ok_or_else(|| SolidError::invalid_input(OP, "edge use without UV curve"))?;
             srf2_guess_uv = uv_curve.evaluate_point(k, fillet_edge_t)?;
+            let surfaces = if other_rail == 1 {
+                [&*surface1, surface2]
+            } else {
+                [surface2, &*surface1]
+            };
+            if let Some([g0, g1]) =
+                section_contact_guesses(k, b, &fs.solver, surfaces, fillet_edge_t)?
+            {
+                let (given, other) = if other_rail == 1 { (g0, g1) } else { (g1, g0) };
+                put(guess_t, surface1_index, given.x, OP)?;
+                put(guess_t, plus(surface1_index, 1, OP)?, given.y, OP)?;
+                pnt = offset_evaluate_point(k, surface1, given)?;
+                srf2_guess_uv = Point3::new(other.x, other.y, 0.0);
+            }
             found_uv = true;
         }
 
@@ -1624,7 +1701,8 @@ fn set_law_arc_length(
             .unwrap_or(false),
         FilletLawKind::Base => true,
     };
-    if let (false, Some(reverse)) = (constant, reverse) {
+    // (a law read off the edge is one of the edge's own parameter already)
+    if let (false, Some(reverse)) = (constant || law.measured, reverse) {
         if let Some(along) = law.along_arc_length(k, curve, interval, reverse, LAW_RUN_ON)? {
             *law = along;
         }
@@ -1644,10 +1722,83 @@ const TURN_SPANS: usize = 64;
 const TURN_TOL: f64 = 1.0e-9;
 
 /// How much of the way to a radius of 0 a falling law runs on past a curved edge's end
-/// ([`VariableRadiusFs::cap_run_on`]).
+/// before the trace stops that extension.
 const LAW_RUN_ON_SHARE: f64 = 0.9;
 
 impl VariableRadiusFs {
+    /// Pure read-only evaluation of `self.law` at `tsect`'s edge parameter (`user_doubles[0]`),
+    /// without mutating the solver's offset surfaces. Applies only to edge-based variable
+    /// fillets (`from_edgeuse`); corner solvers constructed `from_surfaces` (no edgeuses)
+    /// return `Ok(None)` so corner transitions keep their full extension.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or evaluation errors from `self.law`.
+    pub fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        if self
+            .curve_based
+            .solver
+            .edgeuses
+            .first()
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(&t) = tsect.user_doubles.first() else {
+            return Ok(None);
+        };
+        let [radius, _, _] = self
+            .law
+            .evaluate(t, &self.law_interval, self.law_orientation)?;
+        Ok(Some(radius))
+    }
+
+    /// Minimum positive radius allowed on a curved-support extension at `tsect`: when `tsect`
+    /// lies past an end of `law_interval` where the law falls outward, holds that end to a
+    /// tenth of its end radius (`(1 - LAW_RUN_ON_SHARE) * r_end`) without shrinking the
+    /// opposite end's run-on. Applies only to edge-based variable fillets (`from_edgeuse`).
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or unported errors from `self.law`.
+    pub fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        if self
+            .curve_based
+            .solver
+            .edgeuses
+            .first()
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(&t) = tsect.user_doubles.first() else {
+            return Ok(None);
+        };
+        let ivl = self.law_interval;
+        let (t_end, outward) = if t < ivl.min() {
+            (ivl.min(), -1.0)
+        } else if t > ivl.max() {
+            (ivl.max(), 1.0)
+        } else {
+            return Ok(None);
+        };
+        let [r_end, slope, _] = match self.law.evaluate(t_end, &ivl, self.law_orientation) {
+            Ok(values) => values,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let tol = self.curve_based.solver.approx_tol_3d;
+        if slope * outward < 0.0 && r_end > tol {
+            Ok(Some(((1.0 - LAW_RUN_ON_SHARE) * r_end).max(tol)))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Not upstream: caps how far the trace's base surface domains run on past their own
     /// (the solver's extension factor, upstream's 0.5 of each domain's size) where a variable
     /// round would run on past what it can use.
@@ -1745,8 +1896,8 @@ impl VariableRadiusFs {
                 }
             }
             // a turning edge's law: from each end where it falls outward, as far as a tenth
-            // of the end's radius
-            if turn > TURN_TOL {
+            // of the end's radius ([`RunOn::PerEnd`] stops each end in the trace instead)
+            if turn > TURN_TOL && self.law.run_on == RunOn::Held {
                 for (t, outward) in [(ivl.min(), -1.0), (ivl.max(), 1.0)] {
                     let [r, slope, _] = match self.law.evaluate(t, &ivl, self.law_orientation) {
                         Ok(values) => values,
@@ -2805,6 +2956,18 @@ impl FilletSolverOps for VariableRadiusFs {
     /// `SmVariableRadiusFS::OffsetRadiiCanChange`.
     fn offset_radii_can_change(&self) -> Result<bool> {
         VariableRadiusFs::offset_radii_can_change(self)
+    }
+
+    fn has_variable_radius_law(&self) -> bool {
+        self.law.run_on == RunOn::PerEnd
+    }
+
+    fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        VariableRadiusFs::law_radius_at(self, tsect)
+    }
+
+    fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        VariableRadiusFs::extension_radius_floor(self, tsect)
     }
 
     /// `SmVariableRadiusFS::LoadJacobian` ([`VariableRadiusFs::load_jacobian`], which
@@ -3876,6 +4039,7 @@ impl CircularCrossSectionFsg {
         let mut radius = 0.0;
         let mut law_curves: Option<(BSplineCurve, BSplineCurve, Vec<TsectPnt>, Option<Extent1d>)> =
             None;
+        let mut constant_law_radius: Option<f64> = None;
         match (solver_type, ball.radii, ball.law.as_ref()) {
             (FilletSolverType::ConstRadius, Some([r0, r1]), _) => {
                 let above_tol = r0 > approx_tol_3d;
@@ -3984,6 +4148,19 @@ impl CircularCrossSectionFsg {
                     if !whole {
                         return Ok(None);
                     }
+                    // Record when the law is identically one positive radius so that if
+                    // normal-plane certification along the edge curve fails to certify
+                    // (e.g. near an evolute of a tightly curved continuation edge), we can
+                    // retry with the rolling-ball centre-line parameterization while
+                    // keeping the law-parameterized definition everywhere it certifies.
+                    let c = law.canonical()?;
+                    constant_law_radius = c.control_points.first().map(|p| p.x).filter(|&r0| {
+                        r0.is_finite()
+                            && r0 > approx_tol_3d
+                            && c.control_points.iter().all(|p| p.x == r0)
+                            && (c.weights.is_empty()
+                                || c.weights.iter().all(|&w| w.is_finite() && w > 0.0))
+                    });
                     law_curves = Some((leader, law, points.to_vec(), None));
                 } else {
                     let positive = |a: &TsectPnt, b: &TsectPnt| stays(t_of(a), t_of(b));
@@ -4141,8 +4318,11 @@ impl CircularCrossSectionFsg {
                 Ok(None) | Err(_) => {}
             }
         }
-        let uv = [uv_a, uv_b];
         let mut gn = GnSectionFsg::circle(arcs);
+        let shortly = ball.law.as_ref().filter(|b| b.law.proves_shortly());
+        if let Some(b) = shortly {
+            gn = gn.proving_shortly(b.law.proof_pieces_left());
+        }
         let law_round = law_curves
             .as_ref()
             .map(|(leader, law, kept, range)| GnLawRound {
@@ -4151,16 +4331,42 @@ impl CircularCrossSectionFsg {
                 points: kept,
                 range: *range,
             });
-        gn.build_given_ball(
+        let first = gn.build_given_ball(
             k,
             center_line,
-            [rail1, rail2],
+            [&mut *rail1, &mut *rail2],
             approx_tol_3d,
             bases,
-            uv,
+            [&mut *uv_a, &mut *uv_b],
             radius,
             law_round.as_ref(),
-        )
+        );
+        if let Some(b) = shortly {
+            b.law.count_proof_pieces(gn.pieces);
+        }
+        match first {
+            Err(ref e) if matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })) => {
+                if let (Some(r0), Some(b)) = (constant_law_radius, ball.law.as_ref()) {
+                    let left = b.law.proof_pieces_left();
+                    let mut gn_const = GnSectionFsg::circle(arcs).proving_shortly(left);
+                    let second = gn_const.build_given_ball(
+                        k,
+                        center_line,
+                        [rail1, rail2],
+                        approx_tol_3d,
+                        bases,
+                        [uv_a, uv_b],
+                        r0,
+                        None,
+                    );
+                    b.law.count_proof_pieces(gn_const.pieces);
+                    second
+                } else {
+                    first
+                }
+            }
+            other => other,
+        }
     }
 }
 

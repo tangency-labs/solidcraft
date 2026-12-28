@@ -724,9 +724,15 @@ impl Curve {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         Surface::check_curve_evaluation_copy_depth(self, 0)?;
+        Ok(self.snapshot_copy_checked())
+    }
+
+    /// [`Curve::snapshot_copy`] of a curve whose nesting the caller has checked
+    /// (`Surface::check_curve_evaluation_copy_depth`).
+    pub(crate) fn snapshot_copy_checked(&self) -> Self {
         let mut copy = self.clone_exact_bounded();
         copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        copy
     }
 
     /// Exact recursive copy after the caller validates the complete geometry graph.
@@ -4146,6 +4152,9 @@ pub struct CcGlobalSolver<'t, O> {
     pub kernel: Option<&'t Kernel>,
     /// Best feasible distance of a rejected projected-minimum candidate.
     pub(super) rejected_projected_distance: f64,
+    /// How near zero a surface projected crossing must solve; `None`: within the
+    /// search tolerance.
+    pub(super) crossing_accuracy: Option<f64>,
 }
 
 impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
@@ -4164,6 +4173,7 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             curves: None,
             kernel: None,
             rejected_projected_distance: f64::INFINITY,
+            crossing_accuracy: None,
         }
     }
 
@@ -4411,6 +4421,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
     ///
     /// Those of the base test and of the tree queries; [`SolidError::Unported`] once
     /// the curve span data is needed.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
     pub fn may_contain_answers(&self, branch: &Branch) -> Result<bool> {
         // Use general BranchMayContainAnswers() check for all cases but NORMALIZE
         if self.base.operation != SolverOperation::Normalize {
@@ -4451,10 +4462,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         let (ang_deg_from_perp, _t) = segment_point_angle_deg_to_perp(pt0, pt1, test_pnt);
 
         // cull cases where no perp drop point is possible
-        if ang_deg_from_perp * 0.99 - EFF_ZERO > turn {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!(ang_deg_from_perp * 0.99 - EFF_ZERO > turn))
     }
 }
 
@@ -4986,6 +4994,15 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
         Some(&mut self.run)
     }
 
+    // (its `identical_solutions` only tells more solutions apart than the shared rule)
+    fn first_parameter_reach(&self, solution: &Solution<O>) -> Option<f64> {
+        let domains = TreeCurves {
+            trees: [self.base.trees[0], None],
+            curves: [self.curve, None],
+        };
+        GlobalSolver::first_parameter_reach_in(solution, &domains)
+    }
+
     fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
         solve_branch_in_run(self, branch)
     }
@@ -5046,6 +5063,8 @@ pub struct CciGlobalSolver<'t, O> {
     /// The kernel the local solves run in (upstream reaches it through the curves'
     /// context); `None` until set with [`CciGlobalSolver::with_curves`].
     pub kernel: Option<&'t Kernel>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    run: Option<SortedRun<O>>,
 }
 
 impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
@@ -5070,6 +5089,17 @@ impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
             self_intersection: core::ptr::eq(tree1, tree2),
             curves: None,
             kernel: None,
+            run: None,
+        }
+    }
+
+    /// The parameter domains of the curves the solutions name.
+    fn domains(&self) -> TreeCurves<'_, O> {
+        TreeCurves {
+            trees: [self.base.trees[0], self.base.trees[1]],
+            curves: self
+                .curves
+                .map_or([None, None], |[c1, c2]| [Some(c1), Some(c2)]),
         }
     }
 
@@ -5095,6 +5125,20 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CciGlobalSolver<'t, O> {
         &mut self.base
     }
 
+    // only the intersection test, which keeps one solution up to date, reads the list
+    // while it is filling
+    fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<O>>> {
+        (self.base.operation != SolverOperation::IntersectionTest).then_some(&mut self.run)
+    }
+
+    fn first_parameter_reach(&self, solution: &Solution<O>) -> Option<f64> {
+        GlobalSolver::first_parameter_reach_in(solution, &self.domains())
+    }
+
+    fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
+        solve_branch_in_run(self, branch)
+    }
+
     fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
         self.local_solve_branch(branch)
     }
@@ -5107,11 +5151,7 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CciGlobalSolver<'t, O> {
         sol1: &Solution<O>,
         sol2: &Solution<O>,
     ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-        let trees = [self.base.trees[0], self.base.trees[1]];
-        let curves = self
-            .curves
-            .map_or([None, None], |[c1, c2]| [Some(c1), Some(c2)]);
-        let domains = TreeCurves { trees, curves };
+        let domains = self.domains();
         self.base.identical_solutions_in(sol1, sol2, &domains)
     }
 }
