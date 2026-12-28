@@ -2110,7 +2110,7 @@ pub fn loft_with_rails_shaped(
 /// `joins[s]` its segments' joins, `rails` its guide rails, `shape` its connectors) pairs with
 /// `point` on section `section`: one on every section, in the order given (solidcore's
 /// `solidcore_ops::sweep::loft_paired_points`, asked in the order the loft is matched in). `None`
-/// where the skin's pairing cannot be read there.
+/// where the skin's pairing cannot be read there. `ring` as [`loft_shown`] takes it.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -2119,6 +2119,7 @@ pub fn loft_paired_points(
     _joins: &[Vec<bool>],
     _rails: &[Vec<Vec3>],
     _shape: &LoftShape,
+    _ring: bool,
     _section: usize,
     _point: LoftPoint,
 ) -> Result<Option<Vec<LoftPoint>>> {
@@ -2170,11 +2171,19 @@ pub fn loft_sheet_shaped(
 }
 
 /// The connectors a loft through `sections` (closed or open, in the order given) shows
-/// (`crate::loft_shown`).
+/// (`crate::loft_shown`). `ring`: it is a surface loft with both ends g0, which takes closed
+/// sections in one plane where it has no `rails` and no end angle; they are refused here as the
+/// loft itself refuses them.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails: &[Vec<Vec3>], _shape: &LoftShape) -> Result<Vec<LoftShown>> {
+pub fn loft_shown(
+    _sections: &[(Plane, Vec<Seg2>)],
+    _joins: &[Vec<bool>],
+    _rails: &[Vec<Vec3>],
+    _shape: &LoftShape,
+    _ring: bool,
+) -> Result<Vec<LoftShown>> {
     refused("loft shown")
 }
 

@@ -4849,11 +4849,12 @@ fn same_coincident_cluster(sk: &Sketch, a: usize, b: usize) -> bool {
     false
 }
 
-/// Whether nothing holds the sketch point `p` where it is: not fixed, not projected, and with no
-/// Fix constraint on it.
+/// Whether nothing holds the sketch point `p` where it is: not fixed, itself or with a curve it
+/// belongs to, not projected, and with no Fix constraint on it.
 fn point_free(sk: &Sketch, p: usize) -> bool {
     sk.points.get(p).is_some_and(|pt| !pt.fixed && pt.link.is_none() && pt.exprs.is_none())
         && !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Fix { p: q } if q == p))
+        && !sk.curves.iter().any(|c| c.fixed && c.kind.uses(p))
 }
 
 /// Turn the line from `a` to `b` to horizontal (`horizontal`) or vertical, keeping its length and
