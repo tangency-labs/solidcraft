@@ -1,0 +1,1 @@
+blend: a round or chamfer that ends on a closed wall has its two ends there looked for beside each other, so the rim of a closed wall with a sharp corner rounds wherever the part stands; the curves at some other ends are stored a little differently, the shape the same (#41697)
