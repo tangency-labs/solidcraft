@@ -525,6 +525,8 @@ fn tail(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 /// The tail: its own block, on the right of the reference line.
 pub(in crate::weld_panel) fn tail_block(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group_titled(host, "symbol_tail", "Tail", |sink| tail(sink, state));
+    state.papers_group(host);
+    state.testing_group(host);
 }
 
 /// The switch that shows the values set on the symbol alone, and the way back to the symbol as built.

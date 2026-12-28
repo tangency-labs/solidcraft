@@ -12,6 +12,9 @@ use solidcraft_engine::doc::weld_build::{Pressed, WeldEdit, WeldTask};
 use solidcraft_engine::doc::{ModelBody, ModelState};
 use std::sync::{Arc, Mutex, Weak};
 
+#[path = "dialogs_weld/papers.rs"]
+mod papers;
+
 mod limits;
 
 mod members;
@@ -25,6 +28,8 @@ pub mod presets;
 #[derive(Clone, Debug, Default)]
 pub struct WeldDialog {
     pub panel: WeldPanelState,
+    /// The user's own weld papers being read for the panel.
+    papers: papers::Reading,
     /// The weld this panel edits (Edit Weld): OK replaces it, keeping its id and number.
     pub editing: Option<u64>,
     /// The type was chosen in the panel (or is the edited weld's): clicks no longer choose it.
@@ -3740,7 +3745,7 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
             open_at_sheet(&mut state.panel, leg);
         }
         let read = crate::weld_panel::symbol::by_hand_read(&row.1);
-        match read.and_then(|()| request(d)).and_then(|p| app.run("weld.create", p)) {
+        match read.and_then(|()| request(d)).and_then(|p| papers::run(app, d, "weld.create", p)) {
             Ok(created) => {
                 made.extend(created.get("id").and_then(Value::as_u64));
                 listed.extend(every_id(&created));
@@ -3816,7 +3821,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
                     crate::weld_panel::symbol::bead_colour(&state.panel)?;
                     crate::weld_panel::symbol::by_hand_read(&state.panel)?;
                 }
-                app.run("weld.create", p)
+                papers::run(app, d, "weld.create", p)
             });
             match result {
                 Ok(created) => {
@@ -3909,7 +3914,7 @@ pub(crate) fn place(app: &mut SolveApp, d: &mut Dialog) -> Result<(), String> {
     // (the welds the panel's settings are of, and all that were made: beside a plate that steps back one makes several)
     let (mut saved, mut made) = (Vec::new(), Vec::new());
     for (command, p) in crate::dialogs::apply_commands(app, d)? {
-        let created = app.run(&command, p)?;
+        let created = papers::run(app, d, &command, p)?;
         saved.extend(created.get("id").and_then(Value::as_u64));
         made.extend(every_id(&created));
     }
@@ -4107,7 +4112,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     }
     let running = follow_picks(app, d);
     hold_unread(d, running);
-    if running | count_rows(app, d) {
+    if running | count_rows(app, d) | papers::read(app, d) {
         // look again for the type or the preview's beads worked out off the window thread
         // (soon: a preview is often ready within a few milliseconds)
         host.request_frame_after(std::time::Duration::from_millis(5));
@@ -4144,6 +4149,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             let text = format!("Side is back on the arrow side: {why}");
             host.show([crate::tool_form::Field::warning("weld_side_lost", &text)]);
         }
+        state.panel.differs_row(&mut |fields| host.show(fields), "weld_differs");
         let mut fuse = false;
         if let Some(offer) = &state.fuse {
             let line = tr!("ui.weld.fuse_offer", weld = &offer.name);

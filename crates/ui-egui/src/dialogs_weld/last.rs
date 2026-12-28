@@ -297,6 +297,7 @@ fn in_place_of(mut old: WeldPanelState, mut new: WeldPanelState, editing: bool) 
         symbol_open: old.symbol_open,
         passes_open: old.passes_open,
         advanced_open: old.advanced_open,
+        papers: old.papers,
         tolerances_open: old.tolerances_open,
         data_open: old.data_open,
         // (what an edited weld was saved with: the request says what is no longer the same)

@@ -122,6 +122,8 @@ mod dialogs_thread;
 pub mod dialogs_urdf;
 pub mod dialogs_view_dxf;
 pub mod dialogs_weld;
+pub mod dialogs_weld_library;
+pub mod dialogs_weld_part;
 pub mod dialogs_weld_several;
 pub mod dim_view;
 #[cfg(test)]

@@ -115,6 +115,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Frame(_) => Some("frame.member"),
         Kind::EndCap(_) => Some("frame.end_cap"),
         Kind::EndPlate(_) => Some("frame.end_plate"),
+        Kind::WeldLibrary(k) => Some(crate::dialogs_weld_library::command_id(k)),
         Kind::Dogbone(_) => Some("solid.dogbone"),
         Kind::WeldsEdit(_) => Some(crate::dialogs_weld_several::EDIT),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
@@ -2538,6 +2539,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Frame(_) => enter |= crate::dialogs_frame::rows(app, host, d),
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, host, k, &d.inputs),
         Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
+        Kind::WeldLibrary(k) => {
+            enter |= crate::dialogs_weld_library::rows(app, host, k);
+            crate::dialogs_weld_library::export_asked(app, k);
+        }
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),

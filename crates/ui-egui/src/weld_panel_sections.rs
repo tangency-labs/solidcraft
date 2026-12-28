@@ -12,6 +12,8 @@ use solidcraft_ui_intent::form::weld::{SizeRow, SizeSection};
 pub(super) mod chrome;
 #[path = "weld_panel/look.rs"]
 pub(super) mod look;
+#[path = "weld_panel/papers.rs"]
+pub(super) mod papers;
 #[path = "weld_panel/pieces.rs"]
 mod pieces;
 #[path = "weld_panel/projection.rs"]

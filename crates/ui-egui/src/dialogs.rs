@@ -729,6 +729,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             EndPlate(crate::dialogs_end_plate::EndPlate),
             /// Weld tool (`dialogs_weld`).
             Weld(Box<crate::dialogs_weld::WeldDialog>),
+            /// An entry of the user's own weld library (`dialogs_weld_library`).
+            WeldLibrary(Box<crate::dialogs_weld_library::Form>),
             /// Dogbone reliefs in inside corners (`dialogs_dogbone`).
             Dogbone(crate::dialogs_dogbone::Dogbone),
             /// The data of several welds at once (`dialogs_weld_several`).
@@ -5110,6 +5112,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::EndCap(_) => "ui.end_cap_title",
         Kind::EndPlate(_) => "ui.end_plate_title",
         Kind::Weld(_) => "cmd.weld.create",
+        Kind::WeldLibrary(k) => crate::dialogs_weld_library::title(k),
         Kind::Dogbone(_) => "ui.dogbone_title",
         Kind::WeldsEdit(_) => "cmd.weld.edit",
         Kind::TabSlot(_) => "ui.tab_slot_title",
@@ -10066,6 +10069,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::ViewDxf { dashed, tolerance, zero_origin } = &d.kind {
         return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin);
     }
+    if let Kind::WeldLibrary(form) = &d.kind {
+        return crate::dialogs_weld_library::run(app, form);
+    }
     if let Kind::ViewNavigator(form) = &d.kind {
         return crate::view_gizmo::run_dialog(app, form, &d.inputs);
     }
@@ -12637,6 +12643,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::EndPlate(k) => return crate::dialogs_end_plate::commands(app, k, &d.inputs, &d.extra),
         // with the picks in the view and the weld it replaces: OK places what the preview shows
         Kind::Weld(_) => return crate::dialogs_weld::request(d).map(|p| vec![("weld.create".into(), p)]),
+        Kind::WeldLibrary(k) => return crate::dialogs_weld_library::commands(app, k),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::WeldsEdit(k) => return Ok(crate::dialogs_weld_several::commands(app, k)),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),

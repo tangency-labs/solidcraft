@@ -563,6 +563,8 @@ pub struct WeldPanelState {
     pub filler: String,
     /// Welding procedure specification reference; empty: none.
     pub wps: String,
+    /// The user's own weld papers, and the procedure taken from them.
+    pub papers: sections::papers::Papers,
     /// Free text for the symbol's tail; empty: none.
     pub tail_text: String,
     /// The joint standard's number and the weld's code in it, for a symbol written as text; empty: not given.
@@ -785,6 +787,7 @@ impl Default for WeldPanelState {
             position: String::new(),
             filler: String::new(),
             wps: String::new(),
+            papers: Default::default(),
             tail_text: String::new(),
             joint_standard: String::new(),
             weld_code: String::new(),
