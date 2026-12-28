@@ -3543,7 +3543,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::params_dialog::cancel_on_escape(app, ctx) {
         return;
     }
-    if crate::revision_dialog::cancel_on_escape(app, ctx) {
+    if crate::weld_import::cancel_on_escape(app, ctx) || crate::revision_dialog::cancel_on_escape(app, ctx) {
         return;
     }
     if crate::view_tiles::cancel_placement_on_escape(app, ctx) {

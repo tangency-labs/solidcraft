@@ -331,16 +331,28 @@ goes through a third part.
 (`text`) and saves one spot weld (process 21) a row. The file has a header row; columns are
 found by name, in any order: `x_mm`, `y_mm`, `z_mm`, `diameter_mm`, and optionally
 `external_id`, `top_sheet` and `sheets` (names separated by `;`). Numbers are plain
-millimetres in the design's coordinates. `coordinates` is required and is `top_face`: each
+millimetres in the design's coordinates. `coordinates` is required. `top_face`: each
 point lies on the outer face of its top sheet, within the builder's placement tolerance.
-Nothing is assumed, moved, merged or skipped: a missing diameter, a point on no face or on
+`interface`: each point lies between two sheets and its row names the upper one in `top_sheet`;
+the point is moved square through that sheet to its outer face and saved there, and the reply gives
+the distance (`moved`). In a gap it must lie on the face of one of the sheets, within the same
+tolerance. Otherwise nothing is assumed, moved, merged or skipped: a missing diameter, a point on no face or on
 several, a point on two bodies with no `top_sheet`, and a named sheet the spot's line does not
 meet are errors that name the row. Every sheet under the spot, named or found, is saved in
 `area`, so the builder builds that whole stack or refuses the row. A row at the place of
 another row or of a spot the design has (within `duplicate_distance`, 0.05 mm unless given, on
 the same sheets) is refused, and so is an `external_id` that is in the file twice or already on
-a point of the design. The id is saved on the spot's point as its `source`, with the `system`
+a point of the design. With `"duplicates": "skip"` a row whose id or place the design has already
+is left out and listed in `skipped`; with `"update"` the weld with the row's id takes the file's
+point, sheets and diameter, and keeps its number, label and other settings (a weld of several spots
+is refused: they share one diameter). An id or a place that is in the file twice stays an error.
+With both, the reply lists the design's ids of this `system` that the file no longer has in
+`missing`; their welds stay. `"group": "Line 1"` puts the new welds in that group of the Welds
+folder, and makes it when there is none.
+The id is saved on the spot's point as its `source`, with the `system`
 the command is given; the same id may be there once per system. Every row is built once before
 anything is saved: one failing row imports nothing and the error lists every failing row;
 with `"partial": true` the rows that fit are imported and the reply lists the others. Either
-way the import is one undo step.
+way the import is one undo step. In the app, Import Weld Points on the Welds folder's right-click
+menu, or in the command search, opens a window that asks for the file and these choices and then
+lists what became of every row.

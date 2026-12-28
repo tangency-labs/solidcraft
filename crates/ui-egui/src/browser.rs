@@ -4539,6 +4539,7 @@ fn weld_folder_items(app: &SolveApp, folder: &str) -> Vec<Item> {
         status.checked = Some(by_status);
         items.push(status);
         let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
+        items.push(Item::action(crate::weld_import::COMMAND, "Import Weld Points", "import"));
         items.push(weld_to_bodies_item(app, tr!("ui.weld.to_bodies"), &ids));
         items.push(execution_class_item(app));
         // greyed out where the welds are W1 to Wn already, in the order they were made

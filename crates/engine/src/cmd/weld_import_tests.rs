@@ -109,12 +109,81 @@ fn spots_and_ids_the_design_already_has_are_refused() {
     assert_eq!(s.doc.welds.len(), 6);
 }
 
+/// W898: a row whose weld has a label is told with it, beside the number; a weld without one has none in the reply.
+#[test]
+fn a_row_of_a_labelled_weld_tells_its_label_w898() {
+    let mut s = sheets();
+    import(&mut s, THREE, json!({})).unwrap();
+    let first = s.doc.welds[0].id;
+    s.execute("weld.rename", &json!({"id": first, "name": "Rib"})).unwrap();
+    for (how, list) in [("skip", "skipped"), ("update", "updated")] {
+        let reply = import(&mut s, THREE, json!({"duplicates": how})).unwrap();
+        let (named, other) = (&reply[list][0], &reply[list][1]);
+        assert_eq!((&named["id"], &named["number"], &named["label"]), (&json!(first), &json!("W1"), &json!("Rib")), "{how}");
+        assert!(other["number"] == "W2" && other.get("label").is_none(), "{how}: {other}");
+    }
+}
+
+#[test]
+fn a_file_imported_again_skips_or_updates_the_welds_there_are() {
+    let mut s = sheets();
+    import(&mut s, THREE, json!({})).unwrap();
+    let first = s.doc.welds[0].id;
+    s.execute("weld.edit", &json!({"ids": [first], "set": {"wps": "WPS-7"}})).unwrap();
+    let (before, steps) = (s.doc.welds.clone(), s.undo.len());
+    // the same file again: every row is there, nothing changes and there is no undo step
+    for (how, list) in [("skip", "skipped"), ("update", "updated")] {
+        let reply = import(&mut s, THREE, json!({"duplicates": how})).unwrap();
+        let numbers: Vec<_> = reply[list].as_array().unwrap().iter().map(|r| r["number"].as_str().unwrap()).collect();
+        assert_eq!((numbers, &reply["imported"]), (vec!["W1", "W2", "W3"], &json!([])), "{how}");
+        assert_eq!((&s.doc.welds, s.undo.len()), (&before, steps), "{how}");
+    }
+    // the next issue of the file: SP001 moved and is 4 mm, SP004 is new
+    let next = "external_id,x_mm,y_mm,z_mm,diameter_mm\nSP001,25,20,3,4\nSP004,85,40,3,5\n";
+    let reply = import(&mut s, next, json!({"duplicates": "update"})).unwrap();
+    assert_eq!((&reply["updated"][0]["number"], &reply["imported"][0]["number"]), (&json!("W1"), &json!("W4")));
+    assert_eq!((s.doc.welds.len(), s.undo.len()), (4, steps + 1), "one undo step");
+    let w = &s.doc.welds[0];
+    assert_eq!((w.id, w.settings.wps.as_deref(), w.settings.size["d"]), (first, Some("WPS-7"), 4.0), "the weld stays the one it was");
+    assert_eq!(w.settings.picks["point"][1].point, Some([25.0, 20.0, 3.0]));
+    assert_eq!(w.symbol, w.settings.symbol().ok(), "its symbol says the new diameter");
+    assert_eq!(s.doc.welds[1..3], before[1..], "a weld the file does not name stays");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.welds, before);
+}
+
+#[test]
+fn points_between_the_sheets_are_moved_out_and_the_new_welds_grouped() {
+    let mut s = sheets();
+    // between `Middle` and `Outer` (z = 2): 1 mm through `Outer` to its outer face at z = 3
+    let head = "external_id,x_mm,y_mm,z_mm,diameter_mm,top_sheet\n";
+    let more = json!({"coordinates": "interface", "duplicates": "skip", "group": " Line 1 "});
+    let steps = s.undo.len();
+    let reply = import(&mut s, &format!("{head}SP001,25,40,2,5,Outer\nSP002,45,40,2,5,Outer\n"), more.clone()).unwrap();
+    for (row, weld) in reply["imported"].as_array().unwrap().iter().zip(&s.doc.welds) {
+        assert!((row["moved"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{row}");
+        let z = weld.settings.picks["point"][1].point.unwrap()[2];
+        assert!((z - 3.0).abs() < 1e-9, "saved on the outer face: {z}");
+    }
+    assert_eq!((s.doc.welds.len(), s.undo.len()), (2, steps + 1), "the welds and their group are one undo step");
+    // the next issue: SP002 is gone from it, SP003 is new and goes in the same group
+    let reply = import(&mut s, &format!("{head}SP001,25,40,2,5,Outer\nSP003,65,40,2,5,Outer\n"), more).unwrap();
+    assert_eq!(reply["missing"], json!([{"external_id": "SP002", "id": s.doc.welds[1].id, "number": "W2"}]));
+    assert_eq!(s.doc.welds.len(), 3, "a weld the file no longer has stays");
+    let group = &s.doc.browser_groups[0];
+    assert_eq!((s.doc.browser_groups.len(), group.name.as_str(), group.folder.as_str()), (1, "Line 1", "welds"));
+    let ids: Vec<String> = s.doc.welds.iter().map(|w| w.id.to_string()).collect();
+    assert_eq!(group.item_keys().collect::<Vec<_>>(), ids);
+}
+
 #[test]
 fn the_parameters_are_checked_and_nothing_is_guessed() {
     let mut s = sheets();
     for (p, why) in [
         (json!({"text": THREE}), "coordinates"),
-        (json!({"text": THREE, "coordinates": "interface"}), "interface"),
+        (json!({"text": THREE, "coordinates": "middle"}), "middle"),
+        (json!({"text": THREE, "coordinates": "interface"}), "name it in `top_sheet`"),
+        (json!({"text": THREE, "coordinates": "top_face", "group": " "}), "group"),
         (json!({"coordinates": "top_face"}), "give `text` or `path`"),
         (json!({"text": THREE, "path": "points.csv", "coordinates": "top_face"}), "give `text` or `path`"),
         (json!({"text": THREE, "coordinates": "top_face", "diameter": 5}), "diameter"),

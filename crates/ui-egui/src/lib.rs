@@ -567,6 +567,7 @@ mod viewport_status;
 mod viewport_status_fixture;
 mod weld_drag;
 mod weld_figures;
+mod weld_import;
 #[doc(hidden)]
 pub mod weld_panel;
 pub mod weld_symbol_paint;
@@ -1301,6 +1302,8 @@ pub struct SolveApp {
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
     /// Add Drawing Revision's window, while it is open.
     pub revision_dialog: Option<revision_dialog::AddRevision>,
+    /// Import Weld Points' window, while it is open.
+    pub(crate) weld_import: Option<weld_import::ImportWeldPoints>,
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
@@ -1768,6 +1771,7 @@ impl SolveApp {
             quick_measure: Default::default(),
             mesh_units: None,
             revision_dialog: None,
+            weld_import: None,
             import_options: None,
             import_options_waiting: Default::default(),
             insert_design_options: None,
@@ -6722,6 +6726,7 @@ impl SolveApp {
         import_options::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
         revision_dialog::show(self, ui.ctx());
+        weld_import::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
