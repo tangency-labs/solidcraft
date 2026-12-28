@@ -192,13 +192,17 @@ pub(crate) const PROVED_GAP_FACTOR: f64 = 2.0;
 /// pcurve gap changes nothing ([`GapFace::same_parameter_gap`]'s `floor`: a hundredth of the
 /// gap the caller expects, here the allowance the proof is asked against). The bisection may
 /// stop that far above the gap, so a raised tolerance may be up to 2 % of that allowance above
-/// twice the gap.
+/// twice the gap and its room ([`PROVED_GAP_ROOM`]).
 pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
 /// The room an edge's zone is given over its proved pcurve gap, in mm, for the rounding of a moved
 /// copy (tangency-labs/solidcraft#42762). A copy's coordinates are rounded anew and the check
-/// proves its gap from them: a zone of just the gap as read then failed by the last digits. That
-/// rounding grows with the coordinates, not with the gap, so the room is a length: 1e-10 mm
-/// held every copy moved up to 20 m, whether its gap was 0.01 or 0.0001 mm, and 1e-11 mm did not.
+/// measures its gap again from them: a zone of just the gap as read then failed by the last digits.
+///
+/// That rounding grows with the coordinates, not with the gap, so the room is a length. The
+/// kernel's rule for it (`geom::tol::rounding_of_copies`) is 32 unit roundoffs of the largest
+/// coordinate: 7.1e-11 mm at 20 m, and this room at 280 m. The reader can't know where a copy
+/// will be placed, so the room isn't taken from the part's own place. A copy farther out can still
+/// fail by the last digits.
 pub(crate) const PROVED_GAP_ROOM: f64 = 1e-9;
 /// The most an edge's tolerance is given over the body's where the kernel proves its pcurve
 /// gap: the record check refuses an edge whose tolerance passes `LARGE_SMALL_SIZE_RATIO` times
@@ -1287,7 +1291,8 @@ impl<'t> Assembly<'t> {
     /// is covered by the edge's tolerance, as a vertex's covers its gap: the pcurves are as made
     /// and the record says how far its geometry agrees. The kernel holds that gap to half the
     /// tolerance (the zone, [`PROVED_GAP_FACTOR`]), so an edge whose zone holds its gap keeps its
-    /// tolerance (a proved gap within [`GAP_PROOF_FLOOR`] of the zone may raise it by that much).
+    /// tolerance (a proved gap within [`GAP_PROOF_FLOOR`] or [`PROVED_GAP_ROOM`] of the zone may raise
+    /// it by that much).
     /// Where the kernel proves the gap over the whole edge
     /// ([`GapFace::same_parameter_gap`], #17740) the tolerance covers the bound
     /// [`PROVED_GAP_FACTOR`] times, with no margin but [`PROVED_GAP_ROOM`]: the bound holds between

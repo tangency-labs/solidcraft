@@ -15473,7 +15473,7 @@ fn plate_with_a_groove(radius: f64, sweep: f64, height: f64, past: f64, stated: 
 
 /// #42762: an arc that runs a little past its cylinder's quarter line lies off the stored wall by
 /// nearly the file's accuracy, and the reader raised its edge to exactly that gap. A copy of the part
-/// turned and moved has its gap proved again from newly rounded coordinates, and about every fourth
+/// turned and moved has its gap measured again from newly rounded coordinates, and about every fourth
 /// copy moved this far then failed the check by the last digits. The part as read always passed.
 #[test]
 fn a_moved_copy_of_an_arc_off_its_wall_by_nearly_the_files_accuracy_passes_the_check() {
