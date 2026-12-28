@@ -1249,6 +1249,8 @@ mod clone_tests {
                     bodies: vec!["Source".into()],
                     combine: false,
                     placements: vec![vec![4, 9]],
+                    faces: Vec::new(),
+                    faces_body: None,
                 },
                 None,
             )

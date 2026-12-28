@@ -3,7 +3,7 @@ Copy bodies or features to the other side of a plane: model half of a symmetric 
 #### Before you start
 
 - Make the half (or the feature) you want to copy first.
-- Choose what to copy with Object Type. Bodies copies whole solid bodies. Features repeats a step from the History, such as a Hole or a cut Extrude, on the other side of the same body.
+- Choose what to copy with Object Type. Bodies copies whole solid bodies. Features repeats a step from the History, such as a Hole or a cut Extrude, on the other side of the same body. Faces mirrors a pocket, hole or boss from its faces, when it is not a step of its own, such as on an imported body.
 - A sketch is neither. To mirror sketch curves, use the sketch's own Mirror, or extrude the sketch first.
 - You need a plane to mirror about: an origin plane (XY, XZ or YZ), a construction plane, or a flat face of the part.
 
@@ -11,8 +11,8 @@ Copy bodies or features to the other side of a plane: model half of a symmetric 
 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
-| Object Type | Bodies copies whole bodies. Features repeats History steps. | Features to put a second pocket on the other side of the centre line. Bodies to mirror half a part. |
-| Objects or Features | What to mirror. The box is named Objects or Features to match Object Type. With Features, pick the steps in the History; you can pick more than one. | The half body, or two Hole steps at once. |
+| Object Type | Bodies copies whole bodies. Features repeats History steps. Faces mirrors what the picked faces close in, a pocket, hole or boss: pick all its faces (where they don't close, the rest is taken too and you are told). The copy is cut from or joined to the same body, and is refused where it lies off the body. The mirror itself can't be mirrored or patterned again. | Features to put a second pocket on the other side of the centre line. Bodies to mirror half a part. Faces for a boss of an imported part. |
+| Objects, Features or Faces | What to mirror. The box is named Objects, Features or Faces to match Object Type. With Features, pick the steps in the History; you can pick more than one. | The half body, or two Hole steps at once. |
 | Mirror Plane | The plane the copy is reflected across. | The YZ plane when the part is centred on the origin. |
 | Operation (Bodies only) | New Body keeps the copy as its own body. Join merges it with the original into one body. | Join when you modelled half a part and want one solid. New Body for a left-hand and right-hand pair. |
 

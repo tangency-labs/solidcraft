@@ -646,7 +646,7 @@ pub fn face_set_tool(body: &Body, faces: &[usize]) -> std::result::Result<FaceSe
         (None, None) => return Err(FaceSetRefusal::Empty),
         (Some(_), Some(_)) => return Err(FaceSetRefusal::Mixed),
     };
-    Ok(FaceSetTool { tool, joins, added: healed.added })
+    Ok(FaceSetTool { tool, joins, added: healed.added, healed: healed.body })
 }
 
 /// The faces nearest `at` moved `distance` along their normals.
