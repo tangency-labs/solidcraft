@@ -2500,7 +2500,7 @@ fn tolerant_closed_rims_keep_exact_face_points_and_picks() {
 
                 // Keep the rim's own spline parameterisation, which the existing pcurves use.
                 // Drop only its circle label: imported closed splines need no analytic label.
-                let mut curve = record.edges[rim].nurbs.take().unwrap();
+                let mut curve = Curve::clone(&record.edges[rim].nurbs.take().unwrap());
                 let scale = (radius + gap) / radius;
                 match &mut curve {
                     Curve::Spline { points, .. } => {
