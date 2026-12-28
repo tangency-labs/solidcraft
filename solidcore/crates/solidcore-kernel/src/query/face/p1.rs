@@ -1733,11 +1733,13 @@ fn point_3d_classify_edit_cached(
     opts: Point3dClassifyOptions<'_>,
     point_cache: Option<&super::p2::FacePointCache>,
 ) -> Result<Option<Point2>> {
+    let point_cache = point_cache.filter(|c| c.face() == f);
     // HANG-29: refuse coordinates the point classification cannot handle
     // (nothing below is read before it but the face's domain, whose lookup fails first)
     fp2::uv_domain(&b, f)?;
     if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
-        crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+        let boundary = point_cache.is_some_and(|c| c.boundary_coords_verified(&b));
+        crate::query::face::p3::check_face_coordinates_checked(k, &b, f, boundary, OP_POINT)?;
     }
     point_3d_classify_with(
         k,
@@ -1981,15 +1983,33 @@ pub fn point_inside_face(
     point: Point3,
     tolerance: f64,
 ) -> Result<bool> {
+    point_inside_face_edit(k, b.into(), f, point, tolerance)
+}
+
+/// [`point_inside_face`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written only where
+/// the classification makes a lazy edit ([`point_3d_classify_edit`]).
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+pub fn point_inside_face_edit(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<bool> {
     let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
     let opts = Point3dClassifyOptions::default();
-    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+    let Some(uv) =
+        point_3d_classify_edit(k, b.reborrow(), f, point, tolerance, true, &mut pc, opts)?
+    else {
         return Ok(false);
     };
     if pc.point_class() != PointClassType::Face {
         return Ok(false);
     }
-    let surface = fp2::surface(b, f)?
+    let surface = fp2::surface(&b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
     let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
         return Ok(false);
