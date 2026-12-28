@@ -1,6 +1,7 @@
 //! Contracts and result types for the commands in `cmd/sketch_canvas.rs`: `canvas.insert`,
-//! `canvas.decal`, `canvas.edit`, `canvas.calibrate`, `canvas.straighten`, `canvas.delete` and
-//! `canvas.frame_sketch`, and for `canvas.to_sketch` in `cmd/canvas_sketch.rs`.
+//! `canvas.decal`, `canvas.edit`, `canvas.replace_image`, `canvas.calibrate`,
+//! `canvas.straighten`, `canvas.delete` and `canvas.frame_sketch`, and for `canvas.to_sketch` in
+//! `cmd/canvas_sketch.rs`.
 //!
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it and fails with the handler's message. Whether an image can be read, a canvas exists
@@ -194,6 +195,39 @@ pub struct CanvasEditParams {
     /// and Straighten.
     #[serde(default)]
     pub anchor: Option<CanvasAnchorParam>,
+}
+
+/// Replace the image of an existing canvas or decal in place while keeping its id, name,
+/// plane/face placement, angle, opacity, mirroring and anchor without re-picking a face or
+/// recreating the entity. Give the replacement PNG, JPEG or SVG file as `path`. With
+/// `transient: true`, updates only the live runtime render texture without mutating the document,
+/// dirtying the design or pushing an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = replace_image_required)]
+pub struct CanvasReplaceImageParams {
+    /// The canvas or decal, by id or name.
+    // Optional in the type and required in the schema (`replace_image_required`), as `canvas` in
+    // `CanvasEditParams`: left out, the handler refuses it with its own message.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CanvasRef")]
+    pub canvas: Option<CanvasRef>,
+    /// The PNG, JPEG or SVG file to read (not blank, under 4096 characters).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// For an SVG image: the longest side of the PNG it is drawn into, in pixels, 1 to 4096.
+    /// Default: 1024. A PNG or JPEG is kept as it is.
+    #[serde(default)]
+    pub resolution: Option<f64>,
+    /// Keep the canvas's current physical width and height on its plane even if the replacement
+    /// image has a different aspect ratio. Default: true. When false, the explicit height is
+    /// cleared so the height follows the replacement image's aspect ratio.
+    #[serde(default)]
+    pub preserve_dimensions: Option<bool>,
+    /// Update only the live runtime display texture without mutating the document, marking the
+    /// design dirty, pushing an undo step or rebuilding the model, timeline or Browser tree.
+    /// Default: false.
+    #[serde(default)]
+    pub transient: Option<bool>,
 }
 
 /// The sketch points a canvas's corners follow, as `canvas.edit` reads them.
@@ -651,6 +685,11 @@ fn canvas_required(schema: &mut Schema) {
     require(schema, "canvas");
 }
 
+fn replace_image_required(schema: &mut Schema) {
+    require(schema, "canvas");
+    need_image(schema);
+}
+
 fn straighten_required(schema: &mut Schema) {
     for key in ["canvas", "a", "b"] {
         require(schema, key);
@@ -701,6 +740,27 @@ pub struct CanvasEdited {
     /// The canvas's id.
     #[schemars(with = "u64")]
     pub canvas: ObjectId,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `canvas.replace_image` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CanvasReplaced {
+    /// The canvas's id.
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
+    /// Its name.
+    pub name: String,
+    /// The replacement image's width in pixels as shown (EXIF orientation applied).
+    pub width_px: u32,
+    /// The replacement image's height in pixels as shown (EXIF orientation applied).
+    pub height_px: u32,
+    /// True when the replacement image's shown pixel dimensions match the canvas's previous shown
+    /// dimensions so the GPU viewport updates the existing texture in place without reallocating
+    /// a GPU texture or bind group.
+    pub reused_gpu_texture: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

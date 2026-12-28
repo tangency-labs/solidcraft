@@ -1779,6 +1779,32 @@ pub(crate) struct StudyModelBaseline {
     pub(crate) after_doc: Arc<Document>,
 }
 
+/// Runtime replacement image for an existing canvas or decal (`canvas.replace_image` with
+/// `transient: true`): kept only on the live session so streaming frames update the rendered
+/// texture without dirtying the document, pushing undo snapshots or rebuilding the model,
+/// timeline or Browser tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransientCanvasImage {
+    /// `png` or `jpeg`.
+    pub format: String,
+    /// Encoded replacement image bytes, shared cheaply across frame draws.
+    pub data: solidcraft_doc::blob::Blob,
+    /// Stored pixel size `[width, height]` before EXIF orientation.
+    pub pixels: [u32; 2],
+    /// EXIF orientation (1 to 8).
+    pub orientation: u8,
+    /// Keep the canvas's physical width and height on its plane (`true`), or let height follow
+    /// the replacement image's aspect ratio (`false`).
+    pub preserve_dimensions: bool,
+}
+
+impl TransientCanvasImage {
+    /// Width and height in pixels as shown, with EXIF orientation applied.
+    pub fn shown_pixels(&self) -> [u32; 2] {
+        solidcraft_render::image_orientation::shown(self.pixels, self.orientation)
+    }
+}
+
 pub struct Session {
     /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
     pub forms_prototype: Option<Box<forms_prototype::Form>>,
@@ -2061,6 +2087,9 @@ pub struct Session {
     pub drag_preview: Option<DragPreview>,
     /// The steps `motion.play` previews are shown over: see [`PlayPreview`].
     pub play_preview: Option<PlayPreview>,
+    /// Transient runtime replacement images for existing canvases/decals (`canvas.replace_image`
+    /// with `transient: true`): never serialized into `.sc`, never pushed onto undo.
+    pub canvas_overrides: std::collections::HashMap<solidcraft_doc::ids::ObjectId, TransientCanvasImage>,
     /// Stops the work computing off the window thread for this design, shared with its copies.
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
@@ -3419,6 +3448,7 @@ impl Session {
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
+            canvas_overrides: std::collections::HashMap::new(),
             world_cache: Default::default(),
             weld_beads: Default::default(),
             overhang_plate: Default::default(),
@@ -6033,7 +6063,25 @@ impl Session {
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
                 || self.sections_only_change(&before.doc)
-                || self.cable_routes_only_change(&before.doc))
+                || self.cable_routes_only_change(&before.doc)
+                || self.canvases_only_change(&before.doc))
+    }
+
+    /// Editing a canvas's image or display settings changes no model geometry or joints.
+    fn canvases_only_change(&self, previous: &Document) -> bool {
+        if self.doc.canvases == previous.canvases {
+            return false;
+        }
+        let mut normalized = previous.clone();
+        normalized.canvases.clone_from(&self.doc.canvases);
+        normalized.next_id = self.doc.next_id;
+        normalized == *self.doc
+    }
+
+    /// Runtime replacement image currently overriding `id` (`canvas.replace_image` with
+    /// `transient: true`), if any.
+    pub fn canvas_override(&self, id: solidcraft_doc::ids::ObjectId) -> Option<&TransientCanvasImage> {
+        self.canvas_overrides.get(&id)
     }
 
     /// Editing the inspection must never ask the joint solver to move the inspected parts.
@@ -7097,6 +7145,11 @@ impl Session {
         // A command that closed the drawing, or opened another, ends its sheet scenes.
         drawing_scene::forget_closed(self);
         self.prune_drawing_selection();
+        if self.replacements != replacements {
+            self.canvas_overrides.clear();
+        } else if !self.canvas_overrides.is_empty() && !Arc::ptr_eq(&self.doc, &before.doc) {
+            self.canvas_overrides.retain(|id, _| self.doc.canvases.iter().any(|c| c.id == *id));
+        }
         // A refused command puts the section back, and leaves what is picked of it.
         if r.is_ok() {
             self.drop_moved_cut_faces(&section_before);
@@ -7862,6 +7915,7 @@ impl Session {
             kept_sketches: self.kept_sketches.clone(),
             drag_preview: None,
             play_preview: None,
+            canvas_overrides: std::collections::HashMap::new(),
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             weld_beads: self.weld_beads.clone(),
             overhang_plate: Default::default(),
@@ -8030,6 +8084,7 @@ impl Session {
         copy.pending_poses.clone_from(&self.pending_poses);
         copy.drag_preview.clone_from(&self.drag_preview);
         copy.play_preview.clone_from(&self.play_preview);
+        copy.canvas_overrides.clone_from(&self.canvas_overrides);
         copy.analysis = self.analysis;
         let kept = self.thickness.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         copy.thickness = Arc::new(std::sync::Mutex::new(kept));
@@ -8167,6 +8222,7 @@ impl Session {
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
+            canvas_overrides: std::collections::HashMap::new(),
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,

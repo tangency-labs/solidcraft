@@ -12,7 +12,8 @@ use super::CommandSpec;
 use crate::params::{bad, bool_, num, str_, vec2};
 use crate::schema::canvas::{
     CanvasCalibrateParams, CanvasCalibrated, CanvasDecalParams, CanvasDeleteParams, CanvasDeleted, CanvasEditParams, CanvasEdited, CanvasFrame,
-    CanvasFrameSketchParams, CanvasFramed, CanvasInsertParams, CanvasPlaced, CanvasStraightenParams, CanvasStraightened, width_problem,
+    CanvasFrameSketchParams, CanvasFramed, CanvasInsertParams, CanvasPlaced, CanvasReplaceImageParams, CanvasReplaced, CanvasStraightenParams,
+    CanvasStraightened, width_problem,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -20,6 +21,7 @@ use crate::{EngineError, Result, Session};
 const INSERT_CONTRACT: TypedContract<CanvasInsertParams> = TypedContract::new();
 const DECAL_CONTRACT: TypedContract<CanvasDecalParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<CanvasEditParams> = TypedContract::new();
+const REPLACE_IMAGE_CONTRACT: TypedContract<CanvasReplaceImageParams> = TypedContract::new();
 const CALIBRATE_CONTRACT: TypedContract<CanvasCalibrateParams> = TypedContract::new();
 const STRAIGHTEN_CONTRACT: TypedContract<CanvasStraightenParams> = TypedContract::new();
 const DELETE_CONTRACT: TypedContract<CanvasDeleteParams> = TypedContract::new();
@@ -49,6 +51,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<CanvasEdited>)
         .params("canvas: id or name; center?, width?, height?: mm | null (null resets to the image's aspect), angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, height, angle, flip, Calibrate and Delete); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, height, angle, Calibrate and Straighten)"),
+    CommandSpec::new("canvas.replace_image", "Replace Canvas Image", crate::checked!("canvas.replace_image", replace_image))
+        .icon("canvas")
+        .contract(&REPLACE_IMAGE_CONTRACT)
+        .output(output_schema_for::<CanvasReplaced>)
+        .params("canvas: id or name; path: a PNG, JPEG or SVG file; resolution?: pixels (an SVG's longest side, default 1024, at most 4096); preserve_dimensions?: bool (default true: keep current physical width and height on the plane; false lets height follow the new image's aspect); transient?: bool (default false: true updates only the live runtime render texture without marking the design dirty, pushing an undo step or rebuilding the timeline and Browser tree)"),
     CommandSpec::new("canvas.frame_sketch", "Frame Sketch", crate::checked!("canvas.frame_sketch", frame_sketch))
         .begins_edit()
         .icon("canvas")
@@ -369,6 +376,77 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     canvas_reply(cmd, CanvasEdited { canvas: c.id, param_warnings: Vec::new() })
 }
 
+fn replace_image(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "canvas.replace_image";
+    let i = find(s, p, cmd)?;
+    let preserve_dimensions = match p.get("preserve_dimensions") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`preserve_dimensions` must be true or false"))?,
+    };
+    let transient = match p.get("transient") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`transient` must be true or false"))?,
+    };
+    let resolution = match p.get("resolution") {
+        None | Some(Value::Null) => super::canvas_svg::DEFAULT_SIDE,
+        Some(v) => {
+            if !v.is_number() {
+                return Err(bad(cmd, "`resolution` must be a number"));
+            }
+            num(p, "resolution")
+                .filter(|r| (1.0..=f64::from(super::canvas_svg::MAX_SIDE)).contains(r))
+                .map(|r| r.round() as u32)
+                .ok_or_else(|| bad(cmd, format!("`resolution` must be a number of pixels from 1 to {}", super::canvas_svg::MAX_SIDE)))?
+        }
+    };
+    refuse_locked(s, i, cmd)?;
+    let mut bytes = image_bytes(p, cmd)?;
+    if super::canvas_svg::is_svg(&bytes) {
+        bytes = super::canvas_svg::rasterize(&bytes, resolution).map_err(|e| bad(cmd, e))?;
+        if bytes.len() > MAX_CANVAS_BYTES {
+            return Err(bad(cmd, too_large(Some(bytes.len() as u64))));
+        }
+    }
+    let file = header(&bytes).ok_or_else(|| bad(cmd, "only PNG, JPEG and SVG images can be inserted"))?;
+    let new_shown = shown(file.stored, file.orientation);
+    let (id, name, prev_shown, old_height) = {
+        let c = s.doc.canvases.get(i).ok_or_else(|| bad(cmd, "canvas"))?;
+        let prev = s.canvas_override(c.id).map_or_else(|| c.shown_pixels(), crate::TransientCanvasImage::shown_pixels);
+        (c.id, c.name.clone(), prev, c.height())
+    };
+    let reused_gpu_texture = prev_shown == new_shown && new_shown[0] > 0 && new_shown[1] > 0;
+    if transient {
+        s.canvas_overrides.insert(
+            id,
+            crate::TransientCanvasImage {
+                format: file.format.into(),
+                data: bytes.into(),
+                pixels: file.stored,
+                orientation: file.orientation,
+                preserve_dimensions,
+            },
+        );
+    } else {
+        let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
+        c.format = file.format.into();
+        c.data = bytes.into();
+        c.pixels = file.stored;
+        c.orientation = file.orientation;
+        if preserve_dimensions {
+            if c.height.is_none() && (c.height() - old_height).abs() > 1e-9 {
+                c.height = Some(old_height);
+            }
+        } else {
+            c.height = None;
+        }
+        s.canvas_overrides.remove(&id);
+    }
+    canvas_reply(
+        cmd,
+        CanvasReplaced { canvas: id, name, width_px: new_shown[0], height_px: new_shown[1], reused_gpu_texture, param_warnings: Vec::new() },
+    )
+}
+
 fn calibrate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "canvas.calibrate";
     let i = find(s, p, cmd)?;
@@ -446,6 +524,7 @@ fn delete_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     let i = find(s, p, cmd)?;
     refuse_locked(s, i, cmd)?;
     let c = s.doc_mut().canvases.remove(i);
+    s.canvas_overrides.remove(&c.id);
     canvas_reply(cmd, CanvasDeleted { deleted: c.id, param_warnings: Vec::new() })
 }
 
@@ -2018,5 +2097,103 @@ mod tests {
                 assert!(saved.get("orientation").is_none(), "saved again as it was: {saved}");
             }
         }
+    }
+
+    #[test]
+    fn canvas_replace_image_updates_in_place_and_honors_lock_dimensions_and_undo() {
+        use solidcraft_geom::prelude::*;
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        let frame_a = png(40, 20);
+        let frame_b = png(40, 20);
+        let frame_tall = png(20, 40);
+        let placed = s
+            .execute("canvas.decal", &json!({"path": frame_a, "face": [30, 20, 10], "width": 24, "angle": 15, "opacity": 0.85, "name": "CameraFeed"}))
+            .unwrap();
+        let id = placed["canvas"].as_u64().unwrap();
+        let corners_before = world_corners(&s, id);
+        let undo_before = s.undo.len();
+
+        // Locked canvas refuses replacement without mutating the document or runtime overrides.
+        s.execute("canvas.edit", &json!({"canvas": id, "locked": true})).unwrap();
+        let locked_err = s.execute("canvas.replace_image", &json!({"canvas": "CameraFeed", "path": frame_b})).unwrap_err().to_string();
+        assert!(locked_err.contains("locked"), "{locked_err}");
+        assert!(s.canvas_overrides.is_empty());
+        s.execute("canvas.edit", &json!({"canvas": id, "locked": false})).unwrap();
+
+        // Same-dimension persistent replacement preserves id, name, placement, and reports texture reuse.
+        let r = s.execute("canvas.replace_image", &json!({"canvas": "CameraFeed", "path": frame_b})).unwrap();
+        assert_eq!(r, json!({"canvas": id, "name": "CameraFeed", "width_px": 40, "height_px": 20, "reused_gpu_texture": true}));
+        assert_eq!(s.doc.canvases.len(), 1);
+        assert_eq!(s.doc.canvases[0].id, ObjectId::numbered(id));
+        assert_eq!(s.doc.canvases[0].name, "CameraFeed");
+        assert!((s.doc.canvases[0].opacity - 0.85).abs() < 1e-12);
+        assert!((s.doc.canvases[0].angle - 15.0_f64.to_radians()).abs() < 1e-12);
+        assert_eq!(world_corners(&s, id), corners_before);
+        assert_eq!(s.undo.len(), undo_before + 3);
+
+        // Aspect-ratio change with default `preserve_dimensions: true` keeps exact physical corners.
+        let r_preserved = s.execute("canvas.replace_image", &json!({"canvas": id, "path": frame_tall})).unwrap();
+        assert_eq!(r_preserved["width_px"], json!(20));
+        assert_eq!(r_preserved["height_px"], json!(40));
+        assert_eq!(r_preserved["reused_gpu_texture"], json!(false));
+        assert!(
+            world_corners(&s, id).iter().zip(&corners_before).all(|(a, b)| (*a - *b).len() < 1e-9),
+            "preserve_dimensions=true must keep world corners"
+        );
+
+        // `preserve_dimensions: false` adapts height to the new aspect ratio (24 mm wide, 20x40 -> 48 mm high).
+        let r_adapted = s.execute("canvas.replace_image", &json!({"canvas": id, "path": frame_tall, "preserve_dimensions": false})).unwrap();
+        assert_eq!(r_adapted["reused_gpu_texture"], json!(true));
+        assert!((s.doc.canvases[0].height() - 48.0).abs() < 1e-9, "got {}", s.doc.canvases[0].height());
+
+        // Undo restores the previous image cleanly.
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!((s.doc.canvases[0].height() - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn canvas_replace_image_transient_keeps_document_clean_and_skips_undo_for_50_frames() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        let placed = s.execute("canvas.decal", &json!({"path": png(32, 24), "face": [30, 20, 10], "width": 32, "name": "LiveFeed"})).unwrap();
+        let id = placed["canvas"].as_u64().unwrap();
+        let saved_doc_json = s.doc.to_json();
+        let saved_bytes = s.doc.canvases[0].data.clone();
+        s.mark_saved();
+        assert!(!s.is_dirty());
+        let undo_before = s.undo.len();
+        let rev_before = s.revision;
+
+        // 50 consecutive transient swaps with identical dimensions.
+        let frame_paths: [String; 2] = [png(32, 24), png(32, 24)];
+        for step in 0..50usize {
+            let reply = s.execute("canvas.replace_image", &json!({"canvas": "LiveFeed", "path": &frame_paths[step % 2], "transient": true})).unwrap();
+            assert_eq!(reply["canvas"], json!(id));
+            assert_eq!(reply["width_px"], json!(32));
+            assert_eq!(reply["height_px"], json!(24));
+            assert_eq!(reply["reused_gpu_texture"], json!(true));
+        }
+        assert!(!s.is_dirty(), "50 transient replacements must never dirty the design");
+        assert_eq!(s.undo.len(), undo_before, "50 transient replacements must not grow undo history");
+        assert_eq!(s.revision, rev_before, "transient replacements must not bump design revision or rebuild model/timeline");
+        assert_eq!(s.doc.to_json(), saved_doc_json, "saved document remains byte-identical");
+        assert_eq!(s.doc.canvases[0].data.as_bytes(), saved_bytes.as_bytes());
+        assert!(s.canvas_override(ObjectId::numbered(id)).is_some());
+
+        // Dimension change reports reused_gpu_texture=false, then same new dimension reports true.
+        let resized = s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(64, 48), "transient": true})).unwrap();
+        assert_eq!(resized["reused_gpu_texture"], json!(false));
+        let same_resized = s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(64, 48), "transient": true})).unwrap();
+        assert_eq!(same_resized["reused_gpu_texture"], json!(true));
+        assert!(!s.is_dirty());
+        assert_eq!(s.undo.len(), undo_before);
+
+        // A persistent replacement clears the runtime override.
+        let persistent = s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(64, 48), "transient": false})).unwrap();
+        assert_eq!(persistent["reused_gpu_texture"], json!(true));
+        assert!(s.canvas_override(ObjectId::numbered(id)).is_none());
+        assert!(s.is_dirty());
+        assert_eq!(s.undo.len(), undo_before + 1);
     }
 }

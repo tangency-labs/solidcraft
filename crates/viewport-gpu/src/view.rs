@@ -3917,8 +3917,12 @@ pub struct Renderer {
     image: wgpu::RenderPipeline,
     image_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Textures by image id: (version, bind group).
-    textures: std::collections::HashMap<u64, (u64, wgpu::BindGroup)>,
+    /// Textures by image id: retained alongside their bind group so same-size updates write in place.
+    textures: std::collections::HashMap<u64, CachedImageTexture>,
+    #[cfg(test)]
+    image_texture_allocations: u64,
+    #[cfg(test)]
+    image_texture_reuses: u64,
     /// This frame's quads: (image id, vertices).
     quads: Vec<(u64, Batch)>,
     cloud_pipes: clouds::CloudPipes,
@@ -4218,6 +4222,10 @@ impl ImageBinding {
     /// `img`'s picture uploaded, bound with its sampler; `None` when the device can't take it.
     /// A tiled picture gets its mip levels ([`bead_texture::mip_levels`]).
     fn bind(&self, device: &wgpu::Device, queue: &wgpu::Queue, img: &GpuImage) -> Option<wgpu::BindGroup> {
+        self.bind_owned(device, queue, img).map(|(_, bind)| bind)
+    }
+
+    fn bind_owned(&self, device: &wgpu::Device, queue: &wgpu::Queue, img: &GpuImage) -> Option<(wgpu::Texture, wgpu::BindGroup)> {
         let [w, h] = img.size;
         if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
             return None;
@@ -4250,15 +4258,41 @@ impl ImageBinding {
         }
         let view = tex.create_view(&Default::default());
         let sampler = if img.tiled { &self.tiled } else { &self.clamped };
-        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sc_image"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
             ],
-        }))
+        });
+        Some((tex, bind))
     }
+
+    /// Overwrite an existing single-mip canvas/decal texture in place when dimensions and bytes fit.
+    fn write_in_place(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, img: &GpuImage) -> bool {
+        let [w, h] = img.size;
+        if img.tiled || !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
+            return false;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &img.rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        true
+    }
+}
+
+/// A cached viewport image texture and bind group, retained so same-size updates reuse the GPU
+/// texture in place via `queue.write_texture`.
+struct CachedImageTexture {
+    version: u64,
+    size: [u32; 2],
+    tiled: bool,
+    texture: wgpu::Texture,
+    bind: wgpu::BindGroup,
 }
 
 /// A scene's own image on the GPU ([`GpuScene::images`]): its picture's bind (kept while its id
@@ -5231,6 +5265,10 @@ impl Renderer {
                 image_bgl: image_bgl.clone(),
                 sampler: sampler.clone(),
                 textures: Default::default(),
+                #[cfg(test)]
+                image_texture_allocations: 0,
+                #[cfg(test)]
+                image_texture_reuses: 0,
                 quads: Vec::new(),
                 cloud_pipes: cloud_pipes.join(),
                 clouds: Default::default(),
@@ -6111,13 +6149,32 @@ impl Renderer {
                 .flatten()
                 .collect();
         res.ao.prepare(device, encoder, cb.ao_radius, cb.size_px, res.target.reversed_depth(), &layers, res.timer.as_ref());
-        // Images: upload new or changed textures, drop removed ones, rebuild the quads.
+        // Images: upload new or changed textures (reusing existing GPU textures in place when
+        // dimensions match), drop removed ones, rebuild the quads.
         res.textures.retain(|id, _| cb.images.iter().any(|i| i.id == *id));
         res.quads.clear();
         for img in &cb.images {
-            if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
-                let Some(bind) = res.uniform_bgl.image.bind(device, queue, img) else { continue };
-                res.textures.insert(img.id, (img.version, bind));
+            let needs_upload = match res.textures.get_mut(&img.id) {
+                Some(cached) if cached.version == img.version => false,
+                Some(cached)
+                    if cached.size == img.size && cached.tiled == img.tiled && ImageBinding::write_in_place(device, queue, &cached.texture, img) =>
+                {
+                    cached.version = img.version;
+                    #[cfg(test)]
+                    {
+                        res.image_texture_reuses += 1;
+                    }
+                    false
+                }
+                _ => true,
+            };
+            if needs_upload {
+                let Some((texture, bind)) = res.uniform_bgl.image.bind_owned(device, queue, img) else { continue };
+                res.textures.insert(img.id, CachedImageTexture { version: img.version, size: img.size, tiled: img.tiled, texture, bind });
+                #[cfg(test)]
+                {
+                    res.image_texture_allocations += 1;
+                }
             }
             let bytes = image_vertices(img);
             if bytes.is_empty() {
@@ -6610,9 +6667,9 @@ impl Renderer {
             tris(pass, &res.ground_ao, &m.ground_ao);
         }
         for (id, q) in res.quads.iter().filter(|_| !cb.product) {
-            if let Some((_, bind)) = res.textures.get(id) {
+            if let Some(cached) = res.textures.get(id) {
                 pass.set_pipeline(&res.image);
-                pass.set_bind_group(1, bind, &[]);
+                pass.set_bind_group(1, &cached.bind, &[]);
                 for (buffer, count) in &q.parts {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     pass.draw(0..*count, 0..1);
@@ -9992,6 +10049,58 @@ mod glass_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn same_size_image_updates_reuse_existing_gpu_texture_and_draw_new_pixels() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth, samples: 1, tess: false, oit: false, edges: false }, None);
+        let center_pixel = |pixels: &[u8]| -> [u8; 4] {
+            let side = (pixels.len() / 4).isqrt();
+            let offset = ((side / 2) * side + (side / 2)) * 4;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3]]
+        };
+        let make_image = |version: u64, size: [u32; 2], color: [u8; 4]| GpuImage {
+            id: 42,
+            version,
+            size,
+            rgba: Arc::new(color.repeat((size[0] * size[1]) as usize)),
+            corners: [[-8.0, -8.0, 0.0], [8.0, -8.0, 0.0], [8.0, 8.0, 0.0], [-8.0, 8.0, 0.0]],
+            opacity: 1.0,
+            region: None,
+            moved_by: Vec::new(),
+            tiled: false,
+        };
+
+        // Frame 1: initial upload allocates one GPU texture.
+        let mut frame1 = test_frame(GpuScene::default(), 1.0);
+        frame1.images = vec![make_image(1, [4, 4], [240, 20, 20, 255])];
+        let px1 = center_pixel(&render_frame(&mut renderer, &device, &queue, &frame1, true));
+        assert!(px1[0] > 200 && px1[2] < 40, "first frame must render red: {px1:?}");
+        assert_eq!(renderer.image_texture_allocations, 1);
+        assert_eq!(renderer.image_texture_reuses, 0);
+
+        // Frame 2: same dimensions + bumped version updates existing GPU texture via write_texture.
+        let mut frame2 = test_frame(GpuScene::default(), 1.0);
+        frame2.images = vec![make_image(2, [4, 4], [20, 40, 240, 255])];
+        let px2 = center_pixel(&render_frame(&mut renderer, &device, &queue, &frame2, true));
+        assert!(px2[2] > 200 && px2[0] < 40, "second frame must render blue via in-place write_texture: {px2:?}");
+        assert_eq!(renderer.image_texture_allocations, 1, "same-size swap must not allocate a new wgpu::Texture");
+        assert_eq!(renderer.image_texture_reuses, 1);
+
+        // Frame 3: changed dimensions allocates a replacement GPU texture and renders green.
+        let mut frame3 = test_frame(GpuScene::default(), 1.0);
+        frame3.images = vec![make_image(3, [8, 8], [20, 230, 40, 255])];
+        let px3 = center_pixel(&render_frame(&mut renderer, &device, &queue, &frame3, true));
+        assert!(px3[1] > 190 && px3[0] <= 45 && px3[2] <= 45, "resized frame must render green: {px3:?}");
+        assert_eq!(renderer.image_texture_allocations, 2, "dimension change must allocate a new wgpu::Texture");
+        assert_eq!(renderer.image_texture_reuses, 1);
     }
 
     /// A frame of opaque triangles at the fixed view.

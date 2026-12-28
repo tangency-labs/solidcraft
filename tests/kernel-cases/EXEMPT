@@ -90,6 +90,7 @@ canvas.delete                     reference images, and sketches traced from the
 canvas.edit                       reference images, and sketches traced from them (sketch only)
 canvas.frame_sketch               reference images, and sketches traced from them (sketch only); crates/engine/src/cmd/sketch_canvas.rs tests
 canvas.insert                     reference images, and sketches traced from them (sketch only)
+canvas.replace_image              reference images, and sketches traced from them (sketch only); crates/engine/src/cmd/sketch_canvas.rs tests
 canvas.straighten                 reference images, and sketches traced from them (sketch only); crates/engine/src/cmd/sketch_canvas.rs tests
 canvas.to_sketch                  reference images, and sketches traced from them (sketch only)
 component.activate.parent         the active component: tested in crates/engine/src/cmd/occurrence_tests.rs
