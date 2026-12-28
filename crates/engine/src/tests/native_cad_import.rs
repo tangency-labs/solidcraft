@@ -371,6 +371,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         made_component: None,
         link_faces: Default::default(),
         link_threads: Vec::new(),
+        link_holes: Vec::new(),
         touching: solidcraft_doc::Touching::Separate,
         keep_removed: false,
         kept_names: Vec::new(),
