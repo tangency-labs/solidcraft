@@ -1411,19 +1411,15 @@ mod tests {
         assert!(r.achieved_tol > tol, "{}", r.achieved_tol);
     }
 
-    /// A sheet of two flat pieces that meet along `u = 0.5`, the second turned up by
-    /// `turn` about the joint: degree 1 each way, so the joint is a knot of full
-    /// multiplicity (`C0`). The first piece runs from `x = 0` to `1` and the second 3 on
-    /// from there, both over `y` in `[0, 1]`: the parameter runs at 2 before the joint and
-    /// at 6 after it. Offset by `d`.
-    fn offset_hinge(turn: f64, d: f64) -> Surface {
-        let (c, s) = (det::cos(turn), det::sin(turn));
-        let xz = [(0.0, 0.0), (1.0, 0.0), (1.0 + 3.0 * c, 3.0 * s)];
+    /// A sheet of two flat pieces through the points `(x, z)`, over `y` in `[0, 1]`, that
+    /// meet along `u = 0.5`: degree 1 each way, so the joint is a knot of full
+    /// multiplicity (`C0`).
+    fn hinge(xz: [(f64, f64); 3]) -> BSplineSurface {
         let pts: Vec<Point3> = xz
             .iter()
             .flat_map(|&(x, z)| [Point3::new(x, 0.0, z), Point3::new(x, 1.0, z)])
             .collect();
-        let hinge = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
             u_degree: 1,
             v_degree: 1,
             control_points: &pts,
@@ -1436,9 +1432,17 @@ mod tests {
             weights: None,
             uv_domain: None,
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The [`hinge`] with its second piece turned up by `turn` about the joint. The first
+    /// piece runs from `x = 0` to `1` and the second 3 on from there: the parameter runs at
+    /// 2 before the joint and at 6 after it. Offset by `d`.
+    fn offset_hinge(turn: f64, d: f64) -> Surface {
+        let (c, s) = (det::cos(turn), det::sin(turn));
+        let sheet = hinge([(0.0, 0.0), (1.0, 0.0), (1.0 + 3.0 * c, 3.0 * s)]);
         let k = kernel();
-        Surface::from(OffsetSurface::new(&k, d, Surface::from(hinge), true, 0).unwrap())
+        Surface::from(OffsetSurface::new(&k, d, Surface::from(sheet), true, 0).unwrap())
     }
 
     #[test]
@@ -1596,6 +1600,28 @@ mod tests {
                     p.distance(q)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_net_that_follows_one_side_of_a_joint_is_read_a_whole_step_from_the_other() {
+        // nets that run along one of the two sides, as the removal of knots may leave them:
+        // on that side the distance is 0, so a reading from it alone would see no step
+        let (turn, d) = (0.01_f64, 2.0_f64);
+        let step = 2.0 * d * det::sin(0.5 * turn);
+        let off = offset_hinge(turn, d);
+        for side in hinge_sides(&off, turn, d, 0.0) {
+            let net = hinge([(0.0, side.z), (side.x, side.z), (4.0, side.z)]);
+            let far = off
+                .farthest_on_lines(
+                    &kernel(),
+                    &net,
+                    [&[0.0, 0.5, 1.0], &[0.0, 1.0]],
+                    &[vec![0.5], Vec::new()],
+                )
+                .unwrap();
+            assert!((far.off - step).abs() <= 1e-9 * step, "{}", far.off);
+            assert_eq!(far.u, 0.5);
         }
     }
 
