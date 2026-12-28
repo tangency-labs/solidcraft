@@ -523,7 +523,7 @@ fn written(s: &mut Session, name: &str) -> (String, Value) {
     let (text, reply) = exported(s, name, json!({}));
     let (shapes, _) = Reader::read(&text);
     let world = s.world_state().unwrap();
-    let bodies: Vec<_> = world.bodies.iter().filter(|b| !b.sheet).collect();
+    let bodies: Vec<_> = world.bodies.iter().filter(|b| b.is_closed()).collect();
     assert_eq!(shapes.len(), bodies.len(), "{text}");
     let boxes: Vec<_> = bodies.iter().map(|b| b.body.exact_bounds().unwrap()).collect();
     let (low, high) = boxes.iter().fold((boxes[0].min, boxes[0].max), |(l, h), b| {
