@@ -950,6 +950,21 @@ fn dialog_layout_annotations_are_checked_at_load() {
         json!({"x-solidcraft-section":"   ","x-solidcraft-section-open":false}),
         "x-solidcraft-section-open"
     ));
+    for level in [1, 4] {
+        assert!(
+            with(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section":"Rails","x-solidcraft-section-level":level})).is_ok()
+        );
+    }
+    for extra in [
+        json!({"x-solidcraft-section":"Rails","x-solidcraft-section-level":0}),
+        json!({"x-solidcraft-section":"Rails","x-solidcraft-section-level":5}),
+        json!({"x-solidcraft-section":"Rails","x-solidcraft-section-level":1.5}),
+        json!({"x-solidcraft-section":"","x-solidcraft-section-level":2}),
+        json!({"x-solidcraft-section-level":2}),
+    ] {
+        assert!(refused(json!({"x-solidcraft-sections":"collapsible"}), extra.clone(), "x-solidcraft-section-level"), "{extra}");
+    }
+    assert!(refused(json!({}), json!({"x-solidcraft-section":"Rails","x-solidcraft-section-level":2}), "x-solidcraft-section-level"));
     for source in [json!("missing"), json!("width"), json!(1)] {
         assert!(refused(json!({}), json!({"x-solidcraft-unit-from":source}), "x-solidcraft-unit-from"), "{source}");
     }

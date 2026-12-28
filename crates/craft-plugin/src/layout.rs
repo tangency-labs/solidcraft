@@ -11,6 +11,11 @@ pub const SECTIONS: &str = "x-solidcraft-sections";
 /// On a property with a non-empty [`SECTION`] when [`SECTIONS`] is `"collapsible"`:
 /// `false` starts that section folded when the dialog opens (`true` by default).
 pub const SECTION_OPEN: &str = "x-solidcraft-section-open";
+/// On a property with a non-empty [`SECTION`] when [`SECTIONS`] is `"collapsible"`: how deep the
+/// section sits, 1 (the default) to [`MAX_SECTION_LEVEL`]. A section holds the deeper ones after
+/// it, down to the next heading of its level or above, and folds them away with its own fields.
+pub const SECTION_LEVEL: &str = "x-solidcraft-section-level";
+pub const MAX_SECTION_LEVEL: u64 = 4;
 /// On a number property: the sibling choice whose current value is the field's unit suffix.
 pub const UNIT_FROM: &str = "x-solidcraft-unit-from";
 /// On a property: an `https` page the field's help button opens.
@@ -40,6 +45,17 @@ pub(crate) fn validate(schema: &Value, field: &str) -> Result<()> {
                 return Err(invalid(
                     at(SECTION_OPEN),
                     "must be a boolean on a field with a non-empty x-solidcraft-section when x-solidcraft-sections is \"collapsible\"",
+                ));
+            }
+        }
+        if let Some(level) = property.get(SECTION_LEVEL) {
+            let heading = property.get(SECTION).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty());
+            if !level.as_u64().is_some_and(|l| (1..=MAX_SECTION_LEVEL).contains(&l)) || !collapsible || !heading {
+                return Err(invalid(
+                    at(SECTION_LEVEL),
+                    format!(
+                        "must be a whole number from 1 to {MAX_SECTION_LEVEL} on a field with a non-empty x-solidcraft-section when x-solidcraft-sections is \"collapsible\""
+                    ),
                 ));
             }
         }
