@@ -8741,6 +8741,9 @@ pub struct Document {
     /// This is informational, not verified provenance, and is not part of document.json.
     #[serde(skip)]
     pub container_generator: Option<serde_json::Value>,
+    /// STEP payload hashes for edge picks, shared across edits of the same import text.
+    #[serde(skip)]
+    pub step_digests: crate::eval::StepDigests,
     /// Per weld id, the parts its beads touch, by body name, as the view last built them: a spot
     /// picked on its top sheet ties the sheet under it too ([`Document::welded_to`]). Never
     /// saved; shared by this design's copies (a cache of the built beads, not an input).
@@ -9622,6 +9625,7 @@ impl Document {
             param_name_log: NameLog::default(),
             newer_file: None,
             container_generator: None,
+            step_digests: Default::default(),
             weld_touches: Default::default(),
             copied_bodies: Default::default(),
             render: Default::default(),
@@ -10121,6 +10125,7 @@ impl Document {
             pieces_never_asked: _,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
+            step_digests: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             // read from the evaluation, never an edit

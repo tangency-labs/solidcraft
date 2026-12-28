@@ -239,7 +239,8 @@ impl Document {
     /// source, only when some source has an attachment to renew.
     ///
     /// One copy for all the sources reads what a copy of its own, taken after the sources before
-    /// it, read. A renewal writes only face attachments: the anchors inside the features' kinds
+    /// it, read. A renewal writes only blend direction warnings and face attachments,
+    /// including the anchors inside the features' kinds
     /// (`PlaneRef::Face { anchor }`, their target, coordinates and axis) and the canvases'
     /// planes, the configured face appearances, the print faces and the face appearances (the
     /// design's and those its links inherit). The copy is read, through [`Document::configuration_face_indices`],
@@ -259,6 +260,7 @@ impl Document {
             }
             None
         };
+        self.rebind_step_directions(links);
         // A joint face that Update Links split follows the piece at its own pick, per source.
         for &(feature, before, after) in links {
             for origin in self

@@ -3213,8 +3213,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         s.flush_deferred_edits();
         let before = s.model.state_before(id);
         let points = solidcraft_doc::plain(a);
-        let mut refs = solidcraft_doc::edge_refs(&before, body, &points);
-        let mut names = solidcraft_doc::edge_names_for(&before, body, &points);
+        let (mut refs, mut names) = s.doc.blend_references(&before, body, &points);
         // A point sent as it was saved means the pick's own edge while that edge is there, as for
         // the window (#31498): another edge, or none, may lie at the point by now. An edge that is
         // gone is picked again by the point (#16661).
@@ -3227,7 +3226,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                         let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
                         // A name the build does not trust (an older design's, of another body's edge) is made anew.
                         solidcraft_doc::trusted_edge_name(&f, k, *point)
-                            .is_some_and(|n| on.any(|m| solidcraft_doc::naming::find_edge(m, n, *point).is_ok()))
+                            .is_some_and(|n| on.any(|m| s.doc.blend_pick_matches(m, n, *point, f.edge_refs.get(k))))
                     })
                 })
                 .collect();
@@ -4949,7 +4948,7 @@ fn blend_across_join(old: &Document, next: &mut Document, after: &solidcraft_doc
         }
     }
     *body = Some(found?);
-    f.edge_refs = solidcraft_doc::edge_refs(&state, body, &solidcraft_doc::plain(edges));
+    f.edge_refs = old.blend_references_named(&state, body, &f.edge_names, &solidcraft_doc::plain(edges));
     Some(())
 }
 
