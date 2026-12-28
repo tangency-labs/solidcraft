@@ -2616,18 +2616,18 @@ fn round_rolls_onto_the_round_beside_it_past_a_flush_boss() {
     }
 }
 
-/// With the foot inside the band the second round really has, from x = 16.584, the result is the
-/// one 0.70.0 gives: the ledge with the foot 0.016 mm inside it, and the smooth round further in.
-/// The ledge is the round on the two flat walls, centred at (16, 14), cut off at the strip's top
-/// y = 11: it fills 4 - (4 pi - (3 sqrt(7) + 16 asin(3/4)) / 2).
+/// With the foot inside the band the second round really has, from x = 16.584, too: 0.016 mm inside it
+/// and further in. Above the L's top the boss carries the wall y = 10 on past the round's end, and
+/// 0.70.0 left the ledge with the foot at 16.6. The round's section doesn't depend on the boss, whose
+/// own part above the top is the same wherever its foot is, so the volume is the one above
+/// ([`smooth_stepped_block_volume`]).
 #[test]
-fn round_with_a_flush_boss_inside_its_band_keeps_its_result() {
-    let ledge = |square: bool| 7.0 * (488.0 + 1.5 * 7.0_f64.sqrt() + 8.0 * 0.75_f64.det_asin() + flush_boss_section(square));
+fn round_with_a_flush_boss_inside_its_band_rolls_onto_the_round_beside_it() {
     for (square, faces) in [(false, 11), (true, 13)] {
-        let mut s = stepped_block_with_flush_boss(16.6, square);
-        assert_stepped_block(&mut s, ledge(square), faces + 1, "foot at 16.6");
-        let mut s = stepped_block_with_flush_boss(16.7, square);
-        assert_stepped_block(&mut s, smooth_stepped_block_volume(square), faces, "foot at 16.7");
+        for foot in [16.6, 16.7] {
+            let mut s = stepped_block_with_flush_boss(foot, square);
+            assert_stepped_block(&mut s, smooth_stepped_block_volume(square), faces, &format!("square {square}, foot at {foot}"));
+        }
     }
 }
 

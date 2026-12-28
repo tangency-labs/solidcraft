@@ -772,11 +772,14 @@ pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result
     Ok(())
 }
 
-/// Whether a cylinder's U and V are exchanged, which reverses its normal; `None` for any other
-/// surface.
-fn uv_exchanged(s: &Surface) -> Option<bool> {
+/// Whether the U and V of a surface of revolution are exchanged, which reverses its normal;
+/// `None` for any other surface.
+pub(super) fn uv_exchanged(s: &Surface) -> Option<bool> {
     match s.kind() {
-        SurfaceKind::Cone(c) if c.is_cylinder() => Some(c.rev().swap_uv()),
+        SurfaceKind::Cone(c) => Some(c.rev().swap_uv()),
+        SurfaceKind::Torus(t) => Some(t.base().swap_uv()),
+        SurfaceKind::Sphere(s) => Some(s.base().swap_uv()),
+        SurfaceKind::SurfOfRevolution(r) => Some(r.swap_uv()),
         _ => None,
     }
 }

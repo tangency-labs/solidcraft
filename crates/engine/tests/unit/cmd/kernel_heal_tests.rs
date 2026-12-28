@@ -66,6 +66,88 @@ fn offset_torus_face() {
     assert!((v - 2.0 * PI * PI * 20.0 * 36.0).abs() < 1e-3 * v, "{v}");
 }
 
+/// #42523: a block whose top and bottom each fold at one inside corner, and the pocket of that
+/// shape, the wall beside the corner moved in 3. The kernel refuses the move, and without the small
+/// wall the moved one takes in it carried a piece of the top on past its crease: 97099.114 for the
+/// block, with no message. A refusal is right too, no other volume.
+///
+/// By hand: over the plan the wall leaves the block is `60 + 0.3 |u| + 0.3 |v|` high, `u` and `v` the
+/// distances across the two folds: 97099.90525285385, summed over the pieces the folds cut it into.
+#[test]
+fn a_wall_moved_in_at_a_corner_of_two_folds_is_right_or_refused() {
+    let want = 97_099.905_252_853_85;
+    for pocket in [false, true] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [30, -25], [30, 45], [0, 45], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 960, "direction": "symmetric", "operation": "new", "body_name": "P"}));
+        for (name, degrees, side) in [
+            ("T", -60.0_f64, json!([[-90, 87], [0, 60], [90, 87], [90, -500], [-90, -500], [-90, 87]])),
+            ("B", 24.0, json!([[-90, -27], [0, 0], [90, -27], [90, 500], [-90, 500], [-90, -27]])),
+        ] {
+            let (x, y) = (degrees.to_radians().det_cos(), degrees.to_radians().det_sin());
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.line", json!({"points": side}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 900, "direction": "symmetric", "operation": "new", "body_name": name}));
+            run(&mut s, "solid.combine", json!({"target": "P", "tools": [name], "operation": "intersect"}));
+        }
+        let (mut want, mut distance) = (want, -3.0);
+        if pocket {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-20, -60, -200], "length": 80, "width": 105, "height": 500, "operation": "new", "body_name": "W"}),
+            );
+            run(&mut s, "solid.combine", json!({"target": "W", "tools": ["P"], "operation": "cut"}));
+            (want, distance) = (80.0 * 105.0 * 500.0 - want, 3.0);
+        }
+        let wall = json!({"faces": [[25.0, -12.5, 31.921325519560646]], "distance": distance});
+        match s.execute("solid.offset_face", &wall) {
+            Ok(_) => {
+                let got = volume(&mut s);
+                assert!((got - want).abs() < 1e-8 * want, "pocket {pocket}: {got}, not {want}");
+            }
+            Err(e) => assert!(e.to_string().contains("can't be moved by this amount"), "pocket {pocket}: {e}"),
+        }
+    }
+}
+
+/// #42523, a wall moved out: the wall beside it, coming 4 forward, is taken in, and the block's top folds
+/// along a line through the corner between the two, so the fold runs on under the moved wall. The
+/// kernel put a sliver between the halves of the top there: 50554.127, with no message. A refusal is
+/// right too, no other volume.
+///
+/// By hand: over the plan, 40 by 32.5, the top's height less the bottom's, each linear on either side
+/// of its fold: 50552.91994842907, summed over the pieces the two folds cut the plan into.
+#[test]
+fn a_wall_moved_out_past_a_fold_s_end_is_right_or_refused() {
+    let want = 50_552.919_948_429_07;
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [40, -4], [40, 28], [0, 28], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 400, "direction": "symmetric", "operation": "new", "body_name": "P"}));
+    for (name, x_dir, [before, at, after], far) in [
+        ("T", [0.2820894364259273, -0.9593881122136665, 0.0], [18.784844974136334, 40.0, 59.48722684501111], -150),
+        ("B", [0.9561136027662321, 0.292996209199668, 0.0], [-2.365522804647143, 0.0, -22.8262397428402], 150),
+    ] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 0], "x_dir": x_dir, "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[-70, before], [0, at], [70, after], [70, far], [-70, far], [-70, before]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 400, "direction": "symmetric", "operation": "new", "body_name": name}));
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": [name], "operation": "intersect"}));
+    }
+    match s.execute("solid.offset_face", &json!({"faces": [[15, 0, 20]], "distance": 4.5, "body": "P"})) {
+        Ok(_) => {
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-8 * want, "{got}, not {want}");
+        }
+        Err(e) => assert!(e.to_string().contains("offset faces: "), "{e}"),
+    }
+}
+
 /// #22792: a ball R 1200 with its top cut off at z = 720, a notch R 115 cut from z = -240 up
 /// through the top across the sphere's seam, then split at z = -240, and the part above shelled
 /// 120 inward, closed. Split Body leaves the part's floor rim as two arcs (its rim is a chain of
