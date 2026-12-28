@@ -16,7 +16,7 @@ pub mod by_shell;
 mod cancel;
 pub(in crate::offset) mod cavity;
 pub(in crate::offset) mod clip;
-pub(in crate::offset) mod closed_short;
+mod closed_short;
 pub mod closed_thicken;
 pub(in crate::offset) mod consumed;
 mod covered_opening;

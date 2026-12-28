@@ -6,7 +6,7 @@
 //! | Rust | Upstream |
 //! |------|----------|
 //! | [`cavity`] | none |
-//! | [`stays_closed`] | none |
+//! | [`staying_closed`] | none |
 //! | `end_beyond`, `cap` (private) | none |
 //!
 //! **The event.** An open face O on a plane P is a whole disc, and the face N round it is a
@@ -15,7 +15,10 @@
 //! hollow does not reach O there. An offset that keeps each face's loops still gives N's inset a
 //! rim on P, where it has no point.
 //!
-//! **How it is decided** (`end_beyond`), before anything is offset, in closed form: the inset of
+//! **When.** Only once the ordinary offset of the body, with all its retries, was refused
+//! (`shell_completed`, `p2.rs`): many such parts build without this, and stay as they are.
+//!
+//! **How it is decided** (`end_beyond`), in closed form: the inset of
 //! a ball of radius R ends `R - t` from its centre, the inset of a cone in a tip `t / sin` of
 //! its semi-angle before the cone's own. That end is to lie on the body's side of P by more
 //! than the tolerance.
@@ -25,16 +28,15 @@
 //! the completed one, and past P it has none but N's own, whose inset ends below P: so the
 //! hollow is that of the body, and nothing of it lies past P. Faces open elsewhere stay open.
 //!
-//! **Where it declines** (`None`: the ordinary offset of the whole body runs, and says why a
-//! shell is refused). No event is proved: also where the hollow just touches P, which leaves no
-//! wall in that point. An open face is not flat, or a face left closed lies on its plane; or the
-//! body reaches past P, where the cap could meet it.
-//!
-//! **Where it refuses** (an error). Once the event is proved, the cap, the completed body and its
-//! inset have to be made: the ordinary offset keeps a rim on P that is not there.
+//! **Where it declines** (the shell stays refused, and says why the ordinary offset was). No
+//! event is proved: also where the hollow just touches P, which leaves no wall in that point. An
+//! open face is not flat, or a face left closed lies on its plane; the body reaches past P, where
+//! the cap could meet it; or the cap, the completed body or its inset is refused. So is an inset
+//! that lost its end ([`hollow_ends_at`]): a hole across the body can part it from the rest of the
+//! hollow, and such a piece can go missing without a word.
 //!
 //! The shell's own check that each opening is open ([`crate::offset::wall_room::opening_lost`])
-//! asks [`stays_closed`], since here the face is to stay.
+//! leaves out the faces of [`staying_closed`].
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! open faces' edges and by the body's faces.
@@ -51,7 +53,8 @@ use crate::error::Result;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{Point3, Vec3};
+use crate::offset::wall_room::hollow_ends_at;
 use crate::primitive::api_primitives::{create_cone, create_sphere};
 use crate::query::api_queries::face_normal_at_vertex;
 use crate::surface::implicit::AnalyticSupport;
@@ -224,9 +227,28 @@ fn join_seam(k: &mut Kernel, b: &mut Brep, p: Plane) -> Result<()> {
     Ok(())
 }
 
-/// An opening the hollow does not reach: its face, its plane and what completes the body there.
+impl End {
+    /// Where the inset by `wall` ends towards the plane whose unit normal is `n`.
+    fn of_inset(self, n: Vec3, wall: f64) -> Point3 {
+        match self {
+            Self::Ball { placement, radius } => placement.origin() + n * (radius - wall),
+            Self::Tip {
+                placement,
+                radius,
+                height,
+            } => {
+                let slant = (radius * radius + height * height).sqrt();
+                placement.origin() + n * (height - wall * slant / radius)
+            }
+        }
+    }
+}
+
+/// An opening the hollow does not reach: its face, the faces round it, its plane and what
+/// completes the body there.
 struct Unreached {
     face: FaceId,
+    round: Vec<FaceId>,
     plane: Plane,
     end: End,
 }
@@ -248,7 +270,12 @@ fn unreached(
             let mut round = Vec::new();
             if let Some(end) = end_beyond(k, b, face, plane, wall, &mut round)? {
                 if nothing_beyond(k, b, face, &round, plane)? {
-                    ends.push(Unreached { face, plane, end });
+                    ends.push(Unreached {
+                        face,
+                        round,
+                        plane,
+                        end,
+                    });
                 }
             }
         }
@@ -256,23 +283,22 @@ fn unreached(
     Ok((found, ends))
 }
 
-/// Whether the hollow of the inset by `wall` of `b`, its faces `open` kept, is proved to close
-/// before it reaches the face `o` of them: the shell keeps that face whole.
+/// The faces of `open` that the hollow of the inset by `wall` of `b`, those faces kept, is proved
+/// to close before it reaches: the shell keeps them whole.
 ///
 /// # Errors
 ///
 /// A cancellation, or an unported step, of any query made.
-pub(in crate::offset) fn stays_closed(
+pub(super) fn staying_closed(
     k: &Kernel,
     b: &Brep,
     open: &[FaceId],
-    o: FaceId,
     wall: f64,
-) -> Result<bool> {
+) -> Result<Vec<FaceId>> {
     match unreached(k, b, open, wall) {
-        Ok((_, ends)) => Ok(ends.iter().any(|end| end.face == o)),
+        Ok((_, ends)) => Ok(ends.into_iter().map(|end| end.face).collect()),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(false),
+        Err(_) => Ok(Vec::new()),
     }
 }
 
@@ -283,8 +309,7 @@ pub(in crate::offset) fn stays_closed(
 ///
 /// # Errors
 ///
-/// A step refused once the event is proved (module docs, "Where it refuses"); a cancellation,
-/// or an unported step, of any call made; those of the attribute stores.
+/// A refused step; a cancellation, or an unported step, of any call made; those of the attribute stores.
 pub(super) fn cavity(
     k: &mut Kernel,
     source: &Brep,
@@ -293,7 +318,8 @@ pub(super) fn cavity(
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
     // a query the decision cannot answer declines it
-    let (found, ends) = match unreached(k, source, open, -options.offset.distance) {
+    let wall = -options.offset.distance;
+    let (found, ends) = match unreached(k, source, open, wall) {
         Ok(decided) => decided,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(None),
@@ -302,7 +328,7 @@ pub(super) fn cavity(
         return Ok(None);
     }
     let mut part = source.clone_standing_for_self_keeping_definitions()?;
-    for Unreached { plane, end, .. } in ends {
+    for &Unreached { plane, end, .. } in &ends {
         k.check_cancelled(OP)?;
         let cap = cap(k, end, plane)?;
         part = solid(as_it_came(k, |k| {
@@ -310,15 +336,24 @@ pub(super) fn cavity(
         })?)?;
         join_seam(k, &mut part, plane)?;
     }
-    let mut open = Vec::new();
+    let mut kept = Vec::new();
     for f in bp1::faces(&part, None)? {
         for opening in &found {
             if on_plane(&part, f, opening.plane, part.tolerance())? == Some(true) {
-                open.push(f);
+                kept.push(f);
             }
         }
     }
-    let made = hollow(k, Side { part, open }, options)?;
+    let made = hollow(k, Side { part, open: kept }, options)?;
+    for Unreached {
+        round, plane, end, ..
+    } in &ends
+    {
+        let at = end.of_inset(plane.normal, wall);
+        if !hollow_ends_at(k, source, &made, [open, round], at, wall)? {
+            return Err(no_solid());
+        }
+    }
     // adopting writes into the caller's stores: a cancellation stops before it
     k.check_cancelled(OP)?;
     isolated::adopt(made, caller).map(Some)

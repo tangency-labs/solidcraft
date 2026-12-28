@@ -1304,13 +1304,14 @@ open face O is a disc on a plane P, and the face N round it is a sphere of radiu
 narrows towards P. N's inset ends `R - t` from the ball's centre, or in a tip that lies
 `t / sin α` before the cone's own, α its semi-angle. Once that end lies on the body's side of P,
 the hollow has no point on O, but an offset that keeps N's loops still gave its inset a rim there
-and was refused. The event is decided from those two lengths before anything is offset. The body
-is then completed past O with the rest of the ball or the cone, and its inset is the cavity: past
+and was refused. The event is decided from those two lengths, once the ordinary offset was refused
+(many such cones build without this, and stay as they are). The body is then completed past O with the rest of the ball or the cone, and its inset is the cavity: past
 P the completed body has no wall but N's own, whose inset ends below P. O stays whole, and the
 hollow is closed unless another opening reaches it. The check that every opening is open
 (`wall_room::opening_lost`) leaves out a face with this proof. The construction declines, and the
-ordinary offset runs, where N's inset only touches P (no wall is left in that point) and where the
-body reaches past P. Flat faces round O need none of this: their insets are mated across it
+shell stays refused, where N's inset only touches P (no wall is left in that point) and where the
+body reaches past P. So it stays where the inset lost the point it ends in (`wall_room::hollow_ends_at`):
+the wall of a hole across the body can part that end from the rest of the hollow. Flat faces round O need none of this: their insets are mated across it
 (`a_ball_opened_where_its_hollow_does_not_reach_is_shelled`,
 `a_cone_opened_past_the_tip_of_its_hollow_is_shelled`,
 `solidcore-ops/tests/shell_narrow_faces.rs`).

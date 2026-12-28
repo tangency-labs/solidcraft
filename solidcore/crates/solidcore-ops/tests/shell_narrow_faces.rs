@@ -548,3 +548,77 @@ fn a_leaning_cone_with_a_bore_opened_past_the_tip_of_its_hollow_is_shelled() {
     let top = [0, 1, 2].map(|i| 200.0 * turn[2][i] + turn[3][i]);
     shells_open_at(&body, &[top], t, whole - inside);
 }
+
+/// Cones with a hole across them, whose hollow ends below the open top: the ordinary offset builds
+/// them, and they stay as it builds them. The volumes are sums over thin slices.
+#[test]
+fn a_cone_with_a_hole_across_it_keeps_its_hollow_below_the_opening() {
+    all_fixes();
+    // the cone's radii and height; a point of the hole's axis, its direction and radius; the wall
+    let cones = [
+        (
+            [26.8248, 6.5667, 70.1637],
+            (
+                [55.385_937_104_504_72, 83.261_023_120_400_4, 30.7492],
+                [-0.553_859_371_045_047_2, -0.832_610_231_204_003_9, 0.0],
+                1.8856,
+            ),
+            ([0.0, 0.0, 1.0], 8.797_345),
+            60700.613,
+        ),
+        (
+            [132.4842, 40.2499, 187.4585],
+            (
+                [
+                    -31.665_620_929_115_946,
+                    391.070_501_436_660_5,
+                    118.371_667_836_131_11,
+                ],
+                [
+                    0.225_352_176_097_789_87,
+                    -0.965_824_690_279_151_3,
+                    -0.128_058_831_695_327_75,
+                ],
+                10.0358,
+            ),
+            (
+                [
+                    0.655_796_945_611_191_7,
+                    0.053_165_871_619_650_015,
+                    0.753_062_916_509_606_3,
+                ],
+                49.092_679,
+            ),
+            4_751_535.824,
+        ),
+    ];
+    for ([r0, r1, h], (from, along, r), (axis, wall), want) in cones {
+        let turn = |b: &Body, to: [f64; 3]| {
+            // about the line square to Z and `to`
+            let about = [-to[1], to[0], 0.0];
+            if about[0].hypot(about[1]) > 1e-12 {
+                let turn = rotation([0.0; 3], about, det::acos(to[2])).unwrap();
+                b.transform(&turn).unwrap();
+            }
+        };
+        let cone = make_cone([0.0; 3], r0, r1, h).unwrap();
+        turn(&cone, axis);
+        let hole = make_cylinder([0.0; 3], r, 800.0).unwrap();
+        turn(&hole, along);
+        let mut shift = rotation([0.0; 3], [0.0, 0.0, 1.0], 0.0).unwrap();
+        shift[3][..3].copy_from_slice(&from);
+        hole.transform(&shift).unwrap();
+        let body = less(cone, hole);
+        let order = body.to_record().unwrap().1;
+        let top = axis.map(|x| h * x);
+        let open = body.face_at(&order, top, 1e-3).unwrap().expect("the top");
+        shell(&body, &order, &[open], -wall).unwrap_or_else(|e| panic!("wall {wall}: {e}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {wall}: {}", report.text);
+        let got = body.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() < 1e-8 * want,
+            "wall {wall}: {got} for {want}"
+        );
+    }
+}
