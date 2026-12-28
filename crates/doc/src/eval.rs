@@ -34542,6 +34542,7 @@ fn replayed_face_owner(st: &ModelState, copies: &[(usize, usize)], at: Vec3) -> 
 
 #[path = "eval_pattern_faces.rs"]
 mod pattern_faces;
+pub(crate) use pattern_faces::takes_face_of;
 #[path = "eval_pattern_markers.rs"]
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]

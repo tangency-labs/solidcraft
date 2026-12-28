@@ -1015,6 +1015,25 @@ fn a_hole_whose_body_a_pattern_copies_is_not_supported_yet() {
     assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("pattern or mirror")), "{c}");
 }
 
+/// A Pattern of picked faces copies the hole's shape without naming the copies after the hole,
+/// so they can't be counted: the callout says so rather than reading as one hole.
+#[test]
+fn a_hole_whose_faces_a_pattern_copies_is_not_supported_yet() {
+    let mut s = crate::session();
+    plate_with_hole(&mut s);
+    // Another hole, its faces not picked: it still reads.
+    run(&mut s, "solid.hole", json!({"position": [30, 15, 8], "diameter": 4, "name": "Other"}));
+    let wall = json!([[-37, 15, 4]]);
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": wall, "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    assert!(!solid_at(&s, -20.0, 15.0, 4.0) && !solid_at(&s, 0.0, 15.0, 4.0));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("picked faces")), "{c}");
+    assert_eq!(lines(&callout(&mut s, "Other")), ["⌀4.00 THRU"]);
+    run(&mut s, "timeline.suppress", json!({"feature": "RectangularPattern1", "suppressed": true}));
+    assert_eq!(callout(&mut s, "H")["status"], "resolved");
+}
+
 #[test]
 fn the_copies_a_pattern_makes_of_a_hole_are_counted() {
     // Holes at x = -40, -20, 0 and 20, all through the plate (which ends at x = 50).

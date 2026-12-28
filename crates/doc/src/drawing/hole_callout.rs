@@ -70,7 +70,8 @@
 //!   saved.
 //!
 //! Holes made by other features, and the copies a pattern or a mirror makes of a hole's body, are
-//! not supported yet: a hole whose body is copied reads as failed, not supported yet.
+//! not supported yet: a hole whose body is copied, or one a later Pattern of picked faces copies
+//! (its copies' faces aren't named after the hole), reads as failed, not supported yet.
 
 use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
@@ -336,6 +337,7 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
     let motion = |body: &str| later_motion(doc, model, &vals, f.id, body);
     let copied = |body: &str| later_body_copy(doc, model, f.id, body);
     let copying = later_feature_copy(doc, model, f.id);
+    let face_copied = later_face_copy(doc, model, f.id);
     let may_add = later_may_add(doc, model, f.id, &|_, _| true);
     let lumps = if may_add { join_lumps(doc, model, f.id, &own) } else { Vec::new() };
     // Only a later feature that can have put material within `reach` of the hole's line (through
@@ -346,7 +348,7 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
                 now.added_since(was).is_none_or(|boxes| boxes.iter().any(|b| line_meets_box(start, direction, reach, b)))
             })
     };
-    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, &adds_near, copying, &lumps)
+    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, &adds_near, copying, face_copied, &lumps)
 }
 
 /// Whether the line through `at` along `dir` passes within `reach` of the box `b`: through the
@@ -433,6 +435,18 @@ fn later_body_copy(doc: &Document, model: &Model, id: u64, body: &str) -> bool {
     later_copiers(doc, model, id).any(|(_, bodies)| bodies.iter().any(|b| *b == body))
 }
 
+/// Whether a Pattern of picked faces after feature `id` copies a face of its holes. A pattern
+/// whose picks can't be followed counts as one that does.
+fn later_face_copy(doc: &Document, model: &Model, id: u64) -> bool {
+    let from = model.results.iter().position(|r| r.id == id).map_or(model.results.len(), |i| i + 1);
+    let prefix = format!("F{id}:");
+    model.results.iter().skip(from).filter(|r| !r.skipped && r.error.is_none()).any(|r| {
+        let Some(g) = doc.feature(r.id).filter(|g| !g.suppressed) else { return false };
+        let FeatureKind::Pattern { faces, faces_body, .. } = &g.kind else { return false };
+        !faces.is_empty() && crate::eval::takes_face_of(&model.state_before(r.id), faces, faces_body, &prefix).unwrap_or(true)
+    })
+}
+
 /// Whether a Pattern or Mirror after feature `id` replays it (also through a pattern or mirror
 /// it replays): its copies are holes of their own, named after the feature.
 fn later_feature_copy(doc: &Document, model: &Model, id: u64) -> bool {
@@ -510,6 +524,7 @@ fn measure(
     copied: &dyn Fn(&str) -> bool,
     may_add: &dyn Fn(Vec3, Vec3, f64) -> bool,
     copying: bool,
+    face_copied: bool,
     lumps: &[String],
 ) -> Result<Resolution> {
     let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, modeled, face_as_drawn, to, .. } = &f.kind else {
@@ -656,6 +671,9 @@ fn measure(
     }
     if copied(&made.body) {
         return Ok(Resolution::Failed { reason: "not supported yet: the copies a pattern or mirror makes of a hole's body are not counted".into() });
+    }
+    if face_copied {
+        return Ok(Resolution::Failed { reason: "not supported yet: the copies a pattern of picked faces makes of the hole are not counted".into() });
     }
     // A modelled thread's groove is cut into the wall, so the faces of a copy are not the bore's
     // alone, and the check below cannot tell the copy's start face: say so.
