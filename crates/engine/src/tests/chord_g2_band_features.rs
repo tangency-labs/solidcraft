@@ -428,8 +428,14 @@ fn chord_and_g2_foot_fillets_roll_over_a_rounded_low_step_without_a_ledge() {
     let v_g2 = m_g2["total"]["volume_mm3"].as_f64().unwrap();
     assert!(v_g2 > 11_205.477_4, "g2 volume {v_g2}");
 
-    // Oversized chord that cannot fit on the top round is refused cleanly rather than inventing a
-    // carried-on ledge on the smooth-topped wall.
-    let mut s_over = make_step();
-    assert!(s_over.execute("solid.fillet", &json!({"edges": [[3, 8.108, 10]], "radius": 25.0, "type": "chord"})).is_err());
+    // Wider chord (25.0 mm) whose floor contact lies past the plate's front (y = -12.482) carries
+    // only the floor forward and still rolls smoothly onto the top round without a flat ledge on
+    // the wall: the floor is wholly covered, leaving 8 faces (6 planes, 2 cylinders) cut off at
+    // y = 0 with exact closed-form volume 11988.338018 mm³ (r_foot = 41.657639 mm, beta = 34.92°).
+    let mut s_wide = make_step();
+    run(&mut s_wide, "solid.fillet", json!({"edges": [[3, 8.108, 10]], "radius": 25.0, "type": "chord"}));
+    let m_wide = run(&mut s_wide, "inspect.measure", json!({}));
+    assert_eq!(m_wide["total"]["faces"].as_u64(), Some(8), "wide chord faces: {m_wide}");
+    let v_wide = m_wide["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((v_wide - 11_988.338_018).abs() < 1e-4, "wide chord volume {v_wide}");
 }

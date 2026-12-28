@@ -1166,7 +1166,8 @@ pub enum DocumentBodies {
 pub struct DocumentBody {
     #[serde(flatten)]
     pub detail: DocumentBodyDetail,
-    /// Whether it is shown.
+    /// Whether it is shown: false when it is hidden itself, by a placement above it, by its
+    /// Browser folder or by an Isolate.
     pub visible: bool,
     /// Present, and true, when the timeline is rolled back and the body is deleted further on.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1420,7 +1421,8 @@ pub struct MeasureKeys {
     /// One or two selections to measure, instead of bodies: a face or edge `{type, body, point}`,
     /// `{type, body, index}` (as `model.faces` and `model.edges` list it) or both, or a body,
     /// vertex, sketch curve or profile as `Sel` has it. Or 3 to 64 round edges or cylinder faces
-    /// with parallel axes (a row of holes, a bolt circle), for their `spacing`.
+    /// with parallel axes (a row of holes, a bolt circle), for their `spacing`. Or 2 to 64 edges of
+    /// one body that make one closed flat loop, in any order, for the area inside (`enclosed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "items_schema")]
     pub items: Option<Vec<Value>>,
@@ -1429,7 +1431,7 @@ pub struct MeasureKeys {
 /// The most items `inspect.measure` takes.
 pub(crate) const MEASURE_MAX_ITEMS: usize = 64;
 /// What `inspect.measure` says of a number of items it cannot measure together.
-pub(crate) const MEASURE_ITEM_COUNT: &str = "measure one or two items, or three or more round edges or holes";
+pub(crate) const MEASURE_ITEM_COUNT: &str = "measure one or two items, three or more round edges or holes, or the edges of one closed flat loop";
 /// What `inspect.measure` says of more than [`MEASURE_MAX_ITEMS`] items.
 pub(crate) const MEASURE_TOO_MANY: &str = "measure at most 64 items";
 
@@ -1606,7 +1608,7 @@ pub struct MeasureTotal {
 }
 
 /// The picked items measured: each item, then what its shape gives (for one item), what lies
-/// between the two, or the spacing of three or more round ones.
+/// between the two, the spacing of three or more round ones, or the area inside a loop of edges.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct MeasuredItems {
     /// Each item described: its kind, what it is and its own figures.
@@ -1666,10 +1668,11 @@ pub struct MeasuredItems {
     /// Two items: the closest distance, as `distance_mm`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
-    /// Two items: `false` when the closest distance between edges, faces, vertices or whole
-    /// bodies of a solid or surface body is approximate, measured on the display mesh because
-    /// the kernel's exact solve gave no answer for them (`closest_note` says why). Absent where
-    /// it is exact, and for mesh bodies, whose triangles are their geometry.
+    /// Two items: `false` when the closest distance is approximate: between edges, faces,
+    /// vertices or whole bodies of a solid or surface body, measured on the display mesh because
+    /// the kernel's exact solve gave no answer for them, or between two edges, on their exact
+    /// curves but not proved the closest (`closest_note` says why, and how much less it could be).
+    /// Absent where it is exact, and for mesh bodies, whose triangles are their geometry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closest_exact: Option<bool>,
     /// Two items: why the closest distance is approximate (`closest_exact` false).
@@ -1695,10 +1698,22 @@ pub struct MeasuredItems {
     /// Three or more round items: their spacing, centre to centre.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spacing: Option<Spacing>,
+    /// Two or more edges of one body that make one closed flat loop: the area inside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enclosed: Option<EnclosedArea>,
     /// One flat face of a solid or surface body, or such a face and a straight line that runs along
     /// it: the face's second moments of area.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area_moments: Option<AreaMoments>,
+}
+
+/// What a closed flat loop of edges bounds, whether or not there is a face across it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct EnclosedArea {
+    /// The area inside the loop (mm²).
+    pub area_mm2: f64,
+    /// The length of its edges together (mm).
+    pub perimeter_mm: f64,
 }
 
 /// A flat face's second moments of area about axes in the face through its centroid.
@@ -2156,6 +2171,24 @@ pub struct SketchConstraint {
     pub kind: Map<String, Value>,
 }
 
+/// One trimmed boundary piece of a profile loop, in the loop's direction of travel.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProfilePiece {
+    /// The sketch curve this piece lies on.
+    pub curve: String,
+    /// Start point `[x, y]` in the sketch's plane (mm).
+    pub start: [f64; 2],
+    /// End point `[x, y]` in the sketch's plane (mm).
+    pub end: [f64; 2],
+    /// Normalized parameter range `[t_start, t_end]` on the curve:
+    /// lines, arcs and conics run in `[0.0, 1.0]` along the curve's stored direction; circles start
+    /// at angle `0` (`center + [radius, 0]`) and run counter-clockwise to `1.0`; ellipses and
+    /// multi-span splines use `(segment + u) / segment_count`; free-form curves without exact spans
+    /// use arc-length fraction in `[0.0, 1.0]`. A piece crossing the seam of a closed curve continues
+    /// past `1.0`; `t_start > t_end` means the loop traverses the curve backwards.
+    pub params: [f64; 2],
+}
+
 /// A region the sketch closes.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SketchProfile {
@@ -2167,6 +2200,10 @@ pub struct SketchProfile {
     pub curves: Vec<String>,
     /// The curves of each hole's loop.
     pub holes: Vec<Vec<String>>,
+    /// The trimmed boundary pieces of its outer loop, in counter-clockwise loop order.
+    pub outer_pieces: Vec<ProfilePiece>,
+    /// The trimmed boundary pieces of each hole's loop, in clockwise loop order (aligned with `holes`).
+    pub hole_pieces: Vec<Vec<ProfilePiece>>,
 }
 
 /// A 3D curve a sketch carries.

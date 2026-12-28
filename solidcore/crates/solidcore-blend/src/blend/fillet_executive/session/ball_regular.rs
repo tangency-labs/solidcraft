@@ -573,11 +573,25 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let uvs = [pnt.uv_pos(SrfIndex::First), pnt.uv_pos(SrfIndex::Second)];
 
     // each face's offset point at the station's offsets: the ball's centre (both the same), or
-    // where no ball rolls (unequal offsets) each face's own
+    // where no ball rolls (unequal offsets) each face's own. Save the solver's current offset
+    // distances rather than calling `reload_surface_offsets()` (`saved_offsets` defaults to
+    // `[0.0, 0.0]` before any `set_surfaces_to_zero_offset`, which would zero a constant-distance
+    // solver's offsets before `calc_rail_int_rail` reads them).
     let radius_changes = ops.offset_radii_can_change()?;
-    if radius_changes {
+    let saved_offsets = if radius_changes {
+        let saved = [
+            ops.solver()
+                .surface(0)?
+                .map(|s| s.surface.offset_distance()),
+            ops.solver()
+                .surface(1)?
+                .map(|s| s.surface.offset_distance()),
+        ];
         ops.setup_offset_values(pnt, None)?;
-    }
+        Some(saved)
+    } else {
+        None
+    };
     let on = (|| -> Result<[Point3; 2]> {
         let mut on = [Point3::UNDEF; 2];
         for (rail, (dst, uv)) in on.iter_mut().zip(uvs).enumerate() {
@@ -589,8 +603,14 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
         }
         Ok(on)
     })();
-    if radius_changes {
-        ops.solver_mut().reload_surface_offsets()?;
+    if let Some(saved) = saved_offsets {
+        for (rail, dist) in saved.into_iter().enumerate() {
+            if let Some(d) = dist {
+                if let Ok(Some(slot)) = ops.solver_mut().surface_mut(rail) {
+                    slot.surface.set_offset_distance(d);
+                }
+            }
+        }
     }
     let on = on?;
     let c = on[0];
@@ -1060,9 +1080,18 @@ fn ball_section_solved(
     }
     // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
     // base across its seam, as a contact just past the seam lies on the same surface, where the
-    // domain extended past the seam is no longer it; the solver's own flag back after, whatever
-    // the solves did
+    // domain extended past the seam is no longer it; the solver's own flag and offset distances
+    // (ConstantDistanceFs::load_function_and_jacobian zeroes rail offset distances to evaluate
+    // the base surfaces) go back after, whatever the solves did.
     let saved = ops.solver().seam_domain;
+    let saved_offsets = [
+        ops.solver()
+            .surface(0)?
+            .map(|s| s.surface.offset_distance()),
+        ops.solver()
+            .surface(1)?
+            .map(|s| s.surface.offset_distance()),
+    ];
     ops.solver_mut().seam_domain = seam;
     let solved = solve_section(
         ops,
@@ -1074,6 +1103,13 @@ fn ball_section_solved(
         guess,
     );
     ops.solver_mut().seam_domain = saved;
+    for (rail, dist) in saved_offsets.into_iter().enumerate() {
+        if let Some(d) = dist {
+            if let Ok(Some(slot)) = ops.solver_mut().surface_mut(rail) {
+                slot.surface.set_offset_distance(d);
+            }
+        }
+    }
     solved
 }
 

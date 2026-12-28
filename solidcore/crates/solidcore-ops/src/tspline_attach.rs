@@ -2568,7 +2568,7 @@ fn neighbours(
                 Some(&(face, used)) => Some(Neighbour {
                     face,
                     forward: used.forward,
-                    record: used.pcurve.clone(),
+                    record: (*used.pcurve).clone(),
                     pcurve: pcurve_curve(&used.pcurve)?,
                     pinned: pin.is_some(),
                     into: Vec3::ZERO,
@@ -2607,7 +2607,7 @@ fn neighbours(
                     Neighbour {
                         face,
                         forward: used.forward,
-                        record: used.pcurve.clone(),
+                        record: (*used.pcurve).clone(),
                         pcurve,
                         pinned: pin.is_some(),
                         into,
