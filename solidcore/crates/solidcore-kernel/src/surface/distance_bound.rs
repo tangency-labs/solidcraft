@@ -18,7 +18,7 @@
 //! proves.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the patches wait on a heap,
-//! at most [`MAX_PATCHES`] of them.
+//! at most [`MAX_PATCHES`] of them besides the surface's own.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -42,7 +42,9 @@ use crate::{Result, SolidError};
 
 const OP: &str = "query::distance_bound::face_distance_lower_bound";
 
-/// The most patches subdivided for one bound.
+/// The most patches made by subdivision for one bound. The Bézier patches the surface comes with
+/// don't count: a net of more spans than this would have its bound given up before any subdivision
+/// (solidcraft#42106: a thread's moved flank has 8480, and no room was found behind it).
 pub const MAX_PATCHES: usize = 4096;
 
 /// A piece of a face's surface: its homogeneous coordinates about the point, as Bernstein
@@ -496,7 +498,7 @@ pub fn sphere_distance_lower_bound(centre: Point3, radius: f64, p: Point3) -> Op
 /// parameters; `None`, or an empty box, for the whole surface): no point of it is nearer to
 /// `p`. The NURBS form's Bézier patches over the box are subdivided, nearest bound first,
 /// until the nearest is at least `want` (then so is the bound returned), the nearest piece's
-/// centre is nearer than `want`, or [`MAX_PATCHES`] pieces have been made; the bound returned
+/// centre is nearer than `want`, or [`MAX_PATCHES`] pieces have been made of them; the bound returned
 /// is the least over the pieces left, so it is certified whatever stopped the subdivision.
 ///
 /// What the bound carries:
@@ -772,7 +774,7 @@ impl BezierPatches {
         validate_distance_request(p, want)?;
         let (pieces, slack) = self.pieces_about(uv_box, p)?;
         let want_net = want + slack;
-        let mut made = pieces.len();
+        let mut made = 0;
         let mut heap: BinaryHeap<Piece> = pieces.into_iter().collect();
         let off = |lower: f64| (lower - slack).max(0.0);
         loop {
@@ -2368,6 +2370,52 @@ mod tests {
             least < 3.0 * (1.0 - 1e-12),
             "the cap stopped it short: {least}"
         );
+    }
+
+    /// 70 x 60 = 4200 spans, more than [`MAX_PATCHES`]. Each is an arch 1 long whose height is
+    /// `4 t (1 - t)`, so 1 at its middle, from the coefficients 0, 2, 0. By hand: a point 1.5 up
+    /// over an arch's middle is 0.5 from it (at `x` from the middle the arch is `1 - 4 x^2` high,
+    /// and `x^2 + (0.5 + 4 x^2)^2 >= 0.25`), but lies between the arch's coefficients, so only
+    /// subdivision gives a bound above 0.
+    #[test]
+    fn a_net_of_more_spans_than_the_cap_is_still_subdivided() {
+        let k = Kernel::default();
+        let pts: Vec<Point3> = (0..=140_u32)
+            .flat_map(|i| {
+                let z = if i % 2 == 1 { 2.0 } else { 0.0 };
+                (0..=60_u32).map(move |j| Point3::new(f64::from(i) * 0.5, f64::from(j), z))
+            })
+            .collect();
+        let ends = |n: usize, end: usize, inner: usize| -> Vec<usize> {
+            (0..=n)
+                .map(|i| if i == 0 || i == n { end } else { inner })
+                .collect()
+        };
+        let knots = |n: u32| -> Vec<f64> { (0..=n).map(f64::from).collect() };
+        let s = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 1,
+                control_points: &pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &ends(70, 3, 2),
+                v_multiplicities: &ends(60, 2, 1),
+                u_knots: &knots(70),
+                v_knots: &knots(60),
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let p = Point3::new(35.5, 30.25, 1.5);
+        let (pieces, _) = BezierPatches::of(&k, &s)
+            .unwrap()
+            .pieces_about(None, p)
+            .unwrap();
+        assert_eq!(pieces.len(), 4200);
+        let d = surface_distance_lower_bound(&k, &s, None, p, 0.49).unwrap();
+        assert!((0.49..=0.5).contains(&d), "{d}");
     }
 
     /// A net with a coefficient that is not finite is refused before anything (it was left out
