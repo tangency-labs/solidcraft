@@ -2390,6 +2390,7 @@ fn an_aws_plug_welds_symbol_is_sized_by_its_hole_and_follows_it() {
         let wall = h.app.session.model.state().body("Plate").unwrap().body.face_hits_by_ray([30.0, 30.0, 9.0], [1.0, 0.0, 0.0]).unwrap()[0];
         let pick = json!({"hole": [{"face": wall.point, "body": "Plate", "index": wall.face}]});
         h.app.run("weld.create", json!({"weld_type": "plug", "face": "flat", "picks": pick, "symbol_standard": standard})).unwrap();
+        crate::open_meshing::shown_world(&h.app);
         let caption = |h: &Harness| crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
         let saved = h.app.session.doc.welds[0].symbol.clone();
         assert!(saved.as_ref().is_some_and(|s| s.arrow_side.as_ref().is_some_and(|side| side.size.is_none())), "{saved:?}");
@@ -2439,6 +2440,8 @@ fn an_aws_plug_welds_symbol_is_sized_by_the_hole_where_its_part_stands() {
     let id = h.app.session.doc.welds[0].id;
     h.app.run("weld.to_bodies", json!({"ids": [id]})).unwrap();
     assert_eq!(caption(&h), "W1 ⊓", "bodies now: no bead to tell its hole");
+    crate::open_meshing::shown_world(&h.app);
+    assert_eq!(caption(&h), "W1 ⊓", "nor once drawn so");
 }
 
 /// Each weld's id and where its symbol stands, as the view works them out now.

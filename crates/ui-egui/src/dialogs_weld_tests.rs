@@ -1253,6 +1253,11 @@ fn the_panel_shows_a_plug_s_hole_diameter_and_does_not_send_it() {
         let near = size.zip(diameter).is_some_and(|(a, b): (f64, f64)| (a - b).abs() < 1e-9);
         assert!(near || (size, diameter) == (None, None), "{standard}: {size:?}");
     }
+    // both sides ticked: the weld is laid on one, so the other sign has no size
+    state.panel.both_sides = true;
+    let shown = json!(crate::weld_panel::symbol::shown(&state.panel).unwrap());
+    assert!(shown["arrow_side"]["size"]["mm"].is_number() && shown["other_side"]["size"]["mm"].is_null(), "{shown}");
+    state.panel.both_sides = false;
     press_ok(&mut h);
     let side = h.app.session.doc.welds[0].symbol.as_ref().and_then(|s| s.arrow_side.as_ref()).expect("its symbol is saved");
     assert_eq!((side.kind, side.size), (solidcraft_feature_weld::symbol_drawing::Kind::Plug, None));

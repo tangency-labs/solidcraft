@@ -145,11 +145,18 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     Ok(if state.stake { record.as_stake(state.stake_size) } else { record })
 }
 
+/// The sides (arrow, other) of `symbol`, the panel's, whose plug the panel's weld builds: a plug
+/// weld is laid on one side also with both sides ticked.
+pub(crate) fn plug_sides(state: &WeldPanelState, symbol: &weld::Weld) -> [bool; 2] {
+    let [arrow, other] = symbol.plug_sides();
+    [arrow, other && !(arrow && state.weld_type == WeldType::Plug)]
+}
+
 /// The symbol as it is drawn: [`record`], a plug weld's sized by its hole as the parts have it now.
 /// That size is not in the symbol Done saves, so the symbol follows the hole.
 pub(crate) fn shown(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     let symbol = record(state)?;
-    let sides = symbol.plug_sides();
+    let sides = plug_sides(state, &symbol);
     Ok(symbol.with_plug_size(convention(state), state.plug_size, sides))
 }
 /// A face's saved name.

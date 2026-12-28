@@ -184,7 +184,7 @@ fn plug_sizes(app: &SolveApp) -> BTreeMap<u64, f64> {
     if app.session.doc.welds.is_empty() || crate::dialogs_motion::preview_world(app).is_some() {
         return BTreeMap::new();
     }
-    app.session.weld_plug_sizes(&crate::open_meshing::still_world(app))
+    app.session.weld_plug_sizes()
 }
 
 /// [`worked`] before the plug welds are sized, kept while the design and the model stay as they are.
@@ -457,7 +457,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             // stands: a plug picked on another hole has none here until Done
             let saved = plug_sizes(app).get(&id).and_then(|d| format_number(*d).ok());
             let size = state.panel.plug_size.filter(|d| saved.is_some() && format_number(*d).ok() == saved);
-            let sides = symbol.plug_sides();
+            let sides = crate::weld_panel::symbol::plug_sides(&state.panel, &symbol);
             let symbol = symbol.with_plug_size(crate::weld_panel::symbol::convention(&state.panel), size, sides);
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());

@@ -114,6 +114,8 @@ pub struct WeldBeads {
     /// The last world shown with beads: the world, the welds drawn, and the result (the same Arc
     /// while nothing changes, so the view's caches see the same state).
     shown: Option<(Weak<ModelState>, Vec<u64>, Arc<ModelState>)>,
+    /// The world beads were last asked for, and the session's model it was of.
+    asked: Option<(Weak<ModelState>, Weak<ModelState>)>,
     /// Beads are being built on a thread of their own ([`Session::with_weld_beads_soon`]).
     building: bool,
     /// The beads the weld tool last previewed: the model and the weld they were built from.
@@ -246,8 +248,6 @@ struct Built {
     /// design's own picture, never the world they were built on, and comparing every body of it
     /// for every weld at every frame held the window thread (pg-merge, 17 Dec).
     seen: Vec<Weak<ModelState>>,
-    /// The last world found not to be [`untouched`], likewise.
-    stale: Weak<ModelState>,
     /// The parts of `model` the beads touch besides the picked ones ([`touched`]); the design ties
     /// them ([`solidcraft_doc::Document::weld_touches`]).
     touches: BTreeSet<String>,
@@ -316,29 +316,6 @@ fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     changed.iter().all(|c| clear(&c.body, region))
 }
 
-/// [`untouched`], its answers remembered in `built`: both the view and the symbols ask at every frame.
-fn current_on(built: &mut Built, model: &Arc<ModelState>) -> bool {
-    if built.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, model))) {
-        return true;
-    }
-    if built.stale.upgrade().is_some_and(|w| Arc::ptr_eq(&w, model)) {
-        return false;
-    }
-    let now = untouched(built, model);
-    if !now {
-        built.stale = Arc::downgrade(model);
-    }
-    if now && !Arc::ptr_eq(&built.model, model) {
-        // the few worlds the view draws in turn; a dropped one is let go
-        built.seen.retain(|w| w.strong_count() > 0);
-        if built.seen.len() >= SEEN_WORLDS {
-            built.seen.remove(0);
-        }
-        built.seen.push(Arc::downgrade(model));
-    }
-    now
-}
-
 /// The bodies that changed from `before` to `now` (moved, edited, added, removed): each as it is
 /// now, or as it was where it is gone.
 fn changed<'a>(before: &'a ModelState, now: &'a ModelState) -> Vec<&'a ModelBody> {
@@ -397,7 +374,6 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
         course,
         region: Some(region),
         seen: Vec::new(),
-        stale: Weak::new(),
         touches: built.touches.clone(),
     })
 }
@@ -923,19 +899,7 @@ fn keep_rebuilt(
     let course = course(&weld.settings, model);
     held.built.insert(
         weld.id,
-        Built {
-            model: model.clone(),
-            settings: weld.settings,
-            name: weld.name,
-            beads,
-            notices,
-            course,
-            region,
-            failed,
-            seen: Vec::new(),
-            stale: Weak::new(),
-            touches,
-        },
+        Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, notices, course, region, failed, seen: Vec::new(), touches },
     );
 }
 
@@ -1000,19 +964,7 @@ impl Session {
             }
             held.built.insert(
                 id,
-                Built {
-                    model,
-                    settings: weld.settings.clone(),
-                    name,
-                    beads,
-                    notices,
-                    course,
-                    region,
-                    failed: None,
-                    seen: Vec::new(),
-                    stale: Weak::new(),
-                    touches,
-                },
+                Built { model, settings: weld.settings.clone(), name, beads, notices, course, region, failed: None, seen: Vec::new(), touches },
             );
             held.shown = None;
         }
@@ -1035,27 +987,22 @@ impl Session {
         (!held.early.contains(&id)).then(|| built.notices.clone())
     }
 
-    /// The diameter of the hole each plug weld fills on `world` ([`plug_size`]), by weld id, as its
-    /// builder told it. Only of beads that are up to date there: a weld whose beads are to be built
-    /// again, or do not build, one that is suppressed and one that is bodies now have none.
-    pub fn weld_plug_sizes(&self, world: &Arc<ModelState>) -> BTreeMap<u64, f64> {
+    /// The diameter of the hole each plug weld fills ([`plug_size`]), by weld id, as its builder
+    /// told it. Only of beads the view found up to date when it last drew this session's model as
+    /// it is now: nothing is compared here, the symbols ask at every frame. (A weld that is bodies
+    /// now holds no beads once the view drew it so.)
+    pub fn weld_plug_sizes(&self) -> BTreeMap<u64, f64> {
         let mut sizes = BTreeMap::new();
-        if self.doc.welds.is_empty() {
-            return sizes;
-        }
-        if let Ok(mut held) = self.weld_beads.lock() {
-            let held = &mut *held;
-            for weld in self.doc.welds.iter().filter(|w| !w.suppressed && !held.early.contains(&w.id)) {
-                let Some(built) = held.built.get_mut(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none()) else { continue };
-                let Some(size) = plug_size(&built.notices) else { continue };
-                let same = built.settings == weld.settings || shape_of(&built.settings) == shape_of(&weld.settings);
-                if same && current_on(built, world) {
-                    sizes.insert(weld.id, size);
-                }
+        let Ok(held) = self.weld_beads.lock() else { return sizes };
+        let drawn = held.asked.as_ref().filter(|(_, of)| of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, &self.model.state())));
+        let Some(world) = drawn.and_then(|(world, _)| world.upgrade()) else { return sizes };
+        for weld in self.doc.welds.iter().filter(|w| !w.suppressed && !held.early.contains(&w.id)) {
+            let Some(built) = held.built.get(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none()) else { continue };
+            let Some(size) = plug_size(&built.notices) else { continue };
+            let current = Arc::ptr_eq(&built.model, &world) || built.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &world)));
+            if current && (built.settings == weld.settings || shape_of(&built.settings) == shape_of(&weld.settings)) {
+                sizes.insert(weld.id, size);
             }
-        }
-        for id in self.converted_among(|id| sizes.contains_key(&id)) {
-            sizes.remove(&id);
         }
         sizes
     }
@@ -1243,7 +1190,6 @@ impl Session {
                     region: None,
                     failed: None,
                     seen: Vec::new(),
-                    stale: Weak::new(),
                     touches,
                 },
             );
@@ -1331,6 +1277,7 @@ impl Session {
         // view may draw a copy of it, an opened design's picture: no reason to build them again);
         // the world, not the model, since a weld reads its parts where they are placed
         let model = world.clone();
+        held.asked = Some((Arc::downgrade(&world), Arc::downgrade(&self.model.state())));
         let mut rebuilt = false;
         let stale: Vec<Stale> = self
             .doc
@@ -1352,8 +1299,21 @@ impl Session {
                     }
                     rebuilt = true;
                 }
-                let current =
-                    held.built.get_mut(&weld.id).filter(|b| b.settings == weld.settings && b.name == name).is_some_and(|b| current_on(b, &model));
+                let current = held.built.get_mut(&weld.id).filter(|b| b.settings == weld.settings && b.name == name).is_some_and(|b| {
+                    if b.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model))) {
+                        return true;
+                    }
+                    let now = untouched(b, &model);
+                    if now && !Arc::ptr_eq(&b.model, &model) {
+                        // the few worlds the view draws in turn; a dropped one is let go
+                        b.seen.retain(|w| w.strong_count() > 0);
+                        if b.seen.len() >= SEEN_WORLDS {
+                            b.seen.remove(0);
+                        }
+                        b.seen.push(Arc::downgrade(&model));
+                    }
+                    now
+                });
                 let kept = held.built.get(&weld.id).filter(|b| b.settings == weld.settings && b.name == name);
                 // a weldment moved as one carries its beads, built again only when a part changed
                 if !current && let Some(carried) = kept.and_then(|b| carry(b, &model, standard)) {
@@ -1529,12 +1489,7 @@ impl Session {
     /// The welds that are bodies of the model now (`weld.to_bodies`, #24180 W78): a feature made
     /// from them builds, and its body was not deleted since. Their own beads are not drawn.
     pub fn converted_welds(&self) -> BTreeSet<u64> {
-        self.converted_among(|_| true)
-    }
-
-    /// [`Session::converted_welds`] of the welds `asked` for, by id.
-    fn converted_among(&self, asked: impl Fn(u64) -> bool) -> BTreeSet<u64> {
-        if !self.doc.weld_bodies.iter().any(|b| asked(b.weld)) {
+        if self.doc.weld_bodies.is_empty() {
             return BTreeSet::new();
         }
         let built = |id: u64| self.model.result(id).filter(|r| !r.skipped && r.error.is_none());
@@ -1557,7 +1512,7 @@ impl Session {
             let from = at.get(&feature).copied().unwrap_or(usize::MAX);
             made.state.bodies.iter().any(|b| b.feature == feature && !removes.iter().any(|&(i, name)| i > from && name == b.name))
         };
-        self.doc.weld_bodies.iter().filter(|b| asked(b.weld) && stands(b.feature)).map(|b| b.weld).collect()
+        self.doc.weld_bodies.iter().filter(|b| stands(b.feature)).map(|b| b.weld).collect()
     }
 
     /// The weld whose bead body `name` of the model is, converted (`weld.to_bodies`), while the
