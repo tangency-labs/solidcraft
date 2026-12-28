@@ -339,8 +339,14 @@ const MAX_PLACES: usize = 4_000;
 
 /// The narrowest gap [`stray`] looks for in a formula (a root that may be of a number below 0),
 /// as a share of the stretch between two samples. A narrower one draws nothing, and rounding makes
-/// some: `sqrt(x ^ 2 - 2 * x + 1)` is refused beside 1, where it is 0.
+/// some: `sqrt(x ^ 2 - 2 * x + 1)` is refused beside 1, where it is 0. A formula with no value at
+/// one place is asked this far to each side of it: `sin(x rad) / x` runs smoothly past 0.
 const NARROWEST_GAP: f64 = 1e-6;
+
+/// How near to a place where a formula may have no value [`stray`] takes a value that is off for
+/// rounding, as a share of the stretch between two samples: `(1 - cos(x rad)) / x ^ 2` is a half
+/// beside 0, but 0 where the cosine rounds to 1.
+const NEAR_GAP: f64 = 1e-4;
 
 /// A stretch of a span whose curve is not yet known to be near the spline: at most `bound` away.
 struct Stretch {
@@ -386,14 +392,18 @@ impl Ord for Stretch {
 /// only a bump smaller than the boxes left, about a thousandth of the curve's length, is not seen.
 /// The boxes hold the curve's own length too, so an ordinary curve ends there, and that is no
 /// reason to refuse it. A stretch where a formula may be undefined is halved like the others, and
-/// a place where it is undefined refuses the curve.
+/// a place where it is undefined refuses the curve, unless it is defined close by on both sides
+/// ([`NARROWEST_GAP`]): it is then asked there instead. Beside such a place ([`NEAR_GAP`]) a value
+/// that is off by less than the curve's own size counts only if the curve strays further out as
+/// well. A pole is off by more than that once the halving comes near it.
 ///
 /// `spans`: how many pieces the spline has, one between each two samples. `at` gives the curve's
 /// point at a place of the variable, `within` the box of its points between two and whether it may
-/// have a gap there, and `distance` how far a point is from a piece.
+/// have a gap there, and `distance` how far a point is from a piece. `size` is the curve's.
 fn stray<const N: usize>(
     (a, b): (f64, f64),
     spans: usize,
+    size: f64,
     tolerance: f64,
     at: impl Fn(f64) -> Result<[f64; N]>,
     within: impl Fn(f64, f64) -> Option<([(f64, f64); N], bool)>,
@@ -403,10 +413,26 @@ fn stray<const N: usize>(
     let place = |span: usize, k: f64| a + step * (span as f64 + k);
     let mut worst: f64 = 0.0;
     let ask = |span: usize, from: f64, to: f64| -> Result<(f64, Stretch)> {
-        let q = at(place(span, 0.5 * (from + to)))?;
-        let here = distance(span, q);
         let known = within(place(span, from), place(span, to));
         let gaps = known.is_none_or(|(_, gaps)| gaps);
+        let middle = 0.5 * (from + to);
+        // The one that strays further of the places this far out on both sides, if both have a value.
+        let beside = |out: f64| {
+            let [p, q] = [middle - out, middle + out].map(|k| at(place(span, k.clamp(0.0, 1.0))).ok());
+            let (p, q) = (p?, q?);
+            Some(if distance(span, p) > distance(span, q) { p } else { q })
+        };
+        let mut q = match at(place(span, middle)) {
+            Ok(q) => q,
+            Err(undefined) => beside(NARROWEST_GAP).ok_or(undefined)?,
+        };
+        if (tolerance..=size).contains(&distance(span, q))
+            && within(place(span, middle - NEAR_GAP), place(span, middle + NEAR_GAP)).is_none_or(|(_, gaps)| gaps)
+            && let Some(p) = beside(NEAR_GAP).filter(|p| distance(span, *p) <= tolerance)
+        {
+            q = p;
+        }
+        let here = distance(span, q);
         let reach = known.map_or(f64::INFINITY, |(sides, _)| {
             sides.iter().zip(q).map(|((lo, hi), q)| (q - lo).max(hi - q).max(0.0)).fold(0.0, |sum: f64, side| sum.det_hypot(side))
         });
@@ -523,7 +549,7 @@ fn stray_from(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &Equation
         Some(([x, y], x_gaps || y_gaps))
     };
     let distance = |i: usize, [x, y]: [f64; 2]| pieces.get(i).map_or(0.0, |piece| bezier_distance(piece, Vec2::new(x, y)));
-    stray(range(vals, eq, d)?, pieces.len(), eq.tolerance, at, within, distance)
+    stray(range(vals, eq, d)?, pieces.len(), extent(&fit.points), eq.tolerance, at, within, distance)
 }
 
 /// The points of an equation curve, as few as keep the spline within its tolerance of the
@@ -595,7 +621,7 @@ fn stray_from3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &Equatio
         Some(([x, y, z], a || b || c))
     };
     let distance = |i: usize, [x, y, z]: [f64; 3]| pieces.get(i).map_or(0.0, |piece| bezier_distance3(piece, Vec3::new(x, y, z)));
-    stray(range(vals, eq, d)?, pieces.len(), eq.tolerance, at, within, distance)
+    stray(range(vals, eq, d)?, pieces.len(), extent3(&fit.points), eq.tolerance, at, within, distance)
 }
 
 /// The 3D points of an equation curve, as few as keep the spline within its tolerance of the
@@ -972,6 +998,43 @@ mod tests {
         for y in ["0.1 * (sqrt(10 - x) + sqrt(x + 1))", "sqrt(x ^ 2 - 2 * x + 1)", "sin(360 * (x % 1))", "3 * cos(atan2(sin(x * 40), cos(x * 40)))"] {
             assert!(fits(y).is_ok_and(|off| off <= DEFAULT_TOLERANCE), "{y}: {:?}", fits(y));
         }
+    }
+
+    /// A formula with no value at one place, and a smooth curve on both sides of it, is drawn:
+    /// `sin(x) / x` runs through 1 at 0, and `(x ^ 2 - 1) / (x - 1)` is the line `x + 1`. The
+    /// halving lands on that place exactly in the first four. In the last three, rounding also gives
+    /// values far off within a hair of it, such as 0 for a half. A pole there is refused, however
+    /// weak it is, and so is no value on one side.
+    #[test]
+    fn a_smooth_curve_with_one_undefined_place_is_drawn() {
+        let vals = BTreeMap::new();
+        let hole = |at: f64, limit: f64, f: fn(f64) -> f64| move |x: f64| if (x - at).abs() < 1e-6 { limit } else { f(x) };
+        let curves: [(&str, &str, &str, &dyn Fn(f64) -> f64); 7] = [
+            ("10 * sin(x rad) / x", "-3", "10", &hole(0.0, 10.0, |x| 10.0 * cad_geom::det::sin(x) / x)),
+            ("10 * sin(x rad) / x", "-5", "20", &hole(0.0, 10.0, |x| 10.0 * cad_geom::det::sin(x) / x)),
+            ("10 * sin(3 * x rad) / x", "-3.1", "8", &hole(0.0, 30.0, |x| 10.0 * cad_geom::det::sin(3.0 * x) / x)),
+            ("(x ^ 2 - 1) / (x - 1)", "0", "10.3", &|x| x + 1.0),
+            ("20 * (1 - cos(x rad)) / x ^ 2", "-3", "10", &hole(0.0, 10.0, |x| 40.0 * cad_geom::det::sin(x / 2.0).det_powi(2) / (x * x))),
+            ("20 * (1 - cos(x rad)) / x ^ 2", "-7.3", "19", &hole(0.0, 10.0, |x| 40.0 * cad_geom::det::sin(x / 2.0).det_powi(2) / (x * x))),
+            ("ln(1 + x) / x", "-0.5", "3", &hole(0.0, 1.0, |x| x.det_ln_1p() / x)),
+        ];
+        for (y, a, b, exact) in curves {
+            let fit = fit(&vals, &eq(None, y, a, b)).unwrap_or_else(|why| panic!("{y} from {a} to {b}: {why}"));
+            assert!(fit.deviation <= DEFAULT_TOLERANCE, "{y}: {}", fit.deviation);
+            let pieces = fit_beziers_mode(&fit.points, fit.closed).unwrap();
+            let (a, b): (f64, f64) = (a.parse().unwrap(), b.parse().unwrap());
+            for k in 0..=1_000 {
+                let along = f64::from(k) / 1_000.0;
+                let x = a + (b - a) * along;
+                let under = ((along * pieces.len() as f64) as usize).min(pieces.len() - 1);
+                let far = bezier_distance(&pieces[under], Vec2::new(x, exact(x)));
+                assert!(far <= DEFAULT_TOLERANCE, "{y} at {x}: {far} mm off");
+            }
+        }
+        for y in ["0.001 / x", "1e-9 / x", "1e-12 / x ^ 2", "x + 0 * sqrt(x - 1e-12)", "x + 0 * ln(-x)"] {
+            assert!(fit(&vals, &eq(None, y, "-3", "10")).is_err(), "{y}");
+        }
+        assert!(fit3(&vals, &eq3("t", "10 * sin(t rad) / t", "t / 2", "-3", "10")).is_ok());
     }
 
     #[test]
