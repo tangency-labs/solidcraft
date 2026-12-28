@@ -1007,6 +1007,50 @@ pub struct ConvertBlendResult {
     pub param_warnings: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct InspectPickParams {
+    pub feature: FeatureRef,
+    /// Zero-based position in the saved edges or faces.
+    pub index: usize,
+    pub checkpoint: CheckpointId,
+    /// Occurrence ids from the root. Required for a repeated component.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<u64>")]
+    pub path: Option<Vec<u64>>,
+    /// Also return display lines for the two input bodies.
+    #[serde(default)]
+    pub outline: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PickLine {
+    pub picked: bool,
+    pub points: Vec<[f64; 3]>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PickEvidence {
+    pub checkpoint: u64,
+    pub feature: u64,
+    pub input: String,
+    pub index: usize,
+    pub name: String,
+    pub component: u64,
+    pub path: Vec<u64>,
+    pub body: String,
+    pub source_feature: u64,
+    /// Index on the checkpoint input only, never on today's solid.
+    pub topology_index: usize,
+    pub point_mm: [f64; 3],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<PickLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub now: Vec<PickLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Describe a timeline folder (`group`), a feature (`feature`), or several features at one state
 /// of the design (`features`): a feature's definition, the fields `timeline.edit` changes with
 /// their values, and its named inputs. Nothing is changed.

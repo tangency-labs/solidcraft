@@ -287,6 +287,15 @@ pub static COMMANDS: &[CommandSpec] = &[
          → document_id, revision (both as document.revision gives them, read in the same call), features: [what feature gives for each, plus component: \
          its component's id, 0 for the root], missing: [the ids that name no feature]",
     ),
+    CommandSpec::new("timeline.inspect_pick", "Inspect Pick at Checkpoint", crate::checked!("timeline.inspect_pick", super::pick_history::run))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&PICK_CONTRACT)
+        .output(output_schema_for::<crate::schema::edit::PickEvidence>)
+        .params(
+            "feature: id|name, index: zero-based pick, checkpoint: user checkpoint id, path?: occurrence ids from the root, \
+             outline?: include both input outlines → saved reference, source body and checkpoint point in world mm",
+        ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
@@ -402,6 +411,7 @@ const SUPPRESS_CONTRACT: TypedContract<TimelineSuppressParams> = TypedContract::
 const EDIT_CONTRACT: TypedContract<TimelineEditParams> = TypedContract::new();
 const CONVERT_BLEND_CONTRACT: TypedContract<ConvertBlendParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<TimelineInspectParams> = TypedContract::new();
+const PICK_CONTRACT: TypedContract<crate::schema::edit::InspectPickParams> = TypedContract::new();
 const GROUP_CONTRACT: TypedContract<TimelineGroupParams> = TypedContract::new();
 const UNGROUP_CONTRACT: TypedContract<TimelineUngroupParams> = TypedContract::new();
 const RENAME_GROUP_CONTRACT: TypedContract<TimelineRenameGroupParams> = TypedContract::new();
