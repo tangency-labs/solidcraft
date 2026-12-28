@@ -178,6 +178,9 @@ impl SewnJoint {
     }
 }
 
+/// Told of tapered or rounded ends on a weld that closes on itself.
+pub(super) const NO_ENDS: &str = "This weld runs all the way round: it has no ends to taper or round.";
+
 /// The joint of a weld this builder is for: a fillet on one side along its whole joint (no
 /// intermittent lengths or From/To), along the edges picked or all
 /// around them, where an edge is curved or lies on a curved face, or all around several parts, and

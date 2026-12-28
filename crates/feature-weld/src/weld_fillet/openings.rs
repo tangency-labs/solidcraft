@@ -3,10 +3,11 @@
 //! stretches (B14-6), so the bead stops at an opening and restarts past it, as a whole weld's does.
 
 use solidcraft_kernel::affine;
-use solidcraft_kernel::bead::{self, Chain, JointRead};
+use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::bead::{self, Chain, End, JointRead};
 use solidcraft_kernel::points::point_distance;
 
-use super::{FilletNotice, FilletRefusal, Result};
+use super::{FilletNotice, FilletRefusal, Result, Stretches, ends_of};
 use crate::weld_build::TOUCH;
 use crate::weld_joints::FoundJoint;
 
@@ -14,6 +15,13 @@ use crate::weld_joints::FoundJoint;
 const OVER_OPENING: FilletRefusal = FilletRefusal::Invalid(
     "no length of the weld lies on its joint, each lies over an opening in it (a hole, cope or notch): move the weld's start, or make it longer",
 );
+
+/// A joint a row is laid on: its ends, its length, and points along it from its start.
+type Joint = ([Vec3; 2], f64, Vec<[f64; 3]>);
+
+/// Lengths of a weld with the same end shapes: the shapes, the lengths along its one joint, or each
+/// joint's own stretches.
+type Group = ([End; 2], Vec<[f64; 2]>, Stretches);
 
 pub(super) fn far(p: [f64; 3], q: [f64; 3]) -> f64 {
     point_distance(p, q).map_or(f64::INFINITY, |d| d.value)
@@ -59,6 +67,55 @@ fn hull(pieces: &[JointRead], group: &[(usize, bool)]) -> Option<([[f64; 3]; 2],
     let one = |&(i, back): &(usize, bool)| pieces.get(i).map(|piece| turned(piece, back).ends);
     let ends = [one(group.first()?)?[0], one(group.last()?)?[1]];
     Some((ends, far(ends[0], ends[1])))
+}
+
+/// Whether the path turns off the line of `group` beside one of its openings: another piece ends there
+/// (a wall butted against the joint, which runs on past it, B11-4).
+fn turns_off(pieces: &[JointRead], group: &[(usize, bool)], reach: f64) -> bool {
+    let Some((ends, _)) = hull(pieces, group) else { return false };
+    let own = group.iter().filter_map(|&(i, _)| pieces.get(i)).flat_map(|piece| piece.ends);
+    let inner: Vec<[f64; 3]> = own.filter(|&p| ends.iter().all(|&end| far(end, p) > reach)).collect();
+    let others = pieces.iter().enumerate().filter(|(i, _)| group.iter().all(|(own, _)| own != i));
+    others.flat_map(|(_, piece)| piece.ends).any(|p| inner.iter().any(|&q| far(p, q) <= reach))
+}
+
+/// `pieces` in groups, each the pieces of one of `joints` (the joint each piece is of) that lie on one
+/// line with an opening between them, or a piece alone; a group at its first piece's place, along the way
+/// that runs.
+fn groups(pieces: &[JointRead], joints: &[usize], reach: f64) -> Vec<Vec<(usize, bool)>> {
+    let mut taken = vec![false; pieces.len()];
+    let mut out = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        if taken[i] {
+            continue;
+        }
+        let mut group = if straight(piece, reach) { along(pieces, piece.ends, reach) } else { Vec::new() };
+        group.retain(|&(k, _)| !taken[k] && joints.get(k) == joints.get(i));
+        let metal: f64 = group.iter().filter_map(|&(k, _)| pieces.get(k)).map(|piece| piece.length).sum();
+        let open = hull(pieces, &group).is_some_and(|(_, length)| length.is_finite() && length - metal > TOUCH);
+        if group.len() < 2 || !open || turns_off(pieces, &group, reach) {
+            group = vec![(i, false)];
+        }
+        for &(k, _) in &group {
+            taken[k] = true;
+        }
+        out.push(group);
+    }
+    out
+}
+
+/// How long the openings between `pieces` of one joint are together.
+pub(super) fn open_length(pieces: &[JointRead], reach: f64) -> f64 {
+    let open = |group: &Vec<(usize, bool)>| {
+        let metal: f64 = group.iter().filter_map(|&(k, _)| pieces.get(k)).map(|piece| piece.length).sum();
+        hull(pieces, group).map_or(0.0, |(_, length)| length - metal)
+    };
+    groups(pieces, &vec![0; pieces.len()], reach).iter().filter(|group| group.len() > 1).map(open).sum()
+}
+
+/// Those of `pieces` that lie on the line through `line`, in order along it and running its way.
+pub(super) fn on_line(pieces: &[JointRead], line: [[f64; 3]; 2], reach: f64) -> Vec<JointRead> {
+    along(pieces, line, reach).into_iter().filter_map(|(i, back)| Some(turned(pieces.get(i)?, back))).collect()
 }
 
 /// `spans`, fractions of the run over the pieces `group` and their openings, on each piece as fractions
@@ -132,4 +189,110 @@ pub(crate) fn in_line(joints: &[FoundJoint], one: &FoundJoint) -> Vec<FoundJoint
             Some(if back { FoundJoint { path: [b, a], gap: [h, g], ..joint } } else { joint })
         })
         .collect()
+}
+
+/// The joints a weld's lengths are laid on, a joint's pieces beside an opening made one.
+pub(super) struct Paths {
+    /// Each joint, over its openings.
+    pub(super) each: Vec<Joint>,
+    /// The pieces of each of `each`, by their places in `pieces`, and whether it runs against them.
+    of: Vec<Vec<(usize, bool)>>,
+    pieces: Vec<JointRead>,
+    /// The joint each piece is of, as the user counts them.
+    joints: Vec<usize>,
+}
+
+impl Paths {
+    /// Over the pieces `each`, each of the joint `joints` says.
+    pub(super) fn over(each: Vec<Joint>, joints: Vec<usize>, reach: f64) -> Self {
+        Self::of_runs(each, joints, reach, |_, joints| joints.to_vec())
+    }
+
+    /// [`Paths::over`], the pieces that may be one path named alike by `runs` (from the pieces and the
+    /// joint each is of).
+    fn of_runs(each: Vec<Joint>, joints: Vec<usize>, reach: f64, runs: impl Fn(&[JointRead], &[usize]) -> Vec<usize>) -> Self {
+        let pieces: Vec<JointRead> = each.iter().map(|(ends, length, _)| JointRead { ends: ends_of(*ends), length: *length }).collect();
+        let of = groups(&pieces, &runs(&pieces, &joints), reach);
+        let made = of
+            .iter()
+            .filter_map(|group| match group[..] {
+                [(i, _)] => each.get(i).cloned(),
+                _ => hull(&pieces, group).map(|(ends, length)| (ends.map(Vec3::from), length, ends.to_vec())),
+            })
+            .collect();
+        Self { each: made, of, pieces, joints }
+    }
+
+    /// The joint each of `each` is of, as the user counts them.
+    pub(super) fn numbers(&self) -> Vec<usize> {
+        let of = |group: &Vec<(usize, bool)>| group.first().and_then(|&(i, _)| self.joints.get(i)).copied().unwrap_or(1);
+        self.of.iter().map(of).collect()
+    }
+
+    /// Whether a joint runs over an opening.
+    pub(super) fn opened(&self) -> bool {
+        self.of.iter().any(|group| group.len() > 1)
+    }
+
+    /// The lengths `groups` laid on [`Paths::each`], cut to the pieces: each piece's own stretches. Where
+    /// `tell`, with the notice of the lengths an opening cuts ([`told`]).
+    // shortcut: a length with two unlike ends that starts on a piece run one way and ends on one run the
+    // other is a group a way; none is known, one part's edges beside an opening run alike
+    pub(super) fn on_pieces(&self, groups: Vec<Group>, tell: bool, notices: &mut Vec<FilletNotice>) -> Result<Vec<Group>> {
+        let mut out: Vec<Group> = Vec::new();
+        let (mut asked, mut laid) = (0.0, Vec::new());
+        for (shapes, spans, on_each) in groups {
+            // (a piece run against its joint takes the end shapes the other way round)
+            let mut own: [Stretches; 2] = [vec![Some(Vec::new()); self.pieces.len()], vec![Some(Vec::new()); self.pieces.len()]];
+            for (k, group) in self.of.iter().enumerate() {
+                // (none: the whole of it)
+                let on = if !on_each.is_empty() {
+                    on_each.get(k).cloned().flatten()
+                } else if spans.is_empty() {
+                    None
+                } else {
+                    Some(spans.clone())
+                };
+                let length = self.each.get(k).map_or(0.0, |joint| joint.1);
+                asked += on.as_ref().map_or(length, |on| on.iter().map(|[from, to]| (to - from) * length).sum());
+                if let [(i, _)] = group[..] {
+                    own[0][i] = on;
+                    continue;
+                }
+                let on = on.unwrap_or_else(|| vec![[0.0, 1.0]]);
+                for (&(i, back), stretch) in group.iter().zip(shared(&self.pieces, group, &on)) {
+                    own[usize::from(back && shapes[0] != shapes[1])][i] = Some(stretch);
+                }
+            }
+            for (stretches, shapes) in own.into_iter().zip([shapes, [shapes[1], shapes[0]]]) {
+                let bits = self.bits(&stretches);
+                if !bits.is_empty() {
+                    laid.extend(bits);
+                    out.push((shapes, Vec::new(), stretches));
+                }
+            }
+        }
+        let first = self.of.iter().find(|group| group.len() > 1).and_then(|group| group.first()).and_then(|&(i, _)| self.joints.get(i));
+        let said = told(first.copied().unwrap_or(1), asked, &laid)?;
+        notices.extend(said.filter(|_| tell));
+        Ok(out)
+    }
+
+    /// The pieces of bead `stretches` (each piece's own) are.
+    fn bits(&self, stretches: &Stretches) -> Vec<JointRead> {
+        let bit = |piece: &JointRead, [from, to]: [f64; 2]| JointRead {
+            ends: [between(piece.ends, from), between(piece.ends, to)],
+            length: (to - from) * piece.length,
+        };
+        let of = |(piece, own): (&JointRead, &Option<Vec<[f64; 2]>>)| match own {
+            Some(own) => own.iter().map(|&span| bit(piece, span)).collect(),
+            None => vec![*piece],
+        };
+        self.pieces.iter().zip(stretches).flat_map(of).collect()
+    }
+
+    /// The lines `stretches` (each piece's own) run along.
+    pub(super) fn lines(&self, stretches: &Stretches) -> Vec<[[f64; 3]; 2]> {
+        self.bits(stretches).iter().map(|bit| bit.ends).collect()
+    }
 }

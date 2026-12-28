@@ -319,12 +319,13 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             render(sink, [Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target(&target)]);
             hovered = hovered.or(outcome.hovered.and_then(|index| mine.get(index).copied()));
             if outcome.clear {
-                for &i in mine.iter().rev() {
-                    selected.remove(i);
+                // (a row taken out is left empty, so the others keep their places: `chips` drops its pick)
+                for &i in &mine {
+                    selected[i].clear();
                 }
                 *event = WeldPanelEvent::PicksChanged;
             } else if let Some(&i) = outcome.removed.and_then(|index| mine.get(index)) {
-                selected.remove(i);
+                selected[i].clear();
                 *event = WeldPanelEvent::PicksChanged;
             } else if let Some(on) = outcome.chain {
                 *event = WeldPanelEvent::SketchChain(on);
@@ -362,11 +363,13 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             // the other side of the standing part, a groove weld from the plates' other face
             side_choice(sink, state, "side", "Side");
             let side_hint = if state.weld_type == WeldType::Butt && state.t_one_face {
-                "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line)."
+                "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line). Both: the bevel, and a fillet of its own size behind the stem."
             } else if groove {
                 "Other side: welded from the opposite face. Both: one bead from each face of the double groove."
             } else if state.weld_type == WeldType::Fillet && (state.closed_run || state.all_around) {
-                "Other side: inside the tube or box section. Both: inside and outside."
+                "Other side: inside the tube or box section, or the far face where the part goes through. Both: one bead on each."
+            } else if state.weld_type == WeldType::Edge && state.mitre_joint {
+                "Other side: the opposite seam of the mitre. Both: one bead on each seam."
             } else if state.weld_type == WeldType::Edge {
                 "Other side: the plates' far ends, behind the joint. Both: one bead at each end."
             } else {
@@ -376,15 +379,21 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         }
         // (elsewhere the side set in the symbol editor is kept: the editor says what the parts
         // cannot build)
+        // a closed run is all around as it is: the mark sets only its symbol's circle, which a weld in
+        // lengths has none of (ISO 2553:2019 4.5.2, W127)
+        let in_lengths = laid_in_lengths(state);
+        let no_mark = state.closed_run && in_lengths;
         // a fillet all around its joint: a bead on each side of the standing part; a run that
         // is closed by itself (a ring round a stud, a rod or a tube) is all around as it is
         // (a sketch has no joint to go round)
         if state.weld_type == WeldType::Fillet && !state.floating {
-            if state.all_around || !state.no_way_around {
+            if state.all_around && !no_mark || !(state.no_way_around || no_mark) {
                 render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
             }
-            let hint = if state.closed_run {
-                Some("This joint runs closed (a ring): the bead goes all the way round, with no ends.")
+            let hint = if state.closed_run && in_lengths {
+                Some("This joint runs closed (a ring): what is set under Length is laid round it, each length with its own two ends.")
+            } else if state.closed_run {
+                Some("This joint runs closed (a ring): the bead goes all the way round, with no ends. All around sets only the circle in its symbol.")
             } else if state.all_around {
                 Some("All around: the bead runs round the standing part's foot, its ends too.")
             } else {
@@ -395,7 +404,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
             // how two beads meet round an outside corner of the path (English for now, as the
             // edge weld's choice below)
-            if !state.no_corners {
+            if !state.no_corners && !state.round_gap {
                 render(sink, [Field::choice("fillet_corners", "Corners", &mut state.fillet_corners, &["Wrapped", "Mitred"])]);
             }
         }
@@ -414,6 +423,12 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
         }
     });
+}
+
+/// Whether the weld is laid in lengths, a From/To or intermittent ones: each has two ends, on a ring
+/// too.
+fn laid_in_lengths(state: &WeldPanelState) -> bool {
+    state.extent_built() && (state.extent || state.spans)
 }
 
 /// Whether a floating weld lies otherwise on the left of its path than on the right: a fillet's first
@@ -604,8 +619,9 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         // a fillet's and an edge weld's bead take end shapes, its start's and its last end's
         // each (6c; a fillet closed round its joint has no ends). English for now, as the Length
         // section.
-        // (nor one all around, 12 Dec)
-        let ring = state.weld_type == WeldType::Fillet && (state.closed_run || state.all_around);
+        // (nor one all around, 12 Dec; a length of either has two, B13 U1)
+        let round = state.closed_run || state.round_gap || state.all_around;
+        let ring = state.weld_type == WeldType::Fillet && round && !laid_in_lengths(state);
         if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !ring {
             let shapes = [tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")];
             render(

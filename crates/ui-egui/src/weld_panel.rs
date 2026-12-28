@@ -334,6 +334,9 @@ pub struct WeldPanelState {
     /// A fillet's run is closed round its joint, as read from the parts (a ring round a stud, a
     /// rod or a tube): all around by itself, so no ends and no other side are offered.
     pub closed_run: bool,
+    /// A fillet that goes round with no corner on its path, as read from the parts (a ring, a tube
+    /// 0.5 mm off its plate, a cone's foot): no corners are offered, and no ends but in lengths.
+    pub round_gap: bool,
     /// A seam weld is a stake weld, as read from the parts (its pick on a skin with a web
     /// standing under it): its own size sketch and its depth into the web.
     pub stake: bool,
@@ -509,6 +512,7 @@ impl Default for WeldPanelState {
             field_weld: false,
             all_around: false,
             closed_run: false,
+            round_gap: false,
             stake: false,
             stake_size: None,
             no_other_side: None,

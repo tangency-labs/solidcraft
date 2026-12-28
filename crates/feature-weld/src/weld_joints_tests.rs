@@ -86,6 +86,19 @@ fn a_gap_and_an_overlap_are_measured_and_the_reach_is_honoured() {
     assert!(find_joints([&base, &standing(0.0)], f64::NAN).unwrap().is_empty());
 }
 
+/// W525: a plate 8 mm inside a 20 mm base is found as deep as it is asked for, along all four sides; one 8 mm
+/// off it is not, whatever the depth.
+#[test]
+fn an_overlap_is_found_as_deep_as_asked_and_a_gap_keeps_its_reach_w525() {
+    let base = cuboid([-30.0, -30.0, -20.0], [30.0, 30.0, 0.0]);
+    let sunk = [&base, &standing(-8.0)];
+    assert!(find_joints(sunk, DEFAULT_REACH_MM).unwrap().is_empty());
+    let joints = find_sunk_joints(sunk, DEFAULT_REACH_MM, 8.5).unwrap();
+    assert_eq!(lengths(&joints, JointKind::InsideCorner).len(), 4, "{joints:?}");
+    joints.iter().flat_map(|j| j.gap).for_each(|g| close(g, -8.0));
+    assert!(find_sunk_joints([&base, &standing(8.0)], DEFAULT_REACH_MM, 8.5).unwrap().is_empty());
+}
+
 #[test]
 fn a_lap_joint_has_two_inside_corners_and_two_flush_sides() {
     let lower = cuboid([0.0, 0.0, 0.0], [60.0, 40.0, 3.0]);

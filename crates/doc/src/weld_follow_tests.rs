@@ -217,32 +217,6 @@ fn a_fillet_whose_web_is_moved_off_its_plate_is_not_built() {
 }
 
 #[test]
-fn a_weld_whose_face_is_split_offers_the_pieces() {
-    let before = evaluated(tee(-4.0, 60.0)).state();
-    let (named, _) = built(&fillet(&before, -4.0), &before);
-    let named = saved(named);
-
-    // a slot cut right across the plate's top, beside the web: the top is two pieces now
-    let mut features = tee(-4.0, 60.0);
-    let mut slot = boxed(3, [15.0, -21.0, 4.0], [4.0, 42.0, 6.0]);
-    slot["operation"] = json!("cut");
-    slot["participants"] = json!([part(&before, 1).name]);
-    features.push(slot);
-    let after = evaluated(features).state();
-    let f = follow_weld(&named, &parts(&after));
-    match &f.status {
-        WeldStatus::Ambiguous { part: p, faces, .. } => {
-            assert_eq!(p, &part(&before, 1).name);
-            assert_eq!(faces.len(), 2, "{faces:?}");
-        }
-        other => panic!("{other:?}"),
-    }
-    // nothing built, nothing taken: the weld keeps what it saved
-    assert!(f.built.is_none());
-    assert_eq!(f.settings, named);
-}
-
-#[test]
 fn a_spot_that_no_longer_fits_names_the_size_that_fits() {
     // two 40 mm sheets, the upper one `wide` wide from y = -20; a 5 mm spot 5 mm in from its right
     // edge and 19 mm in from its front edge, the two edges it is kept by

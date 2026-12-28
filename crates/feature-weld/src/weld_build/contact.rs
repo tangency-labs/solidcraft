@@ -394,10 +394,20 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
     // on and under, in one weld), and a pair that meets nowhere names none
     let pairs: Vec<(&Picked, &Picked)> =
         faces.iter().enumerate().flat_map(|(i, a)| faces.iter().skip(i + 1).map(move |b| (*a, *b))).filter(|(a, b)| a.part != b.part).collect();
-    if !faces.is_empty() && pairs.is_empty() {
+    // (a face of a picked edge's own joint, its wall or the face it lies on, only names it again, W348)
+    let again = faces.iter().all(|p| {
+        picks.iter().any(|e| {
+            if e.part == p.part {
+                parts.get(e.part).is_some_and(|(_, body)| body.topology().edge_faces(e.index).contains(&p.index))
+            } else {
+                candidate(e.part, e.index, Some(*p)).is_some()
+            }
+        })
+    });
+    if pairs.is_empty() && !again {
         return None;
     }
-    let mut paired = faces.is_empty();
+    let mut paired = again;
     let mut further: Vec<(ContactEdge, bool)> = Vec::new();
     for (a, b) in pairs {
         {

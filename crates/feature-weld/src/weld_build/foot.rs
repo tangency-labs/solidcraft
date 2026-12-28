@@ -210,8 +210,8 @@ pub(super) fn around(
 }
 
 /// The refusal naming the size that fits round all of `feet`, a flat bead's, for the weld to be laid
-/// at (as the kernel's bead names it). `None` where the size asked fits, where none does, and for
-/// unequal legs.
+/// at (as the kernel's bead names it), of unequal legs the longer one's. `None` where the size asked
+/// fits, and where none does.
 fn smaller(s: &WeldSettings, feet: &[Foot], size: FilletSize) -> Option<WeldBuildRefusal> {
     let (key, asked) = match size {
         FilletSize::Throat(a) => ("a", a),

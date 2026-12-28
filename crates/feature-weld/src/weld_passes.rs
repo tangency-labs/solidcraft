@@ -50,8 +50,8 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::{PlaneGeom, Vec2Geom};
 use solidcraft_kernel::profiles;
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, PLANAR_FIT_TOL, PathEnd, PathSeg, SweepOptions, affine, extrude_planar_regions, planar_regions_boolean,
-    plane_section_regions, revolve, sweep_smooth, sweep_with, transform_matrix,
+    Body, BoolOp, KernelError, PathSeg, SweepOptions, affine, extrude_planar_regions, planar_regions_boolean, plane_section_regions, revolve,
+    sweep_with, transform_matrix,
 };
 
 /// The most layers a layout may have, and the most passes in one layer.
@@ -252,11 +252,10 @@ enum Run {
     /// Straight along the plane's normal, from `from` to `to` off the plane; `trim`: the weld
     /// each pass is cut to (its ends tapered).
     Straight { from: f64, to: f64, trim: Option<Box<Body>> },
-    /// As `Straight`, the plane's origin on the weld's root, toward which the section shrinks along
-    /// `ends`, one of them at least rounded.
-    Shaped { from: f64, to: f64, ends: [PathEnd; 2] },
     /// A whole turn about the line through `origin` along `axis` (plane coordinates).
     Ring { origin: Vec2, axis: Vec2 },
+    /// `sweep` (radians) about that line, from the plane on the way its normal points.
+    Arc { origin: Vec2, axis: Vec2, sweep: f64 },
     /// Swept along `path`, which starts in the plane and leaves it along its normal.
     Swept { path: Vec<PathSeg> },
 }
@@ -298,10 +297,6 @@ impl Section {
         if (area * (z1 - z0) - volume).abs() <= fit {
             return Ok(section);
         }
-        if let Some(run) = section.rounded_run(weld, area, volume) {
-            section.run = run;
-            return Ok(section);
-        }
         // tapered or rounded ends: less than the middle's section all along, and that section
         // the same a quarter of the way in from each end; each pass is then cut to the weld
         if volume < area * (z1 - z0) - fit && [0.25, 0.75].iter().all(|k| section.same_at(weld, n, (z0 + (z1 - z0) * k) - mid, area)) {
@@ -309,52 +304,6 @@ impl Section {
             return Ok(section);
         }
         bad("a weld that does not run straight along its frame")
-    }
-
-    /// How `weld`, of volume `volume`, runs where an end of it is rounded and this section, of area
-    /// `area`, shrinks toward the plane's origin along its ends: read off its edges. An edge from an
-    /// end's tip on the root out to the whole section runs as long as that end; it is straight along a
-    /// tapered end and a quarter of an ellipse along a rounded one. `None` for a weld with no rounded
-    /// end, or whose volume is not that of its section so shrunk.
-    fn rounded_run(&self, weld: &Body, area: f64, volume: f64) -> Option<Run> {
-        // how far along the weld a point lies, and how far off the root
-        let at = |p: Vec3| [self.plane.height(p), self.plane.to_local(p).len()];
-        let edges = weld.edges(PLANAR_FIT_TOL).ok()?;
-        let lines: Vec<[[f64; 2]; 3]> = edges.iter().filter_map(|e| Some([at(*e.points.first()?), at(e.mid), at(*e.points.last()?)])).collect();
-        let (mut from, mut to) = (f64::INFINITY, f64::NEG_INFINITY);
-        for [along, _] in lines.iter().flatten() {
-            (from, to) = (from.min(*along), to.max(*along));
-        }
-        let ends = [from, to].map(|tip| {
-            let mut both_ways = lines.iter().flat_map(|&[a, mid, b]| [[a, mid, b], [b, mid, a]]);
-            let shape = |[a, mid, b]: [[f64; 2]; 3]| {
-                let long = (b[0] - tip).abs();
-                if (a[0] - tip).abs() > READ_OFF || a[1] > READ_OFF || long <= READ_OFF || b[1] <= READ_OFF {
-                    return None;
-                }
-                // (how far the edge's middle stands off its chord, a part of the end: 0 for a line,
-                // √2 − 1 for a quarter round)
-                let bulge = mid[1] / b[1] - (mid[0] - tip).abs() / long;
-                Some(if bulge > (SQRT_2 - 1.0) / 2.0 { PathEnd::Round(long) } else { PathEnd::Taper(long) })
-            };
-            both_ways.find_map(shape).unwrap_or(PathEnd::Square)
-        });
-        if !ends.iter().any(|end| matches!(end, PathEnd::Round(_))) {
-            return None;
-        }
-        // the section's area goes by the square of its size: a third of a taper's length is kept, two
-        // thirds of a round's (the ends are fitted faces: held to ten times the straight weld's fit)
-        let lost = |end: PathEnd| match end {
-            PathEnd::Square => 0.0,
-            PathEnd::Taper(l) => l * 2.0 / 3.0,
-            PathEnd::Round(l) => l / 3.0,
-        };
-        let want = area * (to - from - lost(ends[0]) - lost(ends[1]));
-        if (want - volume).abs() > 1e-3 * volume.abs() {
-            return None;
-        }
-        let [(a, first), (b, last)] = ends.map(PathEnd::stopped);
-        Some(Run::Shaped { from: from + a, to: to - b, ends: [first, last] })
     }
 
     /// Whether `weld`'s section `off` along `n` from this section's plane has its area `area`
@@ -418,6 +367,18 @@ impl Section {
     #[must_use]
     pub fn placed(self, plane: Plane) -> Self {
         Self { plane, ..self }
+    }
+
+    /// This ring's section run only `sweep` (radians) round its axis, from `plane` on the way its
+    /// normal points: a length of a ring that starts there, its regions as they are in their own
+    /// coordinates (`plane` turned about the axis from the one read). Any other run is laid in `plane`.
+    #[must_use]
+    pub fn part_way(self, plane: Plane, sweep: f64) -> Self {
+        let run = match self.run {
+            Run::Ring { origin, axis } => Run::Arc { origin, axis, sweep },
+            run => run,
+        };
+        Self { plane, run, ..self }
     }
 
     /// The section of `weld`, a ring round the axis through `origin` along `axis` (coordinates
@@ -583,16 +544,8 @@ impl Section {
                 let long = extrude_planar_regions(&self.plane, regions, *from, *to)?;
                 solidcraft_kernel::boolean(&long, weld, BoolOp::Intersect)?.ok_or(PassRefusal::Invalid("a pass cut away by the weld's ends"))
             }
-            Run::Shaped { from, to, ends } => {
-                let [start, end] = [*from, *to].map(|off| self.plane.offset(off));
-                let path = [PathSeg::Line { a: start.origin, b: end.origin }];
-                let piece = |r: &Region2| {
-                    sweep_smooth(&start, r, &path, PLANAR_FIT_TOL, *ends)?
-                        .ok_or_else(|| KernelError::Failed("a pass the kernel does not sweep to a rounded end".to_owned()))
-                };
-                joined(regions.iter().map(piece).collect::<std::result::Result<Vec<Body>, KernelError>>()?)
-            }
             Run::Ring { origin, axis } => joined(revolve(&self.plane, regions, *origin, *axis, TAU)?),
+            Run::Arc { origin, axis, sweep } => joined(revolve(&self.plane, regions, *origin, *axis, *sweep)?),
             Run::Swept { path } => {
                 joined(regions.iter().map(|r| sweep_with(&self.plane, r, path, &SweepOptions::default())).collect::<std::result::Result<_, _>>()?)
             }

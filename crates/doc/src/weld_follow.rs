@@ -50,11 +50,13 @@ pub enum WeldStatus {
     Lost(String),
     /// A face it was picked on is split into pieces, and its name finds them all: why, the part,
     /// and the pieces (faces of that part), offered to pick from and never taken by themselves.
-    /// Like a lost weld, it keeps its last good shape until it is picked again.
+    /// Like a lost weld, it keeps its last good shape until it is picked again. (A fillet goes on over the
+    /// pieces its joint runs along instead.)
     Ambiguous { why: String, part: String, faces: Vec<usize> },
     /// Its picks' names are all found, but it does not build there: the builder's refusal.
     Failed(String),
-    /// A part, face or edge it was picked on is made by a feature the design leaves out now
+    /// A part, face or edge it was picked on, or a part it finds by contact
+    /// ([`left_out_contact`]), is made by a feature the design leaves out now
     /// (suppressed, or rolled back): why. It comes back when the feature does; like a lost weld,
     /// it keeps its last good shape and builds nothing ([`follow_document`]).
     Suppressed(String),

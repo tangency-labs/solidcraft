@@ -40,7 +40,7 @@ const STEPS: u32 = 256;
 /// The turn (its cosine, 10 degrees) from which a course has a corner.
 const CORNER: f64 = 0.984_807_753_012_208;
 /// The turn (its cosine, 5 degrees) up to which an edge runs on into the next.
-const RUNS_ON: f64 = 0.996_194_698_091_745_5;
+pub(super) const RUNS_ON: f64 = 0.996_194_698_091_745_5;
 /// How near a bead an edge of a part lies along it (mm).
 const ALONG: f64 = 0.2;
 /// How many points of a course the Weld panel is given.
@@ -135,7 +135,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     }
     let own = build_as_set(s, parts, Some(task), curved);
     if own.as_ref().is_ok_and(|(built, _)| laid(s, &built.notices)) {
-        return own;
+        return own.map(|(built, start)| (with_other_side_cut(s, parts, task, curved, built, start.as_ref()), start));
     }
     if !first && let Ok(built) = cut_from_start(s, parts, task, curved) {
         return Ok(built);
@@ -147,6 +147,40 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
         }
         (built, start)
     })
+}
+
+/// A fillet on both sides whose builder laid the arrow side's lengths but not the other side's: that side
+/// cut to them from its whole bead, where it has one (the heel of a bent sheet's foot, whose bead in the
+/// bend's curve is only made whole, B34-2). `built` as it is where that does not build either, or the
+/// whole bead is the arrow side's again.
+fn with_other_side_cut(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    task: &WeldTask,
+    curved: bool,
+    built: BuiltWeld,
+    start: Option<&WeldPick>,
+) -> BuiltWeld {
+    if s.weld_type != "fillet" || !s.both_sides || !other_side_lost(&built) {
+        return built;
+    }
+    let side = |name: &str| WeldSettings { both_sides: false, side: name.to_owned(), ..starting_at(s, start) };
+    let (arrow, other) = (side("arrow"), side("other"));
+    let shift = s.spans.as_ref().filter(|_| s.staggered).map_or(0.0, |r| r.pitch_mm / 2.0);
+    let far = || -> Result<Option<BuiltWeld>> {
+        let behind = whole(&whole_of(&other), parts, task, curved)?;
+        let near = whole(&whole_of(&arrow), parts, task, curved)?;
+        let beads = |bodies: &[Body]| BuiltWeld { bodies: bodies.to_vec(), notices: Vec::new() };
+        if super::not_twice(&mut beads(&near.bodies), beads(&behind.bodies)).is_none() {
+            return Ok(None);
+        }
+        lay(&other, parts, &behind.bodies, &behind.notices, &behind.paths, shift, true, None).map(Some)
+    };
+    let Ok(Some(far)) = far() else { return built };
+    let mut both = built;
+    both.notices.retain(|n| !matches!(n, WeldNotice::OtherSideNotBuilt { .. }));
+    other_side_added(&mut both, Ok(far), false);
+    both
 }
 
 /// Whether a builder's `notices` say it laid the lengths of `s` itself, on the whole of its path.
@@ -566,12 +600,13 @@ fn first_pick(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<[f64; 3]> {
     ["line", "groove", "area"].into_iter().find_map(|kind| picked(s, kind, parts).ok()?.iter().find_map(|p| p.at))
 }
 
-/// `bodies` but the ones that run across the longest: the beads across a bar's two ends lie past the
-/// ends of the beads along it, each kept by the length that reaches its end.
+/// `bodies` but the ones that run across the first, which is the bead of the joint picked: the beads
+/// across a bar's two ends lie past the ends of the beads along it, each kept by the length that reaches
+/// its end. (Not across the longest: the ones across a short bar's ends are longer than the bar.)
 fn lengthwise(bodies: &[Body]) -> Vec<Body> {
-    let run = |b: &Body| bead_run(std::slice::from_ref(b)).and_then(|[p, q]| Some((far(p, q), vunit(vsub(q, p))?)));
-    let main = bodies.iter().filter_map(run).max_by(|x, y| x.0.total_cmp(&y.0));
-    let across = |b: &Body| run(b).zip(main).is_some_and(|((_, u), (_, v))| dot(u, v).abs() < RUNS_ON);
+    let run = |b: &Body| bead_run(std::slice::from_ref(b)).and_then(|[p, q]| vunit(vsub(q, p)));
+    let main = bodies.iter().find_map(run);
+    let across = |b: &Body| run(b).zip(main).is_some_and(|(u, v)| dot(u, v).abs() < RUNS_ON);
     bodies.iter().filter(|&b| !across(b)).cloned().collect()
 }
 

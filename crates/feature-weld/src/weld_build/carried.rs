@@ -146,7 +146,9 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
             // (too wide everywhere: the refusal further on names it)
             return (least <= limit.mm + GAP_SLACK).then_some(Err(TooWide { gap: most, limit }));
         }
-        let body = close(&open, now[open.pair[0]].1, leg)?;
+        // (the far mouth too where that side is welded, unless both mouths are picked, each closed in turn)
+        let far = (s.both_sides || s.side == "other") && line.iter().filter(|p| p.part == open.pair[0]).count() < 2 && runs_out(&open, &now);
+        let body = close(&open, now[open.pair[0]].1, if far { f64::INFINITY } else { leg })?;
         let picks = picks_on(&asked, &line, &open, &body, &now)?;
         let (gap, thin) = widest.unwrap_or(([f64::INFINITY, 0.0], f64::INFINITY));
         widest = Some(([gap[0].min(least.max(0.0)), gap[1].max(most)], thin.min(thickness.unwrap_or(f64::INFINITY))));
@@ -167,7 +169,16 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
         let gap = FilletNotice::Gap { smallest, largest, band: band.silent, standard: band.source, asked: leg, legs: leg + largest };
         told = Some(WeldNotice::FilletApart(gap));
     }
-    Some(Ok(Closed { asked, bodies, told }))
+    told
+}
+
+/// Whether the bar in the hole of `open` comes out of its far mouth.
+fn runs_out(open: &Open, parts: &[(&str, &Body)]) -> bool {
+    let By::Hole { n, deep, bar, thick, .. } = open.by else { return false };
+    Plane::from_normal(Vec3::from(bar), Vec3::from(n)).is_some_and(|plane| {
+        let below = vadd(vadd(bar, vscale(arr(plane.x), thick)), vscale(n, -(deep + OFF_JOINT)));
+        distance_within(parts[open.pair[1]].1, below, TOUCH) <= TOUCH
+    })
 }
 
 /// Whether a pick is a curved face or edge, as round a tube.
