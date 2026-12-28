@@ -944,7 +944,7 @@ pub fn pieces_overlap(body: &Body, tol: f64) -> Result<bool> {
 /// The stitch tells by one point of a shell whether it is a void, so of two loose shells that cross
 /// it takes one for the other's void where that point is inside it, which depends on the order of
 /// the faces. The pieces then are one solid, or can't be told. So each shell is taken as a solid of
-/// its own here. One inside the other, if a hair of it is not ([`TOUCH_SHARE`]), is a void.
+/// its own here. One inside the other, but for as much as two that touch share ([`nested`]), is a void.
 fn shells_cross(body: &Body, compared: usize, tol: f64) -> Result<bool> {
     let shells = crate::surfaces::closed_shells(body)?;
     if shells.len() < 2 || shells.len() == compared {
@@ -965,30 +965,38 @@ fn shells_cross(body: &Body, compared: usize, tol: f64) -> Result<bool> {
     }
     for [i, j] in crate::ops::overlapping_piece_pairs(&solids) {
         let (Some(a), Some(b)) = (solids.get(i), solids.get(j)) else { continue };
-        if decided(nested(a, b).map(|nested| !nested), "whether a shell is inside another could not be told")? && share_material(a, b, tol)? {
+        if decided(nested(a, b, tol).map(|nested| !nested), "whether a shell is inside another could not be told")? && share_material(a, b, tol)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Whether one of two solids lies in the other, or all but a hair of it does ([`TOUCH_SHARE`]).
-/// Two of one size in one place are not in each other.
-fn nested(a: &Body, b: &Body) -> Result<bool> {
+/// Whether one of two solids, each of one shell, lies in the other, or sticks out of it by no more
+/// than two that touch are into each other ([`only_touch`]). Two of one size in one place are not in
+/// each other.
+///
+/// Where their skins don't meet, one point of the inner one tells of all of it. Where they do, what
+/// it has outside the other is made and measured.
+fn nested(a: &Body, b: &Body, tol: f64) -> Result<bool> {
     let volume = |of: &Body| crate::measure_mass(of).map(|m| m.volume.abs());
     let (va, vb) = (volume(a)?, volume(b)?);
-    let (inner, outer, less) = if va < vb { (a, b, va) } else { (b, a, vb) };
-    let hair = TOUCH_SHARE * (va + vb);
-    let points = skin_points(inner)?;
-    if surrounds(outer, inner, &points)? {
-        return Ok(true);
+    let (inner, outer) = if va < vb { (a, b) } else { (b, a) };
+    if inner.touches_within(outer, inner.tolerance().max(outer.tolerance()))? == Some(false) {
+        let point: Vec<Vec3> = skin_points(inner)?.into_iter().take(1).collect();
+        match outer.classify_points(&point)?.first() {
+            Some(PointClass::Inside) => return Ok(true),
+            Some(PointClass::Outside) => return Ok(false),
+            _ => {}
+        }
     }
-    // So near in size, that all but a hair of one is in the other tells nothing.
-    if (va - vb).abs() <= hair {
+    // Of two so near in size, what one has outside the other is a hair wherever they lie.
+    if (va - vb).abs() <= TOUCH_SHARE * (va + vb) {
         return Ok(false);
     }
-    let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(inner, outer, crate::BoolOp::Intersect)).0?;
-    Ok(shared.map(|shared| volume(&shared)).transpose()?.is_some_and(|shared| shared >= less - hair))
+    let outside = crate::validating(crate::Validation::EachStep, || crate::boolean(inner, outer, crate::BoolOp::Cut)).0?;
+    let Some(outside) = outside else { return Ok(true) };
+    only_touch(&crate::measure_mass(&outside)?, &outside, (inner, outer), tol)
 }
 
 /// What `found` tells, `false` where it could not be worked out (`what`, logged). Errors only on a

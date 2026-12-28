@@ -405,13 +405,40 @@ fn a_solid_is_nested_in_one_it_sticks_out_of_by_a_hair() {
         [("inside", 10.0, true), ("on its skin", 20.0, true), ("a hair out", 20.0001, true), ("0.01 out", 20.01, false), ("beside it", 40.0, false)]
     {
         let inner = box_solid(v(x, 5.0, 2.0), v(x + 10.0, 15.0, 8.0)).unwrap();
-        assert_eq!(nested(&block, &inner).unwrap(), want, "{what}");
-        assert_eq!(nested(&inner, &block).unwrap(), want, "{what}, swapped");
+        assert_eq!(nested(&block, &inner, 0.0).unwrap(), want, "{what}");
+        assert_eq!(nested(&inner, &block, 0.0).unwrap(), want, "{what}, swapped");
     }
-    assert!(!nested(&block, &block).unwrap());
+    assert!(!nested(&block, &block, 0.0).unwrap());
     let d = 5e-5;
     let within = box_solid(v(d, d, d), v(30.0 - d, 20.0 - d, 10.0 - d)).unwrap();
-    assert!(nested(&block, &within).unwrap() && nested(&within, &block).unwrap());
+    assert!(nested(&block, &within, 0.0).unwrap() && nested(&within, &block, 0.0).unwrap());
+}
+
+/// How much larger one solid is than another says nothing of how far that one sticks out: a bar of
+/// 1800 mm³ that reaches 20 of its 30 out of a cube of 1e9 mm³ leaves 1200 mm³ outside, less than
+/// 1e-5 of the two, and is not in it; sewn from loose faces they overlap. Nor is a box 0.00015 inside
+/// every side of a block with a bore of radius 0.1 through it: the bore's 0.31 mm³ is in the box and
+/// not in the block, whose sizes are 0.02 mm³ apart. Without the bore the box is in the block.
+#[test]
+fn a_solid_that_sticks_out_is_not_nested_whatever_the_sizes() {
+    let cube = box_solid(v(0.0, 0.0, 0.0), v(1000.0, 1000.0, 1000.0)).unwrap();
+    let bar = box_solid(v(990.0, 5.0, 2.0), v(1020.0, 15.0, 8.0)).unwrap();
+    assert!(!nested(&cube, &bar, 0.0).unwrap() && !nested(&bar, &cube, 0.0).unwrap());
+    let faces = |body: &Body| -> Vec<Body> { (0..body.face_count()).map(|f| crate::surfaces::face_sheet(body, f).unwrap()).collect() };
+    let (of_cube, of_bar) = (faces(&cube), faces(&bar));
+    for (first, last) in [(&of_cube, &of_bar), (&of_bar, &of_cube)] {
+        let sheets: Vec<&Body> = first.iter().chain(last).collect();
+        let sewn = crate::validating(crate::Validation::EachFeature, || crate::stitch(&sheets, 0.0)).0.unwrap();
+        assert!(pieces_overlap(&sewn, 0.0).unwrap());
+    }
+
+    let block = box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, 10.0)).unwrap();
+    let drill = cylinder(v(10.0, 10.0, -1.0), v(0.0, 0.0, 1.0), 0.1, 12.0).unwrap();
+    let bored = crate::boolean(&block, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+    let d = 1.5e-4;
+    let within = box_solid(v(d, d, d), v(30.0 - d, 20.0 - d, 10.0 - d)).unwrap();
+    assert!(!nested(&bored, &within, 0.0).unwrap() && !nested(&within, &bored, 0.0).unwrap());
+    assert!(nested(&block, &within, 0.0).unwrap());
 }
 
 /// A boolean that misreads solids that only touch hands back one of them whole (#21553). Such a part
