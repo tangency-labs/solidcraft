@@ -5581,13 +5581,19 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         let what = if kind.starts_with("curved") { format!("{kind} (bends, bores, bosses: the surface has gaps there)") } else { kind };
         out.push(format!("{} faces {:?}: {what}", faces.len(), faces));
     }
-    let review = analysis
+    let review: Vec<&Pair> = analysis
         .pairs
         .iter()
         .filter(|p| p.confidence == Confidence::Review && !chosen.iter().any(|c| c.faces == p.faces) && !built.iter().any(|b| b.faces == p.faces))
-        .count();
-    if review > 0 {
-        out.push(format!("{review} pairs need a decision (see their notes)"));
+        .collect();
+    if !review.is_empty() {
+        out.push(format!("{} pairs need a decision (see their notes)", review.len()));
+    }
+    // A bend whose rounds are too far off concentric: no decision builds it, so its reason is said.
+    for p in review.iter().filter(|p| p.is_round()) {
+        for note in p.notes.iter().filter(|n| n.starts_with("varying")) {
+            out.push(format!("the pair of faces {:?} is {note}", p.faces));
+        }
     }
     let absorbed = sheets.iter().filter(|s| s.collapsed).count();
     if absorbed > 0 {
@@ -6359,6 +6365,10 @@ mod tests {
         let round = a.pairs.iter().find(|p| p.is_round()).unwrap();
         assert_eq!(round.confidence, Confidence::Review, "{round:?}");
         assert!(round.notes.iter().any(|n| n.starts_with("varying: the two round faces' axes lie 0.0707 mm apart")), "{round:?}");
+        // The legs alone are built, and the report says why the bend is not.
+        let s = sheets(&part, &confident(&a)).unwrap();
+        assert_eq!(s.len(), 2);
+        assert!(report(&a, &s).iter().any(|n| n.contains("is varying: the two round faces' axes lie 0.0707 mm apart")), "{:?}", report(&a, &s));
         // Chosen all the same, it is not built, and the reason is said.
         let s = sheets(&part, &a.pairs).unwrap();
         assert_eq!(s.len(), 2);
