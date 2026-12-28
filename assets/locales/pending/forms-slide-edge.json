@@ -1,0 +1,74 @@
+{
+  "en": {
+    "cmd.form.prototype.slide_edge": "Slide Form Edge",
+    "forms.slide.amount": "Amount",
+    "forms.slide.amount_range": "Enter an amount other than 0, such as 25% or 3 mm. A share must be below 100%.",
+    "forms.slide.controls": "Move control points",
+    "forms.slide.curved": "Follow the curve of the cage",
+    "forms.slide.help": "Slide edge moves the points of the selected edges along the cage edges beside them. No face or point is added or removed, and creases stay on their edges. Enter a share of the way to the next edge, such as 25%, or a length, such as 3 mm. A negative amount slides to the other side. You can also drag along one of the marked edges in the view. Select one connected path or one closed loop. Frozen points stay.",
+    "forms.slide.slide_edge": "Slide edge"
+  },
+  "de": {
+    "cmd.form.prototype.slide_edge": "Formkante verschieben",
+    "forms.slide.amount": "Betrag",
+    "forms.slide.amount_range": "Geben Sie einen Betrag ungleich 0 ein, etwa 25% oder 3 mm. Ein Anteil muss unter 100% liegen.",
+    "forms.slide.controls": "Kontrollpunkte bewegen",
+    "forms.slide.curved": "Der Krümmung des Käfigs folgen",
+    "forms.slide.help": "Kante verschieben bewegt die Punkte der ausgewählten Kanten entlang der benachbarten Käfigkanten. Dabei kommen weder Flächen noch Punkte hinzu oder fallen weg, und Knicke bleiben auf ihren Kanten. Geben Sie einen Anteil des Wegs bis zur nächsten Kante ein, etwa 25%, oder eine Länge, etwa 3 mm. Ein negativer Betrag verschiebt zur anderen Seite. Sie können auch in der Ansicht an einer der markierten Kanten ziehen. Wählen Sie einen zusammenhängenden Kantenzug oder eine geschlossene Kantenschleife aus. Eingefrorene Punkte bleiben stehen.",
+    "forms.slide.slide_edge": "Kante verschieben"
+  },
+  "ar": {
+    "cmd.form.prototype.slide_edge": "إزاحة حافة الشكل الحر",
+    "forms.slide.amount": "المقدار",
+    "forms.slide.amount_range": "أدخل مقدارًا غير 0، مثل 25% أو 3 mm. يجب أن تكون النسبة أقل من 100%.",
+    "forms.slide.controls": "تحريك نقاط التحكم",
+    "forms.slide.curved": "اتباع انحناء قفص التحكم",
+    "forms.slide.help": "تحرّك إزاحة الحافة نقاط الحواف المحددة على امتداد حواف قفص التحكم المجاورة لها. لا تُضاف أوجه أو نقاط ولا تُحذف، وتبقى الثنيات على حوافها. أدخل نسبة من المسافة إلى الحافة التالية، مثل 25%، أو طولًا، مثل 3 mm. المقدار السالب يزيح إلى الجهة الأخرى. يمكنك أيضًا السحب على امتداد إحدى الحواف المميّزة في العرض. حدّد مسارًا متصلًا واحدًا أو حلقة مغلقة واحدة. تبقى النقاط المجمّدة في مكانها.",
+    "forms.slide.slide_edge": "إزاحة الحافة"
+  },
+  "he": {
+    "cmd.form.prototype.slide_edge": "הזזת קצה של צורה חופשית לאורך הכלוב",
+    "forms.slide.amount": "שיעור",
+    "forms.slide.amount_range": "יש להזין שיעור שאינו 0, למשל 25% או 3 mm. חלק יחסי חייב להיות קטן מ-100%.",
+    "forms.slide.controls": "הזזת נקודות בקרה",
+    "forms.slide.curved": "מעקב אחר העקמומיות של כלוב הבקרה",
+    "forms.slide.help": "הזזת קצה לאורך הכלוב מזיזה את נקודות הקצוות שנבחרו לאורך קצוות כלוב הבקרה הסמוכים להן. לא נוספים ולא נגרעים פאות או נקודות, וקפלים נשארים על הקצוות שלהם. יש להזין חלק יחסי מהדרך אל הקצה הבא, למשל 25%, או אורך, למשל 3 mm. שיעור שלילי מזיז לצד השני. אפשר גם לגרור לאורך אחד הקצוות המסומנים בתצוגה. יש לבחור מסלול רציף אחד או לולאה סגורה אחת. נקודות מוקפאות נשארות במקומן.",
+    "forms.slide.slide_edge": "הזזת קצה לאורך הכלוב"
+  },
+  "ja": {
+    "cmd.form.prototype.slide_edge": "フォームのエッジをスライド",
+    "forms.slide.amount": "量",
+    "forms.slide.amount_range": "25% や 3 mm のように、0 以外の量を入力してください。割合は 100% 未満にしてください。",
+    "forms.slide.controls": "制御点を移動",
+    "forms.slide.curved": "ケージの曲がりに沿わせる",
+    "forms.slide.help": "エッジをスライドは、選択したエッジの点を、隣り合うケージのエッジに沿って動かします。面や点は増減せず、折り目は元のエッジに残ります。次のエッジまでの距離に対する割合（25% など）か、長さ（3 mm など）を入力してください。負の量を入力すると反対側にスライドします。ビューで、印の付いたエッジに沿ってドラッグすることもできます。つながった 1 本の経路か、閉じたループを 1 つ選択してください。固定した点は動きません。",
+    "forms.slide.slide_edge": "エッジをスライド"
+  },
+  "vi": {
+    "cmd.form.prototype.slide_edge": "Trượt cạnh của hình",
+    "forms.slide.amount": "Lượng",
+    "forms.slide.amount_range": "Nhập một lượng khác 0, chẳng hạn 25% hoặc 3 mm. Tỷ lệ phải nhỏ hơn 100%.",
+    "forms.slide.controls": "Di chuyển điểm điều khiển",
+    "forms.slide.curved": "Đi theo độ cong của lưới điều khiển",
+    "forms.slide.help": "Trượt cạnh di chuyển các điểm của những cạnh đã chọn dọc theo các cạnh kề bên của lưới điều khiển. Không có mặt hay điểm nào được thêm hoặc bớt, và nếp gấp vẫn nằm trên cạnh của nó. Nhập tỷ lệ của quãng đường đến cạnh kế tiếp, chẳng hạn 25%, hoặc một độ dài, chẳng hạn 3 mm. Lượng âm trượt sang phía bên kia. Bạn cũng có thể kéo dọc theo một trong các cạnh được đánh dấu trong khung nhìn. Chọn một đường liền mạch hoặc một vòng kín. Điểm đã cố định giữ nguyên vị trí.",
+    "forms.slide.slide_edge": "Trượt cạnh"
+  },
+  "zh": {
+    "cmd.form.prototype.slide_edge": "滑动造型边",
+    "forms.slide.amount": "滑动量",
+    "forms.slide.amount_range": "请输入不为 0 的滑动量，例如 25% 或 3 mm。比例必须小于 100%。",
+    "forms.slide.controls": "移动控制点",
+    "forms.slide.curved": "沿控制笼的弯曲滑动",
+    "forms.slide.help": "“滑动边”将所选边上的点沿其旁边的控制笼边移动。不增加也不删除面或点，折痕仍留在原来的边上。请输入到下一条边的路程的比例（如 25%）或长度（如 3 mm）。负值向另一侧滑动。也可以在视图中沿标出的边拖动。请选择一条连续的路径或一个闭合的边环。冻结的点保持不动。",
+    "forms.slide.slide_edge": "滑动边"
+  },
+  "ko": {
+    "cmd.form.prototype.slide_edge": "자유형 형상 모서리 슬라이드",
+    "forms.slide.amount": "이동량",
+    "forms.slide.amount_range": "25% 또는 3 mm처럼 0이 아닌 이동량을 입력하세요. 비율은 100%보다 작아야 합니다.",
+    "forms.slide.controls": "제어점 이동",
+    "forms.slide.curved": "케이지의 굽은 모양을 따라가기",
+    "forms.slide.help": "모서리 슬라이드는 선택한 모서리의 점을 옆에 있는 케이지 모서리를 따라 옮깁니다. 면이나 점이 추가되거나 삭제되지 않으며, 크리스는 원래 모서리에 그대로 있습니다. 다음 모서리까지 거리의 비율(예: 25%)이나 길이(예: 3 mm)를 입력하세요. 음수 이동량은 반대쪽으로 슬라이드합니다. 뷰에서 표시된 모서리 중 하나를 따라 드래그할 수도 있습니다. 이어진 경로 하나 또는 닫힌 루프 하나를 선택하세요. 고정한 점은 그대로 있습니다.",
+    "forms.slide.slide_edge": "모서리 슬라이드"
+  }
+}
