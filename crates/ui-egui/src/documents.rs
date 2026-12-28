@@ -789,6 +789,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         // Cancel before its session and view are swapped out.
         crate::move_session::exact_pair::leave(app);
         crate::move_session::cancel(app);
+        crate::place_gizmo::rest::cancel(app);
         if !crate::joint_handles::offsets::cancel(app) {
             crate::joint_session::cancel(app);
         }

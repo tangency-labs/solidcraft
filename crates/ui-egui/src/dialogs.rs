@@ -1420,7 +1420,10 @@ impl Dialog {
     /// Footer, keyboard and queued OK all consult the same draft owners.
     /// Re-evaluate at dispatch because input can settle during this frame.
     fn manipulations_ready(&self, app: &SolveApp) -> bool {
-        crate::extrude_session::can_apply(app, self) && crate::move_session::can_apply(app, self) && crate::joint_session::can_apply(app, self)
+        crate::extrude_session::can_apply(app, self)
+            && crate::move_session::can_apply(app, self)
+            && crate::joint_session::can_apply(app, self)
+            && crate::place_gizmo::rest::can_apply(app, self)
     }
 
     /// The value box that has, or last had, the keyboard.
@@ -7783,7 +7786,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if escape_routed_here
         && escape_pressed
         && !app.esc_handled
-        && (crate::canvas::extrude::cancel_gesture(app) || crate::joint_handles::offsets::cancel(app))
+        && (crate::canvas::extrude::cancel_gesture(app) || crate::joint_handles::offsets::cancel(app) || crate::place_gizmo::rest::cancel(app))
     {
         // Cancelling a detached draft must also revoke an earlier OK
         // queued while the operation check was still pending.

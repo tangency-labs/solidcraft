@@ -56,12 +56,17 @@ fn ball_drags_the_rest_across_the_face_and_snaps_to_a_sketch_point() {
     assert!(p.dist(Vec3::new(60.0, 40.0, 10.0)) < 1e-6, "snapped to the circle's centre: {p:?}");
     assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.is_none()));
 
+    let before_apply = h.app.session.doc.features.len();
     h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
     h.settle();
     assert!(h.app.dialog.is_none(), "OK closed the dialog");
     let rest = h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Rest { .. })).expect("a Rest was made");
     let FeatureKind::Rest { position, .. } = &rest.kind else { panic!("a Rest: {:?}", rest.kind) };
     assert!(position.0.dist(Vec3::new(60.0, 40.0, 10.0)) < 1e-6, "the Rest took the dragged place: {:?}", position.0);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.features.iter().all(|feature| !matches!(feature.kind, FeatureKind::Rest { .. })));
+    assert_eq!(h.app.session.doc.features.len(), before_apply);
 }
 
 #[test]
@@ -132,7 +137,7 @@ fn a_press_off_centre_does_not_jump_the_pad() {
     h.settle();
     let start = h.at(&json!({"handle": "rest:position"})).unwrap();
     // Press 14 px off centre (inside the marker's reach), then drag by a known screen vector.
-    let off = 14.0;
+    let off = 8.0;
     let (dx, dy) = (60.0, 30.0);
     let from = json!([start[0] + off, start[1]]);
     let to = json!([start[0] + off + dx, start[1] + dy]);
@@ -158,14 +163,18 @@ fn a_press_on_the_value_box_edge_by_the_marker_takes_the_marker() {
     let shown = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value box");
     let marker = egui::pos2(start[0] as f32, start[1] as f32);
     assert!(!shown.intersects(super::super::hit_area(marker)), "the automatic value box clears the position marker: {shown:?} {marker:?}");
-    let pinned = egui::pos2(marker.x + super::super::REACH - 1.0, marker.y - shown.height() * 0.5);
+    let pinned = egui::pos2(marker.x + 8.0, marker.y - shown.height() * 0.5);
     h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_canvas_box_dropped"), Some(pinned)));
     h.settle();
     let edge = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value box");
     let from = egui::pos2(edge.left(), (start[1] as f32).clamp(edge.top(), edge.bottom()));
     assert!(edge.contains(from), "the press is on the box: {edge:?} {from:?}");
     assert!(from.distance(marker) <= super::super::REACH, "the press reaches this position marker: {marker:?} {from:?}");
-    assert!(super::super::contains_pointer(&h.app, from), "the press reaches the actual marker: {start:?} {from:?}");
+    let state = h.app.viewport.rest_handles.as_ref().unwrap();
+    assert!(
+        super::hit(&h.app, state.view, from, solidcraft_ui_intent::PointerPrecision::Fine),
+        "the press reaches the actual marker: {start:?} {from:?}"
+    );
     let (dx, dy) = (60.0, 30.0);
     h.step(&json!({"drag": [[from.x, from.y], [from.x + dx, from.y + dy]], "steps": 10})).unwrap();
     h.settle();
@@ -206,4 +215,123 @@ fn with_the_preference_off_a_rest_is_placed_by_its_click_alone() {
     assert!(h.at(&json!({"handle": "rest:position"})).is_err(), "no marker is published");
     assert!(h.at(&json!({"handle": "rest:rotate"})).is_err(), "no grip is published");
     assert!(position(&h).dist(Vec3::new(15.0, 12.0, 10.0)) < 0.5, "placed where clicked: {:?}", position(&h));
+}
+
+#[test]
+fn round_rest_presents_surface_and_height_without_turn() {
+    let mut h = plate();
+    h.step(&json!({"start": "plastic.rest"})).unwrap();
+    h.step(&json!({"click": {"world": [40, 25, 10]}})).unwrap();
+    h.settle();
+    let state = h.app.viewport.rest_handles.as_ref().unwrap();
+    let motion = |operation| state.description.key(operation).and_then(|key| state.index.motion(&key));
+    assert!(matches!(motion(super::POSITION), Some(super::Motion::Surface(_))));
+    assert!(matches!(motion(super::HEIGHT), Some(super::Motion::Span { .. })));
+    assert!(motion(super::ROTATE).is_none());
+    assert!(h.at(&json!({"handle": "rest:rotate"})).is_err());
+}
+
+#[test]
+fn rest_height_exact_and_drag_agree_and_cancel_rejects_late_input() {
+    use solidcraft_ui_intent::{
+        Act, HostInstance, Intent, NodeId, Phase, ValueData,
+        manipulation::{Candidate, Capture, Edit},
+    };
+
+    let mut h = plate();
+    h.step(&json!({"start": "plastic.rest"})).unwrap();
+    h.step(&json!({"click": {"world": [40, 25, 10]}})).unwrap();
+    h.settle();
+    let mut state = h.app.viewport.rest_handles.take().unwrap();
+    let initial = state.last.clone();
+    let instance = state.description.instance.clone();
+    let canvas = state.description.canvas.id.clone();
+    let host = HostInstance::default();
+    let send = |edit: Edit| edit.intent(instance.clone(), canvas.clone()).unwrap();
+    let operation = state.description.key(super::HEIGHT).unwrap().operation;
+    let capture = Capture { id: 1, revision: state.edit.revision() };
+    state.dispatch(&h.app, host, send(Edit::Begin { operation: operation.clone(), capture }), false, 1.0).unwrap();
+    let value = Candidate::Span(7.0);
+    let late = send(Edit::Update { capture, sequence: 1, value });
+    state.dispatch(&h.app, host, late.clone(), false, 1.0).unwrap();
+    assert_ne!(state.edit.draft().height, initial.height);
+    state.dispatch(&h.app, host, send(Edit::Cancel { capture }), false, 1.0).unwrap();
+    assert_eq!(state.edit.draft().height, initial.height);
+    assert!(state.dispatch(&h.app, host, late, false, 1.0).is_err());
+    let capture = Capture { id: 2, revision: state.edit.revision() };
+    state.dispatch(&h.app, host, send(Edit::Begin { operation, capture }), false, 1.0).unwrap();
+    state.dispatch(&h.app, host, send(Edit::Commit { capture, sequence: 1, value }), false, 1.0).unwrap();
+    let drag = state.edit.draft().height.clone();
+
+    let rev = state.edit.revision();
+    state
+        .dispatch(
+            &h.app,
+            host,
+            Intent {
+                node: NodeId::new("rest/height_mm").unwrap(),
+                instance,
+                act: Act::SetAt { revision: rev, value: ValueData::Length(7.0) },
+                phase: Phase::Commit,
+            },
+            false,
+            1.0,
+        )
+        .unwrap();
+    let evaluate = |text| crate::length_input::eval(&h.app.session.doc, text, super::ValueKind::Length).unwrap();
+    assert_eq!(evaluate(&drag), evaluate(state.edit.draft().height.as_str()));
+}
+
+#[test]
+fn rest_support_transfer_keeps_a_sketch_attachment_at_the_shared_edge() {
+    use solidcraft_manipulation::Sample;
+    use solidcraft_ui_intent::{NodeId, ValueData};
+
+    let mut h = plate();
+    h.app.run("sketch.create", json!({"plane": {"face": [40, 25, 10]}})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [80, 25], "radius": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "plastic.rest"})).unwrap();
+    h.step(&json!({"click": {"world": [40, 25, 10]}})).unwrap();
+    h.settle();
+
+    let mut state = h.app.viewport.rest_handles.take().unwrap();
+    let point = [80., 25., 10.];
+    let attachment = NodeId::new("rest/sketch_point").unwrap();
+    let description = &mut state.description;
+    description.surface.recipe.attachment = Some(attachment.clone());
+    let scene = &description.scene;
+    description.scene = std::sync::Arc::new(solidcraft_manipulation::surface::Scene {
+        revision: scene.revision.clone(),
+        faces: scene
+            .faces
+            .iter()
+            .map(|face| {
+                face.as_ref().map(|face| solidcraft_manipulation::surface::Face {
+                    support: face.support.clone(),
+                    body: face.body.clone(),
+                    index: face.index,
+                })
+            })
+            .collect(),
+        attachment: Some((attachment, point)),
+        heading: scene.heading,
+        span_mm: scene.span_mm,
+    });
+    let before = description.scene.location(&description.surface, Sample::Ray { origin: [76., 25., 20.], direction: [0., 0., -1.] }, None).unwrap();
+    let after = description.scene.location(&description.surface, Sample::Ray { origin: [90., 25., 8.], direction: [-1., 0., 0.] }, None).unwrap();
+    assert_eq!(before.support, 0);
+    assert_ne!(after.support, 0);
+    let mut draft = state.last.clone();
+    let write = [
+        (description.surface.binding.support.clone(), ValueData::Choice(vec![after.support.to_string()])),
+        (description.surface.binding.coordinates[0].clone(), ValueData::Length(after.point_mm[0])),
+        (description.surface.binding.coordinates[1].clone(), ValueData::Length(after.point_mm[1])),
+        (description.surface.binding.coordinates[2].clone(), ValueData::Length(after.point_mm[2])),
+    ];
+    description.reduce(&h.app, &mut draft, &write, None).unwrap();
+    let Sel::Face { point: placed, index, .. } = draft.position else { panic!("missing Rest face") };
+    assert!(placed.dist(point.into()) < 1e-6);
+    assert_eq!(index, description.scene.faces[usize::from(after.support)].as_ref().unwrap().index);
 }

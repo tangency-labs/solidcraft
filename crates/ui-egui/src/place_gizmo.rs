@@ -34,7 +34,7 @@ pub(crate) mod frame_anchor;
 mod hole;
 mod look;
 mod primitive;
-mod rest;
+pub(crate) mod rest;
 mod snap_fit;
 
 use crate::ui_kit::BackingTooltipExt as _;
@@ -237,7 +237,6 @@ static TOOLS: &[&Spec] = &[
     &emboss::SPEC,
     &hole::SPEC,
     &primitive::SPEC,
-    &rest::SPEC,
     &snap_fit::SPEC,
 ];
 
@@ -284,7 +283,7 @@ pub(crate) fn arrow_clearance(app: &SolveApp, d: &Dialog) -> f32 {
 /// Does this command's face place also snap to sketch points on the face, so its marker can be
 /// dragged onto one?
 pub(crate) fn snaps_to_points(app: &SolveApp, id: &str) -> bool {
-    app.preferences.placement_handles && TOOLS.iter().any(|s| s.snap_commands.contains(&id))
+    app.preferences.placement_handles && (id == "plastic.rest" || TOOLS.iter().any(|s| s.snap_commands.contains(&id)))
 }
 
 /// The hit rectangle registered for a placement marker or the ring's drag grip.

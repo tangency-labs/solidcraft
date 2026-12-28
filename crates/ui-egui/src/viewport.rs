@@ -658,6 +658,7 @@ pub struct ViewportState {
     pub(crate) joint_drag: Option<crate::joint_drag::Drag>,
     pub(crate) joint_handles: Option<crate::joint_handles::Mode>,
     pub(crate) joint_offsets: Option<crate::joint_handles::offsets::State>,
+    pub(crate) rest_handles: Option<crate::place_gizmo::rest::State>,
     /// A joint drag drawn by moving its bodies on the GPU (`viewport_joint_motions.rs`).
     pub(crate) joint_motions: Option<joint_motions::DragMotions>,
     /// A free part being dragged to a new place (#2804).
@@ -13724,6 +13725,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
     crate::joint_handles::offsets::paint(app, ui, &painter, resp.id);
+    crate::place_gizmo::rest::paint(app, ui, &painter, &proj, resp.id);
     paint_lost_sources(app, &painter, &proj);
     overlays(app, &painter, &proj);
     crate::feature_dims::provider::prepare(app);
