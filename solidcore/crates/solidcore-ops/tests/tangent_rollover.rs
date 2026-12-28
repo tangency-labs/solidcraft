@@ -6576,7 +6576,8 @@ fn post_on_a_rounded_disc(height: f64, rim: f64) -> Body {
     let base = make_cylinder([0.0, 0.0, -5.0], 13.0, 5.0).unwrap();
     let post = make_cylinder([0.0; 3], 7.0, height).unwrap();
     let b = boolean(base, post, BooleanOp::Union).unwrap().unwrap();
-    let e = edge_at(&b, [13.0, 0.0, 0.0]);
+    // (clear of the seam)
+    let e = edge_at(&b, [13.0 * det::cos(1.0), 13.0 * det::sin(1.0), 0.0]);
     blend(&b, Blend::Round, &[e], &[rim], &[], Corners::Filled).unwrap();
     b
 }
@@ -6630,7 +6631,7 @@ fn a_foot_round_larger_than_its_post_is_high_rolls_onto_the_round_of_the_ledge_s
 fn a_foot_round_too_large_for_its_post_beside_a_rounded_rim_names_the_largest_that_rolls_on_it() {
     fixes();
     let b = post_on_a_rounded_disc(4.5, 3.0);
-    let e = edge_at(&b, [7.0, 0.0, 0.0]);
+    let e = edge_at(&b, [7.0 * det::cos(1.0), 7.0 * det::sin(1.0), 0.0]);
     match blend(&b, Blend::Round, &[e], &[4.7], &[], Corners::Filled) {
         Err(Error::TooLarge { size, .. }) => {
             assert!(
