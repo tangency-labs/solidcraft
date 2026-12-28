@@ -7575,6 +7575,64 @@ mod tests {
         }
     }
 
+    /// #24356 with the sheets of #38412: three of them end on the floors' seam x = 0, y from -50 to
+    /// 0, and an edge joins two, so one is always left there and is named by the seam's middle,
+    /// (0, -25, 0). That holds in every order, with floor A given either way up, and whether the
+    /// floors are sewn in that order or brought to face one way by turning one over or by sewing the
+    /// seam again: four sheets of four edges with three joined have 10 open edges each time.
+    #[test]
+    fn stitch_names_the_sheet_left_at_a_seam_however_the_floors_come_to_face_one_way() {
+        let said = "remains open (boundary edges: 10). 1 edge lies along an edge that two other faces already share, near (0.000, -25.000, 0.000): \
+                    an edge joins only two faces, so the faces there are not all joined.";
+        for turned in [false, true] {
+            let mut s = Session::default();
+            flat_sheets(&mut s, &FLOORS_AND_WALLS);
+            if turned {
+                run(&mut s, "surface.reverse_normal", json!({"body": "A"}));
+            }
+            for code in 0..256_usize {
+                let order = [code / 64, code / 16 % 4, code / 4 % 4, code % 4];
+                if (0..4).any(|i| !order.contains(&i)) {
+                    continue;
+                }
+                let picked = order.map(|i| FLOORS_AND_WALLS[i].0);
+                for one_way in [true, false] {
+                    let reply = run(&mut s, "surface.stitch", json!({"bodies": picked, "faces_one_way": one_way}));
+                    assert_eq!(reply["warning"], format!("Stitch result `{}` {said}", picked[0]), "{picked:?} {turned} {one_way}");
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+        }
+    }
+
+    /// Three floors with a wall on each of their two seams, the floors given facing each of the 8
+    /// ways: one sheet is left on each seam, so two edges are named, the first by the middle of its
+    /// seam, (0, -25, 0) or (50, -25, 0). Without W1 floors B and C are turned over, with it the
+    /// seams are sewn again. Five sheets with two edges joined and six with four both leave 16 open.
+    #[test]
+    fn stitch_names_the_sheets_left_at_both_seams_of_three_floors() {
+        for (with_w1, order) in [(false, vec!["A", "C", "B", "W2", "W3"]), (true, vec!["A", "C", "B", "W1", "W2", "W3"])] {
+            let sheets: Vec<FlatSheet> = FLOORS_AND_WALLS.into_iter().filter(|sheet| with_w1 || sheet.0 != "W1").chain(THIRD_FLOOR).collect();
+            for turn in 0..8 {
+                let mut s = Session::default();
+                flat_sheets(&mut s, &sheets);
+                for (i, floor) in ["A", "B", "C"].iter().enumerate() {
+                    if turn >> i & 1 == 1 {
+                        run(&mut s, "surface.reverse_normal", json!({"body": floor}));
+                    }
+                }
+                let reply = run(&mut s, "surface.stitch", json!({"bodies": order}));
+                let said = reply["warning"].as_str().unwrap();
+                let start =
+                    "Stitch result `A` remains open (boundary edges: 16). 2 edges each lie along an edge that two other faces already share, ";
+                assert!(said.starts_with(start), "{order:?} {turn}: {said}");
+                assert_eq!(said.matches("already share").count(), 1, "{order:?} {turn}: {said}");
+                let at = named_point(said);
+                assert!(at == [0.0, -25.0, 0.0] || at == [50.0, -25.0, 0.0], "{order:?} {turn}: {said}");
+            }
+        }
+    }
+
     /// Two 50 mm floors on z = 0 and three 35 mm walls, the first floor given facing the other way:
     /// up from its edge x = 0, down from its edge y = 50, and up from the second floor's edge there,
     /// so that wall and the one below meet in the corner of both floors. The kernel refuses this

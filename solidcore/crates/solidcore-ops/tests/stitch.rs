@@ -560,6 +560,44 @@ fn a_floor_beside_the_others_is_turned_over_and_keeps_their_joints() {
     assert_eq!(turned, 64);
 }
 
+/// The sheets of [`a_floor_beside_the_others_is_turned_over_and_keeps_their_joints`] in every order
+/// and facing every way: three end on the seam x = 0, z = 0, y from -50 to 0, so one is left there
+/// with its edge open. [`edges_on_shared_edges`] lists that one edge and the one two others share,
+/// both the whole seam, whether a sheet was turned over, the seam sewn again or nothing changed.
+#[test]
+fn the_sheet_left_at_a_seam_is_listed_whichever_way_the_floors_came_to_face() {
+    all_fixes();
+    let sheets = floors_and_walls(flat_floor());
+    for code in 0..256_usize * 16 {
+        let (code, turn) = (code / 16, code % 16);
+        let order = [code / 64, code / 16 % 4, code / 4 % 4, code % 4];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        let given = order.map(|i| {
+            let sheet = gather(&[&sheets[i].1]).unwrap();
+            if turn >> i & 1 == 1 {
+                sheet.turn_over_listed(&[0]).unwrap();
+            }
+            sheet
+        });
+        let (made, _) = stitch_sheets(gather(&given.each_ref()).unwrap(), 1e-6).unwrap();
+        let (rec, places) = made.to_record().unwrap();
+        let on = edges_on_shared_edges(&made, &places, 1e-6).unwrap();
+        assert_eq!(on.len(), 1, "{order:?} {turn}: {on:?}");
+        let (edge, shared) = (&rec.edges[on[0].edge], &rec.edges[on[0].shared]);
+        assert_eq!((edge.uses.len(), shared.uses.len()), (1, 2));
+        for e in [edge, shared] {
+            let mut ends = e.vertices.map(|v| rec.vertices[v as usize].point);
+            ends.sort_by(|p, q| p[1].total_cmp(&q[1]));
+            for (end, y) in ends.iter().zip([-50.0, 0.0]) {
+                let off = end[0].abs().max((end[1] - y).abs()).max(end[2].abs());
+                assert!(off < 1e-9, "{order:?} {turn}: {ends:?}");
+            }
+        }
+    }
+}
+
 /// A, B and the wall on their seam alone: no second wall ties the wall's side to A's, so nothing
 /// turns B over, and the three are sewn as [`stitch`] sews them, record for record.
 #[test]
