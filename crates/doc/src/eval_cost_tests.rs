@@ -130,6 +130,8 @@ pub(crate) struct Counts {
     /// Edges whose sampled points a blend's edge picks were measured against to find their
     /// edges on the body (`resolve_edges`).
     pub pick_edge_measures: usize,
+    /// Shells whose cavity was cut out with its opened faces on the body's, not pushed out of the way.
+    pub level_shell_cuts: usize,
     /// Faces measured from a point in a kernel call of their own ([`crate::hole_reference::exact_face_distances`]).
     pub faces_alone: usize,
 }
@@ -195,6 +197,7 @@ thread_local! {
             pick_samplings: 0,
             surface_compares: 0,
             pick_edge_measures: 0,
+            level_shell_cuts: 0,
             faces_alone: 0,
         })
     };
@@ -431,6 +434,7 @@ pub(crate) fn add(delta: Counts) {
         pick_samplings,
         surface_compares,
         pick_edge_measures,
+        level_shell_cuts,
         faces_alone,
     } = delta;
     count(|c| {
@@ -492,6 +496,7 @@ pub(crate) fn add(delta: Counts) {
         c.pick_samplings += pick_samplings;
         c.surface_compares += surface_compares;
         c.pick_edge_measures += pick_edge_measures;
+        c.level_shell_cuts += level_shell_cuts;
         c.faces_alone += faces_alone;
     });
 }
@@ -810,6 +815,96 @@ fn stopped_face_measurements_can_be_retried() {
     });
     assert_eq!(body.joint_faces().unwrap().len(), 6);
     assert!((measured_area(&body, 0.01) - 52.0).abs() < 1e-8);
+}
+
+/// #42475: a Shell outward tries two ways to open a face. Stopped at any moment of either it stops:
+/// it never answers with one way's refusal, or with a body only half made.
+#[test]
+fn a_shell_outward_stops_wherever_it_is_cancelled() {
+    let mut doc = Document::new("stopped shell");
+    block(&mut doc, "P", Vec3::ZERO, [40.0, 30.0, 10.0]);
+    let upper = serde_json::json!({
+        "type": "box", "corner": [0, 0, 10], "length": "20", "width": "30", "height": "10", "operation": "join", "participants": ["P"],
+    });
+    doc.add_feature(serde_json::from_value(upper).unwrap(), Some("Upper")).unwrap();
+    let part = doc.clone();
+    // A model of its own each time: copies share a cache, and would take the Shell from it.
+    let before = || {
+        let mut model = Model::new();
+        model.evaluate(&part);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        model
+    };
+    // The side that ends in the inside corner: the push cuts the wall there, so both ways are tried.
+    let shell = serde_json::json!({"type": "shell", "faces": [[20, 15, 15]], "thickness": "2", "direction": "outside", "body": "P"});
+    let shell = doc.add_feature(serde_json::from_value(shell).unwrap(), Some("Shell")).unwrap();
+    let right = |model: &Model| {
+        let volume = kernel::measure(&model.state().bodies[0].body).unwrap().volume;
+        // (44 x 14 + 22 x 10) x 34 less the part, (40 x 10 + 20 x 10) x 30
+        assert!((volume - 10_424.0).abs() < 1e-6 * 10_424.0, "{volume}");
+    };
+    let mut whole = before();
+    whole.evaluate(&doc);
+    assert!(whole.result(shell).unwrap().error.is_none(), "{:?}", whole.results);
+    right(&whole);
+    // Stopped at the `polls`-th check the kernel makes for a stop: a count of its work, not of time.
+    // Whether the count stopped it, and whether the Shell was then under way.
+    let stopped_at = |polls: u64| -> (bool, bool) {
+        let mut cut_short = before();
+        let ((), stopped) = kernel::within_polls(polls, || {
+            cut_short.evaluate(&doc);
+        });
+        match cut_short.result(shell).map(|r| r.error.clone()) {
+            // (stopped before its turn, the Shell has no answer yet)
+            None => assert!(stopped && cut_short.is_stale(), "stopped at check {polls}: it is to be evaluated again"),
+            Some(Some(error)) => {
+                assert!(error.contains("cancelled") || error.contains("stopped"), "stopped at check {polls}: {error}");
+                assert!(stopped && cut_short.is_stale(), "stopped at check {polls}: it is to be evaluated again");
+                return (true, true);
+            }
+            Some(None) => right(&cut_short),
+        }
+        (stopped, false)
+    };
+    let mut enough: u64 = 16;
+    while stopped_at(enough).0 {
+        enough *= 2;
+        assert!(enough < 1 << 40, "the Shell never ends");
+    }
+    // Between a half and all of its work, the first way to cut the opening and the second are both
+    // under way in turn.
+    let under_way = (1..16).filter(|part| stopped_at(enough / 16 * part).1).count();
+    assert!(under_way >= 7, "only {under_way} of 15 tries stopped the Shell under way, of {enough} checks");
+}
+
+/// The long side of a sweep, opened by a Shell to both sides: the fast work refuses to push it out of
+/// the way of the cut, the proofs do it. Cut out with the side where it was, two long curved faces lay
+/// on each other, and the Shell took twice as long.
+#[test]
+fn the_long_side_of_a_sweep_is_pushed_out_of_the_way_of_a_shell() {
+    let mut doc = Document::new("opened sweep");
+    let profile = add_circle_sketch(&mut doc, 0, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 7.0, "c");
+    let mut bend = Sketch::new();
+    // (y runs down world Z in XZ)
+    let pts = [[0.0, 0.0], [2.0, -14.0], [10.0, -26.0]].map(|[x, y]| bend.add_point(Vec2::new(x, y), None).unwrap()).to_vec();
+    let spline = solidcraft_sketch::CurveKind::Spline { pts, handles: Vec::new(), degree: 3, control: false, periodic: false, nurbs: None };
+    bend.add_curve(spline, Some("p")).unwrap();
+    let path = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: bend }, None).unwrap();
+    let sweep = serde_json::json!({"type": "sweep", "sketch": profile, "profiles": {"type": "all"}, "path_sketch": path, "path": ["p"], "operation": "new_body"});
+    let sweep = doc.add_feature(serde_json::from_value(sweep).unwrap(), Some("Sweep")).unwrap();
+    doc.feature_mut(sweep).unwrap().body_names = vec!["P".into()];
+    // A point on the side, 7 mm beside the bend's middle point.
+    let shell = serde_json::json!({"type": "shell", "faces": [[2, 7, 14]], "thickness": "1.2", "direction": "both", "body": "P"});
+    let shell = doc.add_feature(serde_json::from_value(shell).unwrap(), Some("Shell")).unwrap();
+    doc.certify_geometry = false;
+    let mut model = Model::new();
+    let work = kernel::rigor::following_designs(|| counted(|| model.evaluate(&doc)));
+    assert!(model.result(shell).unwrap().error.is_none(), "{:?}", model.results);
+    // What is left of the walls: a round plate at each end.
+    let volume: f64 = model.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).sum();
+    let plates = 2.0 * std::f64::consts::PI * 49.0 * 1.2;
+    assert!((volume - plates).abs() < 1e-5 * plates, "{volume}, want {plates}");
+    assert_eq!(work.level_shell_cuts, 0, "{work:?}");
 }
 
 /// Face measurements take any tolerance and stay bounded: a hostile tolerance answers as the
@@ -5122,6 +5217,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
@@ -5763,6 +5859,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -5920,6 +6017,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -13005,6 +13103,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 auto_thread_diameter: false,
                 saved_drill_for: None,
                 clearance: None,
+                allowance: None,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,
@@ -13961,6 +14060,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 connectors: Vec::new(),
                 leave: [None, None],
                 continuity: [kernel::Continuity::G0; 2],
+                keep_circle_starts: false,
                 rails_leaning: false,
                 measured_spacing: true,
                 measured_ends: true,
@@ -15489,6 +15589,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 connectors,
                 leave,
                 continuity: [kernel::Continuity::G0; 2],
+                keep_circle_starts: false,
                 rails_leaning: false,
                 measured_spacing: true,
                 measured_ends: true,
@@ -15922,6 +16023,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     auto_thread_diameter: false,
                     saved_drill_for: None,
                     clearance: None,
+                    allowance: None,
                     thread_depth: None,
                     hand: Default::default(),
                     thread_class: None,
@@ -17382,11 +17484,13 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         living_hinge: None,
         mating: None,
         plane_trim_pieces: None,
+        name_kept_by: None,
         pattern_left_out: None,
         moved: None,
         pattern_body_layout: None,
         member_ends: None,
         named_faces: None,
+        rib_bounds: None,
         added_threads: Arc::from([]),
         modelled_threads: None,
         clear_of: Arc::from([]),

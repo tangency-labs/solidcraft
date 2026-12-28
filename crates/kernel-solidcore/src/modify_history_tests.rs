@@ -1606,6 +1606,35 @@ fn thicken_a_skewed_corner_keeps_the_sides_of_the_sheet() {
     assert_eq!(origins(Vec3::new(50.149_256, 43.507_444, 50.0)), [edge(edge_at(&s, Vec3::new(50.0, 45.0, 50.0)))], "{h:?}");
 }
 
+/// tangency-labs/solidcraft#13618: a hull's bottom and topside, meeting along a sharp chine and
+/// narrowing along it, thickened half each way: two half walls joined across the skin. Each face's
+/// two skins are named as one wall's are: the one in front its offset, the one behind the face
+/// itself, moved. Nothing of the skin is left inside, and every other face stands on an edge of
+/// it, the steps at the chine's two ends on the chine.
+#[test]
+fn thicken_a_narrowing_hull_half_each_way_names_both_skins() {
+    use solidcraft_kernel_api::nets::{ControlNets as _, NetInput};
+    let patch = |point: &dyn Fn(f64, f64) -> [f64; 3]| {
+        let thirds = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let points = thirds.iter().map(|s| thirds.iter().map(|v| point(*s, *v)).collect()).collect();
+        crate::backend::Solidcore.sheet_from_net(&NetInput { degree: [3, 3], knots: None, points, weights: None }).unwrap().0
+    };
+    let beam = |s: f64| 100.0 * (1.0 - 0.3 * s * s);
+    let bottom = patch(&|s, v| [300.0 * s, beam(s) * v, 20.0 * v]);
+    let topside = patch(&|s, v| [300.0 * s, beam(s) + 15.0 * v, 20.0 + 60.0 * v]);
+    let skin = crate::stitch(&[&bottom, &topside], 1e-6).unwrap();
+    let hull = crate::thicken(&skin, 2.0, true).unwrap();
+    let h = hull.history().unwrap();
+    h.check(&hull, &[&skin]).unwrap();
+    for f in 0..2 {
+        assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: f }]).len(), 1, "{h:?}");
+        assert_eq!(with(h, &[face(f)]).len(), 1, "{h:?}");
+    }
+    assert_eq!(blends(h).len(), h.faces.len() - 4, "{h:?}");
+    let on_edges: std::collections::BTreeSet<Vec<FaceOrigin>> = blends(h).into_iter().collect();
+    assert_eq!(on_edges.len(), 7, "walls on the skin's six rim edges, and the steps on its chine: {h:?}");
+}
+
 #[test]
 fn mirrored_copy_keeps_every_face_and_edge() {
     let b = ell();
