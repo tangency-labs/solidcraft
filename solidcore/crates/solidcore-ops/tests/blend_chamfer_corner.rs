@@ -4494,6 +4494,69 @@ fn a_chamfer_round_a_slot_in_a_cylinder_has_its_size_in_the_middle_of_the_round_
     }
 }
 
+/// A slot that runs out at the end of a cylinder, as deep as the chamfer round its rim: the sides
+/// keep the size by offsets that leave the middle of the round end 6 to 18 % too small, where the
+/// cylinder does not bend across it. Such a chamfer is refused with a size that fits, picked with
+/// both sides or with one, and never built too small. A smaller one is built.
+#[test]
+fn a_chamfer_as_deep_as_a_slot_that_runs_out_is_refused_not_built_too_small() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    for (r, width, depth) in [
+        (22.0_f64, 1.0_f64, 0.2_f64),
+        (50.0, 2.284, 0.9387),
+        (22.0, 2.9931, 0.9943),
+    ] {
+        let half = width / 2.0;
+        let y = r - depth - 5.0;
+        let line = |start, end| Curve::Line { start, end };
+        let outline = [
+            line([half, y, -5.0], [half, y, 8.0]),
+            Curve::Arc {
+                center: [0.0, y, 8.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: half,
+                start: 0.0,
+                end: std::f64::consts::PI,
+            },
+            line([-half, y, 8.0], [-half, y, -5.0]),
+            line([-half, y, -5.0], [half, y, -5.0]),
+        ];
+        let combine =
+            |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+        let up = [0.0, 1.0, 0.0];
+        let tool = extrude(&outline, up, 15.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let core = solidcore_ops::make_cylinder([0.0, 0.0, -9.0], r - depth, 60.0).unwrap();
+        let tool = combine(tool, core, BooleanOp::Subtract);
+        let cylinder = solidcore_ops::make_cylinder([0.0; 3], r, 30.0).unwrap();
+        let slotted = combine(cylinder, tool, BooleanOp::Subtract);
+        let side = |x: f64| edge_at(&slotted, [x, det::sqrt(r * r - half * half), 4.0]);
+        let chain = solidcore_ops::tangent_chain(&slotted, None, &[side(-half)], &[], 0.17)
+            .unwrap()
+            .members;
+        assert_eq!(chain.len(), 3, "{r} {width}");
+        let one_side: Vec<_> = chain.iter().copied().filter(|e| *e != side(half)).collect();
+        assert_eq!(one_side.len(), 2, "{r} {width}");
+        for picked in [&chain, &one_side] {
+            let what = format!("radius {r}, width {width}, {} picked", picked.len());
+            let chamfered = |size: f64| {
+                let b = slotted.copy().unwrap();
+                let second = ChamferSecond::Distance(size);
+                chamfer_sides_facing(&b, picked, size, second, up).map(|()| b)
+            };
+            match chamfered(depth) {
+                Err(Error::TooLarge { size, .. }) => {
+                    assert!(size > 0.9 * depth && size < depth, "{what}: {size}");
+                }
+                other => panic!("{what}: {:?}", other.map(|_| "built")),
+            }
+            let b = chamfered(depth / 2.0).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        }
+    }
+}
+
 /// The L of solidcraft#41764, 12 high, its inside corner's edge upright at the origin and its
 /// walls 30 long, with the wall `y = 0`'s foot chamfered `first`, then the wall `x = 0`'s
 /// `second`, each its height up the wall and its width along the floor.

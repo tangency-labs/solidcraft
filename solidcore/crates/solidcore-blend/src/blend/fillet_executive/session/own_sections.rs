@@ -162,10 +162,11 @@ fn laws_of(from: [f64; 2], to: [f64; 2], least: f64) -> Result<Option<OffsetLaws
 /// How each of `members` is chamfered where its chain is one of this module's, `None` for the
 /// others. Such a chain is open, of one size and without a knife edge. Each edge on it lies
 /// between planes or has an exact section ([`section_is_exact`]), or lies between two edges that
-/// do (or at the chain's end beside one). The edges with a section of their own agree on the
-/// straight section's offsets within half the body's tolerance: where they do not, the chain is
-/// held station by station. On at least one of them a face bends across the edge so that its own
-/// offsets are not those within it, and two edges with offsets of their own do not meet unless
+/// do (or at the chain's end beside one) and does not go round from one bent section to another
+/// alike ([`goes_round`]). The edges with a section of their own agree on the straight section's
+/// offsets within half the body's tolerance: where they do not, the chain is held station by
+/// station. On at least one of them a face bends across the edge so that its own offsets are not
+/// those within it, and two edges with offsets of their own do not meet unless
 /// those agree within it.
 ///
 /// # Errors
@@ -206,6 +207,27 @@ pub(super) fn own_sections(
         }
     }
     Ok(out)
+}
+
+/// Whether edge `e` turns by more than 120 degrees from its one end to the other: well past the
+/// right angle of the round between a straight edge and a square end.
+///
+/// # Errors
+///
+/// Those of the topology reads and the evaluations.
+fn goes_round(k: &Kernel, b: &crate::Brep, e: EdgeId) -> Result<bool> {
+    let ivl = edge::interval(b, e)?;
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    let mut ways = [Point3::default(); 2];
+    for (way, (t, on_left)) in ways.iter_mut().zip([(ivl.min(), false), (ivl.max(), true)]) {
+        if let Some(along) = curve.evaluate(k, t, 1, on_left, true)?.get(1) {
+            *way = along.unitize()?;
+        }
+    }
+    let [start, end] = ways;
+    Ok(start.dot(end) < -0.5)
 }
 
 /// [`own_sections`] of one chain, in its members' order; `None` where it is not one of them.
@@ -295,15 +317,23 @@ fn own_chain(
         for (slot, v) in next.iter_mut().zip(at) {
             *slot = match beside(here, v).as_slice() {
                 [] => None,
-                [Some((offsets, _))] => Some(turned(*offsets, m.on_second)),
+                [Some(own)] => Some(*own),
                 _ => return Ok(None),
             };
         }
-        let (from, to) = match next {
+        let ((from, bent_there), (to, _)) = match next {
             [Some(from), Some(to)] => (from, to),
             [Some(one), None] | [None, Some(one)] => (one, one),
             [None, None] => return Ok(None),
         };
+        // An edge that goes round from one bent section to another alike (the round end of a slot
+        // that runs out at a cylinder's end) needs other offsets in its middle, as above. At the
+        // chain's end there is no other to compare with: how far the edge turns says it.
+        let both = next.iter().all(Option::is_some);
+        if (both && bent_there && !apart(from, to)) || goes_round(k, b, m.id)? {
+            return Ok(None);
+        }
+        let [from, to] = [from, to].map(|offsets| turned(offsets, m.on_second));
         let Some(laws) = laws_of(from, to, 8.0 * b.tolerance())? else {
             return Ok(None);
         };
