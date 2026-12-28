@@ -87,7 +87,7 @@ pub fn edge_closest_point(body: &Body, edge: usize, at: Vec3) -> Result<Option<V
     match ops.edge_closest_point(order, edge, [at.x, at.y, at.z]) {
         Ok(found) => Ok(found.map(|c| Vec3::new(c.point[0], c.point[1], c.point[2])).filter(|p| p.is_finite())),
         Err(solidcore_ops::Error::Argument) => Ok(None),
-        Err(e) => Err(KernelError::Failed(format!("edge point: {e}"))),
+        Err(e) => Err(crate::body::ops_failure("edge point", e)),
     }
 }
 

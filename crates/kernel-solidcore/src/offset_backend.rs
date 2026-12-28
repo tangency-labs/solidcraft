@@ -920,6 +920,32 @@ pub(crate) fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) ->
     offset_picked(b, (&sb, order), PickedFaces { input, smlib }, &[], distance).map(Some)
 }
 
+/// The faces of `b` that look like a round resting on a sharp edge and that a move of the faces at
+/// `at` leaves behind (#42589): their moving takes the round's place away, and the kernel cannot
+/// make it again. `motion` is [`transform_face`]'s translation, origin, axis and angle, none for
+/// [`offset_faces`]. An arc somebody drew can look the same: only the design knows. None for a mesh,
+/// a body another kernel holds, or one whose face order is not known. With each the moved face
+/// that holds the edge, none where the wall the round is tangent to moves.
+///
+/// # Errors
+/// A point on no face; the kernel's failure.
+pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+    const NAME: &str = "rounds on edges";
+    if b.is_mesh() || b.held_body().is_some() {
+        return Ok(Vec::new());
+    }
+    let (sb, order) = smlib_operand_ordered(b)?;
+    let Some(order) = order else { return Ok(Vec::new()) };
+    let picked = picked_faces(NAME, b, &sb, Some(&order), at, motion.is_none())?;
+    let motion = motion.map(|(translate, origin, axis, angle)| (translate.into(), origin.into(), axis.into(), angle));
+    let left = sb.rounds_left_on_edges(&picked.smlib, motion).map_err(|e| failed(NAME, "find", e))?;
+    if order.faces.is_empty() {
+        return Ok(left);
+    }
+    let own = |f: usize| order.faces.get(f).copied();
+    Ok(left.into_iter().filter_map(|(round, by)| Some((own(round)?, by.and_then(own)))).collect())
+}
+
 /// The faces `picked` of `b` moved by `distance`. `sb` is the SMLib form `b` keeps, with its
 /// numbering, and `at` the points that picked the faces, where points did.
 fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFaces, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
