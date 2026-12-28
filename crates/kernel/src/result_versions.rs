@@ -117,13 +117,13 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 303),
-    (Family::Boolean, 292),
-    (Family::Blend, 598),
-    (Family::Offset, 658),
-    (Family::Split, 245),
-    (Family::Exchange, 199),
-    (Family::Sketch, 42),
+    (Family::Make, 359),
+    (Family::Boolean, 356),
+    (Family::Blend, 722),
+    (Family::Offset, 802),
+    (Family::Split, 291),
+    (Family::Exchange, 233),
+    (Family::Sketch, 55),
 ];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
@@ -314,6 +314,18 @@ mod tests {
         let opts = crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::Distance(1.0), neighbours: false, angle: 0.0 };
         let _ = crate::extend_surface(&sheet, &[], &opts);
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
+    }
+
+    /// A Thicken whose thickness varies is a slab (the offset family) cut back by a boolean: both
+    /// number it (#34045). A solid is refused, and marks them all the same.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_tapered_thicken_marks_the_offset_and_boolean_families() {
+        use solidcraft_kernel_api::record::Vec3;
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let _ = take_used();
+        let _ = crate::thicken_tapered(&solid, Vec3::new(0.0, 0.0, 0.0), 1.0, Vec3::new(1.0, 0.0, 0.0), 2.0, false);
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Boolean, Family::Offset]);
     }
 
     /// Surface Extend up to a body that grows its target ([`crate::extend_surface_growing_target`])
