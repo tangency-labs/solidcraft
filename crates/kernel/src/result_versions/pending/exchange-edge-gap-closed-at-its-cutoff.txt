@@ -1,0 +1,1 @@
+exchange: an imported edge's gap from its trim is bounded more tightly where the trim crosses a knot of its face, and one within a hundredth of the edge's tolerance of half that tolerance is given twice its proved bound, at most a fiftieth over the tolerance, where it was bisected before (#37028)
