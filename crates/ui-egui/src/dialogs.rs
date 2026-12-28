@@ -9584,6 +9584,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
     if applied && apply_again {
         d.preselection = None;
         d.other_hole_placement = None;
+        if matches!(d.kind, Kind::Move { .. }) {
+            crate::dialogs_move::clear_directions(&mut d);
+        }
         if let Kind::Weld(state) = &mut d.kind {
             crate::dialogs_weld::applied_again(app, state);
         }
@@ -12903,6 +12906,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // Each end's continuity, as the dialog shows it (#20545).
             p["continuity"] = json!(continuity.map(solidcraft_engine::kernel::Continuity::as_str));
+            // Keep circle start points, once ticked or unticked.
+            if let Some(keep) = d.extra.get("keep_circle_starts").and_then(Value::as_bool) {
+                p["keep_circle_starts"] = json!(keep);
+            }
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {
@@ -13551,7 +13558,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("inspect.section", p)
         }
-        Kind::Move { .. } => return crate::dialogs_move::commands(app, d),
+        Kind::Move { .. } => return crate::dialogs_move::commands_for(app, d, preview),
         Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } => {
             let folder = crate::hole_folder::active(d);
             let position_start = d.extra.get("from_position").and_then(Value::as_bool);
@@ -17376,7 +17383,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, continuity, .. } => {
+        FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, continuity, keep_circle_starts, .. } => {
             // A section on a flat 3D sketch loop (#32026) has no profile pick to show: the dialog
             // would drop it on OK, so the loft is not edited here (timeline.redefine edits it).
             if sections.iter().any(|sec| !sec.loop_3d.is_empty()) {
@@ -17408,6 +17415,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     .collect();
             }
             crate::loft_handles::restore(&mut d.extra, connectors, leave);
+            if *keep_circle_starts {
+                d.extra.insert("keep_circle_starts".into(), json!(true));
+            }
             d
         }
         FeatureKind::Sweep {
