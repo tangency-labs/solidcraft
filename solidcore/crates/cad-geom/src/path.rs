@@ -1171,7 +1171,8 @@ pub fn folding_bend(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> Option<F
 
 /// The farthest the outlines `segs` on `plane` reach from `start` along `d`, never more than
 /// they really do: exactly for lines and arcs, by 65 points on a free-form piece.
-fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
+#[must_use]
+pub fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
     let along = |q: Vec2| crate::vector::dot((plane_to_world(plane, q) - start).into(), d.into());
     let toward = Vec2::new(
         crate::vector::dot(plane.x.into(), d.into()),
