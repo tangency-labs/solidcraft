@@ -1883,15 +1883,16 @@ fn keep_places_on_first_sheet(
     let placed_doc = s.placed_document();
     let shown = placed_doc.body_frames_with_source(&state);
     // Where a sheet is shown: the first in the placement it is named in, else in the active one if it
-    // is the active component's, else in its part's first; without one, as the feature is built.
+    // is the active component's or one's that is around it (as around a part made for the thickened
+    // sheet, `new_component`), else in its part's first; without one, as the feature is built.
     let frame = |sheet: &str| -> Option<solidcraft_doc::Mat> {
         let body = sheet_now(&state, sheet)?;
         let of_sheet = || shown.iter().filter(move |(_, own, ..)| *own == body.name);
         let named = given.filter(|given| bodies.first().is_some_and(|own| own == sheet) && *given != sheet);
-        let in_active = |component: u64, path: &Vec<u64>| component == s.active_component && s.active_occurrence_path.as_ref() == Some(path);
+        let around_active = |path: &[u64]| s.active_occurrence_path.as_ref().is_some_and(|active| active.starts_with(path));
         let placed = named
             .and_then(|named| of_sheet().find(|(world, ..)| world == named))
-            .or_else(|| of_sheet().find(|(_, _, component, path, _)| in_active(*component, path)))
+            .or_else(|| of_sheet().find(|(_, _, _, path, _)| around_active(path)))
             .or_else(|| of_sheet().next());
         let as_built = || placed_doc.placed_body_frame(body, &placed_doc.component_transform(placed_doc.model_body_component(body)));
         Some(placed.map_or_else(as_built, |(.., m)| *m))
@@ -11920,6 +11921,63 @@ mod tests {
         changed["param_names"][1] = json!("");
         let reply = run(&mut t, "timeline.add", json!({ "feature": changed }));
         assert!(reply["error"].is_null() && reply["warning"].as_str().is_some_and(|said| said.contains("are dropped")), "{reply}");
+        // nor is it where they are dropped for the design's units
+        changed["distance"] = json!("2");
+        changed["face_distances"][1] = json!("1/4");
+        changed["distances_saved_with"]["inputs"]["units"] = json!("in");
+        let mut t = Session::default();
+        l(&mut t);
+        run(&mut t, "parameters.add", json!({"name": changed["param_names"][2], "expression": "1"}));
+        let reply = run(&mut t, "timeline.add", json!({ "feature": changed }));
+        assert!(reply["error"].is_null(), "{reply}");
+        assert!(reply["warning"].as_str().is_some_and(|said| said.contains("saved with `in` as the design's units")), "{reply}");
+        // an older build has no names for them in the step: they get those they were saved under, and
+        // what follows in the script reads the second, 4 mm, by its own
+        let mut t = Session::default();
+        l(&mut t);
+        let mut older = in_file(&s);
+        let names = older["param_names"].clone();
+        older["param_names"] = json!([names[0]]);
+        run(&mut t, "timeline.add", json!({ "feature": older }));
+        assert_eq!(json!(t.doc.find_feature("Off").unwrap().param_names), names);
+        run(&mut t, "solid.box", json!({"length": names[2], "width": 5, "height": 5, "corner": [0, 50, 0], "body_name": "Follows"}));
+        assert!((volume(&t, "Follows") - 4.0 * 5.0 * 5.0).abs() < 1e-9, "{}", volume(&t, "Follows"));
+    }
+
+    /// A list given in an edit says each pick's own distance, also where they are all as long (#34044):
+    /// on the L of `offset_surface_takes_a_distance_per_face`, 10 · (40 + d1 + d2), [2, 4] made [5, 5] is
+    /// 500 and each keeps its name, so a box as long as the second is 5 mm; with the picks given in the
+    /// other order each name goes with its pick; and the second made 1 by its name moves face 2 alone,
+    /// 460. One distance for all is one: 3 is 460, and no list is saved.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_edit_with_a_list_of_equal_distances_keeps_each_picks_name() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        let names = |s: &Session| s.doc.find_feature("Off").unwrap().param_names.clone();
+        let [all, first, second] = <[String; 3]>::try_from(names(&s)).unwrap();
+        run(&mut s, "solid.box", json!({"length": second, "width": 5, "height": 5, "corner": [0, 50, 0], "body_name": "Follows"}));
+        let edit = |s: &mut Session, faces: &Value, distance: Value| {
+            let params = json!({"body": "L", "faces": faces, "distance": distance, "body_name": "O"});
+            run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        };
+        edit(&mut s, &faces, json!([5, 5]));
+        assert_eq!(names(&s), [all.clone(), first.clone(), second.clone()]);
+        assert!((area(&s, "O") - 500.0).abs() < 1e-9, "{}", area(&s, "O"));
+        assert!((volume(&s, "Follows") - 125.0).abs() < 1e-9, "{}", volume(&s, "Follows"));
+        edit(&mut s, &json!([[20, 10, 5], [10, 0, 5]]), json!([5, 5]));
+        assert_eq!(names(&s), [all, second.clone(), first]);
+        run(&mut s, "parameters.change", json!({"name": second, "expression": "1 mm"}));
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9 && (volume(&s, "Follows") - 25.0).abs() < 1e-9, "{}", area(&s, "O"));
+        let follows = s.model.state().body("Follows").unwrap().feature;
+        run(&mut s, "timeline.delete", json!({"features": [follows]}));
+        edit(&mut s, &faces, json!(3));
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9 && names(&s).len() == 1, "{}: {:?}", area(&s, "O"), names(&s));
     }
 
     /// An edit's picks are matched to the saved ones through the placement it picks on (#34044).
@@ -18135,6 +18193,28 @@ mod tests {
         assert_eq!(saved_places(&s, id), along(-10.0, 20.0));
         let left = solids(&s);
         assert!(left.len() == 1 && (left[0] - 1200.0).abs() < 1e-6, "one sheet left: {left:?}");
+    }
+
+    /// A Thicken made as a new component (`new_component`) in the active one of two placements of the
+    /// sheet's part, the second 50 mm along x: the places are where the sheet is shown in that one, so
+    /// 1 to 3 across it is 20·20·2 = 800 from either. Read in the first placement, those of the second
+    /// would be 50 off: 1 + (x - 50)/10, from -4 to -2, 1200.
+    #[test]
+    fn a_varying_thickness_in_a_new_component_is_placed_in_the_active_placement() {
+        for (second, x) in [(false, 0.0), (true, 50.0)] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            square_sheet_20(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let copy = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [50, 0, 0]}))["occurrence"].clone();
+            let active = if second { json!({"component": "Part", "occurrence": copy, "path": [copy]}) } else { json!({"component": "Part"}) };
+            run(&mut s, "component.activate", active);
+            let p = json!({"bodies": ["Sheet"], "thickness": along_x(x, 1.0, x + 20.0, 3.0), "operation": "new_component"});
+            let id = run(&mut s, "surface.thicken", p)["feature"].as_u64().unwrap();
+            let got = solids(&s);
+            assert!(got.len() == 1 && (got[0] - 800.0).abs() < 1e-6, "second {second}: {got:?}, not 800");
+            assert_eq!(saved_places(&s, id).0, [0.0, 20.0].map(|x| cad_values::Vec3::new(x, 0.0, 0.0)));
+        }
     }
 
     /// Sheets given by the features that make them, `Sheet` in Part (moved by 7) and `Next` in the

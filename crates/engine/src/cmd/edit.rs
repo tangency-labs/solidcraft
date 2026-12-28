@@ -6635,8 +6635,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // design's units, `is_stored_length`) keeps each pick's own distance, whatever picks are added,
     // taken away or reordered, and a new pick takes the box's; each goes as a stored length so that
     // a bare number stays millimetres in a design of other units. An edit that changes the box
-    // moves every face by the new distance.
+    // moves every face by the new distance. One that gives a list says each pick's own.
     let mut offset_box_kept = false;
+    let mut offset_list_given = false;
     let mut offset_picks = None;
     if let FeatureKind::SurfaceOffset { distance, face_distances, faces, body, shown_pick, picks_on_bodies, .. } = &old.kind
         && !face_distances.is_empty()
@@ -6660,6 +6661,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let kept = crate::frames::match_saved_picks(&given, &saved, &frames);
         offset_box_kept = super::varying_size::is_stored_length(s, parameters.get("distance"), distance);
+        offset_list_given = parameters.get("distance").is_some_and(Value::is_array);
         // (an edit with no picks is `surface.offset`'s to refuse)
         if offset_box_kept && !given.is_empty() {
             let own = |from: &Option<usize>| stored_length(from.and_then(|i| face_distances.get(i)).unwrap_or(distance));
@@ -7402,10 +7404,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *corners = saved;
     }
     let offset_kept = offset_picks.as_ref().map(|(_, kept)| kept.from.as_slice());
-    // `surface.offset` saves no list of distances that are all the same. Those an edit keeps stay
-    // a list even so: each is still its own pick's, with a name that expressions may read.
+    // `surface.offset` saves no list of distances that are all the same. Those an edit keeps, or
+    // gives as a list, stay a list even so: each is still its own pick's, with a name that
+    // expressions may read.
     let mut sizes_put_back = false;
-    if offset_box_kept
+    if (offset_box_kept || offset_list_given)
         && offset_kept.is_some_and(|kept| kept.iter().any(Option::is_some))
         && let FeatureKind::SurfaceOffset { distance, face_distances, faces, .. } = &mut new.kind
         && face_distances.is_empty()
