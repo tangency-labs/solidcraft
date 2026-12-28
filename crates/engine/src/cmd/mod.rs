@@ -201,6 +201,7 @@ pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
 pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
+pub use features::HEAD_GAP_MM;
 pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub(crate) use features::PLANE_FORMS;
 pub(crate) use features::active_ancestor_frame;
@@ -212,6 +213,7 @@ pub(crate) use features::axis_dir_form;
 pub(crate) use features::axis_expr_form;
 pub(crate) use features::axis_line_object;
 pub(crate) use features::axis_param;
+pub(crate) use features::carry_looks_to_late_pieces;
 pub use features::clearance_diameter;
 pub use features::clearance_sizes;
 pub(crate) use features::copy_pairs_for;
@@ -314,6 +316,7 @@ pub use sketch_construction::construction_line_mode;
 pub use sketch_construction::construction_line_solutions;
 pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
+pub use sketch_create::arc_start_toward;
 pub use sketch_create::tangent_arc_preview;
 pub use sketch_create::tangent_arc_starts_at;
 pub use sketch_extend_freeform::{extend_conic_preview, extend_spline_preview};
@@ -560,6 +563,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod varying_size;
 mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
@@ -571,9 +575,10 @@ mod where_used;
 
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::schema::edit::FailingFeature;
+use crate::schema::parameters::WarnedFeature;
 use crate::{Result, Session};
 
 /// Record only features that actually built, so skipped features and existing errors stay out of edit replies.
@@ -590,6 +595,21 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
             worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
         })
         .collect()
+}
+
+/// Add to the `warnings` of a command's reply the features whose warning is not the one they had
+/// `before` the command ([`WarnedFeature::before`]), after the texts it may hold already. A
+/// feature that is not built now (suppressed, or after the history marker) is left out: that it
+/// has no warning says nothing about it.
+pub(crate) fn add_changed_warnings(reply: &mut Value, s: &Session, mut before: HashMap<u64, Option<String>>) {
+    for r in s.model.results.iter().filter(|r| r.skipped) {
+        before.remove(&r.id);
+    }
+    let changed = WarnedFeature::changed(&before, &s.model.results);
+    let Some(out) = reply.as_object_mut().filter(|_| !changed.is_empty()) else { return };
+    if let Some(warnings) = out.entry("warnings").or_insert_with(|| serde_json::json!([])).as_array_mut() {
+        warnings.extend(changed.iter().map(|warned| serde_json::json!(warned)));
+    }
 }
 
 /// The joints (mates and constraints too) the solve cannot apply now, by id: a joint whose face,
