@@ -141,12 +141,13 @@ impl ShortcutBox {
         let Some(id) = solidcraft_engine::find_command(id).map(|c| c.id) else {
             return;
         };
-        let id = crate::drawing_workspace::ribbon_entry(id).unwrap_or(id);
+        let id = crate::drawing_workspace::listed_id(id);
         self.recent.retain(|r| r != id);
         self.recent.insert(0, id.to_string());
         self.recent.truncate(RECENT);
     }
     pub fn toggle_pin(&mut self, id: &str) {
+        let id = crate::drawing_workspace::listed_id(id);
         if self.pinned.iter().any(|p| p == id) {
             self.pinned.retain(|p| p != id);
         } else {
@@ -167,7 +168,7 @@ fn cannot_start_on_sheet(app: &SolveApp, id: &str) -> bool {
 pub(crate) fn entries(ids: Vec<String>) -> Vec<String> {
     let mut listed: Vec<String> = Vec::with_capacity(ids.len());
     for id in ids {
-        let id = crate::drawing_workspace::ribbon_entry(&id).map_or(id, str::to_string);
+        let id = crate::drawing_workspace::listed_id(&id).to_string();
         if !listed.contains(&id) {
             listed.push(id);
         }
@@ -864,6 +865,32 @@ mod tests {
         assert_eq!(app.sbox.prefs(), json!({"recent": ["drawing.view.base.planned"], "pinned": ["drawing.check.planned"]}));
         app.sbox.used("drawing.view.projected");
         assert_eq!(app.sbox.recent.first().map(String::as_str), Some("drawing.view.projected.planned"));
+        // A pin shows when nothing is typed, however it was made: from the ribbon's Issue
+        // Revision, from an imported shortcuts file, from a row found by its full id.
+        let module = CommandSearch::new().unwrap();
+        let shown = |app: &SolveApp| {
+            let results = module.results(app, "");
+            results.commands.iter().filter_map(CommandRow::from_row).map(|row| row.command.to_string()).collect::<Vec<_>>()
+        };
+        for (way, saved, other, listed) in [
+            ("ribbon", "drawing.revise.planned", "drawing.revise", "drawing.revise"),
+            ("import", "drawing.view.base", "drawing.view.base.planned", "drawing.view.base.planned"),
+            ("full id", "drawing.view.base", "drawing.view.base.planned", "drawing.view.base.planned"),
+        ] {
+            for id in [saved, other] {
+                app.sbox.load(&json!({}));
+                if way == "import" {
+                    crate::toolbar_custom::import(&mut app, &json!({"format":"solidcraft-shortcuts/1","favourites":[saved]})).unwrap();
+                } else {
+                    app.sbox.toggle_pin(saved);
+                }
+                assert!(shown(&app).iter().any(|row| row == listed), "{way}: {saved} is shown as {listed}");
+                let menu = crate::toolbar_custom::command_items(&app, id);
+                assert!(format!("{menu:?}").contains("Unpin from Shortcuts"), "{way}: the menu of {id} offers Unpin");
+                app.sbox.toggle_pin(id);
+                assert!(app.sbox.pinned.is_empty(), "{way}: {id} takes the pin away: {:?}", app.sbox.pinned);
+            }
+        }
     }
 
     /// Every command `SolveApp::start` handles by name does something when picked, so search

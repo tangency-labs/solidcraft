@@ -514,6 +514,12 @@ pub(crate) fn command_of_idle_entry(id: &str) -> Option<&'static str> {
     (entry.label == command.label && !can_open_options(entry.id)).then_some(command.id)
 }
 
+/// The id under which command search lists `id` (#17818): pins and recent commands are saved and
+/// compared under it, however the command was named.
+pub(crate) fn listed_id(id: &str) -> &str {
+    ribbon_entry(id).or_else(|| command_of_idle_entry(id)).unwrap_or(id)
+}
+
 /// Planned ribbon ids whose click runs a working command on the open drawing (#18985, #18995). The
 /// ids stay planned, so a script calls the real commands; the click passes what the page knows.
 fn runs_for_the_sheet(id: &str) -> bool {
