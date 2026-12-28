@@ -1530,8 +1530,9 @@ fn judge_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) => {
             // PathScope resolves both roots and the file, so a link or .. cannot
-            // turn the font-folder grant into access to another folder.
-            if !dirs.is_empty() && PathScope::new(dirs).check(path).is_ok() { Ok(()) } else { Err(error) }
+            // turn the font-folder grant into access to another folder. The folders are the
+            // program's own: one on a network share opens nothing there, as nobody named that share.
+            if !dirs.is_empty() && PathScope::of_agent(dirs, []).check(path).is_ok() { Ok(()) } else { Err(error) }
         }
     }
 }
@@ -3228,6 +3229,45 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An installed-font folder on a network share, or linked to one, opens no font there: it is the
+    /// program's own folder, and nobody named the share for the agent. Named, it opens (#42449
+    /// review). Skipped where the drive's share can't be reached; the link only where this account
+    /// may make one.
+    #[cfg(windows)]
+    #[test]
+    fn an_installed_font_folder_on_a_share_opens_no_font_there() {
+        let base = super::temp_dir().join(format!("solidcraft-font-share-{}", std::process::id()));
+        let fonts = base.join("Fonts");
+        std::fs::create_dir_all(&fonts).unwrap();
+        std::fs::write(fonts.join("Bold.ttf"), b"font").unwrap();
+        let text = fonts.to_string_lossy().to_string();
+        let shared = std::path::PathBuf::from(format!(r"\\localhost\{}$\{}", &text[..1], &text[3..]));
+        if std::fs::read_dir(&shared).is_err() {
+            eprintln!("skipped: {} can't be reached", shared.display());
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let link = base.join("Linked");
+        let mut folders = vec![shared.clone()];
+        if std::os::windows::fs::symlink_dir(&shared, &link).is_ok() {
+            folders.push(link.clone());
+        }
+        // The server itself is allowed, so that only the folders decide.
+        super::allowing_hosts(&["localhost".into()], || {
+            let asked = |scope: super::PathScope, folder: &std::path::Path| {
+                super::scoped(Some(scope), || super::check_font_path(&folder.join("Bold.ttf").to_string_lossy(), vec![folder.into()]))
+            };
+            for folder in &folders {
+                let refused = asked(super::PathScope::new([]), folder).expect_err("nobody named the share");
+                assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{folder:?}: {refused}");
+            }
+            asked(super::PathScope::of_agent([], [shared.clone()]), &shared).expect("the share is named for the agent");
+            asked(super::PathScope::new([]), &fonts).expect("the same folder on this computer");
+        });
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// An agent reads the fonts of the font folders, on every system (#29975). The folder is

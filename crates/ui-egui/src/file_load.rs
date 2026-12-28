@@ -1443,7 +1443,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let opens_own_tab = kind == Kind::Open && (new_tab || new_tab_at.is_some());
     let background_open = kind == Kind::Open && req.chat_turn.is_some() && !app.preferences.agent_follow_opened_tabs;
     let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !background_open).then(|| app.docs.active_tab());
-    let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
+    let confined_active_design = !opens_own_tab && crate::control::confined(&req);
     let request = Request {
         path: path.into(),
         linked_name: None,

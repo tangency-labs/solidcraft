@@ -8017,9 +8017,15 @@ impl SolveApp {
                 let _ = reply.send(v);
             }
             control::Outcome::Screenshot { path } => {
-                let guard = control::confined_request_scope(&self.session, &req);
-                // Without a name it goes to the temporary folder, which no caller has to name.
-                let writes = path.as_ref().and_then(|_| control::request_scope_for_control(&self.session, &req).ok().flatten());
+                let (guard, writes) = match control::screenshot_scopes(&self.session, &req, path.is_some()) {
+                    Ok(scopes) => scopes,
+                    // Without the folders there is nothing to hold the picture to: none is taken.
+                    Err(e) => {
+                        let _ = reply.send(json!({"ok": false, "error": e}));
+                        ctx.request_repaint();
+                        return;
+                    }
+                };
                 if let Some(token) = self.shots.request_token(ctx, path, reply, req.chat_turn, now_ms()) {
                     if let Some(scope) = guard {
                         self.shot_guards.insert(token, (self.session.document_id.clone(), scope));
