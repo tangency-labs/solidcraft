@@ -41,6 +41,8 @@
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
+use std::collections::BTreeMap;
+
 use crate::error::{Result, SolidError};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::vector3d::Point3;
@@ -576,6 +578,8 @@ fn grid_uvs(
     slack: f64,
 ) -> Result<Vec<[f64; 2]>> {
     let [[u0, u1], [v0, v1]] = fe::face_domain(side.face);
+    #[cfg(test)]
+    tests::GRIDS.with(|n| n.set(n.get() + 1));
     let cell = |i: usize| (i as f64 + 0.5) / cells as f64;
     let mut out = Vec::new();
     for i in 0..cells {
@@ -613,12 +617,71 @@ fn edge_uvs(
     Ok((out, unread))
 }
 
+/// The points of a face's edges as [`read_wall`] reads them ([`edge_uvs`]).
+#[derive(Debug, Clone)]
+struct EdgeSamples {
+    /// Their parameters on the face.
+    uvs: Vec<[f64; 2]>,
+    /// How many of them had none.
+    unread: usize,
+    /// The face's holes.
+    holes: usize,
+}
+
+/// The points of one body's faces that [`read_wall_with`] reads walls at, each face's found once
+/// and kept for the other pairs it is in: they are the face's own (its grid, its edges), whatever
+/// face it is read against. Only for one body, unchanged between the readings.
+#[derive(Debug, Default)]
+pub struct FaceSamples {
+    /// [`grid_uvs`] of a face, by its cells and the bits of its slack.
+    grids: BTreeMap<(FaceId, usize, u64), Vec<[f64; 2]>>,
+    /// [`edge_uvs`] of a face, by the bits of its slack.
+    edges: BTreeMap<(FaceId, u64), EdgeSamples>,
+}
+
+impl FaceSamples {
+    /// [`grid_uvs`], found once.
+    fn grid(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        f: FaceId,
+        side: &Side<'_>,
+        cells: usize,
+        slack: f64,
+    ) -> Result<Vec<[f64; 2]>> {
+        let key = (f, cells, slack.to_bits());
+        if let Some(uvs) = self.grids.get(&key) {
+            return Ok(uvs.clone());
+        }
+        let uvs = grid_uvs(k, b, f, side, cells, slack)?;
+        self.grids.insert(key, uvs.clone());
+        Ok(uvs)
+    }
+
+    /// The parameters of face `f`'s edge points ([`face_edge_points`], [`edge_uvs`]), found once.
+    fn edges(&mut self, k: &Kernel, b: &mut Brep, f: FaceId, slack: f64) -> Result<EdgeSamples> {
+        let key = (f, slack.to_bits());
+        if let Some(samples) = self.edges.get(&key) {
+            return Ok(samples.clone());
+        }
+        let (points, holes) = face_edge_points(k, b, f)?;
+        let (uvs, unread) = edge_uvs(k, b, f, &points, slack)?;
+        let samples = EdgeSamples { uvs, unread, holes };
+        self.edges.insert(key, samples.clone());
+        Ok(samples)
+    }
+}
+
 /// The ball at `uv` of `a` that touches `other` ([`medial_ball`]), searched from `guess` on
 /// `other`. One that does not touch square (its contact held on a side of the parameter box, as a
 /// local search can be where the faces' parameters run differently, across a seam) is searched
 /// again from the middle of `other`'s box and from the global nearest point of its surface to the
 /// point, as is one that found no ball (a seed on a far fold of the other face); the first square
-/// ball is taken, else the first found. A refused search is no ball.
+/// ball is taken, else the first found. A refused search is no ball. A search depends on its start
+/// alone, so a start already searched from (the middle, while no contact was square yet) is not
+/// searched from again, and the global nearest point is found only when the middle gave no square
+/// ball.
 fn ball_at(
     k: &Kernel,
     a: &Side<'_>,
@@ -628,6 +691,8 @@ fn ball_at(
     limits: &WallLimits,
 ) -> Result<Option<Ball>> {
     let solve = |seed: [f64; 2]| -> Result<Option<Ball>> {
+        #[cfg(test)]
+        tests::BALLS.with(|n| n.set(n.get() + 1));
         match medial_ball(k, a, uv, other, seed, limits.max_thickness, limits.slack) {
             Ok(ball) => Ok(ball),
             Err(e) if e.is_cancelled() => Err(e),
@@ -638,23 +703,29 @@ fn ball_at(
     if first.is_some_and(|ball| ball.square) {
         return Ok(first);
     }
+    let same = |x: [f64; 2], y: [f64; 2]| x.map(f64::to_bits) == y.map(f64::to_bits);
     let middle = {
         let m = other.face.uv_domain.mid();
         [m.x, m.y]
     };
+    let mut found = first;
+    if !same(middle, guess) {
+        match solve(middle)? {
+            Some(ball) if ball.square => return Ok(Some(ball)),
+            ball => found = found.or(ball),
+        }
+    }
     let global = match fe::point(k, a.face, uv)
         .and_then(|p| surface_closest_point(k, &other.face.surface, p))
     {
-        Ok(found) => found.uvs.first().map(|w| [w.x, w.y]),
+        Ok(near) => near.uvs.first().map(|w| [w.x, w.y]),
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => None,
     };
-    let mut found = first;
-    for seed in [Some(middle), global].into_iter().flatten() {
+    if let Some(seed) = global.filter(|&seed| !same(seed, guess) && !same(seed, middle)) {
         match solve(seed)? {
             Some(ball) if ball.square => return Ok(Some(ball)),
-            Some(ball) if found.is_none() => found = Some(ball),
-            _ => {}
+            ball => found = found.or(ball),
         }
     }
     Ok(found)
@@ -754,9 +825,15 @@ fn read_points(
 }
 
 /// The insides of the pair's first face, read against the second on a `cells` × `cells` grid.
-fn read_inside(k: &Kernel, b: &mut Brep, pairing: Pairing<'_, '_>, cells: usize) -> Result<Read> {
+fn read_inside(
+    k: &Kernel,
+    b: &mut Brep,
+    pairing: Pairing<'_, '_>,
+    cells: usize,
+    samples: &mut FaceSamples,
+) -> Result<Read> {
     let [fa, _] = pairing.faces;
-    let uvs = grid_uvs(k, b, fa, pairing.sides[0], cells, pairing.limits.slack)?;
+    let uvs = samples.grid(k, b, fa, pairing.sides[0], cells, pairing.limits.slack)?;
     let mut read = Read::default();
     read_points(k, b, pairing, &uvs, false, &mut read)?;
     Ok(read)
@@ -768,10 +845,10 @@ fn read_edges(
     b: &mut Brep,
     pairing: Pairing<'_, '_>,
     read: &mut Read,
+    samples: &mut FaceSamples,
 ) -> Result<usize> {
     let [fa, _] = pairing.faces;
-    let (points, holes) = face_edge_points(k, b, fa)?;
-    let (uvs, unread) = edge_uvs(k, b, fa, &points, pairing.limits.slack)?;
+    let EdgeSamples { uvs, unread, holes } = samples.edges(k, b, fa, pairing.limits.slack)?;
     read.side.edges += unread;
     read_points(k, b, pairing, &uvs, true, read)?;
     Ok(holes)
@@ -886,6 +963,22 @@ pub fn read_wall(
     fb: FaceId,
     limits: &WallLimits,
 ) -> Result<Option<WallReading>> {
+    read_wall_with(k, b, fa, fb, limits, &mut FaceSamples::default())
+}
+
+/// [`read_wall`], the points of the two faces taken from `samples` where another pair of the same
+/// body has read them, and kept there: for a caller that reads many pairs of one body.
+///
+/// # Errors
+/// As [`read_wall`].
+pub fn read_wall_with(
+    k: &Kernel,
+    b: &mut Brep,
+    fa: FaceId,
+    fb: FaceId,
+    limits: &WallLimits,
+    samples: &mut FaceSamples,
+) -> Result<Option<WallReading>> {
     limits.check()?;
     if fa == fb {
         return Err(SolidError::invalid_input(OP, "two faces, not one twice"));
@@ -925,8 +1018,8 @@ pub fn read_wall(
     };
     // coarse: a pair whose faces both read somewhere and meet nowhere is no wall
     let (ca, cb) = (
-        read_inside(k, b, ab, COARSE)?,
-        read_inside(k, b, ba, COARSE)?,
+        read_inside(k, b, ab, COARSE, samples)?,
+        read_inside(k, b, ba, COARSE, samples)?,
     );
     if ca.side.interior > 0 && cb.side.interior > 0 && ca.side.met == 0 && cb.side.met == 0 {
         let holes = [holes_of(b, fa)?, holes_of(b, fb)?];
@@ -937,7 +1030,7 @@ pub fn read_wall(
             limits,
         )));
     }
-    let mut ra = read_inside(k, b, ab, GRID)?;
+    let mut ra = read_inside(k, b, ab, GRID, samples)?;
     // a pair that meets nowhere from the first face is not a wall: the rest is not read
     if ra.side.met == 0 {
         let holes = [holes_of(b, fa)?, holes_of(b, fb)?];
@@ -948,9 +1041,9 @@ pub fn read_wall(
             limits,
         )));
     }
-    let holes_a = read_edges(k, b, ab, &mut ra)?;
-    let mut rb = read_inside(k, b, ba, GRID)?;
-    let holes_b = read_edges(k, b, ba, &mut rb)?;
+    let holes_a = read_edges(k, b, ab, &mut ra, samples)?;
+    let mut rb = read_inside(k, b, ba, GRID, samples)?;
+    let holes_b = read_edges(k, b, ba, &mut rb, samples)?;
     let holes = [holes_a, holes_b];
     let balls: Vec<f64> = ra
         .met
