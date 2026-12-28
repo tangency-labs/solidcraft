@@ -94,7 +94,7 @@ fn circle_holes_touching(shift: f64) -> brep::Brep {
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: false }],
         });
-        sides.push(brep::OrientedEdge { edge: position, forward: true, pcurve: brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![*a, *b] } });
+        sides.push(brep::OrientedEdge { edge: position, forward: true, pcurve: brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![*a, *b] }.into() });
     }
     let mut loops = vec![Loop::Edges { edges: sides }];
     // Top, left, bottom, right, top again: the side midpoints in the circle's turning order.
@@ -113,14 +113,14 @@ fn circle_holes_touching(shift: f64) -> brep::Brep {
         vertices.push(brep::Vertex { point: [centre[0], centre[1] + 0.5, 0.0], tolerance: tol });
         edges.push(brep::Edge {
             curve: Curve::Circle { frame: brep::Frame { origin: [centre[0], centre[1], 0.0], x_axis: [0.0, 1.0, 0.0], y_axis: [-1.0, 0.0, 0.0] }, radius: 0.5 },
-            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }),
+            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }.into()),
             interval: [0.0, 1.0],
             vertices: [vertex, vertex],
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face: 0, r#loop: hole, position: 0, upper: true }],
         });
         let edge = u32::try_from(edges.len() - 1).unwrap();
-        loops.push(Loop::Edges { edges: vec![brep::OrientedEdge { edge, forward: false, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control } }] });
+        loops.push(Loop::Edges { edges: vec![brep::OrientedEdge { edge, forward: false, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control }.into() }] });
     }
     brep::Brep {
         version: brep::VERSION,
@@ -215,14 +215,14 @@ fn circle_holes_touching_and_a_lune(shift: f64) -> brep::Brep {
         let (curve, control) = arc(h, c);
         b.edges.push(brep::Edge {
             curve,
-            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }),
+            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }.into()),
             interval: [0.0, 1.0],
             vertices: [first, first + 1],
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face, r#loop: 0, position, upper: !forward }],
         });
         let edge = u32::try_from(b.edges.len() - 1).unwrap();
-        sides.push(brep::OrientedEdge { edge, forward, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control } });
+        sides.push(brep::OrientedEdge { edge, forward, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control }.into() });
     }
     b.faces.push(brep::Face {
         surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
@@ -485,7 +485,7 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: !forward }],
         });
-        uses.push(brep::OrientedEdge { edge: position, forward, pcurve });
+        uses.push(brep::OrientedEdge { edge: position, forward, pcurve: pcurve.into() });
     }
     brep::Brep {
         version: brep::VERSION,
@@ -501,7 +501,7 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
                 u_knots: arc_knots,
                 v_knots: vec![0.0, 0.0, 1.0, 1.0],
                 homogeneous: (0..=8).map(|i| vec![control(radius, 0.0, i), control(radius, height, i)]).collect(),
-            }),
+            }.into()),
             domain: [[0.0, 1.0], [0.0, 1.0]],
             loops: vec![Loop::Edges { edges: uses }],
         }],
@@ -849,7 +849,7 @@ mod refusals {
     fn move_pcurve(b: &mut brep::Brep, face: usize, du: f64) -> u32 {
         let Loop::Edges { edges } = &mut b.faces[face].loops[0] else { panic!("an edge loop") };
         let oe = &mut edges[0];
-        match &mut oe.pcurve {
+        match &mut *oe.pcurve {
             brep::Curve2::Spline { points, .. } => {
                 for p in points.iter_mut() {
                     p[0] += du;
@@ -1926,4 +1926,88 @@ fn a_stopped_chords_excess_counts_each_rule_on_its_own() {
     let across = Chord { across: 0.3, across_sag: 1e-3, ..quiet };
     assert!((excess(angle, tol, h, across) - 3.0).abs() < 1e-9, "{}", excess(angle, tol, h, across));
     assert!(excess(None, tol, h, across) < 1.0, "without the facet angle the turn is inside half a quarter turn");
+}
+
+/// A three-sided patch from the origin (its side at the pole) to the straight side x = 26.9 mm,
+/// twisted at the tip, as one open sheet: a quadratic Bézier in u and v. `to_pole`: the same
+/// surface with u and v both turned round, so the pole is the end of u, not its start.
+fn twisted_tip(to_pole: bool) -> brep::Brep {
+    let bezier = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let rows = [
+        [[0.0; 3]; 3],
+        [[13.45, -4.15, -2.2], [13.45, 0.0, 1.63], [13.45, 4.15, 2.2]],
+        [[26.9, -8.3, 0.0], [26.9, 0.0, 0.0], [26.9, 8.3, 0.0]],
+    ];
+    let column = |j: usize| Curve::Spline { knots: bezier(), points: rows.iter().map(|r| r[j]).collect() };
+    let side = Curve::Spline { knots: bezier(), points: rows[2].to_vec() };
+    let mut points: Vec<Vec<[f64; 3]>> = rows.iter().map(|r| r.to_vec()).collect();
+    if to_pole {
+        points.reverse();
+        points.iter_mut().for_each(|r| r.reverse());
+    }
+    let at = |u: f64, v: f64| if to_pole { [1.0 - u, 1.0 - v] } else { [u, v] };
+    let line = |a: [f64; 2], b: [f64; 2]| brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] };
+    // Each edge with its vertices, its direction in the loop and its pcurve.
+    let uses = [
+        (column(0), [0, 1], true, line(at(0.0, 0.0), at(1.0, 0.0))),
+        (side, [1, 2], true, line(at(1.0, 0.0), at(1.0, 1.0))),
+        (column(2), [0, 2], false, line(at(0.0, 1.0), at(1.0, 1.0))),
+    ];
+    let (mut edges, mut lp) = (Vec::new(), Vec::new());
+    for (k, (curve, vertices, forward, pcurve)) in uses.into_iter().enumerate() {
+        let k = k as u32;
+        let used = brep::EdgeUseRef { face: 0, r#loop: 0, position: k, upper: !forward };
+        edges.push(brep::Edge { curve, nurbs: None, interval: [0.0, 1.0], vertices, tolerance: 1e-7, uses: vec![used] });
+        lp.push(brep::OrientedEdge { edge: k, forward, pcurve: pcurve.into() });
+    }
+    brep::Brep {
+        version: 4,
+        tolerance: 1e-6,
+        regions: vec![brep::Region { shells: vec![0], void: false }],
+        shells: vec![Shell::Faces { faces: vec![brep::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+        faces: vec![brep::Face {
+            surface: brep::Surface::Spline { u_knots: bezier(), v_knots: bezier(), points },
+            nurbs: None,
+            domain: [[0.0, 1.0]; 2],
+            loops: vec![Loop::Edges { edges: lp }],
+        }],
+        edges,
+        vertices: [rows[0][0], rows[2][0], rows[2][2]].map(|point| brep::Vertex { point, tolerance: 1e-7 }).to_vec(),
+    }
+}
+
+/// A small three-sided face of a large body, its edges whole and its inside divided along u by
+/// the facet angle, meshes whichever end of u its pole is at. With the pole at the start both
+/// sides that leave it were joined to every inner node from the pole itself: the two copies of
+/// the pole made the same triangles both ways round, and the face was refused ("triangulation
+/// does not follow the boundary") and filled leniently.
+#[test]
+fn a_face_with_a_pole_meshes_whichever_end_of_u_the_pole_is_at() {
+    for to_pole in [false, true] {
+        let b = twisted_tip(to_pole);
+        b.validate().unwrap();
+        let size = 31_000.0;
+        let (p, stats) = plan(&b, &crate::MeshTolerance::display_of(size), size).unwrap();
+        assert_eq!((stats.lenient, stats.unmeshed), (vec![], vec![]), "to the pole: {to_pole}");
+        assert_eq!(stats.structured, 1, "to the pole: {to_pole}");
+        // Whole edges: the case is the strips' (a node on them would part the inner nodes).
+        assert!(p.edges.iter().all(|e| e.len() == 2), "{:?}", p.edges);
+        // In space every edge is a side of one triangle and every other side of two, once each
+        // way: the two copies of the pole are one point.
+        let (m, refused) = p.evaluate();
+        assert!(refused.is_empty(), "{refused:?}");
+        let key = |i: u32| {
+            let q = m.positions[i as usize];
+            [q.x, q.y, q.z].map(|x| (x + 0.0).to_bits())
+        };
+        let mut sides: HashMap<_, i32> = HashMap::new();
+        for t in &m.triangles {
+            for e in 0..3 {
+                *sides.entry((key(t[e]), key(t[(e + 1) % 3]))).or_default() += 1;
+            }
+        }
+        assert!(sides.values().all(|n| *n == 1), "a side used twice one way, to the pole: {to_pole}");
+        let open = sides.keys().filter(|(a, b)| !sides.contains_key(&(*b, *a))).count();
+        assert_eq!(open, 3, "to the pole: {to_pole}");
+    }
 }
