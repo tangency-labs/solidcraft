@@ -4968,6 +4968,30 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
     assert!((a.to_degrees() - lo).abs() < 1e-9 && (b.to_degrees() - hi).abs() < 1e-9, "{a} {b}");
 }
 
+/// A side whose search ran out of work says how far it was checked and leaves its field as it was:
+/// the last value checked clear is no limit.
+#[test]
+fn an_unfinished_limit_is_named_and_not_filled_in() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run("joint.create", json!({"type": "slider", "a": {"occurrence": a, "face": [20, 10, 5]}, "b": {"occurrence": b, "face": [30, 10, 5]}}))
+        .unwrap();
+    let doc = app.session.doc.clone();
+    app.dialog = edit_joint(&app, doc.assembly.joints[0].id);
+    let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the joint's dialog") };
+    let before = f.limits.clone();
+    let unfinished = json!({"values": [{"index": 0, "value": 0, "min": -3, "max": 4, "min_by": "budget", "max_by": "budget"}]});
+    fill_limits(&doc, f, Ok(unfinished));
+    assert_eq!(f.limits, before, "the last checked values are not joint limits");
+    let lines: Vec<&str> = f.found[0].lines().collect();
+    assert!(lines.len() == 2 && lines[0].contains("-3") && lines[1].contains('4'), "{:?}", f.found);
+    // The side that was found is filled in beside one that was not; the row is not ticked.
+    let half = json!({"values": [{"index": 0, "value": 0, "min": -3, "max": 4, "min_by": "budget", "max_by": {"a": "A:1", "b": "B:1"}}]});
+    fill_limits(&doc, f, Ok(half));
+    let (on, lo, hi) = &f.limits[0];
+    assert!(on == &before[0].0 && lo == &before[0].1 && hi.starts_with('4'), "{:?}", f.limits);
+}
+
 /// The search runs on the joint as the dialog has it, not as saved: a door edited to swing the
 /// other way (flipped) before Find Limits gets that door's limits, which OK then applies with it.
 /// A slider whose way out is free leaves that side's field as it was and the row unticked.
@@ -7070,12 +7094,16 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
 }
 
 /// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
-/// unchanged form keeps the saved points, which the command takes where the sheet is shown.
+/// unchanged form keeps the saved points, which the command takes where the sheet is shown; the
+/// places of a Thicken's varying thickness among them.
 #[test]
 fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
     let cases = [
         ("surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5})),
         ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]], "in_place": true})),
+        ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]]})),
+        ("surface.offset", json!({"body": "Sheet", "faces": [[102, 2, 0]], "distance": 3})),
+        ("surface.ruled", json!({"body": "Sheet", "edges": [[110, 0, 0]], "distance": 3, "mode": "normal"})),
         ("surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Sheet", "edges": [[120, 5, 0]], "order": "g1"})),
         (
             "surface.fillet",
@@ -7085,6 +7113,8 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
             "surface.chamfer",
             json!({"a": {"body": "Post", "point": [113, 5, 5]}, "b": {"body": "Sheet", "point": [118, 5, 0]}, "distance": 1, "trim": "first"}),
         ),
+        // Its window shows the size at the first place alone.
+        ("surface.thicken", json!({"bodies": ["Next"], "thickness": {"sizes": [{"at": [130, 0, 0], "size": 1}, {"at": [150, 0, 0], "size": 3}]}})),
     ];
     for (command, params) in cases {
         let mut h = crate::scenario::Harness::new();

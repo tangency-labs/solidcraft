@@ -76,7 +76,9 @@ const TYPE_LABELS: [&str; 13] = [
 ];
 /// A joint type's label, as the Type box lists it ("Pin-slot", "Point on plane").
 pub(crate) fn kind_label(kind: JointKind) -> &'static str {
-    TYPES.iter().position(|t| JointKind::parse(t) == Some(kind)).and_then(|i| TYPE_LABELS.get(i)).copied().unwrap_or("")
+    // The Browser also needs these labels, once per visible joint. Parse the command spellings once.
+    static KINDS: std::sync::LazyLock<[Option<JointKind>; TYPES.len()]> = std::sync::LazyLock::new(|| TYPES.map(JointKind::parse));
+    KINDS.iter().position(|k| *k == Some(kind)).and_then(|i| TYPE_LABELS.get(i)).copied().unwrap_or("")
 }
 
 /// What a joint type does, in the language of the UI. The id matches `TYPES`.
@@ -593,8 +595,11 @@ impl Asm {
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let s = &app.session;
     let (asm, inputs) = match id {
-        "component.from_bodies" => (Asm::FromBodies, vec![SelInput::new("Bodies", BODIES, true)]),
-        "component.create" => (Asm::NewComponent { name: String::new(), activate: true }, vec![SelInput::new("Bodies (optional)", BODIES, true)]),
+        "component.from_bodies" => (Asm::FromBodies, vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)]),
+        "component.create" => (
+            Asm::NewComponent { name: String::new(), activate: true },
+            vec![SelInput::new("Bodies (optional)", crate::selection::BODY_OR_FEATURE, true)],
+        ),
         "joint.create" => {
             let mut form = JointForm::new(false, &app.session.doc);
             let moving_first = app.preferences.joint_moving_first;
@@ -644,7 +649,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 reason: String::new(),
                 design: std::sync::Weak::new(),
             },
-            vec![SelInput::new("Bodies (all if none)", BODIES, true)],
+            vec![SelInput::new("Bodies (all if none)", crate::selection::BODY_OR_FEATURE, true)],
         ),
         "inspect.socket_reach" => (
             Asm::SocketReach {
@@ -2068,7 +2073,7 @@ fn offset_swap(m: &[[f64; 2]; 2]) -> Option<[(usize, f64); 2]> {
 }
 
 /// `text` with the sign `s`: as typed, or negated (`-(…)`, undoing one already there).
-fn signed_text(text: &str, s: f64) -> String {
+pub(crate) fn signed_text(text: &str, s: f64) -> String {
     let t = text.trim();
     if t.is_empty() {
         return "0".into();
@@ -2908,6 +2913,7 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
                 Some("loop") => tr!("joint.limit_loop", side = which, value = value),
                 Some("limit") => tr!("joint.limit_limit", side = which, value = value),
                 Some("turn") => tr!("joint.limit_turn", side = which, value = value),
+                Some("budget") => tr!("joint.limit_budget", side = which, value = value),
                 Some(_) => {
                     // Down to a tenth, so it never claims more than was searched.
                     let range = (v["range"].as_f64().filter(|x| x.is_finite()).unwrap_or(0.0) / scale * 10.0).floor() / 10.0;
@@ -2920,7 +2926,9 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
             });
         }
         *note = lines.join("\n");
-        // A side with nothing to meet has no limit to fill in: the row keeps what it had.
+        // A side with no confirmed limit keeps the value already in the form.
+        let min = min.filter(|_| v["min_by"] != "budget");
+        let max = max.filter(|_| v["max_by"] != "budget");
         row.0 |= min.is_some() && max.is_some();
         if let Some((lo, _)) = min {
             row.1 = lo;
@@ -2947,7 +2955,13 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
 fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
     let check =
         Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked.to_vec(), started: crate::now_ms() };
-    let names: Vec<String> = picked.body_names();
+    let names: Vec<String> = crate::dialogs::resolve_sel_body_names(&app.session.doc, &crate::open_meshing::session_world(&app.session), picked);
+    if !picked.is_empty() && names.is_empty() {
+        if let Ok(mut slot) = check.reply.lock() {
+            *slot = Some((json!({ "error": tr!("ui.components_from_bodies_required") }), Vec::new()));
+        }
+        return check;
+    }
     let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
     let reply = match crate::prefs::parse_length_mm(clearance, scale) {
         Some(v) if v >= 0.0 => {
@@ -4119,14 +4133,18 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
     let cmd = |id: &str, p: Value| vec![(id.to_string(), p)];
     Ok(match k {
         Asm::FromBodies => {
-            let bodies = sel_items(inputs, 0).body_names();
+            let bodies = crate::dialogs::resolve_sel_body_names(&s.doc, &s.model.state(), sel_items(inputs, 0));
             if bodies.is_empty() {
                 return Err(tr!("ui.components_from_bodies_required").into());
             }
             cmd("component.from_bodies", json!({ "bodies": bodies }))
         }
         Asm::NewComponent { name, activate } => {
-            let bodies: Vec<String> = sel_items(inputs, 0).body_names();
+            let picked = sel_items(inputs, 0);
+            let bodies = crate::dialogs::resolve_sel_body_names(&s.doc, &s.model.state(), picked);
+            if !picked.is_empty() && bodies.is_empty() {
+                return Err(tr!("ui.components_from_bodies_required").into());
+            }
             let mut p = json!({ "activate": activate });
             if !name.trim().is_empty() {
                 p["name"] = json!(name.trim());
@@ -4631,6 +4649,16 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     // Offset X and Y go along side A's solved plane (Perpendicular and Angle joints turn it away
     // from Component 2's); the arrows show the same axes.
     let a_normal = matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built).then(|| solved_a_normal(app, d)).flatten();
+    // Unchanged Edit Joint sides keep their saved origin (corner, face normal, alignment) instead
+    // of recomputing from the lossy `side_pick` selection (#32129).
+    let saved_sides: [Option<(usize, SnapPt)>; 2] = match &d.kind {
+        Kind::Assembly(Asm::Joint(f)) if f.editing.is_some() => [0, 1].map(|row| {
+            let idx = f.side_start(row);
+            let input = d.inputs.get(idx)?;
+            saved_joint_side_snap(app, f, row, input).map(|snap| (idx, snap))
+        }),
+        _ => [None, None],
+    };
     let aligning = alignment_side(&d.kind, d.active).is_some();
     let center = matches!(&d.kind, Kind::Assembly(Asm::Constrain(f)) if f.center);
     let between_origin = matches!(&d.kind, Kind::Assembly(Asm::JointOrigin { between_faces: true, .. }));
@@ -4711,7 +4739,12 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         .filter(|(_, i)| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES)
         .filter_map(|(n, i)| {
             let color = if between_origin || n < side_0_end { t.accent } else { t.warning };
-            i.items.first().and_then(|x| snap_in(app, i, x).map(|snap| (placed_snap(app, x, snap), color)))
+            saved_sides
+                .iter()
+                .flatten()
+                .find(|(idx, _)| *idx == n)
+                .map(|(_, snap)| (snap.clone(), color))
+                .or_else(|| i.items.first().and_then(|x| snap_in(app, i, x).map(|snap| (placed_snap(app, x, snap), color))))
         })
         .collect();
     for (n, (s, c)) in picked.iter().enumerate() {
@@ -4787,6 +4820,41 @@ fn alignment_marker(app: &SolveApp, sel: &Sel, center_frame: Option<(Vec3, Vec3)
         snap.z = Vec3::new(frame[0][0], frame[0][1], frame[0][2]);
     }
     Some(placed_snap(app, &authored, snap))
+}
+
+/// Resolve an unchanged Edit Joint side from the joint's saved origin on the displayed pose, so
+/// corner and normal details omitted by `side_pick` remain accurate in the gizmo (#32129).
+fn saved_joint_side_snap(app: &SolveApp, f: &JointForm, row: usize, input: &SelInput) -> Option<SnapPt> {
+    let id = f.editing?;
+    if f.between_faces[row] || f.between_sides[row].is_some() {
+        return None;
+    }
+    let selected = input.items.first()?;
+    if Some(selected) != f.sides[row].as_ref() {
+        return None;
+    }
+    let joint = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
+    let origin = if row == 0 { &joint.a } else { &joint.b };
+    let placed;
+    let doc = match app.preview.interaction.as_ref().filter(|_| app.preview.active && !app.preview.rolled_back) {
+        Some(interaction) => &*interaction.document,
+        None => {
+            placed = app.session.placed_document();
+            &*placed
+        }
+    };
+    let state = app.session.model.state();
+    let frame = doc.origin_world(&state, origin).ok()?;
+    let at = Vec3::new(frame[3][0], frame[3][1], frame[3][2]);
+    let z = Vec3::new(frame[2][0], frame[2][1], frame[2][2]);
+    let kind = match &origin.snap {
+        Snap::FaceCenter { .. } | Snap::Plane { .. } => SnapKind::FaceCenter,
+        Snap::CircleCenter { .. } => SnapKind::CircleCenter,
+        Snap::Edge { corner: Some(_), .. } | Snap::Point { .. } | Snap::SketchPoint { .. } | Snap::Frame { .. } => SnapKind::Vertex,
+        Snap::Edge { corner: None, .. } | Snap::Axis { .. } => SnapKind::EdgeMid,
+        Snap::BetweenFaces { .. } => SnapKind::FaceCenter,
+    };
+    Some(SnapPt { at, z, kind, param: json!({}) })
 }
 
 fn placed_snap(app: &SolveApp, sel: &Sel, mut snap: SnapPt) -> SnapPt {
@@ -4877,12 +4945,35 @@ pub(crate) fn snap_name(k: SnapKind) -> &'static str {
 
 // ---- timeline and browser ----
 
+/// Translate only an automatic name of this row's actual kind. Tree rows put their names in
+/// display order themselves, so supply reading order even for right-to-left languages.
+pub(crate) fn browser_joint_name(name: &str, kind: JointKind, rule: Option<Constraint>) -> Option<String> {
+    let locale = solidcraft_ui_text::locale();
+    if matches!(locale.catalog().id, "en" | "en-GB") {
+        return None;
+    }
+    let number = solidcraft_engine::cmd::automatic_joint_suffix(name, kind, rule)?;
+    let title = if let Some(c) = rule {
+        let rule = locale.reading(&format!("constrain.rule_{}", c.name()))?;
+        locale.reading("constrain.browser_name")?.replace("{rule}", rule)
+    } else {
+        let label = match kind {
+            JointKind::Parallel => "ui.parallel",
+            JointKind::Perpendicular => "ui.perpendicular",
+            JointKind::Angle => "ui.angle",
+            _ => kind_label(kind),
+        };
+        locale.reading("joint.browser_name")?.replace("{kind}", locale.reading(label)?)
+    };
+    Some(title.replace("{number}", number))
+}
+
 /// How a joint row shows a joint: its icon and tooltip. A constraint shows its rule's own icon and
 /// "Mate constraint" (the rule, not the joint kind it is kept as); any other joint, its kind.
 pub(crate) fn joint_look(kind: JointKind, constraint: Option<Constraint>) -> (&'static str, String) {
     match constraint {
         Some(c) => (crate::dialogs_constrain::rule_icon(c), tr!("constrain.row_tip", rule = crate::dialogs_constrain::label(c))),
-        None => ("joint", format!("{kind:?} joint")),
+        None => ("joint", tr!("joint.row_tip", kind = solidcraft_ui_text::locale().label(kind_label(kind)))),
     }
 }
 
@@ -4934,7 +5025,11 @@ pub(crate) fn worst_joint_status(app: &SolveApp, ids: &[u64]) -> (Option<crate::
         .filter_map(|j| joint_status(app, j.id, j.suppressed).map(|status| (status, j)))
         .reduce(|a, b| if b.0 > a.0 { b } else { a });
     match worst {
-        Some((status, j)) => (Some(status), joint_status_tip(app, j.id, &j.name, &joint_look(j.kind, j.constraint).1, "")),
+        Some((status, j)) => {
+            let display = browser_joint_name(&j.name, j.kind, j.constraint);
+            let name = display.as_deref().unwrap_or(&j.name);
+            (Some(status), joint_status_tip(app, j.id, name, &joint_look(j.kind, j.constraint).1, ""))
+        }
         None => (None, None),
     }
 }
@@ -5501,9 +5596,20 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let selected = app.tree.picked_joints.contains(&id);
         let joint_key = format!("joint:{id}");
         app.tree.name_row(&joint_key);
-        let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
+        let display = browser_joint_name(&name, kind, constraint);
+        let hits = app.tree.search.hits();
+        let mut label = display.as_deref().unwrap_or(&name);
+        let mut emphasis = hits.and_then(|h| h.span(label));
+        // Search matches the stored name. Keep the translation when it can show the match too.
+        if display.is_some()
+            && emphasis.is_none()
+            && let Some(span) = hits.and_then(|h| h.span(&name))
+        {
+            label = &name;
+            emphasis = Some(span);
+        }
         let (icon, tip) = joint_look(kind, constraint);
-        let status_tip = joint_status_tip(app, id, &name, &tip, "");
+        let status_tip = joint_status_tip(app, id, label, &tip, "");
         // The two placements it joins, as the placements' own folders name them.
         let joined = joined_names(&app.session.doc, id);
         let r = node_row(
@@ -5513,7 +5619,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
                 depth: depth + 1,
                 eye: Some(visible),
                 icon,
-                label: &name,
+                label,
+                handle: Some(&name),
                 secondary: &joined,
                 name: true,
                 rename: true,
@@ -5850,7 +5957,9 @@ fn joint_group(
         let joint_key = format!("{key}/joint:{id}");
         app.tree.name_row(&joint_key);
         let (icon, tip) = joint_look(j.kind, j.constraint);
-        let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
+        let display = browser_joint_name(&j.name, j.kind, j.constraint);
+        let label = display.as_deref().unwrap_or(&j.name);
+        let status_tip = joint_status_tip(app, id, label, &tip, "");
         let r = node_row(
             rows,
             Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
@@ -5858,7 +5967,8 @@ fn joint_group(
                 depth: depth + 1,
                 eye: Some(visible),
                 icon,
-                label: &j.name,
+                label,
+                handle: Some(&j.name),
                 secondary: &j.other,
                 name: true,
                 rename: true,

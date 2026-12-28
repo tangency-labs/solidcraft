@@ -1,0 +1,1 @@
+make: a Surface Loft leaves out a strip that lies within the tolerance of one straight line; one 0.00001 mm wide, a face of its own before, is gone

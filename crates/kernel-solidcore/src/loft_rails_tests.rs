@@ -68,7 +68,7 @@ fn off_faces(b: &crate::Body, p: Vec3, keep: impl Fn(&solidcore_record::brep::Su
     b.record()
         .faces
         .iter()
-        .filter(|f| keep(f.nurbs.as_ref().unwrap_or(&f.surface)))
+        .filter(|f| keep(f.nurbs.as_deref().unwrap_or(&f.surface)))
         .filter_map(|f| {
             let s = solidcore_ops::eval_surface::ExactSurface::new(&f.surface).ok()?;
             let uv = s.project(p, None, f64::INFINITY)?;
@@ -697,7 +697,7 @@ fn control_box(b: &crate::Body) -> (Vec3, Vec3) {
         [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
     };
     for f in &b.record.faces {
-        match f.nurbs.as_ref().unwrap_or(&f.surface) {
+        match f.nurbs.as_deref().unwrap_or(&f.surface) {
             rb::Surface::Spline { points, .. } => points.iter().flatten().for_each(|p| add(*p)),
             rb::Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().for_each(|h| add(unweight(*h))),
             rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. } => {}
@@ -705,7 +705,7 @@ fn control_box(b: &crate::Body) -> (Vec3, Vec3) {
         }
     }
     for e in &b.record.edges {
-        match e.nurbs.as_ref().unwrap_or(&e.curve) {
+        match e.nurbs.as_deref().unwrap_or(&e.curve) {
             rb::Curve::Line { start, end } => {
                 add(*start);
                 add(*end);
@@ -978,7 +978,7 @@ fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcore_ops::eval_surface::Exact
     let mut worst = 0.0f64;
     let mut evals = Vec::new();
     for f in &b.record().faces {
-        let s = f.nurbs.as_ref().unwrap_or(&f.surface);
+        let s = f.nurbs.as_deref().unwrap_or(&f.surface);
         if matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }) {
             continue;
         }
@@ -1040,7 +1040,7 @@ fn edge_creases(b: &crate::Body, evals: &[solidcore_ops::eval_surface::ExactSurf
     let mut worst = 0.0f64;
     // Where two faces meet: each edge's points with the normals of the faces they lie on.
     for edge in &b.record().edges {
-        let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+        let curve = edge.nurbs.as_deref().unwrap_or(&edge.curve);
         let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(curve) else { continue };
         for j in 1..32 {
             let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * f64::from(j) / 32.0;
@@ -1152,7 +1152,7 @@ fn knot_lines(b: &crate::Body) -> usize {
     b.record()
         .faces
         .iter()
-        .map(|f| match f.nurbs.as_ref().unwrap_or(&f.surface) {
+        .map(|f| match f.nurbs.as_deref().unwrap_or(&f.surface) {
             rb::Surface::Spline { u_knots, v_knots, .. } | rb::Surface::RationalSpline { u_knots, v_knots, .. } => {
                 distinct(u_knots) + distinct(v_knots)
             }
@@ -1413,6 +1413,98 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     assert!(matches!(refused, KernelError::TooLarge(_)), "{refused:?}");
 }
 
+/// A surface loft whose section slides along one of its own straight pieces (#32998): the strip
+/// between that piece's two copies is a line and is left out, where the loft failed with "status
+/// 1001". An L moved 10 along its first leg leaves the 10 by 10 square between the second legs:
+/// drawn on planes without a rail, and drawn in space along a straight rail at either end and along
+/// both. On planes along a rail: an L turned about its first leg, here 5 long, its other leg going
+/// from the end (10, 10, 0) to (10, 8, 6), a triangle of ½ · 10 · 6. A closed section too: the
+/// square from x = 0 to 10 lofted to one standing on the same line from x = 5 to 15. Its walls face
+/// out of the squares, as they do with the second one 0.01 off the line: the middle of the side on
+/// the line, which has no wall, is a point of the wall at x = 0 to 5, and does not turn it. Two
+/// such squares drawn in space on one side leave two triangles of 50 and the 10 by 10√2 wall
+/// between their far sides. Connectors at the corners of the L in space pair the same strips. Two
+/// lines on one line leave nothing, and the loft says so.
+#[test]
+fn a_surface_loft_leaves_out_a_strip_with_no_area() {
+    use crate::{PointPath, PointPiece, SpaceLoftPoint, SpaceLoftSection, loft_sheet_space_connected, loft_sheet_space_with_rails};
+
+    let p = Vec2::new;
+    let chain = |pts: &[Vec2]| -> Vec<Seg2> { pts.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect() };
+    let flat = |d: f64| (at(0.0), chain(&[p(d, 0.0), p(d + 10.0, 0.0), p(d + 10.0, 10.0)]));
+    let corners = |d: f64| [Vec3::new(d, 0.0, 0.0), Vec3::new(d + 10.0, 0.0, 0.0), Vec3::new(d + 10.0, 10.0, 0.0)];
+    let space = |d: f64| SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(corners(d).to_vec())] });
+    let low = vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)];
+    let high = vec![Vec3::new(10.0, 10.0, 0.0), Vec3::new(20.0, 10.0, 0.0)];
+    let square_strip = |b: &crate::Body, case: &str| {
+        let m = measure(b).unwrap();
+        assert!(b.is_surface() && b.face_count() == 1, "{case}: {} faces", b.face_count());
+        assert!(close(m.area, 100.0, 1e-9), "{case}: {}", m.area);
+        assert!((m.bbox.min.x - 10.0).abs() < 1e-6 && (m.bbox.max.x - 20.0).abs() < 1e-6, "{case}: {:?}", m.bbox);
+    };
+    square_strip(&loft_sheet_with_rails(&[flat(0.0), flat(10.0)], &[], RailFit::Scale).unwrap(), "on planes");
+    let turned = (Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::new(0.0, 0.8, 0.6) }, chain(&[p(5.0, 0.0), p(10.0, 0.0), p(10.0, 10.0)]));
+    let end = vec![Vec3::new(10.0, 10.0, 0.0), Vec3::new(10.0, 8.0, 6.0)];
+    for fit in [RailFit::Scale, RailFit::Stretch] {
+        for (case, rails) in [("one", vec![low.clone()]), ("the other", vec![high.clone()]), ("both", vec![low.clone(), high.clone()])] {
+            // (without rails these are refused by the strip, and a caller blends them)
+            square_strip(&loft_sheet_space_with_rails(&[space(0.0), space(10.0)], &rails, fit).unwrap_or_else(|e| panic!("{case}: {e}")), case);
+        }
+        for rails in [vec![], vec![end.clone()]] {
+            let b = loft_sheet_with_rails(&[flat(0.0), turned.clone()], &rails, fit).unwrap_or_else(|e| panic!("{} rails: {e}", rails.len()));
+            assert_eq!(b.face_count(), 1);
+            assert!(close(measure(&b).unwrap().area, 30.0, 1e-9), "{} rails: {}", rails.len(), measure(&b).unwrap().area);
+        }
+    }
+
+    let corner = |d: f64| SpaceLoftPoint { at: corners(d)[1], piece: 0, fraction: 0.5 };
+    let paired =
+        loft_sheet_space_connected(&[space(0.0), space(10.0)], &[vec![], vec![]], &[vec![corner(0.0), corner(10.0)]], true, false, true).unwrap();
+    square_strip(&paired, "a connector");
+
+    let around = |up: Vec3| {
+        let far = Vec3::new(10.0, 0.0, 0.0);
+        SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![Vec3::ZERO, far, far + up, up, Vec3::ZERO])] })
+    };
+    let hinged = loft_sheet_space_with_rails(&[around(Vec3::Y * 10.0), around(Vec3::Z * 10.0)], &[], RailFit::Scale).unwrap();
+    assert_eq!(hinged.face_count(), 3);
+    let want = 100.0 + 100.0 * 2f64.sqrt();
+    assert!(close(measure(&hinged).unwrap().area, want, 1e-9), "{}", measure(&hinged).unwrap().area);
+
+    let standing = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let ring = |x: f64, y: f64| Loop2::polygon(&[p(x, y), p(x + 10.0, y), p(x + 10.0, 10.0), p(x, 10.0)]).segs;
+    for (y, faces) in [(0.01, 4), (0.0, 3)] {
+        let b = loft_sheet_with_rails(&[(at(0.0), ring(0.0, 0.0)), (standing, ring(5.0, y))], &[], RailFit::Scale).unwrap();
+        assert_eq!(b.face_count(), faces, "{y} off the line");
+        let query = solidcore_ops::query::Query::new(b.record());
+        // The middle of the straight line from a side's middle to its partner's, and the way out.
+        let half = 0.5 * y;
+        for (on, out) in [
+            (Vec3::new(2.5, 2.5, 2.5 + 0.5 * half), Vec3::X * -1.0),
+            (Vec3::new(12.5, 2.5, 2.5 + 0.5 * half), Vec3::X),
+            (Vec3::new(7.5, 5.0, 5.0), Vec3::new(0.0, 1.0, 1.0)),
+        ] {
+            let (_, f) = query.faces_at(on, 1e-6).first().copied().unwrap_or_else(|| panic!("no wall at {on:?}, {y} off the line"));
+            let n = query.face_normal(f, query.face_uv(f, on, 1e-6).unwrap()).unwrap();
+            assert!(n.dot(out) > 0.0, "the wall at {on:?} faces {n:?}, {y} off the line");
+        }
+    }
+
+    let on_x = |d: f64| (at(0.0), chain(&[p(d, 0.0), p(d + 10.0, 0.0)]));
+    let back = |d: f64| (at(0.0), chain(&[p(d + 10.0, 0.0), p(d, 0.0)]));
+    // (centred on the first, the skin makes a face of no area, and the check refuses it)
+    let centred = (at(0.0), chain(&[p(2.0, 0.0), p(8.0, 0.0)]));
+    for second in [on_x(10.0), back(10.0), back(0.0), centred] {
+        let nothing = loft_sheet_with_rails(&[on_x(0.0), second], &[], RailFit::Scale).unwrap_err();
+        assert!(matches!(&nothing, KernelError::Invalid(m) if m.starts_with("the loft has no area")), "{nothing:?}");
+    }
+    // The second leg down where the first section's is up: the one strip with an area folds
+    // (#33629), which is what the refusal says.
+    let down = (at(0.0), chain(&[p(10.0, 0.0), p(20.0, 0.0), p(20.0, -4.0)]));
+    let folds = loft_sheet_with_rails(&[flat(0.0), down], &[], RailFit::Scale).unwrap_err();
+    assert!(matches!(&folds, KernelError::Invalid(m) if m.contains("fold")), "{folds:?}");
+}
+
 /// Closed sections drawn in space (#32025) are paired as a planar loft pairs closed sections, each
 /// in its mean plane, and lofted through their own curves: the issue's quad, its corners
 /// alternately 4 up, to the same quad 30 higher is four flat strips of 20 by 30 (2400), every
@@ -1506,8 +1598,15 @@ fn loft_sheet_space_runs_a_closed_sections_points_on_as_the_curve_they_are() {
     round.push(round[0]);
     let one = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(round)] });
     for (what, first) in [("a polyline a side", a_side_each(&uneven, 0.0)), ("one polyline round", one)] {
-        let b = loft_sheet_space_with_rails_joined(&[first, a_side_each(&[0.0, 1.0], 30.0)], &[Vec::new(), Vec::new()], &[], RailFit::Scale, false)
-            .unwrap();
+        let b = loft_sheet_space_with_rails_joined(
+            &[first, a_side_each(&[0.0, 1.0], 30.0)],
+            &[Vec::new(), Vec::new()],
+            &[],
+            RailFit::Scale,
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(b.face_count(), 4, "{what}: a wall a side");
         let m = measure(&b).unwrap();
         assert!(close(m.area, 2400.0, 1e-9), "{what}: area {}", m.area);
@@ -1703,4 +1802,28 @@ fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
     let (_, region, _, _) = flat_space_region(&square, &[back]).unwrap();
     let [circle] = &region.holes[..] else { panic!("one hole, not {}", region.holes.len()) };
     assert!(close(circle.signed_area(), -25.0 * PI, 1e-9), "{}", circle.signed_area());
+}
+
+/// A half body's inner side is x+y+z=0: both in-plane basis vectors have
+/// component sum zero, so every point on the side has zero signed distance.
+#[test]
+fn a_rail_loft_keeps_a_tilted_half_body_symmetry_plane() {
+    let x = Vec3::new(1.0, 1.0, 1.0) / cad_geom::det::sqrt(3.0);
+    let y = Vec3::new(1.0, -1.0, 0.0) / cad_geom::det::sqrt(2.0);
+    let z = Vec3::new(1.0, 1.0, -2.0) / cad_geom::det::sqrt(6.0);
+    let data = [(0.0, 10.0, 8.0), (20.0, 14.0, 12.0), (50.0, 6.0, 5.0)];
+    let sections: Vec<_> = data
+        .iter()
+        .map(|&(h, w, top)| {
+            (Plane { origin: z * h, x, y }, Loop2::polygon(&[Vec2::new(0.0, -4.0), Vec2::new(w, -4.0), Vec2::new(w, top), Vec2::new(0.0, top)]))
+        })
+        .collect();
+    let guide: Vec<_> = data.iter().map(|&(h, _, top)| z * h + y * top).collect();
+    let b = loft_with_rails(&sections, &[guide], RailFit::Scale).unwrap();
+    // Points strictly inside the inner side, away from the rail and all caps.
+    // Their hand-derived distance to x+y+z=0 is identically zero.
+    for h in 1..50 {
+        let p = z * f64::from(h) + y * 2.0;
+        assert!(off(&b, p) < 1e-6, "side left the symmetry plane at {p:?}");
+    }
 }
