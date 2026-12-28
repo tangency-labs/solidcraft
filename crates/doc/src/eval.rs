@@ -1946,7 +1946,8 @@ fn law_by_law(
         }
         let chain = kernel::tangent_chain_edges(&input.body, &[*p])?;
         let along = chain.len() > 1 && !kernel::tangent_chain_closes(&input.body, *p)?;
-        let picked = kernel::pick_edges(&input.body, &[kernel::EdgePick::Point(*p)])?;
+        // The edge the blend takes there, not an open one that lies on it.
+        let picked = kernel::blend_edges(&input.body, &[*p])?;
         picks.push((*p, along, chain, picked));
     }
     let mut b = input;

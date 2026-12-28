@@ -150,3 +150,27 @@ fn a_two_distance_fillet_builds_on_the_line() {
         }
     }
 }
+
+/// A Fillet whose radius runs from 2 to 3 along the line adds what it adds to B and C stitched
+/// alone, whether A's open edge or the one B and C share comes first in the body.
+#[test]
+fn a_variable_fillet_builds_on_the_line() {
+    let round = |s: &mut Session, body: &str| {
+        let radii = json!({"body": body, "edges": [[0, 0, 10]], "type": "variable", "start": [0, 0, 0], "radius": 2, "radius2": 3});
+        run(s, "solid.fillet", radii);
+        run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["area_mm2"].as_f64().unwrap()
+    };
+    let mut alone = Session::default();
+    walls(&mut alone, &ARMS[1..3]);
+    run(&mut alone, "surface.stitch", json!({"bodies": ["A", "B"]}));
+    let adds = round(&mut alone, "A") - 1600.0;
+    let mut open_first = Vec::new();
+    for last in [["A", "D"], ["D", "A"]] {
+        let mut s = Session::default();
+        star(&mut s, last);
+        open_first.push(!on_the_line(&mut s, last[0])[0].contains('|'));
+        let got = round(&mut s, last[0]);
+        assert!(rel(got, 2920.0 + adds) < 1e-9, "stitched {last:?}: {got}, alone it adds {adds}");
+    }
+    assert_eq!(open_first, [true, false], "both orders are tried");
+}
