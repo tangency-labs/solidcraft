@@ -3386,15 +3386,22 @@ fn crosses_next_side(
                 if w.faces.contains(&f) || sides.iter().any(|&(g, ..)| g == f) {
                     continue;
                 }
-                let Some(n) = plane_normal(k, b, f, tolerance)? else {
+                if plane_normal(k, b, f, tolerance)?.is_none() {
+                    continue;
+                }
+                let Some(v) = edge::start_vertex(b, e)? else {
+                    continue;
+                };
+                // outward, whichever way the plane's own normal points
+                let at = vertex::point(b, v)?;
+                let within = edge::tolerance(b, e)?.max(tolerance);
+                let Some(n) = face_normal_at(k, b, f, at, within)? else {
                     continue;
                 };
                 if n.dot(normal) < least || is_concave_edge(k, b, e)? {
                     continue;
                 }
-                if let Some(v) = edge::start_vertex(b, e)? {
-                    sides.push((f, n, vertex::point(b, v)?));
-                }
+                sides.push((f, n, at));
             }
         }
         let mut crossed = false;
@@ -5945,6 +5952,69 @@ mod tests {
             }
         }
         assert!(checked_inward && checked_outward);
+        Ok(())
+    }
+
+    /// A chamfer wider than the side beside it runs out over the next side whichever way that
+    /// side's own plane normal points.
+    #[test]
+    fn a_chamfer_past_a_side_is_planned_whichever_way_the_planes_point() -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::query::api_queries::edge_closest_point;
+        use crate::sweep::api_brep::create_taper_extrude;
+        use crate::topology::face::p1::swap_uv;
+
+        let outline = [
+            [34.2287, 24.7481],
+            [33.4542, 26.6321],
+            [27.2470, 33.1332],
+            [22.4516, 34.7983],
+            [5.5152, 23.8976],
+            [5.2110, 22.5073],
+            [5.0736, 21.4844],
+            [9.7319, 9.0654],
+        ];
+        // the upright at (5.5152, 23.8976), whose side to the next corner is 1.4232 wide, and
+        // the top edge to that corner from the one before
+        let picked = [
+            Point3::new(5.5152, 23.8976, 6.0),
+            Point3::new(0.5 * (22.4516 + 5.5152), 0.5 * (34.7983 + 23.8976), 12.0),
+        ];
+        let mut k = Kernel::default();
+        let mut curves = Vec::new();
+        for (a, b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+            curves.push(Curve::from(create_line_segment(
+                Vec3::new(a[0], a[1], 0.0),
+                Vec3::new(b[0], b[1], 0.0),
+            )?));
+        }
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let plain = create_taper_extrude(&mut k, &refs, 12.0, 0.0, 3, false)?;
+        let faces: Vec<_> = plain.faces().ids().collect();
+        for swapped in std::iter::once(None).chain(faces.into_iter().map(Some)) {
+            let mut part = create_taper_extrude(&mut k, &refs, 12.0, 0.0, 3, false)?;
+            if let Some(f) = swapped {
+                let before = plane_normal(&k, &part, f, 1e-9)?;
+                swap_uv(&k, &mut part, f)?;
+                let after = plane_normal(&k, &part, f, 1e-9)?;
+                assert!(
+                    matches!((before, after), (Some(a), Some(b)) if a.dot(b) < -0.99),
+                    "{f:?} is not turned over"
+                );
+            }
+            let mut edges = Vec::new();
+            for p in picked {
+                for e in part.edges().ids().collect::<Vec<_>>() {
+                    if edge_closest_point(&k, &part, e, p)?.closest.distance < 1e-6 {
+                        edges.push(e);
+                    }
+                }
+            }
+            assert_eq!(edges.len(), 2);
+            let plan = plan_chamfer_cut_past_sides(&k, &mut part, &edges, &[1.43, 1.43], true)?;
+            assert!(plan.is_some(), "no plan with {swapped:?} turned over");
+        }
         Ok(())
     }
 

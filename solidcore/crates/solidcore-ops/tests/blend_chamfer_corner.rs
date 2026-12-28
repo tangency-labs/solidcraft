@@ -4301,3 +4301,44 @@ fn a_chamfer_wider_than_the_side_beside_it_is_mitred_with_a_top_edge_s() {
         );
     }
 }
+
+/// An edge named twice, or a size past the largest one, is refused as an argument also where a
+/// chamfer is wider than the side beside it (the part of the test above), and the part is left as
+/// it was.
+#[test]
+fn a_chamfer_wider_than_the_side_beside_it_still_needs_valid_arguments() {
+    all_fixes();
+    let at = [
+        [34.2287, 24.7481],
+        [33.4542, 26.6321],
+        [27.2470, 33.1332],
+        [22.4516, 34.7983],
+        [5.5152, 23.8976],
+        [5.2110, 22.5073],
+        [5.0736, 21.4844],
+        [9.7319, 9.0654],
+    ];
+    let b = prism(&at, 12.0);
+    let before = b.volume(1e-12).unwrap();
+    let up = edge_at(&b, [at[4][0], at[4][1], 6.0]);
+    let top = edge_at(
+        &b,
+        [
+            0.5 * (at[3][0] + at[4][0]),
+            0.5 * (at[3][1] + at[4][1]),
+            12.0,
+        ],
+    );
+    for (edges, sizes) in [
+        (&[up, up][..], &[1.43][..]),
+        (&[up, top, up][..], &[1.43][..]),
+        (&[up, top, top][..], &[1.43, 1.43, 1.43][..]),
+        (&[up, top][..], &[1.43, 2.0 * blend::MAX_SIZE][..]),
+        (&[up, top][..], &[1.43, 0.0][..]),
+        (&[up, top][..], &[1.43, f64::NAN][..]),
+    ] {
+        let made = blend(&b, Blend::Chamfer, edges, sizes, &[], Corners::Filled);
+        assert_eq!(made.err(), Some(Error::Argument), "{edges:?} at {sizes:?}");
+        assert_eq!(b.volume(1e-12).unwrap(), before);
+    }
+}

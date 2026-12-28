@@ -572,6 +572,14 @@ fn size_ok(x: f64) -> bool {
     x.is_finite() && x > 0.0 && x <= MAX_SIZE
 }
 
+/// Whether an index of `edges` is there more than once.
+fn index_repeated(edges: &[usize]) -> bool {
+    edges
+        .iter()
+        .enumerate()
+        .any(|(i, e)| edges.iter().take(i).any(|x| x == e))
+}
+
 /// The entity of `list` that record index `i` names, each once in `out`. The kernel's own
 /// order until the record's canonical order (the conversion's `Order`) takes its place.
 fn each_once<T: Copy + PartialEq>(list: &[T], indices: &[usize]) -> Result<Vec<T>> {
@@ -4279,8 +4287,10 @@ fn blend_impl_tried(
             || options.chamfer_corner != ChamferCorner::Mitre
             || any_swept(options.turn, edge_turns)
             || (sizes.len() != 1 && sizes.len() != edges.len())
-            || !sizes.iter().all(|&s| s.is_finite() && s > 0.0)
+            || !sizes.iter().all(|&s| size_ok(s))
+            || index_repeated(edges)
         {
+            // (what is no valid argument the ordinary way refuses)
             return Ok(None);
         }
         let each: Vec<f64> = (0..edges.len())
@@ -5858,12 +5868,8 @@ fn blend_routes(
     let one_size = sizes.len() == 1;
     // an index repeated is refused here, before any early construction (the threaded rim's
     // cone, the turns) that does not go through `each_once`
-    let repeated = edges
-        .iter()
-        .enumerate()
-        .any(|(i, e)| edges.iter().take(i).any(|x| x == e));
     if edges.is_empty()
-        || repeated
+        || index_repeated(edges)
         || !(one_size || sizes.len() == edges.len())
         || !(edge_turns.is_empty() || edge_turns.len() == edges.len())
         || !sizes.iter().all(|&s| size_ok(s))
