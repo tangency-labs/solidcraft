@@ -125,6 +125,17 @@ union leaves such a copy apart. Left as copies, the other operand's edge along t
 to one copy only, the face sets flood across the other, and a union filling a notch beside the line
 lost a solid to the outside (refused by the leak check of §8).
 
+**A solid folded onto one surface.** Where a face of one operand stands out of a face of the other
+by a hair, the pieces kept on the two sides of the hair bound a lens: a rod's round end, cut across
+by a cylinder a billionth of a millimetre thinner, leaves one 3e-4 wide and 1e-9 thick. Merging
+two faces that run off to the same side of their edge gives the one less the other, which is right
+for a tongue on a larger face; two that cover each other have no boundary left, and the lens became
+the whole ball. Such a pair is never merged (`folds_back` and `only_meet_each_other`,
+`topology/edge.rs`). A solid whose faces all fold back onto one of them, on its surface within the
+clean-up's tolerance (a tenth of the smaller face tolerance), holds no material and is dropped
+before the clean-up (`hairline_solids`, `merge/p4.rs`). A thicker lens stays a solid of its
+own.
+
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
@@ -423,7 +434,7 @@ surface's two parameter directions and the one between them (`check_shape_match`
 directions leave its twist free: two saddles z = cxy and z = -cxy touching at the origin agree
 along x and y and differ only along the diagonal. A sampled check is not a proof; deciding coincidence from the
 definitions (two quadrics by their coefficients, a definition against its own copy by identity, a
-B-spline pair from the composed implicit field as `ssi/src/coincide.rs` does) is open work. Only the merge gate decides from definitions: `faces_coincide` (`merge/p1.rs`) decides cone (a cylinder is a cone of semi-angle 0), sphere and torus pairs by `Surface::same_analytic_surface`. Two cones or two spheres that are not one surface (axes or centres apart) still count as one over the two faces' boxes when an enclosed bound keeps them within the tolerance there: the box is halved across the axes until a Lipschitz bound on their separation decides each part that can hold either surface (`revolved_within`, `surface/surface/p8.rs`; two arcs through the same corners about centres 8.4e-5 apart stay within 1e-10 over the sliver they share). The intersector's coincidence check is still the sampled one. The sector test also tells two planes apart from their faces (`faces_on_other_surfaces`, `query/face/p1.rs`): two planes closer than 0.001° at a common edge are not coincident when a point of either face is proved to lie farther than the two faces' coincidence tolerance (the coincidence rule below) from the other's plane (walls through a common edge at a tiny angle, within tolerance near it and apart beyond); two planes whose gap cannot change by that tolerance over the faces (the sine of their angle times the diagonal of the faces' box) stand at an offset and part only past the two zone tolerances' sum, the intersection tolerance at which `edge_solutions` placed their common edge on both. The gap is read on each edge curve dropped onto its face's own plane, since the exact edge lies on the plane within the edge's tolerance τ_e of the curve while the curve may stand τ_e + τ_f off it; the band grows by τ_e times the sine of the planes' angle for that. The proof is an enclosure, never samples: a line's ends, and on a B-spline or conic edge the ends of its Bézier pieces, halved by de Casteljau while their hull leaves the band. Two planes, two different kinds (tangent, they can stay within the tolerance over a patch) and any pair with an offset, B-spline, extrusion or revolution keep the sector's answer.
+B-spline pair from the composed implicit field as `ssi/src/coincide.rs` does) is open work. Only the merge gate decides from definitions: `faces_coincide` (`merge/p1.rs`) decides cone (a cylinder is a cone of semi-angle 0), sphere and torus pairs by `Surface::same_analytic_surface`. Two cones or two spheres that are not one surface (axes or centres apart) still count as one over the two faces' boxes when an enclosed bound keeps them within the tolerance there: the box is halved across the axes until a Lipschitz bound on their separation decides each part that can hold either surface (`revolved_within`, `surface/surface/p8.rs`; two arcs through the same corners about centres 8.4e-5 apart stay within 1e-10 over the sliver they share). The intersector's coincidence check is still the sampled one. It compares whole surfaces, so for two round walls the intersector also decides from the definitions where both faces reach (`Surface::is_one_wall_inside`, #36787): a pocket wall that leans by 1e-5 rad and the straight wall raised from the pocket's floor part by 1e-3 at 100 mm, but over the pocket's 1 mm they are one wall, and the crossing the two surfaces have in that band is no edge. The two axes must lie within the faces' intersection tolerance of each other over the box both faces share, and the same enclosed bound must keep the walls within it there; two walls that touch from outside have their axes apart and stay a tangent contact. Two walls standing end to end share only a rim, whose box is as thick along the axis as the two tolerances it was grown by, and are no pair (`Surface::axis_runs_farther_than`). Taking two such walls as one can also leave their rims farther apart than the merge closes (a pocket of radius 1.94 filled by a cylinder of radius 1.940015). A boolean refused on two operands with such a pair therefore runs once more with those walls apart (`Kernel::with_leaning_walls_apart`), and the second answer stands, whether built or refused; so does one whose result the operation layer's own tests refuse (`past_leaning_walls`, `solidcore-ops/src/boolean.rs`); a cancellation or a spent work limit ends the first try as ever. The merge gate, the sector test (`faces_share_one_wall`, `query/face/p1.rs`) and the run along a copied edge (`coincident_copy_run.rs`) accept the same pairs. The sector test also tells two planes apart from their faces (`faces_on_other_surfaces`, `query/face/p1.rs`): two planes closer than 0.001° at a common edge are not coincident when a point of either face is proved to lie farther than the two faces' coincidence tolerance (the coincidence rule below) from the other's plane (walls through a common edge at a tiny angle, within tolerance near it and apart beyond); two planes whose gap cannot change by that tolerance over the faces (the sine of their angle times the diagonal of the faces' box) stand at an offset and part only past the two zone tolerances' sum, the intersection tolerance at which `edge_solutions` placed their common edge on both. The gap is read on each edge curve dropped onto its face's own plane, since the exact edge lies on the plane within the edge's tolerance τ_e of the curve while the curve may stand τ_e + τ_f off it; the band grows by τ_e times the sine of the planes' angle for that. The proof is an enclosure, never samples: a line's ends, and on a B-spline or conic edge the ends of its Bézier pieces, halved by de Casteljau while their hull leaves the band. Two planes, two different kinds (tangent, they can stay within the tolerance over a patch) and any pair with an offset, B-spline, extrusion or revolution keep the sector's answer.
 
 **Near-coincident strips.** Two planar faces crossing at a small angle θ meet in a line fixed only
 to tol / sin θ. The crossing is no event when, on each side of it, one of the two faces lies over its
@@ -462,7 +473,9 @@ beside a seam of the other operand: it goes to the seam, and a refused result is
 with the vertex merged as without the seam (`ContactReadings::on_loose_edges`) in two cases. Where
 the edge's own tolerance covers the seam's point (an edge read from a file up to 0.04 beside its
 face) it stays on the edge; where that point is more than a tenth of the tolerance away (a screwed
-groove cut deeper by a disc a hair narrower, whose walls run 2e-5 apart) it goes between the two. Two line edges whose ends then lie within
+groove cut deeper by a disc a hair narrower, whose walls run 2e-5 apart) it goes between the two.
+The last retry is for a flat face and a cylinder's face that stay together along a strip only
+(`ContactReadings::along_all_over`; §6, "A flat side a hair inside a bore"). Two line edges whose ends then lie within
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;
@@ -497,6 +510,16 @@ two vertex definitions (`run_vertex_is_crowded`, `intersect/curve_class/p7.rs`):
 is not held apart from them and the run is removed. The same goes for a run the curve ends with
 at that vertex: it has no neighbour past the vertex to be joined to by mistake. A run within the intersection tolerance is a
 speck, which collapses onto its vertex.
+
+**A whole ball's poles and seam.** They are where the sphere's parameters begin and end, no feature
+of the ball, yet a cut whose corner line passes 2e-5 beside both poles of a ball of radius 10 was
+refused: the arcs' ends were taken for the poles, and an arc within the tolerance of the seam for
+the seam. Where an operand is one whole ball and the operation does not stand as the ball lies, it
+runs again with the ball turned about its centre, to two fixed positions in the ball's own axes, and
+the first result that stands is taken (`session::settling_turned_balls`, `solidcore-ops`). The
+caller turns a copy of the ball (`boolean::turned_ball`) and hands it to the same boolean, which
+knows nothing of the turn; the copy keeps its face, edges and attributes in their order. A ball
+that has been cut already is not turned: its seam ends on edges that stay.
 
 **A face on the surface of the other body's face.** A tool face T that lies on the surface of
 a face B of the other body (a hole recut coaxially at the bore's own radius) meets B in a
@@ -584,6 +607,16 @@ a whole line the bodies touch along, not a curve that left the edge, which ends 
 case `booleans/3665-join-extrude-column-on-floor-and-curved-walls`: the seam of a channel's inner
 wall lies on the line where a column standing in the channel is tangent to the wall, and the
 column's top circle touches the seam in one point, where the piece ends).
+
+Two edges that coincide, one of each body, are one proto edge. The crossing of the one's face with
+the face beside the other runs there too, off the one by up to its tolerance. Where the gaps come
+near the tolerance (a tool swept along a pocket's curved rim) a stretch of that crossing leaves the
+tolerance of one edge, or of both, and becomes a proto edge in a face, with an end on the edges at
+each side. Most booleans build with it. One that fails is done again without it
+(`ContactReadings::without_lines_beside`, `session::settling_splits`): it is taken out before the
+imprint (`drop_curves_beside_coincident_edges`, `proto_topology/p3.rs`) where no other curve
+reaches it and its whole length is proved within the two edges' tolerances, taken twice, of the
+edge they share (`curve_runs_along_strictly`, no samples).
 
 **A curve end on the face's boundary.** An interval of a curve inside a face used to take an end
 the boundary intersections left unclassified for a point inside the face
@@ -1089,7 +1122,12 @@ for"), where that is more than its stored tolerance and the ball stays clear of 
 vertices, the curve's other end among them (two balls that hold a whole edge between them would
 prove any curve along it). A curve the proof cannot enclose (a composite curve) is no edge. `SmEdgeDefinition::Imprint` then takes the
 edge and makes no second one beside it, in either operand (`face_edge_proved_to_be`,
-`proto_topology/p2.rs`; `find_edge_proved_along`, `geom/tools.rs`). The proof is an enclosure, never
+`proto_topology/p2.rs`; `find_edge_proved_along`, `geom/tools.rs`). Only the face the curve is on is
+asked, so where a cut splits that face through both ends of such an edge, and the curve lies on
+neither part's interior, the curve goes with the part that has the edge (`existing_edge_child`,
+`a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once`): left on the other, it was drawn
+there as a second edge.
+The proof is an enclosure, never
 samples (`Curve::proved_together`, `curve/proximity.rs`): each curve is cut into pieces, a piece is
 enclosed by its chord and the largest distance of its Bézier control points from it (read off the
 knot span by blossoming, with their rounding), and a piece of one curve lies within its own radius,
@@ -1296,6 +1334,17 @@ What the port does today:
   B-spline on a plane) is still read as coincident once its relative radius passes about 1.7e7
   times the sum of the two edges' tolerances, 330 mm at 1e-5 each (`query/edge.rs`, the 0.01°
   rule over eight rounds).
+- **A flat side a hair inside a bore.** A plane along a cylinder's axis, δ inside its radius r,
+  stays within the tolerance t of the wall over a strip about √(2 t r) to either side of the line
+  nearest it, which is hundreds of times wider than t. The radial sector at an edge in the strip
+  reads the two faces as coincident, and that is right for the narrow piece the other body cuts off
+  there, and wrong for the rest of either wall, which leaves the strip: a box whose side stops
+  1.7e-7 inside a bore was put on the wrong side of it (#41541). `plane_lies_along_wall`
+  (`boolean/wall_strips.rs`) tells the two apart from the faces' edges, in tubes that hold them: one
+  of the faces lies within t of the other's surface all over, or neither does. Near t either
+  reading can be the one that builds, so the boolean first takes every such pair as coincident, as
+  the sector says, and a refused one is done once more with the pairs of the second kind apart
+  (`session::settling_splits`, §5). What built before is not touched.
 - **Circles a hair less than tangent.** Two coplanar circles that overlap past touching by δ
   cross at two points `2√(2δ r1 r2 / (r1 ± r2))` apart (`2√(rδ)` for equal radii from
   outside), far beyond δ, while the circles stay within δ of each other between them; each
@@ -1420,9 +1469,16 @@ What the port does today:
   tolerance across both faces' box, the sine of their angle times its diagonal: they part nowhere
   either face reaches (a ring's and a tube's rib sides drawn at one angle from rounded points,
   1.3e-7 rad apart over 80 mm, taken for strips, lost the ring's rib side from the union;
-  `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`). The two faces must also bound
-  their bodies on the same side (outward normals within a quarter turn), so that each body runs
-  on into the other past the strip, as
+  `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`). That diagonal counts the length along
+  the crossing too, where the gap does not change: two walls 4 thick, their end corners 2.5e-6
+  off each other's sides, passed for crossing planes from 40 high (#38927). So where the radial
+  sector reads the two planes as one surface (under 0.001° apart, their faces nowhere parting by
+  the coincidence tolerance) and the strip lies on one side of the other plane, it is a strip
+  only if the planes cross at a line that both bodies run on past in the same plane, as they do
+  at an edge the intersection made. Where a body ends or turns there (the walls' common corner), the
+  pair is the coincident case of §5 (`two_walls_meeting_at_a_rounded_corner`). The two faces must
+  also bound their bodies on the same side (outward normals within a quarter turn), so that each
+  body runs on into the other past the strip, as
   the block's top runs into the box: two faces facing each other across such a strip are two
   bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
   `wr_619_imprint_skips_collapsed_definition`), whose overlap is under the tolerance
@@ -1516,6 +1572,21 @@ What the port does today:
   range is dropped before point contacts move to the curve ends (`move_contacts_to_curve_ends`),
   which leaves a point whose stretch to the end crosses a range where it is: the flank's points
   on the far side of the range then move to the touch.
+- **A patch tangent at its corner.** Where a round over a slab's end runs over a
+  curvature-continuous round of its side, the patch where they meet touches the plane of the
+  slab's top at one vertex X and leaves it slowly: the side's round as the cube of the distance.
+  The patch is a fit, and one that rises 3e-10 over the plane beside X makes the surface
+  intersection trace a curve from X to a point 0.011 along the patch's edge, which cuts off a
+  sliver 7.5e-5 wide. A block standing on the slab past both rounds was refused in the union, and
+  a cut kept the sliver as a face. `drop_strip_crossings`
+  (`topology_intersector/curved_strip.rs`) drops such a curve where the region it cuts off at X
+  is proved within the tolerance of the other face on enclosures of the patch, a face at X is
+  coincident with that face (so X stays imprinted), that face passes through X within
+  rounding, and nothing else ends on the edge's piece between. A face δ below X, δ within
+  the tolerance, is not such a case: the curve on the patch is then part of the crossing,
+  the curves on the faces beside the patch end on it about √(2rδ) from X, and dropping it
+  got the union refused. Open: where the curve lies within the tolerance of the edge itself it
+  is classified on the edge, not inside the patch, and the edge is still split at its end.
 - **A line a hair inside a circle.** A line in a circle's plane, δ inside the circle, crosses
   it at two points `2√(2rδ)` apart and stays within δ of it between them, as two circles do.
   `line_coplanar_circle_intersect_distinct` (`geom/geom_utility/p1.rs`) takes an overlap below
@@ -1769,6 +1840,9 @@ A reviewer can check each of these on a change to the boolean.
 - Coincidence decided from the definitions rather than by samples (§5), and a strip rule for curved
   faces within tolerance beyond parallel cylinders' (§6): cones, one cylinder inside another,
   and a seam on the line two walls touch along.
+- A flat side a hair inside a bore whose seam lies in the strip the two share, and one so near the
+  wall (up to about 3e-7) that the two crossings are one line: the common part's faces then come out
+  of order round it (§6, "A flat side a hair inside a bore").
 - A named tangent refusal in the boolean, with where (§6).
 - The `ssi` crate's proved intersection wired into the boolean ([ssi.md](ssi.md) §9).
 - Exact pcurves for sphere, cone and torus sections, so that exact edges stop carrying fitted trims

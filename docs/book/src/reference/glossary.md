@@ -1123,6 +1123,19 @@ The first instance is the original.
 - **Elsewhere:** instance, element, occurrence.
 - **For translators:** not an occurrence of a component.
 
+### Perpendicular Arc
+
+An arc of the Line tool's chain that starts at a right angle to the line before it.
+
+With **Arc start follows the pointer** on and **Draw** set to **Arc**, the pointer leaving the
+chain's last point to one side starts one, and leaving it straight ahead starts a *Tangent Arc*.
+
+- **In SolidCraft:** `direction` (`left`, `right`) in `sketch.arc.tangent`,
+  `sketch.line.segment_kind` ("Switch Line and Arc"), the `line_arc_by_direction` setting.
+- **Don't use:** normal arc, square arc (in the interface).
+- **Elsewhere:** line/arc toggle, polyline arc segment.
+- **For translators:** "perpendicular" is said of how the arc starts, not of the whole arc.
+
 ### personal sheet metal rule
 
 A sheet metal rule kept in the user's preferences instead of a design, ready to add to any design.
@@ -1738,6 +1751,8 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | the clearance between two flanges at a sheet corner | *corner gap* | the Gap row in a Flange corner card or the Corner Join dialog |
 | | an open end in the sketch continuity legend | open end | the sketch continuity legend |
 | | the space left between welded frame members | *weld gap* | the Frame Member dialog's Gap rows, `gap` |
+| Allowance | the flat length a bend takes in a flat pattern | *bend allowance* | Sheet Metal Rules › Unfold › Bend Allowance |
+| | how much wider (or narrower) a hole is drilled than its standard size, so a printed part fits | allowance (hole) | the Hole dialog's Allowance row, `ui.hole_allowance`, `solid.hole`'s `allowance` |
 | Clearance | the Clearance command | clearance check | `inspect.clearance` |
 | | a minimum distance field | clearance | the Interference and plastic rules dialogs; `solid.finger_joint` |
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |
