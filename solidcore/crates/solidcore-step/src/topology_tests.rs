@@ -2596,6 +2596,18 @@ enum VaseFault {
 /// height), which touches the z axis at both ends, turned by `width` radians from angle 0, and
 /// the two flats between it and the axis. Its volume is ½ width ∫ r² dz = 2700 / 7 · width.
 fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
+    vase_on(w, width, fault, Flats::Planes)
+}
+
+/// What the two flats of a [`vase`] are written on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flats {
+    Planes,
+    /// The flat 10 x 20 patch of each, a spline of degree 1 both ways.
+    Splines,
+}
+
+fn vase_on(w: &mut W, width: f64, fault: VaseFault, flats: Flats) -> Vec<u64> {
     let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
     let (low, high) = ([0.0, 0.0, -10.0], [0.0, 0.0, 10.0]);
     let (vl, vh) = (w.vertex(low), w.vertex(high));
@@ -2618,10 +2630,20 @@ fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
     let curved = w.face(&[bound], surface, fault != VaseFault::Sense);
     let (sin, cos) = det::sin_cos(width);
     let flat = |w: &mut W, normal: V, x: V, uses: [(u64, bool); 2], right: bool| {
-        let plane = w.plane([0.0; 3], normal, x);
+        let on = if flats == Flats::Planes {
+            w.plane([0.0; 3], normal, x)
+        } else {
+            // Out along `x` and along the axis the way that makes its natural normal `normal`.
+            let up = (normal[0] * x[1] - normal[1] * x[0]).signum() * 10.0;
+            let net = [(0.0, -up), (0.0, up), (10.0, -up), (10.0, up)].map(|(out, z)| w.pt([x[0] * out, x[1] * out, z]));
+            w.add(format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,10.),(0.,20.),.UNSPECIFIED.)",
+                net[0], net[1], net[2], net[3]
+            ))
+        };
         let uses = uses.map(|(e, way)| w.oe(e, way));
         let bound = w.bound(&uses, true, right);
-        w.face(&[bound], plane, true)
+        w.face(&[bound], on, true)
     };
     let start = flat(w, [0.0, -1.0, 0.0], x, [(first_edge, true), (axis_edge, false)], !matches!(fault, VaseFault::Flat | VaseFault::Loops));
     let end = flat(w, [-sin, cos, 0.0], [cos, sin, 0.0], [(axis_edge, true), (last_edge, false)], fault != VaseFault::Loops);
@@ -2630,8 +2652,12 @@ fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
 
 /// [`vase`] as a solid of its own, read: its volume, SMLib's check and the reader's notes.
 fn vase_read(width: f64, fault: VaseFault) -> (f64, bool, Vec<String>) {
+    vase_read_on(width, fault, Flats::Planes)
+}
+
+fn vase_read_on(width: f64, fault: VaseFault, flats: Flats) -> (f64, bool, Vec<String>) {
     let mut w = W::default();
-    let faces = vase(&mut w, width, fault);
+    let faces = vase_on(&mut w, width, fault, flats);
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('vase',#{shell})"));
     let s = one_solid(&w.file(&[solid]));
@@ -2669,6 +2695,26 @@ fn a_narrow_face_between_two_poles_written_the_wrong_way_round_is_still_turned_o
             assert!(valid, "{width}, {fault:?}");
             assert!(notes.iter().any(|n| n.contains("1 faces turned over")), "{width}, {fault:?}: {notes:?}");
         }
+    }
+}
+
+/// #42823: the flats beside the face written as splines, as a scale with a factor for each axis
+/// makes them. They settle its side as planes do: the wide face keeps its width, and a narrow one
+/// written the wrong way round is still turned over.
+#[test]
+fn flats_written_as_splines_settle_a_face_between_two_poles() {
+    for width in [0.2, 3.0, PI - 1e-3, PI, PI + 1e-3, 3.2, 4.7, 6.2] {
+        let (volume, valid, notes) = vase_read_on(width, VaseFault::None, Flats::Splines);
+        let expected = 2700.0 / 7.0 * width;
+        assert!((volume - expected).abs() < 1e-8 * expected, "{width}: {volume}, {expected} expected");
+        assert!(valid, "{width}");
+        assert!(!notes.iter().any(|n| n.contains("turned")), "{width}: {notes:?}");
+    }
+    for fault in [VaseFault::Loop, VaseFault::Sense] {
+        let (volume, valid, notes) = vase_read_on(1.2, fault, Flats::Splines);
+        let expected = 2700.0 / 7.0 * 1.2;
+        assert!((volume - expected).abs() < 1e-8 * expected && valid, "{fault:?}: {volume}, {expected} expected");
+        assert!(notes.iter().any(|n| n.contains("1 faces turned over")), "{fault:?}: {notes:?}");
     }
 }
 
