@@ -69,7 +69,7 @@ use crate::error::blend::{
     BlendFailure, CornerInput, CornerShape, CornerStep, FilletSetUp, SolverFailure,
 };
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{EntityRef, Reason, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::assert_array::c_general;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
@@ -1030,7 +1030,7 @@ fn run_on_leaves_the_part(
             && o2.abs() * span * span <= tol
             && third_bound <= tol
             && vertex::edges(target, vertex, None)?.len() == 3
-            && !is_concave_edge(k, target, fil_edge)?;
+            && concave_beside_material(k, target, fil_edge)? == Some(false);
         let leaves = if steep_sloped_cap {
             true
         } else if second.abs() > third_bound {
@@ -1043,6 +1043,27 @@ fn run_on_leaves_the_part(
         }
     }
     Ok(true)
+}
+
+/// [`is_concave_edge`]; `None` for an edge that bounds no material.
+///
+/// # Errors
+/// Those of [`is_concave_edge`] but that one.
+fn concave_beside_material(k: &Kernel, target: &mut Brep, e: EdgeId) -> Result<Option<bool>> {
+    match is_concave_edge(k, target, e) {
+        Ok(concave) => Ok(Some(concave)),
+        Err(SolidError::Failed(f))
+            if matches!(
+                f.reason,
+                Reason::Blend(BlendFailure::Solver(
+                    SolverFailure::EdgeBoundsNoMaterial { .. }
+                ))
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// How deep the bend at V takes the continuing edge E' under the blended edge E continued,
