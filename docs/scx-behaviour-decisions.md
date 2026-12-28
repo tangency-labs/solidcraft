@@ -1830,7 +1830,7 @@ Each entry says:
 - **Decided:** this port, 2026-12-28 (picks carry the user's intent).
 - **Tests:** engine `a_pick_saved_on_a_round_of_one_face_is_the_whole_round_however_many_faces_it_has`.
 
-### 216. A surface that leaves a round edge smoothly leaves it on one side all the way round
+### 217. A surface that leaves a round edge smoothly leaves it on one side all the way round
 - **SolidCraft on solidcore:** a Surface Loft does so since 0.75.0 (#37918). A Blend Surface leaves each point of the edge towards the other boundary's middle, so where that middle lies beside the edge's own the surface goes back over the face on part of the edge and folds: 37.14 to 38.91 from the axis for an edge of radius 40 (0.76.0).
 - **Before (the port):** both folded, the loft to 39.07.
 - **Now:** neither does. A loft goes on out past the body's edge. A blend takes one side for the whole edge, the one that leads to the other boundary, so it can still run inward to a smaller boundary. Where only `align` points say the direction, they do.
