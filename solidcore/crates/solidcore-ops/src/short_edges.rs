@@ -21,7 +21,7 @@ pub struct ShortEdge {
     pub length: f64,
     /// A bound of how far an edge beside it lies off a face it bounds, mm.
     pub gap: f64,
-    /// The largest tolerance the kernel holds at its ends now, mm (half the record's).
+    /// The largest tolerance an edge at its ends needs, mm, as the kernel holds it (half the record's).
     pub tolerance: f64,
     /// Where its two ends were.
     ends: [Point3; 2],
@@ -81,6 +81,8 @@ pub fn stay_clear(body: &Body, edges: &[ShortEdge]) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use solidcore_record::brep::Curve;
+
     use super::*;
     use crate::narrow_sides::tests::prism;
 
@@ -148,10 +150,13 @@ mod tests {
                 .all(|&v| at(v)[1] == 0.0 && at(v)[2] > 4.0)
         };
         let front = record.edges.iter().position(front).expect("the front edge");
-        let last = usize::from(at(record.edges[front].vertices[1])[0] > 10.0);
         let short_by = 4e-4;
-        let interval = &mut record.edges[front].interval;
-        interval[last] += if last == 1 { -short_by } else { short_by };
+        let Curve::Line { start, end } = &mut record.edges[front].curve else {
+            panic!("a straight edge")
+        };
+        // slid along its own line, away from the short edge
+        start[0] -= short_by;
+        end[0] -= short_by;
         let (_, edges) = asked(&record, top, 0.05).expect("the short edge");
         let (x, y) = (short_by + LEG / 2.0, LEG / 2.0);
         let needed = 2.0 * (x * x + y * y);
@@ -165,7 +170,7 @@ mod tests {
     /// A short edge of a three-sided face stays, and so does one beside another short edge.
     #[test]
     fn a_short_edge_of_a_triangle_or_beside_another_stays() {
-        let triangle = [(0.0, 0.0), (20.0 - LEG, 0.0), (20.0, LEG)];
+        let triangle = [(0.0, 10.0), (20.0 - LEG, 0.0), (20.0, LEG)];
         let two = [
             (0.0, 0.0),
             (20.0 - 2.0 * LEG, 0.0),

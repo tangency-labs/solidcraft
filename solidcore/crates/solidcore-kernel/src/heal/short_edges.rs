@@ -25,8 +25,9 @@ const OP: &str = "heal::short_edges";
 /// The fewest edges of a face that keeps its shape without one of them.
 const FEWEST_EDGES: usize = 4;
 
-/// What an edge needs, over twice its gap and its end's move: the heal proves the moved curve's gap
-/// anew, and its bound is not the sum of these two to the last digit.
+/// What an edge is given, over twice its gap and its end's move. The heal proves the moved curve's gap
+/// anew, and its bound can pass the sum of these two by rounding, so some room is needed; one per cent is
+/// a choice, far more than rounding takes. It accepts nothing: the heal's own proof does.
 const ROOM_FOR_THE_PROOF: f64 = 1.01;
 
 /// A short edge that can become a vertex once the edges beside it hold what they need.
@@ -50,7 +51,9 @@ pub struct ShortEdge {
 /// tolerance, that some edge beside them keeps from becoming a vertex; in the order of `b`'s edges.
 ///
 /// Each edge at the short one's ends needs twice the sum of its own proved gap and how far its end
-/// moves ([`GAP_SHARE`]), from where its curve ends and not from the vertex, which can lie off it. A short edge is left out where every edge beside it holds that already (then
+/// moves ([`GAP_SHARE`]), and a hundredth more ([`ROOM_FOR_THE_PROOF`]). The move is from where its curve
+/// ends, which can lie off the vertex, and counts as no less than the short edge reaches from its middle.
+/// A short edge is left out where every edge beside it holds that already (then
 /// something else is in the way), where a gap is not proved, where a tolerance would pass `most` or
 /// [`MOST_TO_THE_BODY`], where it would reach another vertex or the whole of an edge beside it, and
 /// where a face on it has fewer than four edges and would lose its shape.
@@ -108,8 +111,8 @@ fn short_at(
             .into_iter()
             .filter(|&e| e != short)
         {
-            // (an edge that needs the least any can is longer than two such tolerances: asked first,
-            // as the gaps' proofs cost far more)
+            // Every need is at least `reach / GAP_SHARE`, and an edge must be over four times the largest
+            // need long (below): one that is not even that long is refused before the costly gap proofs.
             let long = chord(b, e)? > 4.0 * reach / GAP_SHARE;
             if !long || beside.iter().any(|y| y.0 == e) {
                 return Ok(None);
