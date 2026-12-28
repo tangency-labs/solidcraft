@@ -2028,23 +2028,23 @@ fn a_saved_contour_flange_is_edited_on_the_side_it_keeps() {
     run(&mut s, "sketch.arc.three_point", json!({"start": [30, 0], "through": [30.0 + h, 2.0 - h], "end": [32, 2], "id": "a1"}));
     run(&mut s, "sketch.line", json!({"points": [[32, 2], [32, 30]], "ids": ["l2"]}));
     run(&mut s, "sketch.finish", json!({}));
-    let flange =
-        |curves: [&str; 3], distance: &str, flip: bool| json!({"type": "contour", "sketch": 1, "curves": curves, "distance": distance, "flip": flip});
-    // As drawn, 2.5 mm of metal has no room inside the 2 mm arc.
-    let error = s.execute("sheet.flange", &flange(["l1", "a1", "l2"], "30", true)).unwrap_err().to_string();
+    // The lines are the sheet's far face, so its other face lies 2.5 mm to one side of them.
+    let flange = |curves: [&str; 3], distance: &str, flip: bool| json!({"type": "contour", "sketch": 1, "curves": curves, "distance": distance, "orientation": "side2", "flip": flip});
+    // As drawn, that face has no room inside the 2 mm arc.
+    let error = s.execute("sheet.flange", &flange(["l1", "a1", "l2"], "30", false)).unwrap_err().to_string();
     assert!(error.contains("no larger than the sheet is thick"), "{error}");
-    run(&mut s, "sheet.flange", flange(["l1", "a1", "l2"], "30", false));
+    run(&mut s, "sheet.flange", flange(["l1", "a1", "l2"], "30", true));
     let wide = volume(&mut s);
-    // The same part, saved with its lines picked from the other end and flipped.
+    // The same part, saved with its lines picked from the other end and not flipped.
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let feature = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
     let id = feature["id"].clone();
     feature["curves"] = json!(["l2", "a1", "l1"]);
-    feature["flip"] = json!(true);
+    feature["flip"] = json!(false);
     feature["as_picked"] = json!(true);
     let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     assert!(rel(volume(&mut s), wide) < 1e-9, "{} for {wide}", volume(&mut s));
-    let params = flange(["l2", "a1", "l1"], "60", true);
+    let params = flange(["l2", "a1", "l1"], "60", false);
     run(&mut s, "timeline.redefine", json!({"feature": id, "command": "sheet.flange", "params": params}));
     assert!(rel(volume(&mut s), 2.0 * wide) < 1e-9, "{} for twice {wide}", volume(&mut s));
 }
