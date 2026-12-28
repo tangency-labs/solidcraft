@@ -1583,7 +1583,6 @@ pub struct WorkCounters {
     proto_vertex_point_solves: Cell<u64>,
     merge_record_visits: Cell<u64>,
     infinite_region_searches: Cell<u64>,
-    clear_rays: Cell<u64>,
     face_extreme_control_points: Cell<u64>,
     feet_tm_coefficients: Cell<u64>,
     mass_iso_evaluations: Cell<u64>,
@@ -1793,13 +1792,6 @@ impl WorkCounters {
     #[must_use]
     pub fn infinite_region_searches(&self) -> u64 {
         self.infinite_region_searches.get()
-    }
-
-    /// Rays fired to outvote one that met a curved face almost along it, in the search for a
-    /// B-rep's infinite region (`topology::brep::p9`). Not the fork's.
-    #[must_use]
-    pub fn clear_rays(&self) -> u64 {
-        self.clear_rays.get()
     }
 
     /// Control points of the B-spline nets the trimmed-face tight box's directed solves
@@ -2608,7 +2600,6 @@ impl WorkCounters {
         self.proto_vertex_point_solves.set(0);
         self.merge_record_visits.set(0);
         self.infinite_region_searches.set(0);
-        self.clear_rays.set(0);
         self.face_extreme_control_points.set(0);
         self.feet_tm_coefficients.set(0);
         self.mass_iso_evaluations.set(0);
@@ -3126,11 +3117,6 @@ impl WorkCounters {
             .set(self.infinite_region_searches.get().saturating_add(1));
     }
 
-    /// Counts one ray fired to outvote one that met a curved face almost along it.
-    pub(crate) fn add_clear_ray(&self) {
-        self.clear_rays.set(self.clear_rays.get().saturating_add(1));
-    }
-
     /// Counts the control points of the net one trimmed-face extreme solve ran on.
     pub(crate) fn add_face_extreme_control_points(&self, n: u64) {
         self.face_extreme_control_points
@@ -3216,7 +3202,6 @@ impl WorkCounters {
             proto_vertex_point_solves,
             merge_record_visits,
             infinite_region_searches,
-            clear_rays,
             face_extreme_control_points,
             feet_tm_coefficients,
             mass_iso_evaluations,
@@ -3329,7 +3314,6 @@ impl WorkCounters {
             proto_vertex_point_solves,
             merge_record_visits,
             infinite_region_searches,
-            clear_rays,
             face_extreme_control_points,
             feet_tm_coefficients,
             mass_iso_evaluations,

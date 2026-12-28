@@ -25,7 +25,8 @@
 //! port invariant such as B-rep cache owner/handle resolution) instead of treating them
 //! as a missed ray; so does its `SmBrep::RayFire` fallback. Not upstream: where none of its
 //! rays finds a region, or the one that does meets a curved face at a glancing angle, the rays
-//! that meet the body at a clear angle decide it.
+//! that meet the body at a clear angle decide it, unless in the second case a short ray straight at
+//! a flat face says the same.
 //! Part 1's `add_*_record` appends a face, edge or vertex to its owning list at
 //! allocation; native `PostInsert`s later, with no same-kind allocation in between,
 //! so the list order matches, but a record allocated before a dependency error stays
@@ -434,6 +435,13 @@ pub fn find_infinite_region(
                     .ok_or_else(|| failure(TopologyFailure::RayFoundNoRegion));
             };
             if meets_clearly(k, b, &hit, ray)? == Some(false) {
+                // (a body whose walls cross can show a flat face the wrong way round: only a second
+                // reading that says the same as the first settles it without a vote)
+                if hit.region.is_some()
+                    && region_before_a_flat_face(k, query, b, &bounds)? == hit.region
+                {
+                    return Ok(hit.region);
+                }
                 if let Some(region) =
                     region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
                 {
@@ -470,9 +478,8 @@ fn exterior_from_planar_face(
     bounds: &crate::geom::extent3d::Extent3d,
     regions: &[RegionId],
 ) -> Result<Option<RegionId>> {
-    use crate::query::face::p1::probe;
     use crate::surface::surface::SurfaceKind;
-    use crate::topology::face::p2::{calculate_an_internal_point_snapshot, surface};
+    use crate::topology::face::p2::surface;
 
     let [a, c] = regions else { return Ok(None) };
     let [a] = b.region(*a)?.shells.as_slice() else {
@@ -516,10 +523,93 @@ fn exterior_from_planar_face(
             }
         }
     }
-    let Some((face, bound, outward)) = best else {
+    let Some(target) = best else {
         return Ok(None);
     };
-    let Some(point) = probe(calculate_an_internal_point_snapshot(k, b, face))? else {
+    let hit = fire_straight_at(k, b, query, bounds, target, max_travel)?;
+    Ok(hit
+        .filter(|hit| hit.intersection.face_object().is_some())
+        .and_then(|hit| hit.region)
+        .filter(|region| regions.contains(region)))
+}
+
+/// Not upstream: the region outside `b`, read by one short ray that comes from outside the body's
+/// box `bounds` straight at a point inside a flat face. `None` where `b` has no flat face, or the
+/// ray meets something else first.
+///
+/// The ray starts outside the body, so the region before its first hit is the outside, and it meets
+/// a plane square on and away from its edges, where the side it comes from is read for certain.
+/// Only a body that crosses itself (a loft turned through its own start) can show such a face the
+/// wrong way round. The ray is short: of a rod it meets one end, where the rays of
+/// [`region_by_clear_rays`] at the rod's side run along its whole wall. The face is the one that
+/// lies nearest its side of the box. It is fired at a copy, as those are.
+///
+/// # Errors
+///
+/// A cancellation; those of the copy, and of the ray with no upstream status.
+fn region_before_a_flat_face(
+    k: &Kernel,
+    query: &BrepQuery<'_>,
+    b: &Brep,
+    bounds: &crate::geom::extent3d::Extent3d,
+) -> Result<Option<RegionId>> {
+    let (lo, hi) = (bounds.min(), bounds.max());
+    let mut best = None;
+    let mut closest = f64::INFINITY;
+    for &face in b.face_list() {
+        k.check_cancelled(OP)?;
+        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+            continue;
+        };
+        let crate::surface::surface::SurfaceKind::Plane(plane) = surface.kind() else {
+            continue;
+        };
+        let frame = plane.position();
+        let Ok(normal) = frame.z_axis().unitize() else {
+            continue;
+        };
+        for outward in [normal, -normal] {
+            let farther = |lo: f64, hi: f64, along: f64| (lo * along).max(hi * along);
+            let bound = farther(lo.x, hi.x, outward.x)
+                + farther(lo.y, hi.y, outward.y)
+                + farther(lo.z, hi.z, outward.z);
+            let gap = (bound - frame.origin().dot(outward)).abs();
+            if gap < closest {
+                closest = gap;
+                best = Some((face, bound, outward));
+            }
+        }
+    }
+    let Some(target) = best else {
+        return Ok(None);
+    };
+    let query = BrepQuery::new(query.effective_identity());
+    let mut copy = b.clone_standing_for_self()?;
+    let hit = fire_straight_at(k, &mut copy, &query, bounds, target, f64::INFINITY)?;
+    Ok(hit
+        .filter(|hit| hit.intersection.face_object() == Some(EntityRef::Face(target.0)))
+        .and_then(|hit| hit.region))
+}
+
+/// The first hit of a ray straight at a point inside the flat face `target.0`, from outside the
+/// body's box `bounds`, whose side towards the unit `target.2` lies `target.1` along it. `None`
+/// where the way to the face is longer than `max_travel`, or the ray says nothing.
+///
+/// # Errors
+///
+/// Those of the point and of the ray with no upstream status.
+fn fire_straight_at(
+    k: &Kernel,
+    b: &mut Brep,
+    query: &BrepQuery<'_>,
+    bounds: &crate::geom::extent3d::Extent3d,
+    target: (FaceId, f64, Vec3),
+    max_travel: f64,
+) -> Result<Option<RayFireResult>> {
+    use crate::query::face::p1::probe;
+    let (face, bound, outward) = target;
+    let point = crate::topology::face::p2::calculate_an_internal_point_snapshot(k, b, face);
+    let Some(point) = probe(point)? else {
         return Ok(None);
     };
     let tolerance = b.tolerance();
@@ -532,18 +622,14 @@ fn exterior_from_planar_face(
     if start.dot(outward) <= bound + tolerance {
         return Ok(None);
     }
-    let hit = crate::error::native_failure(query.ray_fire_live(
+    crate::error::native_failure(query.ray_fire_live(
         k,
         b,
         start,
         -outward,
         tolerance,
         Some(travel + margin),
-    ))?;
-    Ok(hit
-        .filter(|hit| hit.intersection.face_object().is_some())
-        .and_then(|hit| hit.region)
-        .filter(|region| regions.contains(region)))
+    ))
 }
 
 fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -669,200 +755,6 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
     Ok(Some(true))
 }
 
-/// A body whose curved faces are all straight walls, each the movement of a curve along one
-/// direction (a cylinder's, an extrusion's side), and whose other faces are planes: what tells of
-/// a ray of [`region_by_clear_rays`], before it is fired, that it cannot count there.
-struct StraightWalls {
-    /// The faces that are walls.
-    faces: Vec<FaceId>,
-    /// Each wall's unit direction, and the most its net's rounding leans its normal off square to
-    /// it (the sine).
-    along: Vec<(Vec3, f64)>,
-    /// Each planar face: a point of its plane, its unit normal and the box of its edges.
-    flats: Vec<(FaceId, Point3, Vec3, crate::geom::extent3d::Extent3d)>,
-    /// How far from a planar face's edges a hit on it may be read: three times the widest
-    /// tolerance of the body and its edges and vertices (the ray's own and the edge's, and one for
-    /// rounding).
-    margin: f64,
-}
-
-impl StraightWalls {
-    /// `None` where a face is neither, or an edge or vertex lies on no face (a hit there meets no
-    /// curved face, so it is a clear one).
-    ///
-    /// # Errors
-    ///
-    /// Those of the topology queries and of the edges' boxes.
-    fn of(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Option<Self>> {
-        let (mut faces, mut along, mut flats) = (Vec::new(), Vec::new(), Vec::new());
-        let mut widest = b.tolerance();
-        for &f in b.face_list() {
-            let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
-                return Ok(None);
-            };
-            if let crate::surface::surface::SurfaceKind::Plane(p) = surface.kind() {
-                let (point, normal, _) = p.is_planar();
-                let Ok(normal) = normal.unitize() else {
-                    return Ok(None);
-                };
-                let mut bounds = crate::geom::extent3d::Extent3d::new();
-                for e in crate::topology::topology_traverser::face_edges(b, f)? {
-                    let edge_box = crate::query::edge::calculate_tight_bounding_box(k, b, e);
-                    let Some(Some(edge_box)) = crate::error::native_failure(edge_box)? else {
-                        return Ok(None);
-                    };
-                    bounds = bounds.union(&edge_box);
-                }
-                flats.push((f, point, normal, bounds));
-            } else {
-                let Some(wall) = straight_along(surface) else {
-                    return Ok(None);
-                };
-                faces.push(f);
-                along.push(wall);
-            }
-        }
-        for &e in edges {
-            if edge::faces(b, e, None)?.is_empty() {
-                return Ok(None);
-            }
-            widest = widest.max(b.edge(e)?.tolerance);
-        }
-        for &v in b.vertex_list() {
-            if vertex::faces(b, v)?.is_empty() {
-                return Ok(None);
-            }
-            widest = widest.max(b.vertex(v)?.tolerance);
-        }
-        Ok((!along.is_empty()).then_some(Self {
-            faces,
-            along,
-            flats,
-            margin: 3.0 * widest,
-        }))
-    }
-
-    /// Whether the ray from `start` along the unit `aim`, at `target` on the edge `e` of `b`, is
-    /// proved to be no clear one ([`meets_clearly`]), wherever it meets the body. A wall's normal
-    /// is square to the direction the wall runs along, so a ray that leans off that direction by
-    /// less than the clear angle meets the wall, and every edge and corner of it, at less than
-    /// the clear angle. What is left to meet is a planar face away from the walls: the ray passes
-    /// each one's box by, or crosses its plane at the target alone, on an edge the face shares
-    /// with a wall, where the hit is the edge's.
-    ///
-    /// # Errors
-    ///
-    /// Those of the topology queries.
-    fn never_clear(
-        &self,
-        b: &Brep,
-        start: Point3,
-        aim: Vec3,
-        e: EdgeId,
-        target: Point3,
-    ) -> Result<bool> {
-        let clear = crate::math::det::sin(crate::query::edge::SECTOR_CLEAR_ANGLE) - 1e-6;
-        if !self
-            .along
-            .iter()
-            .all(|&(along, lean)| along.cross(aim).length() + lean < clear)
-        {
-            return Ok(false);
-        }
-        let beside = edge::faces(b, e, None)?;
-        let on_a_wall = beside.iter().any(|f| self.faces.contains(f));
-        // (the target is a point of the body: the ray meets it there at the latest)
-        let reach = start.distance(target) + self.margin;
-        Ok(self.flats.iter().all(|(f, point, normal, bounds)| {
-            if passes_by(bounds, self.margin, start, aim, reach) {
-                return true;
-            }
-            let steep = normal.dot(aim);
-            if !on_a_wall || !beside.contains(f) || steep.abs() < 0.5 {
-                return false;
-            }
-            let crossing = start + aim * ((*point - start).dot(*normal) / steep);
-            crossing.distance(target) <= 0.01 * b.tolerance()
-        }))
-    }
-}
-
-/// Whether the ray from `start` along `aim` misses `bounds` grown by `margin` every way, up to
-/// `reach` along it.
-fn passes_by(
-    bounds: &crate::geom::extent3d::Extent3d,
-    margin: f64,
-    start: Point3,
-    aim: Vec3,
-    reach: f64,
-) -> bool {
-    let (lo, hi) = (bounds.min(), bounds.max());
-    let (mut first, mut last) = (0.0_f64, reach);
-    for (lo, hi, at, step) in [
-        (lo.x, hi.x, start.x, aim.x),
-        (lo.y, hi.y, start.y, aim.y),
-        (lo.z, hi.z, start.z, aim.z),
-    ] {
-        let (lo, hi) = (lo - margin, hi + margin);
-        if step == 0.0 {
-            if at < lo || at > hi {
-                return true;
-            }
-            continue;
-        }
-        let (p, q) = ((lo - at) / step, (hi - at) / step);
-        (first, last) = (first.max(p.min(q)), last.min(p.max(q)));
-    }
-    first > last
-}
-
-/// The unit direction `surface` is a straight wall along, and the most its normal leans off square
-/// to it (the sine): its net has two rows (along u, or along v) of degree 1 and equal weights, the
-/// second the first moved by one vector `d`, each point to within `δ`. The surface's derivative
-/// across the rows is then `d` to within `δ`, so its unit normal leans `δ / |d|` at most. `None`
-/// for any other surface, and for a net that is not made yet.
-fn straight_along(surface: &Surface) -> Option<(Vec3, f64)> {
-    use crate::surface::surface::SurfaceKind;
-    let net = match surface.kind() {
-        SurfaceKind::BSpline(s) => s,
-        SurfaceKind::Cone(s) => s.rev().base(),
-        SurfaceKind::SurfOfRevolution(s) => s.base(),
-        SurfaceKind::SurfOfExtrusion(s) => s.base(),
-        _ => return None,
-    };
-    let nurb = net.gw_nurb()?;
-    let (across_u, across_v) = nurb.degrees();
-    let rows: Vec<&[crate::nurbs::math::CPoint]> = nurb.rows().collect();
-    let pairs: Vec<(crate::nurbs::math::CPoint, crate::nurbs::math::CPoint)> = match rows.as_slice()
-    {
-        [a, b] if across_u == 1 && a.len() == b.len() => {
-            a.iter().copied().zip(b.iter().copied()).collect()
-        }
-        _ if across_v == 1 => rows
-            .iter()
-            .map(|row| match row {
-                [a, b] => Some((*a, *b)),
-                _ => None,
-            })
-            .collect::<Option<_>>()?,
-        _ => return None,
-    };
-    let moved = |a: crate::nurbs::math::CPoint, b: crate::nurbs::math::CPoint| {
-        let even = a.w.to_bits() == b.w.to_bits();
-        even.then(|| crate::nurbs::nurbs_crv::to_euclid(b) - crate::nurbs::nurbs_crv::to_euclid(a))
-    };
-    let &(a, b) = pairs.first()?;
-    let by = moved(a, b)?;
-    let along = by.unitize().ok()?;
-    let mut off = 0.0_f64;
-    for &(a, b) in &pairs {
-        off = off.max((moved(a, b)? - by).length());
-    }
-    // (twice: the first pair, taken for `by`, is off by as much as the others)
-    let lean = 2.0 * off / by.length();
-    lean.is_finite().then_some((along, lean))
-}
-
 /// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, as nearly
 /// all of up to [`CLEAR_RAYS`] rays that meet `b` at a clear angle ([`meets_clearly`]) read it.
 /// They aim at points spread evenly over those of `edges` at `parameters`. One alone does not
@@ -871,10 +763,6 @@ fn straight_along(surface: &Surface) -> Option<(Vec3, f64)> {
 /// rays: where the walls of a body cross they disagree (6 to 3 on a loft that pinches through
 /// itself), and most of them prove nothing. They are fired at a copy: a ray fire may add UV trim
 /// curves, and what is built from `b` later would come out differently for having been asked.
-///
-/// A ray proved to be no clear one ([`StraightWalls::never_clear`]) is not fired, as it would not
-/// count: from beside a long rod every ray is one, and each took hundreds of boxes along the
-/// rod's outline to say so.
 ///
 /// # Errors
 ///
@@ -887,8 +775,7 @@ fn region_by_clear_rays(
     parameters: &[f64],
     start: Point3,
 ) -> Result<Option<RegionId>> {
-    let walls = StraightWalls::of(k, b, edges)?;
-    let mut copy = None;
+    let mut copy = b.clone_standing_for_self()?;
     let query = BrepQuery::new(query.effective_identity());
     let targets: Vec<(EdgeId, f64)> = edges
         .iter()
@@ -906,26 +793,14 @@ fn region_by_clear_rays(
         };
         let record = b.edge(e)?;
         let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
-        let at = curve.evaluate_point(k, record.interval.evaluate(parameter))?;
-        let Ok(aim) = (at - start).unitize() else {
-            continue;
-        };
-        if let Some(walls) = &walls {
-            if walls.never_clear(b, start, aim, e, at)? {
-                continue;
-            }
-        }
-        let copy = match &mut copy {
-            Some(copy) => copy,
-            None => copy.insert(b.clone_standing_for_self()?),
-        };
-        k.work_counters.add_clear_ray();
-        let hit = query.ray_fire_live(k, copy, start, aim, tolerance, None);
+        let aim = curve.evaluate_point(k, record.interval.evaluate(parameter))? - start;
+        let Ok(aim) = aim.unitize() else { continue };
+        let hit = query.ray_fire_live(k, &mut copy, start, aim, tolerance, None);
         let Some(hit) = crate::error::native_failure(hit)? else {
             continue;
         };
         let Some(region) = hit.region else { continue };
-        if meets_clearly(k, copy, &hit, aim)? != Some(true) {
+        if meets_clearly(k, &copy, &hit, aim)? != Some(true) {
             continue;
         }
         clear += 1;
@@ -4456,27 +4331,23 @@ mod tests {
         );
     }
 
-    /// From beside a long rod every ray at it meets its wall almost along it, so none can count:
-    /// none is fired, and the first ray's answer stands. Where one can count, it is fired. Every
-    /// ray proved to be no clear one is fired here, and is none.
+    /// One ray straight at a flat end reads the outside of a rod of any length, standing on an axis
+    /// or leaning. A ball has no flat face to ask.
     #[test]
-    fn a_ray_that_cannot_be_clear_is_not_fired() {
-        let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
+    fn a_ray_straight_at_a_flat_end_finds_the_outside_of_a_rod() {
         let far = Vec3::new(812.7, -340.2, 95.1);
-        let mut proved = 0;
         for (axis, x) in [
-            (Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)),
-            (Vec3::new(0.0, 0.0, 1.0), Vec3::new(-0.6, 0.8, 0.0)),
-            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.28, 0.96)),
-            (Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
-            (Vec3::new(0.0, 0.6, 0.8), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::Z, Vec3::X),
+            (Vec3::Z, Vec3::new(-0.6, 0.8, 0.0)),
+            (Vec3::X, Vec3::new(0.0, 0.28, 0.96)),
+            (-Vec3::Y, Vec3::X),
+            (Vec3::new(0.0, 0.6, 0.8), Vec3::X),
             (Vec3::new(0.05, 0.02, 1.0), Vec3::new(1.0, 0.0, -0.05)),
             (Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, -1.0, 0.0)),
         ] {
-            for ratio in [2.0, 8.0, 25.0, 60.0] {
+            for ratio in [0.1, 2.0, 20.0, 60.0, 2000.0] {
                 let mut k = Kernel::default();
-                let axis = axis.unitize().unwrap();
-                let x = x.unitize().unwrap();
+                let (axis, x) = (axis.unitize().unwrap(), x.unitize().unwrap());
                 let frame = Axis2Placement::new(far, x, axis.cross(x));
                 let mut b = crate::primitive::api_primitives::create_cylinder_on(
                     &mut k,
@@ -4491,49 +4362,20 @@ mod tests {
                 let bounds =
                     qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default())
                         .unwrap();
-                let start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
-                let edges = brep_edges(&b).unwrap();
-                let walls = StraightWalls::of(&k, &b, &edges).unwrap().unwrap();
-                let mut none = true;
-                for &e in &edges {
-                    for t in parameters {
-                        let record = b.edge(e).unwrap();
-                        let at = record
-                            .curve
-                            .as_ref()
-                            .unwrap()
-                            .evaluate_point(&k, record.interval.evaluate(t))
-                            .unwrap();
-                        let aim = (at - start).unitize().unwrap();
-                        if !walls.never_clear(&b, start, aim, e, at).unwrap() {
-                            none = false;
-                            continue;
-                        }
-                        proved += 1;
-                        let tolerance = b.tolerance();
-                        let hit = query.ray_fire_live(&k, &mut b, start, aim, tolerance, None);
-                        let clear = hit.is_ok_and(|hit| {
-                            hit.region.is_some()
-                                && meets_clearly(&k, &b, &hit, aim).unwrap() == Some(true)
-                        });
-                        assert!(!clear, "axis {axis:?}, {ratio} long: {e:?} at {t}");
-                    }
-                }
-                k.work_counters.reset();
+                let read = region_before_a_flat_face(&k, &query, &b, &bounds).unwrap();
+                assert_eq!(read, outside, "axis {axis:?}, {ratio} long");
                 let found = find_infinite_region(&mut k, &mut b, &query, None, None).unwrap();
                 assert_eq!(found, outside, "axis {axis:?}, {ratio} long");
-                let fired = k.work_counters.clear_rays();
-                if ratio < 5.0 {
-                    assert!(!none, "axis {axis:?}, {ratio} long");
-                }
-                // (a rod along an axis: the box's corner lies the rod's radius off its side)
-                let along_an_axis = [axis.x, axis.y, axis.z].iter().any(|c| c.abs() == 1.0);
-                if ratio > 50.0 && along_an_axis {
-                    assert_eq!((none, fired), (true, 0), "axis {axis:?}, {ratio} long");
-                }
             }
         }
-        assert!(proved > 100, "{proved}");
+        let mut k = Kernel::default();
+        let mut ball =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let query = BrepQuery::of_brep(&ball);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut ball, BoundingBoxOptions::default()).unwrap();
+        let read = region_before_a_flat_face(&k, &query, &ball, &bounds).unwrap();
+        assert_eq!(read, None);
     }
 
     /// A box thinner than the tolerance is refused wherever it lies and whichever way it is thin, as
