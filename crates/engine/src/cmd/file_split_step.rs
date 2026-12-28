@@ -18,9 +18,10 @@ use crate::{EngineError, Result, Session};
 const CMD: &str = "file.split_step";
 const STEM_MAX_BYTES: usize = 120;
 
-/// A STEP file the split option applies to (`.step` / `.stp`), not IGES or a native CAD path.
+/// A STEP file the split option applies to (`.step` / `.stp`, or one packed as `.stpZ` or
+/// `.step.gz`), not IGES or a native CAD path.
 pub(super) fn is_step_file(path: &str) -> bool {
-    Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"))
+    solidcraft_io::is_step_file_path(path)
 }
 
 /// What [`write`] put on disk.
@@ -42,6 +43,9 @@ pub(crate) struct Written {
     /// The imported bodies that fell back to open surfaces, as `file.insert_step` replies list them
     /// (`surface_bodies`); empty when none did.
     pub surface_bodies: Vec<Value>,
+    /// The shapes of the parts the file gives alternatives of, as `file.insert_step` replies list
+    /// them (`representations`); empty when it names none.
+    pub representations: Vec<Value>,
     /// False when the STEP was a single leaf (one part file). Insert of that root must not pass
     /// `structure: true`: the part file has one Import component, and keeping it would nest it.
     pub assembly: bool,
@@ -83,6 +87,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
     let content_sha256 = imported["content_sha256"].as_str().unwrap_or("").to_string();
     let step_import = imported.get("step_import").cloned();
     let surface_bodies: Vec<Value> = imported["surface_bodies"].as_array().cloned().unwrap_or_default();
+    let representations: Vec<Value> = imported["representations"].as_array().cloned().unwrap_or_default();
     let step_meta = |warnings: Vec<String>| Written {
         step_path: path.to_string(),
         root: PathBuf::new(),
@@ -92,6 +97,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         system: system.clone(),
         content_sha256: content_sha256.clone(),
         surface_bodies: surface_bodies.clone(),
+        representations: representations.clone(),
         assembly: false,
     };
 
@@ -243,7 +249,10 @@ fn file_stem(path: &str, options: &StepOptions) -> String {
     if let Some(n) = options.split_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return sanitize_stem(n);
     }
-    Path::new(path).file_stem().map(|s| sanitize_stem(&s.to_string_lossy())).unwrap_or_else(|| "Part".into())
+    Path::new(solidcraft_io::step_package::unpacked_name(path))
+        .file_stem()
+        .map(|s| sanitize_stem(&s.to_string_lossy()))
+        .unwrap_or_else(|| "Part".into())
 }
 
 /// Safe file-name stem for a product: separators → `_`, drop controls/format/bidi, trim dots and
@@ -812,6 +821,9 @@ pub(super) fn annotate(reply: &mut Value, written: &Written) {
     reply["split_files"] = json!(written.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
     if !written.surface_bodies.is_empty() {
         reply["surface_bodies"] = json!(written.surface_bodies);
+    }
+    if !written.representations.is_empty() {
+        reply["representations"] = json!(written.representations);
     }
     if !written.warnings.is_empty() {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {
