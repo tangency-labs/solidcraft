@@ -15,14 +15,16 @@ const FORMAT: &str = "solidcraft-model-cache/10";
 // lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
 fn model_format(records: &Value) -> String {
     let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
+    // (an inclined wall names the next version, which no reader that ignores its direction takes)
+    let version = if has("rib_growth_records") { "solidcraft-model-cache/11" } else { FORMAT };
     let walls = match (has("rib_draft_records"), has("rib_new_body_records")) {
-        (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
-        (true, false) => "solidcraft-model-cache/10+rib-draft",
-        (false, true) => "solidcraft-model-cache/10+rib-new-body",
-        (false, false) => FORMAT,
+        (true, true) => "+rib-draft+rib-new-body",
+        (true, false) => "+rib-draft",
+        (false, true) => "+rib-new-body",
+        (false, false) => "",
     };
     let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
-    format!("{walls}{distances}")
+    format!("{version}{walls}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
