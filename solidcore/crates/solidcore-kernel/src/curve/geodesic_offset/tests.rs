@@ -687,11 +687,10 @@ fn a_geodesic_on_an_elliptical_tube_ends_past_the_seam_however_little() {
 /// A geodesic that meets a side a fifth of its radius on, asked 80 radii long: on the wall of
 /// radius `r` and height `r`, a fifth below the top, up at 45 degrees, it is `0.2 sqrt 2 r` long.
 /// Straight along the circle it meets no side and runs all it is asked, 3 radii. The same wall as a
-/// rational B-spline, whose parameter does not run evenly round it, 1000 in radius, and there also
-/// from a fifth up the wall, 0.8 sqrt 2 r long, asked 34 radii: the shortest steps over all of it,
-/// 34 / 4096 of a radius, are too long to settle the part it runs (two step counts end 6e-8 apart by
-/// a model of the rule, 1e-8 wanted); over twice that part they do. (Asked 80 radii the first steps
-/// are longer than the part, which every count then runs in one, and two agree at once.)
+/// rational B-spline, whose parameter does not run evenly round it, 1000 in radius. (Asked 80 radii
+/// the first steps are longer than the part it runs, which every count then runs in one: two agree
+/// at once. For one they settle on too slowly see
+/// [`a_geodesic_too_short_for_its_steps_is_run_again_over_its_own_length`].)
 #[test]
 fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
     use crate::geom::axis2_placement::Axis2Placement;
@@ -704,13 +703,12 @@ fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
     let up = (0.8, 1.0, 80.0, 0.2 * 2f64.sqrt());
     let down = (0.2, -1.0, 80.0, 0.2 * 2f64.sqrt());
     let round = (0.5, 0.0, 3.0, 3.0);
-    let far = (0.2, 1.0, 34.0, 0.8 * 2f64.sqrt());
     let spline = elliptical_tube(1000.0, 1000.0, 1000.0);
     for (r, s, ways) in [
         (0.1, cone(0.1), &[up, round][..]),
         (10.0, cone(10.0), &[up, down, round][..]),
         (1000.0, cone(1000.0), &[up, round][..]),
-        (1000.0, spline, &[up, far][..]),
+        (1000.0, spline, &[up][..]),
     ] {
         // (a start is dropped on the surface to a billionth of its size)
         let near = 2e-7_f64.max(1e-9 * r);
@@ -730,6 +728,27 @@ fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
             assert!(end.distance(want) <= near, "{r} {z}: {end:?} not {want:?}");
         }
     }
+}
+
+/// On the wall of radius and height 10000 as a rational B-spline, from a fifth up it at 45 degrees,
+/// asked 24 radii: it meets the top after `0.8 sqrt 2` of them. The most steps over all it is asked,
+/// 4096, leave 193 to that part. The rule's error falls 16 times with each doubling, and by a model
+/// of it the last two counts still end 1.4e-7 apart where 1e-8 is wanted: settled over the length
+/// asked it is refused as not converged. Run again over twice the part, it settles.
+#[test]
+fn a_geodesic_too_short_for_its_steps_is_run_again_over_its_own_length() {
+    let k = Kernel::default();
+    let r = 1e4;
+    let s = elliptical_tube(r, r, r);
+    let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+    let at = |th: f64, z: f64| Vec3::new(r * det::cos(th), r * det::sin(th), z * r);
+    let along = Vec3::new(-det::sin(0.3), det::cos(0.3), 1.0);
+    let g = geodesic_run(&k, &s, &dom, at(0.3, 0.2), along, 24.0 * r, 1e-7).unwrap();
+    // (the start is dropped on the surface to a billionth of its size)
+    let ran = g.curve.natural_interval().max();
+    assert!((ran - 0.8 * 2f64.sqrt() * r).abs() <= 1e-9 * r, "{ran}");
+    let end = g.curve.evaluate_point(&k, ran).unwrap();
+    assert!(end.distance(at(1.1, 1.0)) <= 1e-9 * r, "{end:?}");
 }
 
 /// A copy of a knot is read at the knot itself, though taking the period off again gives another
