@@ -342,70 +342,13 @@ fn dependency_section(
     }
 }
 
-/// Middle-ellipsize `text` so its single-line galley fits within `max_text_w`, preserving both
-/// the leading prefix (`fx  horn.primary`) and the distinguishing leaf (`distance`).
-fn ellipsize_middle_galley(painter: &egui::Painter, text: &str, font: egui::FontId, color: egui::Color32, max_text_w: f32) -> Arc<egui::Galley> {
-    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
-    if full.size().x <= max_text_w {
-        return full;
-    }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= 6 {
-        return full;
-    }
-    let mut lo = 2usize;
-    let mut hi = chars.len() - 2;
-    let mut best: Option<Arc<egui::Galley>> = None;
-    while lo <= hi {
-        let keep = (lo + hi) / 2;
-        let left_n = (keep + 1) / 2;
-        let right_n = keep / 2;
-        let candidate: String = chars[..left_n].iter().chain(std::iter::once(&'…')).chain(chars[chars.len() - right_n..].iter()).collect();
-        let g = painter.layout_no_wrap(candidate, font.clone(), color);
-        if g.size().x <= max_text_w {
-            best = Some(g);
-            lo = keep + 1;
-        } else if keep == 0 {
-            break;
-        } else {
-            hi = keep - 1;
-        }
-    }
-    best.unwrap_or(full)
-}
-
 /// Clickable read-only navigation pill (`servo.width` or `fx  span`) with NO `×` delete button.
 fn nav_pill(ui: &mut egui::Ui, prefix: Option<&str>, name: &str) -> egui::Response {
-    let t = Tokens::get();
     let text = match prefix {
         Some(p) => format!("{p}  {name}"),
         None => name.to_owned(),
     };
-    let font = egui::FontId::monospace(t.font_body);
-    let pad_x = t.space_8;
-    let max_pill_w = ui.available_width().max(64.0);
-    let max_text_w = (max_pill_w - pad_x * 2.0).max(28.0);
-    let galley = ellipsize_middle_galley(ui.painter(), &text, font, t.form_ink, max_text_w);
-    let h = (t.font_body + t.space_10).max(22.0);
-    let w = (galley.size().x + pad_x * 2.0).min(max_pill_w);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    if ui.is_rect_visible(rect) {
-        let ppp = ui.ctx().pixels_per_point().max(0.5);
-        let radius = (h * 0.5).round() as u8;
-        let fill = if response.hovered() { t.selected_bg } else { t.panel };
-        let stroke = if response.hovered() { t.form_primary } else { t.border };
-        ui.painter().rect_filled(rect, radius, fill);
-        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-        let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
-        let top = ((rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
-        let left = rect.left() + pad_x;
-        ui.painter().with_clip_rect(ui.clip_rect().intersect(rect.shrink2(egui::vec2(t.space_4, 0.0)))).galley(
-            egui::pos2(left, top),
-            galley,
-            t.form_ink,
-        );
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(name)
+    ui_kit::Chip::action(&text).middle_elide(true).tooltip(name).show(ui)
 }
 
 fn comment_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row, inner_w: f32) {

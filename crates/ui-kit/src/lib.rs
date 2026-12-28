@@ -61,6 +61,7 @@ mod drag;
 mod fields;
 mod file_preview;
 pub mod file_view;
+mod filter_bar;
 mod framing;
 mod grid;
 mod grid_tsv;
@@ -168,6 +169,7 @@ pub use file_view::Icon;
 pub use file_view::RecentRow;
 pub use file_view::RecoveryMessage;
 pub use file_view::SampleCard;
+pub use filter_bar::*;
 pub use framing::*;
 pub use grid::CellEditor;
 pub use grid::CellKind;
@@ -297,7 +299,6 @@ pub use test_support::raster as raster_ui;
 pub use test_support::textures_update as test_textures_update;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::textures_update as update_test_textures;
-#[cfg(any(test, feature = "test-support"))]
 pub use text::ellipsize_middle;
 pub use text::paint_anchored;
 pub use text::paint_text;
@@ -323,6 +324,8 @@ mod slider_tests;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "test_support_tests.rs"]
 pub mod test_support;
+#[cfg(test)]
+mod tree_hierarchy_tests;
 
 pub use layout::label as row_label;
 

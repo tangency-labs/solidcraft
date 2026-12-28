@@ -5,7 +5,7 @@
 //!   unified intelligent search, consolidated `Import / Export ▾`, Inspector toggle, Overflow `…`).
 //! - Contextual right-aligned `+ Add Parameter` on every editable group header (including `Ungrouped`),
 //!   adapting cleanly across Wide / Medium / Narrow widths.
-//! - Collapsed-only group count pills with full group-statistics tooltips.
+//! - Group count pills with full group-statistics tooltips.
 //! - Hover/focus/reorder-mode `⋮⋮` drag handles without horizontal layout shift.
 //! - Crisp half-pixel snapped `│ / ├─ / └─` tree guides and continuous `Name | Expression` divider.
 //! - Interactive draggable vertical (Right) and horizontal (Bottom) table/inspector splitters.
@@ -679,38 +679,49 @@ pub(in crate::params_dialog) fn paint_drag_grip(painter: &egui::Painter, table_l
     }
 }
 
-/// Paint crisp half-pixel snapped tree connector guide lines (`│`, `├─`, `└─`) on a parameter row
-/// inside its parent group band, aligned to `0.0 pt` beneath the parent folder's disclosure chevron.
-pub(in crate::params_dialog) fn paint_row_tree_lines(ui: &egui::Ui, row_rect: egui::Rect, meta: &BandTreeMeta, is_last_row_in_band: bool) {
+/// Fixed leading star-control slot width inside hierarchical tree parameter rows (`18.0 pt`),
+/// keeping parameter labels invariant across hover, selection, and favourite states.
+pub(in crate::params_dialog) const TREE_STAR_SLOT: f32 = 18.0;
+
+/// Paint crisp half-pixel snapped tree connector guide lines (`│`, `├─`, `└─`) on a committed
+/// parameter row via the shared `ui_kit::paint_tree_connector` primitive, aligned to `0.0 pt`
+/// beneath the parent folder's disclosure chevron.
+pub(in crate::params_dialog) fn paint_row_tree_lines(
+    ui: &egui::Ui,
+    row_rect: egui::Rect,
+    meta: &BandTreeMeta,
+    is_last_row_in_band: bool,
+    has_draft_below: bool,
+) {
     let t = Tokens::get();
-    // `Table::row_content` insets `row_rect` by `t.space_4` relative to `group_rect.left()`.
     let table_left = row_rect.left() - t.space_4;
-    let clip_bounds = egui::Rect::from_x_y_ranges(table_left..=row_rect.right(), row_rect.y_range());
-    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_bounds));
-    let stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.58));
-    let ppp = ui.ctx().pixels_per_point().max(0.5);
-    let top = row_rect.top();
-    let bottom = row_rect.bottom();
-    let mid_y = snap_half(row_rect.center().y, ppp);
-    let visual_depth = meta.depth.min(6);
-    let step = t.space_14;
-    let origin = table_left + t.space_16 + t.space_2;
+    let spec = ui_kit::TreeRowSpec {
+        depth: meta.depth,
+        ancestor_continuing: &meta.ancestor_continuing,
+        is_last_child: is_last_row_in_band && !has_draft_below,
+        has_child_below: meta.has_child_band_below || has_draft_below,
+        state: ui_kit::TreeRowState::Committed,
+        connector_style: None,
+        leading_slot_width: Some(TREE_STAR_SLOT),
+    };
+    let _ = ui_kit::paint_tree_connector(ui, table_left, row_rect, &spec);
+}
 
-    // Continuing vertical `│` lines for outer ancestor groups (`0..visual_depth`).
-    for level in 0..visual_depth {
-        if meta.ancestor_continuing.get(level).copied().unwrap_or(false) {
-            let gx = snap_half(origin + level as f32 * step, ppp);
-            painter.vline(gx, top..=bottom, stroke);
-        }
-    }
-
-    // Current group's trunk (`├─` for intermediate row or parent with subgroups below, `└─` for last).
-    let trunk_x = snap_half(origin + visual_depth as f32 * step, ppp);
-    let continues_down = !is_last_row_in_band || meta.has_child_band_below;
-    let end_y = if continues_down { bottom } else { mid_y };
-    painter.vline(trunk_x, top..=end_y, stroke);
-    let tick_end = trunk_x + 6.5;
-    painter.hline(trunk_x..=tick_end, mid_y, stroke);
+/// Paint a calm dotted tree connector (`TreeRowState::Draft`) for an uncommitted inline draft
+/// parameter row while keeping ancestor continuation trunks (`0..depth`) solid.
+pub(in crate::params_dialog) fn paint_draft_tree_lines(ui: &egui::Ui, row_rect: egui::Rect, meta: &BandTreeMeta) {
+    let t = Tokens::get();
+    let table_left = row_rect.left() - t.space_4;
+    let spec = ui_kit::TreeRowSpec {
+        depth: meta.depth,
+        ancestor_continuing: &meta.ancestor_continuing,
+        is_last_child: !meta.has_child_band_below,
+        has_child_below: meta.has_child_band_below,
+        state: ui_kit::TreeRowState::Draft,
+        connector_style: None,
+        leading_slot_width: Some(TREE_STAR_SLOT),
+    };
+    let _ = ui_kit::paint_tree_connector(ui, table_left, row_rect, &spec);
 }
 
 /// Paint the continuous full-height vertical divider separating the left Tree/`Name` pane from
@@ -846,7 +857,9 @@ fn draw_header_add_button(ui: &mut egui::Ui, style: HeaderAddStyle, width: f32, 
                 let ppp = ui.ctx().pixels_per_point().max(0.5);
                 let galley = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_body), ink);
                 let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
-                let y = ((rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
+                let center_y = rect.center().y;
+                let half_h = galley.size().y * 0.5;
+                let y = ((center_y - half_h - rise) * ppp).round() / ppp;
                 let text_pos = egui::pos2(icon_rect.right() + t.space_4, y);
                 ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(text_pos, galley, ink);
                 if resp.has_focus() {

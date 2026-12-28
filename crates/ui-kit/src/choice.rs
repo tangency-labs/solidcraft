@@ -1073,8 +1073,616 @@ pub fn popup_list_with_icons(
         });
     });
     solidcraft_ui_registry::publish_rect("dialog:suggestions", area.response.rect);
-    ctx.data_mut(|d| d.insert_temp(id.with("rows"), rows));
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("rows"), rows);
+        d.insert_temp(id.with("area_rect"), area.response.rect);
+    });
     chosen
+}
+
+#[derive(Clone, Debug)]
+struct PopupListState {
+    editor: egui::Id,
+    popup: egui::Id,
+    frame: u64,
+    text: String,
+    count: usize,
+    selected: usize,
+    armed: bool,
+    accept: bool,
+    dismissed: bool,
+    rows: Vec<egui::Rect>,
+    area_rect: egui::Rect,
+}
+
+type PopupListStore = std::collections::HashMap<egui::Id, PopupListState>;
+
+fn popup_store_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("sc_kit_popup_list_store", ctx.viewport_id()))
+}
+
+fn popup_state_is_live(state: &PopupListState, frame: u64) -> bool {
+    state.count > 0 && !state.dismissed && state.frame.saturating_add(1) >= frame
+}
+
+/// Focus-safe, keyboard- and mouse-navigable autocomplete popup controller built on
+/// [`popup_list_with_icons`].
+///
+/// Preserves independent state per `(viewport_id, editor_id)` so multiple search inputs on the
+/// same page never collide, captures pointer presses on suggestion rows before `TextEdit` focus
+/// loss tears down the popup (`#3257`), retains focus while dragging the popup's own scrollbar,
+/// yields `Escape` popup dismissal before closing enclosing dialogs, guards against same-frame
+/// text mutations and empty/zero-count option lists, and never nests `egui::Context` locks.
+pub struct PopupList<'a> {
+    popup_id: egui::Id,
+    anchor: egui::Rect,
+    current_text: &'a str,
+    options: &'a [PopupOption<'a>],
+    icons: &'a [&'a str],
+    hint: &'a str,
+    start_armed: bool,
+    editor_id: Option<egui::Id>,
+}
+
+impl<'a> PopupList<'a> {
+    pub fn new(popup_id: egui::Id, anchor: egui::Rect, current_text: &'a str, options: &'a [PopupOption<'a>]) -> Self {
+        Self { popup_id, anchor, current_text, options, icons: &[], hint: "", start_armed: false, editor_id: None }
+    }
+
+    /// Optional kit icon names aligned with `options`.
+    pub fn icons(mut self, icons: &'a [&'a str]) -> Self {
+        self.icons = icons;
+        self
+    }
+
+    /// Footer navigation hint shown beneath the list; empty falls back to the standard hint.
+    pub fn hint(mut self, hint: &'a str) -> Self {
+        self.hint = hint;
+        self
+    }
+
+    /// Whether a newly opened popup starts with the first row armed for immediate `Enter`/`Tab`.
+    /// Defaults to `false` so plain `Enter` passes through until the user presses an arrow key.
+    pub fn start_armed(mut self, start_armed: bool) -> Self {
+        self.start_armed = start_armed;
+        self
+    }
+
+    /// Override the owning editor's [`egui::Id`] when `response.id` is a wrapper.
+    pub fn editor_id(mut self, editor_id: egui::Id) -> Self {
+        self.editor_id = Some(editor_id);
+        self
+    }
+
+    /// Whether any [`PopupList`] in the active viewport is currently live and visible.
+    pub fn is_open(ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        let key = popup_store_id(ctx);
+        ctx.data(|d| d.get_temp::<PopupListStore>(key).is_some_and(|store| store.values().any(|p| popup_state_is_live(p, frame))))
+    }
+
+    /// Whether the [`PopupList`] owned by `editor_id` in the active viewport is currently open.
+    pub fn is_open_for(ctx: &egui::Context, editor_id: egui::Id) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        let key = popup_store_id(ctx);
+        ctx.data(|d| d.get_temp::<PopupListStore>(key).is_some_and(|store| store.get(&editor_id).is_some_and(|p| popup_state_is_live(p, frame))))
+    }
+
+    /// Dismiss an open suggestion popup on unmodified `Escape` before an enclosing dialog cancels.
+    /// Strips `Escape` from both `input.events` and `input.raw.events` and returns focus to the
+    /// owning editor. Returns `true` when `Escape` was owned by an open popup.
+    pub fn dismiss_on_escape(ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        let key = popup_store_id(ctx);
+        let focused = ctx.memory(|m| m.focused());
+        let candidates: Vec<egui::Id> = ctx.data(|d| {
+            d.get_temp::<PopupListStore>(key)
+                .map(|store| store.values().filter(|p| popup_state_is_live(p, frame)).map(|p| p.editor).collect())
+                .unwrap_or_default()
+        });
+        if candidates.is_empty() {
+            return false;
+        }
+        let target = focused
+            .filter(|f| candidates.contains(f))
+            .or_else(|| ctx.memory(|m| candidates.iter().copied().find(|&id| m.had_focus_last_frame(id))))
+            .unwrap_or(candidates[0]);
+        Self::dismiss_on_escape_for(ctx, target)
+    }
+
+    fn dismiss_on_escape_for(ctx: &egui::Context, editor_id: egui::Id) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        let key = popup_store_id(ctx);
+        let live =
+            ctx.data(|d| d.get_temp::<PopupListStore>(key).is_some_and(|store| store.get(&editor_id).is_some_and(|p| popup_state_is_live(p, frame))));
+        if !live {
+            return false;
+        }
+        let esc_pressed = ctx.input(|i| {
+            i.raw.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { key: egui::Key::Escape, pressed: true, modifiers, .. }
+                        if modifiers.matches_logically(egui::Modifiers::NONE)
+                )
+            })
+        });
+        if !esc_pressed {
+            return false;
+        }
+        ctx.input_mut(|input| {
+            let keep = |event: &egui::Event| {
+                !matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Escape, modifiers, .. }
+                        if modifiers.matches_logically(egui::Modifiers::NONE)
+                )
+            };
+            input.events.retain(keep);
+            input.raw.events.retain(keep);
+        });
+        ctx.data_mut(|d| {
+            if let Some(popup) = d.get_temp_mut_or_default::<PopupListStore>(key).get_mut(&editor_id) {
+                popup.dismissed = true;
+                popup.armed = false;
+                popup.accept = false;
+                popup.rows.clear();
+                popup.area_rect = egui::Rect::NOTHING;
+            }
+        });
+        ctx.memory_mut(|m| {
+            m.move_focus(egui::FocusDirection::None);
+            m.request_focus(editor_id);
+        });
+        true
+    }
+
+    /// Dismiss the suggestion popup immediately after a commit so an emptied focused input does
+    /// not reopen the dropdown over results. Typing, clicking the input, switching modes
+    /// ([`Self::clear_dismissed`]), or pressing `ArrowDown`/`ArrowUp` reopens it cleanly.
+    pub fn dismiss_after_commit(ctx: &egui::Context, editor_id: egui::Id, popup_id: egui::Id, post_commit_text: &str) {
+        // Read frame & viewport strictly outside `ctx.data_mut` to prevent nested lock panics.
+        let frame = ctx.cumulative_frame_nr();
+        let key = popup_store_id(ctx);
+        let text = post_commit_text.to_owned();
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<PopupListStore>(key).insert(
+                editor_id,
+                PopupListState {
+                    editor: editor_id,
+                    popup: popup_id,
+                    frame,
+                    text,
+                    count: 0,
+                    selected: 0,
+                    armed: false,
+                    accept: false,
+                    dismissed: true,
+                    rows: Vec::new(),
+                    area_rect: egui::Rect::NOTHING,
+                },
+            );
+        });
+    }
+
+    /// Clear any dismissed popup state for `editor_id` (for example after switching scopes or
+    /// explicitly focusing the search input) so suggestions can reopen immediately.
+    pub fn clear_dismissed(ctx: &egui::Context, editor_id: egui::Id) {
+        let key = popup_store_id(ctx);
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<PopupListStore>(key).remove(&editor_id);
+        });
+    }
+
+    /// Intercept `Escape`, `ArrowDown`, `ArrowUp`, and armed `Enter` / `Tab` BEFORE `egui::TextEdit`
+    /// runs so single-line editors do not swallow arrow keys or surrender focus on `Enter` / `Tab`.
+    pub fn prepare_input(ui: &Ui, editor_id: egui::Id) {
+        let ctx = ui.ctx();
+        if Self::dismiss_on_escape_for(ctx, editor_id) {
+            return;
+        }
+        if !ctx.memory(|m| m.has_focus(editor_id)) {
+            return;
+        }
+        let frame = ctx.cumulative_frame_nr();
+        let key = popup_store_id(ctx);
+        let stored = ctx.data(|d| d.get_temp::<PopupListStore>(key).and_then(|store| store.get(&editor_id).cloned()));
+        let Some(mut popup) = stored else {
+            return;
+        };
+        let is_live_open = popup_state_is_live(&popup, frame);
+        if !is_live_open && !popup.dismissed {
+            return;
+        }
+        let text_mutated_this_frame = ctx.input(|i| {
+            i.raw.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+                )
+            })
+        });
+        if text_mutated_this_frame {
+            return;
+        }
+        let mut consumed = false;
+        ctx.input_mut(|input| {
+            let mut owned = Vec::new();
+            for event in &input.raw.events {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = event
+                    && *modifiers == egui::Modifiers::NONE
+                {
+                    if popup.dismissed {
+                        match key {
+                            egui::Key::ArrowDown | egui::Key::ArrowUp => {
+                                popup.dismissed = false;
+                                popup.armed = true;
+                                popup.selected = 0;
+                            }
+                            _ => continue,
+                        }
+                    } else {
+                        match key {
+                            egui::Key::ArrowDown | egui::Key::ArrowUp if popup.count == 0 => {
+                                // Reopened after a commit before `show` populates options:
+                                // defer movement until the current count is known.
+                                popup.selected = 0;
+                            }
+                            egui::Key::ArrowDown if !popup.armed => {
+                                popup.armed = true;
+                                popup.selected = 0;
+                            }
+                            egui::Key::ArrowUp if !popup.armed => {
+                                popup.armed = true;
+                                popup.selected = popup.count - 1;
+                            }
+                            egui::Key::ArrowDown => {
+                                popup.selected = (popup.selected % popup.count + 1) % popup.count;
+                            }
+                            egui::Key::ArrowUp => {
+                                popup.selected = (popup.selected % popup.count + popup.count - 1) % popup.count;
+                            }
+                            egui::Key::Enter | egui::Key::Tab if popup.armed && popup.count > 0 => {
+                                popup.accept = true;
+                            }
+                            _ => continue,
+                        }
+                    }
+                    owned.push(*key);
+                    consumed = true;
+                }
+            }
+            if !owned.is_empty() {
+                let keep = |event: &egui::Event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key { key, modifiers, .. }
+                            if owned.contains(key) && *modifiers == egui::Modifiers::NONE
+                    )
+                };
+                input.events.retain(keep);
+                input.raw.events.retain(keep);
+            }
+        });
+        if consumed {
+            ctx.memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                m.request_focus(editor_id);
+            });
+            ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<PopupListStore>(key).insert(editor_id, popup);
+            });
+        }
+    }
+
+    /// Render the popup list anchored to `self.anchor` and owned by `response`.
+    /// Returns the picked option index when chosen by pointer press/click or armed `Enter`/`Tab`.
+    pub fn show(&self, ui: &Ui, response: &egui::Response) -> Option<usize> {
+        let ctx = ui.ctx();
+        let editor_id = self.editor_id.unwrap_or(response.id);
+        if crate::text_menu_open(ctx, editor_id) {
+            return None;
+        }
+
+        let frame = ctx.cumulative_frame_nr();
+        let store_key = popup_store_id(ctx);
+        let picked_by_press = editor_id.with("popup_list_picked_by_press");
+        let scrolling_chrome = editor_id.with("popup_list_scrolling_chrome");
+
+        let prev_visible = ctx
+            .data(|d| d.get_temp::<PopupListStore>(store_key).and_then(|store| store.get(&editor_id).cloned()))
+            .filter(|p| p.popup == self.popup_id && popup_state_is_live(p, frame));
+        let press_pos = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+        let pressed_row = press_pos.and_then(|pos| prev_visible.as_ref()?.rows.iter().position(|r| r.contains(pos)));
+        let pressed_in_popup_chrome = press_pos.is_some_and(|pos| {
+            pressed_row.is_none() && prev_visible.as_ref().is_some_and(|p| p.area_rect.is_positive() && p.area_rect.contains(pos))
+        });
+        if pressed_in_popup_chrome {
+            ctx.data_mut(|d| d.insert_temp(scrolling_chrome, true));
+            response.request_focus();
+        }
+        let holding_popup_chrome = ctx.data(|d| d.get_temp::<bool>(scrolling_chrome)).unwrap_or(false);
+        if holding_popup_chrome {
+            if ctx.input(|i| i.pointer.any_down()) {
+                response.request_focus();
+            } else {
+                ctx.data_mut(|d| d.remove::<bool>(scrolling_chrome));
+                response.request_focus();
+            }
+        }
+
+        let released_after_press = ctx.data(|d| d.get_temp::<bool>(picked_by_press)).is_some() && ctx.input(|i| i.pointer.any_released());
+        if released_after_press {
+            ctx.data_mut(|d| d.remove::<bool>(picked_by_press));
+            response.request_focus();
+        }
+
+        let has_focus = ctx.memory(|m| m.has_focus(editor_id)) || pressed_row.is_some() || pressed_in_popup_chrome || holding_popup_chrome;
+        if !has_focus {
+            ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<PopupListStore>(store_key).remove(&editor_id);
+            });
+            return None;
+        }
+
+        let previous = ctx
+            .data(|d| d.get_temp::<PopupListStore>(store_key).and_then(|store| store.get(&editor_id).cloned()))
+            .filter(|p| p.popup == self.popup_id);
+        let reopened = response.changed() || response.clicked();
+        let dismissed = previous.as_ref().is_some_and(|p| p.dismissed && p.text == self.current_text) && !reopened;
+
+        let mut state = match previous {
+            Some(mut p) if p.text == self.current_text => {
+                p.dismissed = dismissed;
+                p
+            }
+            _ => PopupListState {
+                editor: editor_id,
+                popup: self.popup_id,
+                frame: 0,
+                text: self.current_text.to_owned(),
+                count: 0,
+                selected: 0,
+                armed: self.start_armed,
+                accept: false,
+                dismissed,
+                rows: Vec::new(),
+                area_rect: egui::Rect::NOTHING,
+            },
+        };
+
+        if ctx.dragged_id().is_some_and(|id| id != editor_id) && !holding_popup_chrome {
+            state.dismissed = true;
+        }
+
+        state.frame = frame;
+        state.count = self.options.len();
+        state.selected = state.selected.min(self.options.len().saturating_sub(1));
+
+        if self.options.is_empty() || state.dismissed {
+            state.accept = false;
+            state.armed = false;
+            state.rows.clear();
+            state.area_rect = egui::Rect::NOTHING;
+            ctx.data_mut(|d| {
+                let store = d.get_temp_mut_or_default::<PopupListStore>(store_key);
+                if store.len() > 64 {
+                    store.retain(|_, v| v.frame.saturating_add(120) >= frame);
+                }
+                store.insert(editor_id, state);
+            });
+            return None;
+        }
+
+        let mut picked = if let Some(row_idx) = pressed_row {
+            (row_idx < self.options.len()).then_some(row_idx)
+        } else if state.accept && state.armed {
+            (state.selected < self.options.len()).then_some(state.selected)
+        } else {
+            None
+        };
+        state.accept = false;
+
+        let footer =
+            if self.hint.is_empty() { solidcraft_ui_text::tr_label("↑ ↓ choose · Enter / Tab complete · Esc dismiss") } else { self.hint };
+        if let Some(clicked_idx) =
+            popup_list_with_icons(ctx, self.popup_id, self.anchor, state.armed.then_some(state.selected), self.options, footer, self.icons)
+            && picked.is_none()
+            && !released_after_press
+        {
+            picked = (clicked_idx < self.options.len()).then_some(clicked_idx);
+        }
+
+        state.rows = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(self.popup_id.with("rows"))).unwrap_or_default();
+        state.area_rect = ctx.data(|d| d.get_temp::<egui::Rect>(self.popup_id.with("area_rect"))).unwrap_or(egui::Rect::NOTHING);
+        ctx.data_mut(|d| {
+            let store = d.get_temp_mut_or_default::<PopupListStore>(store_key);
+            if store.len() > 64 {
+                store.retain(|_, v| v.frame.saturating_add(120) >= frame);
+            }
+            store.insert(editor_id, state);
+        });
+
+        if let Some(chosen_idx) = picked {
+            response.request_focus();
+            if pressed_row.is_some() && !ctx.input(|i| i.pointer.primary_released()) {
+                ctx.data_mut(|d| d.insert_temp(picked_by_press, true));
+            }
+            ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<PopupListStore>(store_key).remove(&editor_id);
+            });
+            return Some(chosen_idx);
+        }
+        None
+    }
+}
+
+/// Semantic kind of a [`Chip`]: plain action/navigation or removable filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChipKind {
+    /// Action, toggle, or breadcrumb navigation chip. Never renders a close glyph.
+    #[default]
+    Action,
+    /// Removable filter chip with a trailing vector close cross.
+    Removable,
+}
+
+/// Tokenised pill chip supporting action and removable variants, optional middle ellipsis,
+/// keyboard focus rings, contrast-safe selection ink, disabled dimming, and square themes.
+/// Tokens: `control_height`, `control_fill/border`, `selected_bg`, `hover`, `form_ink/dim/primary`,
+/// `radius_xl`, `font_small`, `space_4/6/8/10`.
+pub struct Chip<'a> {
+    pub label: &'a str,
+    pub kind: ChipKind,
+    pub selected: bool,
+    pub middle_elide: bool,
+    pub max_width: Option<f32>,
+    pub tooltip: Option<&'a str>,
+    pub target: Option<&'a str>,
+}
+
+impl<'a> Chip<'a> {
+    /// Action or navigation chip (never renders a close glyph).
+    pub fn action(label: &'a str) -> Self {
+        Self { label, kind: ChipKind::Action, selected: false, middle_elide: false, max_width: None, tooltip: None, target: None }
+    }
+
+    /// Removable filter chip (renders a trailing vector cross with reserved width).
+    pub fn removable(label: &'a str) -> Self {
+        Self { label, kind: ChipKind::Removable, selected: false, middle_elide: false, max_width: None, tooltip: None, target: None }
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn middle_elide(mut self, middle_elide: bool) -> Self {
+        self.middle_elide = middle_elide;
+        self
+    }
+
+    pub fn max_width(mut self, max_width: f32) -> Self {
+        self.max_width = Some(max_width);
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: &'a str) -> Self {
+        self.tooltip = Some(tooltip);
+        self
+    }
+
+    pub fn target(mut self, target: &'a str) -> Self {
+        self.target = Some(target);
+        self
+    }
+
+    pub fn show(self, ui: &mut Ui) -> egui::Response {
+        let t = Tokens::get();
+        let enabled = ui.is_enabled();
+        let font = if self.selected { crate::type_face::semibold(t.font_small) } else { egui::FontId::proportional(t.font_small) };
+        let height = (t.control_height - t.space_4).max(22.0);
+        let radius: u8 = if t.radius_xl == 0 { 0 } else { t.radius_xl.min((height * 0.5).floor() as u8) };
+
+        let pad_left = t.space_8;
+        let pad_right = if self.kind == ChipKind::Removable { t.space_6 } else { t.space_8 };
+        let cross_gap = if self.kind == ChipKind::Removable { t.space_6 } else { 0.0 };
+        let cross_slot = if self.kind == ChipKind::Removable { t.space_10 } else { 0.0 };
+        let trailing = cross_gap + cross_slot + pad_right;
+
+        let container_w = dimension(ui.max_rect().width());
+        let cap = self.max_width.map(dimension).map_or(container_w, |w| if container_w > 0.0 { w.min(container_w) } else { w });
+        let raw_w = ui.painter().layout_no_wrap(self.label.to_owned(), font.clone(), t.form_ink).size().x.ceil();
+        let natural_w = pad_left + raw_w + trailing;
+        let width = if cap > 0.0 { natural_w.min(cap).max((pad_left + trailing).min(cap)) } else { natural_w };
+
+        let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+        let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+        if enabled && response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let hot = enabled && response.hovered();
+        let fill = if !enabled {
+            t.control_fill.gamma_multiply(0.65)
+        } else if self.selected {
+            t.selected_bg
+        } else if hot {
+            t.hover
+        } else {
+            t.control_fill
+        };
+        let ink = if !enabled {
+            t.form_dim.gamma_multiply(0.65)
+        } else if self.selected {
+            crate::layout::ink_on(&t, t.selected_bg, t.form_primary, 4.5)
+        } else {
+            t.form_ink
+        };
+        let border = if enabled && response.has_focus() {
+            egui::Stroke::new(1.5, t.form_primary)
+        } else if enabled && self.selected {
+            egui::Stroke::new(1.0, t.form_primary)
+        } else if hot {
+            t.control_border_stroke(t.control_border.lerp_to_gamma(t.form_ink, 0.25))
+        } else {
+            t.control_border_stroke(t.control_border)
+        };
+        ui.painter().rect(rect, radius, fill, border, egui::StrokeKind::Inside);
+        t.button_bevel_with_radius(ui, &response, self.selected, radius);
+
+        let text_left = (rect.left() + pad_left).min(rect.right());
+        let text_right = (rect.right() - trailing).max(text_left);
+        let text_rect = egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(text_right, rect.bottom()));
+        let elided = if self.middle_elide {
+            let shown = crate::text::ellipsize_middle(ui, self.label, font.clone(), text_rect.width());
+            let was_elided = shown != self.label;
+            paint_text(ui, text_rect, &shown, font, ink, false);
+            was_elided
+        } else {
+            super::text::paint_text_elided(ui, text_rect, self.label, font, ink, false)
+        };
+
+        if self.kind == ChipKind::Removable && rect.width() >= cross_slot + pad_right {
+            let cross_center = egui::pos2(rect.right() - pad_right - cross_slot * 0.5, rect.center().y);
+            let cross_side = t.space_8.min(cross_slot);
+            let cross_rect = egui::Rect::from_center_size(cross_center, vec2(cross_side, cross_side));
+            let cross_ink = if !enabled {
+                t.form_dim.gamma_multiply(0.55)
+            } else if hot {
+                ink
+            } else if self.selected {
+                ink.gamma_multiply(0.85)
+            } else {
+                t.form_dim
+            };
+            crate::icons::glyphs::cross(ui.painter(), cross_rect, egui::Stroke::new(1.5, cross_ink));
+        }
+
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, self.label));
+        if let Some(target) = self.target {
+            solidcraft_ui_registry::publish_target(target, rect);
+        }
+        if let Some(tip) = self.tooltip {
+            response.backing_on_hover_text(tip)
+        } else if elided {
+            response.backing_on_hover_text(self.label)
+        } else {
+            response
+        }
+    }
+}
+
+/// Compact navigation/breadcrumb action chip. Never draws a close glyph and middle-elides when bounded.
+pub fn nav_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    Chip::action(label).selected(selected).middle_elide(true).show(ui)
+}
+
+/// Compact removable filter chip with a trailing vector close cross.
+pub fn removable_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    Chip::removable(label).selected(selected).show(ui)
 }
 
 /// Compact draggable library thumbnail, retaining the caller's distinct payload type.

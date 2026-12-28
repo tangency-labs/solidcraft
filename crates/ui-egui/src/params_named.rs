@@ -171,7 +171,16 @@ pub(super) fn column_order(d: &ParamsDialog) -> &'static [usize] {
     }
 }
 
+#[cfg(test)]
 pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize], tree_depth: usize) -> Vec<ui_kit::GridColumn> {
+    columns_for_tree(name_floor, unit_width, order, false, tree_depth)
+}
+
+/// Column widths for Parameter Manager tables. When `tree_mode` is active (Groups view on
+/// non-narrow layouts), `STAR` uses a minimal `TreeMetrics`-derived width so `NAME` begins
+/// directly at depth-0 `connector_end_x` and each row computes its own per-depth `TreeRowLayout`
+/// without a global max-depth dead gutter.
+pub(super) fn columns_for_tree(name_floor: f32, unit_width: f32, order: &[usize], tree_mode: bool, _tree_depth: usize) -> Vec<ui_kit::GridColumn> {
     let t = solidcraft_theme::Tokens::get();
     let mut all = parameter_columns(name_floor, unit_width);
     if order.contains(&MEASURES)
@@ -185,10 +194,10 @@ pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize], tree_de
     if !order.contains(&MEASURES) {
         let narrow = !order.contains(&UNIT);
         let compact = !narrow && !order.contains(&USED);
-        if !narrow {
-            // Reserve space inside STAR for the hover/focus `⋮⋮` drag grip + `│ / ├─ / └─` tree lines + `★`.
-            let star_gutter = (40.0 + tree_depth.min(6) as f32 * t.space_14).min(98.0);
-            all[STAR] = all[STAR].clone().min_content_width(star_gutter);
+        if !narrow && tree_mode {
+            let m = ui_kit::TreeMetrics::from_tokens(&t);
+            let tight_star = (m.origin_offset + m.connector_arm - t.space_4 - t.space_8 * 2.0).max(6.0);
+            all[STAR] = all[STAR].clone().min_content_width(tight_star);
         }
         all[NAME] = ui_kit::GridColumn::new("name", "Name", 2.45, ui_kit::CellKind::Text).flex().min_content_width(name_floor);
         all[EXPRESSION] = ui_kit::GridColumn::new("expression", "Expression", 2.20, ui_kit::CellKind::Expression)
@@ -333,7 +342,7 @@ pub(super) fn suggestions(r: &Row) -> Vec<String> {
 pub(super) fn name_editor(app: &SolveApp, ui: &mut egui::Ui, r: &Row, id: egui::Id, text: &mut String, sheet: &params::State) -> ui_kit::CellEditor {
     let problem = validate_name(app, &r.name, &sheet.initial_name(&r.name, text), !named(r)).err();
     if !named(r) {
-        params::search_bar::prepare_popup_input(ui, id);
+        ui_kit::PopupList::prepare_input(ui, id);
     }
     let response = ui_kit::cell_editor(ui, id, text, "Name", problem.is_some());
     if !named(r) {
@@ -342,16 +351,11 @@ pub(super) fn name_editor(app: &SolveApp, ui: &mut egui::Ui, r: &Row, id: egui::
         let color = solidcraft_theme::Tokens::get().form_ink;
         let current_text = text.clone();
         let options: Vec<_> = suggestions.iter().map(|s| ui_kit::PopupOption { text: s, detail: "", kind, color }).collect();
-        if let Some(index) = params::search_bar::interactive_popup_list(
-            ui,
-            id,
-            &response,
-            id.with("suggestions"),
-            response.rect,
-            &current_text,
-            &options,
-            problem.as_deref().unwrap_or(tr!("parameters.redesign.name_hint")),
-        ) && let Some(suggestion) = suggestions.get(index)
+        if let Some(index) = ui_kit::PopupList::new(id.with("suggestions"), response.rect, &current_text, &options)
+            .editor_id(id)
+            .hint(problem.as_deref().unwrap_or(tr!("parameters.redesign.name_hint")))
+            .show(ui, &response)
+            && let Some(suggestion) = suggestions.get(index)
         {
             *text = suggestion.clone();
             response.request_focus();

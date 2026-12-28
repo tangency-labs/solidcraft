@@ -936,6 +936,9 @@ struct ParamGrid<'a> {
     cols: &'static [usize],
     /// Tree guide metadata for Groups view (`None` in Favorites/Dimensions views).
     tree: Option<params::tree_presenter::BandTreeMeta>,
+    /// Actual rendered width of column 0 (`STAR`) from `Table::column_widths()`, used to compute
+    /// `table_left` with 0.0 pt drift even if the user manually resizes the `STAR | Name` divider.
+    star_col_width: f32,
 }
 
 impl ParamGrid<'_> {
@@ -1110,50 +1113,62 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let rows = self.rows;
         let r = *rows.get(row)?;
         match col {
-            STAR => Some(
-                ui.horizontal(|ui| {
-                    let t = solidcraft_theme::Tokens::get();
-                    let star = if r.favorite { "★" } else { "☆" };
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    if let Some(meta) = &self.tree
-                        && !self.d.redesign.narrow
-                    {
-                        ui.add_space(15.5 + meta.depth.min(6) as f32 * t.space_14);
-                    }
-                    let cell_y = ui.max_rect().y_range();
-                    let row_hovered = crate::scenario::rect_of("dialog:table:parameters:viewport")
-                        .is_some_and(|vp| ui.ctx().pointer_hover_pos().is_some_and(|p| vp.x_range().contains(p.x) && cell_y.contains(p.y)));
-                    let show_star = r.favorite || row_hovered || self.d.redesign.selected.contains(&r.name);
-                    let favorite = if show_star {
-                        ui_kit::compact_toggle(ui, star, "Favourite", true, r.favorite)
-                    } else {
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(t.form_close_size, t.form_close_size), egui::Sense::click());
-                        if resp.hovered() || resp.has_focus() {
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rect, t.control_radius, t.text.gamma_multiply(0.06));
-                            }
-                            if resp.has_focus() {
-                                ui.painter().rect_stroke(rect, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
-                            }
-                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, star, egui::FontId::proportional(t.font_label), t.form_dim);
-                        }
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), false, solidcraft_ui_text::tr_label("Favourite"))
-                        });
-                        resp.backing_on_hover_text(solidcraft_ui_text::tr_label("Favourite"))
-                    };
-                    crate::scenario::publish_handle(&format!("param:star:{}", r.name), favorite.rect.center());
-                    if favorite.clicked() {
-                        if !redesign::named(r) && !r.favorite {
-                            self.d.redesign.start_name(r, true);
+            STAR => {
+                if self.tree.is_some() && !self.d.redesign.narrow {
+                    let (_, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), ui_kit::row_height()), egui::Sense::hover());
+                    return Some(resp);
+                }
+                Some(
+                    ui.horizontal(|ui| {
+                        let t = solidcraft_theme::Tokens::get();
+                        let star = if r.favorite { "★" } else { "☆" };
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let cell_y = ui.max_rect().y_range();
+                        let row_hovered = crate::scenario::rect_of("dialog:table:parameters:viewport")
+                            .is_some_and(|vp| ui.ctx().pointer_hover_pos().is_some_and(|p| vp.x_range().contains(p.x) && cell_y.contains(p.y)));
+                        let show_star = r.favorite || row_hovered || self.d.redesign.selected.contains(&r.name);
+                        let favorite = if show_star {
+                            ui_kit::compact_toggle(ui, star, "Favourite", true, r.favorite)
                         } else {
-                            self.d.error = self.app.run("parameters.favorite", json!({"name": r.name, "favorite": !r.favorite})).err();
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(t.form_close_size, t.form_close_size), egui::Sense::click());
+                            if resp.hovered() || resp.has_focus() {
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(rect, t.control_radius, t.text.gamma_multiply(0.06));
+                                }
+                                if resp.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        t.control_radius,
+                                        egui::Stroke::new(1.5, t.form_primary),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    star,
+                                    egui::FontId::proportional(t.font_label),
+                                    t.form_dim,
+                                );
+                            }
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), false, solidcraft_ui_text::tr_label("Favourite"))
+                            });
+                            resp.backing_on_hover_text(solidcraft_ui_text::tr_label("Favourite"))
+                        };
+                        crate::scenario::publish_handle(&format!("param:star:{}", r.name), favorite.rect.center());
+                        if favorite.clicked() {
+                            if !redesign::named(r) && !r.favorite {
+                                self.d.redesign.start_name(r, true);
+                            } else {
+                                self.d.error = self.app.run("parameters.favorite", json!({"name": r.name, "favorite": !r.favorite})).err();
+                            }
                         }
-                    }
-                    favorite
-                })
-                .inner,
-            ),
+                        favorite
+                    })
+                    .inner,
+                )
+            }
             NAME => {
                 // Keep long identifiers readable (#8533) without stacking the cell's own tooltip.
                 let shown = if r.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { r.name.as_str() };
@@ -1163,7 +1178,57 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 let hint =
                     if comment.is_empty() { std::borrow::Cow::Borrowed(rename) } else { std::borrow::Cow::Owned(format!("{comment}\n{rename}")) };
                 let highlights = self.d.workbench.index.name_highlights();
-                let response = if highlights.is_empty() {
+                let response = if let Some(meta) = &self.tree
+                    && !self.d.redesign.narrow
+                {
+                    let t = solidcraft_theme::Tokens::get();
+                    let metrics = ui_kit::TreeMetrics::from_tokens(&t);
+                    let cell = ui.max_rect();
+                    let table_left = cell.left() - (t.space_4 + t.space_8 + self.star_col_width + t.space_8);
+                    let spec = ui_kit::TreeRowSpec {
+                        depth: meta.depth,
+                        leading_slot_width: Some(params::tree_presenter::TREE_STAR_SLOT),
+                        ..Default::default()
+                    };
+                    let layout = metrics.layout_row(table_left, cell, &spec);
+                    if let Some(slot) = layout.leading_control_rect {
+                        let row_hovered = crate::scenario::rect_of("dialog:table:parameters:viewport").is_some_and(|vp| {
+                            ui.ctx().pointer_hover_pos().is_some_and(|p| vp.x_range().contains(p.x) && cell.y_range().contains(p.y))
+                        });
+                        let show_star = r.favorite || row_hovered || self.d.redesign.selected.contains(&r.name);
+                        let star = if r.favorite { "★" } else { "☆" };
+                        let fav_resp = ui
+                            .interact(slot, ui.make_persistent_id(("tree_param_star", &r.name)), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if show_star || fav_resp.hovered() || fav_resp.has_focus() {
+                            if fav_resp.hovered() {
+                                ui.painter().rect_filled(slot, t.control_radius, t.text.gamma_multiply(0.06));
+                            }
+                            if fav_resp.has_focus() {
+                                ui.painter().rect_stroke(slot, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
+                            }
+                            let ink = if r.favorite { t.form_primary } else { t.form_dim };
+                            ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, star, egui::FontId::proportional(t.font_label), ink);
+                        }
+                        fav_resp.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), r.favorite, solidcraft_ui_text::tr_label("Favourite"))
+                        });
+                        let fav_resp = fav_resp.backing_on_hover_text(solidcraft_ui_text::tr_label("Favourite"));
+                        crate::scenario::publish_handle(&format!("param:star:{}", r.name), fav_resp.rect.center());
+                        if fav_resp.clicked() {
+                            if !redesign::named(r) && !r.favorite {
+                                self.d.redesign.start_name(r, true);
+                            } else {
+                                self.d.error = self.app.run("parameters.favorite", json!({"name": r.name, "favorite": !r.favorite})).err();
+                            }
+                        }
+                    }
+                    // Reserve `t.space_2` (2 pt > 1.5 pt inside focus ring) ahead of `layout.content_left`
+                    // so `draw_tree_name_cell` paints text at `layout.content_left` while clearing the focus ring.
+                    let name_left = (layout.content_left - t.space_2).clamp(cell.left(), cell.right());
+                    let name_rect = egui::Rect::from_min_max(egui::pos2(name_left, cell.top()), cell.max);
+                    draw_tree_name_cell(ui, name_rect, shown, highlights, &hint)
+                } else if highlights.is_empty() {
                     ui_kit::name_cell_with_hint(ui, shown, false, &hint)
                 } else {
                     draw_highlighted_name_cell(ui, shown, highlights, &hint)
@@ -1241,7 +1306,28 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 self.d.previewing |= self.d.preview.as_ref().is_some_and(|(name, _)| *name == r.name);
                 ui_kit::CellEditor { response, taken }
             }
-            NAME => redesign::name_editor(self.app, ui, &r, id, text, &self.d.workbench),
+            NAME => {
+                if let Some(meta) = &self.tree
+                    && !self.d.redesign.narrow
+                {
+                    let t = solidcraft_theme::Tokens::get();
+                    let metrics = ui_kit::TreeMetrics::from_tokens(&t);
+                    let cell = ui.max_rect();
+                    let table_left = cell.left() - (t.space_4 + t.space_8 + self.star_col_width + t.space_8);
+                    let spec = ui_kit::TreeRowSpec {
+                        depth: meta.depth,
+                        leading_slot_width: Some(params::tree_presenter::TREE_STAR_SLOT),
+                        ..Default::default()
+                    };
+                    let layout = metrics.layout_row(table_left, cell, &spec);
+                    let indent = (layout.content_left - cell.left()).clamp(0.0, (cell.width() - 36.0).max(0.0));
+                    if indent > 0.0 {
+                        ui.add_space(indent);
+                        ui.spacing_mut().text_edit_width = ui.available_width().max(36.0);
+                    }
+                }
+                redesign::name_editor(self.app, ui, &r, id, text, &self.d.workbench)
+            }
             _ => {
                 let request = egui::Id::unique(("sc_parameter_comment_expand", self.d.opening, self.salt, &r.name));
                 if ui.data_mut(|data| data.remove_temp::<bool>(request)).unwrap_or(false) {
@@ -1313,7 +1399,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 let grip_color = if row_hovered || response.has_focus() { t.form_ink } else { t.text_dim };
                 params::tree_presenter::paint_drag_grip(&painter, table_left, row_rect.center().y, ppp, grip_color);
             }
-            params::tree_presenter::paint_row_tree_lines(ui, row_rect, meta, row + 1 >= self.rows.len());
+            let has_draft_below = self.d.adding && self.d.new_group == group_id(self.salt) && (self.salt == "user" || group_id(self.salt).is_some());
+            params::tree_presenter::paint_row_tree_lines(ui, row_rect, meta, row + 1 >= self.rows.len(), has_draft_below);
             if draggable && let Some(r) = self.row(row) {
                 let in_grip = ui.ctx().pointer_interact_pos().is_some_and(|p| p.x <= table_left + 18.0 && grip_bounds.contains(p));
                 if in_grip && !response.dragged() {
@@ -1363,6 +1450,39 @@ fn build_highlighted_job(text: &str, font: egui::FontId, ink: egui::Color32, hig
     job
 }
 
+/// Draw a tree-aligned parameter Name cell inset by `t.space_2` (`2.0 pt`) inside `name_rect` so
+/// rendered glyphs sit at `TreeRowLayout::content_left` while clearing the `1.5 pt` cell focus ring
+/// on both left and right edges, matching `draw_highlighted_name_cell` typography and overflow tooltips.
+fn draw_tree_name_cell(ui: &mut egui::Ui, name_rect: egui::Rect, name: &str, highlights: &[String], hint: &str) -> egui::Response {
+    let t = solidcraft_theme::Tokens::get();
+    let w = name_rect.width().max(1.0);
+    let h = ui_kit::row_height();
+    let rect = egui::Rect::from_min_size(egui::pos2(name_rect.left(), name_rect.center().y - h * 0.5), egui::vec2(w, h));
+    let response = ui.interact(rect, ui.make_persistent_id(("tree_name_cell", name)), egui::Sense::hover());
+    let font = ui_kit::type_face::medium(t.font_label);
+    let pad_left = t.space_2;
+    let pad_right = t.space_4;
+    let max_w = (rect.width() - pad_left - pad_right).max(0.0);
+    let job = build_highlighted_job(name, font, t.form_ink, highlights, max_w);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let elided = galley.elided;
+    if ui.is_rect_visible(rect) {
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
+        let x = ((rect.left() + pad_left) * ppp).round() / ppp;
+        let center_y = rect.center().y;
+        let half_h = galley.size().y * 0.5;
+        let y = ((center_y - half_h - rise) * ppp).round() / ppp;
+        let text_clip = egui::Rect::from_min_max(
+            egui::pos2((rect.left() + pad_left).min(rect.right()), rect.top()),
+            egui::pos2((rect.right() - pad_right).max(rect.left()), rect.bottom()),
+        );
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(text_clip)).galley(egui::pos2(x, y), galley, t.form_ink);
+    }
+    let tip = if elided { format!("{name}\n{hint}") } else { hint.to_owned() };
+    response.backing_on_hover_text(tip)
+}
+
 /// Draw a parameter Name cell with search-match highlighting matching `ui_kit::name_cell_with_hint`'s
 /// exact proportional `medium(font_label)` font, `form_inset` horizontal padding, and `cap_ink_rise`
 /// vertical optical alignment so text never jumps on search.
@@ -1379,7 +1499,9 @@ fn draw_highlighted_name_cell(ui: &mut egui::Ui, name: &str, highlights: &[Strin
         let ppp = ui.ctx().pixels_per_point().max(0.5);
         let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
         let x = ((rect.left() + inset) * ppp).round() / ppp;
-        let y = ((rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
+        let center_y = rect.center().y;
+        let half_h = galley.size().y * 0.5;
+        let y = ((center_y - half_h - rise) * ppp).round() / ppp;
         let text_clip = rect.shrink2(egui::vec2(inset, 0.0));
         ui.painter().with_clip_rect(ui.clip_rect().intersect(text_clip)).galley(egui::pos2(x, y), galley, t.form_ink);
     }
@@ -1430,7 +1552,9 @@ fn draw_expression_cell(
         let ppp = ui.ctx().pixels_per_point().max(0.5);
         let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
         let x = (text_rect.left() * ppp).round() / ppp;
-        let y = ((text_rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
+        let center_y = text_rect.center().y;
+        let half_h = galley.size().y * 0.5;
+        let y = ((center_y - half_h - rise) * ppp).round() / ppp;
         ui.painter().with_clip_rect(ui.clip_rect().intersect(text_rect)).galley(egui::pos2(x, y), galley, ink);
     }
     if elided {
@@ -1575,12 +1699,14 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     } else {
         unit_width
     };
+    let tree_mode = !tree_metas.is_empty() && !d.redesign.narrow;
     let cols = redesign::column_order(d);
-    let columns = redesign::columns(effective_name_floor, effective_unit_width, cols, max_tree_depth);
+    let columns = redesign::columns_for_tree(effective_name_floor, effective_unit_width, cols, tree_mode, max_tree_depth);
     let show_comments = d.workbench.wide || d.workbench.show_comments_col;
     let column_state = columns_id().with((
-        "gen3_tree_v2",
+        "gen3_tree_v3",
         d.redesign.view == redesign::View::Dimensions,
+        tree_mode,
         d.redesign.narrow,
         d.workbench.compact_table,
         show_comments,
@@ -1735,11 +1861,14 @@ fn band_at(
     }
     let band_body_top = ui.cursor().top();
     let band_left = ui.cursor().left();
-    let mut grid = ParamGrid { app, d, rows, salt, columns, right, live, cols, tree: tree_meta };
+    let star_col_width = table.column_widths().first().copied().unwrap_or(0.0);
+    let mut grid = ParamGrid { app, d, rows, salt, columns, right, live, cols, tree: tree_meta, star_col_width };
     let out = ui_kit::Grid::new(salt).state(state).show_in(ui, table, &mut grid, |ui, table, grid| {
         if grid.d.adding && grid.d.new_group == group && grid.d.redesign.view == redesign::View::Named && (grid.salt == "user" || group.is_some()) {
             let right = grid.right;
-            ui.push_id(("parameter_draft", group), |ui| add_row(grid.app, ui, table, grid.d, right));
+            let draft_tree = grid.tree.clone();
+            let star_w = grid.star_col_width;
+            ui.push_id(("parameter_draft", group), |ui| add_row(grid.app, ui, table, grid.d, right, draft_tree.as_ref(), star_w));
         }
     });
     if let Some(rect) = d.workbench.pending_reveal_rect.take() {
@@ -2310,7 +2439,15 @@ fn add_parameter(app: &mut SolveApp, d: &ParamsDialog, unit: &str) -> Result<(),
 }
 
 /// The add row, one cell per column of the user table it ends.
-fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>, d: &mut ParamsDialog, right: f32) {
+fn add_row(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    table: &mut ui_kit::Table<'_>,
+    d: &mut ParamsDialog,
+    right: f32,
+    tree_meta: Option<&params::tree_presenter::BandTreeMeta>,
+    star_col_width: f32,
+) {
     let name_id = ui.make_persistent_id("pnew_name");
     let expr_id = ui.make_persistent_id("pnew_expr");
     let picking = crate::expression_complete::picking_suggestion(ui.ctx(), expr_id);
@@ -2338,6 +2475,26 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
         for &col in order {
             row.cell(|ui| match col {
                 NAME => {
+                    if let Some(meta) = tree_meta
+                        && !d.redesign.narrow
+                    {
+                        let t = solidcraft_theme::Tokens::get();
+                        let metrics = ui_kit::TreeMetrics::from_tokens(&t);
+                        let cell = ui.max_rect();
+                        let table_left = cell.left() - (t.space_4 + t.space_8 + star_col_width + t.space_8);
+                        let spec = ui_kit::TreeRowSpec {
+                            depth: meta.depth,
+                            state: ui_kit::TreeRowState::Draft,
+                            leading_slot_width: Some(params::tree_presenter::TREE_STAR_SLOT),
+                            ..Default::default()
+                        };
+                        let layout = metrics.layout_row(table_left, cell, &spec);
+                        let indent = (layout.draft_editor_left - cell.left()).clamp(0.0, (cell.width() - 36.0).max(0.0));
+                        if indent > 0.0 {
+                            ui.add_space(indent);
+                            ui.spacing_mut().text_edit_width = ui.available_width().max(36.0);
+                        }
+                    }
                     let response = ui_kit::cell_editor(ui, name_id, &mut d.new_name, &name_placeholder, false);
                     crate::scenario::publish_handle("param:new:name", response.rect.center());
                     if d.focus_new {
@@ -2394,6 +2551,11 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
             });
         }
     });
+    if let Some(meta) = tree_meta
+        && !d.redesign.narrow
+    {
+        params::tree_presenter::paint_draft_tree_lines(ui, response.rect, meta);
+    }
     // The narrow table has no Unit column. Keep the same picker just below the draft.
     let unit_picker = unit_picker.unwrap_or_else(|| ui_kit::row(ui, "Unit", |ui| pick_unit(ui, &mut d.new_unit)));
     row_ids.push(unit_picker.id);

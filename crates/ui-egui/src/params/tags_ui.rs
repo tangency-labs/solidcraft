@@ -34,7 +34,7 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
 
     let mut remove_tag: Option<String> = None;
     let id = ui.make_persistent_id(("inspector_tag_add", &row.name));
-    super::search_bar::prepare_popup_input(ui, id);
+    ui_kit::PopupList::prepare_input(ui, id);
     let mut commit_tag: Option<String> = None;
     let was_empty = d.workbench.tag_input.is_empty();
     let label_font = ui_kit::type_face::semibold(t.font_small);
@@ -56,7 +56,7 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
             ui.spacing_mut().item_spacing.y = t.space_2;
             let _names = solidcraft_ui_text::resolved_labels();
             for tag in &row.tags {
-                let chip = ui_kit::button(ui, format!("{tag} ×"), ui_kit::Button::Normal);
+                let chip = ui_kit::Chip::removable(tag).show(ui);
                 crate::scenario::publish_target(&format!("params:tag:remove:{}:{tag}", row.name), chip.rect);
                 if chip.clicked() {
                     remove_tag = Some(tag.clone());
@@ -91,17 +91,13 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
         .collect();
     let popup_id = id.with("suggest");
     let current_text = d.workbench.tag_input.clone();
-    if !suggestions.is_empty() {
-        let kind = tr!("parameters.tags.filter");
-        let color = t.form_ink;
-        let options: Vec<_> = suggestions.iter().map(|text| ui_kit::PopupOption { text, detail: "", kind, color }).collect();
-        if let Some(picked) = super::search_bar::interactive_popup_list(ui, id, &response, popup_id, response.rect, &current_text, &options, "")
-            && let Some(chosen) = suggestions.get(picked)
-        {
-            commit_tag = Some(chosen.clone());
-        }
-    } else {
-        let _ = super::search_bar::interactive_popup_list(ui, id, &response, popup_id, response.rect, &current_text, &[], "");
+    let kind = tr!("parameters.tags.filter");
+    let color = t.form_ink;
+    let options: Vec<_> = suggestions.iter().map(|text| ui_kit::PopupOption { text, detail: "", kind, color }).collect();
+    if let Some(picked) = ui_kit::PopupList::new(popup_id, response.rect, &current_text, &options).editor_id(id).show(ui, &response)
+        && let Some(chosen) = suggestions.get(picked)
+    {
+        commit_tag = Some(chosen.clone());
     }
 
     if commit_tag.is_none() && enter_for(ui, response.has_focus() || response.lost_focus()) {
@@ -126,7 +122,7 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
             Ok(_) => {
                 d.error = None;
                 d.workbench.tag_input.clear();
-                super::search_bar::dismiss_popup_after_commit(ui.ctx(), id, popup_id, &d.workbench.tag_input);
+                ui_kit::PopupList::dismiss_after_commit(ui.ctx(), id, popup_id, &d.workbench.tag_input);
             }
             Err(err) => {
                 d.error = Some(err);
