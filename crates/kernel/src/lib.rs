@@ -102,9 +102,9 @@ pub use stub::import::{
     HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
     iges_native_system, iges_native_system_bytes, import_trims, record_note, records_digest, records_from_bodies, records_import,
     records_import_shared, records_import_shared_with_workers, records_noted, records_stating_their_gaps, records_text, set_iges_max_bytes,
-    set_import_store, set_step_max_bytes, step_check_memory, step_import, step_import_selection_shared, step_import_selection_shared_mode,
-    step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode, step_import_unchecked, step_read_pmi,
-    step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
+    set_import_store, set_step_max_bytes, step_check_memory, step_import, step_import_of_design, step_import_selection_shared,
+    step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode,
+    step_import_unchecked, step_read_pmi, step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -194,9 +194,9 @@ pub use modelling::{
     extrude_whole_sides, face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point,
     loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, mutual_trim_noted,
     mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole,
-    revolve_whole_sides, shell, shell_with_walls, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces,
-    split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with,
-    swept_parts, swept_volume, swept_volume_along, swept_volume_direct, thicken, torus, transform_face, trim_keep, union_all, wedge,
+    revolve_whole_sides, rounds_left_on_edges, shell, shell_with_walls, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts,
+    split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides,
+    sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct, thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -290,7 +290,7 @@ pub use solidcraft_kernel_api::{Checked, NotChecked};
 pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 /// What a file import brought in and its warnings, as values (kernel-api's), in every build.
 pub use solidcraft_kernel_api::{
-    FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+    FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
 };
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};

@@ -2830,6 +2830,7 @@ impl SolveApp {
                 }
                 r
             }
+            Some("sketch.line.segment_kind") => r.map(|v| sketch_line_arc::command_ran(self, v)),
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
             Some("view.set_compass") => r.and_then(|v| documents::set_compass(self, v)),
             Some(view) if view.starts_with("tab.view.") => r.and_then(|v| documents::view_command(self, view, v)),
@@ -4118,6 +4119,7 @@ impl SolveApp {
                 | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
+                | "sketch.line.segment_kind"
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
                 | "tab.view.open"
