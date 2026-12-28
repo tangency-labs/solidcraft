@@ -391,7 +391,7 @@ pub fn write_design_container_with_thumbnail(
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
 /// not open it again, since that may be the fault being reported. Saving uses the writers above.
 pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
-    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Design, None)
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::AsIs, None)
 }
 
 /// Design file bytes, refused when this build would not open them again (a value a command let
@@ -465,6 +465,7 @@ pub fn write_design_container_with_provenance(
 
 enum ContainerContents<'a> {
     Design,
+    AsIs,
     Recovery(Option<&'a [u8]>),
     Signed(&'a ProvenanceSave<'a>),
 }
@@ -481,6 +482,13 @@ fn write_container(
     contents: ContainerContents<'_>,
     reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    let saved = if matches!(contents, ContainerContents::AsIs) { std::borrow::Cow::Borrowed(doc) } else { doc.with_closed_pattern_seeds()? };
+    // Caches built for the open edit may still show the old copies.
+    let (preview, geometry, thumbnail) = match &saved {
+        std::borrow::Cow::Borrowed(_) => (preview, geometry, thumbnail),
+        std::borrow::Cow::Owned(_) => (None, None, None),
+    };
+    let doc = saved.as_ref();
     doc.render.validate().map_err(invalid)?;
     if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
         > solidcraft_doc::plugin_data::MAX_FILES
@@ -534,7 +542,7 @@ fn write_container(
         // Extra reference fields are added after serializing existing fields.
         let step_blob = replacements.get("step_blob").cloned();
         let records_blob = replacements.get("records_blob").cloned();
-        let mut value = replace(feature, replacements).map_err(invalid)?;
+        let mut value = replace(feature.as_saved().as_ref(), replacements).map_err(invalid)?;
         for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
             if let Some(blob) = blob {
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
@@ -670,7 +678,7 @@ fn write_container(
     match contents {
         ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
         ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
-        ContainerContents::Design | ContainerContents::Recovery(None) => {}
+        ContainerContents::Design | ContainerContents::AsIs | ContainerContents::Recovery(None) => {}
     }
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
@@ -7759,6 +7767,25 @@ mod tests {
         // A design written before sections could be saved opens with none.
         let old = Document::new("Old");
         assert!(crate::read_design(&crate::write_design(&old).unwrap()).unwrap().saved_sections.is_empty());
+    }
+
+    /// A Remove that opening a design added stays marked through a save, also once the bodies it
+    /// takes away changed after the open: its mark is saved with the bodies it has then (#38071).
+    #[test]
+    fn a_remove_the_open_added_stays_marked_through_saves_with_the_bodies_it_has_then() {
+        let mut doc = Document::new("Kept");
+        let id = doc.add_remove_for_open(vec!["Block".into()], "Remove Block").unwrap();
+        for more in [None, Some("Block (2)")] {
+            if let (Some(name), Some(FeatureKind::Remove { bodies, .. })) = (more, doc.feature_mut(id).map(|f| &mut f.kind)) {
+                bodies.push(name.into());
+            }
+            for bytes in [write_design_container(&doc).unwrap(), crate::write_design(&doc).unwrap()] {
+                let opened = crate::read_design(&bytes).unwrap();
+                assert!(opened.features[0].added_by_open.is_some(), "{more:?}: {:?}", opened.features[0]);
+                assert_eq!(opened, doc);
+            }
+            doc = crate::read_design(&write_design_container(&doc).unwrap()).unwrap();
+        }
     }
 
     #[test]

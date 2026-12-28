@@ -16,7 +16,7 @@ fn edge(curve: Curve, interval: [f64; 2], vertices: [u32; 2]) -> Edge {
 
 fn uses(edges: &[u32]) -> Loop {
     let pcurve = Curve2::Spline { knots: Vec::new(), points: Vec::new() };
-    Loop::Edges { edges: edges.iter().map(|&edge| OrientedEdge { edge, forward: true, pcurve: pcurve.clone() }).collect() }
+    Loop::Edges { edges: edges.iter().map(|&edge| OrientedEdge { edge, forward: true, pcurve: pcurve.clone().into() }).collect() }
 }
 
 /// A cylinder face of radius `r` on the X axis from `x0` to `x1`, `sweep` radians round from +Y,
@@ -116,7 +116,7 @@ fn a_rim_on_its_nurbs_form_is_read_by_its_control_points() {
     let mut b = round(1.5 * PI);
     let points = (0..=6).map(|k| f64::from(k) * 0.25 * PI).map(|t| [0.0, R * t.det_cos(), R * t.det_sin()]).collect();
     if let Some(e) = b.edges.get_mut(0) {
-        e.nurbs = Some(Curve::Spline { knots: Vec::new(), points });
+        e.nurbs = Some(Curve::Spline { knots: Vec::new(), points }.into());
         e.interval = [f64::NAN, f64::NAN];
     }
     if let Some(e) = b.edges.get_mut(1) {
