@@ -9385,6 +9385,84 @@ fn dragging_a_mirrored_conic_reshapes_both_sides_alike() {
     }
 }
 
+/// The copy of a conic that is fixed or projected keeps its shape too: a drag moves neither.
+#[test]
+fn dragging_the_copy_of_a_locked_conic_reshapes_neither() {
+    let conic = json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false});
+    let mut fixed = new_sketch();
+    run(&mut fixed, "sketch.conic", conic.clone());
+    let source = sketch(&fixed).curves[0].id.clone();
+    run(&mut fixed, "sketch.constraint.fix", json!({"entity": source, "fixed": true}));
+    let mut projected = new_sketch();
+    run(&mut projected, "sketch.conic", conic);
+    let source = sketch(&projected).curves[0].id.clone();
+    run(&mut projected, "sketch.finish", json!({}));
+    run(&mut projected, "sketch.create", json!({"plane": "XY", "offset": 5}));
+    run(&mut projected, "sketch.project", json!({"refs": [{"sketch": 1, "curve": source}]}));
+    for (case, mut s) in [("fixed", fixed), ("projected", projected)] {
+        run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+        let source = sketch(&s).curves[0].id.clone();
+        let copy = run(&mut s, "sketch.mirror", json!({"entities": [source], "line": "ax"}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.drag", json!({"entity": copy, "from": [-20, 10], "to": [-20, 6]}));
+        for id in [&source, &copy] {
+            let CurveKind::Conic { rho, .. } = sketch(&s).curves[sketch(&s).curve_index(id).unwrap()].kind else {
+                panic!("{case}: {id} is not a conic")
+            };
+            assert!((rho - 0.5).abs() < 1e-9, "{case}: {id} has {rho}");
+        }
+    }
+}
+
+/// Drags the middle of a conic (chord on y = 0, apex at height 20) from `rho` `from` to `to`.
+fn drag_rho(s: &mut Session, id: &str, x: f64, from: f64, to: f64) {
+    run(s, "sketch.drag", json!({"entity": id, "from": [x, 20.0 * from], "to": [x, 20.0 * to]}));
+}
+
+fn rhos(s: &Session, ids: &[&str]) -> Vec<f64> {
+    let sk = sketch(s);
+    let rho = |id: &&str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+        CurveKind::Conic { rho, .. } => (rho * 1e6).round() / 1e6,
+        _ => panic!("{id} is not a conic"),
+    };
+    ids.iter().map(rho).collect()
+}
+
+/// Two conics on the same points are no images of each other, whatever else is mirrored.
+#[test]
+fn dragging_one_of_two_conics_on_the_same_points_leaves_the_other() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false}));
+    let sk = sketch(&s);
+    let CurveKind::Conic { a, b, apex, .. } = sk.curves[0].kind else { panic!("a conic") };
+    let id = |p: usize| sk.points[p].id.clone();
+    run(&mut s, "sketch.conic", json!({"start": id(a), "apex": id(apex), "end": id(b), "rho": 0.3, "connect": false}));
+    let ids: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 20], "radius": 3}));
+    let circle = sketch(&s).curves.last().unwrap().id.clone();
+    run(&mut s, "sketch.mirror", json!({"entities": [circle], "line": "ax"}));
+    drag_rho(&mut s, &ids[0], 20.0, 0.5, 0.7);
+    assert_eq!(rhos(&s, &[&ids[0], &ids[1]]), [0.7, 0.3]);
+}
+
+/// A pattern's copy has its seed's shape, so neither it nor its mirror image is reshaped alone.
+#[test]
+fn dragging_a_patterned_conic_keeps_its_mirror_image_alike() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false}));
+    let seed = sketch(&s).curves[0].id.clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 2, "spacing": 40}));
+    let copy = sketch(&s).patterns[0].instances[0].curves[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let image = run(&mut s, "sketch.mirror", json!({"entities": [copy], "line": "ax"}))["curves"][0].as_str().unwrap().to_string();
+    drag_rho(&mut s, &copy, 60.0, 0.5, 0.7);
+    let first = rhos(&s, &[&seed, &copy, &image]);
+    let at = first[2];
+    drag_rho(&mut s, &image, -60.0, at, 0.3);
+    assert_eq!(first, [0.5; 3]);
+    assert_eq!(rhos(&s, &[&seed, &copy, &image]), [0.5; 3]);
+}
+
 /// #24228: a curve listed twice is mirrored once, and each copy is tied to its own source. The
 /// copies came one per curve but were paired with the list by position, so with `e1` twice the
 /// circle's copy was made equal to the ellipse.

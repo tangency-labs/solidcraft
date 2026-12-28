@@ -963,7 +963,14 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
                     let (pa, px, pb) = (sk.point(a)?, sk.point(apex)?, sk.point(b)?);
                     hold.points.extend([a, b, apex]);
                     let to_rho = conic_rho_from_point(pa, px, pb, to);
-                    Path::ConicRho { cs: mirror_images(sk, c), from: rho, to: to_rho }
+                    let cs = mirror_images(sk, c);
+                    // An image that is fixed, projected or a pattern's copy keeps its shape, and so
+                    // does the conic that mirrors it.
+                    let copied = |id: &String| sk.patterns.iter().flat_map(|p| &p.instances).any(|i| i.curves.contains(id));
+                    if cs.iter().any(|&c| sk.curve_locked(c) || sk.curves.get(c).is_some_and(|x| copied(&x.id))) {
+                        return None;
+                    }
+                    Path::ConicRho { cs, from: rho, to: to_rho }
                 }
                 k => {
                     // Lines and splines slide with the cursor. An ellipse's construction axis
@@ -993,6 +1000,13 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
     Some((path, hold))
 }
 
+/// Whether point `p` lies on line `l`.
+fn on_line(sk: &Sketch, p: usize, l: usize) -> bool {
+    let Some(&CurveKind::Line { a, b }) = sk.curves.get(l).map(|x| &x.kind) else { return false };
+    let (Some(p), Some(a), Some(b)) = (sk.point(p), sk.point(a), sk.point(b)) else { return false };
+    (b - a).normalized().is_some_and(|along| along.cross(p - a).abs() < 1e-6)
+}
+
 /// Conic `c` and the conics that mirror it, directly or through another image. `sketch.mirror`
 /// ties their points with Symmetric constraints, but `rho` is not a point the solver moves, so
 /// whatever reshapes one of them has to give the others the same `rho`.
@@ -1018,10 +1032,13 @@ fn mirror_images(sk: &Sketch, c: usize) -> Vec<usize> {
         let Some((a, b, apex)) = conic(x) else { continue };
         for d in 0..sk.curves.len() {
             let Some((a2, b2, apex2)) = conic(d) else { continue };
+            // Two conics on the same three points are no images of each other.
+            let same = apex == apex2 && ((a == a2 && b == b2) || (a == b2 && b == a2));
             // A point on the mirror line is its own image, so the two conics share it.
-            let mirrored = !found.contains(&d)
+            let mirrored = !same
+                && !found.contains(&d)
                 && lines.iter().any(|&l| {
-                    let image = |u: usize, v: usize| u == v || tied.contains(&(u, v, l));
+                    let image = |u: usize, v: usize| tied.contains(&(u, v, l)) || (u == v && on_line(sk, u, l));
                     image(apex, apex2) && ((image(a, a2) && image(b, b2)) || (image(a, b2) && image(b, a2)))
                 });
             if mirrored {
