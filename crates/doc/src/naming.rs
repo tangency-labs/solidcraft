@@ -456,9 +456,8 @@ fn numbered_body(b: &ModelBody) -> &ModelBody {
 
 /// The names of `b`'s faces as builds before #38347 gave them: by their numbers where the body is
 /// past [`MAX_DEPTH`], else as today. A body kept from an earlier evaluation or in a saved model
-/// may not know that any more (a moved copy has neither its source nor a depth of its own), and one
-/// made from it may count its features from the start again: there each face says it itself, by the
-/// number it answers to ([`numbered_too`]).
+/// may not know that any more (a moved copy has neither its source nor a depth of its own): there
+/// each face says it itself, by the number it answers to ([`numbered_too`]).
 pub(crate) fn names_with_numbers(b: &ModelBody) -> Arc<Vec<String>> {
     let body = numbered_body(b);
     if !body.names.is_saved() && body.names.depth().is_some_and(|depth| depth >= MAX_DEPTH) {

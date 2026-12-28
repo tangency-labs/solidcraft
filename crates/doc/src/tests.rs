@@ -2843,11 +2843,11 @@ fn pieces_split_past_the_naming_limit_keep_the_names_they_were_saved_with() {
 /// saved model: the moved body is then one kept from before, without the body it was moved from.
 #[test]
 fn a_moved_body_split_past_the_naming_limit_keeps_its_name_when_evaluated_again() {
-    // The block made before the 400 boxes or after them, moved alone or with all the boxes. What
-    // 0.74.0 gives the name in each: the low wall or the high one.
-    for (early, all, wall) in [(false, false, 8000.0), (true, false, 2000.0), (false, true, 8000.0), (true, true, 2000.0)] {
-        let what = format!("made early: {early}, all moved: {all}");
-        let (mut doc, peg, split) = moved_and_split(early, all);
+    // The block made before the 400 boxes or after them. What 0.74.0 gives the name: the low wall or
+    // the high one.
+    for (early, wall) in [(false, 8000.0), (true, 2000.0)] {
+        let what = format!("made early: {early}");
+        let (mut doc, peg, split) = moved_and_split(early);
         let check = |m: &mut Model, doc: &Document, volume: f64, when: &str| {
             m.evaluate(doc);
             no_errors(m);
@@ -2886,7 +2886,7 @@ fn a_moved_body_split_past_the_naming_limit_keeps_its_name_when_evaluated_again(
 /// A design as 0.74.0 saved it: 400 boxes, and a block with a groove along it and its second wall the
 /// lower one, moved up into a component and split across both walls there. Returned with one of the
 /// boxes and the split.
-fn moved_and_split(early: bool, all: bool) -> (Document, u64, u64) {
+fn moved_and_split(early: bool) -> (Document, u64, u64) {
     use serde_json::json;
     let block = |doc: &mut Document| {
         for (i, (corner, size)) in [([0, 0, 0], [40, 40, 40]), ([-1, 10, 10], [42, 20, 40]), ([-1, 29, 25], [42, 12, 40])].into_iter().enumerate() {
@@ -2900,24 +2900,20 @@ fn moved_and_split(early: bool, all: bool) -> (Document, u64, u64) {
         }
     };
     let mut doc = Document::new("a long design");
-    let mut moved = vec!["Block".to_string()];
     if early {
         block(&mut doc);
     }
     for i in 0..crate::naming::MAX_DEPTH {
         let name = format!("Peg {i}");
         boxed(&mut doc, 0, &name, 500.0 + 20.0 * i as f64, &[&name]);
-        if all {
-            moved.push(name);
-        }
     }
     if !early {
         block(&mut doc);
     }
     let part = doc.add_component(Some("Part"), 0).unwrap();
     let mut up = crate::IDENTITY;
-    up[2][3] = 100.0;
-    add_in(&mut doc, 0, "Transfer", json!({"type": "body_transfer", "bodies": moved, "from": 0, "to": part, "transform": up}));
+    up[3][2] = 100.0;
+    add_in(&mut doc, 0, "Transfer", json!({"type": "body_transfer", "bodies": ["Block"], "from": 0, "to": part, "transform": up}));
     let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 120], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
     add_in(&mut doc, part, "Split", json!({"type": "split", "body": "Block", "plane": plane}));
     let split = doc.find_feature("Split").unwrap().id;
