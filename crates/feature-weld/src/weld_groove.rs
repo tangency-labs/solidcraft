@@ -856,14 +856,16 @@ impl Joint {
     }
 
     /// How far each part reaches along the joint, from the joint's start: from its first vertex
-    /// to its last along `d`, over all its faces, picked or not.
+    /// to its last along `d`, over all its faces, picked or not. A part with a vertex whose point
+    /// its kernel does not give is left out: it may reach further than the others show.
     fn reach(&self, picks: [&GroovePick<'_>; 2]) -> Vec<[f64; 2]> {
         let o = point(self.frame.origin);
         picks
             .iter()
             .filter_map(|p| {
-                (0..p.part.topology().vertex_count())
-                    .filter_map(|v| p.part.vertex_point(v))
+                let points: Vec<_> = (0..p.part.topology().vertex_count()).map(|v| p.part.vertex_point(v)).collect::<Option<_>>()?;
+                points
+                    .into_iter()
                     .map(|v| affine::distance_along(o, self.d, point(v)) - self.start)
                     .fold(None, |r: Option<[f64; 2]>, a| Some(r.map_or([a, a], |[lo, hi]| [lo.min(a), hi.max(a)])))
             })

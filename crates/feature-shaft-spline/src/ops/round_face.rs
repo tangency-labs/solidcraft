@@ -284,6 +284,62 @@ mod tests {
         assert_eq!(whole_band(&body, &seat, 4.0), Err(RoundFaceRefusal::NoBand));
     }
 
+    /// A seam whose ends the kernel does not give is a face that cannot be read, not one that cuts
+    /// the band; rims are read from their circles alone.
+    #[test]
+    fn a_seam_without_its_ends_is_not_read_as_an_open_band() {
+        use solidcraft_kernel::api::{BackendError, BackendId, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldTopology};
+        #[derive(Debug)]
+        struct Exact(EdgeExact);
+        impl HeldCurve for Exact {
+            fn interval(&self) -> [f64; 2] {
+                self.0.interval
+            }
+            fn point(&self, _t: f64) -> Option<[f64; 3]> {
+                None
+            }
+            fn tangent(&self, _t: f64) -> Option<[f64; 3]> {
+                None
+            }
+            fn exact(&self) -> Option<EdgeExact> {
+                Some(self.0.clone())
+            }
+        }
+        /// The shaft in a kernel that gives its vertices or not, and no record.
+        #[derive(Debug)]
+        struct Held(Body, bool);
+        impl HeldBody for Held {
+            fn backend(&self) -> BackendId {
+                BackendId("ends")
+            }
+            fn export(&self) -> std::result::Result<Exported, BackendError> {
+                Err(BackendError::Invalid("no record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<std::result::Result<HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel::api::topology::of_record(self.0.record())))
+            }
+            fn face_exact(&self, face: u64) -> Option<std::result::Result<FaceExact, BackendError>> {
+                self.0.face_exact(usize::try_from(face).ok()?).map(Ok)
+            }
+            fn edge_curve(&self, edge: u64) -> Option<std::result::Result<Box<dyn HeldCurve>, BackendError>> {
+                let curve = self.0.edge_exact(usize::try_from(edge).ok()?)?;
+                Some(Ok(Box::new(Exact(curve))))
+            }
+            fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], BackendError>> {
+                let p = self.0.vertex_point(usize::try_from(vertex).ok()?).filter(|_| self.1)?;
+                Some(Ok([p.x, p.y, p.z]))
+            }
+        }
+        let seat = seat_at(0.0, 10.0, 30.0);
+        for (ends, answer) in [(true, Ok(true)), (false, Err(RoundFaceRefusal::Faces))] {
+            let body = Body::held(std::sync::Arc::new(Held(shaft(), ends)));
+            assert_eq!(whole_band(&body, &seat, 10.0), answer, "ends given: {ends}");
+        }
+    }
+
     #[test]
     fn a_chamfered_end_is_read_as_a_cone() {
         // The end chamfered 1 mm by 1 mm: a cone from radius 9 at z = -1 up to 10 at z = 0.

@@ -35,7 +35,8 @@ pub fn band_edge(body: &Body, index: usize) -> k::BandEdge {
 /// Every face of `body` as the band reading takes it: its cylinder where its surface is one,
 /// with every edge of that face's loops ([`band_edge`]). A face on another surface comes with no
 /// edges, since the reading passes it over. `None` where the body gives no surface for a face it
-/// has.
+/// has, or no ends for an edge read by them (one not on a circle): a seam without its ends would
+/// read as an edge that cuts the band.
 #[must_use]
 pub fn band_faces(body: &Body) -> Option<Vec<k::BandFace>> {
     let topology = body.topology();
@@ -45,10 +46,11 @@ pub fn band_faces(body: &Body) -> Option<Vec<k::BandFace>> {
                 return Some(k::BandFace::default());
             };
             let edges = topology.face_edge_loops(f)?.into_iter().flatten();
-            Some(k::BandFace {
-                cylinder: Some(k::Round { frame: frame(&c), radius }),
-                edges: edges.map(|(e, _)| band_edge(body, usize::try_from(e).unwrap_or(usize::MAX))).collect(),
-            })
+            let edges = edges.map(|(e, _)| {
+                let edge = band_edge(body, usize::try_from(e).unwrap_or(usize::MAX));
+                (edge.circle.is_some() || edge.ends.is_some()).then_some(edge)
+            });
+            Some(k::BandFace { cylinder: Some(k::Round { frame: frame(&c), radius }), edges: edges.collect::<Option<_>>()? })
         })
         .collect()
 }
