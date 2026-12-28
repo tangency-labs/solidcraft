@@ -88,6 +88,16 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
     Some(Ok((built, None)))
 }
 
+/// Whether the fillet `s`, its runs picked one by one, turns at a corner where the walls stand apart ([`around`]).
+pub(super) fn turns_corners(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    !s.all_around && closed(s, parts).is_some()
+}
+
+/// Whether the weld `s`, all around, goes round walls that close a box.
+pub(super) fn goes_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    closed(s, parts).is_some()
+}
+
 /// The walls weld `s` goes round, closed: the picked part's, with the parts that stand beside it where
 /// they make a box only together. `None` where they make none.
 fn closed<'p>(s: &WeldSettings, parts: &[(&'p str, &Body)]) -> Option<Closed<'p>> {
@@ -327,14 +337,19 @@ fn corner((p, way): (P3, P3), (q, back): (P3, P3), m: P3) -> Option<P3> {
 impl Gap {
     /// The gap filled `high` up from the floor of normal `m`.
     fn filled(&self, m: P3, high: f64) -> Option<Body> {
-        let from = *self.outline.first()?;
-        let plane = Plane::from_normal(from.into(), m)?;
-        let mut points: Vec<Vec2> = Vec::new();
-        for &p in &self.outline {
-            let off = vsub(p, from);
-            points.push(Vec2::new(dot(off, arr(plane.x)), dot(off, arr(plane.y))));
-        }
-        let points = cad_geom::section_points::counter_clockwise(points);
-        extrude_planar_regions(&plane, &[Region2 { outer: Loop2::polygon(&points), holes: Vec::new() }], 0.0, high).ok()
+        prism(&self.outline, m, high)
     }
+}
+
+/// The room over the flat `outline`, `high` along its normal `m`.
+pub(super) fn prism(outline: &[P3], m: P3, high: f64) -> Option<Body> {
+    let from = *outline.first()?;
+    let plane = Plane::from_normal(from.into(), m)?;
+    let mut points: Vec<Vec2> = Vec::new();
+    for &p in outline {
+        let off = vsub(p, from);
+        points.push(Vec2::new(dot(off, arr(plane.x)), dot(off, arr(plane.y))));
+    }
+    let points = cad_geom::section_points::counter_clockwise(points);
+    extrude_planar_regions(&plane, &[Region2 { outer: Loop2::polygon(&points), holes: Vec::new() }], 0.0, high).ok()
 }

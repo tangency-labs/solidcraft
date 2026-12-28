@@ -2,9 +2,10 @@ use super::{
     BuiltWeld, NEIGHBOUR_REACH, NO_FAR_CORNER_PICK, Picked, Result, SQUARE_FACE, TOUCH, WeldBuildRefusal, WeldNotice, arr, bead_run, distance_within,
     dot, folded_gap, hem, other_side_added, picked, seam, to_segment, vadd, vscale, vsub, vunit,
 };
-use crate::weld::WeldSettings;
+use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_joints::DEFAULT_REACH_MM;
 use crate::weld_mitre::touching_mitre;
+use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, EdgeCurveKind, PointClass};
 /// A straight edge between two flat faces: its place in the part's edges, its ends, its unit
 /// direction, and its faces with their outward normals.
@@ -54,6 +55,36 @@ impl Corner {
         let edges = body.edge_faces_and_points();
         let points = edges.iter().filter(|(faces, _)| faces.iter().any(|&f| f as usize == face)).flat_map(|(_, points)| points);
         points.map(|p| arr(*p)).max_by(|p, q| off(p).total_cmp(&off(q)))
+    }
+
+    /// The outer edge of the wall's end on side `k`, as a pick on part `name` halfway up the corner. Of two ends
+    /// mitred together, which have a seam on each side of the sheet, the edge on the side clicked (W610).
+    fn outer_edge(&self, body: &Body, name: &str, k: usize) -> Option<WeldPick> {
+        let ends = if self.walls { self.behind } else { self.faces };
+        let end = u32::try_from(ends[k]).ok()?;
+        let way = vunit(vsub(self.line[1], self.line[0]))?;
+        let middle = vscale(vadd(self.line[0], self.line[1]), 0.5);
+        let mitred = self.walls && touching_mitre(body, ends[0], body, ends[1]);
+        let meant = |e: usize| if mitred { e == self.edges[k] } else { !self.edges.contains(&e) };
+        let edges = body.edge_faces_and_points();
+        let along = |(e, (faces, points)): (usize, &(Vec<u32>, Vec<Vec3>))| {
+            let run = [arr(*points.first()?), arr(*points.last()?)];
+            let parallel = vunit(vsub(run[1], run[0])).is_some_and(|u| dot(u, way).abs() > 1.0 - 1e-6);
+            (parallel && faces.contains(&end) && meant(e)).then(|| (to_segment(middle, run), e, run))
+        };
+        let (_, index, [from, to]) = edges.iter().enumerate().filter_map(along).min_by(|x, y| x.0.total_cmp(&y.0))?;
+        let (run, reach) = (vsub(to, from), vsub(middle, from));
+        let at = vadd(from, vscale(run, (dot(reach, run) / dot(run, run)).clamp(0.0, 1.0)));
+        Some(WeldPick {
+            point: None,
+            edge: Some(at),
+            face: None,
+            body: Some(name.to_owned()),
+            index: Some(index),
+            name: None,
+            from_edges: None,
+            source: None,
+        })
     }
 }
 /// The way from convex edge `side` into its face `k`: away from the front of its other face.
@@ -152,10 +183,9 @@ fn named_side(body: &Body, c: &Corner, pick: &Picked) -> Option<usize> {
 fn named_corners(picks: &[Picked], parts: &[(&str, &Body)], widest: f64) -> Option<(usize, Vec<Corner>)> {
     named_among(picks, parts, widest, false)
 }
-
-/// Whether the picks `line` name open corners of one folded part.
-pub(super) fn names_corners(line: &[Picked], parts: &[(&str, &Body)]) -> bool {
-    named_corners(line, parts, DEFAULT_REACH_MM).is_some_and(|(_, corners)| !corners.is_empty())
+/// [`named_corners`] for an edge or a butt weld; where they name none, those mitred corners the picks name from outside.
+fn named_seams(picks: &[Picked], parts: &[(&str, &Body)]) -> Option<(usize, Vec<Corner>)> {
+    named_corners(picks, parts, DEFAULT_REACH_MM).or_else(|| named_among(picks, parts, DEFAULT_REACH_MM, true))
 }
 /// [`named_corners`], or with `outside` among the mitred corners from outside only ([`Corner::outside`]).
 fn named_among(picks: &[Picked], parts: &[(&str, &Body)], widest: f64, outside: bool) -> Option<(usize, Vec<Corner>)> {
@@ -203,6 +233,14 @@ fn named_among(picks: &[Picked], parts: &[(&str, &Body)], widest: f64, outside: 
     }
     chosen.sort_unstable();
     Some((part, all.into_iter().enumerate().filter(|(c, _)| chosen.contains(c)).map(|(_, corner)| corner).collect()))
+}
+/// Whether an edge or a butt weld's `picks` name a corner of one part whose walls are mitred together, from inside or from
+/// outside.
+pub(super) fn on_mitre(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
+    named_seams(picks, parts).is_some_and(|(part, corners)| {
+        let body = parts[part].1;
+        corners.iter().map(|c| if c.walls { c.behind } else { c.faces }).any(|[e, g]| touching_mitre(body, e, body, g))
+    })
 }
 /// A wall at an open corner: its part, its face and a point of its plane.
 type Wall = (usize, usize, [f64; 3]);

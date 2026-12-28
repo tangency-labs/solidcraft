@@ -708,6 +708,12 @@ impl WeldSettings {
         }
         let mut other = self.other_settings()?;
         let mut arrow = WeldSettings { both_sides: false, side: "arrow".into(), other_side: None, ..self.clone() };
+        // (each side is welded: the other one's weld takes the place of a root bead, as on a weld alike on both)
+        for side in [&mut arrow, &mut other] {
+            if matches!(side.root.as_str(), "melt_through" | "backing_run") {
+                side.root = "as_welded".into();
+            }
+        }
         arrow.all_around = false;
         other.all_around = false;
         Some((arrow, other))

@@ -6,7 +6,6 @@
 //!
 //! And all around a plate inside a duct (a baffle): the bead runs along every wall round the face clicked.
 
-use crate::weld_tolerance::{Deviation, Joint, Sizes};
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::{Body, BoolOp, boolean, half_space};
 
@@ -18,6 +17,7 @@ use super::{
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_joints::{DEFAULT_REACH_MM, max_gap};
 use crate::weld_plug::open_room;
+use crate::weld_tolerance::{Deviation, Joint, Sizes};
 
 type P3 = [f64; 3];
 
@@ -64,6 +64,8 @@ struct Level {
     asked: WeldSettings,
     bodies: Vec<Body>,
     told: Option<WeldNotice>,
+    /// The part with the opening and the one in it.
+    pair: [usize; 2],
     /// Whether the part cut off is hollow there.
     hollow: bool,
 }
@@ -76,11 +78,21 @@ pub(super) fn fillet(
     task: Option<&WeldTask>,
     curved: bool,
 ) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    // (a plate between walls picked one by one: over its rounded corners)
+    if !s.all_around
+        && let Some((built, _)) = over_rounds(s, parts, curved)
+    {
+        return Some(Ok((built, None)));
+    }
     let corners = match read(s, parts)? {
         Through::Baffle(at) => {
             let round = |at: &Corner| -> Option<Result<BuiltWeld>> {
                 let (asked, bare) = walls_round(s, parts, at)?;
-                Some(build_touching(&asked, parts, task, curved).map(|(mut built, _)| {
+                let (built, bare) = match over_rounds(&asked, parts, curved) {
+                    Some((built, rounds)) => (Ok((built, None)), bare.saturating_sub(rounds)),
+                    None => (build_touching(&asked, parts, task, curved), bare),
+                };
+                Some(built.map(|(mut built, _)| {
                     if bare > 0 {
                         let why = format!("{EACH_WALL}; {bare} side(s) of the plate have no wall beside them, a corner cut off");
                         built.notices.push(WeldNotice::AroundNotBuilt { why });
@@ -108,11 +120,13 @@ pub(super) fn fillet(
         Through::Opening(corners) => corners,
     };
     let _span = solidcraft_profile::span("weld", "fillet_through");
+    let own = s;
     let lay = |s: &WeldSettings, level: &Level| {
         let now: Vec<(&str, &Body)> = parts.iter().zip(&level.bodies).map(|(&(name, _), body)| (name, body)).collect();
         let _asking = Asking::start(&now);
         build_touching(s, &now, None, curved).map(|(mut built, _)| {
-            built.notices.extend(level.told.clone());
+            let across = carried::throat_told(own, s, parts, level.pair, &built);
+            built.notices.extend(level.told.clone().into_iter().chain(across));
             built
         })
     };
@@ -126,6 +140,120 @@ pub(super) fn fillet(
     let round = |corners: &[Corner]| level(&one, parts, corners).map(|level| lay(&level.asked, &level));
     let far = || corners.iter().map(|corner| behind(corner, parts)).collect::<Option<Vec<Corner>>>().and_then(|far| round(&far));
     sides(s, || round(&corners), far)
+}
+
+/// A corner of a plate in a duct (a baffle) between two walls picked, where the plate has an edge of its own.
+struct OpenCorner {
+    /// Where the bead would turn: the walls' own corner at the plate's face, else the middle of the plate's edge.
+    spot: P3,
+    /// The plate's round there and the part whose two walls meet at `spot`, where it is that and nothing else.
+    round: Option<(Vec<P3>, usize)>,
+}
+
+/// The corners of the plate the fillet `s` names by the walls round it, one by one, that lie open between two of them;
+/// and its corner at the first wall. `None` for any other weld, and for one laid in lengths.
+fn open_corners(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Corner, Vec<OpenCorner>)> {
+    if s.weld_type != "fillet" || s.all_around || s.stretch.is_some() || row_of(s, 0.0, false).is_some() {
+        return None;
+    }
+    let joints = fillet_joints(&picked(s, "line", parts).ok()?, parts).0;
+    if joints.len() < 2 {
+        return None;
+    }
+    let corners: Vec<Corner> = joints.iter().map(|joint| corner(joint, parts)).collect::<Option<_>>()?;
+    let at = *corners.first()?;
+    let (plate, face) = at.face;
+    if corners.iter().any(|c| c.stands || c.face != at.face) {
+        return None;
+    }
+    let rim = rim(parts[plate].1, face, at.root)?;
+    // (the plate's outline, not an opening's)
+    if within(&rim, &at) {
+        return None;
+    }
+    let middle = |pts: &[P3]| match *pts {
+        [a, b] => vscale(vadd(a, b), 0.5),
+        _ => pts[pts.len() / 2],
+    };
+    let beside = |pts: &[P3]| face_at(parts, vadd(middle(pts), vscale(at.m, PAST))).filter(|on| on.0 != plate);
+    let around: Vec<Option<&Corner>> =
+        rim.iter().map(|(_, pts)| beside(pts).and_then(|(part, wall, _)| corners.iter().find(|c| c.side == (part, wall)))).collect();
+    let count = around.len();
+    let open = |k: usize| -> Option<OpenCorner> {
+        let one = around[k]?;
+        let step = (1..count).find(|i| around[(k + i) % count].is_some())?;
+        let two = around[(k + step) % count]?;
+        // (a flat side with a wall beside it that was not picked is no corner)
+        let mut between = (1..step).map(|i| &rim[(k + i) % count].1);
+        if step < 2 || one.side == two.side || dot(one.out, two.out).abs() > 0.9 || between.any(|pts| pts.len() == 2 && beside(pts).is_some()) {
+            return None;
+        }
+        let pts = &rim[(k + step / 2) % count].1;
+        let q = middle(pts);
+        // (where the plate goes on from there towards both walls it is the free corner of a gusset between them, W740)
+        let towards = vunit(vadd(one.out, two.out))?;
+        if on_face(parts[plate].1, face, vsub(q, vscale(towards, PAST)), GAP_SLACK).is_some() {
+            return None;
+        }
+        let walls = parts[one.side.0].1;
+        let both = |fs: &[u32]| [one.side.1, two.side.1].iter().all(|&f| fs.contains(&(f as u32)));
+        let edge = if one.side.0 == two.side.0 { walls.edge_faces_and_points().iter().position(|(fs, _)| both(fs)) } else { None };
+        let met = edge.and_then(|edge| walls.closest_to_point(&[], &[edge], q).ok().flatten()).map(|on| on.to);
+        let round = (met.is_some() && step == 2 && pts.len() > 2).then(|| (pts.clone(), one.side.0));
+        Some(OpenCorner { spot: met.unwrap_or(q), round })
+    };
+    Some((at, (0..count).filter_map(open).collect()))
+}
+
+/// The fillet `s` on the walls round a plate in a duct, picked one by one, carried over the plate's rounded corners to
+/// the walls' own and mitred there, and how many (B33-7). The gap between the plate and the walls, square to
+/// the plate, is widest in the middle of the round; it may be as wide as any fillet's ([`max_gap`]), and past the weld's
+/// own quality level it is told. For the builder alone those corners are filled out sharp. `None` for any
+/// other weld, and where no round is as narrow or the bead does not build so.
+fn over_rounds(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) -> Option<(BuiltWeld, usize)> {
+    let (at, corners) = open_corners(s, parts)?;
+    let plate = at.face.0;
+    if corners.iter().all(|corner| corner.round.is_none()) {
+        return None;
+    }
+    let deep = depth(parts[plate].1, &at)?;
+    let thickness = [at.side.0, plate].into_iter().filter_map(|i| plate_thickness(parts[i].1)).reduce(f64::min);
+    let limit = max_gap(s, thickness)?.mm + GAP_SLACK;
+    let (mut sharp, mut count, mut widest) = (parts[plate].1.clone(), 0, 0.0_f64);
+    for (corner, (pts, duct)) in corners.iter().filter_map(|corner| Some((corner, corner.round.as_ref()?))) {
+        let samples: Vec<Vec3> = pts.iter().map(|&p| p.into()).collect();
+        let gap = distances(parts[*duct].1, &samples).into_iter().fold(0.0, f64::max);
+        let (&first, &last) = (pts.first()?, pts.last()?);
+        if gap > limit || dot(vsub(corner.spot, first), at.m).abs() > SAME {
+            continue;
+        }
+        let outline = [first, corner.spot, last].map(|p| vsub(p, vscale(at.m, deep)));
+        sharp = boolean(&sharp, &walls::prism(&outline, at.m, deep)?, BoolOp::Union).ok()??;
+        (count, widest) = (count + 1, widest.max(gap));
+    }
+    if count == 0 {
+        return None;
+    }
+    let _span = solidcraft_profile::span("weld", "fillet_over_rounds");
+    let mut bodies: Vec<Body> = parts.iter().map(|&(_, body)| body.clone()).collect();
+    bodies[plate] = sharp;
+    let mut asked = s.clone();
+    if !asked.picks.get_mut("line")?.iter_mut().all(|pick| found_again(pick, parts, [plate; 2], &bodies)) {
+        return None;
+    }
+    let now: Vec<(&str, &Body)> = parts.iter().zip(&bodies).map(|(&(name, _), body)| (name, body)).collect();
+    let _asking = Asking::start(&now);
+    let (mut built, _) = build_touching(&asked, &now, None, curved).ok()?;
+    let sizes = Sizes { t: thickness.unwrap_or(f64::INFINITY), a: fillet_throat(s), ..Sizes::default() };
+    if let Some(band) = s.tolerance(Joint::Fillet, Deviation::Gap, sizes, super::level(s))
+        && widest > band.silent + GAP_SLACK
+    {
+        built.notices.push(WeldNotice::Curved(format!(
+            "At {count} rounded corner(s) the plate stands up to {widest:.2} mm off the walls, past the {:.2} mm of {}: the weld runs on over the gap at the size asked.",
+            band.silent, band.source
+        )));
+    }
+    Some((built, count))
 }
 
 /// The beads on the sides `s` asks for, each round the joint: `arrow` on the face picked, `other` on the
@@ -287,10 +415,22 @@ fn depth(around: &Body, at: &Corner) -> Option<f64> {
     let [top, under, ..] = &hits[..] else { return None };
     ((top.distance - OFF_JOINT).abs() <= GAP_SLACK).then_some(under.distance - top.distance)
 }
+
 /// How far from the side of `at` the face of the part `around` it begins: past a chamfer at the opening's edge, which
 /// is nearer.
 fn rim_off(around: &Body, at: &Corner) -> Option<f64> {
     around.closest_to_point(&[at.face.1], &[], at.root).ok().flatten().map(|on| on.distance)
+}
+
+/// The opening the part with the side of `at` goes into: the room the part `around` it leaves round it, from its face
+/// down ([`open_room`]). `None` where its metal does not close it all round.
+fn room(at: &Corner, around: &Body) -> Option<Body> {
+    let deep = depth(around, at)?;
+    let under = |by: f64| vsub(at.root, vscale(at.m, by));
+    // (a point of the part that goes in, a little in from its side and down from the face)
+    let inside = vsub(under(PAST.min(0.5 * deep)), vscale(at.out, PAST));
+    // (looked for as far as the part around reaches)
+    open_room(around, at.m, under(deep), deep, inside, f64::INFINITY).ok().flatten()
 }
 
 /// The corner of the same side at the far face of the part with the opening, or of a baffle. `None` where
@@ -372,26 +512,29 @@ fn level(s: &WeldSettings, parts: &[(&str, &Body)], corners: &[Corner]) -> Optio
     let mut bodies: Vec<Body> = parts.iter().map(|&(_, body)| body.clone()).collect();
     (bodies[part], bodies[under]) = (above, filled);
     started(&mut asked, parts, [part, under], &bodies);
-    Some(Level { asked, bodies, told, hollow })
+    Some(Level { asked, bodies, told, pair: [under, part], hollow })
 }
 
 /// The start of the weld's lengths found again on the parts changed; one on an edge that is gone is left
 /// to be chosen afresh.
 fn started(asked: &mut WeldSettings, parts: &[(&str, &Body)], changed: [usize; 2], bodies: &[Body]) {
     let Some(start) = asked.picks.get_mut("start") else { return };
-    start.retain_mut(|pick| {
-        let Some(part) = changed.into_iter().find(|&i| pick.point.is_none() && pick.body.as_deref() == Some(parts[i].0)) else { return true };
-        let index = match (pick.edge, pick.face) {
-            (Some(q), _) => bodies[part].nearest_edge(q.into(), GAP_SLACK).ok().flatten().map(|(edge, _)| edge),
-            (None, Some(q)) => bodies[part].face_within(q.into(), GAP_SLACK).ok().flatten(),
-            (None, None) => None,
-        };
-        (pick.index, pick.name, pick.from_edges) = (index, None, None);
-        index.is_some()
-    });
+    start.retain_mut(|pick| found_again(pick, parts, changed, bodies));
     if start.is_empty() {
         asked.picks.remove("start");
     }
+}
+
+/// Finds `pick` again on the parts changed; whether it is still there.
+fn found_again(pick: &mut WeldPick, parts: &[(&str, &Body)], changed: [usize; 2], bodies: &[Body]) -> bool {
+    let Some(part) = changed.into_iter().find(|&i| pick.point.is_none() && pick.body.as_deref() == Some(parts[i].0)) else { return true };
+    let index = match (pick.edge, pick.face) {
+        (Some(q), _) => bodies[part].nearest_edge(q.into(), GAP_SLACK).ok().flatten().map(|(edge, _)| edge),
+        (None, Some(q)) => bodies[part].face_within(q.into(), GAP_SLACK).ok().flatten(),
+        (None, None) => None,
+    };
+    (pick.index, pick.name, pick.from_edges) = (index, None, None);
+    index.is_some()
 }
 
 fn face_pick(body: &str, index: usize, at: P3) -> WeldPick {
@@ -509,13 +652,4 @@ fn skirts(s: &WeldSettings, parts: &[(&str, &Body)], at: &Corner, line: &[Picked
         picks.extend(if at.first { [first, second] } else { [second, first] });
     }
     Some((along(s, picks), apart))
-}
-
-fn room(at: &Corner, around: &Body) -> Option<Body> {
-    let deep = depth(around, at)?;
-    let under = |by: f64| vsub(at.root, vscale(at.m, by));
-    // (a point of the part that goes in, a little in from its side and down from the face)
-    let inside = vsub(under(PAST.min(0.5 * deep)), vscale(at.out, PAST));
-    // (looked for as far as the part around reaches)
-    open_room(around, at.m, under(deep), deep, inside, f64::INFINITY).ok().flatten()
 }

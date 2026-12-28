@@ -494,7 +494,7 @@ fn toe_run(pick: &BentPick<'_>, tol: f64) -> Result<Vec<Toe>> {
 
 /// Edge `edge` of `part` as its one line ([`edge_path`]) or arc of a circle ([`edge_circle`]: a
 /// circle held as a spline is read as the circle it lies on).
-fn line_or_arc(part: &Body, edge: usize) -> Result<PathSeg> {
+pub(crate) fn line_or_arc(part: &Body, edge: usize) -> Result<PathSeg> {
     if let [s @ PathSeg::Line { .. }] = edge_path(part, edge)?.as_slice() {
         return Ok(*s);
     }

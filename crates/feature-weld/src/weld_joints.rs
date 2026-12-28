@@ -235,6 +235,9 @@ pub enum NotApplied {
     /// The joint is another seam round a flush tab in a slot that a joint given before it already
     /// welds: a butt or edge weld there runs all round the slot (T264), so the slot gets one.
     SameSlot,
+    /// The joint is another side of a box section's mitre that a joint given before it already welds: a butt or edge
+    /// weld there runs all round the seam (W118), so the mitre gets one.
+    SameMitre,
     /// The joint's run goes round a bend: welds are made along straight runs only so far.
     RoundABend,
     /// A fillet's joint shorter than the fillet's leg: a sliver of a run (a tube's rounded corner
@@ -289,6 +292,8 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
         out.not_applied = (0..joints.len()).map(|i| (i, NotApplied::NotAlongAJoint)).collect();
         return out;
     };
+    // the mitres welded all round: their two parts, and the first one's cut face
+    let mut round: Vec<([usize; 2], usize)> = Vec::new();
     for (i, picked) in joints.iter().enumerate() {
         if !kinds.contains(&picked.joint.kind) {
             out.not_applied.push((i, NotApplied::WrongJoint));
@@ -353,6 +358,17 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             out.not_applied.push((i, NotApplied::SameSlot));
             continue;
         }
+        // (on a stretch beside a part standing on it a weld lies on its own side alone)
+        if matches!(template.weld_type.as_str(), "butt" | "edge")
+            && picked.stretch.is_none()
+            && let Some(cut) = ring_cut(&picked.joint, &picks, [(*first.1, *first.0), (*second.1, *second.0)], template.weld_type == "butt")
+        {
+            if round.contains(&(picked.parts, cut)) {
+                out.not_applied.push((i, NotApplied::SameMitre));
+                continue;
+            }
+            round.push((picked.parts, cut));
+        }
         let mut settings = template.clone();
         settings.picks = [(group.to_owned(), picks)].into_iter().collect();
         settings.stretch = picked.stretch;
@@ -362,6 +378,26 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
         out.welds.push((i, settings));
     }
     out
+}
+
+/// Whether a fillet on a wall and one piece of the face under it, cut by a groove or a split right across, is laid on
+/// every piece (W653, answer B). False: on the piece clicked, the others told (answer A, as on a notched lap).
+pub(crate) const EVERY_PIECE: bool = false;
+
+/// The mark of a weld on `joint` between `parts` alone, where its edge runs on over other faces: the one run its two
+/// faces make ([`WeldSettings::contact`]), so that it is not laid on the others too. `None` where it has none.
+pub(crate) fn own_piece(parts: [&Body; 2], joint: &FoundJoint) -> Option<[usize; 2]> {
+    let beside = |j: &FoundJoint| j.kind == joint.kind && j.edge == joint.edge && j.faces != joint.faces;
+    find_joints(parts, DEFAULT_REACH_MM).is_ok_and(|all| all.iter().any(beside)).then_some([0, 1])
+}
+
+/// The cut face of the first of `parts` where a weld on `joint`, picked by `picks`, runs all round a box section's mitre
+/// (W118); `None` anywhere else.
+fn ring_cut(joint: &FoundJoint, picks: &[WeldPick], parts: [(&str, &Body); 2], butt: bool) -> Option<usize> {
+    let skin = joint.faces.iter().find(|f| f.part == 0)?.face;
+    let cut = parts[0].1.topology().edge_faces(joint.edge.1).into_iter().find(|&f| f != skin)?;
+    let read: Vec<(&str, usize, bool, [f64; 3])> = picks.iter().filter_map(|p| Some((p.body.as_deref()?, p.index?, false, p.face?))).collect();
+    (crate::weld_mitre::seam_is_ring(parts[0].1, cut) && on_mitre(&parts, &read, butt)).then_some(cut)
 }
 
 /// Whether a weld in `out` already has `picks` (the same faces of the same parts) and is read, at

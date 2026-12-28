@@ -1051,6 +1051,10 @@ fn toe_pieces(body: &Body, faces: &[usize], seeds: &[usize], bodies: &[Body]) ->
 
 /// The edges of a mitre's cut face `face` of `body` that its seam's bead lies along.
 fn seam_pieces(body: &Body, face: usize, bodies: &[Body]) -> Vec<Piece> {
+    // (a box section's runs on over its sharp corners, where a plate's toe stops: W118)
+    if let Some(round) = crate::weld_mitre::sharp_ring(body, face) {
+        return round.into_iter().filter_map(|e| Piece::edge(body, e)).filter(|p| on_bead(bodies, p, false)).collect();
+    }
     let round: Vec<usize> =
         body.edge_faces_and_points().iter().enumerate().filter(|(_, (fs, _))| fs.iter().any(|&f| f as usize == face)).map(|(e, _)| e).collect();
     toe_pieces(body, &[face], &round, bodies)
@@ -1069,7 +1073,8 @@ fn groove_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> 
         && !b.edge
         && touching_mitre(parts[a.part].1, a.index, parts[b.part].1, b.index)
     {
-        return Some(seam_pieces(parts[a.part].1, a.index, bodies));
+        let cuts = [(a.part, a.index), (b.part, b.index)];
+        return Some(seam_pieces(parts[a.part].1, a.index, super::mitre::first_beads(s, parts, cuts, bodies)));
     }
     if let Some((part, index)) = plate_across(&groove, parts) {
         groove.push(Picked { part, index, at: None, edge: false });
@@ -1106,6 +1111,21 @@ fn groove_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> 
     })
 }
 
+/// The edge of the mitre cut `face` of `body` that the beads `bodies` lie along, as far as the stretch of its joint
+/// the weld `s` is made on goes.
+fn seam_stretch(s: &WeldSettings, parts: &[(&str, &Body)], (body, face): (&Body, usize), bodies: &[Body]) -> Option<Piece> {
+    let stretch = super::stretch_joint(s, parts).ok()?.path;
+    let [a, b] = bead_run(bodies)?;
+    let middle = vscale(vadd(a, b), 0.5);
+    let edges = body.edge_faces_and_points();
+    let rim = edges.iter().filter(|(faces, _)| faces.iter().any(|&f| f as usize == face));
+    let ends = rim.filter_map(|(_, points)| Some([arr(*points.first()?), arr(*points.last()?)]));
+    let [from, to] = ends.min_by(|x, y| to_segment(middle, *x).total_cmp(&to_segment(middle, *y)))?;
+    let way = vunit(vsub(to, from))?;
+    let [p, q] = stretch.map(|p| vadd(from, vscale(way, dot(vsub(p, from), way))));
+    Piece::line(p, q)
+}
+
 /// The runs an edge weld's cap lies along: the rim of a tab's slot, a mitre's seam, the flush joints
 /// its picks name, else the edge picked itself.
 fn cap_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> Vec<Piece> {
@@ -1115,6 +1135,9 @@ fn cap_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> Vec
         return rim_pieces(&slot);
     }
     if let Some(([(part, face), _], _)) = mitre_picked(s, parts) {
+        if s.stretch.is_some() {
+            return seam_stretch(s, parts, (parts[part].1, face), bodies).into_iter().collect();
+        }
         return seam_pieces(parts[part].1, face, bodies);
     }
     // (the other side's bead alone lies along the plates' far ends)

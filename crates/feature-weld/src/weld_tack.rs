@@ -581,7 +581,6 @@ fn runs_along(part: &Body, face: usize, curve: &Curve, tol: f64) -> bool {
 /// box sticks out past a sloping face (a groove's bevel), so then a part of flat faces only by its
 /// vertices, where such a part reaches farthest along any direction.
 fn reaching<'a>(joint: &TackJoint<'a>, at: &Station, tol: f64) -> Vec<&'a Body> {
-    let [(a, _), (b, _)] = joint.faces;
     let behind = |part: &Body| {
         let Ok(bounds) = part.exact_bounds() else { return false };
         let (lo, hi) = ([bounds.min.x, bounds.min.y, bounds.min.z], [bounds.max.x, bounds.max.y, bounds.max.z]);
@@ -593,23 +592,26 @@ fn reaching<'a>(joint: &TackJoint<'a>, at: &Station, tol: f64) -> Vec<&'a Body> 
         });
         by_box || (!planes.is_empty() && vertices_behind(part, &planes, tol))
     };
-    let parts = if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] };
-    parts.into_iter().filter(|part| !behind(part)).collect()
+    both_parts(joint).into_iter().filter(|part| !behind(part)).collect()
+}
+
+/// The two parts of `joint`, or the one.
+fn both_parts<'a>(joint: &TackJoint<'a>) -> Vec<&'a Body> {
+    let [(a, _), (b, _)] = joint.faces;
+    if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] }
 }
 
 /// [`dome`]'s body at `at`, less the parts `cuts`.
 fn domed(at: &Station, cuts: &[&Body], i: usize, length: f64, r: f64, tol: f64, quick: bool) -> Result<Body> {
     let Station { p, t, into, side, feet, normals, flat } = *at;
-    let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
     // both flat planes hold the joint's line through `p`: no gap, or flush faces in one plane
     // across a gap
     let on_planes = (0..2).all(|k| affine::distance_along(feet[k], normals[k], p).abs() <= tol);
     let quick = if quick && on_planes && flat == [true, true] { wedge(p, t, normals, length / 2.0, r) } else { None };
-    let mut body = match quick {
+    let body = match quick {
         Some(body) => body,
         None => {
-            let place = [axis(t, length / 2.0), axis(into, r), axis(side, r), [p[0], p[1], p[2], 1.0]];
-            let mut body = profiles::ball([0.0; 3], 1.0, Some(&place))?;
+            let mut body = ellipsoid(at, length, r)?;
             let dot = |a: [f64; 3], b: [f64; 3]| affine::distance_along([0.0; 3], a, b);
             if flat == [true, true] && normals.iter().all(|&n| dot(n, t).abs() <= SQUARE) {
                 // both planes run along the joint (a groove's root gap keeps them off the dome's
@@ -619,7 +621,7 @@ fn domed(at: &Station, cuts: &[&Body], i: usize, length: f64, r: f64, tol: f64, 
                 let reach = 2.0 * r;
                 let mut section = vec![[-reach, -reach], [reach, -reach], [reach, reach], [-reach, reach]];
                 for (n, foot) in normals.into_iter().zip(feet) {
-                    section = clip_to_half_plane(&section, local(n), local(sub(foot, p)));
+                    section = clip_to_half_plane(&section, local(n), local(sub(foot, p)), tol);
                 }
                 if section.len() < 3 {
                     return Err(TackRefusal::Buried { tack: i });
@@ -646,23 +648,15 @@ fn domed(at: &Station, cuts: &[&Body], i: usize, length: f64, r: f64, tol: f64, 
             body
         }
     };
+    less_parts(body, at, cuts, i, r)
+}
+
+/// Tack `i`'s `body` less the parts `cuts`: its piece in the corner.
+fn less_parts(mut body: Body, at: &Station, cuts: &[&Body], i: usize, r: f64) -> Result<Body> {
     for part in cuts {
         body = solidcraft_kernel::boolean(&body, part, BoolOp::Cut)?.ok_or(TackRefusal::Buried { tack: i })?;
     }
-    let lumps = body.lumps()?;
-    if lumps.len() > 1 {
-        // the piece in the corner, not one through a thin wall
-        let corner = add(p, scale(into, r / 2.0));
-        let mut kept = None;
-        for lump in lumps {
-            if lump.classify_point(corner.into())? == PointClass::Inside {
-                kept = Some(lump);
-                break;
-            }
-        }
-        body = kept.ok_or(TackRefusal::Buried { tack: i })?;
-    }
-    Ok(body)
+    in_corner(body, at, i, r)
 }
 
 /// Whether `part`, all of whose faces are flat, lies within `tol` behind one of `planes` (a point
@@ -684,8 +678,11 @@ fn vertices_behind(part: &Body, planes: &[([f64; 3], [f64; 3])], tol: f64) -> bo
 /// `normal` points to. A corner on the line (within `tol`) is kept once, with no crossing made
 /// beside it: across a gap at a square corner two of the corners lie on it but for rounding, and a
 /// crossing 1e-16 from one was a side of no length, which the kernel refuses (B39-10).
-fn clip_to_half_plane(section: &[[f64; 2]], normal: [f64; 2], on: [f64; 2]) -> Vec<[f64; 2]> {
-    let height = |q: [f64; 2]| normal[0] * (q[0] - on[0]) + normal[1] * (q[1] - on[1]);
+fn clip_to_half_plane(section: &[[f64; 2]], normal: [f64; 2], on: [f64; 2], tol: f64) -> Vec<[f64; 2]> {
+    let height = |q: [f64; 2]| {
+        let h = normal[0] * (q[0] - on[0]) + normal[1] * (q[1] - on[1]);
+        if h.abs() <= tol { 0.0 } else { h }
+    };
     let mut out = Vec::new();
     for (k, &a) in section.iter().enumerate() {
         let b = section[(k + 1) % section.len()];
@@ -747,3 +744,24 @@ fn wedge(p: [f64; 3], t: [f64; 3], normals: [[f64; 3]; 2], half: f64, r: f64) ->
 #[cfg(test)]
 #[path = "weld_tack_tests.rs"]
 mod tests;
+
+fn ellipsoid(at: &Station, length: f64, r: f64) -> Result<Body> {
+    let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
+    let p = at.p;
+    let place = [axis(at.t, length / 2.0), axis(at.into, r), axis(at.side, r), [p[0], p[1], p[2], 1.0]];
+    Ok(profiles::ball([0.0; 3], 1.0, Some(&place))?)
+}
+
+fn in_corner(body: Body, at: &Station, i: usize, r: f64) -> Result<Body> {
+    let lumps = body.lumps()?;
+    if lumps.len() < 2 {
+        return Ok(body);
+    }
+    let corner = add(at.p, scale(at.into, r / 2.0));
+    for lump in lumps {
+        if lump.classify_point(corner.into())? == PointClass::Inside {
+            return Ok(lump);
+        }
+    }
+    Err(TackRefusal::Buried { tack: i })
+}

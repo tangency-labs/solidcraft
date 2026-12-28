@@ -161,10 +161,10 @@ use crate::weld_groove::{
     Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, TFillet, WeldNote, groove_fillet_weld, groove_weld_on_backing,
     groove_weld_to_part_end_at_gap,
 };
-use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
-use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_weld};
-use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, cut, find_joints};
-use crate::weld_mitre::{MITRE_TOES, MitreFace, MitreRefusal, mitre_weld, touching_mitre};
+use crate::weld_groove_bent::{BentPick, BentRefusal, bent_back_run, bent_groove_weld, bent_one_way};
+use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_fillet_fill};
+use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, cut, find_joints, find_sunk_joints};
+use crate::weld_mitre::{MITRE_TOES, MitreFace, MitreRefusal, MitreRun, mitre_weld, touching_mitre};
 use crate::weld_passes::{PassRefusal, Section, auto_layout, check_layout, pass_limits};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, projection_weld_as_found};
@@ -393,7 +393,8 @@ pub enum WeldNotice {
         length: f64,
     },
     /// The bead lies on one foot of its joint, `length` long, in one piece: on the one clicked, the others told
-    /// beside it (W501). For the weld list; the bead stops at no gap, so it has no text of its own.
+    /// beside it (W501); or a bead on each wall round a hopper, `length` long together (W590). For the weld list; the
+    /// bead stops at no gap, so it has no text of its own.
     FootLaid {
         length: f64,
     },
@@ -1379,8 +1380,19 @@ fn build_as_set(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&
         if settings.merge_crossing {
             built.bodies = crossings_joined(built.bodies);
         }
+        if let Some(told) = meant::past_notch(settings, parts, &built)
+            && !built.notices.contains(&told)
+        {
+            built.notices.push(told);
+        }
     } else if settings.weld_type == "butt" {
         built.bodies = out_of_parts(built.bodies, &across_a_butt(settings, parts));
+    }
+    // (once: the arrow side of a weld with its own other side was told it here already)
+    if let Some(told) = one_by_one::level_told(settings, parts)
+        && !built.notices.contains(&told)
+    {
+        built.notices.push(told);
     }
     Ok((built, start))
 }
@@ -1631,7 +1643,13 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
         && s.side != "other"
         && matches!(whole, Err(WeldBuildRefusal::NotBuiltYet(_)))
         && let Some((name, asked, one)) = seam::as_one_part(s, parts)
-        && let Some(built) = planes_fillet(&asked, &[(name, &one)])
+        && let Some(built) = seam::over_its_gap(&asked, name, &one)
+            .and_then(|(grown, told)| {
+                let mut built = planes_fillet(&grown, &[(name, &one)])?;
+                built.notices.push(told);
+                Some(built)
+            })
+            .or_else(|| planes_fillet(&asked, &[(name, &one)]))
     {
         return Ok((built, None));
     }
@@ -10973,17 +10991,18 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 /// The refusal of a weld made on the stretch of a joint (T241) whose parts no longer meet there.
 const STRETCH_GONE: WeldBuildRefusal = WeldBuildRefusal::Picks("the two parts no longer meet along the stretch of the joint this weld was made on");
 
-/// The stretch of its joint the butt weld `s` is made on, found again on the parts as they are.
+/// The stretch of its joint the weld `s` is made on, found again on the parts as they are.
 fn stretch_joint(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<FoundJoint> {
-    let groove = picked(s, "groove", parts)?;
-    let [a, b] = named(&[&groove])[..] else {
+    let (group, _) = crate::weld_joints::joint_group(&s.weld_type).ok_or(STRETCH_GONE)?;
+    let picks = picked(s, group, parts)?;
+    let [a, b] = named(&[&picks])[..] else {
         return Err(STRETCH_GONE);
     };
     crate::weld_joints::joint_of(s, [parts[a].1, parts[b].1], DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)
 }
 
-/// A butt weld `built` on the stretch of its joint left where another part stands on it (T241:
-/// weld all found joints): its bodies cut square to the joint at the stretch's ends, not through
+/// A butt weld, or an edge weld on a mitre, `built` on the stretch of its joint left where another part stands on
+/// it (T241: weld all found joints): its bodies cut square to the joint at the stretch's ends, not through
 /// the other part. `built` itself for a weld on its whole joint.
 // shortcut: the groove is built whole and cut, so a stretch's ends are square; upgrade when the
 // groove builder takes a stretch (`groove_weld_over` counts mm from its own joint's start)
@@ -11159,7 +11178,8 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
         && !crate::weld_mitre::stands_on_face(parts[a].1, *f, parts[b].1, *g)
         && !mitre::beside_seam(&groove, parts, [(a, *f), (b, *g)])
     {
-        return mitre_bead(s, [(parts[a].1, *f), (parts[b].1, *g)], other_side, &[]);
+        let bead = mitre_bead(s, [(parts[a].1, *f), (parts[b].1, *g)], other_side, &[]);
+        return bead.map(|built| mitre::with_root(s, parts, [(a, *f), (b, *g)], built));
     }
     // a bent part's end (a channel's: floor, bends, walls): its faces in the end plane and their
     // sides, so the joint runs round the bends as one (B15 SM34); sides already read round the
@@ -14225,6 +14245,17 @@ fn mitre_of(
 /// (a sharp-cornered box section's top beside its outside corner, W118): built after it.
 fn edge_mitre(s: &WeldSettings, parts: &[(&str, &Body)], ([(a, f), (b, g)], seam): ([(usize, usize); 2], Option<bool>)) -> Result<BuiltWeld> {
     within_gap(s, [parts[a].1, parts[b].1], "an edge weld")?;
+    // on a stretch of the seam beside a part standing on it (T241): cut there, as a butt weld is
+    if s.stretch.is_some() {
+        let square = WeldSettings { ends: "square".to_owned(), last_end: None, ..s.clone() };
+        let at: Vec<[f64; 3]> = picked(s, "line", parts)?.iter().filter_map(|p| p.at).collect();
+        let whole = mitre::sides(&square, parts, [(a, f), (b, g)], seam.unwrap_or(false), &at)?;
+        let mut built = butt_to_stretch(s, parts, whole)?;
+        if end_shapes(s) != [End::Square; 2] {
+            built.notices.push(WeldNotice::Curved("the ends are square: another part stands on this mitre's seam".to_owned()));
+        }
+        return Ok(built);
+    }
     let picks = [(parts[a].1, f), (parts[b].1, g)];
     let line = picked(s, "line", parts)?;
     let on: Vec<[f64; 3]> = line.iter().filter(|p| p.edge).filter_map(|p| p.at).collect();

@@ -256,7 +256,6 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
     welds.push(united(&bodies)?);
     Ok(FloatWeld { welds, fill, notes })
 }
-
 /// A groove's preparation (ISO 9692-1:2004 Tables 1 and 2).
 struct Preparation {
     /// The flank's angle from square to the plates (degrees): β, or half of a V's α.
@@ -537,7 +536,8 @@ pub(crate) fn moved(wall: &[Seg2], up: Vec2) -> Vec<Seg2> {
         .map(|&seg| match seg {
             Seg2::Line { a, b } => Seg2::Line { a: a + up, b: b + up },
             Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: center + up, radius, start, sweep },
-            other => other,
+            // (a blended face's cubics: left where they were, they tore the outline open, W590)
+            other => other.map_controls(|p| p + up),
         })
         .collect()
 }
@@ -1200,7 +1200,15 @@ fn corner(region: &Region2, at: Vec3, t: Vec3, up: Vec3, next: Vec3, zone: f64) 
         return Ok(Corner::Straight);
     }
     let far = 10.0 * most + 10.0;
-    let half = Region2 { outer: Loop2::polygon(&[a * -far, a * far, (a + forward) * far, (forward - a) * far]), holes: Vec::new() };
+    let half = Region2 {
+        outer: Loop2::polygon(&[
+            Vec2::new(-far * a.x, -far * a.y),
+            Vec2::new(far * a.x, far * a.y),
+            Vec2::new(far * (a.x + forward.x), far * (a.y + forward.y)),
+            Vec2::new(far * (forward.x - a.x), far * (forward.y - a.y)),
+        ]),
+        holes: Vec::new(),
+    };
     let ahead = planar_regions_boolean(std::slice::from_ref(region), &[half], BoolOp::Intersect, zone.clamp(1e-9, 1.0))?;
     let mut fill = Vec::new();
     for part in &ahead {
