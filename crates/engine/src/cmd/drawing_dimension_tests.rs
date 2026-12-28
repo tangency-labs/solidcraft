@@ -2578,23 +2578,62 @@ fn an_overall_size_reads_the_width_of_a_plate_with_rounded_corners() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
-/// An overall size for a body name that doesn't exist says so and names the bodies there are; for
-/// the name of a feature, it says that is a feature; only a mesh body is refused as a mesh (#30345).
-#[test]
-fn an_overall_size_for_a_missing_body_names_the_bodies_there_are() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "name": "Part1", "body_name": "Box"}));
-    let dir = std::env::temp_dir().join(format!("solidcraft-overall-mesh-{}", std::process::id()));
+/// Puts a 20 mm cube into `s` as a mesh, through an STL file in a temporary folder of its own named
+/// after `test`: the mesh body's name.
+fn insert_mesh_cube(s: &mut Session, test: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("solidcraft-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let stl = dir.join("cube.stl");
     let mut cube = Session::default();
     run(&mut cube, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [150, 0, 0], "body_name": "Cube"}));
     run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
-    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    run(s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
     let _ = std::fs::remove_dir_all(&dir);
     let state = s.model.state();
-    let mesh = state.bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    state.bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap()
+}
+
+/// A dimension, balloon, centre mark or datum given a mesh body's edge or face by index says that
+/// it is a mesh body and that Convert Mesh is the way out, with or without the mesh's path; a name
+/// no body has keeps its own message. After Convert Mesh the same pick is taken (#41170).
+#[test]
+fn a_mesh_bodys_edge_is_refused_as_a_mesh_with_the_way_out() {
+    let mut s = Session::default();
+    let mesh = insert_mesh_cube(&mut s, "dimension-mesh-edge");
+    let placed = s.doc.occurrences.first().map(|o| o.id).unwrap();
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let edge = json!({"body": mesh, "index": 0});
+    let said = format!("`{mesh}` is a mesh body, which has no edges or faces to pick; use Convert Mesh to make it a solid first");
+    for (id, p) in [
+        (ADD, json!({"view": v, "kind": {"length": {"edge": edge}}})),
+        (ADD, json!({"view": v, "kind": {"length": {"edge": {"body": mesh, "index": 0, "path": [placed]}}}})),
+        (ADD, json!({"view": v, "kind": {"faces": {"a": edge, "b": {"body": mesh, "index": 1}}}})),
+        ("drawing.balloon.add", json!({"view": v, "edge": edge, "at": [0, 0]})),
+        ("drawing.center_mark.add", json!({"view": v, "edge": edge, "overshoot_mm": 2})),
+        ("drawing.gdt.datum.add", json!({"view": v, "controls": {"edge": edge}, "at": [0, 30]})),
+    ] {
+        let why = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {id} {p}"));
+        assert!(why.contains(&said), "{id} {p}: {why}");
+    }
+    let overall = refused(&mut s, json!({"view": v, "kind": {"overall": {"body": mesh}}}));
+    assert!(overall.contains("mesh body") && overall.contains("use Convert Mesh to make it a solid first"), "{overall}");
+    let missing = refused(&mut s, json!({"view": v, "kind": {"length": {"edge": {"body": "Nope", "index": 0}}}}));
+    assert!(missing.contains("no body `Nope`") && !missing.contains("mesh"), "{missing}");
+    run(&mut s, "mesh.convert", json!({"body": mesh}));
+    // The front view shows four of the cube's edges end on; the others can be measured.
+    let measured = (0..12).filter(|i| s.execute(ADD, &json!({"view": v, "kind": {"length": {"edge": {"body": mesh, "index": i}}}})).is_ok()).count();
+    assert_eq!(measured, 8, "the converted cube's edges can be picked");
+}
+
+/// An overall size for a body name that doesn't exist says so and names the bodies there are; for
+/// the name of a feature, it says that is a feature; only a mesh body is refused as a mesh (#30345).
+#[test]
+fn an_overall_size_for_a_missing_body_names_the_bodies_there_are() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "name": "Part1", "body_name": "Box"}));
+    let mesh = insert_mesh_cube(&mut s, "overall-mesh");
     let (mut s, view) = drawn_from_the_front(s);
     let v = ids::encode(view);
     let mut refusal = |body: &str| refused(&mut s, json!({"view": v, "kind": {"overall": {"body": body}}}));
