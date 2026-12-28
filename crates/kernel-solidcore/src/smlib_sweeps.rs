@@ -3227,7 +3227,15 @@ mod imp {
     /// and lined up), `first` the index of the section given first (its cap is the start cap),
     /// every piece a curve of its own: the loft of pieces given without their drawn curves.
     pub(crate) fn loft(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false, Default::default())
+        loft_through(
+            sections,
+            first,
+            &loft_section_curves(sections, false)?,
+            loft_degree(sections.len()),
+            PLAIN_ENDS,
+            false,
+            matched_turns(Default::default()),
+        )
     }
 
     /// [`loft`] where the pieces' [`Piece::joins_previous`] are the sections' matched runs of one
@@ -3250,16 +3258,18 @@ mod imp {
         if ends == [solidcore_ops::sweep::LoftEnd::Closed; 2] {
             return loft_closed(sections, first, &curves);
         }
-        loft_through(sections, first, &curves, degree, (leaves, ends), connected, options).map(|body| (body, None))
+        loft_through(sections, first, &curves, degree, (leaves, ends), connected, matched_turns(options)).map(|body| (body, None))
     }
 
     /// The loft through `sections` (skinned through `curves`, as [`loft_joined`] takes them) that
     /// closes back onto its first (#34056), and what the user should know of its walls. It has one
-    /// spacing, by points on the sections, whatever the design asks for.
+    /// spacing, by points on the sections, whatever the design asks for. Turned sections keep the
+    /// starts they were matched with, as in an open loft ([`matched_turns`]); the last is joined to
+    /// the first where that leaves the two.
     fn loft_closed(sections: &[(Plane, Vec<Piece>)], first: usize, curves: &[Vec<Curve>]) -> Result<(Body, Option<crate::LoftNote>)> {
         let ends = [solidcore_ops::sweep::LoftEnd::Closed; 2];
         let (made, found) =
-            crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends_noted(curves, true, ends, false)).map_err(ends_failed)?;
+            crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends_noted(curves, true, ends, false, true)).map_err(ends_failed)?;
         Ok((ended_body(&made, sections, first)?, crate::loft_shape::note(found)))
     }
 
@@ -3280,6 +3290,12 @@ mod imp {
     fn ended_body(made: &solidcore_ops::Body, sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
         let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
         loft_roles(body_from_record(&record, "loft")?, sections, first)
+    }
+
+    /// `options` for sections matched here: one whose plane turns from the one before keeps the
+    /// start it was matched with.
+    fn matched_turns(options: solidcore_ops::sweep::LoftOptions) -> solidcore_ops::sweep::LoftOptions {
+        solidcore_ops::sweep::LoftOptions { turns_matched: true, ..options }
     }
 
     /// The curves [`loft_joined`] skins `sections` through, and the degree across them.
@@ -3310,7 +3326,15 @@ mod imp {
     /// what a loft through joined pieces is measured against.
     #[cfg(test)]
     pub(crate) fn loft_piece_by_piece(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false, Default::default())
+        loft_through(
+            sections,
+            first,
+            &loft_section_curves(sections, false)?,
+            loft_degree(sections.len()),
+            PLAIN_ENDS,
+            false,
+            matched_turns(Default::default()),
+        )
     }
 
     /// Whether a curve [`loft_joined`] gives the skin for `sections` has a control polygon that
@@ -3326,11 +3350,11 @@ mod imp {
     /// against the skin without them (`solidcore_ops::sweep::loft_leaving`, #16528); its refusal
     /// of an end names the end as the app gave it (`first` says whether the loft runs last
     /// section first). With `connected` (the sections' pairing pinned by connectors) the skin
-    /// keeps each section's start where a section's plane turns from the one before, as with
-    /// `leaves`; without, it moves that start to the one nearest the section before, as it
-    /// always did. With `ends` not both free (#20545; `leaves` then at their default and no
-    /// connectors), solidcore's skin square to the end sections' planes, cubic across them, or
-    /// quartic for an end fixing three derivatives (`solidcore_ops::sweep::loft_with_ends`).
+    /// keeps every section's start, as with `leaves`; without, `options` say what becomes of the
+    /// start of a section whose plane turns from the one before. With `ends` not both free
+    /// (#20545; `leaves` then at their default and no connectors), solidcore's skin square to the
+    /// end sections' planes, cubic across them, or quartic for an end fixing three derivatives
+    /// (`solidcore_ops::sweep::loft_with_ends`).
     /// `options` say how the sections are spaced and, in the plain skin, whether each full circle
     /// is lined up with the circle before; the other skins keep every start as it is.
     ///

@@ -195,20 +195,33 @@ impl Leave {
     }
 }
 
+/// How far a skin's sections come matched, wound and started alike
+/// ([`crate::sweep::loft_sections::match_loft_section_runs`]) (not upstream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SectionMatch {
+    /// Not matched: the skin starts the sections itself.
+    #[default]
+    Unmatched,
+    /// Matched, and kept where a section's plane turns from the one before without facing back
+    /// from it. A full circle has no corner to pair: it, the loop after it, and every other
+    /// section are started as [`SectionMatch::Unmatched`] ones are.
+    Turns,
+    /// Matched: every start and every winding is kept as given, circles included.
+    All,
+}
+
 /// Where a skin starts each closed section (not upstream).
 ///
-/// [`SkinStarts::default`] is the skin as it was before this choice existed: a section whose
-/// plane turns from the one before (or faces back from it) has its start moved to the one
-/// nearest the section before, and a loop that is one full circle, after a full circle on a
+/// [`SkinStarts::default`] aligns a section whose plane turns from the one before (or faces
+/// back from it) with that section, comparing turning planes with their centroids superposed
+/// by the least rotation between their normals. A loop that is one full circle, after one on a
 /// parallel section, is started at the angle the circle before starts at, so the wall between
 /// them does not twist (tangency-labs/solidcraft#33724).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkinStarts {
-    /// The sections come matched, wound and started alike
-    /// ([`crate::sweep::loft_sections::match_loft_section_runs`]): every start is kept as given
-    /// (a turned section is only wound the way the one before winds), circles included.
-    pub matched: bool,
-    /// On sections not `matched`: a full circle after a full circle on a parallel section is
+    /// Which sections come matched and keep their starts.
+    pub matched: SectionMatch,
+    /// Unless `matched` is [`SectionMatch::All`]: a full circle after a full circle on a parallel section is
     /// started at the angle the circle before starts at (`true`, the default). `false` keeps
     /// each circle's start where it was drawn from, so a ruled skin between two circles drawn
     /// from angles a quarter turn apart joins the point at angle θ on one to θ + 90° on the
@@ -225,7 +238,7 @@ pub struct SkinStarts {
 impl SkinStarts {
     /// Sections matched and started alike: every start kept.
     pub const MATCHED: Self = Self {
-        matched: true,
+        matched: SectionMatch::All,
         align_circle_seams: true,
         homogeneous_spacing: false,
     };
@@ -234,7 +247,7 @@ impl SkinStarts {
 impl Default for SkinStarts {
     fn default() -> Self {
         Self {
-            matched: false,
+            matched: SectionMatch::Unmatched,
             align_circle_seams: true,
             homogeneous_spacing: false,
         }

@@ -40,6 +40,12 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
     solidcraft_kernel_solidcore::closed_loft(sections, orders, crown, samples)
 }
 
+/// [`solidcraft_kernel_solidcore::loft_blend_strips`], marking the Loft operation's family used.
+pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_blend_strips(strips, orders, crown, samples)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_regions_shaped`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<(Body, Option<crate::LoftNote>)> {
@@ -258,6 +264,20 @@ pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body
 pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
     let _ = which(OpKind::Split);
     solidcraft_kernel_solidcore::extrude_to_next(prism, bodies, along)
+}
+
+/// [`solidcraft_kernel_solidcore::wall_to_next`], marking the Split operation's family used, and the
+/// Draft operation's where the wall's sides lean.
+pub fn wall_to_next(
+    wall: &cad_geom::plane_geom::WallPlanes,
+    draft: Option<(&Plane, Vec3, f64)>,
+    bodies: &[&Body],
+) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
+    let _ = which(OpKind::Split);
+    if draft.is_some() {
+        let _ = which(OpKind::Draft);
+    }
+    solidcraft_kernel_solidcore::wall_to_next(wall, draft, bodies)
 }
 
 /// [`solidcraft_kernel_solidcore::face_split_extended`], marking the Split operation's family used.

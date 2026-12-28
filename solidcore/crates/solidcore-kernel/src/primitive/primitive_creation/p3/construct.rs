@@ -46,7 +46,9 @@
 //! behind its end plane there and crosses its own cap.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
-//! joining. Parallel sections with coherent winding retain their correspondence.
+//! joining. Seam comparisons carry one section onto the next by the same least rotation
+//! as closed-section matching, about their centroids. Parallel sections retain their
+//! comparison in space; matched sections retain their correspondence.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces_traced`] takes how the skin
 //! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
 //! one is skinned by [`crate::sweep::skin_ends`], and a leave (an angle and a strength against
@@ -98,7 +100,8 @@ use crate::sweep::skin_closed::{
 };
 use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
-    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SectionMatch, SkinEnd,
+    SkinStarts,
 };
 use crate::sweep::skin_through_stack::{
     skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls,
@@ -396,38 +399,30 @@ fn circle_turned_to(
     Ok(Some(turned))
 }
 
-/// The move that lays one section over the next (not upstream, #34056): the middle and the normal
-/// `from` onto `to`, turned no more than the two planes are. Planes turned right over have no
-/// common line to turn about: theirs is square to the step between the middles.
-fn section_onto(from: (Point3, Vec3), to: (Point3, Vec3)) -> Axis2Placement {
-    let step = to.0 - from.0;
-    let across = from.1.cross(to.1);
-    let along = from.1.dot(to.1);
-    let over = along < 0.0 && from.1.is_parallel_to(to.1, EFF_ZERO_DEG);
-    let axis = if over { from.1.cross(step) } else { across };
-    let mut onto = Axis2Placement::IDENTITY;
-    let angle = crate::math::det::atan2(across.length(), along);
-    onto.rotate_about_axis_at_point(angle, from.0, axis);
-    onto.translate(step);
-    onto
-}
-
 /// Carry the winding through a turn before joining the section's constituent curves.
 /// Reorder the edge provenance with the curves, so skin history follows the new seam.
 ///
-/// The section starts where it lies nearest `previous`: as the two lie in space or, with `onto`
-/// (not upstream, #34056), as they lie once `previous` is moved by it ([`section_onto`]). In space
-/// the inner side of a section is nearer to every point of one turned from it than that point's own
-/// counterpart is, so a section whose outer side has as much of the loop's range as its inner
-/// side (a half disc on a block, a third of a turn on) could be started half a loop away.
+/// The section starts where it lies nearest `previous`: as the two lie in space or, with `planes`
+/// (each one's middle and normal), as they lie with `previous` laid over it. In space the inner side
+/// of a section is nearer to every point of one turned from it than that point's own counterpart
+/// is, so a section whose outer side has as much of the loop's range as its inner side (a half
+/// disc on a block, a third of a turn on) could be started half a loop away.
 fn align_section_loop(
     k: &crate::kernel::Kernel,
     composite: &mut CompositeCurve,
     edges: &mut Vec<crate::topology::EdgeId>,
     previous: &BSplineCurve,
-    onto: Option<&Axis2Placement>,
     reverse: bool,
+    planes: Option<[(Point3, Vec3); 2]>,
 ) -> Result<()> {
+    // Only the comparison moves: the section curves and their provenance stay in space.
+    let comparison = if let Some([(before, from), (after, to)]) = planes {
+        let [_, x, y] = from.make_unit_ortho_vectors(None)?;
+        let u = crate::geom::plane_height::carry_section_axis(x, from, to);
+        Some((before, after, x, y, u, to.cross(u)))
+    } else {
+        None
+    };
     // A closed B-spline can hold an entire loop in one edge. Its knot parameters
     // are seam candidates too; every piece retains that edge's source.
     if composite.num_segments() == 1 {
@@ -515,7 +510,12 @@ fn align_section_loop(
             for t in [start, (start + end) * 0.5] {
                 let fraction = (t - domain.min()) / range;
                 let p = previous.evaluate_point(previous_domain.evaluate(fraction))?;
-                let p = onto.map_or(p, |onto| onto.transform_point(p));
+                let p = if let Some((before, after, x, y, u, v)) = comparison {
+                    let d = p - before;
+                    after + u * d.dot(x) + v * d.dot(y)
+                } else {
+                    p
+                };
                 score += (joined.evaluate_point(t)? - p).length();
             }
         }
@@ -1259,12 +1259,13 @@ impl PrimitiveCreation {
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
     ///
-    /// `starts.matched` says the sections come matched, wound and started alike (not upstream:
+    /// `starts.matched` says which sections come matched, wound and started alike (not upstream:
     /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
     /// from the one before is then skinned as given, where otherwise it is turned round when it
     /// faces back from the step between the sections' centroids and its start moves to the
-    /// cyclic shift nearest the section before it (`align_section_loop`). Either would undo the
-    /// match's pairing: the match winds by the planes' normals, not by that step.
+    /// cyclic shift nearest with the planes laid over one another (`align_section_loop`). Either
+    /// would undo the caller's chosen correspondence. [`SectionMatch::Turns`] keeps such a
+    /// section alone, and starts the others as if they came unmatched.
     ///
     /// With `leave_out_lines` a wall between curves on one straight line, which has no area, is
     /// left out, and the walls beside it are made (tangency-labs/solidcraft#32998): for a skin
@@ -1363,7 +1364,7 @@ impl PrimitiveCreation {
             section_radii.push(radius);
             let mut reverse = false;
             let mut align = false;
-            let mut onto = None;
+            let mut alignment_planes = None;
             if let (Some((mut point, previous_normal)), Some((mut centroid, normal))) =
                 (previous_section, section)
             {
@@ -1406,17 +1407,17 @@ impl PrimitiveCreation {
                     0.0
                 };
                 reverse = faces_back(before, after, within);
-                // Preserve the caller's correspondence byte for byte on ordinary
-                // parallel sections. Turns need a new seam as well as winding.
-                align = reverse || !previous_normal.is_parallel_to(normal, EFF_ZERO_DEG);
+                // Parallel sections keep their existing comparison, including a winding
+                // reversal. Turning planes compare with their centroids superposed.
+                let parallel = previous_normal.is_parallel_to(normal, EFF_ZERO_DEG);
+                align = reverse || !parallel;
                 if reverse {
                     section = Some((centroid, -normal));
                 }
-                // Not upstream (#34056): a closed skin's sections are paired each in its own
-                // plane. An open skin's keep the pairing they were built and saved with.
-                if closed {
-                    let facing = if reverse { -normal } else { normal };
-                    onto = Some(section_onto((point, previous_normal), (centroid, facing)));
+                // (a closed skin's parallel sections, wound alike by now, too: none was saved
+                // with the comparison in space, #34056)
+                if !parallel || closed {
+                    alignment_planes = section.map(|next| [(point, previous_normal), next]);
                 }
             }
             if i == 0 {
@@ -1434,20 +1435,27 @@ impl PrimitiveCreation {
             let mut current_circles = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
                 let circle = loop_circle_centre(&composite);
+                let round =
+                    circle.is_some() || previous_circles.get(j).is_some_and(Option::is_some);
                 // Matched sections are wound and started as the match pairs them: kept.
-                if align && !starts.matched {
+                let kept = match starts.matched {
+                    SectionMatch::Unmatched => false,
+                    SectionMatch::Turns => alignment_planes.is_some() && !reverse && !round,
+                    SectionMatch::All => true,
+                };
+                if align && !kept {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
                             &mut composite,
                             &mut edges,
                             previous,
-                            onto.as_ref(),
                             reverse,
+                            alignment_planes,
                         )?;
                     }
                 } else if let (false, true, Some(centre), Some(Some(previous_centre))) = (
-                    starts.matched,
+                    starts.matched == SectionMatch::All,
                     starts.align_circle_seams,
                     circle,
                     previous_circles.get(j),
@@ -3547,37 +3555,6 @@ mod tests {
         for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(join_collinear_path_lines(&pieces, tol).is_err(), "{tol}");
             assert!(join_collinear_path_lines(&[], tol).is_err(), "{tol}");
-        }
-    }
-
-    /// #34056: a section laid over the next one is that one: a quarter of a turn on round a ring,
-    /// half a turn on (the planes turned right over, the step in both), and straight on.
-    #[test]
-    fn a_section_laid_over_the_next_is_the_next() {
-        let own = [(5.0, -2.0), (0.0, 5.0), (-5.0, -1.0)];
-        // (at `turn` round Z: its middle 50 out, its normal the way the ring runs)
-        let round = |turn: f64| {
-            let (s, c) = crate::math::det::sin_cos(turn);
-            let at = |out: f64, up: f64| Vec3::new((50.0 + out) * c, (50.0 + out) * s, up);
-            let points = own.map(|(out, up)| at(out, up));
-            ((at(0.0, 0.0), Vec3::new(-s, c, 0.0)), points)
-        };
-        let up = |z: f64| {
-            let points = own.map(|(x, y)| Vec3::new(x, y, z));
-            ((Vec3::new(0.0, 0.0, z), Vec3::Z), points)
-        };
-        let half = std::f64::consts::PI;
-        for (from, to) in [
-            (round(0.3), round(0.3 + half / 2.0)),
-            (round(0.0), round(half)),
-            (round(half), round(0.0)),
-            (up(1.0), up(9.0)),
-        ] {
-            let onto = section_onto(from.0, to.0);
-            for (p, q) in from.1.into_iter().zip(to.1) {
-                let off = onto.transform_point(p).distance(q);
-                assert!(off < 1e-9, "{p:?} goes {off} from {q:?}");
-            }
         }
     }
 }
