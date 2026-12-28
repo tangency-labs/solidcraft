@@ -2321,6 +2321,127 @@ fn a_ball_is_stated_with_the_rounding_of_its_net() {
     assert!(claim.bound.is_some_and(|b| b > 0.0 && b <= 1e-9), "{claim:?}");
 }
 
+/// `profile`, a straight side of two points, with a bump in the middle of it: 0.02 mm to the side
+/// of the line and back, over `gap` of its range either way.
+fn spiked(knots: &[f64], [from, to]: [Vec3; 2], gap: f64) -> (Vec<f64>, Vec<[f64; 3]>) {
+    let (a, b) = (knots[0], knots[knots.len() - 1]);
+    let aside = (to - from).cross(v(0.0, 1.0, 0.0)).normalized().unwrap() * 0.02;
+    let at = [0.0, 0.5 - gap, 0.5, 0.5 + gap, 1.0];
+    let points = at.iter().map(|f| (from + (to - from) * *f) + if *f == 0.5 { aside } else { Vec3::ZERO }).map(|p| [p.x, p.y, p.z]).collect();
+    let knots: Vec<f64> = [0.0].iter().chain(&at).chain(&[1.0]).map(|f| a + (b - a) * f).collect();
+    assert!(knots[1..6].windows(2).all(|w| w[0] < w[1]), "each a knot of its own: {knots:?}");
+    (knots, points)
+}
+
+/// Two breaks of a definition nearer than their places in the net are known.
+const TOO_CLOSE: &str = "too close together to be told apart";
+
+#[test]
+fn a_bump_in_a_walls_profile_as_narrow_as_rounding_costs_the_wall() {
+    let body = coil();
+    let given = to_neutral(&body).unwrap();
+    let face = &body.record().faces[held(&body)[0]];
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    // The place of a break is known less well the farther the parameter's origin is.
+    for (origin, gap) in [(0.0, 2.0_f64.powi(-45)), (64.0, 2.0_f64.powi(-40))] {
+        let mut d = (**definition).clone();
+        let Curve::Spline { knots, points } = &mut d.profile else { panic!("a plain side") };
+        assert_eq!(points.len(), 2, "a straight side");
+        knots.iter_mut().for_each(|t| *t += origin);
+        d.map.a[0] += origin;
+        assert!(super::prove::off_wall(&d, net).is_ok(), "the side as it was, from {origin}");
+        let Curve::Spline { knots, points } = &mut d.profile else { panic!("a plain side") };
+        (*knots, *points) = spiked(knots, [Vec3::from(points[0]), Vec3::from(points[1])], gap);
+        let said = super::prove::off_wall(&d, net).unwrap_err();
+        assert!(said.contains(TOO_CLOSE), "from {origin}: {said}");
+
+        let mut id = String::new();
+        let mut bad = with_one(&given, |d| {
+            let Some(w) = a_wall(d) else { return false };
+            id.clone_from(&w.profile);
+            w.range = w.range.map(|t| t + origin);
+            d.map.as_mut().expect("a map").offset[1] += origin;
+            true
+        });
+        let curve = bad.model.curves.iter_mut().find(|c| c.id == id).unwrap();
+        let (model::CurveCarrier::Nurbs(n) | model::CurveCarrier::NurbsWeighted(n)) = &mut curve.carrier else { panic!("a spline") };
+        n.knots.iter_mut().for_each(|t| *t += origin);
+        (n.knots, n.points) = spiked(&n.knots, [Vec3::from(n.points[0]), Vec3::from(n.points[1])], gap);
+        n.weights = n.weights.as_ref().map(|_| vec![1.0; 5]);
+        falls_to_its_net("a bump as narrow as rounding", &bad, TOO_CLOSE);
+    }
+}
+
+#[test]
+fn a_peak_in_a_walls_taper_as_narrow_as_rounding_costs_the_wall() {
+    let body = coil();
+    let face = &body.record().faces[held(&body)[0]];
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    let peak = |stations: &[f64]| {
+        let top = stations[1] + 0.375 * (stations[2] - stations[1]);
+        vec![top - 2.0_f64.powi(-45), top, top + 2.0_f64.powi(-45)]
+    };
+    let mut d = (**definition).clone();
+    let angles = peak(&d.stations);
+    let solidcore_record::brep::sweep::SweepMotion::Screw { law, .. } = &mut d.motion;
+    *law = Some(solidcore_record::brep::sweep::RadialLaw { direction: [1.0, 0.0, 0.0], angles, offsets: vec![0.0, 0.02, 0.0] });
+    let said = super::prove::off_wall(&d, net).unwrap_err();
+    assert!(said.contains(TOO_CLOSE), "{said}");
+    let bad = with_one(&to_neutral(&body).unwrap(), |d| {
+        let Some(w) = a_wall(d) else { return false };
+        w.radial = Some(model::definition::RadialLaw { direction: [1.0, 0.0, 0.0], angles: peak(&w.stations), offsets: vec![0.0, 0.02, 0.0] });
+        true
+    });
+    falls_to_its_net("a peak as narrow as rounding", &bad, TOO_CLOSE);
+}
+
+#[test]
+fn a_net_that_runs_back_along_its_circle_or_line_is_not_taken_for_it() {
+    // A circle by the half angle's sine S and cosine W, squares of one another: each quadratic by
+    // its Bernstein coefficients, S starting back by `d` and W from as little.
+    let unit = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let circle = Curve::Circle { frame: unit.clone(), radius: 10.0 };
+    let net = |w: [f64; 3], s: [f64; 3]| {
+        let choose = |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+        let times = |a: [f64; 3], b: [f64; 3], k: usize| {
+            (k.saturating_sub(2)..=k.min(2)).map(|i| choose(2, i) * choose(2, k - i) / choose(4, k) * a[i] * b[k - i]).sum::<f64>()
+        };
+        let homogeneous: Vec<[f64; 4]> =
+            (0..=4).map(|k| [10.0 * (times(w, w, k) - times(s, s, k)), 20.0 * times(w, s, k), 0.0, times(w, w, k) + times(s, s, k)]).collect();
+        assert!(homogeneous.iter().all(|h| h[3] > 0.0), "{homogeneous:?}");
+        Curve::RationalSpline { knots: [[0.0; 5], [1.0; 5]].concat(), homogeneous }
+    };
+    let d = 2.0_f64.powi(-12);
+    let (w, s) = ([d, d, 1.0], [0.0, -d, 0.5]);
+    let at = |c: [f64; 3], t: f64| c[0] * (1.0 - t) * (1.0 - t) + 2.0 * c[1] * t * (1.0 - t) + c[2] * t * t;
+    let back = 10.0 * 2.0 * at(s, 2.0 * d).det_atan2(at(w, 2.0 * d));
+    assert!((-0.0098..=-0.0097).contains(&back), "{back} mm at 2d");
+    assert_eq!(super::prove::off_curve(&circle, &net(w, s)), None);
+    assert!(super::prove::off_curve(&circle, &net([0.5, 0.5, 1.0], [0.0, 0.1, 0.5])).unwrap() <= 1e-11, "one that runs forward");
+
+    // Along a line, its second point a rounding behind its first.
+    let line = Curve::Line { start: [0.0; 3], end: [10.0, 0.0, 0.0] };
+    let run = |second: f64| {
+        let points = [5.0, second, 8.0, 10.0].map(|x| [x, 0.0, 0.0]).to_vec();
+        super::prove::off_curve(&line, &Curve::Spline { knots: [[0.0; 4], [1.0; 4]].concat(), points })
+    };
+    assert_eq!(run(5.0 - 2e-13), None);
+    assert!(run(5.5).unwrap() <= 1e-11);
+
+    // Once round by its quarters, and twice.
+    let round = |turns: usize| {
+        let c = 0.5_f64.sqrt();
+        let corners = [[1.0, 0.0, 1.0], [c, c, c], [0.0, 1.0, 1.0], [-c, c, c], [-1.0, 0.0, 1.0], [-c, -c, c], [0.0, -1.0, 1.0], [c, -c, c]];
+        let homogeneous: Vec<_> = (0..=8 * turns).map(|i| corners[i % 8]).map(|h| [10.0 * h[0], 10.0 * h[1], 0.0, h[2]]).collect();
+        let mut knots = vec![0.0; 3];
+        (1..=4 * turns).for_each(|i| knots.extend([i as f64; 2]));
+        knots.push((4 * turns) as f64);
+        Curve::RationalSpline { knots, homogeneous }
+    };
+    assert!(super::prove::off_curve(&circle, &round(1)).unwrap() <= 1e-11);
+    assert_eq!(super::prove::off_curve(&circle, &round(2)), None, "its turns are not told apart by an edge's ends");
+}
+
 /// `t(t − 1/4)(t − 1/2)(t − 3/4)(t − 1)`, 0 at every quarter, by its Bernstein coefficients.
 fn between_quarters() -> [f64; 6] {
     let powers = [0.0, 3.0 / 32.0, -25.0 / 32.0, 35.0 / 16.0, -2.5, 1.0];
@@ -2361,7 +2482,7 @@ fn an_edge_whose_net_leaves_its_line_between_the_quarters_stays_on_its_net() {
     assert!(off(bend(0.0)).unwrap() <= 1e-11);
     // One that turns back on itself is on the line and does not run along it.
     let mut back_and_on = bend(0.0);
-    back_and_on.swap(2, 3);
+    back_and_on.swap(1, 4);
     assert_eq!(off(back_and_on), None);
 }
 

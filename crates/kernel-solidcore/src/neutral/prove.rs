@@ -29,6 +29,14 @@ const TURN_DEGREE: usize = 17;
 const PARTS: usize = 8;
 /// The most coefficients one wall is compared at.
 const MAX_COEFFICIENTS: usize = 40_000_000;
+const TOO_LARGE: &str = "its net is too large to be compared with the wall over the whole of it";
+/// How often a piece of an edge's net is halved to see that it runs one way, and how many halvings
+/// one net is given over the two to a piece.
+const HALVINGS: usize = 12;
+const MORE_HALVINGS: usize = 4096;
+/// How far past a whole turn a net that closes comes out by rounding: what solidcore's reading of
+/// an edge's angles takes for a whole turn.
+const WHOLE_TURN: f64 = 1e-12;
 /// The rounding of a few operations on numbers of size 1.
 const ROUNDING: f64 = 256.0 * f64::EPSILON;
 
@@ -118,24 +126,44 @@ fn raised(c: &[H], to: usize) -> Option<Vec<H>> {
     )
 }
 
-/// The places a net's domain is cut at: its own knots there, and `others` that are not one of
-/// them but for `near`. `None` where two of its own are that near each other.
-fn cuts(knots: &[f64], p: usize, others: impl Iterator<Item = f64>, near: f64) -> Option<Vec<f64>> {
-    let mut at: Vec<f64> = knots.get(p..knots.len().checked_sub(p)?)?.to_vec();
-    at.dedup();
-    let (first, last) = (*at.first()?, *at.last()?);
-    if at.windows(2).any(|w| w[1] - w[0] <= 4.0 * near) {
-        return None;
-    }
-    let mut others: Vec<f64> = others.filter(|x| *x > first && *x < last).collect();
-    others.sort_by(f64::total_cmp);
-    for x in others {
-        let i = at.partition_point(|t| *t < x);
-        let beside = |t: Option<&f64>| t.is_some_and(|t| (t - x).abs() <= near);
-        if !(beside(at.get(i)) || beside(i.checked_sub(1).and_then(|i| at.get(i)))) {
-            at.insert(i, x);
+/// The places a net's domain is cut at: its own knots there, `own`, and the breaks of what it is
+/// compared with, `others`, each list by itself with no break twice. A break is one with a knot, or
+/// with a break of the other list, where they are within `near`, the rounding of its place. Every
+/// other two are over `4 near` apart, those just past the ends too, so between two cuts, but for
+/// `near` at each, there is one piece of each function and the middle is on it.
+///
+/// Refused where two breaks are not one and too close for that, and where more than `most` places
+/// come together, before they are all gathered.
+fn cuts(own: &[f64], others: &[Vec<f64>], near: f64, most: usize) -> Stated<Vec<f64>> {
+    let large = || Err(TOO_LARGE.to_owned());
+    let (Some(first), Some(last)) = (own.first().copied(), own.last().copied()) else { return Err("its net has no domain".into()) };
+    let mut all: Vec<(f64, usize)> = Vec::new();
+    for (list, from) in std::iter::once(own).chain(others.iter().map(Vec::as_slice)).enumerate() {
+        let here = from.iter().filter(|x| **x >= first - 4.0 * near && **x <= last + 4.0 * near);
+        all.extend(here.take(most.saturating_add(1)).map(|x| (*x, list)));
+        if all.len() > most.saturating_mul(list + 1) {
+            return large();
         }
     }
+    all.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut at = Vec::with_capacity(all.len());
+    for together in all.chunk_by(|x, y| y.0 - x.0 <= 4.0 * near) {
+        let mut lists: Vec<usize> = together.iter().map(|x| x.1).collect();
+        lists.sort_unstable();
+        let one = lists.windows(2).all(|w| w[0] < w[1]);
+        let wide = together.first().zip(together.last()).map_or(0.0, |(x, y)| y.0 - x.0);
+        if !one || !(wide <= near) {
+            return Err("two breaks of its definition or its net are too close together to be told apart".into());
+        }
+        at.extend(together.iter().min_by_key(|x| x.1).map(|x| x.0).filter(|x| *x >= first && *x <= last));
+    }
+    if at.len() > most { large() } else { Ok(at) }
+}
+
+/// The knots of a net's domain, each once.
+fn own_knots(knots: &[f64], p: usize) -> Option<Vec<f64>> {
+    let mut at = knots.get(p..knots.len().checked_sub(p)?)?.to_vec();
+    at.dedup();
     Some(at)
 }
 
@@ -275,18 +303,58 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
         let half = 0.5 * (to - from);
         (half > 0.0 && h > 0.0 && h < 1.0).then(|| (0.5 * (from + to), half, (0.5 * h).det_tan()))
     };
-    let mut others = d.stations.clone();
+    // The place of a turn angle where the taper breaks: the spans' own turn is even at their ends
+    // alone.
+    let mut bends = Vec::new();
     if let Some(l) = law {
         for angle in l.angles.iter().filter(|x| **x > t_first && **x < t_last) {
             let (m, half, tau) = span(*angle)?;
-            others.push(m + half * (0.5 * (angle - m)).det_tan() / tau);
+            bends.push((m + half * (0.5 * (angle - m)).det_tan() / tau - a[1]) / b[1]);
         }
+        bends.dedup();
     }
-    let turns = cuts(turning, n, others.iter().map(|t| (t - a[1]) / b[1]), near_t)?;
-    let pieces = cuts(across, p, profile_knots.iter().map(|w| (w - a[0]) / b[0]), near_w)?;
-    let count = turns.len().checked_mul(PARTS * (TURN_DEGREE + 1))?.checked_mul(pieces.len().max(grid.len()))?.checked_mul(p + 1)?;
-    if count > MAX_COEFFICIENTS {
-        return Some(Err("its net is too large to be compared with the wall over the whole of it".into()));
+    let distinct = |of: &[f64], i: usize| {
+        let mut of = of.to_vec();
+        of.dedup();
+        of.iter().map(|x| (x - a[i]) / b[i]).collect::<Vec<f64>>()
+    };
+    // A profile that jumps is off itself at the jump.
+    let own = profile_knots.get(p..=profile.len())?;
+    if own.windows(p + 1).any(|w| w[0] == w[p] && w[0] > w_first && w[0] < w_last) {
+        return Some(Err("its profile is broken into pieces that need not meet".into()));
+    }
+    let most = MAX_COEFFICIENTS / (PARTS * (TURN_DEGREE + 1) * (p + 1));
+    let pieces = match cuts(&own_knots(across, p)?, &[distinct(own, 0)], near_w, most) {
+        Ok(pieces) => pieces,
+        Err(why) => return Some(Err(why)),
+    };
+    let most = most / pieces.len().max(grid.len()).max(1);
+    let turns = match cuts(&own_knots(turning, n)?, &[distinct(&d.stations, 1), bends], near_t, most) {
+        Ok(turns) => turns,
+        Err(why) => return Some(Err(why)),
+    };
+
+    // The narrowest piece of either there is, the profile's from its own knots: those a net's end
+    // stands on by rounding are among them.
+    let (from, to) = (pieces.first()? - near_w, pieces.last()? + near_w);
+    let narrowest = own
+        .windows(2)
+        .filter(|w| w[0] < w[1])
+        .map(|w| [(w[0] - a[0]) / b[0], (w[1] - a[0]) / b[0]])
+        .filter(|w| w[0].min(w[1]) <= to && w[0].max(w[1]) >= from)
+        .map(|w| (w[1] - w[0]).abs())
+        .chain(pieces.windows(2).map(|q| q[1] - q[0]))
+        .fold(f64::INFINITY, f64::min);
+    // The steepest the taper is anywhere, and the quickest the turn goes over its parameter: at
+    // the middle of a span.
+    let steepest = law.as_ref().map_or(0.0, |l| {
+        let steps = l.angles.windows(2).zip(l.offsets.windows(2)).filter(|(_, d)| d[0] != d[1]);
+        steps.fold(0.0_f64, |m, (a, d)| m.max(((d[1] - d[0]) / (a[1] - a[0])).abs()))
+    });
+    let quickest = d.stations.windows(2).zip(&d.half_angles).fold(1.0_f64, |m, (s, h)| m.max(4.0 * (0.5 * h).det_tan() / (s[1] - s[0])));
+    let weights = profile.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), h| (lo.min(h[3]), hi.max(h[3])));
+    if !(weights.0 > 0.0) {
+        return None;
     }
 
     // The profile's own coefficients over each piece, from the axis's point.
@@ -299,7 +367,7 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
         .collect::<Option<_>>()?;
     let k = *axis;
     let rise = pitch / std::f64::consts::TAU;
-    let (mut off, mut far, mut steepest, mut widest) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut off, mut far, mut widest) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut kept: Option<([u64; 2], Basis)> = None;
     for q in turns.windows(2) {
         let at = |i: usize| q[0] + (q[1] - q[0]) * i as f64 / PARTS as f64;
@@ -330,7 +398,6 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
                     }
                 }
             };
-            steepest = steepest.max(slope.abs());
             let (sin, cos) = m.det_sin_cos();
             // `v` turned: what is on 1, on x and on x².
             let turned = |v: P3| {
@@ -381,52 +448,125 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
         }
     }
 
-    // What the comparison itself rounds, what a cut taken for the knot beside it moves, and what
-    // the angle's series leaves out.
-    let weights = profile.iter().flatten().fold((f64::INFINITY, 0.0_f64), |(lo, hi), (_, w)| (lo.min(*w), hi.max(*w)));
+    // What the comparison itself rounds, what the angle's series leaves out, and what stands within
+    // the rounding of a cut, where the piece compared may be the one beside the wall's own. There
+    // the wall goes from the cut no faster than its rate, and neither does the piece compared,
+    // which meets it: along the turns the rate of the turn, the rise and the steepest taper, those
+    // of a piece passed over at the cut too; along the profile that of the narrowest piece,
+    // carried on by as little.
     let ratio = weights.1 / weights.0;
+    let far = far + off;
     let rate = far + rise.abs() + steepest;
-    let narrowest = pieces.windows(2).fold(f64::INFINITY, |m, q| m.min(q[1] - q[0]));
+    let past = near_w / narrowest;
     let turning = t_first.abs().max(t_last.abs());
     let rounding = ratio * ROUNDING * (length(*origin) + far + rate * (1.0 + turning))
-        + 2.0 * near_t * b[1].abs() * rate
-        + 4.0 * p as f64 * ratio * far * near_w / narrowest
+        + 2.0 * near_t * b[1].abs() * quickest * rate
+        + 4.0 * p as f64 * ratio * far * past * (1.0 + 2.0 * past).det_powi(i32::try_from(p).ok()?)
         + 2.0 * widest.det_powi(17) / 17.0 * (rise.abs() + steepest);
     let bound = (off + rounding).next_up();
     bound.is_finite().then_some(Ok(bound))
 }
 
+/// The first half and the second of a piece, by its Bernstein coefficients.
+fn halved(c: &[P3]) -> [Vec<P3>; 2] {
+    let (mut row, mut first, mut second) = (c.to_vec(), Vec::with_capacity(c.len()), Vec::with_capacity(c.len()));
+    while let (Some(a), Some(b)) = (row.first(), row.last()) {
+        first.push(*a);
+        second.push(*b);
+        row = row.windows(2).map(|w| sum(w[0], 0.5, w[1], 0.5, [0.0; 3], 0.0)).collect();
+    }
+    second.reverse();
+    [first, second]
+}
+
+/// The angle a plane curve turns through about the origin, where it is proved to turn forward all
+/// the way; `None` where it is not. `pieces`: the Bernstein coefficients of (X, Y), each within
+/// `error`; what is third in them is not looked at. Any positive weight they are over changes no
+/// angle.
+///
+/// The angle's rate has the sign of X Y' − Y X', whose own coefficients are all to be over 0 by
+/// more than their rounding: one that is not halves the piece, and one still in doubt after
+/// [`HALVINGS`] is not taken for forward. A piece whose coefficients are all on one side of a line
+/// through the origin turns less than half way round, so its ends give its angle.
+fn turns_forward(pieces: &[Vec<P3>], error: f64) -> Option<f64> {
+    let mut room = 2 * pieces.len() + MORE_HALVINGS;
+    let mut travel = 0.0;
+    for whole in pieces {
+        let p = whole.len().checked_sub(1).filter(|p| *p >= 1)?;
+        let mut left = vec![(whole.clone(), 0)];
+        while let Some((c, depth)) = left.pop() {
+            let size = c.iter().fold(0.0_f64, |m, a| m.max(a[0].abs()).max(a[1].abs()));
+            // Each halving averages p times over.
+            let error = error + (depth * p) as f64 * f64::EPSILON * size;
+            // A coefficient is a mean of X₁ Y₂ − Y₁ X₂, one of the two a difference: four products
+            // of a number up to `size` and one up to twice it, and their own rounding.
+            let doubt = 12.0 * size * error + 8.0 * (p + 8) as f64 * f64::EPSILON * size * size;
+            let rate = |k: usize| {
+                (k.saturating_sub(p - 1)..=k.min(p)).try_fold(0.0, |g, i| {
+                    let (a, from, to) = (c.get(i)?, c.get(k - i)?, c.get(k - i + 1)?);
+                    let turn = a[0] * (to[1] - from[1]) - a[1] * (to[0] - from[0]);
+                    Some(g + choose(p, i) * choose(p - 1, k - i) / choose(2 * p - 1, k) * turn)
+                })
+            };
+            let forward = (0..2 * p).all(|k| rate(k).is_some_and(|g| g > doubt));
+            let (a, b) = (c.first()?, c.last()?);
+            let middle = c.iter().fold([0.0; 2], |m, a| [m[0] + a[0], m[1] + a[1]]);
+            let reach = middle[0].abs() + middle[1].abs();
+            let beside = c.iter().all(|a| a[0] * middle[0] + a[1] * middle[1] > 2.0 * reach * (error + 8.0 * f64::EPSILON * size));
+            if forward && beside {
+                travel += (a[0] * b[1] - a[1] * b[0]).det_atan2(a[0] * b[0] + a[1] * b[1]);
+            } else {
+                room = room.checked_sub(1)?;
+                if depth == HALVINGS {
+                    return None;
+                }
+                left.extend(halved(&c).map(|half| (half, depth + 1)));
+            }
+        }
+    }
+    travel.is_finite().then_some(travel)
+}
+
 /// How far the spline `net` is, anywhere, from the line, circle or ellipse `curve`, no more than
-/// the number returned; `None` where it is not known, or `net` does not run along the curve
-/// forward all the way.
+/// the number returned; `None` where it is not known, or `net` is not proved to run along the curve
+/// forward all the way, and no more than once round it: an edge on it is read by the angles of its
+/// ends, which do not tell a turn from two.
 pub(super) fn off_curve(curve: &Curve, net: &Curve) -> Option<f64> {
     let (knots, points) = curve_points(net)?;
     if !points.iter().all(|h| h.iter().all(|x| x.is_finite()) && h[3] > 0.0) {
         return None;
     }
     let p = degree(knots, points.len())?;
-    let at = cuts(knots, p, std::iter::empty(), 0.0)?;
+    let at = own_knots(knots, p)?;
     let pieces = at.windows(2).map(|q| piece(knots, p, &points, [q[0], q[1]])).collect::<Option<Vec<_>>>()?;
+    // What the coefficients, taken from `origin` and over `size`, and their weights are out by:
+    // they are means of the control points.
+    let error = |origin: P3, size: f64| {
+        let most = points.iter().fold(0.0_f64, |m, h| m.max((length([h[0], h[1], h[2]]) + length(origin) * h[3]) / size + h[3]));
+        (4 * p + 16) as f64 * f64::EPSILON * most
+    };
     let (origin, x, y, radii) = match curve {
         Curve::Line { start, end } => {
             let u = unit(sub(*end, *start))?;
-            // The distance from a line is convex and the place along it is monotone where the
-            // coefficients' is, whatever the weights.
+            // The distance from a line is convex.
             let (mut off, mut size) = (0.0_f64, 0.0_f64);
-            let (mut first, mut last) = (None, f64::NEG_INFINITY);
             for h in pieces.iter().flatten() {
                 let v = sub([h[0] / h[3], h[1] / h[3], h[2] / h[3]], *start);
-                let s = dot(v, u);
                 size = size.max(length(v));
-                off = off.max(length(along(v, u, -s)));
-                if first.is_some() && s < last - ROUNDING * size {
-                    return None;
-                }
-                first = first.or(Some(s));
-                last = last.max(s);
+                off = off.max(length(along(v, u, -dot(v, u))));
             }
+            // The place S/W along it goes the way (W, S) turns about the origin. From the net's own
+            // start and of its own length, so that a piece far along the line is as good as any.
+            let (h, l) = (pieces.first()?.first()?, pieces.last()?.last()?);
+            let from = [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+            let long = dot(sub([l[0] / l[3], l[1] / l[3], l[2] / l[3]], from), u);
             let bound = off + ROUNDING * (size + length(*start));
-            return (last - first? > bound && bound.is_finite()).then_some(bound);
+            if !(long > bound && bound.is_finite()) {
+                return None;
+            }
+            let places = |c: &Vec<H>| c.iter().map(|h| [h[3], dot(along([h[0], h[1], h[2]], from, -h[3]), u) / long, 0.0]).collect();
+            turns_forward(&pieces.iter().map(places).collect::<Vec<_>>(), error(from, long))?;
+            return Some(bound);
         }
         Curve::Circle { frame, radius } => (frame.origin, frame.x_axis, frame.y_axis, [*radius; 2]),
         Curve::Ellipse { frame, radii } => (frame.origin, frame.x_axis, frame.y_axis, *radii),
@@ -434,6 +574,7 @@ pub(super) fn off_curve(curve: &Curve, net: &Curve) -> Option<f64> {
     };
     let up = cross(x, y);
     let (mut across, mut round, mut size) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut flats = Vec::with_capacity(pieces.len());
     for c in &pieces {
         // In the unit circle's plane: (X, Y, W).
         let flat: Vec<P3> = c
@@ -460,24 +601,10 @@ pub(super) fn off_curve(curve: &Curve, net: &Curve) -> Option<f64> {
             }
             round = round.max(e);
         }
-        // X Y' − Y X', the sign of the angle's rate, whatever the weights.
-        let (mut turn, mut scale) = (0.0_f64, 0.0_f64);
-        let steps: Vec<P3> = flat.windows(2).map(|w| sub(w[1], w[0])).collect();
-        for k in 0..2 * p {
-            let mut g = 0.0;
-            for i in k.saturating_sub(p - 1)..=k.min(p) {
-                let (a, d) = (flat.get(i)?, steps.get(k - i)?);
-                g += choose(p, i) * choose(p - 1, k - i) / choose(2 * p - 1, k) * (a[0] * d[1] - a[1] * d[0]);
-            }
-            scale = scale.max(flat.iter().fold(0.0_f64, |m, a| m.max(a[2] * a[2])));
-            if !(g >= -ROUNDING * scale) {
-                return None;
-            }
-            turn = turn.max(g);
-        }
-        if !(turn > ROUNDING * scale) {
-            return None;
-        }
+        flats.push(flat);
+    }
+    if turns_forward(&flats, error(origin, radii[0].min(radii[1])))? > std::f64::consts::TAU + WHOLE_TURN {
+        return None;
     }
     // With ρ² = 1 + e the point is |ρ − 1| ≤ |e| of the curve's own size off it in the plane.
     let bound = across.det_hypot(round * radii[0].max(radii[1])) + ROUNDING * (size + length(origin));

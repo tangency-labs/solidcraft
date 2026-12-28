@@ -610,7 +610,7 @@ impl<'m> Reader<'m> {
             _ => return Ok(Err(format!("{} is no line, circle or ellipse", f.exact))),
         };
         let near = self.length(self.m.tolerance.unwrap_or(0.0), "its tolerance")?.clamp(FORM, RECEIVED);
-        let curve = [curve, turned].into_iter().find(|c| off_curve(c, &net).is_some_and(|off| off <= near) && counted(c, &net));
+        let curve = [curve, turned].into_iter().find(|c| off_curve(c, &net).is_some_and(|off| off <= near));
         Ok(curve.map(|c| (c, net)).ok_or_else(|| format!("its net is not {}", f.exact)))
     }
 
@@ -885,19 +885,6 @@ fn on_exact(curve: &Curve, net: &Curve, interval: [f64; 2]) -> Option<[f64; 2]> 
     let (net, d) = (CurveEval::new(net).ok()?, super::sub(*end, *start));
     let at = |t: f64| net.point(t).map(|p| dot(super::sub([p.x, p.y, p.z], *start), d) / dot(d, d));
     Some([at(interval[0])?, at(interval[1])?])
-}
-
-/// Whether the angles, or places, of `net`, which runs along `curve` ([`off_curve`]), come out
-/// rising and less than half way round over each quarter of a span, so its turns are counted right.
-fn counted(curve: &Curve, net: &Curve) -> bool {
-    let (Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. }) = net else { return false };
-    knots.windows(2).filter(|w| w[0] < w[1]).all(|w| {
-        [0.0, 0.25, 0.5, 0.75].iter().all(|f| {
-            let t = w[0] + f * (w[1] - w[0]);
-            let Some([a, b]) = on_exact(curve, net, [t, t + 0.25 * (w[1] - w[0])]) else { return false };
-            a < b && (b - a < PI || matches!(curve, Curve::Line { .. }))
-        })
-    })
 }
 
 pub(super) fn named(what: &str, id: &str, e: KernelError) -> KernelError {
