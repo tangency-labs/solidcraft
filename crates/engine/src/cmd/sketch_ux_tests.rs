@@ -3321,6 +3321,65 @@ fn a_driven_dimension_made_driving_and_autoconstrain_dimensions_use_the_design_u
     assert!(lengths.iter().all(|p| p.unit == "in" && p.expr.ends_with(" in")), "{lengths:?}");
 }
 
+/// A 1:10 diameter taper changes the radius by 5 mm over 100 mm, in either drawing direction.
+/// Placing the text in the obtuse sector must not turn the profile through half a turn.
+#[test]
+fn diametral_taper_follows_the_run_and_reverses_after_reopening() {
+    for (entities, points, fixed, free, kind) in
+        [(["l1", "x"], [[0, 0], [100, 5]], "l1.start", "l1.end", "auto"), (["x", "l1"], [[100, 8], [0, 0]], "l1.end", "l1.start", "angle")]
+    {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": points, "connect": false}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": fixed}));
+        let length = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
+        let taper = run(&mut s, "sketch.dimension", json!({"entities": entities, "type": kind, "value": "1:10", "text_at": [50, 30]}));
+        assert_eq!(taper["expression"], "atan2((1) / 2; (10))");
+        let check = |s: &Session, x, y| {
+            let end = pt(s, free);
+            assert!(end.dist(cad_values::Vec2::new(x, y)) < 1e-6, "{entities:?}: {end:?}");
+        };
+        check(&s, 100.0, 5.0);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.active_sketch = s.active_sketch;
+        assert_eq!(reopened.doc.param(taper["param"].as_str().unwrap()).unwrap().expr, taper["expression"]);
+        run(&mut reopened, "parameters.change", json!({"name": length["param"], "expression": "120 mm"}));
+        check(&reopened, 120.0, 6.0);
+        run(&mut reopened, "parameters.change", json!({"name": taper["param"], "expression": "-1:10"}));
+        check(&reopened, 120.0, -6.0);
+        run(&mut reopened, "edit.undo", json!({}));
+        check(&reopened, 120.0, 6.0);
+    }
+}
+
+#[test]
+fn a_clockwise_taper_reports_the_signed_angle_and_can_replace_a_sector_angle() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, -5]], "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
+    let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "-1:10"}));
+    assert!((angle["measured"].as_f64().unwrap() + 0.05_f64.atan().to_degrees()).abs() < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    let sector = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "text_at": [60, 30]}));
+    assert!(sector["measured"].as_f64().unwrap() > 90.0);
+    let name = sector["param"].as_str().unwrap();
+    run(&mut s, "parameters.change", json!({"changes": {name: "1:10"}}));
+    assert!(pt(&s, "l1.end").dist(cad_values::Vec2::new(100.0, 5.0)) < 1e-6);
+}
+
+#[test]
+fn invalid_diametral_taper_leaves_the_sketch_unchanged() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]]}));
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    for value in ["1:0", "1:-10", "1:2:3", "NaN:10"] {
+        assert!(s.execute("sketch.dimension", &json!({"entities": ["l1", "x"], "value": value})).is_err(), "{value}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo.len(), undo);
+    }
+}
+
 /// #40734: a changed angle turns the second line of the dimension about the corner, and the first one
 /// stays where it is. Where the second one can't turn, the first one does.
 #[test]

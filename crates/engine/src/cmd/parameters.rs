@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHANGE_CONTRACT)
         .output(output_schema_for::<ParamChanged>)
         .params(
-        "name, expression (number or text), value?: another name for expression (read when expression is not given as a number or text), \
+        "name, expression (number or text, including a signed diameter taper ratio such as -1:10 for a two-line sketch angle), value?: another name for expression (read when expression is not given as a number or text), \
          unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
          docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
@@ -329,6 +329,28 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
     Ok(n)
 }
 
+/// A ratio can replace an existing sketch angle as well as edit a taper. An ordinary
+/// angle may have its rays in either order, depending on where the user put the text.
+fn taper_input(s: &mut Session, name: &str, input: &mut String) -> Result<()> {
+    let Some(expression) = expr::diametral_taper_expression(input) else { return Ok(()) };
+    let target = s.doc.features.iter().find_map(|feature| {
+        let FeatureKind::Sketch { sketch, .. } = &feature.kind else { return None };
+        let (i, c) = sketch.constraints.iter().enumerate().find(|(_, c)| !c.driven && c.param.as_deref() == Some(name))?;
+        let ConstraintKind::Angle { a, b, .. } = c.kind else { return None };
+        Some((feature.id, i, sketch, a, b))
+    });
+    if let Some((id, i, sketch, a, b)) = target {
+        // Once authored, preserve the same reference even if the line type has since changed.
+        if s.doc.param(name).and_then(|p| expr::diametral_taper_ratio(&p.expr)).is_none() {
+            let (angle, _) = super::sketch::taper_angle(sketch, a, b)?;
+            let c = s.doc_mut().sketch_mut(id)?.constraints.get_mut(i).ok_or_else(|| bad("parameters.change", "missing taper dimension"))?;
+            c.kind = angle;
+        }
+        *input = expression;
+    }
+    Ok(())
+}
+
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
@@ -403,6 +425,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             name = new;
         }
         e = Some(rhs);
+    }
+    if let Some(input) = &mut e {
+        taper_input(s, &name, input)?;
     }
     let (unit, comment) = (str_(p, "unit"), str_(p, "comment"));
     let patterned = patterned_sketches(s);
@@ -740,7 +765,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     }
     let mut list = Vec::with_capacity(map.len());
     for (name, e) in map {
-        let e = expr_arg(&json!({"e": e}), "e").ok_or_else(|| bad(cmd, format!("`changes.{name}` must be a number or text")))?;
+        let mut e = expr_arg(&json!({"e": e}), "e").ok_or_else(|| bad(cmd, format!("`changes.{name}` must be a number or text")))?;
         // Renaming is one parameter at a time (#4071).
         if let Some((new, _)) = expr::definition(&e).filter(|_| !is_text(s, name.trim(), None)) {
             return Err(bad(cmd, format!("`changes.{name}`: `{new} = …` would rename `{name}`; change it on its own to rename it")));
@@ -748,6 +773,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         if !is_text(s, name.trim(), None) {
             crate::cmd::features::typed(&e).map_err(|why| bad(cmd, format!("`changes.{name}`: {why}")))?;
         }
+        taper_input(s, name.trim(), &mut e)?;
         list.push((name.trim().to_string(), e));
     }
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();

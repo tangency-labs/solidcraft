@@ -4876,6 +4876,31 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
     }
 }
 
+#[test]
+fn a_diameter_taper_is_drawn_and_edited_as_a_ratio() {
+    let mut h = line([20., 20.]);
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    for p in [[5., 5., 0.], [3., 0., 0.]] {
+        h.step(&json!({"move":{"world":p}})).unwrap();
+        h.step(&json!({"click":{"world":p}})).unwrap();
+    }
+    h.step(&json!({"move":{"world":[15,7,0]}})).unwrap();
+    keys(&mut h, "1:10");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper 1:10")));
+    h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+    h.frames(5);
+    assert!(h.widget("1:10").is_some());
+    type_value(&mut h, "-1:10");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper -1:10")));
+}
+
 /// #3320: after a line or a line's end, the X axis is the second pick: an angle from the axis,
 /// and a distance from it. The line is picked off its midpoint, which is a point pick (#4872).
 #[test]
