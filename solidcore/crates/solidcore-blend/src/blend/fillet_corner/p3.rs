@@ -86,7 +86,6 @@
 use std::collections::BTreeMap;
 
 use crate::blend::blend_corner::{BlendCornerEvent, BlendEnd};
-use crate::blend::edge_support::CURVE_TOL;
 use crate::blend::fillet_corner::p1;
 use crate::blend::fillet_corner::p2::find_concave_edgeuses;
 use crate::blend::fillet_corner::topology::{
@@ -111,7 +110,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::{
     edge, vertex as vertex_of, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId,
@@ -1408,24 +1407,15 @@ impl FilletCorner {
                                         reason: MIXED_CORNER_RAILS_CROSS,
                                     });
                                 }
-                                // Not upstream (SolidCraft #23136, #35737): two chamfers'
-                                // corner gets its closing face (`create_planar_surface` of
-                                // the start vertices of its fillet edges) where the faces at
-                                // the vertex other than the chamfered edges' common face are
-                                // planes, or where the edge left sharp is a line: three of
-                                // those vertices lie on it, so the plane through them and the
-                                // rails' crossing holds the whole of it, whatever its two
-                                // faces are. Measured with a cylinder as the common face and
-                                // as one or both of the others: the body checks and the
-                                // volume gained is the integral's within 1e-8
+                                // Not upstream (SolidCraft #23136, #35737, #42911): two
+                                // chamfers' corner gets its closing face, the plane through the
+                                // start vertices of its fillet edges where the edge left sharp
+                                // is a line (it holds that line and the rails' crossing,
+                                // whatever the faces are), else the cone from the rails'
+                                // crossing over the sharp edge's curve
+                                // (`FilletCorner::make_analytic_corner_surface`)
                                 let mut c = make(FilletCornerKind::ThreeByTwoMixed);
-                                c.chamfer = is_chamfer_corner
-                                    && (faces_off_the_common_one_are_planes(
-                                        b,
-                                        vertex,
-                                        edge_of(b, eu0)?,
-                                        edge_of(b, eu1_)?,
-                                    )? || sharp_edge_is_a_line(k, b, solver_eus, &all_eus)?);
+                                c.chamfer = is_chamfer_corner;
                                 Some(c)
                             } else if pinched_across_smooth_edges(
                                 k,
@@ -3111,55 +3101,6 @@ pub const MIXED_CORNER_OF_FOUR_EDGES: &str = "a convex and a concave round meeti
 /// corner (see [`FilletCorner::create`]).
 pub const MIXED_CORNER_RAILS_CROSS: &str =
     "a corner whose edges differ in convexity, where the rails cross, is not supported (#2256)";
-
-/// Not upstream (SolidCraft #23136, #35737): whether the faces at `vertex` are planes,
-/// a face that both `edge1` and `edge2` bound (their common face) left out of the test.
-///
-/// # Errors
-/// Those of the topology reads.
-fn faces_off_the_common_one_are_planes(
-    b: &Brep,
-    vertex: VertexId,
-    edge1: EdgeId,
-    edge2: EdgeId,
-) -> Result<bool> {
-    let of1 = edge::faces(b, edge1, None)?;
-    let of2 = edge::faces(b, edge2, None)?;
-    for face in vertex_of::faces(b, vertex)? {
-        if of1.contains(&face) && of2.contains(&face) {
-            continue;
-        }
-        let surface = b.face(face)?.surface.as_ref();
-        if !surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Not upstream (SolidCraft #35737): whether the edge at the corner that is not filleted (the
-/// one of `all_eus` not among `solver_eus`) is a line along its whole length, by
-/// [`Curve::is_linear`]: a straight spline is one whatever its speed.
-///
-/// # Errors
-/// Those of the topology reads and of the curve's line test.
-fn sharp_edge_is_a_line(
-    k: &Kernel,
-    b: &Brep,
-    solver_eus: &[EdgeuseId],
-    all_eus: &[EdgeuseId],
-) -> Result<bool> {
-    let Some(&sharp) = all_eus.iter().find(|eu| !solver_eus.contains(eu)) else {
-        return Ok(false);
-    };
-    let Some(e) = eu1::edge(b, sharp)? else {
-        return Ok(false);
-    };
-    match edge::curve(b, e)? {
-        Some(curve) => Ok(curve.is_linear(k, CURVE_TOL, false)?.linear),
-        None => Ok(false),
-    }
-}
 
 /// Not upstream (WR-710): whether the filleted edges `edge1` and `edge2` of a 3x2
 /// mixed-convexity corner leave `vertex` along one tangent, within `ang_tol_deg`

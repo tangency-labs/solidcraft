@@ -215,6 +215,7 @@ const OP_TANGENTIAL: &str = "blend::fillet_corner::p1::check_tangential_edgeuse"
 const OP_CONCAVITY: &str = "blend::fillet_corner::p1::check_face_complimentary_corner_concavity";
 const OP_REVOLUTION: &str = "blend::fillet_corner::p1::create_srf_of_revolution";
 const OP_PLANAR: &str = "blend::fillet_corner::p1::create_planar_surface";
+const OP_CONE_OVER_CURVE: &str = "blend::fillet_corner::p1::create_cone_over_curve";
 
 /// The angle limit of `sm_CheckFaceComplimentaryCornerConcavity` ("Here we test against
 /// 2 degrees").
@@ -593,6 +594,79 @@ pub fn create_planar_surface(k: &Kernel, plane_pnts: &[Point3], tol_3d: f64) -> 
             },
         )),
     }
+}
+
+/// Not upstream (SolidCraft #42911): the cone with its apex at `apex` over `directrix`, the
+/// surface swept by the lines from `apex` to the points of `directrix`, for the corner of two
+/// chamfers of opposite convexity whose edge left sharp is no line. That edge's curve,
+/// continued past the corner's vertex to the convex chamfer's rail, is the directrix, and the
+/// rails' crossing is the apex: each line from it to the curve's end runs along the chamfer
+/// there, and the curve itself stays on the face beside it. Over a line it is the plane through
+/// the line and the apex, the face [`create_planar_surface`] makes there.
+///
+/// The surface is the rational B-spline linear from the apex row to the curve's control points.
+/// It faces as the plane through `plane_pnts` does (three points, the corner's in the order
+/// that sets its normal, `(p1 - p0) x (p2 - p0)`), compared at the middle of the directrix.
+///
+/// # Errors
+///
+/// [`CornerPatchMiss::CurveNotBSpline`] for a directrix that is not a B-spline, a line or a
+/// conic; `InvalidInput` for other than three points; those of the ruled surface.
+pub fn create_cone_over_curve(
+    k: &Kernel,
+    apex: Point3,
+    directrix: &Curve,
+    plane_pnts: &[Point3],
+) -> Result<Surface> {
+    use crate::nurbs::srf_basic::Direction as NurbDirection;
+    use crate::nurbs::srf_common::ruled_srf;
+
+    let [p0, p1, p2] = plane_pnts else {
+        return Err(SolidError::invalid_input(
+            OP_CONE_OVER_CURVE,
+            "a cone corner takes three points",
+        ));
+    };
+    let base = match directrix.kind() {
+        CurveKind::BSpline(c) => c.copy(),
+        CurveKind::Ellipse(c) => c.base().copy(),
+        CurveKind::Hyperbola(c) => c.base().copy(),
+        CurveKind::Parabola(c) => c.base().copy(),
+        CurveKind::Line(c) => c.base_with_nurb()?.into_owned(),
+        _ => {
+            return Err(patch_miss(
+                OP_CONE_OVER_CURVE,
+                CornerPatchMiss::CurveNotBSpline {
+                    kind: directrix.kind().name(),
+                },
+            ))
+        }
+    };
+    let mut curve = base.nurb_ref()?.clone();
+    let mut point = BSplineCurve::create_degenerate_curve(3, apex)?
+        .nurb_ref()?
+        .clone();
+
+    // S(u, v) = (1 - v) apex + v C(u) faces S_u x S_v = v C'(u) x (C(u) - apex); built linear
+    // in u instead, it faces the other way
+    let interval = directrix.natural_interval();
+    let mid = interval.mid();
+    let at = directrix.evaluate(k, mid, 1, false, false)?;
+    let (Some(&c), Some(&d)) = (at.first(), at.get(1)) else {
+        return Err(SolidError::invalid_input(
+            OP_CONE_OVER_CURVE,
+            "the directrix gave no tangent",
+        ));
+    };
+    let facing = d.cross(c - apex);
+    let wanted = (*p1 - *p0).cross(*p2 - *p0);
+    let direction = if facing.dot(wanted) >= 0.0 {
+        NurbDirection::V
+    } else {
+        NurbDirection::U
+    };
+    let surface = ruled_srf(&mut point, &mut curve, direction)?;
+    Ok(Surface::from(BSplineSurface::from_nurb(surface, false)))
 }
 
 /// `sm_GetFilletRadius`: the radius and angle span (radians) of the circular arc

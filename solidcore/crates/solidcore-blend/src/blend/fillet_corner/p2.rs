@@ -87,7 +87,7 @@ use crate::blend::fillet_corner::p1::{
     check_face_complimentary_corner_concavity, test_g1_continuity,
 };
 use crate::blend::fillet_corner::p1::{
-    create_planar_surface, create_srf_of_revolution, fillet_radius,
+    create_cone_over_curve, create_planar_surface, create_srf_of_revolution, fillet_radius,
 };
 use crate::blend::fillet_corner::p3::{
     move_vertexuse, primary_eu, set_vertex_point, CornerEnv, CornerPatchEnv, FilletCorner,
@@ -1124,6 +1124,61 @@ impl FilletCorner {
         }
     }
 
+    /// Not upstream (SolidCraft #42911): for the corner of two chamfers of opposite convexity
+    /// whose edge left sharp is no line, the fillet edge along that edge (on its continuation,
+    /// joined to it by the 3x2 patch), the corner's vertex off it (the rails' crossing, the
+    /// cone's apex) and its curve, the cone's directrix: no plane through the corner's points
+    /// holds that edge. `None` for any other corner.
+    ///
+    /// # Errors
+    /// Those of the topology reads and of the line test; `InvalidInput` for a corner whose
+    /// other edges have no vertex off that edge.
+    fn cone_over_sharp_edge(
+        &self,
+        env: &CornerPatchEnv<'_, '_>,
+    ) -> Result<Option<(EdgeId, Point3, Curve)>> {
+        const OP: &str = OP_ANALYTIC;
+        if !self.chamfer
+            || self.kind != crate::blend::fillet_corner::p3::FilletCornerKind::ThreeByTwoMixed
+            || self.edges.len() != 3
+        {
+            return Ok(None);
+        }
+        let b = env.pseudo.brep();
+        let ends = |e: EdgeId| -> Result<[Option<VertexId>; 2]> {
+            let start = edge::start_vertex(b, e)?;
+            Ok([start, edge::other_vertex(b, e, start)?])
+        };
+        for &sharp in &self.edges {
+            if env.pseudo.fillet_edge(sharp)?.fillet_edge_type() != FilletEdgeType::OnExtendEdge {
+                continue;
+            }
+            let curve = b
+                .edge(sharp)?
+                .curve
+                .as_ref()
+                .ok_or_else(|| no_curve(OP, sharp, SM_ERR))?;
+            if ignored(curve.is_line(env.k, 10, self.approx_tol_3d))?
+                .flatten()
+                .is_some()
+            {
+                return Ok(None);
+            }
+            let on_sharp = ends(sharp)?;
+            let mut apex = None;
+            for &other in self.edges.iter().filter(|&&e| e != sharp) {
+                for v in ends(other)?.into_iter().flatten() {
+                    if !on_sharp.contains(&Some(v)) {
+                        apex = Some(env.pseudo.vertex_point(v)?);
+                    }
+                }
+            }
+            let apex = apex.ok_or_else(|| invalid(OP, "cone corner without its apex"))?;
+            return Ok(Some((sharp, apex, curve.clone())));
+        }
+        Ok(None)
+    }
+
     /// [`FilletCorner::make_analytic_corner_surface`] with its `SER` / `NER` exits as
     /// errors.
     #[allow(clippy::too_many_lines)]
@@ -1154,6 +1209,8 @@ impl FilletCorner {
         let mut curves: Vec<Curve> = Vec::new();
         let mut plane_pnts: Vec<Point3> = Vec::new();
         let mut major_arc_index = 0usize;
+
+        let cone_over = self.cone_over_sharp_edge(env)?;
 
         // for every FilletEdge connected to this FilletVertex: check the FilletEdge
         // types, and gather the start points (chamfer), the major arc (rail-rail
@@ -1216,12 +1273,22 @@ impl FilletCorner {
         let surface = if self.chamfer {
             // Create a 'planar' surface - SmPlane for 3pts, SmBSpline BilinearSurface
             // for 4 pts
-            let Some(surface) = soft(create_planar_surface(
-                env.k,
-                &plane_pnts,
-                self.approx_tol_3d,
-            ))?
-            else {
+            // (not upstream, #42911: the cone over a sharp edge that is no line)
+            // (its failure is passed on: no other patch is that cone)
+            let made = match &cone_over {
+                Some((_, apex, directrix)) => Some(create_cone_over_curve(
+                    env.k,
+                    *apex,
+                    directrix,
+                    &plane_pnts,
+                )?),
+                None => soft(create_planar_surface(
+                    env.k,
+                    &plane_pnts,
+                    self.approx_tol_3d,
+                ))?,
+            };
+            let Some(surface) = made else {
                 return Ok(false);
             };
 
@@ -1231,10 +1298,12 @@ impl FilletCorner {
             for (&fillet_edge, curve) in self.edges.iter().zip(&curves) {
                 let prim_eu = primary_eu(env.pseudo, fillet_edge, OP)?;
 
-                // skip FilletEdges which are linear
-                if ignored(curve.is_line(env.k, 10, self.approx_tol_3d))?
-                    .flatten()
-                    .is_some()
+                // skip FilletEdges which are linear (not upstream, #42911: and the sharp edge
+                // a cone is made over, which lies on it)
+                if cone_over.as_ref().is_some_and(|c| c.0 == fillet_edge)
+                    || ignored(curve.is_line(env.k, 10, self.approx_tol_3d))?
+                        .flatten()
+                        .is_some()
                 {
                     continue; // No need to recompute the edge
                 }
