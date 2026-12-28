@@ -4069,7 +4069,7 @@ pub(crate) mod tests {
             ("engine.script", json!({"discard": true, "commands": [step("file.new", json!({}))]})),
             ("engine.batch", json!({"discard": true, "commands": [step("file.new", json!({}))]})),
             ("document.import", json!({"text": text})),
-            ("ui.start", json!({"command": "file.new"})),
+            // New Design started this way opens a tab of its own; Revert to Saved runs.
             ("ui.start", json!({"command": "file.revert_saved"})),
             ("ui.intent", search("file.revert_saved", "file.revert_saved")),
             ("ui.intent", typed("file.new {}")),

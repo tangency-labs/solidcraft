@@ -2557,13 +2557,23 @@ fn drops_changes(id: &str, params: Option<&Value>) -> Option<&'static str> {
     drops.then_some(id)
 }
 
+/// [`drops_changes`] for a command started as a button does (`ui.start`, a result of the command
+/// search): one with no dialog runs, but New Design opens a tab of its own.
+fn start_drops_changes(id: &str) -> Option<&'static str> {
+    drops_changes(id, None).filter(|id| *id != "file.new")
+}
+
 /// The command a `ui.intent` runs from the command search that drops the unsaved changes of the
-/// design in front. A typed line that can't be read yet (`unread`) counts with its worst parameters.
+/// design in front. A typed line runs with its parameters; one that can't be read yet (`unread`)
+/// counts with its worst.
 fn intent_drops_changes(app: &SolveApp, p: &Value) -> Option<&'static str> {
     app.intent_commands(p).iter().find_map(|step| {
-        let worst = json!({"discard": true});
-        let params = if step["unread"] == true { Some(&worst) } else { step.get("params") };
-        drops_changes(step.get("command")?.as_str()?, params)
+        let id = step.get("command")?.as_str()?;
+        match step.get("unread").and_then(Value::as_bool) {
+            Some(true) => drops_changes(id, Some(&json!({"discard": true}))),
+            Some(false) => drops_changes(id, step.get("params")),
+            None => start_drops_changes(id),
+        }
     })
 }
 
@@ -2581,8 +2591,8 @@ fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<
     // As `document.list` names it.
     let front = format!("`{}` ({})", tab_name(app, &app.session), app.session.document_id);
     let command = match req.method.as_str() {
-        // Starting a command that has no dialog runs it.
-        "engine.execute" | "command" | "ui.start" => of(p)?,
+        "engine.execute" | "command" => of(p)?,
+        "ui.start" => start_drops_changes(p["command"].as_str()?)?,
         "document.close" => drops_changes("document.close", Some(p))?,
         // Its design takes the place of the one in front.
         "document.import" => "document.import",
