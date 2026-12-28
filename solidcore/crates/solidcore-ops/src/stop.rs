@@ -839,12 +839,12 @@ fn runs_around(record: &Record, kept: &[bool], cut: &[bool], far: &[bool]) -> Re
                 .any(|u| kept.get(u.face as usize).copied().unwrap_or(false))
         })
         .collect();
-    let parent = joined(record, &touches_kept);
+    let mut parent = joined(record, &touches_kept);
     let mut tails = BTreeSet::new();
     for (edge, far) in record.edges.iter().zip(far) {
         if *far {
             for u in &edge.uses {
-                tails.insert(root(&parent, u.face as usize));
+                tails.insert(root(&mut parent, u.face as usize));
             }
         }
     }
@@ -855,7 +855,7 @@ fn runs_around(record: &Record, kept: &[bool], cut: &[bool], far: &[bool]) -> Re
         }
         for u in &edge.uses {
             let f = u.face as usize;
-            if !kept.get(f).copied().unwrap_or(false) && !tails.contains(&root(&parent, f)) {
+            if !kept.get(f).copied().unwrap_or(false) && !tails.contains(&root(&mut parent, f)) {
                 return Err(Error::Unsupported(
                     "part of the extension runs on past the side of the body it would stop at",
                 ));
