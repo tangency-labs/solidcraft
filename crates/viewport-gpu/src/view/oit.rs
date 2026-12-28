@@ -57,6 +57,7 @@ pub(super) struct Targets {
     reveal: wgpu::TextureView,
     reveal_resolve: Option<wgpu::TextureView>,
     bind: wgpu::BindGroup,
+    _textures: Vec<crate::GpuTex>,
 }
 
 impl Targets {
@@ -209,22 +210,24 @@ impl Pipelines {
     /// The targets for a frame of `size` pixels at `samples` per pixel.
     pub fn targets(&self, device: &wgpu::Device, size: [u32; 2], samples: u32) -> Targets {
         let samples = samples.max(1);
-        let texture = |label: &str, format, samples, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: samples,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+        let mut textures = Vec::with_capacity(if samples > 1 { 4 } else { 2 });
+        let mut texture = |label: &str, format, samples, usage| {
+            let tex = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            }));
+            let view = tex.create_view(&Default::default());
+            textures.push(tex);
+            view
         };
         let read = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let pair = |label: &str, format| {
+        let mut pair = |label: &str, format| {
             if samples > 1 {
                 (texture(label, format, samples, wgpu::TextureUsages::RENDER_ATTACHMENT), Some(texture(label, format, 1, read)))
             } else {
@@ -241,7 +244,7 @@ impl Pipelines {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(reveal_resolve.as_ref().unwrap_or(&reveal)) },
             ],
         });
-        Targets { size, accum, accum_resolve, reveal, reveal_resolve, bind }
+        Targets { size, accum, accum_resolve, reveal, reveal_resolve, bind, _textures: textures }
     }
 
     /// The pass that gathers the see-through surfaces (`draw` records them), against `depth`.

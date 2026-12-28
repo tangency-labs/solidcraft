@@ -202,7 +202,7 @@ impl CloudPipes {
 struct Uploaded {
     version: u64,
     kinds: [Option<Batch>; 3],
-    style: wgpu::Buffer,
+    style: crate::GpuBuf,
     bind: wgpu::BindGroup,
 }
 
@@ -212,7 +212,7 @@ pub(super) struct CloudDraws {
     clouds: std::collections::HashMap<u128, Uploaded>,
     /// Made with the first cloud, and written through the queue: a buffer mapped while the
     /// viewport's pipelines compile makes Safari wait for them, and after 15 s it gives an empty one.
-    bead: Option<wgpu::Buffer>,
+    bead: Option<crate::GpuBuf>,
 }
 
 impl CloudDraws {
@@ -226,16 +226,17 @@ impl CloudDraws {
             // Without a bead only the segments are left out, and the next frame asks again.
             self.bead = crate::buffer_write(device, queue, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX)
                 .inspect_err(|e| WARNED.call_once(|| log::warn!("point cloud line segments are not drawn: {e}")))
-                .ok();
+                .ok()
+                .map(crate::GpuBuf::new);
         }
         for c in clouds {
             if self.clouds.get(&c.id).is_none_or(|u| u.version != c.version) {
-                let style = device.create_buffer(&wgpu::BufferDescriptor {
+                let style = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("sc_cloud_style"),
                     size: STYLE_SIZE,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
+                }));
                 let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("sc_cloud_style"),
                     layout: &pipes.layout,

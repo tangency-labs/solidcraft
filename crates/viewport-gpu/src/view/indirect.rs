@@ -54,8 +54,8 @@ struct Group {
 /// and the meshes already there are not uploaded again. Every arena made over the same buffers
 /// takes room from one shared mark, so two never write to the same bytes.
 pub(super) struct Arena {
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    vertices: crate::GpuBuf,
+    indices: crate::GpuBuf,
     /// The buffers' sizes (bytes: vertices, indices).
     room: [u64; 2],
     /// Bytes of each buffer taken by any arena over them (the rest is free).
@@ -205,8 +205,8 @@ pub(super) struct Indirect {
     arena: Arc<Arena>,
     entries: Vec<Entry>,
     groups: Vec<Group>,
-    args: Option<wgpu::Buffer>,
-    instances: Option<(wgpu::Buffer, u64)>,
+    args: Option<crate::GpuBuf>,
+    instances: Option<(crate::GpuBuf, u64)>,
     /// Each group's triangles drawn by the last [`Indirect::write`] (the draw statistics).
     triangles: Vec<u64>,
     /// Which of the scene's instanced draws are drawn here (the others on their own).
@@ -265,7 +265,7 @@ impl Indirect {
     }
 
     /// Draw from the arguments (from 0) and placements a GPU cull fills ([`super::gpu_cull`]).
-    pub(super) fn cull_on_gpu(&mut self, args: wgpu::Buffer, instances: wgpu::Buffer, size: u64) {
+    pub(super) fn cull_on_gpu(&mut self, args: crate::GpuBuf, instances: crate::GpuBuf, size: u64) {
         self.args = Some(args);
         self.instances = Some((instances, size));
         self.on_gpu = true;
@@ -285,7 +285,7 @@ impl Indirect {
     /// The buffer the draw arguments are drawn from (for tests).
     #[cfg(test)]
     pub(super) fn args(&self) -> Option<wgpu::Buffer> {
-        self.args.clone()
+        self.args.as_ref().map(|b| (**b).clone())
     }
 
     /// Drop the argument buffer to simulate a refused allocation (for tests).
@@ -295,7 +295,7 @@ impl Indirect {
     }
 
     /// The buffer the placements are drawn from.
-    pub(super) fn instances(&self) -> Option<wgpu::Buffer> {
+    pub(super) fn instances(&self) -> Option<crate::GpuBuf> {
         self.instances.as_ref().map(|(b, _)| b.clone())
     }
 
@@ -365,7 +365,7 @@ impl Indirect {
         if was_on_gpu || self.args.is_none() {
             // Leaving a GPU cull (or retrying after a refused allocation): allocate a private
             // argument buffer instead of writing into the shared GPU-cull buffer.
-            self.args = crate::buffer_init(device, "sc_indirect_args", &args, Self::args_usage()).ok();
+            self.args = crate::buffer_init(device, "sc_indirect_args", &args, Self::args_usage()).ok().map(crate::GpuBuf::new);
         } else if let Some(buffer) = &self.args {
             queue.write_buffer(buffer, 0, &args);
         }
@@ -380,12 +380,12 @@ impl Indirect {
             // Room to grow, so a camera move that brings a few more placements into view does
             // not make a buffer each frame.
             let size = need.saturating_mul(3) / 2;
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            let buffer = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sc_indirect_instances"),
                 size,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
+            }));
             self.instances = Some((buffer, size));
         }
         if let Some((buffer, _)) = &self.instances {
