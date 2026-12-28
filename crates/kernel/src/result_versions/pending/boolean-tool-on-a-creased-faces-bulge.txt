@@ -1,0 +1,1 @@
+boolean: a cut, join or intersect whose tool meets a face only where it bulges out of its edges at creases inside it takes that face into account; it was passed over, a cut left the tool out and a join counted the common part twice (#40382)

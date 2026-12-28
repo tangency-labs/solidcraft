@@ -200,10 +200,12 @@ use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
+mod cut_rounds;
 mod holes;
 pub mod lumps;
 mod pockets;
 mod slide;
+mod split_rounds;
 mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
@@ -1179,6 +1181,10 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37981) Whether only the blends in an inside
     /// corner of a moved face follow ([`Self::inside_corners`]).
     inside_only: bool,
+    /// (not in the fork, tangency-labs/solidcraft#40886) Whether the clean rounds picked with both
+    /// faces they roll on are taken off and put back at their new radii, and not moved as faces
+    /// ([`Self::offset_faces_or_put_rounds_back`]'s second try).
+    put_back: bool,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
@@ -6276,7 +6282,7 @@ impl OffsetFacesExecutive {
                 .into_iter()
                 .filter_map(|f| b.face(f).ok()?.surface.as_ref()),
         );
-        let mut r = self.offset_faces_or_leave_rounds(k, b, faces, distance);
+        let mut r = self.offset_faces_or_put_rounds_back(k, b, faces, distance);
         if r.is_ok() {
             r = local_operation::keep_analytic(k, b, &rounds).map(|kept| self.rounds_kept = kept);
         }
@@ -6710,6 +6716,65 @@ impl OffsetFacesExecutive {
         local_operation_simple(k, b, &faces, onto)
     }
 
+    /// Not in the fork (tangency-labs/solidcraft#40886): [`Self::offset_faces_or_leave_rounds`], a
+    /// move refused because a meeting of the moved surfaces, or a moved surface's own seam, could
+    /// not be proved, made again from the body as it was with the clean rounds between two moved
+    /// faces put back at their new radii. A ball of radius `r` that rolls on two faces has its
+    /// centre at `r` from both; moved by `d`, the faces are `r ± d` from that centre, so the round's
+    /// own offset is the round of the radius `r ± d` between the moved faces (`r + d` on a convex
+    /// edge, `r − d` in a concave one): the two ways make one body. Moving the round's surface needs
+    /// its meetings with the faces it touches proved, which a round that runs round a post, or
+    /// along a curve that is no circle, has no proof for; rolled again it needs only the faces' own
+    /// crossing. That failing too, the first refusal stands.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::offset_faces_or_leave_rounds`].
+    fn offset_faces_or_put_rounds_back(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+    ) -> Result<()> {
+        self.put_back = false;
+        let first = match b.with_rollback(
+            |b| self.offset_faces_or_leave_rounds(k, b, faces, distance),
+            Result::is_ok,
+        ) {
+            // (a round and the two faces it rolls on)
+            Err(e)
+                if faces.len() > 2
+                    && matches!(
+                        e.offset_failure(),
+                        Some(
+                            OffsetFailure::ReachUncertified { .. }
+                                | OffsetFailure::SeamOpened { .. }
+                        )
+                    ) =>
+            {
+                e
+            }
+            r => return r,
+        };
+        let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        self.put_back = true;
+        let second = b.with_rollback(
+            |b| self.offset_faces_or_leave_rounds(k, b, faces, distance),
+            Result::is_ok,
+        );
+        self.put_back = false;
+        match second {
+            Err(e) if !e.is_unported_or_cancelled() => {
+                self.stand_by(first, refusal, reason, followed)
+            }
+            r => r,
+        }
+    }
+
     /// Not in the fork (tangency-labs/solidcraft#37278): [`Self::offset_faces_editing`], a move that
     /// is refused with rounds only the trim tells of made again from the body as it was with those
     /// rounds left where they are ([`TrimmedRounds::Stay`]). A lug's round tip made by joining a
@@ -6906,7 +6971,9 @@ impl OffsetFacesExecutive {
         if !Self::plain_holes(k, b, faces, tol)?.is_empty() {
             let kept = crate::boolean::merge::p3::copy_brep(k, b, None, None, true, true)?;
             let blends = self.collect(k, b, faces, tol)?;
-            let first = match self.follow(k, b, blends, Move::By { distance, tol }) {
+            let how = Move::By { distance, tol };
+            self.refuse_cut_rounds(k, b, faces, &blends, how, tol)?;
+            let first = match self.follow(k, b, blends, how) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Err(e) => e,
@@ -6954,6 +7021,7 @@ impl OffsetFacesExecutive {
         tol: f64,
     ) -> Result<()> {
         let mut blends = self.collect(k, b, faces, tol)?;
+        self.refuse_cut_rounds(k, b, faces, &blends, how, tol)?;
         blends.retain(|x| !picked.iter().any(|p| p.blend == x.blend));
         let first_picked = blends.len();
         blends.extend(picked);
@@ -7041,6 +7109,11 @@ impl OffsetFacesExecutive {
         let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
+        // (tangency-labs/solidcraft#41440) a corner that a hole cuts through is none of `blends`: with
+        // the boss's foot off, the side would move and leave it behind
+        if split_rounds::any_split_round(k, b, faces, tol)? {
+            return self.stand_by(first, refusal, reason, followed);
+        }
         let own = blends.len();
         let over: Vec<FaceId> = blends.iter().filter_map(|x| x.blend).collect();
         let second = match self.with_rounds_at_their_ends(k, b, &mut blends, 0, faces, tol, &over) {
@@ -7214,7 +7287,9 @@ impl OffsetFacesExecutive {
     /// back, or one [`Self::recognised`] cannot read). Only a face proven a clean round takes
     /// the round's path. A clean round picked with both faces it rolls on (an outside Shell
     /// moves every wall) moves as a face too: the three offsets are tangent again, the round's
-    /// on its own axis.
+    /// on its own axis. Where that move is refused, it is put back at its new radius after all
+    /// ([`Self::offset_faces_or_put_rounds_back`]): the ball's centre stays where it is, so that
+    /// radius is `r + distance` on a convex edge and `r − distance` in a concave one.
     ///
     /// # Errors
     ///
@@ -7232,23 +7307,35 @@ impl OffsetFacesExecutive {
     ) -> Result<(Vec<Followed>, Vec<FaceId>)> {
         let mut rounds = Vec::new();
         let mut others = Vec::new();
+        let mut put_back = false;
         for &f in faces {
             // (a face IdentifyFillet or `recognised` cannot read is not proven a round: it
             // moves, and the move reports what it meets)
-            let id = identify_fillet(
-                k,
-                b,
-                f,
-                &IdentifyFilletOptions {
-                    tol_3d: tol,
-                    tangency_tol_deg: TANGENCY_TOL_DEG,
-                    require_tangent: true,
-                    require_manifold: true,
-                    want_min_max_radii: false,
-                },
-            );
-            let recognised = match id {
+            let options = IdentifyFilletOptions {
+                tol_3d: tol,
+                tangency_tol_deg: TANGENCY_TOL_DEG,
+                require_tangent: true,
+                require_manifold: true,
+                want_min_max_radii: false,
+            };
+            let recognised = match identify_fillet(k, b, f, &options) {
                 Ok(id) if id.is_fillet => Self::recognised(k, b, f, &id, tol, &[]).ok(),
+                // (put back, a round whose surface runs on past its contact lines counts too; a
+                // face that is none keeps its surface whole)
+                Ok(_) if self.put_back => {
+                    let found = b.with_rollback(
+                        |b| {
+                            trimmed_round(k, b, f, &options)?
+                                .map(|id| Self::recognised(k, b, f, &id, tol, &[]))
+                                .transpose()
+                        },
+                        |r| matches!(r, Ok(Some(Recognised::Blend(..)))),
+                    );
+                    match found {
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        found => found.ok().flatten(),
+                    }
+                }
                 Ok(_) | Err(_) => None,
             };
             let Some(Recognised::Blend(mut round, bulge)) = recognised else {
@@ -7266,10 +7353,16 @@ impl OffsetFacesExecutive {
             for rail in round.rails.iter().flatten() {
                 rolls_on.push(face_across(b, *rail, f)?);
             }
-            if rolls_on
-                .iter()
-                .all(|s| s.is_some_and(|s| faces.contains(&s)))
-            {
+            // (with the features standing on them off, only the rounds are asked again, and the
+            // faces they roll on are marked)
+            let between_moved = rolls_on.iter().all(|s| {
+                s.is_some_and(|s| {
+                    faces.contains(&s)
+                        || (self.put_back
+                            && FollowedBlendMark::has(b, Some(EntityRef::Face(s)), MARK_MOVED))
+                })
+            });
+            if between_moved && !self.put_back {
                 others.push(f);
                 continue;
             }
@@ -7281,10 +7374,12 @@ impl OffsetFacesExecutive {
             })?;
             let with_surface = b.faceuse(outer)?.orientation == OrientType::Same;
             let away = (bulge > 0.0) == with_surface;
-            let radius = if away {
-                round.size - distance
-            } else {
+            // (between two moved faces the ball's centre stays, so the radius takes the move with
+            // the other sign than where the round alone is dragged)
+            let radius = if away == between_moved {
                 round.size + distance
+            } else {
+                round.size - distance
             };
             let positive = radius > 0.0;
             if !positive {
@@ -7302,7 +7397,15 @@ impl OffsetFacesExecutive {
                 ));
             }
             round.size = radius;
+            put_back |= between_moved;
             rounds.push(*round);
+        }
+        if self.put_back && !put_back {
+            return Err(self.refuse(
+                OffsetFacesRefusal::Unsupported,
+                "no picked round rolls on two picked faces",
+                None,
+            ));
         }
         Ok((rounds, others))
     }
