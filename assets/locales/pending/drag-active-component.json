@@ -1,0 +1,34 @@
+{
+  "en": {
+    "navbar.drag_scope.active": "Active component's parts",
+    "ui.drag_scope_outside_active": "Drag is set to Active component's parts: {name} is not in a component inside the active one, so it stays where it is."
+  },
+  "ar": {
+    "navbar.drag_scope.active": "أجزاء المكوّن النشط",
+    "ui.drag_scope_outside_active": "السحب مضبوط على أجزاء المكوّن النشط: {name} ليس في مكوّن داخل المكوّن النشط، لذا يبقى في مكانه."
+  },
+  "de": {
+    "navbar.drag_scope.active": "Teile der aktiven Komponente",
+    "ui.drag_scope_outside_active": "Ziehen ist auf Teile der aktiven Komponente gestellt: {name} liegt in keiner Komponente innerhalb der aktiven und bleibt deshalb, wo es ist."
+  },
+  "he": {
+    "navbar.drag_scope.active": "חלקי הרכיב הפעיל",
+    "ui.drag_scope_outside_active": "הגרירה מוגדרת לחלקי הרכיב הפעיל: {name} אינו נמצא ברכיב שבתוך הרכיב הפעיל, ולכן הוא נשאר במקומו."
+  },
+  "ja": {
+    "navbar.drag_scope.active": "アクティブなコンポーネントの部品",
+    "ui.drag_scope_outside_active": "ドラッグがアクティブなコンポーネントの部品に設定されています：{name} はアクティブなコンポーネント内のコンポーネントにないため、その場に留まります。"
+  },
+  "ko": {
+    "navbar.drag_scope.active": "활성 구성 요소의 부품",
+    "ui.drag_scope_outside_active": "끌기가 활성 구성 요소의 부품으로 설정되어 있습니다: {name}은(는) 활성 구성 요소 안의 구성 요소에 없으므로 제자리에 있습니다."
+  },
+  "vi": {
+    "navbar.drag_scope.active": "Các phần của cụm chi tiết đang kích hoạt",
+    "ui.drag_scope_outside_active": "Kéo đang đặt là Các phần của cụm chi tiết đang kích hoạt: {name} không nằm trong cụm chi tiết nào bên trong cụm chi tiết đang kích hoạt nên giữ nguyên vị trí."
+  },
+  "zh": {
+    "navbar.drag_scope.active": "活动组件的内容",
+    "ui.drag_scope_outside_active": "拖动设置为活动组件的内容：{name} 不在活动组件内的任何组件中，因此保持不动。"
+  }
+}

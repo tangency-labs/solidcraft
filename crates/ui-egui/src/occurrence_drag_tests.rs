@@ -386,6 +386,64 @@ fn on_subassembly_a_part_in_a_free_subassembly_moves_inside_it() {
     assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 20.0, 0.0)) < 0.5, "Whole assembly moves the subassembly: {:?}", origin(&h, &[free]));
 }
 
+/// With Drag set to Active component's parts, the active component says what a drag moves: a tool
+/// head with no body of its own, holding a hot end of two parts, inside a free printer. With the
+/// printer active the tool head moves as one group, with the tool head active the hot end does,
+/// with the design active the printer does, and a part outside the active component stays.
+#[test]
+fn on_active_component_a_nested_subassembly_moves_as_a_group() {
+    let (mut h, base, printer) = two_parts();
+    let component = |h: &Harness, occurrence: u64| h.app.session.doc.occurrences.iter().find(|o| o.id == occurrence).map_or(0, |o| o.component);
+    let inside = |h: &mut Harness, parent: u64, name: &str| {
+        run(h, "component.activate", json!({ "component": component(h, parent) }));
+        run(h, "component.create", json!({ "name": name }))["occurrence"].as_u64().expect("occurrence")
+    };
+    let head = inside(&mut h, printer, "Tool head");
+    let hot_end = inside(&mut h, head, "Hot end");
+    let nozzle = inside(&mut h, hot_end, "Nozzle");
+    run(&mut h, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [40, 0, 0]}));
+    let heater = inside(&mut h, hot_end, "Heater");
+    run(&mut h, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [50, 0, 0]}));
+    let paths = [
+        vec![printer],
+        vec![printer, head],
+        vec![printer, head, hot_end],
+        vec![printer, head, hot_end, nozzle],
+        vec![printer, head, hot_end, heater],
+    ];
+    run(&mut h, "assembly.drag_scope", json!({"scope": "active"}));
+    // The occurrence whose component is active, and how many of `paths` stay: those above what moves.
+    for (active, stay) in [(0, 0), (printer, 1), (head, 2), (hot_end, 3)] {
+        let target = component(&h, active);
+        run(&mut h, "component.activate", json!({ "component": target }));
+        h.frames(2);
+        let before: Vec<Vec3> = paths.iter().map(|p| origin(&h, p)).collect();
+        let (a, b) = (screen(&mut h, Vec3::new(42.0, 2.0, 4.0)), screen(&mut h, Vec3::new(42.0, 22.0, 4.0)));
+        press_and_move(&mut h, a, b, Default::default());
+        release(&mut h, b);
+        for (k, (path, was)) in paths.iter().zip(&before).enumerate() {
+            // Inside the hot end the nozzle moves on its own, and the heater beside it stays.
+            let moves = k >= stay && !(active == hot_end && path.last() == Some(&heater));
+            let by = origin(&h, path) - *was;
+            let wanted = Vec3::new(0.0, if moves { 20.0 } else { 0.0 }, 0.0);
+            assert!(by.dist(wanted) < 0.5, "active {active}, {path:?}: {by:?}, not {wanted:?}");
+        }
+        run(&mut h, "edit.undo", json!({}));
+        assert!(paths.iter().zip(&before).all(|(p, was)| origin(&h, p).dist(*was) < 1e-9), "one undo step");
+    }
+    // The base is not inside the active tool head: it stays, and the status line says why.
+    run(&mut h, "occurrence.ground", json!({"occurrence": base, "grounded": false}));
+    let target = component(&h, head);
+    run(&mut h, "component.activate", json!({ "component": target }));
+    h.frames(2);
+    let (stays, steps) = (world(&h, &[base]), h.app.session.undo.len());
+    let (a, b) = (screen(&mut h, Vec3::new(0.0, 0.0, 10.0)), screen(&mut h, Vec3::new(0.0, 20.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert_eq!((world(&h, &[base]), h.app.session.undo.len()), (stays, steps));
+    assert!(status(&h).contains("Active component's parts"), "{}", status(&h));
+}
+
 /// Align follows the Drag choice as a drag does: on Subassembly, aligning a face of a free part
 /// inside a free subassembly to the base's top moves the part, flush, and leaves the
 /// subassembly's placement exactly where it is.

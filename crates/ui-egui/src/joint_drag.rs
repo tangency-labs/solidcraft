@@ -246,7 +246,13 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     }
     let Some((body, at)) = crate::occurrence_drag::grabbed_face(app, proj, p) else { return false };
     let s = &app.session;
-    let Some(path) = crate::dialogs_assembly::placement_of_body(s, &body) else { return false };
+    let Some(mut path) = crate::dialogs_assembly::placement_of_body(s, &body) else { return false };
+    // Drag set to Active component's parts: the joints of the placement directly inside the
+    // active one move it, not those further in; a part outside the active component stays.
+    if crate::drag_scope::follows_active(app) {
+        let Some(within) = crate::occurrence_drag::within_active(app, &path) else { return false };
+        path = within;
+    }
     let Some(&occurrence) = path.last().filter(|o| **o != 0) else { return false };
     // A part inside a linked subassembly has no joint of its own: the joints its subassembly's
     // occurrence has move it, the copy grabbed and no other. It is asked for by its placement.
