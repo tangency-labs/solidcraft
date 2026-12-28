@@ -5094,7 +5094,7 @@ mod tests {
                 ],
             )
         };
-        let none = [false; 6];
+        let none = [false; 7];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5106,7 +5106,7 @@ mod tests {
         );
         let one_patch = ContactReadings::default().one_patch();
         assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
-        let taken: [Take; 6] = [
+        let taken: [Take; 7] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
