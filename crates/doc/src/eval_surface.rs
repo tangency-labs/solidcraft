@@ -2856,8 +2856,6 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
     }
     let rounded = match round(&sewn.body, &picks, true) {
         Ok(rounded) => rounded,
-        // (Not [`halted`]: a seam whose blend fails inside the kernel as it is may still build with its
-        // ends apart, as it always has; where it doesn't, that failure is the one returned.)
         Err(e) if stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(e) => {
             // The code of the blend as it is, before the try below fails with its own.
