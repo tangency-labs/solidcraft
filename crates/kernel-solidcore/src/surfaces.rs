@@ -2048,13 +2048,25 @@ pub(crate) fn nearest_parameter_in(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, sa
 /// neighbours agree (outward on a solid). The result's history is over `bodies`: each face the one
 /// it was sewn from, each edge the edges sewn into it.
 pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
-    stitch_using(bodies, tol, Sew::Plain, false, None)
+    stitch_using(bodies, tol, Sew::Construction, false, None)
+}
+
+/// [`stitch`] for sheets a user sees each side of (Midsurface's): where more than two end on one
+/// seam, two that run on into each other across it are joined there if the order they are picked
+/// in left them facing opposite ways (`solidcore_ops::stitch::stitch_sheets`).
+pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, Sew::Sheets, false, None)
 }
 
 /// Sew for the explicit Sew command, using its requested gap limit in both sewing passes. A gap
 /// wider than a body may have is refused ([`within_widest_gap`]).
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Requested, false, None)
+}
+
+/// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
+pub fn stitch_sheets_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, Sew::RequestedSheets, false, None)
 }
 
 /// [`stitch`] of the faces a file's import read one by one: in a part with very long edges, the long
@@ -2064,14 +2076,21 @@ pub(crate) fn stitch_imported(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Imported, false, None)
 }
 
-/// Which of SMLib's stitches sews.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Which of the kernel's sewings a stitch runs.
+#[derive(Clone, Copy)]
 enum Sew {
-    /// At the tolerance given, widened by the items' own.
-    Plain,
-    /// Explicit Sew: at the gap limit given.
+    /// Pieces an operation made, joined in their order.
+    Construction,
+    /// [`Sew::Construction`] with the body's tolerance left as the stitch gives it.
+    Uncovered,
+    /// Sheets a user sees each side of ([`stitch_sheets`]).
+    Sheets,
+    /// The Sew command's ([`stitch_at_requested_tolerance`]).
     Requested,
-    /// [`Sew::Plain`] for the faces a file's import read.
+    /// The Sew command's, for sheets a user sees each side of
+    /// ([`stitch_sheets_at_requested_tolerance`]).
+    RequestedSheets,
+    /// [`Sew::Construction`] for the faces a file's import read ([`stitch_imported`]).
     Imported,
 }
 
@@ -2080,7 +2099,7 @@ enum Sew {
 /// sewing numbers them by how the bodies met, which a caller that has to keep an earlier
 /// numbering cannot rely on.
 pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body> {
-    stitch_using(bodies, tol, Sew::Plain, false, Some(rank))
+    stitch_using(bodies, tol, Sew::Construction, false, Some(rank))
 }
 
 /// The body each face of `bodies` sewn as [`stitch`] sews them comes from, in the sewn body's
@@ -2101,9 +2120,16 @@ pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
 /// [`stitch`] (with `requested`, [`stitch_at_requested_tolerance`]) for a result that stays a
 /// surface: where its shells close it holds nothing, as [`as_surface`] makes a solid, so
 /// [`Body::is_surface`] says a surface and its volume is 0. A later stitch of it makes the solid.
-/// Its faces, edges and history are the stitch's.
-pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
-    stitch_using(bodies, tol, if requested { Sew::Requested } else { Sew::Plain }, true, None)
+/// Its faces, edges and history are the stitch's. With `one_way`, sheets are joined at a seam as
+/// [`stitch_sheets`] does.
+pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool, one_way: bool) -> Result<Body> {
+    let sew = match (requested, one_way) {
+        (false, false) => Sew::Construction,
+        (false, true) => Sew::Sheets,
+        (true, false) => Sew::Requested,
+        (true, true) => Sew::RequestedSheets,
+    };
+    stitch_using(bodies, tol, sew, true, None)
 }
 
 /// A stitch's result `body` with nothing inside ([`emptied`]), in the same order. The stitch's
@@ -2162,7 +2188,7 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
         let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, sew, rank.as_deref())?;
         (kept(body)?, h)
     };
-    if sew == Sew::Requested {
+    if matches!(sew, Sew::Requested | Sew::RequestedSheets) {
         within_widest_gap(body.record())?;
     }
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
@@ -2249,10 +2275,11 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
         let sheets = Pieces::of(body.record(), &[]);
         let meetings = meetings(body)?;
         if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| sheets.piece_of(o) == sheets.piece_of(m.face))) {
-            return Err(refused_where_sheets_meet(m.at, "a sheet that comes back to the place"));
+            return Err(refused_where_sheet_comes_back(body, m.at));
         }
         if sheets.count > 1 {
-            let walls = thicken_sheet_by_sheet(body, &sheets, thickness, symmetric, every_wall)?;
+            let walls =
+                thicken_sheet_by_sheet(body, &sheets, thickness, symmetric, every_wall).map_err(|refused| with_ways_out(body, symmetric, refused))?;
             // Only a centred wall can recover a mitre across an open seam. Keep
             // junctions (#37023) and walls that stayed apart sheet by sheet.
             if !symmetric || !meetings.is_empty() || walls.material_region_count() >= sheets.count {
@@ -2277,7 +2304,7 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
         match flat_walls(body, thickness, symmetric).map(whole) {
             Some(Err(stopped @ KernelError::Stopped(_))) => Err(stopped),
             Some(Ok(walls)) => Ok(walls),
-            Some(Err(_)) | None => Err(refused),
+            Some(Err(_)) | None => Err(with_ways_out(body, symmetric, refused)),
         }
     })
 }
@@ -2342,6 +2369,33 @@ fn missing_part(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, 
 fn skins_at(at: Vec3, normal: Vec3, thickness: f64, symmetric: bool) -> [[f64; 3]; 2] {
     let parts = if symmetric { [0.5, -0.5] } else { [0.0, 1.0] };
     parts.map(|part| a3(at + normal * (part * thickness)))
+}
+
+/// `refused`, the kernel's failure to thicken the sheet `body`, with what else to try where it has
+/// two faces or more, each flat or a cylinder's. Thickened one by one, half to each side, every
+/// face's wall reaches over its neighbours' at the seams, so Combine joins them into one solid
+/// (#41784); to one side only, two walls can meet in no more than a line. Where one side of the
+/// sheet is refused the other may build. Any other refusal, one that says what to change among
+/// them, is left as it is, and so is one that names this way already: from a sheet of `body`
+/// thickened by itself, or of a wall that would miss a part ([`with_every_face`]).
+fn with_ways_out(body: &Body, symmetric: bool, refused: KernelError) -> KernelError {
+    let unsaid = matches!(&refused, KernelError::Wrapper { note, .. } if !note.contains("thicken its faces one by one"));
+    if !unsaid || !faces_thicken_one_by_one(body) {
+        return refused;
+    }
+    let other_side = if symmetric { "" } else { ", or try the other side" };
+    crate::failure::and_said(refused, &format!("; {ONE_BY_ONE}{other_side}"))
+}
+
+/// What to do with a sheet that is refused, where [`faces_thicken_one_by_one`].
+const ONE_BY_ONE: &str = "Unstitch the surface, thicken its faces one by one, half to each side (Symmetric), and join the walls with Combine";
+
+/// Whether the sheet `body` has two faces or more, each flat or a cylinder's: each thickens by
+/// itself, and [`ONE_BY_ONE`] is a way out.
+fn faces_thicken_one_by_one(body: &Body) -> bool {
+    let faces = body.face_count();
+    let plain = |face: usize| body.planar_face(face).is_some() || crate::topo::cylinder_face(body, face).is_some();
+    body.is_surface() && faces >= 2 && (0..faces).all(plain)
 }
 
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
@@ -2593,11 +2647,13 @@ fn sheets_of(r: &Brep) -> Vec<usize> {
     (0..r.faces.len()).map(|f| root(&mut parent, f)).collect()
 }
 
-/// The refusal of [`thicken`] where more than two sheets meet, at the edge through `at`.
-fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
+/// The refusal of [`thicken`] where more than two sheets meet, at the edge through `at`, and one of
+/// them comes back to that edge. Neither the other side nor another thickness helps there.
+fn refused_where_sheet_comes_back(body: &Body, at: Vec3) -> KernelError {
     let mm = crate::blend::trimmed_mm;
+    let way_out = if faces_thicken_one_by_one(body) { ONE_BY_ONE } else { "thicken each sheet on its own" };
     invalid(format!(
-        "not supported yet: thickening {why} where more than two sheets meet, at the edge through ({}, {}, {}) mm: thicken each sheet on its own",
+        "not supported yet: thickening a sheet that comes back to the place where more than two sheets meet, at the edge through ({}, {}, {}) mm: {way_out}",
         mm(at.x),
         mm(at.y),
         mm(at.z)
@@ -3358,7 +3414,7 @@ fn followed_into(c: &Canonical, offsets: &Offsets, followed: &[Followed]) -> Fol
 /// come from those of `r` that `followed` names. The gap solidcore keeps
 /// between a tube's edges round a turn (`trim_extend::turn`) is worked out from this distance.
 fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>, followed: &Followed) -> Result<(Body, Option<Vec<FaceProv>>, Followed)> {
-    let (body, h) = imp::stitched(r, &[], r.tolerance * 10.0, Sew::Plain, None)?;
+    let (body, h) = imp::stitched(r, &[], r.tolerance * 10.0, Sew::Construction, None)?;
     let mut edges = Followed::new();
     for (e, prov) in h.iter().flat_map(|h| h.edges.iter().enumerate()) {
         for o in &prov.origins {
@@ -5595,7 +5651,7 @@ mod imp {
     /// passed.
     pub(super) fn stitched_deferred(c: &Canonical, tol: f64, sew: Sew, rank: Option<&[usize]>) -> Result<(Body, Option<History>, bool)> {
         let mut passed = None;
-        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, true, sew, rank, |_, made, _| {
+        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, sew, rank, |_, made, _| {
             let check = made.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             passed = check.is_valid().then_some(check);
             Ok(())
@@ -5610,7 +5666,7 @@ mod imp {
     /// ([`kept_as_checked`]). `unchecked`: the faces of `r` that are unproved, as in [`stitched_with`].
     pub(super) fn stitched(r: &Brep, unchecked: &[usize], tol: f64, sew: Sew, rank: Option<&[usize]>) -> Result<(Body, Option<History>)> {
         let mut passed = None;
-        let (body, h) = stitched_with(r, unchecked, tol, true, sew, rank, |input, sewn, h| {
+        let (body, h) = stitched_with(r, unchecked, tol, sew, rank, |input, sewn, h| {
             let check = sewn.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             if check.is_valid() {
                 passed = Some(check);
@@ -5638,13 +5694,13 @@ mod imp {
 
     /// [`stitched`], the result not checked.
     pub(super) fn stitched_unchecked(c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(&c.brep, &c.unchecked, tol, true, Sew::Plain, None, |_, _, _| Ok(()))
+        stitched_with(&c.brep, &c.unchecked, tol, Sew::Construction, None, |_, _, _| Ok(()))
     }
 
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() { stitched_unchecked(c, tol) } else { stitched(&c.brep, &c.unchecked, tol, Sew::Plain, None) }
+        if crate::validation::skipped() { stitched_unchecked(c, tol) } else { stitched(&c.brep, &c.unchecked, tol, Sew::Construction, None) }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
@@ -5658,7 +5714,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, false, Sew::Plain, None, |before, after, _| {
+        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, Sew::Uncovered, None, |before, after, _| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -5730,15 +5786,13 @@ mod imp {
     }
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
-    /// result, and the record-level history over `r`) does; sewn with the body's tolerance raised
-    /// over its widest item when `cover`. The faces `unchecked` of `r` are taken with their stated
-    /// bounds, and stay unproved in the result. With a `rank` of each face of `r`, the result's
-    /// faces are numbered by it ([`ranked`]).
+    /// result, and the record-level history over `r`) does; sewn as `sew` says. The faces
+    /// `unchecked` of `r` are taken with their stated bounds, and stay unproved in the result. With
+    /// a `rank` of each face of `r`, the result's faces are numbered by it ([`ranked`]).
     fn stitched_with(
         r: &Brep,
         unchecked: &[usize],
         tol: f64,
-        cover: bool,
         sew: Sew,
         rank: Option<&[usize]>,
         mut accept: impl FnMut(&SmBrep, &SmBrep, Option<&crate::history::History>) -> Result<()>,
@@ -5749,10 +5803,12 @@ mod imp {
         let (brep, order) = crate::native::smlib_record_ordered_unchecked(r, unchecked)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
         let (sewn, _closed) = match sew {
+            Sew::Construction => tagged.stitch(tol),
+            Sew::Uncovered => tagged.stitch_uncovered(tol),
+            Sew::Sheets => tagged.stitch_sheets(tol),
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
+            Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
             Sew::Imported => tagged.stitch_imported(tol),
-            Sew::Plain if cover => tagged.stitch(tol),
-            Sew::Plain => tagged.stitch_uncovered(tol),
         }
         .map_err(sm("stitch"))?;
         // The record-level history the carried-fault verdict judges per curve is proven before the
@@ -7076,7 +7132,7 @@ mod tests {
         // Renumber the complete record before passing it to the native import.
         let record = record.canonical().unwrap().brep;
         Body::from_record(record.clone()).expect("rotated loops form a valid canonical source");
-        let (sewn, history) = imp::stitched(&record, &[], 1e-6, Sew::Plain, None).unwrap();
+        let (sewn, history) = imp::stitched(&record, &[], 1e-6, Sew::Construction, None).unwrap();
         let history = history.expect("cyclic loop starts preserve verified topology correspondence");
         history.check_counts((sewn.face_count(), sewn.edge_count()), &[(record.faces.len(), record.edges.len())]).unwrap();
         assert_eq!(sewn.face_count(), record.faces.len());
@@ -9349,7 +9405,7 @@ mod tests {
         let sides: Vec<Body> = sides.iter().map(|&(x, y, z)| copy_faces(&cube, &[Vec3::new(x, y, z)]).unwrap()).collect();
         let refs: Vec<&Body> = sides.iter().collect();
         for requested in [false, true] {
-            let shell = stitch_as_surface(&refs, 0.0, requested).unwrap();
+            let shell = stitch_as_surface(&refs, 0.0, requested, false).unwrap();
             assert!(shell.is_surface() && shell.material_region_count() == 0);
             assert_eq!((shell.face_count(), shell.shell_count(), shell.open_edge_count().unwrap()), (6, 1, 0));
             assert!(shell.validity().is_empty(), "{:?}", shell.validity());
@@ -9379,7 +9435,7 @@ mod tests {
             assert!(!solid.is_surface() && rel(measure(&solid).unwrap().volume, 8000.0) < 1e-9);
         }
         // An open result is the stitch's own.
-        let open = stitch_as_surface(&refs[1..], 0.0, true).unwrap();
+        let open = stitch_as_surface(&refs[1..], 0.0, true, false).unwrap();
         assert!(open.is_surface() && open.open_edge_count().unwrap() == 4);
     }
 
@@ -9394,7 +9450,7 @@ mod tests {
         let square = Loop2::polygon(&[Vec2::new(40.0, 0.0), Vec2::new(50.0, 0.0), Vec2::new(50.0, 10.0), Vec2::new(40.0, 10.0)]);
         parts.push(patch_region(&Plane::XY, &Region2 { outer: square, holes: vec![] }).unwrap());
         let refs: Vec<&Body> = parts.iter().collect();
-        let both = stitch_as_surface(&refs, 0.0, true).unwrap();
+        let both = stitch_as_surface(&refs, 0.0, true, false).unwrap();
         assert!(both.is_surface() && both.material_region_count() == 0);
         assert_eq!((both.face_count(), both.shell_count(), both.open_edge_count().unwrap()), (7, 2, 4));
 
@@ -9426,7 +9482,7 @@ mod tests {
             .collect();
         let refs: Vec<&Body> = parts.iter().collect();
         for requested in [false, true] {
-            let shell = stitch_as_surface(&refs, 0.0, requested).unwrap();
+            let shell = stitch_as_surface(&refs, 0.0, requested, false).unwrap();
             assert!(shell.is_surface() && shell.material_region_count() == 0);
             assert_eq!((shell.face_count(), shell.shell_count(), shell.open_edge_count().unwrap()), (3, 1, 0));
             assert!(shell.validity().is_empty(), "{:?}", shell.validity());
@@ -9459,9 +9515,11 @@ mod tests {
                 let raised = box_solid(Vec3::new(0.0, 0.0, gap), Vec3::new(side, side, side + gap)).unwrap();
                 copy_faces(&raised, &[Vec3::new(0.0, side / 2.0, gap + side / 2.0)]).unwrap()
             };
-            for stays_surface in [false, true] {
-                let sewn = |wall: &Body| {
-                    if stays_surface { stitch_as_surface(&[&level, wall], 10.0, true) } else { stitch_at_requested_tolerance(&[&level, wall], 10.0) }
+            for (stays_surface, one_way) in [(false, false), (false, true), (true, false), (true, true)] {
+                let sewn = |wall: &Body| match (stays_surface, one_way) {
+                    (true, _) => stitch_as_surface(&[&level, wall], 10.0, true, one_way),
+                    (false, true) => stitch_sheets_at_requested_tolerance(&[&level, wall], 10.0),
+                    (false, false) => stitch_at_requested_tolerance(&[&level, wall], 10.0),
                 };
                 for gap in [0.0, 0.1, 0.4, 0.49] {
                     let body = sewn(&upright(gap)).unwrap();
