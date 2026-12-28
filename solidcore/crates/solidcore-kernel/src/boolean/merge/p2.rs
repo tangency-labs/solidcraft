@@ -119,7 +119,7 @@ use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{ClassObject, ClassObjectKind};
-use crate::kernel::Kernel;
+use crate::kernel::{Counted, Kernel};
 use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
@@ -766,8 +766,94 @@ pub fn make_faceuse_with(
     copy: &mut TopologyCopy<'_>,
     new_faces: Option<&mut Vec<FaceId>>,
 ) -> Result<MadeFaceuse> {
-    let attempt = make_faceuse_attempt_with(
-        ctx, brep, other, faceuse, region, relations, copy, new_faces,
+    make_faceuse_with_precomputed(
+        ctx, brep, other, faceuse, region, relations, copy, new_faces, None,
+    )
+}
+
+/// Opaque cache of precomputed read-only surface copies (`copy_and_add_analytics`) for
+/// `make_other_faces`, computed in parallel over the immutable `other` B-rep and consumed in
+/// serial face order. The UV trim carry checks (`trim_same_parameter_deviation_bound`) are not
+/// worked out ahead: the checks of a face's edges read and keep the same cone net residuals in
+/// the kernel's certificates, which checks worked out beside each other would each sweep, so
+/// the work counted would follow the threads (the offset test
+/// `issue_1253_shell_mates_worked_out_ahead_build_what_alone_builds`).
+#[derive(Default)]
+pub struct MakeFaceusePrecomputed {
+    surfaces: BTreeMap<FaceId, (Surface, Counted)>,
+}
+
+/// Precompute `copy_and_add_analytics` across all kept faces of `other` in parallel
+/// (`work_beside`), preserving exact serial results and work counts.
+pub(crate) fn precompute_other_faces(
+    k: &Kernel,
+    other: &Brep,
+    faces: &[FaceId],
+) -> Result<MakeFaceusePrecomputed> {
+    let mut out = MakeFaceusePrecomputed::default();
+    if faces.len() < 2 || crate::beside::declines(k) {
+        return Ok(out);
+    }
+
+    // `copy_and_add_analytics` for every kept face that has a surface
+    k.check_cancelled(OP_FACEUSE)?;
+    let mut surf_faces: Vec<FaceId> = Vec::with_capacity(faces.len());
+    for &f in faces {
+        if other
+            .face(f)
+            .ok()
+            .and_then(|r| r.surface.as_ref())
+            .is_some()
+        {
+            surf_faces.push(f);
+        }
+    }
+    if surf_faces.len() >= 2 {
+        if let Some(made) =
+            crate::beside::work_beside(k, surf_faces.len(), |wk, idx| -> Result<Option<Surface>> {
+                let Some(&f) = surf_faces.get(idx) else {
+                    return Ok(None);
+                };
+                let Some(surface) = other.face(f)?.surface.as_ref() else {
+                    return Ok(None);
+                };
+                Ok(Some(copy_face_surface(wk, other, f, surface)?))
+            })
+        {
+            for (&f, (res, counted)) in surf_faces.iter().zip(made) {
+                if let Ok(Some(surf)) = res {
+                    out.surfaces.insert(f, (surf, counted));
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// [`make_faceuse_with`] reusing precomputed read-only surface copies.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_faceuse_with_precomputed(
+    ctx: MergeContext<'_>,
+    brep: &mut Brep,
+    other: &mut Brep,
+    faceuse: FaceuseId,
+    region: Option<RegionId>,
+    relations: &mut Relations,
+    copy: &mut TopologyCopy<'_>,
+    new_faces: Option<&mut Vec<FaceId>>,
+    precomputed: Option<&mut MakeFaceusePrecomputed>,
+) -> Result<MadeFaceuse> {
+    let attempt = make_faceuse_attempt_with_precomputed(
+        ctx,
+        brep,
+        other,
+        faceuse,
+        region,
+        relations,
+        copy,
+        new_faces,
+        precomputed,
     )?;
     attempt.status?;
     Ok(MadeFaceuse {
@@ -778,6 +864,22 @@ pub fn make_faceuse_with(
 
 /// [`make_faceuse_with`] attempt variant preserving partial outputs.
 pub fn make_faceuse_attempt_with(
+    ctx: MergeContext<'_>,
+    brep: &mut Brep,
+    other: &mut Brep,
+    faceuse: FaceuseId,
+    region: Option<RegionId>,
+    relations: &mut Relations,
+    copy: &mut TopologyCopy<'_>,
+    new_faces: Option<&mut Vec<FaceId>>,
+) -> Result<MakeFaceuseAttempt> {
+    make_faceuse_attempt_with_precomputed(
+        ctx, brep, other, faceuse, region, relations, copy, new_faces, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_faceuse_attempt_with_precomputed(
     mut ctx: MergeContext<'_>,
     brep: &mut Brep,
     other: &mut Brep,
@@ -786,6 +888,7 @@ pub fn make_faceuse_attempt_with(
     relations: &mut Relations,
     copy: &mut TopologyCopy<'_>,
     mut new_faces: Option<&mut Vec<FaceId>>,
+    precomputed: Option<&mut MakeFaceusePrecomputed>,
 ) -> Result<MakeFaceuseAttempt> {
     // init output
     if let Some(list) = new_faces.as_deref_mut() {
@@ -970,7 +1073,13 @@ pub fn make_faceuse_attempt_with(
         .surface
         .as_ref()
         .ok_or(dangling(OP_FACEUSE, "face without surface"))?;
-    let new_surface = copy_face_surface(ctx.kernel(), other, face_to_make, other_surface)?;
+    let new_surface =
+        if let Some((surf, counted)) = precomputed.and_then(|p| p.surfaces.remove(&face_to_make)) {
+            ctx.kernel().work_counters.add_counted(&counted);
+            surf
+        } else {
+            copy_face_surface(ctx.kernel(), other, face_to_make, other_surface)?
+        };
     // The copy is in the other surface's parameterisation where it is of the same kind:
     // `CopyAndAddAnalytics` returns every kind but the B-spline, and a B-spline it does
     // not replace by a recognised analytic (which has its own parameterisation), as a
