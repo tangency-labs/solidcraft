@@ -117,7 +117,12 @@ impl Ids {
     }
 }
 
+/// scx's error at `stage`: as a cancel where the work over this thread was stopped, whichever limit
+/// of the step scx met then.
 pub(crate) fn failed(stage: &str, e: impl std::fmt::Display) -> BackendError {
+    if crate::watch::stopped() {
+        return BackendError::Failed(format!("scx {stage}: cancelled"));
+    }
     BackendError::Failed(format!("scx {stage}: {e}"))
 }
 

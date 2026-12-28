@@ -190,7 +190,8 @@ pub struct ContinuityReport {
 }
 
 /// The edge indices `picks` mean, in display-mesh order and without repeats. A point pick takes
-/// the edge nearest it (within the distance the kernel re-finds an edge from); an index pick
+/// the edge nearest it (within the distance the kernel re-finds an edge from), never a pole or a
+/// periodic face's own seam; an index pick
 /// must be an existing index. An empty list means every two-sided seam of the body, and a pick
 /// of an edge that is not a seam between two faces is refused, not guessed at.
 pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
@@ -198,7 +199,7 @@ pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
     if picks.len() > MAX_PICKS {
         return Err(KernelError::Invalid(format!("pick at most {MAX_PICKS} edges")));
     }
-    let Topology { brep, edges, adjacent } = topology(body)?;
+    let Topology { edges, adjacent, .. } = topology(body)?;
     if picks.is_empty() {
         return Ok((0..edges.len()).filter(|i| two_sided(&adjacent, *i)).collect());
     }
@@ -207,7 +208,7 @@ pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
     for pick in picks {
         let index = match *pick {
             EdgePick::Index(index) => index,
-            EdgePick::Point(p) => nearest_edge(brep, &edges, p, reach)?,
+            EdgePick::Point(p) => nearest_edge(body, p, reach)?,
         };
         if !two_sided(&adjacent, index) {
             return Err(KernelError::Invalid(format!("edge {index} of this body is not a seam between two faces")));
@@ -273,28 +274,17 @@ fn two_sided(adjacent: &[Vec<usize>], index: usize) -> bool {
     adjacent.get(index).is_some_and(|faces| faces.len() == 2)
 }
 
-/// The index of the edge whose curve comes nearest `p`, within `reach`.
-fn nearest_edge(brep: &Brep, edges: &[EdgeId], p: Vec3, reach: f64) -> Result<usize> {
-    let mut budget = scx_num::budget::Budget::new(PICK_WORK);
-    let stop = crate::scx::call_stop();
-    let at = crate::scx::point([p.x, p.y, p.z]);
-    let mut best: Option<(f64, usize)> = None;
-    for (index, &edge) in edges.iter().enumerate() {
-        let Ok(d) = scx_bodyq::edge_distance(brep, edge, at, &mut budget, &stop) else { continue };
-        let d = d.mm();
-        if d.is_finite() && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, index));
-        }
-    }
-    match best {
+/// The index of the edge whose curve comes nearest `p`, within `reach`, a pole and a periodic face's
+/// own seam left out ([`crate::comb_edge_near`]): at a cylinder's rim the vertex it shares with the
+/// wall's own seam is as near on both.
+fn nearest_edge(body: &Body, p: Vec3, reach: f64) -> Result<usize> {
+    match crate::comb_edge_near(body, p)? {
         Some((d, index)) if d <= reach => Ok(index),
         _ => Err(KernelError::Invalid(format!("no edge of the body is within {reach:.3} mm of ({}, {}, {})", p.x, p.y, p.z))
             .at(crate::failure::location::Site::at([p.x, p.y, p.z]))),
     }
 }
 
-/// The work one pick may do (scx's budget units).
-const PICK_WORK: u64 = 1 << 28;
 /// The work one seam may do (scx's budget units).
 const SEAM_WORK: u64 = 1 << 26;
 
@@ -588,6 +578,43 @@ mod tests {
     fn a_verdict_follows_the_order() {
         for (order, verdict) in [(None, SeamVerdict::Gap), (Some(Continuity::G0), SeamVerdict::Sharp), (Some(Continuity::G3), SeamVerdict::Smooth)] {
             assert_eq!(SeamVerdict::of(order), verdict);
+        }
+    }
+
+    #[test]
+    fn continuity_finds_the_whole_stitched_rim_at_every_tube_seam_angle() {
+        use solidcraft_math::det::DetMath;
+        use solidcraft_values::{Loop2, Region2, Vec2};
+
+        let circle = Loop2::circle(Vec2::ZERO, 20.);
+        let clockwise = vec![Seg2::Arc { center: Vec2::ZERO, radius: 20., start: 0., sweep: -std::f64::consts::TAU }];
+        let disc = crate::patch_region(&Plane::XY, &Region2 { outer: circle.clone(), holes: vec![] }).unwrap();
+        let lower = crate::extrude_sheet(&Plane::XY.offset(-15.), std::slice::from_ref(&circle.segs), 0., 15.).unwrap();
+        let rim = |degrees: f64| {
+            let (s, c) = degrees.to_radians().det_sin_cos();
+            EdgePick::Point(Vec3::new(20. * c, 20. * s, 0.))
+        };
+        // Probe between the curve samples as well as at the wall's own seam.
+        let probes: Vec<_> = (0..36).map(|i| rim(f64::from(i * 10) + 3.5)).collect();
+        for angle in (0..360).step_by(15).map(f64::from).chain([37.2, 241.6]) {
+            let (s, c) = angle.to_radians().det_sin_cos();
+            let plane = Plane::new(Vec3::ZERO, Vec3::new(c, s, 0.), Vec3::new(-s, c, 0.)).unwrap();
+            let wall = crate::extrude_sheet(&plane, std::slice::from_ref(&circle.segs), 0., 15.).unwrap();
+            let reversed = crate::extrude_sheet(&plane, std::slice::from_ref(&clockwise), 0., 15.).unwrap();
+            let loft = crate::loft_sheet(&[(plane, circle.segs.clone()), (plane.offset(15.), circle.segs.clone())]).unwrap();
+            for (base, top) in [(&disc, &wall), (&disc, &reversed), (&disc, &loft), (&lower, &wall)] {
+                let body = crate::surfaces::stitch_at_requested_tolerance(&[base, top], 0.).unwrap();
+                let edges = pick_edges(&body, &probes).unwrap();
+                assert_eq!(edges, pick_edges(&body, &[]).unwrap(), "{angle}°");
+                assert!(pick_edges(&body, &[rim(angle)]).is_ok(), "{angle}°");
+                // Points just to either side of a split must find different arcs.
+                assert_eq!(pick_edges(&body, &[rim(angle - 0.1), rim(angle + 0.1)]).unwrap(), edges, "{angle}°");
+                let report = seam_diagnostics(&body, &edges, DEFAULT_SAMPLES, tolerances()).unwrap();
+                assert_eq!(report.seams.len(), edges.len());
+                assert!(report.seams.iter().all(|seam| seam.order.is_some()), "{angle}°");
+                // The opposite end of the tube really is open.
+                assert!(pick_edges(&body, &[EdgePick::Point(Vec3::new(20., 0., 15.))]).is_err());
+            }
         }
     }
 

@@ -163,3 +163,27 @@ fn sketch_points_picked_for_align_points_are_used() {
     assert_eq!(align.map(|[p, q]| [p.0, q.0]), Some([Vec3::new(20.0, 15.0, 0.0), Vec3::new(30.0, 15.0, 0.0)]));
     assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 3, "the blend beside the boxes");
 }
+
+/// A point of the open sketch may have a colon in its own id, also after a number: it is found
+/// under that id, and `<sketch>:<point>` still names a point of any sketch (#41820).
+#[test]
+fn a_picked_point_with_a_colon_in_its_id_is_found() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let first = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.point", json!({"point": [5, 6], "id": "p"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let numbered = format!("{first}:centre");
+    for (id, x) in [("custom:point", 10), (numbered.as_str(), 20)] {
+        h.app.run("sketch.point", json!({"point": [x, 7], "id": id})).unwrap();
+    }
+    let at = |h: &Harness, id: &str| crate::primitive_placement::world_point(&h.app.session, &solidcraft_engine::Sel::SketchPoint { id: id.into() });
+    let other = format!("{first}:p");
+    assert_eq!(at(&h, "custom:point"), Some(Vec3::new(10.0, 7.0, 0.0)));
+    assert_eq!(at(&h, &numbered), Some(Vec3::new(20.0, 7.0, 0.0)));
+    assert_eq!(at(&h, &other), Some(Vec3::new(5.0, 6.0, 0.0)));
+    h.app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(at(&h, &other), Some(Vec3::new(5.0, 6.0, 0.0)));
+    assert_eq!(at(&h, "custom:point"), None, "no open sketch and no sketch named");
+}

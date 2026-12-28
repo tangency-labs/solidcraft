@@ -883,6 +883,7 @@ crates/math/src/affine.rs:directions_parallel seeded 2026-12-18 (c13)
 crates/math/src/affine.rs:distance_along scx has no equivalent: PF10006
 crates/math/src/affine.rs:eased_pose seeded 2026-12-18 (c13)
 crates/math/src/affine.rs:frame_axes seeded 2026-12-18 (c13)
+crates/math/src/affine.rs:from_axes scx has no equivalent: PF11209
 crates/math/src/affine.rs:line_covering_box seeded 2026-12-18 (c13)
 crates/math/src/affine.rs:line_plane_angle_deg scx has no equivalent: PF10006
 crates/math/src/affine.rs:linear_determinant seeded 2026-12-18 (c13)
@@ -928,6 +929,10 @@ crates/math/src/arc_bands.rs:WallCurve::of_net scx has no equivalent: PF10008
 crates/math/src/arc_bands.rs:WallCurve::of_spline scx has no equivalent: PF10008
 crates/math/src/arc_bands.rs:WallCurve::pieces_held scx has no equivalent: PF10008
 crates/math/src/arc_bands.rs:lies_within_angle scx has no equivalent: PF10008
+crates/math/src/arc_start.rs:ArcStart scx has no equivalent: PF11209
+crates/math/src/arc_start.rs:ArcStart::direction scx has no equivalent: PF11209
+crates/math/src/arc_start.rs:ArcStart::toward scx has no equivalent: PF11209
+crates/math/src/axis_geom.rs:projected_turn scx has no equivalent: PF11209
 crates/math/src/axis_geom.rs:segment_past_box app-only, no scx row: #37766 is app-only (scx ruling, 2026-12-25): an axis drawn past a box at both ends, for Measure
 crates/math/src/bands.rs:Circle scx has no equivalent: PF10007
 crates/math/src/bands.rs:Run scx has no equivalent: PF10007
@@ -1004,6 +1009,10 @@ crates/math/src/circle_points.rs:way_to app-only, no scx row: #32487 is app-only
 crates/math/src/close_points.rs:around scx has no equivalent: PF10165
 crates/math/src/close_points.rs:cell scx has no equivalent: PF10165
 crates/math/src/close_points.rs:groups_within scx has no equivalent: PF10165
+crates/math/src/conic_segment.rs:MAX_LEVELS scx has no equivalent: PF11206
+crates/math/src/conic_segment.rs:Q_MAX scx has no equivalent: PF11206
+crates/math/src/conic_segment.rs:TERMS scx has no equivalent: PF11206
+crates/math/src/conic_segment.rs:moments scx has no equivalent: PF11206
 crates/math/src/cover.rs:Cover scx has no equivalent: PF7808
 crates/math/src/cover.rs:Cover::hides scx has no equivalent: PF7808
 crates/math/src/cover.rs:Cover::new scx has no equivalent: PF7808
@@ -1175,6 +1184,7 @@ crates/math/src/loop_corner.rs:arc_between seeded 2026-12-18 (c13)
 crates/math/src/loop_corner.rs:circles_cross seeded 2026-12-18 (c13)
 crates/math/src/loop_corner.rs:moved_corner seeded 2026-12-18 (c13)
 crates/math/src/loop_corner.rs:opening_corner seeded 2026-12-18 (c13)
+crates/math/src/loop_corner.rs:past_rounds scx has no equivalent: PF11209
 crates/math/src/loop_flatten.rs:flatten_closed_loops seeded 2026-12-18 (c13)
 crates/math/src/loop_flatten.rs:newell_plane seeded 2026-12-18 (c13)
 crates/math/src/loop_flatten.rs:within seeded 2026-12-18 (c13)
@@ -1301,8 +1311,11 @@ crates/math/src/rigid.rs:Rigid2::vector seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3 seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::IDENTITY seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::angle_to seeded 2026-12-18 (c13)
+crates/math/src/rigid.rs:Rigid3::axis_placement scx has no equivalent: PF11209
 crates/math/src/rigid.rs:Rigid3::frame seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::inverse seeded 2026-12-18 (c13)
+crates/math/src/rigid.rs:Rigid3::matrix scx has no equivalent: PF11209
+crates/math/src/rigid.rs:Rigid3::onto scx has no equivalent: PF11209
 crates/math/src/rigid.rs:Rigid3::point seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::seen_apart scx has no equivalent: PF10918
 crates/math/src/rigid.rs:Rigid3::then seeded 2026-12-18 (c13)
@@ -1445,6 +1458,13 @@ crates/math/src/text_corner.rs:WidestPlacement scx has no equivalent: PF10008
 crates/math/src/text_corner.rs:cubic_cleanup_corners scx has no equivalent: PF7808
 crates/math/src/text_corner.rs:cubic_cleanup_corners_for_diagonal scx has no equivalent: PF10008
 crates/math/src/text_corner.rs:cubic_widest_placement scx has no equivalent: PF10008
+crates/math/src/thickness_ramp.rs:ThicknessRamp scx has no equivalent: PF11209
+crates/math/src/thickness_ramp.rs:ThicknessRamp::at scx has no equivalent: PF11209
+crates/math/src/thickness_ramp.rs:ThicknessRamp::from scx has no equivalent: PF11209
+crates/math/src/thickness_ramp.rs:ThicknessRamp::new scx has no equivalent: PF11209
+crates/math/src/thickness_ramp.rs:ThicknessRamp::range scx has no equivalent: PF11209
+crates/math/src/thickness_ramp.rs:ThicknessRamp::skin_plane scx has no equivalent: PF11209
+crates/math/src/thickness_ramp.rs:ThicknessRamp::slope scx has no equivalent: PF11209
 crates/math/src/torus_view.rs:NoTubeCircle seeded 2026-12-18 (c13)
 crates/math/src/torus_view.rs:circle_point seeded 2026-12-18 (c13)
 crates/math/src/torus_view.rs:same_torus seeded 2026-12-18 (c13)

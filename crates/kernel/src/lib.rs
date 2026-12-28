@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 
 mod dome;
+mod area_samples;
+mod edge_rests;
 mod face_boundary;
 mod face_set;
 pub mod lip_refusal;
@@ -257,6 +259,8 @@ pub mod stop;
 mod support;
 mod surface_extend;
 mod surface_extend_beside;
+#[cfg(test)]
+mod surface_extend_ends_tests;
 mod surface_kind;
 mod surface_offset;
 mod surface_replace;
@@ -278,6 +282,7 @@ mod test_repro;
 pub mod torus_reach;
 pub use foot_blend::foot_blend_body;
 mod text;
+mod thicken_taper;
 #[cfg(test)]
 mod thin_face_tests;
 #[cfg(test)]
@@ -1269,6 +1274,8 @@ pub use surfaces::space_loft_section_closed;
 pub use surfaces::space_loft_section_meets;
 pub use surfaces::stitch;
 pub use surfaces::stitch_at_requested_tolerance;
+pub use surfaces::stitch_sheets;
+pub use surfaces::stitch_sheets_at_requested_tolerance;
 pub use surfaces::sweep_sheet;
 pub use surfaces::sweep_sheet_point_path_whole_curves;
 pub use surfaces::sweep_sheet_point_path_with;
@@ -1281,6 +1288,8 @@ pub use surfaces::unstitch;
 pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts};
 pub use surfaces::{loft_sheet_relimited, stitch_as_surface, stitch_order, stitch_ranked, unstitch_edges};
 pub use surfaces::{sewn_along_whole_edges, sewn_seams};
+pub use edge_rests::rounds_left_on_edges;
+pub use thicken_taper::thicken_tapered;
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;

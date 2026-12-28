@@ -938,6 +938,7 @@ pub const SCX_BASE_LIST: &str = "xtask/scx-base.txt";
 /// anything that touches a body goes through the kernel. scx's own list holds both since scx
 /// 38785afab (c11), in its order here; its field crates joined it by scx 822abaf35b (c23).
 pub const SCX_BASE: &[&str] = &[
+    "scx-base",
     "scx-num",
     "scx-field",
     "scx-field-eval",

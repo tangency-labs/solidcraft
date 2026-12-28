@@ -394,6 +394,50 @@ fn indic_and_lao_lists_precede_directory_scan_and_name_the_script() {
     assert!(e.contains("no glyph for") && e.contains(crate::fonts::fallback::WEB_COVERS), "{e}");
 }
 
+/// A font's bytes with its `OS/2` style saying bold.
+fn emboldened(mut bytes: Vec<u8>) -> Vec<u8> {
+    let tables = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    let os2 = (0..tables).map(|table| 12 + 16 * table).find(|&record| &bytes[record..record + 4] == b"OS/2").unwrap();
+    let at = u32::from_be_bytes(bytes[os2 + 8..os2 + 12].try_into().unwrap()) as usize;
+    // The low byte of `fsSelection`: bold on, regular off.
+    bytes[at + 63] = (bytes[at + 63] | 0x20) & !0x40;
+    bytes
+}
+
+/// The file the search finds for `ch` in a style, by its name.
+fn styled(folder: &Folder, han: Han, bold: bool, italic: bool, ch: char) -> Option<String> {
+    let answer = crate::fonts::fallback::answers(&[Query::new(&folder.dirs(), han, bold, italic, ch)], true).unwrap().remove(0);
+    answer.map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+}
+
+/// `Sans-Bold.ttf` sorts before `Sans.ttf`: the last resort still takes the face in the style asked
+/// for, and another one only when that is all there is.
+#[test]
+fn the_last_resort_takes_a_face_in_the_style_asked_for() {
+    let folder = Folder::new("style", &["Sans.ttf"]);
+    std::fs::write(folder.0.join("Sans-Bold.ttf"), emboldened(gothic())).unwrap();
+    assert_eq!(folder.found(Han::SimplifiedChinese, 'A').as_deref(), Some("Sans.ttf"));
+    // No italic face: the upright Regular is nearer than the Bold that sorts first.
+    assert_eq!(styled(&folder, Han::SimplifiedChinese, false, true, 'A').as_deref(), Some("Sans.ttf"));
+    assert_eq!(styled(&folder, Han::SimplifiedChinese, true, true, 'A').as_deref(), Some("Sans-Bold.ttf"));
+    let bold = Folder::new("style-bold-only", &[]);
+    std::fs::write(bold.0.join("Sans-Bold.ttf"), emboldened(gothic())).unwrap();
+    assert_eq!(bold.found(Han::SimplifiedChinese, 'A').as_deref(), Some("Sans-Bold.ttf"));
+}
+
+/// Linux's Noto Sans CJK is on the Hangul list: without it the search took the collection that
+/// sorts first, the Bold one.
+#[test]
+fn hangul_is_set_from_noto_sans_cjk_regular() {
+    let folder = Folder::new("noto-cjk", &[]);
+    let korean = std::fs::read(repo_font("noto-sans-kr/NotoSansKR-Regular.otf")).unwrap();
+    std::fs::write(folder.0.join("NotoSansCJK-Bold.ttc"), emboldened(korean.clone())).unwrap();
+    std::fs::write(folder.0.join("NotoSansCJK-Regular.ttc"), korean).unwrap();
+    assert_eq!(folder.found(Han::Korean, '\u{d55c}').as_deref(), Some("NotoSansCJK-Regular.ttc"));
+    assert_eq!(styled(&folder, Han::Korean, true, false, '\u{d55c}').as_deref(), Some("NotoSansCJK-Bold.ttc"));
+    assert_eq!(styled(&folder, Han::Korean, true, true, '\u{d55c}').as_deref(), Some("NotoSansCJK-Bold.ttc"));
+}
+
 /// A right-to-left line in a font with no Hebrew: its letters come from one that has them, shaped,
 /// with their points, and the runs stand in display order.
 #[test]

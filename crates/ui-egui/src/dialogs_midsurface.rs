@@ -379,6 +379,8 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         stitch,
         remove_original,
         tolerance,
+        // an edit keeps it (`timeline.redefine`)
+        faces_one_way: _,
     } = kind
     else {
         return None;

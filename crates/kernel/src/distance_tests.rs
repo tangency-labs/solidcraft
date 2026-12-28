@@ -258,7 +258,7 @@ fn an_edge_distance_is_exact_to_the_coordinates_rounding_and_not_when_cut_short(
 #[test]
 fn a_losing_search_that_stopped_short_leaves_the_least_distance_unproved() {
     let searched = |distance: f64, exact: bool, at_least: f64| Searched {
-        nearest: BodyDistance { distance, from: Vec3::ZERO, to: v(distance, 0.0, 0.0), exact },
+        nearest: BodyDistance { distance, from: Vec3::ZERO, to: v(distance, 0.0, 0.0), exact, unproved: super::left_unproved(exact, distance, at_least) },
         at_least,
     };
     let done = searched(1.0, true, 1.0);
@@ -271,6 +271,7 @@ fn a_losing_search_that_stopped_short_leaves_the_least_distance_unproved() {
         for found in [[done, short], [short, done]] {
             let d = least_of(&found).unwrap();
             assert_eq!((d.distance, d.exact), (1.0, exact), "{found:?}");
+            assert_eq!(d.unproved, if exact { 0.0 } else { 0.75 }, "{found:?}");
         }
     }
     // One that stopped is never proved by itself, also where nothing could be nearer, and neither

@@ -5739,6 +5739,70 @@ fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_to
     }
 }
 
+/// #42255: a block that stands on a slab with two rounded edges, sunk 3e-6 into it, is joined. The
+/// first try leaves the slab open to the outside, because its rule for placing a face takes
+/// another region than the plain search; the repeat with the plain search builds, and was left out
+/// as if it were the first try again. Expected, by the parts themselves: the join is both less what
+/// they share, the block's 3e-6 in the slab under at most its whole foot, 49.4 x 80. The digits
+/// matter: such a join is a near thing, and at a radius of exactly 0.978 no version builds it.
+#[test]
+fn a_block_sunk_a_hair_into_a_slab_with_two_rounded_edges_joins() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 3.26, "body": "A", "type": "curvature"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[0, 32, 20]], "radius": 0.9779999999999999, "body": "A", "type": "chord"})).unwrap();
+    let (length, width) = (49.39875963048885, 96.97168705956476);
+    let block =
+        json!({"corner": [0.6012403695111519, -20, 19.999997], "length": length, "width": width, "height": 30, "operation": "new", "body_name": "B"});
+    s.execute("solid.box", &block).unwrap();
+    let both = volume(&s, "A") + volume(&s, "B");
+    s.execute("solid.combine", &json!({"target": "B", "tools": ["A"], "operation": "join"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let shared = both - volume(&s, "B");
+    assert!((-1e-3..=3e-6 * length * 80.0 + 1e-3).contains(&shared), "shared {shared}");
+}
+
+/// #42255: another such join, of which only the union the other way round, with each face placed as
+/// in the first try, gives a body.
+/// Expected, by the parts themselves: both less what they share, the block's foot 3e-6 deep.
+#[test]
+fn a_block_sunk_a_hair_over_the_corner_of_two_rounds_joins_the_other_way_round() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[100, 40, 20]], "radius": 4.292487758, "body": "A", "type": "curvature"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 1.159418563, "body": "A"})).unwrap();
+    let (x, length, width) = (75.51320000000001, 31.579366, 92.109481);
+    let block = json!({"corner": [x, -11.486048000000002, 19.999997], "length": length, "width": width, "height": 7.455485, "operation": "new", "body_name": "B"});
+    s.execute("solid.box", &block).unwrap();
+    let both = volume(&s, "A") + volume(&s, "B");
+    s.execute("solid.combine", &json!({"target": "B", "tools": ["A"], "operation": "join"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let shared = both - volume(&s, "B");
+    assert!((-1e-3..=3e-6 * (100.0 - x) * 80.0 + 1e-3).contains(&shared), "shared {shared}");
+}
+
+/// #42255: a cylinder sunk 3e-6 into the corner of a slab with two rounded edges is joined. The
+/// first try leaves the slab open to the outside, the repeat with the plain search fails another
+/// way, and only the join the other way round builds: it is still tried. Expected, by the parts
+/// themselves: both less what they share, at most 3e-6 under the quarter of the cylinder's foot
+/// that stands on the slab.
+#[test]
+fn a_cylinder_sunk_a_hair_into_a_slab_s_rounded_corner_joins() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 1.036099398, "body": "A"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[0, 32, 20]], "radius": 0.518049699, "body": "A", "type": "curvature"})).unwrap();
+    let radius = 29.751231;
+    let post =
+        json!({"base": [-1.403254, 75.260011, 19.999997], "axis": "Z", "radius": radius, "height": 34.580132, "operation": "new", "body_name": "B"});
+    s.execute("solid.cylinder", &post).unwrap();
+    let both = volume(&s, "A") + volume(&s, "B");
+    s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let shared = both - volume(&s, "A");
+    assert!((-1e-3..=3e-6 * radius * 34.5 + 1e-3).contains(&shared), "shared {shared}");
+}
+
 /// Reads `pipe` to its end on its own thread, so a child that fills a pipe's buffer (about 64 KiB)
 /// is never left blocked on a write. Bytes that are not UTF-8 are replaced, not an error, and past
 /// [`OUTPUT_KEPT`] the middle is read and dropped, with a marker that counts it.
@@ -8670,6 +8734,44 @@ fn feature_body_selection_split_tool_body_features() {
     assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
 }
 
+/// A cut's result holds the geometry it left alone together with the body it cut (#28872), so no
+/// later step may change that body: the one an undo brings back is the one there was, to the bit.
+#[test]
+fn undo_after_a_cut_brings_back_the_body_there_was() {
+    let mut s = crate::session();
+    let hole = |i: usize| json!({"diameter": 4, "height": 20, "base": [10.0 + 10.0 * i as f64, 10, -5], "operation": "cut", "targets": ["Plate"]});
+    s.execute("solid.box", &json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+    for i in 0..3 {
+        s.execute("solid.cylinder", &hole(i)).unwrap();
+    }
+    let plate = |s: &Session| s.model.state().body("Plate").unwrap().body.clone();
+    let saved = |body: &solidcraft_kernel::Body| solidcraft_kernel::scx_record_text(body).unwrap();
+    let held = plate(&s);
+    let before = saved(&held);
+    // Another cut, then a move and a cut across the plate's end, each on a body that shares with the last.
+    let steps = [
+        ("solid.cylinder", hole(3)),
+        ("solid.move", json!({"bodies": ["Plate"], "translate": [1, 2, 3]})),
+        ("solid.box", json!({"length": 10, "width": 40, "height": 40, "corner": [55, -10, -10], "operation": "cut", "targets": ["Plate"]})),
+    ];
+    let mut after = Vec::new();
+    for (command, params) in &steps {
+        s.execute(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_ne!(saved(&plate(&s)), before, "{command} changes the plate");
+        assert_eq!(saved(&held), before, "{command} changed the body of an older step");
+        after.push(saved(&plate(&s)));
+    }
+    for want in after.iter().rev().skip(1).chain([&before]) {
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(&saved(&plate(&s)), want);
+    }
+    for want in &after {
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(&saved(&plate(&s)), want);
+    }
+    assert_eq!(saved(&held), before);
+}
+
 /// #35136: a tool whose corner C stands a hair above the part's top face z = 0, where the
 /// tool's end face cuts it. Toward +y the tool's top falls 1e-3 per unit from C; toward -y it
 /// is an arc of radius 9.9 that falls 2e-3 per unit there. With C 1e-7 up, the arc crosses the
@@ -9823,6 +9925,92 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         let got = volumes(s);
         assert!(got.len() == expected.len(), "{what}: {got:?} for {expected:?}");
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
+    }
+}
+
+/// #32271: a quarter notch cut out of a ball along the axis its poles lie on, the notch's corner
+/// line a gap g to one side of both poles, as modelled and with ball and notch turned and moved
+/// far off. Beside the poles and the seam between them the cut was refused; the ball is turned
+/// about its centre for it, which changes no point of the ball. Of the part of the ball with
+/// y > g, pi (2 r^3 / 3 - r^2 g + g^3 / 3), the notch takes the half with x > 0.
+#[test]
+fn a_ball_notched_beside_its_poles_is_cut() {
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    for (r, g, turned, to) in [
+        (10.0_f64, 0.00002_f64, false, None),
+        (10.0, -0.00002, false, None),
+        (10.0, 0.00002, true, Some(far)),
+        (10.0, -0.00002, true, None),
+        (0.1, -0.00002, false, Some(far)),
+        (10_000.0, 0.00002, true, None),
+        (10_000.0, -0.00001, false, None),
+    ] {
+        let case = format!("r = {r}, g = {g}, turned: {turned}, to {to:?}");
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        };
+        run("solid.sphere", json!({"center": [0, 0, 0], "radius": r, "operation": "new", "body_name": "A"}));
+        run(
+            "solid.box",
+            json!({"corner": [0.0, g, -2.0 * r], "length": 2.0 * r, "width": 2.0 * r - g, "height": 4.0 * r, "operation": "new", "body_name": "K"}),
+        );
+        if turned {
+            for (axis, angle) in [([0, 0, 1], 40), ([1, 0, 0], 23)] {
+                run("solid.move", json!({"bodies": ["A", "K"], "origin": [0, 0, 0], "axis": axis, "angle": angle}));
+            }
+        }
+        if let Some(to) = to {
+            run("solid.move", json!({"bodies": ["A", "K"], "translate": to}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["K"], "operation": "cut"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
+        assert_eq!(body.face_count(), 3, "{case}");
+        let r3 = r * r * r;
+        let want = std::f64::consts::PI * (4.0 / 3.0 * r3 - (2.0 / 3.0 * r3 - r * r * g + g * g * g / 3.0) / 2.0);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-9 * want, "{case}: {got} expected {want}");
+    }
+}
+
+/// #32271: a ball turned about its centre to be cut beside its poles is still the same ball: it
+/// keeps its place as the target, and each face of the result has the name and the colour it has
+/// where the notch lies 1 mm off the poles and the ball is cut as it is. So does a ball that is
+/// the tool, cut out of the block instead.
+#[test]
+fn a_ball_notched_beside_its_poles_keeps_its_names_and_colours() {
+    let made = |g: f64, target: &str, tool: &str| {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("g = {g}: {command}: {e}"));
+        };
+        run("solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "operation": "new", "body_name": "A"}));
+        run("solid.box", json!({"corner": [0, g, -20], "length": 20, "width": 20.0 - g, "height": 40, "operation": "new", "body_name": "K"}));
+        run("appearance.assign", json!({"body": "A", "faces": [[-10, 0, 0]], "color": "#ff0000"}));
+        run("appearance.assign", json!({"body": "K", "faces": [[0, 5, 0]], "color": "#00ff00"}));
+        run("solid.combine", json!({"target": target, "tools": [tool], "operation": "cut"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "g = {g}");
+        let left = state.body(target).unwrap();
+        let colours = s.doc.face_colors(left);
+        let mut faces: Vec<_> = solidcraft_doc::naming::face_names(left)
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), colours.iter().find(|(at, _)| *at == i).map(|(_, look)| look.color)))
+            .collect();
+        faces.sort();
+        (left.feature, faces)
+    };
+    for (target, tool) in [("A", "K"), ("K", "A")] {
+        let plain = made(1.0, target, tool);
+        // the target's painted face; a cut leaves the tool's colour behind
+        assert_eq!(plain.1.iter().filter(|(_, colour)| colour.is_some()).count(), 1, "{plain:?}");
+        for g in [0.00002, -0.00002] {
+            assert_eq!(made(g, target, tool), plain, "g = {g}, target {target}");
+        }
     }
 }
 

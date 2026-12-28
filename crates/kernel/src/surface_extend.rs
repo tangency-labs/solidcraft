@@ -1608,6 +1608,22 @@ mod tests {
         assert!(picked_edges(&tube, &[mid]).is_err());
     }
 
+    /// Both rims of a tube of radius 5 and height 10 extended by 2 at once, picked away from its seam:
+    /// each rim is a closed edge, still there once the other is extended. 14 high, 2π·5 round.
+    #[test]
+    fn both_rims_of_a_tube_extend_at_once() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        for at in [[10.0, 0.0], [0.0, 10.0]] {
+            let at = at.map(|z| Vec3::new(-5.0, 0.0, z));
+            for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+                let out =
+                    extend_surface(&tube, &at, &ExtendOptions { mode, limit: ExtendLimit::Distance(2.0), neighbours: true, angle: 0.0 }).unwrap();
+                assert!(rel(area(&out), 140.0 * PI) < 1e-7, "{mode:?}: {}", area(&out));
+            }
+        }
+    }
+
     fn area(b: &Body) -> f64 {
         measure(b).unwrap().area
     }

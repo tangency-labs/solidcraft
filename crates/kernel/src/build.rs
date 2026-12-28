@@ -511,12 +511,20 @@ pub(crate) fn box_face_source(axis: u8, high: bool, lo: Vec3, hi: Vec3) -> crate
     crate::FaceSource::Box { producer: None, axis, high, plane }
 }
 
-/// Refused unless the box between corners `a` and `b` has a positive, finite size within the
-/// model's in x, y and z: SolidCraft's own check, before any kernel sees the box.
+/// The shortest side (mm) a box may have: what scx's bodies resolve.
+const THINNEST_BOX: f64 = 1e-5;
+
+/// Refused unless the box between corners `a` and `b` has a finite size within the model's and no
+/// side under [`THINNEST_BOX`] in x, y and z: SolidCraft's own check, before any kernel sees the box.
 pub(crate) fn box_size_ok(a: Vec3, b: Vec3) -> Result<()> {
     let s = a.max(b) - a.min(b);
     if !(s.x > 1e-6 && s.y > 1e-6 && s.z > 1e-6 && s.is_finite() && s.len() < 1e7) {
         return Err(KernelError::Invalid("box needs a positive size in x, y and z".into()));
+    }
+    // Two sides nearer than scx resolves (1e-5 mm) are one side, so no box is left (main's #42630).
+    // A side of exactly that length is a box (behaviour decision 214).
+    if s.x.min(s.y).min(s.z) < THINNEST_BOX {
+        return Err(KernelError::Invalid("the box is too thin: each side must be at least 0.00001 mm".into()));
     }
     Ok(())
 }

@@ -6,6 +6,7 @@ crates/cadmpeg/src/cadir_read.rs:unit reads a file model's unit vector as three 
 crates/doc/src/drawing/centre_line.rs:CentreLine::ends a drawing centre line's two saved overshoots (mm past each end, an accessor of end_overshoot_mm); scx_curve HomeArc::ends is an arc's end points (main #32423, c17)
 crates/doc/src/eval_shaft_spline.rs:seam_angle reads the plan's hub_seam / shaft_seam field; scx_surface::gap::seam_angle is a surface seam's angle (audit c13 2.6)
 crates/doc/src/forms/support.rs:BoundarySupport::at a point and tangent of the kernel's own edge curves at a share of a face boundary's length, by a table of arc lengths (main, c30); scx-surface match_side Chain::at is private and walks a chain of straight pieces: no public scx item to call
+crates/doc/src/size_places.rs:SizePlaces::points the saved places of a feature's sizes, in order (main #34045, c39), an accessor; scx-algo PointSet::points is a point set's own points: no maths in either
 crates/dynamics/src/loads.rs:unit a vector made unit, or itself where it has no direction (main, c28); scx-surface extend uniform unit encloses a vector over its length in intervals and is private: different maths
 crates/engine/src/cmd/construct.rs:plane_square_to_line the command handler over plane_of_picks, not the datum maths (audit c13 2.10)
 crates/engine/src/cmd/section.rs:arr a vector as a reply gives it, a negative zero made plain (main, c28); scx-surface spine_skin arr is a private type conversion

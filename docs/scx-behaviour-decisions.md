@@ -1722,6 +1722,7 @@ Each entry says:
 - **The trouble:** scx thickens one sheet at a time, so each got a wall of its own and the outside of the corner was left with a notch (1031.377 mm³ where 1036.004 is right), without a word.
 - **Now (2026-12-28):** the sheets are stitched across the gap first, then thickened as one, and the corner is filled as on solidcore. Nothing is said. The gap is measured between the sheets' own edges at the corners, up to half the thickness, and nothing further apart is joined. The sheets in the design stay as they are.
 - **Still said:** where that doesn't work, each sheet is thickened on its own and the feature says that the sheets don't touch at that edge and the corner has a notch. So it is where the two sheets face opposite ways: solidcore leaves that corner open too, without a word.
+- **In the app since the merge of main 97225bb2a3:** until then the Thicken feature handed the whole body to scx, past this step; only the kernel's own tests came through it.
 - **Until:** scx thickens a closed sheet, which it can't yet, whatever the gaps. So where the sheets close all round (six walls of a box), the corners keep their notches and the feature says so.
 - **Decided:** this port, 2026-12-27; the stitch 2026-12-28.
 - **Tests:** kernel `thicken_across_an_open_corner_says_that_it_left_a_notch`.
@@ -1772,7 +1773,7 @@ Each entry says:
 - **Not covered, as in main:** a piece split off a body the saved design has, where another step made that body. A cut's new piece belongs to the cut, and the body it was cut from to the step that first made it (Extrude1), so the rule does not list it. Where that body is as it was saved, the piece is shown, as before, and the message says that it was not in the design when it was saved. Where that body is kept as saved, the piece goes with it until Undo.
 - **Why:** a saved design opens as it was saved (decisions 97 and 180). The one case above is left as main has it.
 - **Decided:** this port, 2026-12-28, taking main's rule.
-- **Tests:** engine `a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened` (left out), `a_cut_saved_without_its_piece_opens_as_saved_and_says_so` (shown and said); main's in `cmd/open_kept_tests.rs`.
+- **Tests:** engine `a_join_that_lost_a_cylinder_in_0_70_0_holds_both_once_rechecked` (left out), `a_cut_saved_without_its_piece_opens_as_saved_and_says_so` (shown and said); main's in `cmd/open_kept_tests.rs`.
 
 ### 209. A linked STEP assembly opens without the records that can't be read (main #41648)
 - **SolidCraft on solidcore:** refuses the whole parent file when one of its assembly records can't be read.
@@ -1810,3 +1811,25 @@ Each entry says:
 - **Now:** the first in scx's order for lofts, which is fixed. It can be another of the edges that end at the corner than 0.75.0 takes. A pick anywhere else on an edge takes that edge, as before.
 - **Why:** there is no steady order to match. scx keeps its own where solidcore's follows rounding (scx's D28, PF11367, closed on that finding).
 - **Tests:** engine `a_path_picked_where_edges_meet_is_the_edge_0_73_0_takes`.
+
+### 214. A box with a side of exactly 0.00001 mm is a box (main #42630)
+- **SolidCraft on solidcore:** refuses a side of 0.00001 mm or less ("the box is too thin: each side must be longer than 0.00001 mm"), as solidcore takes two points that far apart for one.
+- **Now:** only a thinner side is refused: "the box is too thin: each side must be at least 0.00001 mm". A side of exactly 0.00001 mm passes the app's check.
+- **Until scx builds it:** scx itself still refuses that one length today (PF11202), with its own words.
+- **Why:** scx tells points 0.00001 mm apart from each other; only nearer ones are one point.
+- **Decided:** Brett (scx's list, D190).
+- **Tests:** kernel `hostile_inputs_are_errors`.
+
+### 215. A surface loft between closed sections in one plane is refused by name for now (main #40389)
+- **SolidCraft on solidcore:** builds the ring between them, a face for each side.
+- **Now:** refused, as not ported yet, and so are its connector handles. scx's loft takes no two neighbouring sections in one plane (PF11209). With guide rails or an end above g0 it is refused on both.
+- **Ends when:** scx builds the ring. The app makes no ring of its own meanwhile: a flat face with a hole has one face where the loft has one for each side, and names would follow it.
+- **Decided:** this port, 2026-12-28.
+- **Tests:** main's in kernel `loft_rails_tests.rs`, red until then.
+
+### 216. A stopped distance search says how much nearer the true distance may be (main #42521)
+- **SolidCraft on solidcore:** says so for two picked edges, in words about edges.
+- **Now:** for faces, edges and whole bodies alike: "approximate: the search stopped before it could prove this distance the least; the true distance is at most … mm less". Where the search proved nothing, the last part is left out.
+- **Why:** scx searches them all the same way and gives the same bound for each.
+- **Decided:** this port, 2026-12-28.
+- **Tests:** kernel `a_losing_search_that_stopped_short_leaves_the_least_distance_unproved`.

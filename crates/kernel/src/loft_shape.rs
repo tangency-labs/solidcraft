@@ -776,15 +776,20 @@ pub(crate) fn rail_curve(points: &[Vec3], first: Option<&Plane>) -> Result<scx_n
 /// `joins[s]` its segments' joins, `rails` its guide rails, `shape` its connectors) pairs with
 /// `point` on section `section`: one on every section, in the order given (scx's
 /// `scx_make::loft::loft_paired_points`). `None` where the skin's pairing cannot be read there.
+/// `ring`: a surface loft with both ends g0 ([`crate::loft_shown`]).
 pub fn loft_paired_points(
     sections: &[(Plane, Vec<Seg2>)],
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     shape: &LoftShape,
+    ring: bool,
     section: usize,
     point: LoftPoint,
 ) -> Result<Option<Vec<LoftPoint>>> {
     let closed = sections.iter().all(|(_, chain)| crate::surfaces::loft_section_closed(chain));
+    if ring && closed && rails.is_empty() {
+        crate::surfaces::refuse_ring_in_one_plane(sections)?;
+    }
     let (connectors, _) = Pins { connectors: &shape.connectors, guides: &[] }.ops(false);
     let given = sections
         .iter()

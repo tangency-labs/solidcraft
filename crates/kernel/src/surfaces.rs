@@ -1745,11 +1745,25 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     stitch_using(bodies, Some(tol))
 }
 
+/// [`stitch`] for sheets that are to face one way (main's #41608): a sheet that meets the others
+/// facing the other way is turned over. scx's stitch always does so (the smaller set of faces is
+/// turned), so this is [`stitch`], named for the callers that count on it.
+pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch(bodies, tol)
+}
+
+/// [`stitch_sheets`] at the gap asked for, as [`stitch_at_requested_tolerance`].
+pub fn stitch_sheets_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_at_requested_tolerance(bodies, tol)
+}
+
 /// [`stitch`] (with `requested`, [`stitch_at_requested_tolerance`]) for a result that stays a
 /// surface (main's #34787): where its shells close it holds nothing, as [`as_surface`] makes a
 /// solid, so [`Body::is_surface`] says a surface and its volume is 0. A later stitch of it makes
-/// the solid. Its faces, edges and history are the stitch's.
-pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
+/// the solid. Its faces, edges and history are the stitch's. `one_way` asks for its sheets to face one
+/// way ([`stitch_sheets`]), which scx's stitch does whether asked or not.
+pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool, one_way: bool) -> Result<Body> {
+    let _ = one_way;
     holding_nothing(if requested { stitch_at_requested_tolerance(bodies, tol)? } else { stitch(bodies, tol)? }, bodies)
 }
 
@@ -1839,19 +1853,41 @@ fn within_widest_gap(report: &scx_stitch::StitchReport) -> Result<()> {
 /// A surface body thickened into a solid: offset along the faces' normals by `thickness`
 /// (negative: against them), or by half each way when `symmetric` (scx's thicken). A body of
 /// several sheets is thickened sheet by sheet and the walls united ([`thicken_sheet_by_sheet`]).
-/// A wall that leaves a part of the sheet out is refused ([`with_every_face`]).
+/// A wall that leaves a part of the sheet out is refused ([`with_every_face`]). A failure of the
+/// kernel's says what else to try ([`with_ways_out`]).
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
-    let wall = thicken_as_built(body, thickness, symmetric)?;
-    if body.is_surface() { with_every_face(body, thickness, symmetric, wall) } else { Ok(wall) }
+    let wall = thicken_as_built(body, thickness, symmetric).map_err(|refused| with_ways_out(body, symmetric, refused))?;
+    if body.is_surface() { with_every_face(body, &|_| thickness, symmetric, wall) } else { Ok(wall) }
 }
 
-/// `wall`, thickened from `sheet` by `thickness` (half each way where `symmetric`), or its refusal
+/// `refused`, the kernel's failure to thicken the sheet `body`, with what else to try where it has
+/// two faces or more, each flat or a cylinder's (main's #41760). Thickened one by one, half to each
+/// side, every face's wall reaches over its neighbours' at the seams, so Combine joins them into one
+/// solid; to one side only, two walls can meet in no more than a line. Where one side of the sheet is
+/// refused the other may build. Any other refusal is left as it is, one that says what to change
+/// among them, and so is a stop.
+fn with_ways_out(body: &Body, symmetric: bool, refused: KernelError) -> KernelError {
+    const ONE_BY_ONE: &str = "; Unstitch the surface, thicken its faces one by one, half to each side (Symmetric), and join the walls with Combine";
+    let kernels = matches!(refused.peeled(), KernelError::Failed(_) | KernelError::Refused(_)) && !crate::watch::stopped();
+    let already = ["thicken its faces one by one", "take it apart there with Unstitch"].iter().any(|said| refused.to_string().contains(said));
+    let faces = body.face_count();
+    let plain = |face: usize| {
+        matches!(crate::surface_kind::face_surface(body, face), Some(crate::FaceSurface::Plane { .. } | crate::FaceSurface::Cylinder { .. }))
+    };
+    if !kernels || !body.is_surface() || faces < 2 || already || !(0..faces).all(plain) {
+        return refused;
+    }
+    let other_side = if symmetric { "" } else { ", or try the other side" };
+    crate::failure::and_said(refused, &format!("{ONE_BY_ONE}{other_side}"))
+}
+
+/// `wall`, thickened from `sheet` by `thickness` at each point (half each way where `symmetric`), or its refusal
 /// where part of the sheet is left out of it (main's #41938: a floor beside one with walls went
 /// missing from a valid solid). To one side the sheet is the wall's own skin, half each way it runs
 /// through the middle, so no point of it is ever outside a whole wall. One that reads as outside is
 /// no proof: the part is missing only where the wall's skins aren't on both sides of it either. A
 /// wall that can't be asked passes: nothing shows it is wrong.
-fn with_every_face(sheet: &Body, thickness: f64, symmetric: bool, wall: Body) -> Result<Body> {
+pub(crate) fn with_every_face(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, wall: Body) -> Result<Body> {
     match missing_part(sheet, thickness, symmetric, &wall) {
         Ok(None) => Ok(wall),
         Ok(Some(at)) => {
@@ -1871,7 +1907,7 @@ fn with_every_face(sheet: &Body, thickness: f64, symmetric: bool, wall: Body) ->
 
 /// A point of `sheet` whose part of it `wall` leaves out, as [`with_every_face`] asks for it: of the
 /// point inside each face and the middles of its larger triangles, moved onto the face.
-fn missing_part(sheet: &Body, thickness: f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
+fn missing_part(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
     /// How many triangles' middles of each face are asked for.
     const ASKED_A_FACE: usize = 8;
     let tolerance = crate::display_tolerance(sheet.size());
@@ -1898,6 +1934,7 @@ fn missing_part(sheet: &Body, thickness: f64, symmetric: bool, wall: &Body) -> R
     for ((face, at), _) in asked.into_iter().zip(classes).filter(|(_, class)| *class == crate::PointClass::Outside) {
         // (no normal at a pole or an apex: the face's other points say)
         let Some(normal) = sheet.face_normal_at(face, at)? else { continue };
+        let thickness = thickness(at);
         let skins = parts.map(|part| {
             let p = at + normal * (part * thickness);
             [p.x, p.y, p.z]
@@ -1918,7 +1955,9 @@ fn thicken_as_built(body: &Body, thickness: f64, symmetric: bool) -> Result<Body
     }
     if body.is_surface() {
         let sheets = Pieces::of(body, &[]);
-        if sheets.count > 1 {
+        // (an edge that joins three faces or more parts the sheet into pieces here too: scx's refusal
+        // names that edge)
+        if sheets.count > 1 && crate::scx::many_faces::first(body.scx()?).is_none() {
             // Named by this body's faces, not by a sheet's own.
             crate::scx::ops::offset::one_side_to_thicken(body.held_body().ok_or_else(|| invalid("a mesh body has no B-rep"))?)?;
             let walls = thicken_sheet_by_sheet(body, &sheets, thickness, symmetric)?;
@@ -1997,7 +2036,7 @@ fn open_corner(body: &Body, sheets: &Pieces, thickness: f64) -> Result<Option<Op
 /// goes to the sides the sheets have.
 fn joined_across(body: &Body, sheets: &Pieces, gap: f64) -> Result<Option<Body>> {
     let parts = sheet_groups(sheets)?.iter().map(|picked| taken(body, picked)).collect::<Result<Vec<_>>>()?;
-    let sewn = stitch_as_surface(&parts.iter().collect::<Vec<_>>(), gap + body.scx()?.resolution().zone().mm(), true)?;
+    let sewn = stitch_as_surface(&parts.iter().collect::<Vec<_>>(), gap + body.scx()?.resolution().zone().mm(), true, false)?;
     let history = sewn.history().cloned().and_then(|mut h| {
         let inner = parts.iter().map(Body::history).collect::<Option<Vec<_>>>()?;
         h.substitute_all(&inner).ok()?;
@@ -2028,11 +2067,32 @@ fn joined_across(body: &Body, sheets: &Pieces, gap: f64) -> Result<Option<Body>>
 
 /// Every sheet of `body` thickened together by scx.
 fn thicken_whole(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
-    let held = body.held_body().ok_or_else(|| invalid("a mesh body has no B-rep"))?;
-    let made = crate::scx::ops::offset::thicken(&crate::scx::ScxKernel, held, thickness, symmetric)
-        .ok_or_else(|| failed("thicken: scx did not take the body"))?
-        .map_err(KernelError::from)?;
-    Ok(Body::held(made).with_kernel_history(&[body]))
+    crate::scx::ops::offset::one_side_to_thicken(body.held_body().ok_or_else(|| invalid("a mesh body has no B-rep"))?)?;
+    Ok(crate::offset_backend::thicken(body, thickness, symmetric)?.with_kernel_history(&[body]))
+}
+
+/// `wall`, thickened from `sheet`, with each of its walls recorded as made in place of every open edge
+/// of the sheet it stands on. scx makes one wall over edges on one line and names the first of them;
+/// a constant Thicken keeps that name, as saved designs have it.
+pub(crate) fn naming_every_edge(sheet: &Body, wall: Body) -> Result<Body> {
+    let Some(mut history) = wall.history().cloned() else { return Ok(wall) };
+    let edge_of = |o: &FaceOrigin| if let FaceOrigin::Edge { operand: 0, edge } = o { Some(*edge) } else { None };
+    let named: BTreeSet<usize> = history.faces.iter().flat_map(|f| f.origins.iter().filter_map(edge_of)).collect();
+    let is_wall = |f: &FaceProv| !f.origins.is_empty() && f.origins.iter().all(|o| edge_of(o).is_some());
+    let walls: Vec<usize> = (0..).zip(&history.faces).filter(|(_, f)| is_wall(f)).map(|(i, _)| i).collect();
+    let on = sheet.scx()?.resolution().zone().mm();
+    for edge in (0..sheet.edge_count()).filter(|e| !named.contains(e) && sheet.topology().edge_faces(*e).len() == 1) {
+        let Some(at) = crate::curvature_comb::edge_middle(sheet, edge)? else { continue };
+        for &face in &walls {
+            let near = wall.closest_to_points(&[face], &[[at.x, at.y, at.z]])?;
+            if near.iter().flatten().any(|near| near.distance <= on)
+                && let Some(made) = history.faces.get_mut(face)
+            {
+                made.origins.push(FaceOrigin::Edge { operand: 0, edge });
+            }
+        }
+    }
+    Ok(wall.with_checked_history(Some(history), &[(sheet.face_count(), sheet.edge_count())]))
 }
 
 /// Thickening together can fill the notches left by the union, but also lose a wall
@@ -3273,6 +3333,19 @@ fn rails_space(
     Ok(fresh(brep, &roles, &[]))
 }
 
+/// Refuses, by name, a surface loft with free ends and no rails between closed `sections` that all
+/// lie in one plane (main's #33031 makes the ring between them, face by face): scx's loft takes no
+/// two neighbours in one plane.
+pub(crate) fn refuse_ring_in_one_plane(sections: &[(Plane, Vec<Seg2>)]) -> Result<()> {
+    if let [(first, _), rest @ ..] = sections
+        && !rest.is_empty()
+        && rest.iter().all(|(plane, _)| crate::planar::same_plane(first, plane))
+    {
+        return Err(unported(Gap::Sweeps, "a surface loft between closed sections that lie in one plane (scx PF11209)").into());
+    }
+    Ok(())
+}
+
 fn lofted_sheet(
     sections: &[(Plane, Vec<Seg2>)],
     joins: Option<&[Vec<bool>]>,
@@ -3322,6 +3395,9 @@ fn lofted_sheet(
         let (connectors, _) = loft_shape::Pins { connectors: &shape.connectors, guides: &[] }.ops(false);
         let made = with_cx(|cx| scx_make::loft::loft_open(&given, &connectors, cx)).map_err(|e| sheet_loft_error(e, sections.len()))?;
         return open_sheet(made, &bases, sides.as_deref());
+    }
+    if rails.is_empty() && shape.free_ends() {
+        refuse_ring_in_one_plane(sections)?;
     }
     let how = loft_how(shape)?;
     let drawn = rails;
@@ -3671,9 +3747,18 @@ pub(crate) fn loft_sheet_end_frames(
 
 /// The connectors a loft through `sections` (closed or open, in the order given) shows
 /// ([`crate::loft_shown`]): every connector given, and each pairing the loft finds by itself
-/// (on open sections, other than their starts and ends).
-pub(crate) fn loft_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], shape: &LoftShape) -> Result<Vec<LoftShown>> {
+/// (on open sections, other than their starts and ends). `ring`: a surface loft with both ends g0.
+pub(crate) fn loft_shown(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    shape: &LoftShape,
+    ring: bool,
+) -> Result<Vec<LoftShown>> {
     let closed = sheet_sections_closed(sections)?;
+    if ring && closed && rails.is_empty() {
+        refuse_ring_in_one_plane(sections)?;
+    }
     let given = scx_sections(sections, Some(joins).filter(|j| !j.is_empty()), closed)?;
     let (connectors, _) = loft_shape::Pins { connectors: &shape.connectors, guides: &[] }.ops(false);
     if closed {
@@ -4395,7 +4480,7 @@ mod tests {
         let sides: Vec<Body> = sides.iter().map(|&(x, y, z)| copy_faces(&cube, &[Vec3::new(x, y, z)]).unwrap()).collect();
         let refs: Vec<&Body> = sides.iter().collect();
         for requested in [false, true] {
-            let shell = stitch_as_surface(&refs, 0.0, requested).unwrap();
+            let shell = stitch_as_surface(&refs, 0.0, requested, false).unwrap();
             assert!(shell.is_surface() && shell.material_region_count() == 0);
             assert_eq!((shell.face_count(), shell.shell_count(), shell.open_edge_count().unwrap()), (6, 1, 0));
             assert!(shell.validity().is_empty(), "{:?}", shell.validity());
@@ -4425,7 +4510,7 @@ mod tests {
             assert!(!solid.is_surface() && rel(measure(&solid).unwrap().volume, 8000.0) < 1e-9);
         }
         // An open result is the stitch's own.
-        let open = stitch_as_surface(&refs[1..], 0.0, true).unwrap();
+        let open = stitch_as_surface(&refs[1..], 0.0, true, false).unwrap();
         assert!(open.is_surface() && open.open_edge_count().unwrap() == 4);
     }
 
@@ -4440,7 +4525,7 @@ mod tests {
         let square = Loop2::polygon(&[Vec2::new(40.0, 0.0), Vec2::new(50.0, 0.0), Vec2::new(50.0, 10.0), Vec2::new(40.0, 10.0)]);
         parts.push(patch_region(&Plane::XY, &Region2 { outer: square, holes: vec![] }).unwrap());
         let refs: Vec<&Body> = parts.iter().collect();
-        let both = stitch_as_surface(&refs, 0.0, true).unwrap();
+        let both = stitch_as_surface(&refs, 0.0, true, false).unwrap();
         assert!(both.is_surface() && both.material_region_count() == 0);
         assert_eq!((both.face_count(), both.shell_count(), both.open_edge_count().unwrap()), (7, 2, 4));
 
@@ -4472,7 +4557,7 @@ mod tests {
             .collect();
         let refs: Vec<&Body> = parts.iter().collect();
         for requested in [false, true] {
-            let shell = stitch_as_surface(&refs, 0.0, requested).unwrap();
+            let shell = stitch_as_surface(&refs, 0.0, requested, false).unwrap();
             assert!(shell.is_surface() && shell.material_region_count() == 0);
             assert_eq!((shell.face_count(), shell.shell_count(), shell.open_edge_count().unwrap()), (3, 1, 0));
             assert!(shell.validity().is_empty(), "{:?}", shell.validity());
@@ -4876,7 +4961,11 @@ mod tests {
             };
             for stays_surface in [false, true] {
                 let sewn = |wall: &Body| {
-                    if stays_surface { stitch_as_surface(&[&level, wall], 10.0, true) } else { stitch_at_requested_tolerance(&[&level, wall], 10.0) }
+                    if stays_surface {
+                        stitch_as_surface(&[&level, wall], 10.0, true, false)
+                    } else {
+                        stitch_at_requested_tolerance(&[&level, wall], 10.0)
+                    }
                 };
                 for gap in [0.0, 0.1, 0.4, 0.49] {
                     let body = sewn(&upright(gap)).unwrap();
@@ -5016,6 +5105,28 @@ mod tests {
         let apart = open_rectangle(y * g, y, z, 25.0, 18.5);
         check_open_walls(&stitch(&[&a, &b], 1e-5).unwrap(), 1.0, true, (legs + 2.0 * g) * 18.5, (8, 1, 1));
         check_open_walls(&stitch(&[&a, &apart], 1e-5).unwrap(), 1.0, true, (legs - (0.5 - g) * (0.5 - g)) * 18.5, (10, 1, 1));
+    }
+
+    /// The first fold of `thicken_across_an_open_fold_keeps_both_walls`, thickened half each way and
+    /// mitred across its open seam: its top and its foot are one L each, on an edge of either leg, and
+    /// each is recorded as made in place of both edges where every edge is asked for.
+    /// Test change: main asks [`thicken`] too, which leaves the two without an origin there; here it
+    /// names each after the first of its edges, as designs saved with scx have it.
+    #[test]
+    fn a_wall_mitred_across_an_open_fold_names_every_edge_it_stands_on() {
+        let g = 0.0001;
+        let a = open_rectangle(Vec3::X * g, Vec3::X, Vec3::Z, 31.0, 18.5);
+        let b = open_rectangle(Vec3::Y * g, Vec3::Z, Vec3::Y, 18.5, 25.0);
+        let sheet = stitch(&[&a, &b], 1e-5).unwrap();
+        let wall = naming_every_edge(&sheet, thicken(&sheet, 1.0, true).unwrap()).unwrap();
+        let volume = measure(&wall).unwrap().volume;
+        assert!(rel(volume, (31.0 + 25.0 + 2.0 * g) * 18.5) < 1e-9, "{volume}");
+        let faces = &wall.history().expect("a history").faces;
+        let on_edges = |f: &&crate::history::FaceProv| {
+            f.origins.len() == 2 && f.origins.iter().all(|o| matches!(o, crate::history::FaceOrigin::Edge { operand: 0, .. }))
+        };
+        assert_eq!((faces.len(), faces.iter().filter(on_edges).count()), (8, 2), "{faces:?}");
+        assert!(faces.iter().all(|f| !f.origins.is_empty()), "{faces:?}");
     }
 
     /// Two sheets that meet at an angle are thickened as one across the gap between them, whatever it

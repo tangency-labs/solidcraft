@@ -27,7 +27,6 @@ crates/doc/src/naming.rs:samples_up_to scx_brep::Face::inner_point / FaceRecord:
 crates/doc/src/project.rs:body_mesh Body::nearest_face | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
 crates/doc/src/project.rs:first_hits Body::fire_ray / Query::ray + face_at | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
 crates/doc/src/project.rs:nearest_face Body::nearest_face | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
-crates/doc/src/project.rs:resolve_named_edge scx_bodyq::edge_closest_point | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
 crates/doc/src/project3d.rs:tris scx_bodyq::project_curve_onto_body / Body::face_line_hit | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
 crates/engine/src/cmd/features.rs:edge_points Body::nearest_edge, solidcraft_kernel::continuity | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
 crates/kernel/src/body.rs:ContactMeshes::meets Body::meets → distance::meets_within (scx_bodyq::contact) | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4

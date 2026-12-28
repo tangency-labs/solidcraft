@@ -1479,3 +1479,260 @@ fn a_thread_depth_leaves_out_wall_a_later_cut_removed() {
         assert!(close(&h["depth"], 10.0) && close(&h["thread_depth"], depth), "{h}");
     }
 }
+
+/// A 50 x 24 x 36 block from the origin with a 45° slope from (26, y, 36) down to (50, y, 12),
+/// and a Ø5 through hole `Slant` along z at x = 38, y = 12, where the slope is 24 high: its wall
+/// runs from z = 0 to 26.5, the slope's height at the bore's far side.
+fn sloped(drill: Value) -> Session {
+    let mut s = crate::session();
+    slope(&mut s, drill);
+    s
+}
+
+fn slope(s: &mut Session, drill: Value) {
+    run(s, "solid.box", json!({"length": 50, "width": 24, "height": 36, "corner": [0, 0, 0], "operation": "new", "body_name": "Block"}));
+    run(s, "solid.chamfer", json!({"edges": [[50, 12, 36]], "distance": 24}));
+    run(s, "solid.hole", drill);
+}
+
+/// `Slant` drilled down from the slope: it starts there, 45° off its normal.
+fn from_the_slope() -> Session {
+    sloped(json!({"position": [38, 12, 24], "direction": [0, 0, -1], "diameter": 5, "name": "Slant"}))
+}
+
+/// `Slant` drilled down from the slope and past the bottom with a drill point, which stays in the
+/// air: the bore's tool is a turned one.
+fn from_the_slope_with_a_point() -> Session {
+    sloped(
+        json!({"position": [38, 12, 24], "direction": [0, 0, -1], "diameter": 5, "depth": 40, "type": "drilled", "tip_angle": "118 deg", "name": "Slant"}),
+    )
+}
+
+/// `Slant` drilled up from the flat bottom: it starts square, and comes out of the slope.
+fn from_the_bottom() -> Session {
+    sloped(json!({"position": [38, 12, 0], "direction": [0, 0, 1], "diameter": 5, "name": "Slant"}))
+}
+
+/// Whether one of the holes of `r` starts at `center`, runs along `axis` and leans `deviation`
+/// degrees off the face it starts on.
+fn starts(r: &Value, center: [f64; 3], axis: [f64; 3], deviation: f64) -> bool {
+    holes(r).iter().any(|h| {
+        (0..3).all(|k| close(&h["center"][k], center[k]) && close(&h["axis"][k], axis[k]))
+            && close(&h["normal_deviation_deg"], deviation)
+            && h["off_normal"] == (deviation > 0.0)
+            && h["through"] == true
+    })
+}
+
+/// A plain through hole starts where the Hole feature drilled it, whichever way the part is
+/// turned: neither the angle to the slope nor the end it is measured at changes (#41973).
+#[test]
+fn a_through_hole_starts_where_it_was_drilled_however_the_part_is_turned() {
+    // A turn by `a` about Y takes (x, y, z) to (x cos a + z sin a, y, z cos a - x sin a).
+    let turned = |p: [f64; 3], a: f64| {
+        let (sin, cos) = a.to_radians().det_sin_cos();
+        [p[0] * cos + p[2] * sin, p[1], p[2] * cos - p[0] * sin]
+    };
+    for (drilled, center, axis, deviation) in [
+        (from_the_slope as fn() -> Session, [38.0, 12.0, 26.5], [0.0, 0.0, -1.0], 45.0),
+        (from_the_slope_with_a_point, [38.0, 12.0, 26.5], [0.0, 0.0, -1.0], 45.0),
+        (from_the_bottom, [38.0, 12.0, 0.0], [0.0, 0.0, 1.0], 0.0),
+    ] {
+        let r = run(&mut drilled(), "inspect.holes", json!({}));
+        assert!(starts(&r, center, axis, deviation), "as built, {deviation}: {r}");
+        assert!(close(&r["holes"][0]["depth"], 26.5) && r["holes"][0]["source_feature"]["name"] == "Slant", "{r}");
+        for angle in [45.0, 89.0, 90.0, 91.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
+            let mut s = drilled();
+            run(&mut s, "solid.move", json!({"bodies": ["Block"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            let r = run(&mut s, "inspect.holes", json!({}));
+            assert_eq!(holes(&r).len(), 1, "{r}");
+            assert!(starts(&r, turned(center, angle), turned(axis, angle), deviation), "turned {angle}, {deviation}: {r}");
+        }
+        // Turned, cut again elsewhere and turned back: the wall is still the same hole's.
+        let mut s = drilled();
+        let turn = json!({"bodies": ["Block"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "180 deg"});
+        run(&mut s, "solid.move", turn.clone());
+        run(&mut s, "solid.box", json!({"length": 10, "width": 30, "height": 4, "corner": [-43, -3, -4], "operation": "cut", "targets": ["Block"]}));
+        run(&mut s, "solid.move", turn);
+        // The groove takes the bottom 4 mm off around the hole.
+        let r = run(&mut s, "inspect.holes", json!({}));
+        let entry = if deviation > 0.0 { center } else { [38.0, 12.0, 4.0] };
+        assert!(starts(&r, entry, axis, deviation), "cut between two turns, {deviation}: {r}");
+    }
+}
+
+/// Mirrored and patterned bodies, and a design saved and opened again, tell the hole's start as
+/// its first body does (#41973).
+#[test]
+fn copies_of_a_through_hole_start_where_the_hole_was_drilled() {
+    for (drilled, z, down, deviation) in
+        [(from_the_slope as fn() -> Session, 26.5, -1.0, 45.0), (from_the_slope_with_a_point, 26.5, -1.0, 45.0), (from_the_bottom, 0.0, 1.0, 0.0)]
+    {
+        // Mirrored along the hole, across it and in a plane that leans: x and z change places.
+        for (plane, center, axis) in [
+            (json!("XY"), [38.0, 12.0, -z], [0.0, 0.0, -down]),
+            (json!("XZ"), [38.0, -12.0, z], [0.0, 0.0, down]),
+            (json!("YZ"), [-38.0, 12.0, z], [0.0, 0.0, down]),
+            (json!({"origin": [0, 0, 0], "normal": [1, 0, 1]}), [-z, 12.0, -38.0], [-down, 0.0, 0.0]),
+        ] {
+            let mut s = drilled();
+            run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": plane}));
+            let r = run(&mut s, "inspect.holes", json!({"body": "Block (2)"}));
+            assert!(starts(&r, center, axis, deviation), "mirrored in {plane}, {deviation}: {r}");
+        }
+        let mut s = drilled();
+        run(&mut s, "solid.pattern.circular", json!({"bodies": ["Block"], "axis": "Y", "count": 2}));
+        let r = run(&mut s, "inspect.holes", json!({}));
+        assert!(starts(&r, [-38.0, 12.0, -z], [0.0, 0.0, -down], deviation), "patterned body, {deviation}: {r}");
+        assert_eq!(r["groups"].as_array().map(Vec::len), Some(1), "{r}");
+
+        let mut s = drilled();
+        run(&mut s, "solid.move", json!({"bodies": ["Block"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "180 deg"}));
+        let saved = s.model.saved(&s.doc).expect("a saved model");
+        let mut opened = Session::opened((*s.doc).clone(), Some(&saved));
+        let r = run(&mut opened, "inspect.holes", json!({}));
+        assert!(starts(&r, [-38.0, 12.0, -z], [0.0, 0.0, -down], deviation), "opened again, {deviation}: {r}");
+    }
+}
+
+/// The copies a pattern or mirror of the Hole feature drills start where each was drilled, also
+/// from the face the first one comes out of (#41973).
+#[test]
+fn copies_of_a_hole_feature_start_where_each_was_drilled() {
+    for (drilled, z, down, deviation) in [(from_the_slope as fn() -> Session, 26.5, -1.0, 45.0), (from_the_bottom, 0.0, 1.0, 0.0)] {
+        let mut s = drilled();
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Slant"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 7}));
+        run(&mut s, "solid.move", json!({"bodies": ["Block"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "180 deg"}));
+        let r = run(&mut s, "inspect.holes", json!({}));
+        for y in [12.0, 19.0] {
+            assert!(starts(&r, [-38.0, y, -z], [0.0, 0.0, -down], deviation), "hole at {y}, {deviation}: {r}");
+        }
+    }
+
+    // Half a turn about Y through the slab's middle: the copy is drilled up from the bottom.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -10, -5], "operation": "new", "body_name": "Slab"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 0, 5], "direction": [0, 0, -1], "diameter": 5, "name": "Down"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Down"], "axis": "Y", "count": 2}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(starts(&r, [15.0, 0.0, 5.0], [0.0, 0.0, -1.0], 0.0), "{r}");
+    assert!(starts(&r, [-15.0, 0.0, -5.0], [0.0, 0.0, 1.0], 0.0), "{r}");
+
+    // An angle bracket, mirrored in the plane x = z: up through one leg is along +x through the other.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Angle"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 40, "corner": [0, 0, 0], "operation": "join", "targets": ["Angle"]}));
+    run(&mut s, "solid.hole", json!({"position": [30, 10, 0], "direction": [0, 0, 1], "diameter": 5, "name": "Up"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Up"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, -1]}}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(starts(&r, [30.0, 10.0, 0.0], [0.0, 0.0, 1.0], 0.0), "{r}");
+    assert!(starts(&r, [0.0, 10.0, 30.0], [1.0, 0.0, 0.0], 0.0), "{r}");
+}
+
+/// A hole through several bodies, one a mirror copy of another, starts in each at the side it was
+/// drilled from, though the copy's faces are the first one's the other way round (#41973).
+#[test]
+fn a_hole_through_stacked_copies_starts_on_the_same_side_in_each() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Plate"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 10}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "XY"}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 20], "direction": [0, 0, -1], "diameter": 5, "targets": bodies}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 3, "{r}");
+    for z in [20.0, 10.0, 0.0] {
+        assert!(starts(&r, [30.0, 20.0, z], [0.0, 0.0, -1.0], 0.0), "z {z}: {r}");
+    }
+}
+
+/// A bore through both walls of a tube is a hole in each, both drilled the same way, and the one
+/// left after the other wall is cut off keeps its start, also when the face it starts on is
+/// skimmed (as built; turned over after that, nothing tells its ends apart) (#41973).
+#[test]
+fn a_hole_through_both_walls_of_a_tube_starts_on_the_drilled_side_of_each() {
+    let tube = |z: f64, down: f64| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "operation": "new", "body_name": "Tube"}));
+        run(&mut s, "solid.box", json!({"length": 32, "width": 42, "height": 32, "corner": [4, -1, 4], "operation": "cut", "targets": ["Tube"]}));
+        run(&mut s, "solid.hole", json!({"position": [20, 20, z], "direction": [0, 0, down], "diameter": 5}));
+        s
+    };
+    for (z, down, entries) in [(40.0, -1.0, [40.0, 4.0]), (0.0, 1.0, [0.0, 36.0])] {
+        let r = run(&mut tube(z, down), "inspect.holes", json!({}));
+        assert_eq!(holes(&r).len(), 2, "{r}");
+        for entry in entries {
+            assert!(starts(&r, [20.0, 20.0, entry], [0.0, 0.0, down], 0.0), "{entry}: {r}");
+        }
+    }
+    let mut s = tube(40.0, -1.0);
+    run(&mut s, "solid.box", json!({"length": 42, "width": 42, "height": 21, "corner": [-1, -1, -1], "operation": "cut", "targets": ["Tube"]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(starts(&r, [20.0, 20.0, 40.0], [0.0, 0.0, -1.0], 0.0), "{r}");
+    run(&mut s, "solid.box", json!({"length": 42, "width": 42, "height": 2, "corner": [-1, -1, 39], "operation": "cut", "targets": ["Tube"]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(starts(&r, [20.0, 20.0, 39.0], [0.0, 0.0, -1.0], 0.0), "{r}");
+}
+
+/// The copies of a hole with a drill point are read as before #41973, never the wrong way round
+/// where that was right.
+#[test]
+fn copies_of_a_hole_with_a_drill_point_keep_their_reading() {
+    let mut s = from_the_slope_with_a_point();
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Slant"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 7}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    for y in [12.0, 19.0] {
+        assert!(starts(&r, [38.0, y, 26.5], [0.0, 0.0, -1.0], 45.0), "hole at {y}: {r}");
+    }
+}
+
+/// Holes at sketch points, tapped ones, cut or only listed, and those of a placed component start
+/// where they were drilled too (#41973).
+#[test]
+fn holes_at_sketch_points_tapped_and_placed_ones_start_where_they_were_drilled() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "sketch.create", json!({"name": "Spots", "plane": "XY"}));
+    run(&mut s, "sketch.point", json!({"point": [10, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Spots", "points": ["p1"], "diameter": 5}));
+    run(&mut s, "solid.hole", json!({"position": [25, 20, 0], "direction": [0, 0, 1], "thread": "M6"}));
+    run(&mut s, "solid.hole", json!({"position": [40, 20, 0], "direction": [0, 0, 1], "thread": "M6", "modeled": true}));
+    run(&mut s, "solid.hole", json!({"position": [50, 20, 10], "direction": [0, 0, -1], "diameter": 5}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 4, "{r}");
+    for x in [10.0, 25.0, 40.0] {
+        assert!(starts(&r, [x, 20.0, 0.0], [0.0, 0.0, 1.0], 0.0), "x {x}: {r}");
+    }
+    assert!(starts(&r, [50.0, 20.0, 10.0], [0.0, 0.0, -1.0], 0.0), "{r}");
+
+    // A component turned over where it is placed carries its hole's start with it.
+    let mut s = crate::session();
+    let placed = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].clone();
+    slope(&mut s, json!({"position": [38, 12, 24], "direction": [0, 0, -1], "diameter": 5}));
+    run(&mut s, "occurrence.move", json!({"occurrence": placed, "axis": [0, 1, 0], "angle": "180 deg"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(starts(&r, [-38.0, 12.0, -26.5], [0.0, 0.0, 1.0], 45.0), "{r}");
+}
+
+/// A counterbore says where a hole starts, at whichever end it was cut, as before #41973.
+#[test]
+fn a_later_counterbore_still_says_where_a_hole_starts() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 20, 0], "direction": [0, 0, 1], "diameter": 5}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 9, "height": 3, "base": [10, 20, 7], "operation": "cut", "targets": ["Plate"]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let bored = at(&r, 10.0, 20.0);
+    assert!(close(&bored["center"][2], 10.0) && close(&bored["counterbore"]["depth"], 3.0), "{bored}");
+
+    // One at each end: the end it was drilled from.
+    let mut s = crate::session();
+    plate(&mut s);
+    let drill = json!({"position": [10, 20, 0], "direction": [0, 0, 1], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 2});
+    run(&mut s, "solid.hole", drill);
+    run(&mut s, "solid.cylinder", json!({"diameter": 9, "height": 3, "base": [10, 20, 7], "operation": "cut", "targets": ["Plate"]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(starts(&r, [10.0, 20.0, 0.0], [0.0, 0.0, 1.0], 0.0), "{r}");
+    assert!(close(&at(&r, 10.0, 20.0)["counterbore"]["depth"], 2.0), "{r}");
+}
