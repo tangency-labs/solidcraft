@@ -263,6 +263,31 @@ fn a_railed_loft_saved_by_0_71_0_says_it_came_out_differently() {
     assert!(rebuilt >= minimum && rebuilt <= maximum, "rebuilt volume {rebuilt} outside [{minimum}, {maximum}]");
 }
 
+/// `loft-quarter-turn-half-disc-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run
+/// --save`): a half disc of radius 4 on a block 6 by 8, its flat side 40 from the z axis, lofted
+/// to itself a quarter turn round the axis. The release joined the arc to the block's back. It
+/// opens as saved, says that the loft came out differently, and Undo shows the sides joined to
+/// their own.
+///
+/// A point at the distance `r` from the axis sweeps a triangle of area `r²/2`, so the volume is
+/// the section's first moment about the axis: `48 (40 − 3)` for the block and
+/// `8π (40 + 16/(3π))` for the half disc.
+#[test]
+fn a_quarter_turn_loft_saved_by_0_75_0_is_said_and_made_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-quarter-turn-half-disc-0.75.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 931.8711).abs() < 1e-3, "as 0.75.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Elbow came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.75.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let expected = 48.0 * 37.0 + 8.0 * PI * 40.0 + 128.0 / 3.0;
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - expected).abs() < 1e-4, "{rebuilt} against {expected}");
+}
+
 /// `loft-rails-pass-each-other-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`):
 /// two squares of 20, 40 apart, one guide rail up a corner and the other from the next corner to
 /// beyond the first. Two thirds of the way up both guide the same point of the section, whose scale
