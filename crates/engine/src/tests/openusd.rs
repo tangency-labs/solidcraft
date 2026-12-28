@@ -1024,6 +1024,113 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     assert!(line.contains("armature=\"2e-5\""), "{line}");
 }
 
+/// `material.contact` gives a material, built-in or the design's, its friction and restitution;
+/// an OpenUSD physics export writes it once as a physics material bound to the colliders of the
+/// bodies made of it (`material:binding:physics`). Bodies of other materials get none. Out of
+/// range numbers are refused, and `clear` takes it off.
+#[test]
+fn physics_writes_a_materials_contact_as_a_physics_material() {
+    let dir = temp_dir("contact");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    let reply = run(&mut s, "material.contact", json!({"material": "steel", "static_friction": 0.8, "dynamic_friction": 0.6, "restitution": 0.1}));
+    assert_eq!(reply["material"], "Steel", "{reply}");
+    for part in ["K1", "T1"] {
+        let body = body_of(&s, part);
+        run(&mut s, "material.assign", json!({"bodies": [body], "material": "Steel"}));
+    }
+    for bad in [
+        json!({"material": "Steel", "static_friction": -1, "dynamic_friction": 0.5}),
+        json!({"material": "Steel", "static_friction": 1}),
+        json!({"material": "Nothing", "clear": true}),
+    ] {
+        assert!(s.execute("material.contact", &bad).is_err(), "{bad}");
+    }
+    let path = dir.join("leg.usda");
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("\"PhysicsMaterialAPI\"").count(), 1, "{text}");
+    // The physics material's prim, wherever the looks put theirs.
+    let at = text.find("\"PhysicsMaterialAPI\"").unwrap();
+    for (line, want) in [("float physics:staticFriction = ", 0.8), ("float physics:dynamicFriction = ", 0.6), ("float physics:restitution = ", 0.1)] {
+        assert!((value_after(&text, at, line)[0] - want).abs() < 1e-6, "{text}");
+    }
+    assert_eq!(text.matches("rel material:binding:physics").count(), 2, "{text}");
+    // A design material deleted takes its contact properties with it.
+    run(&mut s, "material.create", json!({"name": "Grip", "density_g_cm3": 1.2}));
+    run(&mut s, "material.contact", json!({"material": "Grip", "static_friction": 1.0, "dynamic_friction": 0.8}));
+    run(&mut s, "material.delete", json!({"material": "Grip"}));
+    run(&mut s, "material.create", json!({"name": "grip", "density_g_cm3": 1.2}));
+    assert!(!s.doc.material_contacts.keys().any(|n| n.eq_ignore_ascii_case("grip")), "{:?}", s.doc.material_contacts);
+    run(&mut s, "material.contact", json!({"material": "Steel", "clear": true}));
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("PhysicsMaterialAPI"));
+}
+
+/// The friction of a linked design's materials comes with its bodies when the design is inserted,
+/// and stays after `component.break_link`: a design material's under the name its copy gets, a
+/// built-in one's on the material itself unless this design gives it its own. Update Links takes a
+/// friction changed in the linked design and leaves one changed here.
+#[test]
+fn physics_writes_the_contact_a_linked_designs_materials_bring() {
+    let dir = temp_dir("linked-contact");
+    let grip = |friction: f64| json!({"material": "Grip", "static_friction": friction, "dynamic_friction": 0.5});
+    let steel = |friction: f64| json!({"material": "Steel", "static_friction": friction, "dynamic_friction": 0.6, "restitution": 0.1});
+    let file = dir.join("part.solidcraft").to_string_lossy().into_owned();
+    let mut part = Session::default();
+    for (body, x) in [("Block", 0.0), ("Pad", 20.0)] {
+        run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": body}));
+    }
+    run(&mut part, "material.create", json!({"name": "Grip", "density_g_cm3": 1.2}));
+    run(&mut part, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+    run(&mut part, "material.assign", json!({"bodies": ["Pad"], "material": "Grip"}));
+    run(&mut part, "material.contact", steel(0.8));
+    run(&mut part, "material.contact", grip(0.9));
+    run(&mut part, "file.save", json!({"path": file}));
+
+    // The static friction of each physics material written, sorted, and how many colliders have one.
+    let frictions = |s: &mut Session| {
+        let path = dir.join("robot.usda");
+        run(s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut out: Vec<f64> = text
+            .match_indices("\"PhysicsMaterialAPI\"")
+            .map(|(at, _)| (value_after(&text, at, "float physics:staticFriction = ")[0] * 1e4).round() / 1e4)
+            .collect();
+        out.sort_by(f64::total_cmp);
+        (out, text.matches("rel material:binding:physics").count())
+    };
+    // An assembly with a Grip of its own, the same but for its friction.
+    let mut s = Session::default();
+    run(&mut s, "material.create", json!({"name": "Grip", "density_g_cm3": 1.2}));
+    let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    assert_eq!(s.doc.body_material("Pad"), "Grip (linked 1)");
+    assert_eq!(s.doc.material_contact("Grip"), None, "the assembly's own material is left as it was");
+    assert_eq!(frictions(&mut s), (vec![0.8, 0.9], 2));
+
+    run(&mut part, "material.contact", grip(0.7));
+    run(&mut part, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(frictions(&mut s), (vec![0.7, 0.8], 2));
+
+    // Broken, the link leaves the same materials on the bodies.
+    run(&mut s, "component.break_link", json!({"component": comp}));
+    assert!(s.doc.links.is_empty());
+    assert_eq!(frictions(&mut s), (vec![0.7, 0.8], 2));
+
+    // Values given here stay, through an update too.
+    let mut s = Session::default();
+    run(&mut s, "material.contact", steel(0.2));
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    assert_eq!(s.doc.body_material("Pad"), "Grip");
+    assert_eq!(frictions(&mut s), (vec![0.2, 0.7], 2));
+    run(&mut s, "material.contact", grip(0.4));
+    run(&mut part, "material.contact", grip(0.6));
+    run(&mut part, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(frictions(&mut s), (vec![0.2, 0.4], 2));
+}
+
 /// A slider's drive is written in N, m and s, as saved (the file is in metres). A cylindrical
 /// joint has no form with a drive in the file: its saved dynamics are left out with a warning.
 #[test]

@@ -2053,6 +2053,10 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
             )?
         };
 
+        if let Some(bound) = solutions.least_unproved() {
+            ts.base.solutions.note_unproved(bound);
+        }
+
         // A face standing in for one of its silhouette curves (no edge of its
         // own) is measured through that traced curve, so a certified Single
         // maximum is a maximum over the curve, not yet over the face. Its
