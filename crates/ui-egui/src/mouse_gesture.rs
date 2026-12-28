@@ -680,6 +680,46 @@ pub(crate) fn nav_rows(app: &mut SolveApp, nav: &mut NavigationSettings, ui: &mu
     });
 }
 
+/// Format tag for standalone mouse gesture files.
+const GESTURES_FILE_FORMAT: &str = "solidcraft-mouse-gestures/1";
+
+/// Serialise `config` as a standalone mouse gestures JSON document.
+fn export_json(config: &Config) -> Result<String, String> {
+    let payload = serde_json::json!({
+        "format": GESTURES_FILE_FORMAT,
+        "mouse_gestures": config,
+    });
+    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+}
+
+/// Parse a standalone mouse gestures JSON document, requiring the format tag and valid
+/// `mouse_gestures` payload, deduplicating each ring and capping it at [`MAX_TOOLS`] while
+/// preserving unknown tool ids for forward compatibility.
+fn import_json(bytes: &[u8]) -> Result<Config, String> {
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let val: serde_json::Value = serde_json::from_slice(clean).map_err(|e| e.to_string())?;
+    let obj = val.as_object().ok_or_else(|| "expected JSON object".to_string())?;
+    if obj.get("format").and_then(serde_json::Value::as_str) != Some(GESTURES_FILE_FORMAT) {
+        return Err("missing or unsupported format".to_string());
+    }
+    let mg = obj.get("mouse_gestures").and_then(serde_json::Value::as_object).ok_or_else(|| "missing mouse_gestures object".to_string())?;
+    let enabled = mg.get("enabled").and_then(serde_json::Value::as_bool).ok_or_else(|| "mouse_gestures.enabled must be a boolean".to_string())?;
+    let raw_wheels = mg.get("wheels").and_then(serde_json::Value::as_object).ok_or_else(|| "mouse_gestures.wheels must be an object".to_string())?;
+    let mut wheels = BTreeMap::new();
+    for (studio, list) in raw_wheels {
+        let arr = list.as_array().ok_or_else(|| "wheel must be an array".to_string())?;
+        let mut deduped = Vec::with_capacity(arr.len().min(MAX_TOOLS));
+        for entry in arr {
+            let id = entry.as_str().ok_or_else(|| "tool id must be a string".to_string())?;
+            if deduped.len() < MAX_TOOLS && !deduped.iter().any(|s| s == id) {
+                deduped.push(id.to_string());
+            }
+        }
+        wheels.insert(studio.clone(), deduped);
+    }
+    Ok(Config { enabled, wheels })
+}
+
 /// The customization window: pick a studio, then how many tools its ring holds, which, and in
 /// which place (clockwise from the top), with a preview of the ring.
 fn editor(app: &mut SolveApp, ctx: &egui::Context) {
@@ -689,6 +729,10 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
     let t = Tokens::get();
     let mut studio = app.gesture.editor.studio;
     let mut config = app.preferences.navigation.mouse_gestures.clone();
+    let prev_enabled = config.enabled;
+    let prev_wheels = config.wheels.clone();
+    let mut export_clicked = false;
+    let mut import_clicked = false;
     let closed = crate::ui_kit::Window::new(egui::Id::unique("sc_gesture_editor"), "settings", solidcraft_ui_text::tr_label("Mouse gestures"))
         .cards(3.0)
         .show_body(ctx, |ui| {
@@ -719,6 +763,12 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                 .clicked()
                 {
                     config.reset(studio);
+                }
+                if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Export…"), crate::ui_kit::Button::Normal).clicked() {
+                    export_clicked = true;
+                }
+                if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Import…"), crate::ui_kit::Button::Normal).clicked() {
+                    import_clicked = true;
                 }
             });
             ui.separator();
@@ -838,7 +888,39 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
             }
         });
     app.gesture.editor.studio = studio;
-    app.preferences.navigation.mouse_gestures = config;
+    if config.wheels != prev_wheels {
+        let wheels = config.wheels.clone();
+        crate::prefs::remember_send_choice(app, |p| p.navigation.mouse_gestures.wheels.clone_from(&wheels));
+    }
+    if config.enabled != prev_enabled {
+        let enabled = config.enabled;
+        crate::prefs::remember_send_choice(app, |p| p.navigation.mouse_gestures.enabled = enabled);
+    }
+    if export_clicked && let Ok(text) = export_json(&config) {
+        app.pick_save("mouse-gestures.json", &["json"], move |app, path| {
+            if let Some(path) = path {
+                match solidcraft_engine::io::vfs::write(&path, text.as_bytes()) {
+                    Ok(()) => app.set_status(tr!(app, "ui.mouse_gestures_exported"), false),
+                    Err(e) => app.set_status(format!("{}: {e}", tr!(app, "ui.mouse_gestures_invalid_file")), true),
+                }
+            }
+        });
+    }
+    if import_clicked {
+        app.pick_open_for(&["json"], |app, path| {
+            let Some(path) = path else { return };
+            match solidcraft_engine::io::vfs::read(&path, 1024 * 1024) {
+                Ok(bytes) => match import_json(&bytes) {
+                    Ok(imported) => {
+                        crate::prefs::remember_send_choice(app, |p| p.navigation.mouse_gestures.clone_from(&imported));
+                        app.set_status(tr!(app, "ui.mouse_gestures_imported"), false);
+                    }
+                    Err(_) => app.set_status(tr!(app, "ui.mouse_gestures_invalid_file"), true),
+                },
+                Err(_) => app.set_status(tr!(app, "ui.mouse_gestures_invalid_file"), true),
+            }
+        });
+    }
     app.gesture.editor.open = !closed;
 }
 
@@ -1578,5 +1660,74 @@ mod tests {
         let mut app = app();
         app.preferences.navigation.nav = MOUSE_MODE.into();
         app
+    }
+
+    #[test]
+    fn export_and_import_roundtrip_and_sanitizes() {
+        let mut cfg = Config { enabled: true, wheels: BTreeMap::new() };
+        cfg.set_tools(Studio::Part, vec!["view.top".into(), "view.right".into()]);
+        let text = export_json(&cfg).expect("export succeeds");
+        let back = import_json(text.as_bytes()).expect("import succeeds");
+        assert_eq!(back, cfg);
+
+        // BOM prefix, duplicate removal, MAX_TOOLS cap, and keeping unknown future ids.
+        let mut many: Vec<String> = (0..15).map(|i| format!("future.tool.{i}")).collect();
+        many.insert(1, "future.tool.0".into());
+        let raw = serde_json::json!({
+            "format": GESTURES_FILE_FORMAT,
+            "mouse_gestures": { "enabled": true, "wheels": { "part": many } }
+        });
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(raw.to_string().as_bytes());
+        let parsed = import_json(&with_bom).expect("sanitized import succeeds");
+        let part = parsed.wheels.get("part").expect("part wheel present");
+        assert_eq!(part.len(), MAX_TOOLS);
+        assert_eq!(part[0], "future.tool.0");
+        assert_eq!(part[1], "future.tool.1");
+    }
+
+    #[test]
+    fn import_rejects_empty_and_wrong_format() {
+        for bad in [
+            "{}",
+            r#"{"format":"other/1","mouse_gestures":{"enabled":true,"wheels":{}}}"#,
+            r#"{"enabled":true,"wheels":{"part":["undo"]}}"#,
+            r#"{"format":"solidcraft-mouse-gestures/1","mouse_gestures":{"enabled":"bad","wheels":{}}}"#,
+            r#"{"format":"solidcraft-mouse-gestures/1"}"#,
+        ] {
+            assert!(import_json(bad.as_bytes()).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn editor_edits_survive_preferences_cancel_while_prefs_toggle_reverts() {
+        use crate::scenario::Harness;
+        use crate::test_support::click;
+
+        let mut h = Harness::new();
+        h.app.preferences.navigation.nav = MOUSE_MODE.into();
+        h.app.preferences.navigation.mouse_gestures.enabled = false;
+        h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Part, vec!["undo".into(), "solid.extrude".into()]);
+        crate::prefs::open(&mut h.app);
+        h.frames(2);
+
+        h.app.preferences.navigation.mouse_gestures.enabled = true;
+        h.app.gesture.editor.open = true;
+        h.app.gesture.editor.studio = Studio::Part;
+        h.frames(2);
+
+        click(&mut h, "gestures:tool:0");
+        click(&mut h, "dialog:list:solid.box");
+        h.frames(2);
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Part), ["solid.box", "solid.extrude"]);
+
+        solidcraft_ui_kit::prefs_window::close(&mut h.app, true);
+        h.frames(2);
+        assert!(!h.app.preferences.navigation.mouse_gestures.enabled, "Preferences toggle reverts on Cancel");
+        assert_eq!(
+            h.app.preferences.navigation.mouse_gestures.tools(Studio::Part),
+            ["solid.box", "solid.extrude"],
+            "ring edits committed in the editor survive Cancel in Preferences"
+        );
     }
 }
