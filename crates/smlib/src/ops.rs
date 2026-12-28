@@ -367,6 +367,12 @@ impl Brep {
         core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points, reach)
     }
 
+    /// Whether every one of `points` shows that `result` is `self` and `other` combined by `op` there,
+    /// as [`solidcore_ops::boolean::right_at_every_point`] tells it.
+    pub fn right_at_every_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<bool> {
+        core::boolean::right_at_every_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    }
+
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
     /// who never reads it again (`Err`): a handed-over operand is tagged itself rather than a copy
     /// of it, so the boolean skips that copy, and its result is the one [`Brep::boolean_tagged`]
@@ -1035,6 +1041,14 @@ impl Brep {
         let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(|(b, kept)| (Brep::made_core(b), kept));
         trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r
+    }
+
+    /// The faces, by index in this body's face order, that look like a round resting on a sharp
+    /// edge and that a move of `faces` leaves behind; `motion` is [`Brep::transform_face`]'s
+    /// translation, origin, axis and angle, none for [`Brep::offset_faces`]. With each the moved
+    /// face that holds the edge, none where the wall the round is tangent to moves.
+    pub fn rounds_left_on_edges(&self, faces: &[usize], motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+        core::offset::rounds_left_on_edges(self.core(), faces, motion)
     }
 
     /// Rotate the selected support about `axis` through `origin`, then translate it. The
