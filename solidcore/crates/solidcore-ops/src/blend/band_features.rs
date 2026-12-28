@@ -62,7 +62,8 @@ thread_local! {
 }
 
 /// `f`, with a round it makes that fills a hole in a boss's top built all the same, and one that
-/// loses a boss refused at once, not made again with the boss kept.
+/// loses a boss refused at once, not made again with the boss kept. A tube that the round can't keep
+/// is left out of it (`FilletSession::set_tubes_left_to_caller`).
 /// For the round of [`super::carry_on()`], which opens the bores through a tube again: the caller
 /// reads the finished body for them ([`lost_beside`]).
 pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
@@ -75,6 +76,11 @@ pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(BORES_UNREAD.with(|c| c.replace(true)));
     f()
+}
+
+/// Whether [`with_bores_unread`] is running on this thread.
+pub(super) fn bores_unread() -> bool {
+    BORES_UNREAD.with(Cell::get)
 }
 
 /// The hole or boss of `body` beside its edge `edge` (an index in `order.edges`) that `made`,
@@ -422,7 +428,7 @@ pub(super) fn round_over(
     if let Some(w) = gone.iter().find(|w| w.part == Part::Whole && !w.bored) {
         return Err(refused(w));
     }
-    let bores_unread = BORES_UNREAD.with(Cell::get);
+    let bores_unread = bores_unread();
     if bores_unread {
         gone.retain(|w| w.part != Part::Bore);
     }
