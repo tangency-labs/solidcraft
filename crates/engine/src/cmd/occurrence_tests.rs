@@ -246,13 +246,13 @@ fn hiding_and_showing_a_component_leaves_its_bodies_as_they_were() {
 
         // Shown while it isn't hidden itself, it shows the bodies hidden under it (#33539).
         run(&mut s, "browser.visibility", json!({"paths":[path],"visible":true}));
-        assert_eq!(s.visibility.hidden_bodies, [copy_hidden.clone()]);
+        assert_eq!(s.visibility.hidden_bodies, std::slice::from_ref(&copy_hidden));
         // With every body under it hidden one by one, hiding and showing it brings them back:
         // otherwise Show would change nothing on the screen.
         run(&mut s, "browser.visibility", json!({"items":bodies,"visible":false}));
         run(&mut s, "browser.visibility", json!({"paths":[path],"visible":false}));
         run(&mut s, "browser.visibility", json!({"paths":[path],"visible":true}));
-        assert_eq!(s.visibility.hidden_bodies, [copy_hidden.clone()]);
+        assert_eq!(s.visibility.hidden_bodies, std::slice::from_ref(&copy_hidden));
 
         // Show All is explicitly recursive, including the independently hidden child and copy.
         run(&mut s, "browser.show_all", json!({}));
