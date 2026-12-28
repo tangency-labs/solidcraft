@@ -75,6 +75,7 @@ use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::regions;
 use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::brep::validation::tolerance_too_wide;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::topology_traverser::face_edges;
@@ -1390,7 +1391,16 @@ pub fn shell_brep_with_walls(
     let wall = -options.offset.distance;
     let inward = options.offset.distance < 0.0;
     let refused = match shell_but_for_parted_rows(k, b, options, open) {
-        Ok(made) => return Ok(made),
+        Ok(mut made) => {
+            // (solidcraft#18284) one that the check refuses for an edge joined across the gap that
+            // the wall leaves between two bosses' insets
+            if inward && tolerance_too_wide(k, &mut made.0)? {
+                if let Some(parted) = shell_with_parted_columns(k, b, options, open)? {
+                    return Ok(parted);
+                }
+            }
+            return Ok(made);
+        }
         Err(e) => e,
     };
     let voids_touch = matches!(

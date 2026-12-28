@@ -28146,9 +28146,10 @@ fn block_with_bosses_and_a_pocket_from_below(bosses: &[[f64; 2]]) -> Body {
 /// each boss adds a column of radius 4.97 - t from there up to 28.96 - t, 23.8 high. The bosses
 /// stand 9.09 or 9.93 apart, more than two of those radii, so the columns do not meet.
 ///
-/// The parted hollows are not built yet: those six are refused, as the row without the pocket is,
-/// and the bosses well apart, whose hollows the top's inset reaches one by one, build. Once a
-/// parted row builds too, its row here takes `true`, with the same volume.
+/// A parted row's hollows are cut out one by one, and the bosses well apart have theirs from the
+/// top's inset, which reaches them one by one. With a wall of 2.5 or more the block is less than
+/// two walls deep under the bosses, so the parted hollows can't be shown to keep the wall and are
+/// refused still. Once such a row builds too, it takes `true` here, with the same volume.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_shell_never_comes_out_without_its_main_hollow() {
@@ -28156,12 +28157,12 @@ fn a_shell_never_comes_out_without_its_main_hollow() {
     let row = [[0.0, 0.0], [7.081, 5.707], [13.363, 13.398]];
     let apart = [[0.0, 0.0], [9.5, 7.6], [18.0, 18.0]];
     for (bosses, t, builds) in [
-        (&row[..], 2.01, false),
-        (&row[..], 1.8, false),
-        (&row[..], 2.2, false),
+        (&row[..], 2.01, true),
+        (&row[..], 1.8, true),
+        (&row[..], 2.2, true),
         (&row[..], 2.5, false),
         (&row[..], 3.0, false),
-        (&row[1..], 2.01, false),
+        (&row[1..], 2.01, true),
         (&apart[..], 2.01, true),
     ] {
         let b = block_with_bosses_and_a_pocket_from_below(bosses);
@@ -28174,7 +28175,7 @@ fn a_shell_never_comes_out_without_its_main_hollow() {
                 .map(|_| PI * det::powi(4.97 - t, 2) * 23.8)
                 .sum();
             let want = before - section * (5.16 - t) - columns;
-            shells_to(&b, &[bottom], t, want, "bosses apart");
+            shells_to(&b, &[bottom], t, want, "bosses in a row or apart");
         } else {
             let made = shell(&b, &order(&b), &[bottom], -t);
             assert!(made.is_err(), "wall {t}: volume {}", volume(&b));
