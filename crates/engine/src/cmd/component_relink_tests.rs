@@ -2014,6 +2014,9 @@ fn a_perforated_sheet_weighs_where_its_design_is_linked_what_it_weighs_there() {
         let (v, g, c) = measured_body(&mut s, "Sheet");
         assert!(near(v, volume) && near(g, grams) && at(c, [100.0, 20.0, 5.0]), "structure {structure}: {v} mm³, {g} g, {c:?}");
         assert!(near(mass_g(&mut s, comp), grams), "structure {structure}: its component's properties");
+        let m = run(&mut s, "inspect.center_of_mass", json!({}));
+        let c = [0, 1, 2].map(|i| m["center"][i].as_f64().unwrap());
+        assert!(near(m["volume"].as_f64().unwrap(), volume) && at(c, [100.0, 20.0, 5.0]), "structure {structure}: {m}");
         let bom = run(&mut s, "assembly.bom", json!({"mass": true}));
         assert!(near(bom["total_mass_g"].as_f64().unwrap(), grams), "structure {structure}: {bom}");
         let path = dir.join(format!("middle-{structure}.solidcraft"));

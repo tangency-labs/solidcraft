@@ -128,10 +128,9 @@ impl StepState {
         }
         let definitions = s.model.state();
         // A sheet's perforation fields come off what it measures but are not in its B-rep, so a
-        // perforated sheet is measured again even when its geometry is the same.
-        let perforated = |b: &solidcraft_doc::ModelBody| {
-            definitions.surface_sheets.iter().any(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty())
-        };
+        // perforated sheet, or a body linked from one, is measured again even when its geometry is
+        // the same.
+        let perforated = |b: &solidcraft_doc::ModelBody| definitions.perforation_holes(b).is_some();
         let mut bodies = BTreeMap::new();
         let mut kept = BTreeMap::new();
         let mut todo = Vec::new();

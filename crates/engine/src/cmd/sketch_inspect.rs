@@ -944,8 +944,9 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
         // Volume and centre alone: the topology counts a full measure adds are not wanted here,
         // and on curved faces counting them can take as long as the integration (#24991). A
         // full measure already worked out is read back.
-        // A perforated sheet's holes are not in its B-rep: as Measure, take them off what it measures.
-        let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty());
+        // A perforated sheet's holes are not in its B-rep, nor are those a linked body carries from
+        // its design: as Measure, take them off what it measures.
+        let perforated = definitions.perforation_holes(b).is_some();
         let measured = if perforated {
             super::inspect::measure_body(b, Some(&definitions)).map(|m| (m.volume, m.centroid))
         } else if b.has_cached_measure() {
