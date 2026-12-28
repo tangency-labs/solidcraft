@@ -487,8 +487,8 @@ fn a_side_extends_after_another_step_moved_the_one_beside_it() {
 
 /// Two sides of [`waved`] extended Curvature in separate steps, all of which 0.75.0 built (it met
 /// both at their middles, so its areas are not these). The first is moved all along, and so is the
-/// later one in three cases. The near side and the step of 16 are met at their middle only and say
-/// so. The near side is so because of #37096: with that fixed it is moved all along (13896.7652).
+/// later one in four cases. The step of 16 is met at its middle only and says so. The near side was
+/// too before #37096 was fixed (13952.3562).
 /// The areas are worked out apart from the kernel: the sheet out to the first side's offset (its points
 /// geodesics by Runge-Kutta steps), and past the later side either to its offset or one step of the
 /// surface's parameter, the first side running on along its geodesic. The surface is the rows
@@ -500,7 +500,7 @@ fn a_side_extends_curvature_after_another_step_moved_the_one_beside_it() {
     // the distance, the sides, whether the later one is met at its middle only, the area
     let cases = [
         (5.0, [west, far], false, 13952.8303),
-        (5.0, [west, near], true, 13952.3562),
+        (5.0, [west, near], false, 13896.7652),
         (5.0, [east, far], false, 13961.4584),
         (12.0, [east, far], false, 15833.973),
         (16.0, [east, far], true, 16964.0568),
