@@ -338,7 +338,7 @@ pub fn restore_form_preview(doc: Document, draft: &[u8], validation: crate::kern
 pub fn attach_draft(session: &mut Session, expected: &Document, bytes: &[u8]) -> Result<()> {
     let mut expected = expected.clone();
     // Opening moves saved visibility from the document into Session.
-    expected.visibility = Default::default();
+    expected.take_visibility();
     if session.doc.as_ref() != &expected || session.active_sketch.is_some() || session.forms_prototype.is_some() {
         return Err(EngineError::Other("the recovered Form's base document changed while opening".into()));
     }
@@ -1531,7 +1531,7 @@ mod tests {
         drop(a);
         let mut t = Session::default();
         let r = t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": id, "discard": true})).unwrap();
-        assert_eq!(r["features"], 1, "{r}");
+        assert_eq!((&r["features"], &r["document_id"]), (&json!(1), &json!(t.document_id)), "{r}");
         assert!(orphans(&d).is_empty() && !file(&d, &id, "json").exists() && !file(&d, &id, solidcraft_io::DESIGN_EXT).exists());
         let part = d.join("part.solidcraft");
         fs::write(&part, solidcraft_io::write_design(&Document::default()).unwrap()).unwrap();

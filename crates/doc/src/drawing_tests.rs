@@ -50,6 +50,7 @@ pub(crate) fn plate() -> Drawing {
         excluded: Excluded { count: false, print: true },
         line_group: None,
         terminator: None,
+        saved_zones: false,
         scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
@@ -91,6 +92,8 @@ pub(crate) fn plate() -> Drawing {
             edges: edges.map(String::from).to_vec(),
             centre: false,
             end_of_first: None,
+            extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         })
     };
@@ -103,7 +106,7 @@ pub(crate) fn plate() -> Drawing {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Along(Vec2::new(1.0, 1.0)), reading: Reading::Projected },
-        DimensionKind::Angle { a: edge("F1:front|F1:top"), b: edge("F2:chamfer|F1:front"), reading: Reading::True, other_side: true },
+        DimensionKind::Angle { a: edge("F1:front|F1:top").into(), b: edge("F2:chamfer|F1:front").into(), reading: Reading::True, other_side: true },
     ];
     let texts = [(TextPlace::Centred, None), (TextPlace::At([0.0, -20.0]), None), (TextPlace::At([12.5, 30.0]), Some("≈45°".to_string()))];
     for (kind, (text, override_text)) in measures.into_iter().zip(texts) {
@@ -117,12 +120,15 @@ pub(crate) fn plate() -> Drawing {
             decimals: 1,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
             length_format: None,
+            alternate_unit: None,
             first_end: None,
             second_end: None,
+            extension_from_point: false,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
@@ -137,6 +143,13 @@ pub(crate) fn plate() -> Drawing {
     })]);
     d.validate().unwrap();
     d
+}
+
+/// The drawing SolidCraft 0.69.0 saved (`asme-zone-strip-0.69.0.sc`), as its file has it: one ANSI B
+/// sheet with the built-in title block and the part template's words over two of its cells.
+pub(crate) fn saved_by_0_69_0() -> Value {
+    let design: Value = serde_json::from_str(include_str!("../../engine/src/tests/fixtures/asme-zone-strip-0.69.0.sc")).unwrap();
+    design["drawings"][0].clone()
 }
 
 /// One A4 sheet that documents nothing, no sources: the base the caps grow from.
@@ -163,6 +176,45 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     refusal(&v)
+}
+
+/// An ANSI sheet's border stays where the default zones put it until the drawing is set to ASME, whose
+/// wider strip then moves only the drawing border in. A drafting profile saved with the drawing goes
+/// before that setting. (A drawing 0.69.0 saved as ASME keeps its border:
+/// `an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again`, in the engine.)
+#[test]
+fn saved_ansi_borders_only_move_for_explicit_asme_zones() {
+    use crate::drafting_profile::DraftingProfile;
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet::standard(PaperSize::AnsiB, Orientation::Landscape);
+    sheet.border = Some(DrawingBorderProfile::iso());
+
+    let assert_zone_cap = |layout: &SheetLayout, cap_mm| {
+        let labels = layout.frame_labels();
+        assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+        assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == cap_mm));
+    };
+    let original = sheet.border_layout().unwrap().unwrap();
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    assert_eq!(saved.sheet_border_layout(sheet).unwrap().as_ref(), Some(&original));
+    assert_eq!(saved.sheet_drawing_space(sheet).unwrap(), original.drawing_border);
+    assert_zone_cap(&original, 3.5);
+
+    drawing.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    let asme = saved.sheet_border_layout(sheet).unwrap().unwrap();
+    assert!(asme.drawing_border.min.x > original.drawing_border.min.x);
+    assert_eq!(asme.grid_border, original.grid_border);
+    assert_zone_cap(&asme, 6.0);
+
+    drawing.drafting_profile = Some(DraftingProfile::default());
+    let saved = read(&file(&drawing)).unwrap();
+    assert_eq!(saved.sheet_border_layout(&saved.sheets[0]).unwrap().as_ref(), Some(&original));
 }
 
 /// A drawing reads back as it was saved, and save, open and save again writes the same bytes, as
@@ -467,10 +519,11 @@ fn full_block() -> TitleBlock {
         let value = TextCell {
             content: Content(vec![Part::Text("-".into())]),
             cap_mm: 2.5,
-            align: HAlign::Left,
+            align: HAlign::Left.into(),
             fit: Fit::default(),
             image: None,
             mass_unit: None,
+            date_format: false,
         };
         Cell { name: format!("cell_{i}"), rect_mm: [x, y, x + 20.0, y + 6.75], label: None, kind: CellKind::Text(value) }
     };
@@ -517,7 +570,7 @@ fn a_sheets_title_block_outline() {
     assert_eq!(d.sheets[0].title_block_outline().unwrap(), None);
     Arc::make_mut(&mut d.sheets[0]).title_block = Some(solidcraft_geom::title_block::default_block());
     let outline = d.sheets[0].title_block_outline().unwrap().unwrap();
-    assert_eq!((outline.min, outline.max), (Vec2::new(230.0, 10.0), Vec2::new(410.0, 71.0)));
+    assert_eq!((outline.min, outline.max), (Vec2::new(240.0, 10.0), Vec2::new(410.0, 55.0)));
 }
 
 /// The most a drawing's blocks can ask of every edit's check: 1000 sheets, each with a 64-cell block.
@@ -1107,6 +1160,55 @@ fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
     built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
     assert!(!built_in.dimension_number_format("mm").trailing_zeros);
     assert!(built_in.dimension_number_format("in").trailing_zeros);
+}
+
+#[test]
+fn a_sheet_border_uses_saved_zone_dimensions_not_the_profile_name() {
+    use crate::drafting_profile::{BorderZones, DraftingProfile};
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let record = Arc::make_mut(&mut drawing.sheets[0]);
+    record.sheet = drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape);
+    record.border = Some(DrawingBorderProfile::iso());
+    let base = record.border.unwrap();
+    let iso = base.layout(&record.sheet).unwrap();
+    let profile = DraftingProfile {
+        id: "house_border".into(),
+        border_zones: Some(BorderZones { cap_mm: 6.0, min_cap_mm: 6.0, strip_mm: 10.0, tight_strip_mm: 8.5 }),
+        ..DraftingProfile::default()
+    };
+    drawing.drafting_profile = Some(profile);
+    let opened = read(&file(&drawing)).unwrap();
+    let sheet = &opened.sheets[0];
+    let resolved = opened.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(sheet.border, Some(base));
+    assert_eq!(resolved.grid_border, iso.grid_border);
+    assert!(resolved.drawing_border.min.x > iso.drawing_border.min.x);
+    let labels = resolved.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+}
+
+#[test]
+fn a_title_block_keeps_its_space_with_the_tighter_zone_strip() {
+    use solidcraft_geom::drawing_sheet::{LabelAlign, SheetSize};
+    use solidcraft_geom::gdt::Standard;
+
+    let mut drawing = bare();
+    drawing.gdt_standard = Some(Standard::AsmeY14_5_2018);
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet { size: SheetSize::Custom { sides_mm: [205.0, 90.0] }, orientation: Orientation::Landscape };
+    sheet.border = Some(DrawingBorderProfile::iso());
+    sheet.title_block = Some(solidcraft_geom::title_block::iso_7200_block());
+    let original = sheet.border.unwrap().layout(&sheet.sheet).unwrap();
+    let sheet = &drawing.sheets[0];
+    let tight = drawing.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(tight.drawing_border, original.drawing_border);
+    assert!(drawing.sheet_title_block_layout(sheet).unwrap().is_some());
+    let labels = tight.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
 }
 
 #[test]
@@ -1868,6 +1970,92 @@ fn sheet_sketch_edit_solves_and_commits_only_its_own_drawing() {
     assert_eq!(reopened.drawing(id).unwrap().sketches[0].sketch, solved.sketch);
 }
 
+/// A renamed parameter keeps its name in the sketches on the drawings' sheets, inside a longer
+/// expression and in a point's coordinate too (#39397).
+#[test]
+fn renaming_a_parameter_reaches_the_sheet_sketches_that_use_it() {
+    let (mut doc, id) = sheet_edit_design();
+    let d = Arc::make_mut(doc.drawings.iter_mut().find(|d| d.id == id).unwrap());
+    let sketch = &mut Arc::make_mut(&mut d.sketches[0]).sketch;
+    sketch.constraints[0].param = Some("2 * Width - Width_2".into());
+    sketch.points[1].exprs.as_mut().unwrap().x = Some("Width / 4".into());
+    doc.set_param("Width_2", "Width", Some("mm"), None).unwrap();
+    let mut other = (**doc.drawing(id).unwrap()).clone();
+    other.id += 1;
+    other.sketches.clear();
+    other.fills.clear();
+    let other_id = other.id;
+    doc.put_drawing(Arc::new(other));
+    let (before, untouched) = (doc.solve_sheet_sketch(id, 41).unwrap(), doc.drawing(other_id).unwrap().clone());
+
+    // The dimension, the coordinate and the other parameter.
+    assert_eq!(doc.rename_param("Width", "Plate").unwrap(), 3);
+    let kept = &doc.drawing(id).unwrap().sketches[0].sketch;
+    assert_eq!(kept.constraints[0].param.as_deref(), Some("2 * Plate - Width_2"));
+    assert_eq!(kept.points[1].exprs.as_ref().unwrap().x.as_deref(), Some("Plate / 4"));
+    let places = |solved: &SolvedSheetSketch| solved.sketch.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    assert_eq!(places(&doc.solve_sheet_sketch(id, 41).unwrap()), places(&before), "no size changes");
+    assert!(Arc::ptr_eq(doc.drawing(other_id).unwrap(), &untouched), "a drawing without the name is left alone");
+
+    let long = format!("Plate{}", " + 0 mm".repeat(580));
+    let d = Arc::make_mut(doc.drawings.iter_mut().find(|d| d.id == id).unwrap());
+    Arc::make_mut(&mut d.sketches[0]).sketch.constraints[0].param = Some(long);
+    let before = doc.to_json();
+    let why = doc.rename_param("Plate", &"P".repeat(60)).unwrap_err().to_string();
+    assert!(why.contains("longer than 4096"), "{why}");
+    assert_eq!(doc.to_json(), before);
+}
+
+/// A sheet sketch whose parameter is gone opens at its saved sizes and can be edited and repaired,
+/// while a result (an export) still refuses it (#39397).
+#[test]
+fn a_sheet_sketch_with_a_missing_parameter_opens_and_can_be_repaired() {
+    let (mut doc, id) = sheet_edit_design();
+    let corner = doc.solve_sheet_sketch(id, 41).unwrap().sketch.points[1].pos;
+    doc.params.clear();
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<String>>();
+    let strict = doc.solve_sheet_sketch(id, 41).unwrap_err().to_string();
+    assert!(strict.contains("unknown source parameter"), "{strict}");
+    let opened = doc.drawing(id).unwrap().open_sheet_sketch(&doc, 41).unwrap();
+    assert_eq!(opened.missing, names(&["Inset", "Width"]));
+    assert!((sheet_rectangle_size(&opened.sketch).0 - 40.0).abs() < 1e-6);
+    assert_eq!(opened.sketch.points[1].pos, corner);
+    let stored = &doc.drawing(id).unwrap().sketches[0].sketch;
+    assert_eq!((&opened.sketch.constraints, &opened.sketch.points[1].exprs), (&stored.constraints, &stored.points[1].exprs), "no expression is lost");
+
+    // Another dimension changes; the ones without their parameter hold.
+    let (_, edited) = edit_sheet_fixture(&mut doc, id, 41, |sketch| {
+        sketch.constraints.last_mut().unwrap().kind.set_value(25.0);
+        Ok(())
+    })
+    .unwrap();
+    let (width, height) = sheet_rectangle_size(&edited.sketch);
+    assert!((width - 40.0).abs() < 1e-6 && (height - 25.0).abs() < 1e-6, "{width} x {height}");
+    assert_eq!(edited.sketch.constraints[0].param.as_deref(), Some("Width"));
+    // A name it didn't have is still refused.
+    let before = doc.to_json();
+    let new_name = edit_sheet_fixture(&mut doc, id, 41, |sketch| {
+        sketch.constraints[0].param = Some("Wdith".into());
+        Ok(())
+    });
+    assert!(new_name.unwrap_err().to_string().contains("`Wdith`"));
+    assert_eq!(doc.to_json(), before);
+
+    // One at a time: the size, then the point.
+    let (_, repaired) = edit_sheet_fixture(&mut doc, id, 41, |sketch| {
+        sketch.constraints[0].param = Some("50 mm".into());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(repaired.missing, names(&["Inset"]));
+    assert!((sheet_rectangle_size(&repaired.sketch).0 - 50.0).abs() < 1e-6);
+    doc.set_param("Inset", "12", Some("mm"), None).unwrap();
+    let solved = doc.solve_sheet_sketch(id, 41).unwrap();
+    assert!(solved.missing.is_empty());
+    // `Inset + 5 mm`
+    assert!((solved.sketch.points[1].pos.x - 17.0).abs() < 1e-9, "the coordinate follows its parameter again");
+}
+
 #[test]
 fn sheet_sketch_edit_refuses_bad_inputs_and_conflicts_atomically() {
     let (mut doc, id) = sheet_edit_design();
@@ -2513,6 +2701,7 @@ fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solvin
                 tolerance: 0.01,
                 variable_unit: solidcraft_sketch::VariableUnit::Number,
                 radians_trig: false,
+                units: None,
             });
             "equations"
         };
@@ -2538,10 +2727,14 @@ fn a_drawing_saved_with_the_old_smallest_symbol_cell_opens() {
         &mut IdSource::seeded(SEED),
     )
     .unwrap();
-    let mut block = solidcraft_geom::title_block::default_block();
+    let mut block = solidcraft_geom::title_block::iso_7200_block();
     let cell = &mut block.cells[11];
     assert_eq!(cell.name, "projection");
-    cell.label = Some(solidcraft_geom::title_block::Label { text: "Projection".into(), cap_mm: 4.125 });
+    cell.label = Some(solidcraft_geom::title_block::Label {
+        text: solidcraft_geom::cell::PaperText::typed("Projection"),
+        cap_mm: 4.125,
+        align: Default::default(),
+    });
     cell.rect_mm[0] = -17.925;
     Arc::make_mut(&mut d.sheets[0]).title_block = Some(block);
     let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();
@@ -2673,4 +2866,58 @@ fn a_design_differs_only_in_its_drawings_when_nothing_else_changed() {
     assert!(id.same_apart_from(&before, &[DesignPart::Browser]), "a new browser group takes an id");
     assert!(!id.same_apart_from(&before, &[DesignPart::Drawings]));
     assert!(before.clone() == before, "a copy is the same design");
+}
+
+/// A new drawing's dates are in ISO 8601's form (#22084), which saves nothing; a format chosen is
+/// saved by name and read back, and a name no format has is refused. A drawing saved before it had a
+/// date format (drawing format 35 without this change in its `format_pending`, or format 1) keeps the
+/// order its computer writes dates in, saves that and reads it back, and its rows' dates are as they
+/// were. Nothing else of it changes, and one that already says its format keeps it.
+#[test]
+fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
+    use solidcraft_geom::date::DateFormat;
+    let mut d = plate();
+    let mut id_source = IdSource::seeded(22084);
+    for date in ["21/12/2026", "12/21/2026", "2026-12-21", "TBC"] {
+        let row = d.allocate_id(&mut id_source).unwrap();
+        let record = Arc::make_mut(&mut d.revisions);
+        record.add(None, row).unwrap();
+        record.set(row, solidcraft_geom::revision::Field::Date, date).unwrap();
+    }
+    assert_eq!(d.dates, DateFormat::Iso);
+    let new = file(&d);
+    assert!(new.get("dates").is_none(), "{new}");
+    assert_eq!(read(&new).unwrap(), d);
+    for (format, name) in [
+        (DateFormat::DayMonthYearSlash, "day_month_year_slash"),
+        (DateFormat::MonthDayYearSlash, "month_day_year_slash"),
+        (DateFormat::DayMonthYearDot, "day_month_year_dot"),
+        (DateFormat::Computer, "computer"),
+    ] {
+        let mut chosen = d.clone();
+        chosen.dates = format;
+        let saved = file(&chosen);
+        assert_eq!(saved["dates"], name);
+        assert_eq!(read(&saved).unwrap(), chosen);
+    }
+    assert_ne!(refused(&d, |v| v["dates"] = json!("year_week")), "read");
+
+    let mut older = new;
+    // As a build just before the change saved it: format 35, with the other changes of format 36 in
+    // its list, so this one alone runs as it opens.
+    older["format"] = json!(DRAWING.format_string(35));
+    older["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
+    let opened = read(&older).unwrap();
+    let mut expected = d.clone();
+    expected.dates = DateFormat::Computer;
+    assert_eq!(opened, expected, "its dates' format alone, each row's date as it was");
+    assert_eq!(read(&file(&opened)).unwrap(), opened, "and keeps it");
+    older["dates"] = json!("day_month_year_dot");
+    assert_eq!(read(&older).unwrap().dates, DateFormat::DayMonthYearDot);
+
+    let first = json!({
+        "format": DRAWING.format_string(1), "id": "0000000000002", "name": "Old", "sources": [], "language": "en",
+        "sheets": [{"id": "0000000000001", "name": "S", "sheet": {"size": {"standard": "a4"}}}]
+    });
+    assert_eq!(read(&first).unwrap().dates, DateFormat::Computer);
 }

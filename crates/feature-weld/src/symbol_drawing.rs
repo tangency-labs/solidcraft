@@ -40,12 +40,44 @@ pub enum Side {
 }
 
 /// The elementary shapes supported here. Preparation angles and root openings are later work.
+/// A groove welded from both sides (double V, double bevel) is its single shape on each side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Fillet,
     SquareButt,
     SingleVButt,
+    SingleBevelButt,
+    /// A single V with a broad root face (Y).
+    VBroadRootButt,
+    /// A single bevel with a broad root face.
+    BevelBroadRootButt,
+    SingleUButt,
+    SingleJButt,
+    /// A flare-V: the groove between two round faces (ISO 2553:2019 Table 1 No. 8).
+    FlareVButt,
+    /// A flare bevel: the groove between a flat face and a round one (ISO 2553:2019 Table 1 No. 9).
+    FlareBevelButt,
+    Edge,
+    /// A plug or a slot weld.
+    Plug,
+    /// A fusion spot, made from this side.
+    Spot,
+    /// A resistance spot, between the sheets: drawn on the middle of the reference line.
+    ResistanceSpot,
+    /// A fusion seam, made from this side.
+    Seam,
+    /// A resistance seam, between the sheets: drawn on the middle of the reference line.
+    ResistanceSeam,
+    /// A stake weld, a beam weld through a flange into the web under it (ISO 2553:2019 3.23,
+    /// Table 1 No. 22): a narrow triangle standing on its point.
+    Stake,
+    Stud,
+    Surfacing,
+    /// A backing run on the side away from a groove weld.
+    BackingRun,
+    /// A backing strip on the side away from a groove weld.
+    BackingStrip,
 }
 
 impl Kind {
@@ -54,7 +86,73 @@ impl Kind {
             Self::Fillet => "fillet",
             Self::SquareButt => "square butt",
             Self::SingleVButt => "single-V butt",
+            Self::SingleBevelButt => "single-bevel butt",
+            Self::VBroadRootButt => "single-V butt with broad root face",
+            Self::BevelBroadRootButt => "single-bevel butt with broad root face",
+            Self::SingleUButt => "single-U butt",
+            Self::SingleJButt => "single-J butt",
+            Self::FlareVButt => "flare-V butt",
+            Self::FlareBevelButt => "flare-bevel butt",
+            Self::Edge => "edge",
+            Self::Plug => "plug",
+            Self::Spot => "spot",
+            Self::ResistanceSpot => "resistance spot",
+            Self::Seam => "seam",
+            Self::ResistanceSeam => "resistance seam",
+            Self::Stake => "stake",
+            Self::Stud => "stud",
+            Self::Surfacing => "surfacing",
+            Self::BackingRun => "backing run",
+            Self::BackingStrip => "backing strip",
         }
+    }
+
+    /// A groove weld between two edges: the kinds that take a penetration depth.
+    fn is_butt(self) -> bool {
+        matches!(
+            self,
+            Self::SquareButt
+                | Self::SingleVButt
+                | Self::SingleBevelButt
+                | Self::VBroadRootButt
+                | Self::BevelBroadRootButt
+                | Self::SingleUButt
+                | Self::SingleJButt
+                | Self::FlareVButt
+                | Self::FlareBevelButt
+        )
+    }
+
+    /// The kinds that take one plain size (a diameter, a width, a thickness).
+    fn takes_nominal(self) -> bool {
+        matches!(
+            self,
+            Self::Edge
+                | Self::Plug
+                | Self::Spot
+                | Self::ResistanceSpot
+                | Self::Seam
+                | Self::ResistanceSeam
+                | Self::Stake
+                | Self::Stud
+                | Self::Surfacing
+        )
+    }
+
+    /// A spot weld, made by resistance or by fusion.
+    pub fn is_spot(self) -> bool {
+        matches!(self, Self::Spot | Self::ResistanceSpot)
+    }
+
+    /// The shape drawn for this kind: AWS A2.4:2012 has no stake weld symbol, so there a stake
+    /// weld keeps the seam's.
+    fn drawn(self, aws: bool) -> Self {
+        if aws && self == Self::Stake { Self::Seam } else { self }
+    }
+
+    /// Drawn on the middle of the reference line, whichever side it is given on.
+    fn is_centred(self) -> bool {
+        matches!(self, Self::ResistanceSpot | Self::ResistanceSeam)
     }
 }
 
@@ -70,13 +168,21 @@ pub enum Size {
         nominal_mm: f64,
     },
     ButtPenetration(f64),
+    /// A fillet's two legs where they differ: the leg on the first member, then the other.
+    UnequalLegs {
+        first_mm: f64,
+        second_mm: f64,
+    },
+    /// The one plain size of an edge, plug, spot, seam, stud or surfacing weld.
+    Nominal(f64),
 }
 
 impl Size {
     fn value(self) -> f64 {
         match self {
-            Self::Leg(v) | Self::Throat(v) | Self::ButtPenetration(v) => v,
+            Self::Leg(v) | Self::Throat(v) | Self::ButtPenetration(v) | Self::Nominal(v) => v,
             Self::DeepPenetrationThroat { total_mm, .. } => total_mm,
+            Self::UnequalLegs { first_mm, .. } => first_mm,
         }
     }
 
@@ -86,6 +192,8 @@ impl Size {
             Self::Throat(_) => "throat",
             Self::DeepPenetrationThroat { .. } => "deep penetration throat",
             Self::ButtPenetration(_) => "butt penetration",
+            Self::UnequalLegs { .. } => "first leg",
+            Self::Nominal(_) => "size",
         }
     }
 }
@@ -98,6 +206,9 @@ pub enum Contour {
     Flush,
     Convex,
     Concave,
+    /// Toes blended smoothly over a convex face (ISO 2553:2019 Table 3 No. 4): ISO's own sign.
+    /// AWS A2.4 has none (2012 Annex F, supplementary symbols table) and draws the convex mark.
+    ToesBlended,
 }
 
 /// Centre-to-centre pitch, never the clear gap between elements. Supports single-sided
@@ -120,22 +231,42 @@ pub struct WeldSide {
     pub length_mm: Option<f64>,
     pub intermittent: Option<Intermittent>,
     pub contour: Option<Contour>,
+    /// A groove weld's root gap `b`, written inside its sign (ISO 2553:2019 6.2, Table 7; AWS
+    /// A2.4:2012 7.3.1). Both sides of a double groove hold it; it is drawn on one of them only,
+    /// as 6.2 asks. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_mm: Option<f64>,
+    /// A groove weld's included angle in degrees, written outside its sign (ISO 2553:2019 6.3,
+    /// Table 8). Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
 }
 
 impl WeldSide {
     pub fn validate(&self) -> Result<()> {
+        if let Some(gap) = self.gap_mm {
+            dimension(gap)?;
+            require(self.kind.is_butt(), "a root gap belongs to a groove weld")?;
+        }
+        if let Some(angle) = self.angle_deg {
+            require(angle.is_finite() && (MIN_ANGLE_DEG..360.0).contains(&angle), "an included angle must be from 0.1 to under 360 degrees")?;
+            require(self.kind.is_butt(), "an included angle belongs to a groove weld")?;
+        }
         if let Some(size) = self.size {
             dimension(size.value())?;
             if let Size::DeepPenetrationThroat { total_mm, nominal_mm } = size {
                 dimension(nominal_mm)?;
                 require(total_mm > nominal_mm, "deep penetration throat must exceed nominal throat")?;
             }
+            if let Size::UnequalLegs { second_mm, .. } = size {
+                dimension(second_mm)?;
+            }
             require(
-                matches!(
-                    (self.kind, size),
-                    (Kind::Fillet, Size::Leg(_) | Size::Throat(_) | Size::DeepPenetrationThroat { .. })
-                        | (Kind::SquareButt | Kind::SingleVButt, Size::ButtPenetration(_))
-                ),
+                match size {
+                    Size::Leg(_) | Size::Throat(_) | Size::DeepPenetrationThroat { .. } | Size::UnequalLegs { .. } => self.kind == Kind::Fillet,
+                    Size::ButtPenetration(_) => self.kind.is_butt(),
+                    Size::Nominal(_) => self.kind.takes_nominal(),
+                },
                 "size meaning does not match weld kind",
             )?;
         }
@@ -143,11 +274,22 @@ impl WeldSide {
             dimension(length)?;
         }
         if let Some(i) = self.intermittent {
-            require(self.kind == Kind::Fillet, "only intermittent fillets are supported")?;
+            // n × l (e) for a weld laid in lengths: fillets and butt welds (ISO 2553:2019 5.3.2,
+            // Table 6 No. 1.3), plug welds in elongated holes (5.7), seams (5.9) and edge welds.
+            // Spots in series are n (e), counted, with no length and e centre to centre (5.8,
+            // Table 6 No. 5.1).
+            require(
+                !matches!(self.kind, Kind::Stud | Kind::Surfacing | Kind::BackingRun | Kind::BackingStrip),
+                "intermittent lengths are for welds laid along a joint",
+            )?;
             require(i.count.is_none_or(|n| n >= 2), "intermittent count must be at least two")?;
             dimension(i.pitch_mm)?;
-            let length = self.length_mm.ok_or(Invalid("pitch needs an element length"))?;
-            require(i.pitch_mm >= length + MIN_DIMENSION_MM, "pitch must exceed element length by at least 1e-6 mm")?;
+            if self.kind.is_spot() {
+                require(i.count.is_some() && self.length_mm.is_none(), "spots in series are a count and a spacing, with no length")?;
+            } else {
+                let length = self.length_mm.ok_or(Invalid("pitch needs an element length"))?;
+                require(i.pitch_mm >= length + MIN_DIMENSION_MM, "pitch must exceed element length by at least 1e-6 mm")?;
+            }
         }
         Ok(())
     }
@@ -165,11 +307,41 @@ pub struct Weld {
     pub tail: Option<String>,
 }
 
+/// The smallest included angle a symbol writes, in degrees: one that still shows at a tenth.
+const MIN_ANGLE_DEG: f64 = 0.1;
+
 fn dimension(value: f64) -> Result<()> {
     require(value.is_finite() && (MIN_DIMENSION_MM..=MAX_DIMENSION_MM).contains(&value), "dimension must be finite and between 1e-6 and 100000 mm")
 }
 
 impl Weld {
+    /// A seam's symbol drawn as the stake weld it is (laid through a flange into a web), sized by
+    /// `d`, its width at the faying surface (ISO 2553:2019 5.13, Table 6 No. 5.3), or with no
+    /// size while it has none. Other kinds are kept.
+    #[must_use]
+    pub fn as_stake(mut self, d: Option<f64>) -> Self {
+        for side in [&mut self.arrow_side, &mut self.other_side].into_iter().flatten() {
+            if matches!(side.kind, Kind::Seam | Kind::ResistanceSeam | Kind::Stake) {
+                side.kind = Kind::Stake;
+                side.size = d.map(Size::Nominal);
+            }
+        }
+        self
+    }
+
+    /// Write a groove's root gap and included angles ([the arrow side's, the other side's]; the
+    /// other side takes the arrow side's where it has none) on its groove signs, each to a tenth.
+    /// A gap or angle that rounds to nothing is left off, as is every sign that is no groove's.
+    pub fn mark_groove(&mut self, gap_mm: Option<f64>, angles_deg: [Option<f64>; 2]) {
+        let tenth = |v: Option<f64>| v.map(|v| (v * 10.0).round() / 10.0).filter(|v| v.is_finite() && *v >= MIN_ANGLE_DEG);
+        let (gap, [arrow, other]) = (tenth(gap_mm), angles_deg.map(tenth));
+        for (side, angle) in [(&mut self.arrow_side, arrow), (&mut self.other_side, other.or(arrow))] {
+            if let Some(side) = side.as_mut().filter(|s| s.kind.is_butt()) {
+                (side.gap_mm, side.angle_deg) = (gap, angle);
+            }
+        }
+    }
+
     /// Check after deserializing and before accepting an edit. Encoded-input boundaries must
     /// additionally cap bytes/nesting before parsing. Text and geometry also call this check.
     pub fn validate(&self) -> Result<()> {
@@ -208,6 +380,15 @@ impl Weld {
                     if let Size::DeepPenetrationThroat { nominal_mm, .. } = size {
                         text.push_str(&format!(", nominal throat={nominal_mm} mm"));
                     }
+                    if let Size::UnequalLegs { second_mm, .. } = size {
+                        text.push_str(&format!(", second leg={second_mm} mm"));
+                    }
+                }
+                if let Some(gap) = s.gap_mm {
+                    text.push_str(&format!(", root gap={gap} mm"));
+                }
+                if let Some(angle) = s.angle_deg {
+                    text.push_str(&format!(", included angle={angle} degrees"));
                 }
                 if let Some(length) = s.length_mm {
                     text.push_str(&format!(", length={length} mm"));
@@ -223,6 +404,7 @@ impl Weld {
                         Contour::Flush => ", flat/flush face",
                         Contour::Convex => ", convex",
                         Contour::Concave => ", concave",
+                        Contour::ToesBlended => ", toes blended smoothly",
                     });
                 }
                 parts.push(text);
@@ -248,6 +430,10 @@ pub enum IdentificationLine {
     Above,
     Below,
 }
+
+/// How far ISO system A's dashed identification line runs from the continuous line, in
+/// lettering heights: close beside it.
+const IDENTIFICATION_GAP: f64 = 0.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -279,6 +465,10 @@ impl Default for Style {
 pub enum TextRole {
     Size(Side),
     Length(Side),
+    /// A groove's root gap, inside its sign.
+    Gap(Side),
+    /// A groove's included angle, outside its sign.
+    Angle(Side),
     Tail,
 }
 
@@ -323,7 +513,9 @@ impl Weld {
         // AWS SI reference geometry is scaled together; lettering remains caller-measured.
         let g = if aws { h * (10.0 / 7.0) } else { h };
         let symmetric = self.arrow_side.is_some() && self.arrow_side == self.other_side;
-        let dual = matches!(convention, Convention::Iso2553_2019A { .. }) && !symmetric && (self.arrow_side.is_some() || self.other_side.is_some());
+        // a weld between the sheets sits on the middle of the line: it names no side
+        let sided = [&self.arrow_side, &self.other_side].into_iter().flatten().any(|s| !s.kind.is_centred());
+        let dual = matches!(convention, Convention::Iso2553_2019A { .. }) && !symmetric && sided;
         let mut labels = Vec::new();
         for (side, spec) in [(Side::Arrow, &self.arrow_side), (Side::Other, &self.other_side)] {
             if let Some(s) = spec {
@@ -341,7 +533,7 @@ impl Weld {
         let right = labels.iter().filter(|t| matches!(t.role, TextRole::Length(_))).map(|t| t.width_mm).fold(0.0, f64::max);
         let mut symbol_width = g;
         for s in [&self.arrow_side, &self.other_side].into_iter().flatten() {
-            symbol_width = symbol_width.max(elementary_size(s.kind, aws, g)?.0);
+            symbol_width = symbol_width.max(elementary_size(s.kind.drawn(aws), aws, g)?.0);
         }
         let x = 3.0 * h + left;
         let end = x + symbol_width + right + 3.0 * h;
@@ -355,8 +547,8 @@ impl Weld {
         };
         stroke(&mut drawing.items, vec![line(round_radius, 0.0, end, 0.0)], false, d);
         let dashed_y = match convention {
-            Convention::Iso2553_2019A { identification: IdentificationLine::Below } => -2.0 * h,
-            _ => 2.0 * h,
+            Convention::Iso2553_2019A { identification: IdentificationLine::Below } => -IDENTIFICATION_GAP * h,
+            _ => IDENTIFICATION_GAP * h,
         };
         if dual {
             // Match the shared dashed-line proportions, in line widths (provisional).
@@ -385,7 +577,8 @@ impl Weld {
             let (side, left_label) = match label.role {
                 TextRole::Size(s) => (s, true),
                 TextRole::Length(s) => (s, false),
-                TextRole::Tail => continue,
+                // (placed with their sign below)
+                TextRole::Gap(_) | TextRole::Angle(_) | TextRole::Tail => continue,
             };
             let (y, sign) = position(side);
             label.baseline =
@@ -395,8 +588,9 @@ impl Weld {
         for (side, spec) in [(Side::Arrow, &self.arrow_side), (Side::Other, &self.other_side)] {
             if let Some(s) = spec {
                 let (y, sign) = position(side);
-                let (w, height) = elementary_size(s.kind, aws, g)?;
-                elementary(&mut drawing.items, s.kind, x, y, w, sign * height, d);
+                let (w, height) = elementary_size(s.kind.drawn(aws), aws, g)?;
+                let y = if s.kind.is_centred() { y - sign * height / 2.0 } else { y };
+                elementary(&mut drawing.items, s.kind.drawn(aws), x, y, w, sign * height, d);
                 if let Some(contour) = s.contour {
                     // The fillet's sloping face runs along (1, -sign) and faces (1, sign); the
                     // kernel takes each as its own direction.
@@ -405,9 +599,37 @@ impl Weld {
                     } else {
                         (Vec2::new(x + w / 2.0, y + sign * height), Vec2::new(1.0, 0.0), Vec2::new(0.0, sign))
                     };
-                    let path = crate::symbol_mark::weld_contour_mark(face, tangent, outward, g, mark_contour(contour))
-                        .map_err(|_| Invalid("contour mark geometry is out of range"))?;
-                    stroke(&mut drawing.items, vec![path], false, d);
+                    let out_of_range = |_| Invalid("contour mark geometry is out of range");
+                    if contour == Contour::ToesBlended && !aws {
+                        // the cups as one stroke, the stem as another (a stroke is one polyline)
+                        let [left, right, stem] = crate::symbol_mark::toes_blended_mark(face, tangent, outward, g).map_err(out_of_range)?;
+                        stroke(&mut drawing.items, vec![left, right], false, d);
+                        stroke(&mut drawing.items, vec![stem], false, d);
+                    } else {
+                        let path = crate::symbol_mark::weld_contour_mark(face, tangent, outward, g, mark_contour(contour)).map_err(out_of_range)?;
+                        stroke(&mut drawing.items, vec![path], false, d);
+                    }
+                }
+                // the gap inside the sign, on one side of the line only (ISO 2553:2019 6.2); the
+                // included angle outside it, past the contour mark, on every side (6.3)
+                let gap = s.gap_mm.filter(|_| side == Side::Arrow || self.arrow_side.as_ref().is_none_or(|a| a.gap_mm.is_none()));
+                let room = match s.contour {
+                    Some(Contour::ToesBlended) if !aws => TOES_ROOM,
+                    Some(_) => CONTOUR_ROOM,
+                    None => 0.0,
+                };
+                let beyond = height + g * room;
+                for (value, role, high, x_at, y_at, unit) in [
+                    (gap, TextRole::Gap(side), GAP_HIGH * h, x + w * opening(s.kind), GAP_AT * height, ""),
+                    (s.angle_deg, TextRole::Angle(side), ANGLE_HIGH * h, x + w / 2.0, beyond + (0.5 * ANGLE_HIGH + 0.2) * h, "°"),
+                ] {
+                    let Some(value) = value else { continue };
+                    let text = format!("{}{unit}", format_number(value)?.0);
+                    let width = measure(&text, high);
+                    require(width.is_finite() && width > 0.0 && width <= 1000.0, "text metric must be finite, positive and at most 1000 mm")?;
+                    // centred at `x_at`, `y_at` out from the line; capitals are some 0.7 of the height
+                    let baseline = Vec2::new(x_at - width / 2.0, y + sign * y_at - 0.35 * high);
+                    drawing.text.push(Text { role, text, baseline, height_mm: high, width_mm: width });
                 }
             }
         }
@@ -475,9 +697,24 @@ fn callout(side: &WeldSide, convention: Convention, format_number: &impl Fn(f64)
             format!("s{total} a{nominal}")
         }
         Some(Size::ButtPenetration(v)) if !aws => number(v)?.0,
+        // AWS A2.4 writes a groove weld's size in parentheses
+        Some(Size::ButtPenetration(v)) => format!("({})", number(v)?.0),
+        Some(Size::Nominal(v)) => number(v)?.0,
+        Some(Size::UnequalLegs { first_mm, second_mm }) => {
+            let (first, second) = (number(first_mm)?.0, number(second_mm)?.0);
+            let times = char::from(0xd7_u8);
+            if aws { format!("({first}{times}{second})") } else { format!("z{first}{times}{second}") }
+        }
         Some(_) => return Err(Invalid("this size meaning has no supported AWS callout; no automatic conversion")),
     };
     let length = match (side.length_mm, side.intermittent) {
+        // spots in series: n (e), e centre to centre (ISO 2553:2019 5.8, Table 6 No. 5.1)
+        (None, Some(Intermittent { count: Some(n), pitch_mm })) if side.kind.is_spot() => {
+            if aws {
+                return Err(Invalid("spots in series have no supported AWS callout; use one symbol per spot"));
+            }
+            format!("{n} ({})", number(pitch_mm)?.0)
+        }
         (None, _) => String::new(),
         (Some(l), None) => number(l)?.0,
         (Some(l), Some(i)) if aws && i.count.is_none() => {
@@ -507,16 +744,57 @@ fn mark_contour(contour: Contour) -> crate::symbol_mark::WeldContour {
         Contour::Flush => WeldContour::Flush,
         Contour::Convex => WeldContour::Convex,
         Contour::Concave => WeldContour::Concave,
+        // (AWS: no toes sign, the convex face's mark)
+        Contour::ToesBlended => WeldContour::Convex,
+    }
+}
+
+/// The lettering of a groove's root gap and of its angle, as parts of the symbol's own: smaller,
+/// so the gap stands inside the sign.
+const GAP_HIGH: f64 = 0.6;
+const ANGLE_HIGH: f64 = 0.7;
+/// How far out from the line the gap stands, as a part of the sign's height: where a V is open.
+const GAP_AT: f64 = 0.8;
+/// What a contour mark takes outside the sign, as a part of the symbol's height: half off the
+/// face, and an arc's rise of 0.2 ([`crate::symbol_mark::weld_contour_mark`]).
+const CONTOUR_ROOM: f64 = 0.7;
+/// What the toes-blended sign takes outside the sign: its cups 0.2 off the face and 0.25 deep,
+/// its stem 0.7 past their centres ([`crate::symbol_mark::toes_blended_mark`]).
+const TOES_ROOM: f64 = 1.2;
+
+/// Where across a groove's sign, as a part of its width, the gap has the most room: the middle of
+/// a sign open both ways, nearer the upright of one that leans one way.
+fn opening(kind: Kind) -> f64 {
+    match kind {
+        Kind::SingleBevelButt | Kind::BevelBroadRootButt | Kind::FlareBevelButt => 0.35,
+        _ => 0.5,
     }
 }
 
 fn elementary_size(kind: Kind, aws: bool, g: f64) -> Result<(f64, f64)> {
+    let v_height = || crate::symbol_mark::v_groove_height(g).map_err(|_| Invalid("V groove height is out of range"));
     Ok(match (kind, aws) {
         (Kind::Fillet, _) => (g, g),
         (Kind::SquareButt, true) => (0.6 * g, 1.2 * g),
         (Kind::SquareButt, false) => (0.5 * g, g),
         (Kind::SingleVButt, true) => (2.0 * g, g),
-        (Kind::SingleVButt, false) => (g, crate::symbol_mark::v_groove_height(g).map_err(|_| Invalid("V groove height is out of range"))?),
+        (Kind::SingleVButt, false) => (g, v_height()?),
+        (Kind::SingleBevelButt, true) => (g, g),
+        (Kind::SingleBevelButt, false) => (0.75 * g, v_height()?),
+        (Kind::VBroadRootButt, _) => (g, 1.3 * v_height()?),
+        (Kind::BevelBroadRootButt, _) => (0.75 * g, 1.3 * v_height()?),
+        (Kind::SingleUButt, _) => (g, 1.1 * g),
+        (Kind::SingleJButt, _) => (0.5 * g, 1.1 * g),
+        // two quarter rounds 0.75 g with 0.5 g between their feet, as ISO 2553:2019 Table 1
+        // No. 8 and 9 and AWS A2.4:2012 Figure 1 draw them
+        (Kind::FlareVButt, _) => (2.0 * g, 0.75 * g),
+        (Kind::FlareBevelButt, _) => (1.25 * g, 0.75 * g),
+        (Kind::Edge, _) => (0.6 * g, g),
+        (Kind::Plug | Kind::BackingStrip, _) => (1.2 * g, 0.6 * g),
+        (Kind::Spot | Kind::ResistanceSpot | Kind::Seam | Kind::ResistanceSeam | Kind::Stud, _) => (g, g),
+        (Kind::Stake, _) => (0.5 * g, g),
+        (Kind::Surfacing, _) => (1.6 * g, 0.4 * g),
+        (Kind::BackingRun, _) => (g, 0.5 * g),
     })
 }
 
@@ -530,6 +808,113 @@ fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64,
         }
         Kind::SingleVButt => {
             stroke(items, vec![line(x, y + h, x + w / 2.0, y), line(x + w / 2.0, y, x + w, y + h)], false, d);
+        }
+        // the square edge upright, the bevelled edge leaning away from its foot
+        Kind::SingleBevelButt => stroke(items, vec![line(x, y + h, x, y), line(x, y, x + w, y + h)], false, d),
+        // the root face is the stem; the V opens from its top
+        Kind::VBroadRootButt => {
+            let (middle, root) = (x + w / 2.0, y + 0.35 * h);
+            stroke(items, vec![line(middle, y, middle, root)], false, d);
+            stroke(items, vec![line(x, y + h, middle, root), line(middle, root, x + w, y + h)], false, d);
+        }
+        Kind::BevelBroadRootButt => {
+            stroke(items, vec![line(x, y, x, y + h)], false, d);
+            stroke(items, vec![line(x, y + 0.35 * h, x + w, y + h)], false, d);
+        }
+        // a stem, the round bottom of the U on it, its two walls up from the bottom
+        Kind::SingleUButt => {
+            let sign = h.signum();
+            let (middle, radius) = (x + w / 2.0, w / 2.0);
+            let stem = h * (3.0 / 11.0);
+            let centre = y + stem + sign * radius;
+            stroke(items, vec![line(middle, y, middle, y + stem)], false, d);
+            stroke(
+                items,
+                vec![
+                    line(x, y + h, x, centre),
+                    Seg2::Arc { center: Vec2::new(middle, centre), radius, start: std::f64::consts::PI, sweep: sign * std::f64::consts::PI },
+                    line(x + w, centre, x + w, y + h),
+                ],
+                false,
+                d,
+            );
+        }
+        // the square edge upright; the J's quarter round leaves it above the root face
+        Kind::SingleJButt => {
+            let sign = h.signum();
+            let radius = w;
+            let stem = h * (3.0 / 11.0);
+            let centre = y + stem + sign * radius;
+            stroke(items, vec![line(x, y, x, y + h)], false, d);
+            stroke(
+                items,
+                vec![
+                    Seg2::Arc {
+                        center: Vec2::new(x, centre),
+                        radius,
+                        start: -sign * std::f64::consts::FRAC_PI_2,
+                        sweep: sign * std::f64::consts::FRAC_PI_2,
+                    },
+                    line(x + w, centre, x + w, y + h),
+                ],
+                false,
+                d,
+            );
+        }
+        // the round faces curve away from the root: each a quarter round standing on the line,
+        // its centre on the line at the symbol's outer edge
+        Kind::FlareVButt | Kind::FlareBevelButt => {
+            let (sign, radius) = (h.signum(), h.abs());
+            let quarter = -sign * std::f64::consts::FRAC_PI_2;
+            if kind == Kind::FlareVButt {
+                stroke(
+                    items,
+                    vec![Seg2::Arc { center: Vec2::new(x, y), radius, start: sign * std::f64::consts::FRAC_PI_2, sweep: quarter }],
+                    false,
+                    d,
+                );
+            } else {
+                stroke(items, vec![line(x, y, x, y + h)], false, d);
+            }
+            stroke(items, vec![Seg2::Arc { center: Vec2::new(x + w, y), radius, start: std::f64::consts::PI, sweep: quarter }], false, d);
+        }
+        Kind::Edge => {
+            for at in [x, x + w / 2.0, x + w] {
+                stroke(items, vec![line(at, y, at, y + h)], false, d);
+            }
+        }
+        // the hole's outline standing on the line
+        Kind::Plug => stroke(items, vec![line(x, y, x, y + h), line(x, y + h, x + w, y + h), line(x + w, y + h, x + w, y)], false, d),
+        Kind::BackingStrip => {
+            stroke(items, vec![line(x, y, x, y + h), line(x, y + h, x + w, y + h), line(x + w, y + h, x + w, y), line(x + w, y, x, y)], true, d);
+        }
+        Kind::Spot | Kind::ResistanceSpot | Kind::Seam | Kind::ResistanceSeam | Kind::Stud => {
+            let (radius, center) = (w / 2.0, Vec2::new(x + w / 2.0, y + h / 2.0));
+            stroke(items, vec![Seg2::Arc { center, radius, start: 0.0, sweep: std::f64::consts::TAU }], true, d);
+            if matches!(kind, Kind::Seam | Kind::ResistanceSeam) {
+                // the seam's two lines run through the circle, along the reference line
+                for off in [-0.2 * w, 0.2 * w] {
+                    stroke(items, vec![line(x - 0.25 * w, center.y + off, x + 1.25 * w, center.y + off)], false, d);
+                }
+            }
+            if kind == Kind::Stud {
+                let reach = radius * std::f64::consts::FRAC_1_SQRT_2;
+                stroke(items, vec![line(center.x - reach, center.y - reach, center.x + reach, center.y + reach)], false, d);
+                stroke(items, vec![line(center.x - reach, center.y + reach, center.x + reach, center.y - reach)], false, d);
+            }
+        }
+        // its point on the line, its base away from it
+        Kind::Stake => stroke(items, vec![line(x, y + h, x + w / 2.0, y), line(x + w / 2.0, y, x + w, y + h), line(x + w, y + h, x, y + h)], true, d),
+        // two beads side by side on the surface
+        Kind::Surfacing => {
+            let (sign, radius) = (h.signum(), w / 4.0);
+            for center in [x + radius, x + 3.0 * radius] {
+                stroke(items, vec![Seg2::Arc { center: Vec2::new(center, y), radius, start: 0.0, sweep: sign * std::f64::consts::PI }], false, d);
+            }
+        }
+        Kind::BackingRun => {
+            let (sign, radius) = (h.signum(), w / 2.0);
+            stroke(items, vec![Seg2::Arc { center: Vec2::new(x + radius, y), radius, start: 0.0, sweep: sign * std::f64::consts::PI }], false, d);
         }
     }
 }

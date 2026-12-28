@@ -87,30 +87,19 @@ fn free_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
     let model_state = s.model.state();
     let solution = solidcraft_doc::joints::solve(&s.doc, &model_state);
 
-    // The occurrence each driven one follows, and how: a mirror image kept following its source
-    // (`component.mirror`), whatever its own joints leave it, and an active component-pattern
-    // copy, placed from its seed (as the joint solve places it). Neither moves on its own.
-    // Only an active occurrence places one or is placed: a copy of a suppressed or rolled-back
-    // pattern is not in the design as it stands.
-    let present: HashSet<u64> = s.doc.active_occurrences().map(|o| o.id).collect();
-    let mut follows: HashMap<u64, (u64, &'static str)> = HashMap::new();
-    for m in &s.doc.assembly.mirrors {
-        if m.occurrence != m.source && present.contains(&m.occurrence) && present.contains(&m.source) {
-            follows.entry(m.occurrence).or_insert((m.source, "mirror"));
-        }
-    }
-    for (copy, seed) in s.doc.pattern_occurrence_seeds() {
-        follows.entry(copy).or_insert((seed, "pattern"));
-    }
+    // The occurrence each driven one follows, and how (a mirror image, a pattern copy): neither
+    // moves on its own. Only an active occurrence places one or is placed: a copy of a suppressed
+    // or rolled-back pattern is not in the design as it stands.
+    let follows = s.doc.followed_occurrences();
 
     // (id, name, component) of the top-level occurrences the joints leave free, in document order.
+    let by_id: HashMap<u64, &solidcraft_doc::Occurrence> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
     let (driven, free): (Vec<(u64, String, u64)>, Vec<(u64, String, u64)>) = s
         .doc
-        .active_occurrences()
-        .filter(|o| o.parent == 0 && !o.grounded)
-        .filter(|o| solution.dof.get(&o.id).copied().unwrap_or(6) > 0)
-        .filter(|o| only.as_ref().is_none_or(|set| set.contains(&o.id)))
-        .map(|o| (o.id, o.name.clone(), o.component))
+        .loose_occurrences(&solution.dof)
+        .into_iter()
+        .filter(|(id, _)| only.as_ref().is_none_or(|set| set.contains(id)))
+        .filter_map(|(id, _)| by_id.get(&id).map(|o| (o.id, o.name.clone(), o.component)))
         .partition(|(id, _, _)| follows.contains_key(id));
     let name_of = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
     let driven: Vec<DrivenOccurrence> = driven

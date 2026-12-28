@@ -15,6 +15,14 @@ use crate::slicer_icon;
 const MAX_ENTRIES: usize = 5_000;
 /// Largest desktop entry read.
 const MAX_DESKTOP_BYTES: u64 = 64 * 1024;
+/// Largest slicer settings file read: OrcaSlicer's and Bambu Studio's are tens of kilobytes.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
+/// How long a send waits for a slicer's settings file before it answers without the note: a local
+/// file is read in well under a millisecond, while a settings folder on a stalled network share
+/// could hold the caller until the system gives up.
+#[cfg(not(target_arch = "wasm32"))]
+const SETTINGS_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// The file types (`MimeType=`) that make a desktop entry a program to send a mesh to: 3MF (and
 /// the name Windows software gave it) and STL.
 const MESH_TYPES: &[&str] = &["model/3mf", "application/vnd.ms-3mfdocument", "model/stl", "application/sla"];
@@ -104,6 +112,24 @@ pub struct Target {
     pub on_url_swap_below: Option<u32>,
     /// When it has to be started alone and waited for before it can be sent a file.
     pub ready: Option<WaitRule>,
+    /// Its own setting that makes a launch with a file add it to the window already open, for a
+    /// slicer with no flag that does it.
+    pub one_window: Option<OneWindowSetting>,
+}
+
+/// A slicer's own "one window" setting, kept in its settings file. OrcaSlicer 2.5 and Bambu Studio
+/// 2.9 on Windows start no window and lose the file when given `--single-instance` (#22558), so
+/// they get no flag; with this setting on, the plain launch with a file adds it to the window
+/// already open, and with it off (their default) a new window opens. It is only ever read: the file
+/// ends in the slicer's own checksum, and it is the user's to change in the slicer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneWindowSetting {
+    /// The slicer's folder in the user's settings folder ([`settings_home`]).
+    pub folder: &'static str,
+    /// Its settings file in that folder.
+    pub file: &'static str,
+    /// The setting's name in the slicer's Preferences, to point the user to it.
+    pub label: &'static str,
 }
 
 impl Target {
@@ -120,6 +146,7 @@ impl Target {
         single_instance: None,
         on_url_swap_below: None,
         ready: None,
+        one_window: None,
     };
 
     /// The formats of a slicer that also reads STEP: PrusaSlicer since 2.4 and the slicers built on
@@ -155,6 +182,7 @@ const TARGETS: &[Target] = &[
         keys: &["bambustudio"],
         exes: &["bambu-studio", "BambuStudio", "bambu-studio.exe"],
         formats: Target::WITH_STEP,
+        one_window: Some(OneWindowSetting { folder: "BambuStudio", file: "BambuStudio.conf", label: "Keep only one Bambu Studio instance" }),
         ..Target::SLICER
     },
     Target {
@@ -163,6 +191,7 @@ const TARGETS: &[Target] = &[
         keys: &["orcaslicer"],
         exes: &["orca-slicer", "OrcaSlicer", "orca-slicer.exe"],
         formats: Target::WITH_STEP,
+        one_window: Some(OneWindowSetting { folder: "OrcaSlicer", file: "OrcaSlicer.conf", label: "Allow only one OrcaSlicer instance" }),
         ..Target::SLICER
     },
     Target {
@@ -217,6 +246,15 @@ const TARGETS: &[Target] = &[
         name: "QIDI Studio",
         keys: &["qidistudio"],
         exes: &["qidi-studio", "QIDIStudio", "qidi-studio.exe"],
+        formats: Target::WITH_STEP,
+        ..Target::SLICER
+    },
+    // Snapmaker Orca is an OrcaSlicer fork and takes what it takes.
+    Target {
+        id: "snapmaker",
+        name: "Snapmaker Orca",
+        keys: &["snapmakerorca"],
+        exes: &["snapmaker-orca", "Snapmaker_Orca", "snapmaker-orca.exe"],
         formats: Target::WITH_STEP,
         ..Target::SLICER
     },
@@ -562,6 +600,42 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir).map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).take(MAX_ENTRIES).collect()).unwrap_or_default()
 }
 
+/// Whether a settings read is out: one at most, so a settings folder that stalls holds one thread,
+/// not one per send (#22558 review).
+#[cfg(not(target_arch = "wasm32"))]
+static SETTINGS_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What `ask` gives, when it gives it within `limit`; `None` when it takes longer, or while an
+/// earlier read still holds `slot`. `ask` runs on a thread of its own, which is left to finish on
+/// its own when it is late and frees `slot` when it ends.
+#[cfg(not(target_arch = "wasm32"))]
+fn within<T: Send + 'static>(
+    slot: &'static std::sync::atomic::AtomicBool,
+    limit: std::time::Duration,
+    ask: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    use std::sync::atomic::Ordering;
+    struct Free(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Free {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if slot.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let free = Free(slot);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("slicer-settings".into())
+        .spawn(move || {
+            let _free = free;
+            tx.send(ask())
+        })
+        .ok()?;
+    rx.recv_timeout(limit).ok().flatten()
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -580,6 +654,12 @@ fn is_executable(p: &Path) -> bool {
 
 fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
+}
+
+/// The id of a desktop entry SolidCraft does not know by name (`desktop-fancyslicer`). A slicer
+/// added to [`TARGETS`] later still answers to it, so a choice saved before keeps working.
+pub fn desktop_id(name: &str) -> String {
+    format!("desktop-{}", normalize(name))
 }
 
 fn known_slicer(k: &Target, command: Vec<String>, icon: Option<IconSource>) -> Slicer {
@@ -673,7 +753,7 @@ fn desktop_entries(env: &Env, add: &mut impl FnMut(Slicer, &Path)) {
             let icon = entry.get("Icon").and_then(|i| theme_icon(env, i));
             match known {
                 Some(k) => add(known_slicer(k, command, icon), &file),
-                None => add(Slicer { id: format!("desktop-{}", normalize(name)), name: name.clone(), command, icon, prusa_major: None }, &file),
+                None => add(Slicer { id: desktop_id(name), name: name.clone(), command, icon, prusa_major: None }, &file),
             }
         }
     }
@@ -771,21 +851,20 @@ const MAX_PLIST_BYTES: u64 = 256 * 1024;
 /// never by running the program; `None` when there is no such file, it is not an XML property list,
 /// or neither value has a version in it.
 fn bundle_version(app: &Path) -> Option<String> {
+    plist_version(&read_small_file(&app.join("Contents/Info.plist"), MAX_PLIST_BYTES)?)
+}
+
+/// The text of a file of at most `max` bytes, `None` for anything else. A link to a pipe or a
+/// device says it is empty and never ends, and opening a pipe waits for a writer: only a file is
+/// opened (the link followed), and no more of it is read than `max`.
+fn read_small_file(path: &Path, max: u64) -> Option<String> {
     use std::io::Read as _;
-    // A link to a pipe or a device says it is empty and never ends, and opening a pipe waits for a
-    // writer: only a file is opened (the link followed), and no more of it is read than a property
-    // list may take.
-    let plist = app.join("Contents/Info.plist");
-    if !std::fs::metadata(&plist).ok()?.is_file() {
+    if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let file = std::fs::File::open(plist).ok()?;
     let mut text = String::new();
-    file.take(MAX_PLIST_BYTES + 1).read_to_string(&mut text).ok()?;
-    if text.len() as u64 > MAX_PLIST_BYTES {
-        return None;
-    }
-    plist_version(&text)
+    std::fs::File::open(path).ok()?.take(max + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= max).then_some(text)
 }
 
 /// [`bundle_version`] of the text of an `Info.plist`.
@@ -980,8 +1059,12 @@ fn same_program(command: &str, spec: &str) -> bool {
 fn resolve_in(detected: Vec<Slicer>, chosen: &[String], spec: &str) -> Option<Slicer> {
     let wanted = normalize(spec);
     let named = |s: &Slicer| normalize(&s.name) == wanted;
-    // An exact id or name first; else the slicer without saying which install: the first one.
-    let plain = |d: &Slicer| normalize(d.base_id()) == wanted || known_by_id(d.base_id()).is_some_and(|k| normalize(k.name) == wanted);
+    // An exact id or name first; else the slicer without saying which install: the first one. A
+    // known slicer also answers to the id its desktop entry had before SolidCraft knew it.
+    let plain = |d: &Slicer| {
+        normalize(d.base_id()) == wanted
+            || known_by_id(d.base_id()).is_some_and(|k| normalize(k.name) == wanted || normalize(&desktop_id(k.name)) == wanted)
+    };
     if !wanted.is_empty()
         && let Some(i) = detected.iter().position(|d| normalize(&d.id) == wanted || named(d)).or_else(|| detected.iter().position(plain))
     {
@@ -997,6 +1080,30 @@ fn resolve_in(detected: Vec<Slicer>, chosen: &[String], spec: &str) -> Option<Sl
     }
     let picked = chosen.iter().filter_map(|p| custom(p).map(|s| (p, s)));
     picked.into_iter().find(|(p, s)| p.as_str() == spec || (!wanted.is_empty() && named(s))).map(|(_, s)| s)
+}
+
+/// The user's settings folder, where slicers keep their settings: `%APPDATA%` on Windows,
+/// `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` or `~/.config` elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
+fn settings_home() -> Option<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(target_os = "windows") {
+        var("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|h| h.join("Library/Application Support"))
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))
+    }
+}
+
+/// Whether a slicer's settings file says its one-window setting is on: the `single_instance` value
+/// of its `app` section. The file is JSON followed by a checksum line, so it is read up to its
+/// last `}`. `None` when it can't be read that way or the value is not true or false.
+#[cfg(not(target_arch = "wasm32"))]
+fn one_window_in(text: &str) -> Option<bool> {
+    let end = text.rfind('}')?;
+    let json: serde_json::Value = serde_json::from_str(text.get(..=end)?).ok()?;
+    json.get("app")?.get("single_instance")?.as_bool()
 }
 
 /// `args` with the file added: at the end, or inside the `@@ … @@` pair of a Flatpak command, which
@@ -1061,6 +1168,40 @@ impl Slicer {
         TARGETS.iter().find(|t| t.id == self.kind()).unwrap_or(&Target::SLICER)
     }
 
+    /// The name of this slicer's own one-window setting when its settings file says it is off, so
+    /// the slicer opens each file it is started with in a window of its own ([`OneWindowSetting`]).
+    /// `None` when the slicer has no such setting, the setting is on, the file can't be read, or
+    /// reading it takes longer than [`SETTINGS_WAIT`]: it is read on a thread of its own, so a
+    /// stalled folder delays the send's answer by that much at most.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn one_window_off(&self) -> Option<&'static str> {
+        // Measured on Windows only, with 3MF and STL sends alike (#22558): elsewhere which files
+        // open a new window is not known, so there is no note.
+        if !cfg!(target_os = "windows") {
+            return None;
+        }
+        let (me, home) = (self.clone(), settings_home()?);
+        within(&SETTINGS_READ, SETTINGS_WAIT, move || me.one_window_off_in(&home))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn one_window_off_in(&self, home: &Path) -> Option<&'static str> {
+        // A Flatpak keeps its settings in a folder of its own, `--datadir` points the slicer at
+        // another one, and a portable install keeps them in a `data_dir` folder beside the
+        // program, so the user's settings folder may hold another configuration's: say nothing
+        // rather than report the wrong one.
+        let program = self.command.first().map(Path::new);
+        if program.is_some_and(|p| file_name(p) == "flatpak")
+            || self.command.iter().any(|a| a == "--datadir" || a.starts_with("--datadir="))
+            || program.and_then(Path::parent).is_some_and(|dir| dir.join("data_dir").is_dir())
+        {
+            return None;
+        }
+        let setting = self.target().one_window?;
+        let text = read_small_file(&home.join(setting.folder).join(setting.file), MAX_SETTINGS_BYTES)?;
+        (one_window_in(&text) == Some(false)).then_some(setting.label)
+    }
+
     /// Which known slicer this is, by identity: its id without the install part, or for a program
     /// the user picked, the one its name says (as for its icon). Empty for any other program.
     fn kind(&self) -> &str {
@@ -1106,7 +1247,9 @@ impl Slicer {
     fn spawn(&self, args: Vec<String>) -> std::io::Result<()> {
         use std::process::{Command, Stdio};
         let program = self.command.first().ok_or_else(|| std::io::Error::other("no program to start"))?;
-        let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let mut command = Command::new(program);
+        without_appimage_variables(command.args(args)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.spawn()?;
         // A launcher that hands the file to an open slicer exits at once: reap it so it never lingers as a
         // zombie. Only when the system gives a thread: the slicer is started either way, and an unreaped
         // launcher costs less than an app that crashed on a busy machine.
@@ -1209,6 +1352,21 @@ enum Bus {
     Slow,
     /// `busctl` is missing, failed, or this is not a system that has it: it can't be told.
     Unknown,
+}
+
+/// The variables the AppImage runtime sets for SolidCraft alone. A program started from here must not
+/// inherit them: a slicer installed on the system that keeps an inherited `APPDIR` looks for its own
+/// libraries under SolidCraft's mount, and exits at once (ticket T-7599).
+#[cfg(not(target_arch = "wasm32"))]
+const APPIMAGE_VARIABLES: [&str; 4] = ["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
+
+/// Take the AppImage runtime's own variables out of the environment `command` starts with.
+#[cfg(not(target_arch = "wasm32"))]
+fn without_appimage_variables(command: &mut std::process::Command) -> &mut std::process::Command {
+    for name in APPIMAGE_VARIABLES {
+        command.env_remove(name);
+    }
+    command
 }
 
 /// The session bus's names, as `busctl --user --no-legend --no-pager list` (`program` is
@@ -1375,6 +1533,17 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_slicer_is_started_without_the_appimage_variables() {
+        let mut command = std::process::Command::new("slicer");
+        super::without_appimage_variables(&mut command);
+        let removed: Vec<String> =
+            command.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name.to_string_lossy().into_owned()).collect();
+        for name in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+            assert!(removed.iter().any(|r| r == name), "{name} is passed on: {removed:?}");
+        }
+    }
     #[cfg(unix)]
     use super::test_support::fake_program;
     use super::*;
@@ -1509,6 +1678,48 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Snapmaker Orca, an OrcaSlicer fork, as its own installers lay it out: the desktop entry it
+    /// ships (also the Flatpak's, renamed), its macOS bundle, and its Windows folder. It is listed as
+    /// itself, never as OrcaSlicer, and takes STEP as OrcaSlicer does.
+    #[test]
+    fn finds_snapmaker_orca_as_itself() {
+        let root = scratch("snapmaker-orca");
+        let data = root.join("share");
+        std::fs::create_dir_all(data.join("applications")).unwrap();
+        let entry = |file: &str, exec: &str| {
+            let body = format!("[Desktop Entry]\nType=Application\nName=Snapmaker Orca\nExec={exec}\nMimeType=model/stl;model/3mf;\n");
+            std::fs::write(data.join("applications").join(file), body).unwrap()
+        };
+        entry("Snapmaker_Orca.desktop", "snapmaker-orca %U");
+        entry("io.github.Snapmaker.Snapmaker_Orca.desktop", "flatpak run io.github.Snapmaker.Snapmaker_Orca %U");
+        let apps = root.join("Applications");
+        std::fs::create_dir_all(apps.join("Snapmaker Orca.app")).unwrap();
+        let prog = root.join("Program Files");
+        std::fs::create_dir_all(prog.join("Snapmaker_Orca")).unwrap();
+        std::fs::write(prog.join("Snapmaker_Orca/snapmaker-orca.exe"), b"x").unwrap();
+        std::fs::create_dir_all(prog.join("OrcaSlicer")).unwrap();
+        std::fs::write(prog.join("OrcaSlicer/orca-slicer.exe"), b"x").unwrap();
+        let env = Env { data_dirs: vec![data], app_dirs: vec![apps.clone()], install_dirs: vec![prog.clone()], ..Env::default() };
+        let found = detect_in(&env);
+        let ids: Vec<&str> = found.iter().map(|f| f.base_id()).collect();
+        assert_eq!(ids, ["orca", "snapmaker", "snapmaker", "snapmaker", "snapmaker"], "{found:?}");
+        assert!(found.iter().filter(|f| f.base_id() == "snapmaker").all(|f| f.name.starts_with("Snapmaker Orca")), "{found:?}");
+        let commands: Vec<&[String]> = found.iter().filter(|f| f.base_id() == "snapmaker").map(|f| f.command.as_slice()).collect();
+        assert!(commands.contains(&&["snapmaker-orca".to_string()][..]), "{commands:?}");
+        assert!(commands.iter().any(|c| c.first().is_some_and(|p| p == "flatpak")), "{commands:?}");
+        assert!(commands.contains(&&["open".to_string(), "-a".into(), apps.join("Snapmaker Orca.app").to_string_lossy().into_owned()][..]));
+        assert!(commands.contains(&&[prog.join("Snapmaker_Orca").join("snapmaker-orca.exe").to_string_lossy().into_owned()][..]));
+        let snapmaker = found.iter().find(|f| f.base_id() == "snapmaker").unwrap();
+        assert_eq!(snapmaker.target().default_format, "3mf");
+        assert!(snapmaker.target().accepts("step"));
+        // By id and by name, without saying which install.
+        assert_eq!(resolve_in(found.clone(), &[], "snapmaker").map(|s| s.base_id().to_string()), Some("snapmaker".into()));
+        assert_eq!(resolve_in(found.clone(), &[], "Snapmaker Orca").map(|s| s.base_id().to_string()), Some("snapmaker".into()));
+        // By the id its desktop entry had before it was known (a script or setting saved then).
+        assert_eq!(resolve_in(found, &[], "desktop-snapmakerorca").map(|s| s.base_id().to_string()), Some("snapmaker".into()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn finds_mac_bundles_and_windows_folders() {
         let root = scratch("mac-win");
@@ -1541,6 +1752,7 @@ mod tests {
         for (dir, exe) in [
             ("LycheeSlicer", "LycheeSlicer.exe"),
             ("QIDIStudio", "qidi-studio.exe"),
+            ("Snapmaker_Orca", "snapmaker-orca.exe"),
             ("CHITUBOX Pro", "CHITUBOX Pro.exe"),
             ("CBD/CHITUBOX_Basic", "CHITUBOX_Basic.exe"),
             ("CreatBot/CreatWare", "CreatWare-slicer.exe"),
@@ -1555,10 +1767,11 @@ mod tests {
         let found = detect_in(&Env { install_dirs: vec![prog.clone()], ..Env::default() });
         let mut ids: Vec<&str> = found.iter().map(|f| f.base_id()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["chitubox", "chitubox", "creatware", "lychee", "qidi"], "{found:?}");
+        assert_eq!(ids, ["chitubox", "chitubox", "creatware", "lychee", "qidi", "snapmaker"], "{found:?}");
         let exe_of = |id: &str| found.iter().filter(|f| f.base_id() == id).map(|f| f.command[0].clone()).collect::<Vec<_>>();
         assert_eq!(exe_of("lychee"), [prog.join("LycheeSlicer").join("LycheeSlicer.exe").to_string_lossy()]);
         assert_eq!(exe_of("qidi"), [prog.join("QIDIStudio").join("qidi-studio.exe").to_string_lossy()]);
+        assert_eq!(exe_of("snapmaker"), [prog.join("Snapmaker_Orca").join("snapmaker-orca.exe").to_string_lossy()]);
         assert_eq!(exe_of("creatware"), [prog.join("CreatBot").join("CreatWare").join("CreatWare-slicer.exe").to_string_lossy()]);
         assert_eq!(exe_of("chitubox").len(), 2);
         // The resin slicers take STL.
@@ -1633,6 +1846,99 @@ mod tests {
         // Flatpak: the flag goes among the application's arguments, before the file markers.
         let flatpak = slicer("prusa", "PrusaSlicer", &["flatpak", "run", "com.prusa3d.PrusaSlicer", "@@u", "@@"]);
         assert_eq!(args(&flatpak, true), ["run", "com.prusa3d.PrusaSlicer", "--single-instance", "@@", "/t/a.3mf", "@@"]);
+    }
+
+    /// OrcaSlicer and Bambu Studio take a file into the open window only with their own one-window
+    /// setting on (#22558: on Windows, `--single-instance` starts no window and loses the file). The
+    /// setting is read from their settings file, JSON followed by a checksum line: off names the
+    /// setting, on or unreadable says nothing, and a slicer without such a setting never reads one.
+    #[test]
+    fn a_slicers_own_one_window_setting_is_read_from_its_settings_file() {
+        let home = std::env::temp_dir().join(format!("solidcraft-one-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let slicer =
+            |id: &str, name: &str| Slicer { id: id.into(), name: name.into(), command: vec!["/x/prog".into()], icon: None, prusa_major: None };
+        let write = |folder: &str, file: &str, text: &str| {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+            std::fs::write(home.join(folder).join(file), text).unwrap();
+        };
+        let conf = |value: &str| {
+            format!(
+                "{{\n\t\"app\": {{\n\t\t\"auto_arrange\": true,\n\t\t\"single_instance\": {value}\n\t}}\n}}\n# MD5 checksum 0172B80440944635CA5FF37377C9DF90\n"
+            )
+        };
+        let (orca, bambu) = (slicer("orca", "OrcaSlicer"), slicer("bambu", "Bambu Studio"));
+        // No settings file yet (the slicer never ran): nothing to say.
+        assert_eq!(orca.one_window_off_in(&home), None);
+        write("OrcaSlicer", "OrcaSlicer.conf", &conf("false"));
+        write("BambuStudio", "BambuStudio.conf", &conf("false"));
+        assert_eq!(orca.one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"));
+        assert_eq!(bambu.one_window_off_in(&home), Some("Keep only one Bambu Studio instance"));
+        // A program the user picked is known by its name, as for its flag.
+        assert_eq!(slicer("custom", "OrcaSlicer").one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"));
+        write("OrcaSlicer", "OrcaSlicer.conf", &conf("true"));
+        assert_eq!(orca.one_window_off_in(&home), None, "on: the part goes to the open window");
+        let big = format!("{}{}", conf("false"), " ".repeat(MAX_SETTINGS_BYTES as usize));
+        for unreadable in [conf("\"false\""), "{\"app\": {}}".into(), "not json".into(), String::new(), big] {
+            write("OrcaSlicer", "OrcaSlicer.conf", &unreadable);
+            assert_eq!(orca.one_window_off_in(&home), None, "{unreadable:?}");
+        }
+        // Only a file is read: a folder in its place (as a pipe or a device would be) says nothing.
+        std::fs::remove_file(home.join("BambuStudio/BambuStudio.conf")).unwrap();
+        std::fs::create_dir(home.join("BambuStudio/BambuStudio.conf")).unwrap();
+        assert_eq!(bambu.one_window_off_in(&home), None);
+        // Slicers with a flag, or nothing known, have no such setting, whatever files lie there.
+        write("PrusaSlicer", "PrusaSlicer.ini", &conf("false"));
+        assert_eq!(slicer("prusa", "PrusaSlicer").one_window_off_in(&home), None);
+        assert_eq!(slicer("custom", "Mycura").one_window_off_in(&home), None);
+        // A Flatpak of OrcaSlicer keeps its settings elsewhere: the user's folder is not read for it.
+        write("OrcaSlicer", "OrcaSlicer.conf", &conf("false"));
+        let flatpak = Slicer { command: vec!["flatpak".into(), "run".into(), "io.github.softfever.OrcaSlicer".into()], ..orca.clone() };
+        assert_eq!(orca.one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"));
+        assert_eq!(flatpak.one_window_off_in(&home), None);
+        // So does a command that gives the slicer a data folder of its own, either spelling.
+        for datadir in [vec!["--datadir".to_string(), "/p/orca".into()], vec!["--datadir=/p/orca".into()]] {
+            let own = Slicer { command: [vec!["/x/prog".to_string()], datadir].concat(), ..orca.clone() };
+            assert_eq!(own.one_window_off_in(&home), None, "{:?}", own.command);
+        }
+        // So does a portable install, which keeps its settings in `data_dir` beside the program;
+        // the same program without that folder is an ordinary install and its setting is read.
+        let portable = home.join("portable");
+        std::fs::create_dir_all(portable.join("data_dir")).unwrap();
+        let own = Slicer { command: vec![portable.join("orca-slicer.exe").to_string_lossy().into_owned()], ..orca.clone() };
+        assert_eq!(own.one_window_off_in(&home), None, "portable: its own settings are not read");
+        std::fs::remove_dir(portable.join("data_dir")).unwrap();
+        assert_eq!(own.one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"), "installed: the user's folder is read");
+        // Neither is given a flag, with the setting off or on.
+        assert_eq!(orca.args("/t/a.3mf", true), ["/t/a.3mf"]);
+        assert_eq!(bambu.args("/t/a.3mf", true), ["/t/a.3mf"]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// A settings read that is late gives no answer instead of holding the send (#22558): the
+    /// limit is kept, and a read in time gives its answer.
+    #[test]
+    fn a_late_settings_read_is_not_waited_for() {
+        static SLOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let late = std::time::Instant::now();
+        let got = within(&SLOT, std::time::Duration::from_millis(20), || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            Some(1)
+        });
+        assert_eq!(got, None);
+        assert!(late.elapsed() < std::time::Duration::from_millis(400), "{:?}", late.elapsed());
+        // While the late read is out, no second thread starts: the next send gives no note.
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = started.clone();
+        let second = within(&SLOT, std::time::Duration::from_secs(5), move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(2)
+        });
+        assert_eq!(second, None);
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst), "a second read started beside the late one");
+        // Once it ends, the next read runs and gives its answer.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(within(&SLOT, std::time::Duration::from_secs(5), || Some(3)), Some(3));
     }
 
     #[cfg(unix)]

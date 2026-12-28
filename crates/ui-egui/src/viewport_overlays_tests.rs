@@ -1,5 +1,6 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::ui_kit::toast::{
     self, Action as ToastKind, Lead as ToastLead, action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing,
@@ -377,6 +378,42 @@ fn section_details_offset_steps_with_the_wheel_when_value_stepping_is_on() {
 }
 
 #[test]
+fn section_details_offset_hover_steps_without_focus_when_value_stepping_is_on() {
+    let offset = |h: &Harness| match h.app.session.status_items()[0].setting {
+        solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
+        _ => panic!("a section setting"),
+    };
+    for on in [false, true] {
+        let mut h = Harness::new();
+        h.app.preferences.step_values = on;
+        h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        // Surrender focus from the Offset field so we test unfocused hover-scrolling.
+        if let Some(focused) = h.ctx.memory(|m| m.focused()) {
+            h.ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+        h.frames(2);
+        let rect = crate::scenario::rect_of("details:field:offset").unwrap();
+        let (x, y) = (rect.center().x, rect.center().y);
+        let cam = h.app.cam;
+        h.call("ui.scroll", json!({"x": x, "y": y, "delta": 40.0}));
+        h.frames(3);
+        if on {
+            assert!((offset(&h) - 4.5).abs() < 1e-6, "hover notch up steps unfocused Offset by 0.5, got {}", offset(&h));
+            h.call("ui.scroll", json!({"x": x, "y": y, "delta": -80.0}));
+            h.frames(3);
+            assert!((offset(&h) - 3.5).abs() < 1e-6, "two hover notches down step by 1.0, got {}", offset(&h));
+            assert_eq!(h.app.cam, cam, "the view did not zoom");
+        } else {
+            assert_eq!(offset(&h), 4.0, "stepping off leaves unfocused Offset unchanged");
+        }
+    }
+}
+
+#[test]
 fn details_owned_dropdown_suspends_without_leaking_above_preferences_or_mode_changes() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
@@ -433,6 +470,30 @@ fn details_preference_and_analysis_hud_policies_are_independent() {
             assert_eq!(h.app.dialog.is_some(), !modern);
             assert_eq!(h.app.viewport_status.open_key.is_some(), modern);
         }
+    }
+}
+
+/// #39158: the Thickness card shows its whole colour key as it opens, the row of the thickest walls
+/// too, in a window with room for it. In a low window it scrolls. It never covers the navigation bar.
+#[test]
+fn the_thickness_card_shows_its_whole_key_where_there_is_room() {
+    for (height, whole) in [(900, true), (420, false)] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1440, "height": height}));
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10})).unwrap();
+        h.app.run("inspect.thickness", json!({})).unwrap();
+        h.frames(3);
+        let effect = h.app.session.status_items().remove(0);
+        let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+        h.step(&json!({"click": {"handle": format!("viewport_status:{}:key", item.id)}})).unwrap();
+        h.frames(4);
+        let rows = crate::viewport_details::description(&h.app, &effect).key.len();
+        let last = crate::scenario::rect_of(&format!("details:key:{}", rows - 1)).unwrap();
+        let body = crate::scenario::rect_of("details:body").unwrap();
+        let card = crate::scenario::rect_of("viewport_status:card").unwrap();
+        let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
+        assert_eq!(last.bottom() <= body.bottom() + 1.0, whole, "{height}: the last of {rows} rows {last:?} in {body:?}");
+        assert!(bar.is_positive() && card.bottom() <= bar.top(), "{height}: {card:?} over {bar:?}");
     }
 }
 
@@ -833,7 +894,7 @@ fn compass_keeps_signed_targets_hover_and_clicks_at_both_scales() {
             let mut h = Harness::new();
             h.call("ui.set", json!({"layout": mode}));
             h.call("ui.prefs", json!({"ui_scale": scale}));
-            h.app.preferences.look_at_anim = false;
+            h.app.preferences.navigation.look_at_anim = false;
             h.settle();
             let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
             assert_eq!(outer.size(), vec2(116.0, 116.0));
@@ -910,6 +971,44 @@ fn compass_negative_ends_are_hollow_and_positive_ends_are_chunkier() {
             }
             assert!(painted.distance(c) + end.radius < 49.5 - 3.0);
         }
+    }
+}
+
+#[test]
+fn import_limit_actions_reveal_the_field_from_home_and_the_view_without_changing_it() {
+    use solidcraft_engine::io::limits;
+    for (home, handle) in [(true, "home:error_action"), (false, "toast:import_settings")] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(5);
+        crate::prefs::reveal_preference(&mut h, "dialog:section:FILES");
+        h.step(&json!({"click": {"handle": "dialog:section:FILES"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("prefs:max_step_file_mb").is_none());
+        h.step(&json!({"click": {"handle": "prefs:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(!h.app.prefs_window.shell.open);
+        h.app.home.open = home;
+        let old = h.app.preferences.max_step_file_mb;
+        let error = format!("part.step: {}", limits::too_large(limits::Kind::Step, 600 * limits::MB));
+        h.app.set_status(error.clone(), true);
+        h.frames(3);
+        assert!(crate::scenario::handle_at(handle).is_some(), "{handle}");
+        h.app.prefs_window.shell.filter = "unrelated search".into();
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(5);
+        let window = &h.app.prefs_window.shell;
+        assert!(window.open && window.filter.is_empty());
+        assert_eq!(window.section, crate::prefs::PAGE_GENERAL);
+        let outlined = crate::scenario::handle_at("prefs:revealed").unwrap();
+        let row = crate::scenario::rect_of("prefs:max_step_file_mb").unwrap();
+        assert!(crate::scenario::rect_of("prefs:page_body").unwrap().contains(row.center()));
+        let group = crate::scenario::rect_of("dialog:row:File size limits: STEP and import").unwrap();
+        assert!(group.center().distance(outlined) < 1.0);
+        assert_eq!(h.app.preferences.max_step_file_mb, old);
+        assert!(h.app.messages.iter().any(|message| message.text == error));
     }
 }
 
@@ -1008,14 +1107,17 @@ fn toast_stays_in_free_content_above_history_and_navigation() {
                         view.max.y = (view.bottom() - clearance).max(view.top());
                     }
                     let free = corner_free(view, &obstacles);
+                    // Under a tool's window that ends above the corner, the corner itself where
+                    // the toast fits there (#27918).
+                    let band = super::corner_band(view, &obstacles);
                     if let Some(toast) = crate::scenario::rect_of("toast") {
                         assert!(toast.is_finite() && toast.is_positive());
                         assert!(content.contains_rect(toast), "{mode:?}, {scale}, {width}x{height}: {toast:?}");
-                        for obstacle in obstacles {
-                            assert!(!toast.intersect(obstacle).is_positive(), "{toast:?} intersects {obstacle:?}");
+                        for obstacle in &obstacles {
+                            assert!(!toast.intersect(*obstacle).is_positive(), "{toast:?} intersects {obstacle:?}");
                         }
-                        assert!((toast.right() - free.right()).abs() < 0.01, "against the column's right: {toast:?} {free:?}");
-                        assert!((toast.bottom() - free.bottom()).abs() < 0.01);
+                        let at = |f: Rect| (toast.right() - f.right()).abs() < 0.01 && (toast.bottom() - f.bottom()).abs() < 0.01;
+                        assert!(at(free) || band.is_some_and(at), "against the column's right and bottom: {toast:?} {free:?} {band:?}");
                     } else {
                         assert!(free.width() < 200.0 || free.height() < 40.0, "toast unexpectedly absent: {free:?}");
                     }
@@ -1067,6 +1169,65 @@ fn toast_card_uses_shell_tokens_wraps_and_rejects_hostile_rects() {
                     .any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 3.0 && c.fill == if error { t.error } else { t.text }))
             );
         }
+    }
+}
+
+/// A 3D line's end picked for a constraint is ringed where it stands in the world, as a planar
+/// sketch point is.
+#[test]
+fn a_3d_point_picked_for_a_constraint_is_ringed() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let line = h.app.run("sketch.line3d", json!({"points":[[0, 5, 3],[8, 6, 7]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view":"home"}));
+    h.settle();
+    let proj = display_proj(&h.app);
+    for cmd in ["sketch.constraint.coincident", "sketch.constraint.perpendicular"] {
+        let mut tool = crate::tools::Tool::for_command(cmd).unwrap();
+        tool.picks = vec![format!("{line}@1")];
+        let at = proj.to_screen(Vec3::new(8.0, 6.0, 7.0)).unwrap();
+        let output = draw(&h.ctx, |ui| crate::tools::preview(&h.app, &tool, ui.painter(), &proj));
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 6.0 && c.center.distance(at) < 0.5)),
+            "{cmd}: the picked 3D point has no ring"
+        );
+    }
+}
+
+#[test]
+fn a_3d_point_picked_by_click_for_a_constraint_is_ringed() {
+    for cmd in ["sketch.constraint.coincident", "sketch.constraint.perpendicular"] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+        let line = h.app.run("sketch.line3d", json!({"points":[[0,5,3],[8,6,7]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        h.call("ui.view", json!({"view":"home"}));
+        h.app.start(cmd);
+        h.settle();
+        let proj = display_proj(&h.app);
+        // Away from the ends Perpendicular still takes the line itself.
+        if cmd == "sketch.constraint.perpendicular" {
+            let middle = proj.to_screen(Vec3::new(4.0, 5.5, 5.0)).unwrap();
+            h.step(&json!({"move":[middle.x,middle.y]})).unwrap();
+            h.step(&json!({"click":[middle.x,middle.y]})).unwrap();
+            assert_eq!(h.app.tool.as_ref().unwrap().picks, vec![line.clone()]);
+            h.app.tool.as_mut().unwrap().picks.clear();
+            h.settle();
+        }
+        let at = proj.to_screen(Vec3::new(0.0, 5.0, 3.0)).unwrap();
+        h.step(&json!({"move":[at.x,at.y]})).unwrap();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.step(&json!({"move":[at.x + 60.0,at.y + 60.0]})).unwrap();
+        let tool = h.app.tool.as_ref().unwrap();
+        assert_eq!(tool.picks, vec![format!("{line}@0")], "{cmd}");
+        let proj = display_proj(&h.app);
+        let at = proj.to_screen(Vec3::new(0.0, 5.0, 3.0)).unwrap();
+        let output = draw(&h.ctx, |ui| crate::tools::preview(&h.app, tool, ui.painter(), &proj));
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 6.0 && c.center.distance(at) < 0.5)),
+            "{cmd}: clicked endpoint has no ring"
+        );
     }
 }
 
@@ -1586,6 +1747,38 @@ fn combs_shown_together_share_one_scale() {
     assert_eq!(shown_combs(&h.app)[1].len(), 12);
 }
 
+/// The tool takes a 3D sketch curve with the click that takes a flat one, in an open sketch: a comb
+/// on each, at one scale, so the teeth of a 3D arc of radius 5 are twice those of a circle of
+/// radius 10. The comb of the arc shows its new shape after a point moves.
+#[test]
+fn a_click_on_a_3d_sketch_curve_combs_it() {
+    use crate::sketch_tools::shown_combs;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    // Radius 5 about (30, 0, 8), its middle point on top.
+    let arc = json!({"start": [25, 0, 8], "through": [30, 0, 13], "end": [35, 0, 8]});
+    let arc = h.app.run("sketch.arc3d", arc).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "home"}));
+    h.settle();
+    h.step(&json!({"start": "inspect.curvature_comb"})).unwrap();
+    h.frame();
+    let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    h.step(&json!({"click": {"world": [half, half, 0]}})).unwrap();
+    h.step(&json!({"click": {"world": [30, 0, 13]}})).unwrap();
+    let combs = shown_combs(&h.app);
+    assert_eq!(combs.len(), 2, "{:?}", h.app.status);
+    let tooth = |c: &[[Vec3; 2]]| c[0][0].dist(c[0][1]);
+    // A flat curve's curvature is a difference quotient, good to about 1e-9.
+    assert!((tooth(&combs[1]) / tooth(&combs[0]) - 2.0).abs() < 1e-7, "{} and {}", tooth(&combs[0]), tooth(&combs[1]));
+    // The middle point 2 mm up on a chord of 10: (25 + 4)/4 = 7.25 mm.
+    h.app.run("sketch.move3d", json!({"wire": arc, "index": 1, "to": [30, 0, 10]})).unwrap();
+    h.settle();
+    let combs = shown_combs(&h.app);
+    assert!((tooth(&combs[1]) / tooth(&combs[0]) - 10.0 / 7.25).abs() < 1e-7, "{} and {}", tooth(&combs[0]), tooth(&combs[1]));
+}
+
 /// The view analysis buttons are one toggle group, reflecting the session's one analysis on:
 /// Curvature Comb on shows it pressed (through another dialog too); its button again turns it off
 /// and clears the combs; Zebra on turns the comb off, and Zebra again leaves none on.
@@ -1646,7 +1839,7 @@ fn view_angles_readout_shows_only_when_on_and_applies_typed_angles() {
     for style in ["axes", "custom"] {
         let mut h = Harness::new();
         h.call("ui.prefs", json!({"navigator_style": style}));
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.settle();
         let design = h.app.session.doc.to_json();
         assert!(!h.app.preferences.show_view_angles, "off by default");
@@ -1711,7 +1904,7 @@ fn view_angles_readout_shows_only_when_on_and_applies_typed_angles() {
 fn view_angles_card_zero_buttons_and_axis_locks() {
     use solidcraft_viewport::ViewAngles;
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.call("engine.execute", json!({"command": "view.angle_readout", "params": {"enabled": true}}));
     h.call("ui.view", json!({"view": "iso"}));
     h.settle();
@@ -3444,7 +3637,7 @@ fn a_long_note_wraps_inside_its_box() {
 }
 
 /// The notes on the design, as `note.list` reads them back: (id, anchor, text, hidden).
-fn listed_notes(h: &mut Harness) -> Vec<(u64, [f64; 3], String, bool)> {
+fn listed_notes(h: &mut Harness) -> Vec<(ObjectId, [f64; 3], String, bool)> {
     let list = h.app.session.execute("note.list", &json!({})).unwrap();
     list["notes"]
         .as_array()
@@ -3452,7 +3645,12 @@ fn listed_notes(h: &mut Harness) -> Vec<(u64, [f64; 3], String, bool)> {
         .flatten()
         .map(|n| {
             let a = |i: usize| n["anchor"][i].as_f64().unwrap_or(f64::NAN);
-            (n["id"].as_u64().unwrap_or(0), [a(0), a(1), a(2)], n["text"].as_str().unwrap_or("").to_string(), n["hidden"].as_bool().unwrap_or(false))
+            (
+                ObjectId::from_json(&n["id"]).unwrap_or(ObjectId::numbered(0)),
+                [a(0), a(1), a(2)],
+                n["text"].as_str().unwrap_or("").to_string(),
+                n["hidden"].as_bool().unwrap_or(false),
+            )
         })
         .collect()
 }
@@ -3807,6 +4005,22 @@ fn viewport_overlay_describes_the_anchored_status_fixture_and_render_message() {
     assert_eq!(preparing["hints"]["anchor"], json!({"viewport":"centre"}));
 }
 
+/// #29997 review: two windows share one egui context, and the agent's chip with its Stop button
+/// is kept per window. A chip drawn in a narrow window at the place where a wider window has a
+/// dimension's value takes no press of the wider window, and still takes those of its own.
+#[test]
+fn the_agent_chip_takes_presses_only_in_the_window_it_was_drawn_in() {
+    let ctx = egui::Context::default();
+    let (wide, narrow) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("narrow window"));
+    let chip = Rect::from_min_size(pos2(380.0, 20.0), vec2(120.0, 28.0));
+    remember_agent_chip(&ctx, narrow, chip);
+    let p = chip.center();
+    assert!(agent_chip_at(&ctx, narrow, p), "its own window's press is the chip's");
+    assert!(!agent_chip_at(&ctx, wide, p), "the other window's press stays the value's");
+    remember_agent_chip(&ctx, wide, Rect::from_min_size(pos2(900.0, 20.0), vec2(120.0, 28.0)));
+    assert!(agent_chip_at(&ctx, narrow, p), "a chip drawn in the other window leaves this one's");
+}
+
 /// #7961: an edge's highlight looked up the normals beside it with one pass over every vertex of
 /// the body's mesh per edge (a thread's edge of 296 pieces held a hover 7.6 s). With the mesh's
 /// lookup kept ([`edge_normals_of`]), every edge of a box costs no further pass, and each gets
@@ -3824,4 +4038,133 @@ fn a_kept_lookup_lights_every_edge_of_a_mesh_from_one_pass() {
     let kept: Vec<_> = m.edges.iter().map(|e| edge_normals(&m, e)).collect();
     assert_eq!(MESH_PASSES.with(std::cell::Cell::get), 1, "one pass for every edge");
     assert_eq!(kept, fresh, "the same normals as the one-edge lookup");
+}
+
+/// A tool's window at the right edge that ends above the corner leaves the toasts in the corner,
+/// under it, as without the window (#27918): the strip beside the window is the column's largest
+/// free part, but too narrow for a toast, which then moved left of the window.
+#[test]
+fn corner_toasts_stay_in_the_corner_under_a_window_that_ends_above_it() {
+    let t = Tokens::get();
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 886.0));
+    let axis = Rect::from_min_max(pos2(1600.0 - 8.0 - 110.0, 8.0), pos2(1592.0, 118.0));
+    let window = Rect::from_min_max(pos2(1330.0, 278.0), pos2(1592.0, 795.0));
+    let free = super::corner_band(view, &[axis, window]).unwrap_or(Rect::NOTHING);
+    assert!((free.right() - (view.right() - t.space_8)).abs() < 0.01, "{free:?}");
+    assert!((free.bottom() - (view.bottom() - t.space_8)).abs() < 0.01, "{free:?}");
+    assert!(free.width() >= TOAST_WIDTH - 0.5 && !free.intersects(window), "{free:?}");
+    // In the window: a toast opened with a tool's window lies where it lay without one.
+    use crate::ui_kit::NavigationEdge;
+    for edge in [NavigationEdge::Top, NavigationEdge::Bottom] {
+        for mode in [LayoutMode::Floating, LayoutMode::Docked] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.call("ui.set", json!({"layout": mode}));
+            h.app.preferences.navigation_bar.edge = edge;
+            h.call("ui.resize", json!({"width":1600,"height":1000}));
+            h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            let mut toasts = Vec::new();
+            for dialog in [false, true] {
+                if dialog {
+                    h.app.start("solid.fillet");
+                }
+                h.app.status = Some(("Viewport message".into(), h.app.status_now_ms(), false));
+                h.frames(3);
+                assert_eq!(h.app.dialog.is_some(), dialog);
+                toasts.push(crate::scenario::rect_of("toast").unwrap_or(Rect::NOTHING));
+            }
+            assert!(toasts[0].is_positive() && toasts[0] == toasts[1], "{edge:?} {mode:?}: {toasts:?}");
+            // A stack too tall for the room under the window is all shown, beside the window as
+            // before, never cut down to what fits under it.
+            let long = "A message long enough to wrap onto several lines of the toast, so that it needs more room than the corner under the window has left for it, which is only a line or two.";
+            h.app.status = Some((long.repeat(4), h.app.status_now_ms(), false));
+            h.frames(3);
+            let toast = crate::scenario::rect_of("toast").unwrap_or(Rect::NOTHING);
+            let window = crate::shell::covered_rects(&h.app)
+                .into_iter()
+                .find(|r| r.left() > 1000.0 && r.top() > 200.0 && r.bottom() < 900.0)
+                .unwrap_or(Rect::NOTHING);
+            assert!(window.is_positive(), "{edge:?} {mode:?}: the tool's window");
+            assert!(toast.is_positive() && !toast.intersects(window) && toast.right() <= window.left(), "{edge:?} {mode:?}: {toast:?} {window:?}");
+        }
+    }
+}
+
+/// #38920: the direction of the three analyses is taken from the selected face, edge, axis or
+/// plane, and turned round, with the analysis's other settings kept.
+#[test]
+fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
+    use solidcraft_engine::status_items::StatusSetting as S;
+    fn direction(h: &Harness) -> [f64; 3] {
+        match h.app.session.status_items().remove(0).setting {
+            S::Draft { pull, angle_deg } => {
+                assert_eq!(angle_deg, 3.5);
+                pull
+            }
+            S::Accessibility { direction } => direction,
+            S::Overhang { direction, angle_deg, angle_tolerance_deg } => {
+                assert_eq!((angle_deg, angle_tolerance_deg), (40.0, 0.05));
+                direction
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let near = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} is not {want:?}");
+    for (command, params) in [
+        ("inspect.draft", json!({"angle":3.5})),
+        ("inspect.accessibility", json!({})),
+        ("inspect.overhang", json!({"angle":40,"angle_tolerance_deg":0.05})),
+    ] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.cylinder", json!({"base":[0,0,0],"axis":[1,2,2],"diameter":10,"height":30,"body_name":"Pin"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"YZ","offset":5,"name":"Bed"})).unwrap();
+        h.app.run(command, params).unwrap();
+        let key = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        let press = |h: &mut Harness, id: &str| {
+            let ctx = h.ctx.clone();
+            crate::viewport_details::dispatch(&mut h.app, &ctx, &key, crate::ui_kit::DetailEvent::Action(id.into()));
+        };
+        let effect = h.app.session.status_items().remove(0);
+        let actions: Vec<_> = crate::viewport_details::description(&h.app, &effect).actions.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(actions, ["direction_selection", "direction_reverse"], "{command}");
+        let start = direction(&h);
+
+        // Nothing selected: the direction stays, and a message says what to select.
+        h.app.session.selection.clear();
+        press(&mut h, "direction_selection");
+        assert_eq!(direction(&h), start, "{command}");
+
+        // The round face gives the pin's axis, and Reverse the opposite.
+        let state = h.app.session.world_state().unwrap();
+        let faces = state.body("Pin").unwrap().body.face_count();
+        let round = (0..faces).find(|&index| crate::dialogs::planar_face(&h.app.session, "Pin", index).is_none()).unwrap();
+        h.app.session.selection = vec![Sel::Face { body: "Pin".into(), index: round, point: Vec3::ZERO }];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0]);
+        press(&mut h, "direction_reverse");
+        near(direction(&h), [-1.0 / 3.0, -2.0 / 3.0, -2.0 / 3.0]);
+
+        // Each flat end gives its own normal, out of the material.
+        let ends: Vec<_> = (0..faces).filter_map(|index| Some((index, crate::dialogs::planar_face(&h.app.session, "Pin", index)?.1))).collect();
+        assert_eq!(ends.len(), 2);
+        for (index, normal) in ends {
+            h.app.session.selection = vec![Sel::Face { body: "Pin".into(), index, point: Vec3::ZERO }];
+            press(&mut h, "direction_selection");
+            near(direction(&h), [normal.x, normal.y, normal.z]);
+        }
+
+        // An origin axis and a construction plane; two picks leave the direction as it is.
+        let axis = Sel::Axis { name: "Y".into(), feature: None };
+        h.app.session.selection = vec![axis.clone()];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [0.0, 1.0, 0.0]);
+        let plane = Sel::Plane { name: "Bed".into(), feature: None };
+        h.app.session.selection = vec![plane.clone()];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [1.0, 0.0, 0.0]);
+        h.app.session.selection = vec![axis, plane];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [1.0, 0.0, 0.0]);
+    }
 }

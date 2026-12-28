@@ -343,6 +343,19 @@ pub fn parallel_sense(
     (parallel, anti)
 }
 
+/// Whether `dir` is parallel (either way) or square to at least one of `normals`, each to within
+/// `tol` radians: its angle to the normal is within `tol` of 0, of a right angle or of a half
+/// turn. `false` for no normals, or for a `dir` (or the normal) of no length, by
+/// [`angle_between`] with a squared zero of `1e-24`.
+#[must_use]
+pub fn square_or_parallel_to_any(dir: [f64; 3], normals: &[[f64; 3]], tol: f64) -> bool {
+    use core::f64::consts::{FRAC_PI_2, PI};
+    normals.iter().any(|&n| {
+        angle_between(dir, n, 1e-24)
+            .is_some_and(|a| a <= tol || a >= PI - tol || (a - FRAC_PI_2).abs() <= tol)
+    })
+}
+
 /// `v` with the sense of `like`: itself, or reversed when they point against each other. `None`
 /// for numbers that are not finite or either of no length. `zero_sq` as for [`angle_between`].
 #[must_use]
@@ -585,5 +598,60 @@ mod select_tests {
             ),
             None::<Reach>
         );
+    }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::square_or_parallel_to_any;
+
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+    const X: [f64; 3] = [1.0, 0.0, 0.0];
+
+    /// A direction along a panel's normal, against it or square to it is aligned; one in between
+    /// is not, nor one a little past the tolerance; a direction aligned with any one normal of
+    /// several is.
+    #[test]
+    fn a_direction_is_aligned_when_parallel_or_square_to_a_normal_and_not_when_slanted() {
+        let tol = 1e-4;
+        assert!(
+            square_or_parallel_to_any([0.0, 0.0, 3.0], &[Z], tol),
+            "parallel"
+        );
+        assert!(
+            square_or_parallel_to_any([0.0, 0.0, -3.0], &[Z], tol),
+            "against it"
+        );
+        assert!(
+            square_or_parallel_to_any([2.0, -5.0, 0.0], &[Z], tol),
+            "square to it"
+        );
+        assert!(
+            square_or_parallel_to_any([1.0, 0.0, 5e-5], &[Z], tol),
+            "within the tolerance"
+        );
+        assert!(
+            !square_or_parallel_to_any([1.0, 0.0, 2e-4], &[Z], tol),
+            "past it"
+        );
+        assert!(
+            !square_or_parallel_to_any([1.0, 0.0, 1.0], &[Z], tol),
+            "slanted"
+        );
+        assert!(
+            !square_or_parallel_to_any([1.0, 1.0, 1.0], &[Z, X], tol),
+            "slanted to both"
+        );
+        assert!(
+            square_or_parallel_to_any([1.0, 0.0, 0.0], &[Z, X], tol),
+            "aligned with one"
+        );
+    }
+
+    /// No normal, or a direction with no length, is not aligned.
+    #[test]
+    fn nothing_is_aligned_with_no_normal_or_no_direction() {
+        assert!(!square_or_parallel_to_any(Z, &[], 1e-4));
+        assert!(!square_or_parallel_to_any([0.0; 3], &[Z], 1e-4));
     }
 }

@@ -11,6 +11,13 @@ clicking the pill opens a small window with the new version, its release notes a
 choices. In a narrower window the pill shortens to **Update** so the document tabs keep their
 room, then to its icon alone.
 
+The release notes are written in English. When SolidCraft shows another language and the
+release has notes in that language (a release file named `release-notes.<language>.md`, for
+example `release-notes.de.md` or `release-notes.pt-BR.md`, then `release-notes.pt.md`), the
+window shows those notes instead. The check downloads that file only when the release has it.
+Otherwise the window shows the English notes, with a line saying that they are only available
+in English.
+
 - **Download** opens the file that fits your installation (see the table below) in your
   browser, or the release page when there isn't one.
 - **Skip this version** hides the pill until an even newer release comes out.
@@ -51,6 +58,33 @@ new copy without a warning.
 
 Update now needs write access to the installed file: an AppImage in a folder you can't write to
 fails with a message, and **Download** is the way to update it.
+
+### Programs that keep running after SolidCraft closes
+
+Some SolidCraft programs don't belong to the window: the MCP server an AI app keeps running
+(`solidcraft-cli mcp`), a command-line run (`solidcraft-cli run`, `exec`, ...) and, on macOS, the
+Quick Look extensions Finder uses for design icons and previews. While one of them runs from the
+installation, an updater can't replace it: SolidCraft's own, the ArtCraft Launcher, or a new app
+dragged from the disk image.
+
+So when you quit the last SolidCraft window:
+
+- the Quick Look extensions are ended. They hold nothing, and macOS starts them again the next
+  time Finder needs one;
+- when an update is waiting (SolidCraft has found a newer version, including for a copy the
+  ArtCraft Launcher manages, or one is ready to install), the MCP servers waiting for their next
+  call are asked to stop, and each one stops only if it still has nothing to lose. AI apps start
+  them again when they next need them. A program at work is never stopped without asking: an MCP
+  server answering a call, or holding a design it hasn't saved or a render still running; a
+  command-line run; or an MCP server serving over `--http`, which no AI app starts again. The
+  window asks whether to **End them and quit** or **Leave them running**;
+- without a known update, the MCP servers are left to the AI apps that use them.
+
+Nothing is ended while another SolidCraft window is open, when the system shuts down, or for a
+copy that its package manager or an AppImage updates. With **Check for updates automatically**
+turned off, SolidCraft doesn't know of an update until you check, so only the Quick Look
+extensions are ended. Before the update, the one-click update also closes these programs; one
+at work is listed in the Update window, and **Close them and update** ends it.
 
 ### Windows: the installer fails with error 1603
 
@@ -97,9 +131,12 @@ Accept: application/vnd.github+json
 X-GitHub-Api-Version: 2022-11-28
 ```
 
-**Update now** then downloads `SHA256SUMS.txt` (and its signature) and the one package from the
-release's own `github.com/tangency-labs/solidcraft/releases/download/…` links, with the same
-User-Agent. That's all: no version number, no machine or user identifier, no usage data, no cookies. GitHub
+When SolidCraft shows a language other than English and the release has notes in that language,
+the check also downloads that one notes file from the release's own
+`github.com/tangency-labs/solidcraft/releases/download/…` link, with the same User-Agent. The
+name of that file shows GitHub which language the notes are in. **Update now** then downloads
+`SHA256SUMS.txt` (and its signature) and the one package from the same kind of link, with the
+same User-Agent. That's all: no version number, no machine or user identifier, no usage data, no cookies. GitHub
 sees the request like any other visit to the API (your IP address, the time); see
 [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
 SolidCraft compares the answer with its own version on your computer.

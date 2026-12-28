@@ -165,7 +165,8 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Some("ui.center_arc_follows_cursor_tip"),
                     &mut app.preferences.center_arc_follows_cursor,
                 );
-                check(ui, "sketch_construction_lines", "prefs.sketch_construction_lines", None, &mut app.preferences.sketch_construction_lines);
+                check(ui, "sketch_construction_lines", "prefs.sketch_construction_lines", None, &mut app.preferences.sketch_construction_lines)
+                    .backing_on_hover_text(tr!(app, "prefs.sketch_construction_lines_tip"));
                 check(
                     ui,
                     "construction_line_classic",
@@ -173,7 +174,8 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Some("prefs.construction_line_classic_note"),
                     &mut app.preferences.construction_line_classic,
                 );
-                check(ui, "sketch_mirror_auto_line", "prefs.sketch_mirror_auto_line", None, &mut app.preferences.sketch_mirror_auto_line);
+                check(ui, "sketch_mirror_auto_line", "prefs.sketch_mirror_auto_line", None, &mut app.preferences.sketch_mirror_auto_line)
+                    .backing_on_hover_text(tr!(app, "prefs.sketch_mirror_auto_line_tip"));
                 check(
                     ui,
                     "region_pick_takes_holes",
@@ -238,7 +240,10 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     &mut app.preferences.ribbon_click_ends_tool,
                 );
                 let mut auto = app.session.auto_project;
-                if check(ui, "auto_project", "ui.project_face_edges_sketch", None, &mut auto).changed() {
+                if check(ui, "auto_project", "ui.project_face_edges_sketch", None, &mut auto)
+                    .backing_on_hover_text(tr!(app, "ui.project_face_edges_sketch_tip"))
+                    .changed()
+                {
                     let _ = app.run("sketch.auto_project", json!({"value": auto}));
                 }
                 check(
@@ -269,6 +274,7 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Some("prefs.sketch.cursor_coordinates_note"),
                     &mut app.preferences.sketch_cursor_coordinates,
                 );
+                setting::sketch_tool_hints(app, ui).backing_on_hover_text(tr!("prefs.sketch.tool_hints_note"));
             });
         });
         if let Some(child) = detached {
@@ -528,7 +534,8 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
                 (&[ctrl, click], toggle),
             ],
         );
-        check(ui, "prefer_free_sketch_points", "prefs.sketch.prefer_free_points", None, &mut app.preferences.prefer_free_sketch_points);
+        check(ui, "prefer_free_sketch_points", "prefs.sketch.prefer_free_points", None, &mut app.preferences.prefer_free_sketch_points)
+            .backing_on_hover_text(tr!(app, "prefs.sketch.prefer_free_points_tip"));
         check(
             ui,
             "select_hidden_edges",
