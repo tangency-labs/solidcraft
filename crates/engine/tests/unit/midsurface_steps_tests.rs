@@ -954,3 +954,96 @@ fn an_edit_of_a_feature_whose_pair_is_gone_asks_for_its_pairs() {
     let named = json!({"max_thickness": 7, "pairs": [[[25, 30, 5], [25, 30, 0]]], "exclude_pairs": thin});
     check(&redefined(&mut s, &named).unwrap(), 3000.0, 1, [2.5, 2.5]);
 }
+
+/// A plate 100 x 100 x 4 with two walls 4 thick crossing on it up to z = 24, and a pad 24 x 24 x 2
+/// in each of the four quarters, its centre 26 from both walls' middles.
+fn quarters_with_pads() -> Session {
+    let mut commands = vec![block([-50.0, -50.0, 0.0], [100.0, 100.0, 4.0], "new")];
+    for (name, plane, corners) in [
+        ("RX", json!({"origin": [-50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), [[-2, 2], [2, 24]]),
+        ("RY", json!({"origin": [0, -50, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}), [[2, -2], [24, 2]]),
+    ] {
+        commands.extend([
+            ("sketch.create", json!({"name": name, "plane": plane})),
+            ("sketch.rectangle.two_point", json!({"p0": corners[0], "p1": corners[1]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": name, "distance": 100, "operation": "new", "body_name": name})),
+        ]);
+    }
+    commands.push(("solid.combine", json!({"target": "Part", "tools": ["RX", "RY"], "operation": "join"})));
+    for [x, y] in QUARTERS {
+        commands.push(block([26.0 * x - 12.0, 26.0 * y - 12.0, 4.0], [24.0, 24.0, 2.0], "join"));
+    }
+    design(&commands)
+}
+
+/// The quarters of [`quarters_with_pads`], by the signs of x and y; the first is the one whose
+/// sheet comes out turned over when the sheets are sewn in the order they come.
+const QUARTERS: [[f64; 2]; 4] = [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]];
+
+/// Which way the midsurface's face at `at` faces, seen along `axis`: `area` moved by 1 along its
+/// normal lies 1 further on (1) or 1 back (-1).
+#[track_caller]
+fn facing(s: &mut Session, at: [f64; 3], axis: usize, area: f64) -> i32 {
+    s.execute("surface.offset", &json!({"body": "Mid", "faces": [at], "distance": 1, "body_name": "Moved"}))
+        .unwrap_or_else(|e| panic!("{at:?}: {e}"));
+    let measured = {
+        let state = s.model.state();
+        solidcraft_kernel::measure(&state.body("Moved").unwrap().body).unwrap()
+    };
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!((measured.area - area).abs() < 1e-6, "{at:?}: {}", measured.area);
+    let read = |v: cad_values::Vec3| [v.x, v.y, v.z][axis];
+    let (low, high) = (read(measured.bbox.min) - at[axis], read(measured.bbox.max) - at[axis]);
+    assert!((high - low).abs() < 1e-9 && (low.abs() - 1.0).abs() < 1e-9, "{at:?}: from {low} to {high}");
+    if low > 0.0 { 1 } else { -1 }
+}
+
+/// Sheets that a step joins are turned over with it (#38412 beside #32886). The plate's sheet is
+/// four quarters at z = 2, two of them on each seam with a wall's sheet between them.
+///
+/// Connected, each quarter has its pad's opening cut out, 50² - 24² = 1924 mm², the pad's sheet of
+/// 576 at z = 3 and four faces 24 x 1 round it. In all the plate's 10000, 4 x 96 x 1 = 384 at the
+/// pads and the walls' 2 x 100 x 22 = 4400: 14784, in 4 + 4 + 16 faces and 4 of the walls. The
+/// sides all face the same way: where a quarter faces up, so does its pad's sheet, and the faces
+/// between them face away from the pad, as a normal that points up at the quarter turns back when
+/// the sheet turns up. On one level each quarter runs on under its pad, 2500 mm² at z = 2, 14400 in
+/// all, in 4 + 4 faces.
+///
+/// Sewn in the order they come, the first quarter faces down, with all that its steps join to it.
+/// An edit that changes what the steps do keeps that, as it keeps it without steps. Sewn to face
+/// one way, every quarter faces up.
+#[test]
+fn quarters_with_steps_are_turned_over_whole() {
+    let check_all = |s: &mut Session, made: &Made, connected: bool, first: i32, what: &str| {
+        if connected {
+            check(made, 14784.0, 28, [2.0, 24.0]);
+        } else {
+            check(made, 14400.0, 8, [2.0, 24.0]);
+        }
+        assert_eq!(made.bodies, 1, "{what}: {made:?}");
+        for (i, [x, y]) in QUARTERS.into_iter().enumerate() {
+            let way = if i == 0 { first } else { 1 };
+            let what = format!("{what}, quarter {x} {y}");
+            assert_eq!(facing(s, [7.0 * x, 7.0 * y, 2.0], 2, if connected { 1924.0 } else { 2500.0 }), way, "{what}");
+            if connected {
+                assert_eq!(facing(s, [26.0 * x, 26.0 * y, 3.0], 2, 576.0), way, "{what}, the pad");
+                assert_eq!(facing(s, [26.0 * x + 12.0, 26.0 * y, 2.5], 0, 24.0), way, "{what}, a face between");
+            }
+        }
+    };
+    let options = |steps: &str| json!({"name": "M", "steps": steps, "min_aspect": 3, "max_thickness": 8});
+    for (steps, other) in [("connected", "one_level"), ("one_level", "connected")] {
+        let mut s = quarters_with_pads();
+        let made = midsurface(&mut s, &options(steps)).unwrap();
+        check_all(&mut s, &made, steps == "connected", 1, steps);
+
+        let mut s = quarters_with_pads();
+        let mut in_order = options(steps);
+        in_order["faces_one_way"] = json!(false);
+        let made = midsurface(&mut s, &in_order).unwrap();
+        check_all(&mut s, &made, steps == "connected", -1, &format!("{steps}, in order"));
+        let edited = redefined(&mut s, &options(other)).unwrap();
+        check_all(&mut s, &edited, other == "connected", -1, &format!("{steps}, in order, then {other}"));
+    }
+}
