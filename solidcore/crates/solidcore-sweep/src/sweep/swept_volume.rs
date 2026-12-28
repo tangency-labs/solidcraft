@@ -44,6 +44,7 @@ pub mod one_sided;
 pub mod planar;
 pub mod shadow;
 pub mod traced;
+pub mod tumbled;
 pub mod turned;
 
 use crate::eval::geometry::{Curve, Frame, Surface};
@@ -110,6 +111,18 @@ pub enum Refusal {
     /// are shown to bound it (pieces of it meet tangentially, or are shorter than the joining
     /// tolerance).
     Region,
+    /// A body that is not a closed convex polyhedron, where only one is swept under a general
+    /// motion.
+    NotConvex,
+    /// A corner on its face's characteristic at the motion's start or end, touching it without
+    /// crossing, or two corners of one face crossing it at once: a doubt, refused.
+    Grazing,
+    /// A flat face whose characteristic bends one way along part of it and the other along the
+    /// rest: its sheet has a cusp.
+    Cusp,
+    /// An envelope not proved to be the swept volume's boundary, as where a body comes back
+    /// through where it has been.
+    Unproved,
     /// A section given in a plane whose axes are not finite unit vectors square to each other,
     /// a corner that is not finite, or a tolerance that is not finite and positive.
     Section,
@@ -157,6 +170,18 @@ impl Refusal {
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
             Refusal::Region => {
                 "swept volume: no loops put together are shown to bound the region the section sweeps"
+            }
+            Refusal::NotConvex => {
+                "swept volume: under a general motion only a convex polyhedron is swept yet"
+            }
+            Refusal::Grazing => {
+                "swept volume: a corner meets its face's characteristic at the motion's end, touches it without crossing, or two corners cross it at once"
+            }
+            Refusal::Cusp => {
+                "swept volume: a face's envelope bends both ways along one line, which is not built yet"
+            }
+            Refusal::Unproved => {
+                "swept volume: the envelope is not proved to be the swept volume's boundary; a body that comes back through where it has been is not swept yet"
             }
             Refusal::Section => {
                 "swept volume: the section's plane needs finite unit axes square to each other, finite corners and a finite positive tolerance"
@@ -1292,11 +1317,11 @@ fn mix4(a: [f64; 4], b: [f64; 4], f: impl Fn(f64, f64) -> f64) -> [f64; 4] {
 }
 
 /// Bézier pieces with their knot spans: each span and its homogeneous control points.
-type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
+pub(crate) type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
 
 /// De Casteljau's split of the homogeneous Bézier `net` at `s` (any real `s`): the nets over
 /// `[0, s]` and `[s, 1]`, so `s` past `[0, 1]` continues the curve's own polynomial.
-fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+pub(crate) fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
     let mut level = net.to_vec();
     let mut left: Vec<[f64; 4]> = level.first().copied().into_iter().collect();
     let mut right: Vec<[f64; 4]> = level.last().copied().into_iter().collect();
@@ -1318,7 +1343,7 @@ fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
 /// The Bézier pieces of a clamped NURBS of degree `p` (homogeneous points) with their knot
 /// spans, by knot insertion [The NURBS Book, A5.6]. `None` for a knot vector that is not
 /// clamped or does not match the points.
-fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
+pub(crate) fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
     let kn = |i: usize| knots.get(i).copied();
     let m = knots.len().checked_sub(1)?;
     if p == 0 || knots.len() != pts.len() + p + 1 || pts.len() <= p {
@@ -3121,16 +3146,45 @@ pub fn grid(domain: [[f64; 2]; 2]) -> Vec<[f64; 2]> {
     out
 }
 
+/// The point at `uv` of `surface` and its unit normal, the natural one when `outward` (otherwise
+/// reversed); `None` where the surface has no normal or no point.
+#[must_use]
+pub fn point_and_normal(surface: &Surface, uv: [f64; 2], outward: bool) -> Option<(V, V)> {
+    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
+    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
+    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
+    Some(([p.x, p.y, p.z], if outward { n } else { mul(n, -1.0) }))
+}
+
 /// Which way the point at `uv` of `surface` moves under `motion`, its outward normal the
 /// natural one when `outward` (otherwise reversed); `None` where the surface has no normal or no
 /// point.
 #[must_use]
 pub fn side_at(motion: &Motion, surface: &Surface, uv: [f64; 2], outward: bool) -> Option<Side> {
-    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
-    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
-    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
-    let n = if outward { n } else { mul(n, -1.0) };
-    Some(motion.side([p.x, p.y, p.z], n))
+    let (p, n) = point_and_normal(surface, uv, outward)?;
+    Some(motion.side(p, n))
+}
+
+/// The point `by` off `p` along the unit `n`, as the moving solid meets it: moved back to where
+/// the solid starts, at times along `motion`. One of them inside the solid says the motion takes
+/// the solid over that point.
+///
+/// The times run from the whole motion towards its start, or its end when `from_end`, each
+/// `√2` nearer than the last. Material that grows steadily over `p` from that end on is so met
+/// before it is `√2 · by` deep, however soon it has passed.
+#[must_use]
+pub fn met_beyond(motion: &Motion, p: V, n: V, by: f64, from_end: bool) -> Vec<V> {
+    const HALVINGS: usize = 30;
+    let q = add(p, mul(n, by));
+    let mut whole = 1.0;
+    let mut out = Vec::new();
+    for _ in 0..HALVINGS {
+        for t in [whole, whole * core::f64::consts::FRAC_1_SQRT_2] {
+            out.push(motion.at(q, if from_end { t - 1.0 } else { -t }));
+        }
+        whole *= 0.5;
+    }
+    out
 }
 
 /// A wall on a sphere ([`sphere_wall`]).
@@ -3210,7 +3264,7 @@ fn sphere_part(
     let t = (am * dot(between, a) - dot(between, m)) / square;
     let centre = add(point, mul(a, s));
     let size = radius + norm(between);
-    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size {
+    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size + BESIDE {
         return None;
     }
     let ball = det::sqrt(t * t + radius * radius);
@@ -3290,6 +3344,11 @@ fn sphere_part(
         natural,
     ))
 }
+
+/// How far apart the circle's axis and the turn's may pass and still count as meeting for
+/// [`sphere_wall`]: the wall is then that far from the circle's own, a hundredth of the 1e-6 the
+/// kernel joins edges within.
+const BESIDE: f64 = 1e-8;
 
 /// The room, in radians, [`sphere_wall`] leaves round the arc's wall.
 const ROOM: f64 = 0.05;
@@ -3451,11 +3510,22 @@ mod tests {
             let (q, m) = at_wall(&made.surface, [0.5, 0.5]);
             assert_eq!((dot(p, n) > 0.0) == (dot(q, m) > 0.0), made.natural);
         }
-        // a circle whose axis passes 1 beside the turn's lies on no sphere about it
-        assert_eq!(
-            sphere_wall(&motion, &rim(1.0), &quarter(1.0), [0.0, 1.0]).unwrap(),
-            None
-        );
+        // a circle whose axis passes 1 beside the turn's lies on no sphere about it, nor one 1e-7
+        // beside; one 5e-9 beside is on the sphere to well within what the kernel joins
+        for beside in [1.0, 1e-7] {
+            assert_eq!(
+                sphere_wall(&motion, &rim(beside), &quarter(beside), [0.0, 1.0]).unwrap(),
+                None,
+                "{beside}"
+            );
+        }
+        let made = sphere_wall(&motion, &rim(5e-9), &quarter(5e-9), [0.0, 1.0])
+            .unwrap()
+            .unwrap();
+        for uv in grid(made.domain) {
+            let (p, _) = at_wall(&made.surface, uv);
+            assert!((norm(p) - det::sqrt(109.0)).abs() < 1e-8, "{p:?}");
+        }
         // wherever along it the turn's axis is given: a tenth beside is still beside, and one that
         // meets it still sweeps the sphere
         for z in [0.0, 1e3, -1e12] {

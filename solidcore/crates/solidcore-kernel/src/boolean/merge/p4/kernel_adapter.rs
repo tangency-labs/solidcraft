@@ -1023,6 +1023,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         })?
     }
 
+    fn take_dropped_definition(&mut self) -> Option<SolidError> {
+        self.intersector.take_dropped_definition()
+    }
+
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()> {
         self.merge.intersector.with_intersector(
             &mut self.intersector,
@@ -1515,6 +1519,27 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         faceuse: FaceuseId,
         original_region: Option<RegionId>,
     ) -> Result<MadeFaceuse> {
+        self.make_faceuse_precomputed(
+            kernels,
+            primary,
+            other,
+            attributes,
+            faceuse,
+            original_region,
+            None,
+        )
+    }
+
+    fn make_faceuse_precomputed(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        faceuse: FaceuseId,
+        original_region: Option<RegionId>,
+        precomputed: Option<&mut p2::MakeFaceusePrecomputed>,
+    ) -> Result<MadeFaceuse> {
         let keys = self.keys;
         let vertex_source = |id| keys.object(true, EntityRef::Vertex(id));
         let destination = |entity| keys.object(false, entity);
@@ -1542,7 +1567,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             None => MergeContext::Shared(kernels.primary),
         };
         let mut faces = Vec::new();
-        let made = p2::make_faceuse_with(
+        let made = p2::make_faceuse_with_precomputed(
             ctx,
             primary,
             other,
@@ -1551,6 +1576,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             &mut self.merge.intersector,
             &mut copy,
             Some(&mut faces),
+            precomputed,
         )?;
         Ok(MadeFaceuse {
             old_region: made.old_region,
@@ -2126,6 +2152,91 @@ mod tests {
             .unwrap_err();
         assert!(!err.is_unported(), "{err:?}");
         assert!(matches!(err, SolidError::InvalidInput { .. }), "{err:?}");
+    }
+
+    /// A diagonal strip lies on z = 2x(1-x). Leaving out an edge whose projection was
+    /// refused would let the merge continue with only part of the boundary.
+    #[test]
+    fn coincidence_propagates_a_refused_projection() {
+        use crate::error::intersect::IntersectFailure::{
+            self, EmptyDomain, MoveNotProved, NotFinite, NotSetUp, UvPolygonNotInDomain,
+        };
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        use crate::nurbs::{b_spline_surface::BSplineSurface, math::CPoint};
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::sheet::sheet_on;
+        let project =
+            |cause: Option<IntersectFailure>, offset: f64, other: bool, overhang: bool| {
+                let mut k = Kernel::default();
+                let patch = |net: &[Vec<CPoint>]| {
+                    Surface::from(
+                        BSplineSurface::from_data(
+                            2,
+                            1,
+                            2,
+                            1,
+                            5,
+                            3,
+                            net,
+                            &[0., 0., 0., 1., 1., 1.],
+                            &[0., 0., 1., 1.],
+                        )
+                        .unwrap(),
+                    )
+                };
+                let row = |x, z| vec![CPoint::new(x, 0., z, 1.), CPoint::new(x, 1., z, 1.)];
+                let arch = patch(&[row(0., 0.), row(0.5, 1.), row(1., 0.)]);
+                let row = |x, z| {
+                    let y = if overhang { 4. * x - 0.75 } else { x };
+                    vec![
+                        CPoint::new(x, y, z + offset, 1.),
+                        CPoint::new(x, y + 0.125, z + offset, 1.),
+                    ]
+                };
+                let strip = patch(&[row(0.25, 0.375), row(0.5, 0.625), row(0.75, 0.375)]);
+                let (strip, arch) = if other { (arch, strip) } else { (strip, arch) };
+                let (mut a, f) = sheet_on(&mut k, strip, 1e-6).unwrap();
+                let (mut b, of) = sheet_on(&mut k, arch, 1e-6).unwrap();
+                a.set_editing_enabled(true);
+                b.set_editing_enabled(true);
+                k.context.set_doing_boolean(true);
+                let mut adapter = KernelManifoldIntersector::new(0).unwrap();
+                REFUSE_AFTER_PIECE.set(cause.map(|e| (0, e)));
+                let r = adapter.fix_face_coincidence(
+                    &mut BooleanKernels {
+                        primary: &mut k,
+                        other: None,
+                    },
+                    &mut a,
+                    &mut b,
+                    &mut AttributeStore::new(),
+                    f,
+                    of,
+                );
+                assert!(REFUSE_AFTER_PIECE.take().is_none(), "no flush: {r:?}");
+                r
+            };
+        for other in [false, true] {
+            let clear = project(None, 0.001, other, false).unwrap();
+            assert_eq!(clear, (vec![], vec![], false));
+            for reason in [NotFinite, EmptyDomain] {
+                // On an overhang the midpoint lies beyond the arch, but the
+                // start still contributes a boundary. Check both operand orders.
+                for overhang in [false, true] {
+                    let error = project(Some(reason), 0., other, overhang).unwrap_err();
+                    assert_eq!(error.intersect_failure(), Some(&reason), "{error:?}");
+                }
+                assert_eq!(project(Some(reason), 0.001, other, false).unwrap(), clear);
+            }
+        }
+        // An ordinary miss is free to fall back to the base tracer, and so is a trace that
+        // could not be proved inside the domain, as before that proof was asked for.
+        for reason in [NotSetUp, UvPolygonNotInDomain, MoveNotProved { budget: 0. }] {
+            assert_eq!(
+                project(Some(reason), 0., false, false).unwrap(),
+                project(None, 0., false, false).unwrap()
+            );
+        }
     }
 
     #[test]

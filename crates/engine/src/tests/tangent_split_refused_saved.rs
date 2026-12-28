@@ -42,14 +42,14 @@ fn a_split_by_a_touching_circle_0_69_0_refused_is_built() {
 }
 
 /// #38508: with the board kept as it was saved, none of the pieces of the split that builds now stays
-/// beside it, which had their material there twice.
+/// beside it, which had their material there twice, and none is said to be new.
 #[test]
 fn a_board_kept_whole_has_none_of_the_pieces_beside_it() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-split-refused-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently"), "{said}");
+    assert!(said.contains("B came out differently") && !said.contains("was not in the design"), "{said}");
     let kept = volumes(&mut s);
     assert!(kept.len() == 1 && kept[0].1 == "B" && rel(kept[0].0, 700.0 * 60.0 * 7.0) < 1e-9, "{kept:?}");
     run(&mut s, "edit.undo", json!({}));
