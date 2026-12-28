@@ -8,7 +8,7 @@ use crate::viewport::Proj;
 use cad_geom::{affine, det, vector};
 use cad_values::Vec3;
 use egui::{Id, Painter, Pos2, Stroke};
-use solidcraft_manipulation::{Resolver, Sample, Snap};
+use solidcraft_manipulation::{ResolveError, Resolver, Sample, Snap};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit, Frame, ManipulationSet, Motion, Operation, TurnDomain};
 use solidcraft_ui_intent::{CanvasKind, InstanceEpoch, IntentSink, Node, NodeId, NodeKind, PointerPrecision, ValueData};
@@ -215,6 +215,7 @@ impl Index {
             capture,
             resolver,
             sequence: 0,
+            last: target.initial,
             mark: target.mark.clone(),
             operation,
             start,
@@ -247,6 +248,7 @@ pub struct Drag {
     capture: Capture,
     resolver: Resolver,
     sequence: u64,
+    last: Candidate,
     mark: Mark,
     operation: Operation,
     start: Pos2,
@@ -272,22 +274,37 @@ impl Drag {
             self.stop()?;
             return Err("capture lost".into());
         }
-        let value = match hover.and_then(|app| self.woken(index, app, point)) {
-            Some(value) => value,
-            None => self.resolver.resolve(sample(&self.proj, point), snap).map_err(|e| e.to_string())?,
+        // A ray through the projected turn pivot can miss the axis by a
+        // rounding error and produce an arbitrary angle.
+        let resolved = if matches!(self.operation.motion, Motion::Turn { .. }) && point == self.mark.pivot() {
+            Err(ResolveError::Unavailable)
+        } else if let Some(value) = hover.and_then(|app| self.woken(index, app, point)) {
+            Ok(value)
+        } else {
+            self.resolver.resolve(sample(&self.proj, point), snap)
         };
-        // Project the same absolute value that goes to the reducer. This
-        // keeps the grip and arc on their constraint through snapping, limits
-        // and a grab away from the centre of a coarse target.
-        let Some(mark) = project(&self.proj, &self.operation, value).filter(|m| m.grip().is_some()) else {
-            self.stop()?;
-            return Err("projection unavailable".into());
+        let (value, mark) = match resolved {
+            Ok(value) => {
+                // Project the same absolute value that goes to the reducer.
+                let Some(mark) = project(&self.proj, &self.operation, value).filter(|m| m.grip().is_some()) else {
+                    self.stop()?;
+                    return Err("projection unavailable".into());
+                };
+                (value, Some(mark))
+            }
+            // A geometric miss consumes no live edit or sequence number.
+            Err(ResolveError::Unavailable) if !commit => return Ok(self.last),
+            Err(ResolveError::Unavailable) => (self.last, None),
+            Err(error) => return Err(error.to_string()),
         };
         let sequence = self.sequence.checked_add(1).ok_or("sequence overflow")?;
         let capture = self.capture;
         self.key.send(&self.sink, if commit { Edit::Commit { capture, sequence, value } } else { Edit::Update { capture, sequence, value } })?;
         self.active = !commit;
-        self.mark = mark;
+        self.last = value;
+        if let Some(mark) = mark {
+            self.mark = mark;
+        }
         self.sequence = sequence;
         Ok(value)
     }
