@@ -2700,7 +2700,7 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
     }
     let rounded = match round(&sewn.body, &picks, true) {
         Ok(rounded) => rounded,
-        Err(e) if stopped(&e) => return Err(e),
+        Err(e) if stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(e) => {
             // The code of the blend as it is, before the try below fails with its own.
             let code = match &e {
@@ -2963,7 +2963,7 @@ fn round_to_faces(
     // they do not meet along whole edges.
     let rounded = match round_the_seam(&sewn, round) {
         Ok(rounded) => rounded,
-        Err(e) if whole || stopped(&e) => return Err(e),
+        Err(e) if whole || stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
     };
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
@@ -4728,5 +4728,42 @@ mod tests {
             sketch.add_line_pts(corners[i], corners[(i + 1) % 3], Some(id)).unwrap();
         }
         assert_eq!(smooth(&solved(&sketch), None, &["first", "second", "third"]), 0);
+    }
+
+    /// #41737: `round_the_seam` tries `with_seam_ends_apart` (which skips whole-body reference
+    /// checks) only when the blend failed to fit, never when the whole-body check refused the
+    /// input as invalid (such as a two-distance chamfer whose reference swaps sides along a seam).
+    #[test]
+    fn round_the_seam_does_not_bypass_invalid_refusal_via_seam_ends_apart() {
+        let rect = |u0: f64, v0: f64, u1: f64, v1: f64| Region2 {
+            outer: cad_values::Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]),
+            holes: Vec::new(),
+        };
+        let floor = kernel::patch_region(&Plane::XY, &rect(-10.0, -5.0, 30.0, 5.0)).unwrap();
+        let wall = kernel::patch_region(&Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, &rect(0.0, 0.0, 20.0, 10.0)).unwrap();
+        let (tf, tw) = kernel::mutual_trim(
+            &floor,
+            &wall,
+            kernel::TrimKeep::Side(Vec3::new(10.0, 3.0, 0.0)),
+            kernel::TrimKeep::Side(Vec3::new(10.0, 0.0, 5.0)),
+            false,
+        )
+        .unwrap();
+        let sewn = kernel::stitch(&[&tf, &tw], 0.0).unwrap();
+        // Confirm `seam_ends_set_apart` would actually split this sewn body if reached.
+        assert!(kernel::seam_ends_set_apart(&sewn).unwrap().is_some());
+        let traced = Traced::unnamed(sewn);
+        let called_apart = std::cell::Cell::new(false);
+        let refuse_whole = |body: &kernel::Body, _seams: &[Vec<Vec3>], whole: bool| {
+            if whole {
+                Err(DocError::Invalid("reference swaps sides".into()))
+            } else {
+                called_apart.set(true);
+                Ok(body.clone())
+            }
+        };
+        let err = round_the_seam(&traced, &refuse_whole).unwrap_err();
+        assert!(!called_apart.get(), "with_seam_ends_apart must not run on DocError::Invalid");
+        assert!(matches!(err, DocError::Invalid(ref why) if why == "reference swaps sides"), "{err:?}");
     }
 }
