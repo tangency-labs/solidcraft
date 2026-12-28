@@ -86,6 +86,8 @@ pub struct CarriedFace {
     /// How far from the edge's line a round of the radius asked touches the face's plane, and how far
     /// from it the round stands less than [`LEDGE`] of its radius over that plane.
     pub contact: [f64; 2],
+    /// The tangent of half the angle between the two faces' outward normals at the edge.
+    pub half_tan: f64,
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane (`1.0` or `-1.0`): against the other face's outward normal, the edge being
     /// concave.
@@ -97,6 +99,46 @@ pub struct CarriedFace {
     /// plane (a round of the wall's top edge): how far from the edge's line the first such face
     /// starts, and how far behind the plane the furthest of them reaches.
     pub other_turns: Option<[f64; 2]>,
+}
+
+/// The [`CarriedFace::contact`] of a chamfer that takes `own` along the carried face and `other` along
+/// the other one, `half_tan` the tangent of half the angle between the two faces' normals: its
+/// contact line lies `own` from the edge whatever the angle, and `LEDGE / t` of that distance short
+/// of it, `t` being the slope of its flat over the face, it stands [`LEDGE`] of the distance over
+/// the face's plane.
+#[must_use]
+pub fn chamfer_contact(half_tan: f64, [own, other]: [f64; 2]) -> [f64; 2] {
+    let square = half_tan * half_tan;
+    // the other contact, in the section, stands `other * sin` over the face's plane and
+    // `own + other * cos` from this one along it, `cos` and `sin` those of the normals' angle
+    let along = own * (1.0 + square) + other * (1.0 - square);
+    let up = 2.0 * half_tan * other;
+    // where the flat stands square to the face or leans back over it there is no such stretch
+    [own, own - LEDGE * own * (along / up).max(0.0)]
+}
+
+/// Whether the carried face with the unit directions `along` and `across` in it is the face whose
+/// outward unit normal is `normal`. The edge is a sharp one, so its other face's is well off it.
+#[must_use]
+pub fn faces_along(along: Vec3, across: Vec3, normal: Vec3) -> bool {
+    along.cross(across).dot(normal) > 1.0 - SQUARE
+}
+
+/// How far along the other face a chamfer reaches that takes `distance` along one face and stands
+/// at `angle` (in radians) to it; `half_tan` as for [`chamfer_contact`]. `None` where it never
+/// meets the other face.
+#[must_use]
+pub fn chamfer_other_side(half_tan: f64, distance: f64, angle: f64) -> Option<f64> {
+    let square = half_tan * half_tan;
+    let (sin, cos) = (
+        2.0 * half_tan / (1.0 + square),
+        (1.0 - square) / (1.0 + square),
+    );
+    let (s, c) = (crate::math::det::sin(angle), crate::math::det::cos(angle));
+    // the law of sines: the section's third angle is the normals' angle less this one
+    let third = sin * c - cos * s;
+    let side = distance * s / third;
+    (third > 0.0 && side.is_finite() && side > 0.0).then_some(side)
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -573,6 +615,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             depth: [-reach, 0.0],
             reach,
             contact: [contact, contact - radius * level_within()],
+            half_tan,
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
@@ -601,7 +644,10 @@ pub struct Raised {
     /// The mouths of those of these holes that lean a little ([`BORE_ASIDE`]), each with the two
     /// directions of the plane square to the hole's axis it is drawn in, from the slab's origin: a
     /// blend that covers one is open over it along that axis, their cross product.
-    pub open_aside: Vec<([Vec3; 2], Region2)>,
+    pub open_aside: Vec<AsideOutline>,
+    /// Those of them that lie in part on a cone and in part on the cylinder above it, each with its
+    /// outline as in `open_aside`, for a blend it can't be cut out of as it is.
+    pub open_cones: Vec<(ConeMouth, Option<AsideOutline>)>,
     /// The outlines, square to the face, of what stands beside those holes and covers some of them
     /// ([`leaning_beside_a_foot`]): the blend is not open over these.
     pub aside_feet: Vec<Region2>,
@@ -650,6 +696,10 @@ const BORE_BELOW: f64 = 1e-3;
 /// How far aside, as a share of that depth, a hole's middle may move over the lower half of it and
 /// still run square to the face.
 const BORE_ASIDE: f64 = 0.01;
+
+/// A direction off the slab's own, for the seam of what is turned about a hole's axis: on them it
+/// could lie in a face that cuts it.
+const ODD_TURN: [f64; 2] = [0.83, 0.56];
 
 /// The middle of the box round `outline`.
 fn middle(outline: &Loop2) -> Point2 {
@@ -1043,6 +1093,12 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             None => None,
             Some(axis) => aside_outline(k, b, piece, rim, axis, tol)?,
         };
+        if let Some(axis) = leans {
+            if let Some(cone) = cone_mouth(k, b, piece, rim, axis, tol)? {
+                out.open_cones.push((cone, outer));
+                continue;
+            }
+        }
         if let Some(aside) = outer {
             out.open_aside.push(aside);
             continue;
@@ -1410,7 +1466,7 @@ fn aside_outline(
     rim: &[(EdgeId, OrientType)],
     axis: Vec3,
     tol: f64,
-) -> Result<Option<([Vec3; 2], Region2)>> {
+) -> Result<Option<AsideOutline>> {
     let Ok(along) = (c.along - axis * axis.dot(c.along)).unitize() else {
         return Ok(None);
     };
@@ -1463,6 +1519,141 @@ fn aside_outline(
     };
     let holes = Vec::new();
     Ok(outer.map(|outer| ([aside.along, aside.across], Region2 { outer, holes })))
+}
+
+/// The two directions of the plane square to the axis of a hole that leans a little, and the opening
+/// over it drawn in that plane.
+pub type AsideOutline = ([Vec3; 2], Region2);
+
+/// The mouth of a round hole that leans a little and widens to its mouth (a countersink), where the
+/// face cuts the hole's rim: a part of the mouth lies on the cone and the rest on the cylinder above
+/// it. A blend that covers it is open over the cone up to the cylinder and over the cylinder from
+/// there on; over the whole cylinder it would end in a ledge beside the cone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConeMouth {
+    /// Where the hole's axis meets the plane square to it through the slab's origin.
+    pub foot: Point3,
+    /// A unit direction square to the axis.
+    pub side: Vec3,
+    /// The axis, a unit vector out of the face.
+    pub axis: Vec3,
+    /// The cylinder's radius.
+    pub radius: f64,
+    /// The cone's radius at the lower of `heights`; where it is `radius`, the opening is all of the
+    /// cylinder.
+    pub narrow: f64,
+    /// A height along the axis from `foot` that is under the face all round the mouth, and the one
+    /// where the cone meets the cylinder.
+    pub heights: [f64; 2],
+}
+
+impl ConeMouth {
+    /// What a blend is open over above it, from the height `from` to `to` or a little further, as an
+    /// outline of points (how far from the axis, how high) to be turned about the axis: the cone up to
+    /// where it meets the cylinder, and the cylinder from there. Under the face, where only what closed
+    /// the hole is left, it is as wide as the cylinder.
+    #[must_use]
+    pub fn opening(&self, from: f64, to: f64) -> Vec<[f64; 2]> {
+        let [under, meets] = self.heights;
+        let more = meets - under;
+        let (from, to) = (from.min(under - more), to.max(meets + more));
+        let mut outline = vec![[0.0, from], [self.radius, from]];
+        if self.narrow < self.radius {
+            outline.extend([
+                [self.radius, under],
+                [self.narrow, under],
+                [self.radius, meets],
+            ]);
+        }
+        outline.extend([[self.radius, to], [0.0, to]]);
+        outline
+    }
+}
+
+/// The [`ConeMouth`] of the hole along `axis` with the mouth `rim` in the face of `c`. `None` where
+/// its walls there are not one cylinder and a cone about the same axis that widens to it.
+fn cone_mouth(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+    axis: Vec3,
+    tol: f64,
+) -> Result<Option<ConeMouth>> {
+    let near = 10.0 * tol;
+    let mut cylinder: Option<(Point3, f64)> = None;
+    let mut slope: Option<f64> = None;
+    let mut on_cone = Vec::new();
+    for &(e, _) in rim {
+        for wall in edge::faces(b, e, None)? {
+            if wall == c.face {
+                continue;
+            }
+            match wall_support(k, b, wall)? {
+                Some(AnalyticSupport::Cylinder { placement, radius }) => {
+                    let here = placement.origin();
+                    let other = cylinder.is_some_and(|(at, r)| {
+                        (r - radius).abs() > near || (here - at).cross(axis).length() > near
+                    });
+                    if other {
+                        return Ok(None);
+                    }
+                    cylinder = Some((here, radius));
+                }
+                Some(AnalyticSupport::Cone { semi_angle_deg, .. }) => {
+                    slope = Some(crate::math::det::tan(semi_angle_deg.to_radians()).abs());
+                    if let Some(curve) = b.edge(e)?.curve.as_ref() {
+                        let span = edge::interval(b, e)?;
+                        for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                            on_cone.push(curve.evaluate_point(k, span.evaluate(part))?);
+                        }
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+    let (Some((at, radius)), Some(slope)) = (cylinder, slope) else {
+        return Ok(None);
+    };
+    let Ok(side) = (c.along * ODD_TURN[0] + c.across * ODD_TURN[1])
+        .cross(axis)
+        .unitize()
+    else {
+        return Ok(None);
+    };
+    let foot = at + axis * (c.origin - at).dot(axis);
+    // how high each point is, and how far from the axis
+    let on_cone: Vec<(f64, f64)> = on_cone
+        .into_iter()
+        .map(|p| ((p - foot).dot(axis), (p - foot).cross(axis).length()))
+        .collect();
+    let Some(&(height, from_axis)) = on_cone.first() else {
+        return Ok(None);
+    };
+    if slope <= SQUARE {
+        return Ok(None);
+    }
+    let meets = height + (radius - from_axis) / slope;
+    let same = |&(h, r): &(f64, f64)| (r - radius + (meets - h) * slope).abs() <= near;
+    if !on_cone.iter().all(same) {
+        return Ok(None);
+    }
+    // the face falls by twice this from one side of the mouth to the other
+    let falls = radius * axis.cross(c.along.cross(c.across)).length();
+    let under = meets - 4.0 * falls;
+    let narrow = radius - (meets - under) * slope;
+    if narrow <= near || meets - under <= near {
+        return Ok(None);
+    }
+    Ok(Some(ConeMouth {
+        foot,
+        side,
+        axis,
+        radius,
+        narrow,
+        heights: [under, meets],
+    }))
 }
 
 /// The circle, as its middle and radius, that the edge `e` of the face of `c` lies on seen along the
@@ -2097,6 +2288,7 @@ mod tests {
             depth: [-500.0, 0.0],
             reach: 500.0,
             contact: [5.0; 2],
+            half_tan: 1.0,
             other_side: -1.0,
             other: None,
             other_turns: None,

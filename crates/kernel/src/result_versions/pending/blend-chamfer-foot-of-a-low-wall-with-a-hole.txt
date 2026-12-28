@@ -1,0 +1,1 @@
+blend: a chamfer at the foot of a face that ends before the chamfer does, with a hole beside it, runs on past that end as it does without the hole (#39580)

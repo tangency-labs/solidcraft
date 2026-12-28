@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 
 use cad_geom::Aabb3;
-use solidcore::blend::carried_face::BehindOther;
+use solidcore::blend::carried_face::{BehindOther, ConeMouth};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use super::{CarriedFace, FillPastRim, Raised, RimBound};
@@ -68,6 +68,11 @@ pub trait CarryOnOps {
         radius: f64,
         height: f64,
     ) -> Result<Self::Body, Self::Error>;
+    /// The solid of `region` turned once round the line through `plane`'s origin along its `y`.
+    ///
+    /// # Errors
+    /// The application's.
+    fn turned(&self, plane: &Plane, region: &Region2) -> Result<Vec<Self::Body>, Self::Error>;
     /// The box with corners `min` and `max`.
     ///
     /// # Errors
@@ -222,6 +227,20 @@ pub struct Carried<B> {
 fn polygon(outline: &[[f64; 2]]) -> Loop2 {
     let points: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p[0], p[1])).collect();
     Loop2::polygon(&points)
+}
+
+/// What a blend is open over above `mouth` ([`ConeMouth::opening`]), as a region to be turned about
+/// the `y` of its plane.
+fn cone_column(mouth: &ConeMouth, from: f64, to: f64) -> (Plane, Region2) {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let plane = Plane {
+        origin: v(mouth.foot.x, mouth.foot.y, mouth.foot.z),
+        x: v(mouth.side.x, mouth.side.y, mouth.side.z),
+        y: v(mouth.axis.x, mouth.axis.y, mouth.axis.z),
+    };
+    let outer = polygon(&mouth.opening(from, to));
+    let holes = Vec::new();
+    (plane, Region2 { outer, holes })
 }
 
 fn v(a: [f64; 3]) -> Vec3 {
@@ -412,7 +431,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
-    let faces = found
+    let mut faces = found
         .iter()
         .map(|c| ops.raised(c).map(|r| (c, r)))
         .collect::<Result<Vec<_>, _>>()
@@ -425,7 +444,23 @@ pub fn blend_over_holes<O: CarryOnOps>(
         .filter(|(_, r)| !r.ledge)
         .map(|&(c, _)| *c)
         .collect();
-    match over_holes(ops, body, &faces, size, &blend) {
+    let mut made = over_holes(ops, body, &faces, size, &blend);
+    // a mouth on a cone that can't be cut out of the blend as it is: open over all of its cylinder,
+    // which leaves a ledge no wider than the hole leans over its mouth
+    if made.is_err() && faces.iter().any(|(_, r)| !r.open_cones.is_empty()) {
+        for (_, r) in &mut faces {
+            for (mut cone, outline) in std::mem::take(&mut r.open_cones) {
+                if let Some(outline) = outline {
+                    r.open_aside.push(outline);
+                } else {
+                    cone.narrow = cone.radius;
+                    r.open_cones.push((cone, None));
+                }
+            }
+        }
+        made = over_holes(ops, body, &faces, size, &blend);
+    }
+    match made {
         out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
         // over a hole that leans, past what covers it in part: made with the hole open, the blend is
         // open over all of the hole
@@ -601,6 +636,10 @@ fn opened<O: CarryOnOps>(
                 leaning = rest;
             }
             aside.extend(leaning);
+        }
+        for (cone, _) in &raised.open_cones {
+            let (plane, region) = cone_column(cone, room.below, room.room);
+            aside.extend(ops.turned(&plane, &region).map_err(failed(what))?);
         }
         if apart {
             // a bore in a foot is open in what lies over it too

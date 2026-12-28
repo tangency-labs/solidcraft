@@ -1,0 +1,1 @@
+blend: a round or chamfer over a countersunk hole that leans a little, at the foot of a face that ends before it does, is open along the hole from the countersink's own rim, without a thin ledge round it (#39498, #39580)

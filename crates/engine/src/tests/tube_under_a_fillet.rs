@@ -661,6 +661,101 @@ fn a_ledge_0_71_0_left_over_a_hole_in_a_low_wall_says_so_when_opened() {
     assert!((added - LOW_WALL.added()).abs() < 1e-3, "{added} against {}", LOW_WALL.added());
 }
 
+/// The part of #39580: a wall that leans over the floor by 135 degrees and is 3.892 long, with a
+/// hole of radius 0.964 square to it, and a chamfer of 8.354 on the wall's foot, longer than the wall.
+fn low_wall_chamfered(chamfered: bool) -> Session {
+    let chamfer = json!({"edges": [[2, 0, 0]], "distance": 8.354_408_082_430_478});
+    low_wall(if chamfered { &["hole", "chamfer"] } else { &["hole"] }, &chamfer)
+}
+
+/// The low wall of [`low_wall_chamfered`] with the steps `steps` in turn, its hole or `chamfer`.
+fn low_wall(steps: &[&str], chamfer: &serde_json::Value) -> Session {
+    let mut s = Session::default();
+    let top = 2.752_345_528_833_103_6;
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    let outline = [[-60.0, -12.0], [12.0 + top, -12.0], [12.0 + top, top], [top, top], [0.0, 0.0], [-60.0, 0.0]];
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let base = [15.0, 3.834_301_201_226_921_3, -0.408_339_485_892_363_9];
+    let hole = json!({"radius": 0.963_629_768_102_755_5, "height": 48, "base": base, "axis": [0, -half, half], "operation": "cut", "targets": ["B"]});
+    for step in steps {
+        match *step {
+            "hole" => run(&mut s, "solid.cylinder", hole.clone()),
+            _ => run(&mut s, "solid.chamfer", chamfer.clone()),
+        };
+    }
+    s
+}
+
+/// What the chamfer of [`low_wall_chamfered`] adds, by hand: the section is the triangle of the foot
+/// and the chamfer's two contacts, cut off at the wall's top. Of that times 30 the hole takes its
+/// column: from the wall to the chamfer or to the level of the wall's top, whichever is nearer,
+/// summed over the hole in strips across the wall.
+fn low_wall_chamfer_adds() -> f64 {
+    let (d, top, lean) = (8.354_408_082_430_478_f64, 2.752_345_528_833_103_6, std::f64::consts::FRAC_1_SQRT_2);
+    // the triangle's height at the wall's far contact, and what is left of it over the wall's top
+    let high = d * lean;
+    let section = d * high / 2.0 * (1.0 - (1.0 - top / high).det_powi(2));
+    let (radius, up) = (0.963_629_768_102_755_5_f64, (3.834_301_201_226_921_3 - 0.408_339_485_892_363_9) * lean);
+    let slope = (PI / 8.0).det_tan();
+    let strips = 20_000_u32;
+    let hole: f64 = (0..strips)
+        .map(|i| {
+            let a = PI * (f64::from(i) + 0.5) / f64::from(strips);
+            let u = up - radius * a.det_cos();
+            let long = ((d - u) * slope).min((top - u * lean) / lean);
+            long * 2.0 * (radius * a.det_sin()).det_powi(2) * PI / f64::from(strips)
+        })
+        .sum();
+    30.0 * section - hole
+}
+
+/// #39580: a chamfer longer than the wall it is on is cut off level with the wall's top. A hole in
+/// the wall made it run on as if the wall did, and end square to it: 609.430 mm³ instead of
+/// 524.840.
+#[test]
+fn a_hole_in_a_low_wall_does_not_change_its_foot_s_chamfer() {
+    let added = volume(&mut low_wall_chamfered(true)) - volume(&mut low_wall_chamfered(false));
+    assert!((added - low_wall_chamfer_adds()).abs() < 1e-4, "{added} against {}", low_wall_chamfer_adds());
+}
+
+/// The part of [`low_wall_chamfered`] saved by SolidCraft 0.71.0 (`solidcraft-cli run --save`), its
+/// chamfer with the square end. Opened, it is shown as saved, and the rebuild says it came out
+/// differently and keeps the saved one. Undo shows the rebuild: the chamfer level with the wall's top.
+#[test]
+fn a_square_ended_chamfer_0_71_0_left_over_a_hole_in_a_low_wall_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-low-wall-hole-square-end-0.71.0.sc");
+    let drilled = volume(&mut low_wall_chamfered(false));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - drilled - 609.430).abs() < 1e-3, "as saved: {}", volume(&mut s) - drilled);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - drilled - 609.430).abs() < 1e-3, "kept: {}", volume(&mut s) - drilled);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let added = volume(&mut s) - drilled;
+    assert!((added - low_wall_chamfer_adds()).abs() < 1e-3, "{added} against {}", low_wall_chamfer_adds());
+}
+
+/// #39580 with two distances, and with a distance and an angle, either way round: the chamfer over
+/// the hole is the one made before the hole, which is cut through it after.
+#[test]
+fn a_hole_in_a_low_wall_does_not_change_an_unequal_chamfer_at_its_foot() {
+    for flip in [false, true] {
+        for chamfer in [
+            json!({"edges": [[2, 0, 0]], "distance": 8.354, "distance2": 6.5, "flip": flip}),
+            json!({"edges": [[2, 0, 0]], "distance": 7.0, "angle": "25 deg", "flip": flip}),
+        ] {
+            let after = volume(&mut low_wall(&["hole", "chamfer"], &chamfer));
+            let before = volume(&mut low_wall(&["chamfer", "hole"], &chamfer));
+            assert!((after - before).abs() < 1e-4, "{chamfer:?}: {after} against {before}");
+        }
+    }
+}
+
 /// A wall 5.07 long that leans over the floor by 139.561 degrees, 40 wide, with two holes square to
 /// it: a countersunk one whose mouth cuts the wall's top edge, and a counterbored one beside it.
 /// `blend` is made on the wall's foot after the holes, or before them (`first`): then each hole is
@@ -710,6 +805,15 @@ fn a_countersink_over_a_wall_s_top_does_not_change_the_round_at_its_foot() {
     let radius = 4.631 * (139.561_f64.to_radians() / 2.0).det_tan();
     let round = json!({"edges": [[2, 0, 0]], "radius": radius});
     let (after, before) = (countersunk_over_the_top("solid.fillet", &round, false), countersunk_over_the_top("solid.fillet", &round, true));
+    assert!((after - before).abs() < 1e-3, "{after} against {before}");
+}
+
+/// #39580: nor the chamfer there, 4.631 long, which came out 8.35 mm³ too small.
+#[test]
+fn a_countersink_over_a_wall_s_top_does_not_change_the_chamfer_at_its_foot() {
+    let chamfer = json!({"edges": [[2, 0, 0]], "distance": 4.631});
+    let after = countersunk_over_the_top("solid.chamfer", &chamfer, false);
+    let before = countersunk_over_the_top("solid.chamfer", &chamfer, true);
     assert!((after - before).abs() < 1e-3, "{after} against {before}");
 }
 
@@ -772,6 +876,57 @@ fn a_shallow_hole_in_a_lip_on_a_long_plate_does_not_change_its_foot_s_round() {
     holes_in_a_lip_on_a_long_plate("solid.fillet", &json!({"edges": [[2, 0, 0]], "radius": 10}));
 }
 
+/// #39580: nor the chamfer there.
+#[test]
+fn a_shallow_hole_in_a_lip_on_a_long_plate_does_not_change_its_foot_s_chamfer() {
+    holes_in_a_lip_on_a_long_plate("solid.chamfer", &json!({"edges": [[2, 0, 0]], "distance": 7.27}));
+}
+
+/// #39580: a shallow hole that leans 1 degree in a wall lower than its chamfer, up the wall and along
+/// the edge. The chamfer filled it whole and said nothing. It is open as it is where it is
+/// drilled after the chamfer; one that leans 4 degrees, which has no opening, is refused.
+#[test]
+fn a_chamfer_over_a_leaning_hole_does_not_fill_it() {
+    let first = (
+        json!([[-60, -20], [4.925_093, -20], [4.925_093, 4.369_363], [0, 4.369_363], [0, 0], [-60, 0]]),
+        json!({"base": [123.491_5, 0.131_205, 2.106_403], "axis": [0, -0.999_848, -0.017_452], "radius": 0.836_199, "height": 60, "operation": "cut", "targets": ["B"]}),
+        json!({"edges": [[6.7359, 0, 0]], "distance": 5.463_782}),
+    );
+    let last = (
+        json!([[-60, -20], [1.971_403, -20], [1.971_403, 4.873_552], [0, 4.873_552], [0, 0], [-60, 0]]),
+        json!({"base": [97.349_225, 0.044_419, 3.873_123], "axis": [0.017_452, -0.999_848, 0], "radius": 0.533_774, "height": 60, "operation": "cut", "targets": ["B"]}),
+        json!({"edges": [[5.31, 0, 0]], "distance": 6.076_359, "angle": "23.3411 deg", "flip": true}),
+    );
+    // the first one's hole at 4 degrees, too far from square for an opening of its own
+    let (section, mut hole, chamfer) = first.clone();
+    hole["axis"] = json!([0, -0.997_564, -0.069_756]);
+    let far = (section, hole, chamfer);
+    for ((section, hole, chamfer), refused) in [(first, false), (last, false), (far, true)] {
+        let wall = || {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": section, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 224.53, "operation": "new", "body_name": "B"}));
+            s
+        };
+        let mut s = wall();
+        run(&mut s, "solid.chamfer", chamfer.clone());
+        let whole = volume(&mut s);
+        run(&mut s, "solid.cylinder", hole.clone());
+        let right = volume(&mut s);
+        assert!(right < whole - 0.5);
+        let mut s = wall();
+        run(&mut s, "solid.cylinder", hole);
+        let before = volume(&mut s);
+        let made = s.execute("solid.chamfer", &chamfer);
+        assert_eq!(made.is_err(), refused, "{made:?}");
+        let after = volume(&mut s);
+        let expected = if refused { before } else { right };
+        assert!((after - expected).abs() < 1e-3, "{after} against {expected}");
+    }
+}
+
 /// #39498: the opening the round has over a hole that leans by 0.3 degrees runs along the hole's axis,
 /// not straight out of the wall (0.195 mm³ apart here), however shallow the hole is.
 #[test]
@@ -800,6 +955,72 @@ fn the_opening_over_a_hole_that_leans_a_little_runs_along_its_axis() {
     }
 }
 
+/// #39580: and so does a chamfer's opening over a hole that leans by 0.3 degrees (0.173 mm³ apart here).
+#[test]
+fn a_chamfer_s_opening_over_a_hole_that_leans_a_little_runs_along_its_axis() {
+    let part = |hole_first: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        let section = json!([[-60, -20], [1.522_226, -20], [1.522_226, 5.367_94], [0, 5.367_94], [0, 0], [-60, 0]]);
+        run(&mut s, "sketch.line", json!({"points": section, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 537.41, "operation": "new", "body_name": "B"}));
+        let hole = json!({"base": [295.575_5, 0.678_631, 2.412_815], "axis": [0, -0.999_986, 0.005_236], "radius": 1.459_44, "height": 60.678_64, "operation": "cut", "targets": ["B"]});
+        let chamfer = json!({"edges": [[16.122_3, 0, 0]], "distance": 7.365_978});
+        let steps =
+            if hole_first { [("solid.cylinder", hole), ("solid.chamfer", chamfer)] } else { [("solid.chamfer", chamfer), ("solid.cylinder", hole)] };
+        for (id, params) in steps {
+            run(&mut s, id, params);
+        }
+        volume(&mut s)
+    };
+    let (after, before) = (part(true), part(false));
+    assert!((after - before).abs() < 1e-3, "{after} against {before}");
+}
+
+/// #39498, #39580: a countersunk hole that leans by half a degree, in a wall lower than the round or
+/// chamfer at its foot. The opening runs along the hole's axis from the countersink's rim, which lies on
+/// the wall and so is not square to the axis. It started from a circle square to it, which left a
+/// ledge up to a few hundredths of a millimetre wide round the rim. The part is the one with the hole
+/// made last, by volume and by area.
+#[test]
+fn the_opening_over_a_leaning_countersunk_hole_has_no_ledge() {
+    let section = json!([[-60, -22], [4, -22], [4, 6], [0, 6], [0, 0], [-60, 0]]);
+    let lean = 0.5_f64.to_radians();
+    let (sin, cos) = (lean.det_sin(), lean.det_cos());
+    let round = ("solid.fillet", json!({"edges": [[3, 0, 0]], "radius": 9}));
+    let chamfer = ("solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 8}));
+    for axis in [[0.0, -cos, sin], [sin, -cos, 0.0]] {
+        for blend in [&round, &chamfer] {
+            let part = |hole_first: bool| {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+                run(&mut s, "sketch.line", json!({"points": section, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 100, "operation": "new", "body_name": "B"}));
+                if !hole_first {
+                    run(&mut s, blend.0, blend.1.clone());
+                }
+                // the hole, its countersink 0.5 deep, and the space over that
+                let down = |deep: f64| [50.0 - axis[0] * deep, -axis[1] * deep, 2.5 - axis[2] * deep];
+                let hole = json!({"base": down(2.0), "axis": axis, "radius": 1, "height": 40, "operation": "cut", "targets": ["B"]});
+                run(&mut s, "solid.cylinder", hole);
+                widen_mouth(&mut s, down(0.5), axis, [1.0, 1.5, 0.5], true);
+                let over = json!({"base": down(0.0), "axis": axis, "radius": 1.5, "height": 40, "operation": "cut", "targets": ["B"]});
+                run(&mut s, "solid.cylinder", over);
+                if hole_first {
+                    run(&mut s, blend.0, blend.1.clone());
+                }
+                let body = run(&mut s, "inspect.measure", json!({}))["bodies"][0].clone();
+                (body["volume_mm3"].as_f64().unwrap(), body["area_mm2"].as_f64().unwrap())
+            };
+            let (after, before) = (part(true), part(false));
+            assert!((after.0 - before.0).abs() < 1e-3, "{} {axis:?}: volume {} against {}", blend.0, after.0, before.0);
+            assert!((after.1 - before.1).abs() < 1e-3, "{} {axis:?}: area {} against {}", blend.0, after.1, before.1);
+        }
+    }
+}
+
 /// `steps` (commands with their parameters) on a new design, and its volume.
 fn built(steps: &[(&str, serde_json::Value)]) -> Result<f64> {
     let mut s = Session::default();
@@ -814,16 +1035,17 @@ fn upright(at: [f64; 3], radius: f64, height: f64, operation: &str) -> (&'static
     ("solid.cylinder", json!({"base": at, "axis": [0, 0, 1], "radius": radius, "height": height, "operation": operation, "targets": ["B"]}))
 }
 
-/// The round of 9 mm at the foot of a wall 6 mm high, over `holes` in the floor (the middle in x and y,
+/// A `blend` (`solid.fillet`, `solid.chamfer`) of 9 mm at the foot of a wall 6 mm high, over `holes` in the floor (the middle in x and y,
 /// the radius and the lower end of each) that the foot of a `boss` 0.5 mm high covers in part, and the
-/// boss's own bore: the part as made with the round last, and as it should be: the round, the holes less
+/// boss's own bore: the part as made with the blend last, and as it should be: the blend, the holes less
 /// what the boss covers of them, the boss and its bore.
-fn round_beside_a_boss_over(holes: &[[f64; 4]], boss: [f64; 3], bore: Option<[f64; 4]>) -> (f64, f64) {
+fn blend_beside_a_boss_over(blend: &'static str, holes: &[[f64; 4]], boss: [f64; 3], bore: Option<[f64; 4]>) -> (f64, f64) {
     let bare = [
         ("solid.box", json!({"corner": [0, -40, -20], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "B"})),
         ("solid.box", json!({"corner": [0, 0, -20], "length": 60, "width": 20, "height": 26, "operation": "join", "targets": ["B"]})),
     ];
-    let round = ("solid.fillet", json!({"edges": [[2, 0, 0]], "radius": 9}));
+    let size = if blend == "solid.fillet" { "radius" } else { "distance" };
+    let round = (blend, json!({"edges": [[2, 0, 0]], size: 9}));
     let [x, y, r] = boss;
     let stands = upright([x, y, -1.0], r, 1.5, "join");
     let bored = bore.map(|[x, y, r, from]| upright([x, y, from], r, 80.0, "cut"));
@@ -852,21 +1074,51 @@ fn round_beside_a_boss_over(holes: &[[f64; 4]], boss: [f64; 3], bore: Option<[f6
     (built(&made).unwrap(), built(&right).unwrap())
 }
 
-/// #39498: where the foot of a boss covers part of a hole in the floor, the round is open over what is
-/// left of the hole, and not over the boss too.
+/// #39498, #39580: where the foot of a boss covers part of a hole in the floor, the round or chamfer is open
+/// over what is left of the hole, and not over the boss too.
 #[test]
-fn a_round_over_a_hole_that_a_boss_covers_in_part_is_open_over_the_rest_alone() {
+fn a_blend_over_a_hole_that_a_boss_covers_in_part_is_open_over_the_rest_alone() {
     let through = [30.0, -3.0, 1.0, -30.0];
     let boss = [31.0, -3.0, 1.0];
-    for (what, holes, boss, bore) in [
-        ("through", vec![through], boss, None),
-        ("deeper than the boss", vec![[30.0, -3.0, 1.0, -3.0]], boss, None),
-        ("less deep than the boss", vec![[30.0, -3.0, 1.0, -0.5]], boss, None),
-        ("a boss with a bore", vec![through], boss, Some([31.2, -3.0, 0.4, -30.0])),
-        ("two holes", vec![[30.0, -3.0, 0.9, -30.0], [32.4, -3.0, 0.9, -30.0]], [31.2, -3.0, 0.8], None),
-    ] {
-        let (made, right) = round_beside_a_boss_over(&holes, boss, bore);
-        assert!((made - right).abs() < 1e-3, "{what}: {made} against {right}");
+    for blend in ["solid.fillet", "solid.chamfer"] {
+        for (what, holes, boss, bore) in [
+            ("through", vec![through], boss, None),
+            ("deeper than the boss", vec![[30.0, -3.0, 1.0, -3.0]], boss, None),
+            ("less deep than the boss", vec![[30.0, -3.0, 1.0, -0.5]], boss, None),
+            ("a boss with a bore", vec![through], boss, Some([31.2, -3.0, 0.4, -30.0])),
+            ("two holes", vec![[30.0, -3.0, 0.9, -30.0], [32.4, -3.0, 0.9, -30.0]], [31.2, -3.0, 0.8], None),
+        ] {
+            let (made, right) = blend_beside_a_boss_over(blend, &holes, boss, bore);
+            assert!((made - right).abs() < 1e-3, "{blend}, {what}: {made} against {right}");
+        }
+    }
+}
+
+/// #39580: a chamfer over such a hole doesn't fill a pocket in the boss without a word (0.2 to 3.1 mm³ too
+/// much on parts like this): it is right or refused.
+#[test]
+fn a_chamfer_over_a_hole_beside_a_boss_with_a_pocket_does_not_fill_the_pocket() {
+    let part = |pocket: bool| {
+        let mut steps = vec![
+            ("solid.box", json!({"corner": [0, -40, -20], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "B"})),
+            ("solid.box", json!({"corner": [0, 0, -20], "length": 60, "width": 20, "height": 26, "operation": "join", "targets": ["B"]})),
+            upright([30.0, -3.0, -30.0], 1.0, 70.0, "cut"),
+            upright([31.0, -3.0, -1.0], 1.0, 1.5, "join"),
+        ];
+        if pocket {
+            steps.push(upright([31.2, -3.0, 0.2], 0.4, 80.0, "cut"));
+        }
+        steps.push(("solid.chamfer", json!({"edges": [[2, 0, 0]], "distance": 9})));
+        built(&steps)
+    };
+    match part(true) {
+        Ok(with) => {
+            // the chamfer is 6 high where the pocket is: the pocket, from 0.2 up, goes through it all
+            let less = part(false).unwrap() - with;
+            let least = std::f64::consts::PI * 0.16 * 0.3;
+            assert!(less > least, "{less} less with the pocket, at least {least}");
+        }
+        Err(e) => assert!(e.to_string().contains("would fill the hole in the boss"), "{e}"),
     }
 }
 
@@ -1000,16 +1252,17 @@ fn a_round_0_73_0_left_open_over_a_boss_beside_a_hole_says_so_when_opened() {
     }
 }
 
-/// #39498: a round hole that leans by up to 1.1 degrees, with the foot of a boss over part of it, is open
-/// along its axis over the rest: the round of 9 mm over it is the round made first, less the hole outside
+/// #39498, #39580: a round hole that leans by up to 1.1 degrees, with the foot of a boss over part of it, is open
+/// along its axis over the rest: the round or chamfer of 9 mm over it is the one made first, less the hole outside
 /// the boss, with the boss and its bore on it.
 #[test]
-fn a_round_over_a_leaning_hole_that_a_boss_covers_in_part_is_open_along_its_axis() {
+fn a_blend_over_a_leaning_hole_that_a_boss_covers_in_part_is_open_along_its_axis() {
     let bare = [
         ("solid.box", json!({"corner": [0, -40, -20], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "B"})),
         ("solid.box", json!({"corner": [0, 0, -20], "length": 60, "width": 20, "height": 26, "operation": "join", "targets": ["B"]})),
     ];
     let round = ("solid.fillet", json!({"edges": [[2, 0, 0]], "radius": 9}));
+    let chamfer = ("solid.chamfer", json!({"edges": [[2, 0, 0]], "distance": 9}));
     for (degrees, turn, deep, bore) in [(0.3_f64, 0.0_f64, 30.0, None), (0.5, 2.0, 30.0, Some(0.4)), (0.5, 4.5, 2.5, None), (1.1, 5.0, 0.6, None)] {
         let lean = degrees.to_radians();
         let axis = [lean.det_sin() * turn.det_cos(), lean.det_sin() * turn.det_sin(), lean.det_cos()];
@@ -1025,13 +1278,65 @@ fn a_round_over_a_leaning_hole_that_a_boss_covers_in_part_is_open_along_its_axis
         };
         let mut stands = vec![upright([31.2, -3.4, -1.0], 0.9, 1.5, "join")];
         stands.extend(bore.map(|r| upright([31.3, -3.4, -9.0], r, 80.0, "cut")));
-        let made = [&bare[..], &[hole("cut")], &stands, std::slice::from_ref(&round)].concat();
         let covered = json!({"base": [31.2, -3.4, -1], "axis": [0, 0, 1], "radius": 0.9, "height": 80, "operation": "cut", "targets": ["T"]});
-        let less =
-            [round.clone(), hole("new"), ("solid.cylinder", covered), ("solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"}))];
-        let right = [&bare[..], &less, &stands].concat();
-        let (made, right) = (built(&made).unwrap(), built(&right).unwrap());
-        assert!((made - right).abs() < 1e-3, "{degrees} degrees, {deep} deep, bore {bore:?}: {made} against {right}");
+        for blend in [&round, &chamfer] {
+            let made = [&bare[..], &[hole("cut")], &stands, std::slice::from_ref(blend)].concat();
+            let less = [
+                blend.clone(),
+                hole("new"),
+                ("solid.cylinder", covered.clone()),
+                ("solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"})),
+            ];
+            let right = [&bare[..], &less, &stands].concat();
+            let (made, right) = (built(&made).unwrap(), built(&right).unwrap());
+            assert!((made - right).abs() < 1e-3, "{}, {degrees} degrees, {deep} deep, bore {bore:?}: {made} against {right}", blend.0);
+        }
+    }
+}
+
+/// #39498: two rounds over a hole that leans by 0.5 degrees and that a bored boss covers in part, 1.05 and
+/// 0.90 mm³ too light before, and refused only after 8 s where the opening could not follow the hole.
+#[test]
+fn a_round_over_a_leaning_hole_beside_a_bored_boss_is_built() {
+    let up = |base: [f64; 3], radius: f64, height: f64, operation: &str, body: &str| {
+        ("solid.cylinder", json!({"base": base, "axis": [0, 0, 1], "radius": radius, "height": height, "operation": operation, "targets": [body]}))
+    };
+    for (wall, hole, boss, bore, radius) in [
+        (
+            [14.890_955, 6.889_925, 2.890_955],
+            ([18.932_221, -4.861_088, -29.998_858], [-0.005_442_441, 0.006_821_456, 0.999_961_923], 0.911_409),
+            ([17.372_529, -5.023_123, -1.0], 1.063_993, 2.081_568),
+            (0.540_784, 0.530_103),
+            21.283_692_789_7,
+        ),
+        (
+            [12.0, 4.746_963, 0.0],
+            ([20.515_853, -1.804_719, -29.998_858], [0.005_167_45, -0.007_032_061, 0.999_961_923], 0.719_122),
+            ([20.778_687, -1.895_727, -1.0], 0.840_942, 1.391_211),
+            (0.195_605, 0.613_658),
+            5.262_686,
+        ),
+    ] {
+        let [end, top, back] = wall;
+        let bare = [
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"})),
+            ("sketch.line", json!({"points": [[-60, -22], [end, -22], [end, top], [back, top], [0, 0], [-60, 0]], "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "new", "body_name": "B"})),
+        ];
+        let round = [("solid.fillet", json!({"edges": [[1.2, 0, 0]], "radius": radius}))];
+        let (base, axis, r) = hole;
+        let cut = [("solid.cylinder", json!({"base": base, "axis": axis, "radius": r, "height": 90, "operation": "cut", "targets": ["B"]}))];
+        let ([x, y, z], wide, high) = boss;
+        let stands = [up([x, y, z], wide, high, "join", "B"), up([x, y, bore.0], bore.1, 70.0, "cut", "B")];
+        let less = [
+            ("solid.cylinder", json!({"base": base, "axis": axis, "radius": r, "height": 90, "operation": "new", "body_name": "T"})),
+            up([x, y, z], wide, 200.0, "cut", "T"),
+            ("solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"})),
+        ];
+        let made = built(&[&bare[..], &cut, &stands, &round].concat()).unwrap();
+        let right = built(&[&bare[..], &round, &less, &stands].concat()).unwrap();
+        assert!((made - right).abs() < 1e-2, "radius {radius}: {made} against {right}");
     }
 }
 

@@ -11828,6 +11828,8 @@ pub struct CarriedFace {
     /// How far from the edge's line a round of the radius asked touches the face's plane, and how far
     /// from it the round is as good as level with that plane.
     pub contact: [f64; 2],
+    /// The tangent of half the angle between the two faces' outward normals at the edge.
+    pub half_tan: f64,
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane: `1.0` or `-1.0`.
     pub other_side: f64,
@@ -11840,6 +11842,45 @@ pub struct CarriedFace {
 }
 
 impl CarriedFace {
+    /// This face as the one for a chamfer of `distance` along both faces: only its
+    /// [`contact`](Self::contact) differs (the kernel's
+    /// [`solidcore::blend::carried_face::chamfer_contact`]).
+    #[must_use]
+    pub fn for_chamfer(self, distance: f64) -> Self {
+        self.for_sides([distance, distance])
+    }
+
+    /// [`for_chamfer`](Self::for_chamfer) for a chamfer of `distance` along the one of the edge's
+    /// two faces whose outward unit normal is `first`, and `second` for the other side. `None`
+    /// where it never meets that other face.
+    #[must_use]
+    pub fn for_chamfer_sides(
+        self,
+        first: [f64; 3],
+        distance: f64,
+        second: ChamferSecond,
+    ) -> Option<Self> {
+        use solidcore::blend::carried_face::{chamfer_other_side, faces_along};
+        let second = match second {
+            ChamferSecond::Distance(d) => d,
+            ChamferSecond::Angle(a) => chamfer_other_side(self.half_tan, distance, a)?,
+        };
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        Some(if faces_along(v(self.along), v(self.across), v(first)) {
+            self.for_sides([distance, second])
+        } else {
+            self.for_sides([second, distance])
+        })
+    }
+
+    /// This face with the contact of a chamfer that takes `sides` along it and the other face.
+    fn for_sides(self, sides: [f64; 2]) -> Self {
+        CarriedFace {
+            contact: solidcore::blend::carried_face::chamfer_contact(self.half_tan, sides),
+            ..self
+        }
+    }
+
     /// The outline of the region past the edge's line on the other face's side of it, in
     /// (`along`, `across`) from `origin` (the kernel's
     /// [`solidcore::blend::carried_face::past_edge_outline`]): between the slab's two ends,
@@ -11977,6 +12018,7 @@ fn carried_face_indices(
             depth: c.depth,
             reach: c.reach,
             contact: c.contact,
+            half_tan: c.half_tan,
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
@@ -11984,6 +12026,9 @@ fn carried_face_indices(
     }
     Ok(Ok(out))
 }
+
+/// The outline of a hole that leans a little, and the plane square to its axis it is drawn in.
+pub type AsideColumn = (solidcore_record::Plane, solidcore_record::Region2);
 
 /// What stands up on a carried face (the kernel's [`solidcore::blend::carried_face::Raised`]):
 /// the edges of its feet by index, their outlines, and the bores that run down through it past the
@@ -12002,7 +12047,13 @@ pub struct Raised {
     /// The outlines of the bores that open on the face itself and run square into it.
     pub open: Vec<solidcore_record::Region2>,
     /// The outlines of those that lean a little, each in the plane square to its axis.
-    pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
+    pub open_aside: Vec<AsideColumn>,
+    /// Those of them that lie in part on a cone and in part on the cylinder above it, each with its
+    /// outline as in `open_aside`.
+    pub open_cones: Vec<(
+        solidcore::blend::carried_face::ConeMouth,
+        Option<AsideColumn>,
+    )>,
     /// The outlines on the face of what covers some of those: the blend is not open over them.
     pub aside_feet: Vec<solidcore_record::Region2>,
     /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
@@ -12041,6 +12092,7 @@ fn kernel_carried_face(
         depth: c.depth,
         reach: c.reach,
         contact: c.contact,
+        half_tan: c.half_tan,
         other_side: c.other_side,
         other: None,
         other_turns: None,
@@ -12071,6 +12123,15 @@ pub fn raised_ordered(
             .iter()
             .map(|f| mapped.faces.iter().position(|g| g == f))
             .collect();
+        let aside = |([x, y], region): &([Vec3; 2], _)| {
+            let r = |a: Vec3| solidcore_record::Vec3::new(a.x, a.y, a.z);
+            let plane = solidcore_record::Plane {
+                origin: r(carried.origin),
+                x: r(*x),
+                y: r(*y),
+            };
+            (plane, solidcore_convert::record_region2(region))
+        };
         Ok(raised
             .rims
             .iter()
@@ -12095,18 +12156,11 @@ pub fn raised_ordered(
                     .iter()
                     .map(solidcore_convert::record_region2)
                     .collect(),
-                open_aside: raised
-                    .open_aside
+                open_aside: raised.open_aside.iter().map(aside).collect(),
+                open_cones: raised
+                    .open_cones
                     .iter()
-                    .map(|([x, y], region)| {
-                        let r = |a: Vec3| solidcore_record::Vec3::new(a.x, a.y, a.z);
-                        let plane = solidcore_record::Plane {
-                            origin: r(carried.origin),
-                            x: r(*x),
-                            y: r(*y),
-                        };
-                        (plane, solidcore_convert::record_region2(region))
-                    })
+                    .map(|(cone, outline)| (*cone, outline.as_ref().map(aside)))
                     .collect(),
                 aside_feet: raised
                     .aside_feet
