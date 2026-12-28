@@ -2955,7 +2955,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let picks = hole_picks(p, cmd)?;
         let scene = if picks.is_empty() { None } else { hole_scene(s) };
-        let names = scene.as_ref().filter(|_| flat_reach(&sh).is_some()).map(|_| SeatNames::new(s));
+        let names = if scene.is_some() && flat_reach(&sh).is_some() { Some(SeatNames::new(s)) } else { None };
         let countersunk = matches!(sh, Shape::Screw { head: Head::Countersunk { .. }, .. });
         for (i, a) in picks.into_iter().enumerate() {
             if let Some((wall, host, origin)) = flat_seat_at(s, scene.as_ref(), names.as_ref(), &sh, a, cmd) {
@@ -3484,14 +3484,14 @@ fn flat_wall(body: &solidcraft_kernel::Body, wall: HoleWall, face: usize, sh: &S
 }
 
 /// Naming data shared by every coordinate pick in one insert, like the world in `HoleScene`.
-struct SeatNames {
+struct SeatNames<'a> {
     state: std::sync::Arc<solidcraft_doc::ModelState>,
-    document: solidcraft_doc::Document,
+    document: std::borrow::Cow<'a, solidcraft_doc::Document>,
     placements: Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)>,
 }
 
-impl SeatNames {
-    fn new(s: &Session) -> Self {
+impl<'a> SeatNames<'a> {
+    fn new(s: &'a Session) -> Self {
         let state = s.model.state();
         let document = s.placed_document();
         let placements = document.body_frames_with_source(&state);
@@ -3504,7 +3504,7 @@ impl SeatNames {
 fn flat_seat_at(
     s: &Session,
     scene: Option<&HoleScene>,
-    names: Option<&SeatNames>,
+    names: Option<&SeatNames<'_>>,
     sh: &Shape,
     at: Vec3,
     cmd: &str,
