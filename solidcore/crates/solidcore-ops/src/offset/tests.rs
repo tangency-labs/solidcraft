@@ -2864,7 +2864,7 @@ fn read_back_by_quarters(body: &Body) -> Body {
             u_knots,
             homogeneous,
             ..
-        }) = &mut face.nurbs
+        }) = face.nurbs.as_deref_mut()
         else {
             panic!("a cylinder without its NURBS form");
         };
@@ -9502,6 +9502,78 @@ fn only_the_stretch_that_was_round_is_rounded_again_when_the_top_moves() {
         round(&b, &loop_but_one, 0.5);
         let off = edge * 0.25 * 96.0 - (4.0 - 2.0) * mitre * 0.125;
         moved_to(&b, &top, d, sharp - off, [17, 39, 24]);
+    }
+}
+
+/// The block 40 x 40 x 10 with the boss r 10, 10 high, on its top (z = 10 to 20), the boss's
+/// foot (`foot`) or its top rim rounded 2.
+fn boss_with_a_round(foot: bool) -> Body {
+    let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let boss = make_cylinder([0.0, 0.0, 10.0], 10.0, 10.0).unwrap();
+    let b = crate::boolean::boolean(block, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let edge = edge_at(&b, [0.0, 10.0, if foot { 10.0 } else { 20.0 }]);
+    blend(&b, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume of [`boss_with_a_round`] with the block `floor` high, the boss of radius `r` up to
+/// `top` and the round of radius `q`: the round's section is the `q x q` square in the corner
+/// less its quarter disc, turned about the boss's axis (Pappus).
+fn boss_volume(foot: bool, floor: f64, r: f64, top: f64, q: f64) -> f64 {
+    let (square, disc) = (q * q, PI * q * q / 4.0);
+    // the quarter disc's centroid, from its centre
+    let g = 4.0 * q / (3.0 * PI);
+    let round = if foot {
+        2.0 * PI * (square * (r + q / 2.0) - disc * (r + q - g))
+    } else {
+        -2.0 * PI * (square * (r - q / 2.0) - disc * (r - q + g))
+    };
+    1600.0 * floor + PI * r * r * (top - floor) + round
+}
+
+/// A round about a circle picked with both faces it rolls on moves as a face, as a straight one
+/// does ([`a_picked_fillet_moves_with_both_faces_it_rolls_on_about_its_own_axis`]): the three
+/// offsets are tangent again along circles, which the reach was refused for ("no certified
+/// bound"). The boss's rim round (radius `2 + d`) with the boss's side and top, and its foot
+/// fillet (radius `2 - d`) with the side and the block's top, on the body as built and as read
+/// from its record; the faces, edges and vertices stay as they were.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face pick, not ops geometry
+fn a_round_about_a_boss_moves_with_both_faces_it_rolls_on() {
+    all_fixes();
+    let s = 2.0 * det::sin(PI / 4.0);
+    for foot in [false, true] {
+        let picks = if foot {
+            [
+                [0.0, 12.0 - s, 12.0 - s],
+                [0.0, 10.0, 15.0],
+                [15.0, 15.0, 10.0],
+            ]
+        } else {
+            [
+                [0.0, 8.0 + s, 18.0 + s],
+                [0.0, 10.0, 15.0],
+                [1.0, 1.0, 20.0],
+            ]
+        };
+        for d in [-0.1, 0.5] {
+            for reread in [false, true] {
+                let mut b = boss_with_a_round(foot);
+                if reread {
+                    let (record, _) = b.to_record().unwrap();
+                    b = Body::from_record(&record, true).unwrap().0;
+                }
+                let want = if foot {
+                    boss_volume(foot, 10.0 + d, 10.0 + d, 20.0, 2.0 - d)
+                } else {
+                    boss_volume(foot, 10.0, 10.0 + d, 20.0 + d, 2.0 + d)
+                };
+                let counts = b.counts().unwrap();
+                moved_to(&b, &picks, d, want, counts);
+            }
+        }
     }
 }
 
