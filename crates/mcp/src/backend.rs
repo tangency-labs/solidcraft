@@ -571,7 +571,7 @@ impl Backend for Headless {
         }
         self.session.camera = serde_json::from_value(saved["camera"].clone()).ok().flatten();
     }
-}
+}
 
 /// [`Backend::take_internal_checkpoint`] asked through `execute`, which sends `engine.execute`.
 pub(crate) fn held_checkpoint_by(mut execute: impl FnMut(Value) -> Result<Value, String>) -> Option<u64> {

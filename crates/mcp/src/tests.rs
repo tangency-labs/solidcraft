@@ -10884,7 +10884,7 @@ fn bridged_checkpoints_belong_to_the_design_they_name() {
 
     // The temporary checkpoint a section view goes back to is that design's too.
     taken.lock().unwrap().clear();
-    raw_tool(&mut s, "cross_section", json!({"document": "b"}));
+    raw_tool(&mut s, "cross_section", json!({"document": "b", "plane": "XY"}));
     assert_eq!(*taken.lock().unwrap(), vec!["b".to_string()]);
 }
 
