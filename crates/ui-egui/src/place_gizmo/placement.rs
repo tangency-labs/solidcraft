@@ -49,7 +49,8 @@ pub(super) struct Span {
 impl Controls {
     pub(super) fn field(&self, path: &str) -> Option<&Node> {
         let NodeKind::Canvas { fallback, .. } = &self.canvas.kind else { return None };
-        fallback.children().find(|field| field.id.as_str() == path)
+        let NodeKind::Group { children, .. } = &fallback.kind else { return None };
+        children.iter().find(|field| field.id.as_str() == path)
     }
 
     pub(super) fn key(&self, operation: &str) -> Option<Key> {
