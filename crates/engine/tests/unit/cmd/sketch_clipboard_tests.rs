@@ -640,13 +640,28 @@ fn paste_skips_equal_when_the_external_arc_became_a_circle() {
     run(&mut s, "sketch.cut", json!({"entities": ["l1"]}));
 
     // As when rebuilding a projection, keep the external curve's id.
-    let sk = std::sync::Arc::make_mut(&mut s.doc).sketch_mut(s.active_sketch.unwrap()).unwrap();
-    let arc = sk.curve_index("a1").unwrap();
-    let CurveKind::Arc { c, .. } = sk.curves[arc].kind else { panic!("expected an arc") };
-    sk.curves[arc].kind = CurveKind::Circle { c, r: 5.0 };
+    run(&mut s, "sketch.delete", json!({"entities": ["a1"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 5], "radius": 5, "id": "a1"}));
     let pasted = run(&mut s, "sketch.paste", json!({"translate": [0, 10]}));
     assert_eq!(strs(&pasted["curves"]).len(), 1);
     assert_eq!(pasted["constraints"], json!([]));
+}
+
+#[test]
+fn paste_refuses_an_incompatible_replacement_for_an_equal_line() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [10, 10]], "infer": false}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": "l1", "b": "l2"}));
+    run(&mut s, "sketch.copy", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l2"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 5], "radius": 5, "id": "l2"}));
+
+    let before = s.doc.to_json();
+    let error = s.execute("sketch.paste", &json!({"translate": [0, 10]})).unwrap_err();
+    assert!(error.to_string().contains("equal needs two lines"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
 }
 
 /// `sketch.cut` + `sketch.paste` in the same sketch keeps external `Equal` constraints when the

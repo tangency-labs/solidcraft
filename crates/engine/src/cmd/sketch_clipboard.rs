@@ -92,7 +92,8 @@ pub struct ClipConstraint {
 
 /// An `Equal` constraint between a clipboard curve and an uncopied curve left behind in
 /// [`SketchClip::source_sketch`]. Re-attached on paste back into that sketch while the external
-/// curve still exists by id and supports the same constraint; dropped on paste into another sketch or design.
+/// curve still exists by id. A line–arc relation is dropped if the pair no longer fits.
+/// Ordinary Equal still rejects incompatible replacements.
 #[derive(Clone, Debug)]
 pub struct ClipExternalEqual {
     /// Index into [`SketchClip::curves`] for the copied curve.
@@ -839,7 +840,7 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             let kind = if eq.line_arc { ConstraintKind::EqualLineArc { a, b } } else { ConstraintKind::Equal { a, b } };
             // A rebuilt projection can keep an arc's id when it becomes a full circle.
             match sk.add_constraint(kind, None) {
-                Err(solidcraft_sketch::SketchError::WrongKind(..)) => continue,
+                Err(solidcraft_sketch::SketchError::WrongKind(..)) if eq.line_arc => continue,
                 result => cons.push(result?),
             }
         }
