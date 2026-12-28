@@ -4310,6 +4310,7 @@ fn blend_impl(
             (body, order, named.as_deref()),
             refused,
             asked,
+            options.judge,
             |body, asked| {
                 or_with_trace_ends_closed(|| {
                     kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
@@ -4421,6 +4422,11 @@ fn a_seam_can_refuse(refused: &Error) -> bool {
 /// seams stay where they were turned: put back, they would split the blend where they did not
 /// before.
 ///
+/// (solidcraft#43145) A result the caller would not keep (`judge`, [`fails_as_kept`]) is refused
+/// here too. The blend leaves a judge's fail to its own check, which passes some results whose
+/// record fails the caller's; taken, such a result would stand in for a refusal the caller answers
+/// (a smaller size that fits), and be refused by the caller's check after that.
+///
 /// # Errors
 /// `refused`; a cancellation, or the fuel run out; [`Error::ChangedMeanwhile`] where another call
 /// changed `body` while the copy was blended, or before that so that the picks name other edges
@@ -4429,6 +4435,7 @@ fn with_end_seams_turned(
     (body, order, named): (&Body, Option<&crate::Order>, Option<&[NamedEdge]>),
     refused: Error,
     asked: AskedPieces<'_>,
+    judge: Option<FinishJudge>,
     build: impl FnOnce(&Body, AskedPieces<'_>) -> Result<Blended>,
 ) -> Result<Blended> {
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -4453,6 +4460,11 @@ fn with_end_seams_turned(
                 edge_turns: &pieces.edge_turns,
             },
         )?;
+        if let Some(judge) = judge {
+            if fails_as_kept(body, &copy, judge)? {
+                return Ok(None);
+            }
+        }
         if !body.take_from_unchanged(&copy, seen) {
             return Err(Error::ChangedMeanwhile);
         }
@@ -4480,6 +4492,18 @@ fn with_end_seams_turned(
             Err(refused)
         }
     }
+}
+
+/// Whether `judge` fails `made`, a blend of `body`, and does not fail `body` itself: what a blend
+/// carries over from a body that fails already is its caller's to judge.
+///
+/// # Errors
+/// A copy's; [`Error::Cancelled`].
+fn fails_as_kept(body: &Body, made: &Body, judge: FinishJudge) -> Result<bool> {
+    let fails = |b: &Body| -> Result<bool> {
+        Ok(judged_between_calls(b.copy()?, judge)? == Some(false))
+    };
+    Ok(fails(made)? && !fails(body)?)
 }
 
 /// The edges of a body whose seams were turned ([`turn_end_seams`]) that the edges asked for lie
