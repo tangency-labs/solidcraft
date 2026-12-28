@@ -10082,6 +10082,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             previous.ghost = fresh.ghost;
             previous.picked_tubes.clear();
             previous.overrides.clone_from(&fresh.overrides);
+            // The material is the last frame's in this design, and the tubes that have their own were that edit's.
+            previous.material.clone_from(&fresh.material);
+            previous.own_material.clone_from(&fresh.own_material);
+            previous.put_back = fresh.put_back;
         }
         _ => {}
     }

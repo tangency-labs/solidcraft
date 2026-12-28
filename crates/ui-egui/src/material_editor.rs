@@ -100,12 +100,16 @@ impl Editor {
     pub(crate) fn save(&mut self, app: &mut SolveApp, index: &mut usize) -> Result<(), String> {
         let draft = self.draft.as_ref().ok_or_else(|| tr!("material.editor.no_draft").to_string())?;
         let name = draft.name.trim().to_string();
+        let draft_is_new = draft.original.is_none();
         if let Some((command, params)) = draft.command(&app.session.doc)? {
             app.run(command, params)?;
         }
         *index = app.session.doc.material_names().iter().position(|n| n == &name).unwrap_or(*index);
-        self.chosen_material = Some(name);
-        self.follow_chosen = Some(false);
+        // The material bodies have from their frame, edited: they still follow the frame.
+        if draft_is_new || !self.follows() {
+            self.chosen_material = Some(name);
+            self.follow_chosen = Some(false);
+        }
         self.observed_index = Some(*index);
         self.draft = None;
         self.error = None;
@@ -653,7 +657,7 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
             editor.observed_index = Some(i);
         }
         // Taken off by OK: the material the bodies still have is not the one chosen.
-        let selected = names.get(*index).map(String::as_str).filter(|_| editor.follow_chosen != Some(true));
+        let selected = names.get(*index).map(String::as_str).filter(|_| !(editor.follow_chosen == Some(true) && editor.follows()));
         let mut new = false;
         let mut duplicate = false;
         let mut edit = false;

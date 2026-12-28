@@ -5,11 +5,11 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use solidcraft_engine::Session;
 use solidcraft_engine::doc::physical_material::PropertyData;
 use solidcraft_engine::doc::{BodyOrigin, DEFAULT_MATERIAL, Document, Feature, FeatureKind, FeatureMaterial, MaterialSource, UserMaterial};
 use solidcraft_engine::io::catalog::{Definition, Entry};
 use solidcraft_engine::io::library::built_in_material;
+use solidcraft_engine::{Sel, Session};
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Accessory, Field, GroupedOption};
@@ -217,6 +217,13 @@ pub(crate) fn row(s: &Session, host: &mut impl ToolBody, id: &str, setting: &mut
     }
 }
 
+/// The bodies the faces `picks` are on, by the names the design keeps their materials under.
+pub(crate) fn members(s: &Session, picks: &[Sel]) -> Vec<String> {
+    let world = crate::open_meshing::session_world(s);
+    let source = |body: &String| world.body(body).and_then(|placed| placed.source_name.clone()).unwrap_or_else(|| body.clone());
+    picks.iter().filter_map(|pick| if let Sel::Face { body, .. } = pick { Some(source(body)) } else { None }).collect()
+}
+
 /// The bodies of step `id` with a material of their own.
 pub(crate) fn own(doc: &Document, id: u64) -> Vec<String> {
     let of_step = |o: &BodyOrigin| o.step == id;
@@ -237,14 +244,18 @@ pub(crate) fn follow_row(doc: &Document, bodies: &[String]) -> Option<(String, b
     if bodies.is_empty() || !bodies.iter().all(|b| doc.follows_a_material(b)) {
         return None;
     }
+    let followed = |b: &String| doc.followed_material(b);
     let from = |b: &String| match doc.body_origins.get(b).and_then(|o| doc.feature(o.step)).map(|f| &f.kind) {
+        // A copy of a tube or plate that has its own.
+        _ if matches!(followed(b), Some((MaterialSource::Copy(_), _))) => From::Original,
         Some(FeatureKind::FrameMember { .. }) => From::Frame,
         Some(FeatureKind::FrameEndPlate { .. }) => From::Connector,
         _ => From::Original,
     };
-    let material = |b: &String| doc.followed_material(b).map_or(DEFAULT_MATERIAL, |(_, m)| m).to_string();
+    let material = |b: &String| followed(b).map_or(DEFAULT_MATERIAL, |(_, m)| m).to_string();
     let first = bodies.first()?;
-    let name = if bodies.iter().all(|b| material(b) == material(first)) { material(first) } else { tr!("material.selection.mixed").to_string() };
+    let common = material(first);
+    let name = if bodies.iter().skip(1).all(|b| material(b) == common) { common } else { tr!("material.selection.mixed").to_string() };
     let follows = bodies.iter().all(|b| doc.material_source(b) != Some(MaterialSource::Own));
     let label = match bodies.iter().all(|b| from(b) == from(first)).then(|| from(first)) {
         Some(From::Frame) => tr!("ui.material.from_frame", material = &name),

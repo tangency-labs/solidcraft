@@ -573,10 +573,7 @@ pub(crate) fn rows(
             .collect();
         host.end_plate_plates(tr!(app, "ui.end_plate.placed"), &names, &mut k.plates_open);
     }
-    let members: Vec<String> = crate::selection::items(inputs, 0)
-        .iter()
-        .filter_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None })
-        .collect();
+    let members = crate::material_picker::members(&app.session, crate::selection::items(inputs, 0));
     crate::material_picker::row(&app.session, host, "end_plate_material", &mut k.material, Some(&members));
     for (i, line) in k.left_out.iter().enumerate() {
         host.show([Field::warning(&format!("end_plate_left_out_{i}"), line)]);

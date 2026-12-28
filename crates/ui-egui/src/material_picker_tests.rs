@@ -315,3 +315,90 @@ fn a_tube_the_edit_takes_away_does_not_stop_the_others_being_put_back() {
     run(&mut h, "edit.undo", json!({}));
     assert!(tubes.iter().all(|t| material(&h, t) == "Grade B"));
 }
+
+/// Remember dialog values keeps a frame's options, not its material: that is the last frame's in
+/// this design, and a name from another design would be refused.
+#[test]
+fn a_remembered_frame_dialog_starts_with_the_designs_last_material() {
+    let mut h = design(json!("Grade A"));
+    h.app.preferences.remember_dialog_values = true;
+    let mut last = Dialog::for_command(&h.app, "frame.member").unwrap();
+    setting(&mut last).choice = named("Of another design");
+    crate::dialogs::remember(&mut h.app, &last);
+    let mut next = Dialog::for_command(&h.app, "frame.member").unwrap();
+    assert_eq!(setting(&mut next).choice, named("Grade A"));
+}
+
+fn physical_material(h: &mut Harness, body: &str) {
+    run(h, "select.set", json!({"items": [{"type": "body", "name": body}]}));
+    h.call("ui.start", json!({"command": "material.assign"}));
+    h.frames(3);
+}
+
+fn press(h: &mut Harness, name: &str) {
+    let at = solidcraft_ui_registry::handle_at(name).unwrap_or_else(|| panic!("no {name}"));
+    click(h, at);
+    h.frames(3);
+}
+
+/// Editing the material a tube has from its frame changes that material, not where it comes from.
+#[test]
+fn editing_the_frames_material_leaves_the_tube_following_it() {
+    let mut h = design(json!("Grade A"));
+    physical_material(&mut h, "T1");
+    press(&mut h, "material:edit");
+    let mut d = h.app.dialog.take().unwrap();
+    let Kind::Material { index, editor } = &mut d.kind else { panic!() };
+    assert!(editor.editing());
+    editor.save(&mut h.app, index).unwrap();
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["follow"], true);
+}
+
+/// *From the frame* chosen, then a body with nothing to follow picked instead: its material can be
+/// duplicated as usual.
+#[test]
+fn a_body_with_nothing_to_follow_has_its_material_buttons_back() {
+    let mut h = design(json!("Grade A"));
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box"}));
+    let block = h.app.session.model.state().bodies.last().unwrap().name.clone();
+    physical_material(&mut h, "T1");
+    press(&mut h, "dialog:Material");
+    press(&mut h, "dialog:Material follow");
+    let items = &mut h.app.dialog.as_mut().unwrap().inputs[0].items;
+    *items = vec![Sel::Body { name: block }];
+    h.frames(3);
+    press(&mut h, "material:duplicate");
+    let Kind::Material { editor, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    assert!(editor.editing());
+}
+
+/// A copy follows the tube it was copied from: when that has its own material, not the frame.
+#[test]
+fn a_copy_of_a_tube_with_its_own_material_is_from_the_original() {
+    let mut h = design(json!("Grade A"));
+    run(&mut h, "solid.move", json!({"bodies": ["T1"], "translate": [200, 0, 0], "copy": true}));
+    let copy = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "T1").unwrap();
+    let label = |h: &Harness| follow_row(&h.app.session.doc, std::slice::from_ref(&copy)).map(|r| r.0);
+    assert_eq!(label(&h).as_deref(), Some("From the frame (Grade A)"));
+    run(&mut h, "material.assign", json!({"bodies": ["T1"], "material": "Grade B"}));
+    assert_eq!(label(&h).as_deref(), Some("From the original (Grade B)"));
+}
+
+/// An end picked on a second placement of a component names the placed body; its material is the
+/// component's.
+#[test]
+fn an_end_on_a_second_placement_has_its_members_material() {
+    let mut h = Harness::new();
+    run(&mut h, "material.create", json!({"name": "Grade A", "density_g_cm3": 7.8}));
+    let part = run(&mut h, "component.create", json!({"name": "Part"}));
+    post(&mut h, 1, json!("Grade A"));
+    run(&mut h, "occurrence.copy", json!({"component": part["component"], "translate": [500, 0, 0]}));
+    let world = h.app.session.world_state().unwrap();
+    let placed: Vec<String> = world.bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    let picks: Vec<Sel> = placed.iter().map(|b| Sel::Face { body: b.clone(), index: 0, point: Default::default() }).collect();
+    let note = shown(&h.app.session, &Choice::Member, &members(&h.app.session, &picks)).1;
+    assert_eq!(note, "Grade A, 7.80 g/cm³", "{placed:?}");
+}
