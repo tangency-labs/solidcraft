@@ -71,11 +71,26 @@ pub(crate) fn drawn_design(drawing: &Drawing, file: &str) -> Option<String> {
     drawing.sources.iter().find_map(|source| source.path.as_deref()).map(|path| absolute(&resolve(Some(file), path)).to_string_lossy().into_owned())
 }
 
+/// The path of the design a drawing file draws is stored in the file, so it is judged as a linked
+/// design's is, before any disk or network call: as stored, and as resolved (`design`) against the
+/// drawing file. A network location not allowed or a device is refused.
+pub(crate) fn check_drawn(drawing: &Drawing, design: &str, file: &str) -> std::io::Result<()> {
+    let stored = drawing.sources.iter().find_map(|source| source.path.as_deref()).unwrap_or_default();
+    for named in [stored, design] {
+        if solidcraft_io::vfs::design_path_refusal(named, Some(file)).is_some() {
+            solidcraft_io::vfs::check_design_path(named, Some(file))?;
+        }
+    }
+    Ok(())
+}
+
 /// The design file the drawing file at `file` draws, whole, when it can be read: where the app
-/// looks for a tab that has it open before opening it again.
+/// looks for a tab that has it open before opening it again. `None` for a path [`check_drawn`]
+/// refuses, so the app asks the disk nothing about it and `doc.open` says why.
 pub fn design_of(file: &str) -> Option<String> {
     let drawing = read("doc.open", file).ok()?;
-    drawn_design(&drawing, file).filter(|design| solidcraft_io::is_design_path(design))
+    let design = drawn_design(&drawing, file).filter(|design| solidcraft_io::is_design_path(design))?;
+    check_drawn(&drawing, &design, file).is_ok().then_some(design)
 }
 
 /// Read the drawing file at `file`.

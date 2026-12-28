@@ -2393,6 +2393,88 @@ fn a_pattern_spacing_of_zero_is_refused() {
     run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 1, "spacing": 0}));
 }
 
+/// #9088: a circular pattern over 0 deg, or over whole turns between neighbours, put every copy on
+/// the original and said nothing. It is refused when given or edited, also through a parameter, and
+/// leaves the design as it was. A design that has one already keeps opening as it did.
+#[test]
+fn a_circular_pattern_angle_that_stacks_every_copy_on_the_original_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10, 0, 0], "body_name": "Pin"}));
+    run(&mut s, "parameters.add", json!({"name": "turn", "expression": "0 deg"}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let refused = "`angle` puts every copy on the original";
+    for (count, angle) in [
+        (3, json!(0)),
+        (3, json!("0 deg")),
+        (3, json!("turn")),
+        (2, json!("720 deg")),
+        (3, json!("720 deg")),
+        (3, json!("-720 deg")),
+        (4, json!("1080 deg")),
+    ] {
+        let p = json!({"bodies": ["Pin"], "axis": "Z", "count": count, "angle": angle});
+        let error = s.execute("solid.pattern.circular", &p).err().map(|e| e.to_string());
+        assert!(error.as_deref().is_some_and(|e| e.contains(refused)), "{p}: {error:?}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+        assert_eq!(s.undo.len(), undo, "{p}");
+    }
+    // One copy needs no angle.
+    let mut one = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+    run(&mut one, "solid.pattern.circular", json!({"bodies": ["Pin"], "axis": "Z", "count": 1, "angle": 0}));
+
+    // A pattern whose parameter comes to 0 afterwards, as a saved design can hold, opens and
+    // builds its copies in one place as before; only giving it such an angle again is refused.
+    run(&mut s, "parameters.change", json!({"name": "turn", "expression": "90 deg"}));
+    run(&mut s, "solid.pattern.circular", json!({"bodies": ["Pin"], "axis": "Z", "count": 3, "angle": "turn", "name": "Ring"}));
+    run(&mut s, "parameters.change", json!({"name": "turn", "expression": "0 deg"}));
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(errors(&opened), Vec::<String>::new());
+    assert_eq!(opened.model.state().bodies.len(), 3);
+    assert!(rel(volume(&mut opened), 3.0 * 64.0) < 1e-9, "{}", volume(&mut opened));
+    let edit =
+        json!({"feature": "Ring", "command": "solid.pattern.circular", "params": {"bodies": ["Pin"], "axis": "Z", "count": 4, "angle": "0 deg"}});
+    let error = opened.execute("timeline.redefine", &edit).err().map(|e| e.to_string());
+    assert!(error.as_deref().is_some_and(|e| e.contains(refused)), "{error:?}");
+}
+
+/// #9088: copies of a circular pattern over more than a full turn can come round onto others,
+/// which the reply now says, for a new pattern and an edited one. Copies that all stand apart, past
+/// a full turn too, get no such warning, and nor does a pattern that leaves the repeated ones out.
+#[test]
+fn a_circular_pattern_past_a_full_turn_says_which_copies_land_on_others() {
+    let mut start = Session::default();
+    run(&mut start, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10, 0, 0], "body_name": "Pin"}));
+    let start = start.doc.to_json();
+    let stacked = |reply: &Value| reply["warning"].as_str().filter(|w| w.contains("land on the original")).map(str::to_string);
+    for (extra, said) in [
+        // 240 deg apart: the last copy is at 720, on the original.
+        (json!({"count": 4, "angle": "720 deg"}), Some("1 of 3 copies")),
+        (json!({"count": 4, "angle": "-720 deg", "alignment": "center"}), Some("1 of 3 copies")),
+        // 180 deg apart: one copy opposite, and the other three on it or on the original.
+        (json!({"count": 5, "angle": "720 deg"}), Some("3 of 4 copies")),
+        (json!({"count": 4, "angle": "720 deg", "skip": [4]}), None),
+        (json!({"count": 8, "angle": "400 deg"}), None),
+        (json!({"count": 6}), None),
+        (json!({"count": 6, "angle": "-360 deg"}), None),
+        (json!({"count": 3, "angle": "-90 deg"}), None),
+    ] {
+        let mut p = json!({"bodies": ["Pin"], "axis": "Z"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&start).unwrap());
+        let made = stacked(&run(&mut s, "solid.pattern.circular", p.clone()));
+        assert_eq!(made.is_some(), said.is_some(), "{p}: {made:?}");
+        assert!(said.is_none_or(|said| made.as_deref().is_some_and(|w| w.contains(said))), "{p}: {made:?}");
+
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&start).unwrap());
+        run(&mut s, "solid.pattern.circular", json!({"bodies": ["Pin"], "axis": "Z", "count": 3, "name": "Ring"}));
+        let edited = run(&mut s, "timeline.redefine", json!({"feature": "Ring", "command": "solid.pattern.circular", "params": p.clone()}));
+        assert_eq!(stacked(&edited), made, "{p}");
+    }
+}
+
 /// A construction axis picked in the dialog comes as its name (#2885): the copies turn about it,
 /// and follow it when it is edited.
 #[test]
@@ -3582,6 +3664,164 @@ fn path_pattern_of_a_feature_follows_a_bend_from_where_the_feature_sits() {
     let boxes = body_boxes(&mut rib);
     let b = boxes.iter().find(|b| (b[0][1] - 10.0).abs() < 1e-6);
     assert!(b.is_some_and(|b| (b[1][2] - 10.0).abs() < 1e-6), "the copy does not stand on plate B: {boxes:?}");
+}
+
+/// A hexagon plate (sides 30, 5 thick) with a round cut of diameter `d` 3 mm inside the middle of one
+/// side, repeated along the outline of its top face; the pattern's reply.
+fn cuts_inside_a_hexagon(d: f64, count: usize, spacing: f64, skip: Value) -> Value {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 30, "sides": 6, "angle": 0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 5, "body_name": "Plate"}));
+    let apothem = 30.0 * (PI / 6.0).det_cos();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spot"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, apothem - 3.0], "radius": d / 2.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Spot", "distance": -3, "operation": "cut", "name": "Cut"}));
+    let sides: Vec<Value> =
+        (0..6).map(|k| (PI / 6.0) + f64::from(k) * (PI / 3.0)).map(|a| json!([apothem * a.det_cos(), apothem * a.det_sin(), 5])).collect();
+    run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["Cut"], "path_body": "Plate", "path_edges": sides, "count": count, "spacing": spacing,
+               "orientation": "path", "skip": skip}),
+    )
+}
+
+/// #31019: copies set in from an outline come closer together than the spacing at its corners. The
+/// cut starts 15 mm before a corner of 60 degrees, so with 3 mm spacing the sixth instance is at the
+/// corner and the seventh 3 mm past it. 3 mm inside, their centres are 1.553 mm apart: they overlap
+/// at 2 mm diameter, and so do the pairs at the next three corners, ten instances on each time.
+#[test]
+fn path_pattern_names_the_cut_copies_that_overlap_at_the_corners() {
+    let reply = cuts_inside_a_hexagon(2.0, 40, 3.0, json!([]));
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("instances 6 and 7, 16 and 17, 26 and 27, 36 and 37 overlap (1 is the original)"), "{reply}");
+    // Skipping one of each pair, by the numbers the warning gives, leaves none overlapping.
+    let reply = cuts_inside_a_hexagon(2.0, 40, 3.0, json!([6, 16, 26, 36]));
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    // Numbers one lower are other holes.
+    let reply = cuts_inside_a_hexagon(2.0, 40, 3.0, json!([5, 15, 25, 35]));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("instances 6 and 7,")), "{reply}");
+}
+
+/// Nothing is said of copies that come closer at a corner without touching (diameter 1.5, 1.553 mm
+/// apart), nor of a row whose spacing alone makes neighbours overlap (a groove of round cuts).
+#[test]
+fn path_pattern_says_nothing_of_copies_apart_or_meant_to_overlap() {
+    for (d, spacing) in [(1.5, 3.0), (2.0, 1.5)] {
+        let reply = cuts_inside_a_hexagon(d, 14, spacing, json!([]));
+        assert_eq!(reply["warning"], Value::Null, "diameter {d}, spacing {spacing}: {reply}");
+    }
+}
+
+/// Skipping copies of such a row doesn't make it a crowd: with 2 and 4 of five left out, the others
+/// are twice the spacing apart and overlap still, on a straight edge and round a disc alike.
+#[test]
+fn path_pattern_says_nothing_of_a_groove_with_copies_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 10, 5], "direction": [0, 0, -1], "diameter": 5, "depth": 3, "name": "Hole"}));
+    let straight = json!({"features": ["Hole"], "path_body": "Plate", "path_edges": [[30, 0, 5]], "count": 5, "spacing": 2,
+                          "orientation": "path", "skip": [2, 4]});
+    let reply = run(&mut s, "solid.pattern.path", straight);
+    assert_eq!(reply["warning"], Value::Null, "straight: {reply}");
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 5, "base": [0, 0, 0], "body_name": "Disc"}));
+    run(&mut s, "solid.hole", json!({"position": [17, 0, 5], "direction": [0, 0, -1], "diameter": 3, "depth": 3, "name": "Hole"}));
+    let round = json!({"features": ["Hole"], "path_body": "Disc", "path_edges": [[20, 0, 5]], "count": 5, "spacing": 1.5,
+                       "orientation": "path", "skip": [2, 4]});
+    let reply = run(&mut s, "solid.pattern.path", round);
+    assert_eq!(reply["warning"], Value::Null, "round: {reply}");
+}
+
+/// A cut 1.4 mm along X and 3 mm along Y, copied without turning every 1.98 mm: the spacing alone
+/// makes copies overlap along Y, not along X. Those are never named, whichever stretch comes first.
+/// With 10 mm before the corner, instance 6 is 9.9 mm on and 7 is 1.88 mm past the corner: from Y to X
+/// they are 1.88 mm apart along X and clear; from X to Y 0.1 and 1.88 mm, so they overlap.
+#[test]
+fn path_pattern_names_no_pair_on_a_straight_stretch() {
+    for (edges, named) in [([[40, 20, 5], [20, 40, 5]], None), ([[20, 0, 5], [40, 20, 5]], Some("instances 6 and 7 overlap (1 is"))] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1.4, "width": 3, "height": 3, "corner": [20, 8, 3], "operation": "cut", "targets": ["Plate"], "name": "Cut"}),
+        );
+        let pattern = json!({"features": ["Cut"], "path_body": "Plate", "path_edges": edges, "count": 15, "spacing": 1.98, "start": 30,
+                             "orientation": "identical"});
+        let reply = run(&mut s, "solid.pattern.path", pattern);
+        match named {
+            Some(text) => assert!(reply["warning"].as_str().is_some_and(|w| w.contains(text)), "{reply}"),
+            None => assert_eq!(reply["warning"], Value::Null, "{reply}"),
+        }
+    }
+}
+
+/// A plate that was moved after the cut has no material left where the original was cut from it. The
+/// holes at (38, 3) and (37, 2) share only what lies left of X = 38.1: that is in the moved plate, not
+/// in the block below, which starts at X = 38.2.
+#[test]
+fn path_pattern_names_no_overlap_in_a_plate_moved_away() {
+    for (moved, warns) in [(false, true), (true, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 5, "corner": [38.2, 0, -5], "operation": "new", "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spot"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [38, 3], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Spot", "distance": -10, "operation": "cut", "targets": ["Plate", "Block"], "name": "Cut"}));
+        if moved {
+            run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 50]}));
+        }
+        let pattern = json!({"features": ["Cut"], "path_sketch": "Guide", "path": ["l1", "l2"], "count": 2, "spacing": 4, "start": 38,
+                             "orientation": "path"});
+        let reply = run(&mut s, "solid.pattern.path", pattern);
+        assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("instances 1 and 2 overlap")), warns, "moved {moved}: {reply}");
+    }
+}
+
+/// The original counts too. On a 40 mm square plate a hole at (38, 3) is copied 4 mm on round the
+/// corner (40, 0): 2 mm up the next side and 3 mm in from it, at (37, 2), 1.41 mm from the original.
+#[test]
+fn path_pattern_names_the_original_when_its_first_copy_overlaps_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [38, 3, 5], "direction": [0, 0, -1], "diameter": 2, "depth": 3, "name": "Hole"}));
+    let reply = run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["Hole"], "path_body": "Plate", "path_edges": [[20, 0, 5], [40, 20, 5]], "count": 2, "spacing": 4,
+               "start": 38, "orientation": "path"}),
+    );
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("instances 1 and 2 overlap")), "{reply}");
+}
+
+/// Cuts that cross only where there is no material don't overlap: eight radial cuts through a ring's
+/// wall, each 25 mm long, all run past the middle of its empty bore.
+#[test]
+fn path_pattern_says_nothing_of_cuts_that_cross_in_an_empty_bore() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [0, 0, 0], "body_name": "Ring"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 10, "base": [0, 0, 0], "operation": "cut", "targets": ["Ring"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [22, 0, 5], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}, "name": "Spot"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Spot", "distance": 25, "operation": "cut", "name": "Cut"}));
+    let before = volume(&mut s);
+    let reply = run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["Cut"], "path_body": "Ring", "path_edges": [[20, 0, 10]], "count": 8, "spacing": 5.0 * PI, "orientation": "path"}),
+    );
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    let one = PI * (400.0 - 225.0) * 10.0 - before;
+    assert!(rel(before - volume(&mut s), 7.0 * one) < 1e-6, "seven more cuts through the wall");
 }
 
 /// #6054: with Path orientation each copy keeps the original's place relative to the path.

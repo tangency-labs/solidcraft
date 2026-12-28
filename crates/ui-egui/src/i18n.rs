@@ -155,6 +155,9 @@ pub trait LocaleNames {
     /// is given in display order like a catalog message (see [`solidcraft_ui_text::bidi`]), so a
     /// multi-word Hebrew or Arabic name reads from the right like the interface's own labels (#10471).
     fn given_name(self, text: &str) -> String;
+    /// A design's own name, from its file or typed: shown as it is, also when it is a feature's
+    /// default name (a file `Wedge2`, #42127). Only `Untitled`, a design never named, is translated.
+    fn design_name(self, text: &str) -> String;
     /// Evaluation errors stay English for scripts; the empty Cut/Intersect hint that names
     /// another component, a feature's request to reselect a reference it lost, an open Stitch
     /// result, a revolve axis hint, a profile pick with too many curves and a pattern's coordinate
@@ -448,6 +451,17 @@ fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
     changed.then(|| parts.join("; "))
 }
 
+/// A Shell's note of a wall that runs out thin beside its opening (`doc::thin_wall_notice`),
+/// wherever it stands in `text`.
+fn thin_wall_beside_round(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.shell_thin_beside_round";
+    let english = Locale::new(&ENGLISH).text(id);
+    let (start, end) = english.split_once("{point}")?;
+    let (before, from) = text.split_once(start)?;
+    let (point, after) = from.split_once(end)?;
+    Some(format!("{before}{}{after}", locale.format(id, &[("point", point)])))
+}
+
 /// Each Boundary Surface note of a side that turns back over itself (`doc::boundary_notice`) in
 /// `text`, wherever it stands: one side of a surface can have one and the next another.
 fn boundary_turns_back(locale: Locale, text: &str) -> Option<String> {
@@ -698,6 +712,10 @@ impl LocaleNames for Locale {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
     }
 
+    fn design_name(self, text: &str) -> String {
+        if text == "Untitled" { tr!(self, "ui.untitled").to_string() } else { solidcraft_ui_text::bidi::visual(text).into_owned() }
+    }
+
     fn diagnostic(self, text: &str) -> String {
         if let Some(message) = airfoil_binary_hint(self, text) {
             return message;
@@ -825,6 +843,9 @@ impl LocaleNames for Locale {
         if let Some(message) = boundary_turns_back(self, text) {
             return message;
         }
+        if let Some(message) = thin_wall_beside_round(self, text) {
+            return message;
+        }
         if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
@@ -886,6 +907,10 @@ pub fn tr_dyn(text: &str) -> String {
 }
 pub fn tr_name(text: &str) -> String {
     solidcraft_ui_text::locale().given_name(text)
+}
+/// A design's own name ([`LocaleNames::design_name`]).
+pub fn tr_design_name(text: &str) -> String {
+    solidcraft_ui_text::locale().design_name(text)
 }
 pub fn tr_diagnostic(text: &str) -> String {
     solidcraft_ui_text::locale().diagnostic(text)
@@ -1776,7 +1801,8 @@ mod tests {
             "Material is missing from the recognised sheet at face `F4:side` at (1.000, 2.000, 3.000). The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
         ] {
             let wrapped = format!("sheet.recognize: {message}; another warning");
-            assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped);
+            assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped.replace("recognise", "recognize"));
+            assert_eq!(Locale::for_language("en-GB").diagnostic(&wrapped), wrapped);
             let translated = Locale::for_language("de").diagnostic(&wrapped);
             assert_ne!(translated, wrapped);
             assert!(translated.contains("`F4:side`") && translated.contains("(1.000, 2.000, 3.000)"), "{translated}");
@@ -1906,6 +1932,24 @@ mod tests {
                 );
                 assert_eq!(translated, expected, "{language} {key}");
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
+            }
+        }
+    }
+
+    /// #42475: the note of a wall that runs out thin beside a Shell's opening keeps the place it
+    /// names and what stands round it, in every complete language.
+    #[test]
+    fn a_shells_thin_wall_note_is_translated_with_its_place() {
+        install();
+        let note = solidcraft_engine::doc::thin_wall_notice([-12.5, 0.0, 7.1234].into());
+        for (before, after) in [("", ""), ("Shell1: ", "; another warning")] {
+            let message = format!("{before}{note}{after}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["ar", "he", "ja", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let said = locale.format("diagnostic.shell_thin_beside_round", &[("point", "[-12.500, 0.000, 7.123]")]);
+                assert_eq!(locale.diagnostic(&message), format!("{before}{said}{after}"), "{language}");
+                assert!(!said.contains("runs out thin") && said.contains("7.123"), "{language}: {said}");
             }
         }
     }

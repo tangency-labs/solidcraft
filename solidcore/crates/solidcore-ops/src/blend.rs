@@ -65,6 +65,7 @@ use solidcore::blend::chain_seams::{
     sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
     turn_seams, TurnedSeam,
 };
+use solidcore::blend::chain_touches::{split_smooth_touches, touches_smooth_edges};
 use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
     wedge_at_middle,
@@ -89,6 +90,7 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fillet_standard_solver::touch_circle::smooth_law_knots_found;
+use solidcore::blend::fillet_tangent_rollover::rolled_chord_radius;
 use solidcore::blend::foot_touching_rim::{lying_on, middles, plan as touching_rim_plan};
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
@@ -157,7 +159,7 @@ pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
     blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
-    Lids, OverHoles, StepCause, StepFailure,
+    Lids, OverHoles, PastTurn, StepCause, StepFailure,
 };
 pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
 pub use past_voids::with_voids_kept;
@@ -581,7 +583,7 @@ fn size_ok(x: f64) -> bool {
 
 /// The entity of `list` that record index `i` names, each once in `out`. The kernel's own
 /// order until the record's canonical order (the conversion's `Order`) takes its place.
-fn each_once<T: Copy + PartialEq>(list: &[T], indices: &[usize]) -> Result<Vec<T>> {
+pub(crate) fn each_once<T: Copy + PartialEq>(list: &[T], indices: &[usize]) -> Result<Vec<T>> {
     let mut out: Vec<T> = Vec::new();
     for &i in indices {
         let x = list.get(i).copied().ok_or(Error::Argument)?;
@@ -1752,8 +1754,171 @@ fn pass_as_asked(
         }
         // the turned pass refused or failed: the pass as below, on `b` as it was
     }
-    pass_from_seam(k, b, p, stopped)
+    pass_or_touches_apart(k, b, p, stopped)
 }
+
+/// (solidcraft#41861) [`pass_from_seam`] and, where it is refused and a smooth edge touches the
+/// chain at one of its vertices ([`solidcore::blend::chain_touches`]), the pass again on `b` as it
+/// was given with that edge on a vertex of its own there: the chain runs on through the point,
+/// where the one vertex asks for a corner of more edges than any kind builds. A round of one
+/// radius an edge takes the other pieces of its creases with it, each at the radius of the edge it
+/// follows; another section is tried only where the chain has them all, and a chamfer not at all:
+/// none was found that builds this way, and trying made its refusal many times as long. The
+/// second pass is kept only where it builds; otherwise the first refusal stands, and the body as
+/// it left it.
+fn pass_or_touches_apart(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    // (the question only decides whether a refusal is tried again: where it cannot be answered
+    // the pass runs as without it)
+    if p.section.chamfer() {
+        return pass_from_seam(k, b, p, stopped);
+    }
+    let touched = match touches_smooth_edges(k, b, p.edges, SMOOTH_TOUCH_DEG) {
+        Ok(touched) => touched,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => false,
+    };
+    let given = if touched { b.snapshot().ok() } else { None };
+    let Some(given) = given else {
+        return pass_from_seam(k, b, p, stopped);
+    };
+    let log = k.blend_face_log.clone();
+    let first = pass_from_seam(k, b, p.clone(), stopped);
+    match &first {
+        Ok(Ok(_)) => return first,
+        Err(e) if e.is_cancelled() => return first,
+        // stopped for blends that go first, not refused
+        Ok(Err(_)) if !stopped.roll_overs.is_empty() || stopped.overflow.is_some() => return first,
+        Ok(Err(_)) | Err(_) => {}
+    }
+    let Ok(failed) = b.snapshot() else {
+        return first;
+    };
+    b.restore(given);
+    let log_failed = std::mem::replace(&mut k.blend_face_log, log);
+    let trim = p.trim;
+    let kept = kept_or_put_back(k, stopped, trim, |k, stopped| {
+        crate::attempts::run_nested("ops.pass.touches_apart", || {
+            pass_touches_apart(k, b, p, stopped)
+        })
+    })?;
+    if let Some(made) = kept {
+        return Ok(Ok(made));
+    }
+    b.restore(failed);
+    k.blend_face_log = log_failed;
+    first
+}
+
+/// The second pass of [`pass_or_touches_apart`], kept only where its result is as sound as the
+/// body it was given ([`validation::standing`](solidcore::topology::brep::validation::standing)).
+/// Refused as having no effect where no vertex comes apart, where two picked edges between the
+/// same two faces have different radii, or where a section that is not one radius an edge lacks a
+/// piece of its crease.
+fn pass_touches_apart(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    use solidcore::topology::brep::validation;
+    let none = || Ok(Err(Refused::Error(Error::NoEffect)));
+    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    let same;
+    let same: Option<&dyn Fn(usize, usize) -> bool> = match p.section {
+        Section::Round(radii) if p.laws.is_empty() => {
+            same = move |i: usize, j: usize| radii.get(i) == radii.get(j);
+            Some(&same)
+        }
+        _ => None,
+    };
+    let Some(apart) = split_smooth_touches(k, b, p.edges, SMOOTH_TOUCH_DEG, same)? else {
+        return none();
+    };
+    *stopped = Stopped::default();
+    let edges: Vec<EdgeId> = apart.edges.iter().map(|&(e, _)| e).collect();
+    let (mut sizes, mut turns) = (Vec::new(), Vec::new());
+    let whole = if edges.len() == p.edges.len() && edges.iter().all(|e| p.edges.contains(e)) {
+        p
+    } else {
+        let Section::Round(radii) = p.section else {
+            return none();
+        };
+        if radii.len() != p.edges.len() || !p.laws.is_empty() {
+            return none();
+        }
+        for &(e, from) in &apart.edges {
+            let (Some(&radius), Some(picked)) = (radii.get(from), p.edges.get(from)) else {
+                return none();
+            };
+            sizes.push(radius);
+            if let Some(&(_, turn)) = p.edge_turns.iter().find(|(x, _)| x == picked) {
+                turns.push((e, turn));
+            }
+        }
+        Pass {
+            edges: &edges,
+            section: Section::Round(&sizes),
+            edge_turns: &turns,
+            ..p
+        }
+    };
+    let made = pass_or_split_at_crossings(k, b, &whole, stopped)?;
+    if made.is_err() {
+        return Ok(made);
+    }
+    let sound = |k: &mut Kernel, b: &Brep| -> solidcore::Result<bool> {
+        let now = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+        Ok(now.check.failures_beyond(&input.check).is_empty() && (now.manifold || !input.manifold))
+    };
+    if !apart.turned.is_empty() {
+        // the seams as they were, unless one now lies where the round cannot take it
+        let turned = b.snapshot()?;
+        match seams_back(k, b, &apart.turned).and_then(|()| sound(k, b)) {
+            Ok(true) => return Ok(made),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => b.restore(turned),
+        }
+    }
+    if !sound(k, b)? {
+        return none();
+    }
+    Ok(made)
+}
+
+/// [`pass_from_seam`] and, where it is refused, the pass again with the chain split where its
+/// ball's contact crosses a smooth edge ([`pass_split_at_contact_crossings`]): beside a touch the
+/// contact lies past the smooth edge that touches the chain, on the face beyond.
+fn pass_or_split_at_crossings(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let first = b.with_rollback(
+        |b| pass_from_seam(k, b, p.clone(), stopped),
+        |r| matches!(r, Ok(Ok(_))),
+    )?;
+    if first.is_ok() || p.seam_split {
+        return Ok(first);
+    }
+    for split in [split_at_contact_crossings, split_at_junction_crossings] {
+        if let Some(Ok(made)) = pass_split_at_contact_crossings(k, b, p, split)? {
+            *stopped = Stopped::default();
+            return Ok(Ok(made));
+        }
+    }
+    Ok(first)
+}
+
+/// How far from tangent, in degrees, the faces beside an edge may meet for it to be one that only
+/// touches a chain ([`pass_or_touches_apart`]): the angle up to which a round rolls over an edge
+/// onto the next face.
+const SMOOTH_TOUCH_DEG: f64 = 1.0;
 
 /// [`pass`] on `b` with no seam turned off a pole.
 fn pass_from_seam(
@@ -4630,6 +4795,46 @@ fn blend_impl_tried(
         }),
         made => made,
     };
+    // (not upstream, solidcraft#38792) a chord round of one edge whose ball rolls on over a smooth
+    // far edge of a face beside it, as a constant round's does: that constant round
+    let made = match made {
+        Err(refused)
+            if kind == Blend::Chord
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !stops_the_work(&refused) =>
+        {
+            match rolled_chord(body, order, edges, sizes) {
+                Some(radius) => {
+                    let failed = crate::session::failed_so_far();
+                    // no size is named by a refusal that is dropped here
+                    let rolled = with_estimated_sizes(|| {
+                        let kind = Blend::Round;
+                        blend_impl(
+                            body,
+                            order,
+                            kind,
+                            edges,
+                            &[radius],
+                            &[],
+                            &[],
+                            corners,
+                            options,
+                        )
+                    });
+                    match rolled {
+                        Err(e) if !stops_the_work(&e) => {
+                            crate::session::failure_back(failed);
+                            Err(refused)
+                        }
+                        made => made,
+                    }
+                }
+                None => Err(refused),
+            }
+        }
+        made => made,
+    };
     // a chord round the kernel failed without a reason, with an end where the faces turn
     // tangent: it flattens out there, which the kernel does not build yet (#37786)
     let made = match made {
@@ -5116,6 +5321,34 @@ fn chord_at_tangent_end(
         order,
         edges,
         |k, b, _, picked| Ok(chord_round_at_tangent_end(k, b, picked)?.map(|p| [p.x, p.y, p.z])),
+    )
+}
+
+/// The radius of the constant round that is the chord round of the one edge at `edges`, where its
+/// ball rolls on over a smooth far edge ([`rolled_chord_radius`]). Asked only of a blend that has
+/// failed, as [`chain_runs_on`].
+fn rolled_chord(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    sizes: &[f64],
+) -> Option<f64> {
+    let (&[_], &[chord]) = (edges, sizes) else {
+        return None;
+    };
+    asked_of_picked("rolled_chord", body, order, edges, |k, b, _, picked| {
+        let &[edge] = picked else {
+            return Ok(None);
+        };
+        rolled_chord_radius(k, b, edge, chord, BAND_CHAIN_TANGENCY)
+    })
+}
+
+/// Whether `e` ends the work, so that nothing else is tried after it.
+const fn stops_the_work(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
     )
 }
 
@@ -11673,6 +11906,10 @@ pub struct CarriedFace {
     /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
     /// edge's line, and how far back.
     pub other_turns: Option<[f64; 2]>,
+    /// Where the face itself ends in a straight edge along this one, on which it runs on smoothly
+    /// into a face that turns back behind its plane: how far from the edge's line, and from where
+    /// to where along the edge, as far as the slab lies beside it.
+    pub turn: Option<[f64; 3]>,
 }
 
 impl CarriedFace {
@@ -11724,6 +11961,55 @@ impl CarriedFace {
                 v(self.across),
                 self.length,
                 other,
+                room,
+            )
+        })
+    }
+
+    /// The space in front of both faces, as far as `room` from the edge's line (the kernel's
+    /// [`solidcore::blend::carried_face::before_both`]): a blend of the edge takes nothing away there.
+    #[must_use]
+    pub fn before_both(&self, room: f64) -> solidcore::blend::carried_face::BehindOther {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        solidcore::blend::carried_face::before_both(
+            v(self.along),
+            v(self.across),
+            self.length,
+            self.other_side,
+            self.other,
+            room,
+        )
+    }
+
+    /// The space over the slab past the face's own end, where that is a smooth turn back (the
+    /// kernel's [`solidcore::blend::carried_face::past_turn`]): a blend that adds material there
+    /// touches the slab where the body turns away from it.
+    #[must_use]
+    pub fn past_turn(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        self.turn.map(|[turn, ..]| {
+            solidcore::blend::carried_face::past_turn(
+                v(self.along),
+                v(self.across),
+                self.length,
+                self.other_side,
+                turn,
+                room,
+            )
+        })
+    }
+
+    /// The part of [`CarriedFace::past_turn`] where a blend cut off at the face's end leaves a
+    /// ledge ([`solidcore::blend::carried_face::ledge_at_turn`]).
+    #[must_use]
+    pub fn ledge_at_turn(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        self.turn.map(|turn| {
+            solidcore::blend::carried_face::ledge_at_turn(
+                v(self.along),
+                v(self.across),
+                self.other_side,
+                turn,
                 room,
             )
         })
@@ -11816,6 +12102,7 @@ fn carried_face_indices(
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
+            turn: c.turn,
         });
     }
     Ok(Ok(out))
@@ -11880,6 +12167,7 @@ fn kernel_carried_face(
         other_side: c.other_side,
         other: None,
         other_turns: None,
+        turn: None,
     }
 }
 
@@ -12350,8 +12638,9 @@ pub fn rolled_off_other_face(
 /// between flat faces, no other concave edge at its ends, no two edges' blends in reach of
 /// each other, unless they lie on one line between the same two planes at one size) and its
 /// section is carried along the edge's line. Where that run would remove an unpicked
-/// span, the section ends at the last picked end on that side. A fill that would weld a
-/// loose solid is built again with that solid's edges on the line as such spans
+/// span, the section ends at the last picked end on that side; where a face of a convex edge
+/// goes on past an end of the edge, the plan ends the section at that end. A fill that would
+/// weld a loose solid is built again with that solid's edges on the line as such spans
 /// ([`solidcore::blend::run_out::RunOut::short_of_loose`]). On a
 /// convex edge, of the body's material within the prism, the pieces that hold the plan's point
 /// inside the blend are cut away, any other piece the prism meets further
@@ -12367,7 +12656,8 @@ pub fn rolled_off_other_face(
 /// its own boundary, `rounds_cross`, and the result proved a solid as `body` is;
 /// [`Contract::Closed`]: the topology test). `body` takes the result only if nothing has opened
 /// it to change since the copy ([`Body::take_from_unchanged`]). The returned native face indices
-/// include each blend's band and the planar end faces of stopped runs.
+/// include each blend's band and the planar end faces of stopped runs and of runs the plan ends
+/// square.
 /// `None`, `body` untouched, where there is no plan or a step gives nothing.
 ///
 /// # Errors
@@ -13310,8 +13600,10 @@ impl Prism {
 
     /// The prism as a body, the faces of it that run-out `p`'s blend makes marked
     /// ([`RunOutMade`]): its blend face, and the flat face at each end that stops short of the
-    /// full run (only a stopped end introduces a face of its own). They are found on the prism
-    /// itself, before any boolean, where each holds the plan's point whole.
+    /// full run or that the plan ends square
+    /// ([`solidcore::blend::run_out::RunOut::makes_end_face`]): only such an end introduces a face
+    /// of its own. They are found on the prism itself, before any boolean, where each holds the
+    /// plan's point whole.
     ///
     /// # Errors
     /// The kernel's errors from the extrusion or the turn, and the face lookups.
@@ -13362,8 +13654,11 @@ impl Prism {
             )?
         };
         let mut on = vec![p.face_point];
-        for (end, full) in [(self.from, p.from), (self.to, p.to)] {
-            if end != full {
+        for ((end, full), square) in [(self.from, p.from), (self.to, p.to)]
+            .into_iter()
+            .zip(p.makes_end_face())
+        {
+            if end != full || square {
                 on.push(p.end_point(end));
             }
         }
