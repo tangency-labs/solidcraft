@@ -481,6 +481,55 @@ fn threaded_bosses_and_chamfered_rods_shell_at_any_size_and_place() {
     }
 }
 
+/// #22792: a threaded stud (M10 x 1.5) and a plain pin of 3 mm on one plate, both 12 high, so that
+/// their ends lie in one plane. Shell opens the ends that are picked and no other: the stud's end
+/// loses the ridge's share when the thread is taken off, more than the pin's whole end holds.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn only_the_picked_end_of_a_stud_beside_a_pin_opens() {
+    all_fixes();
+    let (r, pitch, height, wall) = (5.0, 1.5, 12.0, 1.0);
+    let (root, pin) = (thread_root(r, pitch), 1.5);
+    for (stud_open, pin_open) in [(true, false), (false, true), (true, true)] {
+        let name = format!("stud open {stud_open}, pin open {pin_open}");
+        let mut b = make_box([-30.0, -30.0, -10.0], [60.0, 60.0, 10.0]).unwrap();
+        for part in [
+            threaded(r, pitch, height, 0.0),
+            make_cylinder([15.0, 0.0, 0.0], pin, height).unwrap(),
+        ] {
+            b = crate::boolean::boolean(b, part, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        let o = order(&b);
+        let mut picked = Vec::new();
+        if stud_open {
+            picked.push(face(&b, &o, |bx| bx.min().z > 11.9 && bx.max().x < 10.0));
+        }
+        if pin_open {
+            picked.push(face(&b, &o, |bx| bx.min().z > 11.9 && bx.min().x > 10.0));
+        }
+        let before = volume(&b);
+        shell(&b, &o, &picked, -wall).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{name}"
+        );
+        // each room starts at the plate's, a wall under its top, and ends a wall under its own
+        // end or runs out through it
+        let room = |radius: f64, open: bool| {
+            let long = if open { height + wall } else { height };
+            PI * (radius - wall).powi(2) * long
+        };
+        let expected = 58.0 * 58.0 * 8.0 + room(root, stud_open) + room(pin, pin_open);
+        let hollow = before - volume(&b);
+        assert!(
+            (hollow - expected).abs() < 1e-5,
+            "{name}: {hollow} vs {expected}"
+        );
+    }
+}
+
 /// #22792's split sphere: a ball r 1200 cut to `-240 <= z <= 720`, with a notch r 115 from
 /// `z = -240` up through the top, its axis 960 from the ball's (at (953.12, 114.73)), so the
 /// notch crosses the sphere's seam (`y = 0`) and has its own seam on its outer side.

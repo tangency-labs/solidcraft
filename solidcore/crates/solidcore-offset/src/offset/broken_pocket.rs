@@ -198,7 +198,8 @@ fn pocket(
     }
     // a hole through one face has no corner in its rim: its offset is a hole still
     let mut corner = false;
-    for &e in &rim {
+    'rim: for &e in &rim {
+        k.check_cancelled("offset::broken_pocket")?;
         let ends = edge::start_end_vertices(b, e)?;
         for &g in rim.iter().filter(|&&g| g != e) {
             let others = edge::start_end_vertices(b, g)?;
@@ -211,7 +212,10 @@ fn pocket(
                     on.retain(|f| !faces.contains(f));
                     Ok(on)
                 };
-                corner |= past(e)? != past(g)?;
+                if past(e)? != past(g)? {
+                    corner = true;
+                    break 'rim;
+                }
             }
         }
     }
@@ -277,7 +281,8 @@ fn slack(near: f64) -> f64 {
 }
 
 /// The faces `open` of `b`, which reaches `size` far, in `filled`; `None` where one is not found.
-/// A flat one may have become one with what it was run on by, under that piece's id.
+/// A flat one may have become one with what it was run on by, under that piece's id; not with a
+/// face of `b` that is not open.
 fn openings(b: &Brep, filled: &Brep, open: &[FaceId], size: f64) -> Result<Option<Vec<FaceId>>> {
     let slack = slack(b.tolerance());
     let mut kept = Vec::new();
@@ -289,13 +294,21 @@ fn openings(b: &Brep, filled: &Brep, open: &[FaceId], size: f64) -> Result<Optio
         let Some(on) = plane(b, f)? else {
             return Ok(None);
         };
-        let mut new = Vec::new();
-        for g in filled.faces().ids().filter(|&g| b.face(g).is_err()) {
-            if plane(filled, g)?.is_some_and(|p| {
+        let level = |of: &Brep, g: FaceId| -> Result<bool> {
+            Ok(plane(of, g)?.is_some_and(|p| {
                 p.normal.dot(on.normal) > 0.0
                     && p.normal.cross(on.normal).length() * size <= slack
                     && on.normal.dot(p.origin - on.origin).abs() <= slack
-            }) {
+            }))
+        };
+        for g in b.faces().ids() {
+            if filled.face(g).is_err() && !open.contains(&g) && level(b, g)? {
+                return Ok(None);
+            }
+        }
+        let mut new = Vec::new();
+        for g in filled.faces().ids().filter(|&g| b.face(g).is_err()) {
+            if level(filled, g)? {
                 new.push(g);
             }
         }

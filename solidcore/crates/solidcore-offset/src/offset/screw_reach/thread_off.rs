@@ -20,8 +20,8 @@
 //!
 //! **What replaces it.** The cylinder of the root radius between the two ends, cut by the
 //! chamfers that reach into it. A rod is that core. A thread on a foot is taken off its plane,
-//! which closes over it, and the core is put there instead; the openings are found again on
-//! their planes. A part with several such threads has them replaced one after another.
+//! which closes over it, and the core is put there instead; the openings are found again, the
+//! thread's own cap by its place on the core and the others on their planes. A part with several such threads has them replaced one after another.
 //!
 //! Upstream: none (regularized inner offsets). Deviations: none. No recursion.
 
@@ -150,6 +150,7 @@ fn without_a_thread(
     let mut seen: BTreeSet<FaceId> = BTreeSet::new();
     let mut near: Option<Slack> = None;
     for f in bp1::faces(body, None)? {
+        k.check_cancelled("offset::thread_off")?;
         let Some(motion) = screw(body, f)? else {
             continue;
         };
@@ -161,7 +162,7 @@ fn without_a_thread(
             None => *near.insert(Slack::of(k, body)?),
         };
         // A reading or a proof that fails shows no consumed thread: the ordinary offset runs.
-        let Some(side) = crate::error::ignored(side(body, f, motion, slack))? else {
+        let Some(side) = crate::error::ignored(side(k, body, f, motion, slack))? else {
             continue;
         };
         seen.extend(side.iter().copied());
@@ -205,8 +206,9 @@ fn cap_towards(core: &Brep, way: Vec3) -> Result<Option<FaceId>> {
 }
 
 /// `body` with the thread of `core`, which stands on a plane of the rest, taken off that plane
-/// and the core put there, and the openings `open` found again on their planes; `None` where one
-/// of them is the thread's or is not found again whole.
+/// and the core put there, and the openings `open` found again: the thread's own cap by its place
+/// on the core, any other on its plane. `None` where one is not found again whole, or shares its
+/// plane with a face of the rest that is not open.
 fn on_its_foot(
     k: &mut Kernel,
     body: &Brep,
@@ -214,15 +216,25 @@ fn on_its_foot(
     open: &[FaceId],
     slack: Slack,
 ) -> Result<Option<(Brep, Vec<FaceId>)>> {
+    let (own, others): (Vec<FaceId>, Vec<FaceId>) =
+        open.iter().copied().partition(|f| core.faces.contains(f));
     let mut planes = Vec::new();
-    for &f in open {
+    for &f in &others {
         let Some(p) = plane(body, f)? else {
             return Ok(None);
         };
         planes.push(p);
     }
+    let there = faces_on_planes(body, &planes)?.unwrap_or_default();
+    if there
+        .iter()
+        .any(|f| !open.contains(f) && !core.faces.contains(f))
+    {
+        return Ok(None);
+    }
     let mut base = body.clone_standing_for_self_keeping_definitions()?;
-    let before = openings_area(k, &mut base, open)?;
+    let before = openings_area(k, &mut base, &others)?;
+    let own_before = openings_area(k, &mut base, &own)?;
     let taken = defeature_and_rebuild(
         k,
         &mut base,
@@ -238,17 +250,29 @@ fn on_its_foot(
     let column = core.solid(k, body, slack)?;
     let mut made = as_it_came(k, |k| privately(k, |k| boolean_union(k, base, column)))?;
     made.refresh_cached_topology();
-    let Some(openings) = faces_on_planes(&made, &planes)? else {
+    let Some(mut openings) = faces_on_planes(&made, &planes)? else {
         return Ok(None);
     };
-    let after = openings_area(k, &mut made, &openings)?;
+    openings.sort_unstable();
+    openings.dedup();
+    let mut ends = Vec::new();
+    for (end, way) in [(&core.low, -core.axis), (&core.high, core.axis)] {
+        if end.foot {
+            continue;
+        }
+        let Some(cap) = core.cap_in(&made, end, way, slack)? else {
+            return Ok(None);
+        };
+        openings.retain(|&f| f != cap);
+        if own.contains(&end.face) {
+            ends.push(cap);
+        }
+    }
     // the thread's own cap may lose the ridge's share, no other opening may change
-    let own = open.iter().any(|f| core.faces.contains(f));
-    let kept = if own {
-        after <= before * (1.0 + 1e-9)
-    } else {
-        (after - before).abs() <= 1e-9 * before
-    };
+    let kept = ends.len() == own.len()
+        && openings_area(k, &mut made, &ends)? <= own_before * (1.0 + 1e-9)
+        && (openings_area(k, &mut made, &openings)? - before).abs() <= 1e-9 * before;
+    openings.extend(ends);
     Ok((kept && is_manifold_solid(&made)?).then_some((made, openings)))
 }
 
@@ -274,9 +298,16 @@ fn beside(body: &Brep, f: FaceId) -> Result<BTreeSet<FaceId>> {
 
 /// The faces reached from the thread wall `from` of `body` across edges, through walls swept by
 /// its `motion` and cylinders about its axis.
-fn side(body: &Brep, from: FaceId, motion: &ScrewMotion, slack: Slack) -> Result<BTreeSet<FaceId>> {
+fn side(
+    k: &Kernel,
+    body: &Brep,
+    from: FaceId,
+    motion: &ScrewMotion,
+    slack: Slack,
+) -> Result<BTreeSet<FaceId>> {
     let (mut found, mut todo) = (BTreeSet::from([from]), vec![from]);
     while let Some(f) = todo.pop() {
+        k.check_cancelled("offset::thread_off")?;
         for g in beside(body, f)? {
             let Some(surface) = body.face(g)?.surface.as_ref() else {
                 continue;
@@ -408,6 +439,40 @@ fn round(
 }
 
 impl Core {
+    /// The face of `made`, a body this core stands in, that is the core's end at `end`: it faces
+    /// along `way` at that height and reaches no further from the axis than the core. `None`
+    /// where that is not one face.
+    fn cap_in(&self, made: &Brep, end: &End, way: Vec3, slack: Slack) -> Result<Option<FaceId>> {
+        let mut found = None;
+        for f in bp1::faces(made, None)? {
+            let Some(p) = plane(made, f)? else {
+                continue;
+            };
+            let off = (self.axis.dot(p.origin - self.origin) - end.height).abs();
+            if p.normal.dot(way) <= 0.0 || slack.leaves(p.normal, self.axis) || off > slack.off {
+                continue;
+            }
+            let mut within = true;
+            for e in face_edges(made, f)? {
+                let (from, to) = edge::start_end_vertices(made, e)?;
+                for v in [from, to] {
+                    let Some(v) = v else {
+                        within = false;
+                        continue;
+                    };
+                    let out = (made.vertex(v)?.point - self.origin)
+                        .cross(self.axis)
+                        .length();
+                    within &= out <= self.radius + slack.off;
+                }
+            }
+            if within && found.replace(f).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(found)
+    }
+
     /// The core as a solid that carries the attributes of the thread's root and caps.
     fn solid(&self, k: &mut Kernel, body: &Brep, slack: Slack) -> Result<Brep> {
         // where each chamfer reaches the root's radius, if it does before its cap
