@@ -179,6 +179,66 @@ fn jog_refuses_what_it_cannot_make_and_leaves_the_design_as_it_was() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// The flat sheet a 20 mm jog of [`jog_plate`] takes: two bends of 90° at R + K·T = 2.8 mm, and
+/// the straight wall between them, H - 2R - T = 18 - 4 - 2.
+const JOG_20: f64 = 2.0 * FRAC_PI_2 * 2.8 + 12.0;
+
+#[test]
+fn a_jog_with_too_little_sheet_beside_its_line_says_how_much_it_takes() {
+    let mut s = crate::session();
+    jog_plate(&mut s);
+    let before = s.doc.to_json();
+    // The left side moves unless the case says otherwise, and has `there` mm.
+    let line = |x: f64| json!([[x, 0, 2], [x, 60, 2]]);
+    for (extra, takes, there, side) in [
+        (json!({"points": line(3.0)}), JOG_20, 3.0, "moves"),
+        (json!({"points": line(16.0)}), JOG_20, 16.0, "moves"),
+        (json!({"points": line(9.0), "position": "middle"}), JOG_20 / 2.0, 9.0, "moves"),
+        (json!({"points": line(9.0), "position": "middle", "fixed": [5, 30, 2]}), JOG_20 / 2.0, 9.0, "stays"),
+        (json!({"points": line(20.0), "position": "end", "fixed": [5, 30, 2]}), JOG_20, 20.0, "stays"),
+    ] {
+        let mut q = extra.clone();
+        q["offset"] = json!(20);
+        let e = jog(&mut s, q).unwrap_err().to_string();
+        let says = format!("it takes {takes:.3} mm of flat sheet on the side of its line that {side}, and there is {there:.3} mm");
+        assert!(e.contains(&says), "{extra}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{extra}");
+    }
+}
+
+#[test]
+fn a_jog_on_a_short_tab_counts_the_tab_not_the_plate() {
+    let mut s = crate::session();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Jog", "active": true, "thickness": "2 mm", "k_factor": 0.4, "bend_radius": "2 mm"}));
+    // Two tabs to the left with a slot between them, the upper one 30 mm shorter.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    let outline = json!([[0, 0], [120, 0], [120, 60], [30, 60], [30, 32], [80, 32], [80, 28], [0, 28]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    let e = jog(&mut s, json!({"offset": 20, "points": [[40, 32, 2], [40, 60, 2]]})).unwrap_err().to_string();
+    assert!(e.contains(&format!("it takes {JOG_20:.3} mm")) && e.contains("there is 10.000 mm"), "{e}");
+    // The longer one has room at the same distance from the plate's edge.
+    jog(&mut s, json!({"offset": 20, "points": [[40, 0, 2], [40, 28, 2]]})).unwrap();
+}
+
+#[test]
+fn a_jog_ending_at_its_line_needs_no_bends_width_past_it() {
+    let mut s = crate::session();
+    jog_plate(&mut s);
+    let v = volume(&mut s);
+    // 3 mm past the line, less than one bend's 4.4 mm.
+    jog(&mut s, json!({"offset": 20, "position": "end", "points": [[3, 0, 2], [3, 60, 2]]})).unwrap();
+    let b = bbox(&mut s);
+    let at = |end: &str, k: usize| b[end][k].as_f64().unwrap_or(f64::NAN);
+    // Folded, the two bends and the wall reach 2R + T = 6 mm across where they took `JOG_20` flat.
+    assert!((at("min", 0) - (JOG_20 - 6.0)).abs() < 1e-6, "{b}");
+    assert!((at("max", 2) - at("min", 2) - 20.0).abs() < 1e-6, "{b}");
+    assert_eq!(flat(&mut s)["bends"].as_array().map(Vec::len), Some(2));
+    // Two bends of mean radius 3 mm, against the 2.8 mm the flat allows them.
+    assert!(rel(volume(&mut s), v + 2.0 * FRAC_PI_2 * 0.2 * 2.0 * 60.0) < 1e-6);
+}
+
 #[test]
 fn jog_on_an_unfolded_sheet_asks_to_refold_it() {
     let mut s = crate::session();

@@ -21,6 +21,7 @@ pub use body_transfer::carried_between;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
 pub mod canvas;
+pub mod clash_review;
 mod clipboard;
 pub use clipboard::ClonePlacements;
 pub use clipboard::FaceMap;
@@ -52,6 +53,7 @@ pub mod end_plate;
 pub mod end_plate_mating;
 mod envelope;
 mod eval;
+pub mod export_curves;
 pub mod expr;
 pub mod face_anchor;
 pub mod face_numbers;
@@ -77,6 +79,7 @@ pub mod gpu_plan;
 pub mod gusset;
 pub mod hardware_catalog;
 mod history_names;
+pub mod hole_clearance;
 pub mod hole_reference;
 pub mod ids;
 pub mod import_defects;
@@ -95,6 +98,7 @@ pub mod json_layout;
 pub mod kernel_stamp;
 pub mod library_origin;
 mod lineage;
+pub mod lost_edge;
 pub mod markup_image;
 mod mesh_reconstruct;
 pub mod metadata;
@@ -117,6 +121,7 @@ mod pattern_pieces;
 pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
 pub mod persistent_name;
 pub mod physical_material;
+mod pick_distances;
 mod piece_names;
 pub mod plugin_data;
 pub mod point_cloud;
@@ -127,6 +132,8 @@ mod points;
 mod profile_refs;
 pub mod progress;
 mod refused_faces;
+pub mod round_names;
+pub use round_names::RenamedFaces;
 pub mod routes;
 pub mod worker_scope;
 pub use thread_forms::ScrewThread;
@@ -179,9 +186,14 @@ mod sheet_surface_junction;
 mod sheet_surface_perforation;
 mod sheet_surface_profile;
 mod sheet_surface_shadow;
+mod sheet_surface_sides;
 mod sheet_surface_split;
 mod sheet_surface_tab;
+mod sheet_surface_through;
+mod shell_outward;
+mod size_places;
 pub mod sketch_equation;
+pub mod sketch_pmi;
 pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
@@ -204,6 +216,7 @@ pub use sheet_surface_cuts::Recess;
 pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName};
 pub use sheet_surface_features::{HEM_STOPS_AT_BEND, OUTSIDE_BEND_OPEN};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;
+pub use sheet_surface_through::RUNS_THROUGH;
 pub use surface_sheets::SurfaceSheets;
 mod surface_sheets;
 mod symmetric_thicken_skin_names;
@@ -298,10 +311,13 @@ pub use eval::blend_edge_by_name;
 pub use eval::blend_target;
 pub use eval::bodies_centre;
 pub use eval::body_frame_in;
+pub use eval::boundary_notice;
 pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
+pub use eval::circular_pattern_places;
 pub use eval::curve_pick_error;
+pub use eval::deleted_face_at_point;
 pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
@@ -360,7 +376,6 @@ pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
-pub use eval::surface_edge_names;
 pub use eval::swept_cable_body;
 pub use eval::tab_slot::TabSlotJoint;
 pub use eval::tab_slot::TabSlotLeftOut;
@@ -373,6 +388,7 @@ pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
 pub use eval::to_object_body;
+pub use eval::trusted_edge_name;
 pub use eval::turned_profile_frame;
 pub use eval::with_placed_copies;
 pub use eval::world_body_paths;
@@ -382,13 +398,16 @@ pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
+pub use eval::{HOLE_ALLOWANCE_MODELLED, HoleDrilled, hole_bolt_follows, hole_recess_text};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
+pub use eval::{LooseLettersText, loose_letters_parts};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
-pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
+pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
-pub use eval::{installation_now, solved_shape};
+pub use eval::{installation_now, part_frame, solved_shape};
+pub use eval::{patch_names_kept, surface_edge_names};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use eval::{sheet_walls, sheet_walls_in_use};
@@ -408,6 +427,12 @@ pub use params::UserParameterGroup;
 pub use params::UserParameterGroups;
 pub use params::cycles;
 pub use params::name_words_match;
+pub use pick_distances::SavedInputs;
+pub use pick_distances::SavedWith;
+pub use pick_distances::in_file;
+pub use pick_distances::settle_recorded;
+pub use pick_distances::sheet_of_places;
+pub use pick_distances::sheet_of_places_gone;
 pub use points::Dir;
 pub use points::FacePick;
 pub use points::Position;
@@ -420,6 +445,9 @@ pub use shaft_spline::SplineMaster;
 pub use shaft_spline::SplineNumbers;
 pub use shaft_spline::SplinePlan;
 pub use shaft_spline::SplineRefusal;
+pub use size_places::SizePlace;
+pub use size_places::SizePlaces;
+pub use size_places::places_problem;
 pub use solidcraft_feature_sheet_metal as develop;
 pub use solidcraft_kernel as kernel;
 pub use solidcraft_sketch as sketch;
@@ -441,8 +469,10 @@ pub enum DocError {
     /// A stored reference (a face or edge name, a piece of a split face) no longer finds exactly
     /// what it named: the feature using it fails, and the user picks it again. `feature` is
     /// empty until the evaluation of the feature fills it in ([`DocError::in_feature`]).
-    #[error("{}", reselect_message(feature, reference))]
-    Reselect { feature: String, reference: String },
+    /// `lost` describes what is gone by the features it came from, where the reference's own name
+    /// would tell the user nothing.
+    #[error("{}", reselect_message(feature, reference, lost.as_deref()))]
+    Reselect { feature: String, reference: String, lost: Option<String> },
     /// An id or index read from a body's record or a sheet's own lists names no entry there:
     /// `what` (say "face") number `index`, where the list holds `count`. The data naming it is
     /// stale or corrupt; the operation fails instead of reading past the list.
@@ -639,14 +669,19 @@ impl DocError {
     /// A feature's `reference` that no longer finds what it named ([`DocError::Reselect`]), for
     /// the feature being evaluated.
     pub fn reselect(reference: impl Into<String>) -> Self {
-        DocError::Reselect { feature: String::new(), reference: reference.into() }
+        DocError::Reselect { feature: String::new(), reference: reference.into(), lost: None }
+    }
+
+    /// [`DocError::reselect`], also saying what was lost ([`reselect_lost`] reads it back).
+    pub fn reselect_described(reference: impl Into<String>, lost: impl Into<String>) -> Self {
+        DocError::Reselect { feature: String::new(), reference: reference.into(), lost: Some(lost.into()) }
     }
 
     /// This error, raised while feature `feature` was evaluated: a [`DocError::Reselect`] or
     /// [`DocError::LostProjections`] names it.
     pub fn in_feature(self, feature: &str) -> Self {
         match self {
-            DocError::Reselect { feature: f, reference } if f.is_empty() => DocError::Reselect { feature: feature.into(), reference },
+            DocError::Reselect { feature: f, reference, lost } if f.is_empty() => DocError::Reselect { feature: feature.into(), reference, lost },
             DocError::LostProjections { feature: f, links } if f.is_empty() => DocError::LostProjections { feature: feature.into(), links },
             other => other,
         }
@@ -657,23 +692,54 @@ impl DocError {
 /// patches' names and a `)` (`format/v99/patch-3d-loop-arc-names.rs`).
 pub(crate) const LOST_CHAIN: &str = "lost-tangent-chain(";
 
-/// What a feature that lost a reference says ([`DocError::Reselect`]).
-fn reselect_message(feature: &str, reference: &str) -> String {
+/// What a feature that lost a reference says ([`DocError::Reselect`]), with what is gone where that
+/// is known, and the way to pick it again where the feature has none of the usual ones.
+fn reselect_message(feature: &str, reference: &str, lost: Option<&str>) -> String {
     let feature = if feature.is_empty() { "this feature" } else { feature };
     if let Some(patches) = reference.split_once(LOST_CHAIN).and_then(|(_, rest)| rest.strip_suffix(')')) {
         return format!(
             "{feature}: it was saved with a side of `{patches}` and with other edges it followed round their outlines, and can't keep both; edit it and select the rest of those outlines"
         );
     }
-    format!("{feature}: the reference `{reference}` no longer exists as it was picked; reselect it")
+    let lost = lost.map(|lost| format!("{RESELECT_LOST}{lost}{RESELECT_LOST_END}")).unwrap_or_default();
+    format!("{feature}: the reference `{reference}{RESELECT_END}{lost}{}", reselect_tip(reference))
+}
+
+const RESELECT_END: &str = "` no longer exists as it was picked; reselect it";
+const RESELECT_LOST: &str = " (lost: ";
+const RESELECT_LOST_END: &str = ")";
+
+/// How a [`DocError::Reselect`] message ends, where the feature has a way of its own to pick the
+/// reference again.
+fn reselect_tip(reference: &str) -> String {
+    tspline_surface::LostTip::of(reference).map_or_else(String::new, |tip| format!(". Tip: {}", tip.text()))
+}
+
+/// A [`DocError::Reselect`] message read back: the feature, the reference, and the description of
+/// what is gone where it has one. The tip may be missing: a design saved before there was one keeps
+/// its message as it was.
+fn read_reselect(text: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (feature, rest) = text.split_once(": the reference `")?;
+    // The reference can be a name the user typed, so it ends where the sentence goes on.
+    let (reference, rest) = rest.split_once(RESELECT_END)?;
+    let rest = rest.strip_suffix(reselect_tip(reference).as_str()).unwrap_or(rest);
+    if rest.is_empty() {
+        return Some((feature, reference, None));
+    }
+    let lost = rest.strip_prefix(RESELECT_LOST)?.strip_suffix(RESELECT_LOST_END)?;
+    Some((feature, reference, Some(lost)))
 }
 
 /// The feature and the reference of a [`DocError::Reselect`] message, read back from its text
-/// (a feature's error is kept as text): `None` for any other message.
+/// (a feature's error is kept as text): `None` for any other message. The tip may be missing: a
+/// design saved before there was one keeps its message as it was.
 pub fn reselect_parts(text: &str) -> Option<(&str, &str)> {
-    let (feature, rest) = text.split_once(": the reference `")?;
-    let reference = rest.strip_suffix("` no longer exists as it was picked; reselect it")?;
-    Some((feature, reference))
+    read_reselect(text).map(|(feature, reference, _)| (feature, reference))
+}
+
+/// The description of what is gone in a [`DocError::Reselect`] message, where it has one.
+pub fn reselect_lost(text: &str) -> Option<&str> {
+    read_reselect(text)?.2
 }
 
 const LOST_ONE: &str = " is lost; delete the projection or project it again";
