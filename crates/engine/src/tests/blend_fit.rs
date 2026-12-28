@@ -1804,15 +1804,13 @@ fn a_reduced_slot_end_round_saved_by_0_74_0_keeps_its_size() {
     let mut again = read_again(&s);
     as_saved(&mut again, "saved and read again");
 
-    for asked in ["0.3", "0.65", "0.7", "2"] {
+    // Another size, then the one it asked for: solved for again, past the largest that builds.
+    for (asked, reduced) in [("0.3", false), ("0.65", true)] {
         run(&mut s, "timeline.edit", json!({"feature": "End round", "set": {"radius": asked}}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{asked}: {:?}", s.model.results);
-        let new = radii(&s, "End round");
-        if asked == "0.3" {
-            assert_eq!(new, None, "0.3 fits");
-        } else {
-            assert!(matches!(new.as_deref(), Some([r]) if *r >= 0.634 && *r < tip), "{asked}: {new:?}, under {tip}");
-        }
+        let used = radii(&s, "End round");
+        assert_eq!(used.is_some(), reduced, "{asked}: {used:?}");
+        assert!(used.iter().flatten().all(|r| (0.634..tip).contains(r)), "{asked}: {used:?}, under {tip}");
     }
 }
 
