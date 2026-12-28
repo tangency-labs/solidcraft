@@ -17987,7 +17987,8 @@ mod tests {
 
     /// `fair-wavy-sheet-with-a-hole-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`)
     /// from the first sheet above. The release moved the surface away under the hole's edge. It opens as
-    /// saved, says that the sheet came out differently, and Undo shows the hole's edge on its surface.
+    /// saved. A sheet with an edge off its surface can't be kept as a body of its own, so the open says
+    /// that it came out differently and shows it rebuilt, with the hole's edge on its surface.
     #[cfg(feature = "solidcore")]
     #[test]
     fn a_faired_sheet_with_a_hole_saved_by_0_75_0_is_said_and_made_again() {
@@ -18005,9 +18006,8 @@ mod tests {
         assert!(off(&opened) > 0, "0.75.0 left the hole's edge off the surface");
         let saved = area(&opened, "S");
         let said = opened.settle_recheck(true).join(" ");
-        assert!(said.contains("S came out differently"), "{said}");
-        assert_eq!(area(&opened, "S"), saved, "kept as 0.75.0 saved it");
-        run(&mut opened, "edit.undo", json!({}));
+        assert!(said.contains("S came out differently") && said.contains("it is shown as rebuilt"), "{said}");
+        assert_ne!(area(&opened, "S"), saved, "the sheet is rebuilt");
         assert_eq!(off(&opened), 0, "every edge lies on the surface again");
     }
 
