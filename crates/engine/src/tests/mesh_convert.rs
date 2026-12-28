@@ -2029,7 +2029,7 @@ fn a_part_that_an_edit_of_the_import_adds_takes_the_first_ones_looks() {
     run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
     run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
     run(&mut s, "material.assign", json!({"bodies":["Mesh (2)"],"material":"Aluminum"}));
-    let (FeatureKind::MeshImport { meshes, .. }, id) = (import(&three).1, import(&s).0) else { unreachable!() };
+    let (FeatureKind::MeshImport { meshes, .. }, id) = (import(&three).1, import(&s).0) else { panic!("the import of the mesh") };
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"meshes": serde_json::to_value(&meshes).unwrap()}}));
     assert_no_errors(&s);
     assert_eq!(body_names(&s), ["Mesh", "Mesh (2)", "Mesh (3)"]);
