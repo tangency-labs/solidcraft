@@ -664,6 +664,12 @@ impl FilletCorner {
         self.vertex
     }
 
+    /// Whether one blend ends here, and no other goes on or meets it (one filleted edge use).
+    #[must_use]
+    pub(crate) fn ends_one_blend(&self) -> bool {
+        matches!(self.solver_eus.as_deref(), Some([_]))
+    }
+
     /// `GetSetBackDist`.
     #[must_use]
     pub const fn set_back_dist(&self) -> f64 {

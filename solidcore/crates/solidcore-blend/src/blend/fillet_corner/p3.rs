@@ -3877,13 +3877,13 @@ mod tests {
         let fil = add_eu(&mut b, e_fil, OrientType::Same, v);
         let fil_radial = add_eu(&mut b, e_fil, OrientType::Opposite, w);
         let side1 = add_eu(&mut b, e_side, OrientType::Same, v);
-        let _side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
+        let side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
         // the clockwise neighbour of the filleted edge use and the counter-clockwise
         // neighbour of its radial coincide: the 2x1 case, the second side is its mate
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
         // Create's walk closes through the mate's clockwise neighbour
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(
@@ -3993,7 +3993,7 @@ mod tests {
             v,
             EdgeuseOwner::Loopuse(None),
         );
-        let _side1_mate = add_eu(
+        let side1_mate = add_eu(
             &mut b,
             e_side,
             OrientType::Opposite,
@@ -4002,7 +4002,7 @@ mod tests {
         );
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(

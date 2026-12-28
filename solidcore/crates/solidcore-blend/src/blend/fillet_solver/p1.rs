@@ -775,6 +775,10 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// Not upstream (tangency-labs/solidcraft#41907): where the next solve of a rail's end on a
+    /// side edge (`rail_edgeuse_intersect`) starts on the other rail's surface, instead of where
+    /// the guess on the side edge drops onto it.
+    pub(crate) other_rail_start: Option<Point2>,
     /// Smooth seams, by rail, when a pair of contact stations reversed order.
     pub(crate) crossed_seams: Option<[EdgeId; 2]>,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
@@ -984,6 +988,7 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            other_rail_start: None,
             crossed_seams: None,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
