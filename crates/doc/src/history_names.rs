@@ -313,10 +313,12 @@ fn keep_rim_names(mut names: Names, then: Option<Vec<String>>) -> Names {
     let Some(then) = then else { return names };
     let taken: BTreeSet<&str> =
         names.faces.iter().chain(names.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases))).map(String::as_str).collect();
-    for ((now, info), then) in names.faces.iter().zip(&mut names.info).zip(&then) {
-        let kept = info.former.as_deref().is_some_and(|f| !names_rim_by_bend(f));
-        if !kept {
-            info.former = (now != then && names_rim_by_bend(then) && !taken.contains(then.as_str())).then(|| then.clone());
+    let formers: Vec<Option<String>> = (names.faces.iter().zip(then))
+        .map(|(now, then)| (*now != then && names_rim_by_bend(&then) && !taken.contains(then.as_str())).then_some(then))
+        .collect();
+    for (info, former) in names.info.iter_mut().zip(formers) {
+        if info.former.as_deref().is_none_or(names_rim_by_bend) {
+            info.former = former;
         }
     }
     names
