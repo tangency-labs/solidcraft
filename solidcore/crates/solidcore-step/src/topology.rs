@@ -1003,7 +1003,9 @@ fn read_at_joined<'a>(
     let solid = b
         .finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }, joined)
         .and_then(|mut solid| {
-            if kind == Kind::Voids && !skipped && !sheets {
+            // not doubled facets kept as open surfaces ([`Assembly::finish_exterior_facets`]):
+            // each is a shell of its own there, and none encloses the others
+            if kind == Kind::Voids && !skipped && !sheets && !solid.sheet {
                 leave_outside_voids(&mut solid)?;
             }
             let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();

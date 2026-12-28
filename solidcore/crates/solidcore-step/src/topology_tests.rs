@@ -6055,6 +6055,14 @@ fn a_solid_with_a_void() {
     }
 }
 
+/// A reader that makes no trims.
+struct NoTrims;
+impl Trims for NoTrims {
+    fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        Err("no trims".into())
+    }
+}
+
 /// A file in millimetres or inches, with the same source coordinates in either unit.
 fn void_file(mut w: W, solid: u64, inch: bool) -> p21::Exchange {
     if !inch {
@@ -6101,7 +6109,11 @@ fn a_void_proved_outside_its_outer_shell_is_left_out_with_a_note() {
             assert_eq!(s.brep.faces.len(), if outside { 6 } else { 12 });
             assert_eq!(s.notes.iter().any(|n| n.contains("void shell lies wholly outside")), outside, "{:?}", s.notes);
             if outside {
+                // the block's own faces, as the file numbers them (written before any void)
+                let (whole, _) = block_with_voids(&[([-1.0; 3], [1.0; 3])], inch);
+                let block: HashSet<u64> = one_solid(&whole).face_origin.iter().copied().take(6).collect();
                 assert_eq!(s.face_origin.len(), 6);
+                assert_eq!(s.face_origin.iter().copied().collect::<HashSet<u64>>(), block);
                 assert_eq!(s.edge_origin.len(), s.brep.edges.len());
                 assert!(!s.enclosing_shell_first);
                 assert!(s.notes.iter().any(|n| n.starts_with("6 faces not imported:")), "{:?}", s.notes);
@@ -6138,6 +6150,11 @@ fn leaving_out_one_exterior_void_keeps_the_interior_void() {
         assert_eq!(s.brep.shells.len(), 2);
         assert_eq!(s.brep.faces.len(), 12);
         assert!(s.enclosing_shell_first);
+        // The block's and the second void's faces as the file numbers them, none of the first's.
+        let (both, _) = block_with_voids(&[([2.0, -1.0, -1.0], [4.0, 1.0, 1.0]), ([-1.0; 3], [1.0; 3])], inch);
+        let origins = one_solid(&both).face_origin;
+        let kept: HashSet<u64> = origins.iter().take(6).chain(origins.iter().skip(12)).copied().collect();
+        assert_eq!(s.face_origin.iter().copied().collect::<HashSet<u64>>(), kept);
         let (volume, check) = volume_and_check(&s);
         // Only the interior 2³ cavity removes material from the 10³ block.
         assert!((volume - 992.0 * det::powi(scale, 3)).abs() < 1e-6 * det::powi(scale, 3), "{volume}");
