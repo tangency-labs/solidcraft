@@ -5718,8 +5718,16 @@ fn span_points(
     let p = points.len().checked_sub(1)?;
     let first = k.checked_sub(p)?;
     let knot = |i: usize| u.get(i).copied();
-    // (`α x + (1 - α) y`, each coordinate cut to the hull of the two)
+    // (`α x + (1 - α) y`, each coordinate cut to the hull of the two; `x` or `y` itself, as it is
+    // stored, for an `α` of exactly 1 or 0 (#37028): the arithmetic would round it at each level,
+    // 1.75e-11 mm at 1200 mm on a net of degree 12 whose points are its patch's but for one)
     let blend = |x: [Ivl; 4], y: [Ivl; 4], t: Ivl| -> [Ivl; 4] {
+        if t == Ivl::from(1.0) {
+            return x;
+        }
+        if t == Ivl::from(0.0) {
+            return y;
+        }
         let rest = Ivl::from(1.0) - t;
         let mut out = x;
         for ((z, x), y) in out.iter_mut().zip(x).zip(y) {
@@ -5742,8 +5750,15 @@ fn span_points(
                 if !den.is_positive() {
                     return None;
                 }
-                let al = (t - Ivl::from(lo)) / den;
-                let al = Ivl::new(al.lo.max(0.0), al.hi.min(1.0));
+                // (at a knot of the span exactly 0 or 1: the quotient would be a rounding off)
+                let al = if t == Ivl::from(lo) {
+                    Ivl::from(0.0)
+                } else if t == Ivl::from(hi) {
+                    Ivl::from(1.0)
+                } else {
+                    let al = (t - Ivl::from(lo)) / den;
+                    Ivl::new(al.lo.max(0.0), al.hi.min(1.0))
+                };
                 *d.get_mut(i)? = blend(*d.get(i)?, *d.get(i - 1)?, al);
             }
         }
@@ -5860,11 +5875,8 @@ fn composed_segment_bound(
         .iter()
         .map(|&[x, y, _, w]| [x, y, w])
         .collect();
-    // (the reference point: the curve segment's first point, for every piece of it: a chain's
-    // own point, else a point of its enclosure; any point will do, the move changes no
-    // difference)
-    let [rx, ry, rz, rw] = cw.first()?.map(|c| c.lo);
-    let reference = [rx / rw, ry / rw, rz / rw].map(Ivl::from);
+    // (the reference point: the curve segment's first point, for every piece of it)
+    let reference = first_point(&cw)?;
     let cw = bezier_part(&cw, c_span, [a, b])?;
     let tw = bezier_part(&tw, w_span, [a, b])?;
     let mut cuts = COMPOSED_MAX_CUTS;
@@ -5945,6 +5957,14 @@ fn composed_piece_bound(
             }
         }
     }
+    // (#37028: with `refine`, the points are taken from the piece's own first point. The rounding
+    // of a difference grows with the distance to the reference, up to a quarter circle for the
+    // segment's first point: 5e-11 mm at 1200 mm, against 1e-11)
+    let reference = if refine.is_some() {
+        first_point(cw)?
+    } else {
+        reference
+    };
     let (p, q) = (net.p, net.q);
     let r = tw.len().checked_sub(1)?;
     let [ku, kv] = knots;
@@ -6191,6 +6211,14 @@ fn hull_along(tw: &[[Ivl; 3]], c: usize) -> Option<Ivl> {
         hi = hi.max(x.hi);
     }
     (lo.is_finite() && hi.is_finite() && lo <= hi).then(|| Ivl::new(lo, hi))
+}
+
+/// The first point of a curve's homogeneous points `cw`, for [`from_reference`]: a stored
+/// point's own numbers, else a point of its enclosure; any point will do, the move changes no
+/// difference.
+fn first_point(cw: &[[Ivl; 4]]) -> Option<[Ivl; 3]> {
+    let [x, y, z, w] = cw.first()?.map(|c| c.lo);
+    Some([x / w, y / w, z / w].map(Ivl::from))
 }
 
 /// The homogeneous point `h` taken from the point `reference`: `(x - r w, w)`.
