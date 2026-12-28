@@ -660,6 +660,37 @@ fn a_box_beside_another_along_a_bend_takes_its_share_of_the_bend() {
     assert!((exact_volume(&old) - 12558.7954).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
 
+/// A box over a bend's end and the plate on both sides of its bend relief, its wall level with the
+/// relief's floor: refused ("cutting the flat: ... planar regions: solidcore failed"), where 1e-7
+/// off that level it was cut. 60 x 40 x 2 plate, inside radius 2, a flange 15 high with its ends 6
+/// in from the corners, the reliefs 2 wide down to y = 35. The box takes the 5 mm strip left of the
+/// relief from `from` to x = 4, and right of it to `to` 1 mm of the plate, the bend's quarter ring
+/// and 11 mm of the flange for each mm from x = 6.
+#[test]
+fn a_cut_level_with_a_bend_reliefs_floor_is_cut() {
+    let each_mm = 2.0 + PI / 4.0 * (4.0_f64.powi(2) - 2.0_f64.powi(2)) + 22.0;
+    for (from, to) in [(3.0, 20.0), (0.5, 10.0), (3.9, 40.0)] {
+        for floor in [35.0, 35.0 + 1e-6] {
+            let mut s = session();
+            rule(&mut s, "R", 2.0, 0.44, 2.0, 0.5);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+            let flange = json!({"edges": [[30, 40, 2]], "height": 15, "start_setback": 6, "end_setback": 6, "bend_relief_shape": "rectangular"});
+            run(&mut s, "sheet.flange", flange);
+            let whole = exact_volume(&s);
+            run(&mut s, "solid.box", json!({"corner": [from, floor, -5], "length": to - from, "width": 20, "height": 40, "operation": "cut"}));
+            let want = whole - (4.0 - from) * 5.0 * 2.0 - (to - 6.0) * each_mm;
+            assert!((exact_volume(&s) - want).abs() < 1e-3, "{from} to {to}, y {floor}: {} vs {want}", exact_volume(&s));
+            assert!(s.model.state().bodies[0].body.validity().is_empty(), "{from} to {to}, y {floor}");
+            run(&mut s, "sheet.unfold", json!({}));
+            run(&mut s, "sheet.refold", json!({}));
+            assert!((exact_volume(&s) - want).abs() < 1e-3, "{from} to {to}, y {floor}, refolded: {} vs {want}", exact_volume(&s));
+        }
+    }
+}
+
 /// The second of two boxes along a bend can leave a strip of the flange beside the first, loose at
 /// the sheet's side. It stays, also where it is narrower than the sheet is thick, as a bore's band
 /// past a panel's face is. 2 mm sheet, inside radius 3, the flange's flat from z 5 to 30.
@@ -4243,4 +4274,40 @@ fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
     assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
+}
+
+/// #42424: an L, shortened by a cut across its bend, a flange on the cut edge and a flange on the
+/// end of that one. Laid flat the second reaches over what the cut took, and was clipped or lost.
+#[test]
+fn a_flange_on_a_flange_on_a_cut_edge_is_whole() {
+    for cut in [5.0, 25.0, 30.0] {
+        let mut s = session();
+        rule(&mut s, "R", 1.0, 0.3, 1.0, 0.5);
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 30], [0, 0], [100, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "contour", "sketch": "S", "curves": ["l1", "l2"], "distance": "100 mm", "orientation": "side1", "name": "Base"}),
+        );
+        run(&mut s, "sketch.create", json!({"name": "C", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, -5], [105, -5], [105, cut], [-5, cut]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "C", "operation": "cut", "through_all": true, "through_all2": true, "name": "Cut"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[50, cut, -1]], "angle": "90 deg", "height": "20 mm", "position": "inside", "start_setback": "20 mm", "end_setback": "20 mm", "name": "F1"}),
+        );
+        let volume = |s: &Session| solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).map_or(f64::NAN, |m| m.volume);
+        let before = volume(&s);
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[50, cut, -20]], "angle": "90 deg", "height": "12 mm", "position": "inside", "name": "F2"}),
+        );
+        let added = volume(&s) - before;
+        assert!((added - 611.02).abs() < 0.05, "cut to {cut}: F2 adds {added}");
+    }
 }

@@ -29,7 +29,7 @@
 
 use cad_geom::cylinder::plane_square_through_wall;
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains, on_turn_near, orient_open_chain as orient_chain, unhook_ends};
+use cad_geom::loop_close::{OpenChain, close_chains, on_turn_near, orient_open_chain as orient_chain, parted_by_runs, unhook_ends};
 use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
@@ -1281,9 +1281,14 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
                 // outline (a wall in one plane with an older cut's is one face with it, #40692).
                 segs = cad_geom::loop_close::without_runs_along(segs, &outline, r.tol);
                 let probe = orient_open_chain(r, &pieces, &cycle, &mut segs, around, &broken)?;
-                chain_juncs.extend(segs.first().map(Seg2::start));
-                chain_juncs.extend(segs.last().map(Seg2::end));
-                open_chains.push((segs, chain_juncs, probe));
+                // Nor is a stretch between its ends that does (its wall level with the floor of a
+                // bend relief it runs past on both sides).
+                for OpenChain { segs, probe } in parted_by_runs(OpenChain { segs, probe }, &outline, r.tol, probe_step(r)) {
+                    let mut juncs = std::mem::take(&mut chain_juncs);
+                    juncs.extend(segs.first().map(Seg2::start));
+                    juncs.extend(segs.last().map(Seg2::end));
+                    open_chains.push((segs, juncs, probe));
+                }
             }
         }
         if !open_chains.is_empty() {
@@ -1490,6 +1495,11 @@ fn cycle_to_segs(
     Ok(Some((segs, junctions)))
 }
 
+/// How far into the hole a point beside a chain of its outline is taken.
+fn probe_step(r: &Reader) -> f64 {
+    (r.step * 0.05).max(r.tol * 100.0).min(0.05)
+}
+
 /// Orients an open chain of the outline so that the hole lies on its left, as a boundary loop
 /// run counter-clockwise has its material, and gives a point of the hole beside it. The sheet's
 /// part is the steps: an interior point of the chain's walls moved a step into the hole along the
@@ -1503,7 +1513,7 @@ fn orient_open_chain(
     around: f64,
     broken: &dyn Fn() -> String,
 ) -> Result<Vec2, String> {
-    let h = (r.step * 0.05).max(r.tol * 100.0).min(0.05);
+    let h = probe_step(r);
     let mut steps: Vec<[Vec2; 2]> = Vec::new();
     for &(k, _) in cycle {
         let Piece(pts, _, wall) = nth(pieces, k, "outline piece")?;
