@@ -1649,8 +1649,9 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         }
     }
     let before = Before::take(s)?;
-    // The bodies the link has in the same frame, for what the design keeps on their faces.
-    let in_frame = |b: &&ModelBody| sc.bodies.contains(&b.name) && s.doc.model_body_component(b) == comp && s.doc.model_body_offset(b).is_none();
+    // The bodies the link has in the same frame, for what the design keeps on their faces: the component's own,
+    // not its subcomponents'. (One whose offset moves it is refused below: the design would look different.)
+    let in_frame = |b: &&ModelBody| sc.bodies.contains(&b.name) && s.doc.model_body_component(b) == comp;
     let was: Vec<ModelBody> = state.bodies.iter().filter(in_frame).cloned().collect();
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, sc);

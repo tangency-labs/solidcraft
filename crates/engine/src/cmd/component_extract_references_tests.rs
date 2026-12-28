@@ -1,8 +1,10 @@
 //! Named selections and annotations on the faces of a part, through Extract to File and Break Link (#42756), and
 //! through Change Part Size and Edit Gear (#42641).
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_doc::naming::{edge_names, face_names, vertex_names};
+use solidcraft_doc::ModelBody;
+use solidcraft_doc::naming::{edge_names, edge_names_at, face_names, vertex_index_at, vertex_names};
 
 use crate::Session;
 
@@ -38,6 +40,29 @@ fn read(s: &mut Session) -> (Vec<String>, u64, u64) {
     let status = rows.map(|row| row["status"].as_str().unwrap().to_string()).collect();
     let applied = run(s, "named_selection.apply", json!({"selection": "Kept"}));
     (status, applied["selected"].as_u64().unwrap(), applied["skipped"].as_u64().unwrap())
+}
+
+/// The projection `link` names the face, edge or vertex of `b` that is at `at`, and the edges round its face.
+#[track_caller]
+fn projected_where_it_was(b: &ModelBody, link: &solidcraft_sketch::Link, at: [f64; 3]) {
+    let at = Vec3::from(at);
+    assert_eq!(link.source.bodies(), [b.name.as_str()], "{link:?}");
+    let (faces, edges) = (face_names(b), edge_names(b));
+    match (&link.face_name, &link.edge_name, &link.vertex_name) {
+        (Some(face), None, None) => {
+            let i = solidcraft_doc::appearance::face_index_at(b, at).unwrap();
+            assert_eq!(*face, faces[i], "{link:?}");
+            // (an edge is named after both its faces)
+            let mut round: Vec<&String> = edges.iter().filter(|edge| edge.split('|').any(|of| of == face)).collect();
+            let mut kept: Vec<&String> = link.curve_edges.iter().collect();
+            round.sort();
+            kept.sort();
+            assert_eq!((kept, 4), (round, link.curve_edges.len()), "{link:?}");
+        }
+        (None, Some(edge), None) => assert_eq!([edge.clone()], edge_names_at(b, &[at])[..], "{link:?}"),
+        (None, None, Some(vertex)) => assert_eq!(*vertex, vertex_names(b)[vertex_index_at(b, at).unwrap()], "{link:?}"),
+        _ => panic!("{link:?}"),
+    }
 }
 
 fn all_ok(n: usize) -> (Vec<String>, u64, u64) {
@@ -89,7 +114,7 @@ fn what_is_kept_on_a_parts_faces_follows_extract_and_break_link() {
         let state = s.model.state();
         let b = state.body("LidBody").unwrap();
         let top_now = {
-            let i = solidcraft_doc::appearance::face_index_at(b, cad_values::Vec3::new(25.0, 5.0, 8.0)).unwrap();
+            let i = solidcraft_doc::appearance::face_index_at(b, Vec3::new(25.0, 5.0, 8.0)).unwrap();
             face_names(b)[i].clone()
         };
         let datum = s.doc.annotations.plane(front).unwrap().datums[0].controls.clone();
@@ -97,12 +122,9 @@ fn what_is_kept_on_a_parts_faces_follows_extract_and_break_link() {
         assert_eq!((face.name.as_str(), face.origin_feature), (top_now.as_str(), b.feature), "{case}");
         let links = &s.doc.annotations.plane(on_top).unwrap().sketch.links;
         assert_eq!(links.len(), 3, "{case}");
-        let (faces, edges, vertices) = (face_names(b), edge_names(b), vertex_names(b));
-        for link in links {
-            assert!(link.face_name.iter().all(|n| *n == top_now) && link.edge_name.iter().all(|n| edges.contains(n)), "{case}: {link:?}");
-            assert!(link.vertex_name.iter().all(|n| vertices.contains(n)) && link.curve_edges.iter().all(|n| edges.contains(n)), "{case}: {link:?}");
-        }
-        assert!(faces.contains(&top_now));
+        projected_where_it_was(b, &links[0], [15.0, 0.0, 8.0]);
+        projected_where_it_was(b, &links[1], [25.0, 5.0, 8.0]);
+        projected_where_it_was(b, &links[2], [30.0, 20.0, 8.0]);
 
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(read(&mut s), all_ok(6), "{case}: undone");
@@ -140,30 +162,73 @@ fn what_is_kept_on_a_second_placement_follows_too() {
     assert_eq!(read(&mut s), all_ok(2), "link broken");
 }
 
-/// Behind a link each piece of a body is a body of its own: what was kept on the second piece is on that body.
+/// Behind a link each piece of a body is a body of its own: what was kept on the second piece is on that body, also
+/// what is projected from it and what was selected on a second placement.
 #[test]
 fn what_is_kept_on_a_piece_of_a_body_goes_to_the_body_of_that_piece() {
     let dir = crate::tests::Folder::new("extract-references-pieces");
     let mut s = Session::default();
     // 0.5 mm apart: the nearest face to a point of the one is easily the other's.
     let (pair, _) = part(&mut s, "Pair", 10.0, &[0.0, 10.5]);
+    run(&mut s, "occurrence.copy", json!({"component": pair, "translate": [0, 50, 0]}));
     let front = plane(&mut s, pair, "Front", json!({"view": "front"}));
+    let flat = plane(&mut s, pair, "Flat", json!({"plane": "XY"}));
     let on = |s: &mut Session, letters: &str, x: i32| {
         run(s, "annotation.datum.add", json!({"plane": front, "controls": {"face": [x, 5, 8]}, "at": [30, 20], "letters": letters}));
     };
     on(&mut s, "A", 5);
     on(&mut s, "B", 11);
-    let items = json!([{"type": "face", "body": "PairBody", "point": [5, 5, 8]}, {"type": "face", "body": "PairBody", "point": [11, 5, 8]}]);
+    let refs = json!([{"edge": [15.5, 0, 8]}, {"face": [11, 5, 8]}, {"vertex": [10.5, 20, 8]}]);
+    run(&mut s, "sketch.project", json!({"sketch": flat, "refs": refs}));
+    let copy = {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().find(|b| b.name != "PairBody").unwrap().name.clone()
+    };
+    let items = json!([{"type": "face", "body": "PairBody", "point": [11, 5, 8]}, {"type": "face", "body": copy, "point": [11, 55, 8]}]);
     run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
-    assert_eq!(read(&mut s), all_ok(3));
+    assert_eq!(read(&mut s), all_ok(4));
     let out = run(&mut s, "component.extract", json!({"component": pair, "path": dir.path("pair.sc")}));
-    assert_eq!(read(&mut s), all_ok(3), "{out}");
-    let bodies: Vec<String> =
-        s.doc.annotations.plane(front).unwrap().datums.iter().map(|d| d.controls.reference().unwrap().body().to_string()).collect();
+    assert_eq!(read(&mut s), all_ok(4), "{out}");
+    let datums = &s.doc.annotations.plane(front).unwrap().datums;
+    let bodies: Vec<String> = datums.iter().map(|d| d.controls.reference().unwrap().body().to_string()).collect();
     assert_ne!(bodies[0], bodies[1], "{out}");
     let state = s.model.state();
     for (body, x) in bodies.iter().zip([0.0, 10.5]) {
         assert!((state.body(body).unwrap().body.exact_bounds().unwrap().min.x - x).abs() < 1e-6, "{body}");
+    }
+    let second = state.body(&bodies[1]).unwrap();
+    let links = &s.doc.annotations.plane(flat).unwrap().sketch.links;
+    assert_eq!(links.len(), 3);
+    for (link, at) in links.iter().zip([[15.5, 0.0, 8.0], [11.0, 5.0, 8.0], [10.5, 20.0, 8.0]]) {
+        projected_where_it_was(second, link, at);
+    }
+    // Each selected face is on the second piece, in its own placement.
+    let world = s.world_state().unwrap();
+    for (item, y) in s.doc.named_selections[0].items.iter().zip([0.0, 50.0]) {
+        let min = world.body(item["body"].as_str().unwrap()).unwrap().body.exact_bounds().unwrap().min;
+        assert!((min.x - 10.5).abs() < 1e-6 && (min.y - y).abs() < 1e-6, "{item}: {min:?}");
+    }
+}
+
+/// In a design from before moves between components were features, a body can have an offset of its own. One that moves
+/// nothing keeps what is on the body, like any other; one that moves it is refused, and nothing is lost.
+#[test]
+fn what_is_kept_on_a_body_with_an_offset_follows_or_the_extract_is_refused() {
+    let dir = crate::tests::Folder::new("extract-references-offset");
+    for (x, extracted) in [(0.0, true), (7.0, false)] {
+        let mut s = Session::default();
+        let (lid, _) = part(&mut s, "Lid", 30.0, &[0.0]);
+        s.doc_mut().body_offsets.insert("LidBody".into(), solidcraft_doc::rigid(Vec3::new(x, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        s.refresh();
+        let front = plane(&mut s, lid, "Front", json!({"view": "front"}));
+        let top = [x + 25.0, 5.0, 8.0];
+        run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": top}, "at": [30, 20], "letters": "A"}));
+        let items = json!([{"type": "face", "body": "LidBody", "point": top}, {"type": "body", "name": "LidBody"}]);
+        run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
+        assert_eq!(read(&mut s), all_ok(2), "{x}");
+        let out = s.execute("component.extract", &json!({"component": lid, "path": dir.path(&format!("lid-{x}.sc"))}));
+        assert_eq!(out.is_ok(), extracted, "{x}: {out:?}");
+        assert_eq!(read(&mut s), all_ok(2), "{x}");
     }
 }
 
@@ -210,7 +275,7 @@ fn what_is_kept_on_a_standard_parts_faces_follows_change_part_size() {
         let now = {
             let state = s.model.state();
             let b = state.body("Body1").unwrap();
-            let i = solidcraft_doc::appearance::face_index_at(b, cad_values::Vec3::new(0.0, height * 0.6, height)).unwrap();
+            let i = solidcraft_doc::appearance::face_index_at(b, Vec3::new(0.0, height * 0.6, height)).unwrap();
             face_names(b)[i].clone()
         };
         assert_eq!(coloured(&s, "Body1"), [now.clone()], "{change}");
@@ -237,7 +302,8 @@ fn what_was_kept_on_an_outline_drawn_otherwise_is_lost_not_moved() {
     assert_eq!(read(&mut s), (vec!["lost".to_string(), "ok".to_string()], 0, 1));
 }
 
-/// Edit Gear builds the teeth again: a named selection of the gear and of its end face, and a datum there, stay.
+/// Edit Gear builds the teeth again: a datum on the gear's end face stays, and so does a named selection of it, on
+/// either placement.
 #[test]
 fn what_is_kept_on_a_gears_faces_follows_edit_gear() {
     let mut s = Session::default();
@@ -247,12 +313,19 @@ fn what_is_kept_on_a_gears_faces_follows_edit_gear() {
     let end = [0, 0, 20];
     let front = plane(&mut s, comp, "Front", json!({"view": "front"}));
     run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": end}, "at": [30, 20], "letters": "A"}));
-    let body = s.model.state().bodies[0].name.clone();
-    let items = json!([{"type": "face", "body": body, "point": end}, {"type": "body", "name": body}]);
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [100, 0, 0]}));
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let items = json!([{"type": "face", "body": names[0], "point": end}, {"type": "face", "body": names[1], "point": [100, 0, 20]}]);
     run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
     assert_eq!(read(&mut s), all_ok(2));
     run(&mut s, "gear.edit", json!({"component": comp, "face_width": 12}));
     assert_eq!(read(&mut s), all_ok(2));
+    // Each on its own placement of the gear, whose body has another name now.
+    let world = s.world_state().unwrap();
+    for (item, x) in s.doc.named_selections[0].items.iter().zip([0.0, 100.0]) {
+        let bounds = world.body(item["body"].as_str().unwrap()).unwrap().body.exact_bounds().unwrap();
+        assert!(((bounds.min.x + bounds.max.x) / 2.0 - x).abs() < 1e-3, "{item}: {bounds:?}");
+    }
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(read(&mut s), all_ok(2), "undone");
 }

@@ -4155,11 +4155,17 @@ impl BuiltAnew for BuiltAgain {
             Ok(edge) if edge.faces.len() > 1 => {
                 let mut faces: Vec<String> = edge.faces.iter().map(ToString::to_string).collect();
                 faces.sort();
-                faces.join("|") + &edge.tie.map(|k| format!("~{k}")).unwrap_or_default()
+                let tie = edge.tie.map(|k| format!("~{k}")).unwrap_or_default();
+                format!("{}{tie}", faces.join("|"))
             }
             _ => name,
         };
         Some((self.body(body, maker)?, name))
+    }
+
+    /// Named by its faces, as an edge is.
+    fn vertex(&self, body: &str, name: &str) -> Option<(BodyNow, String)> {
+        self.face(body, None, name, Vec3::ZERO)
     }
 }
 

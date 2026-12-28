@@ -9,6 +9,7 @@ use serde_json::Value;
 use solidcraft_doc::annotations::{ModelControls, PlaneSource, annotated_face};
 use solidcraft_doc::{Document, Mat, ModelBody, ModelState};
 use solidcraft_sketch::{Link, LinkSource};
+use std::sync::Arc;
 
 use super::{linked_rename, renamed_with};
 use crate::Session;
@@ -27,6 +28,9 @@ pub(in crate::cmd) trait BuiltAnew {
 
     /// The face or edge `name` of it, and the body it is on now. `near` is a point of it in the body's own frame.
     fn face(&self, body: &str, maker: Option<u64>, name: &str, near: Vec3) -> Option<(BodyNow, String)>;
+
+    /// The vertex `name` of it, and the body it is on now.
+    fn vertex(&self, body: &str, name: &str) -> Option<(BodyNow, String)>;
 
     /// `at`, a point of the design, in the own frame of `body`, placed through `path`.
     fn inside(&self, _doc: &Document, _body: &str, _path: &[u64], at: Vec3) -> Vec3 {
@@ -81,8 +85,18 @@ impl BuiltAnew for InPlace<'_> {
         let in_place = renamed_with(state, &self.now, name, near, true);
         let name = in_place.or_else(|| linked_rename(state, &[was], &self.now, name, near))?;
         let has_it = |b: &&ModelBody| annotated_face(b, &name).is_some() || solidcraft_doc::naming::find_edge(b, &name, near).is_ok();
-        // (a vertex is on no one of them: it stays on the body)
-        let holder = self.after(body).filter(has_it).or_else(|| self.now.iter().copied().find(has_it)).or_else(|| self.after(body))?;
+        let holder = self.after(body).filter(has_it).or_else(|| self.now.iter().copied().find(has_it))?;
+        Some(((holder.name.clone(), holder.feature), name))
+    }
+
+    /// The vertex in the same place.
+    fn vertex(&self, body: &str, name: &str) -> Option<(BodyNow, String)> {
+        use solidcraft_doc::naming::{vertex_names, vertex_near};
+        let (_, was) = self.before(body, None)?;
+        let at = was.body.vertex_point(vertex_names(was).iter().position(|n| n == name)?)?;
+        let near = self.now.iter().filter_map(|b| vertex_near(b, at).map(|(i, away)| (*b, i, away)));
+        let (holder, i, _) = near.min_by(|a, b| a.2.total_cmp(&b.2))?;
+        let name = vertex_names(holder).get(i).filter(|name| !name.is_empty())?.clone();
         Some(((holder.name.clone(), holder.feature), name))
     }
 
@@ -106,8 +120,8 @@ fn follow(doc: &Document, anew: &dyn BuiltAnew, (body, maker, name): (&mut Strin
     }
 }
 
-/// An item of a named selection, on a body of the world.
-fn follow_item(anew: &dyn BuiltAnew, item: &mut Value) {
+/// An item of a named selection, on a body of the world. `world` is the world as it is now.
+fn follow_item(anew: &dyn BuiltAnew, item: &mut Value, world: &dyn Fn() -> Option<Arc<ModelState>>) {
     let kind = item.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
     let key = match kind.as_str() {
         "body" => "name",
@@ -129,11 +143,17 @@ fn follow_item(anew: &dyn BuiltAnew, item: &mut Value) {
         Some((now, name)) => (Some(now), Some(name)),
         None => (anew.body(body, maker), None),
     };
-    let (Some((holder, made_by)), Some(o)) = (now, item.as_object_mut()) else { return };
-    // (a later placement's copy is called after its placement too, and keeps that)
-    if holder != body && shown == body {
-        o.insert(key.into(), Value::String(holder));
+    let Some((holder, made_by)) = now else { return };
+    // On a body of another name, the item names it as the same placement has it. One that is not found leaves the
+    // item as it is, lost, rather than on a body that has no such face.
+    if holder != body {
+        let known = placed.map(|_| body);
+        let Some(alike) = world().and_then(|world| placed_alike(&world, &shown, known, &holder)) else { return };
+        if let Some(o) = item.as_object_mut() {
+            o.insert(key.into(), Value::String(alike));
+        }
     }
+    let Some(o) = item.as_object_mut() else { return };
     if o.contains_key("made_by") {
         o.insert("made_by".into(), Value::from(made_by));
     }
@@ -142,22 +162,54 @@ fn follow_item(anew: &dyn BuiltAnew, item: &mut Value) {
     }
 }
 
-/// What is projected onto an annotation plane. Its point is in the body's own frame already.
+/// What `world` calls the body `now` in the placement in which the body `was` was called `shown`. A later placement's
+/// copy is called after its body and then its placement (`Pair (Pair:2)`), or by a key where that is no sure name.
+/// Without `was` (the world has no such body any more) the placement is told by what the copies of `now` end in.
+fn placed_alike(world: &ModelState, shown: &str, was: Option<&str>, now: &str) -> Option<String> {
+    let copies = || world.bodies.iter().filter(|b| b.definition_name() == now);
+    if let Some(was) = was {
+        let label = shown.strip_prefix(was)?;
+        return copies().find(|b| b.name.strip_prefix(now) == Some(label)).map(|b| b.name.clone());
+    }
+    if shown.contains("@occ[") {
+        return None;
+    }
+    let ends_alike = |b: &&ModelBody| b.name.strip_prefix(now).is_some_and(|label| !label.is_empty() && shown.ends_with(label));
+    copies().filter(ends_alike).max_by_key(|b| b.name.len()).or_else(|| copies().find(|b| b.name == now)).map(|b| b.name.clone())
+}
+
+/// What is projected onto an annotation plane. Its point is in the body's own frame already. What it is projected
+/// from can be on another body now, and its names and its body change together or not at all.
 fn follow_link(anew: &dyn BuiltAnew, link: &mut Link) {
-    let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &link.source else { return };
-    let names = link.face_name.iter_mut().chain(&mut link.edge_name).chain(&mut link.vertex_name);
-    for name in names.chain(&mut link.curve_edges).chain(&mut link.omit_edges).filter(|name| !name.is_empty()) {
-        if let Some((_, new)) = anew.face(body, None, name, *at) {
+    let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &mut link.source else { return };
+    let near = *at;
+    let named = |name: &String| anew.face(body, None, name, near);
+    let face = link.face_name.as_ref().map(named);
+    let edge = link.edge_name.as_ref().map(named);
+    let vertex = link.vertex_name.as_ref().map(|name| anew.vertex(body, name));
+    // The one it is read by, of the one its source is.
+    let Some(Some(((holder, _), _))) = face.as_ref().or(edge.as_ref()).or(vertex.as_ref()) else { return };
+    let holder = holder.clone();
+    for name in link.curve_edges.iter_mut().chain(&mut link.omit_edges).filter(|name| !name.is_empty()) {
+        if let Some((_, new)) = anew.face(body, None, name, near) {
             *name = new;
         }
     }
+    for (kept, new) in [(&mut link.face_name, face), (&mut link.edge_name, edge), (&mut link.vertex_name, vertex)] {
+        if let Some(Some((_, new))) = new {
+            *kept = Some(new);
+        }
+    }
+    *body = holder;
 }
 
 /// The named selections and annotations of the design on the faces and edges of the bodies `anew` name them as
 /// those bodies do now.
 pub(in crate::cmd) fn follow_faces(s: &mut Session, anew: &dyn BuiltAnew) {
     let mut selections = s.doc.named_selections.clone();
-    selections.iter_mut().flat_map(|selection| &mut selection.items).for_each(|item| follow_item(anew, item));
+    // (asked for only where a body has another name now)
+    let world = || s.world_state().ok();
+    selections.iter_mut().flat_map(|selection| &mut selection.items).for_each(|item| follow_item(anew, item, &world));
     let mut annotations = s.doc.annotations.clone();
     for plane in &mut annotations.planes {
         if let PlaneSource::Face { face, plane, .. } = &mut plane.on {
