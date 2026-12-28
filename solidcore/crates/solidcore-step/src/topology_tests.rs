@@ -2596,6 +2596,18 @@ enum VaseFault {
 /// height), which touches the z axis at both ends, turned by `width` radians from angle 0, and
 /// the two flats between it and the axis. Its volume is ½ width ∫ r² dz = 2700 / 7 · width.
 fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
+    vase_on(w, width, fault, Flats::Planes)
+}
+
+/// What the two flats of a [`vase`] are written on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flats {
+    Planes,
+    /// The flat 10 x 20 patch of each, a spline of degree 1 both ways.
+    Splines,
+}
+
+fn vase_on(w: &mut W, width: f64, fault: VaseFault, flats: Flats) -> Vec<u64> {
     let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
     let (low, high) = ([0.0, 0.0, -10.0], [0.0, 0.0, 10.0]);
     let (vl, vh) = (w.vertex(low), w.vertex(high));
@@ -2618,10 +2630,20 @@ fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
     let curved = w.face(&[bound], surface, fault != VaseFault::Sense);
     let (sin, cos) = det::sin_cos(width);
     let flat = |w: &mut W, normal: V, x: V, uses: [(u64, bool); 2], right: bool| {
-        let plane = w.plane([0.0; 3], normal, x);
+        let on = if flats == Flats::Planes {
+            w.plane([0.0; 3], normal, x)
+        } else {
+            // Out along `x` and along the axis the way that makes its natural normal `normal`.
+            let up = (normal[0] * x[1] - normal[1] * x[0]).signum() * 10.0;
+            let net = [(0.0, -up), (0.0, up), (10.0, -up), (10.0, up)].map(|(out, z)| w.pt([x[0] * out, x[1] * out, z]));
+            w.add(format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,10.),(0.,20.),.UNSPECIFIED.)",
+                net[0], net[1], net[2], net[3]
+            ))
+        };
         let uses = uses.map(|(e, way)| w.oe(e, way));
         let bound = w.bound(&uses, true, right);
-        w.face(&[bound], plane, true)
+        w.face(&[bound], on, true)
     };
     let start = flat(w, [0.0, -1.0, 0.0], x, [(first_edge, true), (axis_edge, false)], !matches!(fault, VaseFault::Flat | VaseFault::Loops));
     let end = flat(w, [-sin, cos, 0.0], [cos, sin, 0.0], [(axis_edge, true), (last_edge, false)], fault != VaseFault::Loops);
@@ -2630,8 +2652,12 @@ fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
 
 /// [`vase`] as a solid of its own, read: its volume, SMLib's check and the reader's notes.
 fn vase_read(width: f64, fault: VaseFault) -> (f64, bool, Vec<String>) {
+    vase_read_on(width, fault, Flats::Planes)
+}
+
+fn vase_read_on(width: f64, fault: VaseFault, flats: Flats) -> (f64, bool, Vec<String>) {
     let mut w = W::default();
-    let faces = vase(&mut w, width, fault);
+    let faces = vase_on(&mut w, width, fault, flats);
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('vase',#{shell})"));
     let s = one_solid(&w.file(&[solid]));
@@ -2669,6 +2695,26 @@ fn a_narrow_face_between_two_poles_written_the_wrong_way_round_is_still_turned_o
             assert!(valid, "{width}, {fault:?}");
             assert!(notes.iter().any(|n| n.contains("1 faces turned over")), "{width}, {fault:?}: {notes:?}");
         }
+    }
+}
+
+/// #42823: the flats beside the face written as splines, as a scale with a factor for each axis
+/// makes them. They settle its side as planes do: the wide face keeps its width, and a narrow one
+/// written the wrong way round is still turned over.
+#[test]
+fn flats_written_as_splines_settle_a_face_between_two_poles() {
+    for width in [0.2, 3.0, PI - 1e-3, PI, PI + 1e-3, 3.2, 4.7, 6.2] {
+        let (volume, valid, notes) = vase_read_on(width, VaseFault::None, Flats::Splines);
+        let expected = 2700.0 / 7.0 * width;
+        assert!((volume - expected).abs() < 1e-8 * expected, "{width}: {volume}, {expected} expected");
+        assert!(valid, "{width}");
+        assert!(!notes.iter().any(|n| n.contains("turned")), "{width}: {notes:?}");
+    }
+    for fault in [VaseFault::Loop, VaseFault::Sense] {
+        let (volume, valid, notes) = vase_read_on(1.2, fault, Flats::Splines);
+        let expected = 2700.0 / 7.0 * 1.2;
+        assert!((volume - expected).abs() < 1e-8 * expected && valid, "{fault:?}: {volume}, {expected} expected");
+        assert!(notes.iter().any(|n| n.contains("1 faces turned over")), "{fault:?}: {notes:?}");
     }
 }
 
@@ -5974,6 +6020,122 @@ fn a_surface_model_of_a_closed_shell_is_a_closed_surface_only_in_our_own_file() 
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
     assert_eq!(s.brep.regions.len(), 2);
     assert!(s.brep.regions[1].void, "our closed surface's inside is empty: {:?}", s.brep.regions);
+}
+
+/// A surface model of the boxes `(low, high, inward)`, each a closed shell in the order given, an
+/// `inward` one used with its faces into the box. The solid read, and which box each of its shells is.
+fn model_of_boxes(boxes: &[(V, V, bool)]) -> (Solid, Vec<usize>) {
+    let mut w = W::default();
+    let mut written = Vec::new();
+    let mut shells = Vec::new();
+    for &(low, high, inward) in boxes {
+        let faces = box_faces(&mut w, low, high, BoxStyle::default(), &mut |_, _| Vec::new());
+        let shell = closed_shell(&mut w, &faces);
+        shells.push(if inward { w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)")) } else { shell });
+        written.push(faces);
+    }
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(&shells)));
+    let s = one_solid(&w.file(&[model]));
+    assert!(!s.sheet);
+    let which = s.brep.shells.iter().map(|shell| {
+        let Shell::Faces { faces, .. } = shell else { panic!("a shell of faces") };
+        let from = |f: u64| written.iter().position(|b| b.contains(&f)).unwrap();
+        let first = from(s.face_origin[faces[0].face as usize]);
+        assert!(faces.len() == 6 && faces.iter().all(|f| from(s.face_origin[f.face as usize]) == first), "each face keeps its name in the file");
+        first
+    });
+    let which = which.collect();
+    (s, which)
+}
+
+/// The regions of `s` with each shell given as the box it is ([`model_of_boxes`]), and whether each is void.
+fn regions_of(s: &Solid, which: &[usize]) -> Vec<(Vec<usize>, bool)> {
+    s.brep.regions.iter().map(|r| (r.shells.iter().map(|&k| which[k as usize]).collect(), r.void)).collect()
+}
+
+/// #42564: a closed shell of a surface model that lies inside another one and faces into its own
+/// space is that solid's hollow, as in a solid with voids: its region is void, and the solid's
+/// region lists it. Each was read as a solid of its own, whatever lay around it. The 20 mm cube
+/// with a 3 x 3 x 5 mm hollow is the issue's, 8000 - 45 mm3.
+#[test]
+fn a_hollow_in_a_surface_model_is_void() {
+    let cube = ([0.0; 3], [20.0; 3], false);
+    let hollow = ([3.0; 3], [6.0, 6.0, 8.0], true);
+    for (boxes, outer, inner) in [([cube, hollow], 0, 1), ([hollow, cube], 1, 0)] {
+        let (s, which) = model_of_boxes(&boxes);
+        assert_eq!(regions_of(&s, &which), [(vec![outer], false), (vec![outer, inner], false), (vec![inner], true)]);
+        assert!((volume_of(&s) - 7955.0).abs() < 1e-6);
+        // Written first, the hollow now comes last, and each face says its shell's place in the file.
+        let listed = if outer == 0 { Vec::new() } else { [[1; 6], [0; 6]].concat() };
+        assert_eq!(s.shell_as_listed, listed);
+    }
+    // two solids beside each other, the second with two hollows
+    let (s, which) = model_of_boxes(&[
+        cube,
+        ([30.0, 0.0, 0.0], [50.0, 20.0, 20.0], false),
+        ([32.0, 2.0, 2.0], [36.0, 6.0, 6.0], true),
+        ([42.0, 2.0, 2.0], [46.0, 6.0, 6.0], true),
+    ]);
+    assert_eq!(regions_of(&s, &which), [(vec![0, 1], false), (vec![0], false), (vec![1, 2, 3], false), (vec![2], true), (vec![3], true)]);
+}
+
+/// #42564: a solid loose in a hollow, itself with a hollow: the outer hollow's region is what lies
+/// between the two, so it lists the loose solid's shell. 8000 - 1728 + 512 - 64 mm3.
+#[test]
+fn a_solid_loose_in_a_hollow_of_a_surface_model_stays_a_solid() {
+    let nested = |low: f64, inward: bool| ([low; 3], [20.0 - low; 3], inward);
+    let (s, which) = model_of_boxes(&[nested(0.0, false), nested(4.0, true), nested(6.0, false), nested(8.0, true)]);
+    let want = [(vec![0], false), (vec![0, 1], false), (vec![2, 3], false), (vec![1, 2], true), (vec![3], true)];
+    assert_eq!(regions_of(&s, &which), want);
+    assert!((volume_of(&s) - 6720.0).abs() < 1e-6);
+}
+
+/// #42564: what is no hollow, or does not tell, stays as it is read, each shell a solid of its own:
+/// solids beside each other, whichever way round the file writes them, one in another's box corner or
+/// inside it facing out, one written inside out in a hollow, which is only loose in it, and an inward
+/// shell that lies on the wall of the solid around it or crosses it.
+#[test]
+fn closed_shells_of_a_surface_model_that_are_no_hollow_stay_solids() {
+    let cube = ([0.0; 3], [20.0; 3], false);
+    for (what, other) in [
+        ("beside", ([30.0; 3], [40.0; 3], false)),
+        ("beside, inside out", ([30.0; 3], [40.0; 3], true)),
+        ("inside, facing out", ([5.0; 3], [10.0; 3], false)),
+        ("on the wall", ([0.0, 5.0, 5.0], [5.0, 10.0, 10.0], true)),
+        ("across the wall", ([15.0, 5.0, 5.0], [25.0, 10.0, 10.0], true)),
+        ("around, inside out", ([-5.0; 3], [25.0; 3], true)),
+    ] {
+        let (s, which) = model_of_boxes(&[cube, other]);
+        assert_eq!(regions_of(&s, &which), [(vec![0, 1], false), (vec![0], false), (vec![1], false)], "{what}");
+    }
+    let (s, which) = model_of_boxes(&[cube, ([4.0; 3], [16.0; 3], true), ([6.0; 3], [14.0; 3], true)]);
+    // (the third lies in the hollow whichever way round it is written)
+    assert_eq!(regions_of(&s, &which), [(vec![0], false), (vec![0, 1], false), (vec![2], false), (vec![1, 2], true)]);
+}
+
+/// #42564: a ball with a round hollow off its middle. Neither shell has a corner that tells: the
+/// only vertices are the ends of the seams.
+#[test]
+fn a_round_hollow_in_a_ball_of_a_surface_model_is_void() {
+    let mut w = W::default();
+    let mut shells = Vec::new();
+    for (c, radius, inward) in [([0.0; 3], 10.0, false), ([-0.6, 0.7, -0.4], 3.0, true)] {
+        let (south, north) = (w.vertex([c[0], c[1], c[2] - radius]), w.vertex([c[0], c[1], c[2] + radius]));
+        let k = w.circle(c, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0], radius);
+        let seam = w.add(format!("EDGE_CURVE('',#{south},#{north},#{k},.T.)"));
+        let uses = [w.oe(seam, true), w.oe(seam, false)];
+        let bound = w.bound(&uses, true, true);
+        let a = w.axis(c, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let sphere = w.add(format!("SPHERICAL_SURFACE('',#{a},{})", real(radius)));
+        let face = w.face(&[bound], sphere, true);
+        let shell = closed_shell(&mut w, &[face]);
+        shells.push(if inward { w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)")) } else { shell });
+    }
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(&shells)));
+    let s = one_solid(&w.file(&[model]));
+    let regions: Vec<_> = s.brep.regions.iter().map(|r| (r.shells.clone(), r.void)).collect();
+    assert_eq!(regions, [(vec![0], false), (vec![0, 1], false), (vec![1], true)]);
+    assert!((volume_of(&s) - 4.0 / 3.0 * std::f64::consts::PI * (1000.0 - 27.0)).abs() < 1e-3);
 }
 
 /// A solid with a void read with a face of its outer shell left out ([`read_solid_without`],

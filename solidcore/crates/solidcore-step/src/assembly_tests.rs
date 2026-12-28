@@ -2479,6 +2479,26 @@ fn a_grooved_shaft_with_two_lands_in_one_cylinder_face_splits_and_closes() {
     assert!((vol - expected).abs() <= 1e-6 * expected, "volume {vol} vs expected {expected}");
 }
 
+/// The passes that measure every round face before its pcurves are made measure none once the read
+/// is cancelled.
+#[test]
+fn a_cancelled_read_measures_no_round_face() {
+    let mut asm = Assembly::new(1e-6, None);
+    let rims = [0.0, 3.7].map(|z| add_circle_edge(&mut asm, 1, 2.3, z, 0.0));
+    let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let loops = vec![Bound::Edges(vec![rims[0]]), Bound::Edges(vec![(rims[1].0, !rims[1].1)])];
+    asm.add_face(1, BSurface::Cylinder { frame, radius: 2.3 }, loops, Some(0), true).unwrap();
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let cancelled = || "STEP import cancelled".to_owned();
+    solidcore_ops::cancel::within(&token, || {
+        assert_eq!(asm.add_seams(&mut [vec![(0, true)]]), Err(cancelled()));
+        assert_eq!((asm.split_long_wound_edges(), asm.turn_frames()), (Err(cancelled()), Err(cancelled())));
+    });
+    assert_eq!(asm.add_seams(&mut [vec![(0, true)]]), Ok((1, 0)));
+    assert_eq!((asm.split_long_wound_edges(), asm.turn_frames()), (Ok(0), Ok(0)));
+}
+
 /// #25900: a three-band cylinder face with a rectangular window cutout inside the middle band
 /// splits into three faces, assigns the window loop to the middle band alone, and adds a seam
 /// clear of the window.
