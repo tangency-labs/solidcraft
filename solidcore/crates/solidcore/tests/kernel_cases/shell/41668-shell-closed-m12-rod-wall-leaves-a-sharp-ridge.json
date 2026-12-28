@@ -1,0 +1,61 @@
+{
+  "case": "41668-shell-closed-m12-rod-wall-leaves-a-sharp-ridge",
+  "area": "shell",
+  "sources": [
+    "tangency-labs/solidcraft#41668",
+    "tangency-labs/solidcraft#29672"
+  ],
+  "what": "A 0.2 mm closed shell of a rod of radius 6 mm and length 14 mm with a modelled M12x1.75 thread over its whole length: the wall uses up the thread's crest and leaves the ridge below it, so the cavity is the cylinder of the thread's root inset by the wall with a sharp ridge on it, and no face of the crest. Derivation: the ISO 68-1 basic profile is h = 5 sqrt3 / 16 P deep, so the root radius is r0 = 6 - h, and by Pappus the rod is 1320.2395 mm^3 (as in 29672-shell-closed-m12-rod-wall-uses-up-the-thread). The crest is P/8 = 0.2188 mm wide and each 30 degree flank moves 0.2 (sec 30 - tan 30) = 0.1155 mm into it, more than half of it, so the moved flanks cross below the crest's inset. With H = P / (2 pi) and m = tan 30 the upper flank is z = H phi + s(r), s(r) = 3/8 P - m (r - r0) from the ridge's middle, its normal along (m, -H/r, 1) of length q = sqrt(1 + m^2 + H^2/r^2) in the radial, turning and axial directions. Moved in by the wall t its point is at the radius r' with r'^2 = (r - t m / q)^2 + (t H / (r q))^2 and at the half width s' = s - t / q - H atan(t H / (r q) / (r - t m / q)). At the radius r' the ridge fills 2 s' / P of the circle, so for each unit of length its volume is 2 pi / P times the integral of s' over r'^2, from r' = r0 - t = 4.8528 mm to the edge where s' = 0, r' = 5.7891 mm (the crest's inset would be at 5.8). The cavity is that and pi (r0 - t)^2 over the length 14 - 2 * 0.2 = 13.6 mm: 1133.8029 mm^3. The shell is the rod less it.",
+  "records": "41668-shell-closed-m12-rod-wall-leaves-a-sharp-ridge.bodies.json.gz",
+  "bodies": {
+    "b1": {
+      "trusted": true,
+      "keeping_splines": false
+    }
+  },
+  "calls": [
+    {
+      "op": "tagged",
+      "inputs": [
+        "b1"
+      ],
+      "params": {
+        "operand": 0
+      },
+      "outputs": [
+        "b2"
+      ]
+    },
+    {
+      "op": "shell",
+      "inputs": [
+        "b2"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": []
+        },
+        "thickness": -0.2
+      },
+      "outputs": [
+        "b3"
+      ]
+    }
+  ],
+  "result": [
+    {
+      "made": "b3"
+    }
+  ],
+  "operation_expressible": true,
+  "expressible": true,
+  "expected": {
+    "source": "analytic",
+    "body_count": 1,
+    "volume_mm3": 186.43660909684422,
+    "tolerance": {
+      "rel": 1e-06
+    }
+  }
+}

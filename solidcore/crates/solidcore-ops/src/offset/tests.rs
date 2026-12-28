@@ -28170,6 +28170,126 @@ fn a_threaded_rod_bored_in_its_end_gets_its_cores_cavity() {
     }
 }
 
+/// The volume of the ridge an inset by `wall` leaves of [`m8_rod`]'s thread over the root's
+/// inset, for each unit of length along the axis, and the radius of its sharp edge.
+///
+/// With `h = P / 2 pi` and `m = tan 30`, the ridge's upper flank is `z = h phi + s(r)`,
+/// `s(r) = 3/8 P - m (r - R)` its half width at the radius `r`, and its outward normal is along
+/// `m e_r - (h / r) e_phi + e_z`, of length `q(r) = sqrt(1 + m^2 + h^2 / r^2)`. The point moved
+/// `t` against it stands at the radius `r'`, `r'^2 = (r - t m / q)^2 + (t h / (r q))^2`, turned
+/// by `d = atan(t h / (r q) / (r - t m / q))`, and at the half width `s' = s - t / q - h d` from
+/// the ridge's middle. The lower flank mirrors it. So at the radius `r'` the ridge fills
+/// `2 s' / P` of the circle, and its volume is `2 pi / P` times the integral of `s'` over
+/// `r'^2`, from the root's inset `r' = R - t` to the edge, where `s' = 0`.
+fn ridge_left(wall: f64) -> (f64, f64) {
+    let pitch = 1.25;
+    let root = 4.0 - 5.0 * det::sqrt(3.0) / 16.0 * pitch;
+    let (h, m) = (pitch / (2.0 * PI), 1.0 / det::sqrt(3.0));
+    let moved = |r: f64| {
+        let q = det::sqrt(1.0 + m * m + h * h / (r * r));
+        let (out, round) = (r - wall * m / q, wall * h / (r * q));
+        // the arc tangent of the small slope by its series: x < 0.2, so 0.2^25 / 25 is left
+        let x = round / out;
+        let turned = x
+            * (0..12)
+                .rev()
+                .fold(0.0, |sum, i| 1.0 / f64::from(2 * i + 1) - x * x * sum);
+        let half = 0.375 * pitch - m * (r - root) - wall / q - h * turned;
+        (out * out + round * round, half)
+    };
+    let zero = |f: &dyn Fn(f64) -> f64| {
+        let (mut lo, mut hi) = (root - 1.0, root + 1.0);
+        assert!(f(lo) < 0.0 && f(hi) > 0.0);
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            if f(mid) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let from = zero(&|r| moved(r).0 - (root - wall) * (root - wall));
+    let to = zero(&|r| -moved(r).1);
+    let steps = 20_000;
+    let at = |i: i32| moved(from + (to - from) * f64::from(i) / f64::from(steps));
+    let sum: f64 = (0..steps)
+        .map(|i| {
+            let ((a, s), (b, w)) = (at(i), at(i + 1));
+            0.5 * (s + w) * (b - a)
+        })
+        .sum();
+    (2.0 * PI / pitch * sum, det::sqrt(moved(to).0))
+}
+
+/// solidcraft#41668: a shell of the M8 rod with a wall that uses up the crest of its thread's
+/// ridge and leaves some of the ridge below it. The crest is `P / 8` wide and each flank moves
+/// `t (sec 30 - tan 30)` into the ridge, so that is a wall from 0.108 P = 0.135 to
+/// 0.65 P = 0.812. The flanks' insets meet in a sharp edge below the crest's inset, so the
+/// cavity is the root's inset, the cylinder of radius `R - t`, and on it the ridge between
+/// those two flanks ([`ridge_left`]), cut by the caps' insets. Closed and with a cap open, the
+/// test checks the volume removed, that no face of the cavity comes of the crest, and that the
+/// cavity has one flank face on each side of the ridge.
+///
+/// The crest's edges were offset onto each other, and Shell refused the rod after minutes: "an
+/// edge of its offset closes to nothing".
+#[test]
+fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
+    use solidcore_record::brep::Surface;
+
+    all_fixes();
+    let root = 4.0 - 5.0 * det::sqrt(3.0) / 16.0 * 1.25;
+    for (what, wall, low, high, opened) in [
+        ("0.21875", 0.21875, 0.21875, 10.0 - 0.21875, None),
+        ("0.4375", 0.4375, 0.4375, 10.0 - 0.4375, None),
+        ("bottom open", 0.4375, 0.0, 10.0 - 0.4375, Some(0.0)),
+        ("top open", 0.4375, 0.4375, 10.0, Some(10.0)),
+    ] {
+        let b = m8_rod(true, false);
+        let o = order(&b);
+        let open: Vec<usize> = opened
+            .iter()
+            .map(|&z: &f64| {
+                face(&b, &o, |e| {
+                    (e.min().z - z).abs() < 1e-9 && (e.max().z - z).abs() < 1e-9
+                })
+            })
+            .collect();
+        let radii = |b: &Body| {
+            let (record, _) = b.to_record().unwrap();
+            let mut others = 0;
+            let mut radii: Vec<f64> = Vec::new();
+            for f in &record.faces {
+                match &f.surface {
+                    Surface::Cylinder { radius, .. } => radii.push(*radius),
+                    Surface::Plane { .. } => {}
+                    _ => others += 1,
+                }
+            }
+            (radii, others)
+        };
+        let (solid, (before, flanks)) = (volume(&b), radii(&b));
+        shell(&b, &o, &open, -wall).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{what}: {}", report.text);
+        let inner = root - wall;
+        let (ridge, edge) = ridge_left(wall);
+        assert!(inner < edge && edge < 4.0 - wall, "{what}: the edge {edge}");
+        let want = (PI * inner * inner + ridge) * (high - low);
+        let removed = solid - volume(&b);
+        assert!(
+            (removed - want).abs() < 1e-6 * solid,
+            "{what}: {removed}, {want}"
+        );
+        let (after, left) = radii(&b);
+        assert_eq!(left, flanks + 2, "{what}: two flanks more");
+        let near = |r: f64| after.iter().filter(|x| (*x - r).abs() < 1e-6).count();
+        assert!(near(inner) > 0, "{what}: the root's inset");
+        assert_eq!(near(inner) + before.len(), after.len(), "{what}: no crest");
+    }
+}
+
 /// What a round of radius `f` adds in the corner between a post of radius `r` and the flat it
 /// stands on: the square corner turned round the axis, less the ball's quarter circle.
 #[allow(clippy::disallowed_methods)] // closed-form volume, not ops geometry

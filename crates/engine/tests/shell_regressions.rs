@@ -958,6 +958,38 @@ fn a_modelled_m12_rod_with_a_hole_in_its_end_shell_keeps_the_cores_cavity() {
     }
 }
 
+/// #41668: a wall inside a modelled M8x1.25 rod, 10 long, that uses up the crest of its thread
+/// (0.108 pitch, 0.135) and leaves some of the ridge (up to 0.65 pitch, 0.812): the flanks moved
+/// in by the wall meet in a sharp edge below the crest's inset. The shell was refused after
+/// minutes ("an edge of the wall closes to nothing").
+///
+/// The rod is 413.596572 by Pappus. Each millimetre of the cavity's length holds the circle of
+/// the root's inset, `R = 4 - 5 sqrt(3) / 16 * 1.25` less the wall, and the ridge between the two
+/// moved flanks: `2 pi / P` times the integral of the ridge's half width over the squared radius,
+/// from the flank's normal in closed form (`ridge_left` in solidcore-ops' `offset/tests.rs` spells
+/// it out). That is 33.647131 for the wall 0.21875 and 27.381007 for 0.4375.
+#[test]
+fn a_modelled_m8_rod_shell_keeps_the_ridge_its_wall_leaves() {
+    // closed, the cavity ends a wall short of both caps; with the bottom open it runs out there
+    for (wall, area, open, shells) in [(0.21875, 33.647_130_831, false, 2), (0.4375, 27.381_006_912, false, 2), (0.4375, 27.381_006_912, true, 1)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.thread", json!({"face": [0, -4, 5], "designation": "M8x1.25", "modeled": true}));
+        let solid = volume(&s);
+        assert!((solid - 413.596_572_424).abs() < 1e-6 * solid, "{solid}");
+        let faces = if open { json!([[0, 0, 0]]) } else { json!([]) };
+        run(&mut s, "solid.shell", json!({"faces": faces, "thickness": wall, "body": "B"}));
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1);
+        let body = &st.bodies[0].body;
+        assert_eq!(body.shell_count(), shells, "wall {wall}, open {open}");
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let removed = solid - volume(&s);
+        let want = area * (10.0 - if open { wall } else { 2.0 * wall });
+        assert!((removed - want).abs() < 1e-6 * solid, "wall {wall}, open {open}: removed {removed}, want {want}");
+    }
+}
+
 /// #32234: a 60 m × 40 m × 25 m block with every edge rounded at 5 m, hollowed to 3 m walls with
 /// no face open. With its corner at the origin or 10 mm from it, the shell was refused ("Control
 /// Net doubles back on itself"): the pole of the cavity's corner patch, one point, was noise of
