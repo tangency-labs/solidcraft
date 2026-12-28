@@ -3748,7 +3748,9 @@ fn one_band(
                 // (from the first end of the trace, so that the rounding follows the traces' size)
                 let ends = ends.map(|trace| trace.map(|p| (p - from).dot(along)));
                 let (boxes, along) = ([one, two], (along, ends));
-                if let Some(room) = branch.widest(boxes, along, [2e-2 * within, 16.0 * within])? {
+                if let Some(room) =
+                    branch.widest(k, boxes, along, [2e-2 * within, 16.0 * within])?
+                {
                     boxed.push((pair, boxes, along, room));
                     continue;
                 }
@@ -3773,7 +3775,7 @@ fn one_band(
         for (pair, boxes, along, room) in boxed {
             k.check_cancelled(OP)?;
             let proved = match apart(over(&pair), room)? {
-                Some(gap) => gap <= room || branch.over(boxes, along, gap)?,
+                Some(gap) => gap <= room || branch.over(k, boxes, along, gap)?,
                 None => false,
             };
             if !proved {

@@ -577,7 +577,38 @@ struct HeldCalls {
     since: u64,
     observers: Weak<()>,
     events: Vec<CallbackEvent>,
+    /// How many of the events the user's and the system's observer were each told.
+    told: [usize; 2],
 }
+
+impl HeldCalls {
+    /// Tells the events to both observers, one event after another, and leaves none. Each observer's
+    /// place is kept: where one panics at an event, the rest stays for both, that event for the other
+    /// one too, and they are told it at the next call (#39522 review). The one that panicked is not
+    /// told that event again. Pinned by `an_observer_that_panics_loses_no_call_of_its_pair`.
+    fn tell<'a>(&mut self, mut user: BoxedRef<'a>, mut sys: BoxedRef<'a>) {
+        let [by_user, by_sys] = &mut self.told;
+        while let Some(event) = self.events.get((*by_user).min(*by_sys)) {
+            let at = (*by_user).min(*by_sys);
+            for (observer, (told, by)) in [(&mut *by_user, &mut user), (&mut *by_sys, &mut sys)]
+                .into_iter()
+                .enumerate()
+            {
+                if *told == at {
+                    *told += 1;
+                    if let Some(by) = by {
+                        event.send(*by, observer);
+                    }
+                }
+            }
+        }
+        self.events.clear();
+        self.told = [0; 2];
+    }
+}
+
+/// An observer to tell calls to, where there is one.
+type BoxedRef<'a> = Option<&'a mut (dyn NotifyCallback + 'static)>;
 
 /// Observers that a lease given back replaced while calls made for them were still held.
 #[derive(Debug)]
@@ -1341,6 +1372,7 @@ impl Context {
                 since,
                 observers: Arc::downgrade(&self.identities.observers),
                 events: vec![event],
+                told: [0; 2],
             });
         } else {
             self.send(&event);
@@ -1441,6 +1473,7 @@ impl Context {
                 since,
                 observers,
                 events,
+                told: [0; 2],
             });
         }
         edits
@@ -1518,9 +1551,7 @@ impl Context {
             } else {
                 continue;
             };
-            for event in std::mem::take(&mut held.events) {
-                event.tell(user.as_deref_mut(), sys.as_deref_mut());
-            }
+            held.tell(user.as_deref_mut(), sys.as_deref_mut());
         }
         // those that wait for what the calls held here wait for, and were made right before them,
         // the newest first
@@ -1724,6 +1755,7 @@ impl Context {
                 since,
                 observers: Arc::downgrade(&self.identities.observers),
                 events: lease.pending.unwrap_or_default(),
+                told: [0; 2],
             });
         }
         self.hold_for(HeldEdit::running(&waits));
@@ -3340,6 +3372,28 @@ mod tests {
         relay_event(&mut to.context, 3);
         assert!(first.lock().unwrap().is_empty());
         assert_eq!(*second.lock().unwrap(), [ObjectKey(2), ObjectKey(3)]);
+    }
+
+    /// (solidcraft#39522 review) One queue of held calls is told to two observers, and the user's
+    /// panics at the first call. The system's is told that call at the next one, and both the rest.
+    #[test]
+    fn an_observer_that_panics_loses_no_call_of_its_pair() {
+        let [user, sys] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+        let mut k = Kernel::default();
+        k.context
+            .set_user_notify_callback(Some(Box::new(PanicsAtOne(RelayLog(user.clone())))));
+        k.context
+            .set_sys_notify_callback(Some(Box::new(RelayLog(sys.clone()))));
+        let trial = k.context.open_candidate();
+        relay_event(&mut k.context, 1);
+        relay_event(&mut k.context, 2);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            k.context.close_candidate(trial, true);
+        }));
+        assert!(run.is_err(), "the user's observer panics");
+        relay_event(&mut k.context, 3);
+        assert_eq!(*user.lock().unwrap(), [2, 3].map(ObjectKey));
+        assert_eq!(*sys.lock().unwrap(), [1, 2, 3].map(ObjectKey));
     }
 
     /// (solidcraft#39522 review) Settling asks first how the edits stand and then which of them to go

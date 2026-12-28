@@ -60,6 +60,8 @@ pub struct Piece {
     /// Its rectangle in the surface's NURB parameters, `[u0, u1, v0, v1]` (to the rounding
     /// of the splits that made it).
     pub uv: [f64; 4],
+    /// How far that rounding may have moved a side of it, along `u` and along `v`.
+    pub off: [f64; 2],
 }
 
 impl PartialEq for Piece {
@@ -90,7 +92,32 @@ impl Piece {
             lower,
             depth,
             uv,
+            off: [0.0; 2],
         })
+    }
+
+    /// A rectangle that holds the parameters its coefficients stand for: they are cut at the middle
+    /// itself, its own rectangle at the double nearest to it. What decides by a line of the parameters
+    /// whether the piece lies on one side of it reads this one (#39522 review).
+    pub(crate) fn around(&self) -> [f64; 4] {
+        let ([u0, u1, v0, v1], [by_u, by_v]) = (self.uv, self.off);
+        [u0 - by_u, u1 + by_u, v0 - by_v, v1 + by_v]
+    }
+
+    /// How far a side of its parts may be moved, cut along `u` and along `v` as `cut` says: the mean of
+    /// two ends is off by no more than they are, and by its own rounding, half of what is counted.
+    #[must_use]
+    pub fn off_cut(&self, cut: [bool; 2]) -> [f64; 2] {
+        let ([u0, u1, v0, v1], [by_u, by_v]) = (self.uv, self.off);
+        let after = |cut: bool, off: f64, from: f64, to: f64| {
+            if cut {
+                off + f64::EPSILON * from.abs().max(to.abs())
+            } else {
+                off
+            }
+        };
+        let [cut_u, cut_v] = cut;
+        [after(cut_u, by_u, u0, u1), after(cut_v, by_v, v0, v1)]
     }
 
     /// The box of its Euclidean control points about the point, each coordinate widened
@@ -157,10 +184,9 @@ impl Piece {
             ([u0, u1, v0, vm], [u0, u1, vm, v1])
         };
         let depth = self.depth + 1;
-        Ok([
-            Self::new([x0, y0, z0, w0], err, depth, low)?,
-            Self::new([x1, y1, z1, w1], err, depth, high)?,
-        ])
+        let off = self.off_cut([along_u, !along_u]);
+        let part = |h, uv| Self::new(h, err, depth, uv).map(|p| Self { off, ..p });
+        Ok([part([x0, y0, z0, w0], low)?, part([x1, y1, z1, w1], high)?])
     }
 
     /// Its control points about the point, and how far each coordinate of one may be off.
@@ -193,11 +219,13 @@ impl Piece {
         let [u0, u1, v0, v1] = self.uv;
         let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
         let depth = self.depth + 1;
+        let off = self.off_cut([true; 2]);
+        let part = |h, uv| Self::new(h, err, depth, uv).map(|p| Self { off, ..p });
         Ok([
-            Self::new([x0, y0, z0, w0], err, depth, [u0, um, v0, vm])?,
-            Self::new([x1, y1, z1, w1], err, depth, [u0, um, vm, v1])?,
-            Self::new([x2, y2, z2, w2], err, depth, [um, u1, v0, vm])?,
-            Self::new([x3, y3, z3, w3], err, depth, [um, u1, vm, v1])?,
+            part([x0, y0, z0, w0], [u0, um, v0, vm])?,
+            part([x1, y1, z1, w1], [u0, um, vm, v1])?,
+            part([x2, y2, z2, w2], [um, u1, v0, vm])?,
+            part([x3, y3, z3, w3], [um, u1, vm, v1])?,
         ])
     }
 }
@@ -1420,6 +1448,58 @@ mod tests {
             assert_eq!(half.h, quarter.h);
             assert_eq!(half.uv, quarter.uv);
             assert!(half.err > whole.err);
+        }
+    }
+
+    /// #39522 (review): a piece is cut at the middle of its parameters, which lies between two doubles
+    /// where they span five of them: at 1 + 2.5 of their steps, while the sides of the parts' own
+    /// rectangles lie at 1 + 2. A trim curve between the two was told to pass beside the first part. The
+    /// rectangles a trim is held against take in the middle itself, however the piece is cut.
+    #[test]
+    fn a_cut_between_two_doubles_lies_in_the_rectangles_of_both_parts() {
+        let one = |c: [f64; 4]| Bernstein2::new(1, 1, c.to_vec()).unwrap();
+        let h = [
+            one([0.0, 0.0, 1.0, 1.0]),
+            one([0.0, 1.0, 0.0, 1.0]),
+            one([3.0; 4]),
+            one([1.0; 4]),
+        ];
+        let step = f64::EPSILON;
+        let (from, to) = (1.0, 1.0 + 5.0 * step);
+        let whole = Piece::new(h, 0.0, 0, [from, to, from, to]).unwrap();
+        assert_eq!(whole.around(), whole.uv, "nothing is cut yet");
+        let (below, above) = (1.0 + 2.0 * step, 1.0 + 3.0 * step);
+        for along_u in [true, false] {
+            let along = |p: &Piece| {
+                let [u0, u1, v0, v1] = p.around();
+                if along_u {
+                    ([u0, u1], [v0, v1])
+                } else {
+                    ([v0, v1], [u0, u1])
+                }
+            };
+            let [low, high] = whole.halves(along_u).unwrap();
+            let (([a0, a1], across), ([b0, b1], _)) = (along(&low), along(&high));
+            assert!(
+                a0 <= from && above <= a1,
+                "the first half along u {along_u}: {a0} {a1}"
+            );
+            assert!(
+                b0 <= below && to <= b1,
+                "the second half along u {along_u}: {b0} {b1}"
+            );
+            assert_eq!(across, [from, to], "not cut that way");
+        }
+        for (i, part) in whole.quarters().unwrap().iter().enumerate() {
+            let [u0, u1, v0, v1] = part.around();
+            for (first, a, b) in [(i < 2, u0, u1), (i % 2 == 0, v0, v1)] {
+                let holds = if first {
+                    a <= from && above <= b
+                } else {
+                    a <= below && to <= b
+                };
+                assert!(holds, "quarter {i}: {a} {b}");
+            }
         }
     }
 
