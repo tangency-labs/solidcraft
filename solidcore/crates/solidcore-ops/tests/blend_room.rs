@@ -6768,3 +6768,39 @@ fn an_edge_s_chamfer_runs_past_a_pocket_s_chamfered_mouth_up_to_the_plate_over_i
     let got = whole - volume(&b);
     assert!((got - want).abs() < 1e-5, "{got} vs {want}");
 }
+
+/// A plate on a block hangs over one side of its corner edge and stands back from the other by less
+/// than the edge's chamfer: the chamfer runs up to the block's top and takes the plain prism, `c * c /
+/// 2` by the height. The plate's underside is level with the edge's end, but may come out a rounding
+/// above it, as where a join places it, and was then taken for a face over the end, and the chamfer
+/// refused (tangency-labs/solidcraft#42145).
+#[test]
+fn a_chamfer_wider_than_a_plate_stands_back_ends_level_with_its_underside() {
+    all_fixes();
+    // the block, how far the plate hangs over and stands back, its thickness, the chamfer
+    for ([x, y, h], over, back, t, c) in [
+        ([13.2795, 9.7592, 7.1743], 3.5522, 1.2892, 3.3235, 2.1684),
+        ([12.0, 18.0, 5.0], 2.0, 1.0, 3.0, 1.5),
+    ] {
+        for swapped in [false, true] {
+            let turn = |[a, b, c]: [f64; 3]| if swapped { [b, a, c] } else { [a, b, c] };
+            for above in [-1e-14, 0.0, 1e-15, 1e-14] {
+                let what = format!("{c} on {x} x {y} x {h}, swapped {swapped}, {above} above");
+                let block = make_box([0.0; 3], turn([x, y, h])).unwrap();
+                let plate = make_box(
+                    turn([-over, back, h + above]),
+                    turn([x + over, y - back, t]),
+                )
+                .unwrap();
+                let b = with_tool(block, plate, BooleanOp::Union);
+                let whole = volume(&b);
+                let edge = edge_at(&b, [0.0, 0.0, h / 2.0]);
+                blend(&b, Blend::Chamfer, &[edge], &[c], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let got = whole - volume(&b);
+                assert!((got - c * c / 2.0 * h).abs() < 1e-6, "{what}: {got}");
+            }
+        }
+    }
+}

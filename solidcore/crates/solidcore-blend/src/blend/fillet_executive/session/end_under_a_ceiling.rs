@@ -82,7 +82,7 @@ pub(super) fn ceiling_over_an_end(
             continue;
         };
         let Some(ceiling) =
-            ceiling_along_a_side(k, target, origin, onto, v, end_face, support, width)?
+            ceiling_along_a_side(k, target, origin, onto, v, end_face, support, width, tol)?
         else {
             continue;
         };
@@ -109,6 +109,8 @@ pub(super) fn ceiling_over_an_end(
 /// blended edge, where the rail leaves `support`: past the countersink's mouth, the edge between
 /// `support` and the plate's underside. `None` where the rail leaves through any other, or where the
 /// blended edge runs up against a wall: a window's edge under its filled corner keeps the way it had.
+/// Nor does a face level with the end, within `tol`, lie past it: a plate standing back from one side
+/// of its block, whose underside may come out a rounding above the block's top.
 /// `onto` is the blended edge's direction from `v`.
 #[allow(clippy::too_many_arguments)] // the end and its section
 fn ceiling_along_a_side(
@@ -120,6 +122,7 @@ fn ceiling_along_a_side(
     end_face: FaceId,
     support: FaceId,
     width: f64,
+    tol: f64,
 ) -> Result<Option<Ceiling>> {
     let mut at = v;
     let mut last: Option<EdgeId> = None;
@@ -171,7 +174,7 @@ fn ceiling_along_a_side(
             return Ok(None);
         }
         let past = (origin - on).dot(normal) / back;
-        return Ok((past > 0.0).then(|| Ceiling {
+        return Ok((past > tol).then(|| Ceiling {
             face,
             at: origin - onto * past,
             away: normal * -1.0,
