@@ -3352,19 +3352,31 @@ fn nearest_across(body: &Body, near: &crate::blend_smlib::EdgesNear, s: &EdgeSou
 /// ([`solidcore_ops::tangent::blend_finds_smooth_ordered`]).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    edges_within(body, &edges, TANGENT)?.into_iter().zip(&edges).map(|(proved, &e)| proved.map_or_else(|| blend_finds_smooth(body, e), Ok)).collect()
+    let proved = edges_within(body, &edges, TANGENT)?;
+    let undecided: Vec<usize> = edges.iter().zip(&proved).filter(|(_, p)| p.is_none()).map(|(&e, _)| e).collect();
+    let mut found = found_smooth(body, &undecided)?.into_iter();
+    Ok(proved.into_iter().map(|p| p.unwrap_or_else(|| found.next() == Some(true))).collect())
 }
 
-/// Whether a blend of edge `e` is refused as smooth, by solidcore's own test for a blend; an
-/// edge it cannot test is not, so the blend is tried and says why.
-fn blend_finds_smooth(body: &Body, e: usize) -> Result<bool> {
+/// Whether a blend of each of `edges` is refused as smooth, by solidcore's own test for a blend,
+/// on one copy of `body` for them all; an edge it cannot test is not, so the blend is tried and
+/// says why. Quick, and it answers where [`smooth_joins`], which proves its answer, leaves an edge
+/// undecided; it proves nothing itself.
+pub(crate) fn found_smooth(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
     let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
     let (ops, order) = &*form;
-    match solidcore_ops::tangent::blend_finds_smooth_ordered(ops, order, &[e]) {
-        Ok(smooth) => Ok(smooth.first() == Some(&true)),
+    let test = |of: &[usize]| match solidcore_ops::tangent::blend_finds_smooth_ordered(ops, order, of) {
         Err(e) if stops(&e) => Err(crate::body::ops_failure("deciding which edges are smooth", e)),
-        Err(_) => Ok(false),
+        tested => Ok(tested.ok()),
+    };
+    if let Some(smooth) = test(edges)? {
+        return Ok(smooth);
     }
+    // One of them cannot be tested: each is asked alone, so the others keep their answers.
+    edges.iter().map(|&e| Ok(test(&[e])?.is_some_and(|smooth| smooth.first() == Some(&true)))).collect()
 }
 
 /// The picked edges' tangent chains, for a blend that is to run along them: `picks` (each the
@@ -6171,6 +6183,13 @@ mod tests {
             // a generic failure ops names: it stands for 1001, and its words say so (#34272)
             E::Refused(Ops::NoSectorForNewEdgeuse),
             E::Refused(Ops::NoRoom),
+            E::Refused(Ops::NoRoomBecause {
+                kind: solidcore_ops::FitKind::Radius,
+                why: solidcore_ops::RoomReason::RailLeavesFace,
+                said: Some("the rail leaves its face".into()),
+                at: Some(solidcore_ops::RefusedAt::Point(at)),
+                face: None,
+            }),
             // a call made inside another is no user's stop: it stays the call's failure
             E::Refused(Ops::Reentered),
             E::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic: "the shell is open".into() },
