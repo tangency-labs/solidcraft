@@ -259,6 +259,8 @@ mod step_out;
 mod stitch_split;
 mod surface_extend;
 mod surface_extend_beside;
+#[cfg(test)]
+mod surface_extend_ends_tests;
 mod surface_kind;
 mod surface_offset;
 mod surface_replace;
