@@ -7499,6 +7499,13 @@ fn chain_fingerprint(
     // A Move with Copy of a body with threads gives the copy its threads (#41594), which no result
     // number covers: a saved one rebuilds once. One in a model without threads keeps its key.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| move_copies_threads(f, st)) { fp ^ move_copy_threads_salt() } else { fp };
+    // A fixed unfold with connected coplanar panels now holds the picked panel (#42974).
+    // Its changed key also rebuilds everything after it through the fingerprint chain.
+    let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_has_competing_anchors(doc, f, st)) {
+        fp ^ more::unfold_held_salt()
+    } else {
+        fp
+    };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
