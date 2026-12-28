@@ -1303,7 +1303,10 @@ fn measure_thickness(
                             break 'precheck;
                         }
                         spent[0] += sharp_cost;
-                        if mesh.positions.get(i).is_some_and(|&p| q.point_near_edges(&sharp, p, edge_margin)) {
+                        // A point at the margin itself is within it, on whichever side of it its
+                        // coordinates are rounded: a side halved twice has points at its quarters.
+                        let margin = edge_margin + solidcraft_geom::LINEAR_TOL;
+                        if mesh.positions.get(i).is_some_and(|&p| q.point_near_edges(&sharp, p, margin)) {
                             if let Some(slot) = near_edge_mask.get_mut(i) {
                                 *slot = true;
                             }
