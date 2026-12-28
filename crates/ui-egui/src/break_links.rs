@@ -17,8 +17,9 @@ pub(crate) struct BreakLinks {
     waiting: Vec<Waiting>,
     /// The names of the components whose link is broken.
     broken: Vec<String>,
-    /// One was broken with warnings: they stay on the status line, not the plain done (#34020).
-    warned: bool,
+    /// One was broken with warnings or notices: they stay on the status line, not the plain done
+    /// (#34020, #36025).
+    said: bool,
     /// Asked for in a component's menu, where a failure is said as any menu command's is.
     menu: bool,
     /// The files whoever asked may read, for the worker and for a link that starts later.
@@ -36,7 +37,7 @@ struct Waiting {
 impl BreakLinks {
     /// Say which links were broken, as nothing else on the screen changes.
     fn report(self, app: &mut SolveApp) {
-        if !self.warned && !self.broken.is_empty() {
+        if !self.said && !self.broken.is_empty() {
             app.set_localized_status(tr!(app, "ui.break_link_done", name = &self.broken.join(", ")), false);
         }
     }
@@ -60,7 +61,7 @@ pub(crate) fn start(app: &mut SolveApp, components: Vec<u64>, menu: bool) {
         return;
     }
     let asked: Vec<(u64, u64)> = waiting.iter().map(|w| (w.component, w.serial)).collect();
-    app.breaking_links.push(BreakLinks { waiting, broken: Vec::new(), warned: false, menu, files: ThreadContext::current() });
+    app.breaking_links.push(BreakLinks { waiting, broken: Vec::new(), said: false, menu, files: ThreadContext::current() });
     for (component, serial) in asked {
         if at(app, serial).is_none() {
             // One before it failed.
@@ -90,7 +91,7 @@ pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, S
     let mut links = app.breaking_links.remove(at);
     match result {
         Ok(reply) => {
-            links.warned |= reply.get("warnings").and_then(Value::as_array).is_some_and(|w| !w.is_empty());
+            links.said |= ["warnings", "notices"].iter().any(|key| reply.get(*key).and_then(Value::as_array).is_some_and(|w| !w.is_empty()));
             if let Some(done) = links.waiting.iter().position(|w| w.serial == serial) {
                 links.broken.push(links.waiting.remove(done).name);
             }
