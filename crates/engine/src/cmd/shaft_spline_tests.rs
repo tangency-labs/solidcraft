@@ -890,7 +890,7 @@ fn a_spline_carries_the_foot_fillet_when_the_shaft_is_turned_down_or_built_up() 
 /// the old foot remains: its excess E(S,b,C) and pi*(S²-R²)*q on top of the plain spline's volume.
 #[test]
 fn a_foot_fillet_as_wide_as_its_shoulder_keeps_its_step_and_says_so() {
-    for (radius, fillet, measured) in [(10.15, 3.0, 12_249.6654), (9.9, 3.0, 12_215.4870), (11.5, 1.0, 12_225.1765)] {
+    for (radius, fillet, measured) in [(10.15, 3.0, 12_249.665_4), (9.9, 3.0, 12_215.487_0), (11.5, 1.0, 12_225.176_5)] {
         let mut s = shaft_on_collar(radius, Some(("solid.fillet", fillet)));
         let (q, extra) = foot_fillet_volume(radius, fillet, 12.0);
         let want = foot_spline_plain_volume() + extra + PI * (radius * radius - 10.0 * 10.0) * q;
@@ -959,7 +959,7 @@ fn a_carried_foot_fillet_keeps_its_colour_and_a_later_features_pick_through_edit
     let later = feature_of(&run(&mut s, "face.delete", json!({"body": "Shaft", "faces": [name.clone()], "heal": true, "grow": false})));
     let check = |s: &mut Session| {
         assert!(notes(s).is_empty(), "{:?}", notes(s));
-        assert_eq!(s.doc.feature(later).unwrap().face_names, [name.clone()]);
+        assert_eq!(s.doc.feature(later).unwrap().face_names, std::slice::from_ref(&name));
         let state = s.model.state_before(later);
         let body = state.body("Shaft").unwrap();
         let names = naming::face_names(body);
