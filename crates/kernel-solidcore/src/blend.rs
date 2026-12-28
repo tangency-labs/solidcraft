@@ -4044,6 +4044,8 @@ mod tests {
             assert!(recovered.is_none(), "a planar extension is not the requested rolling ball");
             let refused = fillet_removing(&part, &foot, radius, FilletTurn::Auto).err().unwrap();
             assert_eq!(refused.to_string(), direct.to_string(), "keep the core's reason and smaller fit");
+            let fits = crate::named_fit(&refused.to_string()).unwrap_or_else(|| panic!("no radius named: {refused}"));
+            assert!(fits > 0.0 && fits < radius, "named {fits}: {refused}");
             // The neighbor that already builds: the contact never leaves either plane.
             let found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *edge, small).unwrap();
             for c in &found {
