@@ -73,6 +73,7 @@ use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
 use super::super::surface_drop_lib::boundary_moves::MoveBound;
+use super::node_ends::near_node;
 use super::p2::TsectCurves;
 use super::tangent_curves::{node_reach, remove_curve};
 use super::tangent_tracer::{SolveMode, TangentTracer, TcPt};
@@ -1885,15 +1886,6 @@ fn worst_off(k: &Kernel, surfaces: [&Surface; 2], c: [&Curve; 3], tol_3d: f64) -
     Ok(worst)
 }
 
-/// Which ends [`drop_repeated_curves`] takes as one point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RepeatEnds {
-    /// Those that meet, within the measure of a joint.
-    Meet,
-    /// Those within the reach of a singular point ([`node_reach`]) too.
-    WithinReach,
-}
-
 /// Not the fork's (tangency-labs/solidcraft#36413): keeps one of the crossing curves that are the
 /// same piece of the intersection: one on its surfaces ([`worst_off`]) before one that strays from
 /// them, then the one whose ends hook least ([`end_turn`]), of those with smooth ends the one of
@@ -1912,9 +1904,9 @@ pub(crate) enum RepeatEnds {
 /// where its own last step met the side of a surface, or short of a point where the surfaces touch,
 /// so their ends can be the same within the reach of such a point ([`node_reach`]), and of two that
 /// differ by more than `10 tol_3d` the longer is kept. But where the surfaces miss touching by a
-/// hair, `super::node_ends::end_at_nodes` brings the ends beside that point onto it and needs every
-/// trace that stops there, so ends apart count as one (`ends`) only once it is done. Closed and degenerate curves and the other
-/// types are left.
+/// hair on a side of a domain, `super::node_ends::end_at_nodes` brings the ends beside that point
+/// ([`near_node`]) onto it, and needs every trace that stops there: ends apart there are two. Closed
+/// and degenerate curves and the other types are left.
 ///
 /// # Errors
 ///
@@ -1924,15 +1916,12 @@ pub(crate) fn drop_repeated_curves(
     surfaces: [&Surface; 2],
     tol_3d: f64,
     size: f64,
-    ends: RepeatEnds,
+    uv_domains: [Extent2d; 2],
     curves: &mut TsectCurves,
 ) -> Result<()> {
     // (the splits' own measure of a point at a curve's end)
     let (joint, reach) = (10.0 * tol_3d, node_reach(tol_3d, size));
-    let apart = match ends {
-        RepeatEnds::Meet => joint,
-        RepeatEnds::WithinReach => reach,
-    };
+    let mut tracer = TangentTracer::new(surfaces, uv_domains, tol_3d, size);
     // whether an end of `a` lies past the end of `b` there
     let runs_past = |a: usize, b: usize, curves: &TsectCurves| -> Result<bool> {
         let (Some(a), Some(b)) = (curves.curves_3d.get(a), curves.curves_3d.get(b)) else {
@@ -1993,12 +1982,28 @@ pub(crate) fn drop_repeated_curves(
         }
         Ok(deviation(i) < deviation(j))
     };
+    // whether an end of `c`, one of `ends`, is none of `other` and lies beside a near node
+    let mut still_moves =
+        |[c, uv1, uv2]: [&Curve; 3], ends: [Point3; 2], other: [Point3; 2]| -> Result<bool> {
+            let ivl = c.natural_interval();
+            for (t, p) in [ivl.min(), ivl.max()].into_iter().zip(ends) {
+                if other.iter().any(|&q| p.distance(q) <= joint) {
+                    continue;
+                }
+                let within = (tol_3d, reach);
+                let node = near_node(k, &mut tracer, surfaces, uv_domains, [uv1, uv2], t, within);
+                if ignored(node)?.flatten().is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
     let mut kept: Vec<(usize, [Point3; 2])> = Vec::new();
     let mut repeated = Vec::new();
     for (i, ends) in open {
         let mut same = None;
         for (at, &(j, other)) in kept.iter().enumerate() {
-            let meet = |p: Point3, q: Point3| p.distance(q) <= apart;
+            let meet = |p: Point3, q: Point3| p.distance(q) <= reach;
             let along = meet(ends[0], other[0]) && meet(ends[1], other[1]);
             let against = meet(ends[0], other[1]) && meet(ends[1], other[0]);
             if !(along || against) {
@@ -2009,6 +2014,8 @@ pub(crate) fn drop_repeated_curves(
             };
             if runs_along(k, surfaces, tol_3d, reach, a, b)?
                 && runs_along(k, surfaces, tol_3d, reach, b, a)?
+                && !still_moves(a, ends, other)?
+                && !still_moves(b, other, ends)?
             {
                 same = Some((at, j));
                 break;
@@ -3518,6 +3525,11 @@ mod tests {
         })
     }
 
+    /// The whole domains of two patches over `[0, 1]` squared.
+    fn whole() -> [Extent2d; 2] {
+        [Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0); 2]
+    }
+
     /// The trace of degree one through the points `(x, y)` in the plane z = 0.
     fn trace(points: &[(f64, f64)]) -> [Curve; 3] {
         let last = points.len() - 1;
@@ -3724,15 +3736,7 @@ mod tests {
             (reversed, 2e-5),
             (straight(), 1e-5),
         ]);
-        drop_repeated_curves(
-            &k,
-            [&plane, &slope],
-            1e-4,
-            2.0,
-            RepeatEnds::Meet,
-            &mut curves,
-        )
-        .unwrap();
+        drop_repeated_curves(&k, [&plane, &slope], 1e-4, 2.0, whole(), &mut curves).unwrap();
         assert_eq!(curves.curves_3d.len(), 1);
         assert_eq!(curves.uv_curves.each_ref().map(Vec::len), [1, 1]);
         assert_eq!(curves.curve_types.len(), 1);
@@ -3743,30 +3747,35 @@ mod tests {
         }
     }
 
-    /// solidcraft#36413: a trace of the crossing that stops short of the other's end, by more than a
-    /// joint and less than the reach of a singular point, is the same piece only where ends apart
-    /// count as one: `node_ends` still moves such an end. The longer trace is left.
+    /// solidcraft#36413: a trace that stops short of the point where two branches cross, by more
+    /// than a joint and less than the point's reach, repeats one that ends there: the saddle z = x y
+    /// over the plane, both traces along x = 0. Along the side x = -1 of the saddle z = (x + 1) y,
+    /// where `node_ends` still moves the short one onto the point, both are left.
     #[test]
-    fn a_trace_that_stops_short_repeats_only_within_reach() {
+    fn a_trace_short_of_a_branch_point_repeats_unless_its_end_still_moves() {
         let k = Kernel::default();
-        let [plane, slope] = over_the_plane([-1.0, -1.0, 1.0, 1.0]);
         let tol = 1e-6;
         let short = 0.5 * node_reach(tol, 2.0);
         assert!(short > 10.0 * tol);
-        for (ends, left) in [(RepeatEnds::Meet, 2), (RepeatEnds::WithinReach, 1)] {
+        for (z, x, left) in [
+            ([1.0, -1.0, -1.0, 1.0], 0.0, 1),
+            ([0.0, 0.0, -2.0, 2.0], -1.0, 2),
+        ] {
+            let [plane, saddle] = over_the_plane(z);
             let mut curves = found(vec![
-                (trace(&[(0.0, -1.0), (0.0, 1.0 - short)]), 0.0),
-                (trace(&[(0.0, -1.0), (0.0, 1.0)]), 0.0),
+                (trace(&[(x, -1.0), (x, -short)]), 0.0),
+                (trace(&[(x, -1.0), (x, 0.0)]), 0.0),
             ]);
-            drop_repeated_curves(&k, [&plane, &slope], tol, 2.0, ends, &mut curves).unwrap();
-            assert_eq!(curves.curves_3d.len(), left, "{ends:?}");
+            drop_repeated_curves(&k, [&plane, &saddle], tol, 2.0, whole(), &mut curves).unwrap();
+            assert_eq!(curves.curves_3d.len(), left, "x = {x}");
+            // the longer trace is among them
             let on = nearest_on(
                 &k,
                 &curves.curves_3d[left - 1],
-                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(x, 0.0, 0.0),
                 1e-9,
             );
-            assert!(on.unwrap().unwrap().1 < 1e-12, "{ends:?}");
+            assert!(on.unwrap().unwrap().1 < 1e-12, "x = {x}");
         }
     }
 
@@ -3781,15 +3790,7 @@ mod tests {
             (trace(&[(0.0, -1.0), (0.0, 1.0)]), 0.0),
             (trace(&[(0.0, -1.0), (0.1, 0.0), (0.0, 1.0)]), 0.0),
         ]);
-        drop_repeated_curves(
-            &k,
-            [&plane, &slope],
-            1e-4,
-            2.0,
-            RepeatEnds::Meet,
-            &mut curves,
-        )
-        .unwrap();
+        drop_repeated_curves(&k, [&plane, &slope], 1e-4, 2.0, whole(), &mut curves).unwrap();
         assert_eq!(curves.curves_3d.len(), 2);
 
         // the trough z = (2 u - 1)^2 - h^2 dips below the plane z = 0 between u = (1 -+ h) / 2:
@@ -3815,15 +3816,7 @@ mod tests {
             (side((1.0 - h) / 2.0), 0.0),
             (side((1.0 + h) / 2.0), 0.0),
         ]);
-        drop_repeated_curves(
-            &k,
-            [&floor, &trough],
-            tol,
-            2.0,
-            RepeatEnds::WithinReach,
-            &mut curves,
-        )
-        .unwrap();
+        drop_repeated_curves(&k, [&floor, &trough], tol, 2.0, whole(), &mut curves).unwrap();
         assert_eq!(curves.curves_3d.len(), 2);
     }
 }

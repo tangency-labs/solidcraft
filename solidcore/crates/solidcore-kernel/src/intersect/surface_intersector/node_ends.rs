@@ -765,7 +765,7 @@ fn drop_items<T>(from: &mut Vec<T>, gone: &[usize]) {
 /// # Errors
 ///
 /// Those of the curve evaluations, of [`singular_point`] and of [`branch_lines`].
-fn near_node(
+pub(super) fn near_node(
     k: &Kernel,
     tracer: &mut TangentTracer<'_>,
     [srf1, srf2]: [&Surface; 2],
