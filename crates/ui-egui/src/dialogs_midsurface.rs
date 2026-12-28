@@ -432,6 +432,8 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         tolerance,
         steps,
         level,
+        // an edit keeps it (`timeline.redefine`)
+        faces_one_way: _,
     } = kind
     else {
         return None;

@@ -2411,7 +2411,8 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
-const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls"];
+const NOT_EDITABLE: &[&str] =
+    &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls", "added_by_open"];
 
 /// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
 /// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
@@ -3020,6 +3021,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if std::mem::discriminant(&nf.kind) != std::mem::discriminant(&f.kind) {
         return Err(bad(cmd, "the feature type cannot change"));
     }
+    // Its bodies are the user's choice from now on: one that is gone is an error. An edit can't
+    // give the mark to a step the user made.
+    nf.added_by_open = f.added_by_open.clone().filter(|_| nf.kind == f.kind);
     keeps_source(&f.kind, &nf.kind, cmd)?;
     hole_edit_sizes(s, set, &f, &mut nf, cmd)?;
     if repick_align {
@@ -6234,6 +6238,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("allow_open").or_insert_with(|| json!(true));
     }
+    // Which way sheets are sewn is not in either window: an edit keeps it, with what later
+    // features picked on the sewn body.
+    if let FeatureKind::Stitch { faces_one_way, .. } | FeatureKind::SurfaceMidsurface { faces_one_way, .. } = &old.kind
+        && matches!(cid, "surface.stitch" | "surface.midsurface")
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("faces_one_way").or_insert_with(|| json!(faces_one_way));
+    }
     // Nor `stays_surface`: a redefine keeps a closed result the surface body it was.
     if let FeatureKind::Stitch { stays_surface: true, .. } = &old.kind
         && cid == "surface.stitch"
@@ -6256,6 +6268,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("start_offset").or_insert_with(|| stored_length(start));
+    }
+    // The Thicken window has one thickness box, which shows a varying thickness's first size
+    // (#34045): an edit that leaves it at that (`is_stored_length`) keeps the thickness varying,
+    // as Surface Extend's does; one that changes it makes that the thickness everywhere.
+    // The stored places are in the frame of the sheet they are on: they go in as they are, and say so.
+    let mut places_left_on = None;
+    if let FeatureKind::Thicken { thickness, varying: Some(places), .. } = &old.kind
+        && cid == "surface.thicken"
+        && let Some(parameters) = params.as_object_mut()
+        && super::varying_size::is_stored_length(s, parameters.get("thickness"), thickness)
+    {
+        parameters.insert("thickness".into(), crate::schema::sizes::given_back_as_saved(thickness, places, &stored_length));
+        places_left_on = solidcraft_doc::sheet_of_places(&old.kind);
     }
     // The Extrude windows have no control for how a taper closes sharp corners, and the Surface
     // Extrude window none for a second side: an edit that names neither keeps the stored ones,
@@ -6402,6 +6427,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("continuity").or_insert_with(|| json!(continuity));
+    }
+    // A redefine that does not name keep_circle_starts keeps the stored choice: like continuity it
+    // does not depend on the sections.
+    if let FeatureKind::Loft { keep_circle_starts: true, .. } = &old.kind
+        && cid == "solid.loft"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("keep_circle_starts").or_insert_with(|| json!(true));
     }
     // A surface loft saved with sampled ends (before #20545's square ends) keeps them while its
     // continuity stays as it was, so its result does not move; one that picks other continuity
@@ -6847,6 +6880,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     trial.refresh();
     // The model the edited feature drills into: where a hole's entry is found again below.
     let model_before = trial.model.state();
+    // Places left as they are saved are where their sheet is shown. With it suppressed or deleted that
+    // is nowhere, and another sheet can't take them: refused as the feature is, until it is given again.
+    if let Some(sheet) = places_left_on
+        && super::surface::sheet_now(&model_before, sheet).is_none()
+    {
+        return Err(bad(cmd, solidcraft_doc::sheet_of_places_gone(sheet)));
+    }
     // An Edge Flange's window sends back the points its edges were picked at. A change before
     // the flange may have moved those edges (a sketch dimension): the rebuild finds them by their
     // names, and so does an edit that sends the same points (#31498). A point the edit moved is
@@ -7362,6 +7402,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             *swept_through = true;
         }
         slot.require_sheet_faces = old.require_sheet_faces || (matches!(kind, FeatureKind::SheetRecognize { .. }) && kind != old.kind);
+        // Its bodies are the user's choice from now on: one that is gone is an error.
+        if slot.kind != kind {
+            slot.added_by_open = None;
+        }
         slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {

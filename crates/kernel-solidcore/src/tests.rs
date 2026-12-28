@@ -378,6 +378,12 @@ fn hostile_inputs_are_errors() {
     assert!(extrude(&Plane::XY, &[], 0.0, 1.0).is_err());
     assert!(extrude(&Plane::XY, &[rect(0.0, 1.0)], 0.0, 1.0).is_err());
     assert!(box_solid(Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0)).is_err());
+    // two sides within the tolerance of each other are one; a box twice as thick is one
+    for thin in [2e-6, 1e-5] {
+        let why = box_solid(Vec3::ZERO, Vec3::new(39.0, thin, 25.0)).unwrap_err().to_string();
+        assert!(why.contains("the box is too thin: each side must be longer than 0.00001 mm"), "{thin}: {why}");
+    }
+    assert_eq!(box_solid(Vec3::ZERO, Vec3::new(39.0, 2e-5, 25.0)).unwrap().face_count(), 6);
     assert!(cylinder(Vec3::ZERO, Vec3::ZERO, 1.0, 1.0).is_err());
     let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     assert!(fillet(&b, &[Vec3::new(0.0, 0.0, 5.0)], -1.0).is_err());
