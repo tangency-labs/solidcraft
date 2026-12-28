@@ -8688,12 +8688,14 @@ mod tests {
         assert_eq!(kept, sheet.edge_count());
     }
 
-    /// The wall is built face by face only once SMLib has refused it for good: in a fast run whose
-    /// failure is run again with the proofs, [`thicken`] passes SMLib's refusal on and says that it
-    /// isn't final; the certified run, and a fast run nothing follows, build the wall.
-    /// The sheet has an outside and an inside corner, and is thickened half each way.
+    /// A sheet of three flat faces with an outside and an inside corner that lean as they go up,
+    /// thickened by 0.6, half each way. Its faces are 880 mm² (40 long below and 48 above, 20 high),
+    /// 30 sqrt(8² + 20²) and 520 (30 long below and 22 above). What the wall gains outside a corner
+    /// it loses inside, so its volume is 0.6 times their area. It reaches 0.3 to both sides of each face.
+    /// A fast run builds it, whether or not a run with the proofs would follow, and so does that
+    /// run; built face by face ([`flat_walls`]) it is the same wall.
     #[test]
-    fn walls_are_built_face_by_face_only_after_the_certified_run() {
+    fn thicken_a_sheet_of_leaning_corners_half_each_way() {
         use crate::rigor::{CertifiedRetry, Rigor};
         use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
 
@@ -8706,14 +8708,31 @@ mod tests {
         let b = face([[40.0, 0.0, 0.0], [40.0, 30.0, 0.0], [48.0, 30.0, 20.0], [48.0, 0.0, 20.0]]);
         let c = face([[40.0, 30.0, 0.0], [70.0, 30.0, 0.0], [70.0, 30.0, 20.0], [48.0, 30.0, 20.0]]);
         let sheet = stitch(&[&a, &b, &c], 0.0).unwrap();
-        let run = |rigor, retried| {
-            let scope = CertifiedRetry::follows(retried);
-            let built = crate::with_rigor(rigor, || thicken(&sheet, 0.6, true)).is_ok();
-            (built, scope.worded_by_rigor())
+
+        let slant = 464f64.sqrt();
+        let volume = 0.6 * (880.0 + 30.0 * slant + 520.0);
+        // A point inside each face, and the way square to it.
+        let middles = [
+            (Vec3::new(22.0, 0.0, 10.0), Vec3::Y),
+            (Vec3::new(44.0, 15.0, 10.0), Vec3::new(20.0 / slant, 0.0, -8.0 / slant)),
+            (Vec3::new(57.0, 30.0, 10.0), Vec3::Y),
+        ];
+        let is_the_wall = |wall: &Body, how: &str| {
+            let v = measure(wall).unwrap().volume;
+            assert!(!wall.is_surface() && wall.validity().is_empty() && rel(v, volume) < 1e-9, "{how}: {v}, not {volume}");
+            for (at, way) in middles {
+                let asked = [-0.31, -0.29, 0.29, 0.31].map(|off| at + way * off);
+                let expected = [crate::PointClass::Outside, crate::PointClass::Inside, crate::PointClass::Inside, crate::PointClass::Outside];
+                assert_eq!(wall.classify_points(&asked).unwrap(), expected, "{how}: at {at}");
+            }
         };
-        assert_eq!(run(Rigor::Fast, true), (false, true));
-        assert_eq!(run(Rigor::Certified, true), (true, false));
-        assert_eq!(run(Rigor::Fast, false), (true, false));
+        for (rigor, retried) in [(Rigor::Fast, true), (Rigor::Certified, true), (Rigor::Fast, false)] {
+            let _scope = CertifiedRetry::follows(retried);
+            let wall = crate::with_rigor(rigor, || thicken(&sheet, 0.6, true)).unwrap();
+            is_the_wall(&wall, &format!("{rigor:?}, retried: {retried}"));
+            assert_eq!(wall.face_count(), 22, "{rigor:?}, retried: {retried}");
+        }
+        is_the_wall(&flat_walls(&sheet, 0.6, true).unwrap(), "face by face");
     }
 
     /// The sheets a loft makes thicken face by face (#38581): (0,0)-(40,0)-(40,30) at z = 0 to
