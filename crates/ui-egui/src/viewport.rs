@@ -16650,8 +16650,18 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // all, and its regions are what there is to select (#7058); a body elsewhere in the
         // design does not put regions out of reach.
         let dialog_accept = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
-        let accept = crate::select_other::area_accept(app)
+        let mut accept = crate::select_other::area_accept(app)
             .map_or_else(|| dialog_accept.unwrap_or(BODIES | PROFILES), |a| a & dialog_accept.unwrap_or(u32::MAX));
+        // With no dialog, a box takes nothing a click can't: no body in the Sketch selection mode,
+        // and no sketch region while the filter has sketch geometry off.
+        if app.dialog.is_none() {
+            if crate::selection_mode::picks(app) == solidcraft_engine::PickMode::Sketch {
+                accept &= !BODIES;
+            }
+            if app.ui.pick_off.iter().any(|x| x == "sketch") {
+                accept &= !PROFILES;
+            }
+        }
         // Bulk body selection follows the active component. A body kept lit so a sketch on it
         // stays clear is still outside that selection. Keep other dialogs and Move's reference
         // inputs free to pick across components.
@@ -18684,6 +18694,35 @@ mod tests {
             h.app.session.selection.iter().filter_map(|s| if let Sel::Profile { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(taken.len(), 2, "only the letter's pieces: {:?}", h.app.session.selection);
         assert!(taken.iter().all(|&i| !crate::sketch_text::is_counter(&h.app.session, sketch, i)));
+    }
+
+    /// A box takes no body in the Sketch selection mode, and no sketch region while the filter has
+    /// sketch geometry off, as a click doesn't.
+    #[test]
+    fn a_marquee_keeps_to_the_selection_mode_and_the_sketch_filter() {
+        use solidcraft_engine::PickMode;
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.camera", json!({"target": [15, 0, 0], "distance": 200}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let mut boxed = |mode: PickMode, off: &[&str]| {
+            h.app.run("select.mode", json!({"mode": mode})).unwrap();
+            h.app.ui.pick_off = off.iter().map(|id| id.to_string()).collect();
+            h.app.session.selection.clear();
+            box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-25.0, 30.0), screen(55.0, -30.0)), false, true);
+            let bodies = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Body { .. })).count();
+            let regions = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Profile { .. })).count();
+            (bodies, regions)
+        };
+        assert_eq!(boxed(PickMode::Faces, &[]), (1, 1));
+        assert_eq!(boxed(PickMode::Sketch, &[]), (0, 1), "Sketch mode");
+        assert_eq!(boxed(PickMode::Faces, &["sketch"]), (1, 0), "sketch geometry off");
+        assert_eq!(boxed(PickMode::Bodies, &[]), (1, 1));
     }
 
     #[test]
