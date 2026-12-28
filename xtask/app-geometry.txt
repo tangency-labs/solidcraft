@@ -563,7 +563,7 @@ crates/engine/src/cmd/measure_exact.rs:PlaneFrame::dir dot=2
 crates/engine/src/cmd/measure_exact.rs:PlaneFrame::new cross=2,normalized=1
 crates/engine/src/cmd/measure_exact.rs:PlaneFrame::point dot=2
 crates/engine/src/cmd/measure_exact.rs:cylinder_band dot=3
-crates/engine/src/cmd/measure_exact.rs:edge_sweep dot=4
+crates/engine/src/cmd/measure_exact.rs:edge_sweep dot=3
 crates/engine/src/cmd/measure_exact.rs:flat_patch dot=2
 crates/engine/src/cmd/measure_exact.rs:straight_along dot=1,normalized=1
 crates/engine/src/cmd/measure_sel.rs:arc_points cross=1
