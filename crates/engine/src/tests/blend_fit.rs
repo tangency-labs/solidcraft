@@ -2998,6 +2998,109 @@ fn a_pin_left_floating_by_a_round_saved_by_0_69_0_is_said_and_rebuilds_joined() 
     assert!((got - want).abs() < 1e-6, "{got}, not {want}");
 }
 
+/// `fillet-boss-on-swallowed-strip-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36570): a 20 mm
+/// cube with one upright edge chamfered 1, a boss of radius 0.4 joined square to the chamfer's
+/// strip at its middle, and the strip's two sides and top end rounded 3. The round cut the boss
+/// loose, saved as a second solid. Opened now (the blend family's pending result version), Body1
+/// is said to have come out differently and is kept as saved; Undo shows the rebuilt one, in one
+/// piece.
+///
+/// The volume, against the same rounds without the boss. The boss's axis leaves the strip
+/// `1/sqrt(2)` along it (`18 + sqrt(2) t = 19`), so `pi 0.16 (4 - 1/sqrt(2))` stands outside.
+/// Under it the part is kept: the strip is `sqrt(2)` wide, the faces meet at 45 degrees, so each
+/// round leaves the strip `c = 3 tan(pi/8)` from its edge and lies `3 - sqrt(9 - (c - s)^2)` deep
+/// at `s` from the edge, the deeper of the two at the nearer edge, `s = 1/sqrt(2) - |u|` at `u`
+/// across from the middle. Over the disc, whose chord at `u` is `2 sqrt(0.16 - u^2)`, with
+/// `u = 0.4 sin a` that column is `0.64 int_0^(pi/2) cos^2 a depth da`.
+#[test]
+fn a_boss_cut_loose_by_rounds_saved_by_0_69_0_is_said_and_rebuilds_joined() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-boss-on-swallowed-strip-0.69.0.sc");
+    let pieces = |s: &Session| s.model.state().bodies.iter().find(|b| b.name == "Body1").map(|b| b.body.material_region_count());
+    let mut plain = Session::default();
+    run(&mut plain, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0]}));
+    run(&mut plain, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1}));
+    run(&mut plain, "solid.fillet", json!({"edges": [[1, 20, 14], [0, 19, 14], [0.5, 19.5, 20]], "radius": 3}));
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(pieces(&opened), Some(2), "shown as 0.69.0 saved it");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(pieces(&opened), Some(2), "kept as 0.69.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(pieces(&opened), Some(1), "the boss stands on the rounds");
+    let half = 0.5_f64.sqrt();
+    let c = 3.0 * (PI / 8.0).det_tan();
+    let steps = 20_000;
+    let step = PI / 2.0 / f64::from(steps);
+    let column: f64 = (0..steps)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let in_from_tangent = c - (half - 0.4 * a.det_sin());
+            0.64 * a.det_cos() * a.det_cos() * (3.0 - (9.0 - in_from_tangent * in_from_tangent).sqrt()) * step
+        })
+        .sum();
+    let want = PI * 0.16 * (4.0 - half) + column;
+    let got = volume(&mut opened) - volume(&mut plain);
+    assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
+/// #39439 with #41690: a pin that leans, beside or on a narrow strip whose blends are cut together.
+/// Its material goes on along its own lean, down to the chamfer it stands over and no further. The
+/// strip is a 1 mm chamfer of a 20 mm cube's upright edge, `2 h = sqrt(2)` wide. A pin of radius
+/// `r` that leans by `m` a millimetre has the footprint `F = pi r^2 sqrt(1 + m^2)`, and `F` at
+/// every depth, moved along: what is kept under it is `F` times the depth at which the line through
+/// its middle meets the chamfer's plane, where all of it meets that one plane.
+///
+/// - On the strip, `u` across from its middle, leaning on across it, both sides chamfered `d`: the
+///   nearer chamfer lies `t (d - h + u)` deep, `t = tan(pi/8) = sqrt(2) - 1`, so the line meets it
+///   `t (d - h + u) / (1 - m t)` deep. With and without the strip's end edge.
+/// - On the cube's top, `q` in from the strip, leaning toward it, the end edge chamfered `d` too: the
+///   top's chamfer lies `d - q` deep, so the line meets it `(d - q) / (1 - m)` deep. The side's
+///   chamfer takes part of the pin's line there, from `q = t (d - h + 1)` out; under the top's
+///   chamfer nothing of the pin may be left in it.
+///
+/// Upright columns under the same footprints would be 0.0060 and 0.0075 mm³ less.
+#[test]
+fn a_leaning_pin_beside_or_on_a_strip_runs_on_along_its_lean_to_the_chamfer_under_it() {
+    let half = 0.5_f64.sqrt();
+    let t = 2.0_f64.sqrt() - 1.0;
+    // across the strip from its middle, in from it, and up
+    let way = |[u, q, z]: [f64; 3]| [half * (u + q), half * (u - q), z];
+    let (on_strip, on_top) = ((0.2, 0.5, 0.2, 0.9), (0.87, 0.3, 0.11, 1.309));
+    let (u, m, r, d) = on_strip;
+    let strip = ([u, 0.0, 10.0], [-m, -1.0, 0.0], r, d, t * (d - half + u) / (1.0 - m * t));
+    let (q, m, r, d) = on_top;
+    let top = ([1.0, q, 20.0], [0.0, m, 1.0], r, d, (d - q) / (1.0 - m));
+    let cases = [("on the strip", strip, false), ("on the strip, its end too", strip, true), ("on the top", top, true)];
+    for (what, (foot, lean, r, d, deep), end) in cases {
+        let mut edges = vec![[1.0, 20.0, 5.0], [0.0, 19.0, 5.0]];
+        if end {
+            edges.push([0.5, 19.5, 20.0]);
+        }
+        let long = lean.iter().map(|c| c * c).sum::<f64>().sqrt();
+        let [mut plain, mut with_pin] = [false, true].map(|pin| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0]}));
+            run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1}));
+            if pin {
+                // 1.5 of it in the cube, 3 outside
+                let ([x, y, z], axis) = (way(foot), way(lean));
+                let [i, j, k] = axis.map(|c| c * 1.5 / long);
+                let base = [0.5 + x - i, 19.5 + y - j, z - k];
+                run(&mut s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": r, "height": 4.5, "operation": "join"}));
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": d}));
+            s
+        });
+        let pieces: Vec<_> = with_pin.model.state().bodies.iter().map(|b| b.body.material_region_count()).collect();
+        assert_eq!(pieces, [1], "{what}: one body in one piece");
+        let want = PI * r * r * (3.0 + long * deep);
+        let got = volume(&mut with_pin) - volume(&mut plain);
+        assert!((got - want).abs() < 1e-6, "{what}: the pin adds {got}, not {want}");
+    }
+}
+
 /// `fillet-past-step-peg-0.70.0.sc` was saved by SolidCraft 0.70.0 (#36434): a step 10 x 10 and
 /// 0.2 high on a 20 x 10 x 20 block, a peg 0.6 x 1 x 0.1 through its side wall, 0.05 clear of the
 /// floor, and the step's top edge rounded 1, rolled past the foot. The round's tool also took a
