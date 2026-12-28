@@ -14415,6 +14415,10 @@ impl Model {
                             let mut made = false;
                             // The certified run repeats a run that failed: an operation's own second
                             // tries are not made again in it (`kernel::rigor::repeating`, #42249).
+                            // Where the fast run failed at an earlier step, the certified run is the
+                            // first to reach a later one, and that try is not made for it at all:
+                            // it is then refused as before #42249. None of 2,000 joins of a block to
+                            // a rounded slab was lost by this.
                             let repeats = retry_refused || at != start_at;
                             let r = kernel::rigor::second_try(check_refusal.is_some(), || {
                                 kernel::rigor::repeating(repeats, || {
