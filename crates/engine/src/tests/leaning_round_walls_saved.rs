@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// The body's volume and the number of faces its exact body has.
 fn plate(s: &mut Session) -> (f64, u64) {
@@ -52,7 +53,7 @@ fn a_plug_a_hair_thinner_than_its_hole_is_refused_for_its_walls() {
         run(
             &mut s,
             "solid.cylinder",
-            json!({"base": [4.0 * lean * turn.cos(), 4.0 * lean * turn.sin(), 4], "axis": [lean * turn.cos(), lean * turn.sin(), 1], "radius": radius, "height": 20, "operation": "cut", "targets": ["A"]}),
+            json!({"base": [4.0 * lean * turn.det_cos(), 4.0 * lean * turn.det_sin(), 4], "axis": [lean * turn.det_cos(), lean * turn.det_sin(), 1], "radius": radius, "height": 20, "operation": "cut", "targets": ["A"]}),
         );
         run(
             &mut s,
