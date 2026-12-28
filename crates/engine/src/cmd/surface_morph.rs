@@ -372,6 +372,33 @@ mod tests {
         assert!(near(block_box(&s), [2.0, 8.0, 20.0, 22.0]), "{:?}", block_box(&s));
     }
 
+    /// An edit that names another target body and sends no point takes the face at the point on that
+    /// body, not the name of the old one's face. `Twin`, z 21 to 23, has its top where `Stand` has it.
+    /// With `High` at 17 only `Stand` moves, so the block stays at 13 + 23 - 13 = 23; with `Low` at 13
+    /// it goes to 13 + 23 - 16 = 20.
+    #[test]
+    fn a_morph_edited_to_another_target_body_names_the_face_there() {
+        let mut s = block_lifted_onto_a_stand(0.0, false);
+        run(&mut s, "timeline.delete", json!({"feature": "Lift"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 21], "length": 10, "width": 10, "height": 2, "operation": "new", "body_name": "Twin"}));
+        run(
+            &mut s,
+            "surface.morph",
+            json!({"body": "Block", "base": "Under", "base_face": [5, 5, 13], "control": "Stand", "control_face": [5, 5, 23], "name": "Lift"}),
+        );
+        let old = s.doc.find_feature("Lift").unwrap().face_names.clone();
+        let r = run(&mut s, "timeline.edit", json!({"feature": "Lift", "set": {"control": "Twin"}}));
+        assert_eq!(r["errors"].as_array().map_or(0, Vec::len), 0, "{r}");
+        let new = s.doc.find_feature("Lift").unwrap().face_names.clone();
+        assert_eq!(old[0], new[0], "the base face keeps its name");
+        assert!(!new[1].is_empty() && new[1] != old[1], "{old:?}, then {new:?}");
+        for (name, at, z) in [("High", 17, 23.0), ("Low", 13, 20.0)] {
+            let r = run(&mut s, "parameters.change", json!({"name": name, "expression": format!("{at} mm")}));
+            assert_eq!(r["errors"], json!([]), "{name} = {at}: {r}");
+            assert!(near(block_box(&s), [2.0, 8.0, z, z + 2.0]), "{name} = {at}: {:?}, not from {z}", block_box(&s));
+        }
+    }
+
     /// A slot that splits the target face after it was picked leaves the morph on the piece at the picked
     /// point, as it was when only the point was kept (#38548): the feature does not ask for the face again.
     #[test]
