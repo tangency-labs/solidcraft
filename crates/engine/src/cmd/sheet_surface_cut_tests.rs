@@ -4216,7 +4216,6 @@ fn a_thin_extrude_along_an_open_line_joins_and_cuts_a_sheet() {
         run(&mut s, "sketch.line", json!({"points": [[30, 30], [70, 30]], "closed": false}));
         run(&mut s, "sketch.finish", json!({}));
         let p = json!({"sketch": "Wall line", "operation": operation, "thin": true, "thickness": "2 mm", "side": "center", "distance": 10});
-        let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(!e.contains("no closed profiles"), "{operation}: {e}");
+        run(&mut s, "solid.extrude", p);
     }
 }
