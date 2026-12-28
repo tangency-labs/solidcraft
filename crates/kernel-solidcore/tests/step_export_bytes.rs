@@ -210,6 +210,10 @@ const NO_READ_BACK: &[&str] = &[];
 /// 0.035140351871938716 and both `rod_doubled_edge.step` exports 0.2140708595187045 ->
 /// 0.214283057298345. The new points show those edges 4.1e-5 mm and 7.1e-5 mm further off, so the
 /// tolerance that covers them is wider. Every point, curve, surface and face is the same text.
+/// A tolerance lowered to what its gaps need now has room for them to be measured again (#43395).
+/// Measured as the exports' text with and without it, only line #8, the uncertainty, differs:
+/// `rounded-cube-conic-corners.step` 4.263145094738702E-5 -> 4.263146549930225E-5 and
+/// `wavy_wall_breaks_close_together.step` 9.099312474820228E-4 -> 9.099312765858533E-4.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -225,7 +229,7 @@ const DIGESTS: &[(&str, &str)] = &[
     // parameters, at the edge's end) and `certified_lift` now proves 2.1315725474e-5 for it. The
     // widest it proved before, 4.99723e-5, was on an edge 1.3748e-5 off: the value its halving
     // happened to stop at under the 5e-5 it was asked for.
-    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bf4bf6835be3e886"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "08a6ebfe846db18e"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "2ab4b20e67da1d6a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "f55e475a97e6fc98"),
@@ -271,6 +275,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/block_edge_off_its_face.step", "ec77aad46e4d67cd"),
     ("tests/step-regressions/block_hole_two_half_arc_rims.step", "7f4a648928f0c5a8"),
     ("tests/step-regressions/block_hole_two_half_arc_rims_reversed.step", "ff13e4841fd6b528"),
+    ("tests/step-regressions/block_repaired_to_its_very_gaps.step", "88abc54fe74fc850"),
     ("tests/step-regressions/block_vertex_off_its_edges.step", "0d7ed3c3a0dde2c0"),
     ("tests/step-regressions/box_edge_short_of_its_vertex.step", "48be0d57168efbac"),
     ("tests/step-regressions/box_top_face_above_its_edges.step", "5199929b31028823"),
@@ -319,7 +324,7 @@ const DIGESTS: &[(&str, &str)] = &[
     // 5e-4 it was asked for. The widest is now the same two edges' trims on the flat end faces:
     // they lie on those faces to rounding, but the plane's bound, which this change doesn't
     // touch, still stops at 4.5497e-4.
-    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "fbc55652c1ba260f"),
+    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "a5d0788fb546dd2a"),
     ("(assembly)", "86173d4e44182a16"),
 ];
 
