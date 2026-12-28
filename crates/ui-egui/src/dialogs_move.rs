@@ -238,9 +238,12 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // Translate to Free Move the same: Free Move's X, Y and Z Distance are the same offset, so
     // they keep what was typed instead of going to zero (owner, 2026-12-17). A turn made after
     // goes about the bodies as they stood, then the offset, as in Free Move from the start.
+    // A distance along a picked direction goes on the same way when it names a parameter, as X, Y
+    // and Z lengths that still follow it.
     let carried = match (m, &d.kind) {
+        (TRANSLATE | FREE, _) if along_picked(&d.kind, &d.inputs) => picked_translation(app, d),
         (TRANSLATE, _) => unturned_free_translation(app, d),
-        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) if !along_picked(&d.kind, &d.inputs) => Some([x.clone(), y.clone(), z.clone()]),
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
     };
     // An edited move switched to Point to Point or Point to Position starts again from the
@@ -276,6 +279,26 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.remove(key);
     }
     d.active = if bodies_empty(d) { 0 } else { 1.min(d.inputs.len() - 1) };
+}
+
+/// The X, Y and Z lengths of a Translate along a picked direction whose distance names a parameter.
+fn picked_translation(app: &SolveApp, d: &Dialog) -> Option<[String; 3]> {
+    let Kind::Move { x, .. } = &d.kind else { return None };
+    if solidcraft_engine::doc::expr::references(x).is_empty() {
+        return None;
+    }
+    serde_json::from_value(along(app, picked_direction(app, d)?, x).ok()?).ok()
+}
+
+/// Refuses OK for a distance typed along a direction that is not picked yet. After an earlier
+/// type's move, OK would make that move alone and drop the distance without a word.
+fn check_direction_picked(app: &SolveApp, d: &Dialog) -> Result<(), String> {
+    let Kind::Move { x, .. } = &d.kind else { return Ok(()) };
+    let typed = !x.trim().is_empty() && !(solidcraft_engine::doc::expr::references(x).is_empty() && len(app, x).is_ok_and(|v| v == 0.0));
+    if typed && along_picked(&d.kind, &d.inputs) && picked_direction(app, d).is_none() {
+        return Err(solidcraft_ui_text::tr_by_id("move.translate_direction_needed").to_owned());
+    }
+    Ok(())
 }
 
 /// Free Move's X, Y and Z as typed, when it turns nothing: no angle that is or could become
@@ -1010,6 +1033,7 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
     // Keep showing the last angle while picking.
     if !preview {
         validate_directions(app, d)?;
+        check_direction_picked(app, d)?;
     }
     if several_destinations(d) {
         // One copy at each To point, each moved from From to it; the original stays (#22900).
@@ -1073,10 +1097,11 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
         let m = transform(app, &p)?;
         let capture = captures(d);
         let chained = chain(d).is_some();
-        let has_expr = !chained && ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref);
+        let has_expr = ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref);
         let mut moved = Vec::new();
         if !is_identity(&m) || has_expr {
-            let matrix = chained.then(|| matrix_rows(&m));
+            // A matrix is numbers alone: lengths that follow a parameter go as they are.
+            let matrix = (chained && !has_expr).then(|| matrix_rows(&m));
             let expanded = expanded_placements(app, &places);
             for path in &expanded {
                 let Some(&occurrence) = path.last() else { continue };
@@ -1875,7 +1900,12 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
         (Step::Needs(e), None) => return Err(e),
         (Step::Made(p), Some(c)) => {
             let made = transform(app, &p)?;
-            with_transform(p, &mat_mul(&made, &c))
+            let lengths = p.get("angle").is_none().then(|| moved_on(app, &c, p.get("translate")?)).flatten();
+            let mut p = with_transform(p, &mat_mul(&made, &c));
+            if let Some(lengths) = lengths {
+                p["translate"] = lengths;
+            }
+            p
         }
         (Step::Needs(_), Some(c)) => with_transform(targets_json(app, d), &c),
     };
@@ -2010,6 +2040,26 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
         p["angle"] = json!(saved_deg(th));
     }
     p
+}
+
+/// The lengths of a translation made after the earlier types' move `c`, `c`'s own translation
+/// included, when one names a parameter: the whole move then still follows it.
+fn moved_on(app: &SolveApp, c: &Mat, translate: &Value) -> Option<Value> {
+    if !has_param_ref(translate) {
+        return None;
+    }
+    let typed: [String; 3] = serde_json::from_value(translate.clone()).ok()?;
+    let mut lengths = [const { String::new() }; 3].map(solidcraft_engine::doc::Expr::new);
+    for (length, text) in lengths.iter_mut().zip(&typed) {
+        // Added to another length, a definition (`w = 30`) could not be read.
+        crate::length_input::no_definition(text, "Distance").ok()?;
+        let follows = !solidcraft_engine::doc::expr::references(text).is_empty();
+        // A number alone counts as millimetres here.
+        *length = solidcraft_engine::doc::Expr::new(if follows { text.clone() } else { len(app, text).ok()?.to_string() });
+    }
+    let shift = rigid(Vec3::new(c[3][0], c[3][1], c[3][2]), Vec3::ZERO, Vec3::Z, 0.0);
+    solidcraft_engine::doc::map_point_expr(&shift, &mut lengths);
+    Some(json!(lengths.map(String::from)))
 }
 
 /// The current type's own move, from where the earlier types leave the bodies.
@@ -2374,13 +2424,21 @@ pub(crate) fn optional_pivot(k: &Kind, index: usize) -> bool {
 
 /// An axis line: origin axes and sketch lines, a straight or circular body edge, or a cylinder,
 /// cone or torus face (`dialogs::picked_axis`), or a straight edge of a body where it was modelled;
-/// on a moved body, where the earlier types' move puts it.
+/// on a moved body, or of a moved component's origin, where the earlier types' move puts it.
 fn axis_line(app: &SolveApp, d: &Dialog, s: &Sel) -> Option<(Vec3, Vec3)> {
     let (o, a) = modelled_axis(app, s)?;
     match chain(d) {
-        Some(c) if on_moved(&bodies_of(app, d), s) => Some((apply_point(&c, o), apply_vector(&c, a))),
+        Some(c) if on_moved(&bodies_of(app, d), s) || of_moved_origin(app, d, s) => Some((apply_point(&c, o), apply_vector(&c, a))),
         _ => Some((o, a)),
     }
+}
+
+/// Whether `s` is an axis of the origin of a component being moved, which goes with the move made
+/// so far as its origin point does ([`sel_point`]).
+fn of_moved_origin(app: &SolveApp, d: &Dialog, s: &Sel) -> bool {
+    let Sel::Axis { name, feature: None } = s else { return false };
+    app.session.doc.find_feature(name).is_none()
+        && solidcraft_engine::origins::datum(name).is_some_and(|o| placements(d).iter().any(|m| o.path.starts_with(m)))
 }
 
 /// A picked body edge or face as the reference a Rotate's `about` keeps (#17974).
