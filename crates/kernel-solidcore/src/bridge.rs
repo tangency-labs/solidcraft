@@ -250,30 +250,37 @@ struct ChainLine {
 
 impl ChainLine {
     fn of(body: &Body, chain: &Chain) -> Result<ChainLine> {
+        let r = body.record();
+        let mut curves = Vec::new();
+        for &(e, forward) in chain {
+            let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
+            let c = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("bridge: {err}")))?;
+            let [t0, t1] = edge.interval;
+            curves.push((c, if forward { [t0, t1] } else { [t1, t0] }));
+        }
+        ChainLine::along(curves, closes(r, chain))
+    }
+
+    /// The line of `curves`, each walked from the first of its two parameters to the second, one
+    /// starting where the one before it ends; `closed` where the last ends at the first's start.
+    fn along(curves: Vec<(ExactCurve, [f64; 2])>, closed: bool) -> Result<ChainLine> {
         /// Samples per edge used for the length table.
         const PER_EDGE: usize = 64;
-        let r = body.record();
-        let mut samples: Vec<Sample> = Vec::with_capacity(chain.len() * (PER_EDGE + 1) + 1);
-        let mut curves = Vec::with_capacity(chain.len());
+        let mut samples: Vec<Sample> = Vec::new();
         let push = |samples: &mut Vec<Sample>, p: Vec3, edge: usize, t: f64| {
             let s = samples.last().map_or(0.0, |last| last.s + last.p.dist(p));
             samples.push(Sample { p, s, edge, t });
         };
         let fail = || KernelError::Failed("bridge: an edge has no point".into());
-        for (i, &(e, forward)) in chain.iter().enumerate() {
-            let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-            let c = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("bridge: {err}")))?;
-            let [t0, t1] = edge.interval;
-            let (a, z) = if forward { (t0, t1) } else { (t1, t0) };
+        for (i, (c, [a, z])) in curves.iter().enumerate() {
+            let (a, z) = (*a, *z);
             for k in 0..=PER_EDGE {
                 // The segment that starts at this point: along this edge, or the zero-length join
                 // to the next edge.
                 let t = a + (z - a) * k as f64 / PER_EDGE as f64;
                 push(&mut samples, c.point(t).ok_or_else(fail)?, i, t);
             }
-            curves.push((c, [a, z]));
         }
-        let closed = closes(r, chain);
         if closed && let (Some(first), Some(last)) = (samples.first().copied(), samples.last().copied()) {
             push(&mut samples, first.p, last.edge, last.t);
         }
@@ -443,6 +450,114 @@ impl ChainLine {
         let off = |t: f64| curve.point(t).map_or(f64::INFINITY, |q| q.dist(station.p));
         let t = ends.iter().copied().min_by(|a, b| off(*a).total_cmp(&off(*b)))?;
         Some(Station { p: station.p, edge, t })
+    }
+}
+
+/// A curve on its own (a sketch's, planar or in space), for a surface built to run along it.
+pub(crate) struct CurveLine {
+    line: ChainLine,
+    /// The stations that keep a cubic through them on the curve ([`CurveLine::of`]).
+    count: usize,
+}
+
+impl CurveLine {
+    /// The fewest and the most stations read along a curve.
+    const STATIONS: [usize; 2] = [33, 513];
+    /// How near (of the curve's length) the cubic through the stations runs to the curve before
+    /// more stations stop being tried, and the farthest it may be left with the most of them.
+    const ON_CURVE: f64 = 1e-7;
+    const OFF_CURVE: f64 = 2e-5;
+
+    /// The line of `curves` (record curves over their intervals, end to end), and as many
+    /// stations along it as it takes for the boundary through them to stay on it. Refused where
+    /// even the most of them do not: at a corner.
+    pub(crate) fn of(curves: Vec<(solidcore_record::brep::Curve, [f64; 2])>) -> Result<CurveLine> {
+        let curves = curves
+            .iter()
+            .map(|(c, interval)| Ok((ExactCurve::read(c).map_err(|err| KernelError::Failed(format!("bridge: {err}")))?, *interval)))
+            .collect::<Result<Vec<_>>>()?;
+        let end = |c: Option<&(ExactCurve, [f64; 2])>, k: usize| c.and_then(|(c, at)| c.point(*at.get(k)?));
+        let (start, stop) = (end(curves.first(), 0), end(curves.last(), 1));
+        let line = ChainLine::along(curves, false)?;
+        let length = line.length();
+        let closed = start.zip(stop).is_some_and(|(a, z)| a.dist(z) <= length * 1e-7);
+        let line = ChainLine { closed, ..line };
+        let [mut count, most] = CurveLine::STATIONS;
+        loop {
+            let off = CurveLine::strays(&line, count)?;
+            if off <= length * CurveLine::ON_CURVE || (count >= most && off <= length * CurveLine::OFF_CURVE) {
+                return Ok(CurveLine { line, count });
+            }
+            if count >= most {
+                return Err(KernelError::Invalid(
+                    "the target curve has a corner or turns too tightly for one smooth side: pick a run of it without corners".into(),
+                ));
+            }
+            count = 2 * count - 1;
+        }
+    }
+
+    /// How far the cubic through `count` stations of `line`, as [`bridge`] passes one through
+    /// them, runs from it, read halfway between each two stations.
+    fn strays(line: &ChainLine, count: usize) -> Result<f64> {
+        let spans = (count.max(2) - 1) as f64;
+        let params: Vec<f64> = (0..count).map(|i| i as f64 / spans).collect();
+        let points: Vec<[f64; 3]> = line.stations(count, 0.0, false)?.iter().map(|x| [x.p.x, x.p.y, x.p.z]).collect();
+        let fit = CurveN::<3>::interpolate(&params, &points, 3).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
+        let mut worst = 0.0f64;
+        for i in 1..count {
+            let at = fit.eval((i as f64 - 0.5) / spans).map(|([x, y, z], _)| Vec3::new(x, y, z));
+            let off = at.and_then(|p| line.nearest_with_distance(p).1);
+            worst = worst.max(off.ok_or_else(|| KernelError::Failed("bridge: the curve has no nearest point".into()))?);
+        }
+        Ok(worst)
+    }
+
+    /// The line as points along it, for lengths and distances.
+    pub(crate) fn polyline(&self) -> Vec<Vec3> {
+        self.line.samples.iter().map(|x| x.p).collect()
+    }
+
+    /// The frames along this curve and along `far` (a body, its face and a chain of that face's
+    /// edges), paired station by station so that the two do not cross ([`pair_with`]). At each
+    /// station of the curve `leaves` says the unit direction the surface leaves in, from the
+    /// point, the curve's direction there and the way across: `leave`, or, round two closed lines,
+    /// towards its partner. `far`'s frames leave the other way. A closed line does not pair with
+    /// an open one.
+    pub(crate) fn frames(
+        &self,
+        far: (&Body, usize, &Chain),
+        leave: Vec3,
+        leaves: impl Fn(Vec3, Vec3, Vec3) -> Result<Vec3>,
+    ) -> Result<[Vec<Frame>; 2]> {
+        let (body, face, chain) = far;
+        let line = ChainLine::of(body, chain)?;
+        if line.closed != self.line.closed {
+            return Err(KernelError::Invalid(
+                if line.closed {
+                    "the side that moves closes on itself and the target curve does not: pick a closed curve"
+                } else {
+                    "the target curve closes on itself and the side that moves does not: pick an open curve"
+                }
+                .into(),
+            ));
+        }
+        let kept = line.stations(self.count, 0.0, false)?;
+        let moved = pair_with(&kept, &self.line, None)?;
+        let towards: Vec<Vec3> = kept.iter().zip(&moved).map(|(k, m)| m.p - k.p).collect();
+        let r = body.record();
+        let back = if line.closed { Leave::Each(&towards) } else { Leave::Along(leave * -1.0) };
+        let kept_frames = frames_on(r, &vec![face; chain.len()], &free_runs(r, face, chain), &kept, &line, back)?;
+        let moved_frames = moved
+            .iter()
+            .zip(&towards)
+            .map(|(m, &back)| {
+                let towards = if line.closed { back * -1.0 } else { leave };
+                let leave = leaves(m.p, self.line.tangent(m)?, towards)?;
+                Ok(Frame { p: m.p, leave, bend: Vec3::ZERO, bend_change: Vec3::ZERO })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok([moved_frames, kept_frames])
     }
 }
 

@@ -1094,6 +1094,18 @@ pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick
     refused("match surface")
 }
 
+/// How a face matched to a curve on its own leaves that curve, over the stub build's body.
+pub type CurveMeets<'a> = solidcraft_kernel_api::op_values::CurveMeets<'a, Body>;
+
+/// Rebuild the face of `body` picked by `faces` as [`match_surface`] does, but so that its boundary
+/// nearest `curve` runs along that curve, leaving it as `meets` says.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn match_surface_to_curve(_body: &Body, _faces: &[Vec3], _curve: CurveSource<'_>, _meets: CurveMeets<'_>) -> Result<(Body, Option<String>)> {
+    refused("match surface to curve")
+}
+
 /// Create a reduced copy using SolidCore's checked connectivity, without import-time welding.
 /// Exact repeated facets are removed before simplification; closed results repaired by duplicate
 /// removal use the outward-winding convention. Returns the mesh and its achieved triangle count;

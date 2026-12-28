@@ -83,9 +83,10 @@ crate::dialog_descriptor::dialog_descriptors! {
             keep_edges: bool = true => *keep_edges,
             tolerance: String = String::new() => tolerance.to_string(),
         } => json!({"strength": strength, "iterations": iterations, "keep_edges": keep_edges});
-        Match("surface.match", "ui.match_surface_title", [("Surface or face", BODIES | FACES, true), ("Target", BODIES | FACES, false), ("Target edges", EDGES, true)],
+        Match("surface.match", "ui.match_surface_title", [("Surface or face", BODIES | FACES, true), ("Target", BODIES | FACES, false), ("Target edges", EDGES | CURVES, true)],
             FeatureKind::SurfaceMatch { order, .. }) {
             order: Continuity = Continuity::G2 => *order,
+        // Sketch curves in place of target edges (#34058) set the order themselves: [`commands`].
         } => json!({"order": order.as_str()});
         Morph("surface.morph", "ui.morph_surface_title", [("Surface or faces", BODIES | FACES, true), ("ui.morph_base_surface", BODIES | FACES, false), ("ui.morph_target_surface", BODIES | FACES, false)],
             FeatureKind::SurfaceMorph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original, .. }) {
@@ -619,6 +620,14 @@ fn trim_params(mut p: Value, index: usize) -> Value {
     p
 }
 
+/// Match Surface's target edges or curves input: the third, after the surface and the target.
+const MATCH_EDGES: usize = 2;
+
+/// What Edit Feature keeps of a match to curves tangent to a direction, which only the command
+/// takes: the direction, sent back inside the target while no target surface is picked. Never a
+/// command field itself.
+const MATCH_DIRECTION: &str = "match_direction";
+
 /// Surface Fillet's hold line input: the third, after the two faces.
 const FILLET_HOLD: usize = 2;
 
@@ -789,6 +798,12 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             SelInput::new("Other surface (mutual trim)", BODIES, false),
             SelInput::new("Keep of the other surface", FACES, true).places(),
         ],
+        Surf::Match { .. } => k
+            .simple_inputs()
+            .into_iter()
+            .enumerate()
+            .map(|(i, input)| if i == MATCH_EDGES { input.tip("ui.match_target_edges_tip") } else { input })
+            .collect(),
         Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
         Surf::SplitFace { .. } => vec![
             SelInput::new("Faces to split", FACES, true),
@@ -860,7 +875,10 @@ pub(crate) fn rows(
             render(host, [Field::section("fair_options", "Options", true, vec![Field::toggle("keep_edges", "ui.fair_keep_edges", keep_edges)])]);
         }
         Surf::Match { order } => {
-            continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
+            // Sketch curves leave nothing to choose: position alone, tangent with a target surface.
+            if items(inputs, MATCH_EDGES).curve_ids().is_empty() {
+                continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
+            }
         }
         Surf::Fillet { radius, trim, extend, ftype } => {
             // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
@@ -1947,15 +1965,35 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
         Surf::Match { .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
-            if items(inputs, 1).len() != 1 {
-                return Err("select the target body first".into());
-            }
-            let (target, _) = body_and_faces(items(inputs, 1))?;
-            let (edge_body, edges) = body_and_edges(items(inputs, 2))?;
-            if edge_body != target {
-                return Err("pick edges of the target body".into());
-            }
-            ("surface.match", json!({"body": body, "faces": faces, "target": target, "edges": edges}))
+            let curves = items(inputs, MATCH_EDGES).curve_ids();
+            let p = if !curves.is_empty() {
+                // Curves of one sketch: a target surface is what the face leaves them tangent to.
+                if curves.len() != items(inputs, MATCH_EDGES).len() {
+                    return Err(tr!(app, "ui.match_edges_or_curves").to_string());
+                }
+                let sketch = crate::dialogs::picks_sketch(app, items(inputs, MATCH_EDGES), None).ok_or("the curves must be in one sketch")?;
+                let mut target = json!({"sketch": sketch, "curves": curves});
+                if items(inputs, 1).is_empty() {
+                    // Kept from a feature made by command: the dialog has no input for it.
+                    if let Some(direction) = extra.get(MATCH_DIRECTION) {
+                        target["direction"] = direction.clone();
+                    }
+                } else {
+                    target["surface"] = json!(body_and_faces(items(inputs, 1))?.0);
+                }
+                json!({"body": body, "faces": faces, "target": target})
+            } else {
+                if items(inputs, 1).len() != 1 {
+                    return Err("select the target body first".into());
+                }
+                let (target, _) = body_and_faces(items(inputs, 1))?;
+                let (edge_body, edges) = body_and_edges(items(inputs, MATCH_EDGES))?;
+                if edge_body != target {
+                    return Err("pick edges of the target body".into());
+                }
+                json!({"body": body, "faces": faces, "target": target, "edges": edges})
+            };
+            ("surface.match", p)
         }
         Surf::Morph { scale, tolerance, .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -2240,6 +2278,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
     };
     k.fill_simple_params(&mut p);
+    if matches!(k, Surf::Match { .. })
+        && p["target"].is_object()
+        && let Value::Object(m) = &mut p
+    {
+        // Continuity is not shown beside curves: they set the order themselves.
+        m.remove("order");
+    }
     if let Surf::Fillet { radius, .. } = k
         && p.get("hold").is_some()
         && let Value::Object(m) = &mut p
@@ -2263,6 +2308,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             !(cmd == "surface.ruled" && k.as_str() == "direction")
                 && k.as_str() != crate::dialogs_new_component::NAME
                 && k.as_str() != KEPT_TOOL
+                && k.as_str() != MATCH_DIRECTION
                 && !TRIM_SAVED_KEEPS.contains(&k.as_str())
                 && !replaced(k)
         }) {
@@ -2706,9 +2752,20 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 faces.iter().map(|p| crate::dialogs::face_sel_on(s, Some(body.as_ref()), p.0)).collect::<Option<Vec<_>>>()?
             };
             let mut fill = vec![source];
-            if let FeatureKind::SurfaceMatch { target, edges, .. } = kind {
-                fill.push(vec![Sel::Body { name: target.to_string() }]);
-                fill.push(edges.iter().map(|p| crate::dialogs::edge_sel_on(s, Some(target.as_ref()), p.0)).collect::<Option<Vec<_>>>()?);
+            if let FeatureKind::SurfaceMatch { target, edges, curve, .. } = kind {
+                let met = target.as_ref().or(curve.as_ref().and_then(|c| c.surface.as_ref()));
+                fill.push(met.map(|name| Sel::Body { name: name.to_string() }).into_iter().collect());
+                fill.push(match curve {
+                    Some(c) => c.curves.iter().map(|id| crate::selection::curve_pick(id, c.sketch.0, s.active_sketch)).collect(),
+                    None => {
+                        let target: Option<&str> = target.as_ref().map(|t| t.as_ref());
+                        edges.iter().map(|p| crate::dialogs::edge_sel_on(s, target, p.0)).collect::<Option<Vec<_>>>()?
+                    }
+                });
+                // Stored in the feature's component; the command takes it as shown.
+                if let Some(d) = curve.as_ref().and_then(|c| c.direction) {
+                    kept.insert(MATCH_DIRECTION.into(), pt(solidcraft_engine::doc::apply_vector(frame, d.0)));
+                }
             }
             (Surf::simple_restore(kind)?, fill)
         }

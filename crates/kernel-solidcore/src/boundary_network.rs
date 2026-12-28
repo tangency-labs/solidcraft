@@ -609,6 +609,13 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
     Ok(Some(out))
 }
 
+/// The exact curves of `source`, each over its interval, end to end ([`input_curves`]); `label`
+/// names it in a refusal. Refused for a point, which is no curve.
+pub(crate) fn source_curves(label: &str, source: CurveSource<'_>) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
+    input_curves(&BoundaryCurve { label: label.into(), source, continuity: Continuity::G0, strength: 1.0 })?
+        .ok_or_else(|| KernelError::Invalid(format!("{label} is a point: it needs a length")))
+}
+
 /// The ends of the boundary curve `c` (the ends of its pieces that no other piece shares) and the
 /// proved distance of all of it from the face of `made`; `None` for a point, an error (naming the
 /// side) when the distance is not enclosed; the ends are `None` for a `ring` (an end ring of a

@@ -1281,6 +1281,27 @@ pub enum CurveSource<'a, B> {
     Point(Vec3),
 }
 
+/// How a face matched to a curve on its own leaves that curve, `B` the kernel's body.
+#[derive(Debug)]
+pub enum CurveMeets<'a, B> {
+    /// In the direction it had at the boundary the match moves: the seam is met in position.
+    Position,
+    /// In the tangent plane of the curve and this direction (any length), as if the curve were
+    /// extruded along it.
+    Direction(Vec3),
+    /// In the tangent plane of this body's surface, which the curve lies on.
+    Surface(&'a B),
+}
+
+// By hand: a derive would ask the body itself to be `Copy`.
+impl<B> Clone for CurveMeets<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B> Copy for CurveMeets<'_, B> {}
+
 /// A curve of a boundary surface: a name for messages, where it comes from, and (for edges of a
 /// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
 /// factor on the length of the surface's tangent across the curve (1 for the kernel's own,

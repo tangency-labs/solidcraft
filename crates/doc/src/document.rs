@@ -4799,12 +4799,18 @@ pub enum FeatureKind {
     /// boundary nearest the chain of `edges` on `target` takes that chain's place and repeats the
     /// target's own shape along the seam up to `order`, while the boundary opposite it, and the
     /// body's name, stay where they were. `faces` picks the face to rebuild (its first, when none).
+    /// With `curve` the target is a sketch's curves instead of a body's edges, and `target` and
+    /// `edges` are empty: the boundary runs along them (#34058).
     SurfaceMatch {
         body: BodyName,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<FacePick>,
-        target: BodyName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         edges: Vec<Position>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curve: Option<MatchCurve>,
         #[serde(default = "match_order")]
         order: Continuity,
     },
@@ -5737,6 +5743,20 @@ pub struct TrimCurves {
     /// trims turn it on, and an edit keeps what the trim had.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub whole_curves: bool,
+}
+
+/// The curves of a sketch a match rebuilds a face's boundary along: `curves`, planar or 3D,
+/// meeting end to end. Alone the seam is met in position (G0). With `direction` (in the feature's
+/// component) or `surface` (a body whose surface the curves lie on) it is met in the tangent plane
+/// that gives along the curves (G1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct MatchCurve {
+    pub sketch: SketchId,
+    pub curves: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Dir>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<BodyName>,
 }
 
 /// What of the tool body cuts in a Split Body by a face (#9305).

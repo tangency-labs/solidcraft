@@ -262,6 +262,7 @@ impl FeatureKind {
                     visit(CurveList::Path(line.sketch, &mut line.curves));
                 }
             }
+            FeatureKind::SurfaceMatch { curve: Some(c), .. } => visit(CurveList::Ids(c.sketch, &mut c.curves)),
             FeatureKind::SurfaceTrim { curves: Some(t), .. } => visit(CurveList::Ids(t.sketch, &mut t.curves)),
             // Separate members would become more members; only a continuous chain stays one.
             FeatureKind::FrameMember { path_sketch: Some(s), lines, continuous: true, .. } => visit(CurveList::Ids(*s, lines)),
