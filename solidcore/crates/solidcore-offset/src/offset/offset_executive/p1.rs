@@ -287,6 +287,14 @@ pub struct OffsetExecutive {
     exact_blunt_ends: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
+    /// (not upstream, solidcraft#23150) Whether a local operation joins the faces parted at a
+    /// moved corner ([`Self::set_join_parted_corners`]).
+    join_parted_corners: bool,
+    /// (not upstream) Whether it found such faces to join.
+    parted_corner_found: bool,
+    /// (not upstream) Where it split a corner's vertex in two: the face kept passes each such
+    /// point twice, and its copy has to keep the two vertices apart.
+    parted_points: Vec<Vec3>,
     /// (not upstream, #37378) whether a skin of the body moved over another whole
     /// ([`Self::skin_swallowed`]).
     skin_swallowed: bool,
@@ -347,6 +355,9 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
+    /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).
+    pub(super) closed_ends: BTreeSet<EdgeId>,
     /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
     /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
     /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
@@ -394,6 +405,9 @@ pub struct OffsetExecutive {
     /// uses whose edge `EdgeuseOffset` could not mate (`MateEdges` failed); the merge
     /// intersects their faces' offsets as upstream does, not taking them as mated.
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#39735): the original's inside edges whose two faces' insets part,
+    /// each closed with a round ([`Self::find_parted_edges`]).
+    pub(super) parted_edges: BTreeSet<EdgeId>,
     /// Not upstream (#22792): a seam end of the edge being mated waits for the boundaries
     /// at its far corner (`PeriodicEnd::Pending`), noted during one `MateEdges`.
     pub(super) periodic_pending: bool,
@@ -611,6 +625,9 @@ impl OffsetExecutive {
             rounded_thread_seam_joined: false,
             exact_blunt_ends: false,
             blunt_end_made: false,
+            join_parted_corners: false,
+            parted_corner_found: false,
+            parted_points: Vec::new(),
             skin_swallowed: false,
             drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
@@ -630,6 +647,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            closed_ends: BTreeSet::new(),
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
@@ -642,6 +660,7 @@ impl OffsetExecutive {
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
+            parted_edges: BTreeSet::new(),
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
             mated_edgeuses: BTreeSet::new(),
@@ -1388,6 +1407,31 @@ impl OffsetExecutive {
 
     pub(super) fn note_blunt_end(&mut self) {
         self.blunt_end_made = true;
+    }
+
+    /// (not upstream, solidcraft#23150) Has a local operation join the two faces on one plane
+    /// that meet only at a corner a moved face takes into itself.
+    pub(crate) fn set_join_parted_corners(&mut self) {
+        self.join_parted_corners = true;
+    }
+
+    pub(super) fn join_parted_corners(&self) -> bool {
+        self.join_parted_corners
+    }
+
+    pub(super) fn note_parted_corner(&mut self) {
+        self.parted_corner_found = true;
+    }
+
+    /// (not upstream) Records that the vertex at `point` was split in two.
+    pub(super) fn note_parted_point(&mut self, point: Vec3) {
+        self.parted_points.push(point);
+    }
+
+    /// Whether [`Self::set_join_parted_corners`] found faces to join: the body built is then
+    /// not the one built without it.
+    pub(crate) fn parted_corner_found(&self) -> bool {
+        self.parted_corner_found
     }
 
     /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
@@ -2149,16 +2193,16 @@ impl OffsetExecutive {
             let Some(at) = face_middle(kernel, result, f)? else {
                 continue;
             };
-            let Some(fu) = result.face(f)?.faceuse else {
-                continue;
-            };
+            // Both sides are tested, so the sense of the normal does not matter. Asked for one with
+            // its sense proved, a wall face that is an offset surface had none and the shell was
+            // refused, or not, by whether the face's kept cache placed `at` on it.
             let Some(normal) =
-                crate::query::api_queries::face_normal_at_point(kernel, result, f, at, tol, fu)?
+                crate::query::api_queries::face_normal_line_at_point(kernel, result, f, at, tol)?
             else {
                 continue;
             };
             let mut inside_either = false;
-            for side in [at + normal.value * step, at - normal.value * step] {
+            for side in [at + normal * step, at - normal * step] {
                 // as above: the solve runs with the original's editing disabled
                 original.set_editing_enabled(false);
                 let (cache, keys) = &*match &mut *original_cache {
@@ -2591,7 +2635,8 @@ impl OffsetExecutive {
             // exactly, as a lamina side wall does, and is kept out of the face extensions
             // as one (extended along its rulings it can pass through its own axis, a step
             // round a circle, and fold over itself).
-            if cap.closing_wall {
+            // (nor is the round of a parted edge, which ends on its two rails)
+            if cap.closing_wall || self.parted_edges.contains(&edge) {
                 self.closing_faces.push(new_face);
             }
             // map origEdge to its offset capFaces
@@ -4145,6 +4190,13 @@ impl OffsetExecutive {
         // Only success continues; a failed constructor leaves no face to relate (upstream
         // ignores its status), but a defect is passed on, never read as no face.
         // The surface moves into the face constructor and is dropped on failure.
+        // Not upstream (solidcraft#23150): a face that stays keeps apart the two vertices
+        // its loop has at a corner parted by the join.
+        let apart: &[Vec3] = if keeps_uv_curves {
+            &self.parted_points
+        } else {
+            &[]
+        };
         let mut owners = Vec::new();
         let made = match bp7::make_face_with_curve_owners_at_vertices(
             kernel,
@@ -4158,6 +4210,7 @@ impl OffsetExecutive {
             &this_face,
             &vertex_slots,
             keeps_uv_curves,
+            apart,
             &mut owners,
             &mut offset_env(notifications, offset_key_of),
         ) {
