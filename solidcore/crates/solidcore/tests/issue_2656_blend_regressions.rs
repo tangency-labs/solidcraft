@@ -742,8 +742,10 @@ fn a_cancel_during_the_run_on_check_comes_back() {
 /// face the rail ended past the crease, on the face beyond, which the round does not touch, and
 /// the trim leaked (status 1001). The round ends where its first rail reaches its face's end:
 /// the cap is the plane through the vertex and that rail's crossing with the crease, the one
-/// closest to square to the edge. The bodies are built with the kernel's own prism and
-/// transform, as SolidCraft's extrude, box and move make them.
+/// closest to square to the edge. Since tangency-labs/solidcraft#41815 only a concave round ends
+/// so: a convex one at a bend of 2 degrees or more, up the material beyond, runs on past the
+/// vertex to where it leaves the part ([`taken_running_on`]). The bodies are built with the
+/// kernel's own prism and transform, as SolidCraft's extrude, box and move make them.
 mod crease_end {
     use super::{assert_rel, blend, measured, solidcraft_kernel, volume, Kind};
     use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
@@ -868,42 +870,104 @@ mod crease_end {
         flat + rising
     }
 
-    /// The volume the round removes: a straight prism of the corner's spandrel (between the
-    /// side face, the rising bottom and the ball's circle), cut by the end face x = LENGTH and
-    /// by the cap, the plane through the crease vertex that holds the crease (along y) and is
-    /// otherwise square to the edge. It is the spandrel's area times the length of its
-    /// centroid's line between the two planes. For a corner of angle `phi`, with `d` from the
-    /// corner to the tangent points and `a` half the circle's arc, the area is the kite's less
-    /// the sector, `d R - a R^2`, and the centroid lies on the bisector at the kite's moment
-    /// less the sector's over that area.
-    fn capped_prism(draft: f64) -> f64 {
-        let (r, tilt, draft) = (RADIUS, TILT.to_radians(), draft.to_radians());
-        let vertex = Vec3::new(CREASE, DEPTH, 0.0);
+    /// The Gauss-Legendre stations and weights of order `n` on -1..1.
+    fn gauss(n: u32) -> Vec<[f64; 2]> {
+        let order = f64::from(n);
+        (0..n)
+            .map(|i| {
+                let mut x = det::cos(std::f64::consts::PI * (f64::from(i) + 0.75) / (order + 0.5));
+                let mut slope = 1.0;
+                for _ in 0..50 {
+                    let (mut before, mut value) = (1.0, x);
+                    for k in 2..=n {
+                        let k = f64::from(k);
+                        (before, value) = (
+                            value,
+                            ((2.0 * k - 1.0) * x * value - (k - 1.0) * before) / k,
+                        );
+                    }
+                    slope = order * (x * value - before) / (x * x - 1.0);
+                    x -= value / slope;
+                }
+                [x, 2.0 / ((1.0 - x * x) * slope * slope)]
+            })
+            .collect()
+    }
+
+    /// What a round of radius `r` along the line through `vertex` takes off the convex block of the
+    /// points p with `n . p <= c` for each `(n, c)` of `block`, where nothing ends it but the block:
+    /// `faces` are the outward normals of the two faces it touches. The round takes what lies in
+    /// the corner's spandrel, between the two faces and its circle. The line along the edge
+    /// through each point of the spandrel lies in the block between the block's planes, so the
+    /// volume is that length integrated over the spandrel, in polar coordinates about the ball's
+    /// centre: from the circle out to the nearer face, `r / cos(a - |w|)` at the angle `w` from
+    /// the bisector, for half the arc `a`.
+    fn taken_running_on(vertex: Vec3, faces: [Vec3; 2], r: f64, block: &[(Vec3, f64)]) -> f64 {
         let into = |a: Vec3, away: Vec3| if a.dot(away) > 0.0 { -a } else { a };
-        // the faces' outward normals, the edge, and each face's way into the material across it
-        let side = Vec3::new(det::tan(draft), 1.0, 0.0).unitize().unwrap();
-        let base = Vec3::new(det::tan(tilt), 0.0, -1.0).unitize().unwrap();
-        let mut t = side.cross(base).unitize().unwrap();
-        if t.x < 0.0 {
-            t = -t;
-        }
-        let along_side = into(t.cross(side).unitize().unwrap(), base);
-        let along_base = into(t.cross(base).unitize().unwrap(), side);
-        let phi = along_side.angle_between(along_base).unwrap();
-        let bisector = (along_side + along_base).unitize().unwrap();
-        let d = r / det::tan(phi / 2.0);
-        let to_centre = r / det::sin(phi / 2.0);
+        let [n0, n1] = faces.map(|n| n.unitize().unwrap());
+        let t = n0.cross(n1).unitize().unwrap();
+        let along = [
+            into(t.cross(n0).unitize().unwrap(), n1),
+            into(t.cross(n1).unitize().unwrap(), n0),
+        ];
+        let phi = along[0].angle_between(along[1]).unwrap();
+        let bisector = (along[0] + along[1]).unitize().unwrap();
+        let across = (along[0] - along[1]).unitize().unwrap();
+        let centre = vertex + bisector * (r / det::sin(phi / 2.0));
         let half_arc = (std::f64::consts::PI - phi) / 2.0;
-        let area = d * r - half_arc * r * r;
-        let kite = d * r * (d * det::cos(phi / 2.0) + to_centre) / 3.0;
-        let sector =
-            half_arc * r * r * (to_centre - 2.0 * r * det::sin(half_arc) / (3.0 * half_arc));
-        let c = vertex + bisector * ((kite - sector) / area);
-        // the cap: through the vertex, its normal the edge's without its component along y
-        let cap = Vec3::new(t.x, 0.0, t.z).unitize().unwrap();
-        let at_cap = -(c - vertex).dot(cap) / t.dot(cap);
-        let at_end = (LENGTH - c.x) / t.x;
-        area * (at_end - at_cap)
+        let length = |p: Vec3| {
+            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+            for &(n, c) in block {
+                let (rate, room) = (n.dot(t), c - p.dot(n));
+                if rate.abs() < 1e-14 {
+                    if room < -1e-12 {
+                        return 0.0;
+                    }
+                } else if rate > 0.0 {
+                    hi = f64::min(hi, room / rate);
+                } else {
+                    lo = f64::max(lo, room / rate);
+                }
+            }
+            (hi - lo).max(0.0)
+        };
+        let stations = gauss(24);
+        let (turns, rings) = (80, 8);
+        let mut volume = 0.0;
+        for i in -turns..turns {
+            for &[x, wx] in &stations {
+                let step = half_arc / f64::from(turns);
+                let w = step * (f64::from(i) + (x + 1.0) / 2.0);
+                let out = r / det::cos(half_arc - w.abs()) - r;
+                let way = across * det::sin(w) - bisector * det::cos(w);
+                for j in 0..rings {
+                    for &[y, wy] in &stations {
+                        let at = r + out * (f64::from(j) + (y + 1.0) / 2.0) / f64::from(rings);
+                        let part = wx * step / 2.0 * wy * out / (2.0 * f64::from(rings));
+                        volume += part * at * length(centre + way * at);
+                    }
+                }
+            }
+        }
+        volume
+    }
+
+    /// The volume the round of #15437's block takes: past the crease it runs on, its edge now under the
+    /// flat bottom, and out of the end x = 0.
+    fn taken_off_the_block(draft: f64) -> f64 {
+        let vertex = Vec3::new(CREASE, DEPTH, 0.0);
+        let side = Vec3::new(det::tan(draft.to_radians()), 1.0, 0.0);
+        let base = Vec3::new(det::tan(TILT.to_radians()), 0.0, -1.0);
+        let block = [
+            (Vec3::new(-1.0, 0.0, 0.0), 0.0),
+            (Vec3::new(1.0, 0.0, 0.0), LENGTH),
+            (Vec3::new(0.0, 0.0, 1.0), HEIGHT),
+            (Vec3::new(0.0, -1.0, 0.0), 0.0),
+            (Vec3::new(0.0, 0.0, -1.0), 0.0),
+            (side, side.dot(vertex)),
+            (base, base.dot(vertex)),
+        ];
+        taken_running_on(vertex, [side, base], RADIUS, &block)
     }
 
     /// The long piece of the side face's bottom edge rounded alone: the body's volume.
@@ -917,18 +981,18 @@ mod crease_end {
         measured(&mut k, &mut b).1
     }
 
-    /// The side face square to the bottom: the cap square to the edge holds the crease.
+    /// The side face square to the bottom.
     #[test]
-    fn a_round_ending_at_a_shallow_crease_is_capped_through_it() {
-        let want = block_volume(0.0) - capped_prism(0.0);
-        assert_rel(rounded_block(0.0), want, 1e-9, "square side");
+    fn a_round_runs_on_past_a_shallow_crease() {
+        let want = block_volume(0.0) - taken_off_the_block(0.0);
+        assert_rel(rounded_block(0.0), want, 1e-8, "square side");
     }
 
-    /// The side face drafted 3 degrees: the cap holds the crease, and the round builds.
+    /// The side face drafted 3 degrees.
     #[test]
-    fn a_round_ending_at_a_crease_beside_a_drafted_side_is_capped_through_the_crease() {
-        let want = block_volume(3.0) - capped_prism(3.0);
-        assert_rel(rounded_block(3.0), want, 1e-9, "drafted side");
+    fn a_round_runs_on_past_a_crease_beside_a_drafted_side() {
+        let want = block_volume(3.0) - taken_off_the_block(3.0);
+        assert_rel(rounded_block(3.0), want, 1e-8, "drafted side");
     }
 
     // The crease in the other face: a boss 22 long in x and 16 high, its wall y = 10 for
@@ -1010,15 +1074,8 @@ mod crease_end {
     // off, into the piece x < 0 left sharp. The block's far end is the plane square to the
     // crease 6 from it.
     //
-    // The crease leans SKEW degrees over the round, so the cap holds it: the upright plane
-    // through the crease, turned SKEW from square to the edge (the square cap ended the bottom's
-    // rail on the rising piece beyond). The cap and the far end are parallel, so the round is
-    // its spandrel's prism over the length between them along the edge, 6 / cos SKEW, whatever
-    // the spandrel's centroid: `(d R - a R^2) 6 / cos SKEW` for the corner's angle phi,
-    // d = R / tan(phi / 2) and a = (pi - phi) / 2. With the side leaning over the round's end
-    // (side > 0) the cap's trace on the side runs the side's rail past the vertex, by
-    // h tan SKEW sin(side) for the rails' distance h from the edge; the side runs on past the
-    // vertex, so that rail still ends on its face.
+    // The crease leans SKEW degrees over the round. The round runs on past it under the rising piece,
+    // to where it leaves the part.
     const SKEW: f64 = 30.0;
     const SKEW_RADIUS: f64 = 1.0;
 
@@ -1082,33 +1139,45 @@ mod crease_end {
     }
 
     /// The round on the skewed crease's block beside a side turned `side`: the volume removed
-    /// against the spandrel's prism.
-    fn skewed_round_is_the_prism(side: f64) {
+    /// against [`taken_running_on`].
+    fn skewed_round_runs_on(side: f64) {
         let mut k = solidcraft_kernel();
         let mut b = skewed_crease(&mut k, side);
         let before = volume(&k, &mut b);
         blend(&mut k, &mut b, Kind::Round, &[[3.0, 0.0, 0.0]], SKEW_RADIUS)
             .unwrap_or_else(|e| panic!("side {side}: refused {e:?}"));
         let removed = before - measured(&mut k, &mut b).1;
-        let (r, phi) = (SKEW_RADIUS, (90.0 + side).to_radians());
-        let d = r / det::tan(phi / 2.0);
-        let a = (std::f64::consts::PI - phi) / 2.0;
-        let want = (d * r - a * r * r) * 6.0 / det::cos(SKEW.to_radians());
+        let (sk, turned) = (SKEW.to_radians(), side.to_radians());
+        // across the crease and along it, and the two faces of the round
+        let across = Vec3::new(det::cos(sk), det::sin(sk), 0.0);
+        let along = Vec3::new(det::sin(sk), -det::cos(sk), 0.0);
+        let side_face = Vec3::new(0.0, det::cos(turned), -det::sin(turned));
+        let base = Vec3::new(0.0, 0.0, -1.0);
+        let block = [
+            (-across, 6.0),
+            (across, 6.0),
+            (-along, 4.0),
+            (along, 12.0),
+            (-base, 8.0),
+            (base, 0.0),
+            (base - across * det::tan(TILT.to_radians()), 0.0),
+            (side_face, 0.0),
+        ];
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        let want = taken_running_on(origin, [side_face, base], SKEW_RADIUS, &block);
         assert_rel(removed, want, 1e-7, "the round removed");
     }
 
-    /// The side leaning over the round's end: the cap through the crease, turned 30 degrees
-    /// from square, runs the side's rail past the vertex, onto the side where it runs on; the
-    /// round is the prism.
+    /// The side leaning over the round.
     #[test]
-    fn a_cap_turned_through_a_skewed_crease_beside_a_leaning_side_is_the_prism() {
-        skewed_round_is_the_prism(15.0);
+    fn a_round_runs_on_past_a_skewed_crease_beside_a_leaning_side() {
+        skewed_round_runs_on(15.0);
     }
 
-    /// The side leaning away: the side's rail ends short of the vertex; the round is the prism.
+    /// The side leaning away.
     #[test]
-    fn a_cap_turned_through_a_skewed_crease_beside_a_side_leaning_away_is_the_prism() {
-        skewed_round_is_the_prism(-15.0);
+    fn a_round_runs_on_past_a_skewed_crease_beside_a_side_leaning_away() {
+        skewed_round_runs_on(-15.0);
     }
 }
 
