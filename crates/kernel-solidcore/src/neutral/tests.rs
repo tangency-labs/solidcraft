@@ -285,7 +285,7 @@ fn with_wires(body: &Body, region: usize) -> Body {
     let (nurbs, interval) = form.expect("a circle's form");
     let e = b.edges.len() as u32;
     b.edges.push(line(corner, up, [0, n], t));
-    b.edges.push(Edge { curve, nurbs: Some(nurbs), interval, vertices: [n + 1, n + 2], tolerance: HELD, uses: Vec::new() });
+    b.edges.push(Edge { curve, nurbs: Some(nurbs.into()), interval, vertices: [n + 1, n + 2], tolerance: HELD, uses: Vec::new() });
     b.edges.push(line([20.0, 2.0, 0.0], [20.0, 2.0, 7.0], [n + 2, n + 3], t));
     let Some(Shell::Faces { wires, .. }) = b.shells.first_mut() else { panic!("a shell of faces") };
     wires.push(e);
