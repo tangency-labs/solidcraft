@@ -1842,7 +1842,7 @@ mod tests {
             let d = &app.session.doc.drawings[0];
             let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
             let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
-            let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
+            let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents, centre, "test").unwrap();
             let place = |x: f64, z: f64| frame.to_paper(Vec3::new(x, 0.0, z));
             let mut picked = |x: f64, z: f64, outline: bool| {
                 let (picked_view, picked) = pick(&mut app, sheet, place(x, z), 0.5, true).unwrap().unwrap_or_else(|| panic!("nothing at {x}, {z}"));
