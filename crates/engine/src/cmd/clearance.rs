@@ -1343,7 +1343,7 @@ fn measure_pair(
         if out.overlap.is_some_and(|o| o.0 > 0.0) {
             // Contact with a sliver of shared volume.
             let at = out.overlap.map(|o| o.3).unwrap_or_default();
-            out.distance = Some(BodyDistance { distance: 0.0, from: at, to: at, exact: true });
+            out.distance = Some(BodyDistance { distance: 0.0, from: at, to: at, exact: true, unproved: 0.0 });
             return out;
         }
     }
