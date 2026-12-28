@@ -997,6 +997,8 @@ fn push_edge_seg(out: &mut Vec<u8>, a: [f32; 3], b: [f32; 3], flags: u32, edge: 
 /// highlight scene (hover, selection, the origin widget) changes often and is small.
 #[derive(Default, Clone)]
 pub struct GpuScene {
+    /// World point subtracted in `f64` from this scene's positions before narrowing to `f32`.
+    pub origin: Vec3,
     /// Every block line outlines a shaded face. Adaptive motion can defer those outlines
     /// without losing wire bodies, markers or other geometry drawn only as lines.
     pub defer_block_edges: bool,
@@ -1897,16 +1899,44 @@ pub struct AccessMap {
 /// The accessibility depth map's resolution (pixels per side).
 pub const ACCESS_SIZE: u32 = 1024;
 
+/// Normalised IEEE-754 bit pattern of a scene's render origin (`-0.0` maps to `+0.0`).
+pub fn origin_bits(origin: Vec3) -> [u64; 3] {
+    [(origin.x + 0.0).to_bits(), (origin.y + 0.0).to_bits(), (origin.z + 0.0).to_bits()]
+}
+
+/// Narrow `p` to `f32` relative to `origin`, subtracting in `f64` first.
+#[inline]
+pub fn at_origin(origin: Vec3, p: Vec3) -> [f32; 3] {
+    if origin == Vec3::ZERO { p.to_f32() } else { (p - origin).to_f32() }
+}
+
+/// Rebase rigid motion rows to coordinates shifted by `origin` (`R * origin + t - origin` in `f64`).
+pub fn shift_motion_rows(rows: MotionRows, origin: Vec3) -> MotionRows {
+    if origin == Vec3::ZERO {
+        return rows;
+    }
+    let o = [origin.x, origin.y, origin.z];
+    std::array::from_fn(|r| {
+        let mut out = rows[r];
+        let moved = f64::from(rows[r][0]) * o[0] + f64::from(rows[r][1]) * o[1] + f64::from(rows[r][2]) * o[2] + f64::from(rows[r][3]) - o[r];
+        out[3] = moved as f32;
+        out
+    })
+}
+
 impl AccessMap {
-    /// The depth map of `meshes` seen along `dir` (`version`: what the GPU uploads it by):
-    /// rasterise the triangles seen along `dir` (orthographic), keeping the highest point per pixel.
-    pub fn build(meshes: &[&cad_mesh::Mesh], dir: Vec3, version: u64) -> Option<AccessMap> {
+    /// The depth map of `meshes` seen along `dir` (`version`: what the GPU uploads it by), in
+    /// coordinates shifted by `origin` in `f64` before narrowing to `f32`: rasterise the
+    /// triangles seen along `dir` (orthographic), keeping the highest point per pixel.
+    pub fn build(meshes: &[&cad_mesh::Mesh], dir: Vec3, version: u64, origin: Vec3) -> Option<AccessMap> {
         let d = dir.normalized()?;
         let u = d.cross(if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Y }).normalized()?;
         let v = d.cross(u);
+        let shifted = |p: &Vec3| if origin == Vec3::ZERO { *p } else { *p - origin };
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for m in meshes {
             for p in &m.positions {
+                let p = shifted(p);
                 let (a, b) = (p.dot(u), p.dot(v));
                 lo = [lo[0].min(a), lo[1].min(b)];
                 hi = [hi[0].max(a), hi[1].max(b)];
@@ -1926,7 +1956,10 @@ impl AccessMap {
                 let q: Vec<(f64, f64, f64)> = t
                     .iter()
                     .filter_map(|i| m.positions.get(*i as usize))
-                    .map(|p| ((p.dot(u) + ou) * scale, (p.dot(v) + ov) * scale, p.dot(d)))
+                    .map(|p| {
+                        let p = shifted(p);
+                        ((p.dot(u) + ou) * scale, (p.dot(v) + ov) * scale, p.dot(d))
+                    })
                     .collect();
                 let [a, b, c] = q[..] else { continue };
                 let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
@@ -1973,6 +2006,11 @@ impl AccessMap {
 /// The shader's surface analysis uniform (see [`Frame::analysis`]) for `mode`; Accessibility
 /// reads its depth map's scale and size from `access`.
 pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access: Option<&AccessMap>) -> [f32; 8] {
+    analysis_uniform_at(mode, access, Vec3::ZERO)
+}
+
+/// [`analysis_uniform`] with distances measured from `origin` in `f64` before narrowing to `f32`.
+pub fn analysis_uniform_at(mode: Option<solidcraft_viewport::AnalysisMode>, access: Option<&AccessMap>, origin: Vec3) -> [f32; 8] {
     use solidcraft_viewport::AnalysisMode as A;
     match mode {
         Some(A::Zebra { stripes, direction, width }) => {
@@ -1980,6 +2018,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         }
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
         Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
+            let level = solidcraft_viewport::shift_plane_offset(direction, level, origin);
             let (sine, cosine) = angle.to_radians().sin_cos();
             let uniform = [7.0, sine as f32, cosine as f32, level as f32, direction.x as f32, direction.y as f32, direction.z as f32, 0.0];
             if uniform.iter().all(|v| v.is_finite()) { uniform } else { [0.0; 8] }
@@ -2937,6 +2976,8 @@ struct Batches {
     /// chunk's mesh and its bodies' face colours): a scene rebuilt for a change that leaves the
     /// colours alone keeps it, instead of filling a colour for every vertex of every chunk again.
     chunk_colors: std::collections::HashMap<Vec<usize>, (u64, wgpu::Buffer)>,
+    /// Normalised bit pattern of the render origin this batch's geometry and resident plans use.
+    plan_origin: [u64; 3],
 }
 
 impl Batches {
@@ -3049,8 +3090,14 @@ impl Batches {
             if upload_refused() {
                 return;
             }
+            let origin_bits = origin_bits(sc.origin);
+            if self.plan_origin != origin_bits {
+                self.resident.clear();
+                self.chunk_colors.clear();
+                self.plan_origin = origin_bits;
+            }
             self.planned = match tess {
-                Some((tess, encoder)) => self.planned(device, queue, tess, encoder, &sc.planned, donor.as_deref_mut()),
+                Some((tess, encoder)) => self.planned(device, queue, tess, encoder, &sc.planned, sc.origin, donor.as_deref_mut()),
                 None => Vec::new(),
             };
             if upload_refused() {
@@ -3672,8 +3719,10 @@ impl Batches {
         tess: &crate::TessGpu,
         encoder: &mut wgpu::CommandEncoder,
         bodies: &[PlannedBody],
+        origin: Vec3,
         mut donor: Option<&mut Batches>,
     ) -> Vec<PlannedDraw> {
+        let origin_bits = origin_bits(origin);
         // Chunks end where a body's own plan says (or when full), so a body whose plan changes
         // (an edit, or a refinement as the view zooms in, #1320) re-evaluates only its own
         // chunk, not the whole scene.
@@ -3707,7 +3756,7 @@ impl Batches {
                 break;
             }
             if !self.resident.contains_key(&k)
-                && let Some(shared) = donor.as_deref_mut().and_then(|d| d.resident.remove(&k))
+                && let Some(shared) = donor.as_deref_mut().filter(|d| d.plan_origin == origin_bits).and_then(|d| d.resident.remove(&k))
             {
                 self.resident.insert(k.clone(), shared);
             }
@@ -3715,7 +3764,7 @@ impl Batches {
                 Some((_, m)) => m.clone(),
                 None => {
                     let plans: Vec<&dyn cad_mesh::DisplayPlan> = chunk.iter().map(|b| &*b.plan).collect();
-                    match tess.prepare_many(&plans) {
+                    match tess.prepare_many(&plans, origin) {
                         Ok(m) => {
                             self.uploads.evaluated += plans.iter().map(|p| p.vertex_count() as u64).sum::<u64>();
                             tess.record(encoder, &m);
@@ -3968,6 +4017,8 @@ pub struct Renderer {
     hiz_generation: u64,
     /// The picture slot the pyramid was built for (a pyramid is one picture's depth).
     hiz_slot: u64,
+    /// The render origin the pyramid was built with (matrices change when the origin shifts).
+    hiz_origin: [u64; 3],
     frames: u64,
     /// The device refused memory for a frame or its see-through targets ([`DrawStats::lowered`]).
     lowered: bool,
@@ -5225,6 +5276,7 @@ impl Renderer {
                 hiz: None,
                 hiz_generation: 0,
                 hiz_slot: 0,
+                hiz_origin: [0; 3],
                 frames: 0,
                 lowered: false,
                 image: image.join(),
@@ -6048,7 +6100,14 @@ impl Renderer {
         let hidden = res
             .hiz
             .as_ref()
-            .filter(|h| cb.occlusion && own.is_some() && h.vp.is_some() && h.built_in == res.frames && res.hiz_slot == res.pic_slot)
+            .filter(|h| {
+                cb.occlusion
+                    && own.is_some()
+                    && h.vp.is_some()
+                    && h.built_in == res.frames
+                    && res.hiz_slot == res.pic_slot
+                    && res.hiz_origin == res.pic.model.plan_origin
+            })
             .map(|h| (h, reversed));
         let used_history = hidden.is_some() && res.pic.model.gpu_cull.is_some();
         // Coverage margins must be at least one raster pixel, including a moving frame
@@ -6945,6 +7004,7 @@ impl Renderer {
             h.build(queue, kernel, encoder, drawn_with, reversed, self.frames);
         }
         self.hiz_slot = self.pic_slot;
+        self.hiz_origin = self.pic.model.plan_origin;
     }
 
     /// The frame of its own this one is drawn into, made ready and cleared, if it needs one:
@@ -7217,9 +7277,15 @@ fn load_depth<T>(first: bool, clear: T) -> wgpu::LoadOp<T> {
 /// A section's planes (normal, d) as [`Frame::clip`]: the first [`MAX_SECTION_PLANES`], the
 /// rest of the slots unused.
 pub fn clip_planes(planes: &[(Vec3, f64)]) -> [[f32; 4]; MAX_SECTION_PLANES] {
+    clip_planes_at(planes, Vec3::ZERO)
+}
+
+/// [`clip_planes`] with plane offsets shifted by `origin` in `f64` before narrowing to `f32`.
+pub fn clip_planes_at(planes: &[(Vec3, f64)], origin: Vec3) -> [[f32; 4]; MAX_SECTION_PLANES] {
     let mut clip = [[0.0; 4]; MAX_SECTION_PLANES];
     for (slot, (n, d)) in clip.iter_mut().zip(planes) {
-        *slot = [n.x as f32, n.y as f32, n.z as f32, *d as f32];
+        let d = solidcraft_viewport::shift_plane_offset(*n, *d, origin);
+        *slot = [n.x as f32, n.y as f32, n.z as f32, d as f32];
     }
     clip
 }

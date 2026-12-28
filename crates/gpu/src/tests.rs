@@ -662,7 +662,7 @@ fn a_scene_in_one_dispatch_matches_each_body_on_the_cpu() {
         .collect();
     let gpu_plans: Vec<TessPlan> = plans.iter().map(gpu_form).collect();
     let refs: Vec<&dyn solidcraft_viewport_gpu::DisplayPlan> = gpu_plans.iter().map(|p| p as &dyn solidcraft_viewport_gpu::DisplayPlan).collect();
-    let mesh = ok(gpu.prepare_many(&refs));
+    let mesh = ok(gpu.prepare_many(&refs, Vec3::ZERO));
     assert_eq!(mesh.parts.len(), plans.len());
     let d = gpu.device();
     let size = u64::from(mesh.vertex_count) * VERTEX_STRIDE;

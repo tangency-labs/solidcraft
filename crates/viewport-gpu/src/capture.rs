@@ -17,7 +17,10 @@ use solidcraft_viewport::hatch::Hatch;
 use solidcraft_viewport::surface::OpaqueSurface;
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh, UpAxis};
 
-use crate::view::{AccessMap, DrawStats, Frame, GpuScene, GpuTarget, Material, Palette, PaletteIndex, Renderer, analysis_colors, analysis_uniform};
+use crate::view::{
+    AccessMap, DrawStats, Frame, GpuScene, GpuTarget, Material, Palette, PaletteIndex, Renderer, analysis_colors, analysis_uniform_at, at_origin,
+    clip_planes_at, shift_motion_rows,
+};
 use crate::{GpuError, Result, caught, error_scopes};
 
 /// A finish's key: the parameters a palette entry's finish is matched by, so the same finish
@@ -292,15 +295,16 @@ impl Capturer {
             return Err(GpuError::DeviceLost);
         }
         state.key = state.key.wrapping_add(1);
+        let origin = highlight.as_ref().map_or_else(|| solidcraft_viewport::render_origin(Vec3::ZERO, cam), |h| h.origin);
         let mode = scene.analysis.map(|a| a.mode);
         let access = match mode {
             Some(AnalysisMode::Access { dir }) => {
                 state.access_version = state.access_version.wrapping_add(1);
-                AccessMap::build(&scene.meshes.iter().map(|m| m.mesh.as_ref()).collect::<Vec<_>>(), dir, state.access_version)
+                AccessMap::build(&scene.meshes.iter().map(|m| m.mesh.as_ref()).collect::<Vec<_>>(), dir, state.access_version, origin)
             }
             _ => None,
         };
-        let mut frame = frame(scene, cam, [width, height], state.key, access);
+        let mut frame = frame_at(scene, cam, [width, height], state.key, access, origin);
         frame.ao_radius = ao_radius;
         // Drawn larger and filtered down, as the viewport's Supersampling draws its frame.
         frame.ssaa = self.supersample_of(scene) as f32;
@@ -335,7 +339,8 @@ impl Capturer {
         if !(1..=self.max_side).contains(&width) || !(1..=self.max_side).contains(&height) {
             return Err(GpuError::Render(format!("a picture is 1 to {} pixels a side, not {width} × {height}", self.max_side)));
         }
-        let slot = Arc::new(Mutex::new(Some(scene_geometry(scene))));
+        let origin = scene_origin_for_bounds(scene);
+        let slot = Arc::new(Mutex::new(Some(scene_geometry(scene, origin))));
         let mut state = self.state.lock().map_err(|_| GpuError::Render("an earlier picture failed on this device".into()))?;
         let state = &mut *state;
         let gpu = state.gpu.as_ref().ok_or_else(closed)?;
@@ -353,8 +358,8 @@ impl Capturer {
             res?
         };
         state.active_sequences.push(seq_key);
-        let template = frame_with_slot(scene, &Camera::default(), [width, height], seq_key, slot, None);
-        Ok(CaptureSequence { capturer, seq_key, radius: scene.radius, transparent: scene.transparent, width, height, template, targets })
+        let template = frame_with_slot_at(scene, &Camera::default(), [width, height], seq_key, slot, None, origin);
+        Ok(CaptureSequence { capturer, seq_key, origin, radius: scene.radius, transparent: scene.transparent, width, height, template, targets })
     }
 
     fn create_targets(&self, gpu: &Gpu, (top, bottom): (Rgb, Rgb), middle: Option<Rgb>, [width, height]: [u32; 2]) -> Result<SequenceTargets> {
@@ -577,6 +582,7 @@ struct SequenceTargets {
 pub struct CaptureSequence {
     capturer: CapturerRef,
     seq_key: u64,
+    origin: Vec3,
     radius: f64,
     transparent: bool,
     width: u32,
@@ -602,12 +608,15 @@ impl CaptureSequence {
         if self.capturer.probe_lost(state.gpu.as_ref().ok_or_else(closed)?) {
             return Err(GpuError::DeviceLost);
         }
-        let eye = cam.eye().to_f32();
-        self.template.view_proj = cam.view_proj(f64::from(self.width) / f64::from(self.height.max(1)), self.radius.max(1.0)).to_f32();
-        self.template.back = cam.back().to_f32();
-        self.template.eye = [eye[0], eye[1], eye[2], if cam.fov > 0.0 { 1.0 } else { 0.0 }];
-        self.template.sky = sky_uniform(cam.up);
-        self.template.motions = crate::view::Motions::new(motions.iter().copied());
+        let shifted_cam = cam.shifted(self.origin);
+        let vp = shifted_cam.view_proj(f64::from(self.width) / f64::from(self.height.max(1)), self.radius.max(1.0));
+        let eye = shifted_cam.eye().to_f32();
+        self.template.view_proj = vp.to_f32();
+        self.template.turned_depth = Some(vp.turned_depth_f32());
+        self.template.back = shifted_cam.back().to_f32();
+        self.template.eye = [eye[0], eye[1], eye[2], if shifted_cam.fov > 0.0 { 1.0 } else { 0.0 }];
+        self.template.sky = sky_uniform(shifted_cam.up);
+        self.template.motions = crate::view::Motions::new(motions.iter().map(|&(slot, rows)| (slot, shift_motion_rows(rows, self.origin))));
         let _keep_alive = (&self.targets.resolved, &self.targets.multisampled, &self.targets.depth);
         self.capturer
             .draw_into_targets(&mut state, &self.targets, &self.template, self.transparent, [self.width, self.height], self.seq_key)
@@ -747,22 +756,51 @@ fn slots(m: &SceneMesh) -> Vec<([u8; 4], Option<&OpaqueSurface>)> {
         .collect()
 }
 
-/// The frame parameters of a picture: the scene's own geometry as the model scene (key `key`),
-/// the camera, the section, the analysis, and the silhouette outlines of the default visual style.
-fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, access: Option<AccessMap>) -> Frame {
-    frame_with_slot(scene, cam, [width, height], key, Arc::new(Mutex::new(Some(scene_geometry(scene)))), access)
+/// Pick a nearby origin for a retained sequence scene when its finite bounds sit far from zero.
+fn scene_origin_for_bounds(scene: &Scene) -> Vec3 {
+    let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
+    for m in &scene.meshes {
+        for p in &m.mesh.positions {
+            bounds.add(*p);
+        }
+    }
+    for l in scene.grid.iter().chain(&scene.lines) {
+        for p in &l.points {
+            bounds.add(*p);
+        }
+    }
+    if bounds.is_empty() {
+        return Vec3::ZERO;
+    }
+    let center = bounds.center();
+    let span = scene.radius.max(bounds.diagonal() * 0.5).max(1.0);
+    if solidcraft_viewport::max_abs(center) <= 64.0 * span { Vec3::ZERO } else { center }
 }
 
-fn frame_with_slot(
+/// The frame parameters of a picture: the scene's own geometry as the model scene (key `key`),
+/// the camera, the section, the analysis, and the silhouette outlines of the default visual style.
+#[cfg(test)]
+fn frame(scene: &Scene, cam: &Camera, size: [u32; 2], key: u64, access: Option<AccessMap>) -> Frame {
+    frame_at(scene, cam, size, key, access, Vec3::ZERO)
+}
+
+fn frame_at(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, access: Option<AccessMap>, origin: Vec3) -> Frame {
+    frame_with_slot_at(scene, cam, [width, height], key, Arc::new(Mutex::new(Some(scene_geometry(scene, origin)))), access, origin)
+}
+
+fn frame_with_slot_at(
     scene: &Scene,
     cam: &Camera,
     [width, height]: [u32; 2],
     key: u64,
     slot: crate::view::SceneSlot,
     access: Option<AccessMap>,
+    origin: Vec3,
 ) -> Frame {
     let empty = || Arc::new(Mutex::new(None));
-    let eye = cam.eye().to_f32();
+    let shifted_cam = cam.shifted(origin);
+    let vp = shifted_cam.view_proj(f64::from(width) / f64::from(height.max(1)), scene.radius.max(1.0));
+    let eye = shifted_cam.eye().to_f32();
     let cap = scene.cap.unwrap_or(SECTION_CAP);
     let mode = scene.analysis.map(|a| a.mode);
     Frame {
@@ -779,26 +817,26 @@ fn frame_with_slot(
         pv_slot: empty(),
         pv_hide: false,
         preview_bounds: None,
-        view_proj: cam.view_proj(f64::from(width) / f64::from(height.max(1)), scene.radius.max(1.0)).to_f32(),
-        turned_depth: None,
-        back: cam.back().to_f32(),
+        view_proj: vp.to_f32(),
+        turned_depth: Some(vp.turned_depth_f32()),
+        back: shifted_cam.back().to_f32(),
         size_px: [width as f32, height as f32],
-        clip: crate::view::clip_planes(&scene.clip),
+        clip: clip_planes_at(&scene.clip, origin),
         clip_hatch: crate::view::clip_hatches(&(0..scene.clip.len()).map(|k| scene.clip_hatch.get(k).copied().unwrap_or(k)).collect::<Vec<_>>()),
         cap: [f32::from(cap.0) / 255.0, f32::from(cap.1) / 255.0, f32::from(cap.2) / 255.0, if scene.plain_cap { 0.0 } else { 1.0 }],
         images: Vec::new(),
         clouds: Vec::new(),
-        analysis: analysis_uniform(mode, access.as_ref()),
+        analysis: analysis_uniform_at(mode, access.as_ref(), origin),
         analysis_colors: scene.analysis.map_or([0.0; 44], |a| analysis_colors(&a.colors)),
         access,
         outline: true,
-        eye: [eye[0], eye[1], eye[2], if cam.fov > 0.0 { 1.0 } else { 0.0 }],
+        eye: [eye[0], eye[1], eye[2], if shifted_cam.fov > 0.0 { 1.0 } else { 0.0 }],
         ao_radius: 0.0,
         ao_samples: crate::view::AO_SAMPLES,
         occlusion: false,
         coarse_lod_px: None,
         edge_px: crate::view::EDGE_PX,
-        sky: sky_uniform(cam.up),
+        sky: sky_uniform(shifted_cam.up),
         ssaa: 1.0,
         hover_tint: [0.0; 3],
         selection_all: false,
@@ -826,7 +864,8 @@ fn frame_with_slot(
 /// colour with different finishes do not share one. At the palette's cap no entry of its own is
 /// made: the face is drawn with the entry its colour already has, and no entry's finish is
 /// written.
-pub fn scene_geometry(scene: &Scene) -> GpuScene {
+/// All positions are shifted by `-origin` in `f64` before narrowing to `f32`.
+pub fn scene_geometry(scene: &Scene, origin: Vec3) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     let slot_of = |slot: u32| if slot < crate::view::MAX_MOTIONS { slot } else { crate::view::UNMOVED_SLOT };
     // Per body, its colours' stable entries (by part), and the stable palette they make.
@@ -866,6 +905,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         palette.set_material(i, Material::of(surface));
     }
     let mut sc = GpuScene::with_palette(palette);
+    sc.origin = origin;
     // The entries the colours with a finish take: the same colour and finish share one.
     let mut finished: HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
@@ -918,15 +958,16 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             });
             for ((k, p), value) in t.iter().zip([a, b, c]).zip(values.map_or([None; 3], |v| v.map(Some))) {
                 let n = mesh.normals.get(*k as usize).copied().filter(|n| n.is_finite() && n.len() > 0.5).unwrap_or(flat);
+                let q = at_origin(origin, p);
                 // A closed see-through body's cut is capped as a solid one's (#20870).
                 match value {
-                    _ if m.glass() && m.closed && !scene.clip.is_empty() => sc.closed_glass_tri(p.to_f32(), n.to_f32(), col, value),
-                    Some(value) if m.glass() => sc.glass_tri_value(p.to_f32(), n.to_f32(), col, value),
-                    Some(value) if m.closed => sc.tri_value(p.to_f32(), n.to_f32(), col, value),
-                    Some(value) => sc.open_tri_value(p.to_f32(), n.to_f32(), col, value),
-                    None if m.glass() => sc.glass_tri(p.to_f32(), n.to_f32(), col),
-                    None if m.closed => sc.tri(p.to_f32(), n.to_f32(), col),
-                    None => sc.open_tri(p.to_f32(), n.to_f32(), col),
+                    _ if m.glass() && m.closed && !scene.clip.is_empty() => sc.closed_glass_tri(q, n.to_f32(), col, value),
+                    Some(value) if m.glass() => sc.glass_tri_value(q, n.to_f32(), col, value),
+                    Some(value) if m.closed => sc.tri_value(q, n.to_f32(), col, value),
+                    Some(value) => sc.open_tri_value(q, n.to_f32(), col, value),
+                    None if m.glass() => sc.glass_tri(q, n.to_f32(), col),
+                    None if m.closed => sc.tri(q, n.to_f32(), col),
+                    None => sc.open_tri(q, n.to_f32(), col),
                 }
             }
         }
@@ -935,7 +976,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     for l in &scene.grid {
         let col = sc.color([l.color.0, l.color.1, l.color.2, alpha(l.alpha)]);
         for w in l.points.windows(2) {
-            sc.under_line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32);
+            sc.under_line(at_origin(origin, w[0]), at_origin(origin, w[1]), col, l.width as f32);
         }
     }
     for l in &scene.lines {
@@ -947,12 +988,12 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             Arc::make_mut(&mut sc.palette).set_solid(col, true);
             let word = crate::view::sided_width(sides, true);
             for w in l.points.windows(2) {
-                sc.lifted_line_word(w[0].to_f32(), w[1].to_f32(), col, word);
+                sc.lifted_line_word(at_origin(origin, w[0]), at_origin(origin, w[1]), col, word);
             }
             continue;
         }
         for w in l.points.windows(2) {
-            sc.line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32, l.on_top);
+            sc.line(at_origin(origin, w[0]), at_origin(origin, w[1]), col, l.width as f32, l.on_top);
         }
     }
     sc
@@ -1120,7 +1161,7 @@ mod tests {
             values: None,
             motion_slot: 0,
         };
-        let geometry = |opacity: f32| scene_geometry(&Scene { meshes: vec![mesh(opacity)], ..Default::default() });
+        let geometry = |opacity: f32| scene_geometry(&Scene { meshes: vec![mesh(opacity)], ..Default::default() }, Vec3::ZERO);
 
         let solid = geometry(1.0);
         assert_eq!((solid.tris.len(), solid.glass.len()), (3 * TRI_SIZE, 0));
@@ -1391,7 +1432,7 @@ mod tests {
         // Drawn where it was, moved by the layer; the model scene empty.
         let mut layered = frame(&Scene::default(), &cam, size, 2, None);
         let transform = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [shift.x as f32, shift.y as f32, shift.z as f32, 1.0]];
-        layered.moving = Some(crate::view::MovingLayer { key: 3, slot: slot(scene_geometry(&at(Vec3::ZERO))), transform });
+        layered.moving = Some(crate::view::MovingLayer { key: 3, slot: slot(scene_geometry(&at(Vec3::ZERO), Vec3::ZERO)), transform });
         let drawn = capturer.picture(&mut state, &layered, BACKGROUND, None, false, size).unwrap().0;
         let differ = expected.chunks(4).zip(drawn.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count();
         assert!(differ <= 4, "{differ} pixels differ from the body drawn where it was moved to");
@@ -1412,7 +1453,7 @@ mod tests {
             return;
         };
         let wide = Mesh { positions: vec![Vec3::new(-1.0, 0.0, -0.5), Vec3::new(0.2, 0.0, -0.5), Vec3::new(-0.4, 0.0, 0.6)], ..(*sheet()).clone() };
-        let body = scene_geometry(&Scene { meshes: vec![SceneMesh::solid(Arc::new(wide), Rgb(200, 30, 30))], ..Default::default() });
+        let body = scene_geometry(&Scene { meshes: vec![SceneMesh::solid(Arc::new(wide), Rgb(200, 30, 30))], ..Default::default() }, Vec3::ZERO);
         let cam = Camera { distance: 6.0, ..Camera::default() };
         let size = [64, 64];
         let transform = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -1782,7 +1823,7 @@ mod tests {
             values: None,
             motion_slot: 0,
         };
-        let sc = scene_geometry(&Scene { meshes: vec![mesh], ..Default::default() });
+        let sc = scene_geometry(&Scene { meshes: vec![mesh], ..Default::default() }, Vec3::ZERO);
         assert_eq!(sc.tris.len(), 0);
         assert_eq!(color(&sc, &sc.glass), Some([0, 255, 0, 128]), "the face's own colour at the body's alpha");
     }
@@ -1849,5 +1890,106 @@ mod tests {
         assert_ne!(a_first, b_frame);
         let a_after_b = seq_a.render(&cam, &[]).unwrap();
         assert_eq!(a_first, a_after_b);
+    }
+
+    #[test]
+    fn a_small_hole_far_from_the_origin_matches_the_origin_picture() {
+        let capturer = match Capturer::headless_single_sample(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let build_hole_plate = |offset: Vec3| {
+            let (mut positions, mut normals, mut triangles, mut tri_face) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (n, r, cx, cy, z) = (24usize, 0.05_f64, 0.2_f64, 0.2_f64, 0.25_f64);
+            let outer = |a: f64| {
+                let (c, s) = (a.cos(), a.sin());
+                let t = [((0.6 - cx) / c).max(0.0), ((0.0 - cx) / c).max(0.0), ((0.4 - cy) / s).max(0.0), ((0.0 - cy) / s).max(0.0)]
+                    .into_iter()
+                    .filter(|t| *t > 1e-12)
+                    .fold(f64::INFINITY, f64::min);
+                Vec3::new(cx + t * c, cy + t * s, z)
+            };
+            // Top annular ring around the 0.05 mm radius hole and cylindrical inner wall.
+            for k in 0..n {
+                let a0 = k as f64 * std::f64::consts::TAU / n as f64;
+                let a1 = (k + 1) as f64 * std::f64::consts::TAU / n as f64;
+                let (i0, i1) = (Vec3::new(cx + r * a0.cos(), cy + r * a0.sin(), z), Vec3::new(cx + r * a1.cos(), cy + r * a1.sin(), z));
+                let (o0, o1) = (outer(a0), outer(a1));
+                let base = positions.len() as u32;
+                positions.extend([i0 + offset, o0 + offset, o1 + offset, i1 + offset]);
+                normals.extend([Vec3::Z; 4]);
+                triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+                tri_face.extend([0, 0]);
+                let wbase = positions.len() as u32;
+                let (w0, w1) = (Vec3::new(i0.x, i0.y, 0.1), Vec3::new(i1.x, i1.y, 0.1));
+                let (n0, n1) = (Vec3::new(-a0.cos(), -a0.sin(), 0.0), Vec3::new(-a1.cos(), -a1.sin(), 0.0));
+                positions.extend([i0 + offset, i1 + offset, w1 + offset, w0 + offset]);
+                normals.extend([n0, n1, n1, n0]);
+                triangles.extend([[wbase, wbase + 1, wbase + 2], [wbase, wbase + 2, wbase + 3]]);
+                tri_face.extend([1, 1]);
+            }
+            let ring: Vec<Vec3> = (0..=n)
+                .map(|k| {
+                    let a = k as f64 * std::f64::consts::TAU / n as f64;
+                    Vec3::new(cx + r * a.cos(), cy + r * a.sin(), z) + offset
+                })
+                .collect();
+            Scene {
+                meshes: vec![SceneMesh::solid(Arc::new(Mesh { positions, normals, triangles, tri_face, ..Default::default() }), Rgb(160, 170, 182))],
+                lines: vec![solidcraft_viewport::SceneLine {
+                    points: ring,
+                    color: Rgb(30, 34, 40),
+                    alpha: 1.0,
+                    width: 1.3,
+                    on_top: false,
+                    motion_slot: 0,
+                    sides: None,
+                }],
+                radius: 0.5,
+                supersample: Some(1),
+                ..Default::default()
+            }
+        };
+        let render = |offset: Vec3| {
+            let cam = Camera { target: offset + Vec3::new(0.3, 0.2, 0.125), yaw: -0.8, pitch: 0.7, distance: 1.6, ..Default::default() };
+            capturer.rgba(&build_hole_plate(offset), &cam, 256, 160).unwrap()
+        };
+        let origin = render(Vec3::ZERO);
+        for offset in [Vec3::new(100_000.0, 0.0, 0.0), Vec3::new(100_000.0, -200_000.0, 50_000.0)] {
+            let far = render(offset);
+            let differ = origin.chunks(4).zip(far.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count();
+            assert!(differ <= 4, "{offset:?}: {differ} pixels differ from origin");
+        }
+    }
+
+    #[test]
+    fn a_far_capture_sequence_matches_the_origin_sequence_with_motion() {
+        let capturer = match Capturer::headless_single_sample(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let capturer = Arc::new(capturer);
+        let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        let shift = Vec3::new(0.15, 0.0, 0.05);
+        let make = |offset: Vec3| {
+            let tri = Arc::new(Mesh {
+                positions: vec![offset + Vec3::new(0.0, 0.0, 0.0), offset + Vec3::new(0.3, 0.0, 0.0), offset + Vec3::new(0.15, 0.0, 0.25)],
+                ..(*sheet()).clone()
+            });
+            let mut m = SceneMesh::solid(tri, Rgb(200, 30, 30));
+            m.motion_slot = 1;
+            Scene { meshes: vec![m], radius: 0.5, ..Default::default() }
+        };
+        let rows: crate::view::MotionRows = [[1.0, 0.0, 0.0, shift.x as f32], [0.0, 1.0, 0.0, shift.y as f32], [0.0, 0.0, 1.0, shift.z as f32]];
+        let cam0 = Camera { target: Vec3::new(0.15, 0.0, 0.125), distance: 1.6, ..Default::default() };
+        let cam1 = Camera { target: far + Vec3::new(0.15, 0.0, 0.125), distance: 1.6, ..Default::default() };
+        let mut s0 = capturer.begin_sequence(&make(Vec3::ZERO), 64, 64).unwrap();
+        let mut s1 = capturer.begin_sequence(&make(far), 64, 64).unwrap();
+        let p0 = s0.render(&cam0, &[(1, rows)]).unwrap();
+        let p1 = s1.render(&cam1, &[(1, rows)]).unwrap();
+        let differ = p0.chunks(4).zip(p1.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count();
+        assert!(differ <= 4, "{differ} pixels differ from origin sequence");
     }
 }
