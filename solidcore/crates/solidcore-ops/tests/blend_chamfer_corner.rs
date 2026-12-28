@@ -3502,7 +3502,10 @@ fn a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face()
 /// check.
 fn refused_at_its_size(e: &Error) -> bool {
     match e {
-        Error::NoRoom | Error::TooLarge { .. } | Error::BlendNotCertified { .. } => true,
+        Error::NoRoom
+        | Error::NoRoomBecause { .. }
+        | Error::TooLarge { .. }
+        | Error::BlendNotCertified { .. } => true,
         Error::BlendFailed { phrase, .. } => {
             phrase.contains("Fillet Corner Error")
                 || phrase.contains("the chamfer size is not one the edge can take")
