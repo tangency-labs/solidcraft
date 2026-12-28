@@ -8561,6 +8561,70 @@ fn corner_trim_keeps_jointed_stock_face_names_after_cached_reopen() {
 }
 
 #[test]
+fn corner_trim_preserves_side_sketches_across_second_trim_and_resize() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = json!({"kind": "rect_tube", "width": "W", "height": "W", "wall": 3});
+    for (z_end, level) in [(150, 28), (-150, 10)] {
+        for x in [290, 300, 310] {
+            for corner in ["mitre", "butt"] {
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name": "W", "expression": "50 mm"}));
+                let rails = trim_stock(&mut s, "Rail", profile.clone(), corner, &[&[[0, 0, 0], [300, 0, 0], [500, 0, z_end]]]);
+                let post = trim_stock(&mut s, "Post", profile.clone(), corner, &[&[[x, 0, 300], [x, 0, 500], [x, 400, 500]]])[0].clone();
+                run(&mut s, "frame.trim", json!({"members": [post], "to": rails, "end": "start"}));
+                trim_post_to_level(&mut s, &post, "start", level);
+                let xf = f64::from(x);
+                let faces = [
+                    ("PosX", [xf + 25.0, 0.0, 350.0], [1.0, 0.0, 0.0]),
+                    ("NegX", [xf - 25.0, 0.0, 350.0], [-1.0, 0.0, 0.0]),
+                    ("PosY", [xf, 25.0, 350.0], [0.0, 1.0, 0.0]),
+                    ("NegY", [xf, -25.0, 350.0], [0.0, -1.0, 0.0]),
+                ];
+                for (tag, pt, n) in faces {
+                    let pick = face_pick(&s, &post, pt, n);
+                    run(&mut s, "sketch.create", json!({"plane": pick, "name": tag}));
+                    let plane = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().plane;
+                    let ([ox, oy, oz], px, py): ([f64; 3], [f64; 3], [f64; 3]) = (plane.origin.into(), plane.x.into(), plane.y.into());
+                    let pn = [px[1] * py[2] - px[2] * py[1], px[2] * py[0] - px[0] * py[2], px[0] * py[1] - px[1] * py[0]];
+                    assert!((pn[0] * n[0] + pn[1] * n[1] + pn[2] * n[2] - 1.0).abs() < 1e-6, "{z_end} {x} {corner} {tag}");
+                    let at = [pt[0] - ox, pt[1] - oy, pt[2] - oz];
+                    let dot = |d: [f64; 3]| at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+                    run(&mut s, "sketch.circle.center", json!({"center": [dot(px), dot(py)], "radius": 4}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "solid.extrude", json!({"sketch": tag, "distance": 5, "operation": "new", "body_name": tag}));
+                }
+                let path = dir.path().join(format!("c_{z_end}_{x}_{corner}.sc"));
+                run(&mut s, "file.save", json!({"path": path}));
+
+                let check = |s: &mut Session, mode: &str| {
+                    run(s, "parameters.change", json!({"name": "W", "expression": "56 mm"}));
+                    assert_eq!(errors(s), Vec::<(String, String)>::new(), "{mode} {z_end} {x} {corner}");
+                    for (tag, expected_lo, expected_hi) in [
+                        ("PosX", [xf + 28.0, -4.0, 346.0], [xf + 33.0, 4.0, 354.0]),
+                        ("NegX", [xf - 33.0, -4.0, 346.0], [xf - 28.0, 4.0, 354.0]),
+                        ("PosY", [xf - 4.0, 28.0, 346.0], [xf + 4.0, 33.0, 354.0]),
+                        ("NegY", [xf - 4.0, -33.0, 346.0], [xf + 4.0, -28.0, 354.0]),
+                    ] {
+                        let (_, lo, hi) = bar_volume_and_box(s, tag);
+                        for axis in 0..3 {
+                            assert!(
+                                (lo[axis] - expected_lo[axis]).abs() < 1e-3 && (hi[axis] - expected_hi[axis]).abs() < 1e-3,
+                                "{mode} {z_end} {x} {corner} {tag}: lo={lo:?} hi={hi:?} want {expected_lo:?}..{expected_hi:?}"
+                            );
+                        }
+                    }
+                };
+                // Check both in-session resize and save -> open -> resize.
+                check(&mut s, "live");
+                let mut reopened = Session::default();
+                run(&mut reopened, "doc.open", json!({"path": path}));
+                check(&mut reopened, "reopened");
+            }
+        }
+    }
+}
+
+#[test]
 fn corner_trim_replays_only_the_opposite_pipe_fit() {
     for corner in ["none", "mitre"] {
         let mut s = Session::default();
