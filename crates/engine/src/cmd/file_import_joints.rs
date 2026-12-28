@@ -255,7 +255,7 @@ fn find(parts: &[Part], part: &JointPart) -> Result<u64, Missing> {
     if let [one] = there.iter().filter(placed_as).collect::<Vec<_>>().as_slice() {
         return Ok(one.occurrence);
     }
-    let called = |p: &&&Part| p.names.iter().any(|n| *n == part.name);
+    let called = |p: &&&Part| p.names.contains(&part.name);
     let near = || there.iter().map(|p| p.occurrence).collect();
     match (there.len(), there.iter().filter(called).collect::<Vec<_>>().as_slice()) {
         (0, _) => Err(Missing { why: format!("its part {} was not found among the imported parts", part.name), near: Vec::new() }),
