@@ -973,6 +973,38 @@ fn a_part_placed_once_keeps_its_triangles_where_it_is_let_go() {
     assert!(std::sync::Arc::ptr_eq(&after[0], &before[0]), "other triangles at its new place");
 }
 
+/// A part with a painted face is drawn as one piece per look, and see-through, in one colour,
+/// while it is dragged (#35177). Both are drawn from the pieces made before: the whole mesh was
+/// packed again at each press, and the pieces at each release, which held the window for most of
+/// a second in an assembly of hundreds of parts.
+#[test]
+fn a_part_with_a_painted_face_packs_no_triangles_when_it_is_picked_up_and_let_go() {
+    let (mut h, _, free) = two_parts();
+    on_a_gpu(&mut h);
+    h.app.viewport.gpu = h.app.viewport.gpu.map(|gpu| crate::gpu::GpuTarget { oit: true, ..gpu });
+    run(&mut h, "occurrence.move", json!({"occurrence": free, "translate": [2, 0, 0]}));
+    let name = h.app.session.world_state().expect("world").bodies.get(1).expect("the free part's body").name.clone();
+    run(&mut h, "appearance.assign", json!({"body": name, "faces": [[27, 5, 10]], "appearance": "ABS - Red"}));
+    h.frames(3);
+    let drawn = |h: &Harness| crate::viewport::drawn_from(&h.app).1;
+    let made_before = |tris: &[std::sync::Arc<crate::gpu::SharedTris>], before: &[std::sync::Arc<crate::gpu::SharedTris>]| {
+        tris.iter().all(|t| before.iter().any(|b| std::sync::Arc::ptr_eq(t, b)))
+    };
+    let before = drawn(&h);
+    assert!(before.len() >= 2, "the painted face and the others are pieces of their own: {}", before.len());
+    let at = origin(&h, &[free]);
+    let (a, b) = (screen(&mut h, Vec3::new(27.0, 5.0, 10.0)), screen(&mut h, Vec3::new(27.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    let held = drawn(&h);
+    assert!(!held.is_empty() && made_before(&held, &before), "triangles packed when the part was picked up");
+    release(&mut h, b);
+    h.frames(3);
+    assert!(origin(&h, &[free]).dist(at) > 5.0, "the part was moved");
+    let after = drawn(&h);
+    assert_eq!(after.len(), before.len());
+    assert!(made_before(&after, &before), "triangles packed when the part was let go");
+}
+
 /// Surface Types switched on while a part is dragged ends the layer built with the old colours
 /// (#35185 review): Assemble mode lets the command run mid-drag, and the whole scene's key holds
 /// the colouring, while the layer's key did not, so the layer went on drawing the part and the

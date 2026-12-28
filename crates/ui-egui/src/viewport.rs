@@ -4088,6 +4088,39 @@ impl Instances {
         Some((mesh, m))
     }
 
+    /// Draw `b`, faded in one colour, from the parts its faces' own looks were drawn from
+    /// ([`Instances::place_looks`]) when those are at hand and its whole mesh's triangles are not:
+    /// a part picked up for a drag is drawn see-through, and packing its whole mesh for that held
+    /// the window for most of a second in a large assembly (#35177). `None` otherwise.
+    fn place_faded_parts(
+        &mut self,
+        b: &solidcraft_engine::doc::ModelBody,
+        col: crate::gpu::PaletteIndex,
+        edge: (crate::gpu::PaletteIndex, crate::gpu::PaletteIndex),
+        oit: bool,
+        motion: u32,
+    ) -> Option<(std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat)> {
+        let (mesh, m, _) = self.candidates.get(&b.name)?.clone();
+        let address = std::sync::Arc::as_ptr(&mesh) as usize;
+        if !oit || self.kept.contains_key(&address) || self.by_mesh.contains_key(&(address, crate::gpu::InstanceLook::Faded)) {
+            return None;
+        }
+        let made = |part: &std::sync::Arc<solidcraft_engine::geom::Mesh>| {
+            part.triangles.is_empty() || self.kept.contains_key(&(std::sync::Arc::as_ptr(part) as usize))
+        };
+        let (key, parts) = self
+            .parts
+            .iter()
+            .find(|(key, (held, parts))| key.0 == address && std::sync::Arc::ptr_eq(held, &mesh) && parts.iter().all(made))
+            .map(|(key, (_, parts))| (*key, parts.clone()))?;
+        self.parts_used.insert(key);
+        let closed = b.is_closed();
+        for part in parts.iter().filter(|part| !part.triangles.is_empty()) {
+            self.add_placement(part, &m, false, closed, col, edge, crate::gpu::InstanceLook::Faded, false, None, motion)?;
+        }
+        Some((mesh, m))
+    }
+
     /// Draw `b`, whose faces have looks of their own, as instances one look at a time: each
     /// part of its shared mesh whose faces share a look ([`look_part`]) in that look's palette
     /// slot (`looks`: per look, the slot and how it is drawn; `group`: each face's look). Copies
@@ -4226,9 +4259,18 @@ impl Instances {
             }
             w.clone_from(&self.waiting);
         }
-        let kept: InstancedTris =
+        let dragging = crate::occurrence_drag::ghosted(app).is_some();
+        let mut kept: InstancedTris =
             self.meshes.iter().map(|(mesh, inst)| (std::sync::Arc::as_ptr(mesh) as usize, (mesh.clone(), inst.tris.clone()))).collect();
         if whole {
+            // A part drawn see-through while it is dragged goes back to its looks when it is let go:
+            // what was made for them stays meanwhile (#35177). Made again, an assembly of hundreds
+            // of parts held the window for most of a second each time it was let go.
+            if dragging {
+                for (key, held) in std::mem::take(&mut self.kept) {
+                    kept.entry(key).or_insert(held);
+                }
+            }
             let used: std::collections::HashSet<usize> = kept.keys().copied().collect();
             self.lods.retain(&used);
             // The edges of parts no longer shown go too.
@@ -4245,7 +4287,7 @@ impl Instances {
         }
         if let Ok(mut p) = app.viewport.look_parts.lock() {
             let mut parts = self.parts;
-            if whole {
+            if whole && !dragging {
                 parts.retain(|key, _| self.parts_used.contains(key));
             }
             *p = parts;
@@ -4911,6 +4953,9 @@ struct ThinEdges {
     /// Indices in `world.bodies` whose cached bound came from an unmeshed hidden body's outlines.
     cold: Vec<usize>,
     view: Option<u64>,
+    /// The display quality `bounds` were read at, and per body whether its reference mesh was
+    /// made then: with either changed, a body's box comes from other triangles.
+    source: (Option<solidcraft_engine::doc::display_quality::DisplayQuality>, Vec<bool>),
     mask_key: u64,
     bodies: std::sync::Arc<std::collections::BTreeSet<String>>,
 }
@@ -4970,8 +5015,13 @@ fn thin_edges(
         // it: walking its mesh again gives the same box. (`cold` is in the order of the bodies.)
         let before = cache.world.take();
         let cold_before = std::mem::take(&mut cache.cold);
+        let reference: Vec<bool> = world.bodies.iter().map(solidcraft_engine::doc::ModelBody::mesh_in_place_made).collect();
+        let (q_before, reference_before) = std::mem::take(&mut cache.source);
         let mut entries: Vec<_> = std::mem::take(&mut cache.bounds).into_iter().map(Some).collect();
         let mut moved_entry = |i: usize, body: &solidcraft_engine::doc::ModelBody| {
+            if q_before != Some(q) || reference_before.get(i) != reference.get(i) {
+                return None;
+            }
             let was = before.as_ref()?.bodies.get(i)?;
             let motion = body.display_moved_from(was).filter(|_| cold_before.binary_search(&i).is_err())?;
             let (name, bounds, frame) = entries.get_mut(i)?.take()?;
@@ -5013,6 +5063,8 @@ fn thin_edges(
                 mesh_entry(body.name.clone(), &mesh, placement, support_frame)
             })
             .collect();
+        // Read again: a box above may have made its body's reference mesh.
+        cache.source = (Some(q), world.bodies.iter().map(solidcraft_engine::doc::ModelBody::mesh_in_place_made).collect());
         cache.cold = cold;
         cache.world = Some(world.clone());
         cache.view = None;
@@ -5375,8 +5427,15 @@ fn body_scene(
         // between the patches of its face when shaded edges are enabled.
         let shaded_bead = shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.weld_of_body(&b.name).is_some());
         let no_edges = !wire && s.doc.edgeless_bodies.contains(b.definition_name());
-        let instanced = if on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some() {
+        let drawn_alone = on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some();
+        let faded_parts = if faded && !drawn_alone && face_looks.is_empty() {
+            instances.place_faded_parts(b, slots.instance, edge_colours, oit, slots.motion)
+        } else {
             None
+        };
+        let in_parts = faded_parts.is_some();
+        let instanced = if drawn_alone || in_parts {
+            faded_parts
         } else if face_looks.is_empty() {
             instances.place(b, slots.instance, edge_colours, look, oit, slots.motion)
         } else if own_slots {
@@ -5386,7 +5445,7 @@ fn body_scene(
         };
         // An instance's edges are drawn from its mesh's shared edges where the renderer can (a
         // body with face looks keeps its own: its parts are a look's faces each).
-        let edges_shared = instanced.is_some() && face_looks.is_empty() && instances.edges.is_some();
+        let edges_shared = instanced.is_some() && !in_parts && face_looks.is_empty() && instances.edges.is_some();
         let name = b.name.clone();
         let id = crate::display_lod::body_id(b).0;
         // Drawn from its own triangles or plan, its faces painted or not: in its face slots, which
