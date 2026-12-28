@@ -73,14 +73,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
     let format = recorded_format(cmd, p)?;
     let params = step_params(cmd, p.get("params"))?;
-    let read = |format: &RecordedFormat| -> Result<Option<((Feature, Vec<Param>), Map<String, Value>)>> {
+    let read = |format: &RecordedFormat| -> Result<Option<(Recorded, Map<String, Value>)>> {
         let unwrapped = step_feature(raw, true, &s.doc, format);
         match recorded_feature(cmd, &unwrapped, format, &params) {
             Ok(f) => Ok(f.map(|f| (f, unwrapped))),
             Err(e) => {
                 let verbatim = step_feature(raw, false, &s.doc, format);
                 match recorded_feature(cmd, &verbatim, format, &params) {
-                    Ok(Some(f)) if raw.contains_key("definition") && serde_json::to_value(&f.0).is_ok_and(|v| v.get("definition").is_some()) => {
+                    Ok(Some(f))
+                        if raw.contains_key("definition") && serde_json::to_value(&f.feature).is_ok_and(|v| v.get("definition").is_some()) =>
+                    {
                         Ok(Some((f, verbatim)))
                     }
                     _ => Err(e),
@@ -94,17 +96,18 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Some(read) => read,
         None => read(&RecordedFormat::current())?.ok_or_else(|| bad(cmd, "invalid feature"))?,
     };
-    let ((mut feature, params), step_raw) = read;
+    let (Recorded { mut feature, params, dropped }, step_raw) = read;
     capture_pick_names(s, &step_raw, &mut feature);
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
+    let said: Vec<String> = dropped.into_iter().chain(r.and_then(|r| r.warning.clone())).collect();
     let reply = AddResult {
         feature: id,
         name,
         error: r.and_then(|r| r.error.clone()),
-        warning: r.and_then(|r| r.warning.clone()),
+        warning: (!said.is_empty()).then(|| said.join("; ")),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -257,6 +260,15 @@ impl RecordedFormat {
     }
 }
 
+/// A `timeline.add` step as [`recorded_feature`] reads it.
+struct Recorded {
+    feature: Feature,
+    /// The model parameters the step brings.
+    params: Vec<Param>,
+    /// What to say of the feature's sizes that were dropped.
+    dropped: Option<String>,
+}
+
 /// The step's `format` and `format_pending`, read by the design reader's own
 /// [`Family::take_version`](solidcraft_doc::format::Family): a refusal names what is wrong with
 /// them as it would in a design file. A format this build has no steps for because a newer build
@@ -295,8 +307,16 @@ fn recorded_format(cmd: &str, p: &Value) -> Result<RecordedFormat> {
 /// model parameters the step brings (`params`) are that design's then, and come back as the
 /// steps left them, so a parameter a step renames is renamed where the feature uses it too.
 /// `None` when the steps leave a name they could not resolve: see below.
-fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat, params: &[Param]) -> Result<Option<(Feature, Vec<Param>)>> {
+///
+/// A feature as a design file has it says what its sizes were saved with
+/// ([`solidcraft_doc::SavedWith`]), which is settled here, as nobody sees the load warnings of the
+/// one-feature design below.
+fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat, params: &[Param]) -> Result<Option<Recorded>> {
     let mut raw = raw.clone();
+    let saved_with: Option<solidcraft_doc::SavedWith> = match raw.remove("distances_saved_with") {
+        None => None,
+        Some(note) => serde_json::from_value(note).map_err(|e| bad(cmd, format!("invalid feature: `distances_saved_with`: {e}")))?,
+    };
     // A hand-written step may leave out the id and the name: they are then given new ones.
     raw.entry("id").or_insert(json!(0));
     raw.entry("name").or_insert(json!(""));
@@ -334,7 +354,8 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
         })
         .collect();
     let params = if format.upgrades { std::mem::take(&mut d.params) } else { params.to_vec() };
-    Ok(Some((f, params)))
+    let dropped = saved_with.and_then(|saved_with| solidcraft_doc::settle_recorded(&mut f, saved_with));
+    Ok(Some(Recorded { feature: f, params, dropped }))
 }
 
 fn has_edge_picks(kind: &FeatureKind) -> bool {
