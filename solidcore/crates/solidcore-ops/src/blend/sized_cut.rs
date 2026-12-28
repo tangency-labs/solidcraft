@@ -21,7 +21,7 @@ use super::{
     blend_expect, blend_pieces, done, each_once, first_faces, run_out_mark, without_run_out_marks,
     Along, Prism,
 };
-use crate::body::{Body, Contract, Expect};
+use crate::body::{Body, Contract, Expect, FinishJudge};
 use crate::boolean::boolean;
 use crate::session::{code_back, code_now, note, note_back, read_body, with_body};
 use crate::{BooleanOp, Error, FitKind, PointClass, Result, RoomReason};
@@ -40,6 +40,8 @@ pub(super) struct Asked<'a> {
     pub(super) along: Along<'a>,
     pub(super) size: ChamferSize,
     pub(super) contract: Contract,
+    /// Who judges the result of a cut ([`crate::BlendOptions::judge`]), as the executives' is.
+    pub(super) judge: Option<FinishJudge>,
 }
 
 /// A copy of the body, how often the body had been opened to change when it was taken, and the cuts
@@ -211,7 +213,7 @@ fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
             .enumerate()
             .all(|(i, v)| !ends.iter().skip(i + 1).any(|other| other == v));
         let whole = cuts.len() == edges.len() && apart;
-        let expect = blend_expect(k, b, asked.contract)?;
+        let expect = blend_expect(k, b, asked.contract)?.judged_by(asked.judge);
         Ok(Ok::<_, Error>(Some((cuts, across, whole, expect))))
     })??;
     Ok(laid_out.map(|(cuts, across, whole, expect)| Planned {
@@ -454,8 +456,11 @@ fn cut_from(part: Body, cut: &SizedChamferCut) -> Result<Option<Body>> {
 #[cfg(test)]
 mod tests {
     use super::{at_the_size_asked, planned, Asked};
-    use crate::blend::{blend, chamfer_sides, side_size, Along, Blend, ChamferSecond, Corners};
-    use crate::body::Contract;
+    use crate::blend::{
+        blend, blend_with, chamfer_sides, side_size, Along, Blend, BlendOptions, ChamferSecond,
+        Corners,
+    };
+    use crate::body::{Contract, FinishJudge};
     use crate::session::read_body;
     use crate::{Body, BooleanOp, Error};
 
@@ -487,6 +492,7 @@ mod tests {
             along: Along::Facing([0.0, 1.0, 0.0]),
             size: side_size(0.359, ChamferSecond::Distance(0.4)),
             contract: Contract::Closed,
+            judge: None,
         };
         let plan = planned(asked)
             .unwrap()
@@ -536,6 +542,45 @@ mod tests {
         assert_eq!(made.made, to.unwrap().unwrap());
     }
 
+    /// The caller's judge ([`BlendOptions::judge`]) is asked of a chamfer cut at its size, as it is of
+    /// one the executives build: it gets the part as cut, whose volume is worked out at
+    /// [`an_equal_chamfer_past_the_middle_of_the_flat_names_the_face_it_made`]. One that does not pass
+    /// the part leaves the level-2 check to decide, which passes it.
+    #[test]
+    fn a_callers_judge_is_asked_of_an_equal_chamfer_cut_at_its_size() {
+        use std::sync::Mutex;
+        /// The volume of each part the judge got.
+        static SEEN: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+        fn seen(part: &Body) {
+            let volume = part.volume(1e-9).unwrap();
+            SEEN.lock().unwrap().push(volume);
+        }
+        // (each has the judge's signature, `fn(Body) -> Option<bool>`)
+        #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+        fn passes(part: Body) -> Option<bool> {
+            seen(&part);
+            Some(true)
+        }
+        #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+        fn fails(part: Body) -> Option<bool> {
+            seen(&part);
+            Some(false)
+        }
+        const CUT: f64 = 30.216_453_466;
+        for judge in [passes as fn(Body) -> Option<bool>, fails] {
+            let (part, edge) = shaft();
+            let options = BlendOptions {
+                judge: Some(FinishJudge(judge)),
+                ..BlendOptions::default()
+            };
+            let (kind, corners) = (Blend::Chamfer, Corners::Filled);
+            blend_with(&part, kind, &[edge], &[3.0], &[], corners, options).unwrap();
+            assert!((part.volume(1e-9).unwrap() - CUT).abs() < 1e-6);
+            let seen = std::mem::take(&mut *SEEN.lock().unwrap());
+            assert!(seen.iter().any(|v| (v - CUT).abs() < 1e-6), "{seen:?}");
+        }
+    }
+
     /// A chamfer longer than its round face is across lies nowhere on that face: what the executives
     /// build for it is refused as too large, and the body left alone.
     #[test]
@@ -548,6 +593,7 @@ mod tests {
             along: Along::Facing([0.0, 1.0, 0.0]),
             size: side_size(0.359, ChamferSecond::Distance(d)),
             contract: Contract::Closed,
+            judge: None,
         };
         let before = part.edits_now();
         // (the round face goes on 4.36 across: no chamfer of 4.4 there)
@@ -574,6 +620,7 @@ mod tests {
             along: Along::Facing([0.0, 1.0, 0.0]),
             size: side_size(0.359, ChamferSecond::Distance(0.4)),
             contract: Contract::Closed,
+            judge: None,
         };
         let before = part.edits_now();
         assert_eq!(

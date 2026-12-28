@@ -4778,6 +4778,7 @@ fn blend_impl_tried(
                 along: Along::Facing([0.0, 0.0, 1.0]),
                 size: ChamferSize::Distances([size; 2]),
                 contract: options.contract,
+                judge: options.judge,
             })
         }
         _ => None,
@@ -14938,6 +14939,8 @@ fn chamfer_sides_tried(
             along,
             size: side_size(distance, second),
             contract,
+            // (these take no options, so there is no judge to ask)
+            judge: None,
         };
         sized_cut::at_the_size_asked(asked, executives, |_| ())
     } else {
