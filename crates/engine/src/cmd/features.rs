@@ -10766,8 +10766,8 @@ fn lone_bent_loop(s: &Session, sketch: u64) -> Vec<String> {
 }
 
 /// A section on a 3D loop (`profiles_3d`, `curves`) names nothing else it could be: no face, no
-/// apex point, not both ways to pick the loop. The error is the message without the command's
-/// name.
+/// apex point, not both ways to pick the loop, no profiles (left out, null or an empty list says
+/// nothing beside a loop). The error is the message without the command's name.
 pub(crate) fn loft_loop_alone(sec: &Value) -> std::result::Result<(), String> {
     let given = |key: &str| match sec.get(key) {
         None | Some(Value::Null) => false,
@@ -10775,7 +10775,8 @@ pub(crate) fn loft_loop_alone(sec: &Value) -> std::result::Result<(), String> {
         Some(_) => true,
     };
     for key in ["profiles_3d", "curves"].into_iter().filter(|k| given(k)) {
-        if let Some(other) = ["face", "point"].into_iter().find(|o| sec.get(o).is_some_and(|v| !v.is_null())) {
+        let taken = |o: &str| if o == "profiles" { given(o) } else { sec.get(o).is_some_and(|v| !v.is_null()) };
+        if let Some(other) = ["face", "point", "profiles"].into_iter().find(|o| taken(o)) {
             return Err(format!("a section takes `{other}` or `{key}`, not both"));
         }
     }
@@ -10885,12 +10886,6 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         // where it has no profile of its own plane. It is kept by its outline's curves, which
         // find it again however the sketch's loops come to be numbered.
         let mut picked = super::surface::profiles_3d_param(sec, cmd)?;
-        // `profiles` left out, null or empty says nothing beside a 3D loop.
-        let no_profiles = match sec.get("profiles") {
-            None | Some(Value::Null) => true,
-            Some(Value::Array(a)) => a.is_empty(),
-            Some(_) => false,
-        };
         // The curves of a loop that need not be flat, as Surface Loft picks one.
         let mut curves = string_list(cmd, sec, "curves")?;
         if curves.is_empty() && picked.is_empty() && sec.get("profiles").is_none() {
@@ -10900,9 +10895,6 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
             }
         }
         let (profiles, loop_3d) = if !curves.is_empty() {
-            if !no_profiles {
-                return Err(bad(cmd, "a section takes `profiles` or `curves`, not both"));
-            }
             let st = s.model.state();
             let Some(ss) = st.sketch(sketch) else {
                 return Err(bad(cmd, format!("unknown sketch `{}` (it must come earlier in the timeline)", s.doc.feature_label(sketch))));
@@ -10912,9 +10904,6 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         } else if picked.is_empty() {
             (profiles_or_default(s, sec, sketch, cmd)?, Vec::new())
         } else {
-            if !no_profiles {
-                return Err(bad(cmd, "a section takes `profiles` or `profiles_3d`, not both"));
-            }
             let &[i] = picked.as_slice() else { return Err(bad(cmd, "a loft section takes one 3D loop: `profiles_3d: [index]`")) };
             let st = s.model.state();
             let loops = st.sketch(sketch).map_or(&[][..], |ss| ss.profiles_3d.as_slice());

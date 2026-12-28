@@ -440,7 +440,8 @@ fn last_says(s: &Session) -> (Option<String>, Option<String>) {
 
 /// A loft whose end can only be fitted loosely is made and says so: over a jagged loop of twelve
 /// corners, about 194 across, the end lies about 0.0034 mm off, more than the 0.001 mm by which curves
-/// may miss each other and still meet. Between bent squares nothing is said.
+/// may miss each other and still meet. So does one over five corners about 2860 across, whose end lies
+/// about 0.0022 mm off, less than a millionth of its size. Between bent squares nothing is said.
 #[test]
 fn a_loft_says_when_its_end_lies_off_a_jagged_loop() {
     let mut s = crate::session();
@@ -467,6 +468,16 @@ fn a_loft_says_when_its_end_lies_off_a_jagged_loop() {
     ];
     loops_sketch(&mut s, "Lo", &[&low], &[]);
     loops_sketch(&mut s, "Hi", &[&low.map(|[x, y, _]| [x, y, 60.0])], &[]);
+    loft(&mut s);
+    let (error, warning) = last_says(&s);
+    assert_eq!(error, None);
+    let warning = warning.unwrap();
+    assert!(warning.contains("end over section 1 lies about 0.00") && !warning.contains("section 2"), "{warning}");
+
+    let mut s = crate::session();
+    let large = [[1500.0, 0.0, -80.0], [460.0, 1430.0, -80.0], [-1210.0, 880.0, -80.0], [-1210.0, -880.0, 60.0], [460.0, -1430.0, -210.0]];
+    loops_sketch(&mut s, "Lo", &[&large], &[]);
+    loops_sketch(&mut s, "Hi", &[&large.map(|[x, y, _]| [x, y, 3000.0])], &[]);
     loft(&mut s);
     let (error, warning) = last_says(&s);
     assert_eq!(error, None);

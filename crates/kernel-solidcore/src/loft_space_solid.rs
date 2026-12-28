@@ -11,10 +11,10 @@
 //! Nothing here computes geometry: it puts those steps in order, and checks what they made as a
 //! solid before it hands it on.
 
-use cad_geom::close_points::nearest_two;
+use cad_geom::close_points::{nearest_two, reach};
 use cad_geom::space_section::section_frame;
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_record::brep::{Brep, Edge, Surface};
+use solidcore_record::brep::{Brep, Surface};
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -28,11 +28,14 @@ use crate::{KernelError, Result, record};
 /// has many faces ([`crate::validity::passes_through_itself`]).
 const CUTS: u32 = 24;
 
+/// In how many steps round a closed edge its reach from its corner is measured ([`reach`]).
+const ROUND: u32 = 8;
+
 /// What to do instead, said after an end that could not be closed: only a flat loop is closed
 /// without a surface fitted through it.
 const INSTEAD: &str = "make that loop flat, or end the loft on a flat section there";
 
-/// A solid loft, what each section's segments are, and its loose ends ([`loft_space_solid`]).
+/// A solid loft, what each section's segments are, and how near its fitted ends lie ([`loft_space_solid`]).
 pub type LoftedSolid = (Body, Vec<Vec<usize>>, Vec<(usize, f64)>);
 
 /// The solid lofted through `sections`, all closed: 3D sketch loops that need not be flat, and
@@ -43,8 +46,9 @@ pub type LoftedSolid = (Body, Vec<Vec<usize>>, Vec<(usize, f64)>);
 /// Its faces' history: the caps [`crate::history::FaceOrigin::Cap`], the walls the section
 /// segments they are skinned from, numbered section after section. The second value says for each
 /// section what those segments are: a planar section's own segments, a 3D loop's drawn curves by
-/// their place in its path. The third names the ends that could only be fitted loosely: the section's
-/// place and how far (mm) the end lies off its loop there, more than the fit's own tolerance.
+/// their place in its path. The third names the ends that are one surface fitted through their loop: the
+/// section's place and how far (mm) the end lies off its loop there. How far is worth saying is the
+/// caller's to decide.
 ///
 /// Two lofts that end on one loop have one surface there where it is flat or one height field follows it.
 /// Over any other loop (one too steep for that) the end is made of patches between the walls' own edges,
@@ -79,14 +83,14 @@ fn solid_through(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous
     let (end, end_off) = closed_end(&walls, &last, sections.len())?;
     let caps = [start, end];
     let last = sections.len().saturating_sub(1);
-    let loose = [(0, start_off), (last, end_off)].into_iter().filter_map(|(k, off)| Some((k, off?))).collect();
+    let fitted = [(0, start_off), (last, end_off)].into_iter().filter_map(|(k, off)| Some((k, off?))).collect();
     if meet(&caps)? {
         return Err(ends_meet(sections.len()));
     }
     kept_apart(&walls, &caps)?;
     let solid = sewn(walls, caps)?;
     sound(&solid, sections)?;
-    Ok((solid, numbers, loose))
+    Ok((solid, numbers, fitted))
 }
 
 /// The free edges of `walls` at the first section and at the last: the loop nearer the point the
@@ -127,7 +131,7 @@ fn start_of(section: &SpaceLoftSection) -> Result<Option<Vec3>> {
 }
 
 /// The face over the free edges `edges` of `walls`, the end at section `section` (from 1), and how far
-/// off them it is where it could only be fitted loosely ([`crate::fill::patch_edge_loop`]).
+/// off them it is where it is one surface fitted through them ([`crate::fill::patch_edge_loop`]).
 fn closed_end(walls: &Body, edges: &[usize], section: usize) -> Result<(Body, Option<f64>)> {
     let unclosed = |why: &str| {
         KernelError::Failed(format!("the loft's end over section {section} could not be closed, whose loop is not flat ({why}): {INSTEAD}"))
@@ -205,8 +209,9 @@ fn kept_apart(walls: &Body, caps: &[Body; 2]) -> Result<()> {
     let record = walls.record();
     let mut nearest = nearest_two(record.vertices.iter().map(|v| Vec3::from(v.point)).collect());
     for edge in record.edges.iter().filter(|e| e.vertices[0] == e.vertices[1]) {
-        let reach = reach(edge).ok_or_else(|| KernelError::Failed("an edge of the loft's walls does not evaluate".into()))?;
-        nearest = nearest.min(reach);
+        let curve = ExactCurve::new(edge.parameters()).ok();
+        let far = curve.and_then(|curve| reach(|t| curve.point(t), edge.interval, ROUND));
+        nearest = nearest.min(far.ok_or_else(|| KernelError::Failed("an edge of the loft's walls does not evaluate".into()))?);
     }
     let enough = joined * (1.0 + 1e-6);
     if nearest <= enough {
@@ -246,14 +251,6 @@ fn nearest_edges(walls: &Body, reach: f64) -> Result<Option<f64>> {
         least = Some(least.map_or(found.distance, |d| d.min(found.distance)));
     }
     Ok(least)
-}
-
-/// How far the closed `edge` gets from its start, at eight places round it.
-fn reach(edge: &Edge) -> Option<f64> {
-    let curve = ExactCurve::new(edge.parameters()).ok()?;
-    let [a, z] = edge.interval;
-    let start = curve.point(a)?;
-    (1..8u32).try_fold(0.0, |far, k| Some(f64::max(far, curve.point(a + (z - a) * f64::from(k) / 8.0)?.dist(start))))
 }
 
 /// The walls and the two caps sewn along the edges they share, each wall with the history it has

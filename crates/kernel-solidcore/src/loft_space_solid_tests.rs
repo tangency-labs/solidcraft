@@ -270,6 +270,39 @@ fn a_loft_stopped_at_any_step_is_a_stop() {
     assert!(stops > 0);
 }
 
+/// Walls that fold where the loft's two ends cross are refused for that, and the refusal looks for the
+/// crossing. Stopped at the last check for a stop, which is in that look, or at one before it, the loft says
+/// it was stopped, not that its walls fold.
+#[test]
+fn a_surface_loft_stopped_while_its_ends_are_compared_is_a_stop() {
+    let sections = [quad(10.0, 0.0, 2.0, 0, false), quad(10.0, 1.0, -2.0, 0, false)];
+    let walls = |polls: u64| {
+        let made = || crate::loft_sheet_space_with_rails(&sections, &[], crate::RailFit::Scale).map(|_| ());
+        let (answer, spent) = solidcraft_smlib::stop::within_polls(polls, made);
+        let right = if spent {
+            matches!(answer, Err(KernelError::Stopped(_)))
+        } else {
+            matches!(&answer, Err(KernelError::Invalid(m)) if m.contains("sections 1 and 2, meet"))
+        };
+        assert!(right, "at {polls}, stopped {spent}: {answer:?}");
+        spent
+    };
+    let mut enough = 1;
+    while walls(enough) {
+        enough *= 2;
+    }
+    let mut stopped = enough / 2;
+    while enough - stopped > 1 {
+        let polls = stopped + (enough - stopped) / 2;
+        if walls(polls) {
+            stopped = polls;
+        } else {
+            enough = polls;
+        }
+    }
+    assert!(stopped > 0, "the loft never asks for a stop");
+}
+
 /// Each end of a loft is proved to run along its loop between sample points too: a curved end of
 /// bent squares and one of arcs hold their edges. With one edge raised by 1e-3 at its middle only,
 /// over a hundredth of its length, where a look at twenty places along it sees nothing, the end does
@@ -576,6 +609,17 @@ fn a_loose_end_beside_a_short_side_still_meets_the_walls() {
     let past: Vec<[f64; 3]> = past.concat();
     let refused = loft(&[ring(&past, 0, false), flat(&past, 60.0)]).unwrap_err();
     assert!(matches!(&refused, KernelError::Failed(m) if m.contains("over section 1 could not be closed")), "{refused:?}");
+}
+
+/// Five corners, about 2860 across: the first tolerance, 1e-6 of that, is 0.0029, and the end within it lies
+/// about 0.0022 off its loop, by a separate reckoning of the fit. The loft says so, though the end is not
+/// fitted loosely for its size. The end over the flat section is a plane, and nothing is said of it.
+#[test]
+fn an_end_within_the_tolerance_of_a_large_loop_says_how_far_off_it_is() {
+    let corners = [[1500.0, 0.0, -80.0], [460.0, 1430.0, -80.0], [-1210.0, 880.0, -80.0], [-1210.0, -880.0, 60.0], [460.0, -1430.0, -210.0]];
+    let (_, _, fitted) = loft_space_solid(&[ring(&corners, 0, false), flat(&corners, 3000.0)], &[vec![], vec![]], false).unwrap();
+    let [(0, off)] = fitted[..] else { panic!("one fitted end, at the first section: {fitted:?}") };
+    assert!(off > 0.001 && off < 0.0029, "{off}");
 }
 
 /// Eleven corners, about 203 across, that no grid follows closer than about 0.0126 (0.0141 with the

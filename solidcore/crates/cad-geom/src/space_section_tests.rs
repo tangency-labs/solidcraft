@@ -1860,6 +1860,7 @@ fn a_ring_close_to_a_side_too_large_for_its_points_is_inside() {
 /// from one point each drawn twice, and an arc drawn twice with other points along it, within 0.001.
 /// Two arcs between the same ends do, 0.005 apart at their middles; so does a figure of eight, whose
 /// two sides have areas that cancel, as one curve and as two, and a triangle with one side drawn twice.
+/// A line back that starts 0.0008 beside the end of the line there, which still meets it, is no hole.
 #[test]
 fn curves_that_lead_back_along_themselves_are_not_a_hole() {
     let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
@@ -1884,6 +1885,7 @@ fn curves_that_lead_back_along_themselves_are_not_a_hole() {
         .collect();
     let nothing = [
         vec![vec![a, b], vec![b, a]],
+        vec![vec![a, b], vec![b + v(0.0, 8e-4, 0.0), a]],
         vec![vec![a, b], vec![a, b]],
         vec![vec![a, b], vec![b, middle], vec![middle, a]],
         vec![vec![a, b, a]],
@@ -1952,6 +1954,39 @@ fn an_upright_figure_of_eight_is_inside_and_an_upright_line_back_is_not() {
             .collect()
     };
     assert!(inside(&outline, &[arc(256), arc(200)], 1e-3).is_empty());
+}
+
+/// A figure of eight that one curve runs through two or three times the same way is the same hole as run
+/// through once, flat and upright: its areas cancel as often as it is run, and every side has another
+/// along it, but none leads back. Run there and back, it goes round nothing.
+#[test]
+fn a_figure_of_eight_run_through_twice_is_inside() {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let outline = [
+        v(-10.0, -10.0, 2.0),
+        v(10.0, -10.0, -2.0),
+        v(10.0, 10.0, 2.0),
+        v(-10.0, 10.0, -2.0),
+    ];
+    let corners = [
+        (0.0, 0.0),
+        (3.0, 2.0),
+        (3.0, -2.0),
+        (-3.0, 2.0),
+        (-3.0, -2.0),
+        (0.0, 0.0),
+    ];
+    for across in [v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)] {
+        let once = corners.map(|(x, w)| v(x, 0.0, 0.0) + across * w).to_vec();
+        let twice = [&once[..], &once[1..]].concat();
+        let thrice = [&twice[..], &once[1..]].concat();
+        for run in [&once, &twice, &thrice] {
+            assert_eq!(inside(&outline, std::slice::from_ref(run), 1e-3), [0]);
+        }
+        let back: Vec<Vec3> = once.iter().rev().copied().collect();
+        let there_and_back = [&once[..], &back[1..]].concat();
+        assert!(inside(&outline, &[there_and_back], 1e-3).is_empty());
+    }
 }
 
 /// Triangles that all start and end at one point inside the outline, each in a plane of its own: seen

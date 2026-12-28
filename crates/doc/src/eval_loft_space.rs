@@ -130,12 +130,12 @@ pub(super) fn through_loops(
             named.push(Named::Segments(ids));
         }
     }
-    let (body, numbers, loose) = kernel::loft_space_solid(&given, &joins, homogeneous_spacing)?;
-    for (k, off) in loose.into_iter().filter(|(_, off)| *off > kernel::PATH_JOIN) {
+    let (body, numbers, fitted) = kernel::loft_space_solid(&given, &joins, homogeneous_spacing)?;
+    for (k, off) in fitted.into_iter().filter(|(_, off)| *off > kernel::PATH_JOIN) {
         super::append_warning(
             warning,
             format!(
-                "the loft's end over section {} lies about {off:.4} mm off its loop, which turns too sharply for one smooth face to follow it closer: make the loop flatter, or flat, for a closer end",
+                "the loft's end over section {} lies about {off:.4} mm off its loop, as near as one smooth face was fitted to it: make the loop flatter, or flat, for a closer end",
                 k + 1
             ),
         );

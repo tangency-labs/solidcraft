@@ -791,6 +791,10 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"sections": [{"sketch": "Lo", "curves": ["w1"], "point": "apex"}, {"sketch": "Top"}]})),
         solid_loft(json!({"sections": [{"face": [1, 2, 3], "curves": ["w1"]}, {"sketch": "Top"}]})),
         solid_loft(json!({"sections": [{"sketch": "Lo", "curves": ["w1"], "profiles_3d": [0]}, {"sketch": "Top"}]})),
+        // A profile beside a loop, which the command refuses too.
+        solid_loft(json!({"sections": [{"sketch": "Lo", "curves": ["w1"], "profiles": [0]}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "curves": "w1", "profiles": "all"}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0], "profiles": [0]}, {"sketch": "Top"}]})),
     ] {
         assert!(!conforms(schema, schema, &p), "{p}");
         assert!(!crate::schema::issues("solid.loft", &p).is_empty(), "{p}");

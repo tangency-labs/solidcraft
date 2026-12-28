@@ -2489,7 +2489,7 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
 }
 
 /// The solid lofted through closed loops of 3D sketch curves that need not be flat, planar
-/// profiles beside them, what each section's segments are, and how far its loose ends are off.
+/// profiles beside them, what each section's segments are, and how far the ends fitted to a loop lie off it.
 ///
 /// # Errors
 /// Always, in the stub build.

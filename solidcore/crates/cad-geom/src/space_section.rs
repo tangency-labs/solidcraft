@@ -640,10 +640,11 @@ fn seen_inside(
 ///
 /// Every way round is made of the ones that a tree of the curves and one curve more close, so
 /// those are looked at. One goes round something where it has an area of its own in space, wider
-/// than `near` along its length. One without (a figure of eight has none either) does where part of it is
-/// off all the rest of it in space: some line through that part misses all the rest, and seen along
-/// that line the loop goes round whatever is on one side of the part. In space, and not as the outline
-/// is looked at, since a figure of eight that stands upright to it is seen as a line there and back.
+/// than `near` along its length. One without (a figure of eight has none either) does where the rest of it
+/// never leads back along some part of it in space: some line through that part misses all the rest, or
+/// meets only what runs the same way, as where the figure is run through twice, and seen along that line
+/// the loop goes round whatever is on one side of the part. In space, and not as the outline is looked
+/// at, since a figure of eight that stands upright to it is seen as a line there and back.
 fn encloses(
     curves: &[Vec<Vec3>],
     of: &[usize],
@@ -709,15 +710,18 @@ fn encloses(
         }
         let round: Ring<Vec3> = round.into_iter().collect();
         let length: f64 = round.edges().map(|(p, q)| p.dist(*q)).sum();
-        if round.area_vector().len() > near * length || partly_alone(&round, near, cancelled)? {
+        if round.area_vector().len() > near * length || partly_one_way(&round, near, cancelled)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Whether part of a side of `round` is farther than `near` from all its other sides.
-fn partly_alone(
+/// Whether part of a side of `round` is farther than `near` from all its other sides that do not run the
+/// same way. Those within 60° of its own way do; a side across it, as the short one that closes the gap
+/// between two curves that meet, does not. A part run over twice one way and once back is not told
+/// from one run over there and back.
+fn partly_one_way(
     round: &Ring<Vec3>,
     near: f64,
     cancelled: &dyn Fn() -> bool,
@@ -727,7 +731,8 @@ fn partly_alone(
         if cancelled() {
             return Err(Cancelled);
         }
-        let others = sides.iter().enumerate().filter(|(k, _)| *k != i);
+        let others = sides.iter().enumerate();
+        let others = others.filter(|(k, other)| *k != i && !side.runs_with(other));
         let mut at = 0.0_f64;
         for (from, to) in parts_near(side, others.map(|(_, s)| s), near) {
             if from > at {
@@ -754,6 +759,16 @@ impl Side {
             ends: [a, b],
             bounds: [a, b].into_iter().collect(),
         }
+    }
+
+    /// Whether `other` runs within 60° of the way this one does. A side of no length runs no way.
+    fn runs_with(&self, other: &Side) -> bool {
+        let way = |side: &Side| {
+            let [a, b] = side.ends;
+            b - a
+        };
+        let (own, its) = (way(self), way(other));
+        own.dot(its) > 0.5 * own.len() * its.len()
     }
 }
 

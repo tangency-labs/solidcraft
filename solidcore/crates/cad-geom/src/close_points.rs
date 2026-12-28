@@ -102,9 +102,41 @@ pub fn nearest_two(mut points: Vec<Vec3>) -> f64 {
     least
 }
 
+/// How far the curve `point` gives gets from its start, at `parts` even steps of its parameters from
+/// `a` to `z`, the end left out: for a closed curve, how far round it goes. `None` where the curve has
+/// no point.
+pub fn reach(
+    mut point: impl FnMut(f64) -> Option<Vec3>,
+    [a, z]: [f64; 2],
+    parts: u32,
+) -> Option<f64> {
+    let start = point(a)?;
+    (1..parts).try_fold(0.0, |far, k| {
+        let there = point(a + (z - a) * f64::from(k) / f64::from(parts))?;
+        Some(f64::max(far, there.dist(start)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A circle of radius 2 gets its diameter from its start half way round, run from any angle; one
+    /// that has no point somewhere has no reach.
+    #[test]
+    fn a_closed_curve_reaches_its_diameter_from_its_start() {
+        use crate::det::DetMath as _;
+        use std::f64::consts::TAU;
+        let circle = |t: f64| Vec3::new(2.0 * t.det_cos(), 2.0 * t.det_sin(), 5.0);
+        for from in [0.0, 1.0] {
+            let far = reach(|t| Some(circle(t)), [from, from + TAU], 8);
+            assert!(
+                far.is_some_and(|far| (far - 4.0).abs() < 1e-12),
+                "{from}: {far:?}"
+            );
+        }
+        assert_eq!(reach(|t| (t < 3.0).then(|| circle(t)), [0.0, TAU], 8), None);
+    }
 
     #[test]
     fn neighbouring_cells_at_integer_limits_do_not_wrap() {

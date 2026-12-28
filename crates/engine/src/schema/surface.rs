@@ -1256,7 +1256,7 @@ fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
                 return Err(whole("`tip` goes with a section's `point`"));
             }
             // Beside a 3D loop, `profiles` null says nothing, and beside a loop picked, an empty
-            // list says nothing either (the handler refuses any profile there). Alone, an empty
+            // list says nothing either (`loft_loop_alone` refuses any profile there). Alone, an empty
             // list picks nothing and is refused.
             let picked = loop_3d.and_then(Value::as_array).is_some_and(|a| !a.is_empty())
                 || curves.is_some_and(|v| v.is_string() || v.as_array().is_some_and(|a| !a.is_empty()));

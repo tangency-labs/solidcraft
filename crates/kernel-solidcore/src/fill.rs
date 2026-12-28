@@ -700,8 +700,9 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
 /// A loop too jagged for every grid within the first tolerance takes the closest grid within a
 /// looser one, up to [`LOOSER`]'s last: what a body as many times longer than the loop would have
 /// allowed, but by the loop alone. That tolerance stays under a [`SIDE_PARTS`]th of the loop's
-/// shortest side, so that its corners are told apart. The second value is how far such an end lies off
-/// the loop's points; `None` for one within the first tolerance.
+/// shortest side, so that its corners are told apart. The second value is how far one surface fitted so
+/// lies off the loop's points, also within the first tolerance, which for a large loop is no small
+/// distance; `None` for a plane and a general fill.
 ///
 /// A loop that bounds no height field gets the general fill, whose patches end on the body's own
 /// edges: its surface is the same for two bodies that cut the loop into the same edges. A traced edge
@@ -742,13 +743,13 @@ pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<(Body, Opt
     let rule = FillRule { tol, loosest: looser.into_iter().fold(tol, f64::max), alike: solidcore_nurbs::loop_shape::ALIKE };
     match solidcraft_geom::fill::fill_loop_by(pieces.len(), &mut point, rule, 0.0) {
         Ok(fill) => {
-            let off = (fill.deviation > tol).then_some(fill.deviation);
             // The edges hold the gap that was needed.
             let tol = [tol].into_iter().chain(looser).find(|t| fill.deviation <= *t).unwrap_or(rule.loosest);
             let projection = Projection { origin: fill.origin, axes: fill.axes };
             let facing = Facing { ccw: fill.counter_clockwise, sheet: None };
             let surface = crate::surfaces::spline_surface(&fill.surface);
-            Ok((patch_body(body, &record, &chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol)?, off))
+            let made = patch_body(body, &record, &chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol)?;
+            Ok((made, Some(fill.deviation)))
         }
         // Not a height field over its plane.
         Err(SplineError::Unsupported(_)) => {
