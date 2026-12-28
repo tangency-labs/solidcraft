@@ -1,0 +1,1 @@
+blend: rounds of large parts whose shared end arc has a joint in the middle on one of them (12 m and up) keep their trims on their edges, so a fine mesh has every face (#41438)
