@@ -4617,6 +4617,26 @@ fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
     }
 }
 
+/// #42546: `chamfer-beside-a-seam-too-wide-0.75.0.sc` was saved by the 0.75.0 release CLI: a cylinder cut
+/// by a leaning flat, a chamfer of 20.9 mm on one edge of the flat, whose border crosses the
+/// cylinder's seam past the edge's end. It took off 88712 mm³ for 11584. Opened, it is kept as saved,
+/// the rebuild says it came out differently, and Undo shows the right one.
+#[test]
+fn a_chamfer_beside_a_seam_saved_too_wide_by_0_75_0_opens_as_saved_and_says_so() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-beside-a-seam-too-wide-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shown = volume(&mut s);
+    assert!((shown - 131_188.421).abs() < 1e-2, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    let kept = volume(&mut s);
+    assert!((kept - 131_188.421).abs() < 1e-2, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 208_316.426).abs() < 2e-3, "rebuilt: {rebuilt}");
+}
+
 /// #41907: with a plane on both sides of the edge, one leaning, the chamfer takes off a prism between
 /// the block's two ends: `d² sin(a) / 2` square to the edge, times the edge's length.
 #[test]

@@ -1,0 +1,1 @@
+blend: a chamfer refused with its size held is tried again with a seam split past its edge's end joined, though the split does not run up to the edge, instead of being made by one offset, far too wide (#42546)

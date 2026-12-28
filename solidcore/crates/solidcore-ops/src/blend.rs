@@ -99,7 +99,8 @@ use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
     band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
-    watching_seams_to_clear, with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
+    watching_seams_past_the_end, watching_seams_to_clear, with_band_seams, with_seams_cleared,
+    with_seams_past_the_end_joined, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -14873,6 +14874,28 @@ fn chamfer_sides_impl_in(
     }
 }
 
+/// Which seams a try of [`held_or_one_offset`] takes off the chamfer's chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clear {
+    /// None.
+    None,
+    /// Those that split the chain or lie under its ends ([`with_seams_cleared`]).
+    Beside,
+    /// Those and the ones past the edge's end ([`with_seams_past_the_end_joined`]).
+    PastTheEnd,
+}
+
+impl Clear {
+    /// `f` with these seams off.
+    fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        match self {
+            Self::None => f(),
+            Self::Beside => with_seams_cleared(f),
+            Self::PastTheEnd => with_seams_past_the_end_joined(f),
+        }
+    }
+}
+
 /// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a creased
 /// closed rim or a single edge station by station (its setback held at every station where its
 /// wedge varies), `attempt` again with those chamfered with one offset for the chain, as before T-7073,
@@ -14897,7 +14920,13 @@ fn chamfer_sides_impl_in(
 /// axis must not cost the chamfer its setback either, nor must an end found on the other edge the
 /// two faces meet along. Then so with the seams cleared, where one was met. Where neither happened
 /// in the runs before ([`watching_traces_past_the_edge`]) these are left out, as they would only be
-/// refused again. They are left out too for a size only tried to see what fits
+/// refused again. A seam beside the chamfer's end that does not run up to it
+/// ([`watching_seams_past_the_end`]) is joined last, once all of these are refused, and then with
+/// the traces ended so too: a chamfer that builds with it left does not wait for that
+/// (solidcraft#42546). It is asked of a size only tried to see what fits as well: it runs only
+/// where such a seam was met, and 32 refusals that name a size take 5.0 s with it, as without.
+/// The traces ended at the edge's end are left out too for a size only tried to
+/// see what fits
 /// ([`with_estimated_sizes`]): two runs more for each size would make a refusal wait for its answer,
 /// and a size named is still one that builds. And they are left out where this is not `first_asked`:
 /// the same chamfer asked again after a refusal, to be cut off by an open run of walls
@@ -14930,8 +14959,10 @@ fn held_or_one_offset<T>(
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
-    let ((first, seam_to_clear), mut past_the_edge) =
-        watching_traces_past_the_edge(|| watching_seams_to_clear(&attempt));
+    let (((first, seam_to_clear), mut seam_past), mut past_the_edge) =
+        watching_traces_past_the_edge(|| {
+            watching_seams_past_the_end(|| watching_seams_to_clear(&attempt))
+        });
     let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -14941,10 +14972,13 @@ fn held_or_one_offset<T>(
         Err(e) => e,
     };
     if seam_to_clear {
-        let (cleared, past) = watching_traces_past_the_edge(|| {
-            crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt))
+        let ((cleared, seam), past) = watching_traces_past_the_edge(|| {
+            watching_seams_past_the_end(|| {
+                crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt))
+            })
         });
         past_the_edge |= past;
+        seam_past |= seam;
         match cleared {
             Ok(built) => return Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -14970,38 +15004,70 @@ fn held_or_one_offset<T>(
             crate::session::code_back(code);
         }
     }
-    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
-    // seams cleared
-    if past_the_edge && first_asked && !estimated_sizes() {
-        let mut seams = seam_to_clear;
-        for clear in [false, true] {
-            if clear && !seams {
-                break;
-            }
-            let (held, seam) = watching_seams_to_clear(|| {
+    // (what the try gave, whether a seam to clear was met, whether one past the edge's end)
+    let held_at_the_end = |clear: Clear| {
+        watching_seams_past_the_end(|| {
+            watching_seams_to_clear(|| {
                 crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
                     crate::body::expecting_unchanged(body, edits, || {
-                        with_traces_ending_at_the_edge(|| {
-                            if clear {
-                                with_seams_cleared(&attempt)
-                            } else {
-                                attempt()
-                            }
-                        })
+                        with_traces_ending_at_the_edge(|| clear.run(&attempt))
                     })
                 })
-            });
+            })
+        })
+    };
+    let back = || {
+        crate::session::note_back(note);
+        crate::session::code_back(code);
+    };
+    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
+    // seams cleared
+    let ending = first_asked && !estimated_sizes();
+    if past_the_edge && ending {
+        let mut seams = seam_to_clear;
+        for clear in [Clear::None, Clear::Beside] {
+            if clear == Clear::Beside && !seams {
+                break;
+            }
+            let ((held, seam), past) = held_at_the_end(clear);
             seams |= seam;
+            seam_past |= past;
             match held {
                 Ok(built) => return Ok(built),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     return Err(e);
                 }
-                Err(_) => {
-                    crate::session::note_back(note);
-                    crate::session::code_back(code);
-                }
+                Err(_) => back(),
             }
+        }
+    }
+    // (solidcraft#42546) every way that leaves the seams past the edge's end is refused: they are
+    // joined, and last of all, so that no chamfer that builds without waits for it
+    if seam_past {
+        let (joined, past) = watching_traces_past_the_edge(|| {
+            crate::body::expecting_unchanged(body, edits, || Clear::PastTheEnd.run(&attempt))
+        });
+        past_the_edge |= past;
+        let joined = match joined {
+            Err(e)
+                if past_the_edge
+                    && ending
+                    && !matches!(
+                        e,
+                        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                    ) =>
+            {
+                back();
+                held_at_the_end(Clear::PastTheEnd).0 .0
+            }
+            joined => joined,
+        };
+        match joined {
+            Ok(built) => return Ok(built),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Err(_) => back(),
         }
     }
     match refused {
