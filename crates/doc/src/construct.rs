@@ -2619,9 +2619,12 @@ fn away_from_end(b: &ModelBody, fi: usize, end: Vec3) -> Option<Vec3> {
     };
     let lines = b.body.edge_polylines((b.body.size() * 1e-3).max(1e-3)).ok()?;
     let edges = kernel::face_edge_indices(&b.body, fi);
-    let along = edges.iter().filter_map(|e| lines.get(*e)).flatten().map(|p| (*p - end).dot(axis));
-    let far = along.max_by(|p, q| p.abs().total_cmp(&q.abs())).filter(|d| d.abs() > 1e-6 * (1.0 + b.body.size()))?;
-    Some(if far < 0.0 { -axis } else { axis })
+    let points: Vec<[f64; 3]> = edges.iter().filter_map(|e| lines.get(*e)).flatten().map(|p| (*p).into()).collect();
+    let [lo, hi] = cad_geom::helix::axial_extent(end.into(), axis.into(), &points)?;
+    if hi.max(-lo) <= 1e-6 * (1.0 + b.body.size()) {
+        return None;
+    }
+    Some(if -lo > hi { -axis } else { axis })
 }
 
 /// Which way `axis` points now, in the frame of component `component`, and what tells it, for a
