@@ -4163,6 +4163,11 @@ impl BuiltAnew for BuiltAgain {
         Some((self.body(body, maker)?, name))
     }
 
+    /// By its name alone, so no other edge that ends where it ends can be taken for it.
+    fn edge(&self, body: &str, maker: Option<u64>, name: &str, _picked: Option<Vec3>) -> Option<(BodyNow, String)> {
+        self.face(body, maker, name, Vec3::ZERO)
+    }
+
     /// Named by its faces, as an edge is.
     fn vertex(&self, body: &str, name: &str) -> Option<(BodyNow, String)> {
         self.face(body, None, name, Vec3::ZERO)

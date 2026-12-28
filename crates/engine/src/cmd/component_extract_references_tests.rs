@@ -5,6 +5,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::naming::{edge_names, edge_names_at, face_names, vertex_index_at, vertex_names};
+use solidcraft_geom::Vec3Geom as _;
 
 use crate::Session;
 
@@ -328,4 +329,88 @@ fn what_is_kept_on_a_gears_faces_follows_edit_gear() {
     }
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(read(&mut s), all_ok(2), "undone");
+}
+
+/// The middle of each edge of `body`, by the name the edge has.
+fn middles(s: &mut Session, body: &str) -> std::collections::BTreeMap<String, Value> {
+    let edges = run(s, "model.edges", json!({"body": body}));
+    edges["edges"].as_array().unwrap().iter().map(|e| (e["name"].as_str().unwrap().to_string(), e["mid"].clone())).collect()
+}
+
+/// Each of the twelve edges of a box with a corner at the origin keeps its frame. Three of them end in that
+/// corner.
+#[test]
+fn a_frame_on_any_edge_stays_on_that_edge() {
+    let dir = crate::tests::Folder::new("extract-references-edges");
+    let mut s = Session::default();
+    let (lid, _) = part(&mut s, "Lid", 30.0, &[0.0]);
+    let front = plane(&mut s, lid, "Front", json!({"view": "front"}));
+    let picked: Vec<Value> = middles(&mut s, "LidBody").into_values().collect();
+    assert_eq!(picked.len(), 12);
+    for mid in &picked {
+        let controls = json!({"edge": {"edge": mid}});
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": front, "controls": controls, "at": [30, 40], "characteristic": "straightness", "tolerance_mm": 0.05}),
+        );
+    }
+    let check = |s: &mut Session, when: &str| {
+        let now = middles(s, "LidBody");
+        let list = run(s, "annotation.list", json!({}));
+        assert_eq!(list["items"].as_array().unwrap().len(), picked.len(), "{when}");
+        for (item, mid) in list["items"].as_array().unwrap().iter().zip(&picked) {
+            assert_eq!(item["status"], "ok", "{when}");
+            assert_eq!(now.get(item["references"][0]["name"].as_str().unwrap()), Some(mid), "{when}: {item}");
+        }
+    };
+    check(&mut s, "drawn");
+    run(&mut s, "component.extract", json!({"component": lid, "path": dir.path("lid.sc")}));
+    check(&mut s, "extracted");
+    run(&mut s, "component.break_link", json!({"component": lid}));
+    check(&mut s, "link broken");
+}
+
+/// An edge kept by a point at its end, where two others end too, stays that edge: selected, or projected onto an
+/// annotation plane.
+#[test]
+fn an_edge_kept_by_its_end_stays_that_edge() {
+    let dir = crate::tests::Folder::new("extract-references-ends");
+    let mut s = Session::default();
+    let (lid, _) = part(&mut s, "Lid", 30.0, &[0.0]);
+    let flat = plane(&mut s, lid, "Flat", json!({"plane": "XY"}));
+    let edges = run(&mut s, "model.edges", json!({"body": "LidBody"}))["edges"].as_array().unwrap().clone();
+    // (one each: two edges picked at the same end would be kept as one item)
+    for (i, e) in edges.iter().enumerate() {
+        let item = json!({"type": "edge", "body": "LidBody", "index": e["index"], "point": e["start"]});
+        run(&mut s, "named_selection.save", json!({"name": format!("Edge {i}"), "items": [item]}));
+    }
+    run(&mut s, "sketch.project", json!({"sketch": flat, "refs": [{"edge": [15, 0, 8]}, {"edge": [0, 10, 0]}]}));
+    // The projections' points at the ends of their edges, as an edit of the part can leave them.
+    let links = &mut s.doc_mut().annotations.plane_mut(flat).unwrap().sketch.links;
+    assert_eq!(links.len(), 2);
+    for (link, end) in links.iter_mut().zip([[0.0, 0.0, 8.0], [0.0, 0.0, 0.0]]) {
+        let solidcraft_sketch::LinkSource::Edge { at, .. } = &mut link.source else { panic!("not an edge") };
+        *at = Vec3::from(end);
+    }
+    let at = |v: &Value| Vec3::from(serde_json::from_value::<[f64; 3]>(v.clone()).unwrap());
+    let picked: Vec<Vec3> = edges.iter().map(|e| at(&e["mid"])).collect();
+    let check = |s: &mut Session, when: &str| {
+        let now = middles(s, "LidBody");
+        let on = |name: &str, mid: Vec3| now.get(name).is_some_and(|found| at(found).dist(mid) < 1e-6);
+        assert_eq!(s.doc.named_selections.len(), 12, "{when}");
+        for (selection, mid) in s.doc.named_selections.iter().zip(&picked) {
+            let name = selection.items[0]["name"].as_str().unwrap();
+            assert!(on(name, *mid), "{when}: {} is on {:?}, not {mid:?}", selection.name, now.get(name));
+        }
+        let links = &s.doc.annotations.plane(flat).unwrap().sketch.links;
+        for (link, mid) in links.iter().zip([[15.0, 0.0, 8.0], [0.0, 10.0, 0.0]]) {
+            assert!(on(link.edge_name.as_ref().unwrap(), Vec3::from(mid)), "{when}: {link:?}");
+        }
+    };
+    check(&mut s, "drawn");
+    run(&mut s, "component.extract", json!({"component": lid, "path": dir.path("lid.sc")}));
+    check(&mut s, "extracted");
+    run(&mut s, "component.break_link", json!({"component": lid}));
+    check(&mut s, "link broken");
 }
