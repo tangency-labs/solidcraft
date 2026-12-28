@@ -151,7 +151,7 @@ pub(super) fn each_alone(picks: &[FilletPick], parts: &[(&str, &Body)], size: Fi
 }
 
 /// How the size built is named after the notice that it is not the one asked.
-const NAMED: &str = "The largest size that fits";
+pub(crate) const NAMED: &str = "The largest size that fits";
 
 /// Said beside [`WeldNotice::SizeReduced`] where only some of the weld's joints are that small ([`on_some`]).
 pub(crate) const ON_SOME: &str = "The weld's other joints have more room: their beads are larger, up to the size asked.";

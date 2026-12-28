@@ -555,6 +555,24 @@ fn a_corner_off_a_tack_s_middle_loses_no_weld_either_way_w679() {
     }
 }
 
+/// W679: a tack of 40 at a point of a circle of radius 6, 37.70 round: it goes all round but the 0.05 between its ends,
+/// told, half the ellipsoid of that length (Pappus): 2/3 π 18.82 18. It was laid 2.30 long.
+#[test]
+fn a_tack_longer_than_its_ring_goes_all_round_it_w679() {
+    let circle = [PathSeg::Arc { a: v(6.0, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle: 2.0 * PI }];
+    let r = crate::weld_tack::RADIUS;
+    let long = 12.0 * PI - crate::weld_build::TOUCH;
+    let laid = crate::weld_tack::point_spans(&[tack_path(&circle).unwrap()], &[], 40.0, &[[0.0, 6.0, 0.0]]).unwrap();
+    let (spans, told) = &laid[0];
+    assert!(matches!(told[..], [crate::weld_tack::TackNotice::Cut { tack: 0, length }] if (length - long).abs() < 1e-9), "{told:?}");
+    for spans in [&spans[..], &[[-20.0, 20.0]][..]] {
+        let (tacks, straight) = float_tacks(&circle, UP, spans, r).unwrap();
+        let ([tack], []) = (&tacks[..], &straight[..]) else { panic!("one tack, bent: {} {straight:?}", tacks.len()) };
+        check(tack, "a tack all round a ring");
+        let want = PI * long * r * r / 3.0;
+        assert!((volume(tack) - want).abs() < 2e-3 * want, "{} for {want}", volume(tack));
+    }
+}
 
 #[test]
 fn along_an_arc_the_weld_is_its_section_turned_either_way() {

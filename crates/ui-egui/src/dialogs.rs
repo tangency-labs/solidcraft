@@ -8359,6 +8359,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Kind::ChatContext => Some(crate::agent_chat::pick_done(app, &d)),
             Kind::InsertDrawing(p) if p.opens_design() => Some(crate::dialogs_insert_drawing::apply_open(app, p)),
             Kind::Move { .. } if nothing_to_run => Some(Ok(())),
+            Kind::Weld(_) => Some(crate::dialogs_weld::place(app, &mut d)),
             _ => match begin_applying(app, &d) {
                 // Computing: the dialog stays, saying so, until it is in.
                 Some(job) => {

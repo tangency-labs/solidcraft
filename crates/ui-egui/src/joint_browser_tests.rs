@@ -1693,6 +1693,31 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+
+/// W834: an a 3 at the two ends of a part, one 20 high and one 2 high, where legs of 2 fit (a 1.41): the symbol's row names
+/// both sizes, as the two symbols in the view do.
+#[test]
+fn a_symbol_s_row_names_each_size_of_its_weld_w834() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for block in [
+        json!({"length": 200, "width": 100, "height": 10, "corner": [-50, -50, -10], "operation": "new", "body_name": "Plate"}),
+        json!({"length": 50, "width": 20, "height": 20, "corner": [0, -10, 0], "operation": "new", "body_name": "Step"}),
+        json!({"length": 50, "width": 20, "height": 2, "corner": [50, -10, 0], "operation": "join", "targets": ["Step"]}),
+    ] {
+        h.app.run("solid.box", block).unwrap();
+    }
+    let state = h.app.session.model.state();
+    let pick = |name: &str, p: [f64; 3]| {
+        let index = state.body(name).unwrap().body.nearest_face(p.into()).unwrap().1;
+        json!({"face": p, "body": name, "index": index})
+    };
+    let line = [pick("Step", [0.0, 0.0, 10.0]), pick("Plate", [-5.0, 0.0, 0.0]), pick("Step", [100.0, 0.0, 1.0]), pick("Plate", [105.0, 0.0, 0.0])];
+    h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": 3}, "face": "flat", "picks": {"line": line}})).unwrap();
+    let caption = crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+    assert!(caption.starts_with("W1 a3 ⊿ + a1.4 ⊿"), "{caption}");
+}
+
 /// W135: a plate's hole filled with no part under it is drawn without the plug's sign, with words in
 /// the tail; a sheet put under the hole brings the sign back, the symbol saved being the plug's.
 #[test]
@@ -2108,6 +2133,26 @@ fn a_weld_with_no_symbol_keeps_no_tie() {
     h.app.run("parameters.add", json!({"name": "k", "expression": "4", "unit": ""})).unwrap();
     assert_eq!(places(&h).len(), 1, "one weld still has a symbol");
     assert_eq!(crate::model_weld_symbols::kept_ties(), [ids[1]]);
+}
+
+/// B29-9: in AWS a fillet sized by throat and laid in counted lengths had no symbol in the view, and
+/// nothing said so. It is drawn, a4 as its leg, 4 x √2 = 5.66, 5.7 to a tenth, and 10 long at 20 as
+/// 10-20.
+#[test]
+fn an_aws_fillet_by_throat_in_lengths_is_drawn_in_the_view() {
+    let mut h = Harness::new();
+    let id = plated_base(&mut h, 1, 20.0, false)[0];
+    let weld = &mut h.app.session.doc_mut().welds[0];
+    weld.settings.symbol_standard = "aws_a2_4_2020".into();
+    weld.settings.size_by_leg = false;
+    weld.settings.size = [("a".to_owned(), 4.0)].into();
+    weld.settings.spans = Some(solidcraft_engine::doc::weld::WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 20.0 });
+    weld.symbol = weld.settings.symbol().ok();
+    h.app.run("parameters.add", json!({"name": "k", "expression": "4", "unit": ""})).unwrap();
+    h.frames(3);
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_some(), "the symbol is drawn");
+    let caption = crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+    assert!(caption.contains("5.7") && caption.contains("10-20"), "{caption}");
 }
 
 /// Prints the time `worked` takes after a change that touches no weld, with the ties kept and with

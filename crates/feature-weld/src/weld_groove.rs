@@ -705,6 +705,22 @@ pub fn groove_weld_to_part_end_at_gap(picks: [&GroovePick<'_>; 2], options: &Fil
     whole_joint(picks, options, true, gap, level, &[])
 }
 
+/// [`groove_weld_to_part_end_at_gap`] with the depths `depths` along the joint: `[place, depth]` in order,
+/// the place in mm from the joint's start as a [`Stretch`]'s is, straight from one to the next. None: the
+/// depth of `options`.
+///
+/// # Errors
+/// As [`groove_weld_to_part_end_at_gap`]; the errors of the fill at a place.
+pub(crate) fn groove_weld_to_part_end_with(
+    picks: [&GroovePick<'_>; 2],
+    options: &FillOptions,
+    gap: Option<f64>,
+    level: bool,
+    depths: &[[f64; 2]],
+) -> Result<GrooveWeld> {
+    whole_joint(picks, options, true, gap, level, depths)
+}
+
 /// [`groove_weld`], and with `to_part_end` [`groove_weld_to_part_end`], at the root gap `gap`.
 fn whole_joint(
     picks: [&GroovePick<'_>; 2],

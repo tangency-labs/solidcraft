@@ -525,6 +525,16 @@ fn root_line(joint: &FoundJoint, [n, m]: [[f64; 3]; 2], zone: f64) -> Result<([[
     Ok(([0, 1].map(|i| affine::parallelogram_point(joint.path[i], up, o, -joint.gap[i] / rise, 0.0)), rise))
 }
 
+/// The line the bead of `joint` between `parts` runs along: where its faces' planes meet. The lines of two
+/// sides of a part meet at its corner, which the joints' own edges need not (a tab clear of its slot).
+///
+/// # Errors
+/// [`FilletRefusal::Invalid`] for a joint [`fillet_weld_between`] takes no bead on.
+pub(crate) fn root_of(parts: [&Body; 2], joint: &FoundJoint) -> Result<[[f64; 3]; 2]> {
+    let zone = profiles::zone_tolerance().map_err(|e| KernelError::Failed(format!("zone tolerance: {e}")))?;
+    Ok(root_line(joint, joint_normals(parts, joint)?, zone)?.0)
+}
+
 /// The root gap's and the overlap's bands `settings`' standard gives `joint` at `level` for
 /// `legs`, read at the thinner of its parts there (the zone tolerance where it gives none).
 fn bands(

@@ -286,6 +286,15 @@ fn sides(
     Some(Ok((built, None)))
 }
 
+/// Whether all around goes round such a part, for the Weld panel: `s` with All around on.
+pub(super) fn goes_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    match read(s, parts) {
+        Some(Through::Opening(corners)) => level(s, parts, &corners).is_some(),
+        Some(Through::Baffle(..) | Through::Skirts(..)) => true,
+        None => false,
+    }
+}
+
 /// Why such a fillet has no other side, as [`super::no_other_side`] tells it: `Some(None)` where it has
 /// one, `None` for any other weld.
 pub(super) fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Option<&'static str>> {

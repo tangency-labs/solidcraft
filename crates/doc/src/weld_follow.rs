@@ -66,7 +66,8 @@ pub enum WeldStatus {
     Ambiguous { why: String, part: String, faces: Vec<usize> },
     /// Its picks' names are all found, but it does not build there: the builder's refusal.
     Failed(String),
-    /// A part, face or edge it was picked on is made by a feature the design leaves out now
+    /// A part, face or edge it was picked on, or a part it finds by contact
+    /// ([`left_out_contact`]), is made by a feature the design leaves out now
     /// (suppressed, or rolled back): why. It comes back when the feature does; like a lost weld,
     /// it keeps its last good shape and builds nothing ([`follow_document`]).
     Suppressed(String),

@@ -49,6 +49,11 @@ fn round_foot(collar: &Body) -> Option<Foot> {
 }
 
 impl Foot {
+    /// The foot as one of a row: its middle, the way into the face, and its diameter.
+    pub(super) fn place(&self) -> ([f64; 3], [f64; 3], f64) {
+        (self.at, self.down, 2.0 * self.radius)
+    }
+
     /// How far (mm) this foot and `other` lie over one another. None where they only touch, and for studs
     /// that do not stand the same way (within [`RUNS_ON`]; on round faces, a quarter turn), as on two sides of a plate.
     pub(super) fn over(&self, other: &Self) -> Option<f64> {

@@ -9,9 +9,9 @@
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, boolean, edge_circle, face_surface};
 
-use super::super::{all_touch, edges_close};
+use super::super::edges_close;
 use super::{
-    By, DEFAULT_REACH_MM, GAP_SLACK, OFF_JOINT, Open, P3, Picked, TOUCH, arr, axis_at, box_beyond, boxes_beyond, distance_within,
+    By, DEFAULT_REACH_MM, GAP_SLACK, OFF_JOINT, Open, P3, Picked, TOUCH, all_touch, arr, axis_at, box_beyond, boxes_beyond, distance_within,
     distances, dot, edge_samples, named, nearest_point, on_face, others_near, to_segment, vadd, vscale, vsub, vunit,
 };
 use crate::weld_plug::{curved_openings, inner_point};

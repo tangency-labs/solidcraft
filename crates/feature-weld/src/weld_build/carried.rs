@@ -13,19 +13,14 @@
 // (a hole through a curved plate, and a curved foot)
 mod round_seat;
 
-use super::{box_beyond, build_parts, fillet_joints, fillet_size, fillet_throat, joint_faces};
 use cad_geom::about_line::{lean, less_along};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, extrude_planar_regions, face_surface};
 
-use super::{
-    Asking, BuiltWeld, GAP_SLACK, OFF_JOINT, Picked, Result, TOUCH, WeldNotice, WeldTask, arr, boxes_beyond, build_touching, distance_within,
-    distances, dot, edge_samples, fillet_leg, level, named, nearest_face_of, nearest_point, on_face, picked, plate_thickness, to_segment, vadd,
-    vscale, vsub, vunit,
-};
+use super::{Asking, BuiltWeld, GAP_SLACK, OFF_JOINT, Picked, Result, TOUCH, WeldNotice, WeldTask, all_touch, arr, box_beyond, boxes_beyond, build_parts, build_touching, distance_within, distances, dot, edge_samples, edges_close, fillet_joints, fillet_leg, fillet_runs_closed, fillet_size, fillet_throat, joint_faces, level, named, nearest_face_of, nearest_point, on_face, picked, plate_thickness, to_segment, vadd, vscale, vsub, vunit};
 use crate::weld::{WeldPick, WeldSettings};
-use crate::weld_fillet::{FilletNotice as SizeNotice, FilletSize};
+use crate::weld_fillet::{FilletNotice as SizeNotice, FilletPick, FilletSize};
 use crate::weld_fillet_apart::{FilletNotice, FilletRefusal};
 use crate::weld_joints::{DEFAULT_REACH_MM, GapLimit, max_gap};
 use crate::weld_plug::inner_point;
@@ -159,25 +154,6 @@ pub(super) fn over_gap(
         // (a flat foot's picked side builds across the gap by itself)
         Err(_) => None,
     }
-}
-
-/// Whether one of the two faces a joint is `on` is a round wall whose edges on the other part close on themselves. Read off
-/// those edges, not across the wall: opposite a slanting branch's near side there is only its run (W918).
-fn foot_goes_round(on: &[(usize, usize, P3); 2], parts: &[(&str, &Body)]) -> bool {
-    [0, 1].into_iter().any(|wall| {
-        let ((part, side, _), (under, _, _)) = (on[wall], on[1 - wall]);
-        let body = parts[part].1;
-        if body.planar_face(side).is_some() {
-            return false;
-        }
-        let walls = crate::weld_surfacing::whole_face(body, side);
-        let of_wall = |f: &u32| walls.contains(&(*f as usize));
-        let lies = |points: &[Vec3]| !points.is_empty() && super::all_touch(parts[under].1, &points.iter().map(|&p| arr(p)).collect::<Vec<_>>());
-        let edges = body.edge_faces_and_points();
-        let rim = edges.iter().enumerate().filter(|(_, (faces, points))| faces.iter().any(of_wall) && !faces.iter().all(of_wall) && lies(points));
-        let rim: Vec<usize> = rim.map(|(edge, _)| edge).collect();
-        !rim.is_empty() && super::edges_close(body, rim)
-    })
 }
 
 /// The joints of fillet `s` closed, every one open by a gap in turn. `None` where none is, or one
@@ -427,12 +403,70 @@ fn taken(body: &Body, faces: &[u32], p: P3, other: &Body) -> Option<f64> {
     Some(cad_geom::crowned_face::chord_nearer(wall, seat, root.distance))
 }
 
+/// Whether the round joints of fillet `s`, open by a gap, run round once closed as [`over_gap`] closes
+/// them: a ring, or the foot of a tilted bar or tube, an ellipse, on its floor all the way round.
+pub(super) fn rings(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    if !picked(s, "line", parts).is_ok_and(|line| line.iter().any(|p| runs_round(p, parts))) {
+        return false;
+    }
+    let Some(Ok(closed)) = closed_up(s, parts) else { return false };
+    let now = closed.parts(parts);
+    let _asking = Asking::start(&now);
+    if fillet_runs_closed(&closed.asked, &now) {
+        return true;
+    }
+    let Ok(line) = picked(&closed.asked, "line", &now) else { return false };
+    let joints = fillet_joints(&line, &now).0;
+    !joints.is_empty() && joints.iter().all(|joint| foot_closes(joint, &now))
+}
+
+/// Whether `joint` lies along the foot of a round wall whose edge on the flat face closes on itself.
+fn foot_closes(joint: &FilletPick, parts: &[(&str, &Body)]) -> bool {
+    let Some((pair, on)) = joint_faces(joint, parts) else { return false };
+    [0, 1].into_iter().any(|wall| {
+        let ((part, side, _), (under, floor, m)) = (on[wall], on[1 - wall]);
+        let body = parts[part].1;
+        if body.planar_face(side).is_some() || parts[under].1.planar_face(floor).is_none() {
+            return false;
+        }
+        let level = |p: &Vec3| dot(vsub(arr(*p), pair[1 - wall]), m).abs() <= TOUCH;
+        let edges = body.edge_faces_and_points();
+        let foot: Vec<(usize, &[Vec3])> = edges
+            .iter()
+            .enumerate()
+            .filter(|(_, (fs, pts))| fs.contains(&(side as u32)) && !pts.is_empty() && pts.iter().all(level))
+            .map(|(e, (_, pts))| (e, pts.as_slice()))
+            .collect();
+        let points: Vec<P3> = foot.iter().flat_map(|(_, pts)| pts.iter().map(|&p| arr(p))).collect();
+        !foot.is_empty() && edges_close(body, foot.iter().map(|&(e, _)| e)) && all_touch(parts[under].1, &points)
+    })
+}
+
 /// Whether the bar in the hole of `open` comes out of its far mouth.
 fn runs_out(open: &Open, parts: &[(&str, &Body)]) -> bool {
     let By::Hole { n, deep, bar, thick, .. } = open.by else { return false };
     Plane::from_normal(Vec3::from(bar), Vec3::from(n)).is_some_and(|plane| {
         let below = vadd(vadd(bar, vscale(arr(plane.x), thick)), vscale(n, -(deep + OFF_JOINT)));
         distance_within(parts[open.pair[1]].1, below, TOUCH) <= TOUCH
+    })
+}
+
+/// Whether one of the two faces a joint is `on` is a round wall whose edges on the other part close on themselves. Read off
+/// those edges, not across the wall: opposite a slanting branch's near side there is only its run (W918).
+fn foot_goes_round(on: &[(usize, usize, P3); 2], parts: &[(&str, &Body)]) -> bool {
+    [0, 1].into_iter().any(|wall| {
+        let ((part, side, _), (under, _, _)) = (on[wall], on[1 - wall]);
+        let body = parts[part].1;
+        if body.planar_face(side).is_some() {
+            return false;
+        }
+        let walls = crate::weld_surfacing::whole_face(body, side);
+        let of_wall = |f: &u32| walls.contains(&(*f as usize));
+        let lies = |points: &[Vec3]| !points.is_empty() && all_touch(parts[under].1, &points.iter().map(|&p| arr(p)).collect::<Vec<_>>());
+        let edges = body.edge_faces_and_points();
+        let rim = edges.iter().enumerate().filter(|(_, (faces, points))| faces.iter().any(of_wall) && !faces.iter().all(of_wall) && lies(points));
+        let rim: Vec<usize> = rim.map(|(edge, _)| edge).collect();
+        !rim.is_empty() && edges_close(body, rim)
     })
 }
 
@@ -876,6 +910,19 @@ fn walls_round(p: &Picked, open: &Open, parts: &[(&str, &Body)]) -> Vec<usize> {
     walls
 }
 
+/// Where the edges of the wall `wall` of part `a` lie on one of the parts `floors` once its foot, of normal `n`, is fitted
+/// to them (`body`): one a level. `None` where the wall gives no point to find it again by: not one level, the other untold.
+fn arcs_on(a: &Body, wall: usize, body: &Body, n: P3, floors: &[&Body]) -> Option<Vec<P3>> {
+    let now = body.face_within(inner_point(a, wall)?.into(), TOUCH).ok().flatten();
+    let Some(walls) = now.map(|wall| crate::weld_surfacing::whole_face(body, wall)) else { return Some(Vec::new()) };
+    let foot = |f: &u32| flat(body, *f as usize).is_some_and(|m| dot(m, n) > 1.0 - 1e-9);
+    let of_wall = |fs: &[u32]| fs.iter().any(|f| walls.contains(&(*f as usize))) && fs.iter().any(foot);
+    let lies = |pts: &[Vec3]| pts.iter().any(|&p| floors.iter().any(|floor| distance_within(floor, arr(p), TOUCH) <= TOUCH));
+    let edges = body.edge_faces_and_points();
+    let on = edges.iter().enumerate().filter(|(_, (fs, pts))| of_wall(fs) && lies(pts));
+    Some(on.filter_map(|(edge, _)| solidcraft_kernel::edge_middle(body, edge).ok().flatten().map(arr)).collect())
+}
+
 /// Every foot in the plane of the one `open` found that stands over another part, with what is told if it stays bare: one
 /// that a pick of `line` means, or over a part the weld is on. Any other is no matter of this weld: a foot on a base plate
 /// of its own may have one of its own. Nothing is told over a gap that counts as none.
@@ -1111,19 +1158,6 @@ fn picks_on(
         out.push((kind.to_owned(), picks));
     }
     Some(out)
-}
-
-/// Where the edges of the wall `wall` of part `a` lie on one of the parts `floors` once its foot, of normal `n`, is fitted
-/// to them (`body`): one a level. `None` where the wall gives no point to find it again by: not one level, the other untold.
-fn arcs_on(a: &Body, wall: usize, body: &Body, n: P3, floors: &[&Body]) -> Option<Vec<P3>> {
-    let now = body.face_within(inner_point(a, wall)?.into(), TOUCH).ok().flatten();
-    let Some(walls) = now.map(|wall| crate::weld_surfacing::whole_face(body, wall)) else { return Some(Vec::new()) };
-    let foot = |f: &u32| flat(body, *f as usize).is_some_and(|m| dot(m, n) > 1.0 - 1e-9);
-    let of_wall = |fs: &[u32]| fs.iter().any(|f| walls.contains(&(*f as usize))) && fs.iter().any(foot);
-    let lies = |pts: &[Vec3]| pts.iter().any(|&p| floors.iter().any(|floor| distance_within(floor, arr(p), TOUCH) <= TOUCH));
-    let edges = body.edge_faces_and_points();
-    let on = edges.iter().enumerate().filter(|(_, (fs, pts))| of_wall(fs) && lies(pts));
-    Some(on.filter_map(|(edge, _)| solidcraft_kernel::edge_middle(body, edge).ok().flatten().map(arr)).collect())
 }
 
 #[cfg(test)]

@@ -369,7 +369,6 @@ impl ConeSeam {
         (gaps, told)
     }
 
-
     /// The seam welded by a fusion process, each of its From/To and lengths a seam with both its ends.
     fn melted(&self, s: &WeldSettings, parts: &[(&str, &Body)], shape: FusionShape) -> Result<BuiltWeld> {
         let path = self.path();
@@ -409,6 +408,7 @@ impl ConeSeam {
         built.notices.extend(laid.notices);
         Ok(built)
     }
+
 
     /// Its marks, a band a zone on the outermost and on the innermost face, its nugget, as asked, and how the sheets fit.
     fn marks(&self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {

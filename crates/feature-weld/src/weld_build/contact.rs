@@ -282,14 +282,14 @@ fn slivers(picked: &[(ContactEdge, bool)], parts: &[(&str, &Body)]) -> Vec<(usiz
     out
 }
 
-/// The contact edges that `edges`, of one part round its face `wall`, run on into with no corner,
+/// The contact edges that `edges`, of one part round its wall (the faces `walls`), run on into with no corner,
 /// whichever part lies under them (`contact`: an edge's contact, where it has one): a round tube's
 /// foot on a box section also stands on the member that ends flush at the section's edge, and the
 /// arc there was left bare because it lies on neither picked face (W115). Not past a gap.
 fn run_on(
     body: &Body,
     edges: &[(ContactEdge, bool)],
-    wall: usize,
+    walls: &[usize],
     contact: impl Fn(usize) -> Option<(ContactEdge, bool)>,
 ) -> Vec<(ContactEdge, bool)> {
     let top = body.topology();
@@ -297,7 +297,7 @@ fn run_on(
     let mut next: Vec<(ContactEdge, bool)> = solidcraft_kernel::curve_chain_of_edges(body, &named, solidcraft_geom::TANGENT_CHAIN)
         .unwrap_or_default()
         .into_iter()
-        .filter(|&e| !named.contains(&e) && top.edge_face_pair(e).is_some_and(|pair| pair.contains(&(wall as u32))))
+        .filter(|&e| !named.contains(&e) && top.edge_face_pair(e).is_some_and(|pair| pair.iter().any(|&f| walls.contains(&(f as usize)))))
         .filter_map(contact)
         .collect();
     let meet = |a: usize, b: usize| top.edge_vertices(a).zip(top.edge_vertices(b)).is_some_and(|(a, b)| a.iter().any(|v| b.contains(v)));
@@ -438,7 +438,10 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
             // whose rising wall is the picked face identifies this fillet.
             let bodies: Vec<_> = parts.iter().map(|(_, body)| *body).collect();
             let edges = [(a, b), (b, a)].into_iter().find_map(|(rest, below)| {
-                let top = parts.get(rest.part)?.1.topology();
+                let body = parts.get(rest.part)?.1;
+                let top = body.topology();
+                // (a round wall in pieces is one wall: the bead stopped where half a shaft's cylinder closes, W567)
+                let walls = crate::weld_surfacing::whole_face(body, rest.index);
                 // The face picked below, and the faces running on from it smoothly: a round tube on a
                 // box section's top also sits on the rounded edges beside it (item 18, the frame's
                 // north arc on its rounded edge).
@@ -450,24 +453,24 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
                         .collect();
                 let welds = |e: &ContactEdge| {
                     let (runs, _) = contact_roots(&bodies, std::slice::from_ref(e), false);
-                    runs.iter().any(|(run, _)| run.iter().any(|root| root.wall == rest.index))
+                    runs.iter().any(|(run, _)| run.iter().any(|root| walls.contains(&root.wall)))
                 };
                 // Use the same incidence query as the edge picker. A trimmed
                 // cylinder can have several loops and repeated seam uses.
                 let edges: Vec<_> = (0..top.edge_count())
-                    .filter(|&edge| top.edge_face_pair(edge).is_some_and(|pair| pair.contains(&(rest.index as u32))))
+                    .filter(|&edge| top.edge_face_pair(edge).is_some_and(|pair| pair.iter().any(|&f| walls.contains(&(f as usize)))))
                     .filter_map(|edge| seats.iter().find_map(|seat| candidate(rest.part, edge, Some(seat))))
                     .filter(|(e, _)| welds(e))
                     .collect();
                 let flat = parts.get(below.part)?.1.planar_face(below.index).is_some();
                 let edges = match rest.at {
-                    Some(at) if flat && !all_around => side_clicked(parts.get(rest.part)?.1, edges, at),
+                    Some(at) if flat && !all_around => side_clicked(body, edges, at),
                     _ => edges,
                 };
                 if edges.is_empty() {
                     return None;
                 }
-                let on = run_on(parts.get(rest.part)?.1, &edges, rest.index, |edge| candidate(rest.part, edge, None).filter(|(e, _)| welds(e)));
+                let on = run_on(body, &edges, &walls, |edge| candidate(rest.part, edge, None).filter(|(e, _)| welds(e)));
                 Some((edges, on))
             });
             paired |= edges.is_some();

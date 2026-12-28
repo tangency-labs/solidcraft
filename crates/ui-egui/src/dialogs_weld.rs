@@ -52,6 +52,8 @@ pub struct WeldDialog {
     /// The welds placed with this panel while it is open (New weld bead), in order: listed in it,
     /// each one opened again by a click.
     made: Vec<u64>,
+    /// The welds the last Done or New weld bead saved ([`place`]), whose notices are told.
+    saved: Vec<u64>,
     /// Size up to's box is armed: how many picks there were when it was clicked. The pick after
     /// them is what the weld reaches.
     size_from: Option<usize>,
@@ -550,9 +552,13 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.notes = built.notes.iter().map(|n| worded(n)).collect();
             state.panel.steps = built.steps.iter().map(|one| worded(&one.size)).collect();
             state.panel.path_told(built.path_length);
-            state.panel.no_path = !built.beads.is_empty() && built.path_length.is_none();
+            // (no length told is no sign of it: lengths that could not be laid tell none either, and
+            // From/To dropped for that came back with the next preview, for ever)
+            state.panel.no_path = built.notices.contains(&solidcraft_engine::doc::weld_build::WeldNotice::NoPath);
             state.panel.depth_may_change = built.notices.contains(&solidcraft_engine::doc::weld_build::WeldNotice::DepthMayChange);
             state.panel.keep_what_a_fill_has();
+            state.panel.built = built.notices;
+            state.panel.layers_told();
             state.panel.path_run = built.path_run;
             state.panel.fit_typed_count();
             // (the other side's own lengths are counted along the same path)
@@ -574,6 +580,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.why = Some(worded(&why));
             state.notes.clear();
             state.panel.steps.clear();
+            state.panel.built = std::sync::Arc::from([]);
             // (the path's length is kept: how many lengths fit is worked out from it, and with
             // none no other number typed could be tried)
             // (a relief is filled or not a relief's weld: every setting is back for these picks)
@@ -1006,6 +1013,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     if state.previewed_type != Some(state.panel.weld_type) {
         state.why = None;
         state.notes.clear();
+        state.panel.built = std::sync::Arc::from([]);
+        state.panel.layers_matter = false;
     }
     restyle(state);
     // one preview is worked out at a time: a newer one starts when the one running is done, but
@@ -1666,13 +1675,13 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
     // fillet, and a height only for a half that is not flat (a flat half's draft is kept, unsent)
     let halves = p.different_halves && p.weld_type == WeldType::Fillet;
     if halves {
-        // an empty box's height is mm, whatever the design's unit (item 18)
-        let height = |text: &str| if text == crate::weld_panel::HALF_HEIGHT && p.unit.0 != "mm" { format!("{text} mm") } else { text.to_owned() };
+        // an empty box's height is mm, whatever the design's unit (item 18); one typed is not
+        let height = |text: &str, typed: bool| if typed || p.unit.0 == "mm" { text.to_owned() } else { format!("{text} mm") };
         if curved(p.face) {
-            size.insert("h".into(), json!(height(p.first_height())));
+            size.insert("h".into(), json!(height(p.first_height(), !p.size.h1.trim().is_empty())));
         }
         if curved(p.face2) {
-            size.insert("h2".into(), json!(height(p.second_height())));
+            size.insert("h2".into(), json!(height(p.second_height(), !p.size.h2.trim().is_empty() || p.second_follows_first())));
         }
     }
     use crate::weld_panel::symbol::face_name;
@@ -2567,19 +2576,38 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
     };
     let measured = request(d).and_then(|mut weld| {
         if let Some(raw) = weld.as_object_mut() {
-            for key in ["replace", "size", "symbol"] {
+            for key in ["replace", "symbol"] {
                 raw.remove(key);
             }
         }
         let pick = pick_of(&target).ok_or_else(|| "Size up to: pick an edge, a face or a corner.".to_owned())?;
-        app.run("weld.size_up_to", json!({"weld": weld, "size": key, "target": pick}))
+        let mut up_to = |key: &str| app.run("weld.size_up_to", json!({"weld": weld, "size": key, "target": pick, "other_side": own}));
+        let first = up_to(key);
+        // two legs: the pick sizes the one it would size were they equal (`z`), the second as well
+        if key == "z1"
+            && let Ok(told) = up_to("z")
+            && !first.as_ref().is_ok_and(|first| first["value_mm"] == told["value_mm"])
+            && let Ok(second) = up_to("z2")
+            && second["value_mm"] == told["value_mm"]
+        {
+            key = "z2";
+            return Ok(second);
+        }
+        first
     });
     let value = measured.as_ref().ok().and_then(|v| v.get("value_mm")).and_then(Value::as_f64);
     match value {
         Some(value) => {
             if let Kind::Weld(state) = &mut d.kind {
-                // measured in mm, shown in the panel's unit: to a hundredth of a mm, a ten-thousandth of an inch
-                let places = if state.panel.unit.1 > 1.0 { 4 } else { 2 };
+                // measured in mm, shown in the panel's unit: to a hundredth of a mm (a ten-thousandth
+                // of an inch, a hundred-thousandth of a foot or a metre)
+                let places = if state.panel.unit.1 > 100.0 {
+                    5
+                } else if state.panel.unit.1 > 1.0 {
+                    4
+                } else {
+                    2
+                };
                 let text = format!("{:.places$}", value / state.panel.unit.1);
                 let text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
                 match key {
@@ -2660,6 +2688,7 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
         crate::agent_chat::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
     }
     let Kind::Weld(state) = &mut d.kind else { return false };
+    state.saved = made.clone();
     for id in &listed {
         if !state.made.contains(id) {
             state.made.push(*id);
@@ -2690,7 +2719,9 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
     match event {
         WeldPanelEvent::Cancel => return false,
         WeldPanelEvent::Done | WeldPanelEvent::NewBead if matches!(&d.kind, Kind::Weld(state) if !state.mixed.rows.is_empty()) => {
-            return make_all(app, d, event == WeldPanelEvent::NewBead);
+            let open = make_all(app, d, event == WeldPanelEvent::NewBead);
+            applied(app, d, open);
+            return open;
         }
         WeldPanelEvent::EditRow(k) => {
             if let Kind::Weld(state) = &mut d.kind {
@@ -2761,18 +2792,49 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
     true
 }
 
+/// The shared tool host's Done and New weld bead: saves the panel's weld, or every weld of its
+/// "Will create" list, and keeps the ids of those saved for [`applied`].
+pub(crate) fn place(app: &mut SolveApp, d: &mut Dialog) -> Result<(), String> {
+    if matches!(&d.kind, Kind::Weld(state) if !state.mixed.rows.is_empty()) {
+        if make_all(app, d, false) {
+            // refused at one of them: none is made
+            applied(app, d, true);
+            return Err(d.error.clone().unwrap_or_default());
+        }
+        return Ok(());
+    }
+    // (not in [`request`]: the preview goes on while a box is being typed in)
+    if let Kind::Weld(state) = &d.kind {
+        crate::weld_panel::symbol::by_hand_read(&state.panel)?;
+    }
+    // (the welds the panel's settings are of, and all that were made: beside a plate that steps back one makes several)
+    let (mut saved, mut made) = (Vec::new(), Vec::new());
+    for (command, p) in crate::dialogs::apply_commands(app, d)? {
+        let created = app.run(&command, p)?;
+        saved.extend(created.get("id").and_then(Value::as_u64));
+        made.extend(every_id(&created));
+    }
+    if let Kind::Weld(state) = &mut d.kind {
+        // (the "Welds made" list, as [`make_all`] fills it)
+        let new: Vec<u64> = made.into_iter().filter(|id| !state.made.contains(id)).collect();
+        state.made.extend(new);
+        state.saved = saved;
+    }
+    Ok(())
+}
+
 /// After the shared tool host applied the dialog's weld (the production path, whose panel body
-/// emits no Done or New Bead): what the builder said of the weld just made, the design's newest,
+/// emits no Done or New Bead): what the builder said of the welds [`place`] just saved,
 /// from the beads the evaluation laid. Kept open for the next bead (`again`), the panel shows
 /// every notice; closing, the status line tells them all.
 pub(crate) fn applied(app: &mut SolveApp, d: &mut Dialog, again: bool) {
-    // `weld.create` adds the new weld after the others
-    let newest = app.session.doc.welds.last().map(|w| w.id);
-    let told = built_notices(app, newest);
-    if !again {
-        tell_on_status(app, &told);
-    } else if let Kind::Weld(state) = &mut d.kind {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    // by id: an edited weld keeps its place in the list, so the last one may be another
+    let told: Vec<WeldNotice> = state.saved.iter().flat_map(|&id| built_notices(app, Some(id))).collect();
+    if again {
         state.panel.notices = told;
+    } else {
+        tell_on_status(app, &told);
     }
 }
 
@@ -3062,6 +3124,10 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
 pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
     state.panel.picks = Picks::default();
     state.panel.notices.clear();
+    // (set on the symbol of the weld just made)
+    state.panel.clear_by_hand();
+    state.panel.built = std::sync::Arc::from([]);
+    state.panel.layers_matter = false;
     state.panel.number = next_number(app);
 }
 

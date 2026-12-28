@@ -22,6 +22,11 @@ struct Side {
     normal: P3,
 }
 
+/// The widest gap a fillet bridges as the Weld panel opens one.
+pub(super) fn bridged() -> f64 {
+    crate::weld_joints::max_gap(&WeldSettings::default(), None).map_or(DEFAULT_REACH_MM, |limit| limit.mm)
+}
+
 fn normal(body: &Body, face: usize) -> Option<P3> {
     body.face_plane_normal(face).ok().flatten().map(|n| n.value)
 }

@@ -15,6 +15,7 @@ use super::{Fusion, FusionRefusal, FusionWeld, Kind, Plane, Result, Sizes, bad, 
 use crate::weld_repeat;
 use crate::weld_seam::{SeamPiece, SeamSite, add, column, column_reach, face_sheet, lay, len, scale, sub};
 use crate::weld_spot::{SpotPiece, SpotSide, SpotZone};
+use crate::weld_surfacing::whole_face;
 
 /// How many steps a run is read in, for how much its face turns.
 const READ: usize = 16;
@@ -45,7 +46,7 @@ struct Cap {
 impl Run<'_> {
     /// How far the face lies under its level `half` out to each side of each place, together halved, and along the run at its ends.
     fn drops(&self, half: f64) -> Result<(Vec<f64>, f64)> {
-        let skin = crate::weld_surfacing::whole_face(self.body, self.face);
+        let skin = whole_face(self.body, self.face);
         let off = |place: &Place, way: Vec3| -> Result<Option<f64>> {
             let from = add(place.at.into(), scale(way.into(), half));
             let (up, out): ([f64; 3], [f64; 3]) = (scale(place.out.into(), half), place.out.into());
@@ -127,7 +128,7 @@ fn turned(places: &[(Place, Vec3)]) -> f64 {
 /// is seen to go `way` goes on there.
 fn read(body: &Body, face: usize, seen: &[[f64; 3]], way: [f64; 3], (u, reach): ([f64; 3], f64)) -> Result<Vec<(Place, Vec3)>> {
     let mut places = Vec::with_capacity(seen.len());
-    let skin = crate::weld_surfacing::whole_face(body, face);
+    let skin = whole_face(body, face);
     for &p in seen {
         let hits = body.face_hits_by_ray(add(p, scale(u, -reach)), u)?;
         let on = hits.into_iter().filter(|hit| skin.contains(&hit.face));

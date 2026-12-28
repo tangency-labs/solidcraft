@@ -2058,3 +2058,50 @@ fn an_inch_panel_reads_and_sends_its_boxes_in_inches() {
     assert_eq!((state.size.a.as_str(), state.span_length.as_str()), ("0.1", "0.4"), "starting sizes in inches");
     assert_eq!(state.span_pitch, "1.6", "the pitch from the length and the gap");
 }
+
+/// B5-U7, B5-U8: every weld type's boxes open at round sizes of the design's unit, not at the
+/// millimetres' numbers, and the leg is that of the throat. By hand, to a tenth of an inch:
+/// 3 mm is 0.1 and its leg 0.1 x 1.414214 = 0.141421; 5 mm is 0.2, 40 mm 1.6, 6 mm 0.2.
+#[test]
+fn an_inch_panel_opens_every_type_at_inch_sizes() {
+    let mut state = WeldPanelState::default();
+    state.in_unit(("in".into(), 25.4), |mm| format!("{}", (crate::ui_kit::parse_number(mm).unwrap_or(0.0) / 25.4 * 10.0).round() / 10.0));
+    assert_eq!((state.size.a.as_str(), state.size.z.as_str()), ("0.1", "0.141421"));
+    state.size.a = "0.3".into();
+    state.pick_type(WeldType::Tack);
+    assert_eq!((state.size.l.as_str(), state.size.e.as_str()), ("0.2", "1.6"));
+    state.pick_type(WeldType::Spot);
+    assert_eq!((state.size.d.as_str(), state.size.l.as_str()), ("0.2", ""));
+    state.pick_type(WeldType::Seam);
+    assert_eq!(state.size.w, "0.2");
+    state.pick_type(WeldType::Fillet);
+    assert_eq!(state.size.a, "0.3", "a type shown before keeps what was typed");
+    // a metric panel opens as it did
+    let mut state = WeldPanelState::default();
+    state.pick_type(WeldType::Tack);
+    assert_eq!((state.size.l.as_str(), state.size.e.as_str()), ("5", "40"));
+    state.pick_type(WeldType::Spot);
+    assert_eq!(state.size.d, "5.0");
+}
+
+/// B5-13 in the panel: fractions and sums are inches in an inch design, sent as such to the keys
+/// read in mm (1/2 in is 12.7 mm, 1/2 + 1/4 in 19.05).
+#[test]
+fn an_inch_panel_reads_fractions_and_sums_in_inches() {
+    let state = WeldPanelState { unit: ("in".into(), 25.4), ..WeldPanelState::default() };
+    let near = |got: Option<f64>, mm: f64| assert!(got.is_some_and(|v| (v - mm).abs() < 1e-9), "{got:?} is not {mm} mm");
+    near(state.mm("1/2"), 12.7);
+    near(state.mm("1/2 + 1/4"), 19.05);
+    near(state.mm("1/2 in"), 12.7);
+    assert_eq!((state.mm("L/2"), state.sent("1/2")), (None, "1/2 in".to_owned()));
+    near(state.sent("1/2 + 1/4").strip_suffix(" mm").and_then(|v| v.parse().ok()), 19.05);
+    // half a millimetre stands in for an empty half's height; 0.5 typed is half an inch
+    let mut dialog = crate::dialogs_weld::WeldDialog::default();
+    dialog.panel.unit = ("in".into(), 25.4);
+    (dialog.panel.different_halves, dialog.panel.face, dialog.panel.face2) = (true, Face::Convex, Face::Convex);
+    let size = crate::dialogs_weld::params(&dialog).unwrap()["size"].clone();
+    assert_eq!((size["h"].as_str(), size["h2"].as_str()), (Some("0.5 mm"), Some("0.5 mm")));
+    dialog.panel.size.h1 = "0.5".into();
+    let size = crate::dialogs_weld::params(&dialog).unwrap()["size"].clone();
+    assert_eq!((size["h"].as_str(), size["h2"].as_str()), (Some("0.5"), Some("0.5")));
+}

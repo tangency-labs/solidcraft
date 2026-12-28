@@ -548,7 +548,6 @@ impl Seam<'_> {
         SeamBead { skin, toe, face }
     }
 
-
     /// The face `s` asks for here, what cannot be is told. The one place that chooses it.
     fn bead(&self, s: &WeldSettings, told: &mut Vec<WeldNotice>) -> SeamBead {
         let ([inner, skin], from) = ([self.inner, self.skin], self.from());
@@ -610,6 +609,7 @@ impl Seam<'_> {
             _ => SeamBead { skin, toe, face: self.plan.rounded(skin, toe, high.filter(|_| raised).unwrap_or(0.0)) },
         }
     }
+
 
     /// The weld `s` in the corner whose flush fill is `flush`, and on up this seam where that is picked; on the seam alone without one.
     fn laid(&self, s: &WeldSettings, (parts, part): (&[(&str, &Body)], usize), flush: Option<BuiltWeld>) -> Option<BuiltWeld> {

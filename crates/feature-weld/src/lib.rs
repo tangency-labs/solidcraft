@@ -39,6 +39,8 @@ pub mod weld_stake;
 pub mod weld_stud;
 pub mod weld_surfacing;
 pub mod weld_symbol;
+mod weld_symbol_built;
+pub mod weld_symbol_by_hand;
 pub mod weld_symbol_place;
 pub mod weld_tab_slot;
 pub mod weld_tack;

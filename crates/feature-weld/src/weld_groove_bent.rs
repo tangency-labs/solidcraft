@@ -56,6 +56,7 @@ mod by_faces;
 mod free_curve;
 
 pub(crate) use by_faces::bent_groove_by_faces;
+pub(crate) use free_curve::along_free_curve;
 
 /// One part's side of a joint of lines and arcs.
 #[derive(Debug, Clone, Copy)]

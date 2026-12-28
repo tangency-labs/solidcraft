@@ -40,6 +40,8 @@ pub(super) struct Row<'a> {
     /// All around: the joints from this one on, in the order walked ([`tacks::around`]), for a tack that reaches
     /// round a corner to the next.
     pub round: Vec<(TackJoint<'a>, bool)>,
+    /// Whether no next side of `round` meets this joint at its start and at its end: a tack at a point is cut there.
+    pub stops: [bool; 2],
 }
 
 /// Tacks laid: the bodies of each and its two ends; and what is told of them.
@@ -50,7 +52,7 @@ type Each = (Vec<(std::result::Result<Vec<Body>, TackRefusal>, [P3; 2])>, Vec<Ta
 
 impl<'a> Row<'a> {
     pub(super) fn of(joint: TackJoint<'a>) -> Self {
-        Self { joint, why: None, far: false, bar: None, laid: None, round: Vec::new() }
+        Self { joint, why: None, far: false, bar: None, laid: None, round: Vec::new(), stops: [false; 2] }
     }
 
     /// The tacks `laid` along this joint, its thinner part `sheet` thick ([`tacks::thinner`]).
@@ -201,7 +203,9 @@ fn spans(rows: &[Row<'_>], placement: &TackPlacement) -> Result<Vec<LaidTacks>> 
             Some(laid) => Ok(laid.clone()),
             None => laid_along(&row.joint.path, placement),
         };
-        return Ok(rows.iter().map(along).collect::<std::result::Result<_, TackRefusal>>()?);
+        let mut out = rows.iter().map(along).collect::<std::result::Result<Vec<_>, TackRefusal>>()?;
+        overlaps_told(rows, &mut out)?;
+        return Ok(out);
     };
     let mut out = vec![LaidTacks::default(); rows.len()];
     // (on both sides, each side has its own tack at every point)
@@ -211,12 +215,48 @@ fn spans(rows: &[Row<'_>], placement: &TackPlacement) -> Result<Vec<LaidTacks>> 
             continue;
         }
         let paths: Vec<_> = side.iter().map(|&i| rows[i].joint.path.clone()).collect();
-        let round: Vec<bool> = side.iter().map(|&i| !rows[i].round.is_empty()).collect();
+        let round: Vec<[bool; 2]> = side.iter().map(|&i| rows[i].stops.map(|stops| !stops && !rows[i].round.is_empty())).collect();
         for (i, laid) in side.into_iter().zip(point_spans(&paths, &round, *length, points)?) {
             out[i] = laid;
         }
     }
+    overlaps_told(rows, &mut out)?;
     Ok(out)
+}
+
+/// Tells in `laid`, where the tacks of `rows` lie, each two that overlap across a corner between two sides of a foot or
+/// a splice: along one side [`clip`] has told them.
+fn overlaps_told(rows: &[Row<'_>], laid: &mut [LaidTacks]) -> Result<()> {
+    let mut over: Vec<(usize, usize)> = Vec::new();
+    for (i, row) in rows.iter().enumerate().filter(|(_, row)| !row.round.is_empty()) {
+        let long = row.round.iter().map(|(side, _)| path_length(&side.path)).collect::<std::result::Result<Vec<f64>, TackRefusal>>()?;
+        let round: f64 = long.iter().sum();
+        // (a tack of the `k`th side on from this one, which starts `from` on)
+        let walked =
+            |k: usize, from: f64, [a, b]: [f64; 2]| if row.round[k].1 { [from + long[k] - b, from + long[k] - a] } else { [from + a, from + b] };
+        let reaches_past = |&(_, [a, b]): &(usize, [f64; 2])| a < -HAIR || b > long[0] + HAIR;
+        let past: Vec<(usize, [f64; 2])> =
+            laid[i].0.iter().copied().enumerate().filter(reaches_past).map(|(m, tack)| (m, walked(0, 0.0, tack))).collect();
+        let mut from = long[0];
+        for (k, (side, _)) in row.round.iter().enumerate().skip(1) {
+            for j in (0..rows.len()).filter(|&j| j != i && rows[j].far == row.far && tacks::same(&rows[j].joint, side)) {
+                for (n, &tack) in laid[j].0.iter().enumerate() {
+                    let [c, d] = walked(k, from, tack);
+                    // (round them either way)
+                    let meets = |&&(_, [a, b]): &&(usize, [f64; 2])| [-round, 0.0, round].iter().any(|by| b.min(d + by) - a.max(c + by) > HAIR);
+                    over.extend(past.iter().filter(meets).flat_map(|&(m, _)| [(i, m), (j, n)]));
+                }
+            }
+            from += long[k];
+        }
+    }
+    for (i, tack) in over {
+        let notice = TackNotice::Overlap { tack };
+        if !laid[i].1.contains(&notice) {
+            laid[i].1.push(notice);
+        }
+    }
+    Ok(())
 }
 
 /// The tacks of weld `s` laid along `rows`, numbered in that order over all of them, for its Instances to

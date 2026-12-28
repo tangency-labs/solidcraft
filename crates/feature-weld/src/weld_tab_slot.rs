@@ -236,6 +236,37 @@ impl TabInSlot {
         })
     }
 
+    /// Whether the tab is round, a disc or a tube, and lies no more than `gap` off a tube round it: `plate`
+    /// is narrower beside it than it is deep, on all four sides.
+    ///
+    /// # Errors
+    /// [`SlotRefusal::Invalid`] where there is no plate beside the tab; the kernel's failure.
+    pub(crate) fn round_in_tube(&self, plate: &Body, gap: f64) -> Result<bool> {
+        let zone = zone()?;
+        let segs = &self.tab.outer.segs;
+        let Some(&Seg2::Arc { center, radius, .. }) = segs.first() else { return Ok(false) };
+        let on_it = |seg: &Seg2| matches!(*seg, Seg2::Arc { center: c, radius: r, .. } if affine::same_circle((center, radius), (c, r), zone));
+        if !segs.iter().all(on_it) {
+            return Ok(false);
+        }
+        let centre = self.world(center);
+        let [_, first] = affine::orthonormal_axes(self.normal, [1.0, 0.0, 0.0])?;
+        for k in 0..4 {
+            let away = affine::apply_point(&affine::rotation([0.0; 3], self.normal, f64::from(k) * FRAC_PI_2)?, first);
+            let (off, wall) = across_from(plate, self.normal, add(centre, scale(away, radius)), away, 10.0 * zone)?;
+            if off > gap || !wall.is_finite() {
+                return Ok(false);
+            }
+            // down through the middle of the wall
+            let over = add(add(centre, scale(away, radius + off + 0.5 * wall)), self.normal);
+            let hits = plate.face_hits_by_ray(over, scale(self.normal, -1.0))?;
+            if !matches!(hits.as_slice(), [top, under, ..] if under.distance - top.distance > wall) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The point `v` of the top plane, in space.
     fn world(&self, v: Vec2) -> [f64; 3] {
         affine::parallelogram_point(self.plane.origin.into(), self.plane.x.into(), self.plane.y.into(), v.x, v.y)

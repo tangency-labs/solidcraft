@@ -617,6 +617,32 @@ fn refusal(s: &WeldSettings, parts: &[(&str, &Body)], named: &Named, foot: Path)
     fillet_apart_along(s, parts, &order, std::slice::from_ref(&joint), legs, level(s), None, None, false).err()
 }
 
+/// The stretches of the fillet `s`'s joints on the feet nobody clicked, which stay bare ([`only_clicked`]); of a weld laid on the
+/// whole of its joint those on bearers joined to its own since ([`at_own_bearers`]).
+pub(super) fn left_bare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<[[f64; 3]; 2]> {
+    if on_whole_joint(s) {
+        return at_bearer::on_others(s, parts);
+    }
+    let Ok(clicked) = picked(s, "line", parts) else { return Vec::new() };
+    let mut bare: Vec<Path> = Vec::new();
+    for named in fillet_joints(&clicked, parts).0.iter().filter_map(|pick| joint_faces(pick, parts)) {
+        let lines = feet(&named, parts);
+        let off = off_floor(&named, parts);
+        let at = clicks(&clicked, &named, parts);
+        let near: BTreeSet<(usize, usize)> = at.iter().filter_map(|&q| nearest(&lines, q, &off)).collect();
+        for &(l, k) in &near {
+            let on_it: Vec<[f64; 3]> = at.iter().copied().filter(|&q| nearest(&lines, q, &off) == Some((l, k))).collect();
+            let others = joined_since(s, &named, &lines[l][k], &on_it, parts);
+            bare.extend(lines[l][k].iter().enumerate().filter(|(i, _)| others.contains(i)).map(|(_, &path)| path));
+        }
+        for (l, line) in lines.iter().enumerate().filter(|(l, _)| near.iter().any(|(k, _)| k == l)) {
+            let left = line.iter().enumerate().filter(|(foot, _)| !near.contains(&(l, *foot)));
+            bare.extend(left.flat_map(|(_, foot)| foot.iter().copied()));
+        }
+    }
+    bare
+}
+
 /// Whether the clicks `at` on face `face` of part `name` mean the same foot of a fillet's joint; true where
 /// they name no joint, or two joints: a second click there is the face clicked again. So it is, unless the face
 /// is picked `alone`, on the part the other stands on: its clicks choose no foot beside other picks ([`clicks`]).

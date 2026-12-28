@@ -913,11 +913,10 @@ impl WeldSettings {
     /// The symbol's tail: process, `tack` for a tack weld, quality level, position, filler, what lies in
     /// the root, the procedure and the free note, in that order with `/` between, as ISO 2553 lists them. Cut
     /// to the bytes a tail may hold.
-    fn symbol_tail(&self, tack: bool) -> Option<String> {
+    fn symbol_tail(&self, tack: Option<String>) -> Option<String> {
         use crate::symbol_drawing::MAX_TAIL_BYTES;
         let wps = self.wps.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("WPS {t}"));
         let insert = self.root_insert_words();
-        let tack = tack.then(|| self.tack_note());
         let parts: Vec<&str> = [
             self.process.as_deref(),
             tack.as_deref(),
@@ -973,11 +972,12 @@ impl WeldSettings {
     /// (e) (ISO 2553:2019 5.3.2.1). Tacks take the basic symbol, with nothing on the line (4.2), so
     /// their sizes are complementary information in the tail (4.8 e). Pitch mode gives no count
     /// (the tacks run the whole joint), count mode no spacing (it follows the joint's length).
-    fn tack_note(&self) -> String {
-        let mm = |v: f64| format!("{}", (v * 1000.0).round() / 1000.0);
+    fn tack_note(&self, mm_per_unit: f64) -> String {
+        let written = |v: f64| format!("{}", (v * 1000.0).round() / 1000.0);
+        let mm = |v: f64| written(v / mm_per_unit);
         let Some(&l) = self.size.get("l") else { return "tack".into() };
         let count = match self.tack_mode.as_str() {
-            "count" => self.size.get("n").map(|&n| mm(n)),
+            "count" => self.size.get("n").map(|&n| written(n)),
             "points" => self.picks.get("point").map(|p| p.len().to_string()),
             _ => None,
         };
@@ -986,6 +986,27 @@ impl WeldSettings {
         let lengths = count.map_or_else(|| mm(l), |n| format!("{n}\u{d7}{}", mm(l)));
         let spacing = gap.map_or_else(String::new, |g| format!(" ({})", mm(g)));
         format!("tack {lengths}{spacing}")
+    }
+
+    /// Whether the symbol has the all-around circle: only on a continuous weld that ends where it
+    /// starts, not on one laid in lengths or From/To (ISO 2553:2019 4.5.2 a, 4.5.3). `all_around`
+    /// still says which way those run.
+    pub(crate) fn circled(&self) -> bool {
+        self.all_around && self.spans.is_none() && self.spans_of(true).is_none() && self.extent.is_none()
+    }
+
+    /// How long the weld is along its joint where that is one length and not all of it: its From/To's,
+    /// or a row's of one. With none written, a weld runs along the entire joint (ISO 2553:2019 5.3.1;
+    /// AWS A2.4:2012 8.3.1.1, 8.3.1.2).
+    fn one_length(&self) -> Option<f64> {
+        if !matches!(self.weld_type.as_str(), "fillet" | "butt" | "edge" | "seam") {
+            return None;
+        }
+        let length = match &self.spans {
+            Some(row) => (row.count == 1).then_some(row.length_mm),
+            None => self.extent.map(|[_, length]| length),
+        };
+        length.filter(|l| dimension(*l))
     }
 
     /// Build the annotation from evaluated settings, also used by the form: every weld type and
@@ -1000,7 +1021,7 @@ impl WeldSettings {
                 other_side: other.symbol()?.other_side,
                 all_round: self.all_around,
                 field: self.field_weld,
-                tail: self.symbol_tail(false),
+                tail: self.symbol_tail(tacks),
             };
             symbol.validate()?;
             return Ok(symbol);
@@ -1009,7 +1030,16 @@ impl WeldSettings {
             // ISO 2553:2019 4.2: the basic welding symbol (no elementary symbol) marks tack welds;
             // "tack" goes in the tail after the process
             let symbol =
-                Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(true) };
+                Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(Some(self.tack_note(mm_per_unit))) };
+            symbol.validate()?;
+            return Ok(symbol);
+        }
+        if self.weld_type == "interface" {
+            // ISO 2553:2019 has no elementary symbol for it (Table 1): the basic symbol (4.2) with the
+            // process in the tail (4.8 b), or with words where none is set
+            let words = self.process.is_none().then(|| "contact surface".to_owned());
+            let (all_round, tail) = (self.circled(), self.symbol_tail(words));
+            let symbol = Weld { arrow_side: None, other_side: None, all_round, field: self.field_weld, tail };
             symbol.validate()?;
             return Ok(symbol);
         }
@@ -1083,8 +1113,6 @@ impl WeldSettings {
         // 5.7, 5.9); spots and studs in series are counted, not laid in lengths (5.8, 5.11)
         let spans = self.spans.as_ref().filter(|s| {
             !matches!(kind, Kind::Spot | Kind::ResistanceSpot | Kind::Stud | Kind::Surfacing)
-                && !self.staggered
-                && !self.all_around
                 && (2..=10000).contains(&s.count)
                 && dimension(s.length_mm)
                 && dimension(s.pitch_mm)
@@ -1093,8 +1121,11 @@ impl WeldSettings {
         let mut side = WeldSide {
             kind,
             size,
-            length_mm: spans.map(|s| s.length_mm),
-            intermittent: spans.and_then(|s| u16::try_from(s.count).ok().map(|count| Intermittent { count: Some(count), pitch_mm: s.pitch_mm })),
+            length_mm: spans.map(|s| s.length_mm).or_else(|| self.one_length()),
+            intermittent: spans.and_then(|s| {
+                let staggered = self.staggered && self.both_sides;
+                u16::try_from(s.count).ok().map(|count| Intermittent { count: Some(count), pitch_mm: s.pitch_mm, staggered })
+            }),
             // "standard": no surface finish given, so the symbol shows no contour. A contour is
             // a fillet's, a groove's, an edge weld's or a plug's. ISO 2553 gives a weld face one
             // contour: halves of different shapes show none

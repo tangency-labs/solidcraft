@@ -781,6 +781,136 @@ fn a_dome_keeps_its_direction_whatever_triangles_it_has() {
     }
 }
 
+/// How much farther along the places of `bar(60.)` are at its end than at its start, the bar
+/// turned by `turn` and its edges cut into `pieces`.
+fn along_turned_bar(turn: f64, pieces: u32) -> f64 {
+    let (sin, cos) = (turn.det_sin(), turn.det_cos());
+    let turned = |p: Vec3| {
+        v(
+            cos * p.x - sin * p.y + 13.7,
+            sin * p.x + cos * p.y - 4.1,
+            p.z + 2.3,
+        )
+    };
+    let mut mesh = bar(60.);
+    for p in &mut mesh.positions {
+        *p = turned(*p);
+    }
+    for e in &mut mesh.edges {
+        let (a, b) = (e[0], e[1]);
+        *e = (0..=pieces)
+            .map(|k| turned(a.lerp(b, f64::from(k) / f64::from(pieces))))
+            .collect();
+    }
+    let crown = places(&mesh, &strips(&mesh), 4);
+    let at = |x: f64| {
+        let p = turned(v(x, 6., 0.));
+        crown.iter().find(|(q, ..)| q.dist(p) < 1e-9).unwrap().1
+    };
+    at(60.) - at(0.)
+}
+
+/// So does a bead: its edges are cut into other pieces at every zoom, and of the two ways along it
+/// always the same one is taken, however its lengths round.
+#[test]
+fn a_bar_keeps_its_direction_however_fine_its_edges_are() {
+    let first = along_turned_bar(0.93, 1) > 0.;
+    for pieces in 2..40 {
+        assert_eq!(along_turned_bar(0.93, pieces) > 0., first, "{pieces} pieces");
+    }
+}
+
+/// A bar is 60 long whichever way it lies: with rounding, the first two points of its middle line
+/// lay a hair apart, and it ran on past its end any way that hair pointed.
+#[test]
+fn a_bar_s_places_are_its_length_whichever_way_it_lies() {
+    for k in 0..=18 {
+        let along = along_turned_bar(f64::from(5 * k).to_radians(), 1).abs();
+        assert!((along - 60.).abs() < 1e-3, "{along} at {} degrees", 5 * k);
+    }
+}
+
+/// Two sides of a bead one wide but for rounding, bent 45 degrees between them: 8, and 8.002 in
+/// its middle. One width, and one place each side of the edge they share: a texture that repeats
+/// by the width does not step there.
+#[test]
+fn faces_one_wide_but_for_rounding_have_one_width() {
+    let c = [
+        v(0., 0., 0.),
+        v(60., 0., 0.),
+        v(60., 8., 0.),
+        v(0., 8., 0.),
+        v(90., 0., -30.),
+        v(90., 8.004, -30.),
+    ];
+    let mesh = quads(&c, &[&[0, 1, 2, 3], &[1, 4, 5, 2]]);
+    let found = strips(&mesh);
+    assert_eq!(found.widths[&0], found.widths[&1]);
+    for p in [c[1], c[2]] {
+        let at = |f: u32| {
+            let all = places(&mesh, &found, f);
+            all.iter().find(|(q, ..)| q.dist(p) < 1e-9).unwrap().1
+        };
+        assert!((at(0) - at(1)).abs() < 1e-3, "{} and {}", at(0), at(1));
+    }
+}
+
+/// A crown that ends in a point, as each of three beads that meet in a corner does: its places go
+/// on past its sides to the point, 4 beyond them.
+#[test]
+fn a_pointed_end_reads_on_past_the_sides() {
+    let c = [
+        v(0., 0., 0.),
+        v(40., 0., 0.),
+        v(44., 4., 0.),
+        v(40., 8., 0.),
+        v(0., 8., 0.),
+    ];
+    let mesh = quads(&c, &[&[0, 1, 2, 3, 4]]);
+    let face = places(&mesh, &strips(&mesh), 0);
+    let at = |x: f64| face.iter().find(|(p, ..)| p.x == x).unwrap().1;
+    assert!(((at(44.) - at(0.)).abs() - 44.).abs() < 1e-3, "{face:?}");
+    assert!(((at(40.) - at(0.)).abs() - 40.).abs() < 1e-3, "{face:?}");
+}
+
+/// A flat square frame, 40 inside and 52 outside, with a wall down from each outer side: a side of
+/// its middle line is 46 long, and each wall takes that count, one after the other.
+#[test]
+fn the_sides_of_a_square_ring_are_counted_at_their_length() {
+    let ring = |h: f64, z: f64| [v(-h, -h, z), v(h, -h, z), v(h, h, z), v(-h, h, z)];
+    let corners = [ring(20., 0.), ring(26., 0.), ring(26., -6.)].concat();
+    let mut faces: Vec<[usize; 4]> = Vec::new();
+    for low in [0, 4] {
+        for k in 0..4 {
+            let on = (k + 1) % 4;
+            faces.push([low + k, low + on, low + 4 + on, low + 4 + k]);
+        }
+    }
+    let faces: Vec<&[usize]> = faces.iter().map(<[usize; 4]>::as_slice).collect();
+    let mut mesh = quads(&corners, &faces);
+    // the four pieces of the frame are one face
+    for f in mesh
+        .tri_face
+        .iter_mut()
+        .chain(mesh.edge_faces.iter_mut().flatten())
+    {
+        if *f < 4 {
+            *f = 0;
+        }
+    }
+    let found = strips(&mesh);
+    for f in 4..8 {
+        let top: Vec<f64> = places(&mesh, &found, f)
+            .iter()
+            .filter(|(p, ..)| p.z == 0.)
+            .map(|a| a.1)
+            .collect();
+        let low = top.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = top.iter().copied().fold(0., f64::max);
+        assert!((high - low - 46.).abs() < 1e-3, "wall {f}: {top:?}");
+    }
+}
+
 /// A slot filled round a tab that ends below its top: the walls run round it, its top face is laid
 /// out along the slot and not across it.
 #[test]

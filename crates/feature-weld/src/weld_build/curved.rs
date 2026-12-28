@@ -337,6 +337,68 @@ pub(super) fn size_of(s: &WeldSettings) -> Result<Size> {
 
 /// The throat with penetration the beads of a joint are fused to, and what is told of the one asked.
 type Fused = (Option<f64>, Option<WeldNotice>);
+
+/// [`Fused`] of the weld `s` along `joint`: no deeper than its parts hold, read at nine places along each root as the
+/// standards' notices are, for where the faces open wider the same depth goes farther behind them. None for a weld laid in
+/// passes, which are laid in the bead without it (W86).
+/// shortcut: none under passes here; upgrade with the root under the root pass, as `deep_fillet_passes` has it.
+fn penetration(s: &WeldSettings, parts: &[(&str, &Body)], joint: &JointRead) -> Fused {
+    let (Some(&asked), Ok(size)) = (s.size.get("s"), size_of(s)) else { return (None, None) };
+    if super::round_joint::laid_in_passes(s, parts, joint) {
+        return (None, Some(WeldNotice::PenetrationNotDrawn));
+    }
+    // (as the legs are at a right angle; the middle of a face of two halves is on the line between the toes)
+    let toes = [[0.0, size.legs[0]], [size.legs[1], 0.0]].map(|[x, y]| solidcraft_kernel::api::Vec2::new(x, y));
+    let face = if let (face, None) = fillet_faces(s) { face } else { FilletFace::Flat };
+    let drawn = |deep: f64| super::deep::under_legs(toes, solidcraft_kernel::api::Vec2::new(0.0, 0.0), face, deep).map(|_| deep);
+    if let Err(why) = drawn(asked) {
+        return (None, Some(why));
+    }
+    let dip = if let FilletFace::Concave { depth } = face { depth } else { 0.0 };
+    let by_throat = matches!(fillet_size(s), Ok(FilletSize::Throat(_)));
+    let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
+    let ends = ends_of(&parents, &joint.roots, super::end_shapes(s), begin_of(s, parts));
+    let (mut deep, mut thin) = (asked, None);
+    for (root, ends) in joint.roots.iter().zip(&ends) {
+        // (as `sew_roots` has them)
+        let own = if by_throat { legs_along(&parents, root, ends, size.legs[0]) } else { None };
+        let legs = own.filter(|(_, fits)| *fits).map_or(size.legs, |(legs, _)| legs);
+        // (a hair in from a root's ends, where an edge of the part rises)
+        for cut in (0..=8).filter_map(|k| cut_at(&parents, root, legs, (f64::from(k) / 8.0).clamp(0.01, 0.99))) {
+            for (i, part) in [root.rest, root.below].into_iter().enumerate() {
+                let held = cut.held(i, dip, deep);
+                if held < deep {
+                    (deep, thin) = (held, Some(part));
+                }
+            }
+        }
+    }
+    let Some((part, _)) = thin.and_then(|part| parts.get(part)) else { return (Some(deep), None) };
+    let built = drawn(deep).ok();
+    (built, Some(WeldNotice::PenetrationHeld { asked, built, part: (*part).to_owned() }))
+}
+
+/// The bead's section `share` of the way along `root`, its `legs` up the wall and along the seat as chords.
+fn cut_at<'a>(parents: &[&'a Body], root: &Root, legs: [f64; 2], share: f64) -> Option<super::deep::Cut<'a>> {
+    let [wall, seat]: [&'a Body; 2] = [*parents.get(root.rest)?, *parents.get(root.below)?];
+    let curve = wall.edge_curve(root.edge)?;
+    let [a, b] = curve.interval();
+    let t = a + (b - a) * share;
+    let (at, tan) = (curve.point(t)?, curve.tangent(t)?);
+    let normal = |body: &Body, face: usize| body.face_normal_at(face, body.point_lies_on_face(face, at, TOUCH).ok().flatten()?).ok().flatten();
+    let (n, m) = (normal(wall, root.wall)?, normal(seat, root.support_face)?);
+    let toe = |body: &Body, face: usize, way: Vec3, leg: f64| {
+        let flat = at + way * leg;
+        body.point_lies_on_face(face, flat, leg).ok().flatten().unwrap_or(flat)
+    };
+    Some(super::deep::Cut {
+        root: at,
+        out: less_along(n + m, tan, 1.0)?,
+        toes: [toe(wall, root.wall, less_along(m, n, 1.0)?, legs[0]), toe(seat, root.support_face, less_along(n, m, 1.0)?, legs[1])],
+        faces: [(wall, root.wall, n), (seat, root.support_face, m)],
+    })
+}
+
 /// The angles and the diameters of the tube joints among `roots`, told as the builders before this
 /// one tell them (B49-3: told at one size of a model and not at another).
 fn tubes_told(parents: &[&Body], roots: &[SewnRoot]) -> Vec<WeldNotice> {
@@ -755,7 +817,9 @@ impl<'a> Lengths<'a> {
         let s = capped.as_ref().map_or(s, |(capped, _)| capped);
         let (size, by_throat) = (size_of(s).ok()?, matches!(fillet_size(s).ok()?, FilletSize::Throat(_)));
         let parents: Vec<&'a Body> = parts.iter().map(|p| p.1).collect();
-        let ends = ends_of(&parents, &joint.roots, super::end_shapes(s), begin_of(s, parts));
+        let mut ends = ends_of(&parents, &joint.roots, super::end_shapes(s), begin_of(s, parts));
+        let (deep, _) = penetration(s, parts, &joint);
+        ends.iter_mut().for_each(|ends| ends.deep = deep);
         // (as `sew_roots` has them)
         let own = |(r, ends): (&Root, &Ends)| {
             let legs = if by_throat { legs_along(&parents, r, ends, size.legs[0]) } else { None };
@@ -1259,60 +1323,4 @@ fn refusals(roots: &[SewnRoot]) -> Vec<String> {
         out.push(format!("No bead on {rest} more roots, for other reasons."));
     }
     out
-}
-
-fn penetration(s: &WeldSettings, parts: &[(&str, &Body)], joint: &JointRead) -> Fused {
-    let (Some(&asked), Ok(size)) = (s.size.get("s"), size_of(s)) else { return (None, None) };
-    if super::round_joint::laid_in_passes(s, parts, joint) {
-        return (None, Some(WeldNotice::PenetrationNotDrawn));
-    }
-    // (as the legs are at a right angle; the middle of a face of two halves is on the line between the toes)
-    let toes = [[0.0, size.legs[0]], [size.legs[1], 0.0]].map(|[x, y]| solidcraft_kernel::api::Vec2::new(x, y));
-    let face = if let (face, None) = fillet_faces(s) { face } else { FilletFace::Flat };
-    let drawn = |deep: f64| super::deep::under_legs(toes, solidcraft_kernel::api::Vec2::new(0.0, 0.0), face, deep).map(|_| deep);
-    if let Err(why) = drawn(asked) {
-        return (None, Some(why));
-    }
-    let dip = if let FilletFace::Concave { depth } = face { depth } else { 0.0 };
-    let by_throat = matches!(fillet_size(s), Ok(FilletSize::Throat(_)));
-    let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
-    let ends = ends_of(&parents, &joint.roots, super::end_shapes(s), begin_of(s, parts));
-    let (mut deep, mut thin) = (asked, None);
-    for (root, ends) in joint.roots.iter().zip(&ends) {
-        // (as `sew_roots` has them)
-        let own = if by_throat { legs_along(&parents, root, ends, size.legs[0]) } else { None };
-        let legs = own.filter(|(_, fits)| *fits).map_or(size.legs, |(legs, _)| legs);
-        // (a hair in from a root's ends, where an edge of the part rises)
-        for cut in (0..=8).filter_map(|k| cut_at(&parents, root, legs, (f64::from(k) / 8.0).clamp(0.01, 0.99))) {
-            for (i, part) in [root.rest, root.below].into_iter().enumerate() {
-                let held = cut.held(i, dip, deep);
-                if held < deep {
-                    (deep, thin) = (held, Some(part));
-                }
-            }
-        }
-    }
-    let Some((part, _)) = thin.and_then(|part| parts.get(part)) else { return (Some(deep), None) };
-    let built = drawn(deep).ok();
-    (built, Some(WeldNotice::PenetrationHeld { asked, built, part: (*part).to_owned() }))
-}
-
-fn cut_at<'a>(parents: &[&'a Body], root: &Root, legs: [f64; 2], share: f64) -> Option<super::deep::Cut<'a>> {
-    let [wall, seat]: [&'a Body; 2] = [*parents.get(root.rest)?, *parents.get(root.below)?];
-    let curve = wall.edge_curve(root.edge)?;
-    let [a, b] = curve.interval();
-    let t = a + (b - a) * share;
-    let (at, tan) = (curve.point(t)?, curve.tangent(t)?);
-    let normal = |body: &Body, face: usize| body.face_normal_at(face, body.point_lies_on_face(face, at, TOUCH).ok().flatten()?).ok().flatten();
-    let (n, m) = (normal(wall, root.wall)?, normal(seat, root.support_face)?);
-    let toe = |body: &Body, face: usize, way: Vec3, leg: f64| {
-        let flat = at + way * leg;
-        body.point_lies_on_face(face, flat, leg).ok().flatten().unwrap_or(flat)
-    };
-    Some(super::deep::Cut {
-        root: at,
-        out: less_along(n + m, tan, 1.0)?,
-        toes: [toe(wall, root.wall, less_along(m, n, 1.0)?, legs[0]), toe(seat, root.support_face, less_along(n, m, 1.0)?, legs[1])],
-        faces: [(wall, root.wall, n), (seat, root.support_face, m)],
-    })
 }

@@ -530,7 +530,6 @@ impl RoundSeam {
         vec![PathSeg::Arc { a: self.start.into(), center: self.centre.into(), axis: self.axis.into(), angle: self.angle }]
     }
 
-
     /// Where `run`, a stretch of [`RoundSeam::course`], starts on the face, how far it turns about the axis and climbs along
     /// it, and the level it ends at. `None` for no stretch.
     fn stretch(&self, run: &[PathSeg]) -> Option<(P3, [f64; 2], f64)> {
@@ -541,7 +540,8 @@ impl RoundSeam {
         };
         let (a, b) = (slant.share(first.start()), slant.share(last.end()));
         Some((arr(slant.at(a)), [slant.angle * (b - a), slant.rise * (b - a)], self.level + (self.end - self.level) * b))
-    }    /// Refuses a seam `w` wide that comes nearer than half of that to the straight edge of a half shell.
+    }
+    /// Refuses a seam `w` wide that comes nearer than half of that to the straight edge of a half shell.
     /// shortcut: read for the whole run between the clicks, also where its From/To stops short of the edge.
     fn clear_of_sides(&self, w: f64, order: &[usize], parts: &[(&str, &Body)]) -> Result<()> {
         for (k, sheet) in self.sheets.iter().enumerate() {

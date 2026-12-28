@@ -502,19 +502,6 @@ pub(crate) fn one_skin(part: &Body, face: usize, other: usize) -> bool {
     face == other || whole_face(part, face).contains(&other)
 }
 
-/// A point on every piece of the face of `part` picked at `point` ([`whole_face`]), the pick itself first.
-fn pieces(part: &Body, point: [f64; 3]) -> Result<Vec<Vec3>> {
-    let mut at = vec![Vec3::from(point)];
-    // (a mesh body has none: refused where its faces are copied)
-    if let Some((_, face)) = part.nearest_face(point.into()) {
-        for piece in whole_face(part, face).into_iter().skip(1) {
-            let inside = crate::weld_plug::inner_point(part, piece);
-            at.push(inside.ok_or(SurfacingRefusal::Invalid("a part of the round face with no point the kernel can read"))?.into());
-        }
-    }
-    Ok(at)
-}
-
 /// The faces of `part` picked at `points`, each once, and how each takes bead rows.
 fn row_faces(part: &Body, points: &[[f64; 3]]) -> Result<Vec<([f64; 3], Lie)>> {
     let (mut seen, mut found) = (Vec::new(), Vec::new());
@@ -695,3 +682,16 @@ fn translation(d: [f64; 3]) -> [[f64; 4]; 4] {
 #[path = "weld_surfacing_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
+
+/// A point on every piece of the face of `part` picked at `point` ([`whole_face`]), the pick itself first.
+fn pieces(part: &Body, point: [f64; 3]) -> Result<Vec<Vec3>> {
+    let mut at = vec![Vec3::from(point)];
+    // (a mesh body has none: refused where its faces are copied)
+    if let Some((_, face)) = part.nearest_face(point.into()) {
+        for piece in whole_face(part, face).into_iter().skip(1) {
+            let inside = crate::weld_plug::inner_point(part, piece);
+            at.push(inside.ok_or(SurfacingRefusal::Invalid("a part of the round face with no point the kernel can read"))?.into());
+        }
+    }
+    Ok(at)
+}

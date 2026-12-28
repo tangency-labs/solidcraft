@@ -177,6 +177,39 @@ fn in_order(sides: Vec<TackJoint<'_>>) -> Option<Vec<(TackJoint<'_>, bool)>> {
     Some(out)
 }
 
+/// Gives each of `rows` along a side of the foot the picks of `s` name the sides round it, where a tack of `length` at
+/// one of `points` may reach past that side's end: it stays where it was set and bends round the corner, as all around
+/// (AlexanderMech, 24 Dec 2026), though that side alone is picked. Where no other side meets the end (flush with the plate's
+/// edge, against a wall) it is cut there and told.
+/// shortcut: a standing part's foot; upgrade to a splice, where a tack past the seam's end is cut, once it is asked for.
+pub(super) fn round_the_foot<'a>(s: &WeldSettings, parts: &[(&str, &'a Body)], rows: &mut [Row<'a>], length: f64, points: &[P3]) {
+    // (a point lies up to a tack's length off its joint, and half of one from the end it reaches)
+    let near = |p: P3| points.iter().any(|&q| apart(p, q) <= 1.5 * length);
+    if !rows.iter().any(|row| ends(&row.joint.path).is_some_and(|two| two.into_iter().any(near))) {
+        return;
+    }
+    let Some(sides) = foot_joints(s, parts).and_then(in_order) else { return };
+    let walk = |(side, turned): &(TackJoint<'a>, bool)| ends(&side.path).map(|[a, b]| if *turned { [b, a] } else { [a, b] });
+    let n = sides.len();
+    for row in rows {
+        // (its two faces in the order they were picked)
+        let [one, two] = row.joint.faces;
+        let swapped = TackJoint { path: row.joint.path.clone(), faces: [two, one] };
+        let Some(i) = sides.iter().position(|(side, _)| same(side, &row.joint) || same(side, &swapped)) else { continue };
+        let [Some([_, before]), Some([start, end]), Some([after, _])] = [(i + n - 1) % n, i, (i + 1) % n].map(|k| walk(&sides[k])) else { continue };
+        let mut stops = [apart(before, start) > TOUCH, apart(end, after) > TOUCH];
+        if stops == [true; 2] {
+            continue;
+        }
+        let (joint, turned) = sides[i].clone();
+        if turned {
+            stops.reverse();
+        }
+        let (first, on) = sides.split_at(i);
+        *row = Row { round: on.iter().chain(first).cloned().collect(), stops, why: row.why, far: row.far, ..Row::of(joint) };
+    }
+}
+
 /// The joints round the foot the picks of `s` name ([`foot_sides`]): along each straight side the runs
 /// found between the parts, round a rounded corner the foot's edge.
 fn foot_joints<'a>(s: &WeldSettings, parts: &[(&str, &'a Body)]) -> Option<Vec<TackJoint<'a>>> {

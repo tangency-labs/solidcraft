@@ -129,6 +129,57 @@ fn may_lie(line: &[Picked], parts: &[(&str, &Body)]) -> bool {
     })
 }
 
+/// The fillet `s` on joints along round parts ([`lies`]) picked with others, as the weld of the others and one of each round part's
+/// joints, where one build of them all drops the ones along round parts: all around, which looks for a foot to go round, and
+/// beside a curved joint, whose builder reads joints off the parts' edges (W919). `None` for every other weld, and all around where a
+/// round part has another joint too (a sheet's bend beside its flat foot: one bead goes round both, [`heels`]).
+pub(super) fn split(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(WeldSettings, Vec<WeldSettings>)> {
+    if s.weld_type != "fillet" || s.path.is_some() || s.stretch.is_some() || s.sides_apart().is_some() {
+        return None;
+    }
+    let _asking = Asking::start(parts);
+    let line = picked(s, "line", parts).ok()?;
+    let group = s.picks.get("line").filter(|group| group.len() == line.len())?;
+    if !may_lie(&line, parts) {
+        return None;
+    }
+    // each joint, the faces it is on and the round part it lies along
+    let mut joints: Vec<(FilletPick, [(usize, usize); 2], Option<usize>)> = Vec::new();
+    for pick in fillet_joints(&line, parts).0 {
+        let (_, on) = joint_faces(&pick, parts)?;
+        joints.push((pick, on.map(|(part, face, _)| (part, face)), beside(&pick, parts).map(|([_, round], _)| round)));
+    }
+    let mut rounds: Vec<usize> = joints.iter().filter_map(|(.., round)| *round).collect();
+    rounds.sort_unstable();
+    rounds.dedup();
+    let others = || joints.iter().filter(|(.., round)| round.is_none());
+    let on_the_same = || others().any(|(_, on, _)| on.iter().any(|(part, _)| rounds.contains(part)));
+    if rounds.is_empty() || others().next().is_none() || (s.all_around && on_the_same()) {
+        return None;
+    }
+    // whether `p` names one of the joints along `of`; the picks that name none stay with the others, which tell of them
+    let names = |p: &Picked, of: Option<usize>| {
+        let own = if p.edge { fillet_joints(std::slice::from_ref(p), parts).0 } else { Vec::new() };
+        joints.iter().any(|(pick, on, round)| *round == of && if p.edge { own.contains(pick) } else { on.contains(&(p.part, p.index)) })
+    };
+    let with = |take: &dyn Fn(&Picked) -> bool| {
+        let mut one = s.clone();
+        one.picks.insert("line".to_owned(), group.iter().zip(&line).filter(|(_, p)| take(p)).map(|(pick, _)| pick.clone()).collect());
+        one
+    };
+    let rest = with(&|p| names(p, None) || !rounds.iter().any(|&round| names(p, Some(round))));
+    let one_side = WeldSettings { both_sides: false, side: "arrow".into(), ..rest.clone() };
+    if !s.all_around && !super::curved::by_picks(&super::lengths::whole_of(&one_side), parts) {
+        return None;
+    }
+    let along = |&round: &usize| {
+        let mut one = with(&|p| names(p, Some(round)));
+        one.picks.remove("start");
+        one
+    };
+    Some((rest, rounds.iter().map(along).collect()))
+}
+
 /// Tells in `built`, the fillet `s`, of the joints along round parts ([`lies`]) that were picked with others and have no bead, with
 /// why: they were told as picks that name no joint, or not at all (W919). A bead that comes within half its leg of the line the two
 /// parts touch along is taken for the joint's own.
@@ -467,6 +518,21 @@ pub(super) fn laid_beside(
     built.notices.extend(told);
     Some((built, own.into_iter().zip(fits.iter().map(|fit| fit.0)).collect(), rest))
 }
+
+/// Tells in `notices` the smallest size of the joints `laid`, each with its share of the size asked, and which have more.
+pub(super) fn sizes_told(notices: &mut Vec<WeldNotice>, laid: &[(FilletPick, f64)], parts: &[(&str, &Body)], leg: f64) {
+    let share = laid.iter().map(|one| one.1).fold(1.0, f64::min);
+    if share >= 1.0 {
+        return;
+    }
+    notices.retain(|n| !matches!(n, WeldNotice::SizeReduced { .. }));
+    notices.push(WeldNotice::SizeReduced { share });
+    if let Some(on_some) = sized::on_some(laid.iter().map(|one| one.1), leg) {
+        notices.push(on_some);
+        notices.push(WeldNotice::RunSizes { runs: laid.iter().filter_map(|(pick, share)| heels::run_of(pick, *share, parts)).collect() });
+    }
+}
+
 fn in_words(words: &str) -> WeldNotice {
     WeldNotice::Curved(words.to_owned())
 }
@@ -678,19 +744,5 @@ impl LyingRun {
             _ => reach,
         };
         Some((whole, self.ends.iter().any(|end| wanted(end) > room)))
-    }
-}
-
-/// Tells in `notices` the smallest size of the joints `laid`, each with its share of the size asked, and which have more.
-pub(super) fn sizes_told(notices: &mut Vec<WeldNotice>, laid: &[(FilletPick, f64)], parts: &[(&str, &Body)], leg: f64) {
-    let share = laid.iter().map(|one| one.1).fold(1.0, f64::min);
-    if share >= 1.0 {
-        return;
-    }
-    notices.retain(|n| !matches!(n, WeldNotice::SizeReduced { .. }));
-    notices.push(WeldNotice::SizeReduced { share });
-    if let Some(on_some) = sized::on_some(laid.iter().map(|one| one.1), leg) {
-        notices.push(on_some);
-        notices.push(WeldNotice::RunSizes { runs: laid.iter().filter_map(|(pick, share)| heels::run_of(pick, *share, parts)).collect() });
     }
 }

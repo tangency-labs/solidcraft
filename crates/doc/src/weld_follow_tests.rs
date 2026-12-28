@@ -661,6 +661,27 @@ fn a_weld_on_a_suppressed_or_rolled_back_part_is_suppressed_and_comes_back_with_
     assert!(followed[0].built.is_some());
 }
 
+/// W99: a part a weld finds by contact names the left out feature that makes it (the web's box) or
+/// shapes it (a slot cut in the plate, which stays); a part no left out feature made names none.
+#[test]
+fn a_contact_part_names_the_left_out_feature_that_makes_or_shapes_it() {
+    let mut features = tee(-4.0, 60.0);
+    // a slot right across the plate's top, clear of the web
+    let mut slot = boxed(3, [15.0, -21.0, 4.0], [4.0, 42.0, 6.0]);
+    slot["operation"] = json!("cut");
+    slot["participants"] = json!([part(&evaluated(tee(-4.0, 60.0)).state(), 1).name]);
+    features.push(slot);
+    let whole = evaluated(features.clone()).state();
+    for (off, by, contact, other) in [(1, "Box2", 2, 1), (2, "Box3", 1, 2)] {
+        let mut features = features.clone();
+        features[off]["suppressed"] = json!(true);
+        let (doc, now) = design(features, None, Vec::new());
+        let why = super::left_out_contact(&doc, &now, [part(&whole, contact)]);
+        assert!(why.as_ref().is_some_and(|w| w.contains(by) && w.contains("suppressed")), "{why:?}");
+        assert_eq!(super::left_out_contact(&doc, &now, [part(&whole, other)]), None);
+    }
+}
+
 #[test]
 fn a_weld_lost_on_a_gone_part_before_its_suppressed_one_is_lost() {
     let st = evaluated(tee(-4.0, 60.0)).state();

@@ -8,10 +8,7 @@ use std::collections::BTreeSet;
 use solidcraft_kernel::Body;
 use solidcraft_kernel::api::Vec3;
 
-use super::{
-    NEIGHBOUR_REACH, OFF_JOINT, PICK_SNAP, Picked, TOUCH, arr, bar_beside, box_beyond, boxes_beyond, crossing, distance, dot,
-    edge_as_faces, face_at, faces_meet, find_joints, joint_face, kept, let_in, lies_ahead, nearest_point, on_face, to_segment, vadd, vscale, vsub,
-};
+use super::{NEIGHBOUR_REACH, OFF_JOINT, PICK_SNAP, Picked, TOUCH, arr, bar_beside, box_beyond, boxes_beyond, crossing, distance, dot, edge_as_faces, face_at, faces_meet, find_joints, joint_face, kept, let_in, lies_ahead, nearest_point, on_face, to_segment, vadd, vscale, vsub};
 use crate::weld_joints::{DEFAULT_REACH_MM, JointKind};
 
 /// The cosine from which two faces look the same way (a bend and the flat it runs into).

@@ -233,7 +233,6 @@ pub(super) fn not_picked(bare: &[[[f64; 3]; 2]]) -> Option<WeldNotice> {
     not_picked_long(&bare.iter().map(|&path| run_length(path)).collect::<Vec<f64>>())
 }
 
-/// The words of [`not_picked`] before the lengths.
 const GOES_ON: &str = "The joint goes on in line past a notch: only the piece picked is welded. Not welded:";
 
 /// [`not_picked`] of pieces so long.

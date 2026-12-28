@@ -79,10 +79,10 @@ fn on_the_line(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, other: boo
         _ => Vec::new(),
     };
     if !letters.is_empty() || reveal {
-        let leg = size::kept_leg_text(state);
+        let empty = size::stand_ins(state, &letters, &size::kept_leg_text(state));
         let before = (state.weld_type == WeldType::Fillet).then(|| size::equal_size(state).to_owned());
         {
-            let (rows, focus) = size::size_rows(state, &letters, &leg);
+            let (rows, focus) = size::size_rows(state, &letters, &empty);
             render(sink, [Field::accessory(sizes, crate::tool_form::Accessory::WeldSize(SizeSection { sketch: None, rows, focus, reveal }))]);
         }
         if let Some(before) = before {

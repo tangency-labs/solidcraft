@@ -381,6 +381,31 @@ mod tests {
         // a point off both faces: the leg on the nearer one, 46 off the web (W136); as near to both, none
         let reply = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[50,0,50]}})).unwrap();
         assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - 46.0).abs() < 1e-9), "{reply}");
+        // a concave face 2 deep: the throat of legs of 8, 2 less
+        let mut concave = weld.clone();
+        (concave["face"], concave["size"]) = (json!("concave"), json!({"a":"","h":"2 mm"}));
+        let reply = s.execute("weld.size_up_to", &json!({"weld":concave,"size":"a","target":{"point":[12,0,8]}})).unwrap();
+        assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - (8.0 / 2f64.sqrt() - 2.0)).abs() < 1e-9), "{reply}");
+        // the other side's own weld (W477), its size half typed: the plate ends 26 behind the web, 8 in front
+        let mut own = weld.clone();
+        (own["both_sides"], own["other_side"]) = (json!(true), json!({"weld_type":"fillet","size":{"z":"5 +"}}));
+        for (other_side, x, leg) in [(true, -30, 26.0), (false, 12, 8.0)] {
+            let asked = json!({"weld":own,"size":"z","target":{"point":[x,0,8]},"other_side":other_side});
+            let reply = s.execute("weld.size_up_to", &asked).unwrap();
+            assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - leg).abs() < 1e-9), "{reply}");
+        }
+        // asked for where the weld has none
+        assert!(s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[-30,0,8]},"other_side":true})).is_err());
+        // the joint picked as the web's foot edge, the plate it stands on named by no pick: the leg up
+        // the web to its top, 32 over the plate
+        let foot = {
+            let state = s.model.state();
+            let edges = state.body("Web").unwrap().body.edge_faces_and_points();
+            edges.iter().position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.x - 4.0).abs() < 1e-9 && (q.z - 8.0).abs() < 1e-9)).unwrap()
+        };
+        let by_edge = json!({"weld_type":"fillet","picks":{"line":[{"edge":[4,0,8],"body":"Web","index":foot}]}});
+        let reply = s.execute("weld.size_up_to", &json!({"weld":by_edge,"size":"z","target":{"point":[4,20,40]}})).unwrap();
+        assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - 32.0).abs() < 1e-9), "{reply}");
         let refused = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[24,0,28]}}));
         assert!(matches!(&refused, Err(crate::EngineError::BadParams { .. })), "{refused:?}");
         assert!(refused.is_err_and(|e| e.to_string().contains("tells no one leg")));
@@ -1867,8 +1892,8 @@ pub struct WeldExecutionClass {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct WeldSizeUpToParams {
-    /// The weld as weld.create takes it; its line picks name the joint. Its sizes and symbol are
-    /// not read.
+    /// The weld as weld.create takes it; its line picks name the joint. Of its sizes only
+    /// a concave face's depth h is read, its symbol not at all.
     pub weld: WeldToMeasure,
     /// The size measured: z, a, z1 or z2 (fillet welds).
     pub size: String,
@@ -1891,7 +1916,7 @@ impl JsonSchema for WeldToMeasure {
         let mut schema = WeldCreateParams::json_schema(generator);
         if let Some(properties) = schema.as_object_mut().and_then(|o| o.get_mut("properties")).and_then(serde_json::Value::as_object_mut) {
             for key in ["size", "symbol"] {
-                properties.insert(key.into(), serde_json::json!({"description": "Any value: not read when the size is measured."}));
+                properties.insert(key.into(), serde_json::json!({"description": "Any value: never refused when the size is measured."}));
             }
         }
         schema
@@ -2157,8 +2182,9 @@ pub enum WeldExportFormat {
     Csv,
     Json,
 }
-/// The design's saved welds as a list for quality assurance: what each weld's record holds, nothing
-/// measured, built or worked out beyond the sums the list names. Read only.
+/// The design's saved welds as a list for quality assurance: what each weld's record holds, and the
+/// length of its joint, its passes and its mass as its beads lie now (built where they are not at
+/// hand). Read only.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -2180,7 +2206,7 @@ pub struct WeldExportParams {
     pub weld_type: Option<Vec<String>>,
     /// Fill each weld's `status` and `status_reason` as weld.status gives them: each weld is found
     /// again on its parts as they are now and built on a copy of the design, which takes longer.
-    /// Left out: those columns stay empty and nothing is built.
+    /// Left out: those columns stay empty.
     #[serde(default)]
     pub with_status: bool,
     /// Only welds whose weld.status is one of these (built, no_longer_fits, lost, ambiguous,

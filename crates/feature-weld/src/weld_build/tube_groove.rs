@@ -710,7 +710,7 @@ impl Foot {
         }
         let mut asked = WeldSettings { weld_type: "fillet".into(), add_fillet: false, all_around: s.all_around || line.len() == 1, ..s.clone() };
         (asked.penetration, asked.root, asked.side) = ("full".into(), "as_welded".into(), "arrow".into());
-        asked.passes_shown = false;
+        (asked.passes_shown, asked.root_height) = (false, None);
         asked.picks = [("line".to_owned(), line)].into_iter().collect();
         let leg = s.size.get("z").copied();
         asked.size = s.size.iter().filter(|(key, _)| key.as_str() == "h").map(|(key, h)| (key.clone(), *h)).collect();

@@ -10,7 +10,7 @@ use solidcraft_kernel::{FaceSurface, face_surface};
 
 use super::{
     FilletPick, MARK_HEIGHT, NO_FAR_CORNER_PICK, Picked, Result, TOUCH, WeldBuildRefusal, arr, dot, edge_break, far_pick, fillet_joints, halves,
-    joint_faces, lying_of, picked, run_into, smooth_run, to_segment,
+    in_order_of, joint_faces, joint_picks, lying_of, picked, run_into, smooth_run, to_segment,
 };
 use crate::up_to;
 use crate::weld::{WeldPick, WeldSettings};
@@ -229,6 +229,33 @@ fn plane_by(face: Face, q: [f64; 3], parts: &[(&str, &Body)]) -> Option<up_to::P
         let normal = parts[face.0].1.face_normal_at(face.1, at.into()).ok().flatten()?;
         Plane::from_normal(at.into(), normal).map(|p| as_plane(&p))
     })
+}
+
+/// Each joint `line` names as its two face picks, the nearest to `target` first, and whether z1 and z2 can be
+/// told apart there; `None` for one joint picked by its edge or its two faces, read as it was picked (W864).
+pub(super) fn joints_by(line: &[Picked], parts: &[(&str, &Body)], target: &WeldPick) -> Option<Vec<([Picked; 2], bool)>> {
+    let joints = match line {
+        [e] if e.edge || e.at.is_none() => return None,
+        _ => fillet_joints(line, parts).0,
+    };
+    if joints.len() < 2 && line.len() == 2 && line.iter().all(|p| !p.edge && p.at.is_some()) {
+        return None;
+    }
+    let first = joints.first().copied();
+    let q = place(target, parts);
+    let mut by: Vec<(f64, ([Picked; 2], bool))> = joints
+        .into_iter()
+        .filter_map(|mut pick| {
+            if let Some(first) = &first {
+                in_order_of(first, &mut pick, parts);
+            }
+            let on = joint_picks(&pick, parts)?;
+            let off = q.and_then(|q| joint_place(parts, on.map(|p| (p.part, p.index)), q).map(|at| to_segment(q, [at, at])));
+            Some((off.unwrap_or(f64::INFINITY), (on, matches!(pick, FilletPick::Faces(_)))))
+        })
+        .collect();
+    by.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(by.into_iter().map(|(_, joint)| joint).collect())
 }
 
 /// Whether `p` lies in front of a face of the `far` corner and behind the one it stands for at the `near`.

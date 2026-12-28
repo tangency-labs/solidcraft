@@ -9,7 +9,7 @@ use super::{
     BentPick, BentRefusal, GrooveRefusal, JointPart, Result, Toe, WeldNote, back_run_of, filled_over, line_or_arc, middle, swept_along, through,
     toe_edges, toe_section_on, weld_note,
 };
-use crate::weld_groove::{GroovePick, Stretch, joint_length, stepped};
+use crate::weld_groove::{GroovePick, Stretch, groove_weld_over, joint_length, stepped};
 
 /// A groove weld built flange by flange and bend by bend.
 pub(crate) struct ByFaces {
@@ -81,7 +81,7 @@ pub(crate) fn bent_groove_by_faces(picks: [&BentPick<'_>; 2], options: &FillOpti
         // the stretches where the sheets stand too far apart, a notch in a flange's end: no weld there
         let mut open: Vec<(Stretch, f64, f64)> = Vec::new();
         for &over in &stretches {
-            match crate::weld_groove::groove_weld_over(flange, options, over, None, false) {
+            match groove_weld_over(flange, options, over, None, false) {
                 Err(GrooveRefusal::RootOpeningPastLimit { opening, limit }) => open.push((over, opening, limit)),
                 weld => {
                     let weld = weld?;

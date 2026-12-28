@@ -185,6 +185,30 @@ impl Size {
             Self::Leg(v) | Self::Throat(v) | Self::ButtPenetration(v) | Self::Nominal(v) => v,
             Self::DeepPenetrationThroat { total_mm, .. } => total_mm,
             Self::UnequalLegs { first_mm, .. } => first_mm,
+            Self::Hole { wide_mm, .. } => wide_mm,
+        }
+    }
+
+    /// A plug's depth of filling, where it is not filled full.
+    pub(crate) fn filling(self) -> Option<f64> {
+        match self {
+            Self::Nominal(depth) => Some(depth),
+            Self::Hole { depth_mm, .. } => depth_mm,
+            _ => None,
+        }
+    }
+
+    /// Each of its dimensions put through `f`.
+    #[must_use]
+    pub fn map(self, f: impl Fn(f64) -> f64) -> Self {
+        match self {
+            Self::Leg(v) => Self::Leg(f(v)),
+            Self::Throat(v) => Self::Throat(f(v)),
+            Self::DeepPenetrationThroat { total_mm, nominal_mm } => Self::DeepPenetrationThroat { total_mm: f(total_mm), nominal_mm: f(nominal_mm) },
+            Self::ButtPenetration(v) => Self::ButtPenetration(f(v)),
+            Self::UnequalLegs { first_mm, second_mm } => Self::UnequalLegs { first_mm: f(first_mm), second_mm: f(second_mm) },
+            Self::Nominal(v) => Self::Nominal(f(v)),
+            Self::Hole { wide_mm, slot, depth_mm } => Self::Hole { wide_mm: f(wide_mm), slot, depth_mm: depth_mm.map(f) },
         }
     }
 
@@ -316,7 +340,84 @@ fn dimension(value: f64) -> Result<()> {
     require(value.is_finite() && (MIN_DIMENSION_MM..=MAX_DIMENSION_MM).contains(&value), "dimension must be finite and between 1e-6 and 100000 mm")
 }
 
+/// The step a size worked out (not typed) is written to, mm: a tenth, or a thousandth of an inch in a
+/// design in inches or feet (its length unit is `mm_per_unit` mm).
+pub(crate) fn size_step(mm_per_unit: f64) -> f64 {
+    let inches = mm_per_unit / 25.4;
+    if inches > 0.5 && (inches - inches.round()).abs() < 1e-9 { 0.0254 } else { 0.1 }
+}
+
+/// `v` to the nearest `step`, never to nothing.
+pub(crate) fn to_step(v: f64, step: f64) -> f64 {
+    // (by the steps in one mm: a tenth is then the number typed, 1.4 and not 1.4000000000000001)
+    (v / step).round().max(1.0) / (1.0 / step)
+}
+
+/// A length in mm read from the parts or the picks, not typed, as it is written: to a tenth of
+/// [`size_step`], a hundredth of a mm or a ten-thousandth of an inch, as Size up to measures.
+pub(crate) fn measured(v: f64, mm_per_unit: f64) -> f64 {
+    to_step(v, size_step(mm_per_unit) / 10.0)
+}
 impl Weld {
+    /// The note as `convention` writes it, its lengths in the design's unit of `mm_per_unit` mm: what
+    /// [`Weld::draw`] is given to show. For drawing only: the note kept is in mm.
+    ///
+    /// AWS A2.4:2012 sizes a fillet by its leg, never its throat: the leg is the throat times the
+    /// square root of two (Annex F5). It writes intermittent lengths as length-pitch, with no count
+    /// (8.4.1, 8.4.2), but for the signs that have theirs outside them ([`Kind::counted_outside`]).
+    #[must_use]
+    pub fn shown(&self, convention: Convention, mm_per_unit: f64) -> Self {
+        let mut note = self.clone();
+        let standard = convention.standard();
+        if standard.layout.writes_text() {
+            // (it has no tail: what the tail says stays in the lists)
+            note.tail = None;
+        }
+        let leg = |throat: f64| Some(Size::Leg(to_step(throat * std::f64::consts::SQRT_2, standard.size_step(mm_per_unit))));
+        for side in [&mut note.arrow_side, &mut note.other_side].into_iter().flatten() {
+            if standard.by_leg {
+                side.fillet = match side.fillet {
+                    Some(Size::Throat(throat)) => leg(throat),
+                    fillet => fillet,
+                };
+                side.size = match side.size {
+                    Some(Size::Throat(throat) | Size::DeepPenetrationThroat { nominal_mm: throat, .. }) => leg(throat),
+                    size => size,
+                };
+            }
+            side.intermittent = side.intermittent.filter(|_| standard.lengths.spots.is_some() || !side.kind.is_spot());
+            // (a row with no length, of spots, is told from one by its count)
+            if let Some(row) = side.intermittent.as_mut().filter(|_| !standard.lengths.count && side.length_mm.is_some()) {
+                row.count = None;
+            }
+        }
+        // (a plug's, a seam's and a stud's number stays: AWS writes it, outside the sign)
+        for (side, own) in [(&mut note.arrow_side, &self.arrow_side), (&mut note.other_side, &self.other_side)] {
+            if let (Some(side), Some(own)) = (side, own)
+                && side.kind.counted_outside(convention)
+            {
+                side.intermittent = own.intermittent;
+            }
+        }
+        for side in [&mut note.arrow_side, &mut note.other_side].into_iter().flatten() {
+            side.size = side.size.filter(|_| !standard.rules.no_size.contains(&side.kind));
+        }
+        if mm_per_unit.is_finite() && mm_per_unit > 0.0 { note.map_lengths(|mm| mm / mm_per_unit) } else { note }
+    }
+
+    /// Each length of the note put through `f` (its angles are none).
+    pub(crate) fn map_lengths(&self, f: impl Fn(f64) -> f64) -> Self {
+        let mut note = self.clone();
+        for side in [&mut note.arrow_side, &mut note.other_side].into_iter().flatten() {
+            side.size = side.size.map(|size| size.map(&f));
+            side.fillet = side.fillet.map(|size| size.map(&f));
+            side.length_mm = side.length_mm.map(&f);
+            side.gap_mm = side.gap_mm.map(&f);
+            side.intermittent = side.intermittent.map(|row| Intermittent { pitch_mm: f(row.pitch_mm), ..row });
+        }
+        note
+    }
+
     /// A seam's symbol drawn as the stake weld it is (laid through a flange into a web), sized by
     /// `d`, its width at the faying surface (ISO 2553:2019 5.13, Table 6 No. 5.3), or with no
     /// size while it has none. Other kinds are kept.

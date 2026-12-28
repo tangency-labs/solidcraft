@@ -898,6 +898,34 @@ fn corner_tool(own: &Side, other: &Side, at_end: bool) -> Result<Body> {
     other.laid(&region, from, to)
 }
 
+/// On a seam that closes over sharp corners ([`sharp_ring`]) the middle of the side of it farthest across from the one
+/// nearest `q`: where the other side of a weld on one stretch of it lies.
+pub(crate) fn side_across(a: &Body, fa: usize, q: [f64; 3]) -> Option<[f64; 3]> {
+    let edges = outline(cut_edges(a, fa, normal(a, fa)?));
+    let (path, _) = seam_from(a, &edges, false).filter(|(path, _)| ring(path) && has_corner(path))?;
+    let straight: Vec<([f64; 3], [f64; 3])> =
+        path.iter().filter(|run| is_straight(run)).filter_map(|run| Some((*run.first()?, *run.last()?))).collect();
+    // square to the side, from its line
+    let off = |&(p, r): &([f64; 3], [f64; 3]), q: [f64; 3]| {
+        let (d, way) = (sub(q, p), unit(sub(r, p)));
+        let on = dot(d, way);
+        let side = sub(d, scale(way, on));
+        (dot(side, side).sqrt(), on - on.clamp(0.0, dot(sub(r, p), way)))
+    };
+    let near = straight.iter().min_by(|x, y| {
+        let [x, y] = [off(x, q), off(y, q)].map(|(side, past)| side.det_hypot(past));
+        x.total_cmp(&y)
+    })?;
+    let way = unit(sub(near.1, near.0));
+    let along = |s: &&([f64; 3], [f64; 3])| {
+        let turn = cross(way, unit(sub(s.1, s.0)));
+        dot(turn, turn).sqrt() < OBLIQUE
+    };
+    let middle = |s: &([f64; 3], [f64; 3])| scale(add(s.0, s.1), 0.5);
+    let far = straight.iter().filter(along).max_by(|x, y| off(near, middle(x)).0.total_cmp(&off(near, middle(y)).0))?;
+    (off(near, middle(far)).0 > TOUCH).then(|| middle(far))
+}
+
 /// `body` with both parts cut out of it, the second one first where the kernel refuses a cut the other way;
 /// and the part it would cut out in neither order.
 fn out_of(body: &Body, [(a, _), (b, _)]: [(&Body, usize); 2]) -> Result<(Body, Option<&'static str>)> {

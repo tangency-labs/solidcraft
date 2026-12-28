@@ -61,6 +61,12 @@ fn told(built: &Interface, name: &str, a: &Body) -> Vec<String> {
     told
 }
 
+/// The two parts a weld over a contact area joins; `None` for any other weld.
+pub(crate) fn parts_in_contact<'a>(s: &WeldSettings, parts: &[(&str, &'a Body)]) -> Option<[&'a Body; 2]> {
+    let two = (s.weld_type == "interface").then(|| two(s, parts).ok()).flatten()?;
+    Some(two.map(|i| parts[i].1))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

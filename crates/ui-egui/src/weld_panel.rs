@@ -264,6 +264,9 @@ pub struct WeldPanelState {
     /// A flat face is picked, on which rows can run along an edge: round a round one they are rings.
     pub rows_on_flat: bool,
     pub size: SizeValues,
+    /// What the boxes of a weld type not shown before open with, in the panel's unit, a tack's
+    /// length and spacing with them.
+    pub opening: SizeValues,
     /// The fillet size the panel last set itself (its default, then the picked sheets' thickness, W111) with the
     /// picks it was set for: a size the user typed differs, and stays. The dialog fills it.
     pub auto_size: Option<(String, String)>,
@@ -286,8 +289,6 @@ pub struct WeldPanelState {
     pub surfacing_rows: bool,
     /// How one smooth surfacing layer's edges are chosen, a place in `LAYER_EDGES`; none: as it is built with none.
     pub smooth_edges: Option<usize>,
-    /// What the boxes of a weld type not shown before open with, in the panel's unit.
-    pub opening: SizeValues,
     /// The row width a surfacing layer opens with, in the panel's unit (`w` of the others is a seam's).
     pub opening_row: String,
     pub sheet_picked: bool,
@@ -560,6 +561,7 @@ impl Default for WeldPanelState {
             rows_along: None,
             rows_on_flat: true,
             size: SizeValues::default(),
+            opening: SizeValues { l: "5".into(), e: "40".into(), ..SizeValues::default() },
             auto_size: None,
             size_by_leg: false,
             leg_per_throat: std::f64::consts::SQRT_2,
@@ -572,7 +574,6 @@ impl Default for WeldPanelState {
             // separate rows, as a surfacing job lays them (pg2 group 5, 12 Dec)
             surfacing_rows: true,
             smooth_edges: None,
-            opening: SizeValues::default(),
             opening_row: "10.0".into(),
             sheet_picked: false,
             tangent_chain: false,
@@ -660,6 +661,8 @@ impl Default for WeldPanelState {
             overlap: String::new(),
             reference_plane: 0,
             notices: Vec::new(),
+            built: std::sync::Arc::from([]),
+            layers_matter: false,
             type_picker_open: false,
             tack_mode: 0,
             projection: Default::default(),
@@ -714,16 +717,14 @@ impl WeldPanelState {
         sections::picks(self)
     }
 
-    /// A length box's text in mm: a bare number in the panel's unit, or a number with its unit
-    /// written (the view's drag arrows write one). None for anything else.
+    /// A length box's text in mm: a bare number in the panel's unit, or numbers added or with
+    /// their unit written (the view's drag arrows write one). None for anything else, a
+    /// parameter's name too: the panel has no design to read it from.
     pub fn mm(&self, text: &str) -> Option<f64> {
-        let text = text.trim();
-        if let Some(v) = crate::ui_kit::parse_number(text) {
-            return Some(v * self.unit.1);
+        match crate::ui_kit::parse_number(text.trim()) {
+            Some(v) => Some(v * self.unit.1),
+            None => crate::prefs::parse_length_mm(text, 1.0 / self.unit.1),
         }
-        let (number, unit) = text.rsplit_once(' ')?;
-        let (_, scale) = solidcraft_engine::doc::expr::unit_info(unit.trim())?;
-        crate::ui_kit::parse_number(number).map(|v| v * scale)
     }
 
     /// A length in mm as a box shows it: a bare number in the panel's unit, to a millionth of it.
@@ -732,9 +733,21 @@ impl WeldPanelState {
     }
 
     /// A box's text for a key read in mm whatever the design (the spans' `length_mm`,
-    /// `pitch_mm`): a bare number gets the panel's unit written; anything else goes as typed.
+    /// `pitch_mm`): a bare number gets the panel's unit written, numbers added go worked out;
+    /// anything else goes as typed.
     pub fn sent(&self, text: &str) -> String {
-        if self.unit.0 != "mm" && crate::ui_kit::parse_number(text).is_some() { format!("{} {}", text.trim(), self.unit.0) } else { text.to_owned() }
+        if self.unit.0 == "mm" {
+            text.to_owned()
+        } else if crate::ui_kit::parse_number(text).is_some() {
+            format!("{} {}", text.trim(), self.unit.0)
+        } else {
+            self.mm(text).map_or_else(|| text.to_owned(), |mm| format!("{mm} mm"))
+        }
+    }
+
+    /// The boxes of a weld type not shown before: a tack's own are empty until it is picked.
+    fn opening_sizes(&self) -> SizeValues {
+        SizeValues { l: String::new(), e: String::new(), ..self.opening.clone() }
     }
 
     /// The panel set to the design's unit `unit` (name, mm per unit) on a new weld: its starting
@@ -744,14 +757,15 @@ impl WeldPanelState {
             return;
         }
         self.unit = unit;
-        let s = &mut self.size;
+        let s = &mut self.opening;
         for text in [
             &mut s.a,
-            &mut s.z,
             &mut s.h,
             &mut s.d,
             &mut s.t,
             &mut s.w,
+            &mut s.l,
+            &mut s.e,
             &mut self.span_pitch,
             &mut self.span_length,
             &mut self.span_gap,
@@ -762,7 +776,11 @@ impl WeldPanelState {
                 *text = round(text);
             }
         }
-        self.opening = self.size.clone();
+        // the leg of that throat: rounded on its own it was another weld (0.1 opened at 0.2, B5-U8)
+        if let Some(a) = crate::ui_kit::parse_number(&self.opening.a) {
+            self.opening.z = format!("{}", (a * std::f64::consts::SQRT_2 * 1e6).round() / 1e6);
+        }
+        self.size = self.opening_sizes();
         // the pitch from the round length and gap, which the panel shows (Gap is the default)
         if let (Some(length), Some(gap)) = (crate::ui_kit::parse_number(&self.span_length), crate::ui_kit::parse_number(&self.span_gap)) {
             self.span_pitch = format!("{}", ((length + gap) * 1e6).round() / 1e6);
@@ -1281,14 +1299,8 @@ impl WeldPanelState {
             }
     }
 
-    /// Whether the bead takes blended toes: a fillet's, a groove weld's, and an edge weld's on a mitre,
-    /// which is the groove weld's bead there (AlexanderMech, 19 Dec).
-    pub fn blends(&self) -> bool {
-        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt) || (self.weld_type == WeldType::Edge && self.mitre_joint)
-    }
-
     /// What can lie in the root of the weld as it is set, as weld.create allows it: a spacer in a groove welded from both
-    /// sides, a consumable insert in one welded through from one side with no backing (ISO
+    /// sides, a consumable insert in one welded through from one side with no backing and no root height asked (ISO
     /// 2553:2019 Table 3 No. 8 and 9).
     pub fn root_insert_offered(&self) -> Option<&'static str> {
         if self.weld_type != WeldType::Butt || self.is_other {
@@ -1298,13 +1310,19 @@ impl WeldPanelState {
         if self.both_sides || (self.floating && matches!(self.groove_name(), "x" | "k" | "uu" | "jj")) {
             return Some("spacer");
         }
-        let bare = matches!(self.root, 0 | 1);
+        let bare = self.root == 0 || (self.root == 1 && self.root_height.trim().is_empty());
         (bare && !self.partial_penetration).then_some("consumable")
     }
 
     /// What lies in the root: what is asked, where the weld can have it.
     pub fn root_insert(&self) -> Option<&'static str> {
         self.root_insert_offered().filter(|offered| self.root_insert == *offered)
+    }
+
+    /// Whether the bead takes blended toes: a fillet's, a groove weld's, and an edge weld's on a mitre,
+    /// which is the groove weld's bead there (AlexanderMech, 19 Dec).
+    pub fn blends(&self) -> bool {
+        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt) || (self.weld_type == WeldType::Edge && self.mitre_joint)
     }
 
     /// Whether the weld is a groove weld with a fillet on top.
@@ -1427,6 +1445,11 @@ impl WeldPanelState {
     pub fn second_height(&self) -> &str {
         Some(self.size.h2.trim()).filter(|v| !v.is_empty()).unwrap_or_else(|| self.second_height_default())
     }
+    /// Whether the second half's height, while none is typed, is one typed for the first half: in
+    /// the panel's unit, where [`HALF_HEIGHT`] is mm.
+    pub fn second_follows_first(&self) -> bool {
+        curved(self.face) && !self.size.h1.trim().is_empty()
+    }
     /// The second half's height before one is typed: the first half's where that half has a
     /// height (not flat), else [`HALF_HEIGHT`], so a flat first half's leftover draft is not
     /// carried over.
@@ -1463,6 +1486,7 @@ impl WeldPanelState {
             self.overlap = draft.overlap;
             return;
         }
+        self.size = self.opening_sizes();
         // An edge weld's width is asked only when typed: left empty, the cap spans the stack.
         if weld_type == WeldType::Edge {
             self.size.w.clear();
@@ -1479,12 +1503,7 @@ impl WeldPanelState {
             self.size.t.clear();
         }
         if weld_type == WeldType::Tack {
-            if self.size.l.trim().is_empty() {
-                self.size.l = "5".into();
-            }
-            if self.size.e.trim().is_empty() {
-                self.size.e = "40".into();
-            }
+            (self.size.l, self.size.e) = (self.opening.l.clone(), self.opening.e.clone());
         }
         // "Standard" (no surface finish given) is every type's default (30 Nov, weld playground);
         // an edge weld's is flat, flush with the plates (7 Dec).

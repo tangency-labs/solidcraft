@@ -5,10 +5,14 @@
 //! (`WeldRecord.symbol_place`, `weld.symbol.place`), and the drawing is the weld panel's own
 //! (`symbol_drawing::Weld::draw`, painted by [`crate::weld_symbol_paint`]).
 //!
-//! - The arrow touches the joint (its middle, or where `along` puts it); the leader runs from the
+//! - The arrow touches the joint where a bead lies (at its middle or the bead nearest it, W555, or where
+//!   `along` puts it); the leader runs from the
 //!   symbol's elbow, which sits where the saved offset puts it, else up and to the right of the
 //!   arrow.
 //! - The symbol faces the screen and keeps its size at any zoom, as notes and frames do.
+//! - One at its default place that would lie over another weld's symbol moves up or down clear of
+//!   it, once the view stands still (W532): while it moves, each keeps its place by its arrow. One
+//!   at a place the user chose never moves.
 //! - A click on a symbol selects its weld (as its Welds row does), a double-click opens it in the
 //!   Weld panel (W17).
 //! - Dragging a symbol moves its elbow (`weld.symbol.place {offset}`), on the plane of the joint's
@@ -50,6 +54,21 @@ const PIXELS_PER_UNIT: f32 = 1.0;
 const ELBOW_OUT: f32 = 36.0;
 const ELBOW_UP: f32 = 28.0;
 
+/// The gap left between two welds' symbols, screen points (as between the measured distances' labels).
+const CLEAR: f32 = 4.0;
+/// How many places are tried each way for a symbol to be clear of the others: five symbols at one
+/// place are told apart. With more (a design zoomed far out) it stays where it is.
+const CLEAR_TRIES: usize = 3;
+
+/// How far one view's symbols were moved clear of each other when it last stood still.
+#[derive(Default)]
+pub(crate) struct Aside {
+    rest: crate::viewport::CameraRest,
+    /// Screen points down (below 0: up), by weld id and which of its symbols; none for one not
+    /// moved. None: nothing drawn in this view yet, so its first frame does not wait.
+    moved: Option<BTreeMap<(u64, usize), f32>>,
+}
+
 /// A lit symbol's glow (selected, dragged or open in the panel): its leader and its lines this
 /// many times as wide, in the selection blue at this opacity, under the ink.
 const GLOW_WIDTH: f64 = 3.5;
@@ -61,6 +80,7 @@ pub(crate) struct Shown {
     pub(crate) id: u64,
     /// W<number>, or the weld's label.
     pub(crate) name: String,
+    /// As it is built and as its convention and the design's unit write it ([`weld::Weld::shown`]).
     symbol: weld::Weld,
     convention: weld::Convention,
     /// Where it stands now; None: its joint is no longer found between its parts.
@@ -265,7 +285,11 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
         // a symbol deleted from the model has no row and is not drawn (W87)
         .filter(|record| !record.symbol_deleted)
         .filter_map(|record| {
-            let symbol = record.symbol.clone().or_else(|| record.settings.symbol().ok())?;
+            let convention = record.settings.convention().ok()?;
+            // what is built, not what was asked (B29-4 to 7): its beads not built yet tell nothing
+            let told = app.session.weld_notices(record.id);
+            let told = told.as_deref().unwrap_or_default();
+            let symbol = record.settings.symbol_in_view(record.symbol.as_ref(), told, || corners_of(record, &parts), unit)?;
             // a seam on a skin over a web is a stake weld: its own symbol, sized at the faying
             // surface as the parts stand now
             let symbol = if solidcraft_engine::doc::weld_build::seam_is_stake(&record.settings, &parts) {
@@ -301,7 +325,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     TIES.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     CORNERS.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     let shown = Arc::new(shown);
-    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, shown.clone())));
+    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, key.2, shown.clone())));
     shown
 }
 
@@ -372,27 +396,50 @@ fn sign(kind: weld::Kind) -> Option<&'static str> {
 
 /// What weld symbol `w`'s row says after its weld's name (W87): each side's size, its shape's sign
 /// and its length (count×length (pitch)) as the symbol writes them, then the tail: "a3 ⊿ 5×10 (30)
-/// 135". A sign the font cannot draw (`draws`) is written as the weld type's name.
+/// 135". A sign the font cannot draw (`draws`) is written as the weld type's name. A weld whose runs are of several sizes
+/// names each once, "a1.4 ⊿ + a3 ⊿", as its symbols do. A standard that writes a text has it as it is, its leg's sign as
+/// the font has one.
 pub(crate) fn caption(w: &Shown, draws: impl Fn(&str) -> bool) -> String {
     // the texts the symbol places, at a size only their order is read from
-    let style = weld::Style { height_mm: 3.5, width_mm: 0.35 };
-    let Ok(drawing) = w.symbol.draw(w.convention, style, format_number, |text, h| text.chars().count() as f64 * h * 0.6) else {
-        return w.name.clone();
-    };
-    let texts = |role: weld::TextRole| drawing.text.iter().filter(move |t| t.role == role).map(|t| t.text.as_str());
-    let mut parts: Vec<String> = vec![w.name.clone()];
-    for (side, shape) in [(weld::Side::Arrow, &w.symbol.arrow_side), (weld::Side::Other, &w.symbol.other_side)] {
-        let Some(shape) = shape else { continue };
-        let mut words: Vec<String> = texts(weld::TextRole::Size(side)).map(str::to_owned).collect();
-        words.push(match sign(shape.kind).filter(|s| draws(s)) {
-            Some(s) => s.to_owned(),
-            None => crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.weld_type)),
-        });
-        words.extend(texts(weld::TextRole::Length(side)).map(str::to_owned));
-        parts.push(words.join(" "));
+    let symbols: Vec<&weld::Weld> = if w.runs.is_empty() { vec![&w.symbol] } else { w.runs.iter().map(|(_, symbol, _)| symbol).collect() };
+    let (mut said, mut tail): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for symbol in symbols {
+        if let Ok(text) = symbol.shelf_text(w.convention, format_number) {
+            let leg = weld::LEG_SIGN.to_string();
+            let text = if draws(&leg) { text } else { text.replace(&leg, "⊿") };
+            if !said.contains(&text) {
+                said.push(text);
+            }
+            continue;
+        }
+        let style = weld::Style { height_mm: 3.5, width_mm: 0.35 };
+        let Ok(drawing) = symbol.draw(w.convention, style, format_number, |text, h| text.chars().count() as f64 * h * 0.6) else {
+            return w.name.clone();
+        };
+        let texts = |role: weld::TextRole| drawing.text.iter().filter(move |t| t.role == role).map(|t| t.text.as_str());
+        let mut sides: Vec<String> = Vec::new();
+        for (side, shape) in [(weld::Side::Arrow, &symbol.arrow_side), (weld::Side::Other, &symbol.other_side)] {
+            let Some(shape) = shape else { continue };
+            let mut words: Vec<String> = texts(weld::TextRole::Size(side)).map(str::to_owned).collect();
+            words.push(match (w.convention.standard().sign)(shape.kind).ok().and_then(sign).filter(|s| draws(s)) {
+                Some(s) => s.to_owned(),
+                None => crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.weld_type)),
+            });
+            if shape.fillet.is_some() {
+                words.extend(texts(weld::TextRole::Fillet(side)).map(str::to_owned));
+                words.extend(sign(weld::Kind::Fillet).filter(|s| draws(s)).map(str::to_owned));
+            }
+            words.extend(texts(weld::TextRole::Length(side)).map(str::to_owned));
+            sides.push(words.join(" "));
+        }
+        let sides = sides.join(" ");
+        if !sides.is_empty() && !said.contains(&sides) {
+            said.push(sides);
+        }
+        tail = texts(weld::TextRole::Tail).map(str::to_owned).collect();
     }
-    parts.extend(texts(weld::TextRole::Tail).map(str::to_owned));
-    parts.join(" ")
+    let sizes = (!said.is_empty()).then(|| said.join(" + "));
+    std::iter::once(w.name.clone()).chain(sizes).chain(tail).collect::<Vec<_>>().join(" ")
 }
 
 /// Where weld `id`'s symbol's own ink was drawn last (screen).
@@ -450,9 +497,10 @@ fn facing(proj: &Proj, axis: [f64; 3]) -> f64 {
 
 /// What a press on a weld symbol's arrowhead at `at` slides: the weld, the plane through the run's
 /// start spanned by the run (its x) and whichever of the joint's other two axes faces the screen
-/// more, where the arrow is now in it, and the run's length. None off an arrowhead, and for a weld
-/// at a point, whose arrow has nowhere to slide.
-pub(crate) fn arrow_drag(proj: &Proj, at: Pos2) -> Option<(u64, cad_values::Plane, cad_values::Vec2, f64)> {
+/// more, where the arrow is now in it, and the run's length; and the symbol's offset from the arrow where
+/// the one saved is from the run's middle, so that the slide starts with the symbol where it stands. None off
+/// an arrowhead, and for a weld at a point, whose arrow has nowhere to slide.
+pub(crate) fn arrow_drag(proj: &Proj, at: Pos2) -> Option<(u64, cad_values::Plane, cad_values::Vec2, f64, Option<[f64; 3]>)> {
     let drawn = arrow_at(at)?;
     let run = drawn.stand.tie.run;
     let length = solidcraft_feature_weld::symbol_place::length([0, 1, 2].map(|i| run[1][i] - run[0][i]));
@@ -476,14 +524,13 @@ pub(crate) fn symbol_drag(proj: &Proj, at: Pos2) -> Option<(u64, cad_values::Pla
     let drawn = symbol_at(at).or_else(|| arrow_at(at))?;
     let frame = drawn.stand.tie.frame();
     let axis = |i: usize| Vec3::from(frame[i]);
-    let across = (0..3).max_by(|&a, &b| facing(proj, frame[a]).total_cmp(&facing(proj, frame[b])))?;
-    let axes = match across {
-        0 => [1, 2, 0],
-        1 => [0, 2, 1],
-        _ => [0, 1, 2],
-    };
-    let offset = drawn.offset.unwrap_or_default();
-    let plane = cad_values::Plane { origin: Vec3::from(drawn.stand.at.arrow) + axis(across) * offset[across], x: axis(axes[0]), y: axis(axes[1]) };
+    let axes = facing_axes(proj, frame)?;
+    let across = axes[2];
+    // (measured from where the saved offset is, which may not be the arrow)
+    let ahead = drawn.stand.at.ahead;
+    let offset = drawn.offset.unwrap_or([ahead, 0.0, 0.0]);
+    let from = Vec3::from(drawn.stand.at.arrow) - axis(0) * ahead;
+    let plane = cad_values::Plane { origin: from + axis(across) * offset[across], x: axis(axes[0]), y: axis(axes[1]) };
     let from = match drawn.offset {
         Some(o) => cad_values::Vec2::new(o[axes[0]], o[axes[1]]),
         // The default elbow is a place on the screen: where it meets the plane.
@@ -493,6 +540,26 @@ pub(crate) fn symbol_drag(proj: &Proj, at: Pos2) -> Option<(u64, cad_values::Pla
         }
     };
     Some((drawn.id, plane, axes, from, offset[across]))
+}
+
+/// How far down (below 0: up) a symbol drawn at `ink` moves to lie clear of the symbols `taken`: the
+/// shorter way, up where they are about as long, so that two at one place do not swap as the view
+/// turns. 0 where it is clear, and where no way is found.
+pub(crate) fn clear_of(ink: egui::Rect, taken: &[egui::Rect]) -> f32 {
+    let way = |up: bool| {
+        let mut by: f32 = 0.0;
+        for _ in 0..CLEAR_TRIES {
+            let at = ink.translate(vec2(0.0, by));
+            let Some(hit) = taken.iter().find(|r| r.intersects(at)) else { return Some(by) };
+            by = if up { hit.top() - CLEAR - ink.bottom() } else { hit.bottom() + CLEAR - ink.top() };
+        }
+        None
+    };
+    match (way(true), way(false)) {
+        (Some(up), Some(down)) if down + CLEAR < -up => down,
+        (Some(by), _) | (None, Some(by)) => by,
+        (None, None) => 0.0,
+    }
 }
 
 /// Each weld's symbol at its joint: the leader from the elbow to the arrow on the joint, and the
@@ -563,8 +630,34 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 None => Some(arrow + vec2(ELBOW_OUT, -ELBOW_UP) * scale as f32),
             };
             let Some(elbow) = elbow else { continue };
-            let head = base as f32 * pixels_per_mm;
-            let to_screen = |p: [f64; 2]| elbow + vec2(p[0] as f32, -p[1] as f32) * pixels_per_mm;
+            let stacked = (lines.len() > 1).then(|| draw_on(&lines, &tail, elbow - arrow));
+            let drawing = if let Some(Ok(stacked)) = &stacked { stacked } else { &drawing };
+            let (head, half) = (base as f32 * pixels_per_mm, convention.standard().layout.half_arrow());
+            let from = move |elbow: Pos2| move |p: [f64; 2]| elbow + vec2(p[0] as f32, -p[1] as f32) * pixels_per_mm;
+            let laid = crate::weld_symbol_paint::laid(drawing, from(elbow), pixels_per_mm, ink, 1.0, &family, painter);
+            let (mut shapes, mut ink_box) = laid.unwrap_or((Vec::new(), egui::Rect::NOTHING));
+            let down = match place.elbow {
+                Some(_) => 0.0,
+                None if moving => kept.moved.as_ref().and_then(|m| m.get(&(w.id, nth)).copied()).unwrap_or(0.0),
+                None => clear_of(ink_box, taken.get(..others).unwrap_or_default()),
+            };
+            let aside = vec2(0.0, down);
+            if down != 0.0 {
+                moved.insert((w.id, nth), down);
+                shapes.iter_mut().for_each(|shape| shape.translate(aside));
+                ink_box = ink_box.translate(aside);
+            }
+            let elbow = elbow + aside;
+            // (moved clear of another symbol, several lines run on the way the arrow line comes now: down
+            // where the elbow is below the arrow, else the last operation would stand nearest it)
+            let again = (down != 0.0 && lines.len() > 1).then(|| draw_on(&lines, &tail, elbow - arrow));
+            let drawing = if let Some(Ok(again)) = &again { again } else { drawing };
+            if again.is_some()
+                && let Some(laid) = crate::weld_symbol_paint::laid(drawing, from(elbow), pixels_per_mm, ink, 1.0, &family, painter)
+            {
+                (shapes, ink_box) = laid;
+            }
+            let bend = if look.jogged == Some(true) { bend_of(proj, symbol, &place, elbow, arrow) } else { None };
             // selected, dragged or open in the panel: a faint selection-blue glow along the leader
             // and the symbol's own lines, under the ink (no box behind it, 14 Dec)
             if glow {
@@ -585,6 +678,9 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         if all.is_positive() {
             crate::scenario::publish_target(&format!("weld_symbol:{}", w.id), all);
         }
+    }
+    if !moving {
+        kept.moved = Some(moved);
     }
 }
 

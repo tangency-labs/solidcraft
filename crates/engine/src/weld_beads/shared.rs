@@ -10,9 +10,7 @@ use super::{Aabb3, Building, Built, WeldBeads, apart, build, cut_short, shape_of
 use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldRecord, WeldSettings};
-use solidcraft_doc::weld_build::{
-    LessShared, TOUCH, WeldNotice, end_corners, joints_laid, less_shared, round_corner, smooth_corners, still_bare,
-};
+use solidcraft_doc::weld_build::{LessShared, TOUCH, WeldNotice, end_corners, joints_laid, less_shared, round_corner, smooth_corners, still_bare};
 use solidcraft_doc::weld_follow::{follow_picks, weld_workers};
 use solidcraft_doc::{ModelBody, ModelState};
 use std::collections::{BTreeMap, BTreeSet};
@@ -215,6 +213,10 @@ pub(super) struct Shared {
     turn: u64,
     left: BTreeMap<u64, (Against, LessShared)>,
     due: BTreeMap<u64, Against>,
+    /// What [`WeldBeads::building`] says is being done is cuts alone, which no command needs.
+    pub(super) cutting: bool,
+    /// Beads are out of date and wait for what is being done to end.
+    pub(super) behind: bool,
 }
 
 /// Whether `bodies` are the solids of `beads`, whatever their colour.
@@ -250,11 +252,6 @@ impl Shared {
     /// turns a corner to one of another size.
     pub(super) fn told(&self, id: u64, beads: &[ModelBody]) -> Vec<WeldNotice> {
         self.left.get(&id).filter(|(of, _)| same(&of.own, beads)).map(|(_, cut)| told_of(cut)).unwrap_or_default()
-    }
-
-    /// The cut kept for weld `id`, where it is `against`'s.
-    fn kept(&self, id: u64, against: &Against) -> Option<LessShared> {
-        self.left.get(&id).filter(|(of, _)| of.is(against)).map(|(_, cut)| cut.clone())
     }
 
     /// Whether anything is [`Shared::told`].
@@ -364,8 +361,8 @@ impl WeldBeads {
             if let Some(bodies) = bodies.get(id) {
                 return Some((*id, true, bodies.iter().collect()));
             }
-            let built = self.built.get(id).filter(|b| b.failed.is_none() && takes_part(&b.settings))?;
-            let there = !self.early.contains(id);
+            let built = self.built.get(id).filter(|b| b.lost() == 0 && takes_part(&b.settings))?;
+            let there = !self.early.contains(id) && self.put_aside(*id).is_none();
             Some((*id, false, built.beads.as_deref().ok().filter(|_| there)?.iter().map(|b| &b.body).collect()))
         };
         let metal: Vec<(u64, bool, Vec<&Body>)> = made.iter().filter_map(laid).collect();
@@ -515,8 +512,8 @@ impl Session {
             let beads = if made {
                 bodies.remove(&w.id)?
             } else {
-                let there = !w.suppressed && !held.early.contains(&w.id);
-                let built = held.built.get(&w.id).filter(|b| there && b.failed.is_none())?;
+                let there = !w.suppressed && !held.early.contains(&w.id) && held.put_aside(w.id).is_none();
+                let built = held.built.get(&w.id).filter(|b| there && b.lost() == 0)?;
                 built.beads.as_ref().ok()?.iter().map(|b| b.body.clone()).collect()
             };
             Some(CornerNeighbour { settings: w.settings.clone(), beads, made })

@@ -16,7 +16,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, apply_point, apply_vector, expr::Kind, mat_inverse, mat_mul, rigid};
 use solidcraft_engine::geom::{Aabb3, Mesh};
-use solidcraft_engine::weld_beads::CarriedWeld;
+use solidcraft_engine::weld_beads::{CarriedWeld, Strips};
 
 use crate::{
     SolveApp,
@@ -82,9 +82,12 @@ struct Cached {
     points: Option<Vec<Vec3>>,
     /// The bodies are copied: a copy carries no weld.
     copy: bool,
-    /// The welds the moved bodies carry, with their beads' looks: drawn moved with them, red
-    /// where the move takes them past their gap tolerance (weld playground 4f).
-    welds: Vec<(CarriedWeld, Vec<Look>)>,
+    /// The welds the moved bodies carry, with their beads' meshes as the view draws them and
+    /// their looks: drawn moved with them, red where the move takes them past their gap tolerance
+    /// (weld playground 4f).
+    welds: Vec<(CarriedWeld, Vec<(Arc<Mesh>, Look)>)>,
+    /// Whether the looks were read with the process textures on.
+    textures: bool,
 }
 
 /// Whether `commands` are a Move's preview (the one command this module draws).
@@ -206,10 +209,10 @@ impl Cached {
     /// The carried welds' beads moved by `motion`: in their own look where they still fit, in the
     /// error red where not. No ghost and no picked outline: the beads are not what was picked.
     fn draw_welds(&self, scene: &mut GpuScene, motion: &Mat, colors: Colors, fits: &[bool], bounds: &mut Aabb3) {
-        let red: Look = (crate::viewport::c4(solidcraft_theme::Tokens::get().error), Vec::new());
-        for ((weld, looks), fits) in self.welds.iter().zip(fits) {
-            for (bead, look) in weld.beads.iter().zip(looks) {
-                draw(scene, &bead.mesh(), if *fits { look } else { &red }, motion, colors, None, bounds);
+        let red = Look { body: crate::viewport::c4(solidcraft_theme::Tokens::get().error), faces: Vec::new(), texture: None };
+        for ((_, beads), fits) in self.welds.iter().zip(fits) {
+            for (mesh, look) in beads {
+                draw(scene, mesh, if *fits { look } else { &red }, motion, colors, None, bounds);
             }
         }
     }
@@ -363,17 +366,27 @@ impl MovePreview {
             }
         };
         let hidden_edges = app.preferences.show_selected_hidden_edges;
+        let textures = app.preferences.process_textures;
         if self.cached.as_ref().is_none_or(|c| {
             c.revision != app.session.revision
                 || !Arc::ptr_eq(&c.document, &app.session.doc)
                 || c.names != names
                 || c.hidden_edges != hidden_edges
                 || c.copy != copy
+                || c.textures != textures
         }) {
             let state = crate::open_meshing::session_world(&app.session);
             let drawn: Vec<&solidcraft_engine::doc::ModelBody> = names.iter().map(|n| state.body(n)).collect::<Option<_>>()?;
             let meshes: Vec<Arc<Mesh>> = drawn.iter().map(|b| b.mesh()).collect();
-            let looks: Vec<Look> = drawn.iter().map(|b| crate::viewport::body_face_rgba(app, b)).collect();
+            let bead_looks = if textures { app.session.weld_bead_looks() } else { Default::default() };
+            let look_of = |b: &solidcraft_engine::doc::ModelBody, mesh: &Arc<Mesh>| {
+                let (body, faces) = crate::viewport::body_face_rgba(app, b);
+                let texture = bead_looks
+                    .get(&b.name)
+                    .map(|&(look, own)| (look, own, crate::viewport::bead_strips(app, &b.name, mesh, look.puddles.is_some())));
+                Look { body, faces, texture }
+            };
+            let looks: Vec<Look> = drawn.iter().zip(&meshes).map(|(b, mesh)| look_of(b, mesh)).collect();
             let triangles = meshes.iter().map(|m| m.triangles.len()).sum();
             // A component's copy moves in the world (`occurrence.move`), so its bodies take the world's.
             let mut frames = placed_frames(app, &bodies);
@@ -382,8 +395,13 @@ impl MovePreview {
             let welds = welds
                 .into_iter()
                 .map(|weld| {
-                    let looks = weld.beads.iter().map(|b| crate::viewport::body_face_rgba(app, b)).collect();
-                    (weld, looks)
+                    let bead = |b| {
+                        let mesh = crate::viewport::drawn_mesh(app, b);
+                        let look = look_of(b, &mesh);
+                        (mesh, look)
+                    };
+                    let beads = weld.beads.iter().map(bead).collect();
+                    (weld, beads)
                 })
                 .collect();
             self.cached = Some(Cached {
@@ -400,6 +418,7 @@ impl MovePreview {
                 points: None,
                 copy,
                 welds,
+                textures,
             });
         }
         let cache = self.cached.as_mut()?;
@@ -512,29 +531,57 @@ fn ghost(scene: &mut GpuScene, mesh: &Mesh, removed: crate::gpu::PaletteIndex) {
     }
 }
 
-/// A body's own colour and each of its faces' (`viewport::body_face_rgba`).
-type Look = ([u8; 4], Vec<[u8; 4]>);
+/// A body's own colour and each of its faces' (`viewport::body_face_rgba`), and a weld bead's
+/// texture.
+struct Look {
+    body: [u8; 4],
+    faces: Vec<[u8; 4]>,
+    texture: Option<Texture>,
+}
+
+/// A weld bead's process texture (W73): its process's look, the colour of its own its weld has, and
+/// how the mesh drawn lies along the bead.
+type Texture = (solidcraft_engine::doc::weld_process::Look, Option<[u8; 3]>, Arc<Strips>);
 
 /// `mesh` moved by `m`, in its own look (`look`: a move makes no new surface, and what moves
 /// keeps its appearance), with its edges, and outlined as picked as the view outlines it before
 /// it moves (`viewport::moved_body_outline`): the same all through the move, dragged or not,
 /// whatever the move type.
 fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors, outline: Option<bool>, bounds: &mut Aabb3) {
-    let body = scene.color(look.0);
-    let faces: Vec<_> = look.1.iter().map(|c| scene.color(*c)).collect();
+    let body = scene.color(look.body);
+    let faces: Vec<_> = look.faces.iter().map(|c| scene.color(*c)).collect();
     // A body with no edge to draw (a sphere, a mesh without edges) keeps its faces, so it never
     // vanishes: the view's silhouettes are only those of the bodies that stand.
     let wireframe = colors.wireframe() && mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei));
+    // a bead's textured faces: a palette entry each, as each one's width scales its texture
+    let mut textured = std::collections::BTreeMap::new();
+    if let Some((process, own, strips)) = &look.texture {
+        let palette = Arc::make_mut(&mut scene.palette);
+        for (face, width) in &strips.widths {
+            // (the palette full: the face stays in its plain colour)
+            let Some(slot) = palette.own_entry(look.faces.get(*face as usize).copied().unwrap_or(look.body)) else { break };
+            let strip = Some(process.shader_numbers(*width, strips.length, *own));
+            palette.set_material(slot, crate::gpu::Material { strip, ..Default::default() });
+            textured.insert(*face, slot);
+        }
+    }
     for (ti, t) in mesh.triangles.iter().enumerate() {
         // Wireframe draws no faces; the extent below is still the moved body's.
-        let colour = mesh.tri_face.get(ti).and_then(|f| faces.get(*f as usize)).copied().unwrap_or(body);
-        for k in t {
+        let face = mesh.tri_face.get(ti).copied();
+        let colour = face.and_then(|f| faces.get(f as usize)).copied().unwrap_or(body);
+        let places = look.texture.as_ref().and_then(|(.., strips)| *strips.corners.get(ti)?);
+        let along = places.zip(face.and_then(|f| textured.get(&f).copied()));
+        for (corner, k) in t.iter().enumerate() {
             let i = *k as usize;
             if let (Some(p), Some(n)) = (mesh.positions.get(i), mesh.normals.get(i)) {
                 let p = apply_point(m, *p);
                 bounds.add(p);
                 if !wireframe {
-                    scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                    let n = apply_vector(m, *n).to_f32();
+                    match along.and_then(|(places, slot)| Some((*places.get(corner)?, slot))) {
+                        Some((place, slot)) => scene.tri_strip(p.to_f32(), n, slot, crate::gpu::strip_value(place)),
+                        None => scene.tri(p.to_f32(), n, colour),
+                    }
                 }
             }
         }
@@ -669,6 +716,7 @@ mod tests {
             points: None,
             copy: false,
             welds: Vec::new(),
+            textures: false,
         };
         assert!(none.within_reach());
         assert!(none.moved_bounds(&IDENTITY).is_empty());
@@ -1134,11 +1182,30 @@ mod tests {
             json!({"face":p,"body":name,"index":index})
         };
         let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"fillet","process":"135","size":{"a":4},"picks":{"line":line}})).unwrap();
         let _ = s.with_weld_beads(s.world_state().unwrap());
         let mut app = SolveApp::new(s, Services::default());
         app.set_origin_shown(false);
         app
+    }
+
+    /// W532: a moved part's weld bead keeps its process's texture, every face of it as where it
+    /// stands, built where it lands and as a layer; not with the preference off.
+    #[test]
+    fn a_moved_weld_bead_keeps_its_process_s_texture() {
+        let cmds = [("solid.move".to_string(), json!({"bodies": ["Stem"], "translate": [0, 0, 5]}))];
+        let textured = |scene: &GpuScene| scene.palette.materials().iter().filter(|m| m.strip.is_some()).count();
+        let (mut plain, gpu) = (welded_tee(), on_gpu(welded_tee()));
+        let c = colors(&plain);
+        let carried = plain.session.welds_carried_by(&plain.session.world_state().unwrap(), &["Stem".to_string()]);
+        let faces: usize = carried[0].beads.iter().map(|b| b.body.face_count()).sum();
+        assert!(faces > 0);
+        let mut pv = MovePreview::default();
+        assert_eq!(textured(&pv.compute(&plain, &cmds, c).unwrap().unwrap().scene), faces);
+        let (_, moving) = MovePreview::default().compute(&gpu, &cmds, c).unwrap().unwrap().layer.unwrap().scenes.unwrap();
+        assert_eq!(textured(&moving), faces, "as a layer");
+        plain.preferences.process_textures = false;
+        assert_eq!(textured(&pv.compute(&plain, &cmds, c).unwrap().unwrap().scene), 0, "the switch is off");
     }
 
     /// Weld playground 4f: a moved part's weld goes with it, its bead left out where it stood. The

@@ -155,12 +155,23 @@ fn placeholder<'a>(weld_type: WeldType, letter: &str, leg: &'a str) -> &'a str {
     }
 }
 
+/// What each of `letters`' boxes shows while it is empty: [`placeholder`]'s millimetres in the
+/// panel's unit, `leg` (in it already) for an unequal leg or a groove's thickness.
+pub(super) fn stand_ins(state: &WeldPanelState, letters: &[&'static str], leg: &str) -> Vec<String> {
+    let shown = |letter: &str| {
+        let text = placeholder(state.weld_type, letter, leg);
+        let mm = if matches!(letter, "z1" | "z2" | "t" | "n") { None } else { text.parse::<f64>().ok() };
+        mm.map_or_else(|| text.to_owned(), |mm| state.shown(mm))
+    };
+    letters.iter().copied().map(shown).collect()
+}
+
 /// One labelled row for each of `letters`, in that order, over the panel's own size boxes, and
-/// the panel's request for the keyboard. `leg` is what an empty unequal-leg box shows.
+/// the panel's request for the keyboard. `empty` is what each box shows empty ([`stand_ins`]).
 pub(super) fn size_rows<'a>(
     state: &'a mut WeldPanelState,
     letters: &[&'static str],
-    leg: &'a str,
+    empty: &'a [String],
 ) -> (Vec<SizeRow<'a>>, &'a mut Option<&'static str>) {
     let (weld_type, face, projected) = (state.weld_type, state.face, state.projection_label());
     // (a size held by an edge is told with its reason, and is not the one proposed)
@@ -186,14 +197,14 @@ pub(super) fn size_rows<'a>(
         ("o", Some(&mut state.overlap)),
     ];
     let mut rows: Vec<SizeRow<'_>> = Vec::new();
-    for letter in letters.iter().copied() {
+    for (letter, empty) in letters.iter().copied().zip(empty) {
         if let Some(value) = boxes.iter_mut().find(|slot| slot.0 == letter).and_then(|slot| slot.1.take()) {
             rows.push(SizeRow {
                 name: letter,
                 label: projected.filter(|_| letter == "d").unwrap_or_else(|| words(weld_type, face, letter)),
                 letter: Some(letter),
                 value,
-                placeholder: placeholder(weld_type, letter, leg),
+                placeholder: empty,
                 unit: if letter == "n" { tr!("ui.weld.unit.count") } else { unit },
                 hint: (weld_type == WeldType::Spot && pressed && letter == "d").then_some("ui.weld.size.proposed"),
             });
@@ -473,14 +484,15 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
         let figure_state = crate::weld_figures::from_panel(state);
         // what an empty leg box, or a floating groove's empty thickness box, stands for
         let leg = match state.weld_type {
-            WeldType::Butt => tidy(solidcraft_engine::doc::weld_float::basic_depth(state.groove_name())),
+            WeldType::Butt => state.shown(solidcraft_engine::doc::weld_float::basic_depth(state.groove_name())),
             _ => kept_leg_text(state),
         };
         let before = (state.weld_type == WeldType::Fillet || state.fillet_on_top()).then(|| equal_size(state).to_owned());
         // (the section sketch names a leg or a width, which a relief filled has not)
         let sketch = (!state.fills_relief()).then_some((figure, figure_state));
         if sketch.is_some() || !letters.is_empty() {
-            let (rows, focus) = size_rows(state, &letters, &leg);
+            let empty = stand_ins(state, &letters, &leg);
+            let (rows, focus) = size_rows(state, &letters, &empty);
             render(
                 sink,
                 [Field::accessory(

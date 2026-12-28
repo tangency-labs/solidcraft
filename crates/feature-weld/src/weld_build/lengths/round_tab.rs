@@ -9,9 +9,7 @@ use solidcraft_kernel::Body;
 
 use super::{ALONG, Path, Placement, Whole, first_pick, lay, off_bead, picked, placement, whole, whole_of};
 use crate::weld::WeldSettings;
-use crate::weld_build::{
-    BuiltWeld, WeldTask, across_a_butt, corner_of, face_round_a_tab, out_of_parts, round_groove, slots,
-};
+use crate::weld_build::{BuiltWeld, WeldTask, across_a_butt, corner_of, face_round_a_tab, out_of_parts, round_groove, slots};
 use crate::weld_tab_slot::{TabInSlot, slot_cap_beside, slot_groove};
 
 /// The lengths of the butt weld `s` laid so, `built` the weld whole. `None` where it is no such weld, or one of them does

@@ -195,7 +195,7 @@ pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     } else {
         "Multiple passes: by the standard".to_owned()
     };
-    let placeholder = limits.map(|l| format!("{:.0}", l.fill)).unwrap_or_default();
+    let placeholder = limits.map(|l| state.shown(l.fill)).unwrap_or_default();
     group_titled(host, "passes", "Multiple passes", |sink| {
         render(
             sink,

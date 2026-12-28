@@ -92,7 +92,7 @@ pub fn max_gap(settings: &WeldSettings, thickness: Option<f64>) -> Option<GapLim
         // a tack has no throat to read ISO 5817 row 3.2 at: AWS's
         "tack" => limit(DEFAULT_REACH_MM, "AWS D1.1:2000 5.22.1, fillet weld assembly"),
         // ISO 9692-1:2004 Table 1 ref. 1.1 (raised edges) gives no gap: AlexanderMech's 8 mm
-        "edge" => limit(8.0, "no standard gives an edge weld's gap: AlexanderMech, 14 Dec 2026"),
+        "edge" => limit(8.0, "no standard gives an edge weld's gap"),
         "plug" => limit(2.0, "AWS D1.1:2000 5.22.1.1, faying surfaces of plug and slot welds"),
         // R = 0 as detailed, +3 as fit-up (SMAW, GMAW, FCAW; SAW +2)
         "butt" if settings.groove == "flare_bevel" => limit(3.0, "AWS D1.1:2000 Figure 3.3, BTC-P10, root opening as fit-up"),

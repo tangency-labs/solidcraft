@@ -2305,8 +2305,10 @@ fn the_weld_just_applied_tells_all_its_notices() {
         {"face":side.point,"body":"Web","index":side.face},
         {"face":top.point,"body":"Base","index":top.face}
     ]}});
-    app.run("weld.create", weld).unwrap();
+    let id = app.run("weld.create", weld).unwrap()["id"].as_u64();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!("not the weld dialog") };
+    state.saved.extend(id);
     applied(&mut app, &mut d, true);
     let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
     let mut shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();
@@ -2315,6 +2317,34 @@ fn the_weld_just_applied_tells_all_its_notices() {
     applied(&mut app, &mut d, false);
     let status = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
     assert!(status.contains("2 stretches") && status.contains("Base"), "{status}");
+}
+
+/// Done on an edited weld tells of that weld, not of the last one in the list: the first of two
+/// flat fillets edited to legs 4.5, concave 0.5 (throat 4.5 / sqrt 2 - 0.5 = 2.7, under 3.2).
+#[test]
+fn an_edited_weld_tells_its_own_notices_not_the_last_weld_s() {
+    let mut app = app();
+    let first = tee_weld(&mut app, 0);
+    let last = tee_weld(&mut app, 1);
+    let mut d = opened_on(&app, first).unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!("not the weld dialog") };
+    state.panel.face = crate::weld_panel::Face::Concave;
+    state.panel.size_by_leg = true;
+    (state.panel.size.z, state.panel.size.h) = ("4.5".into(), "0.5".into());
+    place(&mut app, &mut d).unwrap();
+    assert_eq!(app.session.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>(), [first, last]);
+    assert!(built_notices(&app, Some(last)).is_empty(), "the last weld has nothing to tell");
+    // closing: on the status line
+    applied(&mut app, &mut d, false);
+    let status = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(status.contains("ISO 5817"), "{status}");
+    // kept open: in the panel, which the host has cleared for the next bead before
+    let Kind::Weld(state) = &mut d.kind else { panic!("not the weld dialog") };
+    applied_again(&app, state);
+    applied(&mut app, &mut d, true);
+    let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
+    let shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();
+    assert_eq!(shown, ["ui.weld.notice.concavity_past_standard"]);
 }
 
 /// #24180 W21: the panel words a concave face that takes the throat below the size as a warning:
@@ -2342,6 +2372,8 @@ fn a_concave_face_short_of_the_throat_is_worded_for_the_panel() {
     assert!(text.contains("2.7") && text.contains("3.2") && text.contains("ISO 5817"), "{text}");
     // after the real apply (the host's `applied`): in the panel kept open, on the status line
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!("not the weld dialog") };
+    state.saved.extend(id);
     applied(&mut app, &mut d, true);
     let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
     let shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();

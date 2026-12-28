@@ -1881,7 +1881,7 @@ pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool
         return true;
     }
     // A weld symbol's arrowhead before the symbol: it sits under the leader's end, off the ink.
-    if let Some((id, plane, from, length)) = crate::model_weld_symbols::arrow_drag(proj, press)
+    if let Some((id, plane, from, length, offset)) = crate::model_weld_symbols::arrow_drag(proj, press)
         && let Some(at) = on_plane(proj, &plane, press)
     {
         begin_drag(app, Dragged::WeldArrow { id, plane, length }, from, at);

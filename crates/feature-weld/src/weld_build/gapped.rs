@@ -3,10 +3,9 @@
 //! gap builder only joints across a gap: each joint across a gap is built on its own, and its bead added
 //! to the others', cut back where they fill.
 
-use super::{WeldBuildRefusal, distance_within, vadd, vscale, vsub};
 use super::{
-    BuiltWeld, GAP_SLACK, Picked, TOUCH, WeldNotice, as_face_picks, beside, boxes_beyond, fillet_joined, fillet_joints, find_joints, in_order_of,
-    joint_faces, joint_picks, names_joint, nearest, one_by_one, other_side_added, picked,
+    BuiltWeld, GAP_SLACK, Picked, TOUCH, WeldBuildRefusal, WeldNotice, as_face_picks, beads_added, beside, boxes_beyond, distance_within,
+    fillet_joined, fillet_joints, find_joints, in_order_of, joint_faces, joint_picks, names_joint, nearest, one_by_one, picked, vadd, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, no_edge_between};
@@ -121,6 +120,26 @@ pub(super) fn too_wide(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<WeldNot
     told
 }
 
+/// Why the fillet `s` is refused whose every pick is a foot edge clicked over a part further under it than the weld bridges,
+/// where the edge lies on another part beside that one: the other was welded in its place (W673). `None` for any other weld;
+/// an edge over one part alone is refused by its builder.
+pub(super) fn clicked_too_low(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldBuildRefusal> {
+    if super::one_foot::on_whole_joint(s) {
+        return None;
+    }
+    let (limit, line) = (max_gap(s, None)?, picked(s, "line", parts).ok()?);
+    let too_low = |p: &Picked| -> Option<f64> {
+        // (the joint at the click is the first)
+        let joints = if p.edge { fillet_joints(std::slice::from_ref(p), parts).0 } else { Vec::new() };
+        let first = joints.first().filter(|_| joints.len() > 1)?;
+        let joint = corner(&joint_picks(first, parts)?, parts)?;
+        Some(joint.gap[0].min(joint.gap[1])).filter(|gap| *gap > limit.mm + GAP_SLACK)
+    };
+    let gaps: Vec<f64> = line.iter().map(too_low).collect::<Option<_>>()?;
+    let gap = gaps.into_iter().reduce(f64::min)?;
+    Some(crate::weld_fillet_apart::FilletRefusal::GapPastStandard { gap, limit: limit.mm, standard: limit.source }.into())
+}
+
 /// Whether another part lies in the gap of `joint`, between the parts `pair`, halfway along it.
 fn filled(joint: &FoundJoint, pair: [usize; 2], parts: &[(&str, &Body)]) -> bool {
     let on = joint.faces[0];
@@ -221,7 +240,8 @@ pub(super) fn added(
             }
         };
         one_path(&mut built, &mut more);
-        other_side_added(&mut built, Ok(more), true);
+        // (another joint, not another side: each has told its own sides' sizes)
+        beads_added(&mut built, Ok(more), true);
     }
     (built, start)
 }

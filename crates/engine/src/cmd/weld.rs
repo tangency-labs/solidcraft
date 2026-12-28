@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("class?: EXC1|EXC2|EXC3|EXC4, sets the design's execution class to EN 1090-2; clear?: true removes it; neither: reads it → execution_class (null when none). The class is saved as given; nothing is derived from it"),
     CommandSpec::new("weld.size_up_to", "Size Up To", crate::checked!("weld.size_up_to", size_up_to))
         .icon("weld").noundo().read_only().contract(&SIZE_UP_TO).output(output_schema_for::<WeldSizeMeasured>)
-        .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
+        .params("weld: weld.create's parameters (its line picks name the joint; of its sizes only a concave face's depth h is read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
     CommandSpec::new("weld.status", "Weld Status", crate::checked!("weld.status", status))
         .icon("weld").noundo().read_only().contract(&STATUS).output(output_schema_for::<WeldStatuses>)
         .params("id?: one weld's identity (else every weld) → welds: [{id, number, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, notices?, size?, fits_mm?, part?, faces?, last_good_shape?: true when its bead on show is its last good shape, drawn in the error colour}], each weld found again by its picks' names on the parts as they are now; notices: a built weld's builder's words about it (a gap bridged, a leg cut short); nothing saved"),
@@ -552,9 +552,17 @@ fn size_up_to(s: &mut Session, p: &Value) -> Result<Value> {
     let _: WeldSizeUpToParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let mut weld = p.get("weld").and_then(Value::as_object).cloned().ok_or_else(|| bad(CMD, "weld must be an object"))?;
     // the weld's own sizes and symbol are not read: a size half typed never stops the measure
-    weld.remove("size");
+    // (but a concave face's depth, which its throat is measured under)
+    let dip = |size: Value| length(s, CMD, &req_expr(CMD, &size, "h").ok()?).ok().filter(|h| *h > 0.0);
+    let depth = weld.remove("size").and_then(dip);
+    // (the other side's own weld's alike, W477)
+    let other_depth = weld.get_mut("other_side").and_then(Value::as_object_mut).and_then(|other| other.remove("size")).and_then(dip);
     weld.remove("symbol");
     let (mut settings, _) = settings_from(s, CMD, &Value::Object(weld))?;
+    settings.size.extend(depth.map(|h| ("h".to_owned(), h)));
+    if let Some(other) = settings.other_side.as_mut() {
+        other.size.extend(other_depth.map(|h| ("h".to_owned(), h)));
+    }
     let key = p.get("size").and_then(Value::as_str).ok_or_else(|| bad(CMD, "size must be a size name"))?;
     let mut target = p.get("target").cloned().ok_or_else(|| bad(CMD, "target is required"))?;
     exact_coordinates(CMD, &mut target)?;
@@ -713,10 +721,16 @@ fn exact_coordinates(cmd: &str, item: &mut Value) -> Result<()> {
 }
 /// The weld settings `p` describes (weld.create's parameters), its expressions evaluated and
 /// validated, and the symbol it gives or its settings build.
-/// `expr` as a length in millimetres, a bare number in the design's unit (an inch design's in
-/// inches), as the rest of the app reads it (item 18, ruling of 18 Dec).
+/// `expr` as a length in millimetres, every bare number in it in the design's unit (an inch
+/// design's in inches: `1/16`, `leg + 0.05`), as a feature reads its own (item 18, ruling of 18 Dec).
 fn length(s: &Session, cmd: &str, expr: &str) -> Result<f64> {
-    s.doc.eval(&s.doc.with_design_unit(expr, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))
+    let expr = s.doc.with_design_unit(expr, Kind::Length);
+    let value = if solidcraft_doc::expr::is_literal(&expr) {
+        s.doc.eval(&expr, Kind::Length)
+    } else {
+        solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &expr, Kind::Length)
+    };
+    value.map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> {
@@ -756,14 +770,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         sized(s, cmd, other, tack_mode.as_deref())?;
         spans_in_mm(s, cmd, other)?;
     }
-    // spans' keys say millimetres: a bare number there is mm in any design (a unit may be typed)
-    if let Some(spans) = raw.get_mut("spans") {
-        for key in ["length_mm", "pitch_mm"] {
-            let expr = req_expr(cmd, spans, key)?;
-            let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
-            spans[key] = serde_json::json!(value);
-        }
-    }
+    spans_in_mm(s, cmd, &mut raw)?;
     projection_in_mm(s, cmd, &mut raw)?;
     if let Some(extent) = raw.get_mut("extent") {
         let pair = extent.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "extent must be [start, length]"))?;

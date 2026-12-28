@@ -288,6 +288,32 @@ pub(super) fn names_heel(p: &Picked, parts: &[(&str, &Body)]) -> bool {
     p.at.and_then(|at| lying(p.part, p.index, at, parts, &[])).is_some_and(|l| l.tangent) && !of_a_section(parts[p.part].1, p.index)
 }
 
+/// The wall (mm) of the rectangular tube `body` with a rounded corner of radius `r`: between two flats square to each
+/// other, a hollow behind them. `None` for a bar, drilled across or not, a pipe, a bent sheet and a solid block.
+/// shortcut: where a corner is stored in several faces, or as [`of_a_section`], none is found; the radius modelled counts.
+pub(super) fn tube_wall(body: &Body, r: f64) -> Option<f64> {
+    let edges = body.edge_faces_and_points();
+    (0..body.face_count()).find_map(|corner| {
+        let rounded = matches!(face_surface(body, corner), Some(FaceSurface::Cylinder { radius, .. }) if (radius - r).abs() <= TOUCH);
+        let axis = axis_of(body, corner).filter(|_| rounded && of_a_section(body, corner))?;
+        let mut sides: Vec<(usize, [f64; 3])> = Vec::new();
+        for f in edges.iter().filter(|(faces, _)| faces.contains(&(corner as u32))).flat_map(|(faces, _)| faces).map(|&f| f as usize) {
+            let normal = body.face_plane_normal(f).ok().flatten().map(|n| n.value).filter(|n| dot(*n, axis).abs() < 1e-6);
+            if let Some(n) = normal.filter(|_| !sides.iter().any(|(side, _)| *side == f)) {
+                sides.push((f, n));
+            }
+        }
+        let [(side, n), (_, m)] = sides[..] else { return None };
+        let inside = vsub(crate::weld_plug::inner_point(body, side)?, vscale(n, TOUCH));
+        // (through the wall, and on through the one across: a solid has its far side only)
+        let hits = body.face_hits_by_ray(inside, vscale(n, -1.0)).ok().filter(|hits| hits.len() > 1 && dot(n, m).abs() < 1e-6)?;
+        let wall = hits.iter().min_by(|a, b| a.distance.total_cmp(&b.distance))?;
+        // (a wall is as thick all along: not a solid bar with a hole drilled across it, W616b)
+        let level = body.face_plane_normal(wall.face).ok().flatten().is_some_and(|k| dot(k.value, n).abs() > 1.0 - 1e-6);
+        level.then_some(wall.distance + TOUCH)
+    })
+}
+
 /// Whether the skin round `bend` closes on itself, flats and rounds along one axis: a box section's or a rounded
 /// bar's, where a folded sheet's ends at the sheet's edges.
 /// shortcut: a section with a slot cut along it or a split wall reads as a folded sheet; walk round the cut if

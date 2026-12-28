@@ -175,7 +175,8 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     Ok(if state.stake { record.as_stake(state.stake_size) } else { record })
 }
 
-/// [`record`] as it is drawn: a hole filled shut has no plug's sign (W135). The symbol saved stays
+/// [`record`] as it is drawn: with the size and the lengths the preview was built with, where they
+/// are not the ones asked, which the boxes keep (AlexanderMech, 22 Dec); a hole filled shut has no plug's sign (W135). The symbol saved stays
 /// the plug's, so the sign is back once a part lies under the hole.
 pub(crate) fn drawn(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     let record = record(state)?;
@@ -209,23 +210,6 @@ fn basic(state: &WeldPanelState) -> Option<weld::Weld> {
         side.contour = None;
     }
     Some(record)
-}
-
-/// The record as the convention writes it. AWS A2.4 sizes a fillet by its leg: an equal-leg
-/// fillet's throat is shown as that leg (throat times the square root of two, to a tenth).
-fn for_convention(record: &weld::Weld, convention: weld::Convention) -> weld::Weld {
-    let mut record = record.clone();
-    if convention == weld::Convention::AwsA2_4_2020 {
-        let leg = |throat: f64| (throat * std::f64::consts::SQRT_2 * 10.0).round() / 10.0;
-        for side in [&mut record.arrow_side, &mut record.other_side].into_iter().flatten() {
-            side.size = match side.size {
-                Some(weld::Size::Throat(throat)) => Some(weld::Size::Leg(leg(throat))),
-                Some(weld::Size::DeepPenetrationThroat { nominal_mm, .. }) => Some(weld::Size::Leg(leg(nominal_mm))),
-                other => other,
-            };
-        }
-    }
-    record
 }
 
 fn format_number(value: f64) -> weld::Result<(String, f64)> {

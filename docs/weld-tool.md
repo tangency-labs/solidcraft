@@ -201,37 +201,67 @@ renumbering gives W1…Wn in creation order and keeps labels.
 `weld.export` writes the saved welds as a QA list, as `{"format":"json"}` (the default) or
 `{"format":"csv"}`. With a `path` it writes the file and takes the format from the ending
 (`.csv`, `.json`) when `format` is left out; without one the text comes back in the reply. It
-reads the records only: nothing is built, measured or changed, and a weld that does not build is
-listed like any other, unless the status is asked for (below). Welds come in number order. `ids`,
+reads the records, and from the beads as they lie now the joint's length, the passes a weld lays by
+itself and the mass. A weld whose beads are not at hand (a file just opened from the command line)
+is built to read them, which takes longer. Nothing is changed, and a weld that does not build is
+listed like any other, without those values. Welds come in number order. `ids`,
 `numbers`, `process`, `weld_type` and `statuses` narrow the list (a weld must pass every filter
 given). `"bom": true` puts a UTF-8 byte order
 mark before a CSV for Excel; the default is none.
 
 The JSON is `{"format":"solidcraft.weld_qa","version":1,"units":…,"welds":[…]}`, one object a
-weld with its `sides` nested. Every key is always there; a value the record does not hold is
+weld with its `sides` nested. Every key is always there; a value that is not known is
 `null`, never `0`. The CSV has one row per side under fixed English column names (units in the
 name, `.` as the decimal mark), every field quoted, a missing value an empty field, and text a
 spreadsheet would run as a formula written with a leading `'`. Both rows of a two-sided weld
 carry the same `id`, and `side_count` says how many rows the weld has.
 
 - `joint_length_mm` is a value of the weld, repeated on each of its CSV rows: count it once per
-  `id`. No record holds it yet, so it is `null` / empty in this version.
-- `deposited_length_mm` is the specified deposited length. For an intermittent weld it comes
-  from the saved spans, count × element length, for each side; it is not the travel summed over
-  passes. In the CSV it is that row's side. In the JSON the weld's value is the sum of its
-  sides when every side's length is known. It is `null` / empty where the saved settings do
-  not give the length, and for a continuous weld, which may cover only part of its joint.
+  `id`. It is the whole path the weld runs along, as far as its parts meet, whatever From/To or
+  intermittent lengths are laid on it; once for a weld on both sides (the arrow side's) and
+  whatever its passes. It is `null` / empty for a weld that runs along no path (spot, plug, stud,
+  tack, surfacing) and for one that does not build.
+- `deposited_length_mm` is the length laid. For an intermittent weld it is the sum of its lengths as
+  they are laid on each side: those left out are not counted, those set on their own count as set,
+  and one running past the joint's end counts up to it. For a From/To it is that stretch, no
+  further than the joint's end; for any other weld it is that side's joint length. It is not the
+  travel summed over passes. In the CSV it is that row's side. In the JSON the weld's value is the
+  sum of its sides when every side's length is known. It is `null` / empty where it is not known: a
+  weld that does not build, a side that is not laid, lengths the builder could not lay as set, or
+  one bead all the way round for both sides.
 - `passes` is the saved passes per layer (JSON list, CSV `1;2;3`), with `layer_count` and
   `pass_total`; all three are `null` / empty for a weld with no pass layout. They are one side's: a
   weld on both sides has them on each. Where the other side is laid in others (an uneven X), its side
   in the JSON has its own `passes`, and its CSV row gives all three as they are there.
+- A side whose runs are of several sizes (a bent sheet's thin ends beside its bends) gives the smallest
+  as its `size` and names each size with the length laid of it: in JSON `runs`, a list of `size` and
+  `deposited_length_mm`, there for such a side only; in CSV the last column, `run_sizes_mm`, as
+  `a1.4 104;a3 100` (the sizes that differ, then the length), empty for any other. The lengths add up
+  to the side's `deposited_length_mm`, and are left out where they do not.
 - `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
   given. Then each listed weld is found again on its parts and built on a copy of the design, as
   `weld.status` does, which takes longer: `status` is weld.status's `status` (`built`,
   `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`, `converted`) and `status_reason` its `why`.
   `statuses: ["built"]` lists only the welds that build. Nothing is saved.
 - `execution_class` is reserved and always `null` / empty: no record holds an execution class.
-- Both sides of a two-sided weld share one set of settings today, so its two sides are equal.
+- Both sides of a two-sided weld list one set of settings today (size and spans); what is laid on
+  each can differ.
+- `density_kg_m3` is the density saved with the weld, and `mass_kg` that density times the volume of
+  its beads as they are built, both sides together: count it once per `id`. The penetration (`s`)
+  of a fillet or an edge weld is left out: it is melted base metal, not deposited. Without a density, or
+  where the weld is suppressed or does not build, `mass_kg` is `null` / empty.
+- `spots_or_studs` is how many spots or studs the weld has as it is built, those left out not counted:
+  a value of the weld, repeated on each of its CSV rows. It is `null` / empty for any other type (tacks
+  are counted by `size_n`) and for a weld that does not build.
+- `symbol_text` is the text a weld to GOST 2.312-72 has on its symbol, the last column in CSV; `null` / empty for a standard
+  that draws signs, and while the joint standard's number or the weld's code is not given.
+- `symbol_standard`, `field_weld` and `all_around` are the symbol's saved settings. `symbol_look`
+  holds the parts of its look set on the weld itself (colour, line width and lettering height in
+  screen points, font, and in JSON alone `tail_lines` and `jogged`), in CSV `symbol_colour`, `symbol_line_width_pt`, `symbol_font` and
+  `symbol_font_size_pt`; `bead_colour` is the weld's own bead colour. A colour is `[r, g, b]` in
+  JSON and `#RRGGBB` in CSV; what is not set on the weld is `null` / empty.
+- `finishing` is how its face is finished after welding (`chipping`, `grinding`, `machining`, `polishing`).
+- `three_sides` says the weld is marked as one on three sides of a part, which `gb_t_324_2008` alone has a sign for.
 
 Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it
 returns where a weld can run between them, from planar faces and straight edges:

@@ -104,6 +104,7 @@ pub(crate) struct ViewScenes {
     lod: std::sync::Mutex<crate::display_lod::Lod>,
     lod_view: u64,
     lod_rest: CameraRest,
+    weld_symbols: std::sync::Mutex<crate::model_weld_symbols::Aside>,
     thin_edges: std::sync::Mutex<ThinEdges>,
     last_scene: std::sync::Mutex<Option<GpuScene>>,
     lod_waiting: std::sync::Mutex<Vec<(usize, std::sync::Arc<solidcraft_engine::geom::Mesh>)>>,
@@ -168,6 +169,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.lod, &mut vp.lod);
         std::mem::swap(&mut self.lod_view, &mut vp.lod_view);
         std::mem::swap(&mut self.lod_rest, &mut vp.lod_rest);
+        std::mem::swap(&mut self.weld_symbols, &mut vp.weld_symbols);
         std::mem::swap(&mut self.thin_edges, &mut vp.thin_edges);
         std::mem::swap(&mut self.last_scene, &mut vp.last_scene);
         std::mem::swap(&mut self.lod_waiting, &mut vp.lod_waiting);
@@ -296,6 +298,8 @@ pub struct ViewportState {
     lod_view: u64,
     /// Refinement waits for the camera to stop ([`REFINE_STILL_MS`]).
     lod_rest: CameraRest,
+    /// How far weld symbols were moved clear of each other when this view last stood still.
+    pub(crate) weld_symbols: std::sync::Mutex<crate::model_weld_symbols::Aside>,
     /// GPU composition fixtures hold display geometry fixed while checking cached frames.
     #[cfg(test)]
     pub(crate) suspend_refinement: bool,
@@ -2398,7 +2402,7 @@ fn shown_mesh(
 /// (#1320), the reference mesh at Normal display quality, else the plan's mesh at the chosen
 /// quality (finer or coarser faces and edges alike), falling back to the reference mesh when the
 /// body has no plan.
-fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
+pub(crate) fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
     if crate::render_workspace::active(app) {
         return b.mesh();
     }
@@ -2489,7 +2493,7 @@ const REFINE_STILL_MS: f64 = 200.0;
 
 /// The camera the last frame had and when it last differed from the one before (ms).
 #[derive(Default)]
-struct CameraRest {
+pub(crate) struct CameraRest {
     camera: u64,
     moved_at: f64,
 }
@@ -2497,7 +2501,7 @@ struct CameraRest {
 impl CameraRest {
     /// Notes this frame's camera (a hash of the view) at `now` (ms); how much longer (ms) the
     /// camera has to stand still, 0 once it has for [`REFINE_STILL_MS`].
-    fn wait(&mut self, camera: u64, now: f64) -> f64 {
+    pub(crate) fn wait(&mut self, camera: u64, now: f64) -> f64 {
         if camera != self.camera {
             *self = CameraRest { camera, moved_at: now };
         }
@@ -2751,6 +2755,17 @@ fn look_key(
         doc.component_identification_color(b.component).hash(&mut h);
     }
     h.finish()
+}
+
+/// How `mesh`, drawn for the weld bead `name`, lies along its run ([`BeadStrips`]): a Move's preview
+/// lays the bead's texture on it as the model does.
+pub(crate) fn bead_strips(
+    app: &SolveApp,
+    name: &str,
+    mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>,
+    dome: bool,
+) -> std::sync::Arc<solidcraft_engine::weld_beads::Strips> {
+    app.viewport.bead_strips.of(app, name, mesh, dome)
 }
 
 /// A body's own colour (its look, or its component's identification colour, else the theme's)

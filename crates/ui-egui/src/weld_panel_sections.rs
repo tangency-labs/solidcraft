@@ -1192,7 +1192,7 @@ fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         state.face2 = *face;
     }
     // an empty second half takes the first half's height (a flat first half's: the default)
-    let placeholder = state.second_height_default().to_owned();
+    let placeholder = if state.second_follows_first() { state.second_height_default().to_owned() } else { half_height };
     height(sink, "h2", tr!("ui.weld.h2"), &mut state.size.h2, &placeholder, curved(state.face2), &unit);
 }
 

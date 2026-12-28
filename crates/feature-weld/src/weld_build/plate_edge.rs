@@ -21,9 +21,10 @@ use solidcraft_weld_curved::{Ends, Finish, Joint, Size, fillet_sewn_ended};
 
 use super::direct::{self, BESIDE};
 use super::{BuiltWeld, Ring, TOUCH, WeldNotice, all_touch, arr, cross, curved, dot, picked, toe_openings, vadd, vscale, vsub, vunit};
-use crate::weld::WeldSettings;
+use crate::weld::{WeldOtherSide, WeldSettings};
 use crate::weld_contact::fillet_legs;
 use crate::weld_fillet::FilletFace;
+use crate::weld_limits::{LimitAt, WeldLimit, WeldLimits};
 
 type P3 = [f64; 3];
 
@@ -242,6 +243,161 @@ fn beside(
     (sides, turns)
 }
 
+/// A straight joint beside a plate that steps back at an end of it ([`at_steps`]).
+struct Steps {
+    /// The plate, by its place among the parts.
+    plate: usize,
+    along: P3,
+    /// The plate's corners at the joint's start, at each step and at the joint's end.
+    corners: Vec<P3>,
+    /// Between each two of them the share of the size asked that fits.
+    shares: Vec<f64>,
+}
+
+impl Steps {
+    /// The shares of `other`, the joint behind the same wall, where it steps at the same places.
+    fn shares_of(&self, other: &Self) -> Option<Vec<f64>> {
+        let (mut corners, mut shares) = (other.corners.clone(), other.shares.clone());
+        if dot(self.along, other.along) < 0.0 {
+            corners.reverse();
+            shares.reverse();
+        }
+        let mut inner = self.corners.iter().zip(&corners).take(self.shares.len()).skip(1);
+        let same = inner.all(|(a, b)| dot(vsub(*a, *b), self.along).abs() <= TOUCH);
+        (same && shares.len() == self.shares.len()).then_some(shares)
+    }
+}
+
+/// Where the plate beside the one straight joint of the fillet `s`, on one side, steps back at an end of it to less than the leg
+/// asked. `None` where it does not: also where its edge there runs at a slant, which the leg follows.
+fn steps(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Steps> {
+    let picks = super::fillet_joints(&picked(s, "line", parts).ok()?, parts).0;
+    let &[near] = picks.as_slice() else { return None };
+    let pick = if s.side == "other" { super::far_pick(&near, parts)? } else { near };
+    let (_, on) = super::joint_faces(&pick, parts)?;
+    if !on.iter().all(|&(part, face, _)| parts.get(part).is_some_and(|(_, body)| body.planar_face(face).is_some())) {
+        return None;
+    }
+    let arrows = super::size_arrows(s, parts)?;
+    let [root, end] = arrows.stretch;
+    let along = vunit(vsub(end, root))?;
+    let ends = [0.0, dot(vsub(end, root), along)];
+    // (an opening right through the joint: its stretches are one weld, as before)
+    if super::run_length(arrows.root) - ends[1] > TOUCH {
+        return None;
+    }
+    let size = super::fillet_size(s).ok()?;
+    let dip = if let FilletFace::Concave { depth } = super::fillet_face(s) { depth } else { 0.0 };
+    let bodies: Vec<&Body> = parts.iter().map(|(_, body)| *body).collect();
+    (0..2).find_map(|i| {
+        let ((plate, face, _), (_, _, m), way) = (on[i], on[1 - i], arrows.legs[i]);
+        let body = parts.get(plate)?.1;
+        if direct::stands(body, face, m, [root, along]) {
+            return None;
+        }
+        // the leg asked, and the share of the size with a leg as long as `room`
+        let per = dot(arrows.throat, way);
+        let leg = match size {
+            super::FilletSize::Legs(legs) => legs[i],
+            super::FilletSize::Throat(a) => (a + dip) / per,
+        };
+        let share = |room: f64| match size {
+            super::FilletSize::Legs(legs) => room / legs[i],
+            super::FilletSize::Throat(a) => (room * per - dip) / a,
+        };
+        let stretches = between_steps(beside(&bodies, (body, face), [root, along, way], ends, leg).1?, leg);
+        let fits = |stretch: &Vec<[f64; 2]>| {
+            let rooms = stretch.iter().map(|&[_, room]| room.min(leg));
+            let [least, most] = rooms.fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], d| [lo.min(d), hi.max(d)]);
+            if least < leg - TOUCH && most - least <= TOUCH { share(least) } else { 1.0 }
+        };
+        let rim = direct::outline_beside(body, face, [root, along, way])?;
+        let corner = |at: [f64; 2], past: f64| {
+            track::corner_at(&rim, at, past, TOUCH).map(|[t, out]| vadd(root, vadd(vscale(along, t), vscale(way, out))))
+        };
+        let (first, last) = (stretches.first()?, stretches.last()?);
+        let (mut corners, mut shares) = (vec![corner(*first.first()?, -1.0)?], vec![fits(first)]);
+        for pair in stretches.windows(2) {
+            let [before, after] = pair else { continue };
+            let (next, &[at, a], &[_, b]) = (fits(after), before.last()?, after.first()?);
+            if shares.last().is_some_and(|share| (share - next).abs() > 1e-9) {
+                corners.push(corner([at, a.min(b)], 0.0)?);
+                shares.push(next);
+            }
+        }
+        corners.push(corner(*last.last()?, 1.0)?);
+        (shares.len() > 1 && shares.iter().all(|share| *share > 0.0)).then_some(Steps { plate, along, corners, shares })
+    })
+}
+
+/// The welds the fillet `s` makes where a plate steps back at an end of its joint and the leg asked does not fit there: one on each
+/// part of the joint, between the plate's corners, the widest part's first with the size asked, the others with the largest that
+/// fits (27 Dec: "these should become 2 different welds"). None where it is one weld: nothing steps, all around, or a
+/// From/To, lengths or a stretch asked for, which stay as asked.
+/// shortcut: one straight joint with square ends and one face, both sides stepping at the same places; more when a joint is found
+/// where the leg that follows the edge is not enough.
+pub fn at_steps(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<WeldSettings> {
+    let asked = s.extent.is_some() || s.limits.is_some() || s.stretch.is_some() || !s.sections.is_empty();
+    let rows = [false, true].into_iter().any(|other| s.spans_of(other).is_some());
+    let halves = s.different_halves || s.other_side.as_ref().is_some_and(|other| other.face2.is_some());
+    if s.weld_type != "fillet" || s.path.is_some() || s.all_around || asked || rows || halves || super::end_shapes(s) != [End::Square; 2] {
+        return Vec::new();
+    }
+    let side = |name: &str| WeldSettings { both_sides: false, side: name.to_owned(), ..s.clone() };
+    let own = match s.sides_apart() {
+        Some((arrow, other)) => vec![arrow, other],
+        None if s.both_sides => vec![side("arrow"), side("other")],
+        None => vec![s.clone()],
+    };
+    if own.iter().any(|one| one.weld_type != "fillet") {
+        return Vec::new();
+    }
+    let read: Vec<Option<Steps>> = own.iter().map(|one| steps(one, parts)).collect();
+    let Some(cut) = read.iter().flatten().next() else { return Vec::new() };
+    let Some((plate, _)) = parts.get(cut.plate) else { return Vec::new() };
+    // (a side whose plate does not step has the size asked on every part)
+    let shares = read.iter().map(|of| of.as_ref().map_or_else(|| Some(vec![1.0; cut.shares.len()]), |of| cut.shares_of(of)));
+    let Some(shares) = shares.collect::<Option<Vec<Vec<f64>>>>() else { return Vec::new() };
+    let limit = |point: P3| Some(WeldLimit { at: LimitAt::Vertex { point, body: (*plate).to_owned(), name: String::new() }, offset: 0.0, now: None });
+    let mut welds: Vec<(f64, WeldSettings)> = Vec::new();
+    for (k, ends) in cut.corners.windows(2).enumerate() {
+        let each: Vec<f64> = shares.iter().filter_map(|of| of.get(k).copied()).collect();
+        let (&[from, to], Some(&share)) = (ends, each.first()) else { return Vec::new() };
+        let mut one = super::with_size_share(s, share);
+        one.limits = Some(WeldLimits { from: limit(from), to: limit(to), ..WeldLimits::default() });
+        if let (Some(other), Some(&behind)) = (own.get(1), each.get(1))
+            && (s.other_side.is_some() || (behind - share).abs() > 1e-9)
+        {
+            let size = super::with_size_share(other, behind).size;
+            one.other_side = Some(WeldOtherSide { size, ..s.other_side.clone().unwrap_or_else(|| WeldOtherSide::of(s)) });
+        }
+        welds.push((each.iter().sum(), one));
+    }
+    welds.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // (what is set on the symbol by hand is the first one's)
+    welds.iter_mut().skip(1).for_each(|(_, one)| one.symbol_by_hand = None);
+    welds.into_iter().map(|(_, one)| one).collect()
+}
+
+/// The size of each of `welds` ([`at_steps`]), in words.
+pub fn step_sizes(welds: &[WeldSettings]) -> Vec<String> {
+    let size = |s: &WeldSettings| match super::fillet_size(s) {
+        Ok(super::FilletSize::Legs([a, b])) if (a - b).abs() > 1e-6 => format!("{a:.2} mm by {b:.2} mm"),
+        Ok(super::FilletSize::Legs([size, _]) | super::FilletSize::Throat(size)) => format!("{size:.2} mm"),
+        Err(_) => String::new(),
+    };
+    let both = |s: &WeldSettings| s.sides_apart().map_or_else(|| size(s), |(arrow, other)| format!("{} and {} behind", size(&arrow), size(&other)));
+    welds.iter().map(both).collect()
+}
+
+/// What the user is told of `welds` ([`at_steps`]).
+pub fn steps_told(welds: &[WeldSettings]) -> String {
+    format!(
+        "The plate steps back at an end of the joint, where the size asked does not fit: each part of the joint has a weld of its own, \
+         with its own number and symbol, in the size asked or the largest that fits. The sizes: {}.",
+        step_sizes(welds).join(", ")
+    )
+}
 
 /// The straight joint through `root` along the unit `along`, on the stretch `[from, to]`, its bead's legs `up` the wall and
 /// `out` on a flat face of `plate` (their unit ways, and `legs` long in that order), where the leg on the plate passes

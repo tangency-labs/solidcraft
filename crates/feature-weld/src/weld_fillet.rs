@@ -1692,7 +1692,7 @@ pub(crate) fn edge_length(part: &Body, edge: usize) -> Result<f64> {
 }
 
 /// The two ends of record edge `edge` of `part` on its exact curve, start first.
-fn edge_ends(part: &Body, edge: usize) -> Option<[Vec3; 2]> {
+pub(crate) fn edge_ends(part: &Body, edge: usize) -> Option<[Vec3; 2]> {
     let curve = part.edge_curve(edge)?;
     let [t0, t1] = curve.interval();
     Some([curve.point(t0)?, curve.point(t1)?])

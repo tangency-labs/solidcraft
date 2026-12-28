@@ -7,7 +7,7 @@ use super::{
 };
 use crate::weld::WeldSettings;
 use crate::weld_edge::EdgeEnd;
-use crate::weld_mitre::{flat_side_longer, knee, mitre_gap, seam_beside, seam_is_ring, shaped_ends, square_beside};
+use crate::weld_mitre::{flat_side_longer, knee, mitre_gap, seam_beside, seam_is_ring, shaped_ends, side_across, square_beside};
 use solidcraft_kernel::Body;
 
 /// The cut faces of a mitre's two parts, each (part, face).
@@ -149,16 +149,23 @@ pub(super) fn sides(s: &WeldSettings, parts: &[(&str, &Body)], cuts: Cuts, insid
     }
     let mut outside = ended(s, parts, cuts, false, on)?;
     // (a ring is both seams: laid once, no side left to tell of)
-    let [(a, f), _] = cuts;
+    let [(a, f), (b, g)] = cuts;
     if !seam_is_ring(parts[a].1, f) {
-        let inside = ended(s, parts, cuts, true, on)?;
-        if let Some(inside) = super::not_twice(&mut outside, inside) {
-            outside.bodies.extend(inside.bodies);
-            for notice in inside.notices {
-                if !outside.notices.contains(&notice) {
-                    outside.notices.push(notice);
-                }
-            }
+        let mut inside = ended(s, parts, cuts, true, on)?;
+        inside.notices.retain(|n| !outside.notices.contains(n));
+        // (each bead fills the gap between the cut faces: its metal counts once)
+        let apart = mitre_gap(parts[a].1, f, parts[b].1, g).is_some_and(|gap| gap > 1e-3);
+        super::beads_added(&mut outside, Ok(inside), apart);
+    } else if s.stretch.is_some() {
+        // (but on a stretch of a sharp box section's, beside a part standing on it, the side across has a bead of its own)
+        let (body, picked) = (parts[a].1, on.first().copied());
+        let middle = |body: &Body| body.exact_bounds().ok().map(|b| [b.min, b.max].map(|p| [p.x, p.y, p.z]));
+        let near = picked.or_else(|| outside.bodies.first().and_then(middle).map(|[p, q]| std::array::from_fn(|i| p[i].midpoint(q[i]))));
+        if let Some(across) = near.and_then(|q| side_across(body, f, q)) {
+            let mut far = ended(s, parts, cuts, true, &[across])?;
+            far.notices.retain(|n| !outside.notices.contains(n));
+            let apart = mitre_gap(body, f, parts[b].1, g).is_some_and(|gap| gap > 1e-3);
+            super::beads_added(&mut outside, Ok(far), apart);
         }
     }
     Ok(outside)
