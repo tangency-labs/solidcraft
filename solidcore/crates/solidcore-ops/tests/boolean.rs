@@ -25104,7 +25104,9 @@ fn a_rod_whose_wall_passes_a_hair_beside_a_ball_meets_it_in_one_piece() {
     all_fixes();
     let unit = |a: [f64; 3]| a.map(|c| c / dot3(a, a).sqrt());
     let along = |p: [f64; 3], d: [f64; 3], t: f64| [0, 1, 2].map(|c| p[c] + d[c] * t);
-    // the ball's centre and radius; the rod's foot, axis, radius and length
+    // the ball's centre and radius; the rod's foot, axis, radius and length; the faces, edges and
+    // vertices of the common part, of the ball less the rod and of the rod less the ball: the gap
+    // changes none of them
     let issue = (
         ([21.35, -56.48, 4.04], 87.111),
         (
@@ -25116,17 +25118,19 @@ fn a_rod_whose_wall_passes_a_hair_beside_a_ball_meets_it_in_one_piece() {
             ],
         ),
         (50.440889781397864, 261.333),
+        [[4, 5, 3], [3, 6, 5], [6, 8, 5]],
     );
     let mut pairs = vec![issue];
     // a rod through a ball at the origin, its wall `gap` outside the ball on one side
     let gaps = [-3.6e-6, -5.7e-7, -8.5e-8, 8.4e-8, 8.0e-7, 2.5e-6];
-    for (big, small, axis, to, gaps) in [
+    for (big, small, axis, to, gaps, counts) in [
         (
             61.635,
             22.676,
             [0.31, -0.52, 0.8],
             [0.9, 0.2, 0.1],
             &gaps[..],
+            [[5, 8, 5], [3, 9, 7], [7, 11, 7]],
         ),
         (
             27.987,
@@ -25134,18 +25138,26 @@ fn a_rod_whose_wall_passes_a_hair_beside_a_ball_meets_it_in_one_piece() {
             [-0.7, 0.1, 0.4],
             [0.2, 0.5, -0.8],
             &gaps[..],
+            [[4, 7, 5], [3, 7, 5], [6, 10, 7]],
         ),
-        (8.216, 7.505, [0.2, 0.9, -0.3], [-0.6, 0.3, 0.5], &gaps[5..]),
+        (
+            8.216,
+            7.505,
+            [0.2, 0.9, -0.3],
+            [-0.6, 0.3, 0.5],
+            &gaps[5..],
+            [[4, 7, 5], [3, 7, 5], [6, 10, 7]],
+        ),
     ] {
         for &gap in gaps {
             let axis = unit(axis);
             let side = unit(along(to, axis, -dot3(to, axis)));
             let line = along([0.0; 3], side, big + gap - small);
             let foot = along(line, axis, -1.5 * big);
-            pairs.push((([0.0; 3], big), (foot, axis), (small, 3.1 * big)));
+            pairs.push((([0.0; 3], big), (foot, axis), (small, 3.1 * big), counts));
         }
     }
-    for ((centre, big), (foot, axis), (small, height)) in pairs {
+    for ((centre, big), (foot, axis), (small, height), [both, ball_left, rod_left]) in pairs {
         let ball = || make_sphere(centre, big).unwrap();
         let rod = || {
             let rim = Curve::Arc {
@@ -25182,32 +25194,37 @@ fn a_rod_whose_wall_passes_a_hair_beside_a_ball_meets_it_in_one_piece() {
         let whole_ball = 4.0 / 3.0 * PI * big.powi(3);
         let whole_rod = PI * small * small * height;
         let gap = apart + small - big;
-        for (what, made, want) in [
+        for (what, made, want, counts) in [
             (
                 "ball and rod",
                 boolean(ball(), rod(), BooleanOp::Intersect),
                 common,
+                both,
             ),
             (
                 "rod and ball",
                 boolean(rod(), ball(), BooleanOp::Intersect),
                 common,
+                both,
             ),
             (
                 "ball less rod",
                 boolean(ball(), rod(), BooleanOp::Subtract),
                 whole_ball - common,
+                ball_left,
             ),
             (
                 "rod less ball",
                 boolean(rod(), ball(), BooleanOp::Subtract),
                 whole_rod - common,
+                rod_left,
             ),
         ] {
             let on = format!("{what}, radii {big} and {small}, {gap:e} apart");
             let made = made.unwrap_or_else(|e| panic!("{on}: {e}")).unwrap();
             let report = made.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{on}: {}", report.text);
+            assert_eq!(made.counts().unwrap(), counts, "{on}");
             let got = made.volume(1e-6).unwrap();
             assert!(
                 (got - want).abs() < 1e-4 * common,

@@ -1742,7 +1742,12 @@ fn cut_at_near_nodes(
         let mut all = true;
         for (pass, lead, tail) in &cuts {
             for (piece, start) in [(*lead, false), (*tail, true)] {
-                // a span too short for the check gives way to a longer one
+                // The span leaves the curve where it first clears the node ([`CLEAR_OF_NODE`]),
+                // and a span too short for the check gives way to a longer one: one that
+                // starts the node's reach away from it, then four and sixteen times that. How far
+                // out the traced curve has left the branch depends on the gap, so it is tried, not
+                // worked out. Each is held to the same check: a longer one is taken only where it
+                // lies on both surfaces within the tolerance, and with none no curve is cut here.
                 let mut made = false;
                 for clear in [0.0, reach, 4.0 * reach, 16.0 * reach] {
                     let near = NearEnd {

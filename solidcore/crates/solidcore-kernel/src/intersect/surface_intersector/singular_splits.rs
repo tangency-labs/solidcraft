@@ -1201,6 +1201,9 @@ pub(crate) fn split_curves_at_singular_points(
         let end = c3.evaluate_point(k, at(&ts, ts.len() - 1)?)?;
 
         let mut splits = Vec::new();
+        // how far the near nodes it is split at lie from the surfaces, at most: half their gap,
+        // for a node's point is the mean of the two surfaces' ([`TcPt`])
+        let mut split_off = 0.0_f64;
         let first_pass = near_passes.len();
         let mut last_split_index = 0; // sample index of the previous split (or the curve start)
         for kk in 1..ss.len().saturating_sub(1) {
@@ -1265,6 +1268,7 @@ pub(crate) fn split_curves_at_singular_points(
                             singular_point(k, &mut wider, srf1, srf2, uv1, uv2, t_star, reach)?;
                         if let Some(near) = near.filter(|near| near.gap <= tol_3d) {
                             if branches_part(k, &wider, &near.x)? {
+                                split_off = split_off.max(0.5 * near.gap);
                                 node = Some(near);
                             }
                         }
@@ -1474,7 +1478,19 @@ pub(crate) fn split_curves_at_singular_points(
                     piece_deviation(&parent_3, tail_3, deviation, *moved)
                 })
                 .collect();
-            Some((lead_dev, tail_devs?))
+            // the 3D curves end on the node's point, the UV curves on the surfaces' points
+            // beside it: no move of a 3D curve measures that
+            let gapped = |d: f64| {
+                if split_off > 0.0 {
+                    (Ivl::from(d) + Ivl::from(split_off)).hi
+                } else {
+                    d
+                }
+            };
+            Some((
+                gapped(lead_dev),
+                tail_devs?.into_iter().map(gapped).collect::<Vec<_>>(),
+            ))
         });
         let Some((lead_dev, tail_devs)) = devs else {
             if let (Some(c3), Some(uv1), Some(uv2)) = (
