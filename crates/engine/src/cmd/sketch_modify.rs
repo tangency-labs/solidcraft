@@ -7518,6 +7518,7 @@ fn drawn_copy_selection(s: &Session, p: &Value, ids: Vec<String>) -> Result<(Vec
     let sk = sketch_store::read(&s.doc, id)?;
     let mut planar = Vec::new();
     let mut drawn: Vec<(Wire, Plane)> = Vec::new();
+    let picked = ids.clone();
     for entity in ids {
         let Some(wire) = sk.wires.iter().find(|w| w.id == entity) else {
             planar.push(entity);
@@ -7526,7 +7527,8 @@ fn drawn_copy_selection(s: &Session, p: &Value, ids: Vec<String>) -> Result<(Vec
         if wire.link.is_some() || (wire.fit.is_empty() && wire.exact.is_empty()) {
             return Err(bad(cmd, "Copy supports drawn 3D curves; reference wires cannot be copied"));
         }
-        if drawn.iter().any(|(w, _)| w.id == entity) {
+        // A tangent handle is copied with its spline.
+        if drawn.iter().any(|(w, _)| w.id == entity) || wire.handle_of.as_ref().is_some_and(|h| picked.contains(&h.wire)) {
             continue;
         }
         let plane = match wire.space {
@@ -7697,6 +7699,10 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(copy) = sk.wires.last_mut() {
                     copy.ink_diameter = wire.ink_diameter;
                     copy.ink_color = wire.ink_color;
+                }
+                if !wire.handles.is_empty() {
+                    let ends: Vec<_> = wire.handles.iter().map(|&q| carry(q)).collect();
+                    sk.add_wire_handles_at(&id, &ends)?;
                 }
                 drawn_ids.push(id);
             }

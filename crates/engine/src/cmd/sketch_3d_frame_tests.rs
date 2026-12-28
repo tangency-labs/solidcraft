@@ -4042,3 +4042,86 @@ fn measure_gives_a_3d_splines_length_along_the_curve() {
     let length = r["items"][0]["length_mm"].as_f64().unwrap();
     assert!(length > drawn + 1e-9 && length < drawn * 1.01, "{length} against the drawn {drawn}: {r}");
 }
+
+fn names(v: &Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+}
+
+/// #29544: a 3D spline takes tangent handles that change nothing until one is moved, turn the
+/// curve where they are held square to a plane, and go again with Reset Tangent Handles.
+#[test]
+fn a_3d_spline_takes_turns_and_resets_its_tangent_handles() {
+    let (mut s, sketch) = sketch_3d();
+    let spline = names(&run(&mut s, "sketch.spline3d", json!({"points":[[0,0,0],[20,10,15],[45,0,30]]}))["curves"])[0].clone();
+    let plain = stored_wire(&s, sketch, &spline);
+    let handles = names(&run(&mut s, "sketch.spline.handles", json!({"curve":spline}))["handles"]);
+    assert_eq!(handles.len(), 3);
+    assert!(s.execute("sketch.spline.handles", &json!({"curve":spline})).is_err(), "twice is refused");
+    let given = stored_wire(&s, sketch, &spline);
+    assert_eq!(given.fit, plain.fit);
+    assert!(given.pts.iter().zip(&plain.pts).all(|(a, b)| a.dist(*b) < 1e-9), "nothing has been moved yet");
+
+    // Held square to the sketch plane, the first handle stands straight up from its point.
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a":handles[0],"b":"xy"}));
+    let (line, held) = (stored_wire(&s, sketch, &handles[0]), stored_wire(&s, sketch, &spline));
+    near(line.fit[0], Vec3::ZERO);
+    assert!(line.fit[1].x.abs() < 1e-6 && line.fit[1].y.abs() < 1e-6 && line.fit[1].z.abs() > 1.0, "{:?}", line.fit);
+    assert_eq!(held.fit, plain.fit, "a constraint on a handle turns it and leaves the points");
+    let leaves = held.pts[1] - held.pts[0];
+    assert!(leaves.x.hypot(leaves.y) < 0.1 * leaves.z.abs(), "the curve leaves the plane squarely: {leaves:?}");
+
+    run(&mut s, "sketch.spline.reset_handles", json!({"curve":spline}));
+    assert_eq!(stored_wire(&s, sketch, &spline), plain, "the spline through its points is back");
+    assert_eq!(s.doc.sketch(sketch).unwrap().wires.len(), 1, "the handle lines went");
+    let lines = names(&run(&mut s, "sketch.spline.handles", json!({"curve":spline}))["handles"]);
+    run(&mut s, "sketch.move3d", json!({"wire":lines[1],"index":1,"by":[0,4,6]}));
+    let turned = stored_wire(&s, sketch, &spline);
+    assert!(turned.pts != plain.pts, "a moved handle turns the curve");
+    // The spline moved as a whole keeps its shape.
+    run(&mut s, "sketch.move", json!({"entities":[spline],"translate":[5,6],"z":7}));
+    let moved = stored_wire(&s, sketch, &spline);
+    assert!(moved.pts.iter().zip(&turned.pts).all(|(a, b)| a.dist(*b + Vec3::new(5.0, 6.0, 7.0)) < 1e-6), "the shape goes along");
+}
+
+/// #29544: a spline of the sketch plane that leaves it through one of its points or handles keeps
+/// the tangent handles it had.
+#[test]
+fn a_lifted_spline_keeps_its_tangent_handles() {
+    let (mut s, sketch) = sketch_3d();
+    let spline = names(&run(&mut s, "sketch.spline.fit_point", json!({"points":[[0,0],[20,10],[45,0]]}))["curves"])[0].clone();
+    let handles = names(&run(&mut s, "sketch.spline.handles", json!({"curve":spline}))["handles"]);
+    run(&mut s, "sketch.move_points", json!({"moves":[{"point":handles[1],"to":[27,20]}]}));
+    let ends: Vec<Vec3> = {
+        let sk = s.doc.sketch(sketch).unwrap();
+        handles.iter().map(|h| sk.point(sk.resolve_point(h).unwrap()).unwrap()).map(|q| Vec3::new(q.x, q.y, 0.0)).collect()
+    };
+    let lifted = run(&mut s, "sketch.move3d", json!({"point":handles[1],"by":[0,0,9]}));
+    let id = names(&lifted["curves"])[0].clone();
+    let w = stored_wire(&s, sketch, &id);
+    near(w.fit[1], Vec3::new(20.0, 10.0, 0.0));
+    assert_eq!(w.handles.len(), 3);
+    near(w.handles[0], ends[0]);
+    near(w.handles[1], ends[1] + Vec3::new(0.0, 0.0, 9.0));
+    near(w.handles[2], ends[2]);
+    assert_eq!(lifted["index"], 1);
+    assert_eq!(stored_wire(&s, sketch, lifted["wire"].as_str().unwrap()).fit[1], w.handles[1], "the reply names the handle that moved");
+}
+
+/// #29544: a pipe follows the spline as its tangent handles shape it: square to the sketch plane
+/// at its start, it ends there in a flat circle on that plane.
+#[test]
+fn a_pipe_follows_a_3d_splines_tangent_handles() {
+    let lowest = |held: bool| {
+        let (mut s, sketch) = sketch_3d();
+        let spline = names(&run(&mut s, "sketch.spline3d", json!({"points":[[0,0,0],[35,0,20],[80,0,20]]}))["curves"])[0].clone();
+        if held {
+            let handles = names(&run(&mut s, "sketch.spline.handles", json!({"curve":spline}))["handles"]);
+            run(&mut s, "sketch.constraint.perpendicular", json!({"a":handles[0],"b":"xy"}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.pipe", json!({"path_sketch":sketch,"path":[spline],"diameter":8}));
+        run(&mut s, "inspect.measure", json!({}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap()
+    };
+    assert!(lowest(true).abs() < 1e-4, "{}", lowest(true));
+    assert!(lowest(false) < -2.0, "without handles the pipe leaves at a slant");
+}

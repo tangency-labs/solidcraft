@@ -853,7 +853,7 @@ pub fn read_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<(Vec<(
             let sweep = solidcraft_sketch::arc_sweep(arc);
             return Ok((vec![kernel::datum::arc_curve(arc.center, arc.normal, arc.radius, arc.start, sweep)?], brush));
         }
-        if let Some(c) = wire.control_curve() {
+        if let Some(c) = wire.shaped_curve() {
             return Ok((vec![(c.curve.clone(), c.interval)], brush));
         }
         if wire.fit.len() >= 3 {
@@ -1953,7 +1953,7 @@ fn sketch_chain_ids(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<Str
     let mut ids: Vec<String> =
         ss.sketch.curves.iter().filter(|c| !c.infinite && !c.centerline && c.construction == construction).map(|c| c.id.clone()).collect();
     if !construction {
-        ids.extend(ss.sketch.wires.iter().map(|w| w.id.clone()));
+        ids.extend(ss.sketch.wires.iter().filter(|w| w.handle_of.is_none()).map(|w| w.id.clone()));
     }
     if !ids.iter().any(|id| id == curve) {
         ids.push(curve.to_string());
@@ -2410,7 +2410,7 @@ fn curve_pieces(ctx: &Ctx, g: &GeoRef) -> Result<Vec<solidcraft_sketch::WireCurv
         GeoRef::SketchCurve { sketch, curve } => {
             let ss = ctx.st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
             match ss.sketch.wires.iter().find(|wire| wire.id == *curve) {
-                Some(wire) => wire.control_curve().map_or_else(|| wire.exact.clone(), |c| vec![c]),
+                Some(wire) => wire.shaped_curve().map_or_else(|| wire.exact.clone(), |c| vec![c]),
                 None => {
                     let ci = ss.sketch.curve_index(curve).ok_or_else(|| DocError::Unknown(format!("curve `{curve}`")))?;
                     crate::project::sketch_curves(ss, ci)

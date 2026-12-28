@@ -20,7 +20,7 @@ fn profile_curve(sk: &Sketch, i: usize) -> bool {
 }
 
 fn has_profile(sk: &Sketch) -> bool {
-    (0..sk.curves.len()).any(|i| profile_curve(sk, i)) || sk.wires.iter().any(|w| w.fit.len() > 1 && w.pts.len() > 1)
+    (0..sk.curves.len()).any(|i| profile_curve(sk, i)) || sk.wires.iter().any(|w| w.fit.len() > 1 && w.pts.len() > 1 && w.handle_of.is_none())
 }
 
 /// Does the current view have anything `file.export_view_dxf` draws: a visible body or a shown
@@ -99,7 +99,7 @@ pub(super) fn parts(s: &Session, tolerance: f64) -> Result<Vec<Part>, Refused> {
             }
         }
         // 3D-sketch curves are in world coordinates already; included references are not drawn.
-        for w in sk.wires.iter().filter(|w| w.fit.len() > 1) {
+        for w in sk.wires.iter().filter(|w| w.fit.len() > 1 && w.handle_of.is_none()) {
             // An exact repeat of authored end points declares a closed drawn wire.
             // Placing an open wire can round distinct ends together, so use the source.
             let closed = closed_wires.contains(&(ss.feature, w.id.as_str()));

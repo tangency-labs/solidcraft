@@ -365,7 +365,7 @@ fn default_member_lines(ss: &SolvedSketch) -> Result<Vec<Piece>> {
             }
         }
     }
-    for w in sk.wires.iter().filter(|w| w.link.is_none()) {
+    for w in sk.wires.iter().filter(|w| w.link.is_none() && w.handle_of.is_none()) {
         if let Some(geometry) = wire_line(w)? {
             out.push(Piece { id: w.id.clone(), geometry });
         }

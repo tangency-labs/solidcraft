@@ -135,6 +135,9 @@ impl WireShape {
         if w.link.is_some() {
             return Err(SketchError::Invalid(format!("`{}` follows the geometry it was made from: break its link first", w.id)));
         }
+        if let Some(of) = &w.handle_of {
+            return Err(SketchError::Invalid(format!("`{}` is a tangent handle of `{}`: drag its end instead", w.id, of.wire)));
+        }
         match (w.arc, w.control, w.fit.as_slice()) {
             (Some(arc), _, _) => {
                 let sweep = arc_sweep(&arc);
@@ -532,7 +535,7 @@ fn collect_support_hits(
 
     // 1. All other 3D wires in the sketch.
     for ow in &sk.wires {
-        if ow.id == skip_id || ow.ink_diameter.is_some() {
+        if ow.id == skip_id || ow.ink_diameter.is_some() || ow.handle_of.is_some() {
             continue;
         }
         if let Some(oarc) = &ow.arc {
@@ -685,7 +688,7 @@ fn pick_span(cuts: &[f64], pick_f: f64) -> (f64, f64) {
 fn wire_end_is_held(sk: &Sketch, id: &str, end_idx: usize, end_pt: Vec3, space: crate::WireSpace, frame: &WireFrame) -> bool {
     // Joined to another wire's endpoint (even before explicit Coincident) or constrained at this end.
     for ow in &sk.wires {
-        if ow.id == id || ow.ink_diameter.is_some() || ow.fit.is_empty() {
+        if ow.id == id || ow.ink_diameter.is_some() || ow.handle_of.is_some() || ow.fit.is_empty() {
             continue;
         }
         let last = ow.fit.len() - 1;
@@ -730,7 +733,7 @@ fn wire_end_is_held(sk: &Sketch, id: &str, end_idx: usize, end_pt: Vec3, space: 
 /// Check if another 3D line shares `end_pt` and continues straight out in direction `dir`.
 fn has_collinear_continuation(sk: &Sketch, id: &str, end_pt: Vec3, dir: Vec3, space: crate::WireSpace, frame: &WireFrame) -> bool {
     for ow in &sk.wires {
-        if ow.id == id || ow.ink_diameter.is_some() || ow.arc.is_some() || ow.control.is_some() {
+        if ow.id == id || ow.ink_diameter.is_some() || ow.arc.is_some() || ow.control.is_some() || ow.handle_of.is_some() {
             continue;
         }
         let [pa, pb] = ow.fit.as_slice() else { continue };

@@ -89,6 +89,9 @@ impl Sketch {
         let (Some(wa), Some(wb)) = (line(a), line(b)) else {
             return Err(bad("a 3D corner is rounded between two drawn 3D lines".into()));
         };
+        if let Some(w) = [wa, wb].into_iter().find(|w| w.handle_of.is_some()) {
+            return Err(bad(format!("`{}` is a tangent handle of a 3D spline, not a side of a corner", w.id)));
+        }
         if wa.space != wb.space {
             return Err(bad("these 3D lines are in different coordinate spaces (one fixed in the world, one in its component)".into()));
         }

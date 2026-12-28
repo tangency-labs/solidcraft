@@ -2298,6 +2298,22 @@ pub struct SketchWire {
     /// For a control point spline: its degree and control points; left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<WireControlInfo>,
+    /// For a spline with tangent handles: the drawn 3D line of each, in fit point order; left out
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<String>,
+    /// For a drawn line that is a tangent handle: its spline and fit point; left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle_of: Option<WireHandleInfo>,
+}
+
+/// Which tangent handle of a 3D sketch's spline a drawn line is.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WireHandleInfo {
+    /// The spline's id.
+    pub wire: String,
+    /// The fit point it starts at, from 0.
+    pub index: usize,
 }
 
 /// A control point spline of a 3D sketch: the B-spline over its control points.

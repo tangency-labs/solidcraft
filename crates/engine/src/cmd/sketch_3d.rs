@@ -625,12 +625,35 @@ struct Lifted {
     ids: Vec<Option<usize>>,
     fit: Vec<Vec2>,
     arc: bool,
+    /// A fit point spline's stored tangent handles: the sketch point at each one's end.
+    handles: Vec<(usize, Vec2)>,
 }
 
 impl Lifted {
-    /// The drawn 3D curve through `fit` (the fit points placed in 3D).
-    fn add(&self, sk: &mut solidcraft_sketch::Sketch, fit: &[Vec3]) -> Result<String> {
-        Ok(if self.arc { sk.add_drawn_arc_in(fit, WireSpace::Component)? } else { sk.add_drawn_wire_in(fit, WireSpace::Component)? })
+    /// The drawn 3D curve through `fit` (the fit points placed in 3D), with its tangent handles
+    /// placed by `place`.
+    fn add(&self, sk: &mut solidcraft_sketch::Sketch, fit: &[Vec3], place: impl Fn(Vec2) -> Vec3) -> Result<String> {
+        if self.arc {
+            return Ok(sk.add_drawn_arc_in(fit, WireSpace::Component)?);
+        }
+        let id = sk.add_drawn_wire_in(fit, WireSpace::Component)?;
+        // A spline through two points is a line in 3D, which has no handles.
+        if fit.len() > 2 && !self.handles.is_empty() {
+            let ends: Vec<Vec3> = self.handles.iter().map(|(_, q)| place(*q)).collect();
+            sk.add_wire_handles_at(&id, &ends)?;
+        }
+        Ok(id)
+    }
+
+    /// The drawn point sketch point `pi` became on the curve `wire` this was added as: a fit
+    /// point, or the end of one of its tangent handles.
+    fn point_of(&self, sk: &solidcraft_sketch::Sketch, wire: &str, pi: usize) -> Option<(String, usize)> {
+        if let Some(k) = self.index_of(pi) {
+            return Some((wire.to_string(), k));
+        }
+        let k = self.handles.iter().position(|(q, _)| *q == pi)?;
+        let line = sk.wires.get(*sk.handle_lines(wire).get(k)?)?;
+        Some((line.id.clone(), 1))
     }
 
     /// Where sketch point `pi` is among the fit points.
@@ -647,15 +670,19 @@ fn liftable(sk: &solidcraft_sketch::Sketch, c: &solidcraft_sketch::Curve, cmd: &
     }
     let at = |i: usize| sk.points.get(i).map(|q| q.pos).ok_or_else(|| bad(cmd, "a curve's point is missing"));
     let through = |ids: &[usize]| -> Result<Lifted> {
-        Ok(Lifted { ids: ids.iter().map(|i| Some(*i)).collect(), fit: ids.iter().map(|i| at(*i)).collect::<Result<_>>()?, arc: false })
+        let fit = ids.iter().map(|i| at(*i)).collect::<Result<_>>()?;
+        Ok(Lifted { ids: ids.iter().map(|i| Some(*i)).collect(), fit, arc: false, handles: Vec::new() })
     };
     let what = match &c.kind {
         CurveKind::Line { a, b } => return through(&[*a, *b]),
-        CurveKind::Spline { pts, control: false, periodic: false, .. } => return through(pts),
+        CurveKind::Spline { pts, control: false, periodic: false, handles, .. } => {
+            let handles = handles.iter().map(|i| Ok((*i, at(*i)?))).collect::<Result<_>>()?;
+            return Ok(Lifted { handles, ..through(pts)? });
+        }
         CurveKind::Arc { c: centre, a, b } => {
             let (o, start, end) = (at(*centre)?, at(*a)?, at(*b)?);
             let mid = solidcraft_sketch::arc_middle(o, start, end).ok_or_else(|| bad(cmd, format!("`{}` has no length to lift", c.id)))?;
-            return Ok(Lifted { ids: vec![Some(*a), None, Some(*b)], fit: vec![start, mid, end], arc: true });
+            return Ok(Lifted { ids: vec![Some(*a), None, Some(*b)], fit: vec![start, mid, end], arc: true, handles: Vec::new() });
         }
         CurveKind::Spline { .. } => "a control-point or closed spline",
         // A whole circle leaves the plane as one exact circle (`lift`); its centre alone cannot.
@@ -664,6 +691,20 @@ fn liftable(sk: &solidcraft_sketch::Sketch, c: &solidcraft_sketch::Curve, cmd: &
         CurveKind::Conic { .. } => "a conic",
     };
     Err(bad(cmd, format!("`{}` is {what}: only lines, arcs, circles, fit-point splines and lone points can leave the sketch plane", c.id)))
+}
+
+/// The curves of `which` without the tangent handles' own lines: those leave the plane with their
+/// spline, which stands for them.
+fn without_handle_lines(sk: &solidcraft_sketch::Sketch, which: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    let mut out = Vec::new();
+    for ci in which {
+        let owner = sk.curves.get(ci).and_then(|c| c.spline_handle_of.as_deref()).and_then(|id| sk.curve_index(id));
+        let ci = owner.unwrap_or(ci);
+        if !out.contains(&ci) {
+            out.push(ci);
+        }
+    }
+    out
 }
 
 /// `sketch.move3d` with `point`: the lines, arcs and fit-point splines through a point on the sketch
@@ -699,19 +740,22 @@ fn lift_point(s: &mut Session, p: &Value, cmd: &str, point: &str) -> Result<Valu
         // of them lift together.
         let roots = super::sketch::coincident_points(sk);
         let group: Vec<usize> = (0..sk.points.len()).filter(|i| roots.get(*i) == roots.get(pi)).collect();
-        let through: Vec<usize> = sk.curves.iter().enumerate().filter(|(_, c)| group.iter().any(|g| c.kind.uses(*g))).map(|(i, _)| i).collect();
+        let using = sk.curves.iter().enumerate().filter(|(_, c)| group.iter().any(|g| c.kind.uses(*g))).map(|(i, _)| i);
+        let through = without_handle_lines(sk, using);
         // An arc's centre is not on the arc: lifting it alone would leave the arc behind.
         if let Some(c) = sk.curves.iter().find(|c| matches!(c.kind, CurveKind::Arc { c: o, .. } if group.contains(&o))) {
             return Err(bad(cmd, format!("`{point}` is the centre of arc `{}`; move the arc to take it off the sketch plane", c.id)));
         }
         let mut fits = Vec::new();
-        let mut k = 0;
+        // The sketch point that names the moved place on the first curve.
+        let mut moving = pi;
         for (n, &ci) in through.iter().enumerate() {
             let lifted = liftable(sk, &sk.curves[ci], cmd)?;
             if n == 0 {
-                k = lifted
-                    .index_of(pi)
-                    .or_else(|| lifted.ids.iter().position(|i| i.is_some_and(|i| group.contains(&i))))
+                let on = |q: usize| lifted.index_of(q).is_some() || lifted.handles.iter().any(|(h, _)| *h == q);
+                moving = std::iter::once(pi)
+                    .chain(group.iter().copied())
+                    .find(|q| on(*q))
                     .ok_or_else(|| bad(cmd, format!("`{point}` is not a point of `{}`", sk.curves[ci].id)))?;
             }
             let fit: Vec<Vec3> = lifted.fit.iter().map(|q| place(*q)).collect();
@@ -726,7 +770,7 @@ fn lift_point(s: &mut Session, p: &Value, cmd: &str, point: &str) -> Result<Valu
             group.iter().copied().filter(|g| *g != pi && !sk.curves.iter().any(|c| c.kind.uses(*g))).map(|g| sk.points[g].id.clone()).collect();
         let mut doomed = Vec::new();
         if through.is_empty() {
-            fits.push((Lifted { ids: vec![Some(pi)], fit: Vec::new(), arc: false }, vec![from]));
+            fits.push((Lifted { ids: vec![Some(pi)], fit: Vec::new(), arc: false, handles: Vec::new() }, vec![from]));
             doomed.push(pi);
         } else {
             sk.remove_curves(&through);
@@ -735,16 +779,18 @@ fn lift_point(s: &mut Session, p: &Value, cmd: &str, point: &str) -> Result<Valu
         sk.remove_points(&doomed);
         let mut made = Vec::new();
         for (lifted, fit) in &fits {
-            made.push(lifted.add(sk, fit)?);
+            made.push(lifted.add(sk, fit, place)?);
         }
         // Joined where they meet, as drawn curves are, then moved as `wire` and `index` would be:
         // the sketch's 3D constraints follow (#10608).
         join_in(sk, doc, id, &made)?;
-        let first = made.first().ok_or_else(|| bad(cmd, "nothing to lift"))?;
-        let n = move_held(sk, first, k, goal, cmd)?;
-        Ok((n, made, k))
+        let nothing = || bad(cmd, "nothing to lift");
+        let (first, (lifted, _)) = made.first().zip(fits.first()).ok_or_else(nothing)?;
+        let (wire, k) = lifted.point_of(sk, first, moving).ok_or_else(nothing)?;
+        let n = move_held(sk, &wire, k, goal, cmd)?;
+        Ok((n, made, (wire, k)))
     })?;
-    let wire = curves.first().cloned();
+    let (wire, k) = (Some(k.0), k.1);
     reply(cmd, Move3dResult { moved: n, curves, wire, index: Some(k), sketch: info, param_warnings: Vec::new() })
 }
 
@@ -1718,7 +1764,7 @@ pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], poi
                     return Err(bad(cmd, format!("`{r}` is the centre of arc `{}`; move the arc to take it off the sketch plane", c.id)));
                 }
                 on_curves.push(pi);
-                in_place.extend(through.into_iter().filter(|c| !which.contains(c)));
+                in_place.extend(without_handle_lines(sk, through).into_iter().filter(|c| !which.contains(c)));
             }
         }
         in_place.sort_unstable();
@@ -1754,13 +1800,10 @@ pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], poi
         }
         for (curve, fit, moves) in &lifted {
             let fit: Vec<Vec3> = if *moves { fit.iter().map(|q| *q + shift).collect() } else { fit.clone() };
-            let w = curve.add(sk, &fit)?;
-            for (k, q) in curve.ids.iter().enumerate() {
-                if let Some(q) = q
-                    && !moves
-                    && on_curves.contains(q)
-                {
-                    placed.push((*q, w.clone(), k));
+            let w = curve.add(sk, &fit, |q| if *moves { comp(q) + shift } else { comp(q) })?;
+            for q in on_curves.iter().filter(|_| !moves) {
+                if let Some((wire, k)) = curve.point_of(sk, &w, *q) {
+                    placed.push((*q, wire, k));
                 }
             }
             made.push(w);
@@ -1849,6 +1892,10 @@ fn edit_drawn(
             let moved: Vec<(usize, Vec3)> =
                 which.into_iter().filter_map(|i| drawn.fit.get(i).map(|q| (i, *q))).map(|(i, q)| (i, transform(drawn.space, q))).collect();
             moves.extend(moved.into_iter().map(|(i, to)| (wire.clone(), i, to)));
+            // A whole spline takes its tangent handles along.
+            if index.is_none() {
+                moves.extend(sk.handle_ends(wire).into_iter().map(|(line, q)| (line, 1, transform(drawn.space, q))));
+            }
         }
         let moved = move_drawn_points_checked(sk, cmd, &moves)? + exact;
         if factor != 1.0 {

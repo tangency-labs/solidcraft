@@ -1252,9 +1252,9 @@ fn sorted_curve_ids<'a>(ids: &'a [String]) -> Vec<&'a str> {
 
 /// The sketch's 3D curves (a 3D sketch's lines, splines and arcs, and curves projected onto
 /// faces). The DXF and SVG exports are flat drawings of the sketch plane and leave these out; a
-/// lone 3D point is no curve.
+/// lone 3D point is no curve, and neither is a spline's tangent handle.
 fn curves_3d(sk: &Sketch) -> usize {
-    sk.wires.iter().filter(|w| w.pts.len() > 1).count()
+    sk.wires.iter().filter(|w| w.pts.len() > 1 && w.handle_of.is_none()).count()
 }
 
 /// What a flat export says about the `n` 3D curves it cannot hold.

@@ -10,6 +10,7 @@ use solidcraft_geom::prelude::*;
 use crate::link::{Link, LinkGeom, LinkKind, LinkSource};
 use crate::model::{Result, Sketch, SketchError, in_range3, radius_in_range};
 use crate::wire_blend::WireBlend;
+use crate::wire_handles::WireHandleOf;
 use crate::wire_solve::{WireConstraintKind, WirePoint};
 
 /// Most points one wire may have.
@@ -108,6 +109,14 @@ pub struct Wire {
     /// saved before it, which keep the shape they were made with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blend: Option<WireBlend>,
+    /// The ends of a drawn spline's tangent handles, one per fit point (a closed spline has none
+    /// for its last, which is its first); its `pts` follow them. Empty for a spline that runs
+    /// through its fit points alone, and on every other curve ([`Sketch::add_wire_handles`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<Vec3>,
+    /// On a drawn line that is a tangent handle: its spline, and the fit point it starts at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle_of: Option<WireHandleOf>,
 }
 
 /// One exact piece of a 3D sketch curve ([`Wire::exact`]): a record curve on its interval.
@@ -153,7 +162,7 @@ impl Wire {
     /// points, fit points and exact curves (dropped where one cannot be carried, leaving the
     /// points).
     pub fn map(&mut self, point: impl Fn(Vec3) -> Vec3, vector: impl Fn(Vec3) -> Vec3) {
-        for q in self.pts.iter_mut().chain(&mut self.fit) {
+        for q in self.pts.iter_mut().chain(&mut self.fit).chain(&mut self.handles) {
             *q = point(*q);
         }
         if let Some(arc) = &mut self.arc {
@@ -173,10 +182,11 @@ impl Wire {
     }
 
     /// The samples this drawn spline or line has when its points are `fit`: over them for a
-    /// control point spline, through them otherwise.
+    /// control point spline, through them otherwise (along the handles it has).
     pub(crate) fn samples_of(&self, fit: &[Vec3]) -> Result<Vec<Vec3>> {
         match self.control {
             Some(control) => drawn_control(fit, control.degree),
+            None if !self.handles.is_empty() => crate::wire_handles::handled_polyline(fit, &self.handles),
             None => drawn_polyline(fit),
         }
     }
@@ -418,7 +428,7 @@ impl Sketch {
         let mut points = new_points;
         for w in self.wires.iter().filter(|w| replacing.is_none() || w.link.as_deref() != replacing) {
             count = count.saturating_add(1);
-            points = points.saturating_add(w.pts.len()).saturating_add(w.fit.len());
+            points = points.saturating_add(w.pts.len()).saturating_add(w.fit.len()).saturating_add(w.handles.len());
         }
         check_wire_budget(count, points)
     }
@@ -433,7 +443,7 @@ impl Sketch {
                 continue;
             }
             count = count.saturating_add(1);
-            total = total.saturating_add(w.pts.len()).saturating_add(w.fit.len());
+            total = total.saturating_add(w.pts.len()).saturating_add(w.fit.len()).saturating_add(w.handles.len());
         }
         check_wire_budget(count, total)
     }
@@ -446,7 +456,7 @@ impl Sketch {
         let mut work = 0usize;
         let mut ids = std::collections::BTreeSet::new();
         for w in &self.wires {
-            work = work.saturating_add(w.pts.len()).saturating_add(w.fit.len());
+            work = work.saturating_add(w.pts.len()).saturating_add(w.fit.len()).saturating_add(w.handles.len());
             if work > 1_000_000
                 || w.id.is_empty()
                 || w.id.len() > MAX_WIRE_ID_BYTES
@@ -460,9 +470,13 @@ impl Sketch {
                 || w.pts.iter().chain(&w.fit).any(|p| !in_range3(*p))
                 || w.arc.as_ref().is_some_and(|a| !arc_ok(a, &w.fit))
                 || w.control.as_ref().is_some_and(|c| !control_ok(c, w))
+                || !w.handles_ok()
             {
                 return Err(SketchError::Invalid("3D curve arrays, ids or point bounds are invalid".into()));
             }
+        }
+        if !self.handle_lines_ok() {
+            return Err(SketchError::Invalid("a tangent handle of a 3D spline is at no fit point of one".into()));
         }
         Ok(())
     }
@@ -533,6 +547,8 @@ impl Sketch {
                 control: None,
                 exact: Vec::new(),
                 blend: None,
+                handles: Vec::new(),
+                handle_of: None,
             });
         }
         Ok(())
@@ -593,6 +609,8 @@ impl Sketch {
             control: None,
             exact: Vec::new(),
             blend: None,
+            handles: Vec::new(),
+            handle_of: None,
         });
         Ok(id)
     }
@@ -630,6 +648,8 @@ impl Sketch {
             control: None,
             exact: Vec::new(),
             blend: None,
+            handles: Vec::new(),
+            handle_of: None,
         });
         Ok(id)
     }
@@ -652,6 +672,8 @@ impl Sketch {
             control: Some(WireControl { degree }),
             exact: Vec::new(),
             blend: None,
+            handles: Vec::new(),
+            handle_of: None,
         });
         Ok(id)
     }
@@ -723,12 +745,28 @@ impl Sketch {
                 changes.push((index, fit, arc, pts));
             }
         }
-        let saved = self.wires_before(changes.iter().map(|c| c.0), !deferred.is_empty());
+        // Handles go with their fit points, and a spline's others may go too.
+        let handled = self.handles_before();
+        let saved = match handled.is_empty() {
+            true => self.wires_before(changes.iter().map(|c| c.0), !deferred.is_empty()),
+            false => self.wires_before(0..self.wires.len(), true),
+        };
         for (index, fit, arc, pts) in changes {
             if let Some(w) = self.wires.get_mut(index) {
                 w.fit = fit;
                 w.arc = arc;
                 w.pts = pts;
+            }
+        }
+        if !handled.is_empty() {
+            // One held in place stays there.
+            let held: Vec<String> = (self.wires.iter())
+                .filter(|w| w.handle_of.is_some() && self.wire_point_fixed(&WirePoint { wire: w.id.clone(), index: 1 }))
+                .map(|w| w.id.clone())
+                .collect();
+            if let Err((_, e)) = self.follow_handles(&handled, |line| !held.iter().any(|h| h == line)) {
+                self.restore_wires(saved);
+                return Err(e);
             }
         }
         // A blend on a curve that moved follows it, solved or not.
@@ -766,7 +804,10 @@ impl Sketch {
     }
 
     /// Remove wires by id.
+    /// A spline takes its tangent handles with it, and a handle the others of its spline
+    /// ([`Sketch::reset_wire_handles`]).
     pub fn remove_wires(&mut self, ids: &[String]) {
+        let ids = &self.with_handle_lines(ids);
         self.wires.retain(|w| !ids.contains(&w.id));
         // A blend whose curve is gone stays where it is.
         for w in &mut self.wires {
@@ -812,6 +853,9 @@ impl Sketch {
         let w = self.wires.get(wi).cloned().ok_or_else(|| SketchError::Unknown(id.to_string()))?;
         if w.link.is_some() {
             return Err(SketchError::Invalid(format!("`{id}` follows the geometry it was made from: break its link first")));
+        }
+        if let Some(of) = &w.handle_of {
+            return Err(SketchError::Invalid(format!("`{id}` is a tangent handle of `{}`: it stays one line", of.wire)));
         }
         enum Shape {
             Line(Vec3, Vec3),

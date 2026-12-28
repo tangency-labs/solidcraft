@@ -420,6 +420,7 @@ pub(crate) fn is_point(sel: &Sel) -> bool {
 pub(crate) fn path_wire(sk: &solidcraft_engine::sketch::Sketch, w: &solidcraft_engine::sketch::Wire) -> bool {
     w.pts.len() >= 2
         && w.ink_diameter.is_none()
+        && w.handle_of.is_none()
         && (!w.fit.is_empty() || !sk.view.hide_projected)
         && !w.link.as_deref().and_then(|id| sk.link(id)).is_some_and(|link| link.hidden)
 }

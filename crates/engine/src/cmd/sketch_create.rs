@@ -230,13 +230,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SPLINE_HANDLES_CONTRACT)
         .output(output_schema_for::<SplineHandlesResult>)
-        .params(concat!("curve: fit point spline id: gives it a tangent handle at each fit point (a free point joined to it by a construction line) where the curve already runs, so its shape does not change until a handle is moved; moving a fit point moves the handles nobody has turned with it. In the app a selected spline shows its handles and the first drag of one adds them. Refused for a spline that has handles already, a control point, projected, offset, patterned or equation spline. Returns curve, handles: the handle point ids in fit point order", sketch_target_doc!())),
+        .params(concat!("curve: fit point spline id: gives it a tangent handle at each fit point (a free point joined to it by a construction line) where the curve already runs, so its shape does not change until a handle is moved; moving a fit point moves the handles nobody has turned with it. In the app a selected spline shows its handles and the first drag of one adds them. Refused for a spline that has handles already, a control point, projected, offset, patterned or equation spline. Returns curve, handles: the handle point ids in fit point order. On a spline drawn in 3D (three or more points) each handle is a drawn 3D line from its fit point and `handles` are those lines' ids: move an end with sketch.move3d {wire, index: 1}, and hold one with the 3D constraints a line takes (perpendicular or parallel to a plane, face, edge, line or axis), which makes the curve meet it that way there", sketch_target_doc!())),
     CommandSpec::new("sketch.spline.reset_handles", "Reset Tangent Handles", crate::checked!("sketch.spline.reset_handles", spline_reset_handles))
         .icon("spline")
         .enabled(in_sketch)
         .contract(&SPLINE_RESET_HANDLES_CONTRACT)
         .output(output_schema_for::<SplineResetHandlesResult>)
-        .params(concat!("curve: fit point spline id: removes its tangent handles (the handle points, their construction lines and the constraints on them), so the curve runs through its fit points as if the handles had never been moved; selected, it shows them again where they start. Refused for a spline without tangent handles. Returns curve, removed: the removed handle point ids in fit point order", sketch_target_doc!())),
+        .params(concat!("curve: fit point spline id: removes its tangent handles (the handle points, their construction lines and the constraints on them), so the curve runs through its fit points as if the handles had never been moved; selected, it shows them again where they start. Refused for a spline without tangent handles. Returns curve, removed: the removed handle point ids (for a 3D spline its handle lines) in fit point order", sketch_target_doc!())),
     CommandSpec::new("sketch.spline.reverse", "Reverse Spline Direction", crate::checked!("sketch.spline.reverse", spline_reverse))
         .icon("spline")
         .enabled(in_sketch)
@@ -1464,7 +1464,16 @@ fn spline_control_polygon(s: &mut Session, p: &Value) -> Result<Value> {
 fn spline_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.handles";
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
-    let (handles, info) = edit(s, p, cmd, false, |sk, _| {
+    // A sheet sketch has no 3D curves.
+    let design_sketch = if s.sheet_sketching() { None } else { Some(super::sketch_store::target(s, p, cmd)?) };
+    let (handles, info) = edit(s, p, cmd, false, |sk, doc| {
+        if sk.wire_index(&id).is_some() {
+            // The handles of a 3D spline are drawn lines, which its 3D constraints take.
+            if let Some(sketch) = design_sketch {
+                super::sketch_3d::off_traces(doc, sketch, std::iter::once(id.as_str()), cmd)?;
+            }
+            return sk.add_wire_handles(&id).map_err(|e| bad(cmd, e.to_string()));
+        }
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         if matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if !handles.is_empty()) {
@@ -1484,6 +1493,9 @@ fn spline_reset_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.reset_handles";
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
     let (removed, info) = edit(s, p, cmd, false, |sk, _| {
+        if sk.wire_index(&id).is_some() {
+            return sk.reset_wire_handles(&id).map_err(|e| bad(cmd, e.to_string()));
+        }
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         let (spline, handles) = match sk.curves.get(c) {

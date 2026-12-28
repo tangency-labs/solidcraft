@@ -611,6 +611,42 @@ fn spline3d_tool_fit_points_off_plane() {
     }
 }
 
+/// #29544: a selected 3D spline offers its tangent handles, a drag from one stores them and turns
+/// the curve in one undo step, and they show only while the spline is selected.
+#[test]
+fn a_selected_3d_spline_shows_tangent_handles_that_a_drag_turns() {
+    use solidcraft_engine::Sel;
+    let (mut h, sketch) = box_and_3d_sketch("Spline3dHandles");
+    let spline = h.app.run("sketch.spline3d", json!({"points": OFF_PLANE})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.session.selection.clear();
+    h.frames(2);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let end = {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        state.sketch(sketch).unwrap().sketch.wire_handle_preview(&spline).unwrap()[1]
+    };
+    let at = proj.to_screen(end).unwrap();
+    assert!(!crate::sketch3d::offered_drag_start(&mut h.app, &proj, at), "an unselected spline offers none");
+    h.app.session.selection = vec![Sel::SketchCurve { id: spline.clone(), sketch: None }];
+    let before = h.app.session.doc.to_json();
+    assert!(crate::sketch3d::click(&mut h.app, &proj, at), "a click on a handle keeps the spline selected");
+    assert_eq!(h.app.session.doc.to_json(), before, "and changes nothing");
+    assert!(crate::sketch3d::offered_drag_start(&mut h.app, &proj, at), "the handle's end takes the drag");
+    crate::sketch3d::drag_to(&mut h.app, &proj, at + egui::vec2(12.0, -25.0));
+    crate::sketch3d::drag_to(&mut h.app, &proj, at + egui::vec2(24.0, -50.0));
+    crate::sketch3d::drag_end();
+    {
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        let w = &sk.wires[sk.wire_index(&spline).unwrap()];
+        assert_eq!(w.handles.len(), 3);
+        assert!(proj.to_screen(w.handles[1]).unwrap().distance(at + egui::vec2(24.0, -50.0)) < 1.0, "the end follows the pointer");
+        let shown = crate::sketch3d::shown_handle_splines(&h.app, None, sk);
+        assert!(sk.wires.iter().all(|w| crate::sketch3d::handle_shown(&shown, w)));
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before, "one undo step");
+}
+
 #[test]
 fn undo_takes_back_the_last_point_of_a_3d_spline_before_a_curve() {
     let (mut h, sketch) = box_and_3d_sketch("Spline3dUndoPoint");

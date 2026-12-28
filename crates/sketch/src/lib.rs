@@ -59,6 +59,7 @@ mod union_find;
 mod wire;
 mod wire_blend;
 mod wire_fillet;
+mod wire_handles;
 mod wire_modify;
 mod wire_solve;
 
@@ -357,6 +358,8 @@ pub use wire_blend::MAX_BLEND_ORDER;
 pub use wire_blend::WireBlend;
 pub use wire_blend::WireEnd;
 pub use wire_fillet::DrawnFillet;
+pub use wire_handles::WireHandleOf;
+pub use wire_handles::joined_pieces;
 pub use wire_modify::WireExtendOutcome;
 pub use wire_modify::WireFrame;
 pub use wire_modify::WirePick;

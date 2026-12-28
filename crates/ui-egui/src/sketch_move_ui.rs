@@ -368,6 +368,7 @@ fn anchor_on_line(app: &SolveApp, d: &Dialog, proj: &Proj, pos: Pos2, pose: Pose
     for w in &ss.sketch.wires {
         if w.arc.is_none()
             && w.control.is_none()
+            && w.handle_of.is_none()
             && let [a, b] = w.fit.as_slice()
         {
             // A drawn endpoint can move on its own. The snap target follows the

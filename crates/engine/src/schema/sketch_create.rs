@@ -203,7 +203,7 @@ pub struct SplineHandlesParams {
 pub struct SplineHandlesResult {
     /// The spline's curve id (unchanged).
     pub curve: String,
-    /// The handle point ids, in fit point order.
+    /// The handle point ids, in fit point order; for a spline drawn in 3D its handle lines' ids.
     pub handles: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
@@ -231,7 +231,7 @@ pub struct SplineResetHandlesParams {
 pub struct SplineResetHandlesResult {
     /// The spline's curve id (unchanged).
     pub curve: String,
-    /// The removed handle point ids, in fit point order.
+    /// The removed handle point ids, in fit point order; for a spline drawn in 3D its handle lines' ids.
     pub removed: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,

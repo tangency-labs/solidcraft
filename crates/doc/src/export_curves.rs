@@ -62,7 +62,7 @@ pub fn sketch_curve_set(ss: &SolvedSketch) -> Result<SketchCurveSet> {
         }
         add(&curve.id, planar(ss, ci));
     }
-    for wire in ss.sketch.wires.iter().filter(|w| w.pts.len() > 1) {
+    for wire in ss.sketch.wires.iter().filter(|w| w.pts.len() > 1 && w.handle_of.is_none()) {
         let exact = crate::project::wire_exact_curves(wire)?;
         if exact.is_empty() || exact.iter().any(|c| matches!(c.curve, RecordCurve::SurfaceIntersection { .. })) {
             let (curves, off) = through(&wire.pts)?;

@@ -32,6 +32,7 @@
 
 use solidcraft_engine::geom::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
@@ -322,7 +323,79 @@ pub fn drawing(app: &SolveApp) -> bool {
 fn drawn_points(app: &SolveApp) -> Vec<(String, usize, Vec3)> {
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
-    ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()).flat_map(|w| w.fit.iter().enumerate().map(|(i, p)| (w.id.clone(), i, *p))).collect()
+    let shown = shown_handle_splines(app, app.tool.as_ref(), &ss.sketch);
+    ss.sketch
+        .wires
+        .iter()
+        .filter(|w| w.ink_diameter.is_none() && handle_shown(&shown, w))
+        // A tangent handle starts at its spline's own point: only its end is one more.
+        .flat_map(|w| w.fit.iter().enumerate().skip(usize::from(w.handle_of.is_some())).map(|(i, p)| (w.id.clone(), i, *p)))
+        .collect()
+}
+
+/// The 3D splines of the sketch being edited whose tangent handles show (#29544): those selected
+/// themselves, by one of their points or through a handle, and while a constraint or dimension
+/// tool picks, every one that has handles.
+pub(crate) fn shown_handle_splines(app: &SolveApp, tool: Option<&Tool>, sk: &solidcraft_engine::sketch::Sketch) -> HashSet<String> {
+    let mut shown = HashSet::new();
+    let mut take = |id: &str| {
+        let Some(w) = sk.wire_index(id).and_then(|i| sk.wires.get(i)) else { return };
+        match &w.handle_of {
+            Some(of) => shown.insert(of.wire.clone()),
+            None => w.is_fit_spline() && shown.insert(w.id.clone()),
+        };
+    };
+    for item in &app.session.selection {
+        if let solidcraft_engine::Sel::SketchCurve { id, .. } = item {
+            take(id);
+        }
+    }
+    if let Some((wire, _)) = picked(app) {
+        take(&wire);
+    }
+    if tool.is_some_and(crate::tools::is_constraint_pick_tool) {
+        shown.extend(sk.wires.iter().filter(|w| !w.handles.is_empty()).map(|w| w.id.clone()));
+    }
+    shown
+}
+
+/// Whether 3D curve `w` shows while the splines `shown` show their tangent handles: every curve
+/// but the handles of the others.
+pub(crate) fn handle_shown(shown: &HashSet<String>, w: &solidcraft_engine::sketch::Wire) -> bool {
+    w.handle_of.as_ref().is_none_or(|of| shown.contains(&of.wire))
+}
+
+/// The tangent handles the shown splines only offer, which the first press on one stores: each
+/// one's spline, fit point number, fit point and end.
+fn offered_handles(app: &SolveApp) -> Vec<(String, usize, Vec3, Vec3)> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
+    if !ss.sketch.view.three_d || app.tool.is_some() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for id in shown_handle_splines(app, None, &ss.sketch) {
+        let (Some(ends), Some(w)) = (ss.sketch.wire_handle_preview(&id), ss.sketch.wire_index(&id).and_then(|i| ss.sketch.wires.get(i))) else {
+            continue;
+        };
+        out.extend(w.fit.iter().zip(ends).enumerate().map(|(k, (at, end))| (id.clone(), k, *at, end)));
+    }
+    out
+}
+
+/// The offered tangent handle whose end is under `pos`: its spline and fit point number.
+fn offered_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(String, usize)> {
+    // The small square it is drawn as, with room around it.
+    let under = |end: Vec3| proj.to_screen(end).is_some_and(|s| Rect::from_center_size(s, vec2(16.0, 16.0)).contains(pos));
+    offered_handles(app).into_iter().find(|(.., end)| under(*end)).map(|(id, k, ..)| (id, k))
+}
+
+/// The offered tangent handle whose end is under `pos`, stored as a drawn line
+/// (`sketch.spline.handles`) so that it can be moved: its end as a drawn point.
+fn take_offered_handle(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> Option<(String, usize)> {
+    let (spline, k) = offered_at(app, proj, pos)?;
+    let reply = app.session.execute("sketch.spline.handles", &json!({ "curve": spline })).ok()?;
+    Some((reply.get("handles")?.get(k)?.as_str()?.to_string(), 1))
 }
 
 /// Included 3D reference points in the active sketch: (point, link is lost).
@@ -1080,6 +1153,10 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
         return true;
     }
     let hit = if active(app) { drawn_at(app, proj, pos) } else { None };
+    // An offered tangent handle is stored by a drag; a click on it leaves its spline selected.
+    if hit.is_none() && active(app) && offered_at(app, proj, pos).is_some() {
+        return true;
+    }
     pick(app, hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
     let Some((w, _, p)) = hit else { return false };
     let how = if app.preferences.sketch_move_classic {
@@ -1139,6 +1216,22 @@ pub fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     true
 }
 
+/// A drag starting on the end of a tangent handle that a selected spline only offers (true:
+/// taken): the handles are stored, in the drag's one undo step, and that end is dragged.
+pub fn offered_drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
+    if !active(app) {
+        return false;
+    }
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+    let Some(end) = take_offered_handle(app, proj, press) else { return false };
+    pick(app, Some(end));
+    let Some((_, _, p)) = selected(app) else { return false };
+    let normal = proj.ray(press).1;
+    let grab = target(proj, press, None, normal, p).map(|g| p - g).unwrap_or(Vec3::ZERO);
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { axis: None, normal, start, grab }));
+    true
+}
+
 /// The open sketch's plane normal, in the world.
 fn sketch_normal(app: &SolveApp) -> Option<Vec3> {
     let st = crate::open_meshing::session_world(&app.session);
@@ -1187,6 +1280,17 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.extend(crate::ui_kit::dashed_line(&legs, painter.clip_rect(), Stroke::new(1.0, tk.rubber_band), 4.0, 3.0));
         }
     }
+    // Tangent handles run from their points to their ends, stored and offered ones alike.
+    for (a, b) in handle_guides(app) {
+        if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
+            painter.line_segment([a, b], Stroke::new(1.5, tk.sketch_construction));
+        }
+    }
+    for (.., end) in offered_handles(app) {
+        if let Some(s) = proj.to_screen(end) {
+            painter.rect_filled(Rect::from_center_size(s, vec2(6.0, 6.0)), 0.0, tk.sketch_point_free);
+        }
+    }
     let sel = picked(app);
     for (w, i, p) in drawn_points(app) {
         if let Some(s) = proj.to_screen(p) {
@@ -1231,6 +1335,18 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             }
         }
     }
+}
+
+/// The tangent handles that show, as segments from fit point to end.
+fn handle_guides(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
+    let shown = shown_handle_splines(app, app.tool.as_ref(), &ss.sketch);
+    let stored = ss.sketch.wires.iter().filter(|w| w.handle_of.is_some() && handle_shown(&shown, w)).filter_map(|w| match w.fit.as_slice() {
+        [a, b] => Some((*a, *b)),
+        _ => None,
+    });
+    stored.chain(offered_handles(app).into_iter().map(|(_, _, at, end)| (at, end))).collect()
 }
 
 /// Test hook: screen positions of a clicked point's arrows (axis name or "plane", tip).

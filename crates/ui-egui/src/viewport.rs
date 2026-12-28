@@ -8378,7 +8378,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let shown = snapping.then(|| crate::dialogs::SnapPoints::of(&ss.sketch));
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
         if dialog_accepts_3d_curve_points(app) && !ss.sketch.view.hide_points {
-            for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
+            let handled = crate::sketch3d::shown_handle_splines(app, active_tool, &ss.sketch);
+            for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none() && crate::sketch3d::handle_shown(&handled, w)) {
                 if wire_nodes
                     || (Some(sid) == app.session.active_sketch && active_tool.is_none_or(|t| crate::tools::takes_drawn_3d_point(t.cmd)))
                     || (move_points && wire.fit.len() == 1)
@@ -8599,7 +8600,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
         // 3D sketch curves (paths for sweeps and pipes).
-        for w in ss.sketch.wires.iter().filter(|wire| wire.ink_diameter.is_none()) {
+        let handled = if active { crate::sketch3d::shown_handle_splines(app, active_tool, &ss.sketch) } else { Default::default() };
+        for w in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none() && crate::sketch3d::handle_shown(&handled, w)) {
             let straight = w.fit.len() == 2;
             let tier = (tier(w.link.is_none()), u8::from(line_only && !straight));
             let pts: Vec<(Pos2, Vec3)> = w.pts.iter().filter_map(|q| proj.to_screen(*q).map(|sp| (sp, *q))).collect();
@@ -15323,7 +15325,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             .drag_started_by(egui::PointerButton::Primary)
             .then(|| ui.input(|i| i.pointer.press_origin()))
             .flatten()
-            .filter(|a| !crate::sketch_text_handles::drag_start(app, &proj, *a) && !crate::sketch3d::drag_start(app, &proj, *a))
+            .filter(|a| {
+                !crate::sketch_text_handles::drag_start(app, &proj, *a)
+                    && !crate::sketch3d::drag_start(app, &proj, *a)
+                    && !crate::sketch3d::offered_drag_start(app, &proj, *a)
+            })
             .map(|a| (a, pick(app, &proj, a).into_iter().next()));
         // A drag from a tangent handle a selected spline only shows stores its handles first,
         // in the drag's undo step (#6502).
@@ -16642,7 +16648,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // inside). Ink strokes are taken below, on the placement drawn. A sketch dialog's
         // marquee keeps to the plane's curves.
         if app.dialog.is_none() && !off("sketch") && !off("sketch_curves") {
-            for w in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
+            for w in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none() && w.handle_of.is_none()) {
                 if takes_wire(w) {
                     out.push(Sel::SketchCurve { id: w.id.clone(), sketch: None });
                 }
@@ -17754,7 +17760,11 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
         points.extend(
             sk.wires
                 .iter()
-                .filter(|wire| wire.ink_diameter.is_none() && (app.preferences.select_3d_curve_points || (move_points && wire.fit.len() == 1)))
+                .filter(|wire| {
+                    wire.ink_diameter.is_none()
+                        && wire.handle_of.is_none()
+                        && (app.preferences.select_3d_curve_points || (move_points && wire.fit.len() == 1))
+                })
                 .flat_map(|wire| wire.fit.iter().copied()),
         );
         if !sk.view.hide_projected {

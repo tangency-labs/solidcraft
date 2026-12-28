@@ -165,7 +165,10 @@ impl Picks {
                 if wire.exact.iter().any(|c| matches!(&c.curve, Curve::SurfaceIntersection { .. })) {
                     return Err(bad(CMD, "the selected wire has no movable exact spatial representation"));
                 }
-                out.whole_wires.push(wire.clone());
+                // A tangent handle goes with its spline when both are picked.
+                if !wire.handle_of.as_ref().is_some_and(|h| chosen.contains(&h.wire)) {
+                    out.whole_wires.push(wire.clone());
+                }
             } else if let Some((wire, index)) = id.split_once('@')
                 && let Some(drawn) = sk.wire_index(wire).and_then(|i| sk.wires.get(i))
             {
@@ -247,6 +250,8 @@ impl Picks {
                 wire.id = sk.fresh(if wire.fit.len() == 1 && wire.exact.is_empty() { "q" } else { "w" })?;
                 // A copy of a blend is a curve of its own: it follows no curves.
                 wire.blend = None;
+                // Its tangent handles are drawn again below; the copy of a handle alone is a line.
+                wire.handle_of = None;
             }
             if became_3d {
                 promoted.push(wire.id.clone());
@@ -258,6 +263,11 @@ impl Picks {
             let transform = matrix(wire.space);
             carry_wire(&mut wire, transform);
             sk.wires.push(wire);
+        }
+        for id in &new {
+            if sk.wires.iter().any(|w| w.id == *id && !w.handles.is_empty()) {
+                sk.add_wire_handles(id)?;
+            }
         }
         if !new.is_empty() {
             join_in(sk, doc, target, &new)?;
@@ -299,6 +309,12 @@ impl Picks {
         for wire in &self.whole_wires {
             for (i, &p) in wire.fit.iter().enumerate() {
                 push(wire, i, p)?;
+            }
+            // A spline takes its tangent handles along.
+            for line in sk.handle_lines(&wire.id).into_iter().filter_map(|i| sk.wires.get(i)).filter(|l| !whole.contains(l.id.as_str())) {
+                if let Some(&end) = line.fit.get(1) {
+                    push(line, 1, end)?;
+                }
             }
         }
         for (id, i) in &self.subpoints {
@@ -362,7 +378,21 @@ pub(in crate::cmd) fn promote_curve(sk: &Sketch, ci: usize, id: &str, plane: Pla
 }
 
 fn promoted_wire(id: String, pts: Vec<Vec3>, fit: Vec<Vec3>, exact: Vec<WireCurve>) -> Wire {
-    Wire { id, pts, fit, exact, space: WireSpace::Component, link: None, arc: None, control: None, ink_diameter: None, ink_color: None, blend: None }
+    Wire {
+        id,
+        pts,
+        fit,
+        exact,
+        space: WireSpace::Component,
+        link: None,
+        arc: None,
+        control: None,
+        ink_diameter: None,
+        ink_color: None,
+        blend: None,
+        handles: Vec::new(),
+        handle_of: None,
+    }
 }
 
 fn carry_wire(wire: &mut Wire, matrix: &Matrix) {

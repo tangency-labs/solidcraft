@@ -3313,7 +3313,7 @@ pub fn is_straight_curve(sk: &Sketch, id: &str) -> bool {
 /// Whether wire `wi` of `sk` is a 3D line a frame member is laid on unless lines are picked: a
 /// straight one drawn in it (not projected or otherwise linked), as [`member_lines`] takes them.
 pub fn is_member_wire(sk: &Sketch, wi: usize) -> bool {
-    sk.wires.get(wi).is_some_and(|w| w.link.is_none() && wire_line(w).is_ok_and(|line| line.is_some()))
+    sk.wires.get(wi).is_some_and(|w| w.link.is_none() && w.handle_of.is_none() && wire_line(w).is_ok_and(|line| line.is_some()))
 }
 
 /// Each member's place in the sketch's drawing order: a 2D line's curve index, a 3D line's wire
@@ -3340,7 +3340,7 @@ fn member_lines(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<(String, Vec3, 
                 out.push((c.id.clone(), a, b));
             }
         }
-        for w in sk.wires.iter().filter(|w| w.link.is_none()) {
+        for w in sk.wires.iter().filter(|w| w.link.is_none() && w.handle_of.is_none()) {
             if let Some((a, b)) = wire_line(w)?
                 && a.dist(b) > MIN_LENGTH
             {

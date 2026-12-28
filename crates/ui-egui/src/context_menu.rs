@@ -3039,6 +3039,19 @@ fn selected_letter_group<'a>(app: &SolveApp, ss: &'a solidcraft_engine::doc::Sol
     group
 }
 
+/// The spline whose tangent handles curve `id` has, or is one of: on the sketch plane or in 3D.
+fn with_tangent_handles(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Option<String> {
+    use solidcraft_engine::sketch::CurveKind;
+    if let Some(w) = sk.wire_index(id).and_then(|i| sk.wires.get(i)) {
+        return if w.handles.is_empty() { w.handle_of.as_ref().map(|h| h.wire.clone()) } else { Some(w.id.clone()) };
+    }
+    let c = sk.curves.get(sk.curve_index(id)?)?;
+    match &c.kind {
+        CurveKind::Spline { handles, .. } if !handles.is_empty() => Some(c.id.clone()),
+        _ => c.spline_handle_of.clone(),
+    }
+}
+
 /// Sketch entity items: construction, fix, delete, dimension and the constraints the selection
 /// can take.
 fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
@@ -3312,11 +3325,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     // #6502: a selected fit point spline shows its tangent handles and a drag stores them; the
     // spline, or one of its tangent guides, puts edited handles back where they started.
     if let [curve] = curves.as_slice()
-        && let Some(c) = ss.sketch.curve_index(curve).and_then(|i| ss.sketch.curves.get(i))
-        && let Some(spline) = match &c.kind {
-            CurveKind::Spline { handles, .. } if !handles.is_empty() => Some(c.id.clone()),
-            _ => c.spline_handle_of.clone(),
-        }
+        && let Some(spline) = with_tangent_handles(&ss.sketch, curve)
     {
         v.push(cmd(app, "sketch.spline.reset_handles", "Reset Tangent Handles").with(json!({ "curve": spline })));
     }
