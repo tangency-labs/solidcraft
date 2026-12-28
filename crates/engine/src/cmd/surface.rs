@@ -8832,6 +8832,71 @@ mod tests {
         }
     }
 
+    /// A wall 100 x 30 right across a floor, over its corners at (0, 30) and (100, 30), beyond which
+    /// the floor's sides turn in: 100 x 30 and (100 + 80) / 2 x 30, 5700. Its two pieces and the wall
+    /// then have the whole line between them, so where the wall is joined to one of them no edge of the
+    /// floor holds the pieces together, and they could face opposite ways. Picked in any order, with
+    /// any of the sheets given turned over, both face one way: offset by 1 they lie in one plane. So
+    /// too with a second wall on the floor's side x = 0, up to the first, which ties that one to the
+    /// piece it stands on. A Stitch told not to turn any leaves some of these facing opposite ways.
+    ///
+    /// Of the 3 sheets' 12 edges, or the 4 sheets' 16, 1 or 3 are joined, which leaves 11 or 13, 10 of
+    /// them free. Vertices are the floor's 6 and the walls' upper 2 or 3. The Stitch says once what it
+    /// divided and once that it is open, and nothing of the line, whose ends all the sheets share.
+    #[test]
+    fn a_floor_divided_right_across_faces_one_way_whatever_the_order() {
+        let mut apart = 0;
+        for (names, counts, mm2) in [(vec!["Floor", "Wall"], [3, 11, 8, 1, 10], 8700.0), (vec!["Floor", "Wall", "Side"], [4, 13, 9, 1, 10], 9600.0)] {
+            for turn in 0..1_usize << names.len() {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"name": "Outline", "plane": "XY"}));
+                let outline = json!([[0, 0], [100, 0], [100, 30], [90, 60], [10, 60], [0, 30]]);
+                run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Outline", "body_name": "Floor"}));
+                standing(&mut s, "Wall", [0.0, 30.0, 0.0], X, 100.0);
+                if names.len() == 3 {
+                    standing(&mut s, "Side", [0.0; 3], Y, 30.0);
+                }
+                for (i, name) in names.iter().enumerate() {
+                    if turn >> i & 1 == 1 {
+                        run(&mut s, "surface.reverse_normal", json!({"body": name}));
+                    }
+                }
+                let n = names.len();
+                for code in 0..[4, 27][n - 2] {
+                    let order: Vec<usize> = [code, code / n, code / (n * n)].iter().take(n).map(|i| i % n).collect();
+                    if (0..n).any(|i| !order.contains(&i)) {
+                        continue;
+                    }
+                    let picked: Vec<&str> = order.iter().map(|i| names[*i]).collect();
+                    for one_way in [true, false] {
+                        let what = format!("{picked:?}, turned {turn}, one way {one_way}");
+                        let reply = run(&mut s, "surface.stitch", json!({"bodies": picked, "divide_faces": true, "faces_one_way": one_way}));
+                        let expected = format!(
+                            "Stitch divided 1 face of `Floor` into 2, along the edges of other surfaces that stand on it; \
+                             Stitch result `{}` remains open (boundary edges: 10).",
+                            picked[0]
+                        );
+                        assert_eq!(reply["warning"], expected, "{what}");
+                        assert_eq!(topology(&s, picked[0]), counts, "{what}");
+                        assert!((area(&s, picked[0]) - mm2).abs() < 1e-6, "{what}: {}", area(&s, picked[0]));
+                        let up = json!({"body": picked[0], "faces": [[50, 15, 0], [50, 45, 0]], "distance": 1, "body_name": "Up"});
+                        run(&mut s, "surface.offset", up);
+                        assert!((area(&s, "Up") - 5700.0).abs() < 1e-6, "{what}: {}", area(&s, "Up"));
+                        let bb = bbox(&s, "Up");
+                        let flat = (bb.max.z - bb.min.z).abs() < 1e-9 && (bb.min.z.abs() - 1.0).abs() < 1e-9;
+                        assert!(flat || !one_way, "{what}: {bb:?}");
+                        apart += usize::from(!flat);
+                        run(&mut s, "edit.undo", json!({}));
+                        run(&mut s, "edit.undo", json!({}));
+                    }
+                }
+            }
+        }
+        assert!(apart > 0, "none faces opposite ways without being turned");
+    }
+
     /// Later features take the joined body: a Split Face across it, and an Offset Surface of the
     /// floor's two pieces, 100 x 60 again.
     #[test]

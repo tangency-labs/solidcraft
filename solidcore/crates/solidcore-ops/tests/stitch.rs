@@ -8,7 +8,7 @@ use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_ops::stitch::{
     dividing_cut, edges_on_shared_edges, foot_lines, gather, open_edges, open_slots, overhangs,
     runs_through, sew, stitch, stitch_at_requested_tolerance, stitch_sharing_ends, stitch_sheets,
-    Cut, FootLine,
+    stitch_sheets_sharing_ends, Cut, FootLine,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -1312,6 +1312,46 @@ fn the_sheet_left_at_a_seam_is_listed_whichever_way_the_floors_came_to_face() {
             }
         }
     }
+}
+
+/// The same sheets sewn sharing ends, as a Stitch that divides faces sews a floor's pieces and the
+/// walls on them: whichever is left beside the seam has its ends on the seam's vertices, so there
+/// are the floors' 6 and the walls' upper 3, and one shell, and it is still a sheet of its own to
+/// turn over. The floors face one way in every order, each sheet given either way, which
+/// [`stitch_sharing_ends`] alone does not give.
+#[test]
+fn floors_sewn_sharing_ends_face_one_way_too() {
+    all_fixes();
+    let sheets = floors_and_walls(flat_floor());
+    let mut apart = 0;
+    for code in 0..256_usize * 16 {
+        let (code, turn) = (code / 16, code % 16);
+        let order = [code / 64, code / 16 % 4, code / 4 % 4, code % 4];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        let given = order.map(|i| {
+            let sheet = gather(&[&sheets[i].1]).unwrap();
+            if turn >> i & 1 == 1 {
+                sheet.turn_over_listed(&[0]).unwrap();
+            }
+            sheet
+        });
+        let picked = given.each_ref();
+        let (plain, _) = stitch_sharing_ends(gather(&picked).unwrap(), 1e-6).unwrap();
+        let (made, closed) = stitch_sheets_sharing_ends(gather(&picked).unwrap(), 1e-6).unwrap();
+        assert!(!closed, "{order:?} {turn}");
+        for sewn in [&plain, &made] {
+            assert_eq!(sewn.counts().unwrap(), [4, 13, 9], "{order:?} {turn}");
+            assert_eq!(open_edges(sewn).unwrap().len(), 10, "{order:?} {turn}");
+            let shells = sewn.to_record().unwrap().0.shells.len();
+            assert_eq!(shells, 1, "{order:?} {turn}");
+        }
+        let (was, now) = (sewing(&plain).up, sewing(&made).up);
+        assert_eq!(now[0], now[1], "{order:?} {turn}");
+        apart += usize::from(was[0] != was[1]);
+    }
+    assert!(apart > 0);
 }
 
 /// A, B and the wall on their seam alone: no second wall ties the wall's side to A's, so nothing
