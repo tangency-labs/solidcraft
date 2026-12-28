@@ -257,9 +257,9 @@ pub fn renumbered_corner(old: &ModelState, now: &ModelState, name: &str) -> Opti
     let first = name.split('|').next()?;
     let was = old.bodies.iter().find(|b| crate::naming::is_own_number(b, first))?;
     let j = crate::naming::edge_names(was).iter().position(|n| n == name)?;
-    let (at, _) = middle(was.mesh().edges.get(j)?)?;
+    let at = solidcraft_kernel::edge_middle(&was.body, j).ok().flatten()?;
     let b = now.body(&was.name)?;
-    let (i, _) = nearest_edge(b, at).filter(|(_, d)| *d <= tol(b) * 0.05)?;
+    let (_, i) = solidcraft_kernel::comb_edge_near(&b.body, at).ok().flatten().filter(|(away, _)| *away <= tol(b) * 0.05)?;
     crate::naming::edge_names(b).into_iter().nth(i).filter(|n| !n.is_empty() && n != name)
 }
 
