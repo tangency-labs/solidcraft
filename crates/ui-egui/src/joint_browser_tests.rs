@@ -2154,6 +2154,15 @@ fn an_aws_welds_edited_row_shows_no_length_and_pitch() {
         assert_eq!(crate::model_weld_symbols::drawn_rect(id).is_some(), !(sum || skip), "a sum: {sum}, a length skipped: {skip}");
         h.app.dialog = None;
     }
+    // From/To turned on: with no length typed it says nothing yet; a sum there is not read
+    for (from, length, drawn) in [("", "", true), ("0", "38", true), ("0", "20", false), ("1 mm + 1 mm", "38", false)] {
+        crate::dialogs_weld::edit(&mut h.app, id);
+        let Some(crate::dialogs::Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Weld panel") };
+        (state.panel.extent, state.panel.extent_start, state.panel.extent_length) = (true, from.into(), length.into());
+        h.frames(3);
+        assert_eq!(crate::model_weld_symbols::drawn_rect(id).is_some(), drawn, "From {from:?}, length {length:?}");
+        h.app.dialog = None;
+    }
 }
 
 /// RFC 0025 §4.6 (S1W): a weld's symbol is drawn on the model at its joint, from the weld's own

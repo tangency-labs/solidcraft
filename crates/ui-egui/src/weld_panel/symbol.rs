@@ -11,8 +11,12 @@ fn spans(state: &WeldPanelState) -> Option<solidcraft_engine::doc::weld::WeldSpa
 }
 
 /// Why the panel's row of lengths is not one length every pitch
-/// ([`solidcraft_engine::doc::weld::WeldSettings::uneven_row`]).
+/// ([`solidcraft_engine::doc::weld::WeldSettings::uneven_row`]), or why that is not known yet.
 pub(crate) fn uneven_row(state: &WeldPanelState) -> Option<&'static str> {
+    let unread = |text: &str| !text.trim().is_empty() && state.mm(text).is_none();
+    if state.extent && state.extent_built() && (unread(&state.extent_start) || unread(&state.extent_length)) {
+        return Some("the panel holds a From/To it cannot read");
+    }
     settings(state, true).ok()?.uneven_row()
 }
 
@@ -130,8 +134,8 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         side: if on_other_side(state) { "other" } else { "arrow" }.into(),
         spans,
         sections: state.sections.clone(),
-        // (a length that is no number yet covers nothing)
-        extent: (state.extent && state.extent_built())
+        // (none with no length typed, as Done sends it; one that is no number yet covers nothing)
+        extent: (state.extent && state.extent_built() && !state.extent_length.trim().is_empty())
             .then(|| [state.mm(&state.extent_start).unwrap_or(0.0), state.mm(&state.extent_length).unwrap_or(0.0)]),
         staggered: state.staggered_shown() && state.staggered,
         both_sides: state.both_sides,

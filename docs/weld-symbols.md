@@ -66,12 +66,13 @@ ISO spacing in parentheses is the **clear gap**, calculated as stored centre pit
 length. For three 50 mm elements at 100 mm centre pitch the label is `3×50 (50)`; without a
 count it is `50 (50)`, applying along the joint length. The AWS label is `50-100`.
 An AWS fillet callout has no count, so a counted fillet is drawn as `50-100` too. The count
-stays in the record and in `text()`. A weld on the model has no AWS callout (`draw_for_weld`)
-where `50-100` would be wrong for its row: single lengths edited (skipped, moved or resized),
-the row cut short by From/To, or a fillet with deep penetration. A staggered fillet's own symbol
-has no lengths; one given lengths for it is not drawn. Other counted AWS callouts and AWS
-throat/deep-throat callouts explicitly reject; they are not silently converted. An unsupported
-rendering still has semantic text.
+stays in the record and in `text()`. A counted fillet on the model has no AWS callout
+(`draw_for_weld`) where `50-100` would be wrong for its row: single lengths edited (skipped,
+moved or resized), the row cut short by From/To, or a fillet with deep penetration. A staggered
+fillet's own symbol has no lengths; one given with counted lengths is not drawn. A symbol given
+with no count is drawn as it was given. Other counted AWS callouts and AWS throat/deep-throat
+callouts explicitly reject; they are not silently converted. An unsupported rendering still has
+semantic text.
 
 `Drawing` contains `paper::Item` strokes/fills and semantic `Text` runs with measured widths,
 lettering heights and left-aligned baselines. Coordinates are local paper mm, x right/y up.
