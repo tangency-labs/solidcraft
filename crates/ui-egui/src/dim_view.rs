@@ -24,7 +24,7 @@ use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::expr::diametral_taper_ratio;
+use solidcraft_engine::doc::expr::{diametral_taper_ratio, without_formula_marker};
 use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::sketch::{
     ConstraintKind, DimFrame, LinearAxis, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
@@ -470,7 +470,7 @@ pub(crate) fn taper_ratio(
     if !sk.diametral_tapers.contains(id) {
         return None;
     }
-    let expr = expr?;
+    let expr = without_formula_marker(expr?).trim();
     diametral_taper_ratio(expr).or_else(|| diametral_taper_ratio(&doc.param(expr)?.expr))
 }
 
@@ -912,6 +912,7 @@ fn editor_expression(app: &SolveApp, sketch: Option<u64>, param: &str) -> Option
         && let Some(c) = sk.constraints.iter().find(|c| c.param.as_deref() == Some(param))
         && let Some(ratio) = taper_ratio(doc, sk, &c.id, Some(expr))
     {
+        let expr = without_formula_marker(expr).trim();
         return Some(if doc.param(expr).is_some() { format!("{expr} = {ratio}") } else { ratio });
     }
     Some(expr.clone())

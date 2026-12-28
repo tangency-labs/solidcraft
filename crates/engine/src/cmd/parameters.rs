@@ -359,9 +359,10 @@ fn taper_inputs<'a>(s: &mut Session, changes: impl Iterator<Item = (&'a str, &'a
             let ConstraintKind::Angle { a, b, .. } = c.kind else { continue };
             let Some(param) = c.param.as_deref().filter(|_| !c.driven) else { continue };
             let Some(old) = s.doc.param(param) else { continue };
-            let source = pending.get(param).map_or(old.expr.as_str(), |input| input.trim());
+            let original = expr::without_formula_marker(&old.expr).trim();
+            let source = pending.get(param).map_or(original, |input| expr::without_formula_marker(input).trim());
             // An inline name can still receive a ratio in the batch that detaches it.
-            for key in [param, old.expr.as_str(), source] {
+            for key in [param, original, source] {
                 if let Some((&name, _)) = ratios.get_key_value(key) {
                     used.insert(name);
                 }
@@ -459,7 +460,10 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         // A value that is just a parameter's name changes that parameter: a dimension made as
         // `w = 20` shows `w`, and `w = 30` typed over it sets `w`.
         let refers_to = s.doc.all_param_exprs().into_iter().find(|(n, _, _)| *n == name).map(|(_, e, _)| e);
-        if refers_to.as_deref().map(str::trim) == Some(new.as_str()) && s.doc.param(&new).is_some() {
+        let reference = refers_to
+            .as_deref()
+            .map(|text| if expr::diametral_taper_expression(&rhs).is_some() { expr::without_formula_marker(text).trim() } else { text.trim() });
+        if reference == Some(new.as_str()) && s.doc.param(&new).is_some() {
             changed_through = Some(name);
             name = new.clone();
         }
