@@ -1,0 +1,1 @@
+blend: Rounds of one radius meeting at a corner where one rolls right across a narrow flat onto the round beside it are built; they were refused, and a fillet set to reduce to fit came out smaller (#40562).

@@ -728,6 +728,289 @@ mod weld_tests {
         assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (2, 1), "one undo step each");
         assert!(s.doc.weld_bodies.is_empty());
     }
+    /// A weld's density goes with its bodies: weld metal mass = volume × density. A flat fillet of
+    /// throat a has the section a² (a right triangle of legs a√2), so a 3 mm fillet along the
+    /// 40 mm joint is 360 mm³ on each side: 2.826 g at 7850 kg/m³, 0.972 g at 2700 kg/m³.
+    #[test]
+    fn a_weld_converted_to_bodies_gives_them_its_density() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "rho", "expression": "7850", "unit": ""})).unwrap();
+        let mut weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"face":"flat","both_sides":true}));
+        weld["density"] = json!("rho");
+        s.execute("weld.create", &weld).unwrap();
+        let grams = |s: &mut Session, body: &Value| {
+            let mass = s.execute("assembly.mass_properties", &json!({})).unwrap();
+            let mut rows = mass["occurrences"].as_array().unwrap().iter().flat_map(|o| o["bodies"].as_array().unwrap());
+            let row = rows.find(|b| b["name"] == *body).unwrap_or_else(|| panic!("no {body} in {mass}"));
+            assert!((row["volume_mm3"].as_f64().unwrap() - 360.0).abs() < 1e-6, "{row}");
+            row["mass_kg"].as_f64().unwrap() * 1000.0
+        };
+        let converted = |s: &mut Session| s.execute("weld.to_bodies", &json!({})).unwrap()["converted"].as_array().unwrap().clone();
+        // with the base features that hold them, so the weld can be converted again
+        let delete = |s: &mut Session, made: &[Value]| {
+            for body in made {
+                s.execute("timeline.delete", &json!({"feature": body["feature"].clone()})).unwrap();
+            }
+        };
+        let before = s.doc.clone();
+        let made = converted(&mut s);
+        assert_eq!(made.len(), 2, "a body for each side: {made:?}");
+        for body in &made {
+            let mass = grams(&mut s, &body["body"]);
+            assert!((mass - 2.826).abs() < 1e-6, "{mass} g");
+            assert_eq!(body["material"], "Weld metal");
+        }
+        assert_eq!(s.doc.user_materials.len(), 1, "one material for both");
+        // undone with the bodies, and there again when redone and after a save
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((&s.doc.materials, &s.doc.user_materials), (&before.materials, &before.user_materials));
+        s.execute("edit.redo", &json!({})).unwrap();
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!((&back.materials, &back.user_materials), (&s.doc.materials, &s.doc.user_materials));
+        // copies: the parameter changes the weld's density, not theirs
+        s.execute("parameters.change", &json!({"name": "rho", "expression": "2700"})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.density, Some(2700.0));
+        assert!((grams(&mut s, &made[0]["body"]) - 2.826).abs() < 1e-6);
+
+        // deleted and converted again: the weld's density now, as another material
+        delete(&mut s, &made);
+        let again = converted(&mut s);
+        for body in &again {
+            let mass = grams(&mut s, &body["body"]);
+            assert!((mass - 0.972).abs() < 1e-6, "{mass} g");
+            assert_eq!(body["material"], "Weld metal (2)");
+        }
+        // also in a design opened with a value its weld has not taken yet
+        delete(&mut s, &again);
+        let mut doc = (*s.doc).clone();
+        doc.change_param("rho", "7850", None, None).unwrap();
+        assert_eq!(doc.welds[0].settings.density, Some(2700.0));
+        let mut s = Session::new(doc);
+        let again = converted(&mut s);
+        assert!((grams(&mut s, &again[0]["body"]) - 2.826).abs() < 1e-6, "its bead as it is, the density as it is now");
+        // one that cannot take its parameters' values, here a size of nothing, keeps them all
+        delete(&mut s, &again);
+        s.doc_mut().welds[0].settings.expressions.insert("size.a".into(), "3 mm * 0".into());
+        s.doc_mut().welds[0].settings.density = Some(2700.0);
+        let again = converted(&mut s);
+        assert!((grams(&mut s, &again[0]["body"]) - 0.972).abs() < 1e-6);
+        // and with no density on the weld, no material is given: the default one, as any new body
+        delete(&mut s, &again);
+        s.doc_mut().welds[0].settings.density = None;
+        s.doc_mut().welds[0].settings.expressions.clear();
+        for body in converted(&mut s) {
+            assert!(body.get("material").is_none(), "{body}");
+            assert_eq!(s.doc.body_material(body["body"].as_str().unwrap()), solidcraft_doc::DEFAULT_MATERIAL);
+        }
+    }
+    /// A converted bead takes no name another body has, shown or not: that body keeps its own
+    /// material and given mass, and the bead has the weld's density.
+    #[test]
+    fn a_converted_weld_leaves_the_material_and_mass_of_a_body_not_shown() {
+        let welded = || {
+            let mut s = Session::default();
+            let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"density":7850}));
+            s.execute("weld.create", &weld).unwrap();
+            s
+        };
+        let first = |s: &mut Session| s.execute("weld.to_bodies", &json!({})).unwrap()["converted"][0]["body"].as_str().unwrap().to_string();
+        let name = first(&mut welded());
+        // the body of a suppressed box, of a component not placed, and the offcut a suppressed cut kept
+        for hidden in ["suppressed", "unplaced", "offcut"] {
+            let mut s = welded();
+            let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
+            if hidden != "unplaced" {
+                s.execute("component.activate", &json!({"component": "root"})).unwrap();
+            }
+            let corner = [200, 0, 0];
+            let own = if hidden == "offcut" { "Block" } else { name.as_str() };
+            let block = json!({"length":10,"width":10,"height":10,"corner":corner,"operation":"new","name":"block","body_name":own});
+            s.execute("solid.box", &block).unwrap();
+            if hidden == "offcut" {
+                let mut cut = json!({"length":5,"width":10,"height":10,"corner":corner,"operation":"cut","targets":["Block"],"name":"cut"});
+                cut["keep_removed"] = json!(true);
+                cut["body_name"] = json!(name);
+                s.execute("solid.box", &cut).unwrap();
+            }
+            s.execute("material.assign", &json!({"bodies":[&name],"material":"Steel"})).unwrap();
+            s.execute("body.mass", &json!({"body":&name,"mass":5})).unwrap();
+            if hidden == "unplaced" {
+                s.execute("component.activate", &json!({"component":"root"})).unwrap();
+                let placement = part["occurrence"].as_u64().unwrap();
+                s.doc_mut().configs.columns.push(solidcraft_doc::config::Column::SuppressOccurrence(placement));
+                s.doc_mut().configs.suppressed_occurrences.insert(placement);
+                s.refresh();
+            } else {
+                let feature = if hidden == "offcut" { "cut" } else { "block" };
+                s.execute("timeline.suppress", &json!({"feature":feature,"suppressed":true})).unwrap();
+            }
+            assert!(s.world_state().unwrap().body(&name).is_none(), "{hidden}: not shown");
+            let bead = first(&mut s);
+            assert_ne!(bead, name, "{hidden}");
+            assert!(s.world_state().unwrap().body(&bead).is_some(), "{hidden}: the body is under the name told: {bead}");
+            assert_eq!((s.doc.body_material(&bead), s.doc.body_mass(&bead)), ("Weld metal".to_string(), None), "{hidden}");
+            assert_eq!((s.doc.body_material(&name), s.doc.body_mass(&name)), ("Steel".to_string(), Some(5.0)), "{hidden}");
+        }
+        // nor a name of a body that is gone which a configuration still gives a material, or which
+        // still has a place, a look, nor one the design reserves; with every number noted it is refused
+        let mut s = welded();
+        s.doc_mut().configs.columns.push(solidcraft_doc::config::Column::Material(name.clone()));
+        s.doc_mut().body_components.insert(format!("{name} (2)"), 7);
+        s.doc_mut().body_offsets.insert(format!("{name} (3)"), solidcraft_doc::IDENTITY);
+        s.doc_mut().reserved_body_names.insert(format!("{name} (4)"));
+        let look = serde_json::from_value(json!({"name":"Custom","color":[255,0,0]})).unwrap();
+        s.doc_mut().appearances.bodies.insert(format!("{name} (5)"), look);
+        let face = serde_json::from_value(json!({"body":format!("{name} (6)"),"point":[0,0,0],"look":{"name":"Custom","color":[255,0,0]}})).unwrap();
+        s.doc_mut().appearances.faces.push(face);
+        s.doc_mut().file_materials.insert(format!("{name} (7)"), "Steel".into());
+        s.doc_mut().edgeless_bodies.insert(format!("{name} (8)"));
+        // a suppressed box whose kept name has spaces around it
+        let block = json!({"length":10,"width":10,"height":10,"corner":[200,0,0],"operation":"new","name":"block","body_name":"Block"});
+        s.execute("solid.box", &block).unwrap();
+        s.execute("timeline.suppress", &json!({"feature":"block","suppressed":true})).unwrap();
+        let at = s.doc.features.iter().position(|f| f.name == "block").unwrap();
+        s.doc_mut().features[at].body_names = vec![format!(" {name} (9) ")];
+        // a name that box was asked for once, and one in a Browser group, in the Browser's order
+        // and in a saved selection, of a body that is gone
+        s.doc_mut().features[at].requested_body_names = vec![format!("{name} (10)")];
+        let item = |k: usize| solidcraft_doc::BrowserEntry::item(&format!("{name} ({k})"));
+        let group = json!({"id":77,"name":"Group","folder":"bodies"});
+        let mut group: solidcraft_doc::BrowserGroup = serde_json::from_value(group).unwrap();
+        group.items.push(item(11));
+        s.doc_mut().browser_groups.push(group);
+        s.doc_mut().browser_order.insert("0/bodies".into(), vec![item(12)]);
+        let selection = json!({"name":"Kept","items":[{"type":"face","body":format!("{name} (13)")}]});
+        s.doc_mut().named_selections.push(serde_json::from_value(selection).unwrap());
+        // in the picks of another weld, in an intended contact, of a hidden body and of an offcut once
+        // asked for, each of a body that is gone
+        let mut other = s.doc.welds[0].clone();
+        (other.id, other.suppressed) = (other.id + 1, true);
+        other.settings.picks.values_mut().flatten().for_each(|pick| pick.body = Some(format!("{name} (14)")));
+        s.doc_mut().welds.push(other);
+        let contact = json!({"a":{"body":format!("{name} (15)")},"b":{"body":"Base0"},"reason":"press fit"});
+        s.doc_mut().assembly.intended_contacts.push(serde_json::from_value(contact).unwrap());
+        s.visibility.hidden_bodies.push(format!("{name} (16)"));
+        s.doc_mut().features[at].requested_kept_names = vec![format!("{name} (17)")];
+        s.visibility.locked_bodies.push(format!("{name} (18)"));
+        // and one written with an escape in the file, beside a text with quotes in it
+        s.doc_mut().materials.insert(format!("\t{name} (19)"), "a \"b\\".into());
+        s.visibility.remember_before_isolate();
+        s.visibility.hidden_bodies.retain(|body| !body.ends_with("(16)"));
+        assert_eq!(first(&mut s), format!("{name} (20)"));
+        // refused, the design stays as it was, also a density its expression would change now
+        let mut s = welded();
+        s.execute("parameters.add", &json!({"name":"rho","expression":"7850"})).unwrap();
+        s.doc_mut().welds[0].settings.density = Some(2700.0);
+        s.doc_mut().welds[0].settings.expressions.insert("density".into(), "rho".into());
+        let every = std::iter::once(name.clone()).chain((2..100_002).map(|k| format!("{name} ({k})")));
+        s.doc_mut().materials.extend(every.map(|n| (n, "Steel".to_string())));
+        let before = s.doc.clone();
+        let refused = s.execute("weld.to_bodies", &json!({}));
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("no name is free")), "{refused:?}");
+        assert_eq!(s.doc, before);
+    }
+    /// A newer version's materials that this one cannot read stay in the file: a conversion that
+    /// would replace them is refused, one that gives no material is not.
+    #[test]
+    fn converting_a_weld_keeps_materials_a_newer_version_saved() {
+        for density in [Some(7850), None] {
+            let mut s = Session::default();
+            let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"density":density}));
+            s.execute("weld.create", &weld).unwrap();
+            let mut file = serde_json::to_value(&s.doc).unwrap();
+            file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+            file["materials"] = json!({"Base0":"Steel","W1 fillet 1":"Steel","Web0":{"name":"Aluminum"}});
+            let doc = solidcraft_doc::format::read(&file.to_string()).unwrap();
+            assert!(doc.newer_file.is_some() && doc.materials.is_empty());
+            let mut s = Session::new(doc);
+            let before = s.doc.clone();
+            let made = s.execute("weld.to_bodies", &json!({}));
+            if density.is_some() {
+                assert!(made.as_ref().is_err_and(|e| e.to_string().contains("cannot read")), "{made:?}");
+                assert_eq!(s.doc, before);
+            } else {
+                assert!(made.is_ok(), "{made:?}");
+            }
+            assert!(solidcraft_doc::newer_file::not_kept(&s.doc).is_empty());
+            // nor does the bead take a name they have
+            if let Ok(made) = made {
+                assert_eq!(made["converted"][0]["body"], "W1 fillet 1 (2)");
+            }
+        }
+    }
+    /// A material a newer version saved, deleted here, leaves what this version could not read of it
+    /// to no other: the one made for a weld takes another name.
+    #[test]
+    fn converting_a_weld_takes_no_deleted_material_of_a_newer_version() {
+        let mut s = Session::default();
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"density":7850}));
+        s.execute("weld.create", &weld).unwrap();
+        let mut file = serde_json::to_value(&s.doc).unwrap();
+        file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        file["user_materials"] = json!([{"name":"Weld metal","density":2.7,"future_property":42}]);
+        let mut s = Session::new(solidcraft_doc::format::read(&file.to_string()).unwrap());
+        s.doc_mut().user_materials.clear();
+        let made = s.execute("weld.to_bodies", &json!({})).unwrap();
+        assert_eq!(made["converted"][0]["material"], "Weld metal (2)");
+        assert!(!s.doc.to_json().contains("future_property"));
+    }
+    /// The material made for a weld's density is shared only while it is that and nothing else, and
+    /// its name is new to the design: no other body's mass changes with it.
+    #[test]
+    fn a_converted_welds_material_is_shared_only_while_it_is_just_its_density() {
+        let convert = |setup: &dyn Fn(&mut Session)| {
+            let mut s = Session::default();
+            let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"density":7850}));
+            s.execute("weld.create", &weld).unwrap();
+            setup(&mut s);
+            let made = s.execute("weld.to_bodies", &json!({}))?;
+            let body = made["converted"][0]["body"].as_str().unwrap();
+            assert!((s.doc.density(body) - 7.85).abs() < 1e-12, "{made}");
+            assert_eq!(s.doc.density("Base0"), solidcraft_doc::DEFAULT_DENSITY, "{made}");
+            Ok::<_, EngineError>(made["converted"][0]["material"].as_str().unwrap().to_string())
+        };
+        let metal = |name: &str, density: f64| solidcraft_doc::UserMaterial {
+            name: name.into(),
+            density,
+            appearance: None,
+            physical_card: None,
+            origin: None,
+        };
+        let fill = |s: &mut Session, count: usize| s.doc_mut().user_materials.extend((0..count).map(|k| metal(&format!("M{k}"), 1.0)));
+        assert_eq!(convert(&|s| s.doc_mut().user_materials.push(metal("Weld metal", 7.85))).unwrap(), "Weld metal");
+        // edited, given a look or contact properties: another beside it
+        assert_eq!(convert(&|s| s.doc_mut().user_materials.push(metal("Weld metal", 7.8))).unwrap(), "Weld metal (2)");
+        let coloured = |s: &mut Session| {
+            s.doc_mut().user_materials.push(metal("Weld metal", 7.85));
+            s.execute("material.edit", &json!({"material":"Weld metal","color":"#ff0000"})).unwrap();
+        };
+        assert_eq!(convert(&coloured).unwrap(), "Weld metal (2)");
+        let slippery = |s: &mut Session| {
+            s.doc_mut().user_materials.push(metal("Weld metal", 7.85));
+            s.execute("material.contact", &json!({"material":"Weld metal","static_friction":0.1,"dynamic_friction":0.1})).unwrap();
+        };
+        assert_eq!(convert(&slippery).unwrap(), "Weld metal (2)");
+        // a file that defines one name twice: a body reads the first, whatever its density
+        for density in [2.7, 7.85] {
+            let twice = |s: &mut Session| s.doc_mut().user_materials.extend([metal("WELD METAL", density), metal("Weld metal", 7.85)]);
+            assert_eq!(convert(&twice).unwrap(), "Weld metal (2)");
+        }
+        // a name the conversion does not give is someone's own
+        assert_eq!(convert(&|s| s.doc_mut().user_materials.push(metal("Weld metal ()", 7.85))).unwrap(), "Weld metal");
+        // a body whose material's definition is gone stays on the default one
+        let undefined = |s: &mut Session| {
+            s.doc_mut().materials.insert("Base0".into(), "Weld metal".into());
+        };
+        assert_eq!(convert(&undefined).unwrap(), "Weld metal (2)");
+        // no room for one more material: refused with the reason, unless one of its density is there
+        let refused = convert(&|s| fill(s, solidcraft_doc::MAX_USER_MATERIALS));
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("at most 1000")), "{refused:?}");
+        let last = |s: &mut Session| {
+            fill(s, solidcraft_doc::MAX_USER_MATERIALS - 1);
+            s.doc_mut().user_materials.push(metal("Weld metal", 7.85));
+        };
+        assert_eq!(convert(&last).unwrap(), "Weld metal");
+    }
     #[test]
     fn weld_beads_are_drawn_weld_blue_hidden_by_their_eyes_and_never_bodies() {
         let mut s = Session::default();
@@ -1101,6 +1384,10 @@ mod weld_tests {
             (json!({"weld_type":"fillet","root_gap":2}), "`root_gap`: a root gap belongs to a butt weld"),
             (json!({"weld_type":"edge","blend_toes":true}), "`blend_toes`: toes are blended on fillet and butt welds"),
             (json!({"weld_type":"fillet","overlap":2}), "`overlap`: an overlap is a surfacing layer's"),
+            (
+                json!({"weld_type":"fillet","other_side":{"weld_type":"fillet","size":{"a":2}}}),
+                "`other_side`: the other side's own weld is built only on",
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -3132,6 +3419,7 @@ mod midsurface_blend_pairs_saved;
 mod midsurface_stepped_wall_saved;
 mod mirror_placed;
 mod mirror_planes;
+mod mutual_trim_shelf_saved;
 mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
@@ -3170,6 +3458,7 @@ mod pocket_mitre_seam_copy_saved;
 mod pointed_pin_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;
+mod renamed_join_pieces;
 mod repair_flat_face_with_a_hole_saved;
 mod rib_roots_saved;
 mod rim_blend_past_the_side_saved;
@@ -3223,12 +3512,15 @@ mod spiral_join;
 mod spline_corner_side_saved;
 mod split_copies;
 mod split_openings_shelled_saved;
+mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod step_loose_edge_saved;
 mod steps_fixed_since_saved;
 mod stitch_mirrored_nose_saved;
 mod stitch_overlapping_solids_saved;
+mod surface_fillet_arch_saved;
+mod surface_fillet_shelf_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
@@ -15994,6 +16286,148 @@ fn hole_references_with_fractions_saved_by_0_67_1_says_it_came_out_differently()
     assert!((rebuilt[0] - 38.1).abs() < 1e-6 && (rebuilt[1] - 9.525).abs() < 1e-6, "after Undo, hole sits at (38.1, 9.525): {rebuilt:?}");
 }
 
+/// #39671: `tangent-to-spline-0.72.0.sc` was saved by 0.72.0 with three circles of radius 3 mm tangent
+/// to a spline: "Loose" (nothing made from it) and "Pin Sketch" (extruded into Pin) sit 0.5 mm inside
+/// theirs, "Right" touches. Opened now, the saved model shows first; then the open names the two sketches
+/// that moved, once each, and not the third. They are shown as rebuilt; Pin is kept as saved, and Undo
+/// gives the rebuilt one. The same is said where nothing is kept as saved (the command line's `--in`),
+/// where the open waits for the rebuild, and after an edit made before the rebuild ended.
+#[cfg(feature = "solidcore")]
+#[test]
+fn sketches_tangent_to_a_spline_saved_by_0_72_0_are_named_when_they_move() {
+    use solidcraft_geom::Vec2Geom as _;
+    let centre = |s: &Session, sketch: &str| {
+        let state = s.model.state();
+        let sketch = &state.sketches.iter().find(|k| k.name == sketch).unwrap().sketch;
+        sketch.points.iter().find(|p| p.id == "c1.center").unwrap().pos
+    };
+    // How far the circle's rim is from the spline, over 20,000 points of its exact form.
+    let miss = |s: &Session, sketch: &str, y: f64| {
+        let c = centre(s, sketch);
+        let at = |t: f64| {
+            let (u, k) = (1.0 - t, [0.0, 40.0, 40.0, 0.0]);
+            let x = 3.0 * u * u * t * 20.0 + 3.0 * u * t * t * 60.0 + t * t * t * 80.0;
+            (x - c.x).det_hypot(y + 3.0 * u * u * t * k[1] + 3.0 * u * t * t * k[2] - c.y)
+        };
+        ((0..=20_000).map(|i| at(f64::from(i) / 20_000.0)).fold(f64::INFINITY, f64::min) - 3.0).abs()
+    };
+    let pin = |s: &Session| {
+        let body = s.model.state().body("Pin").unwrap().body.clone();
+        let at = solidcraft_kernel::measure(&body).unwrap().centroid;
+        solidcraft_kernel::api::record::Vec2::new(at.x, at.y)
+    };
+    let named = |said: &[String]| {
+        for (sketch, times) in [("Loose came out", 1), ("Pin Sketch came out", 1), ("Right", 0)] {
+            assert_eq!(said.iter().filter(|line| line.starts_with(sketch)).count(), times, "{sketch}: {said:#?}");
+        }
+        assert!(said.iter().filter(|line| line.contains("moved by up to")).all(|line| line.contains("shown as rebuilt")), "{said:#?}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-to-spline-0.72.0.sc");
+    let window = || Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+
+    let mut opened = window();
+    let reply = run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(!reply["warnings"].to_string().contains("came out"), "nothing is rebuilt yet: {reply}");
+    let (loose, saved) = (centre(&opened, "Loose"), pin(&opened));
+    assert!(miss(&opened, "Loose", 0.0) > 0.4 && miss(&opened, "Pin Sketch", 100.0) > 0.4, "shown as 0.72.0 saved it");
+    named(&opened.settle_recheck(true));
+    assert!(centre(&opened, "Loose").dist(loose) > 0.1);
+    for (sketch, y) in [("Loose", 0.0), ("Pin Sketch", 100.0), ("Right", 200.0)] {
+        assert!(miss(&opened, sketch, y) < 1e-5, "{sketch}: {} mm from touching", miss(&opened, sketch, y));
+    }
+    assert!(pin(&opened).dist(saved) < 1e-6, "Pin is kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = centre(&opened, "Pin Sketch");
+    assert!(pin(&opened).dist(saved) > 0.1 && pin(&opened).dist(now) < 1e-6, "Undo gives the rebuilt Pin");
+
+    // An open that waits for the rebuild.
+    let mut waited = Session::default();
+    let reply = run(&mut waited, "doc.open", json!({"path": path}));
+    let warnings: Vec<String> = reply["warnings"].as_array().unwrap().iter().filter_map(|w| Some(w.as_str()?.to_string())).collect();
+    named(&warnings);
+
+    // The design edited before the rebuild ended.
+    let mut edited = window();
+    run(&mut edited, "doc.open", json!({"path": path}));
+    run(&mut edited, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Box"}));
+    named(&edited.settle_recheck(true));
+
+    // The rebuild taken as it is.
+    let bytes = std::fs::read(&path).unwrap();
+    let (rebuilt, warned) = Session::opened_container_at(&bytes, &path.to_string_lossy(), solidcraft_kernel::Validation::default(), true).unwrap();
+    let saved = solidcraft_io::read_stale_model(&bytes).expect("the model 0.72.0 saved");
+    assert!(warned.iter().all(|line| !line.contains("came out")), "left to the comparison with the saved model: {warned:?}");
+    named(&rebuilt.rebuilt_differently(&saved));
+}
+
+/// #39671: `tangent-to-spline-alone-0.72.0.sc` is "Loose" of the design above and nothing else. A design
+/// with no body is saved without its model, so the open compares the sketch with the one the file stores.
+/// Saved again, it says nothing more.
+#[test]
+fn a_design_of_one_sketch_tangent_to_a_spline_saved_by_0_72_0_says_it_moved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-to-spline-alone-0.72.0.sc");
+    let named = |said: &[String]| {
+        let lines: Vec<&String> = said.iter().filter(|line| line.contains("came out differently")).collect();
+        assert!(matches!(lines.as_slice(), [line] if line.starts_with("Loose came out") && line.contains("moved by up to 0.")), "{said:?}");
+    };
+    let warnings =
+        |reply: &Value| -> Vec<String> { reply["warnings"].as_array().into_iter().flatten().filter_map(|w| Some(w.as_str()?.to_string())).collect() };
+    for windowed in [true, false] {
+        let mut s = Session::default();
+        if windowed {
+            s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        let mut said = warnings(&run(&mut s, "doc.open", json!({"path": path})));
+        said.extend(s.settle_recheck(true));
+        named(&said);
+        let dir = tempfile::tempdir().unwrap();
+        let again = dir.path().join("again.sc");
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        let said = warnings(&run(&mut reopened, "doc.open", json!({"path": again})));
+        assert!(said.iter().all(|line| !line.contains("came out")), "saved by this version: {said:?}");
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, said) = Session::opened_container_at(&bytes, &path.to_string_lossy(), solidcraft_kernel::Validation::default(), true).unwrap();
+    named(&said);
+}
+
+/// The same design with the circle's centre fixed where 0.72.0 left it, 0.5 mm too deep: nothing can
+/// move, so the open says that the sketch is not solved (#39671).
+#[test]
+fn a_design_of_one_sketch_whose_saved_tangent_cannot_be_put_right_says_it_is_not_solved() {
+    let design = json!({
+        "format": "solidcraft/101", "name": "solo", "next_id": 2, "units": "mm",
+        "params": [{"expr": "3 mm", "model": true, "name": "d1", "unit": "mm"}],
+        "features": [{"id": 1, "name": "Loose", "plane": {"name": "XY", "type": "origin"}, "suppressed": false, "type": "sketch", "sketch": {
+            "constraints": [{"c": 1, "id": "k1", "param": "d1", "type": "radius", "value": 3.0}, {"a": 1, "b": 0, "id": "k2", "type": "tangent"}],
+            "counters": {"c": 1, "k": 2, "p": 4, "s": 1},
+            "curves": [
+                {"construction": false, "control": true, "degree": 3, "fixed": true, "id": "s1", "pts": [1, 2, 3, 4], "type": "spline"},
+                {"c": 5, "construction": false, "id": "c1", "r": 3.0, "type": "circle"},
+            ],
+            "points": [
+                {"fixed": true, "id": "origin", "pos": [0.0, 0.0]},
+                {"fixed": false, "id": "p1", "pos": [0.0, 0.0]},
+                {"fixed": false, "id": "p2", "pos": [20.0, 40.0]},
+                {"fixed": false, "id": "p3", "pos": [60.0, 40.0]},
+                {"fixed": false, "id": "p4", "pos": [80.0, 0.0]},
+                {"fixed": true, "id": "c1.center", "pos": [-0.6441338726084977, 4.135975242925755]},
+            ],
+        }}],
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixed.solidcraft");
+    std::fs::write(&path, design.to_string()).unwrap();
+    let mut s = Session::default();
+    let reply = run(&mut s, "doc.open", json!({"path": path}));
+    let mut said: Vec<String> = reply["warnings"].as_array().into_iter().flatten().filter_map(|w| Some(w.as_str()?.to_string())).collect();
+    said.extend(s.settle_recheck(true));
+    let lines: Vec<&String> = said.iter().filter(|line| line.contains("not solved in this version")).collect();
+    assert!(matches!(lines.as_slice(), [line] if line.starts_with("Loose: ")), "{said:?}");
+    assert!(said.iter().all(|line| !line.contains("came out differently")), "{said:?}");
+}
+
 /// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
 /// face pick again: it takes the face's name, as a hole made to that point does (#8527).
 #[test]
@@ -19243,6 +19677,45 @@ fn two_spline_edges_cut_short_by_a_wide_notch_are_rounded() {
         let (after, before) = (build(from, to, kink, false), build(from, to, kink, true));
         assert!((after - before).abs() <= 1e-6 * before, "notch {from} to {to}, kink {kink}: {after} against {before}");
     }
+}
+
+/// #32866's second point: a round the kernel refuses as larger than its faces allow without
+/// finding a size that fits said only "the fillet is larger than the faces beside its edges
+/// allow", the kernel's reason and the place it noted dropped on the way. It now says both, as a
+/// refusal with a size does. Two such refusals, both of rounds the kernel does not build yet
+/// (#22150, #29651): a fix that builds one replaces its check here with the round's volume.
+#[test]
+fn a_round_refused_with_no_size_that_fits_says_why_and_where() {
+    // #22150: a block with a step at its back, the step's crease rounded 5 (the knuckle) and the
+    // block's top back edge 3, and a slanted cut under the step. The side's tangent chain at
+    // x = 40 rounded 2 is refused where the knuckle's round ends on the back wall: on that wall
+    // (y = 25) at its radius above the step (z = 5), on the side (x = 40).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 25, "height": 13, "corner": [0, 0, -3], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 3, "corner": [0, 25, -3], "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 25, 10]], "radius": 3}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 25, 0]], "radius": 5}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[26, -4], [36, -4], [36, 2]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 100, "direction": "symmetric", "operation": "cut"}));
+    let e = s.execute("solid.fillet", &json!({"edges": [[40, 25, 6]], "radius": 2})).unwrap_err().to_string();
+    let said = "the fillet is larger than the faces beside its edges allow, at (40.000, 25.000, 5.000): the blend's contact line runs past \
+                the end of its end face's edge, where the end face runs on smoothly into the next face, and an end across both faces is not \
+                built yet";
+    assert!(e.contains(said), "{e}");
+    // #29651: a 4.8 mm square slot cut down into a block's back edge, its three top edges rounded
+    // with a variable radius of 0.28 at both ends. The round's contact line on the top beside the
+    // slot's front edge (y = 17.6 - 0.28) reaches the slot's side (x = -2.4), where the top face
+    // between the side and the round comes to a point.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 4.8, "width": 4.8, "height": 12.5, "corner": [-2.4, 17.6, 12.5], "operation": "cut"}));
+    let round = json!({"edges": [[0, 17.6, 25], [-2.4, 18.8, 25], [2.4, 18.8, 25]], "radius": 0.28, "type": "variable", "radius2": 0.28, "start": [-2.4, 20, 25]});
+    let e = s.execute("solid.fillet", &round).unwrap_err().to_string();
+    let said = "the variable fillet is larger than the faces beside its edges allow, at (-2.400, 17.320, 25.000): the blend's band runs \
+                off its face, which comes to a point at the vertex (a side edge leaves it along the blended edge)";
+    assert!(e.contains(said), "{e}");
 }
 
 /// #14965: a rectangular frame with a 0.75 mm wall, 4.5 mm tall (a sketch of two nested

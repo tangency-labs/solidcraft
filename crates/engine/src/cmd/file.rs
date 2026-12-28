@@ -2923,8 +2923,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
-    let (reply, as_saved) =
-        opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
+    let saved = file.stale.as_ref().filter(|m| compare && !m.is_unchecked());
+    // Without one, the sketches are compared with those the file stores; not before the rebuild, which
+    // compares them itself.
+    if saved.is_none() && !rebuild {
+        linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
+    }
+    let (reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
     super::component_link::settle_old_links(s);
     if let Some(keep) = keep.filter(|_| as_saved) {
         keep.write(s);
@@ -4452,6 +4457,12 @@ impl Session {
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
             warnings.extend(super::piece_names::settle_pieces(&mut opened, stale.as_ref()));
         }
+        // With a model of the older build in the file, the caller compares the two
+        // ([`Session::rebuilt_differently`]), but not one saved while its checks ran.
+        let moved = super::open_saved_model::stored_sketches_differing(&opened);
+        if !moved.is_empty() && solidcraft_io::read_stale_model(bytes).is_none_or(|model| model.is_unchecked()) {
+            warnings.extend(moved);
+        }
         Ok((opened, warnings))
     }
 
@@ -4774,7 +4785,13 @@ impl Session {
         if let Some(marker) = self.sketch_restore_marker() {
             let marker = marker.filter(|m| *m < design.features.len());
             if design.marker != marker {
-                design.to_mut().marker = marker;
+                let saved = design.to_mut();
+                saved.marker = marker;
+                // Only the editing session needs the pieces hidden by this rollback.
+                let end = marker.unwrap_or(saved.features.len());
+                for f in saved.features.iter_mut().take(end).filter(|f| !f.suppressed) {
+                    f.inactive_pattern_pieces = None;
+                }
             }
         }
         design

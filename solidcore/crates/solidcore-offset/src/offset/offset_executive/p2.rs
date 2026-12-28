@@ -3281,6 +3281,13 @@ impl OffsetExecutive {
                 (BTreeMap::new(), BTreeMap::new())
             };
 
+            // (solidcraft#39040) the walls that turn on round their axis, while the relations tell
+            // which faces were made of them
+            let grown = if moved_skin.is_empty() {
+                Vec::new()
+            } else {
+                self.grown_walls(original)?
+            };
             // (not upstream, solidcraft#35926) where the vertices stood before the merge
             let before_merge = match self.offset_brep() {
                 Some(offset) if self.shell_cavity => Some(vertex_balls(offset)?),
@@ -3440,7 +3447,11 @@ impl OffsetExecutive {
                 // (not upstream) the outer skin did not close and was dropped, and the hollows
                 // of the body or its other pieces were kept as the body: refused as the same skin
                 // alone is (not one that closed and lies inside another piece's material now)
-                if !dropped && super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
+                // (solidcraft#39040) nor is a body without a wall that closed on itself
+                if !dropped
+                    && (self.closed_wall_lost(kernel, &grown, &result)?
+                        || super::breakthrough::moved_skin_lost(&result, &moved_skin)?)
+                {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(SolidError::offset(
                         OP_EXTENDED,
@@ -4204,12 +4215,12 @@ impl OffsetExecutive {
                             None => return Ok(false),
                         },
                     };
-                    let extended = match super::reach::carried_on_by_margin(k, wall, margin, round)
-                    {
-                        Ok(extended) => extended,
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        Err(_) => return Ok(false),
-                    };
+                    let extended =
+                        match super::reach::carried_on_by_margin(k, wall, margin, round, &[]) {
+                            Ok(extended) => extended,
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            Err(_) => return Ok(false),
+                        };
                     let Some(on) = nearest_on(k, &extended, foot)? else {
                         return Ok(false);
                     };
@@ -5484,7 +5495,7 @@ impl OffsetExecutive {
                 // Face-owned surfaces use the caller's result-arena identities.
                 let margin = self.offset_extension_margin(id);
                 let extension = self
-                    .get_create_extended_surface(kernel, key.key.0, surface, margin)?
+                    .extended_offset_face(kernel, key.key.0, id, surface, margin)?
                     .clone();
                 let extension_domain = extension.natural_uv_domain_with_nurb(kernel)?;
                 let extension_trims = if self.has_thread_reach()
@@ -6268,6 +6279,11 @@ pub struct SimpleShell {
 /// cancelled; the last retry's own refusal follows its message, so a reader sees how far the
 /// retry got (#22792).
 ///
+/// (not upstream, solidcraft#43041) A closed shell whose inset the merge left open, and that the
+/// full check refuses, is made again with the seams turned clear too: where a seam's end moves off
+/// the rim of an off-centre reducer, the shell closes over what the merge left there. The first
+/// one stands where the second is refused or fails the check as well.
+///
 /// Where all of these are refused and open faces are pieces of one surface, which the shell
 /// joins (`open_splits`), they are made again with the pieces kept apart: walls whose insets
 /// meet each other before they reach the opening (a block open at a round along its edge) build
@@ -6524,20 +6540,28 @@ fn shell_trying_clearances(
     splits: OpenSplits,
 ) -> Result<SimpleShell> {
     use crate::offset::shell_seams::Clearance;
-    let refused = {
-        let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
-        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
-            // (#24729) An offset face whose trims cannot be implanted refuses the shape this
-            // shell made, not the source: the retries make theirs from the source again.
-            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => {
-                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
-                Failure::new(OP_SHELL, OffsetFailure::Unsound { what })
-                    .caused_by(e)
-                    .into_error()
-            }
-            Err(e) if !e.is_unported_or_cancelled() => e,
-            r => return r,
+    let _ = kernel.open_insets.take();
+    let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
+    let first = shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits);
+    let left_open = kernel.open_insets.take();
+    let refused = match first {
+        // (#24729) An offset face whose trims cannot be implanted refuses the shape this
+        // shell made, not the source: the retries make theirs from the source again.
+        Err(e @ SolidError::FaceTrimsUnavailable { .. }) => {
+            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+            Failure::new(OP_SHELL, OffsetFailure::Unsound { what })
+                .caused_by(e)
+                .into_error()
         }
+        Err(e) if !e.is_unported_or_cancelled() => e,
+        Ok(made) if left_open && fails_the_check(kernel, original, &made.shell)? => {
+            return match shell_with_rim_clearance(kernel, original, options, faces, splits) {
+                Ok(Ok(again)) if !fails_the_check(kernel, original, &again.shell)? => Ok(again),
+                Err(e) if e.is_cancelled() => Err(e),
+                _ => Ok(made),
+            };
+        }
+        r => return r,
     };
     match shell_with_rim_clearance(kernel, original, options, faces, splits) {
         Ok(Ok(shell)) => Ok(shell),
@@ -6545,6 +6569,26 @@ fn shell_trying_clearances(
         Ok(Err(Some(retry))) => Err(refused.with_retry("with the seams turned clear", retry)),
         _ => Err(refused),
     }
+}
+
+/// Whether the full check finds faults in the shell `made` that `original` does not have. A check
+/// that cannot run finds none.
+///
+/// # Errors
+///
+/// A cancellation of a check; those of copying the bodies.
+fn fails_the_check(kernel: &mut Kernel, original: &Brep, made: &Brep) -> Result<bool> {
+    let mut check = |b: &Brep| -> Result<_> {
+        let mut copy = b.clone_standing_for_self()?;
+        match standing(kernel, &mut copy) {
+            Err(e) if e.is_cancelled() => Err(e),
+            checked => Ok(checked.ok()),
+        }
+    };
+    let Some(found) = check(made)?.filter(|s| s.check.failures().next().is_some()) else {
+        return Ok(false);
+    };
+    Ok(check(original)?.is_none_or(|had| !found.check.failures_beyond(&had.check).is_empty()))
 }
 
 /// Try the cone and cylinder rim clearance first so a shell it can already build keeps
