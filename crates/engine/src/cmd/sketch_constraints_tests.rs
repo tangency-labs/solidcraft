@@ -5379,6 +5379,29 @@ fn horizontal_and_vertical_go_the_way_they_say() {
     }
 }
 
+/// A line that starts at the end of a fixed line or in the center of a fixed circle turns about that
+/// point and keeps its length, and the fixed geometry stays.
+#[test]
+fn horizontal_and_vertical_turn_a_line_about_the_end_on_fixed_geometry() {
+    let line = |id: &str, from: [i32; 2], to: [i32; 2]| ("sketch.line", json!({"points": [from, to], "ids": [id], "infer": false}));
+    let circle = ("sketch.circle.center", json!({"center": [10, 0], "radius": 3, "id": "o1"}));
+    for fixed in [line("o1", [-5, 2], [10, 0]), circle] {
+        for (id, to, turned) in [("sketch.constraint.vertical", [18, 6], [10.0, 10.0]), ("sketch.constraint.horizontal", [16, 8], [20.0, 0.0])] {
+            let mut s = new_sketch();
+            run(&mut s, fixed.0, fixed.1.clone());
+            let (command, params) = line("l1", [10, 0], to);
+            run(&mut s, command, params);
+            run(&mut s, "sketch.constraint.fix", json!({"entities": ["o1"]}));
+            run(&mut s, id, json!({"line": "l1"}));
+            let sk = sketch(&s);
+            for (end, [x, y]) in [("l1.start", [10.0, 0.0]), ("l1.end", turned)] {
+                let at = sk.point(sk.resolve_point(end).unwrap()).unwrap();
+                assert!((at - Vec2::new(x, y)).len() < 1e-6, "{id}, {}: {end} is at {at:?}", fixed.0);
+            }
+        }
+    }
+}
+
 /// Horizontal on a line running the other way, exactly vertical or nearly, and Vertical on one
 /// lying flat, turn the line keeping its length (it would otherwise shrink to its short extent,
 /// or to nothing): about its middle when both ends are free, about a fixed end when one is.

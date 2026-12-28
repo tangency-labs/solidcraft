@@ -9696,6 +9696,57 @@ fn a_cylinders_side_split_along_its_rulings_moves_out_as_one() {
     moved_to(&b, &all, 4.0, PI * 2916.0 * 100.0, [5, 9, 6]);
 }
 
+/// The 60 x 80 x 1 box on the disc of radius 50, 1 thick: its corners are on the rim.
+fn box_on_a_disc() -> Body {
+    let disc = make_cylinder([0.0; 3], 50.0, 1.0).unwrap();
+    let boss = make_box([-30.0, -40.0, 1.0], [60.0, 80.0, 1.0]).unwrap();
+    crate::boolean::boolean(disc, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A box's side moved in from corners that lie on the rim of the disc it stands on (#23150):
+/// the pieces of the disc's top beside that side and past each of its corners become one face,
+/// whose history names all three. The box is 60 by 80, so its corners are 50 from the axis, on
+/// the rim; the side moved in 4 leaves 56 by 80 of it, 1 high, on the disc's pi 50 50.
+#[test]
+fn a_top_joined_where_a_side_leaves_the_rim_is_merged_from_its_pieces() {
+    use crate::history::{recorded, Change, FaceOrigin, Made};
+
+    all_fixes();
+    let b = box_on_a_disc();
+    let o = order(&b);
+    let side = face(&b, &o, |bx| {
+        (bx.min().x - 30.0).abs() < 1e-6 && (bx.max().x - 30.0).abs() < 1e-6
+    });
+    let top = |bx: &Extent3d| (bx.min().z - 1.0).abs() < 1e-6 && (bx.max().z - 1.0).abs() < 1e-6;
+    let mut pieces = [
+        face(&b, &o, |bx| top(bx) && bx.min().x > 29.0),
+        face(&b, &o, |bx| top(bx) && bx.min().y > 39.0),
+        face(&b, &o, |bx| top(bx) && bx.max().y < -39.0),
+    ];
+    pieces.sort_unstable();
+    let history = recorded(&b, &o, Made::Local { moved: &[side] }, || {
+        offset_faces(&b, &o, &[side], -4.0)
+    })
+    .unwrap();
+    let merged: Vec<_> = history
+        .faces
+        .iter()
+        .filter(|f| f.change == Change::Merged)
+        .collect();
+    let [joined] = merged.as_slice() else {
+        panic!("{history:?}");
+    };
+    assert_eq!(
+        joined.origins,
+        pieces.map(FaceOrigin::Face).to_vec(),
+        "{history:?}"
+    );
+    let want = PI * 2500.0 + 56.0 * 80.0;
+    assert!(rel(volume(&b), want) < 1e-6, "{} {want}", volume(&b));
+}
+
 /// Pieces of split cylinders and cones given surfaces a few roundings off the kept piece's
 /// axis or slope, or a real angle off it (#13722), and three cylinder faces at a corner.
 mod near_parallel {
@@ -28361,6 +28412,67 @@ fn a_branch_rounded_where_it_leaves_a_cylinder_moves_out_on_every_side() {
         assert_eq!(body.counts().unwrap(), drawn.counts().unwrap(), "moved {t}");
         let failures = body.check(crate::CheckLevel::All).unwrap().failures;
         assert_eq!(failures, 0, "moved {t}");
+    }
+}
+
+/// solidcraft#41741: a sheet of three flat faces in a step, 30 a side and 50 deep, thickened by 3
+/// has the same faces however it is turned: 3 below, 3 above, 2 at the ends and one on each side.
+/// The outline of a side has 8 corners, so there are 8 edges on each side and 8 between them. The
+/// two steps' mitres cancel, so the volume is 90 x 50 x 3. The sheet is read back from its record,
+/// as an application keeps it: its straight edges are then unbounded lines, and the walls ruled
+/// from them leaned by up to 1e-9 on a turned sheet, too far to merge into one side.
+#[test]
+#[allow(clippy::disallowed_methods)] // the sheet's placement, not ops geometry
+fn a_turned_step_of_flat_faces_thickens_with_one_face_on_each_side() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let outline = [
+        [0.0, 0.0, 0.0],
+        [30.0, 0.0, 0.0],
+        [30.0, 0.0, -30.0],
+        [60.0, 0.0, -30.0],
+    ];
+    let lines: Vec<_> = outline
+        .windows(2)
+        .map(|w| Curve::Line {
+            start: w[0],
+            end: w[1],
+        })
+        .collect();
+    let slant = 14.0_f64.sqrt();
+    let turns = [
+        ([0.0, 0.0, 1.0], 0.0),
+        ([0.0, 0.0, 1.0], 20.0),
+        ([0.0, 0.0, 1.0], 30.0),
+        ([0.0, 0.0, 1.0], 37.0),
+        ([1.0, 0.0, 0.0], 20.0),
+        ([0.0, 1.0, 0.0], 20.0),
+        ([1.0 / slant, 2.0 / slant, 3.0 / slant], 37.0),
+    ];
+    for ([x, y, z], degrees) in turns {
+        let angle = degrees * PI / 180.0;
+        let (s, c) = (det::sin(angle), det::cos(angle));
+        let d = 1.0 - c;
+        let turn = [
+            [c + x * x * d, x * y * d + z * s, x * z * d - y * s, 0.0],
+            [x * y * d - z * s, c + y * y * d, y * z * d + x * s, 0.0],
+            [x * z * d + y * s, y * z * d - x * s, c + z * z * d, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let depth = [0.0, -1.0, 0.0];
+        let sheet = extrude(&lines, depth, 50.0, 0.0, DraftCorner::default(), false).unwrap();
+        sheet.transform(&turn).unwrap();
+        for t in [3.0, -3.0] {
+            let what = format!("turned {degrees} about [{x}, {y}, {z}], by {t}");
+            let kept = sheet.to_record().unwrap().0;
+            let part = Body::from_record(&kept, true).unwrap().0;
+            thicken(&part, t, false).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(part.counts().unwrap(), [10, 24, 16], "{what}");
+            let v = volume(&part);
+            assert!(rel(v, 13_500.0) < 1e-9, "{what}: {v}");
+            let report = part.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {}", report.text);
+        }
     }
 }
 

@@ -603,6 +603,19 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
+    edit_solved_reading(s, id, strict, analysis, f, |out, _| out)
+}
+
+/// [`edit_solved`], with `read` making the reply from what `f` returned and the solved sketch: the
+/// place for whatever holds a point by its index, since points a rebuilt offset left go after it.
+fn edit_solved_reading<T, U>(
+    s: &mut Session,
+    id: u64,
+    strict: bool,
+    analysis: Analysis,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
+    read: impl FnOnce(T, &Sketch) -> U,
+) -> Result<(U, Option<SolveReport>)> {
     #[cfg(test)]
     design_copies::record();
     let mut doc = (*s.doc).clone();
@@ -614,7 +627,12 @@ pub(super) fn edit_solved<T>(
         .is_some_and(|(sketch, after, revision)| *sketch == id && std::sync::Arc::ptr_eq(after, &s.doc) && *revision == s.revision);
     let (mut sk, steps) = EditSteps::start(s, &doc, id, strict, fresh)?;
     let (out, left) = f(&mut sk, &mut doc)?;
-    let rep = steps.finish(&doc, &mut sk, left, analysis)?;
+    let mut rep = steps.finish(&doc, &mut sk, left, analysis)?;
+    let out = read(out, &sk);
+    let gone = sk.drop_offset_leftovers();
+    if let Some(rep) = rep.as_mut() {
+        rep.forget_points(&gone);
+    }
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     Ok((out, rep))
@@ -4831,11 +4849,12 @@ fn same_coincident_cluster(sk: &Sketch, a: usize, b: usize) -> bool {
     false
 }
 
-/// Whether nothing holds the sketch point `p` where it is: not fixed, not projected, and with no
-/// Fix constraint on it.
+/// Whether nothing holds the sketch point `p` where it is: not fixed, itself or with a curve it
+/// belongs to, not projected, and with no Fix constraint on it.
 fn point_free(sk: &Sketch, p: usize) -> bool {
     sk.points.get(p).is_some_and(|pt| !pt.fixed && pt.link.is_none() && pt.exprs.is_none())
         && !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Fix { p: q } if q == p))
+        && !sk.curves.iter().any(|c| c.fixed && c.kind.uses(p))
 }
 
 /// Turn the line from `a` to `b` to horizontal (`horizontal`) or vertical, keeping its length and
@@ -7698,7 +7717,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::target(s, p, cmd)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
-    let (picked, rep) = edit_solved(s, id, false, Analysis::Freedom, |sk, _| {
+    let picks = |sk: &mut Sketch, _: &mut solidcraft_doc::Document| {
         if moves.len() > sk.points.len().max(1) {
             return Err(bad(cmd, "`moves` lists more moves than the sketch has points"));
         }
@@ -7760,16 +7779,16 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         Ok((picked, solved_before.map_or(Left::Unsolved, Left::MovedFrom)))
-    })?;
-    let solved = sketch_store::read(&s.doc, id).ok();
-    let moved: Vec<MovedPoint> = picked
-        .iter()
-        .map(|(q, to)| {
-            let point = solved.and_then(|sk| sk.points.get(*q)).map(|pt| pt.id.clone());
-            let at = solved.and_then(|sk| sk.point(*q));
-            MovedPoint { point, to: [to.x, to.y], at: at.map(|a| [a.x, a.y]), reached: at.is_some_and(|a| a.dist(*to) <= 1e-6) }
-        })
-        .collect();
+    };
+    let moved = |picked: Vec<(usize, Vec2)>, solved: &Sketch| -> Vec<MovedPoint> {
+        let moved = |(q, to): (usize, Vec2)| {
+            let point = solved.points.get(q).map(|pt| pt.id.clone());
+            let at = solved.point(q);
+            MovedPoint { point, to: [to.x, to.y], at: at.map(|a| [a.x, a.y]), reached: at.is_some_and(|a| a.dist(to) <= 1e-6) }
+        };
+        picked.into_iter().map(moved).collect()
+    };
+    let (moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
@@ -7824,7 +7843,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let analysis = if live { Analysis::Full } else { Analysis::Freedom };
-    let (d, rep) = edit_solved(s, id, false, analysis, |sk, doc| {
+    let step = |sk: &mut Sketch, doc: &mut solidcraft_doc::Document| {
         let r = p.get("entity").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`entity` must be a sketch point or curve"))?;
         let e = ent(sk, r).ok_or_else(|| bad(cmd, format!("unknown sketch entity `{r}`")))?;
         let with = match p.get("with") {
@@ -7855,11 +7874,11 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
         // A live frame's held solve is its only one; otherwise the sketch's own solve reports
         // its degrees of freedom.
         Ok((d, if live && last.is_some() { left } else { left.solve_again() }))
-    })?;
+    };
     // Lines retain the grabbed material point through rotation. Other entities report how the
     // moving point that got furthest toward `to` moved (`Dragged::at`).
-    let sk = sketch_store::read(&s.doc, id)?;
-    let at = d.at(sk, from, to);
+    let grabbed = |d: drag::Dragged, sk: &Sketch| (d.at(sk, from, to), d);
+    let ((at, d), rep) = edit_solved_reading(s, id, false, analysis, step, grabbed)?;
     let rep = rep.or_else(|| last.map(|ss| SolveReport { status: solidcraft_sketch::SolveStatus::Solved, failing: Vec::new(), ..ss.report.clone() }));
     let out = reply(
         cmd,
