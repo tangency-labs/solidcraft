@@ -5556,7 +5556,8 @@ mod tests {
         let bend = 20.0 - 5.0 * lean;
         let outline = [(0.0, 0.0), (19.9, 0.0), (19.9, 10.0), (10.0, 10.0), (10.0, bend), (10.0 - 10.0 * lean, bend + 10.0), (0.0, bend + 10.0)];
         let outline: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p.0, p.1)).collect();
-        let body = crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let body =
+            crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
         let (out, _) = fillet_removing(&body, &[foot], r, FilletTurn::Mitre).unwrap();
         let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
         assert!((added - 429.1042).abs() < 1e-3, "a bend of 0.05 degrees: added {added}");
