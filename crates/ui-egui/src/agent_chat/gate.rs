@@ -197,6 +197,7 @@ const FILE_EXTENSIONS: &[&str] = &[
     "stpz",
     "stepz",
     "gz",
+    "stpx",
     "iges",
     "igs",
     "stl",

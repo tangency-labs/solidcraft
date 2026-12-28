@@ -39,7 +39,7 @@ use crate::error::surface::SurfaceFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certificates::{self, Proof};
-use crate::geom::content::ContentId;
+use crate::geom::content::{Content, ContentId};
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -1067,11 +1067,18 @@ fn is_circle_round_torus(k: &Kernel, rec: &ExactRoundRecord, net: &Surface) -> R
     if rec.class != ExactClassRecord::Circle || rec.order != 1 || rec.chamfer.is_some() {
         return Ok(false);
     }
-    match labelled(k, SupportKind::Torus, revolution.base().copy()) {
-        Ok(torus) => Ok(matches!(torus.kind(), SurfaceKind::Torus(_))),
-        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
-        Err(_) => Ok(false),
-    }
+    // the recognisers read the kernel's tolerances, so the key holds them
+    let form = revolution.base();
+    let key = certificates::key(k, Proof::TorusForm, true, |d| form.content(d));
+    let verdict =
+        certificates::proved_once(k, key, certificates::Rigor::Proved, || {
+            match labelled(k, SupportKind::Torus, form.copy()) {
+                Ok(torus) if matches!(torus.kind(), SurfaceKind::Torus(_)) => Ok(1.0),
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+                Ok(_) | Err(_) => Ok(0.0),
+            }
+        })?;
+    Ok(verdict == 1.0)
 }
 
 /// The surface a face's definition makes on its net `net` (the face's surface as built from its
@@ -1710,6 +1717,8 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
             }))
         }
         CornerDefinition::TightCorner(d) => {
+            // Wall curvature is already carried by SupportRecord. Keep the same
+            // fields and stored frame numbers for planar and cylindrical walls.
             let Some(form) = as_b_spline(k, surface)? else {
                 return Err(SolidError::surface(
                     OP_CORNER_TO,
@@ -1863,6 +1872,8 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
             return Ok(net);
         }
         CornerRecord::TightCorner(r) => {
+            // The support kinds select the exact construction during recertification;
+            // no new record tag or replacement of the stored planar frame is needed.
             use crate::blend::blend_corner::tight_spec::TightCornerSpec;
             let base = corner_surface_of(k, &r.base)?;
             let cylinder = corner_surface_of(k, &r.cylinder)?;
@@ -2124,6 +2135,7 @@ pub fn section_blend_to_record(surface: &Surface) -> Result<SectionBlendRecord> 
                 scale: m.scale.map(xyz),
             })
             .collect(),
+        closed: blend.closed(),
         net: surface_record(form)?,
     })
 }
@@ -2172,7 +2184,8 @@ pub fn section_blend_from_record(rec: &SectionBlendRecord) -> Result<Surface> {
         .collect();
     let [o0, o1] = rec.orders;
     let definition =
-        SectionBlendDefinition::from_parts(sections, [order(o0), order(o1)], rec.crown, motions);
+        SectionBlendDefinition::from_parts(sections, [order(o0), order(o1)], rec.crown, motions)
+            .closing(rec.closed);
     let mut net = Surface::from(surface_of(&rec.net)?);
     net.set_section_blend_definition(definition);
     Ok(net)

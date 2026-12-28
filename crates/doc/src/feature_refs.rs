@@ -140,6 +140,36 @@ enum CurveList<'a> {
 }
 
 impl FeatureKind {
+    /// The sheet metal body that a feature working on one sheet names, `Some(None)` where it leaves
+    /// it to its pick. `None` for another feature, and for a tab, a bead and a corner join, which
+    /// find their sheet by trying each.
+    pub(crate) fn sheet_body(&self) -> Option<&Option<BodyName>> {
+        match self {
+            FeatureKind::SheetFlange { body, .. }
+            | FeatureKind::SheetHem { body, .. }
+            | FeatureKind::SheetPath { body, .. }
+            | FeatureKind::SheetFold { body, .. }
+            | FeatureKind::SheetJog { body, .. }
+            | FeatureKind::SheetPerforate { body, .. }
+            | FeatureKind::SheetUnfold { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
+    /// [`Self::sheet_body`], to change.
+    pub(crate) fn sheet_body_mut(&mut self) -> Option<&mut Option<BodyName>> {
+        match self {
+            FeatureKind::SheetFlange { body, .. }
+            | FeatureKind::SheetHem { body, .. }
+            | FeatureKind::SheetPath { body, .. }
+            | FeatureKind::SheetFold { body, .. }
+            | FeatureKind::SheetJog { body, .. }
+            | FeatureKind::SheetPerforate { body, .. }
+            | FeatureKind::SheetUnfold { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
     fn follow_joined_curve(&mut self, sketch: u64, joined: &Joined) {
         match self {
             // The line and the curves are one chain.
