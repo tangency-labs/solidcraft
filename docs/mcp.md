@@ -541,7 +541,8 @@ so; it does not act on another design. Naming `document` targets that tab, as be
 
 Until then, and after any other change of tab or of the design shown (`open`, `documents` `new` or
 `switch`, `view.next_tab`, `new_design` without `new_tab`, Edit in Place, a `batch` with such a
-step, a call that failed or is still running), its calls act on the tab shown, as before. So do
+step, a call that failed or is still running; a `documents` call the app refused changed nothing, so
+the tab stays), its calls act on the tab shown, as before. So do
 `screenshot` and `compare_picture` without `document` (they show the window) and resources. Clients
 of one HTTP server (`--http`) share its session, so none has a tab of its own: their calls act on
 the tab shown.

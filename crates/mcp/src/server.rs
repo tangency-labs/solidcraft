@@ -964,8 +964,9 @@ impl Tools for Agent {
         self.backend.set_progress(None);
         self.backend.set_cancel_flag(None);
         // Asked after the call: the first call may be the one that bridged to the app.
-        // A refused `documents` call did nothing, so the client's tab stays what it was.
-        let refused_documents = name == "documents" && result["isError"] == true && !Self::result_unavailable(&result);
+        // A refused `documents` call did nothing, so the client's tab stays what it was. A lost
+        // reply is an error too, and says nothing of what the app did.
+        let refused_documents = name == "documents" && result["isError"] == true && self.backend.last_revisions() != crate::backend::Revisions::NoReply;
         if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) && !refused_documents {
             // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
             // Any other outcome leaves the tab unknown: a reply that names none (an open, which may
