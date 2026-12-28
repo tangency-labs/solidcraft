@@ -602,6 +602,61 @@ fn a_top_moved_beside_a_chamfered_slanted_rim_takes_the_chamfer_along() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A block 45 by 30 and `top` high whose top slopes down (30 degrees) from x = `line` to its side at
+/// x = 0, with a round hole through it near that line, the hole's rim in the slope chamfered by
+/// `size` (0: not at all).
+fn gently_sloped_block(line: f64, top: f64, size: f64) -> Body {
+    let [run, drop] = [10.840_205, 6.258_595];
+    let [x, y, r] = [12.380_524, 11.720_824, 2.205_354];
+    let corners = [
+        [0.0, 0.0],
+        [45.0, 0.0],
+        [45.0, top],
+        [line, top],
+        [0.0, top - line * drop / run],
+    ];
+    let outline: Vec<Curve> = (0..5)
+        .map(|i| {
+            let at = |i: usize| [corners[i % 5][0], 0.0, corners[i % 5][1]];
+            Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            }
+        })
+        .collect();
+    let along = [0.0, 1.0, 0.0];
+    let block = extrude(&outline, along, 30.0, 0.0, DraftCorner::default(), true).unwrap();
+    let tool = make_cylinder([x, y, -1.0], r, top + 2.0).unwrap();
+    let b = joined(stored(&block), tool, BooleanOp::Subtract);
+    if size > 0.0 {
+        let rim = [x - r, y, top - (line - x + r) * drop / run];
+        let edge = solidcore_ops::pick::edges(&b, &[rim], 1e-3)
+            .unwrap()
+            .unwrap()[0];
+        blend(&b, Blend::Chamfer, &[edge], &[size], &[], Corners::Filled).unwrap();
+    }
+    b
+}
+
+/// The top moved until the slope's upper edge has passed the whole hole, up or down: the hole then
+/// lies wholly in the slope or wholly in the top, and the move is refused or gives that block. Down,
+/// it left a fin of the old slope standing in front of the hole, between two new upright walls, and
+/// a volume above that of the block with a plain hole.
+#[test]
+fn a_top_moved_past_a_whole_chamfered_hole_leaves_no_fin() {
+    let (line, top) = (10.840_205, 16.906_641);
+    let slope = 6.258_595 / line;
+    for (d, chamfer_left) in [(-2.725_763, 0.0), (3.5, 0.327_981), (5.0, 0.327_981)] {
+        let b = gently_sloped_block(line, top, 0.327_981);
+        let Ok(got) = moved(b, [44.3, 29.3, top], d) else {
+            continue;
+        };
+        let want = gently_sloped_block(line + d / slope, top + d, chamfer_left);
+        let [got, want] = [got, want].map(|b| b.volume(1e-10).unwrap());
+        assert!((got - want).abs() < 2e-5, "by {d}: {got} against {want}");
+    }
+}
+
 /// How deep the plates below are.
 const DEEP: f64 = 10.0;
 

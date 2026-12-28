@@ -976,6 +976,31 @@ fn chamfers_ending_on(
     Ok((found, left_short))
 }
 
+/// (not in the fork) The planes of the flat faces of `b`, each as a point and the outward normal, those
+/// of `moved` moved by `distance`: every plane a flat face can lie on once they have moved.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the evaluation.
+fn planes_after(
+    k: &Kernel,
+    b: &Brep,
+    moved: &[FaceId],
+    distance: f64,
+) -> Result<Vec<[crate::math::Vec3; 2]>> {
+    let mut planes = Vec::new();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        if consumed::plane(b, f)?.is_none() {
+            continue;
+        }
+        if let Some((at, normal)) = outward_normal(k, b, f)? {
+            let by = if moved.contains(&f) { distance } else { 0.0 };
+            planes.push([at + normal * by, normal]);
+        }
+    }
+    Ok(planes)
+}
+
 /// Whether the face `f` can be a foot's round (`false`: a torus, or a round of a circle class kept
 /// by its definition) or its chamfer (`true`: a cone); `None` for a face on any other surface.
 ///
@@ -7289,7 +7314,8 @@ impl OffsetFacesExecutive {
     /// on the moved body. A move that would leave one short is made so first; where that fails it is
     /// made with them left on, their surfaces carried on, and what that gives stands. A move that
     /// trims them all is made with them left on first; where that is refused they are taken off, and
-    /// that failing too, the first refusal stands.
+    /// that failing too, the first refusal stands. A body made with them taken off has failed as well
+    /// where it has a flat face no face was on before ([`Self::follow_on_known_planes`]).
     ///
     /// # Errors
     ///
@@ -7317,8 +7343,17 @@ impl OffsetFacesExecutive {
         } else {
             (blends, chamfers)
         };
+        let distance = match how {
+            Move::By { distance, .. } => distance,
+            _ => 0.0,
+        };
+        let known = planes_after(k, b, faces, distance)?;
         self.followed = own + first.len();
-        let refused = match b.with_rollback(|b| self.follow(k, b, first, how), Result::is_ok) {
+        let made = b.with_rollback(
+            |b| self.follow_on_known_planes(k, b, first, how, left_short.then_some(&known)),
+            Result::is_ok,
+        );
+        let refused = match made {
             Err(e) if !e.is_unported_or_cancelled() => e,
             r => return r,
         };
@@ -7326,12 +7361,54 @@ impl OffsetFacesExecutive {
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
         self.followed = own + second.len();
-        match self.follow(k, b, second, how) {
+        let made = b.with_rollback(
+            |b| self.follow_on_known_planes(k, b, second, how, (!left_short).then_some(&known)),
+            Result::is_ok,
+        );
+        match made {
             Err(e) if !left_short && !e.is_unported_or_cancelled() => {
                 self.stand_by(refused, refusal, reason, own)
             }
             r => r,
         }
+    }
+
+    /// (not in the fork) [`Self::follow`], refused where a flat face of the result lies on none of the
+    /// planes `known` ([`planes_after`]; not asked with `None`). A move whose slope's edge passes a
+    /// whole hole can leave a fin of the old slope standing beside the hole, between two upright
+    /// walls that were no faces of the body (#43401).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::follow`] and [`planes_after`], and the refusal.
+    fn follow_on_known_planes(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        blends: Vec<Followed>,
+        how: Move<'_>,
+        known: Option<&Vec<[crate::math::Vec3; 2]>>,
+    ) -> Result<()> {
+        self.follow(k, b, blends, how)?;
+        let Some(known) = known else {
+            return Ok(());
+        };
+        let near = crate::geom::tol::ZONE_TOL_3D.max(b.tolerance());
+        for [at, normal] in planes_after(k, b, &[], 0.0)? {
+            let on = |&[p, n]: &[crate::math::Vec3; 2]| {
+                n.dot(normal) > 0.0
+                    && n.cross(normal).length() <= 1.0e-9
+                    && n.dot(at - p).abs() <= near
+            };
+            if !known.iter().any(on) {
+                return Err(self.refuse(
+                    OffsetFacesRefusal::NotPutBack,
+                    "the move leaves a wall standing beside a hole the moved face passes",
+                    None,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// (not in the fork, tangency-labs/solidcraft#39443) The move `how` refused with `first`, as a
