@@ -196,7 +196,7 @@ fn locate_edge_for(b: &ModelBody, name: &str, near: Vec3, line_only: bool) -> Re
     let faces = naming::names(b);
     // Several edges between the same two faces are numbered by where they lie: not exact.
     // So are the numbers of the edge's faces, whatever the faces are named now.
-    let by_numbers = split_top_level_bars(strip_edge_number(name)).into_iter().any(|part| naming::is_own_number(b, part));
+    let by_numbers = split_top_level_bars(strip_edge_number(name)).into_iter().any(|part| naming::is_own_number(b, part) || faces.guessed(part));
     let verified = |i: usize| {
         !by_numbers
             && lookup.faces_of(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
@@ -239,7 +239,8 @@ fn locate_edge_for(b: &ModelBody, name: &str, near: Vec3, line_only: bool) -> Re
         if let Some(i) = edge_by_former_faces(&faces, lookup.faces(), wanted) {
             let on = on_edge(i)?;
             if on || !numbered {
-                return exact(i, on);
+                let guessed = lookup.faces_of(i).into_iter().flatten().any(|f| faces.info.get(f as usize).is_some_and(|x| x.guessed_former));
+                return exact(i, on).map(|hit| EdgeHit { verified: hit.verified && !guessed, ..hit });
             }
         }
         if let Some(hit) = reconverted_edge(b, &faces, wanted, near) {
@@ -1326,7 +1327,7 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     let reach = pick_reach(b);
     let pos = |v: usize| b.body.vertex_point(v).filter(|p| p.is_finite());
     // The numbers of the vertex's faces say only which places they have, however they are named now.
-    let by_numbers = split_top_level_bars(strip_edge_number(name)).into_iter().any(|part| naming::is_own_number(b, part));
+    let by_numbers = split_top_level_bars(strip_edge_number(name)).into_iter().any(|part| naming::is_own_number(b, part) || faces.guessed(part));
     let verified = |v: usize| {
         !by_numbers
             && incident.get(v).is_some_and(|fs| !fs.is_empty() && fs.iter().all(|f| faces.verified(*f as usize)))
@@ -4361,7 +4362,8 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let found = |(body, b, face): (usize, &ModelBody, usize)| {
         let (distance, point) = nearest_on_face(&b.mesh(), face, p)?;
         // A number says only which place the face has in the kernel's order, however it is named.
-        let verified = naming::names(b).verified(face) && !naming::is_own_number(b, name);
+        let names = naming::names(b);
+        let verified = names.verified(face) && !naming::is_own_number(b, name) && !names.guessed(name);
         Some(FaceHit { body, face, point, verified, on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
     let Some((level, faces)) = best else {

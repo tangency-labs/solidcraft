@@ -10039,7 +10039,7 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
     use crate::lineage::{Lineage, Operand};
     fn exact(l: &Lineage) -> bool {
         l.history.faces.iter().all(|face| !face.origins.is_empty())
-            && crate::history_names::unnamed_before(l).is_empty()
+            && !l.reads_geometry()
             && l.operands.iter().all(|operand| match operand.as_ref() {
                 Operand::Made(roles) | Operand::CopiedTool { roles, .. } | Operand::Rebuilt { roles, .. } => roles.iter().all(|r| !r.is_empty()),
                 Operand::Grown { faces, unnamed_before, .. } => unnamed_before.is_empty() && faces.iter().all(Option::is_some),
@@ -32616,9 +32616,13 @@ fn copies_cut_by_history(
             !tools.is_empty()
                 && tools.iter().all(|t| {
                     t.lineage.as_ref().is_some_and(|l| {
-                        l.operands.iter().all(|op| {
-                            matches!(op.as_ref(), crate::lineage::Operand::CopiedTool { feature, instance, .. }
-                                if *feature == src && placements.get(k).is_some_and(|p| p.instance == *instance))
+                        l.operands.iter().all(|op| match op.as_ref() {
+                            crate::lineage::Operand::CopiedTool { feature, instance, .. } => {
+                                *feature == src && placements.get(k).is_some_and(|p| p.instance == *instance)
+                            }
+                            // The end the tool itself was cut to, in that copy.
+                            crate::lineage::Operand::Section { .. } => true,
+                            _ => false,
                         })
                     })
                 })

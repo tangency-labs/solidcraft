@@ -2143,7 +2143,8 @@ fn an_extrude_to_object_keeps_the_face_history_of_the_body_its_end_stays_on() {
         for (name, _, [x, y, z]) in guessed {
             let from_side = x - (40.0 + (z - 10.0) / 5.0);
             let from_mirrored = x - (80.0 - (z - 10.0) / 5.0);
-            let on_an_end = [-short, 40.0].iter().any(|d| (from_side - d).abs() < 1e-6) || [0.0, short].iter().any(|d| (from_mirrored - d).abs() < 1e-6);
+            let on_an_end =
+                [-short, 40.0].iter().any(|d| (from_side - d).abs() < 1e-6) || [0.0, short].iter().any(|d| (from_mirrored - d).abs() < 1e-6);
             assert!(on_an_end, "{case}: {name} at {x}, {y}, {z}");
         }
         let made = run(&mut s, "sketch.create", json!({"plane": {"face": [30, 0, 5]}}));
@@ -2183,6 +2184,76 @@ fn picks_on_an_extrude_to_object_saved_by_0_76_0_stay_where_they_were() {
         let measured = volume_of(&s, "Block");
         assert!((measured - volume).abs() < 1e-5, "{file}: {measured}, want {volume}");
     }
+}
+
+/// The names 0.76.0 guessed are numbers in the kernel's order, which an edit moves to other faces: a
+/// chamfer on the wall, put in before the lug, gives the pushed end's `F9:face:23` to the copy's top.
+/// 0.76.0 finds that face by it and says to check it. It is no more certain now that every face
+/// there has an exact name of its own, so the push still says so.
+#[test]
+fn a_pick_saved_under_a_guessed_number_still_says_to_check_it_when_the_numbers_move() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/to-object-mirrored-round-0.76.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(warning(&s, "Push"), None);
+    run(&mut s, "timeline.roll_to", json!({"position": 6}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[50, -15, 30]], "distance": 2, "name": "Corner"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    let said = warning(&s, "Push").or_else(|| error(&s, "Push"));
+    assert!(said.as_deref().is_some_and(|said| said.contains("`F9:face:23`")), "{said:?}");
+}
+
+/// A cut To Object with an offset lost the history of what it cut, so a bar it saws in two kept its
+/// name on the piece first in the kernel's order, here the smaller one, x 0 to 30 of 100 (#43436).
+/// Later features of a saved design name the pieces so, and the cut's record says nothing of it:
+/// the name stays there. Without an offset the larger piece keeps it, as before.
+#[test]
+fn a_bar_sawn_by_a_cut_short_of_a_leaning_face_keeps_its_name_on_the_same_piece() {
+    for (offset, named, other) in [(Some(-2), 30.0, 66.0), (None, 66.0, 30.0)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 20, "corner": [0, 0, 20], "body_name": "Bar"}));
+        // A wedge under the bar, its top leaning from z 0 at x 0 to z 10 at x 100.
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -10], [100, -10], [100, 10], [0, 0]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 30, "operation": "new", "body_name": "Wedge"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 45], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [34, 0], [34, 30], [30, 30]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut saw = json!({"to": [50, 15, 5], "operation": "cut", "targets": ["Bar"], "name": "Saw"});
+        if let Some(offset) = offset {
+            saw["to_offset"] = json!(offset);
+        }
+        run(&mut s, "solid.extrude", saw);
+        for (body, length) in [("Bar", named), ("Bar (1)", other)] {
+            let measured = volume_of(&s, body);
+            assert!((measured - length * 600.0).abs() < 1e-6, "{offset:?}: {body} {measured}");
+        }
+    }
+}
+
+/// An extrude To Object that kept its history names its faces as it always did: the lug as a body of
+/// its own, its leaning end guessed from geometry and its underside told apart from it, as the
+/// 0.76.0 release names them.
+#[test]
+fn an_extrude_to_object_that_kept_its_history_keeps_its_face_names() {
+    let mut s = crate::session();
+    wall_and_post(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 12], [-10, 12], [-10, 20], [-20, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"to": [42, -25, 20], "operation": "new", "body_name": "Lug"}));
+    let mut named = names(&s, "Lug");
+    named.sort();
+    let want = [
+        ("F8:side:l1#[F8:side:l3]", false),
+        ("F8:side:l1#[F8:start]", true),
+        ("F8:side:l2", true),
+        ("F8:side:l3", true),
+        ("F8:side:l4", true),
+        ("F8:start", true),
+    ];
+    assert_eq!(named, want.map(|(name, exact)| (name.to_string(), exact)));
 }
 
 /// A whole-turn revolve cut drawn in the plane a revolved body has its seam in turns its tool's

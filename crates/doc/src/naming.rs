@@ -403,11 +403,9 @@ fn chain_through(before: &ModelState, lineage: &Lineage) -> usize {
             }
             Operand::Historical(body) => body.names.chain,
             Operand::Stage(stage) => chain_through(before, &stage.lineage),
-            Operand::Made(_)
-            | Operand::CopiedTool { .. }
-            | Operand::Rebuilt { .. }
-            | Operand::Grown { body: None, .. }
-            | Operand::Section { .. } => 0,
+            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } | Operand::Section { .. } => {
+                0
+            }
         })
         .max()
         .unwrap_or(0)

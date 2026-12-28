@@ -195,10 +195,26 @@ impl Lineage {
         matches!(*origin, FaceOrigin::Face { operand, .. } if matches!(self.operands.get(operand).map(Arc::as_ref), Some(Operand::Section { .. })))
     }
 
-    /// The faces of the body that come from a section alone ([`Operand::Section`]).
-    pub(crate) fn section_faces(&self) -> Vec<usize> {
-        let only = |face: &FaceProv| !face.origins.is_empty() && face.origins.iter().all(|origin| self.on_section(origin));
-        self.history.faces.iter().enumerate().filter(|(_, face)| only(face)).map(|(i, _)| i).collect()
+    /// Whether a section ([`Operand::Section`]) has a face of the body named from geometry, or all
+    /// of them besides, as builds before named them.
+    pub(crate) fn reads_geometry(&self) -> bool {
+        self.lost_before()
+            || self.history.faces.iter().any(|face| !face.origins.is_empty() && face.origins.iter().all(|origin| self.on_section(origin)))
+    }
+
+    /// Whether builds before lost this history over a section ([`Operand::Section`]), and so named
+    /// every face of the body from geometry.
+    pub(crate) fn lost_before(&self) -> bool {
+        self.operands.iter().any(|op| matches!(op.as_ref(), Operand::Section { guessed: true }))
+    }
+
+    /// The whole ([`Operand::Stage`]) this is the lineage of one piece of, where the pieces take
+    /// their names in the order of their faces ([`order_lumps`]). `None` too where builds before lost
+    /// the whole's history: they left its pieces in the kernel's order, and the features after them in
+    /// a saved design hold the names they got.
+    fn ordered_piece_of(&self) -> Option<&Arc<Operand>> {
+        let [whole] = self.operands.as_slice() else { return None };
+        matches!(whole.as_ref(), Operand::Stage(stage) if !stage.lineage.lost_before()).then_some(whole)
     }
 
     /// Note on each section that builds before lost this history, where a face from a section alone
@@ -1846,10 +1862,7 @@ fn lump_families(bodies: &[crate::ModelBody]) -> Vec<Vec<usize>> {
     let mut families: Vec<(*const Operand, Vec<usize>)> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
         let Made::Traced(l) = &b.made else { continue };
-        let [op] = l.operands.as_slice() else { continue };
-        if !matches!(op.as_ref(), Operand::Stage(_)) {
-            continue;
-        }
+        let Some(op) = l.ordered_piece_of() else { continue };
         let key = Arc::as_ptr(op);
         match families.iter_mut().find(|(k, _)| *k == key) {
             Some((_, members)) => members.push(i),
@@ -1984,10 +1997,7 @@ pub(crate) fn order_lumps(
     let mut families: Vec<(*const Operand, Vec<usize>)> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
         let Made::Traced(l) = &b.made else { continue };
-        let [op] = l.operands.as_slice() else { continue };
-        if !matches!(op.as_ref(), Operand::Stage(_)) {
-            continue;
-        }
+        let Some(op) = l.ordered_piece_of() else { continue };
         let key = Arc::as_ptr(op);
         match families.iter_mut().find(|(k, _)| *k == key) {
             Some((_, members)) => members.push(i),
@@ -2200,8 +2210,7 @@ pub(crate) fn kept_split_piece(
         Some(place) => Some(place).filter(|place| *place < parts.len()),
         None => {
             let own = own();
-            let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(&entry.1)).map(|(at, _)| at);
-            with.next().filter(|_| with.next().is_none())
+            holding(&own, &entry.1, before)
         }
     }?;
     Some((at, entry.clone()))
@@ -2289,6 +2298,25 @@ fn faces_of_body(
     }
 }
 
+/// The place in `own` of the one piece that holds the face `key` of a body of `before`: by the name
+/// it has, or by the one builds before guessed for it, which a record saved then holds
+/// ([`crate::history_names::FaceInfo::guessed_former`]).
+fn holding(own: &[std::collections::BTreeSet<String>], key: &str, before: &crate::ModelState) -> Option<usize> {
+    let one = |key: &str| {
+        let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(key)).map(|(at, _)| at);
+        with.next().filter(|_| with.next().is_none())
+    };
+    if own.iter().any(|faces| faces.contains(key)) {
+        return one(key);
+    }
+    let stem = crate::naming::strip_piece;
+    before.bodies.iter().find_map(|b| {
+        let names = crate::naming::names(b);
+        let was = names.info.iter().position(|i| i.guessed_former && i.former.as_deref().is_some_and(|former| stem(former) == key))?;
+        one(stem(names.faces.get(was)?))
+    })
+}
+
 /// What a join records of the piece at place `at` of `own`: the least face name the body had that
 /// only this piece holds.
 fn own_face(own: &[std::collections::BTreeSet<String>], at: usize) -> Option<String> {
@@ -2317,10 +2345,7 @@ impl crate::ModelState {
                 continue;
             }
             let Some(lineage) = b.names.lineage() else { continue };
-            let [whole] = lineage.operands.as_slice() else { continue };
-            if !matches!(whole.as_ref(), Operand::Stage(_)) {
-                continue;
-            }
+            let Some(whole) = lineage.ordered_piece_of() else { continue };
             match stages.iter_mut().find(|(k, _)| *k == Arc::as_ptr(whole)) {
                 Some((_, members)) => members.push(i),
                 None => stages.push((Arc::as_ptr(whole), vec![i])),
@@ -2405,11 +2430,7 @@ fn recorded_piece(
         .filter_map(|(f, p)| {
             let at = if p.joined {
                 // A face name the body had, held by one piece only.
-                let mut with = p.own.iter().enumerate().filter(|(_, faces)| faces.contains(key)).map(|(at, _)| at);
-                match (with.next(), with.next()) {
-                    (Some(at), None) => Some(at),
-                    _ => None,
-                }
+                holding(&p.own, key, &origin.before)
             } else {
                 p.keys.iter().position(|((_, made, _), _)| made.as_ref() == Some(key))
             };
