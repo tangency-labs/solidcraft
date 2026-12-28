@@ -4651,6 +4651,25 @@ fn recognise(k: &Kernel, kind: SupportKind, form: &BSplineSurface) -> Result<Opt
     }
 }
 
+/// Whether the sweep converter of a cylinder or cone `surface` is cut into the spans the sweep of
+/// `form` is, as [`Surface::assert_valid`] asks (`SmSurfOfRevolution::Test #7`). A form continued
+/// past its arc has a span more at each end, and a converter of one span over them all evaluates
+/// as the form to rounding where the whole sweep is a fraction of a degree: a wider one is told
+/// apart by its points. True for any other surface, or without a converter.
+fn converter_has_the_spans_of(surface: &Surface, form: &BSplineSurface) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let SurfaceKind::Cone(c) = surface.kind() else {
+        return Ok(true);
+    };
+    let sweep = if c.rev.swap_uv {
+        SurfParamType::V
+    } else {
+        SurfParamType::U
+    };
+    Ok(!c.rev.polar.is_polar_conversion_possible()
+        || form.knots(sweep, None)?.0.len() == c.rev.polar.natural_knots.len())
+}
+
 /// Whether `surface` evaluates as `form` at the form's Greville parameters (each control
 /// point's): at each, the analytic surface's point and the form's agree within the bound
 /// [`Rounding::at`] derives for that point, term by term below. The analytic side is the
@@ -4711,6 +4730,9 @@ fn recognise(k: &Kernel, kind: SupportKind, form: &BSplineSurface) -> Result<Opt
 ///
 /// Those of the parameter conversion and the evaluations and of the form's knots.
 fn evaluates_as(k: &Kernel, surface: &Surface, form: &BSplineSurface) -> Result<bool> {
+    if !converter_has_the_spans_of(surface, form)? {
+        return Ok(false);
+    }
     Ok(evaluation_margin(k, surface, form)?.is_some_and(|m| m <= 1.0))
 }
 

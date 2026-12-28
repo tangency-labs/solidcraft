@@ -133,7 +133,7 @@ pub enum AngleType {
 /// ends' rounding over the sine of the sweep, so at this value (about 15 degrees) by four times
 /// that rounding, and without bound under it; the point from the circle is off by the rounding
 /// alone at any sweep. Over it the intersection stays, so those arcs keep their bits.
-const SHORT_ARC_SINE: f64 = 0.25;
+pub(crate) const SHORT_ARC_SINE: f64 = 0.25;
 
 /// Point `C + r cos(a) X + r sin(a) Y` and unit tangent `-sin(a) X + cos(a) Y`.
 fn circle_pt(c: Vec3, x: Vec3, y: Vec3, r: f64, angle: f64) -> (Vec3, Vec3) {

@@ -2361,4 +2361,105 @@ mod smlib {
         assert!(e.contains("more than one"), "{e}");
         assert_eq!(one_each("draft", &twice, &[0, 2]).unwrap(), vec![1, 0]);
     }
+    /// Tapered outlines with short arcs, shelled open at the base, against their closed forms at
+    /// several angles round z. The walls over the arcs are cones the kernel reads back from their
+    /// exact forms, and those cones stood off the forms by the fit of the arcs' circles: eight of
+    /// the twelve pads here came out off their volume, and six of the eight wheels were refused or
+    /// came out off it.
+    ///
+    /// Volumes: a wall leaning by `lean` moves its section by `z tan(lean)`, and the cavity's
+    /// section is that one `wall / cos(lean)` farther in.
+    fn check_tapered_shells(outline: impl Fn(f64) -> Vec<Seg2>, section: impl Fn(f64) -> f64, turns: &[f64], [tall, lean, wall]: [f64; 3]) {
+        let lean = lean.to_radians();
+        let simpson = |to: f64, f: &dyn Fn(f64) -> f64| {
+            let h = to / 64.0;
+            (0..64).map(|i| f64::from(i) * h).map(|z| (f(z) + 4.0 * f(z + 0.5 * h) + f(z + h)) * h / 6.0).sum::<f64>()
+        };
+        let (slope, across) = (lean.det_tan(), wall / lean.det_cos());
+        let want = simpson(tall, &|z| section(z * slope)) - simpson(tall - wall, &|z| section(z * slope - across));
+        let mut misses = Vec::new();
+        for &turn in turns {
+            let region = Region2 { outer: Loop2 { segs: outline(turn.to_radians()) }, holes: vec![] };
+            let b = crate::extrude_tapered_between(&Plane::XY, &region, 0.0, tall, 0.0, 1.0, lean, crate::DraftCorner::default()).unwrap();
+            match crate::shell(&b, &[Vec3::ZERO], wall) {
+                Ok(r) if (volume(&r) - want).abs() < 1e-8 * want => {}
+                Ok(r) => misses.push(format!("at {turn}: {} for {want}", volume(&r))),
+                Err(e) => misses.push(format!("at {turn}: {e}")),
+            }
+        }
+        assert!(misses.is_empty(), "{}", misses.join("\n"));
+    }
+
+    fn arc(center: Vec2, radius: f64, start: f64, sweep: f64) -> Seg2 {
+        Seg2::Arc { center, radius, start, sweep }
+    }
+
+    fn at(center: Vec2, r: f64, a: f64) -> Vec2 {
+        Vec2::new(center.x + r * a.det_cos(), center.y + r * a.det_sin())
+    }
+
+    /// A pad 6 wide and 9.2 deep behind an arc of 0.1 degrees. A section `d` out has the arc's
+    /// radius `r + d`, its sides `3 + d` from the middle line and its back `x0 - d` from the arc's
+    /// centre.
+    #[test]
+    fn a_tapered_pad_with_a_tenth_of_a_degree_arc_shells() {
+        let sweep = 0.1_f64.to_radians();
+        let r = 3.0 / (0.5 * sweep).det_sin();
+        let x0 = r * (0.5 * sweep).det_cos() - 9.2;
+        let outline = |turn: f64| {
+            let center = at(Vec2::new(4.0 * turn.det_cos(), 4.0 * turn.det_sin()), -r, turn);
+            let (start, end) = (at(center, r, turn - 0.5 * sweep), at(center, r, turn + 0.5 * sweep));
+            let back = |p: Vec2| at(p, -9.2, turn);
+            vec![
+                arc(center, r, turn - 0.5 * sweep, sweep),
+                Seg2::Line { a: end, b: back(end) },
+                Seg2::Line { a: back(end), b: back(start) },
+                Seg2::Line { a: back(start), b: start },
+            ]
+        };
+        let section = |d: f64| {
+            let (y, r) = (3.0 + d, r + d);
+            y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin() - 2.0 * y * (x0 - d)
+        };
+        let turns: Vec<f64> = (0..12).map(|k| 30.0 * f64::from(k)).collect();
+        check_tapered_shells(outline, section, &turns, [21.5, 2.3, 0.3]);
+    }
+
+    /// A wheel of nine teeth, tip arcs of 12.5 degrees and root arcs of 13.3. A section `d` out
+    /// has its flanks' lines `d` farther from the axis, along the same normal at `normal` from a
+    /// tooth's middle, so its corners stand at `normal` less the arc cosine of that distance over
+    /// each arc's radius.
+    #[test]
+    fn a_tapered_wheel_with_thirteen_degree_arcs_shells() {
+        let (tip, root) = (41.3, 37.8);
+        let (tip_sweep, root_sweep) = (12.5_f64.to_radians(), 13.3_f64.to_radians());
+        let pitch = std::f64::consts::TAU / 9.0;
+        let o = Vec2::new(0.0, 0.0);
+        let outline = |turn: f64| {
+            (0..9)
+                .flat_map(|k| {
+                    let middle = turn + pitch * f64::from(k);
+                    let next = turn + pitch * f64::from((k + 1) % 9);
+                    let (low, up) = (middle + 0.5 * (pitch - root_sweep), next - 0.5 * tip_sweep);
+                    [
+                        arc(o, tip, middle - 0.5 * tip_sweep, tip_sweep),
+                        Seg2::Line { a: at(o, tip, middle + 0.5 * tip_sweep), b: at(o, root, low) },
+                        arc(o, root, low, root_sweep),
+                        Seg2::Line { a: at(o, root, low + root_sweep), b: at(o, tip, up) },
+                    ]
+                })
+                .collect()
+        };
+        let (a, b) = (at(o, tip, 0.5 * tip_sweep), at(o, root, 0.5 * (pitch - root_sweep)));
+        let from_axis = (a.x * b.y - a.y * b.x) / (b.x - a.x).det_hypot(b.y - a.y);
+        let normal = 0.5 * tip_sweep + (from_axis / tip).det_acos();
+        let section = |d: f64| {
+            let (tip, root) = (tip + d, root + d);
+            let corner = |r: f64| normal - ((from_axis + d) / r).det_acos();
+            let (high, low) = (corner(tip), corner(root));
+            9.0 * (tip * tip * high + root * root * (0.5 * pitch - low) + tip * root * (low - high).det_sin())
+        };
+        let turns: Vec<f64> = (0..8).map(|k| 1.7 * f64::from(k)).collect();
+        check_tapered_shells(outline, section, &turns, [20.0, 0.23, 0.4]);
+    }
 }

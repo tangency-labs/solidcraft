@@ -1,0 +1,1 @@
+offset: the cone read back from a tapered wall over a short arc stands on that wall, where it was off it by up to 5e-5 mm and shells were refused or came out off their closed form (tangency-labs/solidcraft#39737)

@@ -28529,3 +28529,85 @@ fn two_cylinders_side_by_side_shell_with_a_wall_past_half_their_overlap() {
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
+
+/// A pad under a wall over a short arc, tapered and shelled open at its base, against its closed
+/// form, its record read back as an application does. The wall is a cone thousands of millimetres
+/// in radius; the arc its shell cuts at a plane ends a few 1e-5 degrees past the cone's face,
+/// which on that radius is several 1e-3 long, and those shells were refused.
+///
+/// Volumes: a wall leaning by `lean` moves its section by `z tan(lean)`, and the cavity's section
+/// is that one `wall / cos(lean)` farther in. A section `d` out has the arc's radius `r + d`, its
+/// sides `half + d` from the middle line and its back `x0 - d` from the arc's centre.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed form of the expected value, not ops geometry
+fn a_tapered_pad_over_a_short_arc_shells_to_its_closed_form() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let (half, depth) = (3.0, 9.2);
+    let mut misses = Vec::new();
+    for (sweep, lean, tall, wall) in [
+        (0.03_f64, -1.3_f64, 16.6, 0.06),
+        (0.05, -1.3, 16.6, 0.06),
+        (0.05, -2.4, 12.1, 0.22),
+    ] {
+        let (turn, lean) = (sweep.to_radians(), lean.to_radians());
+        let r = half / det::sin(0.5 * turn);
+        let x0 = r * det::cos(0.5 * turn) - depth;
+        let section = |d: f64| {
+            let (y, r) = (half + d, r + d);
+            y * (r * r - y * y).sqrt() + r * r * det::asin(y / r) - 2.0 * y * (x0 - d)
+        };
+        let (slope, across) = (det::tan(lean), wall / det::cos(lean));
+        let want = integral(0.0, tall, |z| section(z * slope))
+            - integral(0.0, tall - wall, |z| section(z * slope - across));
+        for k in 0..12 {
+            let at = f64::from(k) * PI / 6.0;
+            let out = [det::cos(at), det::sin(at)];
+            let centre = [1.1 - r * out[0], 3.6 - r * out[1], 0.0];
+            let (start, end) = (at - 0.5 * turn, at + 0.5 * turn);
+            let on = |a: f64| {
+                let (x, y) = (r * det::cos(a), r * det::sin(a));
+                [centre[0] + x, centre[1] + y, 0.0]
+            };
+            let back = |p: [f64; 3]| [p[0] - depth * out[0], p[1] - depth * out[1], 0.0];
+            let line = |start, end| Curve::Line { start, end };
+            let profile = [
+                Curve::Arc {
+                    center: centre,
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start,
+                    end,
+                },
+                line(on(end), back(on(end))),
+                line(back(on(end)), back(on(start))),
+                line(back(on(start)), on(start)),
+            ];
+            let up = [0.0, 0.0, 1.0];
+            let pad = extrude(&profile, up, tall, -lean, DraftCorner::default(), true).unwrap();
+            let read_back = |b: &Body| {
+                Body::from_record(&b.to_record().unwrap().0, true)
+                    .unwrap()
+                    .0
+            };
+            let b = read_back(&pad);
+            let base = [1.1 - 4.0 * out[0], 3.6 - 4.0 * out[1], 0.0];
+            let open = b.face_at(&order(&b), base, 1e-3).unwrap().unwrap();
+            let what = format!("{sweep} degrees at {}, wall {wall}", 30 * k);
+            if let Err(e) = shell(&b, &order(&b), &[open], -wall) {
+                misses.push(format!("{what}: {e}"));
+                continue;
+            }
+            let b = read_back(&b);
+            let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+            if failures != 0 || rel(volume(&b), want) >= 1e-8 {
+                let got = volume(&b);
+                misses.push(format!(
+                    "{what}: {failures} check failures, volume {got} for {want}"
+                ));
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}

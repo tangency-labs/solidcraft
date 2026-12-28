@@ -2302,8 +2302,8 @@ impl Ellipse {
     }
 
     /// The NURBS parameter of the STEP angle `step_t` (degrees) for
-    /// [`Self::adjust_step_interval`] (the fork's `ConvertAngle`, tangency-labs/smlib@5c0b5ed): inside the current arc (or for
-    /// an arc of no length) the polar converter's; outside a full-turn arc, the angle taken
+    /// [`Self::adjust_step_interval`] (the fork's `ConvertAngle`, tangency-labs/smlib@5c0b5ed): inside the current arc or at
+    /// its end (or for an arc of no length) the polar converter's; outside a full-turn arc, the angle taken
     /// whole turns back into the arc, its parameter moved by the NURBS length per turn
     /// (negated when inside out); outside a partial arc, the arc's NURBS interval continued
     /// in proportion to the angle.
@@ -2326,7 +2326,14 @@ impl Ellipse {
                 old_nurbs.max_dimension() + (m.abs() + 1.0) * old_nurbs.length(),
             )
         };
-        if old_step.contains_value(step_t, EFF_ZERO_DEG)
+        // Not upstream: an angle past the arc's end by the angular zero is that end only where it
+        // is there in length too, to the accuracy the converter's inversion accepts. On a radius of
+        // 6000 that angle is 0.01 long, and the converter, whose NURB stops at the end, refused
+        // a point so far past it.
+        let past_end = self
+            .step_point(step_t)
+            .distance(self.step_point(old_step.clamp_value(step_t)));
+        if (old_step.contains_value(step_t, EFF_ZERO_DEG) && past_end < EFF_ZERO_SQRT)
             || span.partial_cmp(&EFF_ZERO_DEG) != Some(core::cmp::Ordering::Greater)
         {
             let (angle_scale, param_scale) = scales(0.0, 0.0);
@@ -2858,6 +2865,29 @@ mod tests {
         c.base.edit_parameterization(&past).unwrap();
         let (knots, _) = c.base.knots(None).unwrap();
         assert!(knots.iter().all(|x| x.is_finite()), "{knots:?}");
+    }
+
+    /// An arc's end moved out by less than the angular zero, 1e-4 degrees: on a radius of 6000
+    /// that is several 1e-3 long, and the arc is continued there as it is past the zero. The
+    /// converter, whose NURB stops at the old end, refused it.
+    #[test]
+    fn step_interval_past_the_end_by_less_than_the_angular_zero_is_continued() {
+        let k = kernel();
+        let r = 6229.0;
+        let on = |deg: f64| {
+            let a = deg * PI / 180.0;
+            Point3::new(1.0 + r * det::cos(a), 2.0 + r * det::sin(a), 3.0)
+        };
+        for (d0, d1) in [(-6.4e-5, 0.093), (0.01, 0.093 + 3.4e-6), (-6.4e-5, 0.0931)] {
+            let mut c = circle(&k, 0.0, 0.093, r);
+            c.adjust_step_interval(&k, &Extent1d::from_min_max(d0, d1), None)
+                .unwrap();
+            let natural = c.base.natural_interval();
+            for (t, deg) in [(natural.min(), d0), (natural.max(), d1)] {
+                let off = c.base.evaluate_point(t).unwrap().distance(on(deg));
+                assert!(off < 1e-11, "[{d0}, {d1}] at {deg}: {off:e}");
+            }
+        }
     }
 
     #[test]
