@@ -403,6 +403,30 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(again.record.pending(), "meshed from the part's display");
 }
 
+/// A part whose numbers are small is asked once and then placed without its record being walked
+/// (#35177); the answer has to be the walk's. Every kind of record here is near the origin, and so
+/// fits after the longest turned motion the shortcut takes. A record or a motion past the
+/// shortcut's own bounds is walked as before, and refused past the ceiling.
+#[test]
+fn a_part_near_the_origin_fits_the_ceiling_after_every_short_motion() {
+    use crate::placement::{near_origin, within_coordinate_ceiling};
+    let (sin, cos) = 0.7_f64.det_sin_cos();
+    let turned = |x: f64| Rigid::of_matrix(&[[cos, sin, 0., 0.], [-sin, cos, 0., 0.], [0., 0., 1., 0.], [x, -x, x, 1.]]).unwrap();
+    let mut bodies = rounded_bodies();
+    bodies.push(("ball", crate::sphere(Vec3::ZERO, 4.0).unwrap()));
+    for (name, body) in &bodies {
+        assert!(near_origin(body.record()), "{name}");
+        assert!(turned(1e8).is_short() && within_coordinate_ceiling(body.record(), &turned(1e8)), "{name}");
+        assert!(!turned(1.01e8).is_short() && !turned(2e12).is_short(), "{name}");
+        assert!(!within_coordinate_ceiling(body.record(), &turned(2e12)), "{name}");
+        let mut far = body.record().clone();
+        far.vertices[0].point[1] = 1.01e8;
+        assert!(!near_origin(&far), "{name}: one far vertex");
+        far.vertices[0].point[1] = f64::NAN;
+        assert!(!near_origin(&far), "{name}: a vertex that is not a number");
+    }
+}
+
 #[test]
 fn a_lazy_placement_moves_the_exact_screw_offset_source() {
     use solidcore_record::brep::{Surface, sweep::NormalOffset};

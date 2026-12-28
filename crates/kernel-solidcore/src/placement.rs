@@ -225,6 +225,12 @@ impl Rigid {
         self.exact()
     }
 
+    /// Whether this motion moves by at most [`NEAR`] and its rotation's entries are at most 1.5,
+    /// so it takes no record that is [`near_origin`] past the ceiling.
+    pub fn is_short(&self) -> bool {
+        near(self.translation) && self.rotation.iter().flatten().all(|r| r.abs() <= 1.5)
+    }
+
     fn stored_point_fits(&self, p: [f64; 3]) -> bool {
         fits_point(self.point(p))
     }
@@ -476,6 +482,63 @@ pub fn within_coordinate_ceiling(brep: &Brep, motion: &Rigid) -> bool {
     brep.vertices.iter().all(|v| motion.stored_point_fits(v.point))
         && brep.edges.iter().all(|e| motion.curve_fits(&e.curve) && e.nurbs.as_ref().is_none_or(|n| motion.curve_fits(n)))
         && brep.faces.iter().all(|f| motion.surface_fits(&f.surface) && f.nurbs.as_ref().is_none_or(|n| motion.surface_fits(n)))
+}
+
+/// A coordinate up to which [`near_origin`] and [`Rigid::is_short`] hold, far below
+/// [`COORDINATE_CEILING`].
+const NEAR: f64 = 1e8;
+
+/// A homogeneous control point's weight up to which [`near_origin`] holds.
+const NEAR_WEIGHT: f64 = 1e3;
+
+fn near(p: [f64; 3]) -> bool {
+    p.into_iter().all(|x| x.abs() <= NEAR)
+}
+
+fn near_homogeneous(h: [f64; 4]) -> bool {
+    near([h[0], h[1], h[2]]) && h[3].abs() <= NEAR_WEIGHT
+}
+
+/// Whether every number of `brep` that [`within_coordinate_ceiling`] moves is so small that no
+/// motion with [`Rigid::is_short`] can take it past the ceiling: what is stored is at most
+/// `3 * 1.5 * NEAR + NEAR_WEIGHT * NEAR` for a control point, and less for every other form. It
+/// does not depend on the motion, so a part dragged through a design is walked once, not at every
+/// step (#35177).
+pub fn near_origin(brep: &Brep) -> bool {
+    brep.vertices.iter().all(|v| near(v.point))
+        && brep.edges.iter().all(|e| curve_near(&e.curve) && e.nurbs.as_ref().is_none_or(|n| curve_near(n)))
+        && brep.faces.iter().all(|f| surface_near(&f.surface) && f.nurbs.as_ref().is_none_or(|n| surface_near(n)))
+}
+
+/// [`Rigid::curve_fits`]'s numbers, before the motion.
+fn curve_near(c: &Curve) -> bool {
+    match c {
+        Curve::Line { start, end } => near(*start) && near(*end),
+        Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. } => near(frame.origin),
+        Curve::Polyline { points } | Curve::Spline { points, .. } => points.iter().all(|p| near(*p)),
+        Curve::RationalSpline { homogeneous, .. } => homogeneous.iter().all(|h| near_homogeneous(*h)),
+        Curve::SurfaceIntersection { surfaces, leader, .. } => surfaces.iter().all(|s| surface_near(s)) && curve_near(leader),
+    }
+}
+
+/// [`Rigid::surface_fits`]'s numbers, before the motion.
+fn surface_near(s: &Surface) -> bool {
+    match s {
+        Surface::Plane { origin, u_axis, v_axis } => near(*origin) && near(*u_axis) && near(*v_axis),
+        Surface::PlaneThrough { origin, u_point, v_point } => near(*origin) && near(*u_point) && near(*v_point),
+        Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } | Surface::Sphere { frame, .. } | Surface::Torus { frame, .. } => {
+            near(frame.origin)
+        }
+        Surface::BallPatch { center, .. } => near(*center),
+        Surface::Spline { points, .. } => points.iter().flatten().all(|p| near(*p)),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().all(|h| near_homogeneous(*h)),
+        Surface::PlacedRevolution { matrix, .. } => matrix.iter().all(|column| near_homogeneous(*column)),
+        Surface::Blend { .. } => true,
+        Surface::Sweep { definition } => {
+            let SweepMotion::Screw { origin, .. } = &definition.motion;
+            curve_near(&definition.profile) && near(*origin) && definition.normal_offset.is_none_or(|offset| offset.points.into_iter().all(near))
+        }
+    }
 }
 
 /// `a · b` of column-major 4×4 matrices.

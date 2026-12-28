@@ -922,6 +922,33 @@ fn a_part_dragged_in_assemble_mode_on_a_gpu_builds_no_model_scene_per_step() {
     assert_eq!(h.app.viewport.drag_layer_for_test(), None, "the layer ends with the drag");
 }
 
+/// A step of a drag in Assemble mode works out no body's box from its mesh (#35177): the boxes of
+/// the dragged part move with it, for the picking and the camera as for the choice of the parts
+/// too thin on the screen for their edges. Before, every step walked every body of the design
+/// for both. The boxes moved with the drag lie where boxes worked out anew do.
+#[test]
+fn a_step_of_a_drag_in_assemble_mode_works_out_no_body_box() {
+    let (mut h, _, free) = two_parts();
+    on_a_gpu(&mut h);
+    let (a, b, c) =
+        (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 20.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.drag_layer_for_test().is_some(), "the drag is drawn as the layer");
+    let (moved, walks) = (origin(&h, &[free]), crate::viewport::body_box_walks());
+    for k in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(b + (c - b) * (k as f32 / 6.0)));
+        play(&mut h);
+    }
+    assert!(origin(&h, &[free]).dist(moved) > 5.0, "the part kept moving");
+    assert_eq!(crate::viewport::body_box_walks() - walks, 0, "bodies' boxes worked out from meshes in 6 steps");
+    let (kept, anew) = (crate::viewport::thin_box_middles(&h.app, false), crate::viewport::thin_box_middles(&h.app, true));
+    assert_eq!(kept.len(), 2);
+    for ((name, kept), (again, anew)) in kept.iter().zip(&anew) {
+        assert!(name == again && kept.dist(*anew) < 1e-9, "{name}: {kept:?} against {anew:?}");
+    }
+    release(&mut h, c);
+}
+
 /// Surface Types switched on while a part is dragged ends the layer built with the old colours
 /// (#35185 review): Assemble mode lets the command run mid-drag, and the whole scene's key holds
 /// the colouring, while the layer's key did not, so the layer went on drawing the part and the

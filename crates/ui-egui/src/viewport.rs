@@ -1043,6 +1043,36 @@ pub(crate) fn scene_bounds_walks() -> usize {
     SCENE_BOUNDS_WALKS.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many bodies' boxes this thread worked out from their meshes or outlines, for
+    /// [`body_bounds`] and [`thin_edges`] (tests).
+    static BODY_BOX_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_body_box() {
+    BODY_BOX_WALKS.with(|walks| walks.set(walks.get() + 1));
+}
+
+/// How many bodies' boxes this thread worked out from their meshes or outlines (tests).
+#[cfg(test)]
+pub(crate) fn body_box_walks() -> usize {
+    BODY_BOX_WALKS.with(std::cell::Cell::get)
+}
+
+/// The middle of each body's box as [`thin_edges`] holds it for the world shown now; `fresh`
+/// forgets what it held first (tests).
+#[cfg(test)]
+pub(crate) fn thin_box_middles(app: &SolveApp, fresh: bool) -> Vec<(String, cad_values::Vec3)> {
+    if fresh {
+        *app.viewport.thin_edges.lock().unwrap() = ThinEdges::default();
+    }
+    thin_edges(app, &crate::open_meshing::shown_world(app));
+    let cache = app.viewport.thin_edges.lock().unwrap();
+    cache.bounds.iter().map(|(name, b, frame)| (name.clone(), solidcraft_engine::doc::apply_point(&frame.0, (b.min + b.max) / 2.0))).collect()
+}
+
 pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     #[cfg(test)]
     {
@@ -4930,11 +4960,28 @@ fn thin_edges(
             (name, bounds, Mat4(frame))
         };
         let mut cold = Vec::new();
+        // A body moved since the last world (a drag's step) keeps its box, in a frame moved with
+        // it: walking its mesh again gives the same box.
+        let before = cache.world.take();
+        let cold_before = std::mem::take(&mut cache.cold);
+        let mut entries: Vec<_> = std::mem::take(&mut cache.bounds).into_iter().map(Some).collect();
+        let mut moved_entry = |i: usize, body: &solidcraft_engine::doc::ModelBody| {
+            let was = before.as_ref()?.bodies.get(i)?;
+            let motion = body.display_moved_from(was).filter(|_| !cold_before.contains(&i))?;
+            let (name, bounds, frame) = entries.get_mut(i)?.take()?;
+            let frame = if motion == solidcraft_engine::doc::IDENTITY { frame } else { Mat4(solidcraft_engine::doc::mat_mul(&motion, &frame.0)) };
+            Some((name, bounds, frame))
+        };
         cache.bounds = world
             .bodies
             .iter()
             .enumerate()
             .map(|(i, body)| {
+                if let Some(entry) = moved_entry(i, body) {
+                    return entry;
+                }
+                #[cfg(test)]
+                count_body_box();
                 if !app.body_drawn(&body.name) && !body_bounds_mesh_ready(body, q) {
                     let outline = body.outline_bounds();
                     if !outline.is_empty() {
@@ -7397,6 +7444,12 @@ fn mesh_bounds_moved(mesh: &solidcraft_engine::geom::Mesh, m: &solidcraft_engine
 
 /// Pick what is under `pos`: sketch points, sketch curves, vertices, edges and axes first, then
 /// the surfaces along the ray (profiles, faces, planes) nearest first.
+/// The drag under way, when it is drawn as a layer, taken to the world shown now: with it that
+/// world's body boxes are known.
+pub(crate) fn follow_drag(app: &mut SolveApp) {
+    drag_layer::follow(app);
+}
+
 /// Bounding boxes of the shown model's bodies (cached until the model changes).
 pub(crate) fn body_bounds(
     app: &SolveApp,
@@ -7434,6 +7487,8 @@ pub(crate) fn body_bounds(
                 .iter()
                 .enumerate()
                 .map(|(i, b)| {
+                    #[cfg(test)]
+                    count_body_box();
                     if b.mesh_in_place_made() {
                         let (mesh, m) = b.mesh_in_place();
                         let bounds = record_mesh(mesh, m, &mut |_, _| b.mesh_bounds());
