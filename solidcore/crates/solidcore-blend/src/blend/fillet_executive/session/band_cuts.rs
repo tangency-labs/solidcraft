@@ -17,7 +17,10 @@
 //!
 //! Not the fork's: [`band_breaks_through_the_part`] (WR-707, #2299), the same sections
 //! judged for breaking through the part into a hollow behind a wall, less the hollows a
-//! concave round of the same blend fills ([`ConcaveFill`]).
+//! concave round of the same blend fills ([`ConcaveFill`]); and the faces a section's ball
+//! rests on ([`station_section`], [`resting_bands_cut`],
+//! tangency-labs/solidcraft#37708): where a contact lies past a
+//! smooth edge of its face, the section both checks judge is the one on the face beyond.
 //!
 //! Deviations: the fork's out-params are returned (`None` for no cut). The solutions of
 //! `SmSurface::GlobalCurveIntersect` carry no object handles (the fork reads only their
@@ -27,12 +30,17 @@
 
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
+use crate::blend::fillet_custom_solver::SurfaceId;
 use crate::blend::fillet_executive::session::ball_regular::{
-    ball_law, ball_section_at, ball_section_from, rolls_a_ball, section_symmetry, set_ball_radius,
-    SectionSymmetry, SymmetryDomains,
+    ball_law, ball_section_at, ball_section_from, judge_ball_at, rolls_a_ball, section_symmetry,
+    set_ball_radius, BallCheck, SectionSymmetry, SymmetryDomains,
+};
+use crate::blend::fillet_executive::session::tangent_rollover::{
+    is_ball_at, off, probe, roll_solver_surface, side_of, smooth_edges, Tangency,
 };
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, SeamDomain};
+use crate::blend::fillet_tangent_rollover::Rollover;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::p2::EllipseOptions;
 use crate::curve::ellipse::Ellipse;
@@ -55,11 +63,13 @@ use crate::math::{rad_to_deg, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::query::brep::BrepQuery;
 use crate::surface::plane::p1::Plane;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
-use crate::topology::{face, vertex, Brep, EdgeuseId, FaceId, VertexId};
+use crate::topology::{face, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 use std::collections::{BTreeMap, BTreeSet};
 
 const OP: &str = "blend::fillet_executive::session::band_cuts";
@@ -89,7 +99,7 @@ const BALL_OFFSETS: &str = "a ball section's solver has no offset surface on a s
      was just found on both offset surfaces, and nothing since removes one";
 
 /// The curve of `edge`, the filleted edge of the caller's body.
-fn filleted_edge_curve(target: &Brep, edge: crate::topology::EdgeId) -> Result<Curve> {
+fn filleted_edge_curve(target: &Brep, edge: EdgeId) -> Result<Curve> {
     edge::evaluation_curve(target, edge)?.ok_or_else(|| {
         SolidError::blend_at(OP, BlendFailure::EdgeWithoutCurve, EntityRef::Edge(edge))
     })
@@ -174,7 +184,59 @@ pub(crate) struct BandCutCache {
     /// The sections [`keeps`] found at a solver's own radius (#21435): the cut check and the
     /// break-through check judge the same stations, and a section solved from the same inputs
     /// is the same section.
-    sections: BTreeMap<SectionInputs, Option<(TsectPnt, [Point3; 3])>>,
+    sections: BTreeMap<SectionInputs, Option<OwnSection>>,
+    /// The same stations' sections on the faces their balls rest on ([`station_section`]).
+    settled: BTreeMap<SectionInputs, Option<StationSection>>,
+    /// Each face's smooth edges, as found so far.
+    smooth: Tangency,
+}
+
+/// Where the band checks of a blend keep the body's [`BandCutCache`], made at the first check
+/// that needs it, with the tangency tests the roll-over pass made of the body's edges.
+#[derive(Debug, Default)]
+pub(crate) struct BandCutSlot {
+    cache: Option<BandCutCache>,
+    smooth: Tangency,
+}
+
+impl BandCutSlot {
+    /// No cache yet, the tangency tests `smooth` made.
+    pub(super) fn knowing(smooth: Tangency) -> Self {
+        Self {
+            cache: None,
+            smooth,
+        }
+    }
+
+    /// The cache of `body`, made if there is none.
+    ///
+    /// # Errors
+    /// Those of [`BandCutCache::new`].
+    fn ready(&mut self, k: &Kernel, body: &mut Brep) -> Result<&mut BandCutCache> {
+        match &mut self.cache {
+            Some(cache) => Ok(cache),
+            slot @ None => {
+                let smooth = std::mem::take(&mut self.smooth);
+                Ok(slot.insert(BandCutCache::new(k, body, smooth)?))
+            }
+        }
+    }
+}
+
+/// A section solved on the solver's own two surfaces: the solve, the ball's centre and its rails.
+type OwnSection = (TsectPnt, [Point3; 3]);
+
+/// The section a station is judged at ([`station_section`]).
+#[derive(Debug, Clone)]
+struct StationSection {
+    /// The ball's centre and its two rails.
+    at: [Point3; 3],
+    /// The faces beyond a smooth edge that the ball rests on, and every face sharing an edge
+    /// with one: there the blend reaches these as it reaches those of the blended faces
+    /// ([`ThroughFaces::reached`]). Empty where it rests on the solver's own faces.
+    beyond: BTreeSet<FaceId>,
+    /// The two faces it rests on, where one of them lies beyond a smooth edge.
+    rests: Option<[FaceId; 2]>,
 }
 
 /// What a section at a solver's own radius is solved from: the solver's edge use and its two
@@ -189,7 +251,7 @@ type SectionInputs = (
 );
 
 impl BandCutCache {
-    fn new(k: &Kernel, body: &mut Brep) -> Result<Self> {
+    fn new(k: &Kernel, body: &mut Brep, smooth: Tangency) -> Result<Self> {
         let mut edges = Vec::new();
         let mut unseen = false;
         for e in crate::topology::brep::p1::edges(body, None)? {
@@ -242,6 +304,8 @@ impl BandCutCache {
             unseen,
             query,
             sections: BTreeMap::new(),
+            settled: BTreeMap::new(),
+            smooth,
         })
     }
 }
@@ -623,6 +687,10 @@ struct Section {
     /// The distance from the edge's point to the ball's centre (not the fork's): which of two
     /// sections in the station's plane is the band's own ([`keeps_material_nearest`]).
     reach: f64,
+    /// The ball's centre and its rails (not the fork's), where the section was found.
+    at: Option<[Point3; 3]>,
+    /// The two faces the ball rests on, where one lies past a smooth edge ([`station_section`]).
+    rests: Option<[FaceId; 2]>,
 }
 
 /// The ball's section at the edge's `t` (`near` the guess): the solve, and the ball's
@@ -765,6 +833,8 @@ fn keeps(
         keeps: true,
         setback: 0.0,
         reach: 0.0,
+        at: None,
+        rests: None,
     };
     if trial > 0.0 && !set_ball_radius(solver, trial)? {
         return Ok(out);
@@ -791,7 +861,7 @@ fn keeps(
         ))
     };
     let cached = inputs.and_then(|key| cache.sections.get(&key).cloned());
-    let evaluated = if let Some(found) = cached {
+    let solved = if let Some(found) = cached {
         Ok(found)
     } else {
         let solved = section_points(k, target, solver, edge_curve, t, near.as_ref(), from_near);
@@ -800,15 +870,40 @@ fn keeps(
         }
         solved
     };
+    // on the faces the ball rests on there, at the radius tried
+    let evaluated = solved.and_then(|own_section| {
+        let known = inputs.and_then(|key| cache.settled.get(&key).cloned());
+        let section = if let Some(section) = known {
+            section
+        } else {
+            let own_section = own_section.as_ref();
+            let section = station_section(k, target, cache, solver, edge_curve, t, own_section)?;
+            if let Some(key) = inputs {
+                cache.settled.insert(key, section.clone());
+            }
+            section
+        };
+        Ok((own_section, section))
+    });
     if trial > 0.0 {
         // the solver's own radius back, whatever the solve did
         let _ = set_ball_radius(solver, own);
     }
-    let Some((pnt, [centre, rail1, rail2])) = evaluated? else {
+    let (own_section, section) = evaluated?;
+    if let Some((pnt, _)) = own_section {
+        *near = Some(pnt);
+    }
+    let Some(StationSection {
+        at: [centre, rail1, rail2],
+        beyond,
+        rests,
+    }) = section
+    else {
         return Ok(out);
     };
-    *near = Some(pnt);
     out.found = true;
+    out.at = Some([centre, rail1, rail2]);
+    out.rests = rests;
     let p = edge_curve.evaluate_point(k, t)?;
     out.setback = p.distance(rail1);
     out.reach = p.distance(centre);
@@ -817,10 +912,1112 @@ fn keeps(
             keeps_material_behind(k, target, &*cache, centre, [rail1, rail2], chord, crossings)?
         }
         Judge::StaysInside(faces) => {
-            !section_breaks_through(k, target, &*cache, centre, [rail1, rail2], chord, faces)?
+            let rails = [rail1, rail2];
+            !section_breaks_through(k, target, &*cache, centre, rails, chord, faces, &beyond)?
         }
     };
     Ok(out)
+}
+
+/// How many smooth edges a contact is followed over from the solver's own face
+/// ([`station_section`]): as many as the roll-over's candidates look over
+/// (`tangent_rollover::sides_wholly_off`), a face beyond that is itself a sliver among them.
+const SMOOTH_EDGES_OVER: usize = 2;
+
+/// A pair of supports [`station_section`] tries: on each side the face beyond the solver's own,
+/// with whether its normal is opposite the own face's, and how many smooth edges it lies over;
+/// `None` for the own face.
+type Supports = [Option<(Rollover, usize)>; 2];
+
+/// Not the fork's (tangency-labs/solidcraft#37708): the section the band has at the edge's `t`,
+/// from `own`, the one solved there on the solver's own two surfaces.
+///
+/// The solver's surfaces run on past their faces, so a ball solved on them can touch one where
+/// its face is no more: past a smooth edge, where the part's boundary goes on as the face
+/// beyond. The round has no such ball. Along the mitre of two rounds of a drafted box's top
+/// edges a smaller ball rests on the two flat walls near the mitre's lower end, while the ball
+/// on the two rounds' cylinders lies under them, down to below the part's foot. So where a
+/// contact leaves its face over a smooth edge ([`leaves_over`]), the ball is solved on the face
+/// beyond, over up to [`SMOOTH_EDGES_OVER`] smooth edges, nearest first, and the section is the
+/// one whose two contacts both lie on the faces it is solved on. The same where the solver's
+/// own surfaces have no ball there at all.
+///
+/// A contact past a sharp edge has no face beyond: the blend runs off its face there and is
+/// built on the face's extension, so the section on it stays the band's; where only one side has
+/// such a contact, the other one's is still followed over its smooth edge. With no ball whose
+/// contacts lie better than `own`'s, the section is `own`'s.
+///
+/// A chamfer keeps the section on its own faces: past a smooth edge it is held by its setbacks along
+/// the faces, not by a ball.
+///
+/// The solver is as before after.
+///
+/// # Errors
+/// Those of the topology queries; [`SolidError::Unported`] and a cancellation from the solves.
+fn station_section(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    own: Option<&OwnSection>,
+) -> Result<Option<StationSection>> {
+    let on_own_faces = own.map(|&(_, at)| StationSection {
+        at,
+        beyond: BTreeSet::new(),
+        rests: None,
+    });
+    if !rolls_a_round(solver) {
+        return Ok(on_own_faces);
+    }
+    let mut faces = [None; 2];
+    let mut over: [Vec<Rollover>; 2] = [Vec::new(), Vec::new()];
+    for (rail, (face, over)) in faces.iter_mut().zip(over.iter_mut()).enumerate() {
+        *face = support_face(solver, rail)?;
+        if let Some(face) = *face {
+            *over = beyond_smooth_edges(k, target, cache, solver, face)?;
+        }
+    }
+    if over.iter().all(Vec::is_empty) {
+        return Ok(on_own_faces);
+    }
+    // the contacts on their faces: a side whose support is no face's surface is taken as it is
+    let mut on = [false; 2];
+    if let Some((pnt, _)) = own {
+        on = contacts_on_faces(k, target, cache, solver, faces, pnt)?;
+        let mut offsets = [f64::NAN; 2];
+        for (rail, offset) in offsets.iter_mut().enumerate() {
+            if let Some(slot) = solver.base().surface(rail)? {
+                *offset = slot.surface.offset_distance();
+            }
+        }
+        // a solve that stopped short of a ball (the surfaces have none there) has no contacts to
+        // follow: any smooth edge may be the one
+        if is_ball_at(k, target, solver, &offsets, [true; 2], edge_curve, t, pnt)? {
+            for (rail, over) in over.iter_mut().enumerate() {
+                if let (Some(false), Some(Some(face))) = (on.get(rail), faces.get(rail)) {
+                    let left =
+                        leaves_over(k, target, cache, solver, edge_curve, t, rail, *face, pnt)?;
+                    over.retain(|roll| left.contains(&roll.edge));
+                }
+            }
+        }
+        if on
+            .iter()
+            .zip(&over)
+            .all(|(&on, over)| on || over.is_empty())
+        {
+            return Ok(on_own_faces);
+        }
+    }
+    // the solves set the solver's trace state and its surfaces: put back after
+    let saved = solver.base().clone();
+    let found = section_beyond(
+        k, target, cache, solver, edge_curve, t, own, faces, &over, on, &saved,
+    );
+    *solver.base_mut() = saved;
+    Ok(found?.or(on_own_faces))
+}
+
+/// [`station_section`]'s search over the faces beyond: `faces` the solver's own faces, `over`
+/// the faces beyond their smooth edges, `on` whether `own`'s contacts lie on `faces`, `saved` the
+/// solver as it was. It leaves the solver on the last supports tried.
+///
+/// # Errors
+/// As [`station_section`].
+#[allow(clippy::too_many_arguments)]
+fn section_beyond(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    own: Option<&OwnSection>,
+    faces: [Option<FaceId>; 2],
+    over: &[Vec<Rollover>; 2],
+    on: [bool; 2],
+    saved: &crate::blend::fillet_solver::p1::FilletSolver,
+) -> Result<Option<StationSection>> {
+    let pv = edge_curve.evaluate(k, t, 1, true, false)?;
+    let (Some(&point), Some(&tangent)) = (pv.first(), pv.get(1)) else {
+        return Ok(None);
+    };
+    if !(tangent.length() > EFF_ZERO) {
+        return Ok(None);
+    }
+    let normal = tangent.unitize()?;
+    let offsets = [0_usize, 1].map(|rail| {
+        let slot = saved.surface(rail).ok().flatten();
+        slot.map_or(f64::NAN, |s| s.surface.offset_distance())
+    });
+    // the ball's centre is on the station's plane, so its contact is within the radius of it: a
+    // face farther from the plane holds none
+    let reach = offsets.iter().fold(0.0, |m, o| smos_max(m, o.abs())) + target.tolerance();
+    let near_plane = |cache: &BandCutCache, face: FaceId| {
+        let bbox = cache.faces.iter().find(|f| f.id == face);
+        bbox.and_then(|f| f.bbox.as_ref())
+            .is_none_or(|b| b.distance_to_plane(point, normal).abs() <= reach)
+    };
+    let face_of = |supports: &Supports, rail: usize| -> Option<FaceId> {
+        let beyond = supports.get(rail).copied().flatten();
+        beyond.map_or_else(
+            || faces.get(rail).copied().flatten(),
+            |(roll, _)| Some(roll.face),
+        )
+    };
+    // each side's own face and those over one smooth edge, where its contact may be past one
+    let one_over: [Vec<Option<(Rollover, usize)>>; 2] = [0_usize, 1].map(|rail| {
+        let mut out = vec![None];
+        if on.get(rail) == Some(&false) {
+            let over = over.get(rail).map_or(&[][..], Vec::as_slice);
+            let near = over.iter().filter(|r| near_plane(cache, r.face));
+            out.extend(near.map(|&r| Some((r, 1))));
+        }
+        out
+    });
+    let [first, second] = &one_over;
+    let mut tries: Vec<Supports> = Vec::new();
+    for &a in first {
+        tries.extend(second.iter().map(|&b| [a, b]));
+    }
+    // fewest smooth edges first; the first is the own faces, solved already
+    let edges_over = |s: &Supports| s.iter().flatten().map(|(_, n)| n).sum::<usize>();
+    tries.sort_by_key(edges_over);
+    let mut tried: BTreeSet<[Option<FaceId>; 2]> = BTreeSet::new();
+    tried.insert(faces);
+    // how many contacts lie on their faces: a section must better `own`'s, and with no `own`
+    // have both
+    let mut most = if own.is_some() {
+        on.iter().filter(|&&on| on).count()
+    } else {
+        1
+    };
+    let mut best = None;
+    let mut next = 1;
+    while let Some(supports) = tries.get(next).copied() {
+        next += 1;
+        k.check_cancelled(OP)?;
+        let pair = [face_of(&supports, 0), face_of(&supports, 1)];
+        if !tried.insert(pair) {
+            continue;
+        }
+        let solved = probe(rolled_section(
+            k, target, cache, solver, edge_curve, t, &offsets, supports, pair, saved,
+        ))?;
+        let Some((at, on)) = solved.flatten() else {
+            continue;
+        };
+        let rolled = supports.each_ref().map(Option::is_some);
+        let count = on.iter().filter(|&&on| on).count();
+        if count > most && on.iter().zip(&rolled).all(|(&on, &rolled)| on || !rolled) {
+            most = count;
+            let mut beyond = pair;
+            for (face, rolled) in beyond.iter_mut().zip(rolled) {
+                *face = face.filter(|_| rolled);
+            }
+            let rests = match pair {
+                [Some(a), Some(b)] => Some([a, b]),
+                _ => None,
+            };
+            best = Some((at, beyond, rests));
+            if count == 2 {
+                break;
+            }
+        }
+        // a contact past a smooth edge of the face it is solved on now
+        for rail in 0..2 {
+            if on.get(rail) == Some(&true) {
+                continue;
+            }
+            let support = supports.get(rail).copied().flatten();
+            let (further, turned, n) = match support {
+                None => (over.get(rail).cloned().unwrap_or_default(), false, 0),
+                Some((_, n)) if n >= SMOOTH_EDGES_OVER => continue,
+                Some((roll, n)) => (
+                    beyond_smooth_edges(k, target, cache, solver, roll.face)?,
+                    roll.opposite_normals,
+                    n,
+                ),
+            };
+            for roll in further {
+                if !near_plane(cache, roll.face) {
+                    continue;
+                }
+                let mut to = supports;
+                if let Some(side) = to.get_mut(rail) {
+                    let opposite_normals = roll.opposite_normals != turned;
+                    let roll = Rollover {
+                        opposite_normals,
+                        ..roll
+                    };
+                    *side = Some((roll, n + 1));
+                }
+                tries.push(to);
+            }
+        }
+    }
+    let Some((at, faces, rests)) = best else {
+        return Ok(None);
+    };
+    let beyond = faces_reached(target, faces.into_iter().flatten())?;
+    Ok(Some(StationSection { at, beyond, rests }))
+}
+
+/// `faces` and every face sharing an edge with one.
+///
+/// # Errors
+/// Those of the topology queries.
+fn faces_reached(
+    target: &Brep,
+    faces: impl IntoIterator<Item = FaceId>,
+) -> Result<BTreeSet<FaceId>> {
+    let mut out = BTreeSet::new();
+    for f in faces {
+        out.insert(f);
+        for e in face::p4::edges(target, f, None, false, None)? {
+            out.extend(edge::faces(target, e, None)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The even steps from the edge to a contact in which [`leaves_over`] looks for where it leaves
+/// the face, and the bisection steps then.
+const LEAVING_STEPS: usize = 16;
+
+/// The edges of `face` over which rail `rail`'s contact of `section`, off the face, left it: the
+/// nearest to where the way from the edge's point at `t` to the contact, straight in the surface's
+/// parameters, first goes off the face (more than one where it does so at a vertex). None where the
+/// edge's point is not found on the surface.
+///
+/// # Errors
+/// Those of the drop, the evaluations, the classifications and the distances.
+#[allow(clippy::too_many_arguments)]
+fn leaves_over(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    solver: &SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    rail: usize,
+    face: FaceId,
+    section: &TsectPnt,
+) -> Result<Vec<EdgeId>> {
+    let (Some(slot), Some(on)) = (
+        solver.base().surface(rail)?,
+        cache.faces.iter().find(|f| f.id == face),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let point = edge_curve.evaluate_point(k, t)?;
+    let dropped =
+        on.surface
+            .drop_point::<NoObject>(k, point, &on.domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(Vec::new());
+    }
+    let offset = &slot.surface.surface;
+    let start = dropped.result_uv;
+    let end = offset.evaluated_uv(k, section.uv_pos(side_of(rail)))?;
+    // round a closed surface the short way
+    let [periodic_u, periodic_v] = offset.is_periodic();
+    let (min, max) = (on.domain.min(), on.domain.max());
+    let step = |from: f64, to: f64, turn: f64, periodic: bool| {
+        let d = to - from;
+        if periodic && d.abs() > 0.5 * turn {
+            d - turn * d.signum()
+        } else {
+            d
+        }
+    };
+    let du = step(start.x, end.x, max.x - min.x, periodic_u != 0);
+    let dv = step(start.y, end.y, max.y - min.y, periodic_v != 0);
+    let wrapped = |v: f64, lo: f64, hi: f64, periodic: bool| {
+        if periodic && v < lo {
+            v + (hi - lo)
+        } else if periodic && v > hi {
+            v - (hi - lo)
+        } else {
+            v
+        }
+    };
+    let way = |s: f64| {
+        Point2::new(
+            wrapped(start.x + s * du, min.x, max.x, periodic_u != 0),
+            wrapped(start.y + s * dv, min.y, max.y, periodic_v != 0),
+        )
+    };
+    let (mut inside, mut outside) = (0.0, 1.0);
+    for i in 1..LEAVING_STEPS {
+        let s = i as f64 / LEAVING_STEPS as f64;
+        if uv_on_face(k, target, cache, face, way(s))? {
+            inside = s;
+        } else {
+            outside = s;
+            break;
+        }
+    }
+    for _ in 0..BISECTIONS {
+        let s = 0.5 * (inside + outside);
+        if uv_on_face(k, target, cache, face, way(s))? {
+            inside = s;
+        } else {
+            outside = s;
+        }
+    }
+    let left = on.surface.evaluate_point(k, way(inside))?;
+    let own = match solver.base().edgeuse(0)? {
+        Some(u) => eu::edge(target, u)?,
+        None => None,
+    };
+    let mut away: Vec<(EdgeId, f64)> = Vec::new();
+    for e in face::p4::edges(target, face, None, false, None)? {
+        if Some(e) == own {
+            continue;
+        }
+        if let Some(c) = crate::query::edge::closest_point(k, target, e, left)? {
+            away.push((e, c.distance));
+        }
+    }
+    let nearest = away.iter().fold(f64::INFINITY, |m, &(_, d)| m.min(d));
+    let zone = brep_zone_tol_3d(k, target, SmallTopoType::default());
+    away.retain(|&(_, d)| d <= nearest + zone);
+    Ok(away.into_iter().map(|(e, _)| e).collect())
+}
+
+/// A section found at a station.
+#[derive(Debug, Clone, Copy)]
+struct FoundSection {
+    /// The edge's parameter.
+    t: f64,
+    /// The ball's centre and its rails.
+    at: [Point3; 3],
+    /// The two faces the ball rests on: one past a smooth edge ([`station_section`]), or both of
+    /// the edge's own where they are planes and the band's events are not known.
+    rests: Option<[FaceId; 2]>,
+}
+
+/// How small a step of the section, against the ball's radius, [`thin_stations`] follows a face
+/// down to: a hollow behind the wall that the band crosses for longer than two of them is met.
+const THIN: f64 = 5.0e-4;
+
+/// Not the fork's (tangency-labs/solidcraft#37708): the first station between those of `found`
+/// (in the parameter's order) whose section breaks through a face that none of them meets: a slot
+/// behind the wall can be thinner than the way the ball goes from one station to the next.
+///
+/// For each face that could be broken through (`faces.decides`) and each two neighbouring stations,
+/// the stretch between them is halved until the face is certainly clear of all of its sections, or
+/// one breaks through, or the sections at its ends and in its middle all meet the face (they meet
+/// it alike, and are judged), or the ball rests on the face at all three (it touches the band all along
+/// there, and the blend reaches it), or it moves the section by no more than [`THIN`] of the ball's
+/// radius.
+/// The face is clear of a stretch where no piece of the middle section's arc comes nearer to it than
+/// half the piece and the farthest the section moves in the stretch ([`face_beyond`]); a piece not
+/// clear is halved down to that movement.
+///
+/// A middle section more than [`FOREIGN_REACH`] times as far from those at the ends as they are from
+/// each other, and a radius more, is another solution of the station's plane, not the band's ([`leave_foreign_sections_unjudged`]), and is not judged.
+///
+/// # Errors
+/// Those of the sections' judgements; [`SolidError::Unported`] and a cancellation from the solves.
+#[allow(clippy::too_many_arguments)]
+fn thin_stations(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    chord: bool,
+    own: f64,
+    faces: &ThroughFaces,
+    found: &[FoundSection],
+) -> Result<Option<f64>> {
+    let tol = target.tolerance();
+    let thin = smos_max(THIN * own, tol);
+    let moved = |a: &[Point3; 3], b: &[Point3; 3]| {
+        a.iter()
+            .zip(b)
+            .fold(0.0, |m, (&p, &q)| smos_max(m, p.distance(q)))
+    };
+    // the faces a section's ball rests on: the solver's own where it names no others
+    let supports = [support_face(solver, 0)?, support_face(solver, 1)?];
+    let rests_on = |s: &FoundSection, face: FaceId| {
+        s.rests
+            .map_or(supports, |on| on.map(Some))
+            .contains(&Some(face))
+    };
+    let mut solved: BTreeMap<u64, Option<StationSection>> = BTreeMap::new();
+    let mut broken: BTreeMap<u64, bool> = BTreeMap::new();
+    let deciding: Vec<usize> = cache
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| faces.decides(f.id))
+        .map(|(i, _)| i)
+        .collect();
+    for pair in found.windows(2) {
+        let [first, last] = pair else {
+            continue;
+        };
+        let hull = box_of_balls([first, last], own);
+        for &index in &deciding {
+            let Some(face) = cache.faces.get(index) else {
+                continue;
+            };
+            let id = face.id;
+            if face
+                .bbox
+                .as_ref()
+                .is_some_and(|b| b.are_disjoint(&hull, tol))
+            {
+                continue;
+            }
+            // clear of the whole stretch as seen from its end: no section to solve
+            let far = 1.25 * moved(&first.at, &last.at);
+            if clear_of_face(k, target, cache, index, &first.at, chord, far, thin)? {
+                continue;
+            }
+            let mut stretches = vec![(*first, *last)];
+            while let Some((from, to)) = stretches.pop() {
+                k.check_cancelled(OP)?;
+                let t = 0.5 * (from.t + to.t);
+                if !(t > from.t && t < to.t) {
+                    continue;
+                }
+                let known = solved.get(&t.to_bits()).cloned();
+                let section = if let Some(section) = known {
+                    section
+                } else {
+                    // (a solve that fails here finds nothing, and refuses nothing)
+                    let here = probe(section_points(
+                        k, target, solver, edge_curve, t, None, false,
+                    ))?
+                    .flatten();
+                    let here = here.as_ref();
+                    let section = station_section(k, target, cache, solver, edge_curve, t, here)?;
+                    solved.insert(t.to_bits(), section.clone());
+                    section
+                };
+                let Some(section) = section else {
+                    continue;
+                };
+                let at = section.at;
+                let (before, after) = (moved(&at, &from.at), moved(&at, &to.at));
+                if smos_max(before, after) > FOREIGN_REACH * moved(&from.at, &to.at) + own {
+                    continue;
+                }
+                let middle = FoundSection {
+                    t,
+                    at,
+                    rests: section.rests,
+                };
+                if [&from, &middle, &to].iter().all(|s| rests_on(s, id)) {
+                    continue;
+                }
+                // a quarter more than to the stretch's ends, as the section turns on the way
+                let step = 1.25 * smos_max(before, after);
+                if clear_of_face(k, target, cache, index, &at, chord, step, thin)? {
+                    continue;
+                }
+                let [centre, rail1, rail2] = at;
+                let rails = [rail1, rail2];
+                let known = broken.get(&t.to_bits()).copied();
+                let breaks = if let Some(breaks) = known {
+                    breaks
+                } else {
+                    let beyond = &section.beyond;
+                    let breaks = section_breaks_through(
+                        k, target, cache, centre, rails, chord, faces, beyond,
+                    )?;
+                    broken.insert(t.to_bits(), breaks);
+                    breaks
+                };
+                if breaks {
+                    return Ok(Some(t));
+                }
+                if step <= thin {
+                    continue;
+                }
+                let mut alike = true;
+                for at in [&at, &from.at, &to.at] {
+                    alike = alike && meets_face(k, target, cache, faces, id, at, chord)?;
+                }
+                if !alike {
+                    stretches.push((from, middle));
+                    stretches.push((middle, to));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The box of the balls of radius `own` of `sections`, which holds their arcs.
+fn box_of_balls<'a>(sections: impl IntoIterator<Item = &'a FoundSection>, own: f64) -> Extent3d {
+    let (lo, hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    let mut out = Extent3d {
+        min: Point3::new(hi, hi, hi),
+        max: Point3::new(lo, lo, lo),
+    };
+    for section in sections {
+        let [c, _, _] = section.at;
+        let (min, max) = (out.min, out.max);
+        out.min = Point3::new(
+            min.x.min(c.x - own),
+            min.y.min(c.y - own),
+            min.z.min(c.z - own),
+        );
+        out.max = Point3::new(
+            max.x.max(c.x + own),
+            max.y.max(c.y + own),
+            max.z.max(c.z + own),
+        );
+    }
+    out
+}
+
+/// A lower bound of the distance from `p` to the face at `index` of the cache, exact enough to
+/// tell a face farther than `want`: the distance to its box; where that is no more than `want`, for
+/// a plane face the distance to the face itself (to its plane where the foot lies on the face, else
+/// to its nearest edge), for any other the certified bound over its surface.
+///
+/// # Errors
+/// Those of the classification and the edges' distances.
+fn face_beyond(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    index: usize,
+    p: Point3,
+    want: f64,
+) -> Result<f64> {
+    let Some(face) = cache.faces.get(index) else {
+        return Ok(0.0);
+    };
+    let mut least = 0.0;
+    if let Some(b) = &face.bbox {
+        let out = |x: f64, lo: f64, hi: f64| smos_max(0.0, smos_max(lo - x, x - hi));
+        least = Vec3::new(
+            out(p.x, b.min.x, b.max.x),
+            out(p.y, b.min.y, b.max.y),
+            out(p.z, b.min.z, b.max.z),
+        )
+        .length();
+    }
+    if least > want {
+        return Ok(least);
+    }
+    let SurfaceKind::Plane(plane) = face.surface.kind() else {
+        // a bound that fails tells nothing
+        let bound =
+            crate::query::distance_bound::face_distance_lower_bound(k, target, face.id, p, want);
+        return Ok(bound.map_or(least, |bound| smos_max(least, bound)));
+    };
+    let (origin, normal, _) = plane.is_planar();
+    let Some((_, normal)) = normal.length_and_unit() else {
+        return Ok(least);
+    };
+    let off_plane = normal.dot(p - origin).abs();
+    if off_plane > want
+        || uv_on_face(
+            k,
+            target,
+            cache,
+            face.id,
+            plane.project_point_to_uv_domain(p),
+        )?
+    {
+        return Ok(smos_max(least, off_plane));
+    }
+    let mut nearest = f64::INFINITY;
+    for e in face::p4::edges(target, face.id, None, false, None)? {
+        match crate::query::edge::closest_point(k, target, e, p)? {
+            Some(c) => nearest = nearest.min(c.distance),
+            None => return Ok(smos_max(least, off_plane)),
+        }
+    }
+    Ok(if nearest.is_finite() {
+        nearest
+    } else {
+        off_plane
+    })
+}
+
+/// Whether the face at `index` of the cache is clear of the section `at` (the ball's arc, or its
+/// `chord`) and of every section within `step` of it. A piece of the section no longer than `step`
+/// or `thin` that is not clear leaves it undecided: `false`.
+///
+/// # Errors
+/// Those of [`face_beyond`] and a cancellation.
+#[allow(clippy::too_many_arguments)]
+fn clear_of_face(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    index: usize,
+    at: &[Point3; 3],
+    chord: bool,
+    step: f64,
+    thin: f64,
+) -> Result<bool> {
+    let [centre, rail1, rail2] = *at;
+    let (a, b) = (rail1 - centre, rail2 - centre);
+    let rho = a.length();
+    let across = b - a * (a.dot(b) / a.dot(a));
+    let Some((_, e2)) = across.length_and_unit() else {
+        return Ok(true); // rails opposite or together: no section
+    };
+    let e1 = a / rho;
+    let turn = det::atan2(b.dot(e2), b.dot(e1));
+    let long = if chord {
+        rail1.distance(rail2)
+    } else {
+        rho * turn
+    };
+    let point = |s: f64| {
+        if chord {
+            rail1 + (rail2 - rail1) * s
+        } else {
+            centre + (e1 * det::cos(turn * s) + e2 * det::sin(turn * s)) * rho
+        }
+    };
+    let least = smos_max(step, thin);
+    let mut pieces = vec![(0.0_f64, 1.0_f64)];
+    while let Some((lo, hi)) = pieces.pop() {
+        k.check_cancelled(OP)?;
+        let middle = 0.5 * (lo + hi);
+        let half = 0.5 * (hi - lo) * long;
+        let want = half + step;
+        if face_beyond(k, target, cache, index, point(middle), want)? > want {
+            continue;
+        }
+        if half <= least {
+            return Ok(false);
+        }
+        pieces.push((lo, middle));
+        pieces.push((middle, hi));
+    }
+    Ok(true)
+}
+
+/// Whether the section `at` meets `face`.
+///
+/// # Errors
+/// Those of the intersection and the classification.
+fn meets_face(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    faces: &ThroughFaces,
+    face: FaceId,
+    at: &[Point3; 3],
+    chord: bool,
+) -> Result<bool> {
+    let [centre, rail1, rail2] = *at;
+    let Some((section, _)) = section_curve(k, centre, [rail1, rail2], chord)? else {
+        return Ok(false);
+    };
+    let zone = brep_zone_tol_3d(k, target, SmallTopoType::default());
+    let Some((order, face)) = cache.faces.iter().enumerate().find(|(_, f)| f.id == face) else {
+        return Ok(false);
+    };
+    let mut meets = Vec::new();
+    section_meets(
+        k,
+        target,
+        cache,
+        &section,
+        [rail1, rail2],
+        zone,
+        faces,
+        &BTreeSet::new(),
+        order,
+        face,
+        &mut meets,
+    )?;
+    Ok(!meets.is_empty())
+}
+
+/// Not the fork's (tangency-labs/solidcraft#37708): [`band_breaks_through_the_part_cached`]'s
+/// judgement of the runs of `found` (each station's parameter, its section and the faces its ball
+/// rests on past a smooth edge) that rest on two planes.
+///
+/// There the ball rolls straight on along the line the two planes meet in: the band is one section
+/// moved along it, whatever the edge does. The edge's own stations fall on it unevenly, and a slot
+/// behind the corner can lie between two of them. So the run is judged as the band of a straight
+/// edge is, along that line, at as many even steps and inside each stretch between the places where
+/// it crosses the edges of the part's that are lines, or meets or leaves a face that could be
+/// broken through ([`Band::extra_stations`]): from the farthest of its balls either way, and on
+/// to where the ball's contacts leave the two faces toward the station next to the run. The limit
+/// at a crossing section is found as at an edge's station; a smaller ball at the same place on
+/// the line is this one shrunk toward the line.
+///
+/// # Errors
+/// Those of the topology queries, the classifications and the intersections.
+fn resting_bands_cut(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    faces: &mut ThroughFaces,
+    chord: bool,
+    found: &[FoundSection],
+) -> Result<Option<BandCut>> {
+    // the fills are known along the edge's own band only
+    faces.usable.clear();
+    faces.usable.resize(faces.fills.len(), false);
+    let tol = target.tolerance();
+    let mut out: Option<BandCut> = None;
+    let mut next = 0;
+    while let Some(&FoundSection {
+        at: [centre, rail1, rail2],
+        rests,
+        ..
+    }) = found.get(next)
+    {
+        let from = next;
+        while found.get(next).is_some_and(|s| s.rests == rests) {
+            next += 1;
+        }
+        let Some(on) = rests else {
+            continue;
+        };
+        let planar = |f: &FaceId| {
+            let face = cache.faces.iter().find(|c| c.id == *f);
+            face.is_some_and(|c| matches!(c.surface.kind(), SurfaceKind::Plane(_)))
+        };
+        let own = centre.distance(rail1);
+        let Some((_, dir)) = (rail1 - centre).cross(rail2 - centre).length_and_unit() else {
+            continue;
+        };
+        if !(on.iter().all(planar) && own > tol) {
+            continue;
+        }
+        let along = |s: &FoundSection| {
+            let [c, _, _] = s.at;
+            (c - centre).dot(dir)
+        };
+        let run = found.get(from..next).unwrap_or_default();
+        let (mut lo, mut hi) = (0.0_f64, 0.0_f64);
+        for s in run.iter().map(along) {
+            (lo, hi) = (lo.min(s), hi.max(s));
+        }
+        let before = from.checked_sub(1).and_then(|i| found.get(i));
+        for (last, beside) in [(run.first(), before), (run.last(), found.get(next))] {
+            let (Some(last), Some(beside)) = (last, beside) else {
+                continue;
+            };
+            let (mut inside, mut outside) = (along(last), along(beside));
+            for _ in 0..BISECTIONS {
+                let s = 0.5 * (inside + outside);
+                let mut rests_there = true;
+                for (&face, rail) in on.iter().zip([rail1, rail2]) {
+                    rests_there = rests_there && point_on(k, target, cache, face, rail + dir * s)?;
+                }
+                if rests_there {
+                    inside = s;
+                } else {
+                    outside = s;
+                }
+            }
+            (lo, hi) = (lo.min(inside), hi.max(inside));
+        }
+        let Some(band) = Band::new(centre, [rail1, rail2], chord, centre, dir, [lo, hi]) else {
+            continue;
+        };
+        let reached = faces_reached(target, on)?;
+        let met = cache.faces.iter().any(|f| {
+            faces.decides(f.id)
+                && !reached.contains(&f.id)
+                && !f.bbox.as_ref().is_some_and(|b| band.misses(b, tol))
+        });
+        if !met {
+            continue;
+        }
+        let (u1, u2) = ((rail1 - centre) / own, (rail2 - centre) / own);
+        let crease = centre + (u1 + u2) * (own / (1.0 + u1.dot(u2)));
+        for s in band.stretch_stations(k, cache, faces, tol)? {
+            k.check_cancelled(OP)?;
+            let mut stays = |radius: f64| -> Result<bool> {
+                let at = |p: Point3| crease + (p - crease) * (radius / own) + dir * s;
+                let rails = [at(rail1), at(rail2)];
+                let broken = section_breaks_through(
+                    k,
+                    target,
+                    cache,
+                    at(centre),
+                    rails,
+                    chord,
+                    faces,
+                    &reached,
+                )?;
+                Ok(!broken)
+            };
+            // a section that stays inside at the least radius so far cannot lower it
+            if stays(own)? || out.is_some_and(|c| c.radius <= 0.0) {
+                continue;
+            }
+            if let Some(least) = out {
+                if stays(least.radius)? {
+                    continue;
+                }
+            }
+            let (mut fits, mut breaks) = (0.0, own);
+            let mut radius = 0.5 * own;
+            while radius > 1.0e-6 * own {
+                if stays(radius)? {
+                    fits = radius;
+                    break;
+                }
+                breaks = radius;
+                radius *= 0.5;
+            }
+            if fits > 0.0 {
+                for _ in 0..BISECTIONS {
+                    let radius = 0.5 * (fits + breaks);
+                    if stays(radius)? {
+                        fits = radius;
+                    } else {
+                        breaks = radius;
+                    }
+                }
+            }
+            if out.is_none_or(|c| fits < c.radius) {
+                out = Some(BandCut {
+                    radius: fits,
+                    setback: crease.distance(rail1) * (fits / own),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The ball's section at the edge's `t` on `supports` (their faces `pair`), from the solver as
+/// `saved`: its centre and rails, and whether each contact lies on its face. `None` where the
+/// solve finds none, what it finds is not the ball there ([`is_ball_at`]), or a face beyond
+/// curves tighter than the ball, which cannot rest on it ([`BallCheck::NotEnclosed`]).
+///
+/// # Errors
+/// Those of the surfaces, the solve and the classifications.
+#[allow(clippy::too_many_arguments)]
+fn rolled_section(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    offsets: &[f64; 2],
+    supports: Supports,
+    pair: [Option<FaceId>; 2],
+    saved: &crate::blend::fillet_solver::p1::FilletSolver,
+) -> Result<Option<([Point3; 3], [bool; 2])>> {
+    *solver.base_mut() = saved.clone();
+    for (rail, support) in supports.into_iter().enumerate() {
+        let Some((roll, _)) = support else {
+            continue;
+        };
+        let Some(surface) = face::p2::surface(target, roll.face)? else {
+            return Ok(None);
+        };
+        let surface = surface.clone_for_evaluation()?;
+        roll_solver_surface(k, solver.base_mut(), rail, &surface, roll, None)?;
+    }
+    let Some((pnt, at)) = section_points(k, target, solver, edge_curve, t, None, false)? else {
+        return Ok(None);
+    };
+    if !is_ball_at(k, target, solver, offsets, [true; 2], edge_curve, t, &pnt)?
+        || judge_ball_at(k, solver, &pnt)?.check == BallCheck::NotEnclosed
+    {
+        return Ok(None);
+    }
+    let on = contacts_on_faces(k, target, cache, solver, pair, &pnt)?;
+    Ok(Some((at, on)))
+}
+
+/// The faces the solver's ball rolls on where both are planes.
+///
+/// # Errors
+/// Those of the solver's and the faces' surface lookups.
+fn own_planes(target: &Brep, solver: &SolverObject) -> Result<Option<[FaceId; 2]>> {
+    let (Some(a), Some(b)) = (support_face(solver, 0)?, support_face(solver, 1)?) else {
+        return Ok(None);
+    };
+    for f in [a, b] {
+        let planar = face::p2::surface(target, f)?
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+        if !planar {
+            return Ok(None);
+        }
+    }
+    Ok(Some([a, b]))
+}
+
+/// The sections at the ends of the edge (the stations are the middles of its steps), each taken
+/// only where its ball lies near that of the station of `found` nearest it, as in [`thin_stations`]:
+/// a solve at a corner of the part can find another ball.
+///
+/// # Errors
+/// Those of the solves.
+fn edge_end_sections(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    ivl: &Extent1d,
+    found: &[FoundSection],
+) -> Result<Vec<FoundSection>> {
+    let mut out = Vec::new();
+    let (first, second) = (found.first(), found.get(1));
+    let (last, before) = (found.last(), found.iter().rev().nth(1));
+    for (t, near, next) in [(ivl.min(), first, second), (ivl.max(), last, before)] {
+        let (Some(near), Some(next)) = (near, next) else {
+            continue;
+        };
+        let here = probe(section_points(
+            k, target, solver, edge_curve, t, None, false,
+        ))?
+        .flatten();
+        let section = station_section(k, target, cache, solver, edge_curve, t, here.as_ref())?;
+        let Some(section) = section else {
+            continue;
+        };
+        let [c, _, _] = section.at;
+        let ([n, rail, _], [m, _, _]) = (near.at, next.at);
+        if c.distance(n) <= FOREIGN_REACH * n.distance(m) + n.distance(rail) {
+            out.push(FoundSection {
+                t,
+                at: section.at,
+                rests: section.rests,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the solver's section is the ball's arc, not a chamfer's chord.
+fn rolls_a_round(solver: &SolverObject) -> bool {
+    solver.base().fsg.as_ref().is_some_and(|fsg| {
+        fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+    })
+}
+
+/// The face whose surface the solver's rail `rail` rolls on; `None` where it rolls on another
+/// surface (a sharp edge's pipe, [`FilletSolver::rolled_edges`], or a free one).
+///
+/// [`FilletSolver::rolled_edges`]: crate::blend::fillet_solver::p1::FilletSolver::rolled_edges
+///
+/// # Errors
+/// Those of the solver's surface lookup.
+fn support_face(solver: &SolverObject, rail: usize) -> Result<Option<FaceId>> {
+    let base = solver.base();
+    if base.rolled_edges.get(rail).copied().flatten().is_some() {
+        return Ok(None);
+    }
+    Ok(match base.surface(rail)?.map(|s| s.surface.base_id) {
+        Some(SurfaceId::Face(face)) => Some(face),
+        _ => None,
+    })
+}
+
+/// The faces beyond the smooth edges of `face` but the solver's filleted edge.
+///
+/// # Errors
+/// Those of the topology queries and of [`smooth_edges`].
+fn beyond_smooth_edges(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &SolverObject,
+    face: FaceId,
+) -> Result<Vec<Rollover>> {
+    let base = solver.base();
+    let own = match base.edgeuse(0)? {
+        Some(u) => eu::edge(target, u)?,
+        None => None,
+    };
+    let Some(own) = own else {
+        return Ok(Vec::new());
+    };
+    let tol = base.tangency_tolerance;
+    let mut out = Vec::new();
+    for &(e, opposite_normals) in smooth_edges(k, target, face, tol, own, &mut cache.smooth)?.iter()
+    {
+        if e == own {
+            continue;
+        }
+        let beyond = edge::faces(target, e, None)?;
+        if let Some(&beyond) = beyond.iter().find(|&&f| f != face) {
+            out.push(Rollover {
+                edge: e,
+                face: beyond,
+                opposite_normals,
+                prismatic_beyond: false,
+                onto_edge: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Whether each contact of `section`, solved on the surfaces of `faces`, lies on its face or its
+/// boundary; `true` on a side without a face.
+///
+/// # Errors
+/// Those of the evaluations and the classifications.
+fn contacts_on_faces(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    solver: &SolverObject,
+    faces: [Option<FaceId>; 2],
+    section: &TsectPnt,
+) -> Result<[bool; 2]> {
+    let mut on = [true; 2];
+    for (rail, (on, face)) in on.iter_mut().zip(faces).enumerate() {
+        let (Some(face), Some(slot)) = (face, solver.base().surface(rail)?) else {
+            continue;
+        };
+        let uv = slot
+            .surface
+            .surface
+            .evaluated_uv(k, section.uv_pos(side_of(rail)))?;
+        *on = uv_on_face(k, target, cache, face, uv)?;
+    }
+    Ok(on)
+}
+
+/// Whether the point `uv` of `face`'s surface lies on the face or its boundary.
+///
+/// # Errors
+/// Those of the classification.
+fn uv_on_face(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    face: FaceId,
+    uv: Point2,
+) -> Result<bool> {
+    let zone = brep_zone_tol_3d(k, target, SmallTopoType::default());
+    let mut class = PointClassification::<EntityRef>::new(zone);
+    cache.query.face_caches().point_classify(
+        k,
+        target,
+        face,
+        uv,
+        &mut class,
+        crate::query::face::p2::PointClassifyOptions {
+            src_zone_tol_3d: zone,
+            do_boundary_intersections: true,
+            use_uv_classification: true,
+            ..crate::query::face::p2::PointClassifyOptions::default()
+        },
+    )?;
+    Ok(!off(class.point_class()))
 }
 
 /// What `keeps` judges at a section: material kept behind it (`sm_KeepsMaterialBehind`,
@@ -1653,8 +2850,8 @@ impl Band {
 
     /// Extra stations along a straight edge where deciding faces (`faces.decides`) whose
     /// bounding boxes overlap the band reach deepest into it: the sphere centre, closest
-    /// approach to a cone/cylinder axis, torus centre/spine extrema, plane folds (when full
-    /// planar events were not certified), and clipped bbox midpoints for general curved faces.
+    /// approach to a cone/cylinder axis, torus centre/spine extrema, plane folds, and clipped bbox
+    /// midpoints for general curved faces.
     /// These stations only run the existing exact `section_breaks_through` test, so they can
     /// catch narrow voids falling between the 32 uniform stations without ever causing a false
     /// refusal (#34666).
@@ -1663,7 +2860,6 @@ impl Band {
         k: &Kernel,
         cache: &BandCutCache,
         faces: &ThroughFaces,
-        include_planes: bool,
         tol: f64,
     ) -> Result<Vec<f64>> {
         let [sa, sb] = self.span;
@@ -1739,18 +2935,16 @@ impl Band {
                     }
                 }
                 SurfaceKind::Plane(plane) => {
-                    if include_planes {
-                        let (origin, normal, _) = plane.is_planar();
-                        if let Some((_, normal)) = normal.length_and_unit() {
-                            let mut raw = Vec::new();
-                            self.plane_folds(origin, normal, tol, &mut raw);
-                            for s in raw {
-                                push_clamped(s);
-                            }
+                    let (origin, normal, _) = plane.is_planar();
+                    if let Some((_, normal)) = normal.length_and_unit() {
+                        let mut raw = Vec::new();
+                        self.plane_folds(origin, normal, tol, &mut raw);
+                        for s in raw {
+                            push_clamped(s);
                         }
-                        if let Some(mid) = f.bbox.as_ref().and_then(bbox_mid) {
-                            push_clamped(mid);
-                        }
+                    }
+                    if let Some(mid) = f.bbox.as_ref().and_then(bbox_mid) {
+                        push_clamped(mid);
                     }
                 }
                 _ => {
@@ -1760,6 +2954,54 @@ impl Band {
                 }
             }
         }
+        Ok(out)
+    }
+
+    /// The stations a band is judged at where not every way it can change is known
+    /// ([`Self::events`]): where a face that could be broken through (`faces.decides`) is near it,
+    /// as many even steps as along an edge, the [`Self::extra_stations`], and the middle of each
+    /// stretch between two neighbours of those and of the crossings of the part's straight edges, so
+    /// that a slot with straight edges is met however thin it is.
+    ///
+    /// # Errors
+    /// Those of the evaluations.
+    fn stretch_stations(
+        &self,
+        k: &Kernel,
+        cache: &BandCutCache,
+        faces: &ThroughFaces,
+        tol: f64,
+    ) -> Result<Vec<f64>> {
+        let [lo, hi] = self.span;
+        let near = cache
+            .faces
+            .iter()
+            .any(|f| faces.decides(f.id) && !f.bbox.as_ref().is_some_and(|b| self.misses(b, tol)));
+        if !near {
+            return Ok(Vec::new());
+        }
+        let mut events = self.extra_stations(k, cache, faces, tol)?;
+        for e in &cache.edges {
+            let clear = e.bbox.as_ref().is_some_and(|b| self.misses(b, tol));
+            if clear || !matches!(e.curve.kind(), CurveKind::Line(_)) {
+                continue;
+            }
+            let p = e.curve.evaluate_point(k, e.interval.min())?;
+            let q = e.curve.evaluate_point(k, e.interval.max())?;
+            self.line_crossings(p, q, tol, &mut events);
+        }
+        events.retain(|s| *s > lo && *s < hi);
+        events.extend([lo, hi]);
+        events.sort_by(f64::total_cmp);
+        let mut out: Vec<f64> = (0..STEPS)
+            .map(|j| lo + (hi - lo) * (j as f64 + 0.5) / STEPS as f64)
+            .collect();
+        for pair in events.windows(2) {
+            if let [a, b] = pair {
+                out.push(0.5 * (a + b));
+            }
+        }
+        out.extend(events);
         Ok(out)
     }
 }
@@ -1948,7 +3190,7 @@ fn band_of_edge(
     curve: &Curve,
     ivl: &Extent1d,
     chord: bool,
-    edge_id: crate::topology::EdgeId,
+    edge_id: EdgeId,
     own: f64,
 ) -> Result<Option<Band>> {
     if !matches!(curve.kind(), CurveKind::Line(_)) {
@@ -1977,6 +3219,54 @@ fn band_of_edge(
     };
     let span = [(p0 - at).dot(dir), (p1 - at).dot(dir)];
     Ok(Band::new(centre, [rail1, rail2], chord, at, dir, span))
+}
+
+/// The section of a blend between its `rails` as an exact curve (the ball's arc about `centre`, or
+/// the chamfer's `chord`), and its shape; `None` where the rails are opposite or together.
+///
+/// # Errors
+/// Those of making the curve.
+fn section_curve(
+    k: &Kernel,
+    centre: Point3,
+    rails: [Point3; 2],
+    chord: bool,
+) -> Result<Option<(Curve, SectionShape)>> {
+    let [rail1, rail2] = rails;
+    let a = rail1 - centre;
+    let b = rail2 - centre;
+    let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
+    let det = aa * bb - ab * ab;
+    if !(det > EFF_ZERO * aa * bb) {
+        return Ok(None);
+    }
+    if chord {
+        let line = Line::create_line_segment(3, rail1, rail2, None)?;
+        return Ok(Some((Curve::from(line), SectionShape::Chord)));
+    }
+    let rho = aa.sqrt();
+    let e1 = a / rho;
+    let e2 = (b - a * (ab / aa)).unitize()?;
+    let phi = det::atan2(b.dot(e2), b.dot(e1));
+    let circle = Ellipse::new_circle(
+        k,
+        centre,
+        e1,
+        e2,
+        Extent1d::from_min_max(0.0, rad_to_deg(phi)),
+        rho,
+        &EllipseOptions {
+            dim: 3,
+            ..EllipseOptions::default()
+        },
+    )?;
+    let shape = SectionShape::Arc {
+        centre,
+        e1,
+        e2,
+        rho,
+    };
+    Ok(Some((Curve::from(circle), shape)))
 }
 
 /// Not the fork's (WR-707, #2299): whether the section of a convex blend at a station,
@@ -2010,6 +3300,10 @@ fn band_of_edge(
 /// walls bound that face. The construction builds both to their closed-form volumes
 /// (SolidCraft rig cases the fork builds). It builds a blind pocket or a cavity under a
 /// blended face wrong, and those are refused (WR-707 addendum, 2026-11-02).
+///
+/// `beyond`: the faces reached at this station besides those of `faces`, where the ball rests
+/// past a smooth edge of a blended face ([`StationSection::beyond`]).
+#[allow(clippy::too_many_arguments)]
 fn section_breaks_through(
     k: &Kernel,
     body: &mut Brep,
@@ -2018,41 +3312,10 @@ fn section_breaks_through(
     rails: [Point3; 2],
     chord: bool,
     faces: &ThroughFaces,
+    beyond: &BTreeSet<FaceId>,
 ) -> Result<bool> {
-    let [rail1, rail2] = rails;
-    let a = rail1 - centre;
-    let b = rail2 - centre;
-    let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
-    let det = aa * bb - ab * ab;
-    if !(det > EFF_ZERO * aa * bb) {
+    let Some((section, shape)) = section_curve(k, centre, rails, chord)? else {
         return Ok(false); // rails opposite or together: no section to judge
-    }
-    let mut shape = SectionShape::Chord;
-    let section = if chord {
-        Curve::from(Line::create_line_segment(3, rail1, rail2, None)?)
-    } else {
-        let rho = aa.sqrt();
-        let e1 = a / rho;
-        let e2 = (b - a * (ab / aa)).unitize()?;
-        let phi = det::atan2(b.dot(e2), b.dot(e1));
-        shape = SectionShape::Arc {
-            centre,
-            e1,
-            e2,
-            rho,
-        };
-        Curve::from(Ellipse::new_circle(
-            k,
-            centre,
-            e1,
-            e2,
-            Extent1d::from_min_max(0.0, rad_to_deg(phi)),
-            rho,
-            &EllipseOptions {
-                dim: 3,
-                ..EllipseOptions::default()
-            },
-        )?)
     };
     let interval = section.natural_interval();
     let ends = body.tolerance();
@@ -2073,13 +3336,14 @@ fn section_breaks_through(
     let near = cache.faces.iter().enumerate().filter(|(_, face)| {
         !matches!((&face.bbox, &sec_box), (Some(f_box), Some(s_box)) if f_box.are_disjoint(s_box, ends))
     });
-    let (deciding, others): (Vec<_>, Vec<_>) = near.partition(|(_, face)| faces.decides(face.id));
+    let (deciding, others): (Vec<_>, Vec<_>) =
+        near.partition(|(_, face)| faces.decides(face.id) && !beyond.contains(&face.id));
     // where the section meets the boundary of a face
     let mut meets: Vec<Meet> = Vec::new();
     for faces_met in [deciding, others] {
         for (order, face) in faces_met {
             section_meets(
-                k, body, cache, &section, rails, zone, faces, order, face, &mut meets,
+                k, body, cache, &section, rails, zone, faces, beyond, order, face, &mut meets,
             )?;
         }
         if meets.is_empty() {
@@ -2150,6 +3414,7 @@ fn section_meets(
     rails: [Point3; 2],
     zone: f64,
     faces: &ThroughFaces,
+    beyond: &BTreeSet<FaceId>,
     order: usize,
     face: &CachedFace,
     meets: &mut Vec<Meet>,
@@ -2212,7 +3477,7 @@ fn section_meets(
             face: f,
             inside,
             judged: !faces.skip.contains(&f),
-            reached: faces.reached.contains(&f),
+            reached: faces.reached.contains(&f) || beyond.contains(&f),
         });
     }
     Ok(())
@@ -2355,7 +3620,7 @@ pub fn band_cuts_the_part(
     target: &mut Brep,
     solver: &mut SolverObject,
 ) -> Result<Option<BandCut>> {
-    band_cuts_the_part_cached(k, target, solver, &mut None)
+    band_cuts_the_part_cached(k, target, solver, &mut BandCutSlot::default())
 }
 
 /// A constant-ball blend's midpoint section lifted along the edge by exact [`SectionSymmetry`],
@@ -2365,6 +3630,9 @@ struct SymmetricSection {
     p_mid: Point3,
     pts_mid: [Point3; 3],
     domains: SymmetryDomains,
+    /// On each side, the blended face where a smooth edge bounds it: a contact there may lie past
+    /// that edge, on the face beyond, and then the section is not this one ([`station_section`]).
+    smooth: [Option<FaceId>; 2],
 }
 
 impl SymmetricSection {
@@ -2397,17 +3665,51 @@ impl SymmetricSection {
         else {
             return Ok(None);
         };
+        let mut smooth = [None; 2];
+        for (rail, smooth) in smooth.iter_mut().enumerate() {
+            if let Some(face) = support_face(solver, rail)?.filter(|_| rolls_a_round(solver)) {
+                if !beyond_smooth_edges(k, target, cache, solver, face)?.is_empty() {
+                    *smooth = Some(face);
+                }
+            }
+        }
         Ok(Some(Self {
             sym,
             p_mid,
             pts_mid,
             domains,
+            smooth,
         }))
     }
 
-    fn at(&self, p: Point3) -> Option<[Point3; 3]> {
-        let pts = self.sym.transform_section(self.p_mid, p, self.pts_mid)?;
-        self.domains.contains([pts[1], pts[2]]).then_some(pts)
+    /// The section at the edge's point `p`, where it is the mid one moved there: `None` where a
+    /// contact leaves the surfaces' domains, or lies off a blended face that a smooth edge
+    /// bounds.
+    ///
+    /// # Errors
+    /// Those of the drop and the classification.
+    fn at(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        cache: &BandCutCache,
+        p: Point3,
+    ) -> Result<Option<[Point3; 3]>> {
+        let Some(pts) = self.sym.transform_section(self.p_mid, p, self.pts_mid) else {
+            return Ok(None);
+        };
+        let [_, rail1, rail2] = pts;
+        if !self.domains.contains([rail1, rail2]) {
+            return Ok(None);
+        }
+        for (face, rail) in self.smooth.into_iter().zip([rail1, rail2]) {
+            if let Some(face) = face {
+                if !point_on(k, target, cache, face, rail)? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(pts))
     }
 
     /// The run between the edge's points `from` and `to` where every section keeps material, by
@@ -2430,7 +3732,7 @@ impl SymmetricSection {
         }
         let mut middles = [Point3::default(); 2];
         for (middle, p) in middles.iter_mut().zip([from, to]) {
-            let Some([centre, rail1, rail2]) = self.at(p) else {
+            let Some([centre, rail1, rail2]) = self.at(k, body, cache, p)? else {
                 return Ok(None);
             };
             let Some(at) = section_middle(centre, [rail1, rail2], chord)? else {
@@ -2468,11 +3770,34 @@ impl KeptRun {
     }
 }
 
+/// Whether `p`, a point of `face`'s surface, lies on the face or its boundary.
+///
+/// # Errors
+/// Those of the drop and the classification.
+fn point_on(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    face: FaceId,
+    p: Point3,
+) -> Result<bool> {
+    let Some(on) = cache.faces.iter().find(|f| f.id == face) else {
+        return Ok(false);
+    };
+    let dropped =
+        on.surface
+            .drop_point::<NoObject>(k, p, &on.domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(false);
+    }
+    uv_on_face(k, target, cache, face, dropped.result_uv)
+}
+
 pub(crate) fn band_cuts_the_part_cached(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
-    cache_slot: &mut Option<BandCutCache>,
+    cache_slot: &mut BandCutSlot,
 ) -> Result<Option<BandCut>> {
     let Some(mut sections) = band_sections(k, target, solver, cache_slot)? else {
         return Ok(None);
@@ -2526,12 +3851,7 @@ const RUNS_ON: f64 = 0.99996;
 
 /// The unit tangent of `e` at its end at `point`, pointing away from it (the nearer end of
 /// its curve), or `None` where the curve's derivative vanishes there.
-fn leaving(
-    k: &Kernel,
-    target: &Brep,
-    e: crate::topology::EdgeId,
-    point: Point3,
-) -> Result<Option<Vec3>> {
+fn leaving(k: &Kernel, target: &Brep, e: EdgeId, point: Point3) -> Result<Option<Vec3>> {
     let curve = filleted_edge_curve(target, e)?;
     let ivl = edge::interval(target, e)?;
     let mut nearest: Option<(f64, Vec3)> = None;
@@ -2563,8 +3883,8 @@ fn leaving(
 pub(crate) fn runs_on_smoothly(
     k: &Kernel,
     target: &Brep,
-    from: crate::topology::EdgeId,
-    to: crate::topology::EdgeId,
+    from: EdgeId,
+    to: EdgeId,
     at: VertexId,
 ) -> Result<bool> {
     let point = vertex::point(target, at)?;
@@ -2587,7 +3907,7 @@ pub(crate) fn band_sections(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
-    cache_slot: &mut Option<BandCutCache>,
+    cache_slot: &mut BandCutSlot,
 ) -> Result<Option<BandSections>> {
     let base = solver.base();
     if base.surface(0)?.is_none() || base.surface(1)?.is_none() {
@@ -2608,10 +3928,7 @@ pub(crate) fn band_sections(
     let chord = solver.base().fsg.as_ref().is_some_and(|fsg| {
         fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Linear
     });
-    let cache = match cache_slot {
-        Some(c) => c,
-        None => cache_slot.insert(BandCutCache::new(k, target)?),
-    };
+    let cache = cache_slot.ready(k, target)?;
     let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
 
     let station = |j: usize| ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
@@ -2653,7 +3970,11 @@ pub(crate) fn band_sections(
         }
         let normal = tangent.unitize()?;
         let mut crossings = PlaneCrossings::new(point, normal);
-        if let Some([centre, rail1, rail2]) = sym_sec.as_ref().and_then(|s| s.at(point)) {
+        let moved = match &sym_sec {
+            Some(sym) => sym.at(k, target, cache, point)?,
+            None => None,
+        };
+        if let Some([centre, rail1, rail2]) = moved {
             let keeps_mat = kept_run.as_ref().is_some_and(|run| run.holds(point))
                 || keeps_material_behind(
                     k,
@@ -2785,14 +4106,11 @@ pub(crate) fn band_cut_of(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
-    cache_slot: &mut Option<BandCutCache>,
+    cache_slot: &mut BandCutSlot,
     s: &mut BandSections,
     beyond: [bool; 2],
 ) -> Result<Option<BandCut>> {
-    let cache = match cache_slot {
-        Some(c) => c,
-        None => cache_slot.insert(BandCutCache::new(k, target)?),
-    };
+    let cache = cache_slot.ready(k, target)?;
     let (curve, own, chord) = (&s.curve, s.own, s.chord);
     let (ts, all_crossings, nears, states) = (&s.ts, &mut s.crossings, &s.nears, &s.states);
     // a run of sections that take all of the part cuts it in two only where sections either side
@@ -2890,7 +4208,7 @@ pub fn band_breaks_through_the_part(
     target: &mut Brep,
     solver: &mut SolverObject,
 ) -> Result<Option<BandCut>> {
-    band_breaks_through_the_part_cached(k, target, solver, Vec::new(), &mut None)
+    band_breaks_through_the_part_cached(k, target, solver, Vec::new(), &mut BandCutSlot::default())
 }
 
 pub(crate) fn band_breaks_through_the_part_cached(
@@ -2898,7 +4216,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
     target: &mut Brep,
     solver: &mut SolverObject,
     fills: Vec<ConcaveFill>,
-    cache_slot: &mut Option<BandCutCache>,
+    cache_slot: &mut BandCutSlot,
 ) -> Result<Option<BandCut>> {
     let base = solver.base();
     if base.surface(0)?.is_none() || base.surface(1)?.is_none() {
@@ -2942,10 +4260,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
         usable: vec![false; fills.len()],
         fills,
     };
-    let cache = match cache_slot {
-        Some(c) => c,
-        None => cache_slot.insert(BandCutCache::new(k, target)?),
-    };
+    let cache = cache_slot.ready(k, target)?;
     // no face a break-through could be through: no section needs judging
     if !cache.faces.iter().any(|face| faces.decides(face.id)) {
         return Ok(None);
@@ -2979,7 +4294,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
             faces.fills.clear();
             if sb > sa {
                 let t_eps = 1.0e-9 * (ivl.max() - ivl.min()).max(1.0);
-                for s in b.extra_stations(k, cache, &faces, true, tol)? {
+                for s in b.extra_stations(k, cache, &faces, tol)? {
                     let t = s_to_t(s);
                     if !stations.iter().any(|&u| (u - t).abs() <= t_eps) {
                         stations.push(t);
@@ -3004,7 +4319,46 @@ pub(crate) fn band_breaks_through_the_part_cached(
     let mut out: Option<BandCut> = None;
     let mut near: Option<TsectPnt> = None;
     let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
-    for t in stations {
+    // the sections solved, for the runs of them that rest past a smooth edge
+    let mut found: Vec<FoundSection> = Vec::new();
+    // the edge's own faces, where they are planes and the band's events are not known
+    let own_planes = if band.is_none() {
+        own_planes(target, solver)?
+    } else {
+        None
+    };
+    let mut next = 0;
+    let mut searched = band.is_some();
+    loop {
+        let Some(&t) = stations.get(next) else {
+            // no station breaks through: whether one between them does
+            if searched || out.is_some() {
+                break;
+            }
+            searched = true;
+            found.sort_by(|a, b| a.t.total_cmp(&b.t));
+            let balls = box_of_balls(&found, own);
+            let close = cache.faces.iter().any(|f| {
+                faces.decides(f.id) && !f.bbox.as_ref().is_some_and(|b| b.are_disjoint(&balls, tol))
+            });
+            if !close {
+                break;
+            }
+            let ends = edge_end_sections(k, target, cache, solver, &curve, &ivl, &found)?;
+            found.extend(ends.into_iter().map(|end| FoundSection {
+                rests: end.rests.or(own_planes),
+                ..end
+            }));
+            found.sort_by(|a, b| a.t.total_cmp(&b.t));
+            let thin = thin_stations(k, target, cache, solver, &curve, chord, own, &faces, &found)?;
+            if let Some(t) = thin {
+                // solved as the search solved it, from no neighbour
+                near = None;
+                stations.push(t);
+            }
+            continue;
+        };
+        next += 1;
         k.check_cancelled(OP)?;
         faces.usable.clear();
         let at_pt = if band.is_some() || sym_sec.is_some() {
@@ -3022,10 +4376,18 @@ pub(crate) fn band_breaks_through_the_part_cached(
         // Judge each station at requested radius `own` at most once: when symmetry yields the
         // exact section inside the solver domains, run `section_breaks_through` directly and
         // proceed straight to bisection on breakthrough rather than falling through to `keeps`.
-        let breaks_through = if let Some([centre, rail1, rail2]) =
-            sym_sec.as_ref().zip(at_pt).and_then(|(sym, pt)| sym.at(pt))
-        {
-            section_breaks_through(k, target, cache, centre, [rail1, rail2], chord, &faces)?
+        let moved = match sym_sec.as_ref().zip(at_pt) {
+            Some((sym, pt)) => sym.at(k, target, cache, pt)?,
+            None => None,
+        };
+        let breaks_through = if let Some([centre, rail1, rail2]) = moved {
+            found.push(FoundSection {
+                t,
+                at: [centre, rail1, rail2],
+                rests: own_planes,
+            });
+            let (rails, none) = ([rail1, rail2], BTreeSet::new());
+            section_breaks_through(k, target, cache, centre, rails, chord, &faces, &none)?
         } else {
             let judged = keeps(
                 k,
@@ -3041,6 +4403,13 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 &mut near,
                 false,
             )?;
+            if let Some(at) = judged.at {
+                found.push(FoundSection {
+                    t,
+                    at,
+                    rests: judged.rests.or(own_planes),
+                });
+            }
             judged.found && !judged.keeps
         };
         if !breaks_through {
@@ -3126,6 +4495,12 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 radius: lo,
                 setback: lo_setback,
             });
+        }
+    }
+    found.sort_by(|a, b| a.t.total_cmp(&b.t));
+    if let Some(cut) = resting_bands_cut(k, target, cache, &mut faces, chord, &found)? {
+        if out.is_none_or(|c| cut.radius < c.radius) {
+            out = Some(cut);
         }
     }
     Ok(out)
