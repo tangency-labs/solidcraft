@@ -145,6 +145,7 @@ use crate::topology::{vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, Loopus
 mod chain;
 mod chain_edit;
 pub mod ring;
+pub(in crate::blend) use chain::{close_tip, Tip};
 
 pub use chain::delete_fillet_faces;
 

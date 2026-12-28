@@ -24,6 +24,7 @@ pub mod consume;
 pub mod contact_crossings;
 pub use solidcore_kernel::blend::definition_check;
 pub mod edge_support;
+pub mod end_past_corner;
 pub mod exact_round;
 pub mod feature_executive;
 pub mod fill_past_flat;
