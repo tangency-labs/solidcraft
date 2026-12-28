@@ -107,9 +107,10 @@ fn palette_entry(i: u32) -> vec2<u32> {
 /// a slot from `U.depth.w` up to `U.screen.z` has a motion to read, so a frame that moves
 /// nothing, and every body outside that range, reads nothing more than it did.
 fn motion_of(e: vec2<u32>) -> u32 {
-    let m = f32(e.y >> 8u);
+    let s = (e.y >> 8u) & 0xffffu;
+    let m = f32(s);
     if (m >= u.screen.z || m < u.depth.w) { return 0u; }
-    return e.y >> 8u;
+    return s;
 }
 
 /// A placement's motion: the slot `s` its own word names, else the one its entry `e` names
@@ -566,16 +567,34 @@ fn fs_section_count_flat(i: FOut) -> @location(0) vec4<f32> {
 /// hidden itself, where the material behind the cut reaches past another plane before its far
 /// wall.
 @fragment
-fn fs_section_fill(i: TOut) -> @location(0) vec4<f32> {
+fn fs_section_fill(i: TOut) -> CutOut {
+    var o: CutOut;
+    // Derivatives first, before the discard.
+    o.depth = fill_depth(i.pos.z, i.h);
     if (!past_entry(kept_span(i.wp))) { discard; }
-    return cap_color(i);
+    o.c = cap_color(i);
+    return o;
+}
+
+/// The depth `Cut::fill` picks the far wall by. Walls of two bodies in one plane (both bodies
+/// stand on it) differ there only by rounding, which speckled the cut with both colours, so each
+/// is set back by its body's hatch: the earlier one then wins over its whole area. At most a
+/// tenth of a pixel's slope, and only the fill passes compare it: `Cut::cap` writes the final one.
+fn fill_depth(z: f32, h: u32) -> f32 {
+    let slope = max(abs(dpdx(z)), abs(dpdy(z)));
+    let step = select(1.0 / 16777216.0, abs(z) * 1.1920929e-7, reversed());
+    let push = f32(h & 255u) * (slope / 64.0 + step * 16.0);
+    return clamp(z - select(-push, push, reversed()), 0.0, 1.0);
 }
 
 @fragment
-fn fs_section_fill_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_section_fill_flat(i: FOut, @builtin(front_facing) front: bool) -> CutOut {
     let t = flat_fragment(i, front);
+    var o: CutOut;
+    o.depth = fill_depth(t.pos.z, t.h);
     if (!past_entry(kept_span(t.wp))) { discard; }
-    return cap_color(t);
+    o.c = cap_color(t);
+    return o;
 }
 
 fn solid(i: TOut, front: bool) -> vec4<f32> {
@@ -1445,20 +1464,57 @@ fn grazing(p: vec3<f32>, na: vec3<f32>, nb: vec3<f32>) -> f32 {
     return min(g, 50.0);
 }
 
-/// Clip z of the world point `p` (clip position `c`) moved `px` pixels toward the eye: the front
-/// of a thin cylinder around an edge, so the band drawn along it is not buried by a face next to
-/// the edge seen at a grazing angle. Measured on the screen, it is the same at every zoom.
-fn lifted_z(p: vec3<f32>, c: vec4<f32>, px: f32, half: vec2<f32>) -> f32 {
+/// Pixels per millimetre across the view at the world point `p` (clip position `c`); 0 at the eye.
+fn pixels_per_mm(p: vec3<f32>, c: vec4<f32>, half: vec2<f32>) -> f32 {
     let b = normalize(u.back.xyz);
     var a = vec3<f32>(0.0, 0.0, 1.0);
     if (abs(b.z) > 0.9) { a = vec3<f32>(1.0, 0.0, 0.0); }
     let side = normalize(cross(b, a));
     let cs = u.vp * vec4<f32>(p + side, 1.0);
-    if (cs.w <= 1e-6) { return c.z; }
-    // Pixels per millimetre across the view at the point's depth.
-    let ppm = length((cs.xy / cs.w - c.xy / c.w) * half);
+    if (cs.w <= 1e-6 || c.w <= 1e-6) { return 0.0; }
+    return length((cs.xy / cs.w - c.xy / c.w) * half);
+}
+
+/// A cosmetic thread's strokes (`hatch_width` in view.rs) are this wide, in pixels.
+const HATCH_WIDTH: f32 = 0.85;
+/// Strokes this many pixels apart or more are drawn in full. Closer ones fade in proportion, so
+/// together they cover the same share of the wall at every zoom instead of turning it black. They
+/// fade to nothing only at 0: the faint pattern left on a far thread still tells it from a plain rod.
+const HATCH_FULL: f32 = 4.0;
+/// The strokes also fade as the thread's diameter goes from the first to the second, in pixels. The
+/// second is where the scene leaves them out (`THIN_BODY_PX` in ui-egui): by then none shows.
+const HATCH_LARGE: f32 = 10.0;
+const HATCH_SMALL: f32 = 2.0;
+
+/// Whether a width word is a thread stroke's (`hatch_width`).
+fn is_hatch(word: u32) -> bool {
+    return (word & 0xf0000000u) == 0x60000000u;
+}
+
+/// One of the lengths in a stroke's width word, in millimetres.
+fn hatch_mm(bits: u32) -> f32 {
+    return bitcast<f32>(((bits & 16383u) + 57856u) << 14u);
+}
+
+/// How strongly a line with this width word is drawn at `p` (clip position `c`): 1, or less for a
+/// thread's stroke that is small on the screen. The line is `len` pixels long and drawn `wd` longer,
+/// so where the facets of a wall are narrower than that, a stroke's pieces lie on each other: faded
+/// ones count for their own length only.
+fn hatch_fade(word: u32, p: vec3<f32>, c: vec4<f32>, len: f32, wd: f32, half: vec2<f32>) -> f32 {
+    if (!is_hatch(word)) { return 1.0; }
+    let ppm = pixels_per_mm(p, c, half);
+    let apart = clamp(ppm * hatch_mm(word) / HATCH_FULL, 0.0, 1.0);
+    let large = clamp((ppm * hatch_mm(word >> 14u) - HATCH_SMALL) / (HATCH_LARGE - HATCH_SMALL), 0.0, 1.0);
+    return large * apart * mix(len / (len + wd), 1.0, apart);
+}
+
+/// Clip z of the world point `p` (clip position `c`) moved `px` pixels toward the eye: the front
+/// of a thin cylinder around an edge, so the band drawn along it is not buried by a face next to
+/// the edge seen at a grazing angle. Measured on the screen, it is the same at every zoom.
+fn lifted_z(p: vec3<f32>, c: vec4<f32>, px: f32, half: vec2<f32>) -> f32 {
+    let ppm = pixels_per_mm(p, c, half);
     if (ppm < 1e-9) { return c.z; }
-    var toward = b;
+    var toward = normalize(u.back.xyz);
     if (u.eye.w > 0.5) { toward = normalize(u.eye.xyz - p); }
     let q = u.vp * vec4<f32>(p + toward * (px / ppm), 1.0);
     if (q.w <= 1e-6) { return c.z; }
@@ -1482,13 +1538,58 @@ fn vs_line_lit(@builtin(vertex_index) vi: u32, @location(0) local_a: vec3<f32>, 
     var w = bitcast<u32>(f32(eighths) / 8.0);
     if ((style & 128u) != 0u) { w = 0x80000000u | (eighths << 24u); }
     // Moved with the body whose line it is: the entry it was built with names the motion.
-    return line_vertex(vi % 6u, local_a, local_b, style >> 8u, w, motion_at(c));
+    return line_vertex_as(vi % 6u, local_a, local_b, style >> 8u, w, wbits, motion_at(c));
+}
+
+/// How far a face turns away from the eye before it hides an edge (`edge_sides::TURNED_AWAY`).
+const TURNED_AWAY: f32 = 0.1;
+
+/// Whether a width word is a model edge's with the faces beside it (`sided_width`).
+fn is_sided(wbits: u32) -> bool {
+    return (wbits & 0xf0000000u) == 0x70000000u;
+}
+
+/// Whether the body hides its edge from `a` to `b`, with normals `na` and `nb` beside it (zero:
+/// not known): at an inner corner when one of them turns away from the eye, else when both do. Only
+/// where the edge's colour `c` says its body is drawn solid (`Palette::set_solid`), and with no
+/// section, which opens it. A face's normal turns away least at one of the ends, so they tell for
+/// the whole edge.
+fn edge_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: u32) -> bool {
+    if (sectioned() || (palette_entry(c).y & 0x80000000u) == 0u) { return false; }
+    var ta = normalize(u.back.xyz);
+    var tb = ta;
+    if (u.eye.w > 0.5) {
+        ta = normalize(u.eye.xyz - a);
+        tb = normalize(u.eye.xyz - b);
+    }
+    let first = max(dot(na, ta), dot(na, tb)) < -TURNED_AWAY;
+    let second = max(dot(nb, ta), dot(nb, tb)) < -TURNED_AWAY;
+    return select(first && second, first || second, inner);
+}
+
+/// A line's corner that draws nothing.
+fn no_line() -> LOut {
+    var o: LOut;
+    o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    o.c = vec4<f32>(0.0);
+    o.wp = vec3<f32>(0.0);
+    return o;
 }
 
 /// A line from `local_a` to `local_b` in palette entry `c`, moved by motion `m` (0: none).
 fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u32, m: u32) -> LOut {
+    return line_vertex_as(vi, local_a, local_b, c, wbits, wbits, m);
+}
+
+/// [`line_vertex`] for a line drawn in another width than its own: `own` is the width word it has in
+/// the scene, which says whether it is a thread's stroke and fades.
+fn line_vertex_as(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u32, own: u32, m: u32) -> LOut {
     let a = placed_by(m, local_a);
     let b = placed_by(m, local_b);
+    let sided = is_sided(wbits);
+    if (sided && edge_behind((wbits & 0x01000000u) != 0u, turned_by(m, octahedral(wbits & 4095u)), turned_by(m, octahedral((wbits >> 12u) & 4095u)), a, b, c)) {
+        return no_line();
+    }
     var pa = a;
     var pb = b;
     var ca = u.vp * vec4<f32>(a, 1.0);
@@ -1526,12 +1627,14 @@ fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u
     // quad covers no pixel centre when it falls between two rows, so without multisampling thin
     // lines (the grid's) came and went as the view zoomed (#2823).
     // The top bit marks a lifted highlight (`GpuScene::lifted_line`, `lifted_width`); a plain
-    // line's slot is its width as an f32.
+    // line's slot is its width as an f32, and a thread stroke's holds its sizes (`hatch_width`).
     let lifted = (wbits & 0x80000000u) != 0u;
     var wa = bitcast<f32>(wbits);
     if (lifted) { wa = f32((wbits >> 24u) & 127u) / 8.0; }
+    if (sided) { wa = select(MODEL_EDGE, 1.2, (wbits & 0x02000000u) != 0u); }
+    if (is_hatch(wbits)) { wa = HATCH_WIDTH; }
     // Shaded styles only (`screen.w`): a wireframe is nothing but its edges.
-    if (wbits == bitcast<u32>(MODEL_EDGE) && u.screen.w > 0.5 && in_studio()) { wa *= STUDIO_EDGE; }
+    if (wa == MODEL_EDGE && u.screen.w > 0.5 && in_studio()) { wa *= STUDIO_EDGE; }
     let wd = max(wa, 1.0);
     let off = nrm * s * wd * 0.5 + dir * (t * 2.0 - 1.0) * wd * 0.5;
     var z = base.z;
@@ -1543,8 +1646,8 @@ fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u
     var o: LOut;
     o.pos = face_pushed(vec4<f32>(base.xy + off / half * base.w, z, base.w));
     let col = palette(c);
-    o.c = vec4<f32>(col.rgb, col.a * (wa / wd));
     o.wp = select(pa, pb, t > 0.5);
+    o.c = vec4<f32>(col.rgb, col.a * (wa / wd) * hatch_fade(own, o.wp, base, len, wd, half));
     return o;
 }
 

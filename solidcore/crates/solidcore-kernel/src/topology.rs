@@ -1038,7 +1038,7 @@ impl Brep {
             surface_owner_cleared: Stamped::new((*self.surface_owner_cleared).clone(), &origin),
             naming: Stamped::new(*self.naming, &origin),
             locked_bounding_box: Stamped::new(*self.locked_bounding_box, &origin),
-            notify_identity: Stamped::new((*self.notify_identity).clone(), &origin),
+            notify_identity: Stamped::new(self.notify_identity.of_a_copy(), &origin),
             progress_tag: Stamped::new((*self.progress_tag).clone(), &origin),
             removals: Stamped::new((*self.removals).clone(), &origin),
             geometry_owner_keys: Stamped::new((*self.geometry_owner_keys).clone(), &origin),
@@ -1064,25 +1064,34 @@ pub struct WriteStamps {
 
 /// Compact write stamps for the B-rep arenas that determine a face's loops, edges,
 /// vertices, UV trims, and tolerances (`faces`, `faceuses`, `loopuses`, `edgeuses`,
-/// `vertexuses`, `vertices`, `edges`), sharing one [`Origin`].
+/// `vertexuses`, `vertices`, `edges`), sharing one [`Origin`]. A gap to its face filled into
+/// the empty cache of an edge use or vertex use is none of these and is not counted
+/// ([`Brep::store_edge_face_gap`], [`Brep::store_vertex_face_gap`]; #36542): a curve
+/// classified on one face fills those of that face, and what is kept of another stays good.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FaceTopologyStamps {
     origin: Origin,
     faces: u64,
     faceuses: u64,
     loopuses: u64,
-    edgeuses: u64,
-    vertexuses: u64,
+    /// Of `edgeuses` and `vertexuses` together ([`Brep::use_writes_but_fills`]).
+    edge_and_vertex_uses: u64,
     vertices: u64,
     edges: u64,
 }
 
 /// Where a classification snapshot stood at [`Brep::mark_gap_writes`]: the writes of every
 /// arena a lazy face query could edit besides the logged vertex/face gaps, and of the body's
-/// tolerance.
+/// tolerance. Not a [`FaceTopologyStamps`]: that leaves out a gap filled into an empty cache,
+/// and an edge/face gap filled on the snapshot has to reach the B-rep.
 #[derive(Debug)]
 pub(crate) struct GapMark {
-    topology: FaceTopologyStamps,
+    origin: Origin,
+    faceuses: u64,
+    loopuses: u64,
+    edgeuses: u64,
+    vertices: u64,
+    edges: u64,
     shells: u64,
     loops: u64,
     regions: u64,
@@ -1096,7 +1105,12 @@ impl GapMark {
     /// (`query::face::p2`'s `clear_surface_owner` scopes), which writes the face and leaves it
     /// as it was. A face query must not leave any other edit on a face of its snapshot.
     fn matches_besides_gaps(&self, b: &Brep) -> bool {
-        self.topology.matches_except_vertexuses(b)
+        b.faces.origin() == &self.origin
+            && b.faceuses.writes() == self.faceuses
+            && b.loopuses.writes() == self.loopuses
+            && b.edgeuses.writes() == self.edgeuses
+            && b.vertices.writes() == self.vertices
+            && b.edges.writes() == self.edges
             && b.shells.writes() == self.shells
             && b.loops.writes() == self.loops
             && b.regions.writes() == self.regions
@@ -1113,10 +1127,15 @@ impl FaceTopologyStamps {
             && b.faces.writes() == self.faces
             && b.faceuses.writes() == self.faceuses
             && b.loopuses.writes() == self.loopuses
-            && b.edgeuses.writes() == self.edgeuses
-            && b.vertexuses.writes() == self.vertexuses
+            && b.use_writes_but_fills() == self.edge_and_vertex_uses
             && b.vertices.writes() == self.vertices
             && b.edges.writes() == self.edges
+    }
+
+    /// Whether the snapshot is of `b` itself, as it was then or as it is.
+    #[must_use]
+    pub(crate) fn is_of(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
     }
 
     /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loopuses`,
@@ -1125,15 +1144,10 @@ impl FaceTopologyStamps {
     #[must_use]
     #[allow(dead_code)] // also used by Step 5's FaceBoundaryIndex
     pub(crate) fn matches_boundary(&self, b: &Brep) -> bool {
-        self.vertexuses == b.vertexuses.writes() && self.matches_except_vertexuses(b)
-    }
-
-    /// [`Self::matches_boundary`], ignoring writes to `vertexuses` too.
-    fn matches_except_vertexuses(&self, b: &Brep) -> bool {
         b.faces.origin() == &self.origin
             && b.faceuses.writes() == self.faceuses
             && b.loopuses.writes() == self.loopuses
-            && b.edgeuses.writes() == self.edgeuses
+            && b.use_writes_but_fills() == self.edge_and_vertex_uses
             && b.vertices.writes() == self.vertices
             && b.edges.writes() == self.edges
     }
@@ -1148,11 +1162,20 @@ impl Brep {
             faces: self.faces.writes(),
             faceuses: self.faceuses.writes(),
             loopuses: self.loopuses.writes(),
-            edgeuses: self.edgeuses.writes(),
-            vertexuses: self.vertexuses.writes(),
+            edge_and_vertex_uses: self.use_writes_but_fills(),
             vertices: self.vertices.writes(),
             edges: self.edges.writes(),
         }
+    }
+
+    /// How many writes the edge uses and vertex uses have had together, without those that only
+    /// filled an empty cache ([`Stamped::fill`]). Neither count ever goes back, so the sum is
+    /// the same only while both are.
+    fn use_writes_but_fills(&self) -> u64 {
+        self.edgeuses
+            .writes()
+            .wrapping_add(self.vertexuses.writes())
+            .wrapping_sub(self.edgeuses.origin().fills())
     }
 
     /// Current arena write stamps covering every authoritative source of `Face::loops` and
@@ -2148,7 +2171,12 @@ impl Brep {
         self.geometry_writes.vertex_face_gaps =
             Some(Box::new(WriteLog::new(self.vertexuses.stamp())));
         GapMark {
-            topology: self.face_topology_stamps(),
+            origin: self.faces.origin().clone(),
+            faceuses: self.faceuses.writes(),
+            loopuses: self.loopuses.writes(),
+            edgeuses: self.edgeuses.writes(),
+            vertices: self.vertices.writes(),
+            edges: self.edges.writes(),
             shells: self.shells.writes(),
             loops: self.loops.writes(),
             regions: self.regions.writes(),
@@ -2159,11 +2187,17 @@ impl Brep {
     /// Mutable access to the cached vertex/face gap of the vertex use `id`, logged after
     /// [`Brep::mark_gap_writes`].
     fn vertex_face_gap_mut(&mut self, id: VertexuseId) -> Result<&mut VertexFaceGap> {
+        self.note_vertex_face_gap_write(id);
+        Ok(&mut self.vertexuse_mut(id)?.vertex_face_gap)
+    }
+
+    /// Logs one mutable access of the vertex use arena that reaches the vertex/face gap of `id`
+    /// at most.
+    fn note_vertex_face_gap_write(&mut self, id: VertexuseId) {
         let slots = self.vertexuses.slot_count();
         if let Some(log) = self.geometry_writes.vertex_face_gaps.as_mut() {
             log.note(id, slots);
         }
-        Ok(&mut self.vertexuse_mut(id)?.vertex_face_gap)
     }
 
     /// The vertex uses whose vertex/face gap was written since `mark`, or `None` when that is
@@ -2177,6 +2211,45 @@ impl Brep {
             .vertex_face_gaps
             .as_ref()?
             .written(&self.vertexuses.stamp())
+    }
+
+    /// Stores the largest gap of edge use `id`'s edge to its face
+    /// ([`Edgeuse::max_edge_face_gap`]; not upstream, #36542). The first one stored in an edge
+    /// use is not a write for [`FaceTopologyStamps`].
+    pub(crate) fn store_edge_face_gap(&mut self, id: EdgeuseId, gap: EdgeFaceGap) -> Result<()> {
+        if self.edgeuse(id)?.max_edge_face_gap != EdgeFaceGap::new() {
+            self.edgeuse_mut(id)?.max_edge_face_gap = gap;
+            return Ok(());
+        }
+        self.note_edgeuse_write(id);
+        self.edgeuses
+            .fill()
+            .writable(self.undo.as_deref().map(|u| &u.edgeuses))
+            .get_mut(id, undo::log(&mut self.undo, |u| &mut u.edgeuses))
+            .ok_or_else(|| not_found("topology::Brep::store_edge_face_gap", id))?
+            .max_edge_face_gap = gap;
+        Ok(())
+    }
+
+    /// Stores the gap of vertex use `id`'s vertex to its face
+    /// ([`Vertexuse::vertex_face_gap`]; not upstream, #36542). The first one stored in a vertex
+    /// use is not a write for [`FaceTopologyStamps`].
+    pub(crate) fn store_vertex_face_gap(
+        &mut self,
+        id: VertexuseId,
+        gap: VertexFaceGap,
+    ) -> Result<()> {
+        if self.vertexuse(id)?.vertex_face_gap != VertexFaceGap::new() {
+            *self.vertex_face_gap_mut(id)? = gap;
+            return Ok(());
+        }
+        self.note_vertex_face_gap_write(id);
+        self.vertexuses
+            .fill()
+            .get_mut(id, undo::log(&mut self.undo, |u| &mut u.vertexuses))
+            .ok_or_else(|| not_found("topology::Brep::store_vertex_face_gap", id))?
+            .vertex_face_gap = gap;
+        Ok(())
     }
 
     /// Mutable access to the vertex use `id`.
