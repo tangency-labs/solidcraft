@@ -12,6 +12,9 @@ pub(crate) mod open_steps;
 #[path = "file_split_step.rs"]
 pub(crate) mod split_step;
 
+#[path = "file_step_xml.rs"]
+mod step_xml;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "file_send.rs"]
 mod send;
@@ -89,7 +92,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OPEN_CONTRACT)
         .output(output_schema_for::<OpenReply>)
         .params(concat!(
-            "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.stpZ/.step.gz/.igs/.fcstd/.3dm/.prt/.asm/.3mf/.stl/.obj/.osd/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, IGES, FreeCAD, Rhino, Creo (also a versioned part.prt.3; an assembly's parts are read from its folder), 3MF, STL, OBJ, SprutCAM OSD, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
+            "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.stpZ/.step.gz/.stpx/.igs/.fcstd/.3dm/.prt/.asm/.3mf/.stl/.obj/.osd/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, STEP XML (an AP242 Edition 3 assembly: its part files are read from its folder), IGES, FreeCAD, Rhino, Creo (also a versioned part.prt.3; an assembly's parts are read from its folder), 3MF, STL, OBJ, SprutCAM OSD, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
             "svg_placement?: {at?, scale?, angle?, align?, dpi?, simplify?} for SolidCraft's SVG reader (see sketch.insert_svg); ",
             "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; sent by the in-app Assistant while Follow tabs opened by the Assistant is off, the design opens behind the one shown and the reply adds background: true and a note: the turn goes on with it there; the desktop window only); ",
             "tab?: whole number (the desktop app: open it as a design in a new tab at this place among the tabs, 0 the first, past the last at the end, never in place of the design shown; a design already open shows its tab instead; given with `new_tab`, the place wins; elsewhere ignored); ",
@@ -142,7 +145,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_STEP_CONTRACT)
         .output(output_schema_for::<crate::schema::insert_step::InsertPartResult>)
         .params(concat!(
-            "path: STEP (.step/.stp, or packed: .stpZ or .step.gz, holding one STEP file), IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
+            "path: STEP (.step/.stp, or packed: .stpZ or .step.gz, holding one STEP file), STEP XML .stpx (AP242 Edition 3: an assembly whose .stp/.step part files are read from its folder and below; one component per part, features_added: every Import feature, a part file that is missing or not read is a warning; no link is kept, and flatten, body_index, split_to_files and pmi do not apply), IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -859,8 +862,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
         solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let warning = warning.or_else(|| packed_memory_warning(path, &bytes));
     let reply = add_step_bytes(s, path, name, options, &bytes, profiled)?;
-    // A packed file under a plain name has no link either: links hold plain files only.
-    if keep_link && !solidcraft_io::step_package::is_packed(&bytes) {
+    // STEP XML has no link, and neither has a packed file under a plain name: links hold plain files only.
+    if keep_link && !solidcraft_io::step_xml::is_xml(&bytes) && !solidcraft_io::step_package::is_packed(&bytes) {
         let (Some(component), Some(feature)) = (reply["component"].as_u64(), reply["feature"].as_u64()) else {
             return Err(EngineError::Other(format!("{path}: the import has no component to link")));
         };
@@ -887,7 +890,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
 }
 
 /// Add a STEP, IGES or native CAD file's `bytes`. A FreeCAD file's sketches and features come in
-/// when they can all be rebuilt and build what the file holds; else its solids, saying why.
+/// when they can all be rebuilt and build what the file holds; else its solids, saying why. XML is
+/// told by its bytes, whatever the file is called.
 fn add_step_bytes(
     s: &mut Session,
     path: &str,
@@ -896,6 +900,9 @@ fn add_step_bytes(
     bytes: &[u8],
     profiled: Option<solidcraft_profile::Mark>,
 ) -> Result<Value> {
+    if solidcraft_io::step_xml::is_xml(bytes) {
+        return step_xml::add(s, path, name, options, bytes, profiled);
+    }
     let mut not_rebuilt = None;
     if options.history && solidcraft_io::is_freecad_path(path) {
         match solidcraft_io::native_cad_design(bytes, path) {
@@ -1137,6 +1144,8 @@ fn open_step(
     let bytes =
         solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let warning = warning.or_else(|| packed_memory_warning(path, &bytes));
+    // STEP XML is its part files too, which the cache does not know of.
+    let cache = cache.filter(|_| !solidcraft_io::step_xml::is_xml(&bytes));
     // Every `doc.open` option that changes the imported design is in the key: a reused import is
     // the one this open asks for. The tolerance heal preference too, named only when it is off
     // (the default on keeps the keys written before it).
@@ -1680,8 +1689,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             return super::component_link::insert_design(s, &Value::Object(mapped));
         }
         let design = solidcraft_io::is_design_path(path);
-        let message =
-            "only STEP, IGES, FreeCAD, Rhino and Creo files (.step, .stp, .stpZ, .step.gz, .igs, .iges, .fcstd, .3dm, .prt, .asm) can be inserted";
+        let message = "only STEP, IGES, FreeCAD, Rhino and Creo files (.step, .stp, .stpZ, .step.gz, .stpx, .igs, .iges, .fcstd, .3dm, .prt, .asm) can be inserted";
         return Err(bad(
             cmd,
             if design {
@@ -1819,14 +1827,25 @@ const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of th
 /// evaluation progress watch): on a stop it returns the import without the check's warnings, with
 /// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running.
 fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value) {
-    let Some(feature) = out["feature"].as_u64() else { return };
+    // An assembly whose parts are files of their own (STEP XML) has an Import feature for each.
+    let added = out["features_added"].as_array().into_iter().flatten().filter_map(Value::as_u64);
+    let features: std::collections::BTreeSet<u64> = out["feature"].as_u64().into_iter().chain(added).collect();
+    for feature in features {
+        add_feature_check_warnings(s, feature, stop, out);
+    }
+}
+
+/// [`add_import_check_warnings`] of one Import feature.
+fn add_feature_check_warnings(s: &mut Session, feature: u64, stop: &solidcraft_kernel::Stop, out: &mut Value) {
     let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
     match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
         solidcraft_kernel::ImportCheckWait::Finished(_) => {}
         // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
         solidcraft_kernel::ImportCheckWait::Cancelled => return,
         solidcraft_kernel::ImportCheckWait::Stopped => {
-            if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut) {
+            if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut)
+                && !warnings.iter().any(|w| w == IMPORT_CHECK_WAIT_STOPPED)
+            {
                 warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
             }
             return;
@@ -2800,6 +2819,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let leap = windowed && file.model.is_none() && !kept_current && stale_model_taken();
     let another = file.stale.as_ref().or_else(|| kept.as_ref().and_then(|k| k.model.as_ref())).filter(|_| leap);
     let from_file = another.is_some() && file.stale.is_some();
+    // A model too large for its file has states left out (#3220), whose features are evaluated again
+    // before it is the design's, whichever build saved it. Where that takes long, a window shows the
+    // design as saved meanwhile, view-only (#41291).
+    let long = file.model.as_ref().or(another).filter(|model| windowed && model.left_out_ms() >= SHOWN_MEANWHILE_MS);
+    if let Some(provisional) = long.and_then(|model| Session::provisional_showing(doc.clone(), model)) {
+        show_meanwhile(s, provisional, path, &checked, disk);
+    }
     let (leapt, doc) = match another {
         Some(model) => match Session::opened_from_another_build(doc, model, s.validation()) {
             Ok(session) => (Some(session), None),
@@ -2821,10 +2847,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
                 (None, Some(shown)) => Session::provisional_showing(doc.clone(), shown),
                 (None, None) => None,
             };
-            if let (Some(mut provisional), Some(show)) = (provisional, s.open_stale.take()) {
-                provisional = provisional.located_with(Some(path), checked.chain.clone());
-                provisional.disk = disk;
-                show(provisional);
+            if let Some(provisional) = provisional {
+                show_meanwhile(s, provisional, path, &checked, disk);
             }
             let saved = file.model.as_ref().or_else(|| kept.as_ref().filter(|k| k.current).and_then(|k| k.model.as_ref()));
             Session::opened_validating(doc, saved, s.validation())
@@ -2878,6 +2902,18 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         };
     }
     Ok(reply)
+}
+
+/// A design whose left-out features took this long to evaluate is shown while they are evaluated again.
+const SHOWN_MEANWHILE_MS: f64 = 1000.0;
+
+/// Give the window that asked for it ([`Session::open_stale`]) the view-only design to show while the
+/// design at `path` is evaluated: once for each open.
+fn show_meanwhile(s: &mut Session, provisional: Session, path: &str, checked: &OpenChecks, disk: Option<solidcraft_io::design_lock::FileStamp>) {
+    let Some(show) = s.open_stale.take() else { return };
+    let mut provisional = provisional.located_with(Some(path), checked.chain.clone());
+    provisional.disk = disk;
+    show(provisional);
 }
 
 /// Whether a window opens a design from the model another build computed for it (its
@@ -3062,15 +3098,7 @@ fn open_drawing_file(s: &mut Session, p: &Value, path: &str) -> Result<Value> {
     let design = super::drawing_file::drawn_design(&drawing, path)
         .filter(|design| solidcraft_io::is_design_path(design))
         .ok_or_else(|| bad(cmd, format!("{path}: the drawing names no design file to draw")))?;
-    // The design path is stored in the file, so it is judged like a linked design's before it is
-    // opened: as stored and as resolved against the drawing file, from its text, before any disk
-    // or network call. A network location not allowed or a device is refused.
-    let stored = drawing.sources.iter().find_map(|source| source.path.as_deref()).unwrap_or_default();
-    for named in [stored, design.as_str()] {
-        if solidcraft_io::vfs::design_path_refusal(named, Some(path)).is_some() {
-            solidcraft_io::vfs::check_design_path(named, Some(path)).map_err(|e| bad(cmd, format!("{path}: the design it draws: {e}")))?;
-        }
-    }
+    super::drawing_file::check_drawn(&drawing, &design, path).map_err(|e| bad(cmd, format!("{path}: the design it draws: {e}")))?;
     let mut again = p.clone();
     if let Some(params) = again.as_object_mut() {
         params.insert("path".into(), json!(design));
