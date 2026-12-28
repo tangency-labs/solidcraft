@@ -5962,11 +5962,12 @@ const WRITES_THE_PRESET: &str = "`preset` is the file this would write: the proj
 /// The last step before `path` is written with the settings of the project at `preset`: its folder is
 /// made, and `path` must still be another file. `missing/../project.3mf` leads to no file, and so not
 /// to the project, until `missing` is there; a link can appear while the bodies are meshed
-/// (#36103 review).
+/// (#36103 review). Where files are written in place, as in a Flatpak's document portal, a hard link
+/// to the project is refused too: the project would be emptied under its other name.
 fn keep_preset_whole(path: &str, preset: Option<&str>) -> Result<()> {
     let Some(preset) = preset else { return Ok(()) };
     make_export_folder(path)?;
-    if solidcraft_io::vfs::same_file(preset, path) {
+    if solidcraft_io::vfs::same_file(preset, path) || solidcraft_io::safe_write::writes_over(path.as_ref(), preset.as_ref()) {
         return Err(EngineError::Other(WRITES_THE_PRESET.into()));
     }
     Ok(())

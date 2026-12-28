@@ -604,7 +604,8 @@ fn model_xml_placed(
 /// [`model_xml_placed`], written into `project` when one is given (#34951): the model names the
 /// project's slicer as its `Application`, with the project's 3MF version, so that slicer opens the
 /// file as its own project (Bambu Studio loads a file another program wrote as "geometry and colour
-/// only", #8695), and the build is moved onto the middle of the project's bed ([`onto_bed`]).
+/// only", #8695), and the build takes the move given with it, onto the middle of the project's bed
+/// ([`onto_bed`]).
 /// Also returns each build item's object id and name, for the slicer's object list
 /// ([`model_settings`]).
 fn model_xml_built(
@@ -613,11 +614,12 @@ fn model_xml_built(
     parts: &[(String, Vec<usize>)],
     metadata: &[(&str, &str)],
     parts_as: PartsAs,
-    project: Option<&SlicerProject>,
+    project: Option<(&SlicerProject, Option<Vec3>)>,
 ) -> (String, Vec<(usize, String)>) {
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let ft = if objects.iter().any(MeshObject::tagged) { format!(" xmlns:ft=\"{FACE_TAGS_NS}\"") } else { String::new() };
+    let (project, onto_its_bed) = project.unzip();
     let version = project.and_then(|p| p.version.as_deref());
     let slicer_ns = if version.is_some() { format!(" xmlns:BambuStudio=\"{SLICER_NS}\"") } else { String::new() };
     let _ = writeln!(x, "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"{CORE_NS}\"{ft}{slicer_ns}>");
@@ -758,9 +760,7 @@ fn model_xml_built(
     items.extend(built.iter().zip(&kept_parts).map(|(id, (name, _))| (*id, name.to_string())));
     // Written into a project, every item takes the one move onto its bed, so the objects keep their
     // places to each other.
-    let moved = project
-        .and_then(|p| onto_bed(objects, p.bed_centre))
-        .map_or_else(String::new, |m| format!(" transform=\"1 0 0 0 1 0 0 0 1 {} {} {}\"", m.x, m.y, m.z));
+    let moved = onto_its_bed.flatten().map_or_else(String::new, |m| format!(" transform=\"1 0 0 0 1 0 0 0 1 {} {} {}\"", m.x, m.y, m.z));
     for (id, _) in &items {
         let _ = writeln!(x, "  <item objectid=\"{id}\"{moved}/>");
     }
@@ -887,12 +887,13 @@ pub fn write_3mf_into_project(
     }
     // Reading the file back, a number of a transform that is not under [`MAX_TRANSFORM`] refuses the
     // whole file, so the export stops here, before the old file is replaced.
-    if onto_bed(objects, project.bed_centre).is_some_and(|m| ![m.x, m.y, m.z].iter().all(|v| v.abs() < MAX_TRANSFORM)) {
+    let onto_its_bed = onto_bed(objects, project.bed_centre);
+    if onto_its_bed.is_some_and(|m| ![m.x, m.y, m.z].iter().all(|v| v.abs() < MAX_TRANSFORM)) {
         return bad(format!(
             "the objects are too far from the middle of the preset's printer bed to be moved onto it (a move of {MAX_TRANSFORM:e} mm or more): check the printer's bed shape in the slicer and where the bodies are"
         ));
     }
-    let (model, items) = model_xml_built(objects, &BTreeMap::new(), parts, metadata, parts_as, Some(project));
+    let (model, items) = model_xml_built(objects, &BTreeMap::new(), parts, metadata, parts_as, Some((project, onto_its_bed)));
     let object_list = model_settings(&items);
     let client = slice_info(&project.client);
     let settings = [(PROJECT_SETTINGS, project.settings.as_slice()), (SLICER_SETTINGS, object_list.as_bytes()), (SLICE_INFO, client.as_bytes())];

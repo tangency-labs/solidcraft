@@ -388,6 +388,16 @@ fn is_document_portal(path: &Path) -> bool {
     document_portal_subpath(path, runtime.as_deref().map(Path::new)).is_some()
 }
 
+/// Whether writing `path` would write over `other`: a file of a document portal is emptied and
+/// written where it is, under all its names, and the portal gives each name a number of its own, so
+/// a hard link of `other` there is told by what it holds (#36103 review). A copy of `other` is told
+/// the same way. Anywhere else the new file takes the name `path` alone.
+pub fn writes_over(path: &Path, other: &Path) -> bool {
+    is_document_portal(path)
+        && fs::metadata(path).ok().zip(fs::metadata(other).ok()).is_some_and(|(a, b)| a.len() == b.len())
+        && fs::read(path).ok().zip(fs::read(other).ok()).is_some_and(|(a, b)| a == b)
+}
+
 #[cfg(unix)]
 fn document_portal_subpath<'a>(path: &'a Path, runtime_dir: Option<&Path>) -> Option<&'a Path> {
     if let Some(runtime_dir) = runtime_dir
@@ -2426,6 +2436,29 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(fs::read(&path).unwrap(), b"short new content");
         assert!(stale_temps(&path).is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// #36103 review: in a document portal a file is written over where it is, so a hard link of
+    /// another file would take that file with it, and is told before the write. Anywhere else the
+    /// new file takes the one name, and the other keeps what it held.
+    #[test]
+    fn a_portal_write_over_another_name_of_a_file_is_told_first() {
+        let directory = fresh_dir("portal-hard-link");
+        let project = directory.join("project.3mf");
+        let (link, other, missing) = (directory.join("link.3mf"), directory.join("other.3mf"), directory.join("missing.3mf"));
+        fs::write(&project, b"project").unwrap();
+        fs::write(&other, b"another").unwrap();
+        fs::hard_link(&project, &link).unwrap();
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let told = [&link, &other, &missing].map(|path| writes_over(path, &project));
+        write_atomic(&link, b"written in place", false).unwrap();
+        SIMULATE_PORTAL.with(|p| p.set(false));
+        assert_eq!(told, [true, false, false]);
+        assert_eq!(fs::read(&project).unwrap(), b"written in place", "what the question is for");
+        assert!(!writes_over(&link, &project));
+        write_atomic(&link, b"its own file", false).unwrap();
+        assert_eq!(fs::read(&project).unwrap(), b"written in place");
         fs::remove_dir_all(directory).unwrap();
     }
 
