@@ -14,7 +14,6 @@ use cad_geom::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
 
 use crate::fill::{inside_loop, loop_frame, LoopFill};
-use crate::find_span;
 use crate::spline::NurbsSurface;
 
 /// A surface that leaves its loop's heights by less than this share of them isn't reported. A soap
@@ -83,6 +82,22 @@ pub fn past_patches(points: &[Vec3], patches: &[&NurbsSurface], angle: f64) -> O
         [0.0; 2],
         angle,
     )
+}
+
+/// At how many joints a closed loop of sides turns by more than `angle` (radians). `ends` are the
+/// unit directions each side runs in at its start and at its end, in order. A joint beside a side
+/// with no direction there counts as one that turns.
+#[must_use]
+pub fn turning_joints(ends: &[[Option<Vec3>; 2]], angle: f64) -> usize {
+    let straight = angle.det_cos();
+    let arriving = ends.iter().cycle().skip(ends.len().saturating_sub(1));
+    ends.iter()
+        .zip(arriving)
+        .filter(|([leave, _], [_, arrive])| match (arrive, leave) {
+            (Some(arrive), Some(leave)) => arrive.dot(*leave) < straight,
+            _ => true,
+        })
+        .count()
 }
 
 /// A Bezier cell of a surface's height: `net` its control values `(w * height, w)`, u fastest.

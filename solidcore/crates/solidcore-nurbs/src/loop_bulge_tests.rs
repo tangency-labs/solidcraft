@@ -1,6 +1,7 @@
-use super::{past_patches, past_sheet, PastLoop};
+use super::{past_patches, past_sheet, turning_joints, PastLoop};
 use crate::fill::{fill_loop, LoopFill};
 use crate::spline::NurbsSurface;
+use cad_geom::det::DetMath as _;
 use cad_values::Vec3;
 
 /// 0.05 degrees.
@@ -98,6 +99,31 @@ fn the_distance_past_a_loop_is_the_surfaces_inside_it() {
     is_two(past_sheet(&points, &sheet(-0.4), ANGLE));
 }
 
+/// A square with a side in two pieces has four corners: the pieces run straight on. So they do, for
+/// an angle of 1 degree, where the second sets off 0.9 degrees aside, and not at 1.1. A loop of one
+/// smooth side has no corner, and a side of no direction counts at both its ends.
+#[test]
+fn a_joint_turns_where_the_directions_differ_by_more_than_the_angle() {
+    let toward = |deg: f64| {
+        let a = deg.to_radians();
+        Some(Vec3::new(a.det_cos(), a.det_sin(), 0.0))
+    };
+    let square = |second: f64| {
+        let first = [toward(0.0), toward(0.0)];
+        let second = [toward(second), toward(0.0)];
+        let rest = [90.0, 180.0, 270.0].map(|d| [toward(d), toward(d)]);
+        [&[first, second][..], &rest[..]].concat()
+    };
+    let one = 1.0f64.to_radians();
+    assert_eq!(turning_joints(&square(0.0), one), 4);
+    assert_eq!(turning_joints(&square(0.9), one), 4);
+    assert_eq!(turning_joints(&square(1.1), one), 5);
+    assert_eq!(turning_joints(&[[toward(30.0), toward(30.0)]], one), 0);
+    let mut unknown = square(0.0);
+    unknown[1] = [None, None];
+    assert_eq!(turning_joints(&unknown, one), 5);
+}
+
 /// The same surface `up` high leaves its loop by `2 up`, always twice the loop's height. The loop's
 /// farthest points from its middle are the corners, `sqrt 2` off, so what counts is
 /// `sqrt 2 tan 0.05 = 0.0012342`, or `up` = 0.00061710.
@@ -129,9 +155,9 @@ fn a_sheet_over_steep_corners_leaves_its_loop_and_others_stay() {
     let mut saddle = |_: usize, t: f64| {
         let a = std::f64::consts::TAU * t;
         Some(Vec3::new(
-            100.0 * a.cos(),
-            100.0 * a.sin(),
-            10.0 * (2.0 * a).cos(),
+            100.0 * a.det_cos(),
+            100.0 * a.det_sin(),
+            10.0 * (2.0 * a).det_cos(),
         ))
     };
     let fill = fill_loop(1, &mut saddle, 1e-3, 0.0).unwrap();

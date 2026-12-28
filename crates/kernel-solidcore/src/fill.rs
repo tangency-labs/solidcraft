@@ -33,7 +33,7 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
-use solidcore_nurbs::loop_bulge::{past_patches, past_sheet};
+use solidcore_nurbs::loop_bulge::{past_patches, past_sheet, turning_joints};
 use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
@@ -783,13 +783,8 @@ const HEIGHT_POINTS: u32 = 64;
 /// own. With fewer they lie in a ring, two of them join smoothly at every corner of the loop, and so
 /// keep the slope it forces on one sheet.
 fn has_corners(sides: &[Side]) -> bool {
-    let arriving = sides.iter().cycle().skip(sides.len().saturating_sub(1)).map(|s| s.direction(1.0));
-    let straight = CORNER_TURN_DEG.to_radians().det_cos();
-    let turns = sides.iter().zip(arriving).filter(|(s, a)| match (*a, s.direction(0.0)) {
-        (Some(arrive), Some(leave)) => arrive.dot(leave) < straight,
-        _ => true,
-    });
-    turns.count() >= 3
+    let ends: Vec<_> = sides.iter().map(|s| [s.direction(0.0), s.direction(1.0)]).collect();
+    turning_joints(&ends, CORNER_TURN_DEG.to_radians()) >= 3
 }
 
 /// [`fill_chain`], and how far the patch leaves the loop's heights ([`PatchReport::past`]).
@@ -2522,11 +2517,11 @@ mod tests {
             assert!((area - 100.0).abs() < 1e-9, "the square's area: {area}");
         };
         let moved = [Vec3::new(5.0, 0.3, 5.0), Vec3::new(9.7, 5.0, 5.0), Vec3::new(5.0, 9.7, 5.0), Vec3::new(0.3, 5.0, 5.0)];
-        square(&super::patch_edges_across(&[&first, &second], &moved, &spec).unwrap());
+        square(&super::patch_edges_across(&[&first, &second], &moved, &spec).unwrap().0);
         // The same loop asked of the other wall first, and picked on the edges themselves.
-        square(&super::patch_edges_across(&[&second, &first], &moved, &spec).unwrap());
+        square(&super::patch_edges_across(&[&second, &first], &moved, &spec).unwrap().0);
         let on = [Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), Vec3::new(0.0, 5.0, 5.0)];
-        square(&super::patch_edges_across(&[&first, &second], &on, &spec).unwrap());
+        square(&super::patch_edges_across(&[&first, &second], &on, &spec).unwrap().0);
         // Past the reach of both walls: no edge there.
         let far = [Vec3::new(5.0, 1.0, 5.0), moved[1], moved[2], moved[3]];
         let e = super::patch_edges_across(&[&first, &second], &far, &spec).unwrap_err();

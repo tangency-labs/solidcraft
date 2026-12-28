@@ -209,7 +209,7 @@ fn a_patch_whose_loop_the_general_fill_refuses_keeps_its_one_face_and_says_so() 
 
 /// `patch-steep-corner-0.75.0.sc`, saved by SolidCraft 0.75.0: walls on the loop above and the patch
 /// `E`, one face down to z = -98.3. It opens as saved and says that it came out differently; Undo shows
-/// this build's five patches.
+/// this build's five patches, and so does using the rebuilt body.
 #[test]
 fn a_steep_patch_saved_by_0_75_0_opens_as_saved_and_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-steep-corner-0.75.0.sc");
@@ -226,13 +226,17 @@ fn a_steep_patch_saved_by_0_75_0_opens_as_saved_and_says_it_came_out_differently
     run(&mut s, "edit.undo", json!({}));
     let (faces, [low, _]) = faces_and_heights(&mut s, "E");
     assert!(faces == 5 && low > -0.02, "{faces} faces, lowest {low}");
-    // An edit is made with this build's fill, whichever of the two was kept.
+    // The body kept as saved stays through edits of the patch behind it, until the rebuilt one is
+    // asked for: that is this build's fill of the design as it is then.
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     s.settle_recheck(true);
     as_saved(&mut s);
     run(&mut s, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.1}}));
-    assert_eq!(faces_and_heights(&mut s, "E").0, 1);
+    as_saved(&mut s);
+    run(&mut s, "timeline.use_rebuilt", json!({}));
+    let (faces, [low, _]) = faces_and_heights(&mut s, "E");
+    assert!(faces == 1 && low < -20.0 && (low + 98.3).abs() > 1.0, "crowned: {faces} faces, lowest {low}");
     run(&mut s, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.0}}));
     let (faces, [low, _]) = faces_and_heights(&mut s, "E");
     assert!(faces == 5 && low > -0.02, "{faces} faces, lowest {low}");
