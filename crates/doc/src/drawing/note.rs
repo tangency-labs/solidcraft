@@ -183,6 +183,14 @@ pub fn leaders_refused(on_view: bool, branches: usize, leaders: usize) -> Option
     }
 }
 
+/// A drawing-only joint indication. The note's content supplies its designation or process reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointKind {
+    Folded,
+    Pressed,
+}
+
 /// One note of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,6 +225,9 @@ pub struct Note {
     /// A flat pattern view's leader ends on that hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HardwareRef>,
+    /// A joint on the anchored edge, independent of any model feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<JointKind>,
     /// Part of its sheet's format, as an imported template brings its text (#3875): only on a sheet,
     /// read-only to the note commands, and replaced when a template is applied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -334,6 +345,15 @@ impl Drawing {
         require(!n.content.0.is_empty(), || "it has some text".into())?;
         require(!n.format || matches!(n.anchor, Anchor::Sheet(_)), || "a note of a sheet's format is on a sheet".into())?;
         n.content.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
+        if n.joint.is_some() {
+            require(matches!(n.anchor, Anchor::Edge { .. }), || "a joint callout needs an edge anchor".into())?;
+            require(n.hardware.is_none(), || "a hardware callout cannot also label a joint".into())?;
+            let [Part::Text(reference)] = n.content.0.as_slice() else {
+                return Err(DocError::Invalid("a joint designation must be plain text".into()));
+            };
+            require(!reference.trim().is_empty(), || "a joint needs a designation or process reference".into())?;
+            solidcraft_geom::cell::check_label(reference).map_err(|e| DocError::Invalid(e.0.into()))?;
+        }
         let can_read = |part: &Part| !matches!(part, Part::Field { source: Source::Prompt | Source::Row, .. });
         require(n.content.0.iter().all(can_read), || "its fields read the drawing, its sheet, its component or its newest revision".into())?;
         let [x, y] = n.at;

@@ -56,7 +56,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "anchor: {sheet: id or name}, {view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority)}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
              takes it; its leader ends there), or {centre: {view, centre: {mark}, {line}, {line_end: {line, end: a or b}} or {circle}}} (a centre \
              annotation of the view by id; its leader ends on the mark's or circle's centre, the line's own end, or the line's middle); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
-             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge}, \
+             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; joint?: folded or pressed on an edge, with one line of plain content \
+             as the designation or process reference. The note prints the kind in words before the reference. cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge}, \
              {corner} or {centre: a centre annotation as the anchor names one}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
              for it. Saved by name, never the point picked; an edge or a corner on a part its view doesn't \
              draw is refused. One undo step; no model is evaluated.",
@@ -75,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "note: its id; set: {at?: [x, y], content?, cap_mm?: a height, or null for the drawing's, wrap_mm?: a width, or null for lines as long as their text, align?: left, centre or right, branches?: {remove?: [numbers from 0 \
+            "note: its id; set: {at?: [x, y], content?, joint?: folded, pressed or null to leave just the text, cap_mm?: a height, or null for the drawing's, wrap_mm?: a width, or null for lines as long as their text, align?: left, centre or right, branches?: {remove?: [numbers from 0 \
              as the list is now, each once], add?: [{edge}, {corner} or {centre}], after those that stay}} → {note, changed: [fields]}. What it \
              belongs to stays: to point at something else, add a new one. One undo step, none when nothing changes; no model is evaluated.",
         ),
@@ -127,6 +128,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         align,
         branches,
         hardware: None,
+        joint: request.joint,
         format: false,
     };
     check_on_view(s, &record, &note.anchor, note.references(), ADD)?;
@@ -232,6 +234,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             note.content = content;
             changed.push("content".to_string());
         }
+        if let Some(joint) = request.set.joint.filter(|joint| *joint != note.joint) {
+            note.joint = joint;
+            changed.push("joint".to_string());
+        }
         if let Some(cap) = request.set.cap_mm.filter(|cap| *cap != note.cap_mm) {
             note.cap_mm = cap;
             changed.push("cap_mm".to_string());
@@ -319,8 +325,7 @@ pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let read = |values: &Values| (values.text(&note.content), fields(values, &note.content));
     let at = d.sheet_of(&note.anchor).ok_or_else(|| bad(cmd, format!("note {} is on no sheet", ids::encode(id))))?;
     let (text, fields) = crate::title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, std::iter::once(&note.content), read);
-    // A hardware callout says what its hole's record says now.
-    let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or(text);
+    let text = crate::drawing_scene::callout_text(s, d, note).unwrap_or(text);
     // Before `status_words` takes the status: the layout reads the whole reading.
     let (layout, layout_why) = layout_on_sheet(s, d, note, &r, &text, at);
     let (status, why, candidates) = status_words(r.anchor.status);

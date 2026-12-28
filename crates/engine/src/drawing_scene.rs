@@ -2142,12 +2142,13 @@ impl Annotation {
 
     /// Whether what it shows reads the document as well as the model, so it is read again after any
     /// change to it: a note's text with a field reads the drawing's and the design's fields, a hardware callout's its
-    /// drawing's unit and language, and a
-    /// balloon's number its parts list and the design's parts.
+    /// drawing's unit and language, a joint its drawing's language and a balloon its parts list and the design's parts.
     fn reads_document(&self) -> bool {
         match self {
             Annotation::Dimension(_) => false,
-            Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
+            Annotation::Note(note, _) => {
+                note.hardware.is_some() || note.joint.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. }))
+            }
             Annotation::Balloon(_) => true,
         }
     }
@@ -3057,10 +3058,21 @@ fn drawn_notes(
     notes.iter().enumerate().map(|(at, note)| one(at, note, &mut tree)).collect()
 }
 
-/// What `note` of `d` says on its sheet now, as the sheet sets it: a hardware callout what its hole's
-/// record says now (lost, the text it had); any other note its content, its fields read for its sheet.
+/// The same callout for inspection, preview and plot. A joint uses words, without a standard symbol.
+pub(crate) fn callout_text(s: &Session, d: &Drawing, note: &Note) -> Option<String> {
+    use solidcraft_doc::drawing::note::JointKind;
+    let Some(kind) = note.joint else { return crate::drawing_hardware_callout::text(s, d, note) };
+    let [Part::Text(reference)] = note.content.0.as_slice() else { return None };
+    let id = match kind {
+        JointKind::Folded => "drawing.paper.callout.folded_seam",
+        JointKind::Pressed => "drawing.paper.callout.pressed_joint",
+    };
+    Some(format!("{} {reference}", crate::paper_words::word(d.words_language(), id)))
+}
+
+/// The callout or the note's own text, its fields read for its sheet.
 fn note_text(s: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
-    crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
+    callout_text(s, d, note).unwrap_or_else(|| {
         d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
     })
 }

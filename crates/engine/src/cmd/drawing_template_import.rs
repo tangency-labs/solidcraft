@@ -180,6 +180,7 @@ fn made(file: &str, paper: Sheet, sketch: Sketch, texts: Vec<Words>) -> Result<(
             align: Some(HAlign::Left),
             branches: Vec::new(),
             hardware: None,
+            joint: None,
             format: true,
         }));
     }
