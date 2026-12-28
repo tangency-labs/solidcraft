@@ -130,6 +130,8 @@ pub(crate) struct Counts {
     /// Edges whose sampled points a blend's edge picks were measured against to find their
     /// edges on the body (`resolve_edges`).
     pub pick_edge_measures: usize,
+    /// Shells whose cavity was cut out with its opened faces on the body's, not pushed out of the way.
+    pub level_shell_cuts: usize,
     /// Faces measured from a point in a kernel call of their own ([`crate::hole_reference::exact_face_distances`]).
     pub faces_alone: usize,
 }
@@ -195,6 +197,7 @@ thread_local! {
             pick_samplings: 0,
             surface_compares: 0,
             pick_edge_measures: 0,
+            level_shell_cuts: 0,
             faces_alone: 0,
         })
     };
@@ -431,6 +434,7 @@ pub(crate) fn add(delta: Counts) {
         pick_samplings,
         surface_compares,
         pick_edge_measures,
+        level_shell_cuts,
         faces_alone,
     } = delta;
     count(|c| {
@@ -492,6 +496,7 @@ pub(crate) fn add(delta: Counts) {
         c.pick_samplings += pick_samplings;
         c.surface_compares += surface_compares;
         c.pick_edge_measures += pick_edge_measures;
+        c.level_shell_cuts += level_shell_cuts;
         c.faces_alone += faces_alone;
     });
 }
@@ -870,6 +875,36 @@ fn a_shell_outward_stops_wherever_it_is_cancelled() {
     // under way in turn.
     let under_way = (1..16).filter(|part| stopped_at(enough / 16 * part).1).count();
     assert!(under_way >= 7, "only {under_way} of 15 tries stopped the Shell under way, of {enough} checks");
+}
+
+/// The long side of a sweep, opened by a Shell to both sides: the fast work refuses to push it out of
+/// the way of the cut, the proofs do it. Cut out with the side where it was, two long curved faces lay
+/// on each other, and the Shell took twice as long.
+#[test]
+fn the_long_side_of_a_sweep_is_pushed_out_of_the_way_of_a_shell() {
+    let mut doc = Document::new("opened sweep");
+    let profile = add_circle_sketch(&mut doc, 0, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 7.0, "c");
+    let mut bend = Sketch::new();
+    // (y runs down world Z in XZ)
+    let pts = [[0.0, 0.0], [2.0, -14.0], [10.0, -26.0]].map(|[x, y]| bend.add_point(Vec2::new(x, y), None).unwrap()).to_vec();
+    let spline = solidcraft_sketch::CurveKind::Spline { pts, handles: Vec::new(), degree: 3, control: false, periodic: false, nurbs: None };
+    bend.add_curve(spline, Some("p")).unwrap();
+    let path = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: bend }, None).unwrap();
+    let sweep = serde_json::json!({"type": "sweep", "sketch": profile, "profiles": {"type": "all"}, "path_sketch": path, "path": ["p"], "operation": "new_body"});
+    let sweep = doc.add_feature(serde_json::from_value(sweep).unwrap(), Some("Sweep")).unwrap();
+    doc.feature_mut(sweep).unwrap().body_names = vec!["P".into()];
+    // A point on the side, 7 mm beside the bend's middle point.
+    let shell = serde_json::json!({"type": "shell", "faces": [[2, 7, 14]], "thickness": "1.2", "direction": "both", "body": "P"});
+    let shell = doc.add_feature(serde_json::from_value(shell).unwrap(), Some("Shell")).unwrap();
+    doc.certify_geometry = false;
+    let mut model = Model::new();
+    let work = kernel::rigor::following_designs(|| counted(|| model.evaluate(&doc)));
+    assert!(model.result(shell).unwrap().error.is_none(), "{:?}", model.results);
+    // What is left of the walls: a round plate at each end.
+    let volume: f64 = model.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).sum();
+    let plates = 2.0 * std::f64::consts::PI * 49.0 * 1.2;
+    assert!((volume - plates).abs() < 1e-5 * plates, "{volume}, want {plates}");
+    assert_eq!(work.level_shell_cuts, 0, "{work:?}");
 }
 
 /// Face measurements take any tolerance and stay bounded: a hostile tolerance answers as the
@@ -17455,6 +17490,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         pattern_body_layout: None,
         member_ends: None,
         named_faces: None,
+        rib_bounds: None,
         added_threads: Arc::from([]),
         modelled_threads: None,
         clear_of: Arc::from([]),
