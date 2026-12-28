@@ -6,8 +6,7 @@ use crate::text::{FontData, FontFamily, font_provider::FontProvider};
 use crate::text::FontTweak;
 
 #[cfg(feature = "default_fonts")]
-// SolidCraft: load Hack and Ubuntu-Light via accessors that inflate zlib-packed TTFs on wasm32.
-use epaint_default_fonts::{EGUI_ICONS, hack_regular, ubuntu_light};
+use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
 #[cfg(feature = "monochrome_emoji_fonts")]
 use epaint_default_fonts::{EMOJI_ICON, NOTO_EMOJI_REGULAR};
 
@@ -127,12 +126,12 @@ impl Default for FontDefinitions {
 
         font_data.insert(
             "Hack".to_owned(),
-            Arc::new(FontData::from_static(hack_regular())),
+            Arc::new(FontData::from_static(HACK_REGULAR)),
         );
 
         font_data.insert(
             "Ubuntu-Light".to_owned(),
-            Arc::new(FontData::from_static(ubuntu_light())),
+            Arc::new(FontData::from_static(UBUNTU_LIGHT)),
         );
 
         // The handful of icons in `egui::special_emojis`, which no platform font has:

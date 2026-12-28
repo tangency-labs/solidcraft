@@ -35,15 +35,14 @@ allow-wildcard-paths = true
 
 # Build scripts run arbitrary code on every developer machine and CI runner. Only the crates below
 # may have one; a new crate with a build script fails this check until someone has read its
-# build.rs and added it here (docs/dependencies.md). epaint_default_fonts, occt-capi,
-# solidcore-kernel and winit are our own in-tree crates (vendor/egui, vendor/occt-capi,
-# solidcore/ and vendor/winit).
+# build.rs and added it here (docs/dependencies.md). occt-capi, solidcore-kernel and winit are our
+# own in-tree crates (vendor/occt-capi, solidcore/ and vendor/winit).
 [bans.build]
 allow-build-scripts = [
   "ahash", "android-activity", "anyhow", "ash", "async-io", "cap-primitives", "cap-std",
   "cpp_demangle", "cranelift-assembler-x64", "cranelift-codegen", "cranelift-isle", "crc24",
   "crc32fast", "crossbeam-deque", "crossbeam-epoch", "crossbeam-utils", "crunchy",
-  "curve25519-dalek", "encoding_rs", "epaint_default_fonts", "generic-array", "getrandom", "glutin", "glutin-winit",
+  "curve25519-dalek", "encoding_rs", "generic-array", "getrandom", "glutin", "glutin-winit",
   "glutin_egl_sys", "glutin_glx_sys", "glutin_wgl_sys", "hidapi", "httparse",
   "iana-time-zone-haiku", "icu_locale_fallback_data", "icu_normalizer_data", "icu_properties_data",
   "icu_segmenter_data", "io-extras", "io-lifetimes", "jni", "jni-macros", "jni-sys", "khronos-egl",
