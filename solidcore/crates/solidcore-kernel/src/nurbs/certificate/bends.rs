@@ -248,10 +248,12 @@ impl Stretch {
 /// `p - m`, and none else.
 fn still_at(nurb: &NurbCurve, at: f64, end: bool) -> usize {
     let (p, knots, poles) = (nurb.degree(), nurb.knots(), nurb.cpts());
-    let fold = knots.iter().filter(|u| **u == at).count();
-    let Some(first) = knots.iter().position(|u| *u == at) else {
+    // (the knots are in order, and there may be thousands: two searches, not a walk along them)
+    let first = knots.partition_point(|u| *u < at);
+    let fold = knots.partition_point(|u| *u <= at) - first;
+    if fold == 0 {
         return 0;
-    };
+    }
     // the pole the run is counted from: the last before the knot, or the first after it
     let from = if end {
         first.checked_sub(1)
@@ -262,10 +264,13 @@ fn still_at(nurb: &NurbCurve, at: f64, end: bool) -> usize {
         return 0;
     };
     let same = |c: &&CPoint| c.x == pole.x && c.y == pole.y && c.z == pole.z && c.w == pole.w;
+    // (no more than `p + 1` of them are the span's)
     let run = if end {
-        poles.iter().take(from + 1).rev().take_while(same).count()
+        let before = poles.iter().take(from + 1).rev();
+        before.take(p + 1).take_while(same).count()
     } else {
-        poles.iter().skip(from).take_while(same).count()
+        let after = poles.iter().skip(from);
+        after.take(p + 1).take_while(same).count()
     };
     let zeros = run.saturating_sub(1);
     if zeros >= p.saturating_sub(fold) {
