@@ -3,8 +3,8 @@
 
 use serde_json::Value;
 use solidcraft_doc::{
-    BlendSide, ChamferReference, EdgeContinuity, Expr, ExtendMode, ExtendTo, FaceAt, FeatureKind, FilletTrim, PatchContinuity, PlaneRef, ProfileSel,
-    RuledCorners, RuledMode, SurfaceFilletType, TrimCurves, VertexAt, expr::Kind,
+    BlendSide, ChamferReference, EdgeContinuity, Expr, ExtendCurves, ExtendMode, ExtendTo, FaceAt, FeatureKind, FilletTrim, PatchContinuity,
+    PlaneRef, ProfileSel, RuledCorners, RuledMode, SurfaceFilletType, TrimCurves, VertexAt, expr::Kind,
 };
 use solidcraft_doc::{BodyName, SketchId};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -79,7 +79,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: an Angle strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two Angle strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used) | {point: [x,y,z]} | {body, vertex: [x,y,z]} (a point, or a vertex of a body, which the extension follows as the body changes, refused once it is gone; any mode: up to the plane through it square to the direction the extension leaves the picked edge nearest it in, an Angle strip's ruling; the new edge passes through it, or, where it lies off the extension, stops level with it, which a curved extension says; refused when it lies behind the edge or on it, or where an extension that follows a cylinder, cone, sphere or torus turns back before it gets there, more than a quarter turn from the edge: a tangent one, which runs off flat, is built and says how far the point is from it; in an edit, the vertex point it was saved with keeps that vertex, wherever it is now); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: an Angle strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two Angle strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used) | {point: [x,y,z]} | {body, vertex: [x,y,z]} (a point, or a vertex of a body, which the extension follows as the body changes, refused once it is gone; any mode: up to the plane through it square to the direction the extension leaves the picked edge nearest it in, an Angle strip's ruling; the new edge passes through it, or, where it lies off the extension, stops level with it, which a curved extension says; refused when it lies behind the edge or on it, or where an extension that follows a cylinder, cone, sphere or torus turns back before it gets there, more than a quarter turn from the edge: a tangent one, which runs off flat, is built and says how far the point is from it; in an edit, the vertex point it was saved with keeps that vertex, wherever it is now) | {sketch, curves?: [curve ids]} (a curve of a sketch, planar or 3D, one or more that join end to end; all of the sketch's when none are named; natural, tangent or curvature: the new edge is that curve where it lies on the sheet's own extension; the surface is never bent to it, so off the extension the new edge is square across from it, and past the curve's end it runs on straight, both said with the largest distance and where; where the curve crosses the picked edge the sheet ends on it, longer on one side and trimmed on the other; refused when it crosses the sheet anywhere else or is never reached); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -1902,8 +1902,16 @@ fn thicken_thickness(s: &Session, p: &Value, cmd: &str) -> Result<(Expr, Option<
     Ok((thickness, None))
 }
 
+/// The sketch curve ids a command lists under `key`; none given: none.
+fn curve_ids(v: Option<&Value>, cmd: &str, key: &str) -> Result<Vec<String>> {
+    let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let wrong = || bad(cmd, format!("`{key}` must list curve ids"));
+    let ids = v.as_array().filter(|a| a.len() <= 1000).ok_or_else(wrong)?;
+    ids.iter().map(|x| x.as_str().map(str::to_string).ok_or_else(wrong)).collect()
+}
+
 /// The keys of an explicit plane.
-const PLANE_KEYS: [&str; 4] = ["origin", "normal", "x_dir", "y_dir"];
+pub(crate) const PLANE_KEYS: [&str; 4] = ["origin", "normal", "x_dir", "y_dir"];
 
 /// How far apart (mm) the saved point and one sent back unchanged may be: the rounding of its trip
 /// through the frame the body is shown in, far below the distance of two vertices.
@@ -1978,6 +1986,30 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
                     Some(ExtendTo::Vertex(vertex_target(s, &tb, point, cmd)?))
                 }
             }
+        }
+        // Curves of a sketch: `{sketch, curves?}` with none of a plane's keys, as a point below.
+        Some(Value::Object(o)) if o.contains_key("sketch") && !PLANE_KEYS.iter().any(|k| o.contains_key(*k)) => {
+            if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves")) {
+                return Err(bad(cmd, format!("`up_to: {{sketch}}` takes the sketch and its `curves`, not `{k}`")));
+            }
+            if mode == ExtendMode::Law {
+                return Err(bad(
+                    cmd,
+                    "not supported yet: an Angle extension up to a curve (use mode natural, tangent or curvature, or extend up to a plane or a face)",
+                ));
+            }
+            let sketch = sketch_id(s, o.get("sketch"), cmd, "up_to.sketch")?;
+            // Left out means all of the sketch's curves. An empty list names none, as is left when a Trim
+            // took the last named one away, and never means all.
+            let named = o.get("curves").is_some_and(|v| !v.is_null());
+            let curves = curve_ids(o.get("curves"), cmd, "up_to.curves")?;
+            if named && curves.is_empty() {
+                return Err(bad(
+                    cmd,
+                    "`up_to.curves` names no curve: name the curves to extend up to, or leave `curves` out for all of the sketch's",
+                ));
+            }
+            Some(ExtendTo::Curves(ExtendCurves { sketch: SketchId(sketch), curves: named.then_some(curves) }))
         }
         // A point (#34040): `{point}` with none of a plane's keys (a plane is read as one
         // whatever else it holds).
@@ -2173,15 +2205,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, Some(c)) => {
             let sketch = sketch_id(s, c.get("sketch"), cmd, "curves.sketch")?;
-            let ids = match c.get("curves").filter(|v| !v.is_null()) {
-                None => Vec::new(),
-                Some(v) => {
-                    let a = v.as_array().filter(|a| a.len() <= 1000).ok_or_else(|| bad(cmd, "`curves.curves` must list curve ids"))?;
-                    a.iter()
-                        .map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`curves.curves` must list curve ids")))
-                        .collect::<Result<Vec<_>>>()?
-                }
-            };
+            let ids = curve_ids(c.get("curves"), cmd, "curves.curves")?;
             let (direction, face_normal) = match c.get("direction").filter(|v| !v.is_null()) {
                 None => (None, false),
                 Some(Value::String(d)) if d.trim() == "normal" => (None, false),

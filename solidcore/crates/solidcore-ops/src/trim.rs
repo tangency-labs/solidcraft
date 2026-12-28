@@ -1036,12 +1036,15 @@ pub fn trim_faces_by_curves(
     keep_picked(Body::new(cut), &lines, points, pick_tolerance)
 }
 
-/// A copy of `body` with each face cut along its own `chains`, as [`trim_faces_by_curves`] cuts
-/// it, and every piece kept: its history says which face each piece is of, so a caller that takes
-/// some away goes by the face, not by a point another sheet of the body may hold too.
+/// A copy of `body` with each face cut along its own `chains` (the face by its place in the body's
+/// list of faces, [`Body::own_order`], which its record may number otherwise), as
+/// [`trim_faces_by_curves`] cuts it, and every piece kept: its history says which face each piece is
+/// of, so a caller that takes some away goes by the face, not by a point another sheet of the body
+/// may hold too. A solid stays one, proved as any other operation's result is.
 ///
 /// # Errors
-/// As [`trim_faces_by_curves`], but for its points.
+/// As [`trim_faces_by_curves`], but for its points; [`Error::NotSolidBecause`] for a solid that is
+/// none once cut.
 pub fn split_faces_by_curves(
     body: &Body,
     chains: &[(usize, Vec<Curve>)],
@@ -1050,10 +1053,18 @@ pub fn split_faces_by_curves(
     if !face_chains_ok(chains, tolerance) {
         return Err(Error::Argument);
     }
-    let (cut, ..) = run_on("split_faces_by_curves", &[("brep", body)], |k| {
-        cut_faces(k, body, chains, tolerance)
+    let (cut, proof) = run_on("split_faces_by_curves", &[("brep", body)], |k| {
+        let expect = if is_manifold_solid(&body.lock())? {
+            Expect::SOLID
+        } else {
+            Expect::FACES
+        };
+        match cut_faces(k, body, chains, tolerance)? {
+            Ok((cut, ..)) => finish_proved(k, cut, expect),
+            Err(e) => Ok(Err(e)),
+        }
     })??;
-    Ok(Body::new(cut))
+    Ok(Body::held(cut, proof))
 }
 
 /// Whether `chains`, each for a face, and `tolerance` are such as [`cut_faces`] takes.
@@ -2366,4 +2377,32 @@ fn recognize_ring_groove<'a>(
         return Ok(None);
     }
     Ok(Some(feature))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::make_box;
+
+    /// The 10 cube with its top cut across at x = 4 has seven faces and is a solid still, with the
+    /// proof of it that its result was finished with.
+    #[test]
+    fn a_solid_with_a_face_cut_is_proved_solid() {
+        let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
+        // the face by its place in the body's list, which the record numbers its own way
+        let list = cube.own_order();
+        let at_top = |f: &usize| {
+            let d = cube.face_distances(&list, *f, &[[5.0, 5.0, 10.0]]);
+            d.unwrap()[0].is_some_and(|d| d < 1e-9)
+        };
+        let top = (0..list.faces.len()).find(at_top).unwrap();
+        let line = Curve::Line {
+            start: [4.0, 0.0, 10.0],
+            end: [4.0, 10.0, 10.0],
+        };
+        let cut = split_faces_by_curves(&cube, &[(top, vec![line])], 1e-6).unwrap();
+        assert_eq!(cut.counts().unwrap()[0], 7);
+        assert!(cut.holds_proof());
+        assert!(cut.is_manifold_solid().unwrap());
+    }
 }

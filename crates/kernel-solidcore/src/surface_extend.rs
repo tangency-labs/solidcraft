@@ -166,13 +166,16 @@ enum Crossed {
     /// Cut there too: up to a plane, a face or sketch curves (#38413).
     Cut,
     /// Kept whole: only what the extension adds is cut, and where it can't end at the target so, it
-    /// is refused. Up to a point or a vertex ([`point`]), which only ever extends.
+    /// is refused. Up to a point or a vertex ([`point`]), which only ever extends, and up to a curve
+    /// that doesn't cross a picked edge ([`curve`]).
     Kept,
 }
 
 pub use solidcraft_kernel_api::op_values::{ExtendMode, ExtendNote};
 
+mod curve;
 mod point;
+pub use curve::extend_up_to_curve;
 pub use point::extend_up_to_point;
 
 /// The largest law-extension angle (radians, either way) short of a right angle: at 90° the
@@ -188,7 +191,7 @@ pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a,
 /// a surface body whose history is over `[body]`: an extended face is the face it was (bounded
 /// differently) and its edges the edges they continue.
 pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<Body> {
-    extend_meeting(body, at, opts, Crossed::Cut, &mut Vec::new()).map(|(out, _)| out)
+    extend_meeting(body, at, opts, None, Crossed::Cut, &mut Vec::new()).map(|(out, _)| out)
 }
 
 /// [`extend_surface`], with what the caller may want to say about the extension: an extension by
@@ -202,7 +205,7 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
 /// target, the bounds, each other), and say nothing.
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
     let mut notes = Vec::new();
-    let (out, _) = extend_meeting(body, at, opts, Crossed::Cut, &mut notes)?;
+    let (out, _) = extend_meeting(body, at, opts, None, Crossed::Cut, &mut notes)?;
     Ok((out, notes))
 }
 
@@ -219,7 +222,7 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &ExtendOpti
     let ExtendLimit::UpToBody(target) = opts.limit else {
         return Err(KernelError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
     };
-    let (out, faces) = extend_meeting(body, at, opts, Crossed::Cut, &mut Vec::new())?;
+    let (out, faces) = extend_meeting(body, at, opts, None, Crossed::Cut, &mut Vec::new())?;
     if faces.is_empty() {
         return Ok((out, None));
     }
@@ -229,7 +232,16 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &ExtendOpti
 
 /// [`extend_surface`], and the faces of the target body whose surfaces, extended, cut the
 /// extension (up to a whole body smaller than the extension, [`past_the_body`]; none otherwise).
-fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, crossed: Crossed, notes: &mut Vec<ExtendNote>) -> Result<(Body, Vec<usize>)> {
+/// `first` is the length an extension up to a tool is built at first, where the caller knows one
+/// that reaches it (up to a curve, [`curve`]); with none it is measured ([`first_length`]).
+fn extend_meeting(
+    body: &Body,
+    at: &[Vec3],
+    opts: &ExtendOptions,
+    first: Option<f64>,
+    crossed: Crossed,
+    notes: &mut Vec<ExtendNote>,
+) -> Result<(Body, Vec<usize>)> {
     body.require_brep("extend")?;
     if at.is_empty() {
         return Err(KernelError::Invalid("pick the edges to extend".into()));
@@ -316,7 +328,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, crossed: Cross
                 Ok(alone(out))
             })
         }
-        ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, opts.mode, crossed).map(alone),
+        ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, opts.mode, first, crossed).map(alone),
         ExtendLimit::UpToBody(target) => up_to_body(body, at, &picked, target, opts.mode),
         // Taken above.
         ExtendLimit::EachOther => each_other(body, &picked, opts.mode).map(alone),
@@ -325,7 +337,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, crossed: Cross
         // Tangent off an edge trimmed within a curved surface, which solidcore does not grow on
         // the surface ([`tangent_run_off`]).
         Err(KernelError::Invalid(m)) if opts.mode == ExtendMode::Tangent && m.contains(solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => {
-            tangent_run_off(body, at, &record, &picked, opts, crossed, &m, notes)
+            tangent_run_off(body, at, &record, &picked, opts, first, crossed, &m, notes)
         }
         out => out,
     }
@@ -344,8 +356,8 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, crossed: Cross
 ///    still builds: [`ExtendNote::TangentFollowsSurface`] says it bends.
 ///
 /// Only a distance or a plane or face to reach (`opts.limit`) gets here; another limit is
-/// refused with `refused`. What the growth along the surface says (a distance met at the side's
-/// middle only) goes into `notes` too.
+/// refused with `refused`. `first` is the first length to try, as in [`up_to`]. What the growth along
+/// the surface says (a distance met at the side's middle only) goes into `notes` too.
 #[allow(clippy::too_many_arguments)]
 fn tangent_run_off(
     body: &Body,
@@ -353,6 +365,7 @@ fn tangent_run_off(
     record: &brep::Brep,
     picked: &[(usize, usize)],
     opts: &ExtendOptions,
+    first: Option<f64>,
     crossed: Crossed,
     refused: &str,
     notes: &mut Vec<ExtendNote>,
@@ -370,7 +383,7 @@ fn tangent_run_off(
                 Ok(alone(out))
             })
         }
-        ExtendLimit::UpTo(tool) => up_to(body, at, picked, tool, ExtendMode::Natural, crossed).map(alone),
+        ExtendLimit::UpTo(tool) => up_to(body, at, picked, tool, ExtendMode::Natural, first, crossed).map(alone),
         _ => Err(KernelError::Invalid(refused.to_owned())),
     };
     if straight_across(record, picked, reach, far_tolerance(body.size(), reach))? {
@@ -2242,7 +2255,8 @@ fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f
 /// Where an extension up to `target` (a tool of a cut) is measured to for its first length
 /// ([`first_length`]): a plane itself; a face by its body's bounds (its surface extended may
 /// reach nearer than they do, and the first length then runs past it: the cut takes it there);
-/// `None` for a tool of curves, built at the longest first, as before.
+/// 3D curves by their bounds; `None` for a tool of curves of a sketch's plane, built at the longest
+/// first, as before.
 fn toward_tool(tool: &SplitTool) -> Option<Toward> {
     match tool {
         SplitTool::Plane(plane) => {
@@ -2250,6 +2264,7 @@ fn toward_tool(tool: &SplitTool) -> Option<Toward> {
             Some(Toward::Plane { origin: [o.x, o.y, o.z], normal: [n.x, n.y, n.z] })
         }
         SplitTool::Face { body, .. } => toward_body(body),
+        SplitTool::Curves3d { .. } => curve::toward_curves(tool),
         _ => None,
     }
 }
@@ -2318,7 +2333,8 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// extension's): only a target the extension reaches before it is too long is accepted, the
 /// target cutting it all along. Even at the longest length, a piece of the far boundary left
 /// by the split means the extension fell short. A side run on free is checked after the cut.
-/// `crossed` says what becomes of the sheet as it was where the target crosses that.
+/// `first`, where given, is the first length instead of the measured one. `crossed` says what
+/// becomes of the sheet as it was where the target crosses that.
 ///
 /// Round a closed surface the longest length the kernel names ends on the sheet's own other edge,
 /// or at the gap its edges need. Joined there, the extension has no far edge that would tell a
@@ -2339,10 +2355,19 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// extension meets the target and no length ends at it all along, up to the longest or till the extension
 /// closes round on the sheet, that is said ([`never_all_along`]). One that can go no farther for another
 /// reason (a pole, an apex, a length that can't be measured) might have got there: the kernel's reason is given.
-fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode, crossed: Crossed) -> Result<Body> {
+fn up_to(
+    body: &Body,
+    at: &[Vec3],
+    picked: &[(usize, usize)],
+    tool: &SplitTool,
+    mode: ExtendMode,
+    first: Option<f64>,
+    crossed: Crossed,
+) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
     let shortest = first_reach(body, crossed);
-    let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), shortest, longest);
+    let measured = || first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), shortest, longest);
+    let first = first.unwrap_or_else(measured);
     // the cut's first refusal (the target misses the extension), said where no length reaches it
     let mut missed = None;
     let mut reached = Vec::new();
@@ -3357,7 +3382,7 @@ fn grown_target(target: &Body, faces: &[usize], out: &Body, body: &Body, at: &[V
             let gap = || cant("part of the extension's far end crosses a gap or notch in it".into());
             let Some(g) = grown else { return Err(gap()) };
             let met = ExtendOptions { limit: ExtendLimit::UpToBody(&g), ..*opts };
-            let (_, extended) = extend_meeting(body, at, &met, Crossed::Cut, &mut Vec::new()).map_err(|e| cant(e.to_string()))?;
+            let (_, extended) = extend_meeting(body, at, &met, None, Crossed::Cut, &mut Vec::new()).map_err(|e| cant(e.to_string()))?;
             if !extended.is_empty() {
                 return Err(gap());
             }
@@ -4389,7 +4414,7 @@ mod tests {
             let both = [at[0], Vec3::new(5.0, 0.0, 10.0 - z)];
             let (out, ..) = continued(&tube, &both, &[], 2.0, ExtendMode::Natural, true).unwrap();
             assert!(rel(area(&out), 140.0 * PI) < 1e-7, "both {z}: {}", area(&out));
-            let out = up_to(&tube, &at, &[(top, 0)], &tool, ExtendMode::Natural, Crossed::Cut).unwrap();
+            let out = up_to(&tube, &at, &[(top, 0)], &tool, ExtendMode::Natural, None, Crossed::Cut).unwrap();
             assert!(rel(area(&out), 150.0 * PI) < 1e-7, "up to {z}: {}", area(&out));
         }
     }

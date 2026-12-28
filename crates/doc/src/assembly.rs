@@ -955,7 +955,8 @@ impl FeatureKind {
                     map_plane_ref(&d, p);
                 }
             }
-            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+            // Curves stay in their sketch, which moves with its own component.
+            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther | crate::ExtendTo::Curves(_)) | None => {}
         }
     }
 

@@ -325,6 +325,8 @@ surface_extend_to_point
   moves: edges[0][0], edges[0][1], edges[0][2], up_to.point[0], up_to.point[1], up_to.point[2]
 surface_extend_to_vertex
   moves: edges[0][0], edges[0][1], edges[0][2], up_to.vertex.point[0], up_to.vertex.point[1], up_to.vertex.point[2]
+surface_extend_to_curves
+  moves: edges[0][0], edges[0][1], edges[0][2]
 surface_extend_law
   moves: edges[0][0], edges[0][1], edges[0][2]
 surface_ruled

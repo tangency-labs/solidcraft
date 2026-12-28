@@ -73,7 +73,8 @@ pub fn extend_up_to_point(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMod
     let (plane, nearest) = up_to_point_plane(body, at, point, mode, angle)?;
     let tool = SplitTool::Plane(plane);
     let mut notes = Vec::new();
-    let (out, _) = extend_meeting(body, at, &ExtendOptions { mode, limit: ExtendLimit::UpTo(&tool), neighbours, angle }, Crossed::Kept, &mut notes)?;
+    let (out, _) =
+        extend_meeting(body, at, &ExtendOptions { mode, limit: ExtendLimit::UpTo(&tool), neighbours, angle }, None, Crossed::Kept, &mut notes)?;
     if !matches!(nearest.leaving.surface.form(), Form::Plane { .. }) || (mode == ExtendMode::Law && !flat_strip(&out, nearest.leaving.edge)) {
         // A tangent extension runs off flat and an Angle strip along its rulings, but for a
         // tangent one that had to grow along the surface.

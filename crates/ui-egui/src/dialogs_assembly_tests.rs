@@ -6851,6 +6851,27 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
             }),
         ),
         (
+            "surface.extend up to a curve",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                line(h, "Curve", "XY", [[47, -5], [47, 45]]);
+                h.app.run("surface.extend", json!({"body": "Srf", "edges": [[40, 20, 0]], "up_to": {"sketch": "Curve", "curves": ["a"]}})).unwrap()
+                    ["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "surface.extend up to all of a sketch",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                line(h, "Curve", "XY", [[47, -5], [47, 45]]);
+                h.app.run("surface.extend", json!({"body": "Srf", "edges": [[40, 20, 0]], "up_to": {"sketch": "Curve"}})).unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
             "surface.untrim",
             Box::new(|h| {
                 h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();

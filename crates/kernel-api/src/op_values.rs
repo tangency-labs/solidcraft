@@ -291,6 +291,22 @@ pub enum ExtendNote {
         /// How far the point lies from the extended surface.
         distance: f64,
     },
+    /// An extension up to a curve ends beside it: the curve lies off the surface continued past the
+    /// picked edges, and the new edge is on that surface, square across from the curve.
+    PassesCurveBy {
+        /// How far the new edge is from the curve, at the most.
+        distance: f64,
+        /// The new edge's point there.
+        at: Vec3,
+    },
+    /// An extension up to a curve that ends short of the extension's sides: the new edge runs on past
+    /// an end of it, along the line the curve ends on.
+    RunsPastCurveEnd {
+        /// How far the new edge runs on past the curve's end, at the most.
+        distance: f64,
+        /// The new edge's point there.
+        at: Vec3,
+    },
 }
 
 /// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).

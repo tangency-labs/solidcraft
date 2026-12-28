@@ -148,6 +148,15 @@ pub fn remap_topology_faces(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTree
     remap_frozen_faces(name, ids, bodies, FrozenFaces::shared(faces))
 }
 
+/// [`remap_frozen_faces`] for the name of a vertex. The number (`~k`) of one of several between the
+/// same faces stays: such a vertex is found by its place ([`crate::name_lookup::numbered_vertex_in_place`]),
+/// whatever its number is in the copy.
+fn remap_frozen_vertex(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, faces: FrozenFaces<'_>) -> crate::Result<String> {
+    let between = crate::piece_names::strip_edge_number(name);
+    let number = name.strip_prefix(between).unwrap_or_default();
+    Ok(format!("{}{number}", remap_frozen_faces(between, ids, bodies, faces)?))
+}
+
 fn remap_frozen_faces(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, faces: FrozenFaces<'_>) -> crate::Result<String> {
     fn replacement(name: &str, faces: FrozenFaces<'_>) -> crate::Result<Option<FaceName>> {
         let Some(mapped) = faces.get(name) else { return Ok(None) };
@@ -961,7 +970,7 @@ impl crate::Feature {
             // name says, though a feature they are named after (a cut's kept tool) was copied.
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(crate::VertexAt { body, name: Some(n), .. })), .. } => {
                 if matches!(placements, PlacementRemap::InPlace) || bodies.values().any(|copy| *copy == body.0) {
-                    *n = remap_frozen_faces(n, ids, bodies, frozen_faces.on_copy(body, bodies))?;
+                    *n = remap_frozen_vertex(n, ids, bodies, frozen_faces.on_copy(body, bodies))?;
                 }
             }
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => {
@@ -1459,19 +1468,23 @@ mod clone_tests {
         let mut shared = tool.clone();
         shared.insert("F4:side".into(), None);
         let by_body = BTreeMap::from([("Plate", &plate), ("Tool", &tool)]);
-        let vertex = serde_json::json!({"body": "Tool", "point": [1, 2, 3], "name": "F4:end|F4:side|F4:top"});
-        let mut feature: crate::Feature = serde_json::from_value(serde_json::json!({
-            "type": "surface_extend", "id": 6, "name": "Extend", "body": "Sheet", "edges": [[0, 0, 0]], "distance": "5", "up_to": {"vertex": vertex}
-        }))
-        .unwrap();
         let bodies = BTreeMap::from([("Plate".into(), "Plate (2)".into()), ("Tool".into(), "Tool (2)".into())]);
         let none = BTreeMap::new();
-        feature
-            .remap_clone_with_frozen(&BTreeMap::new(), &none, &bodies, &none, None, &BTreeMap::new(), FrozenFaces::of_bodies(&shared, &by_body))
+        // One of two corners between the same faces has a number, which it keeps: it is told from the
+        // other by its place, so its number need not be the copy's.
+        for number in ["", "~2"] {
+            let vertex = serde_json::json!({"body": "Tool", "point": [1, 2, 3], "name": format!("F4:end|F4:side|F4:top{number}")});
+            let mut feature: crate::Feature = serde_json::from_value(serde_json::json!({
+                "type": "surface_extend", "id": 6, "name": "Extend", "body": "Sheet", "edges": [[0, 0, 0]], "distance": "5", "up_to": {"vertex": vertex}
+            }))
             .unwrap();
-        let FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(v)), .. } = &feature.kind else { panic!("expected a vertex") };
-        assert_eq!(v.body, crate::BodyName("Tool (2)".into()));
-        assert_eq!(v.name.as_deref(), Some("F9:face:3|F9:face:4|F9:face:5"));
+            feature
+                .remap_clone_with_frozen(&BTreeMap::new(), &none, &bodies, &none, None, &BTreeMap::new(), FrozenFaces::of_bodies(&shared, &by_body))
+                .unwrap();
+            let FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(v)), .. } = &feature.kind else { panic!("expected a vertex") };
+            assert_eq!(v.body, crate::BodyName("Tool (2)".into()));
+            assert_eq!(v.name, Some(format!("F9:face:3|F9:face:4|F9:face:5{number}")));
+        }
     }
     /// A component holds the sheet and the tool F4, kept by the cut that shaped `Plate` outside it. The plate's
     /// corner is named after the tool, and stays so in the component's copy, whose tool is F9: the

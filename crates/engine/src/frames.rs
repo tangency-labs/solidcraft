@@ -1229,18 +1229,28 @@ impl Mapper<'_> {
 
     /// [`K::UpTo`]: what a surface extension runs up to.
     fn up_to(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        // The extension reads what it goes up to where it is shown from the sheet, through their
+        // components' placements: a further placement of either (`Stop (Part:2)`) would be read
+        // at its component's first one.
+        let further = |m: &Self, name: &str| m.f.bodies(m.s).iter().any(|(world, own, _)| world == name && own != name);
         let o = match v {
             Value::String(word) if matches!(word.trim(), "bounds" | "each_other") => return None,
             // A plane the design names stays its name: a copy of where it is now would not follow it.
             Value::String(_) | Value::Number(_) => return None,
+            // A body before a sketch, as the command reads them.
             Value::Object(o) if o.contains_key("body") => o,
+            // Curves of a sketch: named, and read where the sketch is shown.
+            Value::Object(o) if o.contains_key("sketch") && !crate::cmd::PLANE_KEYS.iter().any(|k| o.contains_key(*k)) => {
+                if body.is_some_and(|sheet| further(self, sheet)) {
+                    refuse(
+                        "a surface extends up to a curve only from the first placement of its part: pick the sheet on that, or extend by a distance or up to a plane",
+                    );
+                }
+                return None;
+            }
             _ => return self.limit(v, body),
         };
         let target = o.get("body").and_then(Value::as_str)?.to_string();
-        // The extension reads the target where it is shown from the sheet, through their
-        // components' placements: a further placement of either (`Stop (Part:2)`) would be read
-        // at its component's first one.
-        let further = |m: &Self, name: &str| m.f.bodies(m.s).iter().any(|(world, own, _)| world == name && own != name);
         if further(self, &target) || body.is_some_and(|sheet| further(self, sheet)) {
             refuse(
                 "a surface extends up to a body or face only between the first placements of their parts: pick the sheet and the target on those, or extend by a distance or up to a plane",

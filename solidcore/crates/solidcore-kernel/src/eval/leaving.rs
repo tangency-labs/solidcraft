@@ -12,6 +12,9 @@ use std::f64::consts::TAU;
 /// tell whether it meets the plane: 2⁻²⁴, over which the way bends by no more than its rounding.
 const NARROWEST: f64 = 1.0 / 16_777_216.0;
 
+/// The rounding of the cosine of an angle between the way and the plane's normal.
+const ROUNDING: f64 = 1e-14;
+
 /// Halvings of a stretch of that way to the place where it meets the plane.
 const HALVINGS: u32 = 48;
 
@@ -79,12 +82,17 @@ impl SurfaceEval {
     /// Only a surface round an axis (a cylinder, a cone, a sphere, a torus) turns back so by its
     /// form; `None` for any other, for a `to` off the surface by more than `within`, and where a
     /// point cannot be evaluated. The way is straight in the surface's parameters, the shorter
-    /// way round. It has met the plane before `to` where it goes past the plane by more than
-    /// `within` anywhere on the way: then the meeting itself is given. That is decided for the
-    /// whole way, not at places read on it: a stretch is only passed over once a bound on how far
-    /// the way bends ([`Self::way_bends`]) holds all of it short of `within`. It has also met it
-    /// where it comes to `to` from past the plane, by the derivatives there (exact, however near
-    /// `to` the meeting is).
+    /// way round. It has met the plane before `to` in two cases, and in no other:
+    ///
+    /// - It goes past the plane by more than `within` anywhere on the way: then the meeting itself
+    ///   is given. That is decided for the whole way, not at places read on it: a stretch is only
+    ///   passed over once a bound on how far the way bends ([`Self::way_bends`]) holds all of it
+    ///   short of `within`.
+    /// - It stays nearer the plane than that, but comes to `to` from past it and from more than
+    ///   `within` before `to`, however flat it comes in: told by the derivatives at `to` and half
+    ///   of `within` before it, as the way turns back half way from the meeting to `to`. Then the
+    ///   last place read short of the plane is given, on the way there up to the meeting. A meeting
+    ///   nearer `to` than that is `to` itself.
     #[must_use]
     pub fn meets_plane_before(
         &self,
@@ -158,10 +166,16 @@ impl SurfaceEval {
             left.push((a, past_a, middle, past));
         }
         let onward = su * du + sv * dv;
-        if onward.dot(normal) < -1e-9 * onward.len() {
-            return way(last).map(|w| w.0);
+        let turned = |onward: Vec3| onward.dot(normal) < -ROUNDING * onward.len();
+        let back = 0.5 * within / onward.len();
+        if !turned(onward) || !back.is_finite() || back >= 1.0 {
+            return None;
         }
-        None
+        let (_, su, sv) = self.derivs(u1 - back * du, v1 - back * dv)?;
+        if !turned(su * du + sv * dv) {
+            return None;
+        }
+        way(last).map(|w| w.0)
     }
 
     /// How fast the slope of the height along `normal` can change on the way that starts at the
