@@ -1,0 +1,1 @@
+boolean: a face tangent to another body's flat face at a corner no longer gets a sliver cut off it there by the unevenness of its fit, so a block reaching past two rounds at a slab's corner joins
