@@ -1,1 +1,0 @@
-boolean: an intersection that kept one of the two bodies whole though a corner of it lies outside the other is refused (#38456)
