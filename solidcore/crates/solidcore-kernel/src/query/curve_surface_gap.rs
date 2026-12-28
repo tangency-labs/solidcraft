@@ -15050,7 +15050,9 @@ mod tests {
         };
         let bound = |to: f64| {
             let range = [159.0, to];
-            composed_trim_gap_bound_with(&k, &curve, &trim(to), &net, range, Some(refine)).unwrap()
+            composed_trim_gap_bound_with(&k, &curve, &trim(to), &net, range, Some(refine))
+                .unwrap()
+                .map(|g| g.bound)
         };
         for to in [159.5, 160.0, end] {
             let g = bound(to).unwrap_or_else(|| panic!("{to}: not bounded"));
