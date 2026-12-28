@@ -68,7 +68,7 @@ fn off_faces(b: &crate::Body, p: Vec3, keep: impl Fn(&solidcore_record::brep::Su
     b.record()
         .faces
         .iter()
-        .filter(|f| keep(f.nurbs.as_ref().unwrap_or(&f.surface)))
+        .filter(|f| keep(f.nurbs.as_deref().unwrap_or(&f.surface)))
         .filter_map(|f| {
             let s = solidcore_ops::eval_surface::ExactSurface::new(&f.surface).ok()?;
             let uv = s.project(p, None, f64::INFINITY)?;
@@ -697,7 +697,7 @@ fn control_box(b: &crate::Body) -> (Vec3, Vec3) {
         [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
     };
     for f in &b.record.faces {
-        match f.nurbs.as_ref().unwrap_or(&f.surface) {
+        match f.nurbs.as_deref().unwrap_or(&f.surface) {
             rb::Surface::Spline { points, .. } => points.iter().flatten().for_each(|p| add(*p)),
             rb::Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().for_each(|h| add(unweight(*h))),
             rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. } => {}
@@ -705,7 +705,7 @@ fn control_box(b: &crate::Body) -> (Vec3, Vec3) {
         }
     }
     for e in &b.record.edges {
-        match e.nurbs.as_ref().unwrap_or(&e.curve) {
+        match e.nurbs.as_deref().unwrap_or(&e.curve) {
             rb::Curve::Line { start, end } => {
                 add(*start);
                 add(*end);
@@ -978,7 +978,7 @@ fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcore_ops::eval_surface::Exact
     let mut worst = 0.0f64;
     let mut evals = Vec::new();
     for f in &b.record().faces {
-        let s = f.nurbs.as_ref().unwrap_or(&f.surface);
+        let s = f.nurbs.as_deref().unwrap_or(&f.surface);
         if matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }) {
             continue;
         }
@@ -1040,7 +1040,7 @@ fn edge_creases(b: &crate::Body, evals: &[solidcore_ops::eval_surface::ExactSurf
     let mut worst = 0.0f64;
     // Where two faces meet: each edge's points with the normals of the faces they lie on.
     for edge in &b.record().edges {
-        let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+        let curve = edge.nurbs.as_deref().unwrap_or(&edge.curve);
         let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(curve) else { continue };
         for j in 1..32 {
             let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * f64::from(j) / 32.0;
@@ -1152,7 +1152,7 @@ fn knot_lines(b: &crate::Body) -> usize {
     b.record()
         .faces
         .iter()
-        .map(|f| match f.nurbs.as_ref().unwrap_or(&f.surface) {
+        .map(|f| match f.nurbs.as_deref().unwrap_or(&f.surface) {
             rb::Surface::Spline { u_knots, v_knots, .. } | rb::Surface::RationalSpline { u_knots, v_knots, .. } => {
                 distinct(u_knots) + distinct(v_knots)
             }
@@ -1802,4 +1802,28 @@ fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
     let (_, region, _, _) = flat_space_region(&square, &[back]).unwrap();
     let [circle] = &region.holes[..] else { panic!("one hole, not {}", region.holes.len()) };
     assert!(close(circle.signed_area(), -25.0 * PI, 1e-9), "{}", circle.signed_area());
+}
+
+/// A half body's inner side is x+y+z=0: both in-plane basis vectors have
+/// component sum zero, so every point on the side has zero signed distance.
+#[test]
+fn a_rail_loft_keeps_a_tilted_half_body_symmetry_plane() {
+    let x = Vec3::new(1.0, 1.0, 1.0) / cad_geom::det::sqrt(3.0);
+    let y = Vec3::new(1.0, -1.0, 0.0) / cad_geom::det::sqrt(2.0);
+    let z = Vec3::new(1.0, 1.0, -2.0) / cad_geom::det::sqrt(6.0);
+    let data = [(0.0, 10.0, 8.0), (20.0, 14.0, 12.0), (50.0, 6.0, 5.0)];
+    let sections: Vec<_> = data
+        .iter()
+        .map(|&(h, w, top)| {
+            (Plane { origin: z * h, x, y }, Loop2::polygon(&[Vec2::new(0.0, -4.0), Vec2::new(w, -4.0), Vec2::new(w, top), Vec2::new(0.0, top)]))
+        })
+        .collect();
+    let guide: Vec<_> = data.iter().map(|&(h, _, top)| z * h + y * top).collect();
+    let b = loft_with_rails(&sections, &[guide], RailFit::Scale).unwrap();
+    // Points strictly inside the inner side, away from the rail and all caps.
+    // Their hand-derived distance to x+y+z=0 is identically zero.
+    for h in 1..50 {
+        let p = z * f64::from(h) + y * 2.0;
+        assert!(off(&b, p) < 1e-6, "side left the symmetry plane at {p:?}");
+    }
 }

@@ -2766,6 +2766,7 @@ fn component_rows_inner(
     // A search never matches the design itself: it is the matches' parent, dimmed.
     let searching = app.tree.search.on();
     let colour_bar = component_colour_bar(app, id);
+    let design = (id == 0).then(|| crate::i18n::tr_design_name(name));
     let row = Row {
         depth,
         fold: Some(open),
@@ -2773,6 +2774,7 @@ fn component_rows_inner(
         icon: "component",
         label: name,
         name: true,
+        shown: design.as_deref(),
         rename: true,
         selected: app.tree.picked_components.contains(&id),
         dim: faded || searching,
