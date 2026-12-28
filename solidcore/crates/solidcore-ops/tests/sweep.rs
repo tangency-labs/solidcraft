@@ -10761,7 +10761,7 @@ fn a_closed_loft_starts_its_sections_alike_whichever_curve_is_drawn_first() {
 #[test]
 fn a_waving_ring_closes_with_its_volume() {
     for n in [4, 6] {
-        let radius = |k: usize| if k % 2 == 0 { 40.0 } else { 60.0 };
+        let radius = |k: usize| if k.is_multiple_of(2) { 40.0 } else { 60.0 };
         let round = |by: f64| -> f64 {
             let points: Vec<[f64; 2]> = (0..n)
                 .map(|k| {
