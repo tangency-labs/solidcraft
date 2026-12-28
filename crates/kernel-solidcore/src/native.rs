@@ -476,10 +476,21 @@ pub(crate) fn smlib_record_ordered_unchecked(
     record: &solidcore_record::brep::Brep,
     unchecked: &[usize],
 ) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
+    smlib_record_numbered_unchecked(record, record, unchecked)
+}
+
+/// [`smlib_record_ordered_unchecked`] of `record`, its faces and edges numbered against
+/// `numbered`: `record` with the vertices the import makes of it (a copy of a vertex for each
+/// shell that shares it, which `record` lists once), faces and edges the same.
+pub(crate) fn smlib_record_numbered_unchecked(
+    record: &solidcore_record::brep::Brep,
+    numbered: &solidcore_record::brep::Brep,
+    unchecked: &[usize],
+) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "smlib_record_ordered");
     crate::rigor::carries(unchecked);
     let brep = solidcraft_smlib::Brep::from_record_unchecked(record, true, unchecked).map_err(|e| crate::smlib_error("SMLib", e))?;
-    let order = numbering(record, &brep);
+    let order = numbering(numbered, &brep);
     Ok((brep, order))
 }
 
