@@ -20733,10 +20733,11 @@ fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<us
     let token = bare.find(':').map(|k| &bare[..=k]);
     let mut hits: Vec<(usize, bool)> = Vec::new();
     for (i, b) in st.bodies.iter().enumerate() {
-        // A face merged into another keeps its name as an alias (#37119).
+        // A face merged into another keeps its name as an alias (#37119). A face may also
+        // answer to a synonym, including its old body-number name past the depth limit.
         let held = |t: &str| {
             let names = crate::naming::names(b);
-            names.faces.iter().chain(names.info.iter().flat_map(|i| &i.aliases)).any(|n| n.contains(t))
+            names.faces.iter().chain(names.info.iter().flat_map(|i| i.aliases.iter().chain(&i.synonyms))).any(|n| n.contains(t))
         };
         if b.body.is_mesh() || token.is_some_and(|t| !held(t)) {
             continue;
@@ -48699,6 +48700,26 @@ mod blend_reference_hardening_tests {
         assert_eq!(named_body(&st, &edge_name, Vec3::new(10.0, 5.0, 10.0), &[]), None);
         // Pick lies directly on Body2's matching edge: resolves uniquely to Body2.
         assert_eq!(named_body(&st, &edge_name, on_b2, &[]), Some(1));
+    }
+
+    #[test]
+    fn named_body_keeps_numbered_synonyms_on_the_unique_copy_at_the_pick() {
+        let mut source = ModelBody::new("Source".into(), kernel::box_solid(Vec3::new(100., 0., 0.), Vec3::new(110., 10., 10.)).unwrap(), 1);
+        let on_source = Vec3::new(110., 5., 10.);
+        let saved = crate::naming::edge_names_at(&source, &[on_source]).pop().unwrap();
+        // As on a late body, current history names answer to the old numbers as synonyms.
+        let numbers = crate::naming::face_names(&source);
+        let faces = (0..numbers.len()).map(|i| format!("F1:face:{i}")).collect();
+        let info = numbers.iter().map(|n| crate::history_names::FaceInfo { synonyms: vec![n.clone()], ..Default::default() }).collect();
+        source.names = crate::naming::NameCell::saved(Arc::new(crate::history_names::Names::new(faces, info)), Some(403));
+        let mut copy = ModelBody::new("Copy".into(), kernel::box_solid(Vec3::new(20., 0., 0.), Vec3::new(30., 10., 10.)).unwrap(), 2);
+        copy.names = crate::naming::NameCell::same(&source);
+        let mut state = ModelState::default();
+        state.bodies.extend([source, copy]);
+        assert_eq!(named_body(&state, &saved, on_source, &[]), Some(0));
+        assert_eq!(named_body(&state, &saved, Vec3::new(30., 5., 10.), &[]), Some(1));
+        // Neither copy holds the saved point. A closer copy is still no reason to take it.
+        assert_eq!(named_body(&state, &saved, Vec3::new(10., 5., 10.), &[]), None);
     }
 
     /// #4341: `resolve_edges` must refuse a disappeared edge instead of jumping to an unrelated

@@ -2016,6 +2016,162 @@ fn numbered_face_at(b: &crate::ModelBody, p: Vec3) -> String {
     format!("{}:face:{}", b.name, b.body.face_at_point(p).unwrap().unwrap())
 }
 
+/// Two separated blocks, optionally reflected in the YZ plane, after unrelated features.
+fn blocks_after_unrelated_features(count: usize, mirrored: bool) -> Document {
+    let mut features: Vec<serde_json::Value> = (0..count)
+        .map(|i| {
+            serde_json::json!({
+                "id": i + 1, "name": format!("Small {i}"), "type": "box", "body_names": [format!("Small {i}")],
+                "corner": [4 * i, -20, 0], "length": "2", "width": "2", "height": "2", "operation": "new_body"
+            })
+        })
+        .collect();
+    for (id, name, y) in [(403, "A", 0), (404, "B", 30)] {
+        features.push(serde_json::json!({
+            "id": id, "name": name, "type": "box", "body_names": [name], "corner": [if mirrored { -24 } else { 0 }, y, 0],
+            "length": "24", "width": "12", "height": "8", "operation": "new_body"
+        }));
+    }
+    Document { features: serde_json::from_value(serde_json::Value::Array(features)).unwrap(), ..Document::default() }
+}
+
+/// Save upright edge picks with the face numbers 0.74.0 used, rather than today's history names.
+fn saved_block_blend(state: &ModelState, id: u64, kind: &str, picks: &[(&str, Vec3)], size: &str, numbered: bool) -> crate::Feature {
+    let mut points = Vec::new();
+    let mut names = Vec::new();
+    let mut refs = Vec::new();
+    for &(name, p) in picks {
+        let b = state.body(name).unwrap_or_else(|| panic!("{kind} {id}: missing {name}"));
+        points.push([p.x, p.y, p.z]);
+        names.push(if numbered {
+            numbered_edge_at(b, p)
+        } else {
+            crate::naming::edge_names_at(b, &[p]).pop().unwrap_or_else(|| panic!("{kind} {id}: no edge on {name}"))
+        });
+        refs.extend(crate::edge_refs(state, &Some(name.into()), &[p]));
+    }
+    let mut feature = serde_json::json!({
+        "id": id, "name": format!("Saved {kind} {id}"), "type": kind,
+        "edges": points, "edge_names": names, "edge_refs": refs, "tangent_chain": false
+    });
+    feature[if kind == "fillet" { "radius" } else { "distance" }] = serde_json::json!(size);
+    serde_json::from_value(feature).unwrap_or_else(|e| panic!("{kind} {id}: {e}"))
+}
+
+#[test]
+fn saved_blends_over_several_bodies_find_numbered_synonyms() {
+    // Each block is 24*12*8 = 2304 mm³. Rounding one upright edge, r=3, removes
+    // (3² - pi*3²/4)*8 = 72 - 18*pi mm³. An equal-distance chamfer removes 3²*8/2 = 36 mm³.
+    // Reflection in the YZ plane preserves both volumes. The short history, current history
+    // names and explicitly named single-body cases already work and must keep working.
+    for (count, mirrored, kind, numbered, single_body) in [
+        (402, false, "fillet", true, false),
+        (402, true, "fillet", true, false),
+        (402, false, "chamfer", true, false),
+        (402, true, "chamfer", true, false),
+        (402, false, "fillet", true, true),
+        (20, false, "fillet", false, false),
+        (402, false, "fillet", false, false),
+    ] {
+        let case = format!("count={count}, mirrored={mirrored}, {kind}, numbered={numbered}, single_body={single_body}");
+        let mut doc = blocks_after_unrelated_features(count, mirrored);
+        let mut before = crate::Model::new();
+        before.evaluate(&doc);
+        let state = before.state();
+        let all = [("A", Vec3::new(0., 0., 4.)), ("B", Vec3::new(0., 30., 4.))];
+        let picks = if single_body { &all[..1] } else { &all[..] };
+        for &(name, p) in picks {
+            let b = state.body(name).unwrap_or_else(|| panic!("{case}: missing {name} before blend"));
+            assert!(crate::naming::face_names(b).iter().all(|n| n.starts_with('F')), "{case}, {name}: history names");
+            if numbered {
+                let saved = numbered_edge_at(b, p);
+                let hit = crate::name_lookup::locate_edge(b, &saved, p).unwrap_or_else(|e| panic!("{case}, {name}: {e}"));
+                assert!(hit.on_point && !hit.verified, "{case}, {name}: numbered pick already resolves on its body");
+            }
+        }
+        let mut blend = saved_block_blend(&state, 405, kind, picks, "3", numbered);
+        if single_body {
+            match &mut blend.kind {
+                crate::FeatureKind::Fillet { body, .. } | crate::FeatureKind::Chamfer { body, .. } => *body = Some("A".into()),
+                _ => panic!("{case}: blend kind"),
+            }
+        }
+        doc.features.push(blend);
+        // A fresh model replays the saved numbered picks; it cannot reuse a successful blend.
+        let text = serde_json::to_string(&doc).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let reopened = crate::format::read(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let mut model = crate::Model::new();
+        model.evaluate(&reopened);
+        let result = model.result(405).unwrap_or_else(|| panic!("{case}: no result"));
+        assert!(result.error.is_none(), "{case}: {:?}", result.error);
+        let state = model.state();
+        for name in ["A", "B"] {
+            let b = state.body(name).unwrap_or_else(|| panic!("{case}: missing {name}"));
+            let rounded = !single_body || name == "A";
+            let expected = if !rounded {
+                2304.
+            } else if kind == "fillet" {
+                2232. + 18. * std::f64::consts::PI
+            } else {
+                2268.
+            };
+            let volume = b.body.volume().unwrap_or_else(|e| panic!("{case}, {name}: {e}"));
+            assert!((volume - expected).abs() < 1e-6, "{case}, {name}: {volume}, expected {expected}");
+            assert_eq!(b.body.face_count(), if rounded { 7 } else { 6 }, "{case}, {name}");
+        }
+    }
+}
+
+#[test]
+fn numbered_picks_after_a_multi_body_fillet_survive_an_offset_and_another_blend() {
+    for mirrored in [false, true] {
+        let case = format!("mirrored={mirrored}");
+        let mut doc = blocks_after_unrelated_features(402, mirrored);
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let picks = [("A", Vec3::new(0., 0., 4.)), ("B", Vec3::new(0., 30., 4.))];
+        doc.features.push(saved_block_blend(&model.state(), 405, "fillet", &picks, "3", true));
+        model.evaluate(&doc);
+        let fillet = model.result(405).unwrap_or_else(|| panic!("{case}: no fillet"));
+        assert!(fillet.error.is_none(), "{case}: {:?}", fillet.error);
+
+        let sign = if mirrored { -1. } else { 1. };
+        let face = Vec3::new(sign * 24., 6., 4.);
+        let state = model.state();
+        let a = state.body("A").unwrap_or_else(|| panic!("{case}: missing A after fillet"));
+        let offset = serde_json::json!({
+            "id": 406, "name": "Saved offset", "type": "offset_face", "body": "A", "faces": [[face.x, face.y, face.z]],
+            "face_names": [numbered_face_at(a, face)], "distance": "2"
+        });
+        doc.features.push(serde_json::from_value(offset).unwrap_or_else(|e| panic!("{case}: {e}")));
+        model.evaluate(&doc);
+        let offset = model.result(406).unwrap_or_else(|| panic!("{case}: no offset"));
+        assert!(offset.error.is_none(), "{case}: {:?}", offset.error);
+
+        // Offset A's opposite face outwards by 2: add 2*12*8 = 192 mm³. The original round
+        // stays untouched. Chamfer the opposite upright corner of each block, distance 1:
+        // remove 1²*8/2 = 4 mm³ each. A ends at x=±26, B at x=±24.
+        let picks = [("A", Vec3::new(sign * 26., 12., 4.)), ("B", Vec3::new(sign * 24., 42., 4.))];
+        doc.features.push(saved_block_blend(&model.state(), 407, "chamfer", &picks, "1", true));
+        let text = serde_json::to_string(&doc).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let reopened = crate::format::read(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let mut opened = crate::Model::new();
+        opened.evaluate(&reopened);
+        for id in [405, 406, 407] {
+            let result = opened.result(id).unwrap_or_else(|| panic!("{case}: no result for {id}"));
+            assert!(result.error.is_none(), "{case}, feature {id}: {:?}", result.error);
+        }
+        let state = opened.state();
+        for (name, added) in [("A", 192.), ("B", 0.)] {
+            let b = state.body(name).unwrap_or_else(|| panic!("{case}: missing {name}"));
+            let expected = 2228. + 18. * std::f64::consts::PI + added;
+            let volume = b.body.volume().unwrap_or_else(|e| panic!("{case}, {name}: {e}"));
+            assert!((volume - expected).abs() < 1e-6, "{case}, {name}: {volume}, expected {expected}");
+            assert_eq!(b.body.face_count(), 8, "{case}, {name}");
+        }
+    }
+}
+
 /// #38339: a rod with a flat, made after 400 features. Its wall and its flat meet along two edges
 /// and at two corners of each end, which designs saved while its faces were named by their numbers
 /// tell apart by a number of their own (`Rod:face:0|Rod:face:3~2`). Each such name finds the edge or
