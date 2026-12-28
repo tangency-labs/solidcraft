@@ -245,7 +245,7 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
 }
 
 /// One solid piece of a projected emboss or deboss ([`emboss_project_pieces`]).
-pub struct Piece {
+pub struct ProjectedPiece {
     pub body: Body,
     /// Which faces of `body` came from the slab between the face's offsets: the cap or the floor, and
     /// the one a little past the picked face on its other side. `None` where the kernel gives no
@@ -261,7 +261,15 @@ fn faces_from(body: &Body, from: impl Fn(&FaceOrigin) -> bool) -> Option<Vec<boo
 /// Build the solid pieces that [`emboss_project_face`] joins to or cuts from `body`, without
 /// applying the final boolean so callers can track each boolean step's kernel lineage. `place`
 /// says in a refusal where the profiles off the face are.
-pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64, place: Place) -> Result<Vec<Piece>> {
+pub fn emboss_project_pieces(
+    body: &Body,
+    face: usize,
+    at: Vec3,
+    plane: &Plane,
+    regions: &[Region2],
+    depth: f64,
+    place: Place,
+) -> Result<Vec<ProjectedPiece>> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
         return Err(refuse("needs finite nonzero depth and 1..4096 profiles"));
@@ -450,7 +458,7 @@ fn fitted_pieces(
     prism_heights: Option<(f64, f64)>,
     slab: &Body,
     place: Place,
-) -> Result<Vec<Piece>> {
+) -> Result<Vec<ProjectedPiece>> {
     // Every region must reach the face: one that misses it would leave its letter out.
     let mut pieces = Vec::new();
     let mut missed = Vec::new();
@@ -486,7 +494,7 @@ fn fitted_pieces(
                 }
             }
         }
-        pieces.push(Piece { body: piece, from_slab });
+        pieces.push(ProjectedPiece { body: piece, from_slab });
     }
     if !missed.is_empty() {
         return Err(not_fitting(&missed, regions, place));
