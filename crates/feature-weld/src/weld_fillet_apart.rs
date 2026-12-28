@@ -738,7 +738,13 @@ fn bead(
             let far = edge.min(nose);
             let own = direct::runs_off(body, face, other, [foot, d, way], all, toe_at - before)
                 || plate_edge::narrows(&parts, (body, face), [foot, d, way], all, toe_at - before);
-            let reach = if own { far - before } else if far < size[part] + run { reach.max(far - before) } else { reach };
+            let reach = if own {
+                far - before
+            } else if far < size[part] + run {
+                reach.max(far - before)
+            } else {
+                reach
+            };
             if run > 0.0 && reach >= leg - run {
                 return Err(FilletRefusal::Invalid("the weld's blended toe runs past the end of its face: a smaller overlap or leg fits"));
             }

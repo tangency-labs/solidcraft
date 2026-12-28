@@ -121,19 +121,8 @@ fn the_row_answers_every_question_the_table_has() {
     let Lengths { count, counted_outside, centres, write, spots } = lengths;
     let Rules { smaller_leg_first, equal_legs_only, no_filling, needs_count, contour_past_angle, finishing, no_size, back_run, tacks, told, drawn } =
         rules;
-    let Drawn {
-        line_width,
-        dashes,
-        lines_to_centre,
-        signs,
-        contours,
-        flag,
-        zed,
-        gap_outside,
-        middles_in_line,
-        lettered_backing,
-        three_sides,
-    } = drawn;
+    let Drawn { line_width, dashes, lines_to_centre, signs, contours, flag, zed, gap_outside, middles_in_line, lettered_backing, three_sides } =
+        drawn;
 
     assert_eq!((name, limits, layout), ("gb_t_324_2008", Family::Iso, Layout::Signs));
     assert_eq!((Convention::named(name), convention.standard().name), (Ok(convention), name));

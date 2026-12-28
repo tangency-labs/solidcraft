@@ -6,14 +6,22 @@
 
 use solidcraft_kernel::{Body, edge_circle};
 
-use super::{Picked, PlateRead, TOUCH, Up, arr, arrow_up, dot, faces_beside, from_axis, on_face, opens_to_a_side, read_plate, vscale, vunit};
+use super::{
+    Picked, PlateRead, TOUCH, Up, WeldNotice, arr, arrow_up, dot, faces_beside, from_axis, on_face, opens_to_a_side, read_plate, vscale, vunit,
+};
 use crate::weld_groove::WeldNote;
 
 /// Told of the other side alone where the two parts have none at one level ([`opposite`], [`round_opposite`]).
-const NO_LEVEL_BACK: &str = "The two parts have no common other side at this joint, one is solid or much deeper there: the weld is laid on the arrow side.";
+const NO_LEVEL_BACK: &str =
+    "The two parts have no common other side at this joint, one is solid or much deeper there: the weld is laid on the arrow side.";
 
 fn no_level_back() -> WeldNote {
     WeldNote { text: NO_LEVEL_BACK.to_owned(), warning: false }
+}
+
+/// Whether the notices `told` of a weld asked on the other side say that it is laid on the arrow side instead.
+pub(super) fn laid_there(told: &[WeldNotice]) -> bool {
+    told.iter().any(|n| matches!(n, WeldNotice::Groove(note) if note.text == NO_LEVEL_BACK))
 }
 
 /// One plate's arrow-side faces and its groove faces.
@@ -45,6 +53,10 @@ pub(super) fn settled(
         return (sides, None);
     }
     let bodies = pair.map(|p| parts[p].1);
+    // (rolled plates end to end: read as flat ones, their other side was the end of their arc)
+    if super::part_way_round(bodies, sides.each_ref().map(|(outer, gap)| (outer.as_slice(), gap.as_slice()))).is_some() {
+        return touching(bodies, groove, pair, sides, other_side);
+    }
     let reads = read_plate(bodies[0], bodies[1]).zip(read_plate(bodies[1], bodies[0])).map(|(a, b)| [a, b]);
     let Some((reads, gaps)) = reads.and_then(|reads| {
         let gaps = [one_gap_face(&reads[0])?, one_gap_face(&reads[1])?];
@@ -297,13 +309,7 @@ fn round_alike(skins: &[Vec<(usize, bool, f64)>; 2], gaps: [usize; 2], outer: [u
 /// [`settled`] for round parts, and where the plates' ends touch, so that no gap is read between them: only outer
 /// faces that look opposite ways, which no butt joint has, are set right, and the other side of the plates' sides
 /// clicked is the one across from them.
-fn touching(
-    bodies: [&Body; 2],
-    groove: &[Picked],
-    pair: [usize; 2],
-    sides: [PlateSide; 2],
-    other_side: bool,
-) -> ([PlateSide; 2], Option<WeldNote>) {
+fn touching(bodies: [&Body; 2], groove: &[Picked], pair: [usize; 2], sides: [PlateSide; 2], other_side: bool) -> ([PlateSide; 2], Option<WeldNote>) {
     let one = |(outer, gap): &PlateSide| match (&outer[..], &gap[..]) {
         ([outer], [gap]) => Some((*outer, *gap)),
         _ => None,

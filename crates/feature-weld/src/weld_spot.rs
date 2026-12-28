@@ -95,7 +95,6 @@
 //! proved, [`SpotRefusal::FaceNotSingleValued`] with no diameter that fits. A ball only for two
 //! sheets: in a stack every faying face has its own nugget, which no look draws.
 
-use crate::weld_surfacing::one_skin;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::api::FaceHit;
@@ -110,6 +109,7 @@ use solidcraft_kernel::{
 use crate::weld_repeat;
 use crate::weld_rolled::{Round, dot, turned};
 use crate::weld_seam::{len, sub};
+use crate::weld_surfacing::{one_skin, whole_face};
 use crate::weld_tack::SQUARE;
 
 /// Why a spot is refused.
@@ -1162,7 +1162,7 @@ pub(crate) fn crossed_site(sheets: &[&Body], face: usize, point: [f64; 3]) -> Re
         };
         let reach = reach(b, 0.0)?;
         for hit in [near, far] {
-            let edges = b.rim_edges(&[hit.face])?;
+            let edges = b.rim_edges(&whole_face(b, hit.face))?;
             if edges.is_empty() {
                 continue;
             }
@@ -1227,7 +1227,7 @@ pub(crate) fn curved_site(sheets: &[&Body], picked: usize, face: usize, point: [
         };
         let reach = reach(b, diameter)?;
         for hit in [near, far] {
-            let edges = b.rim_edges(&[hit.face])?;
+            let edges = b.rim_edges(&whole_face(b, hit.face))?;
             if !edges.is_empty() {
                 // (a hole in a tube's far wall is in the same face, but not by the spot)
                 let [low, high] = own_wall(b, Some(hit.face), hit.point, normal, [-reach, reach]);
@@ -1329,7 +1329,7 @@ pub fn along(p: [f64; 3], u: [f64; 3], s: f64) -> [f64; 3] {
 /// (the face itself, at a fitting tolerance the zone tolerance `tol`, kept in the call's range), a round one whole ([`whole_face`]).
 pub fn face_sheet(b: &Body, face: usize, tol: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("weld", "spot_face_sheet");
-    Ok(offset_surface(b, &[face], 0.0, tol.clamp(1e-6, 10.0))?)
+    Ok(offset_surface(b, &whole_face(b, face), 0.0, tol.clamp(1e-6, 10.0))?)
 }
 
 /// How far `b` reaches along the line through `at` along unit `u`, `[low, high]`, and `margin`
@@ -1364,7 +1364,8 @@ pub(crate) fn own_wall(b: &Body, face: Option<usize>, at: [f64; 3], u: [f64; 3],
         }
     }
     let hits = b.face_hits_by_ray(along(at, u, low), u).unwrap_or_default();
-    let levels: Vec<f64> = hits.iter().filter(|h| face.is_none_or(|f| h.face == f)).map(|h| low + h.distance).collect();
+    let skin = face.map(|f| whole_face(b, f));
+    let levels: Vec<f64> = hits.iter().filter(|h| skin.as_ref().is_none_or(|skin| skin.contains(&h.face))).map(|h| low + h.distance).collect();
     let Some(own) = levels.iter().copied().min_by(|a, b| a.abs().total_cmp(&b.abs())) else {
         return whole;
     };

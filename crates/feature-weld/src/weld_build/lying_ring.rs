@@ -21,14 +21,13 @@ use super::{
     vadd, vscale, vsub, vunit, wants_passes,
 };
 use crate::weld::WeldSettings;
-use crate::weld_fillet::{FilletFace, FilletSize, PlacedSection, row_spans};
+use crate::weld_fillet::{FilletFace, FilletSize, PlacedSection, row_round};
 use crate::weld_groove::MARK_HEIGHT;
 
 type P3 = [f64; 3];
 
-const NO_ROOM: WeldBuildRefusal = WeldBuildRefusal::WrongJoint(
-    "no fillet fits on this side of the ring: the flat face ends beside it, or the ring is too narrow inside",
-);
+const NO_ROOM: WeldBuildRefusal =
+    WeldBuildRefusal::WrongJoint("no fillet fits on this side of the ring: the flat face ends beside it, or the ring is too narrow inside");
 
 /// A ring lying on a flat face.
 pub(super) struct Lying {
@@ -94,7 +93,8 @@ pub(super) fn found(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Vec<Lyin
         // the side the face was clicked on, else the wire
         let side = [clicked, wire.at].into_iter().flatten().map(|q| out(q).0 - major).find(|d| d.abs() > 1e-6);
         let side = side.map_or(1.0, f64::signum);
-        let start = wire.at.and_then(|q| vunit(out(q).1)).or_else(|| vunit(cross(n, [1.0, 0.0, 0.0]))).or_else(|| vunit(cross(n, [0.0, 1.0, 0.0])))?;
+        let start =
+            wire.at.and_then(|q| vunit(out(q).1)).or_else(|| vunit(cross(n, [1.0, 0.0, 0.0]))).or_else(|| vunit(cross(n, [0.0, 1.0, 0.0])))?;
         // (a wire's skin may be in several pieces)
         let foot = vsub(centre, vscale(n, minor));
         let same = |r: &Lying| {
@@ -317,7 +317,7 @@ fn bead(s: &WeldSettings, parts: &[(&str, &Body)], ring: &Lying, side: f64, seco
     // measured along the corner under the wire's widest point
     let radius = ring.major + side * ring.minor;
     let length = TAU * radius;
-    notices.push(WeldNotice::PathLength { length });
+    notices.extend([WeldNotice::PathLength { length }, WeldNotice::PathCloses]);
     let at = |run: f64| vadd(ring.foot, vscale(rotate_about_m(ring.start, ring.n, run / radius), radius));
     let shift = s.spans.as_ref().filter(|_| second && s.staggered).map_or(0.0, |r| r.pitch_mm / 2.0);
     let bodies = match row_of(s, shift, second) {

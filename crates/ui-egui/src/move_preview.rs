@@ -381,9 +381,8 @@ impl MovePreview {
             let bead_looks = if textures { app.session.weld_bead_looks() } else { Default::default() };
             let look_of = |b: &solidcraft_engine::doc::ModelBody, mesh: &Arc<Mesh>| {
                 let (body, faces) = crate::viewport::body_face_rgba(app, b);
-                let texture = bead_looks
-                    .get(&b.name)
-                    .map(|&(look, own)| (look, own, crate::viewport::bead_strips(app, &b.name, mesh, look.puddles.is_some())));
+                let texture =
+                    bead_looks.get(&b.name).map(|&(look, own)| (look, own, crate::viewport::bead_strips(app, &b.name, mesh, look.puddles.is_some())));
                 Look { body, faces, texture }
             };
             let looks: Vec<Look> = drawn.iter().zip(&meshes).map(|(b, mesh)| look_of(b, mesh)).collect();

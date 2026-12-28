@@ -103,6 +103,21 @@ fn knee_from_end(picks: &[Picked], parts: &[(&str, &Body)], among: &[usize]) -> 
     })
 }
 
+/// Whether the butt weld `s` is laid on a mitre's seam ([`butt_seam`]): in a square groove, its cut
+/// faces are the plates' whole ends there (B4-U8).
+pub(super) fn square_on_seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    picked(s, "groove", parts).is_ok_and(|groove| butt_seam(&groove, parts).is_some())
+}
+
+/// Whether the butt weld `s` is picked on a flat frame's top or underside, along a mitre. Asked where
+/// the plates show no groove: their cut faces touch, so neither stands open to the other (B4-U8).
+pub(super) fn square_on_top(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let Ok(groove) = picked(s, "groove", parts) else { return false };
+    let clicked: Vec<Picked> = groove.into_iter().filter(|p| p.at.is_some()).collect();
+    mitre_of(&clicked, parts, &[], &|a: &Body, f, g, _| square_beside(a, f, g).then_some(false))
+        .is_some_and(|([(a, f), (b, g)], _)| touching_mitre(parts[b].1, g, parts[a].1, f))
+}
+
 /// Whether a butt weld's picks lie beside the mitre's cut faces `cuts` on a side square to them, a
 /// flat frame's top: its bead lies there, not on the outside seam. So does the fill of the slit between one
 /// part's two return flanges (SM13), whose outside seam is only their thickness long.

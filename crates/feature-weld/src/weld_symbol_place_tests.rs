@@ -584,6 +584,11 @@ fn a_symbol_gives_the_size_and_the_lengths_built() {
     let around = fillet(&|s| s.all_around = true);
     assert!(shown(&around, &[]).all_round);
     assert!(!shown(&around, &[WeldNotice::AroundNotBuilt { why: String::new() }]).all_round);
+    // W474: a side left out, by either builder; a ring told only that it has no ends keeps its circle
+    let open = format!("{}, it stops at 2 place(s)", crate::weld_build::curved::STAYS_OPEN);
+    assert!(!shown(&around, &[WeldNotice::AroundSidesFlush { sides: 1 }]).all_round);
+    assert!(!shown(&around, &[WeldNotice::Curved(open)]).all_round);
+    assert!(shown(&around, &[WeldNotice::Curved("This weld runs all the way round: it has no ends to taper or round.".into())]).all_round);
 
     let part = fillet(&|s| s.extent = Some([150.0, 100.0]));
     assert_eq!(shown(&part, &[]).arrow_side.unwrap().length_mm, Some(100.0));
@@ -709,6 +714,54 @@ fn a_symbol_gives_the_penetration_built_w490() {
     let told = deep.notices_in_words(&held(Some(17.9)));
     assert!(matches!(&told[..], [one] if ["25.00 mm", "17.90 mm", "symbol editor"].iter().all(|word| one.contains(word))), "{told:?}");
     assert_eq!(deep.size["s"], 25.0);
+}
+
+/// B29-U1: a weld of its own on the other side. Behind an 8 mm web standing on a plate, touching it, a
+/// fillet or tacks can be laid; no groove is open there and no plates end flush. A V asked there
+/// all the same leaves the arrow side's sign alone, and is told in plain words. Tacks 5 long at pitch 40
+/// (35 between them) have no sign: the tail names their side.
+#[test]
+fn the_other_side_s_own_weld_is_offered_and_drawn_only_where_it_is_built_w455() {
+    use crate::weld::WeldOtherSide;
+    use crate::weld_build::{build_weld, other_side_types};
+    let (base, plate) = tee();
+    let parts = [("base", &base), ("plate", &plate)];
+    // the web's foot edge at x 4, clicked
+    let at = [4.0, 0.0, 0.0];
+    let index = plate.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0;
+    let foot: std::collections::BTreeMap<String, Vec<WeldPick>> =
+        [("line".to_owned(), vec![WeldPick { edge: Some(at), ..pick(None, None, Some("plate"), Some(index)) }])].into();
+    let with = |weld_type: &str, size: &[(&str, f64)]| {
+        let size = size.iter().map(|(key, v)| ((*key).to_owned(), *v)).collect();
+        let arrow = WeldSettings { size: [("a".to_owned(), 3.0)].into(), both_sides: true, picks: foot.clone(), ..WeldSettings::default() };
+        let other = WeldOtherSide { weld_type: weld_type.into(), groove: "v".into(), size, ..WeldOtherSide::of(&arrow) };
+        WeldSettings { other_side: Some(other), ..arrow }
+    };
+    let signs = |s: &WeldSettings, notices: &[crate::weld_build::WeldNotice]| {
+        let symbol = s.symbol_as_built(None, notices, 1.0).unwrap();
+        (symbol.arrow_side.is_some(), symbol.other_side.is_some(), symbol.tail)
+    };
+
+    let own = with("fillet", &[("a", 2.0)]);
+    assert_eq!(other_side_types(&own, &parts), Some(vec!["fillet", "tack"]));
+    assert_eq!(other_side_types(&fillet(&base, &plate, "arrow"), &parts), None, "no weld of its own there");
+    let built = build_weld(&own, &parts).unwrap();
+    assert_eq!((built.bodies.len(), signs(&own, &built.notices)), (2, (true, true, None)));
+
+    for (weld_type, size) in [("butt", vec![("h", 1.0)]), ("stud", vec![("d", 8.0)]), ("seam", vec![("w", 5.0)])] {
+        let own = with(weld_type, &size);
+        let built = build_weld(&own, &parts).unwrap();
+        assert_eq!((built.bodies.len(), signs(&own, &built.notices)), (1, (true, false, None)), "{weld_type}: {:?}", built.notices);
+        let said = own.notices_in_words(&built.notices).join(" ");
+        assert!(said.contains("The symbol shows the arrow side only."), "{weld_type}: {said}");
+        assert!(!said.contains('`') && !said.contains("::") && !said.contains("joint 0"), "{weld_type}: {said}");
+    }
+
+    let tacks = with("tack", &[("l", 5.0), ("e", 40.0)]);
+    let built = build_weld(&tacks, &parts).unwrap();
+    let behind = built.bodies.iter().filter(|b| b.exact_bounds().unwrap().max.x < 0.0).count();
+    assert!(behind > 0 && behind + 1 == built.bodies.len(), "every tack behind the web: {behind} of {}", built.bodies.len());
+    assert_eq!(signs(&tacks, &built.notices), (true, false, Some("other side: tack 5 (35)".to_owned())));
 }
 
 /// W51: a backing run is welded before the groove unless the weld says after; ISO's sign is the same
@@ -1404,6 +1457,28 @@ fn a_root_insert_is_named_in_the_tail_w878() {
     }
     let fillet = WeldSettings { root_insert: Some("spacer".into()), ..WeldSettings::default() };
     assert!(fillet.validate().is_err() && !serde_json::to_string(&WeldSettings::default()).unwrap().contains("root_insert"));
+}
+
+/// W599: a spot's sign put by hand on the side the weld is not on says the weld's size, 5 and then 8, until another is
+/// set there or it is left off; a stud's sign there has none of it. A whole symbol given keeps no more than was set.
+#[test]
+fn a_second_sign_by_hand_follows_the_weld_s_size_w599() {
+    use crate::symbol_drawing::Size;
+    use crate::weld_symbol_by_hand::SymbolByHand;
+    for d in [5.0, 8.0] {
+        for (set, want) in [
+            (r#"{"sign":"spot"}"#, Some(Size::Nominal(d))),
+            (r#"{"sign":"spot","size":{"kind":"nominal","mm":6}}"#, Some(Size::Nominal(6.0))),
+            (r#"{"sign":"spot","size":null}"#, None),
+            (r#"{"sign":"stud"}"#, None),
+        ] {
+            let s = format!(r#"{{"weld_type":"spot","process":"111","size":{{"d":{d}}},"symbol_by_hand":{{"other_side":{set}}}}}"#);
+            let s: WeldSettings = serde_json::from_str(&s).unwrap();
+            let (own, symbol) = (s.own_symbol(1.0).unwrap(), s.symbol().unwrap());
+            assert_eq!(symbol.other_side.as_ref().map(|side| side.size), Some(want), "d {d}: {set}");
+            assert_eq!(Some(SymbolByHand::between(&own, &symbol)), s.symbol_by_hand, "d {d}: {set}");
+        }
+    }
 }
 
 /// W575: a value by hand that the sign cannot carry is refused with why, and the symbol stays the weld's own.

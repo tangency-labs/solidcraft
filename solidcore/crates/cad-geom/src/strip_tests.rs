@@ -816,7 +816,11 @@ fn along_turned_bar(turn: f64, pieces: u32) -> f64 {
 fn a_bar_keeps_its_direction_however_fine_its_edges_are() {
     let first = along_turned_bar(0.93, 1) > 0.;
     for pieces in 2..40 {
-        assert_eq!(along_turned_bar(0.93, pieces) > 0., first, "{pieces} pieces");
+        assert_eq!(
+            along_turned_bar(0.93, pieces) > 0.,
+            first,
+            "{pieces} pieces"
+        );
     }
 }
 

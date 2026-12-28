@@ -3409,6 +3409,8 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             let [a, b] = run.map(|q| proj.to_screen(Vec3::new(q[0], q[1], q[2])));
             a.zip(b).is_none_or(|(a, b)| to_segment(c, a, b) <= RUN_REACH)
         })
+        // (tacks round a ring lie off the line from the first to the last: a box ticked there ended the ticking)
+        && lines.iter().all(|&(_, a, b, _)| to_segment(c, a, b) > RUN_REACH)
     {
         (p.section_picked, p.skipping) = (None, false);
     }
@@ -6129,6 +6131,10 @@ mod tests {
         let seam = egui::pos2(0.0, 0.0);
         assert_eq!(path_drag_to(&square, 390.0, 100.0, seam), Some(400.0));
         assert_eq!(path_drag_to(&square, 10.0, 100.0, seam), Some(0.0));
+        // The box to skip a tack is on the weld: 18 + 7 up and 7 across is 26 from the tack's middle.
+        let tack = egui::pos2(50.0, 50.0);
+        let tick = section_checkbox(tack, tack);
+        assert!([tick.left_top(), tick.right_top()].into_iter().all(|c| to_segment(c, tack, tack) <= RUN_REACH));
     }
 }
 

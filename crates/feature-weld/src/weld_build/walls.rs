@@ -101,10 +101,17 @@ pub(super) fn goes_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     closed(s, parts).is_some()
 }
 
+/// Whether the fillet `s` goes all around walls that close a box without joining ([`around`]): it can
+/// then be laid outside that box, inside it or both.
+pub(super) fn make_a_box(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    s.all_around && closed(s, parts).is_some()
+}
+
 /// Whether the fillet `s`, its runs picked one by one, turns at a corner where the walls stand apart ([`around`]).
 pub(super) fn turns_corners(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     !s.all_around && closed(s, parts).is_some()
 }
+
 /// The walls weld `s` goes round, closed: the picked part's, with the parts that stand beside it where
 /// they make a box only together. `None` where they make none.
 fn closed<'p>(s: &WeldSettings, parts: &[(&'p str, &Body)]) -> Option<Closed<'p>> {

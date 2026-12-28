@@ -101,11 +101,7 @@ pub fn marks_along(
 /// the corner or bow out past a half circle.
 pub fn corner_section(corner: Vec2, toes: [Vec2; 2], rise: f64) -> Option<Loop2> {
     let turn = (toes[0] - corner).cross(toes[1] - corner);
-    let [a, b] = if turn > 0.0 {
-        toes
-    } else {
-        [toes[1], toes[0]]
-    };
+    let [a, b] = if turn > 0.0 { toes } else { [toes[1], toes[0]] };
     let face = a.dist(b);
     let deep = turn.abs() / face;
     let open = deep.is_finite() && deep > SEEN_MM;
@@ -143,7 +139,9 @@ pub fn marks_along_curve(edges: &[[Vec2; 2]], spacing: f64, look: SeamLook) -> O
     }
     // the strip's point `s` along it and the part `across` of its width over, from its right edge
     let on = |s: f64, across: f64| {
-        let next = ways.partition_point(|way| *way < s).clamp(1, ways.len() - 1);
+        let next = ways
+            .partition_point(|way| *way < s)
+            .clamp(1, ways.len() - 1);
         let (from, to) = (*ways.get(next - 1)?, *ways.get(next)?);
         let part = if to > from {
             (s - from) / (to - from)
@@ -309,11 +307,7 @@ mod tests {
             for flip in [false, true] {
                 let edges = [0.0, 3.0, 4.5, 10.0].map(|x| {
                     let [low, high] = [Vec2::new(x, 0.0), Vec2::new(x, 4.0)];
-                    if flip {
-                        [high, low]
-                    } else {
-                        [low, high]
-                    }
+                    if flip { [high, low] } else { [low, high] }
                 });
                 let marks = marks_along_curve(&edges, 1.0, look).unwrap();
                 assert_eq!(marks.len(), straight.len(), "{look:?} {flip}");

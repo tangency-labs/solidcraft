@@ -105,9 +105,7 @@ fn a_slot_is_read_beside_another_and_never_from_an_open_notch_w521() {
 #[test]
 fn every_flush_tab_s_slot_is_filled_through_and_partly_w570() {
     use crate::weld_motion_tests::{Cases, UP, at as moved_point, dir, face_at, moved_read_back};
-    let bar = |x: f64, y: f64, at: [f64; 2], z: [f64; 2]| {
-        cuboid([at[0] - x / 2.0, at[1] - y / 2.0, z[0]], [at[0] + x / 2.0, at[1] + y / 2.0, z[1]])
-    };
+    let bar = |x: f64, y: f64, at: [f64; 2], z: [f64; 2]| cuboid([at[0] - x / 2.0, at[1] - y / 2.0, z[0]], [at[0] + x / 2.0, at[1] + y / 2.0, z[1]]);
     let rod = |r: f64, z: [f64; 2]| solidcraft_kernel::cylinder([0.0, 0.0, z[0]].into(), UP.into(), r, z[1] - z[0]).unwrap();
     // an L, its outer corner at (a, a), its legs up to b, c - a wide
     let ell = |[a, b, c]: [f64; 3], z: [f64; 2]| {
@@ -322,16 +320,8 @@ fn round(inner: f64, outer: f64, z: [f64; 2]) -> Body {
 fn edge_on(tab: &Body, plate: &Body, q: [f64; 3], w: Option<f64>, face: &str) -> (Body, Vec<crate::weld_build::WeldNotice>) {
     use crate::weld::{WeldPick, WeldSettings};
     let (index, _) = tab.nearest_edge(q.into(), 1e-6).unwrap().expect("the gap's edge");
-    let pick = WeldPick {
-        point: None,
-        edge: Some(q),
-        face: None,
-        body: Some("tab".into()),
-        index: Some(index),
-        name: None,
-        from_edges: None,
-        source: None,
-    };
+    let pick =
+        WeldPick { point: None, edge: Some(q), face: None, body: Some("tab".into()), index: Some(index), name: None, from_edges: None, source: None };
     let s = WeldSettings {
         weld_type: "edge".into(),
         face: face.into(),
@@ -469,7 +459,8 @@ fn an_edge_weld_round_a_box_section_let_in_a_plate_stops_at_its_bore_w472() {
             near(cap.volume_at(1e-9).unwrap(), run * segment(6.0, 1.5), &format!("corners {r}, {w:?} wide"));
             close(cap.exact_bounds().unwrap().max.x, 23.0, "3 on the plate");
             assert_eq!(cap.classify_point([16.5, 0.0, 0.05].into()).unwrap(), solidcraft_kernel::PointClass::Outside, "over the bore");
-            let told = |n: &WeldNotice| matches!(n, WeldNotice::Edge(EdgeNotice::Wider { asked, spans }) if *asked == 10.0 && (spans - 6.0).abs() < 1e-6);
+            let told =
+                |n: &WeldNotice| matches!(n, WeldNotice::Edge(EdgeNotice::Wider { asked, spans }) if *asked == 10.0 && (spans - 6.0).abs() < 1e-6);
             assert_eq!(notices.iter().any(told), w.is_some(), "{notices:?}");
         }
     }

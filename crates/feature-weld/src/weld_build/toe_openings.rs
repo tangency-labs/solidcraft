@@ -92,9 +92,8 @@ fn tells_gap(n: &WeldNotice) -> bool {
 /// only where no notice gives the places.
 pub fn in_words(notices: &[WeldNotice]) -> Vec<String> {
     let placed = notices.iter().any(by_place);
-    let hole = |n: &WeldNotice| {
-        matches!(n, WeldNotice::HoleUnderToe { .. } | WeldNotice::Fillet(crate::weld_fillet::FilletNotice::HoleUnderToe { .. }))
-    };
+    let hole =
+        |n: &WeldNotice| matches!(n, WeldNotice::HoleUnderToe { .. } | WeldNotice::Fillet(crate::weld_fillet::FilletNotice::HoleUnderToe { .. }));
     notices.iter().filter(|n| !(placed && hole(n))).map(ToString::to_string).filter(|text| !text.is_empty()).collect()
 }
 

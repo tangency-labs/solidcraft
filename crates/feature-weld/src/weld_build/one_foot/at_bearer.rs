@@ -155,9 +155,7 @@ fn seams(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<Seam> {
     let Ok(all) = find_joints(pair, reach) else { return Vec::new() };
     let read = |one: &FoundJoint| {
         // (as far as the ways out of the two look alike)
-        let alike = |j: &&FoundJoint| {
-            j.kind == one.kind && j.arc.is_none() && affine::distance_along([0.0; 3], one.air, j.air) > beside::SAME_WAY
-        };
+        let alike = |j: &&FoundJoint| j.kind == one.kind && j.arc.is_none() && affine::distance_along([0.0; 3], one.air, j.air) > beside::SAME_WAY;
         let found: Vec<FoundJoint> = all.iter().filter(alike).cloned().collect();
         let foot = openings::lines(&openings::runs(&openings::in_line(&found, one))).into_iter().next()?;
         Some(Seam { pair: order, air: one.air, foot })
@@ -309,9 +307,7 @@ impl Bearer {
     /// Whether the run `run` of `on` lies on this bearer: whole on the part cut short, and all beside it cut away.
     fn holds(&self, on: &OnBearers, run: [usize; 2]) -> bool {
         let cut_away = |path: Path| self.stops.iter().any(|stop| path.iter().all(|&q| stop.past(q) >= -TOUCH));
-        on.wall == self.wall
-            && on.span(run).iter().all(|&q| self.stops.iter().all(|stop| stop.past(q) <= TOUCH))
-            && on.past(run).all(cut_away)
+        on.wall == self.wall && on.span(run).iter().all(|&q| self.stops.iter().all(|stop| stop.past(q) <= TOUCH)) && on.past(run).all(cut_away)
     }
 }
 
@@ -344,9 +340,8 @@ fn nearest(p: &WeldPick, on: &[OnBearers], all: &[Bearer]) -> Option<(usize, usi
 fn as_clicked(s: &WeldSettings, parts: &[(&str, &Body)], on: &[OnBearers], all: Vec<Bearer>) -> Vec<Bearer> {
     let clicks = s.picks.get(clicks_of(s)).map_or(&[][..], Vec::as_slice);
     let first = |g: usize, walls_too: bool| {
-        let its = |p: &WeldPick| {
-            nearest(p, on, &all).is_some_and(|(at, j, _)| at == g && (walls_too || p.body.as_deref() != Some(parts[on[j].wall].0)))
-        };
+        let its =
+            |p: &WeldPick| nearest(p, on, &all).is_some_and(|(at, j, _)| at == g && (walls_too || p.body.as_deref() != Some(parts[on[j].wall].0)));
         clicks.iter().position(its).unwrap_or(usize::MAX)
     };
     let places: Vec<[usize; 2]> = (0..all.len()).map(|g| [first(g, false), first(g, true)]).collect();
@@ -436,6 +431,7 @@ pub(in crate::weld_build) fn at_own_bearers(s: &WeldSettings, parts: &[(&str, &B
     }
     (!out.is_empty()).then_some(out)
 }
+
 /// How many tacks what is told of a tack weld places, the ones left out too.
 pub(in crate::weld_build) fn tacks_placed(told: &[WeldNotice]) -> usize {
     told.iter().map(|n| if let WeldNotice::Sections { sections, .. } = n { sections.len() } else { 0 }).sum()

@@ -196,8 +196,8 @@ pub fn rims_fall_away(k: &Kernel, b: &mut Brep, rims: &[EdgeuseId]) -> Result<Ve
 ///
 /// Those of the topology, the evaluations and `side_along`; a cancelled reading.
 fn rim_falls_away(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<Option<bool>> {
-    use crate::query::tangent_edge::{SideAlong, side_along};
-    use crate::topology::edgeuse::p2::{StepOffOptions, evaluate_binormal_step_off};
+    use crate::query::tangent_edge::{side_along, SideAlong};
+    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
     let (Some(wall), Some(e)) = (eu1::radial(b, eu)?, eu1::edge(b, eu)?) else {
         return Ok(None);
     };
@@ -250,7 +250,7 @@ fn cylinder_rim_falls(
     middle: f64,
 ) -> Result<Option<bool>> {
     use crate::surface::surface::SurfaceKind;
-    use crate::topology::edgeuse::p3::{BinormalOptions, evaluate_binormal};
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
     let Some(face) = eu1::face(b, wall)? else {
         return Ok(None);
     };
@@ -298,7 +298,7 @@ fn holds_against(
     loops: Option<&[LoopId]>,
 ) -> Result<bool> {
     use crate::intersect::point_class::{PointClassType as C, PointClassification};
-    use crate::query::face::p2::{PointClassifyOptions, point_classify, point_classify_prepared};
+    use crate::query::face::p2::{point_classify, point_classify_prepared, PointClassifyOptions};
     let tolerance = crate::geom::tol::zone_tol3d(k, crate::geom::tol::USE_DEFAULT);
     let zone = target.face(face)?.tolerance;
     let options = || PointClassifyOptions {
@@ -352,7 +352,7 @@ pub fn continuing_faces(
     tol: f64,
     region: &crate::geom::extent3d::Extent3d,
 ) -> Result<Vec<FaceId>> {
-    use crate::query::faces_continue::{Continues, faces_continue_within};
+    use crate::query::faces_continue::{faces_continue_within, Continues};
     let mut run = vec![face];
     let mut next = 0;
     while let Some(&f) = run.get(next) {
@@ -687,7 +687,8 @@ pub fn bead_pair(
         return Err(SolidError::blend(
             OP,
             BlendFailure::Defect {
-                why: "a face of the bead's pair, found among the edge's faces, had no edge use read",
+                why:
+                    "a face of the bead's pair, found among the edge's faces, had no edge use read",
             },
         ));
     };

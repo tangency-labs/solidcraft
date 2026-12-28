@@ -17,8 +17,8 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, affine, boolean, face_surface
 
 use super::{
     Asking, BuiltWeld, LyingRun, MARK_HEIGHT, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, distance_within, dot, end_shapes,
-    far_pick, fillet_faces, fillet_joints, fillet_leg, fillet_size, fitted, float_fill, heels, joint_faces, lying_of, other_kinds, over_round, picked,
-    quick_fillet, round_corners, runs_meeting, sections_told, sized, start_pick, vadd, vscale, vsub,
+    far_pick, fillet_faces, fillet_joints, fillet_leg, fillet_size, fitted, float_fill, heels, joint_faces, lying_of, other_kinds, over_round,
+    picked, quick_fillet, round_corners, runs_meeting, sections_told, sized, start_pick, vadd, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{ENDS_SHORTENED, FilletFace, FilletPick, FilletSize, Row, from_start, placed_sections, row_spans};

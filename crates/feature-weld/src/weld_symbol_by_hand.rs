@@ -192,8 +192,24 @@ impl SideByHand {
         Ok(Some(out))
     }
 
-    /// What `given` says other than `own`, both to a millionth of a mm; `exact` is `given` unrounded.
-    fn between(own: Option<&WeldSide>, given: Option<&WeldSide>, exact: Option<&WeldSide>) -> Self {
+    /// These values on a side whose own sign is `own`, the weld's sign `there` across the line: where the weld has none
+    /// here, a sign of its kind set with no size has the weld's, and follows it. (By its process a spot's or a seam's
+    /// sign is another one: still its kind.)
+    fn following(&self, own: Option<&WeldSide>, there: Option<&WeldSide>) -> Self {
+        let seam = |kind: Kind| matches!(kind, Kind::Seam | Kind::ResistanceSeam | Kind::Stake);
+        let alike = |a: Kind, b: Kind| a == b || (a.is_spot() && b.is_spot()) || (seam(a) && seam(b));
+        let mut out = self.clone();
+        if let (None, None, Some(Some(sign)), Some(there)) = (own, self.size, self.sign, there)
+            && alike(sign, there.kind)
+        {
+            out.size = there.size.map(Some);
+        }
+        out
+    }
+
+    /// What `given` says other than `own`, both to a millionth of a mm, with the weld's own sign across the line
+    /// `there` ([`Self::following`]); `exact` is `given` unrounded.
+    fn between(own: Option<&WeldSide>, there: Option<&WeldSide>, given: Option<&WeldSide>, exact: Option<&WeldSide>) -> Self {
         let (Some(given), Some(exact)) = (given, exact) else {
             return Self { sign: own.map(|_| None), ..Self::default() };
         };
@@ -203,7 +219,7 @@ impl SideByHand {
         if !stake && own.is_none_or(|own| own.kind != given.kind) {
             out.sign = Some(Some(given.kind));
         }
-        let Ok(Some(base)) = out.on(own) else { return out };
+        let Ok(Some(base)) = out.following(own, there).on(own) else { return out };
         if !stake && base.size != given.size {
             out.size = Some(exact.size);
         }
@@ -269,8 +285,8 @@ impl SymbolByHand {
         // (lengths typed in inches come back a rounding apart)
         let [a, b] = [own, given].map(|w| w.map_lengths(|v| (v * 1e6).round() / 1e6));
         Self {
-            arrow_side: SideByHand::between(a.arrow_side.as_ref(), b.arrow_side.as_ref(), given.arrow_side.as_ref()),
-            other_side: SideByHand::between(a.other_side.as_ref(), b.other_side.as_ref(), given.other_side.as_ref()),
+            arrow_side: SideByHand::between(a.arrow_side.as_ref(), a.other_side.as_ref(), b.arrow_side.as_ref(), given.arrow_side.as_ref()),
+            other_side: SideByHand::between(a.other_side.as_ref(), a.arrow_side.as_ref(), b.other_side.as_ref(), given.other_side.as_ref()),
             all_round: (own.all_round != given.all_round).then_some(given.all_round),
             field: (own.field != given.field).then_some(given.field),
             tail: (own.tail != given.tail).then(|| given.tail.clone()),
@@ -292,11 +308,12 @@ impl SymbolByHand {
     fn on_if(&self, own: &Weld, round_in_lengths: bool) -> (Weld, Vec<Invalid>) {
         let mut out = own.clone();
         let mut refused = Vec::new();
-        for (by_hand, side) in [(&self.arrow_side, &mut out.arrow_side), (&self.other_side, &mut out.other_side)] {
+        let sides = [(&self.arrow_side, &mut out.arrow_side, &own.other_side), (&self.other_side, &mut out.other_side, &own.arrow_side)];
+        for (by_hand, side, there) in sides {
             if by_hand.is_empty() {
                 continue;
             }
-            match by_hand.on(side.as_ref()) {
+            match by_hand.following(side.as_ref(), there.as_ref()).on(side.as_ref()) {
                 Ok(set) => *side = set,
                 Err(why) => refused.push(why),
             }
@@ -324,7 +341,9 @@ fn number(value: f64) -> String {
 /// What `side` of a symbol says, each thing with its name; `""` where it says none.
 fn words(side: &WeldSide) -> [(&'static str, String); 8] {
     let value = |v: Option<f64>| v.map(number).unwrap_or_default();
-    let size = side.size.map(|size| size.parts().into_iter().filter(|(_, v)| *v > 0.0).map(|(letter, v)| format!("{letter}{}", number(v))).collect::<Vec<_>>().join(" "));
+    let size = side.size.map(|size| {
+        size.parts().into_iter().filter(|(_, v)| *v > 0.0).map(|(letter, v)| format!("{letter}{}", number(v))).collect::<Vec<_>>().join(" ")
+    });
     let contour = side.contour.map_or("", |contour| match contour {
         Contour::Flush => "flat",
         Contour::Convex => "convex",
@@ -356,7 +375,8 @@ fn differences(built: &Weld, now: &Weld) -> Vec<String> {
     for (name, was, now) in [("arrow side", &built.arrow_side, &now.arrow_side), ("other side", &built.other_side, &now.other_side)] {
         let (was, now) = (was.as_ref().map(words), now.as_ref().map(words));
         for n in 0..8 {
-            let of = |words: &Option<[(&'static str, String); 8]>| words.as_ref().and_then(|w| w.get(n)).map(|(_, text)| text.clone()).unwrap_or_default();
+            let of =
+                |words: &Option<[(&'static str, String); 8]>| words.as_ref().and_then(|w| w.get(n)).map(|(_, text)| text.clone()).unwrap_or_default();
             let Some((what, _)) = was.as_ref().or(now.as_ref()).and_then(|w| w.get(n)) else { continue };
             // (a side with no sign says nothing else)
             if n > 0 && now.is_none() {

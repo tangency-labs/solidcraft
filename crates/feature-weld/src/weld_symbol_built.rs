@@ -8,9 +8,9 @@ use crate::weld_build::sized::ON_SOME;
 use std::collections::BTreeMap;
 
 use crate::symbol_drawing::{Size, Weld, to_step};
-use crate::weld::{WeldOtherSide, WeldSettings, WeldSpans};
-use crate::weld_build::{FAR_SIDE_IS_ARROW_SIDE, ONE_BEAD, TOUCH, WeldNotice};
-use crate::weld_build::sized::NAMED;
+use crate::weld::{FLARE_GROOVES, WeldOtherSide, WeldPick, WeldSettings, WeldSpans};
+use crate::weld_build::sized::{NAMED, ON_SOME};
+use crate::weld_build::{BuiltWeld, FAR_SIDE_IS_ARROW_SIDE, ONE_BEAD, SizeFit, TOUCH, Told, WeldNotice};
 use crate::weld_fillet::{FilletNotice, PlacedSection};
 use crate::weld_symbol_by_hand::SymbolByHand;
 use crate::weld_tolerance::Family;
@@ -456,7 +456,8 @@ impl WeldSettings {
     fn spots_there(&self, s: &mut WeldSettings, notices: &[WeldNotice]) {
         let spots = crate::weld_symbol_place::spot_picks(self);
         let sections = notices.iter().filter_map(|n| if let WeldNotice::Sections { sections, .. } = n { Some(sections) } else { None });
-        let mut there: Vec<bool> = sections.flatten().map(|spot| !spot.skip).collect();
+        let laid: Vec<&PlacedSection> = sections.flatten().collect();
+        let mut there: Vec<bool> = laid.iter().map(|spot| !spot.skip).collect();
         for n in notices {
             if let WeldNotice::SpotLeftOut { spot, .. } = n
                 && let Some(one) = there.get_mut((*spot as usize).wrapping_sub(1))
@@ -464,7 +465,25 @@ impl WeldSettings {
                 *one = false;
             }
         }
-        // (told of more or fewer than are picked: which is which is not known, and they stay as asked)
+        // more than the clicks on the first sheet say: spots clicked from the lap's other side are among them
+        // (B25-12), which had no symbol; each stands where the builder laid it
+        if self.weld_type == "spot" && there.len() > spots.len() {
+            let stands = laid.iter().zip(there).filter(|(_, there)| *there);
+            let kept = stands.map(|(spot, _)| WeldPick {
+                point: Some(spot.ends[0]),
+                edge: None,
+                face: None,
+                body: None,
+                index: None,
+                name: None,
+                from_edges: None,
+                source: None,
+            });
+            let kept = kept.collect();
+            s.picks.insert("point".to_owned(), kept);
+            return;
+        }
+        // (told of fewer than are picked: which is which is not known, and they stay as asked)
         if there.contains(&false) && there.len() == spots.len() {
             let kept = spots.into_iter().zip(there).filter(|(_, there)| *there).map(|(pick, _)| pick.clone()).collect();
             s.picks.insert("point".to_owned(), kept);
@@ -491,6 +510,9 @@ impl WeldSettings {
     /// asked are rounded as a design whose length unit is `mm_per_unit` mm writes them. A weld alike on
     /// both sides has a weld of its own on the other one here where that is built at another size.
     pub fn as_built(&self, notices: &[WeldNotice], mm_per_unit: f64) -> WeldSettings {
+        if let Some(laid) = self.sides_built(notices) {
+            return laid.as_built(notices, mm_per_unit);
+        }
         let round = |v: f64| to_step(v, self.size_step(mm_per_unit));
         let told = |of: fn(&WeldNotice) -> bool| notices.iter().any(of);
         let mut s = WeldSettings { size: self.sizes_built(notices, round), ..self.clone() };
@@ -591,14 +613,15 @@ impl WeldSettings {
         } else if told(|n| matches!(n, WeldNotice::SpansNotShown)) {
             s.spans = None;
         }
-        let path = notices.iter().find_map(|n| if let WeldNotice::PathLength { length } = n { Some(*length) } else { None });
+        // (of joints apart the longest: the From/To is laid on each)
+        let path = crate::weld_build::side_paths(notices).first().copied();
         let end = notices.iter().find_map(|n| if let WeldNotice::ExtentPastEnd { length } = n { Some(*length) } else { None });
         if s.spans.is_none()
             && let Some([start, length]) = s.extent
             && let Some(path) = end.or(path)
         {
             // (past the path's end it stops there; round a closed one it runs on over the start)
-            let laid = if end.is_some() { length.min(path - start) } else { length };
+            let laid = if end.is_some() || !crate::weld_build::path_closes(notices) { length.min(path - start) } else { length };
             if laid >= path - TOUCH {
                 s.extent = None;
             } else if laid < length - TOUCH && laid > 0.0 {

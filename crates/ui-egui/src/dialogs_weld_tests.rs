@@ -224,6 +224,36 @@ fn a_fillet_on_top_of_a_bevelled_t_is_ticked_kept_and_taken_off_w876b() {
     assert_eq!((bare.add_fillet, bare.size.get("a"), bare.size.get("z")), (false, None, None));
 }
 
+/// B29-U1: a weld of its own behind a web that only touches its plate: the panel is given the types that
+/// joint takes. An edge weld set there all the same is not built, and the weld list has one row for it.
+#[test]
+fn a_weld_of_its_own_behind_a_web_is_offered_as_a_fillet_or_tacks_w455() {
+    let mut app = app();
+    let picks = tee(&mut app, 0);
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = picks;
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert_eq!(state.panel.other_types, None, "one weld, nothing to choose");
+    let own = |weld_type: WeldType| {
+        let mut own = WeldPanelState::default();
+        own.pick_type(weld_type);
+        Some(Box::new(own))
+    };
+    (state.panel.both_sides, state.panel.other) = (true, own(WeldType::Fillet));
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert_eq!(state.panel.other_types, Some(vec!["fillet", "tack"]));
+
+    state.panel.other = own(WeldType::Edge);
+    follow_picks(&mut app, &mut d);
+    app.run("weld.create", request(&d).unwrap()).unwrap();
+    let list = app.run("weld.export", json!({})).unwrap();
+    let list: Value = serde_json::from_str(list["text"].as_str().unwrap()).unwrap();
+    let sides = list["welds"][0]["sides"].as_array().unwrap();
+    assert_eq!((sides.len(), &sides[0]["side"]), (1, &json!("arrow")), "{sides:?}");
+}
+
 /// W611: a butt weld 2 deep in a bent corner's cutout stays so after its first preview, and with Edit Weld on a saved
 /// one, laid on the other side; its depth and its side are asked for. The preview is stood in for by what it tells there.
 #[test]
@@ -524,6 +554,9 @@ fn weld_size_up_to_box_takes_the_next_pick_once_and_lets_go() {
     assert!(!state.panel.size_target_active && state.size_from.is_none());
     // armed, a corner picked: it is measured to (or refused) and taken out of the weld's picks
     assert!(event(&mut app, &mut d, WeldPanelEvent::SizeUpTo));
+    // (picks whose type is still to be told are all kept, armed or not)
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.type_chosen = true;
     collect_for_type(&mut d);
     d.inputs[0].items.push(reach);
     collect_for_type(&mut d);
@@ -2020,6 +2053,161 @@ fn weld_with_a_tangent_chain_is_placed_as_previewed() {
     assert!(app.session.weld_beads().is_empty(), "the previewed beads are placed, not built again");
 }
 
+/// A corner at 1, 2, 0 inches is named so in an inch design, not "25.4, 50.8, 0.0".
+#[test]
+fn a_picked_point_is_named_in_the_design_s_unit() {
+    let mut app = app();
+    let corner = Sel::Vertex { body: "Box".into(), point: cad_values::Vec3::new(25.4, 50.8, 0.0) };
+    assert_eq!(curve_name(&app, &corner).or_else(|| chip(&corner)).unwrap(), "25.4, 50.8, 0.0");
+    app.run("document.units", json!({ "units": "in" })).unwrap();
+    assert_eq!(curve_name(&app, &corner).unwrap(), "1.000, 2.000, 0.000 in");
+}
+
+/// w530: a stud 10 thick picked by its side with the box d, hidden then, at 5: the panel's symbol, the weld
+/// saved and the list give 10, and nothing counts as set on the symbol by hand.
+#[test]
+fn a_stud_made_in_the_panel_keeps_the_part_s_size_on_its_symbol_w530() {
+    use solidcraft_feature_weld::symbol_drawing::Size;
+    let mut app = app();
+    app.run("solid.box", json!({"length":80,"width":80,"height":8,"corner":[-40,-40,-8],"operation":"new","body_name":"Plate"})).unwrap();
+    app.run("solid.cylinder", json!({"base":[0,0,0],"radius":5,"height":20,"operation":"new","body_name":"Stud"})).unwrap();
+    let side = [5.0, 0.0, 10.0];
+    let index = app.session.world_state().unwrap().body("Stud").unwrap().body.nearest_face(side.into()).unwrap().1;
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = vec![Sel::Face { body: "Stud".into(), index, point: side.into() }];
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.pick_type(WeldType::Stud);
+    state.type_chosen = true;
+    // (drawn once: the panel's rows read that the pick is the stud itself)
+    rows(&mut app, &mut d, &mut Unpick(None));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(state.panel.stud_picked && state.why.is_none(), "{:?}", state.why);
+    let told = state.panel.built.clone();
+    let shown = crate::weld_panel::symbol::drawn(&state.panel).unwrap().arrow_side.unwrap().size;
+    app.run("weld.create", request(&d).unwrap()).unwrap();
+    let saved = app.session.doc.welds[0].clone();
+    assert!(saved.settings.symbol_by_hand.is_none(), "{:?}", saved.settings.symbol_by_hand);
+    let symbol = saved.settings.symbol_as_built(saved.symbol.as_ref(), &told, 1.0).unwrap();
+    for size in [shown, symbol.arrow_side.unwrap().size] {
+        assert!(matches!(size, Some(Size::Nominal(v)) if (v - 10.0).abs() < 1e-6), "{size:?}");
+    }
+    let list = app.run("weld.export", json!({})).unwrap();
+    let list: Value = serde_json::from_str(list["text"].as_str().unwrap()).unwrap();
+    assert!((list["welds"][0]["sides"][0]["size"]["d"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{list}");
+}
+
+/// W979x: a fillet made in the panel along the four lines of a sketched rectangle is all around with the circle in its symbol, and
+/// so are both of two rectangles clicked together, the one never shown too; along three of the lines it is not. Taken off
+/// by hand it stays off.
+#[test]
+fn a_new_weld_along_a_closed_sketch_path_has_its_circle_in_the_panel_w979x() {
+    let mut app = app();
+    let sketch = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let mut rectangle = |x: f64| {
+        let points = [[x, 0.0], [x + 40.0, 0.0], [x + 40.0, 30.0], [x, 30.0], [x, 0.0]];
+        let made = app.run("sketch.line", json!({ "points": points })).unwrap();
+        let curves = made["curves"].as_array().unwrap().clone();
+        curves.iter().map(|id| Sel::ExternalSketchCurve { sketch, id: id.as_str().unwrap().to_owned() }).collect::<Vec<_>>()
+    };
+    let (one, two) = (rectangle(0.0), rectangle(100.0));
+    app.run("sketch.finish", json!({})).unwrap();
+    let both: Vec<Sel> = one.iter().chain(&two).cloned().collect();
+    for (what, items, by_hand, want) in [
+        ("closed", one.clone(), false, vec![true]),
+        ("three lines", one[..3].to_vec(), false, vec![false]),
+        ("two", both, false, vec![true, true]),
+        ("taken off", one, true, vec![false]),
+    ] {
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        d.inputs[0].items = items;
+        collect_for_type(&mut d);
+        follow_picks(&mut app, &mut d);
+        follow_picks(&mut app, &mut d);
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        assert_eq!(state.panel.all_around, want[0] || by_hand, "{what}: {:?}", state.why);
+        if by_hand {
+            state.panel.all_around = false;
+            follow_picks(&mut app, &mut d);
+        }
+        assert!(!event(&mut app, &mut d, WeldPanelEvent::Done), "{what}: {:?}", d.error);
+        let made = |w: &solidcraft_engine::doc::weld::WeldRecord| (w.settings.all_around, w.symbol.as_ref().is_some_and(|symbol| symbol.all_round));
+        let got: Vec<(bool, bool)> = app.session.doc.welds.iter().map(made).collect();
+        assert_eq!(got, want.iter().map(|&on| (on, on)).collect::<Vec<_>>(), "{what}");
+        while !app.session.doc.welds.is_empty() {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+    }
+}
+
+/// B16-U1: a side chosen before the joint is read holds Done. A solid stud has no other side: the weld is
+/// back on the arrow side, the panel says why and Done is not carried out; a T has one, kept as chosen.
+#[test]
+fn weld_side_the_joint_has_not_is_said_and_holds_done_w447() {
+    let mut app = app();
+    app.run("solid.box", json!({"length":80,"width":80,"height":8,"corner":[160,-40,-8],"operation":"new","body_name":"Plate"})).unwrap();
+    app.run("solid.cylinder", json!({"base":[200,0,0],"radius":10,"height":40,"operation":"new","body_name":"Stud"})).unwrap();
+    let foot = [210.0, 0.0, 0.0];
+    let index = app.session.world_state().unwrap().body("Stud").unwrap().body.nearest_edge(foot.into(), 1e-6).unwrap().unwrap().0;
+    let stud = vec![Sel::Edge { body: "Stud".into(), index, point: foot.into() }];
+    for (what, items, has) in [("stud", stud, false), ("T", tee(&mut app, 0), true)] {
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        d.inputs[0].items = items;
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.type_chosen = true;
+        state.panel.side = 1;
+        d.op_auto.pending = false;
+        hold_unread(&mut d, true);
+        assert!(d.op_auto.pending, "{what}: Done waits");
+        d.op_auto.ok_waiting = Some(false);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert!(state.panel.joint_unread && state.panel.bead_unread, "{what}");
+        let running = follow_picks(&mut app, &mut d);
+        hold_unread(&mut d, running);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert!(!state.panel.joint_unread && !state.panel.bead_unread, "{what}: read");
+        assert_eq!((state.panel.side, state.panel.both_sides), (usize::from(has), false), "{what}: {:?}", state.why);
+        assert_eq!((state.side_lost.is_none(), d.op_auto.ok_waiting.is_some()), (has, has), "{what}");
+        // built again on the arrow side it is still said, until the picks go
+        follow_picks(&mut app, &mut d);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert_eq!(state.side_lost.is_none(), has, "{what}");
+        d.inputs[0].items.clear();
+        follow_picks(&mut app, &mut d);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert!(state.side_lost.is_none(), "{what}");
+    }
+}
+
+/// B18-U6: All around on a solid web is on both its sides, so the side chosen is held while it is on,
+/// with Done not held up; taken off, the side is back as it was.
+#[test]
+fn weld_all_around_gives_the_side_chosen_back_w448() {
+    let mut app = app();
+    let items = tee(&mut app, 0);
+    for chosen in [(0, true), (1, false)] {
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        d.inputs[0].items.clone_from(&items);
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.type_chosen = true;
+        (state.panel.side, state.panel.both_sides) = chosen;
+        for around in [false, true, false] {
+            let Kind::Weld(state) = &mut d.kind else { panic!() };
+            state.panel.all_around = around;
+            d.op_auto.ok_waiting = Some(false);
+            // (the parts read, built, then built again with the side the joint gave)
+            for _ in 0..4 {
+                follow_picks(&mut app, &mut d);
+            }
+            assert!(d.op_auto.ok_waiting.is_some(), "{chosen:?}, all around {around}: Done is not held");
+            let Kind::Weld(state) = &d.kind else { panic!() };
+            let (shown, held) = if around { ((0, false), Some(chosen)) } else { (chosen, None) };
+            assert_eq!((state.panel.side, state.panel.both_sides), shown, "all around {around}: {:?}", state.why);
+            assert_eq!((state.panel.side_kept, state.side_lost), (held, None), "{chosen:?}, all around {around}");
+            assert_eq!(state.panel.no_other_side.is_some(), around, "{chosen:?}");
+        }
+    }
+}
+
 /// W596: an edited edge weld whose loop is opened by taking an edge off is no longer all around; an edited fillet
 /// keeps the mark it was saved with.
 #[test]
@@ -2036,6 +2224,46 @@ fn an_edge_taken_off_an_edited_loop_takes_all_around_with_it_w596() {
     }
 }
 
+/// W596: an edited edge weld round a mitre, whose seam only its bead tells to be a ring, with another pick on it: the
+/// joint is read as open long before the bead is built, and All around stays until the bead itself is open. It
+/// stays too while every pick is taken out on the way to another.
+#[test]
+fn an_edited_ring_keeps_all_around_until_its_bead_is_open_w596() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let items = tee(&mut app, 0);
+    d.inputs[0].items.clone_from(&items);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.pick_type(WeldType::Edge);
+    state.editing = Some(1);
+    (state.panel.closed_run, state.panel.all_around) = (true, true);
+    // the joint is read, its bead still being built (its slot is held here, as by the thread that builds)
+    let joint = Joint {
+        picks: joint_key(state, &items),
+        closed: false,
+        round_gap: false,
+        no_other: None,
+        other_types: None,
+        other_inside: false,
+        no_around: false,
+        around: false,
+    };
+    let building: Slot<Built> = Slot::default();
+    state.jobs.build = Some(("before".into(), building.clone()));
+    state.jobs.joint = Some(Arc::new(Mutex::new(Some(joint.clone()))));
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert_eq!((&state.joint_read, state.bead_read.as_str()), (&joint.picks, ""), "the joint is read, the bead not");
+    assert!(state.panel.all_around, "only the bead tells");
+    take_joint(state, &joint, false, None);
+    assert!(!state.panel.all_around, "the bead is open");
+
+    (state.panel.closed_run, state.panel.all_around, state.jobs.build) = (true, true, None);
+    d.inputs[0].items.clear();
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!((state.panel.closed_run, state.panel.all_around), (false, true), "nothing picked");
+}
 
 /// B19-U2, B19-U5, B21-U4, B21-U5: a bar and the plate it lies on clicked for a butt weld: the panel takes
 /// Flare-bevel by itself, never showing the V's refusal, and draws the flare; Both draws the two channels.
@@ -2143,6 +2371,137 @@ fn weld_panel_lists_the_welds_made_and_opens_one_again() {
     assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
     assert_eq!(app.session.doc.welds.len(), 2);
     assert_eq!(listed(&app, &mut d).len(), 2);
+}
+
+/// W125: a weld alike a saved one that it runs on into (the fillets on two edges of a post's foot,
+/// 20 x 20, that meet at a corner; the back edge meets the front one nowhere) is offered to be fused
+/// with it. The offer changes nothing by itself: a new weld goes into the saved one at Done, and so
+/// does an edited one into a weld made before it, one undo step.
+#[test]
+fn a_weld_that_runs_on_into_a_saved_one_alike_is_offered_to_be_fused() {
+    let mut app = app();
+    app.run("solid.box", json!({"length":60,"width":60,"height":8,"corner":[-30,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+    app.run("solid.box", json!({"length":20,"width":20,"height":30,"corner":[-10,-10,0],"operation":"new","body_name":"Post"})).unwrap();
+    let post = app.session.world_state().unwrap().body("Post").unwrap().body.clone();
+    let foot = |at: [f64; 3]| Sel::Edge { body: "Post".into(), index: post.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0, point: at.into() };
+    let (front, right, back) = (foot([0.0, -10.0, 0.0]), foot([10.0, 0.0, 0.0]), foot([0.0, 10.0, 0.0]));
+    let opened = |app: &mut SolveApp, pick: &Sel| {
+        let mut d = Dialog::for_command(app, "weld.create").unwrap();
+        d.inputs[0].items = vec![pick.clone()];
+        follow_picks(app, &mut d);
+        d
+    };
+    let offer = |d: &Dialog| {
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert!(state.why.is_none(), "{:?}", state.why);
+        state.fuse.as_ref().map(|offer| offer.id)
+    };
+    let placed = |app: &mut SolveApp, d: &Dialog| app.run("weld.create", request(d).unwrap()).unwrap()["id"].as_u64().unwrap();
+    let d = opened(&mut app, &front);
+    assert_eq!(offer(&d), None, "no weld to touch");
+    let first = placed(&mut app, &d);
+    assert_eq!(offer(&opened(&mut app, &back)), None, "the front and the back weld do not touch");
+    // another size: touching, not alike
+    let mut d = opened(&mut app, &right);
+    assert_eq!(offer(&d), Some(first));
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.size.a = "4".into();
+    follow_picks(&mut app, &mut d);
+    assert_eq!(offer(&d), None);
+
+    // a new weld goes into the saved one
+    let mut d = opened(&mut app, &right);
+    let before = app.session.doc.clone();
+    fuse_touching(&app, &mut d);
+    follow_picks(&mut app, &mut d);
+    assert_eq!(offer(&d), None);
+    assert_eq!(app.session.doc, before, "nothing changes before Done");
+    assert_eq!(placed(&mut app, &d), first);
+    let lines = |app: &SolveApp| app.session.doc.welds.iter().map(|w| (w.id, w.settings.picks["line"].len())).collect::<Vec<_>>();
+    assert_eq!(lines(&app), [(first, 2)]);
+
+    // an edited weld goes into the one made before it
+    let d = opened(&mut app, &back);
+    let second = placed(&mut app, &d);
+    edit(&mut app, second);
+    let mut d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    follow_picks(&mut app, &mut d);
+    assert_eq!(offer(&d), Some(first));
+    // which says what is not kept of the edited one, which goes (W599)
+    let lost = |app: &SolveApp| {
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        not_kept(app, state)
+    };
+    assert_eq!(lost(&app), None, "W2 has no name or place of its own");
+    app.session.doc_mut().welds[0].label = Some("Rim".into());
+    app.run("weld.symbol.place", json!({ "id": first, "offset": [5.0, 10.0, 0.0], "along": 0.2 })).unwrap();
+    assert_eq!(lost(&app), None, "the first keeps its own");
+    app.run("weld.symbol.place", json!({ "id": second, "offset": [5.0, 10.0, 0.0], "along": 0.2 })).unwrap();
+    assert!(lost(&app).is_some_and(|said| said.ends_with("Not kept of W2: where its symbol was put.")), "{:?}", lost(&app));
+    app.session.doc_mut().welds[1].label = Some("Edge".into());
+    assert!(lost(&app).is_some_and(|said| said.ends_with(": its name and where its symbol was put.")), "{:?}", lost(&app));
+    app.session.doc_mut().welds[0].symbol_deleted = true;
+    assert!(lost(&app).is_some_and(|said| said.ends_with(" and its symbol.")), "{:?}", lost(&app));
+    app.session.doc_mut().welds[0].symbol_deleted = false;
+    fuse_touching(&app, &mut d);
+    follow_picks(&mut app, &mut d);
+    assert_eq!(offer(&d), None);
+    assert_eq!(lines(&app), [(first, 2), (second, 1)]);
+    assert_eq!(placed(&mut app, &d), first);
+    assert_eq!(lines(&app), [(first, 3)]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(lines(&app), [(first, 2), (second, 1)]);
+    // the next bead of the panel replaces no weld
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    applied_again(&app, state);
+    assert!(request(&d).unwrap().get("replace").is_none());
+}
+
+/// W125, W596b: butt welds on two walls of a box section's end that meet (60 x 60 x 4, 2 apart), clicked one after the
+/// other: the second is offered to be fused with the first, and is then one weld with it.
+#[test]
+fn a_butt_weld_on_the_next_wall_is_offered_to_be_fused_w599() {
+    let mut app = app();
+    for (name, x) in [("A", 0), ("B", 82)] {
+        app.run("solid.box", json!({"length":80,"width":60,"height":60,"corner":[x,0,0],"operation":"new","body_name":name})).unwrap();
+    }
+    app.run("solid.box", json!({"length":164,"width":52,"height":52,"corner":[-1,4,4],"operation":"cut","targets":["A","B"]})).unwrap();
+    let opened = |app: &mut SolveApp, [y, z]: [f64; 2]| {
+        let mut d = Dialog::for_command(app, "weld.create").unwrap();
+        let world = app.session.world_state().unwrap();
+        let wall = |body: &str, x: f64| {
+            let index = world.body(body).unwrap().body.nearest_face([x, y, z].into()).unwrap().1;
+            Sel::Face { body: body.into(), index, point: [x, y, z].into() }
+        };
+        d.inputs[0].items = vec![wall("A", 40.0), wall("B", 122.0)];
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.type_chosen = true;
+        state.panel.pick_type(crate::weld_panel::WeldType::Butt);
+        // (once more for the groove read from the plates)
+        for _ in 0..3 {
+            follow_picks(app, &mut d);
+        }
+        d
+    };
+    let offer = |d: &Dialog| {
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert!(state.why.is_none(), "{:?}", state.why);
+        state.fuse.as_ref().map(|offer| offer.id)
+    };
+    let placed = |app: &mut SolveApp, d: &Dialog| app.run("weld.create", request(d).unwrap()).unwrap()["id"].as_u64().unwrap();
+    let d = opened(&mut app, [30.0, 60.0]);
+    assert_eq!(offer(&d), None, "no weld to touch");
+    let top = placed(&mut app, &d);
+    assert_eq!(offer(&opened(&mut app, [30.0, 0.0])), None, "the wall opposite");
+    let mut d = opened(&mut app, [0.0, 30.0]);
+    assert_eq!(offer(&d), Some(top));
+    fuse_touching(&app, &mut d);
+    for _ in 0..3 {
+        follow_picks(&mut app, &mut d);
+    }
+    assert_eq!(offer(&d), None);
+    assert_eq!(placed(&mut app, &d), top);
+    assert_eq!(app.session.doc.welds.iter().map(|w| (w.id, w.settings.picks["groove"].len())).collect::<Vec<_>>(), [(top, 4)]);
 }
 
 /// The fillet's Tangent Chain (offered with the curved bead builder on): ticked, one edge of a rim
@@ -2499,6 +2858,25 @@ fn weld_from_to_past_the_end_of_the_path_is_previewed_once() {
     assert_eq!(first.1, Some(json!(["500", "50"])));
     follow_picks(&mut app, &mut d);
     assert_eq!(asked(&d), first, "the same request, not built again");
+
+    // Intermittent on before any preview, no count typed (B27-U11): the weld whole tells its path first,
+    // then the lengths are counted along it. Round the seam 301.6 / 40 = 7 have their gap (an open
+    // path that long takes 8); previewed, they stay as counted
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = vec![end("Low", 1.0), end("High", -1.0)];
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.pick_type(WeldType::Butt);
+    state.panel.spans = true;
+    assert!(request(&d).is_err_and(|why| why.contains("path")));
+    let mut previewed = String::new();
+    for step in 0..3 {
+        follow_picks(&mut app, &mut d);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert!(state.panel.spans && state.panel.path_closes, "{step}: {:?}", state.why);
+        assert_eq!(request(&d).unwrap()["spans"]["count"], 7, "{step}");
+        assert!(step < 2 || state.previewed == previewed, "not asked for by turns");
+        previewed = state.previewed.clone();
+    }
 }
 
 /// 6a: From/To is sent as [start, length] on the types that build it (an empty start is 0), and

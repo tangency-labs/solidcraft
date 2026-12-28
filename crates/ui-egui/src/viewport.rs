@@ -9479,8 +9479,8 @@ pub(crate) fn component_selection(app: &SolveApp, body: &str) -> Sel {
 
 /// A pick for the open dialog's active input (a click, or a Select Other row).
 pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
-    // While OK computes, the dialog's inputs hold.
-    if app.applying.is_some() {
+    // While OK computes, the dialog's inputs hold; so do a weld's while its tacks are ticked.
+    if app.applying.is_some() || crate::dialogs_weld::ticking(app) {
         return;
     }
     // Press Pull's first pick of a curved face, a chamfer's face or an edge reopens it as an
@@ -9582,6 +9582,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
     }
     crate::dialogs_assembly::resolve_alignment_order(&app.session, &mut d, None);
     crate::model_notes::picked(&mut d, hit);
+    crate::dialogs_weld::picked_where(&mut d, hit);
     crate::model_gdt::picked(&mut d, hit);
     if let crate::dialogs::Kind::PathPlane { sketch, .. } = &mut d.kind {
         *sketch = match hit {

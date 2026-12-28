@@ -218,9 +218,7 @@ fn named_side(body: &Body, c: &Corner, pick: &Picked) -> Option<usize> {
             (true, true) => c.edges[k] == pick.index,
             (true, false) => outer(pick.index, f),
             (false, true) => f == pick.index,
-            (false, false) => {
-                f == pick.index || edges.iter().enumerate().any(|(e, (faces, _))| faces.contains(&(pick.index as u32)) && outer(e, f))
-            }
+            (false, false) => f == pick.index || edges.iter().enumerate().any(|(e, (faces, _))| faces.contains(&(pick.index as u32)) && outer(e, f)),
         }
     })
 }

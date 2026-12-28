@@ -11,9 +11,9 @@ use cad_geom::vector::clamped_acos;
 use std::cell::{Cell, RefCell};
 
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::{EdgeCurve, PointClass};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::End;
+use solidcraft_kernel::{EdgeCurve, PointClass};
 
 use crate::stock::{Face, Part, Rim};
 use crate::surf::Surf;
@@ -1351,9 +1351,9 @@ impl<'a> Tracer<'a> {
                 // leg only clips a corner of the opening)
                 let opening = || {
                     self.running.get()[usize::from(which == "seat")]
-                        && [BEYOND, CLIPPED].iter().any(|&past| {
-                            matches!(part.body.classify_point(cut.at(s + cut.step(past)) - n * INTO), Ok(PointClass::Outside))
-                        })
+                        && [BEYOND, CLIPPED]
+                            .iter()
+                            .any(|&past| matches!(part.body.classify_point(cut.at(s + cut.step(past)) - n * INTO), Ok(PointClass::Outside)))
                 };
                 if self.lies_beyond(&data, rim.edge, on, on - n * INTO) || opening() {
                     lay(&mut leg, toe, cut.at(toe), None);

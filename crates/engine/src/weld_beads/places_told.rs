@@ -39,9 +39,8 @@ mod tests {
     #[test]
     fn what_a_symbol_set_by_hand_says_goes_with_the_moved_parts_w661() {
         let mut s = crate::Session::default();
-        let plate = |name: &str, z: f64| {
-            json!({"length": 100, "width": 40, "height": 8, "corner": [-50, -20, z], "operation": "new", "body_name": name})
-        };
+        let plate =
+            |name: &str, z: f64| json!({"length": 100, "width": 40, "height": 8, "corner": [-50, -20, z], "operation": "new", "body_name": name});
         s.execute("solid.box", &plate("Plate", 0.0)).unwrap();
         for (x, d) in [(-30, 12), (30, 14)] {
             s.execute("solid.hole", &json!({"position": [x, 0, 8], "direction": [0, 0, -1], "diameter": d, "targets": ["Plate"]})).unwrap();

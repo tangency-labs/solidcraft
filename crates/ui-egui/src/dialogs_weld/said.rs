@@ -102,11 +102,8 @@ fn values<'a>(english: &'a str, text: &'a str) -> Option<Vec<(&'a str, &'a str)>
     let mut values = Vec::new();
     while let Some((name, after)) = english.strip_prefix('{').and_then(|named| named.split_once('}')) {
         let (words, next) = after.split_at(after.find('{').unwrap_or(after.len()));
-        let end = if next.is_empty() {
-            rest.strip_suffix(words)?.len()
-        } else {
-            length(rest).filter(|_| words == " ").or_else(|| rest.find(words))?
-        };
+        let end =
+            if next.is_empty() { rest.strip_suffix(words)?.len() } else { length(rest).filter(|_| words == " ").or_else(|| rest.find(words))? };
         let value = &rest[..end];
         if value.is_empty() || (name != "said" && value.contains(". ")) {
             return None;

@@ -334,12 +334,9 @@ fn a_length_of_a_path_and_shaped_ends_build_as_on_parts() {
 #[test]
 fn a_taper_on_unequal_legs_is_as_long_as_the_bead_is_high() {
     let straight = lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0)]);
-    for (legs, degrees, flip_side, flip_up) in [
-        ([6.0, 10.0], 90.0_f64, false, false),
-        ([10.0, 6.0], 90.0, true, false),
-        ([6.0, 10.0], 90.0, false, true),
-        ([6.0, 10.0], 60.0, false, false),
-    ] {
+    for (legs, degrees, flip_side, flip_up) in
+        [([6.0, 10.0], 90.0_f64, false, false), ([10.0, 6.0], 90.0, true, false), ([6.0, 10.0], 90.0, false, true), ([6.0, 10.0], 60.0, false, false)]
+    {
         let angle = degrees.to_radians();
         let section = FloatSection::Fillet { legs, angle, flip_side, flip_up };
         let got = float_weld_ended(&straight, UP, &section, &flat(), [End::Taper; 2]).unwrap();

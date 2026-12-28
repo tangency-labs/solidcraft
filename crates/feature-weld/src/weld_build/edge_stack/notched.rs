@@ -9,7 +9,7 @@
 
 use solidcraft_kernel::{Body, EdgeCurveKind, affine};
 
-use super::{BuiltWeld, FoundJoint, JointKind, Picked, Result, TOUCH, WeldNotice, caps, faces_of, in_line};
+use super::{BuiltWeld, FoundJoint, JointKind, Picked, Result, TOUCH, WeldNotice, caps, edge_not_picked, faces_of, in_line, not_picked};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_build::{
     arr, find_joints, joints_between, lengths, let_in, mitre, mitre_picked, openings, picked, run_length, slot_of, slots, to_segment, touching_mitre,
@@ -40,6 +40,14 @@ pub(crate) struct Past {
 }
 
 impl Past {
+    /// `s` with this piece picked instead of its own.
+    pub(crate) fn alone(&self, s: &WeldSettings) -> WeldSettings {
+        let mut one = s.clone();
+        one.picks.retain(|group, _| group == "start");
+        self.added(&mut one);
+        one
+    }
+
     fn added(&self, s: &mut WeldSettings) {
         add(s, &self.picks);
     }
@@ -57,6 +65,11 @@ impl Row {
         self.mitre && self.own.len() + self.past.len() > 1
     }
 
+    /// What the user is told of the pieces nobody picked.
+    pub(crate) fn told(&self) -> Option<WeldNotice> {
+        let bare: Vec<[[f64; 3]; 2]> = self.past.iter().map(|past| past.run).collect();
+        if self.mitre { edge_not_picked(&bare) } else { not_picked(&bare) }
+    }
 }
 
 /// The edge weld `s`, laid in lengths, with the pieces of its joints past a notch picked too, for the build alone; `None`

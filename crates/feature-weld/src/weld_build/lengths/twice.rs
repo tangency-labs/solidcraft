@@ -2,12 +2,12 @@
 //! foot's edge, once by the two faces; B30-9: once all around, once along the tangent chain).
 //! [`crate::weld::place_taken`] compares picks; this compares the runs the beads were laid along.
 
-use solidcraft_kernel::Body;
+use solidcraft_kernel::{Body, BoolOp};
 
 use super::{ALONG, Path, RUNS_ON, arr, dot, halves, off_bead, paths, row_of, runs_along, two_beads, whole, whole_of};
 use crate::weld::WeldSettings;
-use crate::weld_build::{Asking, BuiltWeld, WeldEdit, WeldNotice};
 use crate::weld_build::studs_apart::{Foot, foot};
+use crate::weld_build::{Asking, BuiltWeld, WeldEdit, WeldNotice, boxes_cross};
 
 /// The runs a weld was laid along, a fillet's two sides each its own, with its beads; of a stud weld,
 /// which has none, its studs' feet, each with its stud's number.
@@ -59,13 +59,41 @@ impl LaidRuns {
 
     /// Whether both welds lie along a stretch of one run: beads of one type, on the same joint and
     /// side. Not two that meet end to end, or cross at a corner, nor two rows whose lengths lie
-    /// between each other's.
+    /// between each other's, nor the two sides of a bar standing on its edge: one line is the root of
+    /// both corners there, and the beads only touch along it. Two stud welds: whether the foot
+    /// of a stud of one overlaps one of the other's (#24180: "Two welds can't sit in the same place").
     pub fn on_same_joint(&self, other: &Self) -> bool {
         if !self.studs_over(other).is_empty() {
             return true;
         }
         let beads = [self.beads.as_slice(), other.beads.as_slice()];
         self.runs.iter().any(|(kind, one)| other.runs.iter().any(|(k, two)| k == kind && share(one, two, beads)))
+            && self.beads.iter().any(|a| other.beads.iter().any(|b| overlap(a, b)))
+    }
+
+    /// Whether these beads lie along the runs of `other` wherever its own do (W125).
+    pub fn covers(&self, other: &Self) -> bool {
+        let beads = [self.beads.as_slice(), other.beads.as_slice()];
+        !other.runs.iter().any(|(_, run)| {
+            let missed = |s: f64| off_bead(beads[1], run.at(s)) <= ALONG && off_bead(beads[0], run.at(s)) > ALONG;
+            longest(run, &[], beads, missed) > ALONG
+        })
+    }
+}
+
+/// Whether the beads `a` and `b` lie in one another, by the share that makes two crossing beads one
+/// ([`crate::weld_build::crossings_joined`]). Where the kernel cannot say, they do: their runs are one.
+fn overlap(a: &Body, b: &Body) -> bool {
+    if !boxes_cross(a, b) {
+        return false;
+    }
+    match solidcraft_kernel::boolean(a, b, BoolOp::Intersect) {
+        Ok(None) => false,
+        Ok(Some(common)) => match (a.volume_at(1e-9), b.volume_at(1e-9), common.volume_at(1e-9)) {
+            (Some(u), Some(v), Some(shared)) => shared > 1e-3 * u.min(v),
+            _ => true,
+        },
+        Err(_) => true,
     }
 }
 

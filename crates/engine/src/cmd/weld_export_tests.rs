@@ -1,6 +1,6 @@
 use super::*;
 use solidcraft_derive::json;
-use solidcraft_doc::weld::{WeldNdt, WeldOtherSide, WeldSection};
+use solidcraft_doc::weld::{WeldNdt, WeldSection};
 
 fn run(s: &mut Session, p: Value) -> Value {
     s.execute(CMD, &p).unwrap_or_else(|e| panic!("{CMD}: {e}"))
@@ -108,7 +108,7 @@ fn the_json_list_holds_each_weld_with_its_sides_and_null_for_what_no_record_hold
         "filler": "ISO 14341-A G 3Si1", "tail_text": null, "root_insert": null, "joint_length_mm": null, "deposited_length_mm": null,
         "passes": [1, 2, 3], "layer_count": 3, "pass_total": 6, "sides": [with("arrow"), with("other")],
         "status": null, "status_reason": null, "density_kg_m3": null, "mass_kg": null, "spots_or_studs": null, "symbol_standard": "iso2553_2019_a",
-        "field_weld": false, "all_around": false, "symbol_look": null, "bead_colour": null, "finishing": null, "symbol_text": null, "three_sides": false,
+        "field_weld": false, "all_around": false, "symbol_look": null, "bead_colour": null, "finishing": null, "symbol_text": null, "three_sides": false, "review": null,
     });
     assert_eq!(welds[1], expected);
     // A continuous weld on one side with nothing else entered: every key is there, and null.
@@ -139,7 +139,10 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
                   density_kg_m3,mass_kg,symbol_standard,field_weld,all_around,symbol_colour,symbol_line_width_pt,symbol_font,\
                   symbol_font_size_pt,bead_colour,finishing,three_sides";
     let rows = records(text);
-    assert_eq!(rows[0], header.split(',').chain(["spots_or_studs", "symbol_text", "run_sizes_mm"]).chain(["root_insert"]).collect::<Vec<_>>());
+    assert_eq!(
+        rows[0],
+        header.split(',').chain(["spots_or_studs", "symbol_text", "run_sizes_mm", "review"]).chain(["root_insert"]).collect::<Vec<_>>()
+    );
     assert!(text.starts_with("\"id\",\"number\"") && text.ends_with("\"\"\n") && !text.contains('\r'), "{text}");
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|row| row.len() == rows[0].len()));
@@ -189,6 +192,32 @@ fn a_root_insert_is_in_the_list_w878() {
     assert_eq!(rows[1][at], "consumable insert 3 mm 308L");
 }
 
+/// A weld to GOST 2.312-72 has no symbol until the joint standard's number and the weld's code are given: the reply and the
+/// status say which is not, and the list has no text. With both the list gives the text the symbol is drawn with, on
+/// each row of the CSV.
+#[test]
+fn a_gost_weld_names_the_text_it_lacks_and_lists_the_text_of_its_symbol() {
+    let mut s = Session::default();
+    let gost = serde_json::json!({"symbol_standard":"gost_2_312_72","size":{"z":5},"joint_standard":"5264-80"});
+    let p = crate::tests::tee_weld(&mut s, 0, gost);
+    let made = s.execute("weld.create", &p).unwrap();
+    let missing = "Symbol standard: GOST 2.312-72 has no symbol for this weld: the weld code is not given.";
+    assert!(made["notes"].as_array().unwrap().contains(&json!(missing)), "{made}");
+    let id = made["id"].as_u64().unwrap();
+    let status = s.execute("weld.status", &serde_json::json!({"id": id})).unwrap();
+    assert!(status["welds"][0]["notices"].as_array().unwrap().contains(&json!(missing)), "{status}");
+    let listed = |s: &mut Session, p: Value| -> Value { serde_json::from_str(run(s, p)["text"].as_str().unwrap()).unwrap() };
+    assert!(listed(&mut s, json!({}))["welds"][0]["symbol_text"].is_null());
+
+    let mut p = p;
+    (p["replace"], p["weld_code"]) = (id.into(), "Т1".into());
+    let made = s.execute("weld.create", &p).unwrap();
+    assert!(!made.to_string().contains("has no symbol"), "{made}");
+    assert_eq!(listed(&mut s, json!({}))["welds"][0]["symbol_text"], json!("ГОСТ 5264-80-Т1-◺5"));
+    let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    let column = rows[0].iter().position(|name| name == "symbol_text").unwrap();
+    assert_eq!(rows[1][column], "ГОСТ 5264-80-Т1-◺5");
+}
 
 /// Text goes out as entered: other scripts, separators and quotes stay in their field,
 /// and a field a spreadsheet would run as a formula is written as text.
@@ -340,6 +369,96 @@ fn an_intermittent_fillet_deposits_the_lengths_laid() {
     assert_eq!((rows[1][at].as_str(), rows[2][at + 1].as_str()), ("40.0", "25.0"));
 }
 
+/// W570: a weld round a tab 20 x 6 in a slot 20.6 x 6.6 in a plate 10 thick, made by command in a design in millimetres
+/// and in inches: weld.status says it is built, the beads drawn and the mass listed are the volume worked out by hand,
+/// and the symbol gives the depth asked and, round a flush tab, the all-around mark. The gap is 15.96 mm2: 159.6 mm3
+/// through, 63.84 4 deep, 101.346 a quarter of an inch deep; under a tab 2 below the top 120 x 2 more, 399.6, and
+/// 50.673 an eighth of an inch deep. A flat edge weld 3 wide is (23.3 x 9.3 - 17.3 x 3.3) x 0.2 = 31.92 mm3, one an eighth
+/// of an inch wide (23.475 x 9.475 - 17.125 x 3.125) x 0.2 = 33.782. An edge weld's symbol has no number for its width: the one
+/// it can have is the thickness s of its weld metal (ISO 2553:2019 5.10, W639).
+#[test]
+fn a_weld_round_a_tab_is_built_drawn_and_listed_alike_in_both_units_w570() {
+    use serde_json::json;
+    use solidcraft_feature_weld::symbol_drawing::Size;
+    let rows = [
+        ("mm", "butt", 10.0, json!({}), 159.6, None),
+        ("mm", "butt", 10.0, json!({"size":{"h":1,"s":4},"penetration":"partial"}), 63.84, Some(4.0)),
+        ("in", "butt", 10.0, json!({}), 159.6, None),
+        ("in", "butt", 10.0, json!({"size":{"h":"1 mm","s":0.25},"penetration":"partial"}), 101.346, Some(6.35)),
+        ("in", "butt", 10.0, json!({"size":{"h":"1 mm","s":"4 mm"},"penetration":"partial"}), 63.84, Some(4.0)),
+        ("mm", "edge", 10.0, json!({"size":{"w":3}}), 31.92, None),
+        ("in", "edge", 10.0, json!({"size":{"w":"1/8"}}), 33.782, None),
+        ("mm", "plug", 8.0, json!({}), 399.6, None),
+        ("mm", "plug", 8.0, json!({"size":{"s":3}}), 47.88, Some(3.0)),
+        ("in", "plug", 8.0, json!({"size":{"s":0.125}}), 50.673, Some(3.175)),
+        ("mm", "plug", 14.0, json!({}), 159.6, None),
+    ];
+    let mut wrong = Vec::new();
+    for (units, kind, top, asked, want, size) in rows {
+        let what = format!("{kind}, {units}, the tab up to {top}, {asked}");
+        let mut s = Session::default();
+        for (name, lo, hi, how) in [
+            ("Plate", [-50.0, -40.0, 0.0], [50.0, 40.0, 10.0], json!({"operation":"new","body_name":"Plate"})),
+            ("Slot", [-10.3, -3.3, -1.0], [10.3, 3.3, 11.0], json!({"operation":"cut","targets":["Plate"]})),
+            ("Tab", [-10.0, -3.0, -20.0], [10.0, 3.0, top], json!({"operation":"new","body_name":"Tab"})),
+        ] {
+            let mut p = json!({"name":name,"corner":lo,"length":hi[0] - lo[0],"width":hi[1] - lo[1],"height":hi[2] - lo[2]});
+            p.as_object_mut().unwrap().extend(how.as_object().unwrap().clone());
+            s.execute("solid.box", &p).unwrap();
+        }
+        if units == "in" {
+            s.execute("document.units", &json!({"units":"in"})).unwrap();
+        }
+        let world = s.world_state().unwrap();
+        let pick = |name: &str, p: [f64; 3]| {
+            let (_, index) = world.body(name).unwrap().body.nearest_face(p.into()).unwrap();
+            json!({"body":name,"index":index,"face":p})
+        };
+        let group = match kind {
+            "butt" => "groove",
+            "edge" => "line",
+            _ => "hole",
+        };
+        // (a proud tab's top is another weld's: its slot by the wall)
+        let picks = if top > 10.0 {
+            json!([pick("Plate", [4.0, 3.3, 5.0])])
+        } else {
+            json!([pick("Plate", [30.0, 8.0, 10.0]), pick("Tab", [4.0, 1.0, top])])
+        };
+        let mut weld = json!({"weld_type":kind,"face":"flat","density":7850,"picks":{group:picks}});
+        weld.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
+        if let Err(why) = s.execute("weld.create", &weld) {
+            wrong.push(format!("{what}: refused: {why}"));
+            continue;
+        }
+        let status = s.execute("weld.status", &json!({})).unwrap();
+        let drawn: f64 = s.weld_beads().iter().map(|bead| bead.body.volume_at(1e-9).unwrap()).sum();
+        let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+        let listed = &list["welds"][0];
+        let symbol = s.doc.welds[0].symbol.clone().unwrap();
+        let shown = symbol.arrow_side.as_ref().and_then(|side| side.size);
+        let depth = match shown {
+            Some(Size::ButtPenetration(v) | Size::Nominal(v)) => Some(v),
+            _ => None,
+        };
+        let round = kind != "plug";
+        for (holds, told) in [
+            (status["welds"][0]["status"] == "built", format!("status {status}")),
+            ((drawn - want).abs() < 1e-3, format!("{drawn} mm3 drawn, not {want}")),
+            (near(&listed["mass_kg"], want * 1e-9 * 7850.0), format!("{want} mm3 listed as {}", listed["mass_kg"])),
+            (listed["all_around"] == json!(round) && symbol.all_round == round, format!("all around: {listed}, {symbol:?}")),
+            (
+                shown.is_some() == size.is_some() && depth.zip(size).is_none_or(|(a, b): (f64, f64)| (a - b).abs() < 1e-9),
+                format!("the symbol's size {shown:?}, not {size:?}"),
+            ),
+        ] {
+            if !holds {
+                wrong.push(format!("{what}: {told}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
 
 
 
@@ -390,6 +509,79 @@ fn an_edge_weld_s_thickness_is_not_in_its_mass_w639() {
     }
 }
 
+/// W100, W101, W102: a flat fillet of legs 5 on both sides of a web 60 long (y -30 to 30) on a base
+/// 40 long (y -20 to 20) has a joint of 40, deposits 40 a side and 80 in all, and at 7850 kg/m³
+/// weighs 2 x 12.5 mm² x 40 mm = 1000 mm³ = 1e-6 m³, 0.00785 kg. On one side, a From/To of 20 from 5
+/// deposits 20, one from 30 stops at the joint's end after 10. Suppressed, no bead lies there to
+/// weigh; the joint stays as long.
+/// W62: a web 40 long bevelled 5 x 45° at its +x foot, welded from both sides, is the bevel and a
+/// fillet behind the web, each as long as it is laid: the bevel 40, the fillet 30, cut short by a rib
+/// 10 wide that stands behind the web at its end. A symbol given with that weld is kept as given (W470).
+#[test]
+fn a_continuous_fillet_lists_its_lengths_its_mass_and_its_symbol() {
+    let (mut s, line) = overhanging_web();
+    let weld = serde_json::json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":true,"face":"flat","both_sides":true,"density":7850,
+        "field_weld":true,"bead_colour":[0,128,255],"symbol_look":{"font":"monospace","line_width":2},"picks":{"line":line}});
+    s.execute("weld.create", &weld).unwrap();
+    let listed = |s: &mut Session| -> Value {
+        let list: Value = serde_json::from_str(run(s, json!({}))["text"].as_str().unwrap()).unwrap();
+        list["welds"][0].clone()
+    };
+
+    let weld = listed(&mut s);
+    assert!(near(&weld["joint_length_mm"], 40.0) && near(&weld["deposited_length_mm"], 80.0), "{weld}");
+    assert!(weld["sides"].as_array().unwrap().iter().all(|side| near(&side["deposited_length_mm"], 40.0)), "{weld}");
+    assert!(near(&weld["density_kg_m3"], 7850.0) && near(&weld["mass_kg"], 0.00785), "{weld}");
+    assert_eq!((&weld["field_weld"], &weld["all_around"], &weld["bead_colour"]), (&json!(true), &json!(false), &json!([0, 128, 255])));
+    assert_eq!(weld["symbol_look"], json!({"font": "monospace", "line_width": 2.0}));
+    let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    let row: BTreeMap<&str, &str> = rows[0].iter().map(String::as_str).zip(rows[2].iter().map(String::as_str)).collect();
+    let got = ["side", "field_weld", "all_around", "symbol_colour", "symbol_line_width_pt", "symbol_font", "bead_colour"].map(|column| row[column]);
+    assert_eq!(got, ["other", "true", "false", "", "2.0", "monospace", "#0080FF"]);
+    assert!((row["mass_kg"].parse::<f64>().unwrap() - 0.00785).abs() < 1e-8, "the weld's, on each row: {row:?}");
+
+    s.doc_mut().welds[0].settings.both_sides = false;
+    for (extent, want) in [([5.0, 20.0], 20.0), ([30.0, 20.0], 10.0)] {
+        s.doc_mut().welds[0].settings.extent = Some(extent);
+        let weld = listed(&mut s);
+        // (the kernel ends a stretch cut at a part's end 1e-5 mm inside it: 1e-4 mm allowed, and its mass)
+        let within = |value: &Value, want: f64, by: f64| value.as_f64().is_some_and(|v| (v - want).abs() < by);
+        let kg_per_mm = 12.5 * 1e-9 * 7850.0;
+        assert!(within(&weld["joint_length_mm"], 40.0, 1e-4) && within(&weld["deposited_length_mm"], want, 1e-4), "{extent:?}: {weld}");
+        assert!(within(&weld["mass_kg"], want * kg_per_mm, 1e-4 * kg_per_mm), "{extent:?}: {weld}");
+    }
+    s.doc_mut().welds[0].suppressed = true;
+    let weld = listed(&mut s);
+    assert!(near(&weld["joint_length_mm"], 40.0) && weld["mass_kg"].is_null(), "{weld}");
+
+    let mut s = Session::default();
+    for (name, corner, [length, width, height]) in
+        [("Base", [-30, -20, 0], [60, 40, 8]), ("Web", [-4, -20, 8], [8, 40, 32]), ("Rib", [-24, 10, 8], [20, 10, 20])]
+    {
+        let block = serde_json::json!({"length":length,"width":width,"height":height,"corner":corner,"operation":"new","body_name":name});
+        s.execute("solid.box", &block).unwrap();
+    }
+    s.execute("solid.chamfer", &json!({"body":"Web","edges":[[4, 0, 8]],"distance":5})).unwrap();
+    let state = s.model.state();
+    let pick = |name: &str, p: [f64; 3]| {
+        let (_, index) = state.body(name).unwrap().body.nearest_face(p.into()).unwrap();
+        serde_json::json!({"face":p,"body":name,"index":index})
+    };
+    let groove = [pick("Web", [1.5, 0.0, 10.5]), pick("Base", [15.0, 0.0, 8.0])];
+    let weld = serde_json::json!({"weld_type":"butt","both_sides":true,"face":"flat","process":"141","picks":{"groove":groove}});
+    s.execute("weld.create", &weld).unwrap();
+    let mut own = s.doc.welds[0].symbol.clone().unwrap();
+    own.tail = Some("by hand".into());
+    let mut with_symbol = weld.clone();
+    with_symbol["symbol"] = serde_json::to_value(&own).unwrap();
+    s.doc_mut().welds.clear();
+    s.execute("weld.create", &with_symbol).unwrap();
+    assert!(s.doc.welds[0].settings.other_side.is_some(), "the fillet behind the web");
+    assert_eq!(s.doc.welds[0].symbol, Some(own));
+    let weld = listed(&mut s);
+    let laid = [&weld["sides"][0]["deposited_length_mm"], &weld["sides"][1]["deposited_length_mm"]];
+    assert!(near(&weld["joint_length_mm"], 40.0) && near(laid[0], 40.0) && near(laid[1], 30.0), "{weld}");
+}
 
 /// A continuous fillet that does not build (no picks): its lengths are not known, for the weld or
 /// its side.
@@ -448,10 +640,26 @@ fn an_other_side_laid_in_other_passes_lists_its_own_w475() {
     assert_eq!((of(1), of(2)), (["1;2;2;3", "4", "8"].map(String::from), ["1", "1", "1"].map(String::from)));
 }
 
+/// B29-U1: an other side of another weld type is listed as that type, in the JSON and in its CSV row.
+#[test]
+fn the_other_side_s_own_weld_lists_its_own_type_w455() {
+    use solidcraft_doc::weld::WeldOtherSide;
+    let mut s = Session::default();
+    let tacks = WeldOtherSide { weld_type: "tack".into(), size: [("l".to_string(), 5.), ("e".to_string(), 40.)].into(), ..WeldOtherSide::default() };
+    weld(&mut s, 7, 1, WeldSettings { both_sides: true, other_side: Some(tacks), ..WeldSettings::default() });
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    let sides = &list["welds"][0]["sides"];
+    assert_eq!((sides[0].get("weld_type"), &sides[1]["weld_type"], &sides[1]["size"]["l"]), (None, &json!("tack"), &json!(5.)), "{sides}");
+    let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    let column = rows[0].iter().position(|name| name == "weld_type").unwrap();
+    assert_eq!((rows[1][column].as_str(), rows[2][column].as_str()), ("fillet", "tack"));
+}
+
 /// B29-3: a weld with a weld of its own on the other side lists that side's own size, not the arrow
 /// side's twice.
 #[test]
 fn the_other_side_s_own_weld_lists_its_own_size() {
+    use solidcraft_doc::weld::WeldOtherSide;
     let sized = |a: f64| WeldSettings { size: [("a".to_string(), a)].into_iter().collect(), ..WeldSettings::default() };
     let mut s = Session::default();
     weld(&mut s, 7, 1, WeldSettings { both_sides: true, other_side: Some(WeldOtherSide::of(&sized(3.))), ..sized(5.) });
@@ -472,6 +680,42 @@ fn each_side_lists_the_size_it_is_built_at_w533() {
     assert_eq!(listed, [("arrow", None, 5.), ("other", None, 2.5)]);
 }
 
+/// W834: a part 50 x 20 x 20 with a tongue 50 x 20 x 2 beside it, an a 3 with a flat face at its two ends, x 0 and x 100,
+/// each 20 long. The tongue's end is 2 high, so its legs are 2: a 1.41, listed as 1.4. The row gives the smallest size and
+/// both with their lengths, 20 + 20 = 40. The metal is counted once: legs of 3 √2 make 9 mm², legs of 2 make 2 mm²,
+/// (9 + 2) x 20 = 220 mm³ at 8000 kg/m³ = 0.00176 kg.
+#[test]
+fn a_weld_of_two_sizes_lists_both_with_their_lengths_w834() {
+    let mut s = Session::default();
+    for block in [
+        serde_json::json!({"length":200,"width":100,"height":10,"corner":[-50, -50, -10],"operation":"new","body_name":"Plate"}),
+        serde_json::json!({"length":50,"width":20,"height":20,"corner":[0, -10, 0],"operation":"new","body_name":"Step"}),
+        serde_json::json!({"length":50,"width":20,"height":2,"corner":[50, -10, 0],"operation":"join","targets":["Step"]}),
+    ] {
+        run_command(&mut s, "solid.box", block);
+    }
+    let state = s.model.state();
+    let pick = |name: &str, p: [f64; 3]| {
+        let index = state.body(name).unwrap().body.nearest_face(p.into()).unwrap().1;
+        serde_json::json!({"face":p,"body":name,"index":index})
+    };
+    let line = [pick("Step", [0.0, 0.0, 10.0]), pick("Plate", [-5.0, 0.0, 0.0]), pick("Step", [100.0, 0.0, 1.0]), pick("Plate", [105.0, 0.0, 0.0])];
+    run_command(&mut s, "weld.create", serde_json::json!({"weld_type":"fillet","size":{"a":3},"face":"flat","density":8000,"picks":{"line":line}}));
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    let weld = &list["welds"][0];
+    let side = &weld["sides"][0];
+    assert!(near(&side["size"]["a"], 1.4) && near(&weld["deposited_length_mm"], 40.0), "{weld}");
+    let runs = side["runs"].as_array().unwrap_or_else(|| panic!("no runs: {weld}"));
+    assert!(runs.len() == 2 && near(&runs[0]["size"]["a"], 3.0) && near(&runs[1]["size"]["a"], 1.4), "{weld}");
+    assert!(runs.iter().all(|run| near(&run["deposited_length_mm"], 20.0)), "{weld}");
+    assert!(weld["mass_kg"].as_f64().is_some_and(|mass| (mass - 0.00176).abs() < 0.01 * 0.00176), "{weld}");
+    let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    let column = rows[0].iter().position(|name| name == "run_sizes_mm").unwrap();
+    assert_eq!((rows.len(), rows[1][column].as_str()), (2, "a3 20;a1.4 20"));
+    // (weld.status says the same)
+    let status = run_command(&mut s, "weld.status", serde_json::json!({}));
+    assert!(status["welds"][0]["notices"].to_string().contains("Its runs are drawn with a 3.00 mm and a 1.41 mm."), "{status}");
+}
 
 
 /// W568: the list counts the spots and the studs that are there: four spots with the second ticked off are three, and
@@ -648,6 +892,7 @@ fn a_contact_surface_weld_weighs_nothing_as_filler() {
 /// W478: a side continuous beside an intermittent one lists no row of its own, the other its own.
 #[test]
 fn each_side_lists_its_own_lengths_w478() {
+    use solidcraft_doc::weld::WeldOtherSide;
     let mut s = Session::default();
     let other = WeldOtherSide { spans: Some(Some(WeldSpans { count: 3, length_mm: 20., pitch_mm: 40. })), ..WeldOtherSide::default() };
     weld(&mut s, 7, 1, WeldSettings { both_sides: true, other_side: Some(other), ..WeldSettings::default() });
@@ -773,6 +1018,28 @@ fn told_twice(s: &mut Session, id: u64) -> [String; 2] {
 }
 
 
+    let mut wrong = Vec::new();
+    for (p, want) in &welds {
+        let made = match s.execute("weld.create", p) {
+            Ok(made) => made,
+            Err(why) => {
+                wrong.push(format!("{p}: {why}"));
+                continue;
+            }
+        };
+        let id = made["id"].as_u64().unwrap();
+        let [sign, listed] = told_twice(&mut s, id);
+        let as_wanted = want.map_or(sign != "arrow a=12" && sign.starts_with("arrow a="), |want| sign == want);
+        if !as_wanted || sign != listed {
+            wrong.push(format!("{p}\n    symbol {sign}\n    list   {listed}\n    wants  {want:?}"));
+        }
+        let status = s.execute("weld.status", &serde_json::json!({"id": id})).unwrap();
+        if status["welds"][0]["status"] != "built" {
+            wrong.push(format!("{p}: {status}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), welds.len(), wrong.join("\n"));
+}
 
 /// W575: two tacks at points are "tack 2×5" on the symbol; the list gives their length and no count, as it does by
 /// `size_n` for tacks counted.
@@ -792,7 +1059,10 @@ fn tacks_at_points_are_counted_in_the_list_w575() {
 #[test]
 fn every_size_key_and_ndt_method_has_a_column_and_the_first_columns_stay() {
     for key in solidcraft_doc::weld::SIZE_KEYS {
-        assert!(SIZE_COLUMNS.contains(key) || LATER_SIZE_COLUMNS.contains(key), "size key `{key}` has no CSV column: add it after the last column (not to LATER_SIZE_COLUMNS)");
+        assert!(
+            SIZE_COLUMNS.contains(key) || LATER_SIZE_COLUMNS.contains(key),
+            "size key `{key}` has no CSV column: add it after the last column (not to LATER_SIZE_COLUMNS)"
+        );
     }
     for method in solidcraft_doc::weld::NDT_METHODS {
         assert!(NDT_COLUMNS.contains(method), "NDT method `{method}` has no CSV column: add it after the last column");

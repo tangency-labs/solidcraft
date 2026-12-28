@@ -21,13 +21,7 @@ type Read = (usize, f64, [Vec3; 2], Vec<[f64; 3]>);
 /// for each joint between parts, in order) and its `pieces`.
 // shortcut: an edge of one part (`Placed::Run`) that runs on under a third part stays whole; upgrade
 // when the kernel takes a line between two faces of one part
-pub(super) fn cut_back(
-    parts: &[&Body],
-    placed: &mut Vec<PlacedJoint>,
-    reads: &mut Vec<Read>,
-    pieces: &mut Vec<(usize, Vec<JointRead>)>,
-    reach: f64,
-) {
+pub(super) fn cut_back(parts: &[&Body], placed: &mut Vec<PlacedJoint>, reads: &mut Vec<Read>, pieces: &mut Vec<(usize, Vec<JointRead>)>, reach: f64) {
     if placed.len() < 2 {
         return;
     }

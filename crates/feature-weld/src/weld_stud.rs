@@ -34,7 +34,6 @@
 //! Capacitor discharge drawn arc (785) is built as short-cycle: ISO 14555:2017 A.2.1.2 c) calls
 //! it similar to the short-cycle process, for studs of 3 to 10 mm.
 
-use crate::weld_surfacing::whole_face;
 use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
 
@@ -49,6 +48,7 @@ use crate::weld_repeat;
 use crate::weld_rolled::{Round, dot};
 use crate::weld_seam::{add, len, scale, sub};
 use crate::weld_spot::positive;
+use crate::weld_surfacing::whole_face;
 use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
 
 /// Why a stud weld is refused.

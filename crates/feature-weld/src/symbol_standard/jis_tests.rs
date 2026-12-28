@@ -73,19 +73,8 @@ fn the_row_answers_every_question_the_table_has() {
     } = JIS;
     let Sizes { leg, throat, deep, unequal_legs, depth, hole } = sizes;
     let Lengths { count, counted_outside, centres, write, spots } = lengths;
-    let Rules {
-        smaller_leg_first,
-        equal_legs_only,
-        no_filling,
-        needs_count,
-        contour_past_angle,
-        finishing,
-        no_size,
-        back_run,
-        tacks,
-        told,
-        drawn,
-    } = rules;
+    let Rules { smaller_leg_first, equal_legs_only, no_filling, needs_count, contour_past_angle, finishing, no_size, back_run, tacks, told, drawn } =
+        rules;
     assert!(!equal_legs_only && !no_filling && drawn.line_width == Drawn::ISO.line_width && drawn.contours.is_none() && drawn.three_sides.is_none());
 
     assert_eq!((name, convention, limits, layout), ("jis_z_3021_2016", Convention::JisZ3021_2016, Family::Iso, Layout::Signs));

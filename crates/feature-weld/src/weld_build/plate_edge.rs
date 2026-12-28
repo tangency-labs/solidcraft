@@ -312,9 +312,8 @@ fn steps(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Steps> {
             if least < leg - TOUCH && most - least <= TOUCH { share(least) } else { 1.0 }
         };
         let rim = direct::outline_beside(body, face, [root, along, way])?;
-        let corner = |at: [f64; 2], past: f64| {
-            track::corner_at(&rim, at, past, TOUCH).map(|[t, out]| vadd(root, vadd(vscale(along, t), vscale(way, out))))
-        };
+        let corner =
+            |at: [f64; 2], past: f64| track::corner_at(&rim, at, past, TOUCH).map(|[t, out]| vadd(root, vadd(vscale(along, t), vscale(way, out))));
         let (first, last) = (stretches.first()?, stretches.last()?);
         let (mut corners, mut shares) = (vec![corner(*first.first()?, -1.0)?], vec![fits(first)]);
         for pair in stretches.windows(2) {

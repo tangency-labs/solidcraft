@@ -13,11 +13,11 @@ use super::beside::SAME_WAY;
 use super::edge_stack::{in_line, not_picked, notched};
 use super::{
     Asking, BuiltWeld, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, as_face_picks, distance_within, dot, face_picks, far_joints,
-    far_pick, fillet_joints, find_joints, joint_faces, lengths, on_face, openings, picked, run_length, side_foot, to_segment, vadd,
+    far_pick, fillet_joints, find_joints, joint_faces, lengths, on_face, openings, other_side, picked, run_length, side_foot, to_segment, vadd,
     vscale, vsub, with_far_corner,
 };
 use crate::weld::{WeldPick, WeldSettings};
-use crate::weld_fillet::FilletPick;
+use crate::weld_fillet::{FilletNotice, FilletPick};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind};
 
 /// The fillet `s` with the bends between two walls picked ([`bends_between`]) picked by their foot edges;
@@ -192,10 +192,52 @@ pub(super) fn past_notch(s: &WeldSettings, parts: &[(&str, &Body)], built: &Buil
         return None;
     }
     let line = picked(s, "line", parts).ok()?;
+    let bare = |far: bool| -> Vec<[[f64; 3]; 2]> {
+        let joints = fillet_joints(&line, parts).0.into_iter().filter_map(|pick| if far { far_pick(&pick, parts) } else { Some(pick) });
+        let left = pieces_past(&faces_named(joints, parts), parts).into_iter().map(|past| past.joint.path);
+        left.filter(|&path| !covered(path, &built.bodies) && !(in_lengths(s) && on_row(path, &built.notices))).collect()
+    };
+    let told = not_picked(&bare(s.side == "other" && !s.both_sides));
+    // (an other side that is a weld of its own was told it by itself)
+    if told.is_some() || !s.both_sides || s.other_side.is_some() || built.notices.iter().any(other_side::lost) {
+        return told;
+    }
+    let behind: Vec<String> = bare(true).into_iter().map(|path| format!("{:.2} mm", run_length(path))).collect();
+    (!behind.is_empty()).then(|| WeldNotice::Curved(format!("{GOES_ON_BEHIND} {}. Give it a weld of its own to weld it too.", behind.join(", "))))
+}
+
+/// The words told of pieces past a notch behind the joint picked, before their lengths.
+const GOES_ON_BEHIND: &str =
+    "On the other side the joint goes on in line past a notch: only the piece behind the one picked is welded. Not welded there:";
+
+/// Whether `path` lies on a course the lengths that `notices` tell of are laid along: none of them need reach it.
+fn on_row(path: [[f64; 3]; 2], notices: &[WeldNotice]) -> bool {
+    let middle = openings::between(path, 0.5);
+    let on = |a: [f64; 3], b: [f64; 3]| to_segment(middle, [a, b]) <= TOUCH;
+    notices.iter().any(|n| match n {
+        WeldNotice::Sections { run: [a, b], .. } | WeldNotice::PathRun { ends: [a, b] } => on(*a, *b),
+        WeldNotice::PathCourse { points } => points.windows(2).any(|w| matches!(w, [a, b] if on(a.1, b.1))),
+        _ => false,
+    })
+}
+
+/// Tells in `built`, the fillet `s` laid whole, the path its From/To and lengths would run along where a notch cuts
+/// its joint, and what is laid of it, as of a web on two feet (W501). Else the path grew when lengths were asked for,
+/// and one typed on the piece clicked moved to the other.
+pub(super) fn whole_path(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) {
+    if in_lengths(s) || !one_row_asked(s) {
+        return;
+    }
+    let Ok(line) = picked(s, "line", parts) else { return };
     let far = s.side == "other" && !s.both_sides;
     let joints = fillet_joints(&line, parts).0.into_iter().filter_map(|pick| if far { far_pick(&pick, parts) } else { Some(pick) });
-    let left = pieces_past(&faces_named(joints, parts), parts).into_iter().map(|past| past.joint.path);
-    not_picked(&left.filter(|&path| !covered(path, &built.bodies)).collect::<Vec<[[f64; 3]; 2]>>())
+    let Some(on) = run_on(&faces_named(joints, parts), parts) else { return };
+    let bead = lengths::laid_on(&on.picked, &built.bodies);
+    built.notices.retain(|n| !matches!(n, WeldNotice::PathLength { .. } | WeldNotice::JointPaths { .. }));
+    built.notices.extend(on.told);
+    if !built.notices.iter().any(|n| matches!(n, WeldNotice::FootLaid { .. } | WeldNotice::Fillet(FilletNotice::StopsAtGap { .. }))) {
+        built.notices.push(WeldNotice::FootLaid { length: bead });
+    }
 }
 
 /// Whether the weld `s` is laid in lengths: a From/To, or intermittent.
@@ -290,6 +332,8 @@ pub(super) fn behind_notch(
 struct RunOn {
     /// The pieces past a notch that nobody picked.
     more: Vec<Past>,
+    /// The joints picked, in their stretches.
+    picked: Vec<FoundJoint>,
     /// What is told of the paths they all make, the notches in them ([`lengths::paths_told`]).
     told: Vec<WeldNotice>,
     /// How long the notches before the pieces nobody picked are together.
@@ -380,7 +424,7 @@ fn run_on(laid: &[[(usize, usize); 2]], parts: &[(&str, &Body)]) -> Option<RunOn
             whole.push(FoundJoint { path, ..like.clone() });
         }
     }
-    Some(RunOn { more, told: lengths::paths_told(&whole, &edges), open })
+    Some(RunOn { more, picked: clicked, told: lengths::paths_told(&whole, &edges), open })
 }
 
 /// The two faces (part, face) of each joint `picks` name.

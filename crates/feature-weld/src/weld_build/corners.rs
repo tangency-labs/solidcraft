@@ -66,12 +66,7 @@ pub(super) fn meeting(beads: &[&Body]) -> Meeting {
 /// [`Fillet`]. A joint alone in its row keeps its prism (`prisms`, in the joints' order, of all but the
 /// `undone`), any other bead is `build`'s. `None` where one does not build, where all the joints are one
 /// row (`build` had them already), and for more than [`MOST_JOINTS_ALONE`].
-pub(super) fn rows(
-    joints: &[FilletPick],
-    undone: &[FilletPick],
-    prisms: &[Body],
-    build: impl Fn(&[FilletPick]) -> Option<Fillet>,
-) -> Option<Fillet> {
+pub(super) fn rows(joints: &[FilletPick], undone: &[FilletPick], prisms: &[Body], build: impl Fn(&[FilletPick]) -> Option<Fillet>) -> Option<Fillet> {
     if joints.len() < 2 || joints.len() > MOST_JOINTS_ALONE {
         return None;
     }

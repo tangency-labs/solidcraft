@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.weld.notice.picks_gone": "No longer there, so taken out of the picks: {picks}. Pick the joint again, or Cancel to leave the weld as it was."
+  },
+  "ar": {
+    "ui.weld.notice.picks_gone": "لم يعد موجودًا فأُزيل من التحديدات: {picks}. حدّد الوصلة من جديد، أو ألغِ لترك اللحام كما كان."
+  },
+  "he": {
+    "ui.weld.notice.picks_gone": "כבר לא קיים ולכן הוסר מהבחירות: {picks}. יש לבחור שוב את החיבור, או לבטל כדי להשאיר את הריתוך כפי שהיה."
+  },
+  "ja": {
+    "ui.weld.notice.picks_gone": "なくなったため選択から外しました：{picks}。継手を選び直すか、キャンセルすると溶接は元のまま残ります。"
+  },
+  "vi": {
+    "ui.weld.notice.picks_gone": "Không còn nữa nên đã bỏ khỏi phần chọn: {picks}. Hãy chọn lại mối nối, hoặc Hủy để giữ mối hàn như cũ."
+  },
+  "zh": {
+    "ui.weld.notice.picks_gone": "已不存在，因此从所选中移除：{picks}。请重新选取接头，或取消以保持焊缝原样。"
+  }
+}

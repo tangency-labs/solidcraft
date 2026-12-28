@@ -29,7 +29,10 @@ pub fn reach_round(line: Vec3, from: Vec3, sides: &[Vec3], span: f64) -> Option<
     at.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     let [a, b] = at[..] else { return None };
     let off = |way: &[f64; 2]| (way[0] + way[1] - span).abs();
-    [[TAU - b, a], [TAU - a, b]].into_iter().min_by(|p, q| off(p).total_cmp(&off(q))).filter(|way| off(way) < 1e-3)
+    [[TAU - b, a], [TAU - a, b]]
+        .into_iter()
+        .min_by(|p, q| off(p).total_cmp(&off(q)))
+        .filter(|way| off(way) < 1e-3)
 }
 
 /// The way from the line through `origin` along `axis` to `p`, square to the line.
@@ -304,11 +307,17 @@ mod tests {
             (-z, PI, [-PI / 2.0, 0.0], 1.5 * PI, [PI / 2.0, PI]),
         ] {
             let [behind, ahead] = reach_round(line, on(from), &sides.map(on), span).unwrap();
-            assert!((behind - want[0]).abs() + (ahead - want[1]).abs() < 1e-9, "{behind} {ahead}, not {want:?}");
+            assert!(
+                (behind - want[0]).abs() + (ahead - want[1]).abs() < 1e-9,
+                "{behind} {ahead}, not {want:?}"
+            );
         }
         assert!(reach_round(z, on(0.5), &[on(0.0), on(1.0), on(2.0)], 2.0).is_none());
         let up = Vec3::new(3.0, 0.0, 9.0);
-        assert!(beside_line([on(0.0), up], (Vec3::ZERO, z), 1e-9).is_some() && beside_line([on(0.2), up], (Vec3::ZERO, z), 1e-3).is_none());
+        assert!(
+            beside_line([on(0.0), up], (Vec3::ZERO, z), 1e-9).is_some()
+                && beside_line([on(0.2), up], (Vec3::ZERO, z), 1e-3).is_none()
+        );
     }
 
     #[test]

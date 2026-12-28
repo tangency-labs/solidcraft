@@ -987,11 +987,13 @@ fn lengths(s: &WeldSettings, collar: &Collar, ends: &[WireEnd], beads: Vec<Body>
     let run_at = |along: f64| if back { start + long - along } else { start + along };
     let mut notices = vec![WeldNotice::PathLength { length: long }];
     let Some(row) = row_of(s, 0.0, false) else {
-        notices.push(WeldNotice::AllAround);
+        if half.is_none() {
+            notices.extend([WeldNotice::AllAround, WeldNotice::PathCloses]);
+        }
         return Ok(BuiltWeld { bodies: beads, notices });
     };
     let mut told = Vec::new();
-    let laid = row_spans(&row, length, 1, &mut told)?;
+    let laid = row_round(&row, length, true, 1, &mut told)?;
     // (a half has two ends)
     let laid = if half.is_some() {
         told.clear();

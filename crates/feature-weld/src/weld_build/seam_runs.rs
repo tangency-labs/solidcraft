@@ -546,9 +546,7 @@ fn one_stack(parts: &[(&str, &Body)], (on, a): ([usize; 2], &[FoundJoint]), (of,
     a.iter().any(|j| {
         b.iter().any(|k| {
             j.faces.iter().any(|f| {
-                k.faces.iter().any(|g| {
-                    (on[f.part], f.face) == (of[g.part], g.face) && told::on_end(one, j, f.part) && told::on_end(two, k, g.part)
-                })
+                k.faces.iter().any(|g| (on[f.part], f.face) == (of[g.part], g.face) && told::on_end(one, j, f.part) && told::on_end(two, k, g.part))
             })
         })
     })

@@ -43,8 +43,10 @@ pub(super) fn size(ui: &mut Ui, section: SizeSection<'_>) {
     let box_width = (t.form_label_width + t.space_24).min(width * 0.4);
     let label_width = (width - box_width - unit_width - 2.0 * t.space_6).max(0.0);
     let labels: Vec<_> = rows.iter().map(|row| row_label(ui, t, row.label, row.letter, label_width)).collect();
-    let hints: Vec<_> =
-        rows.iter().map(|row| row.hint.map(|id| ui.painter().layout(tr_by_id(id).into(), FontId::proportional(t.font_body), t.form_dim, width))).collect();
+    let hints: Vec<_> = rows
+        .iter()
+        .map(|row| row.hint.map(|id| ui.painter().layout(tr_by_id(id).into(), FontId::proportional(t.font_body), t.form_dim, width)))
+        .collect();
     let row_gap = t.space_6;
     let figure_gap = if sketched && !rows.is_empty() { t.space_8 } else { 0.0 };
     // (where the row starts, its height, the height of its first line) for every row, before

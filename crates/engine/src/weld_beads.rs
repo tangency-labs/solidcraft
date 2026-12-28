@@ -951,6 +951,12 @@ pub struct WeldPreview {
     pub notices: Arc<[WeldNotice]>,
     /// The length of the weld's path where its builder tells it (6a, the panel's Length section).
     pub path_length: Option<f64>,
+    /// Whether that path runs closed (a ring): the panel counts intermittent lengths round it.
+    pub path_closes: bool,
+    /// The lengths of each side's paths, the arrow side's first: one, or where its joints do not meet
+    /// several in the order lengths are laid on them, each measured and counted anew (`path_length` is
+    /// the longest). One list alone is both sides'.
+    pub joint_paths: Vec<Vec<f64>>,
     /// The straight run a From/To is laid along, from the end its start is measured from (6a,
     /// the From/To drag arrows).
     pub path_run: Option<[[f64; 3]; 2]>,
@@ -1041,21 +1047,25 @@ fn preview_of(built: Result<BuiltWeld, WeldBuildRefusal>, settings: &WeldSetting
         .map(|built| WeldPreview {
             course: course(settings, world),
             notes: settings.notices_in_words(&built.notices),
-            path_length: built.notices.iter().find_map(|n| match n {
-                WeldNotice::PathLength { length } => Some(*length),
-                _ => None,
-            }),
+            // (of a sketch's contours the first, whose lengths are the ones told)
+            path_length: if settings.path.is_some() {
+                built.notices.iter().find_map(|n| if let WeldNotice::PathLength { length } = n { Some(*length) } else { None })
+            } else {
+                solidcraft_doc::weld_build::longest_path(&built.notices)
+            },
+            path_closes: solidcraft_doc::weld_build::path_closes(&built.notices),
+            joint_paths: joint_paths(&built.notices),
             path_run: built.notices.iter().find_map(|n| match n {
                 WeldNotice::PathRun { ends } => Some(*ends),
                 _ => None,
             }),
+            // (the longer side's: the From/To arrows reach the end of the path told)
             path_course: built
                 .notices
                 .iter()
-                .find_map(|n| match n {
-                    WeldNotice::PathCourse { points } => Some(points.clone()),
-                    _ => None,
-                })
+                .filter_map(|n| if let WeldNotice::PathCourse { points } = n { Some(points) } else { None })
+                .reduce(|a, b| if b.last().map(|p| p.0) > a.last().map(|p| p.0) { b } else { a })
+                .cloned()
                 .unwrap_or_default(),
             sections: built
                 .notices
@@ -1202,12 +1212,22 @@ pub fn weld_rings_a_gap(settings: &WeldSettings, world: &ModelState) -> bool {
 
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring
 /// round a stud, a rod or a tube, or edges picked all the way round, W127): all around by itself,
-/// with no ends. False for another weld type. For a thread of its own, like the preview.
+/// with no ends; or an edge weld's cap closes a loop (B7-U7), or a butt weld goes round a tab in its slot (W570), a pipe
+/// or a disc (W948). For a thread of its own, like the preview.
 pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState) -> bool {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts)
         || solidcraft_doc::weld_build::fillet_picks_closed(settings, &parts)
         || solidcraft_doc::weld_build::crossing_runs_closed(settings, &parts)
+        || solidcraft_doc::weld_build::edge_runs_closed(settings, &parts)
+        || solidcraft_doc::weld_build::butt_runs_closed(settings, &parts)
+}
+
+/// Whether the other side of a fillet of `settings` lies inside a tube or a box section on the model
+/// `world` ([`solidcraft_doc::weld_build::other_side_inside`]). For a thread of its own, like the preview.
+pub fn weld_other_side_inside(settings: &WeldSettings, world: &ModelState) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::other_side_inside(settings, &parts)
 }
 
 /// How many times a fillet's throat its equal legs are in its corner on the model `world`, the arrow
@@ -1240,6 +1260,14 @@ pub fn weld_pressed_sheets(settings: &WeldSettings, world: &ModelState) -> Optio
 pub fn weld_no_other_side(settings: &WeldSettings, world: &ModelState) -> Option<&'static str> {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::no_other_side(settings, &parts)
+}
+
+/// The types the other side's own weld of `settings` can have on the model `world`
+/// ([`solidcraft_doc::weld_build::other_side_types`]): the Weld panel offers these. For a thread of its
+/// own, like the preview.
+pub fn weld_other_side_types(settings: &WeldSettings, world: &ModelState) -> Option<Vec<&'static str>> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::other_side_types(settings, &parts)
 }
 
 /// Whether All around would give a fillet of `settings` nothing more on the model `world`
@@ -1721,6 +1749,19 @@ impl Session {
 
     /// The world with every suppressed or rolled back feature of the design back in it (W99),
     /// evaluated on a copy that is dropped. `None` where the design leaves no feature out.
+    /// Why an edited weld of `settings` cannot be built on `world`: a pick of it is not where it was
+    /// because its sheet is unfolded flat (B39-U7: "not on face 6", "the parts are 8 mm apart").
+    pub(crate) fn edited_in_flat(&self, settings: &WeldSettings, world: &ModelState) -> Option<String> {
+        use solidcraft_doc::weld_follow::{flat_part, saved_point_on};
+        let flat = self.flat_sheets();
+        settings.picks.values().flatten().filter(|pick| pick.edge.is_some() || pick.face.is_some()).find_map(|pick| {
+            let name = pick.body.as_deref()?;
+            let why = flat_part(name, &flat, world)?;
+            let part = world.body(name)?;
+            let on = pick.index.is_some_and(|index| saved_point_on(part, pick, index));
+            (!on).then(|| format!("{why}; refold it to change the weld"))
+        })
+    }
     pub(crate) fn world_with_left_out(&self) -> Option<ModelState> {
         if self.doc.marker.is_none() && !self.doc.features.iter().any(|f| f.suppressed) && self.flat_sheets().is_empty() {
             return None;
@@ -2113,6 +2154,11 @@ impl Session {
             return Ok(None);
         }
         let world = self.world_state().map_err(|e| e.to_string())?;
+        if params.get("replace").is_some()
+            && let Some(why) = self.edited_in_flat(&settings, &world)
+        {
+            return Err(why);
+        }
         // the picks weld.create adds, added here as well: a preview without them was never the weld
         // Done places, which was built again on the window thread (W121)
         solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &world);

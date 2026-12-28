@@ -21,6 +21,21 @@ pub(super) fn within(s: &WeldSettings, joint: Joint, t: f64, notice: SpotNotice)
     s.tolerance(joint, deviation, Sizes { t, ..Sizes::default() }, level(s)).is_some_and(|band| off <= band.silent + GAP_SLACK)
 }
 
+/// How far apart the sheets under a resistance spot may stand (mm): a shop rule, from the sheet metal design guide on
+/// hlhsheetmetal.com. No standard gives one: not AWS C1.1:2012, AWS D8.1M:2021 or ISO 14373 (AlexanderMech, 27 Dec 2026).
+const SPOT_GAP: f64 = 0.2;
+
+/// Refuses a resistance spot on sheets farther apart than [`SPOT_GAP`], by what was `off` in its stack.
+pub(super) fn spot_apart(off: &[SpotNotice]) -> Result<()> {
+    let gaps = off.iter().filter_map(|n| if let SpotNotice::Gap { gap, .. } = *n { Some(gap) } else { None });
+    let gap = gaps.fold(0.0, f64::max);
+    if gap > SPOT_GAP + GAP_SLACK {
+        let (what, standard) = ("a spot weld", "a shop rule: no standard gives a gap");
+        return Err(WeldBuildRefusal::TooFarApart { gap, max: SPOT_GAP, what, standard });
+    }
+    Ok(())
+}
+
 /// What a fusion weld melts through on `stack`, and what it is told: the sheets it joins, all of a stack
 /// picked, the first two of one found under a click (what lies under those may be the table the work lies
 /// on, and the weld would melt half through it), named where it leaves one out. A gap between two of

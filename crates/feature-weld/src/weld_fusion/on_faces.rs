@@ -191,10 +191,8 @@ pub(super) fn lofted(
             return Ok(half);
         }
         let along: [f64; 3] = (*along).into();
-        let draw = affine::then(
-            &affine::inverse(&weld_repeat::frame([along, left, out], at))?,
-            &weld_repeat::frame([scale(along, drawn), left, out], at),
-        )?;
+        let draw =
+            affine::then(&affine::inverse(&weld_repeat::frame([along, left, out], at))?, &weld_repeat::frame([scale(along, drawn), left, out], at))?;
         Ok(transform_matrix(&half, draw)?)
     };
     Ok(solidcraft_kernel::union_all(&[&run, &end(0, true)?, &end(places.len() - 1, false)?])?)
@@ -218,7 +216,8 @@ pub(super) fn fusion_seam_on_faces(sheets: &[&Body], site: &SeamSite, weld: &Fus
         for (all, one) in pieces.iter_mut().zip(made) {
             let deep = 2.0 * (weld.thicknesses.iter().sum::<f64>() + weld.width);
             let whole = super::met(&all.body, &one.body, ahead, deep, weld.width);
-            all.body = whole.ok_or(FusionRefusal::Invalid("a fusion seam whose two runs do not join at the corner between its clicks: make it narrower"))?;
+            all.body =
+                whole.ok_or(FusionRefusal::Invalid("a fusion seam whose two runs do not join at the corner between its clicks: make it narrower"))?;
         }
     }
     Ok(Fusion { pieces, notices: Vec::new() })

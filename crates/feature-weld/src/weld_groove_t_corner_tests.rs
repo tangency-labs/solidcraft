@@ -460,7 +460,6 @@ fn a_fillet_leg_that_leaves_the_through_face_only_at_its_end_is_refused() {
     }
 }
 
-
 /// Guide BT10: a fillet a 5 on both sides of a stem K-bevelled under it (12 thick, root face 2
 /// from x 5 to 7, bevels up to y 6), picked on the stem's +x face above the groove and on the
 /// base behind the stem, as its own weld: one bead on each groove weld's flush face (legs 7.07

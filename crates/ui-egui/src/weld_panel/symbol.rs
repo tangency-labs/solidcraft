@@ -87,7 +87,8 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
     };
     let kept = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_owned());
     // the other side's own weld, its symbol and sizes its own
-    let other_side = match state.other.as_deref().filter(|_| state.both_sides) {
+    let both_sides = state.both_sides && state.takes_sides();
+    let other_side = match state.other.as_deref().filter(|_| both_sides) {
         Some(other) => {
             let own = settings(other, sized)?;
             // (its lengths where they are not the arrow side's, as they are sent)
@@ -136,7 +137,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         root_insert_note: kept(&state.root_insert_note).filter(|_| state.root_insert().is_some()),
         penetration: if state.partial_penetration && sized { "partial" } else { "full" }.into(),
         face: face_name(state.face).into(),
-        blend_toes: state.blend_toes && matches!(state.weld_type, WeldType::Butt | WeldType::Fillet),
+        blend_toes: state.blend_toes && state.blends(),
         // halves of different shapes show no contour (W23)
         different_halves: state.different_halves,
         face2: Some(face_name(state.face2).into()),
@@ -159,7 +160,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
             .filter(|_| state.extent && state.extent_built() && state.path_length.is_none_or(|path| state.covered_length(path) < path - 1e-9))
             .map(|length| [state.extent_from(), length]),
         staggered: state.staggered_shown() && state.staggered,
-        both_sides: state.both_sides,
+        both_sides,
         all_around: state.all_around,
         field_weld: state.field_weld,
         three_sides: state.three_sides && along_a_joint(state),
@@ -385,6 +386,23 @@ pub(super) fn set_tail_lines(state: &mut WeldPanelState, on: bool) {
     state.symbol_look.tail_lines = (on != state.design_tail_lines).then_some(on);
 }
 
+/// Whether the arrow line on the model has a bend (W79): as set on this weld, else as the design has it.
+pub(crate) fn jogged(state: &WeldPanelState) -> bool {
+    state.symbol_look.jogged.or(state.design_look.jogged) == Some(true)
+}
+
+/// Sets [`jogged`]; as the design has it, nothing is saved on the weld.
+pub(super) fn set_jogged(state: &mut WeldPanelState, on: bool) {
+    let design = state.design_look.jogged == Some(true);
+    state.symbol_look.jogged = (on != design).then_some(on);
+}
+
+/// Whether this weld's arrow line may have a bend: on a groove it points at the plate cut alone in a butt joint
+/// (ISO 2553:2019 4.6.3), so not where either or both are cut, nor on a T.
+pub(super) fn may_jog(state: &WeldPanelState) -> bool {
+    state.weld_type != WeldType::Butt || !state.t_one_face && matches!(state.groove_name(), "bevel" | "hy" | "j" | "k" | "jj")
+}
+
 /// The items of the tail of `record`, this weld's symbol (`WeldSettings::tail_items`).
 pub(crate) fn tail_items(state: &WeldPanelState, record: &weld::Weld) -> Vec<String> {
     let tail = record.tail.as_deref().zip(settings(state, false).ok());
@@ -479,7 +497,11 @@ pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> 
         crate::ui_kit::icons::paint_icon(ui.painter(), icon, state.weld_type.info().icon, 0.4);
         let hint = if !standard_told(state).is_empty() {
             "ui.weld.symbol.not_in_standard"
-        } else if state.weld_type == WeldType::Butt { "ui.weld.symbol.shape_unavailable" } else { "ui.weld.symbol.type_unavailable" };
+        } else if state.weld_type == WeldType::Butt {
+            "ui.weld.symbol.shape_unavailable"
+        } else {
+            "ui.weld.symbol.type_unavailable"
+        };
         let text = ui.painter().layout(tr(hint).into(), FontId::proportional(t.font_body), t.form_dim, (rect.width() - t.space_24 * 3.).max(0.));
         ui.painter().galley(egui::pos2(icon.right() + t.space_8, rect.center().y - text.size().y / 2.), text, t.form_dim);
         return false;

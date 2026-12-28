@@ -335,7 +335,57 @@ fn a_fillet_goes_on_past_a_cut_through_its_joint() {
     }
 }
 
+/// W785: the same rathole with the web's side clicked alone, both lengths (375); and clicked at y 12 after the cut, that one
+/// length (15 x 12.5 = 187.5), however often it is followed.
+#[test]
+fn a_fillet_on_a_web_s_side_keeps_the_lengths_it_was_clicked_for_w785() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let rathole = tee_cut(2, [-5.0, -5.0, 7.0], [10.0, 10.0, 9.0]);
+    let mut alone = fillet(&before, -4.0);
+    alone.picks.get_mut("line").unwrap().truncate(1);
+    let (named, whole) = built(&alone, &before);
+    assert!((total(&whole) - 500.0).abs() < 1e-3, "{}", total(&whole));
+    let (now, beads) = built(&saved(named.clone()), &rathole);
+    assert!((total(&beads) - 375.0).abs() < 1e-3, "{}", total(&beads));
+    let (edited, gone) = super::picks_to_edit(&named, &parts(&rathole));
+    assert!(gone.is_empty() && edited.picks == now.picks, "{edited:?} {gone:?}");
 
+    let mut late = fillet(&rathole, -4.0);
+    late.picks.get_mut("line").unwrap()[0].face = Some([-4.0, 12.0, 20.0]);
+    for _ in 0..3 {
+        let (now, beads) = built(&late, &rathole);
+        assert!((total(&beads) - 187.5).abs() < 1e-3, "clicked after the cut: {}", total(&beads));
+        late = saved(now);
+    }
+}
+
+/// W34: a weld over the whole contact area of the tee, its web picked by its top. The top cut in two by a slot,
+/// or cut off with the 2 mm under it, leaves the web's foot as it was: the same weld, 132.544 mm3 (8 x 40 x 0.4 = 128,
+/// and the line round it, by hand at the engine's test). Without the web it is lost.
+#[test]
+fn a_contact_surface_weld_outlives_the_face_it_was_clicked_on() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let on = |of: u64, p: [f64; 3]| face(part(&before, of), face_at(&part(&before, of).body, UP, p), p);
+    let s = WeldSettings {
+        weld_type: "interface".into(),
+        size: Default::default(),
+        picks: [("area".to_owned(), vec![on(2, [0.0, 10.0, 40.0]), on(1, [-15.0, 0.0, 8.0])])].into_iter().collect(),
+        ..WeldSettings::default()
+    };
+    let (named, whole) = built(&saved(s), &before);
+    assert!((total(&whole) - 132.544).abs() < 1e-3, "{}", total(&whole));
+    let slot = tee_cut(2, [-5.0, -2.0, 36.0], [10.0, 4.0, 6.0]);
+    let topped = tee_cut(2, [-5.0, -21.0, 38.0], [10.0, 42.0, 4.0]);
+    for (what, cut) in [("slot", &slot), ("topped", &topped)] {
+        let (now, beads) = built(&saved(named.clone()), cut);
+        assert!((total(&beads) - 132.544).abs() < 1e-3, "{what}: {}", total(&beads));
+        // saved, followed again and opened to be edited: the same picks, none of them gone
+        assert_eq!(built(&saved(now.clone()), cut).0, now, "{what}");
+        assert!(super::picks_to_edit(&now, &parts(cut)).1.is_empty(), "{what}: {now:?}");
+    }
+    let alone = evaluated(tee(-4.0, 60.0).into_iter().take(1).collect()).state();
+    assert!(matches!(follow_weld(&named, &parts(&alone)).status, WeldStatus::Lost(_)));
+}
 
 /// W34: an arch on a plate, its feet 20 x 20: the weld lies under both, 2 x 163.232 mm3 (one post's, by hand in
 /// `weld_interface_tests.rs`). The arch is then cut in two between its legs, the left one keeping its name. Clicked on
@@ -373,8 +423,7 @@ fn a_contact_surface_weld_never_goes_on_under_another_foot_w623() {
                 assert!((total(&built.bodies) - want).abs() < 1e-3, "{p:?}: {}", total(&built.bodies));
                 let on_its_side = |b: &solidcraft_kernel::Body| b.exact_bounds().is_ok_and(|r| (r.min.x + r.max.x) * side > 0.0);
                 assert!(both || built.bodies.iter().all(on_its_side), "{p:?}: under the foot clicked");
-                let said =
-                    built.notices.iter().filter_map(|n| n.text()).filter(|text| text.contains("Cut off this weld's part")).collect::<Vec<_>>();
+                let said = built.notices.iter().filter_map(|n| n.text()).filter(|text| text.contains("Cut off this weld's part")).collect::<Vec<_>>();
                 (saved(f.settings), said)
             };
             if side < 0.0 && !both {
@@ -592,6 +641,38 @@ fn an_edge_pick_follows_its_named_edge() {
     let at = p.edge.unwrap();
     assert!((at[0] - 50.0).abs() < 1e-6 && (at[2] - 8.0).abs() < 1e-6, "{at:?}");
     assert_eq!(p.index, Some(edge_at(part(&after, 1), 50.0)));
+}
+
+/// Edit Weld's picks (B38-U1): the plate's right edge, saved at x = 30, is found at x = 50 with the
+/// plate 80 long, and at x = 30.1 with it 60.1 long, where the lookup by name keeps the old point
+/// (0.1 mm off, more than the 0.05 mm weld.create takes). A pick not on its edge and without a name
+/// is gone, and left as saved.
+#[test]
+fn a_weld_is_edited_from_its_picks_as_they_are_now() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let plate = part(&before, 1);
+    let at = [30.0, 5.0, 8.0];
+    let (index, _) = plate.body.nearest_edge(at.into(), 1e-6).unwrap().unwrap();
+    let mut pick = face(plate, index, at);
+    (pick.edge, pick.face) = (Some(at), None);
+    let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
+    let named = follow_picks(&s, &parts(&before)).unwrap();
+    for (long, x) in [(60.0, 30.0), (80.0, 50.0), (60.1, 30.1)] {
+        let after = evaluated(tee(-4.0, long)).state();
+        let (now, gone) = super::picks_to_edit(&named, &parts(&after));
+        let p = now.picks["groove"][0].edge.unwrap();
+        assert!(gone.is_empty() && (p[0] - x).abs() < 1e-6 && (p[2] - 8.0).abs() < 1e-6, "{long}: {p:?} {gone:?}");
+    }
+    // a rathole through the web's foot: a pick on each piece of the edge
+    let foot = follow_picks(&foot_fillet(&before), &parts(&before)).unwrap();
+    let cut = tee_cut(2, [-5.0, -5.0, 7.0], [10.0, 10.0, 9.0]);
+    let (now, gone) = super::picks_to_edit(&foot, &parts(&cut));
+    let sides: Vec<bool> = now.picks["line"].iter().map(|p| p.edge.unwrap()[1] > 0.0).collect();
+    assert!(gone.is_empty() && sides.len() == 2 && sides[0] != sides[1], "{now:?} {gone:?}");
+    let mut off = s.clone();
+    off.picks.get_mut("groove").unwrap()[0].edge = Some([30.0, 5.0, 4.0]);
+    let (now, gone) = super::picks_to_edit(&off, &parts(&before));
+    assert_eq!((&now, &gone), (&off, &off.picks["groove"]));
 }
 
 /// Two `size` mm square sheets, the lower 1.5 thick from `z`, the upper `upper` thick on it.

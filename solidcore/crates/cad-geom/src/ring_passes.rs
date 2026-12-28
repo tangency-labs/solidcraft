@@ -19,10 +19,24 @@ const CLEAR: f64 = 0.01;
 /// The way out of one half of a ring about `at`, `up` its axis, parted along `along` (both unit, square to each other): of the
 /// half the first of `clicks` off that line lies over (of the one to its left with none), or with `other` of the other half.
 #[must_use]
-pub fn way_out_of_half(at: Vec3, up: Vec3, along: Vec3, clicks: impl IntoIterator<Item = Vec3>, other: bool) -> Vec3 {
+pub fn way_out_of_half(
+    at: Vec3,
+    up: Vec3,
+    along: Vec3,
+    clicks: impl IntoIterator<Item = Vec3>,
+    other: bool,
+) -> Vec3 {
     let left = up.cross(along);
-    let clicked = clicks.into_iter().map(|p| (p - at).dot(left)).find(|off| off.abs() > ON_LINE).unwrap_or(1.0);
-    if (clicked > 0.0) == other { left } else { left * -1.0 }
+    let clicked = clicks
+        .into_iter()
+        .map(|p| (p - at).dot(left))
+        .find(|off| off.abs() > ON_LINE)
+        .unwrap_or(1.0);
+    if (clicked > 0.0) == other {
+        left
+    } else {
+        left * -1.0
+    }
 }
 
 /// How long the chain `points` is on the half that `out` points out of at `at`, each step where its middle is.
@@ -73,7 +87,10 @@ impl RingSection {
     fn read(&self) -> Option<(Vec3, f64, f64, f64)> {
         let [a, b] = self.toes;
         let (across, wide) = ((b - a).normalized()?, a.dist(b));
-        let (foot, deep) = ((self.corner - a).dot(across), (a - self.corner).dot(self.out));
+        let (foot, deep) = (
+            (self.corner - a).dot(across),
+            (a - self.corner).dot(self.out),
+        );
         (deep > 0.0 && foot > 0.0 && foot < wide).then_some((across, wide, foot, deep))
     }
 
@@ -86,7 +103,9 @@ impl RingSection {
     /// How far its farther toe lies from its corner.
     #[must_use]
     pub fn reach(&self) -> f64 {
-        self.corner.dist(self.toes[0]).max(self.corner.dist(self.toes[1]))
+        self.corner
+            .dist(self.toes[0])
+            .max(self.corner.dist(self.toes[1]))
     }
 
     /// The outline of the part at `place`: eight points of an ellipse over its share of the section, from
@@ -103,8 +122,18 @@ impl RingSection {
             let step = wide / layers;
             let x1 = wide - place.layer as f64 * step;
             let x0 = x1 - step;
-            let under = |x: f64| deep * if x < foot { x / foot } else { (wide - x) / (wide - foot) };
-            let most = if (x0..=x1).contains(&foot) { deep } else { under(x0).max(under(x1)) };
+            let under = |x: f64| {
+                deep * if x < foot {
+                    x / foot
+                } else {
+                    (wide - x) / (wide - foot)
+                }
+            };
+            let most = if (x0..=x1).contains(&foot) {
+                deep
+            } else {
+                under(x0).max(under(x1))
+            };
             let each = (most + self.bow) / f64::from(place.of);
             let y0 = f64::from(place.at) * each - most;
             ([x0, x1], [y0, y0 + each], [last, first, begin, end])
@@ -137,7 +166,16 @@ impl RingSection {
             let over = cy + hy * y + open(y, low.then_some(down), high.then_some(up));
             self.toes[0] + across * along + self.out * over
         };
-        let ring = [[-1.0, -1.0], [-long, 0.0], [-1.0, 1.0], [0.0, long], [1.0, 1.0], [long, 0.0], [1.0, -1.0], [0.0, -long]];
+        let ring = [
+            [-1.0, -1.0],
+            [-long, 0.0],
+            [-1.0, 1.0],
+            [0.0, long],
+            [1.0, 1.0],
+            [long, 0.0],
+            [1.0, -1.0],
+            [0.0, -long],
+        ];
         Some(ring.map(place_of))
     }
 }
@@ -148,7 +186,11 @@ impl RingSection {
 pub fn square_size([a, b]: [f64; 2], bows: [f64; 2]) -> (f64, f64, f64) {
     let wide = a.det_hypot(b);
     let bow = 0.5 * (bows[0] + bows[1]);
-    (a * b / wide + bows[0].max(bows[1]).max(0.0), wide, 0.5 * a * b + 2.0 / 3.0 * wide * bow)
+    (
+        a * b / wide + bows[0].max(bows[1]).max(0.0),
+        wide,
+        0.5 * a * b + 2.0 / 3.0 * wide * bow,
+    )
 }
 
 /// The way up off the flat ramp that rises from the corner of the section `tip`, the end, to its whole
@@ -173,7 +215,11 @@ pub fn nose(centre: Vec3, up: Vec3, whole: &[Vec3], tip: Vec3) -> Option<[Vec3; 
         return None;
     }
     // (right-handed whichever way the tip lies)
-    Some(if long > 0.0 { [side * long, up * wide, out * wide] } else { [side * long, out * wide, up * wide] })
+    Some(if long > 0.0 {
+        [side * long, up * wide, out * wide]
+    } else {
+        [side * long, out * wide, up * wide]
+    })
 }
 
 #[cfg(test)]
@@ -196,7 +242,13 @@ mod tests {
     /// the face, 3.75 along it.
     #[test]
     fn a_pass_lies_at_its_share_and_is_open_past_the_section() {
-        let place = PassPlace { layer: 1, layers: 2, at: 1, of: 2, upright: false };
+        let place = PassPlace {
+            layer: 1,
+            layers: 2,
+            at: 1,
+            of: 2,
+            upright: false,
+        };
         let ring = section().pass(&place, 0.0).unwrap();
         // (along the face from the first toe: (-0.8, 0.6))
         let top = Vec3::new(4.0 - 0.8 * 3.75, 0.6 * 3.75, 0.0) + section().out * 1.49095;
@@ -214,12 +266,32 @@ mod tests {
     /// the line the next click's; half its way round, 4, is on either side.
     #[test]
     fn a_ring_parts_in_two_halves() {
-        let (at, up, along) = (Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0));
-        let (on, over, under) = (Vec3::new(9.0, 0.0, 2.0), Vec3::new(7.0, 3.0, 1.0), Vec3::new(1.0, -3.0, 0.0));
-        let square = [[6.0, 0.0], [6.0, 1.0], [4.0, 1.0], [4.0, 0.0], [4.0, -1.0], [6.0, -1.0], [6.0, 0.0]].map(|[x, y]| Vec3::new(x, y, 0.0));
-        for (clicks, other, y) in
-            [(vec![over, under], false, -1.0), (vec![over], true, 1.0), (vec![on, under], false, 1.0), (vec![on], false, -1.0)]
-        {
+        let (at, up, along) = (
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        let (on, over, under) = (
+            Vec3::new(9.0, 0.0, 2.0),
+            Vec3::new(7.0, 3.0, 1.0),
+            Vec3::new(1.0, -3.0, 0.0),
+        );
+        let square = [
+            [6.0, 0.0],
+            [6.0, 1.0],
+            [4.0, 1.0],
+            [4.0, 0.0],
+            [4.0, -1.0],
+            [6.0, -1.0],
+            [6.0, 0.0],
+        ]
+        .map(|[x, y]| Vec3::new(x, y, 0.0));
+        for (clicks, other, y) in [
+            (vec![over, under], false, -1.0),
+            (vec![over], true, 1.0),
+            (vec![on, under], false, 1.0),
+            (vec![on], false, -1.0),
+        ] {
             let out = way_out_of_half(at, up, along, clicks, other);
             assert!(out.dist(Vec3::new(0.0, y, 0.0)) < 1e-12, "{out:?}");
             assert!((length_in_half(&square, at, out) - 4.0).abs() < 1e-12);
@@ -232,14 +304,25 @@ mod tests {
     fn an_end_slopes_or_rounds_to_its_corner() {
         let up = ramp(&section(), Vec3::new(0.0, 0.0, -2.4)).unwrap();
         let half = std::f64::consts::FRAC_1_SQRT_2;
-        assert!(up.dist(Vec3::new(0.6 * half, 0.8 * half, half)) < 1e-12, "{up:?}");
+        assert!(
+            up.dist(Vec3::new(0.6 * half, 0.8 * half, half)) < 1e-12,
+            "{up:?}"
+        );
         let axis = Vec3::new(0.0, 0.0, 1.0);
         for way in [1.0, -1.0] {
             let tip = Vec3::new(4.0, 3.0 * way, 0.0);
-            let [a, b, c] = nose(Vec3::new(0.0, 0.0, 0.0), axis, &[Vec3::new(5.0, 0.0, 0.0)], tip).unwrap();
+            let [a, b, c] = nose(
+                Vec3::new(0.0, 0.0, 0.0),
+                axis,
+                &[Vec3::new(5.0, 0.0, 0.0)],
+                tip,
+            )
+            .unwrap();
             assert!(a.dist(Vec3::new(0.0, 3.0 * way, 0.0)) < 1e-12, "{a:?}");
             assert!(a.cross(b).dot(c) > 0.0, "right-handed");
-            assert!((b.dot(b).sqrt() - 5.01).abs() < 1e-12 && (c.dot(c).sqrt() - 5.01).abs() < 1e-12);
+            assert!(
+                (b.dot(b).sqrt() - 5.01).abs() < 1e-12 && (c.dot(c).sqrt() - 5.01).abs() < 1e-12
+            );
         }
     }
 }

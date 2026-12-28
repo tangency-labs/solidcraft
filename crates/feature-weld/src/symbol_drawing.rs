@@ -162,7 +162,7 @@ impl Kind {
 
     /// Whether `convention` puts how many there are in brackets outside the sign, not beside it
     /// ([`crate::symbol_standard::Lengths::counted_outside`]).
-    fn counted_outside(self, convention: Convention) -> bool {
+    pub fn counted_outside(self, convention: Convention) -> bool {
         convention.standard().lengths.counted_outside.contains(&self)
     }
 
@@ -172,7 +172,7 @@ impl Kind {
     }
 
     /// Drawn on the middle of the reference line, whichever side it is given on.
-    fn is_centred(self) -> bool {
+    pub fn is_centred(self) -> bool {
         matches!(self, Self::ResistanceSpot | Self::ResistanceSeam)
     }
 }
@@ -424,6 +424,7 @@ pub(crate) fn to_step(v: f64, step: f64) -> f64 {
 pub(crate) fn measured(v: f64, mm_per_unit: f64) -> f64 {
     to_step(v, size_step(mm_per_unit) / 10.0)
 }
+
 impl Weld {
     /// The note as `convention` writes it, its lengths in the design's unit of `mm_per_unit` mm: what
     /// [`Weld::draw`] is given to show. For drawing only: the note kept is in mm.
@@ -602,6 +603,7 @@ impl Weld {
         let row = |side: &Option<WeldSide>| side.as_ref().and_then(|s| s.intermittent).is_some_and(|row| row.staggered);
         row(&self.arrow_side) && row(&self.other_side)
     }
+
     /// A lossless, human-readable semantic summary, not a standards callout or a parser format.
     /// Values are in mm and retain their full stored precision; tail text is quoted.
     pub fn text(&self) -> Result<String> {
@@ -1184,7 +1186,8 @@ impl Weld {
                         }
                     };
                     let (left, right) = (middle - half, middle + half);
-                    let outline = vec![line(left, foot, left, top), line(left, top, right, top), line(right, top, right, foot), line(right, foot, left, foot)];
+                    let outline =
+                        vec![line(left, foot, left, top), line(left, top, right, top), line(right, top, right, foot), line(right, foot, left, foot)];
                     stroke(&mut drawing.items, outline, true, d);
                 }
                 let signs = if kind != Kind::Edge || standard.edge_closed { own.signs } else { open_edge };
@@ -1278,7 +1281,14 @@ impl Weld {
                 }
                 for (value, role, high, x_at, y_at, unit) in [
                     (inside, role, GAP_HIGH * h, x + w * opening(s.kind), high_at, ""),
-                    (s.angle_deg.filter(|_| !own.gap_outside), TextRole::Angle(side), ANGLE_HIGH * h, x + w / 2.0, beyond + (0.5 * ANGLE_HIGH + 0.2) * h, "°"),
+                    (
+                        s.angle_deg.filter(|_| !own.gap_outside),
+                        TextRole::Angle(side),
+                        ANGLE_HIGH * h,
+                        x + w / 2.0,
+                        beyond + (0.5 * ANGLE_HIGH + 0.2) * h,
+                        "°",
+                    ),
                 ] {
                     let Some(value) = value else { continue };
                     let text = format!("{}{unit}", format_number(value)?.0);
@@ -1300,7 +1310,6 @@ impl Weld {
         }
         Ok(drawing)
     }
-
 }
 
 fn callout(side: &WeldSide, convention: Convention, format_number: &impl Fn(f64) -> Result<(String, f64)>) -> Result<(String, String)> {
@@ -1610,4 +1619,3 @@ pub(crate) fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f
 #[cfg(test)]
 #[path = "symbol_drawing_tests.rs"]
 mod tests;
-

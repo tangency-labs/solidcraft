@@ -312,6 +312,8 @@ pub struct WeldPanelState {
     /// The length of the weld's path (mm), as its preview's builder tells it; none before a
     /// preview, or where the builder does not tell it.
     pub path_length: Option<f64>,
+    /// That path runs closed (a ring), as the builder tells it.
+    pub path_closes: bool,
     /// A count was typed before the path's length was known: the gap is fitted to it once it is
     /// ([`WeldPanelState::fit_typed_count`]).
     pub fit_when_told: bool,
@@ -324,6 +326,10 @@ pub struct WeldPanelState {
     /// The same for a sketch path that turns (arcs, corners): points along it, each with how far
     /// along it is (mm); empty for the others.
     pub path_course: Vec<(f64, [f64; 3])>,
+    /// The lengths of each side's paths, the arrow side's first: one, or several where its joints do not
+    /// meet. From/To and intermittent lengths start anew on each, and `path_length` is the longest. One
+    /// list alone is both sides'.
+    pub joint_paths: Vec<Vec<f64>>,
     /// The lengths of an intermittent row in space, per side built, with the run they are laid
     /// along from the end they are measured from, as the preview's builder tells them (6d).
     pub section_runs: Vec<([[f64; 3]; 2], Vec<solidcraft_engine::doc::weld_fillet::PlacedSection>)>,
@@ -395,9 +401,22 @@ pub struct WeldPanelState {
     /// Why the parts give this weld no other side, as read from them (a fillet with no corner
     /// behind its standing part, an edge weld all around): the side is not offered then (W116).
     pub no_other_side: Option<&'static str>,
+    /// The types a weld of its own on the other side can have on the joint picked, as read from the
+    /// parts; `None` until they are read.
+    pub other_types: Option<Vec<&'static str>>,
+    /// The side (and Both) chosen before All around took the choice, its bead being on both sides of the
+    /// part already: back when All around is taken off ([`Self::side_back`], B18-U6).
+    pub side_kept: Option<(usize, bool)>,
     /// All around would lay nothing past the joint picked, as read from the parts: not offered
     /// (W116) unless it is on.
     pub no_way_around: bool,
+    /// A fillet's other side lies inside a tube or a box section, as read from the parts: its hint says so.
+    pub other_inside: bool,
+    /// The joint picked is still being read: its side, All around and ends are greyed until it is known
+    /// which of them it has (B16-U1). The dialog fills it.
+    pub joint_unread: bool,
+    /// No bead of the joint picked has come back yet: the same for Corners, told by the bead.
+    pub bead_unread: bool,
     /// A butt weld joins a T whose stem is cut from one face only, as read from the parts: its
     /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
     /// Both is that bead and a fillet of its own behind the stem ([`Self::other`]).
@@ -617,10 +636,12 @@ impl Default for WeldPanelState {
             extent_start: "0".into(),
             extent_length: "100".into(),
             path_length: None,
+            path_closes: false,
             fit_when_told: false,
             no_path: false,
             path_run: None,
             path_course: Vec::new(),
+            joint_paths: Vec::new(),
             section_runs: Vec::new(),
             sections: Vec::new(),
             section_picked: None,
@@ -652,7 +673,12 @@ impl Default for WeldPanelState {
             hole_shut: false,
             plug_hole: None,
             no_other_side: None,
+            other_types: None,
+            side_kept: None,
             no_way_around: false,
+            other_inside: false,
+            joint_unread: false,
+            bead_unread: false,
             t_one_face: false,
             takes_fillet: None,
             level_only: false,
@@ -894,7 +920,15 @@ impl WeldPanelState {
         sections::look::builds_as(self.weld_type, &self.process) == Some("ui.weld.builds_as.resistance")
     }
 
-    /// Whether a seam's nugget can be drawn: a resistance seam's, between two sheets.
+    /// What is said in the look's place where a resistance seam cannot show its nugget. English for now, as the row itself.
+    pub fn nugget_told(&self) -> Option<&'static str> {
+        (self.weld_type == WeldType::Seam && self.presses_sheets() && self.nugget_unbuilt).then_some(
+            "Look: marks only here. A nugget is drawn between two sheets that are flat, or round with the seam straight along or square \
+             round them. A seam a little askew has none: click its ends level.",
+        )
+    }
+
+    /// Whether a seam's nugget can be drawn: a resistance seam's, between two sheets that take it.
     pub fn nugget_offered(&self) -> bool {
         self.weld_type == WeldType::Seam && self.presses_sheets() && !self.nugget_unbuilt
     }
@@ -938,6 +972,18 @@ impl WeldPanelState {
         crate::ui_kit::parse_number(text).map(|percent| percent / 100.0).filter(|f| *f > 0.0 && *f < 1.0)
     }
 
+    /// The weld types built on the arrow side, the other side or both of a joint. The others are built where they are
+    /// picked, on one side of the line at most.
+    pub fn takes_sides(&self) -> bool {
+        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge)
+    }
+
+    /// One intermittent length is asked for: there is no next one for a gap or a pitch to lead to. Not with the other
+    /// side staggered, whose own lies half a pitch on, nor while the spacing cannot be read.
+    pub fn one_length_asked(&self) -> bool {
+        self.span_count.trim().parse() == Ok(1_u32) && self.span_pitch_value().is_some() && !(self.staggered && self.staggered_shown())
+    }
+
     /// The weld types whose bead From/To cuts (6a), but for a weld along no path; a fillet closed round its joint too, laid
     /// from where its ring starts (#24180 W10).
     pub fn extent_built(&self) -> bool {
@@ -954,6 +1000,21 @@ impl WeldPanelState {
     /// size, its depth and its ends are the relief's own, so none of those is asked for.
     pub fn fills_relief(&self) -> bool {
         self.no_path && matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge)
+    }
+
+    /// The side All around took ([`Self::side_kept`]) back as it was, unless one was chosen since.
+    pub fn side_back(&mut self) {
+        if self.weld_type != WeldType::Fillet {
+            return;
+        }
+        if let Some(kept) = self.side_kept.take()
+            && self.side == 0
+            && !self.both_sides
+        {
+            (self.side, self.both_sides) = kept;
+            // (what was read with All around on: the next preview reads it again)
+            self.no_other_side = None;
+        }
     }
 
     /// Why a relief filled flush has no other side.
@@ -1061,11 +1122,32 @@ impl WeldPanelState {
     /// where set: see [`SectionSpan`].
     pub fn section_span(&self, other_side: bool, number: u32) -> Option<SectionSpan> {
         let (run, row) = self.section_runs.iter().find(|(_, row)| row.first().is_some_and(|s| s.other_side == other_side))?;
+        // the last one's room ends at the path's end (a row over corners: its whole length)
+        let run_end = self.path_length.unwrap_or_else(|| (0..3).map(|k| (run[1][k] - run[0][k]).det_powi(2)).sum::<f64>().sqrt());
+        // where along the row the joint of a length starts, and how long that joint is: it is measured
+        // from there, as it is built and saved
+        let paths = match self.joint_paths.as_slice() {
+            [both] => Some(both),
+            sides => sides.get(usize::from(other_side)),
+        };
+        let joint_of = |s: &solidcraft_engine::doc::weld_fillet::PlacedSection| {
+            let (mut joint, mut from) = ([0.0, run_end], 0.0);
+            for &length in paths.into_iter().flatten() {
+                if from <= s.along[0] + 1e-6 {
+                    joint = [from, length];
+                }
+                from += length;
+            }
+            joint
+        };
+        let placed = row.iter().find(|s| s.number == number)?;
+        let joint = joint_of(placed);
         let mut spans: Vec<(u32, [f64; 2])> = row
             .iter()
+            .filter(|s| joint_of(s)[0] == joint[0])
             .map(|s| {
                 let edit = self.sections.iter().find(|e| e.number == s.number && e.other_side == other_side);
-                let start = edit.and_then(|e| e.start).unwrap_or(s.along[0]);
+                let start = edit.and_then(|e| e.start).unwrap_or(s.along[0] - joint[0]);
                 let length = edit.and_then(|e| e.length).unwrap_or(s.along[1] - s.along[0]);
                 (s.number, [start, length])
             })
@@ -1074,10 +1156,15 @@ impl WeldPanelState {
         let k = spans.iter().position(|(n, _)| *n == number)?;
         let [start, length] = spans[k].1;
         let low = k.checked_sub(1).map_or(0.0, |j| spans[j].1[0] + spans[j].1[1]);
-        // the last one's room ends at the path's end (a row over corners: its whole length)
-        let run_end = || self.path_length.unwrap_or_else(|| (0..3).map(|k| (run[1][k] - run[0][k]).det_powi(2)).sum::<f64>().sqrt());
-        let high = spans.get(k + 1).map_or_else(run_end, |(_, s)| s[0]);
-        Some(SectionSpan { run: *run, start, length, room: [low, high], of: row.len() })
+        let high = spans.get(k + 1).map_or(joint[1], |(_, s)| s[0]);
+        // (the run told is the first joint's; a later one's is read on from the length itself, straight)
+        let run = if joint[0] > 0.0 {
+            let ([from, to], [a, b]) = (placed.along.map(|along| along - joint[0]), placed.ends);
+            [0.0, joint[1]].map(|at| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * (at - from) / (to - from)))
+        } else {
+            *run
+        };
+        Some(SectionSpan { run, start, length, room: [low, high], of: row.len() })
     }
 
     /// The Multiple passes section is offered: fillet and butt welds.
@@ -1163,7 +1250,19 @@ impl WeldPanelState {
     /// Staggered is offered: intermittent lengths on both sides (6b), the same weld on each, of a fillet, an edge
     /// weld or a butt weld in a groove open to both sides (w691).
     pub fn staggered_shown(&self) -> bool {
-        self.spans && self.both_sides && self.other.is_none() && matches!(self.weld_type, WeldType::Fillet | WeldType::Edge) && self.extent_built()
+        // (a groove cut from one side has only a run on its root behind it; a mitre's seam that closes is one bead)
+        let open = || {
+            let shape = self.groove_name();
+            (matches!(shape, "square" | "x" | "k" | "uu" | "jj") || solidcraft_engine::doc::weld::FLARE_GROOVES.contains(&shape))
+                && !self.t_one_face
+                && !(self.mitre_joint && self.path_closes)
+        };
+        let laid = match self.weld_type {
+            WeldType::Fillet | WeldType::Edge => true,
+            WeldType::Butt => open(),
+            _ => false,
+        };
+        self.spans && self.both_sides && self.other.is_none() && laid && self.extent_built()
     }
 
     /// Where From/To starts on the path, mm; 0 with no From/To, or while its box holds no number.
@@ -1278,15 +1377,42 @@ impl WeldPanelState {
         }
     }
 
+    /// The widest pitch at which `count` lengths of `length`, `pitches` pitches from the first one's
+    /// start to the last one's, fit in `room` (mm). Round a closed path the last one keeps its gap from
+    /// the first too, as the builder lays them: N lengths take N pitches there (B27-10).
+    fn widest_pitch(&self, count: u32, length: f64, pitches: f64, room: f64) -> f64 {
+        let open = (room - length) / pitches;
+        self.path_length.filter(|_| self.path_closes).map_or(open, |path| open.min(path / f64::from(count)))
+    }
+
+    /// No count is typed and the preview has not told the path the lengths are counted along.
+    pub fn path_awaited(&self) -> bool {
+        self.path_length.is_none() && self.sides().any(|side| side.spans && side.spans_built() && side.span_count.trim().is_empty())
+    }
+
+    /// Why there is no count of intermittent lengths where none is typed, in words; none where there
+    /// is one.
+    pub fn count_unknown(&self) -> Option<&'static str> {
+        let unknown = |side: &Self| side.spans && side.spans_built() && side.span_count.trim().is_empty() && side.span_count_value().is_none();
+        if !self.sides().any(unknown) {
+            return None;
+        }
+        Some(if self.path_awaited() {
+            "The intermittent lengths are counted along the weld's path, which is not known: pick the joint, or type a count."
+        } else {
+            "The intermittent lengths are counted from their length, their spacing and From/To: type each as a number, or type a count."
+        })
+    }
+
     /// Make the gap between the intermittent lengths small enough for the count typed, where it is
     /// too wide for the path: as many are built as are asked for.
     pub fn fit_spans(&mut self) {
         self.fit_when_told = self.path_length.is_none();
-        let (Some((_, length, pitches)), Some(room), Some(pitch)) = (self.spans_counted(), self.spans_room(), self.span_pitch_value()) else {
+        let (Some((count, length, pitches)), Some(room), Some(pitch)) = (self.spans_counted(), self.spans_room(), self.span_pitch_value()) else {
             return;
         };
         // (down to a micrometre, so the last one never runs past the end)
-        let widest = ((room - length) / pitches * 1e3).floor() / 1e3;
+        let widest = (self.widest_pitch(count, length, pitches, room) * 1e3).floor() / 1e3;
         if pitch <= widest || widest <= length {
             return;
         }
@@ -1297,10 +1423,11 @@ impl WeldPanelState {
     /// build them all; none where they all fit.
     pub fn spans_short(&self) -> Option<String> {
         let ((count, length, pitches), room, pitch) = (self.spans_counted()?, self.spans_room()?, self.span_pitch_value()?);
-        if !self.spans || pitch <= length || pitches * pitch + length <= room + 1e-6 {
+        let widest = self.widest_pitch(count, length, pitches, room);
+        if !self.spans || pitch <= length || (pitch - widest) * pitches <= 1e-6 {
             return None;
         }
-        let widest = (room - length) / pitches - length;
+        let widest = widest - length;
         // in the panel's unit, to a tenth of a millimetre or a thousandth of an inch
         let unit = &self.unit.0;
         let places = if self.unit.1 > 1.0 { 3 } else { 1 };
@@ -1325,7 +1452,9 @@ impl WeldPanelState {
         }
         // a length ending within a hair of the path's end fits
         let more = ((room - length) / pitch + 1e-9).floor().clamp(0.0, 9999.0);
-        Some(more as u32 + 1)
+        // (round a closed path no more than it has pitches)
+        let round = self.path_length.filter(|_| self.path_closes).map(|path| (path / pitch + 1e-9).floor().clamp(1.0, 10000.0) as u32);
+        Some(round.unwrap_or(u32::MAX).min(more as u32 + 1))
     }
 
     /// A fillet sized by two legs: chosen in the panel, or a leg has a value (a saved weld's).
@@ -1477,8 +1606,12 @@ impl WeldPanelState {
             // an edge weld's width: empty, each plate edge melted at most 2 mm (EDGE_MELT)
             WeldType::Edge => {
                 letters.push("w");
-                if curved {
+                let blended = self.blend_toes && self.blends();
+                if curved || blended {
                     letters.push("h");
+                }
+                if blended {
+                    letters.push("o");
                 }
                 // the thickness of its weld metal: the number on its symbol (ISO 2553:2019 5.10)
                 letters.push("s");

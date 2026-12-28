@@ -369,18 +369,26 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
             render(sink, [Field::toggle("flip_up", "Below the sketch", &mut state.flip_up)]);
             // (an edge weld's are below, with those on parts)
-            if state.weld_type == WeldType::Fillet && !state.no_corners {
-                render(sink, [Field::choice("fillet_corners", "Corners", &mut state.fillet_corners, &["Wrapped", "Mitred"])]);
+            if state.weld_type == WeldType::Fillet {
+                corners_choice(sink, state, true);
             }
         } else if sided(state) && state.no_other_side.is_none() {
             // the side is a choice only where the bead can be built on either: a fillet's corner on
             // the other side of the standing part, a groove weld from the plates' other face
             side_choice(sink, state, "side", "Side");
-            let side_hint = if state.fills_relief() {
+            let side_hint = if !state.joint_unread && cut_one_way(state) {
+                "Both: the groove's bead and a backing run on its back. The other side alone has no groove to fill."
+            } else if !state.joint_unread && state.weld_type == WeldType::Butt && state.mitre_joint {
+                "Other side: the opposite seam of the mitre. Both: one bead on each seam."
+            } else if state.fills_relief() {
                 "Other side: the face on the inside of the corner. Both: a face on each side."
             } else if state.weld_type == WeldType::Butt && state.t_one_face {
                 "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line). Both: the bevel, and a fillet of its own size behind the stem."
-            } else if state.hollow_joint {
+            } else if state.joint_unread {
+                "The joint picked is still being read: its side, corners and ends can be set once that is done."
+            } else if flares(state) {
+                "Other side: the channel on the far side of the round. Both: one bead in each channel."
+            } else if state.hollow_joint || (state.weld_type == WeldType::Fillet && state.other_inside && !state.closed_run && !state.all_around) {
                 "Other side: inside the tube or box section. Both: inside and outside."
             } else if groove && state.groove_name() == "square" {
                 "Other side: welded from the opposite face. Both: the gap welded from each face, with a finish on both."
@@ -396,6 +404,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 "Other side: the corner on the far side of the standing part. Both: one bead on each side."
             };
             render(sink, [Field::hint("side_hint", side_hint)]);
+            own_weld_rows(sink, state);
         }
         // (elsewhere the side set in the symbol editor is kept: the editor says what the parts
         // cannot build)
@@ -409,13 +418,16 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         // (nor a relief filled, whose one corner has nothing to go round)
         if state.weld_type == WeldType::Fillet && !state.floating && !state.fills_relief() {
             if state.all_around && !no_mark || !(state.no_way_around || no_mark) {
-                render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
+                let read = !state.joint_unread;
+                render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around).enabled(read)]);
             }
             let hint = if state.closed_run && in_lengths {
                 Some("This joint runs closed (a ring): what is set under Length is laid round it, each length with its own two ends.")
             } else if state.closed_run {
+                Some("This joint runs closed (a ring): the bead goes all the way round, with no ends. All around sets only the circle in its symbol.")
+            } else if state.all_around && state.side_kept.is_some() {
                 Some(
-                    "This joint runs closed (a ring): the bead goes all the way round, with no ends. All around sets only the circle in its symbol.",
+                    "All around: the bead runs round the standing part's foot, so it is on both its sides already. The side you chose comes back when All around is off.",
                 )
             } else if state.all_around {
                 Some("All around: the bead runs round the standing part's foot, its ends too.")
@@ -427,8 +439,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
             // how two beads meet round an outside corner of the path (English for now, as the
             // edge weld's choice below)
-            if !state.no_corners && !state.round_gap {
-                render(sink, [Field::choice("fillet_corners", "Corners", &mut state.fillet_corners, &["Wrapped", "Mitred"])]);
+            if !state.round_gap {
+                corners_choice(sink, state, !state.bead_unread);
             }
         }
         // a box section's end is welded round all its walls, or on the ones clicked
@@ -436,14 +448,21 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
         }
         // (main's both-sides toggle is the side choice above here)
-        if state.weld_type == WeldType::Edge && !state.no_corners {
+        if state.weld_type == WeldType::Edge {
+            // on from the edges picked round the plates, where they run on in one loop (W639): edges that close it
+            // themselves are all around as they are. On and laid in no loop, it can be taken off
+            let goes_on = !state.no_way_around && !picks(state).is_empty();
+            if !state.floating && (goes_on || (state.all_around && !state.closed_run)) {
+                let read = !state.joint_unread;
+                render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around).enabled(read)]);
+            }
             // how the cap turns a corner of its path: a mitre (following the material), rounded
             // like a bent bar, or wrapped round. English for now, as the Length section.
-            render(sink, [Field::choice("corners", "Corners", &mut state.corners, &["Mitred", "Rounded", "Wrapped"])]);
+            corners_choice(sink, state, !state.bead_unread);
         }
         // the corners clicked in the view one by one (pg2 W2) undone at once, all wrapped
         // (offered while a corner may be turned another way: one clicked, or all by the Corners choice)
-        let turned = !state.corners_at.is_empty() || (!state.preview_corners.is_empty() && state.corner_default() != "wrapped");
+        let turned = !state.corners_at.is_empty() || (state.corner_default() != "wrapped" && state.preview_corners.iter().any(|corner| corner.2));
         if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && turned {
             let mut clicked = false;
             render(sink, [Field::action("wrap_all_corners", tr!("ui.weld.wrap_all_corners"), true, &mut clicked)]);
@@ -452,6 +471,56 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
         }
     });
+}
+
+/// How the bead turns the corners of its path: wrapped round them, and the other ways that turn one of the corners
+/// read otherwise than that. With no other way there is nothing to choose, and no row; before the corners are read
+/// every way is there.
+fn corners_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, read: bool) {
+    let told = &state.preview_corners;
+    let mitres = told.is_empty() || told.iter().any(|corner| corner.2);
+    let rounds = told.is_empty() || told.iter().any(|corner| corner.3);
+    // (each way by its place in the panel's own list: an edge weld's and a fillet's differ)
+    let (id, set, wrapped, all) = if state.weld_type == WeldType::Edge {
+        ("corners", &mut state.corners, 2, vec![(0, "Mitred", mitres), (1, "Rounded", rounds), (2, "Wrapped", true)])
+    } else {
+        ("fillet_corners", &mut state.fillet_corners, 0, vec![(0, "Wrapped", true), (1, "Mitred", mitres)])
+    };
+    let ways: Vec<(usize, &str)> = all.into_iter().filter(|way| way.2).map(|(place, name, _)| (place, name)).collect();
+    if state.no_corners || ways.len() < 2 {
+        return;
+    }
+    let names: Vec<&str> = ways.iter().map(|way| way.1).collect();
+    // (one that is not there is built wrapped)
+    let place = |way: usize| ways.iter().position(|(place, _)| *place == way);
+    let current = place(*set).or(place(wrapped)).unwrap_or(0);
+    let mut selected = current;
+    render(sink, [Field::choice(id, "Corners", &mut selected, &names).enabled(read)]);
+    if selected != current
+        && let Some((way, _)) = ways.get(selected)
+    {
+        *set = *way;
+    }
+}
+
+/// The parts the weld joins (W40): the picked ones, then those its bead was found to lie on. That it
+/// joins one part only is said once its bead is read, and not of a weld that is made on one part.
+fn joins(sink: &mut FieldsSink<'_>, state: &WeldPanelState) {
+    let alone = state.joins.len() == 1;
+    if state.joins.is_empty() || (alone && matches!(state.weld_type, WeldType::Surfacing | WeldType::Stud)) {
+        return;
+    }
+    let named = |(part, found): &(String, bool)| if *found { tr!("ui.weld.joins.found", part = part) } else { part.clone() };
+    let text = match state.joins.as_slice() {
+        [(part, _)] if state.joins_read => tr!("ui.weld.joins.only", part = part),
+        parts => parts.iter().map(named).collect::<Vec<_>>().join(", "),
+    };
+    render(sink, [Field::value("joins", tr!("ui.weld.joins"), &text)]);
+    // the found part is another once both are picked by a face
+    let picked = state.joins.iter().filter(|(_, found)| !found).count();
+    if !alone && picked == 1 && matches!(state.weld_type, WeldType::Fillet | WeldType::Butt) {
+        render(sink, [Field::hint("joins_change", tr!("ui.weld.joins.change"))]);
+    }
 }
 
 /// Whether the weld is laid in lengths, a From/To or intermittent ones: each has two ends, on a ring
@@ -529,12 +598,64 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
             selected: &mut selected,
             off,
         },
-    );
+    )
+    .enabled(!state.joint_unread);
     render(sink, [field]);
     if selected != current {
         state.both_sides = selected == 2;
         state.side = usize::from(selected == 1);
     }
+}
+
+/// Under Both: whether the other side has a weld of its own (W62), and which of the two Type, Size and
+/// Finish set. English for now, as the Length section.
+fn own_weld_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    if !state.both_sides || state.fills_relief() {
+        return;
+    }
+    // (a T cut from one face has a fillet behind its groove, never the same weld: nothing to tick)
+    if !(state.weld_type == WeldType::Butt && state.t_one_face) {
+        let mut own = state.other.is_some();
+        let read = !state.joint_unread;
+        render(sink, [Field::toggle("other_own", "Different weld on the other side", &mut own).enabled(read)]);
+        if own != state.other.is_some() {
+            // it starts as the arrow side's weld, its boxes shown to be changed
+            state.other = own.then(|| Box::new(WeldPanelState { other: None, ..state.clone() }));
+            state.editing_other = own;
+            state.other_in_step();
+        }
+    }
+    if state.other.is_none() {
+        return;
+    }
+    let mut at = usize::from(state.editing_other);
+    render(
+        sink,
+        [
+            Field::segments(
+                "editing_side",
+                "Editing",
+                &mut at,
+                &[tr!("ui.weld.arrow"), tr!("ui.weld.other")],
+                &["weld:editing:arrow", "weld:editing:other"],
+            ),
+            Field::hint(
+                "editing_hint",
+                "Type, Size, Finish and the intermittent lengths are this side's own. Everything else is the same on both sides.",
+            ),
+        ],
+    );
+    state.editing_other = at == 1;
+}
+
+/// The type of the other side's own weld, where the palette stands for the arrow side's.
+fn other_type(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    let types = state.other_types.clone();
+    let Some(mut other) = state.other.take() else { return };
+    group(host, "type", |sink| symbol_form::side_shape(sink, &mut other, types.as_deref()));
+    // (another type's draft has an overlap of its own; this one is both sides')
+    other.overlap.clone_from(&state.overlap);
+    state.other = Some(other);
 }
 
 /// `draw` a section for the side being edited. The overlap of blended toes is shared by both sides.
@@ -547,6 +668,7 @@ fn of_side(state: &mut WeldPanelState, draw: impl FnOnce(&mut WeldPanelState)) {
         state.other = Some(other);
     }
 }
+
 /// The finishes a bead can be built with: its face, whether its toes are blended, its name (a
 /// catalog key, or English for now) and its contour mark ([`finish_icon`]).
 static FINISHES: [(Face, bool, &str, &str); 5] = [
@@ -569,6 +691,9 @@ fn finish_icon(weld_type: WeldType, mark: &str) -> &'static str {
         (WeldType::Fillet, _) => "weld_contour_fillet_none",
         (WeldType::Edge, "flat") => "weld_contour_edge_flat",
         (WeldType::Edge, "convex") => "weld_contour_edge_convex",
+        (WeldType::Edge, "concave") => "weld_contour_edge_concave",
+        // (on a mitre, where it is the groove weld's bead: that one's mark)
+        (WeldType::Edge, "blended") => "weld_contour_butt_blended",
         (WeldType::Edge, _) => "weld_contour_edge_none",
         (WeldType::Plug, "flat") => "weld_contour_plug_flat",
         (WeldType::Plug, "convex") => "weld_contour_plug_convex",
@@ -630,8 +755,7 @@ pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelStat
 
 /// The bead's finish: its face, as icons. Shown for the types whose bead takes one.
 fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
-    // blended toes are built on a groove weld's cap and a fillet's face only
-    if !matches!(state.weld_type, WeldType::Butt | WeldType::Fillet) {
+    if !state.blends() {
         state.blend_toes = false;
     }
     if !finished(state.weld_type) {
@@ -720,13 +844,22 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         // section.
         // (nor one all around, 12 Dec; a length of either has two, B13 U1)
         let round = state.closed_run || state.round_gap || state.all_around;
-        let ring = state.weld_type == WeldType::Fillet && round && !laid_in_lengths(state);
+        // (an edge weld's cap round a tab in its slot, or round the plates, neither: B7-U7)
+        let round = if state.weld_type == WeldType::Edge { state.closed_run || (state.all_around && state.path_closes) } else { round };
+        // (a sketch path says itself whether it closes: B27-U8)
+        let round = if state.floating { state.path_closes } else { round };
+        let ring = round && !laid_in_lengths(state);
         // (nor a relief filled, which ends against the bends and the walls all round)
         if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !ring && !state.fills_relief() {
             let shapes = [tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")];
+            // (some edge welds are known to close only by their bead)
+            let read = if state.weld_type == WeldType::Edge { !state.bead_unread } else { !state.joint_unread };
             render(
                 sink,
-                [Field::choice("ends", "Start end", &mut state.ends, &shapes), Field::choice("last_end", "Last end", &mut state.last_end, &shapes)],
+                [
+                    Field::choice("ends", "Start end", &mut state.ends, &shapes).enabled(read),
+                    Field::choice("last_end", "Last end", &mut state.last_end, &shapes).enabled(read),
+                ],
             );
             if state.spans && state.extent_built() {
                 render(
@@ -777,6 +910,10 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             );
             if (length * k - covered).abs() > 1e-9 {
                 state.cover_length(path, length * k);
+            }
+            if state.joint_paths.iter().any(|paths| paths.len() > 1) {
+                let hint = "Several joints: the length shown is the longest one's. From/To and intermittent lengths start anew on each joint.";
+                render(sink, [Field::hint("joints_hint", hint)]);
             }
         }
         let whole = !state.extent;
@@ -855,18 +992,8 @@ fn intermittent(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         return;
     }
     let unit = state.unit.0.clone();
-    let spaced = state.span_by_gap;
-    render(sink, [Field::choice("span_by_gap", "Spacing", &mut state.span_by_gap, &["Pitch (centre to centre)", "Gap (end to start)"])]);
-    if state.span_by_gap != spaced {
-        state.respaced();
-    }
-    let (gap_label, pitch_label, weld_label) = (format!("Gap, {unit}"), format!("Pitch, {unit}"), format!("Weld length, {unit}"));
+    let (gap_label, pitch_label, weld_label) = (format!("Gap, {unit}"), format!("Pitch, {unit}"), format!("Weld, {unit}"));
     let (length_hint, gap_hint) = (state.shown(10.0), state.shown(30.0));
-    let (key, label, text) = if state.span_by_gap == 1 {
-        ("span_gap", gap_label.as_str(), &mut state.span_gap)
-    } else {
-        ("span_pitch", pitch_label.as_str(), &mut state.span_pitch)
-    };
     let count = state.span_count.clone();
     render(
         sink,
@@ -876,6 +1003,20 @@ fn intermittent(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
             Field::text("span_count", "Count (empty: as many as fit)", &mut state.span_count, ""),
         ],
     );
+    // (under Count, so that its box stays where it is while 12 is typed)
+    if !state.one_length_asked() {
+        let spaced = state.span_by_gap;
+        render(sink, [Field::choice("span_by_gap", "Spacing", &mut state.span_by_gap, &["Pitch (centre to centre)", "Gap (end to start)"])]);
+        if state.span_by_gap != spaced {
+            state.respaced();
+        }
+        let (key, label, text) = if state.span_by_gap == 1 {
+            ("span_gap", gap_label.as_str(), &mut state.span_gap)
+        } else {
+            ("span_pitch", pitch_label.as_str(), &mut state.span_pitch)
+        };
+        render(sink, [Field::text(key, label, text, &gap_hint)]);
+    }
     // a count typed is built: the gap gives way where it is too wide for it
     if state.span_count != count {
         state.fit_spans();
@@ -1287,7 +1428,7 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, fou
             ui.set_width(size.x);
             kit::panel::header(ui, "weld", "Define weld", || close = true);
             // what the parts or the weld type cannot build, said in the corner: the editor hides
-            // nothing for it
+            // nothing for it but the types the other side's own weld cannot have
             let said = symbol_form::not_built(state).into_iter().chain(symbol::told(state)).chain(symbol::standard_told(state));
             let said: Vec<String> = said.chain(found.iter().cloned()).collect();
             symbol_form::notice(ui, &said, col, &t);
@@ -1423,7 +1564,12 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     let mut event = WeldPanelEvent::None;
     will_create(host, state, &mut event);
     made(host, state, &mut event);
-    types(host, state, &mut event);
+    state.other_in_step();
+    if state.edits_other() {
+        other_type(host, state);
+    } else {
+        types(host, state, &mut event);
+    }
     where_section(host, state, can_pick, &mut event);
     of_side(state, |side| size::show(host, side, &mut event));
     length(host, state);

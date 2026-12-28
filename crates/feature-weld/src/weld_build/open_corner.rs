@@ -5,10 +5,12 @@
 use solidcraft_kernel::{Body, PointClass};
 
 use super::{
-    DEFAULT_REACH_MM, FilletPick, OFF_JOINT, Picked, TOUCH, box_beyond, dot, faces_meet, joint_faces, on_face, picked, vadd, vscale, vsub,
-    vunit,
+    DEFAULT_REACH_MM, FilletPick, OFF_JOINT, Picked, TOUCH, box_beyond, dot, faces_meet, joint_faces, on_face, picked, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
+
+mod clicked;
+pub(super) use clicked::{bridged, by_end_edges, by_one_end, by_outer_edges, on_end, outer_edges};
 
 type P3 = [f64; 3];
 
@@ -20,11 +22,6 @@ struct Side {
     span: [f64; 2],
     face: usize,
     normal: P3,
-}
-
-/// The widest gap a fillet bridges as the Weld panel opens one.
-pub(super) fn bridged() -> f64 {
-    crate::weld_joints::max_gap(&WeldSettings::default(), None).map_or(DEFAULT_REACH_MM, |limit| limit.mm)
 }
 
 fn normal(body: &Body, face: usize) -> Option<P3> {

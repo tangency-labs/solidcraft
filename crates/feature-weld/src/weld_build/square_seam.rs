@@ -9,7 +9,7 @@ use solidcraft_kernel::{Body, affine};
 
 use super::{
     FaceSurface, GrooveSide, Picked, SMOOTH_JOIN, TOUCH, arrow_side, cross, distances, dot, end_across, face_surface, picked, plate, read_plate,
-    relief_ends, seam, vsub, vunit,
+    seam, vsub, vunit,
 };
 use crate::weld::WeldSettings;
 
@@ -18,7 +18,7 @@ type P3 = [f64; 3];
 /// Whether two picks of `s` or more, all on one part, name a square seam of it: its relief corner, or
 /// two ends cut square that look at each other, across a slit or round a corner.
 pub(super) fn between_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
-    if relief_ends(s, parts).is_some() {
+    if super::corner_fill::square_run(s, parts).is_some() {
         return true;
     }
     // (clicks on the walls' sides are read at the seam between them, as the weld is built)
@@ -204,8 +204,7 @@ impl End {
                     return false;
                 }
                 let on = normal_point(body, self.face);
-                dot(d, n).abs() > SMOOTH_JOIN
-                    || (dot(d, n).abs() < level && (parallel || on.is_some_and(|p| dot(vsub(o, p), n).abs() < level * r)))
+                dot(d, n).abs() > SMOOTH_JOIN || (dot(d, n).abs() < level && (parallel || on.is_some_and(|p| dot(vsub(o, p), n).abs() < level * r)))
             }
             _ => false,
         }

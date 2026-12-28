@@ -200,8 +200,9 @@ impl TabInSlot {
                 free => <[Seg2; 2]>::from(free.split_half()).to_vec(),
             };
             let outline = Loop2 { segs: outline.segs.iter().flat_map(halved).collect() };
-            let segs = solidcraft_kernel::offset_loop(&outline, right)
-                .map_err(|_| SlotRefusal::Invalid("the root gap asked cannot be laid round a tab of this shape: leave it empty for the gap the parts have"))?;
+            let segs = solidcraft_kernel::offset_loop(&outline, right).map_err(|_| {
+                SlotRefusal::Invalid("the root gap asked cannot be laid round a tab of this shape: leave it empty for the gap the parts have")
+            })?;
             Ok(Loop2 { segs: segs.into_iter().flatten().collect() })
         };
         let mut slot = self.clone();
@@ -384,13 +385,7 @@ const OFF_EDGE: f64 = 0.05;
 ///
 /// # Errors
 /// The kernel's failure reading the faces.
-pub fn tab_in_slot_by_edge(
-    edge_part: &Body,
-    edge_faces: &[usize],
-    points: &[Vec3],
-    q: [f64; 3],
-    other: &Body,
-) -> Result<Option<(TabInSlot, bool)>> {
+pub fn tab_in_slot_by_edge(edge_part: &Body, edge_faces: &[usize], points: &[Vec3], q: [f64; 3], other: &Body) -> Result<Option<(TabInSlot, bool)>> {
     let zone = zone()?;
     // (another tab's slot that cannot be read from here does not hide the one clicked)
     let mut failed = None;
@@ -515,10 +510,20 @@ fn run_out(face: Option<EdgeFace>) -> f64 {
 /// One side of the tab's top, in space.
 #[derive(Debug, Clone, Copy)]
 enum Side {
-    Line { a: [f64; 3], b: [f64; 3] },
+    Line {
+        a: [f64; 3],
+        b: [f64; 3],
+    },
     /// From `a` by `turn` (positive) about `axis`, the top's normal (`left`) or back along it.
     /// `bulges`: the centre lies on the tab's side.
-    Arc { a: [f64; 3], centre: [f64; 3], axis: [f64; 3], turn: f64, left: bool, bulges: bool },
+    Arc {
+        a: [f64; 3],
+        centre: [f64; 3],
+        axis: [f64; 3],
+        turn: f64,
+        left: bool,
+        bulges: bool,
+    },
 }
 
 impl Side {

@@ -1495,8 +1495,8 @@ fn build_scene(
         let mesh = body.mesh();
         // A weld's bead (no feature makes one) is one skin, with lines across it and none along it.
         // shortcut: made again for each picture, keep it with the bead if long animations get slow
-        let skin = (body.feature == 0 && s.weld_of_body(&body.name).is_some())
-            .then(|| Arc::new(solidcraft_doc::weld_contact::bead_mesh(&mesh, true)));
+        let skin =
+            (body.feature == 0 && s.weld_of_body(&body.name).is_some()).then(|| Arc::new(solidcraft_doc::weld_contact::bead_mesh(&mesh, true)));
         let shown_mesh = skin.as_ref().unwrap_or(&mesh);
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.

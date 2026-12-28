@@ -25,7 +25,6 @@ fn tidy(value: f64) -> String {
     if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text }
 }
 
-/// The equal leg the fillet has from its a or z box, `per_throat` times a throat.
 impl WeldPanelState {
     /// The size in mm (a count as it is) the weld is built with while `letter`'s box is empty: what the
     /// box shows then ([`stand_ins`]) and what the panel sends, so that the two are one. None where the
@@ -59,6 +58,9 @@ impl WeldPanelState {
     }
 }
 fn kept_leg(state: &WeldPanelState, per_throat: f64) -> Option<f64> {
+    if equal_size(state).trim().is_empty() {
+        return state.basic_size("a").map(|a| a / state.unit.1 * per_throat);
+    }
     let typed = crate::ui_kit::parse_number(if state.size_by_leg { &state.size.z } else { &state.size.a }).filter(|v| *v > 0.0)?;
     Some(if state.size_by_leg { typed } else { typed * per_throat })
 }
@@ -77,10 +79,12 @@ pub(in crate::weld_panel) fn carry_size(state: &mut WeldPanelState) {
     }
 }
 
-/// The equal leg as the text an empty unequal-leg box shows, as the builder takes a leg left empty (a·√2
-/// at any angle); empty when the fillet has none.
-pub(super) fn kept_leg_text(state: &WeldPanelState) -> String {
-    kept_leg(state, std::f64::consts::SQRT_2).map(tidy).unwrap_or_default()
+/// The equal leg as the text an empty leg box shows: `z`, or both of two legs left empty, is the leg of
+/// the throat in this corner; one of two legs is as the builder takes it (a·√2 at any angle). Empty when
+/// the fillet has none.
+fn kept_leg_text(state: &WeldPanelState, letter: &str) -> String {
+    let equal = letter == "z" || (state.size.z1.trim().is_empty() && state.size.z2.trim().is_empty());
+    kept_leg(state, if equal { state.leg_per_throat } else { std::f64::consts::SQRT_2 }).map(tidy).unwrap_or_default()
 }
 
 /// The text of the a or z box, whichever sizes the fillet now.
@@ -140,30 +144,27 @@ fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
     }
 }
 
-/// What an empty box stands for: the value the weld is built with when nothing is typed.
-fn placeholder<'a>(weld_type: WeldType, letter: &str, leg: &'a str) -> &'a str {
-    match (weld_type, letter) {
-        (WeldType::Fillet, "z1" | "z2") | (WeldType::Butt, "t") => leg,
-        (WeldType::Fillet | WeldType::Butt, "h") => "1",
-        (WeldType::Butt, "s") => "3",
-        (WeldType::Butt, "o") => "2",
-        (WeldType::Butt, "w") => "4",
-        (WeldType::Surfacing, "w") => "10",
-        (WeldType::Surfacing, "n") => "1",
-        (WeldType::Edge, "w") => "both edges",
+/// What an empty box whose size comes from the parts or from another size shows.
+fn from_the_parts(state: &WeldPanelState, letter: &str) -> &'static str {
+    match (state.weld_type, letter) {
+        (WeldType::Edge, "w") if state.mitre_joint => "the wall",
+        // (no plates on a sketch: the width has to be typed there)
+        (WeldType::Edge, "w") if !state.floating => "both edges",
+        (WeldType::Edge, "h") => "a quarter of the width",
+        (WeldType::Seam, "s") => "the sheet",
         (WeldType::Edge, "s") => "not on the symbol",
         (WeldType::Surfacing, "o") => "half a row",
         _ => "",
     }
 }
 
-/// What each of `letters`' boxes shows while it is empty: [`placeholder`]'s millimetres in the
-/// panel's unit, `leg` (in it already) for an unequal leg or a groove's thickness.
-pub(super) fn stand_ins(state: &WeldPanelState, letters: &[&'static str], leg: &str) -> Vec<String> {
-    let shown = |letter: &str| {
-        let text = placeholder(state.weld_type, letter, leg);
-        let mm = if matches!(letter, "z1" | "z2" | "t" | "n") { None } else { text.parse::<f64>().ok() };
-        mm.map_or_else(|| text.to_owned(), |mm| state.shown(mm))
+/// What each of `letters`' boxes shows while it is empty: the size the weld is built with then
+/// ([`WeldPanelState::basic_size`]), in the panel's unit.
+pub(in crate::weld_panel) fn stand_ins(state: &WeldPanelState, letters: &[&'static str]) -> Vec<String> {
+    let shown = |letter: &str| match letter {
+        "z" | "z1" | "z2" => kept_leg_text(state, letter),
+        "n" => state.basic_size(letter).map(|n| n.to_string()).unwrap_or_default(),
+        _ => state.basic_size(letter).map_or_else(|| from_the_parts(state, letter).to_owned(), |mm| state.shown(mm)),
     };
     letters.iter().copied().map(shown).collect()
 }
@@ -272,8 +273,38 @@ fn fillet_mode(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 fn penetration(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     let mut selected = usize::from(state.partial_penetration);
     let options = [tr!("ui.weld.penetration.full"), tr!("ui.weld.penetration.partial")];
-    render(sink, [Field::segments("penetration", if state.weld_type == WeldType::Plug { "Depth" } else { "Penetration" }, &mut selected, &options, &[])]);
+    render(
+        sink,
+        [Field::segments("penetration", if state.weld_type == WeldType::Plug { "Depth" } else { "Penetration" }, &mut selected, &options, &[])],
+    );
     state.partial_penetration = selected == 1;
+}
+
+/// A fillet on top of a groove that ends in a corner, and which of its two sizes is given.
+fn fillet_on_top(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    // (one box for both sides: the other side's own weld has its own size alone)
+    if state.takes_fillet != Some(true) || state.is_other || state.floating || state.fills_relief() {
+        return;
+    }
+    let read = !state.joint_unread;
+    render(
+        sink,
+        [
+            Field::toggle("fillet_on_top", tr!("ui.weld.fillet_on_top"), &mut state.add_fillet).enabled(read),
+            Field::hint("fillet_on_top_hint", tr!("ui.weld.fillet_on_top.hint")),
+        ],
+    );
+    if !state.add_fillet {
+        return;
+    }
+    let current = usize::from(state.size_by_leg);
+    let mut selected = current;
+    let targets = ["weld:fillet_on_top:throat", "weld:fillet_on_top:leg"];
+    render(sink, [Field::segments("fillet_on_top_size", "Sized by", &mut selected, &["Throat a", "Leg z"], &targets)]);
+    if selected != current {
+        carry_size(state);
+        state.size_by_leg = selected == 1;
+    }
 }
 
 /// The straight edge the bead rows on a flat face run along: a pick box of its own.
@@ -476,7 +507,11 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             // (a relief filled has no leg or throat of its own, a butt weld's a depth: w611)
             _ if state.fills_relief() && state.weld_type != WeldType::Butt => {}
             WeldType::Fillet => fillet_mode(sink, state),
-            WeldType::Butt | WeldType::Plug => penetration(sink, state),
+            WeldType::Butt => {
+                penetration(sink, state);
+                fillet_on_top(sink, state);
+            }
+            WeldType::Plug => penetration(sink, state),
             WeldType::Surfacing => surfacing_rows(sink, state),
             WeldType::Edge | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack | WeldType::Interface => {}
         }
@@ -484,23 +519,15 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
         // one row for each size the weld takes now, in the order the sketch names them
         let letters = state.size_letters();
         let figure_state = crate::weld_figures::from_panel(state);
-        // what an empty leg box, or a floating groove's empty thickness box, stands for
-        let leg = match state.weld_type {
-            WeldType::Butt => state.shown(solidcraft_engine::doc::weld_float::basic_depth(state.groove_name())),
-            _ => kept_leg_text(state),
-        };
         let before = (state.weld_type == WeldType::Fillet || state.fillet_on_top()).then(|| equal_size(state).to_owned());
         // (the section sketch names a leg or a width, which a relief filled has not)
         let sketch = (!state.fills_relief()).then_some((figure, figure_state));
         if sketch.is_some() || !letters.is_empty() {
-            let empty = stand_ins(state, &letters, &leg);
+            let empty = stand_ins(state, &letters);
             let (rows, focus) = size_rows(state, &letters, &empty);
             render(
                 sink,
-                [Field::accessory(
-                    "size_figure",
-                    crate::tool_form::Accessory::WeldSize(SizeSection { sketch, rows, focus, reveal: false }),
-                )],
+                [Field::accessory("size_figure", crate::tool_form::Accessory::WeldSize(SizeSection { sketch, rows, focus, reveal: false }))],
             );
         }
         if let Some(before) = before {

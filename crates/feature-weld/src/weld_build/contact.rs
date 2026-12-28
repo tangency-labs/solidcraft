@@ -11,7 +11,7 @@ use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, EdgeCurveKind, edge_circle};
 
-use super::{BuiltWeld, Picked, Result, TOUCH, arr, curved, dot, lengths, to_segment, vsub};
+use super::{BuiltWeld, Picked, Result, TOUCH, WeldNotice, arr, curved, distance_within, dot, lengths, picked, run_length, to_segment, vsub};
 use crate::weld::WeldSettings;
 use crate::weld_contact::{ContactEdge, Root, contact_roots};
 
@@ -372,6 +372,46 @@ fn in_line(ends: &[[f64; 3]; 2], near: [[f64; 3]; 2]) -> bool {
     let through = [-ON, ON].map(|t| crate::weld_fillet::openings::between(near, t));
     ends.iter().all(|&p| to_segment(p, through) <= TOUCH)
 }
+
+/// Tells in `built`, the fillet `s` on a round side and a flat face, of the other straight edge that side stands on there and
+/// that has no bead (a half-round bar, a half pipe on both its rims): one click welds the edge it is nearest
+/// ([`side_clicked`]) and names the other, as of one face on two feet (AlexanderMech, 22 Dec 2026).
+/// shortcut: for two faces picked; upgrade when a round side clicked alone, read as the edges of its foot, is to tell it too.
+pub(super) fn far_rim_told(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) {
+    if s.weld_type != "fillet" || s.all_around || s.path.is_some() || s.stretch.is_some() {
+        return;
+    }
+    let Ok(line) = picked(s, "line", parts) else { return };
+    let [a, b] = line[..] else { return };
+    if a.edge || b.edge || a.part == b.part {
+        return;
+    }
+    for (side, floor) in [(a, b), (b, a)] {
+        let ((name, body), (under_name, under)) = (parts[side.part], parts[floor.part]);
+        if body.planar_face(side.index).is_some() || under.planar_face(floor.index).is_none() {
+            continue;
+        }
+        let walls = crate::weld_surfacing::whole_face(body, side.index);
+        let of_wall = |f: &u32| walls.contains(&(*f as usize));
+        let on_floor = |p: [f64; 3]| under.point_lies_on_face(floor.index, p.into(), TOUCH).ok().flatten().is_some();
+        let edges = body.edge_faces_and_points();
+        // (a straight edge's points are its two ends; one with the side on both hands is the line it closes on)
+        let rims = edges.iter().filter(|(faces, _)| faces.iter().any(of_wall) && !faces.iter().all(of_wall));
+        let straight = rims.filter_map(|(_, points)| if let [p, q] = points[..] { Some([arr(p), arr(q)]) } else { None });
+        let beaded = |path: &[[f64; 3]; 2]| {
+            let mut places = (1..8).map(|k| crate::weld_fillet::openings::between(*path, f64::from(k) / 8.0));
+            places.any(|p| built.bodies.iter().any(|bead| distance_within(bead, p, TOUCH) <= TOUCH))
+        };
+        let (laid, bare): (Vec<_>, Vec<_>) = straight.filter(|path| path.iter().all(|&p| on_floor(p))).partition(beaded);
+        let other = bare.iter().filter(|path| !laid.iter().any(|&one| in_line(path, one))).map(|&path| run_length(path)).reduce(f64::max);
+        if let Some(length) = other.filter(|_| !laid.is_empty()) {
+            built.notices.push(WeldNotice::Curved(format!(
+                "The round side of {name} stands on {under_name} along another edge too, {length:.2} mm long, which has no bead. Weld it on its own."
+            )));
+        }
+    }
+}
+
 /// Of the `edges` of one wall of `body` on one flat face, those in line with the one nearest the click `at`: a bar
 /// lying with a flat side down meets the plate along both edges of its one round side, and the arrow side is the one
 /// clicked (W441). All of them where one is not straight (a post's foot, a ring in pieces).
@@ -385,6 +425,7 @@ fn side_clicked(body: &Body, edges: Vec<(ContactEdge, bool)>, at: [f64; 3]) -> V
     let Some(&near) = lines.iter().min_by(|a, b| to_segment(at, **a).total_cmp(&to_segment(at, **b))) else { return edges };
     edges.into_iter().zip(&lines).filter(|(_, ends)| in_line(ends, near)).map(|(edge, _)| edge).collect()
 }
+
 /// The contact edges the picks `line` name, with `all_around` every edge they run on into. `None`
 /// where a pick names none, or all of them are straight edges between flat faces of two parts,
 /// which another builder takes, unless `straight_too`; that one takes them too beside a bar picked that lies along

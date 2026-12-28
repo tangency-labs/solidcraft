@@ -59,8 +59,48 @@ fn joint_texts(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 /// The weld is on the arrow side, and on the other side, as the record keeps them: one side, or
 /// the arrow side with `both_sides`.
 fn sides_on(state: &WeldPanelState) -> (bool, bool) {
-    if state.both_sides { (true, true) } else { (state.side != 1, state.side == 1) }
+    if state.both_sides && state.takes_sides() { (true, true) } else { (state.side != 1, state.side == 1) }
 }
+
+/// The sides of the line that have a sign: [`sides_on`], and beside a weld built on no side the sign set on the
+/// symbol alone.
+fn signs_on(state: &WeldPanelState) -> (bool, bool) {
+    let (arrow, other) = sides_on(state);
+    let own = |side: &SideByHand| !state.takes_sides() && matches!(side.sign, Some(Some(_)));
+    (arrow || own(&state.by_hand.arrow_side), other || own(&state.by_hand.other_side))
+}
+
+/// The sign of a weld built on no side put on one side of the line, or taken off it. The weld is on one of the
+/// two; a sign on both is set on the symbol alone, which is saved and told (it was drawn here and lost on Done), its
+/// size the weld's until one is set. A sign on the middle of the line is there once, and goes to the side turned on.
+fn set_sign(state: &mut WeldPanelState, other: bool, on: bool) {
+    let weld_on_other = sides_on(state).1;
+    let own = symbol::record(state).ok().and_then(|own| if weld_on_other { own.other_side } else { own.arrow_side });
+    let mut set = SideByHand::default();
+    let mut side = other;
+    match own {
+        Some(own) if on && !own.kind.is_centred() => {
+            set.sign = Some(Some(own.kind));
+            state.by_hand_open = true;
+        }
+        // (a sign set there is let go)
+        _ if !on && other != weld_on_other => {}
+        // the weld goes to the side turned on, or off this one (nor has a tack a sign to be on both)
+        _ => {
+            side = other == on;
+            set_sides(state, !side, side);
+        }
+    }
+    *by_hand(state, side) = set;
+    let key = if side { "symbol_only_other" } else { "symbol_only_arrow" };
+    state.by_hand_drafts.retain(|id, _| !id.starts_with(key));
+}
+
+/// Said under a sign that [`set_sign`] set on the symbol alone.
+const SIGN_ALONE: &str = "On the symbol alone: this weld is built where it is picked. What this sign says is set below.";
+
+/// Said of a sign on the middle of the line, which has no second one ([`set_sign`]).
+const ONE_SIGN: &str = "A resistance weld has one sign, on the middle of the line, for both sides. Its numbers stand on the side ticked.";
 
 fn set_sides(state: &mut WeldPanelState, arrow: bool, other: bool) {
     state.both_sides = arrow && other;
@@ -95,7 +135,7 @@ fn on_the_line(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, other: boo
         _ => Vec::new(),
     };
     if !letters.is_empty() || reveal {
-        let empty = size::stand_ins(state, &letters, &size::kept_leg_text(state));
+        let empty = size::stand_ins(state, &letters);
         let before = (state.weld_type == WeldType::Fillet).then(|| size::equal_size(state).to_owned());
         {
             let (rows, focus) = size::size_rows(state, &letters, &empty);
@@ -134,34 +174,47 @@ fn finishing_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 }
 
 /// The arrow side of the reference line: whether the weld is there, and what it carries.
-pub(super) fn arrow_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+pub(in crate::weld_panel) fn arrow_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group_titled(host, "symbol_arrow", "Arrow side", |sink| {
         // offered whatever the parts are: what they cannot build is said in the corner
-        let (arrow, other) = sides_on(state);
+        let (arrow, other) = signs_on(state);
         let mut on = arrow;
         render(sink, [Field::toggle("symbol_on_arrow", "Weld on the arrow side", &mut on)]);
-        if on != arrow {
+        if on != arrow && !state.takes_sides() {
+            set_sign(state, false, on);
+        } else if on != arrow {
             // a weld is on one side at least: taken off here it goes to the other side
             set_sides(state, on, other || !on);
         }
         if sides_on(state).0 {
             on_the_line(sink, state, false);
+        } else if signs_on(state).0 {
+            render(sink, [Field::hint("symbol_arrow_alone", SIGN_ALONE)]);
         }
     });
 }
 
 /// The other side of the reference line. A weld on both sides is the same weld on each, or one
 /// of its own on this side (its type, groove, contour and size: ISO 2553:2019 4.4.3, 5.4.2).
-pub(super) fn other_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+pub(in crate::weld_panel) fn other_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group_titled(host, "symbol_other", "Other side", |sink| {
-        let (arrow, other) = sides_on(state);
+        let (arrow, other) = signs_on(state);
         let mut on = other;
         render(sink, [Field::toggle("symbol_on_other", "Weld on the other side", &mut on)]);
-        if on != other {
+        if on != other && !state.takes_sides() {
+            set_sign(state, true, on);
+        } else if on != other {
             set_sides(state, arrow || !on, on);
+        }
+        let centred = |own: weld::Weld| [own.arrow_side, own.other_side].into_iter().flatten().any(|side| side.kind.is_centred());
+        if symbol::record(state).is_ok_and(centred) {
+            render(sink, [Field::hint("symbol_one_sign", ONE_SIGN)]);
         }
         let (arrow, other) = sides_on(state);
         if !other {
+            if signs_on(state).1 {
+                render(sink, [Field::hint("symbol_other_alone", SIGN_ALONE)]);
+            }
             return;
         }
         if !arrow {
@@ -169,14 +222,19 @@ pub(super) fn other_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             return;
         }
         let mut own = state.other.is_some();
-        render(sink, [Field::toggle("symbol_other_own", "A weld of its own on this side", &mut own)]);
+        // (nothing to tick where the panel has no such switch: a T cut from one face always has a fillet behind
+        // its groove, and a relief filled is one weld through the sheet)
+        if !(state.weld_type == WeldType::Butt && state.t_one_face || state.fills_relief()) {
+            render(sink, [Field::toggle("symbol_other_own", "A weld of its own on this side", &mut own)]);
+        }
         if own != state.other.is_some() {
             // it starts as the arrow side's weld
             state.other = own.then(|| Box::new(WeldPanelState { other: None, ..state.clone() }));
         }
+        let types = state.other_types.clone();
         match state.other.as_deref_mut() {
             Some(other) => {
-                side_shape(sink, other);
+                side_shape(sink, other, types.as_deref());
                 on_the_line(sink, other, true);
             }
             None => {
@@ -216,15 +274,23 @@ pub(in crate::weld_panel) fn groove_choice(sink: &mut FieldsSink<'_>, id: &'stat
     }
 }
 
-/// The other side's own weld type, and a groove weld's groove shape (the arrow side's is read from
-/// the plates; this one is the symbol's).
-fn side_shape(sink: &mut FieldsSink<'_>, other: &mut WeldPanelState) {
-    let names: Vec<&str> = TYPES.iter().map(|info| tr(info.label)).collect();
-    let current = TYPES.iter().position(|info| info.weld_type == other.weld_type).unwrap_or(0);
+/// The types laid along a joint: what the other side's own weld can be, before the parts are read. The
+/// others lie at a place of their own, which the arrow side's picks do not name.
+const ALONG_A_JOINT: [&str; 4] = ["fillet", "butt", "edge", "tack"];
+
+/// The other side's own weld type, of `types` where they are read from the parts, and a groove weld's
+/// groove shape (the arrow side's is read from the plates; this one is the symbol's).
+pub(super) fn side_shape(sink: &mut FieldsSink<'_>, other: &mut WeldPanelState, types: Option<&[&'static str]>) {
+    let types = types.unwrap_or(&ALONG_A_JOINT);
+    let fits = |info: &TypeInfo| info.label.strip_prefix("ui.weld.type.").is_some_and(|name| types.contains(&name));
+    // (the type it has stays in the list: one set by a command, or on another joint)
+    let offered: Vec<&TypeInfo> = TYPES.iter().filter(|info| info.weld_type == other.weld_type || fits(info)).collect();
+    let names: Vec<&str> = offered.iter().map(|info| tr(info.label)).collect();
+    let current = offered.iter().position(|info| info.weld_type == other.weld_type).unwrap_or(0);
     let mut selected = current;
     render(sink, [Field::choice("symbol_other_type", "Type", &mut selected, &names)]);
     if selected != current
-        && let Some(info) = TYPES.get(selected)
+        && let Some(info) = offered.get(selected)
     {
         other.pick_type(info.weld_type);
     }
@@ -241,7 +307,7 @@ pub(in crate::weld_panel) fn not_built(state: &WeldPanelState) -> Vec<String> {
     let other = sides_on(state).1;
     // (a fillet all around or closed round its joint keeps its side: the other side is the inside
     // of a tube or a box section)
-    if other && !matches!(state.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge) {
+    if other && !state.takes_sides() {
         said.push(format!("{} welds are built where they are picked, on no side: the other side is on the symbol only.", name(state)));
     }
     if state.fills_relief() {
@@ -252,10 +318,13 @@ pub(in crate::weld_panel) fn not_built(state: &WeldPanelState) -> Vec<String> {
     let goes_round = match state.weld_type {
         WeldType::Fillet | WeldType::Tack => true,
         WeldType::Edge => !state.floating,
-        WeldType::Butt => state.hollow_joint,
+        // (a flare weld in both its channels; round a tab in its slot)
+        WeldType::Butt => state.hollow_joint || flares(state) || state.closed_run,
         _ => false,
     };
-    if state.all_around && !goes_round {
+    if state.all_around && !goes_round && laid_in_lengths(state) {
+        said.push("All around is not built on this weld, and one laid in lengths has no circle in its symbol (ISO 2553:2019 4.5.2).".to_owned());
+    } else if state.all_around && !goes_round {
         said.push("All around is built on fillets, tacks, edge welds on parts and a box section's end: here it is a mark on the symbol.".to_owned());
     }
     for side in std::iter::once(state).chain(state.other.as_deref().filter(|_| state.both_sides)) {
@@ -487,11 +556,8 @@ fn own_value(
 /// What the symbol says on one side whatever the weld is: its sign, then each value that sign takes.
 pub(in crate::weld_panel) fn symbol_only_side(host: &mut impl ToolBody, state: &mut WeldPanelState, other: bool) {
     let built = symbol::as_built(state).ok();
-    let (key, title) = if other {
-        ("symbol_only_other", tr!("ui.weld.symbol_only.other"))
-    } else {
-        ("symbol_only_arrow", tr!("ui.weld.symbol_only.arrow"))
-    };
+    let (key, title) =
+        if other { ("symbol_only_other", tr!("ui.weld.symbol_only.other")) } else { ("symbol_only_arrow", tr!("ui.weld.symbol_only.arrow")) };
     let Ok(convention) = symbol::convention(state) else { return };
     let standard = convention.standard();
     let name = |what: &str| format!("{key}_{what}");
@@ -583,13 +649,8 @@ pub(in crate::weld_panel) fn symbol_only_side(host: &mut impl ToolBody, state: &
                 by_hand(state, other).angle_deg = typed;
             }
         }
-        const CONTOURS: [Option<weld::Contour>; 5] = [
-            None,
-            Some(weld::Contour::Flush),
-            Some(weld::Contour::Convex),
-            Some(weld::Contour::Concave),
-            Some(weld::Contour::ToesBlended),
-        ];
+        const CONTOURS: [Option<weld::Contour>; 5] =
+            [None, Some(weld::Contour::Flush), Some(weld::Contour::Convex), Some(weld::Contour::Concave), Some(weld::Contour::ToesBlended)];
         let names = [
             tr!("ui.weld.symbol_only.as_built"),
             tr!("ui.weld.symbol_only.none"),

@@ -52,7 +52,7 @@ const MOST_LIFT: f64 = 2.0;
 /// to the picked one does: FT10, a square bar on a round tube, got its two straight sides only). The Weld
 /// panel asks it before the build starts, to show the beads as drafted.
 pub fn by_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
-    if !takes(s) || super::round_a_bent_sheet(s, parts) {
+    if !takes(s) || super::round_a_bent_sheet(s, parts) || super::through_foot::round_bar_around(s, parts) {
         return false;
     }
     let Ok(line) = picked(s, "line", parts) else { return false };
@@ -206,6 +206,7 @@ impl SewnJoint {
 /// How the notice of a bead asked for all around that does not end where it starts begins: its symbol has
 /// no circle ([`crate::weld::WeldSettings::as_built`]).
 pub(crate) const STAYS_OPEN: &str = "All around: the bead does not close";
+
 /// Told of tapered or rounded ends on a weld that closes on itself.
 pub(super) const NO_ENDS: &str = "This weld runs all the way round: it has no ends to taper or round.";
 
@@ -1054,9 +1055,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     // (round one standing part: on a frame a root also ends where another part covers it)
     let one = joint.joint.roots.windows(2).all(|w| w[0].rest == w[1].rest);
     if joint.joint.around && one && free > 0 {
-        notices.push(format!(
-            "All around: the bead does not close, it stops at {free} place(s) where the foot has no corner for a fillet to run on in."
-        ));
+        notices.push(format!("{STAYS_OPEN}, it stops at {free} place(s) where the foot has no corner for a fillet to run on in."));
     }
     if !uncut.is_empty() {
         notices.push(format!("Not cut off everywhere at the other parts: {}.", uncut.join(", ")));

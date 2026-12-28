@@ -76,7 +76,8 @@ fn opens_to(parts: &[(&str, &Body)], part: usize, [wall, side]: [usize; 2], q: P
     if !looks {
         return Some(false);
     }
-    let corner = nearest_point(across, q)?.0 <= TOUCH && (two_largest(body).contains(&side) || (round && !cone(body, side) && body.planar_face(side).is_none()));
+    let corner = nearest_point(across, q)?.0 <= TOUCH
+        && (two_largest(body).contains(&side) || (round && !cone(body, side) && body.planar_face(side).is_none()));
     if far > open_corner::bridged() && !corner {
         return Some(true);
     }
@@ -140,7 +141,8 @@ pub(in crate::weld_build) fn plug_rim(parts: &[(&str, &Body)], p: &Picked) -> bo
         hole_wall(parts, p.part, wall, q)
             && out(wall).zip(out(top)).is_some_and(|(into, up)| {
                 !others().any(|o| {
-                    let stands = nearest_point(parts[o].1, q).is_some_and(|(_, w)| dot(vsub(w, q), up).abs() <= TOUCH && dot(vsub(w, q), into) > TOUCH);
+                    let stands =
+                        nearest_point(parts[o].1, q).is_some_and(|(_, w)| dot(vsub(w, q), up).abs() <= TOUCH && dot(vsub(w, q), into) > TOUCH);
                     stands || distance_within(parts[o].1, q, NEIGHBOUR_REACH) <= TOUCH
                 })
             })

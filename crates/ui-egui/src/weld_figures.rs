@@ -82,7 +82,7 @@ pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
         tack_mode: p.tack_mode,
         rows: p.rows_separate(),
         smooth_edges: p.smooth_edges_built(),
-        mitre: p.mitre_joint && p.weld_type == crate::weld_panel::WeldType::Butt,
+        mitre: p.mitre_joint && matches!(p.weld_type, crate::weld_panel::WeldType::Butt | crate::weld_panel::WeldType::Edge),
         values,
         shown,
         highlight: None,
@@ -105,7 +105,7 @@ pub(crate) fn paint_size_figure(ui: &mut egui::Ui, tokens: &Tokens, figure: Size
     let drawing = Drawing { painter: ui.painter(), origin: rect.min, scale: width / 176.0, tokens, state, figure, labels: Default::default() };
     match figure {
         SizeFigure::Fillet => drawing.fillet(),
-        SizeFigure::Groove if state.mitre => drawing.mitre(),
+        SizeFigure::Groove | SizeFigure::Edge if state.mitre => drawing.mitre(),
         SizeFigure::Groove => drawing.groove(),
         SizeFigure::Spot => drawing.spot(),
         SizeFigure::Plug => drawing.plug(),
@@ -605,11 +605,13 @@ impl Drawing<'_> {
         }
         if self.shows("w") {
             let above = 14.0;
-            for a in [-TOE, TOE] {
+            // (an edge weld's flush mark, half as wide in the sketch)
+            let toe = if self.state.blend_toes || self.state.face == Face::Convex { TOE } else { TOE / 2.0 };
+            for a in [-toe, toe] {
                 self.leader(skin(a), pos2(skin(a).x, above + 3.0));
             }
-            self.dimension("w", pos2(CORNER.x - TOE, above), pos2(CORNER.x + TOE, above), false);
-            self.label("w", pos2(CORNER.x + TOE + 4.0, above), 0.0);
+            self.dimension("w", pos2(CORNER.x - toe, above), pos2(CORNER.x + toe, above), false);
+            self.label("w", pos2(CORNER.x + toe + 4.0, above), 0.0);
         }
         if self.shows("o") && self.state.blend_toes {
             let above = 30.0;

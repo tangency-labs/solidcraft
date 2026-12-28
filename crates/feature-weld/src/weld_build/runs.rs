@@ -28,11 +28,7 @@ pub(super) struct Joint {
 /// `alone`, the joint it names by itself, is with a face that is not picked: a plate clicked nearer a second web
 /// than the one whose side is picked with it (W473). The face it meets, else the one whose own joint it is in (across
 /// a gap, over a bend). `None` for a face that keeps the joint it names.
-pub(super) fn together(
-    parts: &[(&str, &Body)],
-    faces: &[Option<Picked>],
-    alone: &[Option<[(usize, usize); 2]>],
-) -> Vec<Option<[(usize, usize); 2]>> {
+pub(super) fn together(parts: &[(&str, &Body)], faces: &[Option<Picked>], alone: &[Option<[(usize, usize); 2]>]) -> Vec<Option<[(usize, usize); 2]>> {
     let of = |p: &Picked| (p.part, p.index);
     let with = |p: &Picked, own: Option<[(usize, usize); 2]>| {
         let others = || faces.iter().zip(alone).filter_map(|(o, joint)| Some((o.as_ref()?, joint))).filter(|(o, _)| o.part != p.part);

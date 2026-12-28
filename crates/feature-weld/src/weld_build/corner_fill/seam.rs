@@ -272,8 +272,7 @@ impl Rip {
 /// Whether `s` is picked on such ends alone, at a seam that [`Lean`] lays.
 fn lean_rip(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let whole = WeldSettings { extent: None, spans: None, ..s.clone() };
-    lean::takes(&whole, true)
-        && Rip::picked(&whole, parts).is_some_and(|rip| parts.get(rip.part).is_some_and(|(_, body)| rip.lean(body).is_some()))
+    lean::takes(&whole, true) && Rip::picked(&whole, parts).is_some_and(|rip| parts.get(rip.part).is_some_and(|(_, body)| rip.lean(body).is_some()))
 }
 
 /// The weld `s` picked on the two walls' ends at the open seam over a corner between bends, and on nothing else: the seam's own part
@@ -609,7 +608,6 @@ impl Seam<'_> {
             _ => SeamBead { skin, toe, face: self.plan.rounded(skin, toe, high.filter(|_| raised).unwrap_or(0.0)) },
         }
     }
-
 
     /// The weld `s` in the corner whose flush fill is `flush`, and on up this seam where that is picked; on the seam alone without one.
     fn laid(&self, s: &WeldSettings, (parts, part): (&[(&str, &Body)], usize), flush: Option<BuiltWeld>) -> Option<BuiltWeld> {

@@ -18,7 +18,12 @@ use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, extrude_planar_regions, face_surface};
 
-use super::{Asking, BuiltWeld, GAP_SLACK, OFF_JOINT, Picked, Result, TOUCH, WeldNotice, WeldTask, all_touch, arr, box_beyond, boxes_beyond, build_parts, build_touching, distance_within, distances, dot, edge_samples, edges_close, fillet_joints, fillet_leg, fillet_runs_closed, fillet_size, fillet_throat, joint_faces, level, named, nearest_face_of, nearest_point, on_face, picked, plate_thickness, to_segment, vadd, vscale, vsub, vunit};
+use super::{
+    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, OFF_JOINT, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, WeldTask, all_touch, arr, box_beyond,
+    boxes_beyond, build_parts, build_touching, distance_within, distances, dot, edge_samples, edges_close, fillet_joints, fillet_leg,
+    fillet_runs_closed, fillet_size, fillet_throat, joint_faces, level, named, nearest_face_of, nearest_point, on_face, partly_off, picked,
+    plate_thickness, to_segment, vadd, vscale, vsub, vunit,
+};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletNotice as SizeNotice, FilletPick, FilletSize};
 use crate::weld_fillet_apart::{FilletNotice, FilletRefusal};
@@ -97,6 +102,37 @@ enum By {
     Seat(round_seat::Seat),
 }
 
+/// The first curved foot picked in `s` that stands off the part it was cut to fit: that part and the one under it, the
+/// foot's faces, a point inside each, and the way its round wall runs down to it.
+pub(super) fn curved_foot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<([usize; 2], Vec<usize>, Vec<Vec3>, P3)> {
+    let open = round_seat::open(&picked(s, "line", parts).ok()?, s.all_around, parts)?;
+    match open.by {
+        By::Seat(round_seat::Seat::Foot { faces, inside, down, .. }) => {
+            let down = down.or_else(|| way_down(parts[open.pair[0]].1, &faces))?;
+            Some((open.pair, faces, inside, down))
+        }
+        _ => None,
+    }
+}
+
+/// The way the flat walls of `body` run down to its curved foot `faces`: along the straight edge between two of them.
+fn way_down(body: &Body, faces: &[usize]) -> Option<P3> {
+    let edges = body.edge_faces_and_points();
+    let own = |f: &u32| faces.contains(&(*f as usize));
+    let rim = edges.iter().filter(|(fs, _)| fs.iter().any(own));
+    let rim: Vec<P3> = rim.flat_map(|(_, pts)| [pts.first(), pts.last()]).flatten().map(|p| arr(*p)).collect();
+    let on = |p: P3| rim.iter().any(|&q| dot(vsub(p, q), vsub(p, q)) <= TOUCH * TOUCH);
+    let walls = |fs: &[u32]| !fs.iter().any(own) && fs.iter().all(|&f| body.planar_face(f as usize).is_some());
+    edges.iter().filter(|(fs, _)| walls(fs)).find_map(|(_, pts)| {
+        let (a, b) = (arr(*pts.first()?), arr(*pts.last()?));
+        match (on(a), on(b)) {
+            (false, true) => vunit(vsub(b, a)),
+            (true, false) => vunit(vsub(a, b)),
+            _ => None,
+        }
+    })
+}
+
 /// The fillet `s` built with its joint closed. `None` where none of its joints is open so, or one
 /// cannot be closed: the other builders take the parts as they are.
 pub(super) fn over_gap(
@@ -119,7 +155,12 @@ pub(super) fn over_gap(
                     built.notices.push(if s.all_around { WeldNotice::AroundNotBuilt { why } } else { open });
                     Ok((built, start))
                 }
-                Err(_) => Err(FilletRefusal::GapPastStandard { gap, limit: limit.mm, standard: limit.source }.into()),
+                // (or it opens from a point it touches at: as far as the limit, the user told of the rest, W889)
+                Err(_) => match partly_off::to_the_limit(s, parts, limit.mm) {
+                    Some(Ok(built)) => Ok((built, None)),
+                    Some(Err(why)) if why == WeldBuildRefusal::Picks(NO_INSIDE) => Err(why),
+                    _ => Err(FilletRefusal::GapPastStandard { gap, limit: limit.mm, standard: limit.source }.into()),
+                },
             });
         }
         // (the side picked may still be near enough: laid alone, the user told why)
@@ -132,6 +173,10 @@ pub(super) fn over_gap(
             }));
         }
         Err(TooWide { gap, limit, .. }) => {
+            // (a round post leaning on its plate: the same)
+            if let Some(Ok(built)) = partly_off::to_the_limit(s, parts, limit.mm) {
+                return Some(Ok((built, None)));
+            }
             return Some(Err(FilletRefusal::GapPastStandard { gap, limit: limit.mm, standard: limit.source }.into()));
         }
     };

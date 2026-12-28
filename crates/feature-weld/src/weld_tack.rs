@@ -53,8 +53,8 @@
 //!
 //! A traced intersection curve no profile takes (`curve_pieces` refuses it).
 
-use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use cad_geom::det::DetMath;
+use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cad_values::Plane;
@@ -133,11 +133,8 @@ impl TackRefusal {
 
     /// The refusal with its tack counted on from the `before` tacks of the joints laid before.
     pub(crate) fn counted_on(mut self, before: usize) -> Self {
-        if let Self::NoNormal { tack }
-        | Self::OffSection { tack }
-        | Self::GapUnsettled { tack }
-        | Self::Buried { tack }
-        | Self::Gap { tack, .. } = &mut self
+        if let Self::NoNormal { tack } | Self::OffSection { tack } | Self::GapUnsettled { tack } | Self::Buried { tack } | Self::Gap { tack, .. } =
+            &mut self
         {
             *tack += before;
         }

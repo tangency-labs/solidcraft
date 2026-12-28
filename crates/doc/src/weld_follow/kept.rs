@@ -3,7 +3,6 @@
 //! distances from the two ends of its edge or two edges of its face, which give the same place on a part that is drawn
 //! longer, thicker or elsewhere. It is always followed from where it was made, so a change taken back brings it back.
 
-use crate::weld_build::{clicked_lengths, welded_to};
 use cad_geom::about_line::{between_along, carried_round};
 use cad_geom::vec_geom::line_point_distance;
 use cad_values::Vec3;
@@ -18,6 +17,7 @@ use crate::ModelBody;
 use crate::name_lookup::{edge_pieces, locate_edge};
 use crate::naming::{edge_names, face_names, vertex_names, vertex_near};
 use crate::weld::{FromCircle, FromEdges, WeldPick, WeldSettings};
+use crate::weld_build::{clicked_lengths, welded_to};
 use crate::weld_joints::DEFAULT_REACH_MM;
 
 fn arr(p: Vec3) -> [f64; 3] {

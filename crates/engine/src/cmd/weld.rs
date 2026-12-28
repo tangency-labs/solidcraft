@@ -330,11 +330,15 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     if settings.root_gap.is_some() && kind != "butt" {
         return Some("`root_gap`: a root gap belongs to a butt weld's groove".into());
     }
-    let other_blended = settings.other_side.as_ref().is_some_and(|o| o.blend_toes && !matches!(o.weld_type.as_str(), "fillet" | "butt"));
-    if other_blended || (settings.blend_toes && !matches!(kind, "fillet" | "butt")) {
-        return Some("`blend_toes`: toes are blended on fillet and butt welds (ISO 2553:2019 Table 3 No. 4)".into());
+    // (an edge weld's on a mitre, the butt's bead there; on another joint the builder tells it has none)
+    let blends = |kind: &str| matches!(kind, "fillet" | "butt") || (kind == "edge" && settings.path.is_none());
+    let other_blended = settings.other_side.as_ref().is_some_and(|o| o.blend_toes && !blends(&o.weld_type));
+    if other_blended || (settings.blend_toes && !blends(kind)) {
+        return Some("`blend_toes`: toes are blended on fillet and butt welds, and on an edge weld on a mitre (ISO 2553:2019 Table 3 No. 4)".into());
     }
-    if settings.overlap.is_some() && !(kind == "surfacing" || (settings.blend_toes && matches!(kind, "fillet" | "butt"))) {
+    // (blended toes on the other side's own weld alone take it too)
+    let blended = (settings.blend_toes && blends(kind)) || settings.other_side.as_ref().is_some_and(|o| o.blend_toes);
+    if settings.overlap.is_some() && !(kind == "surfacing" || blended) {
         return Some(if kind == "seam" {
             "`overlap`: a seam weld is given by its width c (ISO 2553:2019 5.9); how far the sheets overlap comes from the parts".into()
         } else {
@@ -403,6 +407,14 @@ fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_
         }
         raw.insert("size".into(), Value::Object(evaluated));
     }
+    // a fillet given by its leg or its throat alone is sized by that one, as it is built: the panel
+    // opened a z saved without `size_by_leg` as its empty throat's 3 mm, and the symbol had no size
+    let fillet = raw.get("weld_type").and_then(Value::as_str).is_none_or(|t| t == "fillet");
+    let given = |key: &str| raw.get("size").is_some_and(|size| size.get(key).is_some());
+    let (throat, leg) = (given("a"), given("z"));
+    if fillet && throat != leg {
+        raw.insert("size_by_leg".into(), leg.into());
+    }
     Ok(())
 }
 
@@ -419,6 +431,11 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     // Validate saved references against exact topology, never the display mesh.
     if settings.picks.values().flatten().any(|pick| pick.body.is_some()) {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
+        if replace.is_some()
+            && let Some(why) = s.edited_in_flat(&settings, &state)
+        {
+            return Err(bad(CMD, why));
+        }
         for (group, picks) in &settings.picks {
             for (n, pick) in picks.iter().enumerate() {
                 if let Some(name) = &pick.body {

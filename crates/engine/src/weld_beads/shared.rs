@@ -345,7 +345,7 @@ fn told_of(cut: &LessShared) -> Vec<WeldNotice> {
 }
 
 /// The boxes of `built`'s `count` beads as they were measured with them, and moved with them since: the last of its
-/// [`region`]. (After a turn a box is a little larger than the bead's own, which is measured where it is cut: measured
+/// [`super::region`]. (After a turn a box is a little larger than the bead's own, which is measured where it is cut: measured
 /// here, a turned weldment's beads held the window thread.)
 fn bead_boxes(built: &Built, count: usize) -> Option<&[Aabb3]> {
     let region = built.region.as_ref()?;
@@ -533,7 +533,6 @@ impl Session {
         }
         beads
     }
-
 }
 
 #[cfg(test)]
@@ -692,7 +691,6 @@ mod tests {
         is("the fillet", &drawn(&s, &s.weld_beads())[1..], &[3000.0]);
         assert!(s.weld_beads.lock().unwrap().shared.left.values().all(|(_, cut)| cut.left.is_none() && cut.refused == 0));
     }
-
 
     /// The box corner's first weld made a body lays its 2500 mm3 still: the others lay 2382.15 and 1852.69 as before,
     /// drawn and weighed. It is cut at none itself, whatever its builder does at a body beside a joint.

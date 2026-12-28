@@ -120,7 +120,13 @@ pub fn strips_without(mesh: &Mesh, out: impl Fn(&[Vec3]) -> bool) -> Strips {
     let mut placed = std::mem::take(&mut found.corners).into_iter();
     let places = mesh.tri_face.iter();
     found.corners = places
-        .map(|f| if kept(f) { placed.next().flatten() } else { None })
+        .map(|f| {
+            if kept(f) {
+                placed.next().flatten()
+            } else {
+                None
+            }
+        })
         .collect();
     found
 }

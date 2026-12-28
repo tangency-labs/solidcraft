@@ -203,7 +203,9 @@ impl Joint {
                     return -1.0;
                 }
                 let points = x.toe.iter().filter_map(|&e| edges.get(e)).flat_map(|(_, pts)| pts.windows(2));
-                points.filter_map(|w| if let [u, v] = w { Some(to_segment(q, [[u.x, u.y, u.z], [v.x, v.y, v.z]])) } else { None }).fold(f64::INFINITY, f64::min)
+                points
+                    .filter_map(|w| if let [u, v] = w { Some(to_segment(q, [[u.x, u.y, u.z], [v.x, v.y, v.z]])) } else { None })
+                    .fold(f64::INFINITY, f64::min)
             };
             // (the end face itself names the wall, not its bore: two clicks half way through one wall were
             // read as one outside and one in the bore, and gave two beads in one gap, W544)

@@ -5,7 +5,11 @@
 
 use solidcraft_kernel::{Body, FaceSurface, PointClass, face_surface, union_all};
 
-use super::{BuiltWeld, FilletPick, OFF_JOINT, Result, TOUCH, WeldNotice, arr, bar_ends, box_beyond, cross, dot, face_at, fillet_faces, fillet_size, foot_loop, in_order_of, joint_faces, lying_of, on_face, open_foot, rings, row_of, run_length, side_joint, to_segment, vadd, vscale, vsub, vunit};
+use super::{
+    BuiltWeld, FilletPick, OFF_JOINT, Result, TOUCH, WeldNotice, arr, bar_ends, box_beyond, cross, dot, face_at, fillet_faces, fillet_joints,
+    fillet_size, foot_loop, in_order_of, joint_faces, lying_of, on_face, open_foot, picked, rings, row_of, run_length, side_joint, to_segment, vadd,
+    vscale, vsub, vunit,
+};
 use crate::weld::{WeldPick, WeldSettings};
 
 type P3 = [f64; 3];
@@ -95,6 +99,25 @@ pub(super) fn rounded(parts: &[(&str, &Body)], part: usize, g: usize, at: P3, m:
         face_at(parts, floor).filter(|(other, _, up)| *other != part && dot(*up, m) > 0.999)?;
         Some(FilletPick::Faces([up, floor]))
     })
+}
+
+/// Whether the fillet `s` goes all around a solid bar lying with a flat side on the floor (a half-round one), whichever of
+/// its sides is clicked: the builder [`bar_closed`] mends lays it. Its round side meets its flat ends in arcs, up which the
+/// curved builder, chosen by a click on that side, lays no corner: all four stayed open (W750).
+/// shortcut: with blended toes or a penetration as before; upgrade when that bead takes them.
+pub(super) fn round_bar_around(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    if s.weld_type != "fillet" || !s.all_around || s.blend_toes || s.size.contains_key("s") {
+        return false;
+    }
+    let Ok(line) = picked(s, "line", parts) else { return false };
+    let [pick] = fillet_joints(&line, parts).0[..] else { return false };
+    let Some(foot) = foot_loop(&pick, parts) else { return false };
+    let body = parts[foot.part].1;
+    let round: Vec<usize> = foot.edges.iter().map(|(side, _)| *side).filter(|&side| body.planar_face(side).is_none()).collect();
+    let [one, two] = round[..] else { return false };
+    // (both of one round side: not a half pipe's outside and its bore)
+    let straight = foot.edges.len() == 4 && foot.edges.iter().all(|(_, points)| points.len() == 2);
+    straight && crate::weld_surfacing::whole_face(body, one).contains(&two)
 }
 
 /// The weld `built` all around `around`, or where that is refused or comes out in several beads, the one

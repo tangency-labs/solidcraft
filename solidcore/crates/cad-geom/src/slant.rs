@@ -163,7 +163,17 @@ pub fn cap(r: f64, steep: f64, falls: bool, a: f64, h: f64) -> (f64, f64) {
 pub fn lens_section(half: f64, down: f64, up: f64) -> Region2 {
     let arc = |top: f64| dome_section(half, 0.0, top).outer.segs.into_iter().skip(1);
     let back = |seg: Seg2| match seg {
-        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + sweep, sweep: -sweep },
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => Seg2::Arc {
+            center,
+            radius,
+            start: start + sweep,
+            sweep: -sweep,
+        },
         line => line,
     };
     region(arc(up).chain(arc(-down).map(back)).collect())
@@ -240,7 +250,10 @@ mod tests {
         assert!((run.pitch() - 120.0).abs() < 1e-9 && (run.turns() - 0.25).abs() < 1e-12);
         let points = run.points();
         let long: f64 = points.windows(2).map(|p| (p[1] - p[0]).len()).sum();
-        assert!((90..=92).contains(&points.len()) && (long - 50.0).abs() < 1e-3, "{long}");
+        assert!(
+            (90..=92).contains(&points.len()) && (long - 50.0).abs() < 1e-3,
+            "{long}"
+        );
         // in from the wall: y inward, x to the left of the run, whose way is x cross y
         let (plane, along) = run.section(run.at(0.0), -run.out).unwrap();
         assert!(near(along, Vec3::new(0.0, 0.8, 0.6)));
@@ -273,11 +286,36 @@ mod tests {
     #[test]
     fn a_lens_closes_over_both_its_sides() {
         let section = lens_section(1.5, 1.0, 1.0);
-        let [over, under] = &section.outer.segs[..] else { panic!("two arcs") };
-        let ends = [over.point_at(0.0), over.point_at(0.5), over.point_at(1.0), under.point_at(0.0), under.point_at(0.5), under.point_at(1.0)];
-        let want = [(1.5, 0.0), (0.0, 1.0), (-1.5, 0.0), (-1.5, 0.0), (0.0, -1.0), (1.5, 0.0)];
-        assert!(ends.iter().zip(want).all(|(p, (x, y))| (*p - Vec2::new(x, y)).len() < 1e-9), "{ends:?}");
-        assert!((section.area().abs() - 4.33580).abs() < 1e-4, "{}", section.area());
+        let [over, under] = &section.outer.segs[..] else {
+            panic!("two arcs")
+        };
+        let ends = [
+            over.point_at(0.0),
+            over.point_at(0.5),
+            over.point_at(1.0),
+            under.point_at(0.0),
+            under.point_at(0.5),
+            under.point_at(1.0),
+        ];
+        let want = [
+            (1.5, 0.0),
+            (0.0, 1.0),
+            (-1.5, 0.0),
+            (-1.5, 0.0),
+            (0.0, -1.0),
+            (1.5, 0.0),
+        ];
+        assert!(
+            ends.iter()
+                .zip(want)
+                .all(|(p, (x, y))| (*p - Vec2::new(x, y)).len() < 1e-9),
+            "{ends:?}"
+        );
+        assert!(
+            (section.area().abs() - 4.33580).abs() < 1e-4,
+            "{}",
+            section.area()
+        );
     }
 
     /// On walls of radius 25 with a cap 7 out and 2 high, across the axis the wall is 1 off its level (7-24-25).
@@ -295,8 +333,15 @@ mod tests {
             let section = dome_section(3.0, 1.0, top);
             let arc = &section.outer.segs[1];
             let ends = [arc.point_at(0.0), arc.point_at(0.5), arc.point_at(1.0)];
-            let want = [Vec2::new(3.0, 1.0), Vec2::new(0.0, top), Vec2::new(-3.0, 1.0)];
-            assert!(ends.iter().zip(want).all(|(p, q)| (*p - q).len() < 1e-9), "{ends:?}");
+            let want = [
+                Vec2::new(3.0, 1.0),
+                Vec2::new(0.0, top),
+                Vec2::new(-3.0, 1.0),
+            ];
+            assert!(
+                ends.iter().zip(want).all(|(p, q)| (*p - q).len() < 1e-9),
+                "{ends:?}"
+            );
         }
     }
 }

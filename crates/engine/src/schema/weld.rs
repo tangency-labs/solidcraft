@@ -119,6 +119,29 @@ mod tests {
         assert!(deep("6", "20 mm").is_err());
         assert!(saved(json!({"weld_type":"fillet","depths":[{"at":0,"depth":3},{"at":50,"depth":4}]})).is_err());
     }
+    /// A fillet given by its leg or its throat alone is saved as sized by that one, on the other side
+    /// too, and has its symbol; given by both, `size_by_leg` says which.
+    #[test]
+    fn a_fillet_is_sized_by_the_leg_or_throat_given() {
+        use solidcraft_feature_weld::symbol_drawing::Size;
+        let s = Session::default();
+        let saved = |p: serde_json::Value| crate::cmd::weld::settings_of(&s, &p).unwrap();
+        for (p, by_leg, size) in [
+            (json!({"weld_type":"fillet","size":{"z":5}}), true, Size::Leg(5.)),
+            (json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":false}), true, Size::Leg(5.)),
+            (json!({"weld_type":"fillet","size":{"a":4},"size_by_leg":true}), false, Size::Throat(4.)),
+            // no size: the basic throat, 3 mm
+            (json!({"weld_type":"fillet","size_by_leg":true}), false, Size::Throat(3.)),
+            (json!({"weld_type":"fillet","size":{"a":4,"z":5}}), false, Size::Throat(4.)),
+            (json!({"weld_type":"fillet","size":{"a":4,"z":5},"size_by_leg":true}), true, Size::Leg(5.)),
+        ] {
+            let settings = saved(p.clone());
+            assert_eq!(settings.size_by_leg, by_leg, "{p}");
+            assert_eq!(settings.symbol().unwrap().arrow_side.unwrap().size, Some(size), "{p}");
+        }
+        let both = saved(json!({"weld_type":"fillet","size":{"a":3},"both_sides":true,"other_side":{"weld_type":"fillet","size":{"z":4}}}));
+        assert_eq!((both.size_by_leg, both.other_side.unwrap().size_by_leg), (false, true));
+    }
     /// A fillet weld's face set on each half (#24180 W23): `face2` and size `h2` are saved.
     #[test]
     fn weld_create_saves_a_face_on_each_half_of_a_fillet() {
@@ -1454,7 +1477,8 @@ pub struct WeldCreateParams {
     /// A fillet's second half's face, with different_halves: flat, convex or concave. Default: face.
     #[serde(default)]
     pub face2: Option<String>,
-    /// size by leg. Default: false.
+    /// Which of a fillet's sizes counts where both are given: true the leg z, false the throat a.
+    /// Default: false; with one of them given, that one.
     #[serde(default)]
     pub size_by_leg: Option<bool>,
     /// blend toes. Default: false.
@@ -1750,7 +1774,7 @@ pub struct WeldOtherSideParams {
     /// Face, as face. Default: convex.
     #[serde(default)]
     pub face: Option<String>,
-    /// size by leg. Default: false.
+    /// Leg or throat, as size_by_leg.
     #[serde(default)]
     pub size_by_leg: Option<bool>,
     /// Sizes, as size. Omitted: the type's basic sizes.
