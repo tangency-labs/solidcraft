@@ -3640,6 +3640,10 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
         if w.review.is_some() {
             label = format!("{label} ({})", review_label(w.review));
         }
+        // (and the last result of its tests, W71)
+        if let Some(test) = w.tests.last() {
+            label = format!("{label} ({} {})", test.method, test_label(test.result));
+        }
         let suppressed = w.suppressed;
         let shown = !app.session.weld_hidden(id);
         // a suppressed weld builds nothing: no problem to tell
@@ -4449,6 +4453,7 @@ pub fn weld_items(app: &SolveApp, id: u64) -> Vec<Item> {
         other_weld_eye_item(app, "weld_symbols", &ids),
         isolate_welds_item(app, &ids),
         review_item(&welds),
+        tests_item(&welds),
     ];
     // (several picked: their data in one form, W65)
     if ids.len() > 1
@@ -4463,6 +4468,7 @@ pub fn weld_items(app: &SolveApp, id: u64) -> Vec<Item> {
     items.push(new_weld_group_item("welds", &ids));
     let label = if ids.len() > 1 { tr!("ui.weld.to_bodies") } else { tr!("ui.weld.to_body") };
     items.push(weld_to_bodies_item(app, label, &ids));
+    items.push(crate::weld_export::item(app, Some(&ids)));
     items.push(Item::sep());
     // (a name is one weld's own)
     items.push(Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "weld": id })).on_if(ids.len() == 1));
@@ -4479,6 +4485,40 @@ fn review_label(mark: Option<solidcraft_engine::doc::weld::WeldReview>) -> &'sta
         Some(WeldReview::Checked) => tr!("ui.weld.review.checked"),
         Some(WeldReview::Approved) => tr!("ui.weld.review.approved"),
     }
+}
+
+pub(crate) fn test_label(result: solidcraft_engine::doc::weld::TestResult) -> &'static str {
+    use solidcraft_engine::doc::weld::TestResult;
+    match result {
+        TestResult::Accepted => tr!("ui.weld.test.accepted"),
+        TestResult::Rejected => tr!("ui.weld.test.rejected"),
+        TestResult::Repaired => tr!("ui.weld.test.repaired"),
+    }
+}
+
+/// Test Results ▸ VT, PT, MT, UT, RT ▸ Accepted, Rejected, Repaired: entered on `welds` with today's date (W71). The last
+/// one of a single weld can be taken away; a report's number, a remark or another day are `weld.inspection`'s.
+fn tests_item(welds: &[&solidcraft_engine::doc::weld::WeldRecord]) -> Item {
+    use solidcraft_engine::doc::weld::{MAX_TESTS, NDT_METHODS, TestResult};
+    let ids: Vec<u64> = welds.iter().map(|w| w.id).collect();
+    let day = crate::revision_dialog::Date::today();
+    let date = format!("{:04}-{:02}-{:02}", day.year, day.month, day.day);
+    let room = !welds.is_empty() && welds.iter().all(|w| w.tests.len() < MAX_TESTS);
+    let of_method = |method: &&str| {
+        let mut menu = Item::action("ui.group.weld_test_method", method, "weld");
+        let result = |result: TestResult| {
+            let test = json!({ "method": method, "result": result.name(), "date": date });
+            Item::action("weld.inspection", test_label(result), "weld").with(json!({ "ids": ids, "test": test })).on_if(room)
+        };
+        menu.children = TestResult::ALL.map(result).into();
+        menu
+    };
+    let mut menu = Item::action("ui.group.weld_tests", tr!("cmd.weld.inspection"), "weld");
+    menu.children = NDT_METHODS.iter().map(of_method).collect();
+    let last = if let [weld] = welds { weld.tests.len().checked_sub(1) } else { None };
+    let take = Item::action("weld.inspection", tr!("ui.weld.test.take_last"), "weld");
+    menu.children.push(take.with(json!({ "ids": ids, "at": last.unwrap_or_default() })).on_if(last.is_some()));
+    menu
 }
 
 /// Review Mark ▸ None, Draft, Checked, Approved for `welds` (T283), the one they all have ticked.
@@ -4541,6 +4581,8 @@ fn weld_folder_items(app: &SolveApp, folder: &str) -> Vec<Item> {
         let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
         items.push(Item::action(crate::weld_import::COMMAND, "Import Weld Points", "import"));
         items.push(weld_to_bodies_item(app, tr!("ui.weld.to_bodies"), &ids));
+        items.push(crate::weld_export::item(app, None));
+        items.extend(crate::dialogs_weld_library::menu_items(app));
         items.push(execution_class_item(app));
         // greyed out where the welds are W1 to Wn already, in the order they were made
         let mut order: Vec<(u64, u32)> = app.session.doc.welds.iter().map(|w| (w.id, w.number)).collect();

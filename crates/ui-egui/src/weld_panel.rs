@@ -582,7 +582,9 @@ pub struct WeldPanelState {
     pub data_open: bool,
     /// The testing note; empty: none.
     pub ndt_note: String,
-    /// A saved weld's testing methods with their extents, kept as they are when it is edited.
+    /// What the extent suggested for its tests goes by.
+    pub testing: sections::testing::Testing,
+    /// The testing methods planned, with their extents in per cent.
     pub ndt_methods: std::collections::BTreeMap<String, f64>,
     /// The welds placed with this panel while it is open, listed in it: id, name ("W2 Fillet")
     /// and whether it is the one edited now. The dialog fills it.
@@ -798,6 +800,7 @@ impl Default for WeldPanelState {
             treatment_saved: None,
             data_open: false,
             ndt_note: String::new(),
+            testing: Default::default(),
             ndt_methods: std::collections::BTreeMap::new(),
             made: Vec::new(),
             editing: false,

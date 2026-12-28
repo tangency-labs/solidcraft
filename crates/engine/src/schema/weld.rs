@@ -939,6 +939,51 @@ mod tests {
         s.execute("weld.rename", &json!({"id":b,"name":""})).unwrap();
         assert_eq!(names(&s), ["W12", "W2"], "the number again");
     }
+    /// W71: results are added, changed and taken away in one undo step each, kept through an edit of the weld, and filled in
+    /// on the inspection sheet, but for who tested; hostile ones change nothing.
+    #[test]
+    fn a_weld_keeps_its_test_results_w71() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({}));
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldTestsReply>()).unwrap();
+        let seen = json!({"method":"VT","result":"accepted","date":"2026-12-26"});
+        let reply = s.execute("weld.inspection", &json!({"ids":[id],"test":seen})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        assert_eq!(reply["welds"], json!([{"id": id, "tests": [seen]}]));
+        let cracked = json!({"method":"MT","result":"rejected","date":"2026-12-27","report":"MT-12","remark":"crack at the end"});
+        s.execute("weld.inspection", &json!({"ids":[id],"test":cracked})).unwrap();
+        s.execute("weld.edit", &json!({"ids":[id],"set":{"process":"135"}})).unwrap();
+
+        let text = s.execute("weld.export", &json!({"report":"inspection"})).unwrap()["text"].as_str().unwrap().to_owned();
+        let sheet: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let row = &sheet["welds"][0];
+        assert_eq!(row["tests"], json!([seen, cracked]));
+        let filled = ["result", "test_date", "imperfections", "tester"].map(|item| row["test_record"][item].clone());
+        let want = [json!("VT accepted; MT rejected (MT-12)"), json!("2026-12-26; 2026-12-27"), json!("crack at the end"), json!(null)];
+        assert_eq!(filled, want);
+
+        let read = |s: &mut Session| s.execute("weld.inspection", &json!({"ids":[id]})).unwrap()["welds"][0]["tests"].clone();
+        let mended = json!({"method":"MT","result":"repaired","date":"2026-12-28"});
+        s.execute("weld.inspection", &json!({"ids":[id],"at":1,"test":mended})).unwrap();
+        assert_eq!(read(&mut s), json!([seen, mended]));
+        s.execute("weld.inspection", &json!({"ids":[id],"at":0})).unwrap();
+        assert_eq!(read(&mut s), json!([mended]));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(read(&mut s), json!([seen, mended]), "one undo step");
+        for bad in [
+            json!({"ids":[id],"at":2}),
+            json!({"ids":[id + 1000]}),
+            json!({"ids":[id],"test":{"method":"XT","result":"accepted"}}),
+            json!({"ids":[id],"test":{"method":"VT","result":"good"}}),
+            json!({"ids":[id],"test":{"method":"VT","result":"accepted","date":"2026-02-30"}}),
+            json!({"ids":[id],"test":{"method":"VT","result":"accepted","remark":"a\nb"}}),
+            json!({"ids":[id],"test":{"method":"VT","result":"accepted","tester":"somebody"}}),
+        ] {
+            assert!(s.execute("weld.inspection", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(read(&mut s), json!([seen, mended]));
+    }
     /// T283: welds are marked in one undo step, the mark is in the list, kept through an edit of the weld, and taken away
     /// again; a mark there is none of is refused.
     #[test]
@@ -2736,6 +2781,78 @@ pub struct WeldSuppressed {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Keep the results of tests on welds (W71), as the user enters them. The app judges nothing, and changes none when a weld
+/// changes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldTestsParams {
+    /// Weld identities returned by weld.create.
+    pub ids: Vec<u64>,
+    /// The result to add to each, or to put in place of the one at `at`.
+    pub test: Option<WeldTestEntry>,
+    /// The place of a result of one weld, from 0; it is taken away where `test` is not given.
+    pub at: Option<usize>,
+}
+/// One test of a weld. Who tested is not kept in the design: name nobody in `report` or `remark` either.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldTestEntry {
+    /// VT, PT, MT, UT or RT.
+    pub method: String,
+    pub result: TestResultEntry,
+    /// The day of the test, `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// The number or file of its report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// What was found, such as the imperfections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remark: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TestResultEntry {
+    Accepted,
+    Rejected,
+    Repaired,
+}
+impl From<WeldTestEntry> for solidcraft_doc::weld::WeldTest {
+    fn from(own: WeldTestEntry) -> Self {
+        use solidcraft_doc::weld::TestResult;
+        let result = match own.result {
+            TestResultEntry::Accepted => TestResult::Accepted,
+            TestResultEntry::Rejected => TestResult::Rejected,
+            TestResultEntry::Repaired => TestResult::Repaired,
+        };
+        Self { method: own.method, result, date: own.date, report: own.report, remark: own.remark, of: None }
+    }
+}
+impl From<solidcraft_doc::weld::WeldTest> for WeldTestEntry {
+    fn from(own: solidcraft_doc::weld::WeldTest) -> Self {
+        use solidcraft_doc::weld::TestResult;
+        let result = match own.result {
+            TestResult::Accepted => TestResultEntry::Accepted,
+            TestResult::Rejected => TestResultEntry::Rejected,
+            TestResult::Repaired => TestResultEntry::Repaired,
+        };
+        Self { method: own.method, result, date: own.date, report: own.report, remark: own.remark }
+    }
+}
+/// A weld and the results kept on it, in the order they were entered.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TestedWeld {
+    pub id: u64,
+    pub tests: Vec<WeldTestEntry>,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldTestsReply {
+    pub welds: Vec<TestedWeld>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// Mark how far the review of welds is (T283). The app never changes a mark, nor when the weld changes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -3021,6 +3138,25 @@ pub enum WeldExportFormat {
     Csv,
     Json,
 }
+/// What a weld export lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WeldReport {
+    /// Everything the welds hold, for quality assurance: csv one row a side.
+    #[default]
+    Qa,
+    /// A sheet to inspect by, one row a weld: what is planned for it, its parts' material and
+    /// thickness where known, and empty fields for the record of its visual test (ISO 17637 clause 5).
+    Inspection,
+    /// Weld length and mass together, one row a process and filler; suppressed welds are left out.
+    Filler,
+    /// The welds of each WPS as one inspection lot, one row a WPS: their length, and how much of it the
+    /// tests planned on them cover, by method; suppressed welds are left out.
+    NdtLots,
+    /// The weld table: one row a weld with its size, length, count, process, filler, quality and mass, and in json the
+    /// totals per type and filler and what the parts and the weld metal weigh together; suppressed welds are left out.
+    Table,
+}
 /// The design's saved welds as a list for quality assurance: what each weld's record holds, and the
 /// length of its joint, its passes and its mass as its beads lie now (built where they are not at
 /// hand). Read only.
@@ -3030,6 +3166,9 @@ pub enum WeldExportFormat {
 pub struct WeldExportParams {
     /// csv or json; left out: by the path's ending, else json.
     pub format: Option<WeldExportFormat>,
+    /// qa (left out: this one), inspection, filler, ndt_lots or table; one call writes one of them.
+    #[serde(default)]
+    pub report: WeldReport,
     /// The file to write; left out: the text comes back in the reply.
     pub path: Option<String>,
     /// csv only: start the file with a UTF-8 byte order mark, which Excel needs to read it as UTF-8.
@@ -3043,6 +3182,9 @@ pub struct WeldExportParams {
     pub process: Option<Vec<String>>,
     /// Only welds of these types (fillet, butt, edge, plug, spot, seam, stud, surfacing, tack, interface).
     pub weld_type: Option<Vec<String>>,
+    /// Only welds on a body in one of these components, or in a component inside one, by name or id: a weldment
+    /// drawn as a component. One that does not exist is refused.
+    pub components: Option<Vec<String>>,
     /// Fill each weld's `status` and `status_reason` as weld.status gives them: each weld is found
     /// again on its parts as they are now and built on a copy of the design, which takes longer.
     /// Left out: those columns stay empty.
@@ -3058,7 +3200,8 @@ pub struct WeldExported {
     pub format: WeldExportFormat,
     /// How many welds the list holds.
     pub welds: usize,
-    /// How many rows the csv holds beside its header: one for each side of each weld.
+    /// How many rows the csv holds beside its header: one for each side of each weld; in the
+    /// inspection sheet one a weld, in the filler list one a process and filler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<usize>,
     /// The file written, when a path was given.

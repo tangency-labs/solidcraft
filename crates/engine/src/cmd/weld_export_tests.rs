@@ -22,6 +22,7 @@ fn weld(s: &mut Session, id: u64, number: u32, settings: WeldSettings) {
         suppressed: false,
         symbol_deleted: false,
         review: None,
+        tests: Vec::new(),
     });
 }
 
@@ -144,7 +145,7 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
     let others = rows[0].len() - 3;
     assert_eq!(rows[0][others..], ["preheat", "pwht", "low_hydrogen"]);
     assert_eq!(
-        rows[0],
+        rows[0][..others],
         header.split(',').chain(["spots_or_studs", "symbol_text", "run_sizes_mm", "review"]).chain(["root_insert"]).collect::<Vec<_>>()
     );
     assert!(text.starts_with("\"id\",\"number\"") && text.ends_with("\"\"\n") && !text.contains('\r'), "{text}");
@@ -337,6 +338,370 @@ fn a_design_without_welds_gives_an_empty_list() {
     let reply = run(&mut s, json!({"format": "csv"}));
     assert_eq!((&reply["welds"], &reply["rows"]), (&json!(0), &json!(0)));
     assert_eq!(records(reply["text"].as_str().unwrap()).len(), 1, "the header alone");
+}
+
+/// W57, W71: the inspection sheet has one row a weld, a weld on both sides and one with nothing planned
+/// too. The web is 60 x 32 x 8 and the base 60 x 40 x 8: each 8 thick. The base has no material given, so
+/// none is listed; the fields of the test's record are there, and empty.
+#[test]
+fn the_inspection_sheet_has_a_row_a_weld_and_an_empty_test_record_w57() {
+    let (mut s, line) = overhanging_web();
+    s.execute("material.assign", &json!({"bodies": ["Web"], "material": "Aluminum"})).unwrap();
+    let fillet = serde_json::json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":true,"face":"flat","both_sides":true,"process":"135","quality":"ISO 5817-C",
+        "ndt":{"methods":{"VT":100,"MT":10}},"picks":{"line":line}});
+    s.execute("weld.create", &fillet).unwrap();
+    weld(&mut s, 99, 7, spot());
+    let before = s.doc.clone();
+    let reply = run(&mut s, json!({"report": "inspection"}));
+    let sheet: Value = serde_json::from_str(reply["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&sheet["format"], &sheet["version"], &reply["welds"]), (&json!("solidcraft.weld_inspection"), &json!(1), &json!(2)));
+    assert_eq!(sheet["design"], json!(s.doc.name));
+    let (joint, bare) = (&sheet["welds"][0], &sheet["welds"][1]);
+    let planned = [&joint["quality"], &joint["process"], &joint["ndt"]["methods"]];
+    assert_eq!(planned, [&json!("ISO 5817-C"), &json!("135"), &json!({"MT": 10.0, "VT": 100.0})]);
+    let qa: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    assert_eq!([&joint["sides"], &bare["sides"]], [&qa["welds"][0]["sides"], &qa["welds"][1]["sides"]], "the QA list's sizes");
+    let parts = joint["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "{joint}");
+    assert!(parts.contains(&json!({"name": "Web", "material": "Aluminum", "thickness_mm": 8.0})), "{joint}");
+    assert!(parts.contains(&json!({"name": "Base", "material": null, "thickness_mm": 8.0})), "{joint}");
+    assert_eq!((&bare["number"], &bare["quality"], &bare["ndt"], &bare["parts"]), (&json!(7), &Value::Null, &Value::Null, &json!([])));
+    for weld in [joint, bare] {
+        let record = weld["test_record"].as_object().unwrap();
+        assert!(record.len() == 10 && record.values().all(Value::is_null), "{weld}");
+    }
+
+    let reply = run(&mut s, json!({"report": "inspection", "format": "csv"}));
+    assert_eq!((&reply["welds"], &reply["rows"]), (&json!(2), &json!(2)), "one row a weld, not a side");
+    let rows = records(reply["text"].as_str().unwrap());
+    let header = "design,id,number,label,weld_type,other_side_weld_type,arrow_side_size,other_side_size,quality,execution_class,ndt_vt_percent,\
+                  ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,position,wps,status,status_reason,process,parts,material,\
+                  thickness_mm,component_manufacturer,testing_body,joint_type,imperfections,imperfection_location,extent_tested,test_devices,\
+                  result,tester,test_date";
+    assert_eq!(rows[0], header.split(',').collect::<Vec<_>>());
+    let named = |row: &[String]| -> BTreeMap<String, String> { rows[0].iter().cloned().zip(row.iter().cloned()).collect() };
+    let (joint, bare) = (named(&rows[1]), named(&rows[2]));
+    let sizes = [&joint["arrow_side_size"], &joint["other_side_size"], &bare["arrow_side_size"], &bare["other_side_size"]];
+    assert_eq!(sizes, ["z 5.0", "z 5.0", "d 5.0", ""]);
+    assert_eq!((joint["ndt_mt_percent"].as_str(), joint["thickness_mm"].as_str(), joint["tester"].as_str()), ("10.0", "8.0;8.0", ""));
+    assert_eq!((bare["weld_type"].as_str(), bare["parts"].as_str(), bare["material"].as_str(), bare["quality"].as_str()), ("spot", "", "", ""));
+    assert_eq!((joint["design"].as_str(), bare["design"].as_str()), (s.doc.name.as_str(), s.doc.name.as_str()));
+    assert_eq!(s.doc, before, "nothing saved");
+    assert!(s.execute(CMD, &json!({"report": "bom"})).is_err());
+    // a suppressed weld says so without `with_status`; the other one's status was not asked for
+    s.doc_mut().welds.last_mut().unwrap().suppressed = true;
+    let reply = run(&mut s, json!({"report": "inspection"}));
+    let sheet: Value = serde_json::from_str(reply["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&sheet["welds"][0]["status"], &sheet["welds"][1]["status"]), (&Value::Null, &json!("suppressed")));
+}
+
+/// W57 with W834: a side with runs of two sizes gives both on the sheet, not the smallest alone.
+#[test]
+fn the_inspection_sheet_gives_each_size_of_a_side_w57() {
+    let size = |a: f64| BTreeMap::from([("a".to_owned(), a)]);
+    let run = |a, long| RunSize { size: size(a), deposited_length_mm: Some(long) };
+    let side = Side {
+        side: "arrow",
+        weld_type: None,
+        size: size(1.4),
+        spans: None,
+        deposited_length_mm: Some(204.0),
+        passes: None,
+        runs: Some(vec![run(1.4, 104.0), run(3.0, 100.0)]),
+    };
+    assert_eq!(reports::size(&[side], "arrow"), "a 1.4;(a1.4 104;a3 100)");
+}
+
+/// W57: the filler list, one row a process and filler. The fillet of legs 5 on both sides of the joint of
+/// 40 lays 80, 1000 mm³, 0.00785 kg at 7850 kg/m³. The second of that filler does not build and has no
+/// density: it is counted as missing in both sums, which stay as they are. The spot weld has neither, so its
+/// sums are not known, never 0. The suppressed weld lays nothing and is left out.
+#[test]
+fn the_filler_list_adds_up_what_is_known_w57() {
+    let (mut s, line) = overhanging_web();
+    let fillet = serde_json::json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":true,"face":"flat","both_sides":true,"density":7850,
+        "process":"135","filler":"ISO 14341-A G 3Si1","picks":{"line":line}});
+    let built = s.execute("weld.create", &fillet).unwrap()["id"].as_u64().unwrap();
+    weld(&mut s, 112, 12, two_sided());
+    weld(&mut s, 113, 13, spot());
+    weld(&mut s, 114, 14, two_sided());
+    s.doc_mut().welds.last_mut().unwrap().suppressed = true;
+    let reply = run(&mut s, json!({"report": "filler"}));
+    let list: Value = serde_json::from_str(reply["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&list["format"], &reply["welds"]), (&json!("solidcraft.weld_filler"), &json!(3)));
+    let fillers = list["fillers"].as_array().unwrap();
+    assert_eq!(fillers.len(), 2, "{list}");
+    let (wire, none) = (&fillers[0], &fillers[1]);
+    assert_eq!((&wire["filler"], &wire["ids"], &wire["weld_count"]), (&json!("ISO 14341-A G 3Si1"), &json!([built, 112]), &json!(2)));
+    assert_eq!(wire["numbers"], json!([s.doc.welds[0].number, 12]));
+    assert!(near(&wire["deposited_length_mm"], 80.0) && near(&wire["mass_kg"], 0.00785), "{wire}");
+    assert_eq!((&wire["welds_without_length"], &wire["welds_without_mass"]), (&json!(1), &json!(1)));
+    assert_eq!(
+        (&none["process"], &none["filler"], &none["deposited_length_mm"], &none["mass_kg"]),
+        (&json!("21"), &Value::Null, &Value::Null, &Value::Null)
+    );
+    let reply = run(&mut s, json!({"report": "filler", "format": "csv"}));
+    assert_eq!(reply["rows"], json!(2));
+    let rows = records(reply["text"].as_str().unwrap());
+    let header = "process,filler,ids,numbers,weld_count,deposited_length_mm,welds_without_length,mass_kg,welds_without_mass";
+    assert_eq!(rows[0], header.split(',').collect::<Vec<_>>());
+    assert_eq!(rows[2], ["21", "", "113", "13", "1", "", "1", "", "1"]);
+}
+
+/// W56: the weld table, one row a weld and in JSON the totals. The fillet of the filler list: 80 long, 0.00785 kg. The second
+/// one does not build and the spot has no density: named as without mass, their sums never 0. The parts are weighed as in the
+/// bill of materials and the weld metal added to them; a list of one weld says nothing of the parts.
+#[test]
+fn the_weld_table_adds_the_weld_metal_to_the_parts_w56() {
+    let (mut s, line) = overhanging_web();
+    let fillet = serde_json::json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":true,"face":"flat","both_sides":true,"density":7850,
+        "process":"135","filler":"ISO 14341-A G 3Si1","picks":{"line":line}});
+    let built = s.execute("weld.create", &fillet).unwrap()["id"].as_u64().unwrap();
+    let first = s.doc.welds[0].number;
+    weld(&mut s, 112, 12, two_sided());
+    weld(&mut s, 113, 13, spot());
+    weld(&mut s, 114, 14, two_sided());
+    s.doc_mut().welds.last_mut().unwrap().suppressed = true;
+    let list = |s: &mut Session, p: Value| -> Value { serde_json::from_str(run(s, p)["text"].as_str().unwrap()).unwrap() };
+    let table = list(&mut s, json!({"report": "table"}));
+    assert_eq!(table["format"], "solidcraft.weld_table");
+    let listed: Vec<u64> = table["welds"].as_array().unwrap().iter().filter_map(|weld| weld["number"].as_u64()).collect();
+    assert_eq!(listed, [u64::from(first), 12, 13]);
+    let types = table["types"].as_array().unwrap();
+    assert_eq!(types.len(), 2, "{table}");
+    assert_eq!((&types[0]["weld_type"], &types[0]["numbers"]), (&json!("fillet"), &json!([first, 12])));
+    assert!(near(&types[0]["deposited_length_mm"], 80.0) && near(&types[0]["mass_kg"], 0.00785), "{table}");
+    assert_eq!((&types[0]["welds_without_length"], &types[1]["mass_kg"]), (&json!(1), &Value::Null));
+    assert_eq!(table["fillers"].as_array().map(Vec::len), Some(2));
+    let grams = |s: &mut Session| s.execute("assembly.bom", &json!({"mass": true})).unwrap()["total_mass_g"].as_f64().unwrap();
+    let (parts, weight) = (grams(&mut s) / 1000.0, &table["weight"]);
+    assert!(near(&weight["parts_kg"], parts) && near(&weight["weld_metal_kg"], 0.00785) && near(&weight["total_kg"], parts + 0.00785), "{weight}");
+    assert_eq!((&weight["welds_in_parts"], &weight["welds_without_mass"]), (&json!([]), &json!([12, 13])));
+    let one = list(&mut s, json!({"report": "table", "ids": [built]}));
+    assert!(near(&one["weight"]["weld_metal_kg"], 0.00785), "{one}");
+    assert_eq!((&one["weight"]["parts_kg"], &one["weight"]["total_kg"]), (&Value::Null, &Value::Null));
+
+    let reply = run(&mut s, json!({"report": "table", "format": "csv"}));
+    assert_eq!(reply["rows"], json!(3));
+    let rows = records(reply["text"].as_str().unwrap());
+    let row: BTreeMap<&str, &str> = rows[0].iter().map(String::as_str).zip(rows[3].iter().map(String::as_str)).collect();
+    let got = ["number", "weld_type", "arrow_side_size", "other_side_size", "process", "mass_kg", "counted_in_parts"].map(|column| row[column]);
+    assert_eq!(got, ["13", "spot", "d 5.0", "", "21", "", "false"]);
+}
+
+/// W56: a weld converted to bodies is weighed with the parts: its metal is not added a second time.
+#[test]
+fn a_converted_weld_is_weighed_once_w56() {
+    let (mut s, line) = overhanging_web();
+    let fillet = serde_json::json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":true,"face":"flat","density":7850,"picks":{"line":line}});
+    let id = s.execute("weld.create", &fillet).unwrap()["id"].as_u64().unwrap();
+    let weight = |s: &mut Session| -> Value {
+        let table: Value = serde_json::from_str(run(s, json!({"report": "table"}))["text"].as_str().unwrap()).unwrap();
+        table["weight"].clone()
+    };
+    let before = weight(&mut s);
+    s.execute("weld.to_bodies", &json!({"ids": [id]})).unwrap();
+    let after = weight(&mut s);
+    assert_eq!((&after["welds_in_parts"], &after["weld_metal_kg"]), (&json!([s.doc.welds[0].number]), &Value::Null), "{after}");
+    assert!(after["parts_kg"].as_f64() > before["parts_kg"].as_f64(), "{before} {after}");
+    assert_eq!(after["total_kg"], after["parts_kg"]);
+}
+
+/// W56: the bill of materials says nothing of welds unless asked. Then its part rows are the same, and beside them stand
+/// the weld, 80 long (as above), and three masses in grams: the parts', the weld metal's 7.85 and both together. A CSV
+/// has the welds in a second file.
+#[test]
+fn the_bill_of_materials_lists_the_welds_when_asked_w56() {
+    let (mut s, line) = overhanging_web();
+    let fillet = serde_json::json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":true,"face":"flat","both_sides":true,"density":7850,
+        "picks":{"line":line}});
+    s.execute("weld.create", &fillet).unwrap();
+    let file = std::env::temp_dir().join(format!("solidcraft-bom-welds-{}.csv", std::process::id()));
+    let beside = file.with_file_name(format!("solidcraft-bom-welds-{}-welds.csv", std::process::id()));
+    let plain = s.execute("assembly.bom", &json!({"mass": true})).unwrap();
+    assert!(plain.get("welds").is_none());
+    let asked = json!({"mass": true, "welds": true, "path": file.to_string_lossy()});
+    let bom = s.execute("assembly.bom", &asked).unwrap();
+    assert_eq!((&bom["rows"], &bom["total_mass_g"]), (&plain["rows"], &plain["total_mass_g"]));
+    let (welds, parts) = (&bom["welds"], plain["total_mass_g"].as_f64().unwrap());
+    assert_eq!(welds["rows"].as_array().map(Vec::len), Some(1));
+    assert!(near(&welds["rows"][0]["deposited_length_mm"], 80.0) && near(&welds["rows"][0]["sizes"][0]["z"], 5.0), "{welds}");
+    assert!(near(&welds["parts_mass_g"], parts) && near(&welds["weld_mass_g"], 7.85) && near(&welds["total_mass_g"], parts + 7.85), "{welds}");
+    assert_eq!(bom["welds_path"].as_str(), Some(&*beside.to_string_lossy()));
+    let (of_parts, of_welds) = (std::fs::read_to_string(&file).unwrap(), std::fs::read_to_string(&beside).unwrap());
+    let _ = (std::fs::remove_file(&file), std::fs::remove_file(&beside));
+    assert!(!of_parts.contains("fillet") && records(&of_welds)[1][2] == "fillet", "{of_welds}");
+}
+
+/// H83: a design with that weld (7.85 g) linked and placed twice: its weld is listed under the design's own welds, of which there
+/// are none, and weighs 15.7 g; so in the second file. With its file gone the list says so and the parts stand as they were.
+#[test]
+fn the_welds_of_a_linked_design_are_in_the_bill_of_materials_h83() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-bom-linked-welds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (source, file) = (dir.join("frame.sc"), dir.join("list.csv"));
+    let (mut frame, line) = overhanging_web();
+    let fillet = serde_json::json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":true,"face":"flat","both_sides":true,"density":7850,
+        "picks":{"line":line}});
+    frame.execute("weld.create", &fillet).unwrap();
+    frame.execute("file.save", &json!({"path": source.to_string_lossy()})).unwrap();
+    let mut s = Session::default();
+    let link = s.execute("component.insert_design", &json!({"path": source.to_string_lossy(), "name": "Frame"})).unwrap();
+    s.execute("occurrence.copy", &json!({"component": link["component"], "translate": [200, 0, 0]})).unwrap();
+    let asked = json!({"mass": true, "welds": true, "path": file.to_string_lossy()});
+    // (the second time from what is kept)
+    for _ in 0..2 {
+        let bom = s.execute("assembly.bom", &asked).unwrap();
+        let (welds, parts) = (&bom["welds"], bom["total_mass_g"].as_f64().unwrap());
+        let part = &welds["linked"][0];
+        assert_eq!((&welds["rows"], &part["design"], &part["quantity"]), (&json!([]), &json!("Frame"), &json!(2)), "{welds}");
+        assert!(near(&part["rows"][0]["deposited_length_mm"], 80.0) && near(&part["weld_mass_g"], 7.85), "{welds}");
+        assert!(near(&welds["weld_mass_g"], 15.7) && near(&welds["total_mass_g"], parts + 15.7), "{welds}");
+        let text = std::fs::read_to_string(bom["welds_path"].as_str().unwrap()).unwrap();
+        let rows = records(&text);
+        assert_eq!((rows.len(), rows[1][2].as_str()), (2, "fillet"), "{text}");
+        assert_eq!(rows[1].iter().rev().take(2).map(|field| field.as_str()).collect::<Vec<_>>(), ["2", "Frame"], "{text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    let bom = s.execute("assembly.bom", &json!({"welds": true})).unwrap();
+    let welds = &bom["welds"];
+    assert!(welds.get("linked").is_none() && welds["linked_unread"][0].as_str().is_some_and(|why| why.starts_with("Frame: ")), "{welds}");
+    assert!(welds["weld_mass_g"].is_null(), "{welds}");
+}
+
+/// W71: one lot a WPS. The fillet on both sides of the joint of 40 is 80 long: MT 10 % is 8, VT 100 % is 80. The second
+/// weld of that WPS is not built: its length is not known, so whether the lot reaches 900 mm is not known either, which it
+/// is for the first weld alone. The spot has no WPS, no length and no test; the suppressed weld is left out.
+#[test]
+fn the_ndt_lots_add_up_what_is_to_be_tested_for_each_wps_w71() {
+    let (mut s, line) = overhanging_web();
+    s.execute("weld.execution_class", &json!({"class": "EXC3"})).unwrap();
+    let fillet = serde_json::json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":true,"face":"flat","both_sides":true,"wps":"WPS-014",
+        "ndt":{"methods":{"VT":100,"MT":10}},"picks":{"line":line}});
+    let built = s.execute("weld.create", &fillet).unwrap()["id"].as_u64().unwrap();
+    weld(&mut s, 112, 12, two_sided());
+    weld(&mut s, 113, 13, spot());
+    weld(&mut s, 114, 14, two_sided());
+    s.doc_mut().welds.last_mut().unwrap().suppressed = true;
+    let before = s.doc.clone();
+    let reply = run(&mut s, json!({"report": "ndt_lots"}));
+    let list: Value = serde_json::from_str(reply["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&list["format"], &list["execution_class"]), (&json!("solidcraft.weld_ndt_lots"), &json!("EXC3")));
+    let lots = list["lots"].as_array().unwrap();
+    assert_eq!(lots.len(), 2, "{list}");
+    let (none, lot) = (&lots[0], &lots[1]);
+    assert_eq!((&lot["wps"], &lot["ids"], &lot["welds_without_length"]), (&json!("WPS-014"), &json!([built, 112]), &json!(1)));
+    assert!(near(&lot["weld_length_mm"], 80.0) && near(&lot["to_test_mm"]["MT"], 8.0) && near(&lot["to_test_mm"]["VT"], 80.0), "{lot}");
+    assert_eq!(lot["numbers"], json!([s.doc.welds[0].number, 12]));
+    assert_eq!((&lot["shorter_than_900_mm"], &lot["welds_without_ndt"]), (&Value::Null, &json!(0)));
+    let bare = [&none["wps"], &none["weld_length_mm"], &none["shorter_than_900_mm"], &none["to_test_mm"], &none["welds_without_ndt"]];
+    assert_eq!(bare, [&Value::Null, &Value::Null, &Value::Null, &json!({}), &json!(1)]);
+
+    let reply = run(&mut s, json!({"report": "ndt_lots", "format": "csv", "ids": [built]}));
+    let rows = records(reply["text"].as_str().unwrap());
+    let header = "wps,execution_class,ids,numbers,weld_count,weld_length_mm,welds_without_length,shorter_than_900_mm,welds_without_ndt,\
+                  vt_to_test_mm,pt_to_test_mm,mt_to_test_mm,ut_to_test_mm,rt_to_test_mm";
+    assert_eq!(rows[0], header.split(',').collect::<Vec<_>>());
+    assert_eq!((rows.len(), rows[1][1].as_str(), rows[1][7].as_str(), rows[1][10].as_str()), (2, "EXC3", "true", ""));
+    assert_eq!(s.doc, before, "nothing saved");
+}
+
+/// W71: a groove welded 600 long from both sides is 600 to test; with a fillet of 600 behind it 1200, as are two fillets.
+#[test]
+fn a_groove_welded_from_both_sides_is_one_length_to_test_w71() {
+    let side = |weld_type: Option<&str>, length| Side {
+        side: "arrow",
+        weld_type: weld_type.map(str::to_owned),
+        size: BTreeMap::new(),
+        spans: None,
+        deposited_length_mm: length,
+        passes: None,
+        runs: None,
+    };
+    let both = |weld_type, other, length| reports::test_length(weld_type, &[side(None, Some(600.0)), side(other, length)]);
+    assert_eq!(both("butt", None, Some(600.0)), Some(600.0));
+    assert_eq!(both("butt", Some("fillet"), Some(600.0)), Some(1200.0));
+    assert_eq!(both("fillet", None, Some(600.0)), Some(1200.0));
+    assert_eq!(both("fillet", None, None), None);
+}
+
+/// W54: the list of a weldment drawn as a component. Post is in Frame, which is in Cart; Loose is in the design itself.
+/// W1 is on Post, W2 on Loose, W3 on both: Cart and Frame each list W1 and W3, the design all three.
+#[test]
+fn the_list_is_narrowed_to_the_welds_of_a_component_w54() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[50,0,0],"operation":"new","body_name":"Loose"})).unwrap();
+    s.execute("component.create", &json!({"name":"Cart","activate":false})).unwrap();
+    s.execute("component.create", &json!({"name":"Frame","parent":"Cart"})).unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"operation":"new","body_name":"Post"})).unwrap();
+    s.execute("component.activate", &json!({"component":0})).unwrap();
+    let world = s.world_state().unwrap();
+    let named = |is: &str| world.bodies.iter().find(|b| b.name.starts_with(is)).unwrap().name.clone();
+    let (post, loose) = (named("Post"), named("Loose"));
+    for (number, on) in [(1, vec![&post]), (2, vec![&loose]), (3, vec![&post, &loose])] {
+        let picks: Vec<_> = on.into_iter().map(|body| serde_json::json!({"body":body,"face":[0,0,0],"index":0})).collect();
+        let picks = serde_json::from_value(serde_json::json!({ "line": picks })).unwrap();
+        let settings =
+            WeldSettings { weld_type: "fillet".into(), size: [("a".to_string(), 3.)].into_iter().collect(), picks, ..WeldSettings::default() };
+        weld(&mut s, 10 + u64::from(number), number, settings);
+    }
+    let frame = s.doc.components.iter().find(|c| c.name == "Frame").unwrap().id.to_string();
+    for (component, want) in [("Cart", vec![1, 3]), ("Frame", vec![1, 3]), (&*frame, vec![1, 3]), ("root", vec![1, 2, 3])] {
+        let list = run(&mut s, serde_json::json!({ "components": [component] }));
+        let list: Value = serde_json::from_str(list["text"].as_str().unwrap()).unwrap();
+        let numbers: Vec<_> = list["welds"].as_array().unwrap().iter().map(|weld| weld["number"].as_u64().unwrap()).collect();
+        assert_eq!(numbers, want, "{component}");
+    }
+    assert!(refused(&mut s, json!({"components": ["Nope"]})).contains("no component `Nope`"));
+    let names: Vec<String> = s.welded_components().into_iter().map(|(_, name)| name).collect();
+    assert_eq!(names, ["Cart", "Frame"]);
+    for (component, _) in s.welded_components() {
+        assert_eq!(s.welds_in_component(component).into_iter().collect::<Vec<_>>(), [11, 13]);
+    }
+}
+
+/// H35: of two welds one is on Post, in Cart, the other on a body deleted since. Cart lists the first and names the second;
+/// the whole design lists both and warns of nothing.
+#[test]
+fn a_weld_whose_part_is_gone_is_named_beside_a_component_s_list_h35() {
+    let mut s = Session::default();
+    s.execute("component.create", &json!({"name":"Cart"})).unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"operation":"new","body_name":"Post"})).unwrap();
+    s.execute("component.activate", &json!({"component":0})).unwrap();
+    let world = s.world_state().unwrap();
+    let post = world.bodies.iter().find(|b| b.name.starts_with("Post")).unwrap().name.clone();
+    for (number, body) in [(1, post.as_str()), (2, "Gone")] {
+        let picks = serde_json::from_value(serde_json::json!({"line":[{"body":body,"face":[0,0,0],"index":0}]})).unwrap();
+        let settings =
+            WeldSettings { weld_type: "fillet".into(), size: [("a".to_string(), 3.)].into_iter().collect(), picks, ..WeldSettings::default() };
+        weld(&mut s, 10 + u64::from(number), number, settings);
+    }
+    let cart = run(&mut s, json!({"components": ["Cart"]}));
+    let told = cart["param_warnings"][0].as_str().unwrap_or_default();
+    assert!(cart["welds"] == 1 && told.ends_with("in no component's list: W2"), "{cart}");
+    let all = run(&mut s, json!({"components": ["root"]}));
+    assert!(all["welds"] == 2 && all["param_warnings"].is_null(), "{all}");
+}
+
+/// H35: the fillet with a penetration of 5 of W101 above, suppressed and then made a body: listed as such, over 40 a side. Its
+/// mass is still that of the metal laid (1000 mm³, 0.00785 kg), and none while it is suppressed.
+#[test]
+fn a_suppressed_or_converted_weld_with_penetration_keeps_its_mass_and_lengths_h35() {
+    let (mut s, line) = overhanging_web();
+    let weld = serde_json::json!({"weld_type":"fillet","size":{"z":5,"s":5},"size_by_leg":true,"face":"flat","both_sides":true,"density":7850,
+        "picks":{"line":line}});
+    s.execute("weld.create", &weld).unwrap();
+    for state in ["suppressed", "converted"] {
+        s.doc_mut().welds[0].suppressed = state == "suppressed";
+        if state == "converted" {
+            s.execute("weld.to_bodies", &json!({})).unwrap();
+        }
+        let list: Value = serde_json::from_str(run(&mut s, json!({"with_status": true}))["text"].as_str().unwrap()).unwrap();
+        let weld = &list["welds"][0];
+        assert_eq!(weld["status"], state, "{weld}");
+        let mass = if state == "suppressed" { weld["mass_kg"].is_null() } else { near(&weld["mass_kg"], 0.00785) };
+        assert!(mass && near(&weld["deposited_length_mm"], 80.0), "{state}: {weld}");
+    }
 }
 
 /// A web 60 long (y -30 to 30) standing on a base 40 long (y -20 to 20), and the picks of a fillet
@@ -1263,6 +1628,89 @@ fn told_twice(s: &mut Session, id: u64) -> [String; 2] {
         listed.push(words.join(" "));
     }
     [signs.join("; "), listed.join("; ")]
+}
+
+/// W575: the symbol and the list give the same sizes, lengths, counts and sides for every type and in every
+/// standard, as saved (nothing is laid here: no picks); and the CSV rows hold what the JSON does.
+#[test]
+fn the_symbol_and_the_list_give_every_type_the_same_numbers_w575() {
+    let rows = [
+        (r#"{"size":{"a":4}}"#, "arrow a=4"),
+        (r#"{"size":{"z":6},"size_by_leg":true}"#, "arrow z=6"),
+        (r#"{"size":{"a":4,"s":7}}"#, "arrow s=7 a=4"),
+        (r#"{"size":{"z1":4,"z2":6}}"#, "arrow z1=4 z2=6"),
+        (r#"{"side":"other"}"#, "other a=3"),
+        (r#"{"both_sides":true,"spans":{"count":3,"length_mm":20,"pitch_mm":50}}"#, "arrow a=3 3x20@50; other a=3 3x20@50"),
+        (r#"{"both_sides":true,"staggered":true,"spans":{"count":3,"length_mm":20,"pitch_mm":50}}"#, "arrow a=3 3x20@50; other a=3 3x20@50"),
+        (
+            r#"{"both_sides":true,"spans":{"count":3,"length_mm":20,"pitch_mm":50},"other_side":{"weld_type":"fillet","size":{"z":7},"size_by_leg":true,"spans":null}}"#,
+            "arrow a=3 3x20@50; other z=7",
+        ),
+        (
+            r#"{"both_sides":true,"other_side":{"weld_type":"butt","groove":"bevel","penetration":"partial","size":{"h":1,"s":2}}}"#,
+            "arrow a=3; other s=2",
+        ),
+        (r#"{"weld_type":"butt","size":{"h":1}}"#, "arrow"),
+        (r#"{"weld_type":"butt","size":{"h":1},"root":"backing_run"}"#, "arrow"),
+        (r#"{"weld_type":"butt","penetration":"partial","size":{"h":1,"s":4}}"#, "arrow s=4"),
+        (r#"{"weld_type":"butt","groove":"x","penetration":"partial","size":{"h":1,"s":4},"both_sides":true}"#, "arrow s=4; other s=4"),
+        (r#"{"weld_type":"butt","size":{"h":1},"spans":{"count":2,"length_mm":50,"pitch_mm":80}}"#, "arrow 2x50@80"),
+        // (an edge weld's sign gives its thickness, never its width: W583)
+        (r#"{"weld_type":"edge","size":{"w":4}}"#, "arrow"),
+        (r#"{"weld_type":"edge","size":{"w":4,"s":2},"spans":{"count":4,"length_mm":20,"pitch_mm":40}}"#, "arrow s=2 4x20@40"),
+        (r#"{"weld_type":"plug","size":{"h":1}}"#, "arrow"),
+        (r#"{"weld_type":"plug","penetration":"partial","size":{"s":5}}"#, "arrow s=5"),
+        (r#"{"weld_type":"spot","size":{"d":5}}"#, "arrow d=5"),
+        (r#"{"weld_type":"seam","size":{"w":4}}"#, "arrow w=4"),
+        (r#"{"weld_type":"seam","size":{"w":4},"side":"other","spans":{"count":3,"length_mm":40,"pitch_mm":100}}"#, "other w=4 3x40@100"),
+        (r#"{"weld_type":"stud","size":{"d":8}}"#, "arrow d=8"),
+        (r#"{"weld_type":"surfacing","size":{"t":3}}"#, "arrow t=3"),
+        (r#"{"weld_type":"tack","size":{"l":5,"e":40}}"#, "tack 5 (35)"),
+        (r#"{"weld_type":"tack","tack_mode":"count","size":{"l":5,"n":4}}"#, "tack 4×5"),
+    ];
+    let mut s = Session::default();
+    let mut wrong = Vec::new();
+    let mut id = 0;
+    for (settings, want) in rows {
+        for standard in solidcraft_doc::weld::SYMBOL_STANDARDS {
+            id += 1;
+            let read: WeldSettings = serde_json::from_str(settings).unwrap();
+            weld(&mut s, id, u32::try_from(id).unwrap(), WeldSettings { symbol_standard: (*standard).into(), ..read });
+            let [sign, listed] = told_twice(&mut s, id);
+            let want = match want {
+                "tack 5 (35)" if *standard == JIS => "tack 5, pitch 40",
+                "tack 4×5" if *standard == JIS => "tack 5(4)",
+                want => want,
+            };
+            if sign != want || listed != want {
+                wrong.push(format!("{standard} {settings}\n    symbol {sign}\n    list   {listed}\n    wants  {want}"));
+            }
+        }
+    }
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    let csv = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    let sides = list["welds"].as_array().unwrap().iter().flat_map(|weld| weld["sides"].as_array().unwrap().iter().map(move |side| (weld, side)));
+    let mut count = 1;
+    for ((weld, side), row) in sides.zip(csv.iter().skip(1)) {
+        count += 1;
+        let cell = |name: &str| csv[0].iter().position(|column| column == name).map_or("no such column", |at| row[at].as_str());
+        let text = |v: &Value| v.as_str().map_or_else(|| if v.is_null() { String::new() } else { v.to_string() }, str::to_owned);
+        let mut pairs = vec![
+            ("id".to_owned(), text(&weld["id"])),
+            ("side".to_owned(), text(&side["side"])),
+            ("weld_type".to_owned(), text(side.get("weld_type").unwrap_or(&weld["weld_type"]))),
+            ("symbol_standard".to_owned(), text(&weld["symbol_standard"])),
+            ("spans_count".to_owned(), text(&side["spans"]["count"])),
+            ("spans_length_mm".to_owned(), text(&side["spans"]["length_mm"])),
+            ("spans_pitch_mm".to_owned(), text(&side["spans"]["pitch_mm"])),
+        ];
+        for key in SIZE_COLUMNS.iter().chain(&LATER_SIZE_COLUMNS) {
+            pairs.push((if *key == "n" { "size_n".to_owned() } else { format!("size_{key}_mm") }, text(&side["size"][*key])));
+        }
+        wrong.extend(pairs.iter().filter(|(name, want)| cell(name) != want).map(|(name, want)| format!("CSV {name}: {}, not {want}", cell(name))));
+    }
+    assert_eq!(csv.len(), count, "a row a side");
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// W575: and as they are built: on a T joint 40 long with 8 mm of base beside its web. Two of five lengths at a pitch of 20 fit; a

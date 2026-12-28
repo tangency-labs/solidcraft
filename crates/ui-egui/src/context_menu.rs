@@ -3324,6 +3324,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
             Err(why) => app.set_status(why, true),
         },
+        "ui.weldExport" => crate::weld_export::save(app, p),
         "ui.weldDelete" => {
             let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
             if !ids.is_empty() {

@@ -22,6 +22,8 @@ pub(super) mod projection;
 pub(super) mod size;
 #[path = "weld_panel/symbol_form.rs"]
 pub(super) mod symbol_form;
+#[path = "weld_panel/testing.rs"]
+pub(super) mod testing;
 
 fn card_width(t: &Tokens) -> f32 {
     t.form_card_width + 2.0 * (t.space_24 + t.space_16)

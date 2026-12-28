@@ -187,6 +187,9 @@ struct Jobs {
     told_waiting: bool,
     /// The saved weld the previewed one can be fused with, looked for ([`offer_fuse`]).
     fuse: Option<Slot<Option<solidcraft_engine::weld_beads::FuseOffer>>>,
+    /// Whether the previewed weld covers those it takes in, and the request that is asked for ([`check_cover`]); none
+    /// once it is told.
+    cover: Option<(Value, Option<Slot<Cover>>)>,
     /// The parts the previewed bead lies on, looked for ([`members::look`]).
     found: Option<Slot<members::Found>>,
     /// The sizes of the welds each row not shown makes, by its place, and the rows they are read for ([`count_rows`]); none once told.
@@ -195,6 +198,9 @@ struct Jobs {
 
 /// A row's place in the "Will create" list and the sizes of its welds.
 type Counts = Vec<(usize, Vec<String>)>;
+
+/// The check that was made, and the first weld it found not covered.
+type Cover = (solidcraft_engine::weld_beads::WeldCover, Option<String>);
 
 /// How long a weld may build before the user is told that it is slow.
 const SLOW_WELD: std::time::Duration = std::time::Duration::from_secs(20);
@@ -1201,7 +1207,7 @@ fn open_at_sheet(p: &mut WeldPanelState, thickness: Option<f64>) {
 }
 
 /// The thickness of the thinnest sheet among the parts of the picks `items`: a sheet metal part's own,
-/// or a solid's that reads as sheet ([`sheet_solid`]), which is read off the window thread, once for
+/// or a solid's that reads as sheet ([`solidcraft_engine::weld_beads::sheet_solid`]), which is read off the window thread, once for
 /// the same parts. The outer `None` while it is being read, the inner one where no part is sheet.
 fn thinnest_sheet(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) -> Option<Option<f64>> {
     let mut picked: Vec<String> = items
@@ -1234,25 +1240,14 @@ fn thinnest_sheet(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) -> Opti
             return Some(known);
         }
         let legs = state.panel.mm(&state.panel.opening.a).unwrap_or(0.0) * std::f64::consts::SQRT_2;
-        let read = move || solids.iter().filter_map(|name| sheet_solid(world.body(name)?, legs)).chain(known).reduce(f64::min);
+        let solid = move |name: &String| solidcraft_engine::weld_beads::sheet_solid(world.body(name)?, legs);
+        let read = move || solids.iter().filter_map(solid).chain(known).reduce(f64::min);
         state.jobs.thickness = Some((picked.clone(), off_thread(read)));
     }
     let read = state.jobs.thickness.as_ref().and_then(|(_, slot)| take(slot))?;
     state.jobs.thickness = None;
     state.sheet_seen = Some((picked, read));
     Some(read)
-}
-
-/// The thickness of a solid that reads as sheet (read from STEP, or modelled), as Recognize measures it:
-/// one thickness all over, and either bent out of a flat sheet, or thinner than the `legs` every fillet
-/// opens with, which no part needs longer than it is thick. A thick plate, a tube of thick wall and a
-/// machined part are no sheet.
-fn sheet_solid(b: &ModelBody, legs: f64) -> Option<f64> {
-    if b.is_surface() {
-        return None;
-    }
-    let read = solidcraft_engine::doc::measure_sheet_body(b, None, &[], &solidcraft_engine::doc::IDENTITY).ok()?;
-    (read.folded || read.thickness < legs).then_some(read.thickness)
 }
 
 /// The sheets under the picks `items` of a resistance spot or seam, read off the window thread
@@ -1861,13 +1856,22 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     let measuring = app.session.weld_preview_measuring();
     let hold = waiting || measuring || ((state.jobs.build.is_some() || (landed && d.op_auto.ok_waiting.is_some())) && !state.jobs.drafted);
     d.op_auto.pending |= hold;
+    let told_before = state.jobs.told_waiting;
     let told = hold && d.op_auto.ok_waiting.is_some();
     if told && !state.jobs.told_waiting {
         app.set_status("Placing the weld once its bead is ready...", false);
     }
     state.jobs.told_waiting = told;
     let ready = state.why.is_none() && state.mixed.rows.is_empty() && !items.is_empty() && state.jobs.build.is_none() && !waiting && !counting;
-    let offering = offer_fuse(app, state, p, ready) | members::looking(state);
+    let checking = check_cover(app, state, &p, ready);
+    // (Done asks for that answer: it waits for it as it does for the bead)
+    d.op_auto.pending |= checking;
+    let told = checking && d.op_auto.ok_waiting.is_some();
+    if told && !told_before {
+        app.set_localized_status(tr!("ui.weld.fuse_checked").to_owned(), false);
+    }
+    state.jobs.told_waiting |= told;
+    let offering = offer_fuse(app, state, p, ready) | members::looking(state) | checking;
     // (landed: the lengths are counted again along the path it told, in the next frame)
     offering || hold || landed || state.jobs.build.is_some() || waiting || state.jobs.ghosts.is_some() || state.jobs.corners.is_some()
 }
@@ -1899,6 +1903,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         // an inch design's panel shows inches, its starting sizes round numbers of them (item 18)
         let doc = &app.session.doc;
         state.panel.design_tail_lines = design_tail_lines(doc);
+        state.panel.testing.class = doc.weld_execution_class;
         state.panel.design_look = doc.weld_symbol_look.clone().unwrap_or_default();
         let unit = crate::length_input::unit(doc).to_owned();
         state.panel.in_unit(unit_of(doc), |mm| crate::length_input::default(doc, mm).trim_end_matches(unit.as_str()).trim().to_owned());
@@ -1947,6 +1952,11 @@ fn design_tail_lines(doc: &solidcraft_engine::doc::Document) -> bool {
 fn unit_of(doc: &solidcraft_engine::doc::Document) -> (String, f64) {
     let unit = crate::length_input::unit(doc);
     (unit.to_owned(), solidcraft_engine::doc::expr::unit_info(unit).map_or(1.0, |(_, scale)| scale))
+}
+
+/// `text`, a sentence of the weld commands, in `language` ([`said`]); as it is where there are no words for it.
+pub(crate) fn in_words_of(text: &str, language: solidcraft_ui_text::Locale) -> String {
+    said::told(text, language)
 }
 
 /// Tell the user what became of welds placed while they were still being worked out, as any
@@ -2483,12 +2493,12 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
                 object.insert(key.into(), json!(text));
             }
         }
-        // the testing methods of a saved weld are kept as they are; the panel edits the note
         for (key, text) in [("joint_standard", &p.joint_standard), ("weld_code", &p.weld_code)] {
             if let Some(text) = line(text) {
                 object.insert(key.into(), json!(text));
             }
         }
+        // the testing planned: a weld edited with none left has none
         let note = line(&p.ndt_note);
         if !p.ndt_methods.is_empty() || note.is_some() {
             object.insert("ndt".into(), json!({"methods":p.ndt_methods,"note":note}));
@@ -2884,19 +2894,15 @@ pub(crate) fn like(app: &mut SolveApp, id: u64) {
 /// still there, out of the panel `d` opened on it, and says which: `weld.create` refuses such a pick,
 /// so Done was refused after the joint was picked again too. (A pick on a part that is gone stays, W40.)
 fn let_go_of_gone(app: &SolveApp, d: &mut Dialog, id: u64) {
-    let Some(weld) = app.session.doc.welds.iter().find(|w| w.id == id) else { return };
-    let Ok(world) = app.session.world_state() else { return };
-    let picks = weld.settings.picks.iter().filter(|(group, _)| group.as_str() != "start").flat_map(|(_, picks)| picks);
-    let gone: Vec<(&str, usize, [f64; 3])> = picks
-        .filter_map(|pick| {
-            let (body, index, at) = (pick.body.as_deref()?, pick.index?, pick.edge.or(pick.face)?);
-            let on = solidcraft_engine::doc::weld_follow::saved_point_on(world.body(body)?, pick, index);
-            (!on).then_some((body, index, at))
-        })
-        .collect();
-    if gone.is_empty() {
-        return;
+    let Some((now, picks)) = app.session.weld_to_edit(id) else { return };
+    // a saved start that is gone: the weld chooses one afresh, as where it is no longer at the end
+    if let Kind::Weld(state) = &mut d.kind
+        && now.picks.get("start").is_some_and(|start| start.iter().any(|pick| picks.contains(pick)))
+    {
+        state.start = None;
     }
+    let gone: Vec<(&str, usize, [f64; 3])> =
+        picks.iter().filter_map(|pick| Some((pick.body.as_deref()?, pick.index?, pick.edge.or(pick.face)?))).collect();
     let mut named = Vec::new();
     if let Some(input) = d.inputs.first_mut() {
         input.items.retain(|sel| {
@@ -2985,7 +2991,11 @@ fn halves_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSet
 
 /// A Weld panel opened on weld `id`, as Edit Weld opens it.
 fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
-    let w = app.session.doc.welds.iter().find(|w| w.id == id).cloned()?;
+    let mut w = app.session.doc.welds.iter().find(|w| w.id == id).cloned()?;
+    // its picks where a changed parameter took them: Done was refused on the old points (B38-U1)
+    if let Some((now, _)) = app.session.weld_to_edit(id) {
+        w.settings = now;
+    }
     let mut d = opened_with(app, &w.settings)?;
     if let Kind::Weld(state) = &mut d.kind {
         (state.panel.number, state.editing) = (w.name(), Some(id));
@@ -3227,6 +3237,37 @@ fn edit_made(app: &SolveApp, d: &mut Dialog, id: u64) {
     *d = opened;
 }
 
+/// Have it told whether the weld previewed for the request `p` covers all of those it takes in (W125), once its beads are
+/// `ready`: off the window thread, as each of them may have to be built for it. True while it is worked out.
+fn check_cover(app: &SolveApp, state: &mut WeldDialog, p: &Value, ready: bool) -> bool {
+    let taken: Vec<u64> = p["fuse"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    if !ready || taken.is_empty() {
+        state.jobs.cover = None;
+        return false;
+    }
+    if state.jobs.cover.as_ref().is_none_or(|(of, _)| of != p) {
+        let check = app.session.weld_cover(p, &taken);
+        let told = check.map(|check| {
+            off_thread(move || {
+                let missed = check.missed();
+                (check, missed)
+            })
+        });
+        state.jobs.cover = Some((p.clone(), told));
+    }
+    let Some((_, told)) = &mut state.jobs.cover else { return false };
+    // (read before the result: a thread that has ended leaves its slot to this panel alone)
+    let ended = told.as_ref().is_some_and(|slot| Arc::strong_count(slot) == 1);
+    let found = told.as_ref().and_then(take);
+    if ended || found.is_some() {
+        *told = None;
+    }
+    if let Some((check, missed)) = found {
+        app.session.keep_weld_cover(&check, missed);
+    }
+    told.is_some()
+}
+
 /// Look for a saved weld that the one previewed for the request `p` is alike and runs on into (W125),
 /// once its beads are `ready`: off the window thread, the offer gone with the next change. True
 /// while it is looked for.
@@ -3283,6 +3324,7 @@ fn not_kept(app: &SolveApp, state: &WeldDialog) -> Option<String> {
     let what: Vec<&str> = [
         (gone.is_some_and(|w| w.label.is_some()), "its name"),
         (gone.is_some_and(|w| w.symbol_place.is_some()), "where its symbol was put"),
+        (gone.is_some_and(|w| !w.tests.is_empty()), "its test results"),
         (without_symbol(kept) && !without_symbol(gone), "its symbol"),
         (!without_symbol(kept) && crate::weld_panel::symbol::look(&state.panel).is_ok_and(|own| own != look), "how its symbol looks"),
     ]
@@ -3347,6 +3389,8 @@ fn list_made(app: &SolveApp, state: &mut WeldDialog) {
         offer.name = name;
     }
     state.panel.editing = state.editing.is_some();
+    let edited = state.editing.and_then(|id| welds.iter().find(|w| w.id == id));
+    state.panel.testing.follow(edited.map(|w| (w.id, w.tests.as_slice())));
     state.made.retain(|id| welds.iter().any(|w| w.id == *id));
     state.panel.made = state
         .made
@@ -3910,7 +3954,9 @@ pub(crate) fn place(app: &mut SolveApp, d: &mut Dialog) -> Result<(), String> {
     // (not in [`request`]: the preview goes on while a box is being typed in)
     if let Kind::Weld(state) = &d.kind {
         crate::weld_panel::symbol::by_hand_read(&state.panel)?;
+        state.panel.testing.check()?;
     }
+    let (start_doc, start) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
     // (the welds the panel's settings are of, and all that were made: beside a plate that steps back one makes several)
     let (mut saved, mut made) = (Vec::new(), Vec::new());
     for (command, p) in crate::dialogs::apply_commands(app, d)? {
@@ -3919,6 +3965,18 @@ pub(crate) fn place(app: &mut SolveApp, d: &mut Dialog) -> Result<(), String> {
         made.extend(every_id(&created));
     }
     if let Kind::Weld(state) = &mut d.kind {
+        // (the results entered of the edited weld's tests, in the edit's undo step; the edit itself is made already)
+        let steps = state.panel.testing.steps();
+        if !steps.is_empty() {
+            // (an edit that changed nothing else may have made no step)
+            let made = app.session.undo.last().filter(|_| !Arc::ptr_eq(&app.session.doc, &start_doc)).map(|step| step.label.clone());
+            let label = made.unwrap_or_else(|| tr!("cmd.weld.inspection").to_owned());
+            match steps.into_iter().try_for_each(|p| app.run("weld.inspection", p).map(|_| ())) {
+                Ok(()) => state.panel.testing.let_go(),
+                Err(why) => app.set_status(why, true),
+            }
+            crate::agent_chat::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
+        }
         // (the "Welds made" list, as [`make_all`] fills it)
         let new: Vec<u64> = made.into_iter().filter(|id| !state.made.contains(id)).collect();
         state.made.extend(new);

@@ -8,7 +8,7 @@
 //! column order, a new column only at the end.
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::weld::{WeldExportFormat, WeldExportParams, WeldExported, WeldStatusEntry};
+use crate::schema::weld::{WeldExportFormat, WeldExportParams, WeldExported, WeldReport, WeldStatusEntry};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde::Serialize;
@@ -17,7 +17,9 @@ use solidcraft_doc::ModelState;
 use solidcraft_doc::weld::{MAX_WELDS, TYPES, WeldRecord, WeldSettings, WeldSpans};
 use solidcraft_doc::weld_build::{BuiltWeld, SideLengths, WeldNotice};
 use solidcraft_doc::weld_symbol_place::{Font, Look};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+mod reports;
 
 const CMD: &str = "weld.export";
 const CONTRACT: TypedContract<WeldExportParams> = TypedContract::new();
@@ -67,6 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
         "format?: csv|json (default: by the path's ending, else json); path?: the file to write (left out: the text comes back as text); ",
         "bom?: true (csv only: a UTF-8 byte order mark first, for Excel); ids?: [weld identities]; numbers?: [weld numbers]; ",
         "process?: [ISO 4063 texts as saved]; weld_type?: [types]; statuses?: [built|no_longer_fits|lost|ambiguous|failed|suppressed|converted] ",
+        "components?: [component names or ids: the welds on a body in them, or in a component inside them] ",
         "(each filter given narrows the list; a weld that does not exist is refused); with_status?: true (fill status and status_reason ",
         "as weld.status gives them: each weld built on a copy of the design, which takes longer; statuses does it too) ",
         "→ {format, welds, rows? (csv), path?, text?}. Every saved weld is listed in number order, whether it builds or not: ",
@@ -483,6 +486,7 @@ fn chosen<'a>(welds: &'a [WeldRecord], request: &WeldExportParams) -> Result<Vec
         request.process.as_ref().map(Vec::len),
         request.weld_type.as_ref().map(Vec::len),
         request.statuses.as_ref().map(Vec::len),
+        request.components.as_ref().map(Vec::len),
     ];
     if filters.into_iter().flatten().any(|n| n > MAX_WELDS) {
         return Err(bad(CMD, format!("a filter names at most {MAX_WELDS} values")));
@@ -511,6 +515,98 @@ fn chosen<'a>(welds: &'a [WeldRecord], request: &WeldExportParams) -> Result<Vec
     Ok(chosen)
 }
 
+/// What asks for the weld table of `component` (0: the design).
+fn table_request(component: u64) -> Value {
+    let mut request = serde_json::json!({"report": "table"});
+    if component != 0 {
+        request["components"] = serde_json::json!([component.to_string()]);
+    }
+    request
+}
+
+/// The weld table of `component` (0: the design) as its JSON holds it, for the bill of materials.
+pub(super) fn table_of(s: &mut Session, component: u64) -> Result<Value> {
+    let reply = export(s, &table_request(component))?;
+    serde_json::from_str(reply["text"].as_str().unwrap_or_default()).map_err(|e| bad(CMD, e.to_string()))
+}
+
+/// The same table as CSV.
+pub(super) fn table_csv(s: &mut Session, component: u64) -> Result<String> {
+    let mut request = table_request(component);
+    request["format"] = "csv".into();
+    Ok(export(s, &request)?["text"].as_str().unwrap_or_default().to_owned())
+}
+
+/// The same table written to `path` as CSV.
+pub(super) fn table_to(s: &mut Session, component: u64, path: &str) -> Result<()> {
+    let mut request = table_request(component);
+    (request["path"], request["format"]) = (path.into(), "csv".into());
+    export(s, &request).map(drop)
+}
+
+/// Whether the request leaves some of the welds out.
+fn narrows(request: &WeldExportParams) -> bool {
+    let numbered = request.ids.is_some() || request.numbers.is_some() || request.statuses.is_some();
+    numbered || request.process.is_some() || request.weld_type.is_some() || request.components.is_some()
+}
+
+/// The bodies the picks of `weld` name.
+fn bodies_of(weld: &WeldRecord) -> impl Iterator<Item = &str> {
+    weld.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref())
+}
+
+/// The welds a warning names at most.
+const NAMED: usize = 12;
+
+/// Leaves of `chosen` the welds on a body in one of the components `asked`, or in one inside it. A weld on no body the design
+/// has now (its parts deleted, or a weld on a sketch) is in no component: those are named in the warning given back.
+fn keep_in_components(s: &Session, chosen: &mut Vec<&WeldRecord>, asked: &[String]) -> Result<Option<String>> {
+    let mut roots = BTreeSet::new();
+    for key in asked {
+        let found = s.doc.resolve_component(key).map_err(|e| bad(CMD, e.to_string()))?;
+        roots.insert(found.ok_or_else(|| bad(CMD, format!("`components`: no component `{key}`")))?);
+    }
+    // (the design itself holds them all)
+    if roots.contains(&0) {
+        return Ok(None);
+    }
+    let inside = s.doc.components_within(&roots);
+    let world = s.world_state()?;
+    let nowhere: Vec<String> = chosen.iter().filter(|weld| !bodies_of(weld).any(|name| world.body(name).is_some())).map(|weld| weld.name()).collect();
+    chosen.retain(|weld| bodies_of(weld).any(|name| world.body(name).is_some_and(|b| inside.contains(&b.component))));
+    Ok((!nowhere.is_empty()).then(|| {
+        let more = nowhere.len().saturating_sub(NAMED);
+        let named = nowhere.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        format!("on no body the design has now, so in no component's list: {named}{more}")
+    }))
+}
+
+impl Session {
+    /// The welds [`CMD`] lists for `component`: those on a body in it, or in a component inside it.
+    pub fn welds_in_component(&self, component: u64) -> BTreeSet<u64> {
+        let Ok(world) = self.world_state() else { return BTreeSet::new() };
+        let inside = self.doc.components_within(&BTreeSet::from([component]));
+        let there = |weld: &&WeldRecord| bodies_of(weld).any(|name| world.body(name).is_some_and(|b| inside.contains(&b.component)));
+        self.doc.welds.iter().filter(there).map(|weld| weld.id).collect()
+    }
+
+    /// The components with a weld on a body in them, or in a component inside them: what [`CMD`] can be narrowed to, by id
+    /// and name, in the design's order.
+    pub fn welded_components(&self) -> Vec<(u64, String)> {
+        let Ok(world) = self.world_state() else { return Vec::new() };
+        let parents: BTreeMap<u64, u64> = self.doc.components.iter().map(|c| (c.id, c.parent)).collect();
+        let mut welded = BTreeSet::new();
+        for name in self.doc.welds.iter().flat_map(bodies_of) {
+            let mut next = world.body(name).map(|b| b.component);
+            while let Some(id) = next.filter(|id| *id != 0 && welded.insert(*id)) {
+                next = parents.get(&id).copied();
+            }
+        }
+        self.doc.components.iter().filter(|c| welded.contains(&c.id)).map(|c| (c.id, c.name.clone())).collect()
+    }
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let request: WeldExportParams = crate::schema::read(CMD, p)?;
     let ending = |ending: &str| request.path.as_ref().is_some_and(|path| path.to_ascii_lowercase().ends_with(ending));
@@ -523,7 +619,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if request.bom && format != WeldExportFormat::Csv {
         return Err(bad(CMD, "`bom` is for csv only"));
     }
-    let chosen = chosen(&s.doc.welds, &request)?;
+    let mut chosen = chosen(&s.doc.welds, &request)?;
+    let mut nowhere = None;
+    if let Some(asked) = &request.components {
+        nowhere = keep_in_components(s, &mut chosen, asked)?;
+    }
     // Built only when asked for: the chosen welds, on a copy of the design.
     let statuses: Option<Vec<WeldStatusEntry>> = if request.with_status || request.statuses.is_some() {
         let mut doc = (*s.doc).clone();
@@ -555,6 +655,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         });
         read_welds.push((w, laid, lengths, status, runs.unwrap_or_default()));
     }
+    // (as long as they are, but weighed without the metal of a weld made before them: cut once the lengths are read)
+    if let Some(world) = &world {
+        let weighed = read_welds.iter_mut().filter(|(w, ..)| w.settings.density.is_some());
+        s.leave_shared(weighed.filter_map(|(w, laid, ..)| Some((w.id, laid.as_mut()?))).collect(), world);
+    }
     let class = s.doc.weld_execution_class.map(|c| c.name().to_owned());
     let listed = read_welds.into_iter().map(|(w, laid, lengths, status, runs)| {
         let mut listed = entry(w, laid.as_ref(), lengths, status, class.clone());
@@ -565,6 +670,13 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let entries: Vec<_> = listed.collect();
     let welds = entries.len();
     let (mut text, rows) = match format {
+        _ if request.report == WeldReport::Inspection => reports::inspection(&s.doc, world.as_deref(), entries, format)?,
+        _ if request.report == WeldReport::Filler => reports::filler(&entries, format)?,
+        _ if request.report == WeldReport::NdtLots => reports::ndt_lots(&entries, s.doc.weld_execution_class, format)?,
+        _ if request.report == WeldReport::Table => {
+            let parts_kg = if narrows(&request) { None } else { reports::parts_mass(&s.doc, &s.model.state()) };
+            reports::table(&entries, &s.converted_welds(), parts_kg, format)?
+        }
         WeldExportFormat::Csv => {
             let (text, rows) = csv(&entries);
             (text, Some(rows))
@@ -577,7 +689,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if request.bom {
         text.insert(0, '\u{feff}');
     }
-    let mut reply = WeldExported { format, welds, rows, path: None, text: None, param_warnings: Vec::new() };
+    let mut reply = WeldExported { format, welds, rows, path: None, text: None, param_warnings: nowhere.into_iter().collect() };
     match request.path {
         Some(path) => {
             // Checked just before writing, then written whole or not at all: a failed write

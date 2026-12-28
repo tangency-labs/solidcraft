@@ -131,6 +131,7 @@ mod walls;
 mod whole_faces;
 pub use size_fit::SizeFit;
 mod broken_seam;
+pub mod flat_plate;
 mod hollow;
 mod in_a_row;
 mod let_in;

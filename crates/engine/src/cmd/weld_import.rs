@@ -104,6 +104,7 @@ fn import_points(s: &mut Session, p: &Value) -> Result<Value> {
             suppressed: false,
             symbol_deleted: false,
             review: None,
+            tests: Vec::new(),
         });
         numbers.push(number);
     }

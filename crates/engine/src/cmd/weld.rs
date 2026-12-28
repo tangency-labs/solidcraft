@@ -3,6 +3,7 @@
 use super::CommandSpec;
 use super::remove_history::{FrozenPayload, try_freeze_native};
 use crate::params::{bad, req_expr};
+use crate::schema::weld::{TestedWeld, WeldReviewParams, WeldReviewed, WeldTestEntry, WeldTestsParams, WeldTestsReply};
 use crate::schema::weld::{
     WeldBodyMade, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass,
     WeldExecutionClassParams, WeldLikeParams, WeldNotConverted, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind,
@@ -10,7 +11,6 @@ use crate::schema::weld::{
     WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility,
     WeldSymbolVisibilityParams, WeldToBodiesParams, WeldsToBodies,
 };
-use crate::schema::weld::{WeldReviewParams, WeldReviewed};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::Value;
@@ -35,6 +35,7 @@ const STEP: TypedContract<WeldStepParams> = TypedContract::new();
 const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
 const SUPPRESS: TypedContract<WeldSuppressParams> = TypedContract::new();
 const REVIEW: TypedContract<WeldReviewParams> = TypedContract::new();
+const TESTS: TypedContract<WeldTestsParams> = TypedContract::new();
 const TO_BODIES: TypedContract<WeldToBodiesParams> = TypedContract::new();
 const SYMBOL_DELETE: TypedContract<WeldSymbolDeleteParams> = TypedContract::new();
 const SYMBOL_LOOK: TypedContract<WeldSymbolLookParams> = TypedContract::new();
@@ -55,6 +56,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.review", "Review Mark", crate::checked!("weld.review", review))
         .icon("weld").contract(&REVIEW).output(output_schema_for::<WeldReviewed>)
         .params("ids: weld graphic identities; review: none|draft|checked|approved, the user's own mark of how far their review is, kept until it is set again → ids, review"),
+    CommandSpec::new("weld.inspection", "Test Results", crate::checked!("weld.inspection", test_results))
+        .icon("weld").contract(&TESTS).output(output_schema_for::<WeldTestsReply>)
+        .params("ids: weld graphic identities; test?: {method: VT|PT|MT|UT|RT, result: accepted|rejected|repaired, date?: YYYY-MM-DD, report?, remark?}, added to each weld's test results, or put in place of the one at `at`; at?: the place of a result of one weld, from 0, taken away where `test` is not given; ids alone only reads. Who tested is not kept in the design: name nobody → welds: [{id, tests}]"),
     CommandSpec::new("weld.to_bodies", "Convert Welds to Bodies", crate::checked!("weld.to_bodies", to_bodies)).begins_edit()
         .icon("body").contract(&TO_BODIES).output(output_schema_for::<WeldsToBodies>)
         .params("ids?: weld identities (else every weld) → converted: [{weld, feature, body}], a base feature per bead holding a copy of it, an ordinary body that does not follow the weld or its parts; skipped: [{id, name, why}]. The welds stay, their own beads not drawn while the bodies are there. One undo step; refused when none can be converted"),
@@ -890,6 +894,7 @@ pub(super) fn create_parsed(
         suppressed: false,
         symbol_deleted: false,
         review: None,
+        tests: Vec::new(),
     });
     if let Some((world, beads, notices)) = placed {
         s.keep_weld_beads(id, &world, beads, notices);
@@ -1459,6 +1464,47 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(WeldSuppressed { ids, suppressed: params.suppressed, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
+/// W71: add a test's result to welds, change or take away one of a weld, one undo step, or read them.
+fn test_results(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.inspection";
+    let params: WeldTestsParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let ids = named_welds(s, CMD, params.ids)?;
+    let test = params.test.map(solidcraft_doc::weld::WeldTest::from);
+    if let Some(test) = &test {
+        test.validate().map_err(|why| bad(CMD, why))?;
+    }
+    let mut made: Vec<(u64, Vec<solidcraft_doc::weld::WeldTest>)> = Vec::new();
+    for weld in s.doc.welds.iter().filter(|w| ids.contains(&w.id)) {
+        let mut own = weld.tests.clone();
+        match (params.at, &test) {
+            (Some(_), _) if ids.len() != 1 => return Err(bad(CMD, "`at` is a place in the results of one weld")),
+            (Some(at), _) if at >= own.len() => return Err(bad(CMD, format!("the weld has {} test results", own.len()))),
+            // (a result put right is still of the weld as it was tested, H65)
+            (Some(at), Some(test)) => own[at] = solidcraft_doc::weld::WeldTest { of: own[at].of.clone(), ..test.clone() },
+            (Some(at), None) => {
+                own.remove(at);
+            }
+            (None, Some(_)) if own.len() >= solidcraft_doc::weld::MAX_TESTS => return Err(bad(CMD, "the weld has too many test results")),
+            (None, Some(test)) => {
+                let of = Some(solidcraft_feature_weld::weld_grade::as_tested(&weld.settings));
+                own.push(solidcraft_doc::weld::WeldTest { of, ..test.clone() });
+            }
+            (None, None) => {}
+        }
+        made.push((weld.id, own));
+    }
+    // (nothing changed: no undo step)
+    if made.iter().any(|(id, own)| s.doc.welds.iter().any(|w| w.id == *id && w.tests != *own)) {
+        for w in &mut s.doc_mut().welds {
+            if let Some((_, own)) = made.iter().find(|(id, _)| *id == w.id) {
+                w.tests.clone_from(own);
+            }
+        }
+    }
+    let welds = made.into_iter().map(|(id, own)| TestedWeld { id, tests: own.into_iter().map(WeldTestEntry::from).collect() }).collect();
+    serde_json::to_value(WeldTestsReply { welds, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+
 /// T283: mark how far the review of welds is, or take the mark away, one undo step.
 fn review(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.review";

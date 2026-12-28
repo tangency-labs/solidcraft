@@ -33,6 +33,65 @@ pub(crate) fn tee_weld(app: &mut SolveApp, n: u32) -> u64 {
     app.run("weld.create", request(&d).unwrap()).unwrap()["id"].as_u64().unwrap()
 }
 
+/// W71: a result entered in Edit Weld is saved with the edit, one undo step for both; a new weld has no results to enter.
+#[test]
+fn a_test_result_entered_in_the_panel_is_saved_with_the_edit_w71() {
+    use solidcraft_engine::doc::weld::TestResult;
+    let mut app = SolveApp::new(Session::default(), crate::Services::default());
+    let id = tee_weld(&mut app, 0);
+    let mut d = opened_on(&app, id).unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    list_made(&app, state);
+    state.panel.testing.enter("MT", TestResult::Rejected, "R-12");
+    let steps = app.session.undo.len();
+    place(&mut app, &mut d).unwrap();
+    let kept = app.session.doc.welds[0].tests.clone();
+    assert_eq!((kept.len(), kept[0].method.as_str(), kept[0].report.as_deref()), (1, "MT", Some("R-12")));
+    assert_eq!(app.session.undo.len(), steps + 1);
+    // (read from the design again, and nothing left to save)
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    list_made(&app, state);
+    assert!(state.panel.testing.steps().is_empty());
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.welds[0].tests.is_empty());
+}
+
+/// H65: the same by the clicks: Edit Weld, "Enter a Test Result", the method and the result out of their lists, today's day
+/// to begin with, and taken away again before OK.
+#[test]
+fn a_test_result_is_entered_by_clicks_in_edit_weld_h65() {
+    let mut h = crate::scenario::Harness::new();
+    crate::fonts::setup_bundled_fonts(&h.ctx);
+    h.call("ui.resize", json!({"width":1400,"height":1100}));
+    let id = tee_weld(&mut h.app, 0);
+    super::edit(&mut h.app, id);
+    h.frames(4);
+    // (Testing stands in the Define weld window)
+    let Some(Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Weld panel") };
+    state.panel.symbol_open = true;
+    h.frames(4);
+    let click = |h: &mut crate::scenario::Harness, handle: String| {
+        scrolled_to(h, &handle, 550.0);
+        h.step(&json!({"click": {"handle": &handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+        h.frames(2);
+    };
+    click(&mut h, "dialog:action:testing_result_add".into());
+    let result = crate::browser::test_label(solidcraft_engine::doc::weld::TestResult::Rejected);
+    for (list, option) in [(tr!("ui.weld.testing.results.method"), "MT"), (tr!("ui.weld.testing.results.result"), result)] {
+        click(&mut h, format!("dialog:{list}"));
+        click(&mut h, format!("dialog:{list}:{option}"));
+    }
+    let steps = |h: &crate::scenario::Harness| {
+        let Some(Kind::Weld(state)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the Weld panel") };
+        state.panel.testing.check().map(|()| state.panel.testing.steps())
+    };
+    let made = steps(&h).unwrap();
+    assert_eq!((made.len(), &made[0]["test"]["method"], &made[0]["test"]["result"]), (1, &json!("MT"), &json!("rejected")));
+    assert_eq!(made[0]["test"]["date"].as_str().map(str::len), Some(10), "today");
+    click(&mut h, "dialog:action:testing_result_take".into());
+    assert_eq!(steps(&h), Ok(Vec::new()));
+}
+
 /// `handle` scrolled into sight where the panel or window it is in shows a part of its page only, the wheel turned at the height `y`.
 fn scrolled_to(h: &mut crate::scenario::Harness, handle: &str, y: f32) {
     for _ in 0..20 {
@@ -63,6 +122,7 @@ fn saved_unplaced(s: &mut Session, p: &Value) -> u64 {
         suppressed: false,
         symbol_deleted: false,
         review: None,
+        tests: Vec::new(),
     });
     id
 }
@@ -947,8 +1007,6 @@ fn all_points_of_a_sketch_clicked_on_screen_are_picked_or_told_why_not_w554() {
     h.frames_after_preview(3);
     let click = |h: &mut crate::scenario::Harness| {
         const BUTTON: &str = "dialog:action:all_sketch_points";
-        // (a refusal scrolls the panel to itself, animated: until it stands, the button is in sight and then gone)
-        h.frames(30);
         // (a refusal scrolls the panel to itself, animated: until it stands, the button is in sight and then gone)
         h.frames(30);
         let body = crate::scenario::rect_of("dialog:body:viewport").expect("the panel's body");

@@ -70,6 +70,7 @@ fn saved(s: WeldSettings) -> WeldSettings {
         suppressed: false,
         symbol_deleted: false,
         review: None,
+        tests: Vec::new(),
     };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
@@ -959,6 +960,7 @@ fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>)
             suppressed: false,
             symbol_deleted: false,
             review: None,
+            tests: Vec::new(),
         })
         .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };

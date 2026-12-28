@@ -59,6 +59,7 @@ fn record(number: u32, settings: &WeldSettings) -> WeldRecord {
         suppressed: false,
         symbol_deleted: false,
         review: None,
+        tests: Vec::new(),
     }
 }
 

@@ -223,7 +223,11 @@ A design can carry an execution class to EN 1090-2 for its welds as one
 weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
 `clear: true` removes it, and without either it is read. In the app it is set under **Execution
 Class** in the Welds folder's right-click menu. Only the class name is
-saved; the app derives no requirements from it.
+saved and it changes no weld; the weld check tells a quality level lower than it asks for.
+**Define weld → Testing** suggests how much of a fillet or butt weld to test beside looking at it, by
+BS EN 1090-2:2008+A1:2011 12.4.2.2, Table 24: you pick what the weld is (transverse or longitudinal,
+its joint and load: the design does not hold these), and a click puts the extent for the design's class
+in the weld's `ndt`. Nothing is planned by itself. The per cent is of all welds of one WPS together.
 
 `weld.edit` sets or clears these fields (`process`, `position`, `quality`,
 `wps`, `filler`, `tail_text`, `ndt`) on several welds at once: `ids`, then `set`
@@ -359,9 +363,57 @@ reads the records, and from the beads as they lie now the joint's length, the pa
 itself and the mass. A weld whose beads are not at hand (a file just opened from the command line)
 is built to read them, which takes longer. Nothing is changed, and a weld that does not build is
 listed like any other, without those values. Welds come in number order. `ids`,
-`numbers`, `process`, `weld_type` and `statuses` narrow the list (a weld must pass every filter
-given). `"bom": true` puts a UTF-8 byte order
+`numbers`, `process`, `weld_type`, `components` and `statuses` narrow the list (a weld must pass every filter
+given). `components` takes names or ids: the welds on a body in one of them, or in a component inside it. A weld whose parts
+are all gone is in no component's list; the reply names it in `param_warnings`. `"bom": true` puts a UTF-8 byte order
 mark before a CSV for Excel; the default is none.
+
+`report` says which list: `qa` (the default, described below), `inspection`, `filler`, `ndt_lots` or `table`. One call
+writes one of them.
+
+- `inspection` is a sheet to inspect by, one row a weld, every weld: its size on each side as built, the
+  QA list's own values (`sides` in the JSON; `arrow_side_size` and `other_side_size` in the CSV, each
+  value in mm after its letter, `a 4.0;s 6.0`, `n` a count; a side whose runs are of several sizes has
+  the smallest, then each with its length as in `run_sizes_mm`, `a 1.4;(a1.4 104;a3 100)`), `quality` (the acceptance criteria), `execution_class`, the NDT planned, `position`, `wps`, `process`, and the parts its picks
+  name with the `material` given to each and its `thickness_mm`. A thickness is given for a flat plate
+  only, a material only where one was given. The fields left for the inspector are the other items a
+  visual test's record holds (ISO 17637 clause 5): `component_manufacturer`, `testing_body`,
+  `joint_type`, `imperfections`, `imperfection_location`, `extent_tested`, `test_devices`, `result`,
+  `tester` and `test_date`. They are filled in on the sheet. Where a weld has test results
+  (`weld.inspection`: `method`, `result`, `date`, `report`, `remark`, saved with the weld; entered in Edit Weld, under Testing, or from the weld's menu), `result`,
+  `test_date` and `imperfections` (the remarks) are filled in from them, and the JSON has them whole as `tests`.
+  Who tested is never kept in the design. In the CSV
+  a weld's parts share a field, `;` between them, in the same order in `parts`, `material` and
+  `thickness_mm`; a part whose own name holds a `;` reads as two there, and the JSON keeps it whole.
+  `design` is the design's name. `status` says `suppressed` for a suppressed weld, which is not laid;
+  for a weld that lost its parts or does not build, ask with `"with_status": true`. The JSON's `format`
+  is `solidcraft.weld_inspection`.
+- `filler` adds up `deposited_length_mm` and `mass_kg` for each process and filler, with the `ids` of
+  its welds and their `numbers` (3 for W3). `welds_without_length` and `welds_without_mass` say how many are not in the sum.
+  Suppressed welds are left out. The JSON's `format` is `solidcraft.weld_filler`.
+- `ndt_lots` takes the welds of each WPS as one inspection lot (BS EN 1090-2:2008+A1:2011 12.4.2.2):
+  their `ids`, `weld_length_mm` together, and `to_test_mm` by method (`mt_to_test_mm` … in the CSV), each
+  weld's length times the extent planned on it. Both sides of a fillet count; a groove welded from both
+  sides counts once. `shorter_than_900_mm` says that a lot is under the least length the clause asks of
+  one; it is empty in a design without a class or at EXC1, for welds with no WPS, and where lengths that
+  are not known (`welds_without_length`) could make it up. The double extent of the first 5 joints of a
+  new WPS is not worked out: the design does not say which those are. Suppressed welds are left out. The
+  JSON's `format` is `solidcraft.weld_ndt_lots`.
+- `table` is the weld table, one row a weld: number, type, size on each side, count (spots and studs),
+  deposited length, process, filler, quality and mass. Suppressed welds are left out. The JSON
+  (`solidcraft.weld_table`) also has the totals: `types`, `fillers` as in `filler`, and `weight`:
+  `parts_kg` (the bodies, as in the bill of materials), `weld_metal_kg` and `total_kg`, both together. A weld
+  converted to bodies is weighed with the parts, not twice: `welds_in_parts` names it (`counted_in_parts` in its
+  row). `welds_without_mass` names the welds that are in neither, mostly for want of a density. A list narrowed
+  by a filter gives its own weld metal only, not `parts_kg` or `total_kg`.
+
+In the app all four are under **Export Welds** in the Welds folder's right-click menu, and in a weld's own for
+the picked welds alone. The save dialog's file type says CSV (with a byte order mark, for Excel) or JSON.
+**Weld List with Status** fills the status columns, which takes longer. In the folder's menu the weld list can also
+be written for one type, process, component or status alone; one by status has those columns filled too. A
+component's lists can be narrowed further by type, process or status, and so can those of several welds picked (group the
+folder by one thing, pick what is in a group, and narrow by another). Welds on no body the design has any more are in no
+component's list: the message after the export names them.
 
 The JSON is `{"format":"solidcraft.weld_qa","version":1,"units":…,"welds":[…]}`, one object a
 weld with its `sides` nested. Every key is always there; a value that is not known is

@@ -13,6 +13,25 @@ use crate::ui_kit::Item;
 use crate::viewport::Hit;
 use crate::{Services, SolveApp};
 
+/// W71: a weld's menu enters a test's result with a day on it, and takes the last one away.
+#[test]
+fn a_weld_s_menu_enters_a_test_result_w71() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    crate::dialogs_weld::tests::tee_weld(&mut app, 0);
+    let target = Target::Weld { id: app.session.doc.welds[0].id };
+    let items = |app: &SolveApp| context_menu::entries(app, &target).into_iter().filter(|i| i.id == "weld.inspection").collect::<Vec<_>>();
+    // five methods with three results each, and nothing to take away yet
+    let take = |app: &SolveApp| find(&items(app), "Take Away the Last").enabled;
+    assert_eq!((items(&app).len(), take(&app)), (16, false));
+    act(&mut app, &target, "Rejected");
+    let kept = app.session.doc.welds[0].tests.clone();
+    assert_eq!((kept.len(), kept[0].method.as_str(), kept[0].result.name()), (1, "VT", "rejected"));
+    assert!(kept[0].date.is_some() && kept[0].validate().is_ok(), "{kept:?}");
+    assert!(take(&app));
+    act(&mut app, &target, "Take Away the Last");
+    assert!(app.session.doc.welds[0].tests.is_empty());
+}
+
 /// T283: a weld's menu marks how far its review is and ticks the mark it has.
 #[test]
 fn a_weld_s_menu_marks_its_review_t283() {
@@ -3300,6 +3319,62 @@ fn next_weld_frames_the_body_a_weld_was_converted_to() {
     app.start("weld.next");
     assert_eq!(crate::browser::selected_welds(&app), [ids[1]]);
     assert!(app.pending_fit.is_none(), "a hidden body is not framed");
+}
+
+/// W66: a failed weld that has no bead: Next Weld frames the edge or face picked for it. With the picked part or the
+/// weld hidden, the weld suppressed or put aside with its base, in an exploded view, and with the picked part gone, the
+/// weld is selected, the view stays and nothing is told as an error.
+#[test]
+fn next_weld_frames_the_picks_of_a_failed_weld() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..2).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let world = app.session.world_state().unwrap();
+    let [web, base] = ["Web1", "Base1"].map(|name| world.body(name).unwrap().feature);
+    // the web of T joint 1 is set 15 mm up, off its base, and the design opened so: no last good bead
+    let lift = |app: &mut SolveApp, z: i32| app.run("timeline.edit", json!({"feature": web, "set": {"corner": [-4, 80, z]}})).unwrap();
+    lift(&mut app, 15);
+    let doc = (*app.session.doc).clone();
+    app.session = Session::new(doc);
+    let framed = |app: &mut SolveApp| {
+        crate::browser::pick_weld(app, ids[0], false);
+        app.pending_fit = None;
+        app.start("weld.next");
+        assert_eq!(crate::browser::selected_welds(app), [ids[1]]);
+        assert!(app.status.as_ref().is_some_and(|s| !s.2), "{:?}", app.status);
+        app.pending_fit.as_ref().map(|fit| fit.1.center())
+    };
+    // the web's foot on its +x side (x = 4) runs along y from 80 to 120, now at z = 15
+    let at = framed(&mut app).expect("the picked edge is framed");
+    assert!(app.session.weld_problem(ids[1]).is_some() && app.session.weld_bead_names(&[ids[1]]).is_empty());
+    assert!((at.x - 4.0).abs() < 1e-3 && (at.y - 100.0).abs() < 1e-3 && (at.z - 15.0).abs() < 1e-3, "{at:?}");
+
+    for on in [false, true] {
+        app.run("browser.visibility", json!({"items": ["Web1"], "visible": on})).unwrap();
+        assert_eq!(framed(&mut app).is_some(), on, "the web shown: {on}");
+    }
+    for on in [false, true] {
+        app.run("weld.suppress", json!({"ids": [ids[1]], "suppressed": !on})).unwrap();
+        assert_eq!(framed(&mut app).is_some(), on, "the weld not suppressed: {on}");
+    }
+    for on in [false, true] {
+        crate::browser::set_welds_shown(&mut app, "welds", &[ids[1]], on);
+        assert_eq!(framed(&mut app).is_some(), on, "the weld's eye: {on}");
+    }
+    // no part moves: that the view is an exploded one is enough
+    app.session.exploded.insert(0, solidcraft_engine::doc::IDENTITY);
+    assert!(framed(&mut app).is_none(), "an exploded view shows no welds");
+    app.session.exploded.clear();
+    app.run("timeline.delete", json!({"feature": web})).unwrap();
+    assert!(framed(&mut app).is_none(), "the picked part is gone");
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(framed(&mut app).is_some());
+
+    // back on its base the weld builds; the base suppressed, it is put aside, though its picked web still shows
+    lift(&mut app, 0);
+    assert!(framed(&mut app).is_some() && app.session.weld_problem(ids[1]).is_none());
+    app.run("timeline.suppress", json!({"feature": base, "suppressed": true})).unwrap();
+    assert!(framed(&mut app).is_none(), "put aside with its base");
+    assert!(app.session.weld_put_aside(ids[1]).is_some() && app.body_visible("Web1"));
 }
 
 /// W66: Next Weld and Previous Weld in a weld's menu step from the weld it was opened on, also where several are

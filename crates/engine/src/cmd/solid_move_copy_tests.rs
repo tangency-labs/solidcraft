@@ -848,6 +848,7 @@ fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world
     settings.picks.insert("line".into(), vec![pick(&peg), pick("Block")]);
     s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
         id: 900,
+        tests: Vec::new(),
         number: 1,
         label: None,
         settings,

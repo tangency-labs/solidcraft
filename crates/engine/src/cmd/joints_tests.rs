@@ -4861,6 +4861,7 @@ fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
     settings.picks.insert("line".into(), pins.iter().map(|p| pick(p)).collect());
     s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
         id: 900,
+        tests: Vec::new(),
         number: 1,
         label: None,
         settings,

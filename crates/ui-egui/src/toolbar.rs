@@ -1355,8 +1355,10 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
-    let warnings = listed("warnings");
+    // (a list of a component's welds says which are in no component there)
+    let warnings = [listed("warnings"), listed("param_warnings")].concat();
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let warnings: Vec<String> = warnings.iter().map(|told| crate::dialogs_weld::in_words_of(told, language)).collect();
     for warning in &warnings {
         let text = language.diagnostic(warning);
         app.messages.push(&text, false, crate::now_ms());

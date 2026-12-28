@@ -41,6 +41,7 @@ mod weld_tests {
             suppressed: false,
             symbol_deleted: false,
             review: None,
+            tests: Vec::new(),
         }
     }
     #[test]

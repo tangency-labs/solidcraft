@@ -99,6 +99,7 @@ fn saved(weld_type: &str, size: &[(&str, f64)], picks: Vec<(&str, Vec<WeldPick>)
         suppressed: false,
         symbol_deleted: false,
         review: None,
+        tests: Vec::new(),
     };
     let back: WeldRecord = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
     back.settings
@@ -118,8 +119,18 @@ fn placed<const N: usize>(parts: [Body; N], there: bool) -> [Body; N] {
 /// and in its symbol, made from its settings, alike.
 fn marked(s: WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let symbol = s.symbol().ok();
-    let mut record =
-        WeldRecord { id: 1, number: 1, label: None, settings: s, symbol, symbol_place: None, suppressed: false, symbol_deleted: false, review: None };
+    let mut record = WeldRecord {
+        id: 1,
+        number: 1,
+        label: None,
+        settings: s,
+        symbol,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+        review: None,
+        tests: Vec::new(),
+    };
     super::build_record(&mut record, parts).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(record.symbol.as_ref().map(|w| w.all_round), Some(record.settings.all_around), "the symbol and the settings agree");
     record.settings.all_around
@@ -28357,6 +28368,7 @@ fn an_intermittent_fillet_saves_where_its_lengths_start_and_keeps_it_when_the_pa
         suppressed: false,
         symbol_deleted: false,
         review: None,
+        tests: Vec::new(),
     };
     let [web, base] = web_on_base(false);
     let mut here = record(intermittent(&web, &base, ["web", "base"], spans.clone(), false));
@@ -29946,6 +29958,7 @@ fn an_intermittent_fillet_all_around_is_laid_over_the_corners() {
         suppressed: false,
         symbol_deleted: false,
         review: None,
+        tests: Vec::new(),
     };
     super::build_record(&mut here, &parts).unwrap_or_else(|e| panic!("{e}"));
     let start = here.settings.picks.get("start").cloned().unwrap_or_else(|| panic!("no start saved: {:?}", here.settings.picks));

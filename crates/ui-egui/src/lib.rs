@@ -568,6 +568,7 @@ mod viewport_layout;
 mod viewport_status;
 mod viewport_status_fixture;
 mod weld_drag;
+mod weld_export;
 mod weld_figures;
 mod weld_import;
 #[doc(hidden)]
@@ -3865,6 +3866,11 @@ impl SolveApp {
         if id == "weld.execution_class" {
             let class = self.session.doc.weld_execution_class.map_or(solidcraft_ui_text::tr_label("None"), |c| c.name());
             self.set_localized_status(tr!(self, "ui.weld.execution_class_now", class = class), false);
+            return;
+        }
+        // From the command search: the weld list of every weld, once its file is chosen.
+        if id == weld_export::COMMAND {
+            weld_export::save(self, json!({}));
             return;
         }
         if render_workspace::start_interactive(self, id) {

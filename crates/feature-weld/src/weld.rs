@@ -1826,6 +1826,65 @@ pub struct WeldRecord {
     /// none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<WeldReview>,
+    /// The results of its tests, as the user entered them (W71); the app never judges, sets or clears one. Left out of the
+    /// file when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<WeldTest>,
+}
+/// The most results a weld keeps.
+pub const MAX_TESTS: usize = 100;
+/// A test of a weld and its result (W71). Who tested is not kept: a design goes to others, and may be read by outside
+/// programs; the report's number leads to them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeldTest {
+    /// One of [`NDT_METHODS`].
+    pub method: String,
+    pub result: TestResult,
+    /// The day, `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// The number or file of its report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// What was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remark: Option<String>,
+    /// What the weld was then, in words ([`crate::weld_grade::as_tested`]), noted as the result is entered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
+}
+/// What came of a test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestResult {
+    Accepted,
+    Rejected,
+    Repaired,
+}
+impl TestResult {
+    pub const ALL: [TestResult; 3] = [Self::Accepted, Self::Rejected, Self::Repaired];
+    /// Its name as saved and in lists.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+            Self::Repaired => "repaired",
+        }
+    }
+}
+impl WeldTest {
+    /// A method there is, a real day, every text one plain line.
+    pub fn validate(&self) -> Result<(), String> {
+        if !NDT_METHODS.contains(&self.method.as_str()) {
+            return Err(format!("the test method must be one of {}", NDT_METHODS.join(", ")));
+        }
+        if self.date.as_deref().is_some_and(|day| !crate::weld_certificate::day_valid(day)) {
+            return Err("the day of a test must be written YYYY-MM-DD".into());
+        }
+        plain("the test report", self.report.as_deref(), 256)?;
+        plain("the test remark", self.remark.as_deref(), 256)?;
+        plain("what was tested", self.of.as_deref(), 1024)
+    }
 }
 /// How far a weld's review is (T283): the user's own mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1875,6 +1934,8 @@ struct WrittenRecord {
     symbol_deleted: bool,
     #[serde(default)]
     review: Option<WeldReview>,
+    #[serde(default)]
+    tests: Vec<WeldTest>,
 }
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
@@ -1890,6 +1951,10 @@ impl TryFrom<WrittenRecord> for WeldRecord {
         if let Some(place) = &r.symbol_place {
             place.validate()?;
         }
+        if r.tests.len() > MAX_TESTS {
+            return Err("too many test results on a weld".into());
+        }
+        r.tests.iter().try_for_each(WeldTest::validate)?;
         Ok(Self {
             id: r.id,
             number: r.number,
@@ -1900,6 +1965,7 @@ impl TryFrom<WrittenRecord> for WeldRecord {
             suppressed: r.suppressed,
             symbol_deleted: r.symbol_deleted,
             review: r.review,
+            tests: r.tests,
         })
     }
 }
