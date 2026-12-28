@@ -86,8 +86,9 @@ impl FilletSession<'_> {
     /// [`crate::blend::fillet_geom::p1::FilletErrorType::OverflowFirst`], the target edges
     /// of coupled blends, two by two in corner order; empty otherwise (preparing the
     /// edges clears them). Besides mitres and tight bridges, this includes tangent
-    /// joins whose rail sheets both fit: splitting them can insert a cap across the
-    /// contact-line transition. Mitres at such corners come from
+    /// joins whose rail sheets both fit and whose side seams leave a square cap plane:
+    /// splitting them can insert a cap across the contact-line transition. Square-seam
+    /// joins retain the split/consume construction. Mitres at such corners come from
     /// the mixed-convexity mitre (WR-642) or a corner set to bevel.
     #[must_use]
     pub fn mitred_edges(&self) -> Vec<EdgeId> {

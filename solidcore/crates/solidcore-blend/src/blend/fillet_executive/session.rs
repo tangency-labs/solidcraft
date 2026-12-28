@@ -8519,6 +8519,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
     }
     fn geometry_coupled_corner_edges(
         &self,
+        k: &Kernel,
         corner: FilletObject,
         fitting: &[FilletObject],
     ) -> Result<Option<(FilletObject, FilletObject)>> {
@@ -8529,8 +8530,9 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             return Ok(None);
         };
         // Mitres and tight bridges already require a shared construction. Tangent
-        // joins require it too when both sheets fit: the contact-line transition on
-        // inclined supports need not lie on either round's independent end cap.
+        // joins require it too when both sheets fit and their side seams leave a
+        // square cap plane. Square seams retain the split/consume construction:
+        // fitting untrimmed rails alone do not prove that an arc's round survives.
         let coupled = corner.tight_corner.is_some()
             || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
         if !coupled && !corner.is_tangent_corner() {
@@ -8546,7 +8548,13 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             ))
         };
         let pair = (edge(first)?, edge(second)?);
-        Ok((coupled || (fitting.contains(&pair.0) && fitting.contains(&pair.1))).then_some(pair))
+        if coupled {
+            return Ok(Some(pair));
+        }
+        if !fitting.contains(&pair.0) || !fitting.contains(&pair.1) {
+            return Ok(None);
+        }
+        Ok((!corner.join_has_square_side_seams(k, self.target)?).then_some(pair))
     }
     fn geometry_corner_blended_edges(&self, corner: FilletObject) -> Result<Vec<FilletObject>> {
         let FilletObject::Corner(id) = corner else {

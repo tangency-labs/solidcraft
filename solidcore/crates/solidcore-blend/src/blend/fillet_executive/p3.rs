@@ -3083,16 +3083,22 @@ pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
         Ok(false)
     }
     /// Edges that the overflow-first pass must keep together: mitres, tight joins,
-    /// and tangent joins whose two rail sheets fit. Splitting a tangent join inserts
-    /// a cap through the original vertex, which need not contain the contact-line
-    /// transition on inclined supports. `fitting` holds the target edges whose rails
+    /// and inseparable tangent joins whose two rail sheets fit. Splitting a tangent
+    /// join inserts a cap through the original vertex, which need not contain the
+    /// contact-line transition on inclined supports. `fitting` holds the target edges whose rails
     /// fit in the joint classification; an unfit neighbour retains its own overflow
-    /// construction instead of being forced into the first pass.
+    /// construction instead of being forced into the first pass. A join whose side
+    /// seams lie in both square cap planes can retain the split/consume construction.
     ///
     /// # Errors
-    /// Those of the corner's filleted edge uses and the edge lookups.
-    fn geometry_coupled_corner_edges(&self, corner: O, fitting: &[O]) -> Result<Option<(O, O)>> {
-        let _ = (corner, fitting);
+    /// Those of the corner's filleted edge uses, edge lookups and exact seam bounds.
+    fn geometry_coupled_corner_edges(
+        &self,
+        k: &Kernel,
+        corner: O,
+        fitting: &[O],
+    ) -> Result<Option<(O, O)>> {
+        let _ = (k, corner, fitting);
         Ok(None)
     }
     /// Not upstream (#20314): the target edges `corner` blends (those of its filleted edge
@@ -3814,7 +3820,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             while let Some(corner) = self.corners.get(index).copied() {
                 index += 1;
                 if let Some((first, second)) =
-                    access.geometry_coupled_corner_edges(corner, &fitting)?
+                    access.geometry_coupled_corner_edges(k, corner, &fitting)?
                 {
                     self.mitred_edges.push(first);
                     self.mitred_edges.push(second);

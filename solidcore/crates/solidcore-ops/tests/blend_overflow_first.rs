@@ -778,6 +778,57 @@ fn notch_rim_edges(b: &Body, points: &[[f64; 3]]) -> Vec<usize> {
         .collect()
 }
 
+/// The working split/consume neighbour of the drafted notch. Its side seam at
+/// `(x,19.15,30)` is parallel to x. The two picked edges have tangent
+/// `(0,20,21)` at their join, so their square cap plane is
+/// `20*(y-19.15)+21*(z-30)=0`: it contains that entire seam, independently of radius.
+/// Coupling the two because their untrimmed rails fit forces the arc's round into
+/// the first pass instead of letting the first round consume it (r=2.3 and 2.4).
+/// The partition must permit the already-working construction that consumes the
+/// arc, covered end to end by
+/// [`a_round_that_runs_on_into_an_arc_rounds_it_too_where_that_builds`].
+/// Without the square-seam test this fails at `mitred_edges().is_empty()`.
+#[test]
+fn a_square_tangent_join_keeps_its_consumed_neighbour_out_of_the_first_pass() {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for radius in [2.3, 2.4] {
+        for turned in [false, true] {
+            let b = bar_with_a_narrow_round(true);
+            let mut points = [[15.0, 19.825, 30.928], [15.0, 9.15, 19.5]];
+            if turned {
+                b.transform(&[
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, -1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [30.0, 40.0, 80.0, 1.0],
+                ])
+                .unwrap();
+                for point in &mut points {
+                    *point = [30.0 - point[0], 40.0 - point[1], 80.0 + point[2]];
+                }
+                points.reverse();
+            }
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let edges = notch_rim_edges(&b, &points);
+            let mut k = Kernel::default();
+            k.fixes = solidcraft_fixes::solidcraft_fixes();
+            let mut held = b.lock();
+            let picked: Vec<_> = edges.iter().map(|&i| held.edge_list()[i]).collect();
+            let mut s = FilletSession::new(&mut k, &mut held).unwrap();
+            s.set_overflow_first(true);
+            s.prepare_constant_radius_edges(&mut k, &picked, radius, 1, 1, 1.0)
+                .unwrap();
+            assert!(s.do_fillet(&mut k).is_err());
+            assert_eq!(s.error_info().code, FilletErrorType::OverflowFirst as i32);
+            assert!(!s.overflow_edges().is_empty());
+            assert!(s.mitred_edges().is_empty(), "r {radius}, turned {turned}");
+        }
+    }
+}
+
 /// The report's 160 x 100 x 60 block, rounded through-notch, optional two-wall draft,
 /// and shallow chamfer. All choices are made from exact edge/face queries.
 #[allow(clippy::disallowed_methods)] // test geometry and independently derived picks
@@ -829,22 +880,27 @@ fn notch_at_shallow_chamfer(drafted: bool) -> Body {
     b
 }
 
-/// Check both the overflow partition and its final solid. The partition assertion also
-/// fails on the undrafted neighbour without the fix, although its old cap happened to fit.
+/// Check both the overflow partition and its final solid. Square seams retain the
+/// split/consume construction; only joins whose side seams leave the cap plane couple.
 #[allow(clippy::disallowed_methods)] // test geometry and independently derived picks
 fn check_notch_rim(drafted: bool, mirrored: bool) {
     use solidcore::blend::fillet_executive::session::FilletSession;
     use solidcore::blend::fillet_geom::p1::FilletErrorType;
 
     let b = notch_at_shallow_chamfer(drafted);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
     if mirrored {
+        let before = b.volume(1e-8).unwrap();
+        // Body::transform uses row vectors, with translation in the last row.
         b.transform(&[
-            [-1.0, 0.0, 0.0, 160.0],
+            [-1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
+            [160.0, 0.0, 0.0, 1.0],
         ])
         .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert!((b.volume(1e-8).unwrap() - before).abs() < 1e-3);
     }
     let shift = if drafted {
         60.0 * 2.0_f64.to_radians().tan()
@@ -891,8 +947,13 @@ fn check_notch_rim(drafted: bool, mirrored: bool) {
         assert_eq!(s.error_info().code, FilletErrorType::OverflowFirst as i32);
         assert_eq!(s.overflow_edges().len(), 1);
         let coupled = s.mitred_edges();
-        assert_eq!(coupled.len(), 8, "the four tangent joins stay in one pass");
-        assert!(picked.iter().all(|e| coupled.contains(e)));
+        // Three drafted seams lean out of a square cap. The back/right-arc seam
+        // has x=95 throughout, so its square cap fits even with draft. Without
+        // draft all four seams are square and none needs mandatory coupling.
+        assert_eq!(coupled.len(), if drafted { 6 } else { 0 });
+        if drafted {
+            assert!(picked.iter().all(|e| coupled.contains(e)));
+        }
     }
     let made = blend(&b, Blend::Round, &edges, &[5.0], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, vec![false; 5]);
@@ -958,9 +1019,10 @@ fn a_reflected_drafted_notch_rim_keeps_its_joins_with_reversed_picks() {
 /// `r=5`, `D=10*tan(20deg)`,
 /// `J=integral(0..D,(r-sqrt(r²-(r-w)²))*(10-w/tan(20deg)) dw)`
 /// = 37.266846683361. Therefore `V=820220.741246373`.
-/// This neighbour already built: its volume must stay the same. Without the fix
-/// its partition assertion fails because the four tangent joins are not coupled.
+/// This neighbour already built: its volume must stay the same. The blanket
+/// coupling rule fails its partition assertion: all four side seams lie in square
+/// cap planes, so none requires a shared pass.
 #[test]
-fn an_undrafted_notch_rim_keeps_its_volume_when_its_joins_stay_together() {
+fn an_undrafted_notch_rim_keeps_its_volume_with_separable_joins() {
     check_notch_rim(false, false);
 }
