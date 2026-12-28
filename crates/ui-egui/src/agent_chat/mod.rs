@@ -4799,6 +4799,13 @@ fn pump_tools_for(
             }),
             v => v,
         };
+        // Whoever asks, a file name in the question is shown whole or the request is refused.
+        let verdict = match verdict {
+            gate::Verdict::Ask(question) => {
+                gate::unshown_preset(&req.method, &req.params).map_or(gate::Verdict::Ask(question), gate::Verdict::Refuse)
+            }
+            v => v,
+        };
         // Stopped, but the call it was on still has to go back (#39579): taking the design back to
         // the checkpoint that call began with runs without a question, as long as nobody else
         // changed the design since, and nothing else changes it any more. Only for a backend that

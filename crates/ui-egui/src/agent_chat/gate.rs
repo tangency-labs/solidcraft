@@ -571,15 +571,7 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     // name whole. Two files in one deep folder differ only at the end of their names, so a name cut
     // short would not say which of them is meant, and one that can't be shown whole is refused.
     if reads_preset(id, params) {
-        let shown = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("?");
-        for key in ["path", "preset"] {
-            if shown(key).chars().any(char::is_control) || shown(key).chars().count() > LONGEST_SHOWN_PATH {
-                return Verdict::Refuse(format!(
-                    "{id}: `{key}` can't be shown whole to the user who is asked: it has a control character or is longer than {LONGEST_SHOWN_PATH} characters. Use another name or a shorter folder"
-                ));
-            }
-        }
-        return Verdict::Ask(with_slicer(preset_question(id, params)));
+        return unshown_preset_file(id, params).map_or_else(|| Verdict::Ask(with_slicer(preset_question(id, params))), Verdict::Refuse);
     }
     if let Some(p) = names_a_file(id, params) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));
@@ -590,10 +582,35 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     Verdict::Run { change: !reads_only(id) }
 }
 
+/// Why the user can't be asked about the command `id`, given a preset ([`reads_preset`]): the name of
+/// one of its two files can't be shown whole.
+fn unshown_preset_file(id: &str, params: &Value) -> Option<String> {
+    let whole = |name: &str| !name.chars().any(char::is_control) && name.chars().count() <= LONGEST_SHOWN_PATH;
+    let key = ["path", "preset"].into_iter().find(|key| !params.get(key).and_then(Value::as_str).is_none_or(whole))?;
+    Some(format!(
+        "{id}: `{key}` can't be shown whole to the user who is asked: it has a control character or is longer than {LONGEST_SHOWN_PATH} characters. Use another name or a shorter folder"
+    ))
+}
+
+/// [`unshown_preset_file`] for a request, also in a step of a batch. An agent program exports without
+/// a question, so [`request_on`] lets it use any name; where the user approves its changes by hand,
+/// a question is asked after all, and this says that it can't be (#36103 review).
+pub fn unshown_preset(method: &str, params: &Value) -> Option<String> {
+    let of = |step: &Value| {
+        let (id, params) = (resolve(command_of(step)?)?, step.get("params")?);
+        reads_preset(id, params).then(|| unshown_preset_file(id, params))?
+    };
+    match method {
+        "engine.execute" => of(params),
+        "engine.batch" => params.get("commands")?.as_array()?.iter().find_map(of),
+        _ => None,
+    }
+}
+
 /// What the command `id`, given a preset ([`reads_preset`]), does with its two files, for the user
-/// who is asked: the file it writes and the one it reads the print settings from. A name that can't
-/// be shown as it is ([`command_on`] refuses it, but not to an agent program, which has the machine)
-/// has its control characters replaced, and of a longer one the end, which tells files apart.
+/// who is asked: the file it writes and the one it reads the print settings from. A question with a
+/// name that can't be shown as it is does not reach the user ([`unshown_preset`]); it has its control
+/// characters replaced, and of a longer one the end, which tells files apart.
 fn preset_question(id: &str, params: &Value) -> String {
     let shown = |key: &str| {
         let name = params.get(key).and_then(Value::as_str).unwrap_or("?");

@@ -2978,6 +2978,37 @@ fn approving_edits_by_hand_names_both_files_of_an_export_with_a_preset() {
     }
 }
 
+/// #36103 review: an agent program exports without a question, so it may use any file name. Where the
+/// user approves its changes by hand, a name that can't be shown whole is refused instead of asked
+/// about with a part missing, alone and in a batch: two such files could look the same on the card.
+#[test]
+fn approving_by_hand_refuses_a_preset_name_that_cannot_be_shown_whole() {
+    let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let long = format!("/tmp/{}.3mf", "deep/".repeat(300));
+    for by_plan in [true, false] {
+        for (path, preset, key) in [("/tmp/lid.3mf", long.as_str(), "preset"), ("/tmp/li\u{8}d.3mf", "/tmp/petg.3mf", "path")] {
+            let step = json!({"command": "file.export_3mf", "params": {"path": path, "preset": preset}});
+            for (method, params) in [("engine.execute", step.clone()), ("engine.batch", json!({"commands": [boxed(0.0), step.clone()]}))] {
+                let (mut app, tx) = app_in_a_turn();
+                app.agent_chat.running_kind = Some(agents::Kind::Acp);
+                if by_plan {
+                    app.preferences.ai_permissions = agents::Mode::All;
+                    app.agent_chat.manual_edits = Some(ManualEdits { from: "plan".into(), to: None });
+                    app.agent_chat.mode = "plan".into();
+                    app.agent_chat.plan_approved = true;
+                } else {
+                    app.preferences.ai_permissions = agents::Mode::Ask;
+                }
+                let asked = ask(&tx, method, params);
+                frame(&mut app);
+                assert!(app.agent_chat.held.is_empty(), "{method} {key}: nothing waits for an answer");
+                let error = get(asked)["error"].as_str().unwrap_or_default().to_string();
+                assert!(error.contains(&format!("`{key}` can't be shown whole")), "{method} {key}: {error}");
+            }
+        }
+    }
+}
+
 /// #36103 review: with each edit approved by hand, one answer lets a whole batch run, so its question
 /// names the modelling steps beside the export that asks by itself, with a preset and without one.
 /// Only the export was named, also where the permission setting asks before each change. Reads are
