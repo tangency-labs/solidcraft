@@ -252,17 +252,16 @@ impl Walls<'_> {
                 continue;
             }
             // tangent there, or one surface
-            let one = match self.known.get(&pair) {
-                Some(&one) => one,
-                None => {
-                    let of = |i: usize| self.faces.get(i).copied();
-                    let one = match (of(x.face), of(y.face)) {
-                        (Some(fx), Some(fy)) => one_surface(k, b, fx, fy, self.tolerance)?,
-                        _ => false,
-                    };
-                    self.known.insert(pair, one);
-                    one
-                }
+            let one = if let Some(&one) = self.known.get(&pair) {
+                one
+            } else {
+                let of = |i: usize| self.faces.get(i).copied();
+                let one = match (of(x.face), of(y.face)) {
+                    (Some(fx), Some(fy)) => one_surface(k, b, fx, fy, self.tolerance)?,
+                    _ => false,
+                };
+                self.known.insert(pair, one);
+                one
             };
             if !one {
                 return Ok(Vec::new());
@@ -998,7 +997,9 @@ mod tests {
         let mut links = by_direction(leaves.collect())
             .map(|ways| across_material(&ways, &twins))
             .unwrap_or_default();
-        links.iter_mut().for_each(|l| l.sort_unstable());
+        for l in &mut links {
+            l.sort_unstable();
+        }
         links.sort_unstable();
         links
     }
@@ -1113,7 +1114,9 @@ mod tests {
         twins: &[[usize; 2]],
     ) -> Vec<Vec<usize>> {
         let mut sets = Sets::new(n);
-        linked.iter().for_each(|&[x, y]| sets.join(x, y));
+        for &[x, y] in linked {
+            sets.join(x, y);
+        }
         let round: Vec<Vec<usize>> = round.iter().map(|r| r.to_vec()).collect();
         join_the_rest(&Kernel::default(), &mut sets, &round, twins).unwrap();
         let mut lists: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
