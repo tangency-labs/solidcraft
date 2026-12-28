@@ -645,4 +645,7 @@ fn the_nearest_points_within_a_reach() {
         [None]
     );
     assert!(nearest_points_within(&points, &[v(f64::NAN, 0.0, 0.0)], 1.0).is_err());
+    for within in [f64::NAN, f64::INFINITY] {
+        assert!(nearest_points_within(&points, &at, within).is_err());
+    }
 }
