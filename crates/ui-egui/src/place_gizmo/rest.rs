@@ -279,7 +279,7 @@ impl Description {
         let tolerance = solidcraft_kernel::query::Query::of(&first.face.body).tolerance();
         let attachment = draft.attachment.as_ref().and_then(|id| {
             let at = attachment_point(app, id)?;
-            (point.dist(at.into()) <= tolerance).then(|| (id.clone(), at))
+            (point.distance(at.into()) <= tolerance).then(|| (id.clone(), at))
         });
         let height = crate::length_input::eval(&app.session.doc, &draft.height, ValueKind::Length).ok().filter(|n| *n >= MIN_HEIGHT && n.is_finite());
         let heading = (!round).then(|| angle(d, normal));
@@ -323,9 +323,9 @@ impl Description {
             fields.push(value(id.as_str(), label, ValueType::Length, ValueData::Length(coordinate), revision)?);
             bindings.push(Binding::length(id.clone()));
         }
-        for (id, (label, action)) in
-            surface.binding.actions(revision).ok()?.into_iter().zip([("ui.heading_ok", UiAction::ApplyPreset), ("ui.cancel", UiAction::Dismiss)])
-        {
+        let [accept, cancel] = surface.binding.actions(revision).ok()?;
+        let dismiss = UiAction::Dismiss { node: cancel.clone() };
+        for (id, label, action) in [(accept, "ui.heading_ok", UiAction::ApplyPreset), (cancel, "ui.cancel", dismiss)] {
             fields.push(Node {
                 id,
                 kind: NodeKind::Action(Action {

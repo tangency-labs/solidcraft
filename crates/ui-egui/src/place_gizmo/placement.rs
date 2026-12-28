@@ -66,7 +66,7 @@ impl Controls {
             self.span.as_ref().filter(|span| span.operation == operation)?.field
         };
         let NodeKind::Value(value) = &self.field(path)?.kind else { return None };
-        value.label.as_ref().map(solidcraft_ui_kit::intent::present::resolve)
+        value.label.as_ref().map(solidcraft_ui_kit::present::resolve)
     }
 }
 
@@ -427,17 +427,20 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &mut Ui, painter: &Painter, proj: &P
             crate::scenario::publish_handle(&name, grip);
         }
     }
+    let turn_points = state.tool.controls().turn.as_ref().and_then(|turn| {
+        let (_, mark) = state.index.marks().find(|(key, _)| key.operation.as_str() == turn.operation)?;
+        Some((mark.pivot(), mark.grip()?))
+    });
     if crate::canvas::boxes_shown(ui.ctx())
         && let Some(turn) = state.tool.controls().turn.as_ref()
-        && let Some((_, mark)) = state.index.marks().find(|(key, _)| key.operation.as_str() == turn.operation)
-        && let Some(anchor) = mark.grip()
+        && let Some((pivot, anchor)) = turn_points
         && let Some(field) = state.tool.controls().field(turn.field)
         && let NodeKind::Value(value) = &field.kind
         && let ValueData::Angle(radians) = value.value
         && (state.turn_editor.is_some() || hovered.is_some_and(|key| key.operation.as_str() == turn.operation))
     {
         let text = format!("{:.1}°", radians.to_degrees());
-        let label = Label { field, pivot: mark.pivot(), anchor, text: &text };
+        let label = Label { field, pivot, anchor, text: &text };
         let response =
             state.overlay.show(ui, &state.tool.controls().instance, Some((anchor, PointerPrecision::Fine)), &[label], state.turn_editor.as_mut());
         if let Some(editor) = state.turn_editor.as_ref() {
