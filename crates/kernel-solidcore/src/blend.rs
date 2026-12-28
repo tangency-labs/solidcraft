@@ -2021,9 +2021,18 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
         let blend = |d| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || blend(d));
         // no size named: where the faces say about where the largest lies, the search starts there (#38239)
         let near = if hint.is_none() { chamfer_estimate(body, edges) } else { None };
-        attempts::run("app.fit.chamfer_max", || match near {
-            Some(near) => largest_that_fits_near(distance, near, blend),
-            None => largest_that_fits(distance, hint, blend),
+        attempts::run("app.fit.chamfer_max", || {
+            if let Some(near) = near {
+                return largest_that_fits_near(distance, near, blend);
+            }
+            // where the faces say how large a chamfer they have room for, no search (#40839)
+            let room = if hint.is_none() { chamfer_room(body, edges) } else { None };
+            if let Some(room) = room
+                && let Some(made) = largest_in_the_room(distance, room, blend)?
+            {
+                return Ok(made);
+            }
+            largest_that_fits(distance, hint, blend)
         })
     };
     // On a post's rim the largest size is known from the rim: it is built at once, without a search
@@ -2078,6 +2087,38 @@ fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
     let form = body.ops_body()?;
     let (ops, order) = &*form;
     solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()
+}
+
+/// The largest equal chamfer the faces of these edges have room for, where a slanted flat face cuts
+/// a round or a boss at one of them ([`solidcore_ops::chamfer_room`]).
+fn chamfer_room(body: &Body, edges: &[Vec3]) -> Option<f64> {
+    let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    picked.sort_unstable();
+    picked.dedup();
+    let form = body.ops_body()?;
+    let (ops, order) = &*form;
+    solidcore_ops::chamfer_room(ops, order, &picked).ok().flatten()
+}
+
+/// The shares of the faces' room [`largest_in_the_room`] builds a chamfer at. Next under the room
+/// the chamfer's line on the round turns ever tighter: on a round of 3 its proof halves 98 spans at
+/// 0.998 of it, 643 at 0.9995, where the chamfer is then refused.
+const ROOM_SHARES: [f64; 2] = [0.998, 0.99];
+
+/// The chamfer next under the room `room` its faces have, on the search's grid below `size`: known
+/// from the faces, it is built at once, as a rim's is ([`largest_on_a_rim`]). Halving from `size`
+/// built ten, the last ones next to the room and the longest. `None` where neither share builds:
+/// something else bounds the chamfer.
+fn largest_in_the_room(size: f64, room: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<Option<FitSearch>> {
+    for (tried, share) in (1..).zip(ROOM_SHARES) {
+        let Some(at) = solidcore_ops::candidate_under(share * room, size, 0.0) else { continue };
+        match solidcore_ops::with_estimated_sizes(|| fit_candidate(at, &blend)) {
+            Ok(made) => return Ok(Some(FitSearch { found: Some((at, made)), smallest_refused: None, tried })),
+            Err(_) if crate::watch::cancelled() => return Err(search_cancelled()),
+            Err(_) => {}
+        }
+    }
+    Ok(None)
 }
 
 /// The largest scale below 1 (to three significant digits) of both of a two-sided chamfer's
@@ -6854,6 +6895,30 @@ mod tests {
         // no estimate for an edge between other faces
         let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         assert_eq!(chamfer_estimate(&block, &[Vec3::new(0.5, 0.0, 1.0)]), None);
+    }
+
+    /// #40839: a plate whose end slopes at 45 degrees between two rounds of 3, that end's five edges
+    /// chamfered. The faces have room for `3 tan 22.5 degrees` = 1.24264: whatever is asked past it,
+    /// the size named is within three thousandths of that and built at once, where halving from the
+    /// size asked built ten. No other edge of the plate has such room.
+    #[test]
+    fn the_largest_chamfer_of_a_slope_end_is_built_at_once() {
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(20.0, 7.0, 33.0)).unwrap();
+        let sloped = super::chamfer(&block, &[Vec3::new(20.0, 3.5, 33.0)], 13.0).unwrap();
+        let body = fillet(&sloped, &[Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 7.0, 10.0)], 3.0).unwrap();
+        let s = 3.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let (x, z) = (20.0 - s, 20.0 + s);
+        let edges =
+            [Vec3::new(12.0, 0.0, 28.0), Vec3::new(x, s, z), Vec3::new(20.0, 3.5, 20.0), Vec3::new(x, 7.0 - s, z), Vec3::new(12.0, 7.0, 28.0)];
+        let limit = 3.0 * (2.0_f64.sqrt() - 1.0);
+        let room = chamfer_room(&body, &edges).expect("a slope between two rounds");
+        assert!((room - limit).abs() < 1e-9, "{room}");
+        let search = chamfer_max_why(&body, &edges, 1.3 * limit, None).unwrap();
+        let (size, made) = search.found.unwrap();
+        assert!(size < limit && size > 0.997 * limit, "{size}");
+        assert_eq!(search.tried, 1);
+        crate::validation::check_kept(&made).unwrap();
+        assert_eq!(chamfer_room(&block, &[Vec3::new(20.0, 3.5, 33.0)]), None);
     }
 
     /// #38749: a post of radius 2.06 whose top slants 45 degrees, a flat top cutting the slant's rim
