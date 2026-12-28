@@ -994,17 +994,18 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .into_iter()
             .map(|(id, name)| act(&format!("ui.editJointLimits:{id}"), &name, "joint"))
             .collect(),
-        // The four views there have always been keep their names and places: a script picks a row by its name.
+        // The rows there have always been keep their names and places, and a script picks the first of a name:
+        // the other standard views come after the saved ones, one of which may be called as they are.
         Target::RestoreView => crate::browser::STANDARD_VIEWS
             .iter()
             .map(|(label, _)| act("ui.restoreView", label, "home").with(json!({"view": label})))
+            .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
             .chain(
                 crate::browser::VIEW_CHOICES
                     .iter()
                     .filter(|(view, ..)| !crate::browser::STANDARD_VIEWS.iter().any(|(_, listed)| listed == view))
                     .map(|(view, label, _, icon)| act("ui.restoreView", app.tr_by_id(label), icon).with(json!({"standard": view}))),
             )
-            .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
             .collect(),
         Target::SetViewOrientation => vec![set_as_item(app), act("view.frame", tr!(app, "ui.reset"), "home").with(json!({"reset": true}))],
         Target::VisualStyle => crate::navigation_slots::VISUAL_STYLES
@@ -5360,7 +5361,7 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::RestoreView);
         let labels: Vec<_> = items(&h.app, &Target::RestoreView).iter().map(|i| i.label.clone()).collect();
-        assert_eq!(labels, ["Top", "Front", "Right", "Home", "Left View", "Back View", "Bottom View", "Isometric View", "Photo"]);
+        assert_eq!(labels, ["Top", "Front", "Right", "Home", "Photo", "Left View", "Back View", "Bottom View", "Isometric View"]);
         h.call("ui.menuPick", json!({"item":"Photo"}));
         assert!(!error(&h), "{:?}", h.app.status);
         assert!(h.app.viewport.context_menu.is_none());
@@ -5376,6 +5377,14 @@ mod tests {
         // The view turns there: the end of the animation, or the camera itself without one.
         let applied = h.app.cam_anim.map_or(h.app.cam, |a| a.to);
         assert!((applied.yaw - 0.7).abs() < 1e-9 && (applied.pitch - 0.3).abs() < 1e-9, "{applied:?}");
+        // One saved under the name of a view the list gained later is still the one picked by that name.
+        camera.yaw = 0.2;
+        h.app.run("view.save", json!({"name": "Left View", "camera": camera})).unwrap();
+        h.call("ui.start", json!({"command":"view.apply"}));
+        h.call("ui.menuPick", json!({"item":"Left View"}));
+        assert!(!error(&h), "{:?}", h.app.status);
+        let applied = h.app.cam_anim.map_or(h.app.cam, |a| a.to);
+        assert!((applied.yaw - 0.2).abs() < 1e-9 && (applied.pitch - 0.3).abs() < 1e-9, "{applied:?}");
     }
 
     /// Set View Orientation started on its own sent `view.frame` with no options and showed its
