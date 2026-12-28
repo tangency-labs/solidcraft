@@ -14561,6 +14561,33 @@ fn a_closed_loft_refuses_what_has_ends() {
     }
 }
 
+/// #34056: a surface loft through squares 20, 40 and 60 wide in one plane is the flat ring between
+/// them, 3600 − 400 = 3200 mm² (#33031). Closed, it would cover that ring a second time on the way
+/// back to the first square: it is refused, nothing is added, and its handles say the same.
+#[test]
+fn a_closed_surface_loft_between_sections_in_one_plane_is_refused() {
+    let mut s = Session::default();
+    for h in [10, 20, 30] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("Q{h}")}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-h, -h], "p1": [h, h]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "Q10"}, {"sketch": "Q20"}, {"sketch": "Q30"}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Flat"}));
+    let area = solidcraft_kernel::measure(&s.model.state().body("Flat").unwrap().body).unwrap().area;
+    assert!((area - 3200.0).abs() < 1e-6 * 3200.0, "{area}");
+    let features = s.doc.features.len();
+    let closed = json!({"sections": sections, "closed": true});
+    let why = "sections 1 and 2 lie in the same plane";
+    for cmd in ["surface.loft", "solid.loft"] {
+        let e = s.execute(cmd, &closed).unwrap_err().to_string();
+        assert!(e.contains(why), "{cmd}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{cmd}: nothing added");
+        let said = run(&mut s, &format!("{cmd}.handles"), json!({"params": closed}))["problems"].to_string();
+        assert!(said.contains(why), "{cmd}: {said}");
+    }
+}
+
 /// The ring of [`closed_loft_ring`] with three lines `r0` to `r2` in the sketch `Lines` for guide
 /// rails: what `cmd` answers closed along the first `rails` of them, with `extra` set.
 fn closed_loft_along_rails(s: &mut Session, cmd: &str, rails: usize, extra: &Value) -> String {

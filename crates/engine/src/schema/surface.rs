@@ -128,6 +128,11 @@ pub struct StitchParams {
     /// without it makes it a solid. Default: false, a result that closes is a solid.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// Default true: two sheets that run on into each other across a seam a third ends on are joined
+    /// there, so they face the same way whatever the order they come in. False: sewn in that order,
+    /// as features saved before it keep.
+    #[serde(default)]
+    pub faces_one_way: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1179,8 +1184,9 @@ pub struct SurfaceLoftParams {
     /// True closes the loft back onto its first section, smooth through every section and the
     /// first again, with no ends: a solid loft through closed sections is a ring. Where the walls
     /// would run through each other between very different sections they are smooth to the tangent
-    /// only, and the feature's warning says so. Needs three sections or more. Use it without rails, a centerline, an apex, connectors, an end angle or
-    /// strength, or ends above g0. Default: false.
+    /// only, and the feature's warning says so. Needs three sections or more, not all in one plane.
+    /// Use it without rails, a centerline, an apex, connectors, an end angle or strength, or ends
+    /// above g0. Default: false.
     #[serde(default)]
     pub closed: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
