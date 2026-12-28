@@ -708,7 +708,9 @@ fn ruled_along(s: &Surface, d: V) -> bool {
         row.len() > 1
             && row.iter().zip(row.iter().skip(1)).all(|(a, b)| {
                 let (wa, wb) = (a[3], b[3]);
-                if !(wa > 0.0 && (wa - wb).abs() <= SMALL * wa) {
+                // (one weight exactly: rows whose weights change at another rate move the surface
+                // across the slide)
+                if !(wa > 0.0 && wa == wb) {
                     return false;
                 }
                 let step = sub(
@@ -2476,8 +2478,8 @@ const MOST_ARC_GROWTH: f64 = 64.0;
 
 /// A circular arc square to the slide `by`, cut from a longer one (an edge a boolean trimmed), as
 /// whole arcs again: its first and last spans carried on, in the same parameter, until each is an
-/// arc whose two end weights are one. `None` for any other curve, and for an arc that is whole
-/// already.
+/// arc whose two end weights are one. `None` for any other curve (arcs of several circles among
+/// them), and for an arc that is whole already.
 ///
 /// A rational quadratic span of a circle has the weight `w(s)`, a parabola, least at the middle
 /// `m` of every arc of it that has equal end weights. Between two spans the arc is whole, so the
@@ -2541,7 +2543,8 @@ fn whole_arcs(by: V, knots: &[f64], net: &[[f64; 4]]) -> Option<Curve> {
     if back > rounding || on < 1.0 - rounding || (back > -rounding && on < 1.0 + rounding) {
         return None;
     }
-    if -back > MOST_ARC_GROWTH || on > MOST_ARC_GROWTH {
+    // (the first span runs from `back` to 1, the last from 0 to `on`)
+    if 1.0 - back > MOST_ARC_GROWTH || on > MOST_ARC_GROWTH {
         return None;
     }
     if back < -rounding {
@@ -2560,21 +2563,31 @@ fn whole_arcs(by: V, knots: &[f64], net: &[[f64; 4]]) -> Option<Curve> {
         *breaks.last_mut()? = a + (b - a) * on;
     }
     let slide = unit(by)?;
-    let circular = |h: &[[f64; 4]; 3]| {
+    // the centre of the circle square to the slide that a piece is an arc of
+    let centre = |h: &[[f64; 4]; 3]| -> Option<V> {
         if h.iter().any(|p| p[3].is_nan() || p[3] <= 0.0) {
-            return false;
+            return None;
         }
         let p = h.map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]);
         let (a, b) = (sub(p[1], p[0]), sub(p[2], p[1]));
         let (la, lb) = (norm(a), norm(b));
         // the tangents turn by the arc's angle, whose half's cosine is the middle weight
         let c2 = h[1][3] * h[1][3] / (h[0][3] * h[2][3]);
-        (la - lb).abs() <= rounding * la
+        let circular = (la - lb).abs() <= rounding * la
             && (dot(a, b) / (la * lb) - (2.0 * c2 - 1.0)).abs() <= rounding
             && dot(a, slide).abs() <= rounding * la
-            && dot(b, slide).abs() <= rounding * lb
+            && dot(b, slide).abs() <= rounding * lb;
+        // the centre is on the line from the middle control point through the chord's middle
+        let inward = mul(sub(b, a), 0.5);
+        circular.then(|| add(p[1], mul(inward, la * la / dot(inward, inward))))
     };
-    if !pieces.iter().all(circular) {
+    // pieces that follow one another square to the slide share a point and a plane, so those with
+    // one centre are on one circle
+    let first = pieces.first()?;
+    let (o, [x, y, z, w]) = (centre(first)?, *first.first()?);
+    let radius = norm(sub([x / w, y / w, z / w], o));
+    let same = |h| centre(h).is_some_and(|c| norm(sub(c, o)) <= rounding * radius);
+    if !pieces.iter().all(same) {
         return None;
     }
     let mut knots = vec![*breaks.first()?];
@@ -3812,6 +3825,14 @@ mod tests {
             }
             assert_eq!(slid(&bent, by), Err(Refusal::SurfaceKind));
         }
+        // the same lines, one of them with a weight that changes along it: at equal parameters the
+        // points of the lines no longer move alike
+        let mut uneven = wall(&Motion::Slide { by }, &edges[1], [0.0, 1.0], 1e-6).unwrap();
+        let Surface::RationalSpline { homogeneous, .. } = &mut uneven else {
+            unreachable!()
+        };
+        homogeneous[1][1] = homogeneous[1][1].map(|x| x * (1.0 + 5e-13));
+        assert_eq!(slid(&uneven, by), Err(Refusal::SurfaceKind));
     }
 
     /// An arc cut out of a circle is carried on to whole arcs, the same points at the same
@@ -3858,6 +3879,42 @@ mod tests {
             }
             assert_eq!(slide_wall_curve([0.67, 0.0, 5.7], &cut, [a, b]), None);
         }
+        // the end of a quarter grows by one over the part of it that is left, and at most 64 times,
+        // whichever end that is
+        for (left, carried_on) in [(0.016, true), (0.0155, false)] {
+            for [a, b] in [[0.0, left], [1.0 - left, 1.0]] {
+                let cut = cut_curve(&whole, a, b);
+                let made = slide_wall_curve([0.0, 0.0, 5.7], &cut, [a, b]);
+                assert_eq!(made.is_some(), carried_on, "[{a}, {b}]");
+            }
+        }
+    }
+
+    /// Two arcs of different circles, joined smoothly and each cut at its free end, are no arc.
+    #[test]
+    fn arcs_of_two_circles_are_not_carried_on() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        // a quarter of radius r about the origin, then one of radius q about (0, r - q)
+        let two = |r: f64, q: f64| Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            homogeneous: [
+                [r, 0.0, 1.0],
+                [r * c, r * c, c],
+                [0.0, r, 1.0],
+                [-q * c, r * c, c],
+                [-q, r - q, 1.0],
+            ]
+            .iter()
+            .map(|h| [h[0], h[1], 1.9 * h[2], h[2]])
+            .collect(),
+        };
+        let carried_on = |r: f64, q: f64| {
+            let cut = cut_curve(&two(r, q), 0.23, 1.61);
+            slide_wall_curve([0.0, 0.0, 5.7], &cut, [0.23, 1.61]).is_some()
+        };
+        assert!(carried_on(7.3, 7.3));
+        assert!(!carried_on(7.3, 4.1));
+        assert!(!carried_on(7.3, 7.3001));
     }
 
     /// The part over `[a, b]` of a quadratic of whole-number spans.
