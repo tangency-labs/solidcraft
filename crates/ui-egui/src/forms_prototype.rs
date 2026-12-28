@@ -920,7 +920,7 @@ pub(crate) fn view_post(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::vie
         && let Some(Element::Edge(edge)) = input.hover.and_then(|p| surface::nearest(app, &proj, p))
     {
         app.forms_prototype.elements.insert(Element::Edge(edge));
-        selection::expand(app, false);
+        selection::apply(app, selection::Step::Loop);
     }
     if escape {
         selection::cancel_region_work(app);
@@ -1046,6 +1046,16 @@ pub(crate) fn take_back_pick_key(app: &mut SolveApp, key: egui::Key, mods: egui:
         && (undo_insert_point(app) || tool_panel::take_back_point(app))
 }
 
+/// Whether a tool or a drag holds the cage's selection, so a selection key must wait (and still be
+/// consumed): a cage, gizmo or Shift-drag extrusion keeps working on the targets of its press.
+fn selection_held(app: &SolveApp) -> bool {
+    tools::active(app)
+        || tool_panel::active(app)
+        || transform_job::active(app)
+        || app.forms_prototype.drag.is_some()
+        || app.forms_prototype.gizmo_drag.is_some()
+        || extrusion::active(app)
+}
 /// Context shortcuts must never delete document bodies while a cage is being edited.
 pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
     if app.session.forms_prototype.is_none() {
@@ -1057,7 +1067,17 @@ pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
         return true;
     }
     if mods.command && !mods.alt && !mods.shift && key == egui::Key::A {
-        select_all(app);
+        if !selection_held(app) {
+            select_all(app);
+        }
+        return true;
+    }
+    // Invert Selection has no key of its own; one bound to it in Preferences inverts the cage's
+    // selection here, not the bodies behind the Form.
+    if crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods)).contains(&"select.invert") {
+        if !selection_held(app) {
+            selection::apply(app, selection::Step::Invert);
+        }
         return true;
     }
     if mods.is_none() && matches!(key, egui::Key::Delete | egui::Key::Backspace) {
@@ -1637,7 +1657,6 @@ fn extrusion_params(app: &SolveApp, delta: Vec3, checkpoint: bool) -> serde_json
 /// the main view, which draws the design itself.
 fn render_cpu(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     let Some(form) = &app.session.forms_prototype else { return };
-    let ghost = extrusion::preview(app);
     let tokens = Tokens::get();
     for entry in context::drawn_with_form(app) {
         fallback(ui, proj, &entry.mesh, entry.display_color(&tokens));
@@ -1648,8 +1667,7 @@ fn render_cpu(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         }
     } else {
         let cage = cage::drawn(app);
-        let cage = cage.as_deref().map(|(mesh, _)| mesh);
-        fallback(ui, proj, cage.or(ghost.map(|p| &p.mesh)).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh), tokens.body);
+        fallback(ui, proj, drawn_mesh(app, form, cage.as_deref()), tokens.body);
         extrusion::scene_submitted(app, proj);
     }
 }
@@ -1776,25 +1794,16 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     }
                     .to_array(),
                 );
-                // Picked and hovered faces are tinted in the surface itself: the main view's own
-                // highlight layer belongs to the design's bodies.
+                // Picked and hovered faces are tinted in the surface itself. Under a surface
+                // analysis, [`light_faces`] draws them over it again.
                 let selected = scene.color(tokens.sel_face.to_array());
                 let hovered = scene.color(tokens.body_selected.to_array());
-                let faces = surface::selected_faces(app);
+                let tint = face_tint(app, form, selected, hovered);
                 let cage = cage::drawn(app);
-                let cage = cage.as_deref().map(|(mesh, _)| mesh);
-                let mesh = cage.or(ghost.map(|p| &p.mesh)).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh);
+                let mesh = drawn_mesh(app, form, cage.as_deref());
                 for (ti, triangle) in mesh.triangle_indices().iter().enumerate() {
                     let root = mesh.tri_face.get(ti).copied().unwrap_or(u32::MAX) as usize;
-                    let c = if faces.contains(&root) {
-                        selected
-                    } else if app.forms_prototype.hover == Some(Element::Face(root))
-                        || (form.profile.is_some() && app.forms_prototype.hover == Some(Element::Surface))
-                    {
-                        hovered
-                    } else {
-                        color
-                    };
+                    let c = tint(root).unwrap_or(color);
                     for &i in triangle {
                         if let (Some(p), Some(n)) = (mesh.positions.get(i as usize), mesh.normals.get(i as usize)) {
                             scene.tri(p.to_f32(), n.to_f32(), c);
@@ -1839,10 +1848,58 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
         app.preview.active = true;
         app.preview.bounds = bounds;
         app.preview.replaced = replaced;
+        app.preview.casts = None;
     }
     if !combining {
         extrusion::scene_submitted(app, proj);
     }
+}
+/// The surface drawn for the open Form: the cage's own faces, a dragged extrusion, the CAD preview
+/// or the subdivision surface.
+fn drawn_mesh<'a>(app: &'a SolveApp, form: &'a solidcraft_engine::forms_prototype::Form, cage: Option<&'a cage::Drawn>) -> &'a Mesh {
+    cage.map(|(mesh, _)| mesh).or(extrusion::preview(app).map(|p| &p.mesh)).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh)
+}
+/// The colour of a cage face of the open Form, by its index, when it is picked or hovered.
+fn face_tint(
+    app: &SolveApp,
+    form: &solidcraft_engine::forms_prototype::Form,
+    selected: crate::gpu::PaletteIndex,
+    hovered: crate::gpu::PaletteIndex,
+) -> impl Fn(usize) -> Option<crate::gpu::PaletteIndex> {
+    let faces = surface::selected_faces(app);
+    move |face| {
+        if faces.contains(&face) {
+            Some(selected)
+        } else if app.forms_prototype.hover == Some(Element::Face(face))
+            || (form.profile.is_some() && app.forms_prototype.hover == Some(Element::Surface))
+        {
+            Some(hovered)
+        } else {
+            None
+        }
+    }
+}
+/// While a surface analysis colours the open Form, its picked and hovered faces lit over it in the
+/// view's highlight scene, as a body's are.
+pub(crate) fn light_faces(app: &SolveApp, scene: &mut GpuScene) {
+    let Some(form) = app.session.forms_prototype.as_ref().filter(|_| app.session.analysis.is_some() && combine_preview::ready(app).is_none()) else {
+        return;
+    };
+    let tokens = Tokens::get();
+    let selected = scene.color(tokens.sel_face.to_array());
+    let hovered = scene.color(tokens.body_selected.to_array());
+    let tint = face_tint(app, form, selected, hovered);
+    let cage = cage::drawn(app);
+    let mesh = drawn_mesh(app, form, cage.as_deref());
+    crate::viewport::mesh_faces(
+        mesh,
+        |face| tint(face as usize).is_some(),
+        |face, p, n| {
+            if let Some(c) = tint(face) {
+                scene.tri(p, n, c);
+            }
+        },
+    );
 }
 /// A line lying on the faces of the Form's scene, raised by a pixel and half its width. Faces are
 /// pushed back by their slope over one pixel of the frame as drawn, which supersampling makes
@@ -1927,7 +1984,7 @@ mod tests {
     #[test]
     fn forms_viewport_axis_click_switches_to_top() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.home.open = false;
         h.frames(3);
         assert!(!h.app.shell.cards.is_empty());
@@ -2497,25 +2554,22 @@ mod tests {
         app.session.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source);
     }
-    /// The vertices of the Form's main-view scene (position, normal, in the picked faces' colour)
-    /// and how many lines it has.
-    fn drawn(app: &mut SolveApp) -> (Vec<([f32; 3], [f32; 3], bool)>, usize) {
+    /// The opaque triangles' vertices of a scene: position, normal, in the picked faces' colour.
+    fn vertices(scene: &mut GpuScene) -> Vec<([f32; 3], [f32; 3], bool)> {
         use crate::gpu::TRI_SIZE;
+        let picked = scene.color(Tokens::get().sel_face.to_array()).0;
+        let word = |v: &[u8], k: usize| u32::from_le_bytes(v[4 * k..4 * k + 4].try_into().unwrap());
+        let float = |v: &[u8], k: usize| f32::from_bits(word(v, k));
+        let vertex = |v: &[u8; TRI_SIZE]| ([0, 1, 2].map(|k| float(v, k)), [3, 4, 5].map(|k| float(v, k)), word(v, 6) == picked);
+        scene.tris.as_chunks::<TRI_SIZE>().0.iter().map(vertex).collect()
+    }
+    /// The vertices of the Form's main-view scene and how many lines it has.
+    fn drawn(app: &mut SolveApp) -> (Vec<([f32; 3], [f32; 3], bool)>, usize) {
         let proj = crate::viewport::projection(app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
         app.preview.active = false;
         view_scene(app, &proj);
         let mut scene = app.preview.slot.lock().unwrap().take().unwrap();
-        let picked = scene.color(Tokens::get().sel_face.to_array()).0;
-        let word = |v: &[u8], k: usize| u32::from_le_bytes(v[4 * k..4 * k + 4].try_into().unwrap());
-        let float = |v: &[u8], k: usize| f32::from_bits(word(v, k));
-        let vertices = scene
-            .tris
-            .as_chunks::<TRI_SIZE>()
-            .0
-            .iter()
-            .map(|v| ([0, 1, 2].map(|k| float(v, k)), [3, 4, 5].map(|k| float(v, k)), word(v, 6) == picked))
-            .collect();
-        (vertices, scene.lines.as_chunks::<32>().0.len())
+        (vertices(&mut scene), scene.lines.as_chunks::<32>().0.len())
     }
     /// Cage only, with Edit: Cage, draws the 40 mm box's six cage faces where the rounded surface
     /// was: four triangles each, round the face's middle (one coordinate ±20, the others 0) to two
@@ -2579,6 +2633,35 @@ mod tests {
         assert_eq!(drawn(&mut app).0.len(), surface.len(), "an insertion tool works on the surface, so the surface is drawn");
         tools::toggle_insert(&mut app, false);
         assert_eq!(drawn(&mut app).0.len(), cage.len());
+    }
+    /// Under Zebra the picked face is lit in the view's highlight scene, over the stripes: the same
+    /// triangles the Form's own scene tints. Without an analysis the Form's scene alone tints it.
+    #[test]
+    fn a_picked_face_is_lit_over_a_surface_analysis() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1],"levels":2})).unwrap();
+        app.forms_prototype.elements = BTreeSet::from([Element::Face(0)]);
+        let lit = |app: &SolveApp| {
+            let mut lit = vertices(&mut crate::viewport::build_highlight(app).merged());
+            lit.retain(|(.., picked)| *picked);
+            lit
+        };
+        let tinted: Vec<_> = drawn(&mut app).0.into_iter().filter(|(.., picked)| *picked).collect();
+        assert!(!tinted.is_empty());
+        assert!(lit(&app).is_empty(), "no analysis: the Form's scene tints it");
+        app.session.execute("inspect.zebra", &json!({})).unwrap();
+        assert_eq!(lit(&app), tinted, "over the stripes");
+        app.forms_prototype.elements.clear();
+        let _ = drawn(&mut app);
+        assert!(lit(&app).is_empty(), "nothing picked");
     }
     /// What is behind the drawn cage is behind for picking: on a 40 mm box with one face a side,
     /// turned 10 degrees, the far corner lies inside the outline, behind the near faces but clear of
@@ -3211,6 +3294,59 @@ mod tests {
         let form = h.app.session.forms_prototype.as_ref().unwrap();
         assert!(form.surface.vertices[12].dist(original + Vec3::Z * distance) < 1e-5);
         assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+    }
+
+    #[test]
+    fn invert_selection_key_waits_while_a_drag_holds_the_targets_of_its_press() {
+        let (mut app, proj, start, id) = snap_plane();
+        let ctx = egui::Context::default();
+        let (key, mods) = (egui::Key::I, egui::Modifiers::COMMAND | egui::Modifiers::ALT);
+        app.keymap.custom.insert("select.invert".into(), vec![crate::keymap::key_name(key, mods)]);
+        // A cage drag moves the point taken at the press; the key is consumed, so it can't reach
+        // the bodies' Invert Selection, and the selection stays what the drag moves.
+        begin_drag(&mut app, &proj, start, egui::Modifiers::NONE);
+        assert!(app.forms_prototype.drag.is_some());
+        let held: BTreeSet<_> = [Element::Vertex(id)].into_iter().collect();
+        assert_eq!(app.forms_prototype.elements, held);
+        assert!(shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements, held);
+        // Select All waits the same way.
+        assert!(shortcut(&mut app, &ctx, egui::Key::A, egui::Modifiers::COMMAND));
+        assert_eq!(app.forms_prototype.elements, held);
+        // A gizmo drag holds its targets the same way.
+        app.forms_prototype.gizmo_drag = app.forms_prototype.drag.take();
+        assert!(!transform_job::active(&app) && !tools::active(&app) && !tool_panel::active(&app));
+        assert!(shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements, held);
+        // With no drag left, the key inverts: the other 24 points of the 5 by 5 face.
+        app.forms_prototype.gizmo_drag = None;
+        assert!(shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements.len(), 24);
+        assert!(!app.forms_prototype.elements.contains(&Element::Vertex(id)));
+        // A released Shift-drag extrusion still lands on the faces of its press; until its last
+        // update is accepted, a changed selection would no longer show what it extruded.
+        app.forms_prototype.pick = Pick::Face;
+        app.forms_prototype.axis = Axis::Z;
+        app.forms_prototype.translation_snap.enabled = false;
+        app.forms_prototype.elements.clear();
+        selection::sync(&mut app);
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let face = 5;
+        let center = form.logical.faces[face].iter().map(|&i| form.surface.vertices[i]).fold(Vec3::ZERO, |a, p| a + p) / 4.0;
+        begin_drag(&mut app, &proj, proj.to_screen(center).unwrap(), egui::Modifiers::SHIFT);
+        assert!(app.forms_prototype.drag.as_ref().unwrap().extrude);
+        pull_with_modifiers(&mut app, proj.to_screen(center + Vec3::Z * 1.3).unwrap(), egui::Modifiers::SHIFT);
+        assert!(extrusion::release(&mut app));
+        app.forms_prototype.drag = None;
+        assert!(extrusion::active(&app));
+        assert!(app.forms_prototype.gizmo_drag.is_none() && !transform_job::active(&app));
+        let held: BTreeSet<_> = [Element::Face(face)].into_iter().collect();
+        assert_eq!(app.forms_prototype.elements, held);
+        assert!(shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements, held);
+        extrusion::flush_for_test(&mut app, &ctx).unwrap();
+        assert!(!extrusion::active(&app), "{:?}", app.status);
+        assert_eq!(app.forms_prototype.elements, held);
     }
 
     #[test]

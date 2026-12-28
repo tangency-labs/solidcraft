@@ -18,7 +18,7 @@ fn schemas_and_the_key_check_agree() {
 
 /// `new_tab` needs design tabs, which only the desktop window has: where there is one design, it
 /// is refused rather than quietly replacing the design the caller meant to keep. Left out or
-/// false, the reply is what it always was, with no `document_id`.
+/// false, the reply names the design that took the place of the one before.
 #[test]
 fn new_tab_is_refused_where_there_are_no_tabs() {
     let mut s = crate::session();
@@ -29,7 +29,8 @@ fn new_tab_is_refused_where_there_are_no_tabs() {
     assert_eq!((s.document_id.clone(), s.doc.features.len()), before, "a refused call changes nothing");
     for p in [json!({"new_tab": false}), json!({"name": "Sheet 2", "new_tab": null}), json!({"name": "Sheet 2"})] {
         let reply = s.execute("file.new", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
-        assert_eq!(reply, json!({"name": p["name"].as_str().unwrap_or("Untitled")}), "{p}");
+        assert_eq!(reply, json!({"name": p["name"].as_str().unwrap_or("Untitled"), "document_id": s.document_id}), "{p}");
+        assert_ne!(s.document_id, before.0, "{p}: another design");
     }
 }
 
@@ -40,7 +41,11 @@ fn new_tab_is_refused_where_there_are_no_tabs() {
 fn strict_keeps_todays_replies() {
     let reply = |level: ParamCheck, p: &Value| {
         let mut s = crate::schema::tests::session_at(level);
-        s.execute("file.new", p).map_err(|e| e.to_string())
+        // Each session has ids of its own: checked here, left out of what is compared.
+        s.execute("file.new", p).map_err(|e| e.to_string()).map(|mut reply| {
+            assert_eq!(reply.as_object_mut().unwrap().remove("document_id"), Some(json!(s.document_id)), "{p}");
+            reply
+        })
     };
     for p in [
         json!({}),
@@ -92,7 +97,7 @@ fn replies_match_the_output_schema() {
         (json!({"name": "Untitled"}), "Untitled"),
     ] {
         let reply = s.execute("file.new", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
-        assert_eq!(reply, json!({"name": name}), "{p}");
+        assert_eq!(reply, json!({"name": name, "document_id": s.document_id}), "{p}");
         assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
         assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{p}: {reply}");
     }

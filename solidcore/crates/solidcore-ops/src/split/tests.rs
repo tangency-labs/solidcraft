@@ -348,7 +348,7 @@ fn a_tube_meeting_the_body_only_along_its_seam_is_as_it_is() {
     };
     let (b, o) = cube();
     assert_eq!(
-        face_tool(&tube, &b, &o, &[], true).unwrap(),
+        face_tool(&tube, &b, &o, &[], true, None).unwrap(),
         Reached::AsItIs
     );
 }
@@ -1443,4 +1443,103 @@ fn a_block_with_spline_corners_splits_far_from_the_origin() {
             );
         }
     }
+}
+
+/// tangency-labs/solidcraft#40941: the side of a post r 20 x 40 with a bar r 5 along x at
+/// mid-height joined to it, or a hole of that size through it, split by a level plane. Where the
+/// plane only touches the bar's or the hole's rim (z = 25 above it, 15 below) the side parts into
+/// two as it does a hair higher or lower. The body's area stays.
+#[test]
+fn a_posts_side_splits_where_the_plane_touches_the_rim_of_a_bar_or_a_hole() {
+    rig_fixes();
+    let mut wrong = Vec::new();
+    let angles = [0.0_f64, 0.6131, std::f64::consts::FRAC_PI_2, 2.5];
+    let mut rows = Vec::new();
+    for hole in [false, true] {
+        for z in [15.0, 25.0] {
+            for seam in angles {
+                rows.extend(angles.map(|turned| (hole, z, seam, turned, 1.0, 0.0)));
+            }
+            // far from the origin, larger and smaller
+            for (scale, far) in [(1.0, 1000.0), (10.0, 0.0), (0.1, 0.0)] {
+                rows.push((hole, z, 0.6131, 0.6131, scale, far));
+            }
+        }
+    }
+    for (hole, z, seam, turned, scale, far) in rows {
+        let row = format!("hole {hole} z {z} seam {seam} turned {turned} x{scale} at {far}");
+        match post_side_split(hole, [20.0, 5.0], 0.0, z, [seam, turned], scale, far) {
+            Ok((1, rel)) if rel < 1e-9 => {}
+            other => wrong.push(format!("{row}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Splits the side of a post of radius `radii[0]` and height 40, its axis at (`far`, `far`),
+/// with a bar of radius `radii[1]` along x at (`y`, 20) joined to it, or a hole there, by the
+/// plane at height `z`: the faces gained and the area's relative change, or the refusal. The
+/// seams lie at `seams` from y (the bar's) and from x (the post's); all is `scale` times as large.
+fn post_side_split(
+    hole: bool,
+    radii: [f64; 2],
+    y: f64,
+    z: f64,
+    seams: [f64; 2],
+    scale: f64,
+    far: f64,
+) -> std::result::Result<(usize, f64), String> {
+    let post = crate::make_cylinder([0.0; 3], radii[0] * scale, 40.0 * scale).unwrap();
+    let (s, c) = seams[1].sin_cos();
+    let at = far * scale;
+    let turn = [
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [at, at, 0.0, 1.0],
+    ];
+    post.transform(&turn).unwrap();
+    let reach = 1.5 * radii[0];
+    let (from, length) = if hole {
+        (-reach, 2.0 * reach)
+    } else {
+        (0.0, reach)
+    };
+    let bar = crate::make_cylinder([0.0; 3], radii[1] * scale, length * scale).unwrap();
+    let (s, c) = seams[0].sin_cos();
+    let along_x = [
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [at + from * scale, at + y * scale, 20.0 * scale, 1.0],
+    ];
+    bar.transform(&along_x).unwrap();
+    let op = if hole {
+        crate::BooleanOp::Subtract
+    } else {
+        crate::BooleanOp::Union
+    };
+    let b = crate::boolean::boolean(post, bar, op)
+        .map_err(|e| format!("part: {e}"))?
+        .ok_or("no part")?;
+    let o = kernel_order(&b);
+    let faces = o.faces.len();
+    let whole = area(&b);
+    let reach = [-2.0 * radii[0] * scale, 2.0 * radii[0] * scale];
+    let level = |z: f64| plane([at, at, z * scale], X, Y, reach, reach);
+    // the side is the one face a plane near the foot parts
+    let side = (0..faces)
+        .find(|&f| {
+            matches!(split_faces(&b, &o, &[f], &[level(2.0)]),
+                Ok(Some((r, _))) if kernel_order(&r).faces.len() > faces)
+        })
+        .ok_or("no side")?;
+    let (r, _) = split_faces(&b, &o, &[side], &[level(z)])
+        .map_err(|e| e.to_string())?
+        .ok_or("not cut")?;
+    let report = r.check(crate::CheckLevel::All).unwrap();
+    if !report.is_valid() {
+        return Err(report.text);
+    }
+    Ok((kernel_order(&r).faces.len() - faces, rel(area(&r), whole)))
 }
