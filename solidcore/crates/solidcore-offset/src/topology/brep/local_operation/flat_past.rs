@@ -32,6 +32,7 @@ use crate::query::api_queries::{
 };
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
+use crate::query::pull_side;
 use crate::surface::cylinder_circle::Cylinder;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::sweep::api_brep::create_linear_sweep;
@@ -2007,25 +2008,9 @@ fn ends_at(b: &Brep, wall: FaceId, e: EdgeId, deck: &Deck) -> Result<bool> {
     Ok(false)
 }
 
-/// How face `f` goes on from its edge `e`: up (over 0), down (under 0) or level. A round is level
-/// where it ends at a floor, and goes the way its middle lies.
-fn climb(k: &Kernel, b: &mut Brep, m: &Moved<'_>, e: EdgeId, f: FaceId) -> Result<f64> {
-    let way = edge_inward(k, b, e, f)?.dot(m.n);
-    if way.abs() > 1e-9 {
-        return Ok(way);
-    }
-    let (Some([low, high, ..]), Some((middle, _))) =
-        (heights(k, b, e, m.origin, m.n)?, outward(k, b, f)?)
-    else {
-        return Ok(way);
-    };
-    let over = (middle - m.origin).dot(m.n) - high;
-    let bends = high - low <= m.tol && over.abs() > m.tol;
-    Ok(if bends { over } else { way })
-}
-
-/// Whether something leans over the `floor`: whether the walls that stand on it, and on the steps
-/// they end at, come at the top to a face that looks down and is not one of the deck's.
+/// Whether a roof closes over the `floor`: whether the `deck` ends, higher up, at a face that looks
+/// down there. It is looked for from face to face, but not past one that comes up to the moved
+/// faces: what lies behind that is another place.
 fn is_closed_over(
     k: &Kernel,
     b: &mut Brep,
@@ -2033,34 +2018,56 @@ fn is_closed_over(
     deck: &Deck,
     floor: FaceId,
 ) -> Result<bool> {
-    let known = |g: &FaceId| deck.faces.contains(g) || m.picked.contains(g);
-    // each face with whether it is level
-    let (mut seen, mut next) = (vec![floor], vec![(floor, true)]);
-    while let Some((f, level)) = next.pop() {
+    let Some((on_floor, _)) = outward(k, b, floor)? else {
+        return Ok(false);
+    };
+    let (mut seen, mut next) = (vec![floor], vec![floor]);
+    while let Some(f) = next.pop() {
         for e in face4::edges(b, f, None, false, None)? {
-            let round_e = edge::faces(b, e, None)?;
-            // (a seam leads nowhere, and a wall is left at its top)
-            if round_e.iter().all(|g| *g == f) || !level && climb(k, b, m, e, f)? >= -1e-9 {
-                continue;
-            }
-            for g in round_e {
-                if g == f || known(&g) {
-                    continue;
-                }
-                let up = outward(k, b, g)?.map(|(_, n)| n.dot(m.n));
-                if !level && up.is_some_and(|up| up < -1e-9) {
-                    return Ok(true);
-                }
-                let step = up.is_some_and(|up| up >= 1.0 - 1e-9);
-                let goes_on = !level && step || climb(k, b, m, e, g)? > 1e-9;
-                if goes_on && !seen.contains(&g) {
+            for g in edge::faces(b, e, None)? {
+                if deck.faces.contains(&g) {
+                    if roofs(k, b, m, e, f, on_floor)? {
+                        return Ok(true);
+                    }
+                } else if !(seen.contains(&g) || m.beside.contains(&g) || m.picked.contains(&g)) {
                     seen.push(g);
-                    next.push((g, step));
+                    next.push(g);
                 }
             }
         }
     }
     Ok(false)
+}
+
+/// Whether the face `f` looks down at the middle of its edge `e`, over the height of `floor`. A
+/// round hole is no roof: it comes down to the lowest line of its cylinder.
+fn roofs(
+    k: &Kernel,
+    b: &mut Brep,
+    m: &Moved<'_>,
+    e: EdgeId,
+    f: FaceId,
+    floor: Point3,
+) -> Result<bool> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    let along = edge::interval(b, e)?;
+    let at = curve.evaluate_point(k, 0.5 * along.min() + 0.5 * along.max())?;
+    let looks_down =
+        pull_side::normal_at(k, b, f, at)?.is_some_and(|normal| normal.dot(m.n) < -1e-9);
+    if !looks_down || (at - floor).dot(m.n) <= m.tol {
+        return Ok(false);
+    }
+    if let Some((Bound::Round { at, radius, .. }, false)) = filled(k, b, f)? {
+        let lowest = (at - m.origin).dot(m.n) - radius;
+        for e in face4::edges(b, f, None, false, None)? {
+            if heights(k, b, e, m.origin, m.n)?.is_some_and(|[low, ..]| low <= lowest + m.tol) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The walls that end at the `deck` on the way up, or at a face that leans over them on the way

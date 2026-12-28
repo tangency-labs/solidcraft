@@ -1173,8 +1173,8 @@ and corners a plate may have would be bounded. Outward the move is refused where
 that leans over it, has taken a wall at the old plane, all of it or a part, that would stand again
 further out, or the whole wall that a floor beside it ended at, unless the hole or the post still
 covers that wall's place at the new height, or an edge beside the hole shows that the wall ends
-there: at a step's floor (not at the floor of a closed groove, which the wall goes on over, also
-where the groove has steps or rounds), at the wall round the corner, or round the corner from a side
+there: at a step's floor (not at the floor of a closed groove, which the wall goes on over: the hole
+ends at the groove's roof there), at the wall round the corner, or round the corner from a side
 that leans back (under the hole that edge goes on to the next face that ends at the hole, a step's
 end wall, and no further). A hole goes on past a pocket, to the walls behind it, also where a step
 of another radius or only its pointed end is left there. The move is refused too where two leaning

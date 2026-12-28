@@ -27432,7 +27432,33 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
             y_cylinder(10.4, 8.2, 0.2),
         )
     };
-    let cases: [(&str, Cuts<'_>, f64, f64); 13] = [
+    let drilled_pocket = |plate: Body| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0))
+    };
+    // the same wall, and a groove through the plate with an undercut along its floor's edge
+    let undercut = |plate: Body, height: f64| {
+        let b = drilled_pocket(plate);
+        let b = cut(b, make_box([9.4, -1.0, 8.0], [3.6, 22.0, height]).unwrap());
+        cut(b, make_box([12.6, -1.0, 7.7], [0.4, 22.0, 0.8]).unwrap())
+    };
+    let undercut_groove = |plate: Body| undercut(plate, 1.7);
+    let undercut_step = |plate: Body| undercut(plate, 60.0);
+    // the same wall, and a groove through the plate whose roof comes down to its floor
+    let wedge_groove = |plate: Body| {
+        let corners = [[9.4, 21.0, 8.0], [13.0, 21.0, 8.0], [9.4, 21.0, 9.7]];
+        let line = |i: usize, j: usize| crate::sweep::Curve::Line {
+            start: corners[i],
+            end: corners[j],
+        };
+        let outline = [line(0, 1), line(1, 2), line(2, 0)];
+        let corner = crate::sweep::DraftCorner::default();
+        let way = [0.0, -1.0, 0.0];
+        let wedge = crate::sweep::extrude(&outline, way, 22.0, 0.0, corner, true).unwrap();
+        cut(drilled_pocket(plate), wedge)
+    };
+    let cases: [(&str, Cuts<'_>, f64, f64); 16] = [
         ("a step", &step, 30.0, 2.3646),
         ("a keyed groove", &groove, 30.0, 1.1885),
         ("a pocket", &pocket, 30.0, 0.9502),
@@ -27466,6 +27492,19 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
             30.0,
             0.75,
         ),
+        (
+            "a wall that a closed groove with an undercut ends",
+            &undercut_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a groove shaped like a wedge ends",
+            &wedge_groove,
+            30.0,
+            0.75,
+        ),
+        ("a step with an undercut", &undercut_step, 30.0, 0.75),
     ];
     let mut wrong = Vec::new();
     for (name, cuts, length, d) in cases {
