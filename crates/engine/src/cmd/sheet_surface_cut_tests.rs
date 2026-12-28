@@ -4244,3 +4244,80 @@ fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
+
+/// A plate 80 x 50, `t` thick, with a flange 14 high at `angle` on its edges y = 50 and y = 0,
+/// each set back 4 at both ends with a torn relief: the bends run from x = 4 to x = 76, their ends
+/// on the sides of the strips of plate beside them.
+fn torn_flanges(t: f64, radius: f64, angle: f64) -> Session {
+    let mut s = session();
+    rule(&mut s, "Q", t, 0.44, radius, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    for y in [50, 0] {
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"edges": [[40, y, t]], "height": 14, "angle": angle, "start_setback": 4, "end_setback": 4, "bend_relief_shape": "tear"}),
+        );
+    }
+    s
+}
+
+/// #43023: a second corner cut off a sheet whose bends end at torn reliefs took the whole bend of
+/// the other flange as well, or was refused for it. The first cut leaves a strip of plate beside
+/// its bend's end. What each box takes, by hand: `4.5 x 20` of plate less the part of it the bend
+/// stands in for, with the 4 mm of plate beside the bend, and the last 0.5 mm of bend and flange.
+#[test]
+fn a_cut_leaves_a_bend_standing_at_a_torn_relief() {
+    let cut = |s: &mut Session, corner: [f64; 3], size: [f64; 3]| {
+        run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"}));
+    };
+    for angle in [60.0, 90.0, 120.0_f64] {
+        for (t, radius) in [(1.0, 0.05), (1.0, 0.12), (1.0, 0.5), (1.0, 1.0), (1.0, 1.5), (2.0, 2.0)] {
+            let half = (angle / 2.0).to_radians();
+            // From the plate's edge to the bend, and from the flange's virtual corner to it.
+            let back = (radius + t) * half.tan();
+            let ring = half * ((radius + t).powi(2) - radius * radius);
+            // The second cut: through the end of the flange too, or through the plate alone.
+            for (x, flange) in [(75.5, true), (77.0, false)] {
+                let what = format!("{angle} degrees, {t} thick, radius {radius}, from x = {x}");
+                let mut s = torn_flanges(t, radius, angle);
+                let v0 = exact_volume(&s);
+                cut(&mut s, [76.5, 30.0, -5.0], [8.5, 45.0, 30.0]);
+                let v1 = exact_volume(&s);
+                assert!((v0 - v1 - 3.5 * 20.0 * t).abs() < 1e-3, "{what}: the first cut took {}", v0 - v1);
+                cut(&mut s, [x, -25.0, -5.0], [85.0 - x, 45.0, 30.0]);
+                let taken = v1 - exact_volume(&s);
+                let want = if flange { t * (4.5 * (20.0 - back) + 4.0 * back + 0.5 * (14.0 - back)) + 0.5 * ring } else { 3.0 * 20.0 * t };
+                assert!((taken - want).abs() < 1e-3, "{what}: the second cut took {taken} vs {want}");
+            }
+        }
+    }
+}
+
+/// The other way round (#39520 at a torn relief): a box that takes a whole bend and ends where the
+/// bend does takes it, however small the bend's radius: the bend, and as much of the plate beside
+/// it as is there, 8 mm of its length, or 4.5 with one corner cut to x = 76.5 before.
+#[test]
+fn a_cut_that_ends_with_a_bend_at_a_torn_relief_takes_the_bend() {
+    for radius in [0.5, 1.0, 1.5] {
+        for corner in [false, true] {
+            let end = radius + 1.0;
+            let mut s = torn_flanges(1.0, radius, 90.0);
+            if corner {
+                run(&mut s, "solid.box", json!({"corner": [76.5, 30, -5], "length": 8.5, "width": 45, "height": 30, "operation": "cut"}));
+            }
+            let before = exact_volume(&s);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-5, 50.0 - end, -5], "length": 90, "width": end + 5.0, "height": end + 5.0, "operation": "cut"}),
+            );
+            let want = 72.0 * PI / 4.0 * (end * end - radius * radius) + if corner { 4.5 } else { 8.0 } * end;
+            let taken = before - exact_volume(&s);
+            assert!((taken - want).abs() < 1e-3, "radius {radius}, corner {corner}: took {taken} vs {want}");
+        }
+    }
+}
