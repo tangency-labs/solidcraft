@@ -1,1 +1,0 @@
-blend: a round wall that the recognizers give back as a cone of no angle is called a cylinder where solidcore writes its record (#13815)
