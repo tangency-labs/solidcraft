@@ -8574,7 +8574,7 @@ mod tests {
                 .unwrap();
         geom.solver = Some(FilletSolverId(91));
         geom.off_surfs[0] = Some(
-            crate::blend::fillet_custom_solver::OffsetSurface::new(
+            OffsetSurface::new(
                 &k,
                 2.75,
                 bilinear(0.0),
