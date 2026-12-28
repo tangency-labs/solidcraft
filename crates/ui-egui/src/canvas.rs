@@ -1423,7 +1423,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     }
     // A box is placed after all arrows are drawn, so it clears the other direction too.
     let mut handles = crate::place_gizmo::value_box_obstacles(app, d);
-    handles.extend(crate::place_gizmo::placement::obstacles(app, d));
+    let placement_grips = crate::place_gizmo::placement::obstacles(app, d);
+    handles.extend(placement_grips.iter().copied());
     let section = crate::dialogs::section_triad(app, d);
     handles.extend(section.as_ref().and_then(|t| crate::gizmo::handles_region(proj, t)));
     let pivot = section.and_then(|t| proj.to_screen(t.center));
@@ -1900,6 +1901,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                     give_way: second_line,
                     base_dot: base_dot && clear == 0.0 && !dot_under,
                     pivot,
+                    placement_grips: &placement_grips,
                 },
                 arrow_id,
                 half_height,
@@ -3037,6 +3039,7 @@ fn extent_arrow(
         give_way: None,
         base_dot: false,
         pivot: None,
+        placement_grips: &[],
     };
     let ts = if scale != 1.0 || behind > 0.0 {
         let mut shown = format_len(doc, l * scale);
@@ -3074,7 +3077,21 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false, pivot: None };
+    let line = ArrowLine {
+        base,
+        bs,
+        n,
+        l,
+        signed,
+        clear_px,
+        look,
+        max: None,
+        head_on_value,
+        give_way: None,
+        base_dot: false,
+        pivot: None,
+        placement_grips: &[],
+    };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -3082,7 +3099,7 @@ fn drag_arrow_looked(
 /// Where a drag arrow stands: from `base` (on screen `bs`) along `n`, showing `l`; `signed` lets
 /// it go below zero, `clear_px` keeps that much of the base free (see [`drag_arrow`]).
 #[derive(Clone, Copy, Debug)]
-struct ArrowLine {
+struct ArrowLine<'a> {
     base: Vec3,
     bs: Pos2,
     n: Vec3,
@@ -3102,6 +3119,7 @@ struct ArrowLine {
     base_dot: bool,
     /// The section pivot keeps its grip where the distance arrow crosses it.
     pivot: Option<Pos2>,
+    placement_grips: &'a [egui::Rect],
 }
 
 /// Where a drag arrow from `base` along `n` showing `l` stands, as (tail, head) in model space,
@@ -3172,7 +3190,7 @@ fn drag_arrow_to(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     proj: &Proj,
-    line: ArrowLine,
+    line: ArrowLine<'_>,
     id: egui::Id,
     half_height: f64,
     stops: &[crate::extrude_face_snap::Stop],
@@ -3180,7 +3198,7 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot, pivot } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot, pivot, placement_grips } = line;
     let mut stopped = None;
     let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
     // The arrow's tail and head on screen for a value.
@@ -3194,7 +3212,11 @@ fn drag_arrow_to(
     let start = |tail: Pos2, ts: Pos2| {
         if clear_px > 0.0 && (ts - tail).length() > clear_px { tail + (ts - tail).normalized() * clear_px } else { tail }
     };
-    let at_tip = egui::Rect::from_center_size(ts, vec2(ARROW_TIP, ARROW_TIP));
+    let tip = egui::Rect::from_center_size(ts, vec2(ARROW_TIP, ARROW_TIP));
+    let on_placement = |p| placement_grips.iter().any(|grip| grip.contains(p));
+    // A foreshortened fallback arrow can end inside the shared location grip.
+    // Leave that grip to the viewport even before the pointer moves over it.
+    let at_tip = if placement_grips.iter().any(|grip| grip.intersects(tip)) { egui::Rect::NOTHING } else { tip };
     // Over the stem, the arrow answers where the pointer is. A placement handle the arrow crosses
     // (the turn ring's grip) keeps the pointer: the arrow then answers nowhere.
     let hover = ui.input(|i| i.pointer.hover_pos());
@@ -3209,7 +3231,7 @@ fn drag_arrow_to(
         })
     };
     let on_dot = |p: Pos2| (base_dot && base_dot_area(bs).contains(p)) || pivot.is_some_and(|c| crate::gizmo::ball_hit(c, p));
-    let on_handle = hover.is_some_and(|p| crate::place_gizmo::drawn_at(p) || on_other(p) || on_dot(p));
+    let on_handle = hover.is_some_and(|p| crate::place_gizmo::drawn_at(p) || on_placement(p) || on_other(p) || on_dot(p));
     let on_stem = hover.filter(|p| !on_handle && !at_tip.contains(*p) && to_segment(*p, start(tail, ts), ts) <= ARROW_STEM_REACH);
     let area = if on_handle {
         egui::Rect::NOTHING
@@ -3217,7 +3239,11 @@ fn drag_arrow_to(
         on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)))
     };
     let press_on_stem = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| {
-        !crate::place_gizmo::drawn_at(p) && !on_dot(p) && !at_tip.contains(p) && to_segment(p, start(tail, ts), ts) <= ARROW_STEM_REACH
+        !crate::place_gizmo::drawn_at(p)
+            && !on_placement(p)
+            && !on_dot(p)
+            && !at_tip.contains(p)
+            && to_segment(p, start(tail, ts), ts) <= ARROW_STEM_REACH
     });
     // Taken presses are the primary button's; what egui reads back for them is filtered again.
     let r = crate::motion::primary_only(take_press(ui, crate::motion::handle(ui, area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem));
