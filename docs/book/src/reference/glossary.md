@@ -1083,6 +1083,16 @@ An ordinary parameter group only organizes rows in the Parameters table without 
 - **Elsewhere:** parameter namespace, hierarchical parameters, scoped parameters.
 - **For translators:** a parameter group whose name is part of each member's formula identifier, distinct from an ordinary parameter group that only folds rows visually.
 
+### parameter tag
+
+A document-wide classification label attached to a parameter for filtering and organization without changing its name, expression, or geometry.
+
+A parameter can carry multiple parameter tags across groups and namespaces; tags are matched case-insensitively while preserving the design's display casing, and can be set per parameter or renamed and deleted document-wide.
+
+- **In SolidCraft:** `parameters.tags.set`, `parameters.tags.rename`, `parameters.tags.delete`, `parameters.list` (`include_tags: true`), `parameters.add` (`tags`), and `parameters.change` (`tags`); the `parameter_tags` design-file key.
+- **Don't use:** revision tag (a separate history milestone label), parameter label.
+- **For translators:** a cross-cutting classification label on parameters, distinct from a *revision tag* on design history.
+
 ### part number
 
 A design property that holds the identifier an organisation gives a design.

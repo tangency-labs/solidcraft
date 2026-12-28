@@ -197,8 +197,25 @@ preserves its physical size; an existing millimetre expression can still show `m
 an unchanged field cannot reinterpret it. Computed sizes and tolerances keep their full
 precision when written back into editable fields, independently of display precision.
 
-By default, `parameters.export` writes user parameters to CSV or JSON for `parameters.import`.
-Import reads the `favorite` column or field too: `true` marks the parameter, `false` clears the mark, and a table without it leaves marks alone.
+By default, `parameters.export` writes flat user parameters to CSV or JSON (`"structured": false`) for script compatibility.
+Pass `"structured": true` to export hierarchical JSON (`"schema": "solidcraft.parameters/v3"`) containing nested groups,
+namespace flags, sibling order, empty groups, and tags, or lossless structured CSV prefixed with
+`# solidcraft.parameters/v3` carrying explicit `kind=group` rows plus `group` and `tags` columns with backslash escaping
+for `/` and `;` literals.
+
+`parameters.import` accepts legacy flat JSON arrays, structured v3 JSON objects, and flat or structured CSV files in one
+atomic undo step. Import reads the `favorite` column or field too: `true` marks the parameter, `false` clears the mark,
+and a table without it leaves marks alone. Re-importing is idempotent, while group or parameter path collisions and
+nesting beyond eight levels are rejected atomically without modifying the design. Pass `"create_namespace_groups": true`
+(default `false`) to atomically create missing dot-notated namespace groups when importing flat JSON or CSV files.
+
+Parameter tags classify parameters across groups and namespaces without changing names, expressions, or geometry.
+Manage them with `parameters.tags.set`, `parameters.tags.rename`, `parameters.tags.delete`, `parameters.list`
+(`"include_tags": true`), `parameters.add` (`"tags"`), and `parameters.change` (`"tags"`), and reorder sibling groups
+under the same parent with `parameters.group.reorder`. Tags are stored by parameter name under the `parameter_tags`
+design-file key; older versions preserve the block opaquely when saving untouched files, while scripts exported with
+`parameters.group.reorder` or `parameters.tags.set` require a SolidCraft release that supports those commands.
+
 For a report that also includes sketch dimensions, named driven dimensions and feature inputs,
 call `parameters.export` with `{"include_model": true}`. Add `"format": "json"` for JSON.
 Each row then includes its `source` (`user`, `sketch`, `driven` or `feature`), its `owner` (the

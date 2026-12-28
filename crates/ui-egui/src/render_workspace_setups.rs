@@ -532,6 +532,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
                 kept_faces: _,
                 user_parameter_groups: _,
+                parameter_tags: _,
                 // Design notes record changes; they draw nothing.
                 design_notes: _,
                 weld_symbol_look: _,
