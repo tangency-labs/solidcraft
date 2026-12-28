@@ -1561,7 +1561,7 @@ fn on_knots(mut r: Brep, knots: &[f64]) -> Brep {
     for l in &mut face.loops {
         let Loop::Edges { edges } = l else { continue };
         for u in edges {
-            let Curve2::Spline { points, .. } = &mut u.pcurve else {
+            let Curve2::Spline { points, .. } = &mut *u.pcurve else {
                 panic!("a polynomial pcurve")
             };
             for p in points {
@@ -2413,7 +2413,7 @@ fn an_offset_field_that_moves_a_side_takes_the_face_across_it_along() {
         };
         edges
             .iter()
-            .map(|u| match &u.pcurve {
+            .map(|u| match &*u.pcurve {
                 Curve2::Spline { points, .. } => (u.edge, points.clone()),
                 Curve2::RationalSpline { .. } => panic!("a plain spline trim"),
             })
@@ -2914,7 +2914,8 @@ fn one_face(
                             pcurve: Curve2::Spline {
                                 knots: vec![a, a, b, b],
                                 points: ends.to_vec(),
-                            },
+                            }
+                            .into(),
                         }
                     })
                     .collect(),

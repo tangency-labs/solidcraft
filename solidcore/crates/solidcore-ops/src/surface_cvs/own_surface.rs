@@ -223,7 +223,7 @@ fn on_its_own(body: &Brep, face: &Face) -> Result<Option<Face>> {
             if !on_its_edge {
                 return Ok(None);
             }
-            used.pcurve = pcurve;
+            used.pcurve = pcurve.into();
         }
     }
     Ok(Some(made))
