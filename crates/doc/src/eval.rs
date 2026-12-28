@@ -5773,6 +5773,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // the cached sheet lacks it, and its holes would be measured unscaled.
         "sheet-perforation-scale-32359".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Scale { factors: Some(_), .. }) {
+        // Saved scales with a factor for each axis rebuild once: a face of a ball narrower than
+        // half a turn between the ball's poles was saved a whole turn too wide (#42759). No
+        // kernel operation tags a scale, so no result number brings it back.
+        "scale-part-of-a-ball-42759".hash(&mut h);
+    }
     if matches!(&f.kind, FeatureKind::Split { plane_trim: None, tool, tool_plane, .. } if tool.is_none() || *tool_plane) {
         // A plane split saved before #33859 can have bevelled walls on a sheet. Rebuild once
         // so the square cut and both blanks reach the normal comparison with the saved bodies.
