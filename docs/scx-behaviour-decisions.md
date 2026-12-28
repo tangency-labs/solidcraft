@@ -1809,3 +1809,14 @@ Each entry says:
 - **Now:** the first in scx's order for lofts, which is fixed. It can be another of the edges that end at the corner than 0.75.0 takes. A pick anywhere else on an edge takes that edge, as before.
 - **Why:** there is no steady order to match. scx keeps its own where solidcore's follows rounding (scx's D28, PF11367, closed on that finding).
 - **Tests:** engine `a_path_picked_where_edges_meet_is_the_edge_0_73_0_takes`.
+
+### 214. A round wider than the face beside it keeps that face's far edge for every edge of a fillet
+- **Before:** with Keep Edges on, only a fillet of one edge kept the far edge of a face it is wider than. One of several edges rolled past it. It did keep a wall's foot and a groove's rim (179).
+- **Now:** every edge of the fillet keeps its far edge. A radius of 5 on a face 3 wide takes 3.8393 mm2 of section instead of 5.0916, and both long top edges of a 60 x 40 x 25 block round at 30, leaving 38761.0189 mm3, where that was refused. Edges that join smoothly into a longer run still roll past; scx does those next.
+- **Saved designs:** a fillet saved with Keep Edges before this build is marked (`keeps_alone`) by a format step, and keeps its shape: of several edges, it rolls past the outside far edges, and says so naming the edges. The mark also holds for the smooth runs to come. Editing its size, redefining it without choosing Keep Edges, or a script of it keeps the mark. Choosing Keep Edges, off or on, takes it off.
+- **Where one setting can't give the old shape:** a fillet that has both an outside far edge and a groove's rim or a wall's foot that it kept. It keeps all of them now, and says that its shape changed.
+- **Chamfers:** not affected; they keep no outside far edge.
+- **Not changed:** a pattern's or a mirror's copies of a fillet roll past whatever it says, as before.
+- **Why:** one rule for one edge and for several; the shape of an edge no longer hangs on what else is picked.
+- **Decided:** the owner, as D123 (scx PF7336).
+- **Tests:** engine `a_fillet_of_several_edges_keeps_far_edges_and_an_older_one_keeps_its_shape`, `a_chamfer_wider_than_its_face_is_the_same_as_before`; kernel `a_wide_round_keeps_the_far_edge_beside_others_and_an_older_one_only_alone`, `an_older_fillet_of_an_edge_in_pieces_keeps_the_far_edge_as_of_one`, `an_older_fillet_of_several_edges_keeps_a_steps_foot_as_it_did`, `two_rounds_too_large_to_roll_past_build_keeping_the_sides_far_edges`; doc `only_older_fillets_that_keep_edges_are_marked`.

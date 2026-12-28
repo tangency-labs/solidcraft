@@ -168,7 +168,7 @@ fn side_edge_search(brep: &scx_brep::Brep, asks: &[BlendAsk], opts: &BlendOption
             return None;
         }
         let tried = [resized(ask, x)?];
-        match crate::scx::with_cx(|cx| scx_blend::blend_with(brep, &tried, opts, cx)) {
+        match super::kept_alone::chosen(brep, &tried, opts).map(|(done, _)| done) {
             Ok(done) if !done.made.is_empty() => return Some(x),
             Ok(_) => bound = x * 0.9,
             Err(e) => bound = any_fit(&e).filter(|f| *f < x).unwrap_or(x * 0.9),
@@ -542,7 +542,7 @@ pub(super) fn blend_cornered(
     let brep = body.scx()?;
     let asked = super::ends::asked(brep, &asks, &opts).map_err(|e| refusal_on(brep, what, false, &e))?;
     let opts = &asked.opts;
-    let done = crate::scx::with_cx(|cx| scx_blend::blend_with(brep, &asks, opts, cx))
+    let done = super::kept_alone::blend_by_rule(brep, &asks, opts)
         .map_err(|e| {
             setback_too_short(brep, what, opts, &e)
                 .or_else(|| setback_too_long(brep, what, &e))
@@ -651,7 +651,7 @@ pub(super) fn blend_setback(body: &Body, kind: Kind, edges: &[Vec3], sizes: &[f6
     let brep = body.scx()?;
     let asked = super::ends::asked(brep, &asks, &opts).map_err(|e| refusal_on(brep, what, false, &e))?;
     let opts = &asked.opts;
-    let done = crate::scx::with_cx(|cx| scx_blend::blend_with(brep, &asks, opts, cx))
+    let done = super::kept_alone::blend_by_rule(brep, &asks, opts)
         .map_err(|e| {
             setback_too_short(brep, what, opts, &e)
                 .or_else(|| setback_too_long(brep, what, &e))

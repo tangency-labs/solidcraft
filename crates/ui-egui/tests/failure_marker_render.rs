@@ -51,6 +51,7 @@ fn a_failed_rounds_mark_is_drawn_over_the_model() {
             edge_radii: Vec::new(),
             overflow: solidcraft_engine::doc::FilletOverflow::RollPast,
             curved_end: solidcraft_engine::doc::FilletEnd::NEW,
+            keeps_alone: false,
             ends: solidcraft_engine::doc::BlendEnd::NEW,
             end_styles: Vec::new(),
             saved_radii: Vec::new(),

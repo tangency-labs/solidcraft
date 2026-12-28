@@ -3366,6 +3366,85 @@ fn a_wide_round_or_chamfer_on_a_low_step_does_as_its_overflow_says() {
     }
 }
 
+/// Behaviour decision 214 (scx PF7336): a bar 3 wide, 20 long and 40 deep, two edges in one fillet of 5:
+/// the top's, 3 wide, and the opposite bottom one, 3 wide too, so each round is wider than its face. A
+/// new fillet keeps both far edges. One of a file saved before that rolls past them and says so, and its
+/// shape stays through a new radius, a redefine that says nothing of the edge, a script of its steps and
+/// being saved again. Choosing Keep Edges afresh, either way, gives today's shape.
+///
+/// By the ball's section, `x` across the 3 mm face: `r - sqrt(r^2 - (r - x)^2)` deep where it is tangent to
+/// the face's plane, `sqrt(r^2 - (r - 3)^2) - sqrt(r^2 - (r - x)^2)` where it passes through the far edge.
+#[test]
+fn a_fillet_of_several_edges_keeps_far_edges_and_an_older_one_keeps_its_shape() {
+    let section = |r: f64, keep: bool| {
+        let under = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin());
+        let deep = if keep { (r * r - (r - 3.0) * (r - 3.0)).sqrt() } else { r };
+        3.0 * deep - (under(r) - under(r - 3.0))
+    };
+    assert!((section(5.0, true) - 3.8393).abs() < 5e-5 && (section(5.0, false) - 5.0916).abs() < 5e-5);
+    let edges = json!([[0, 10, 40], [3, 10, 0]]);
+    let bar = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 20, "height": 40}));
+        s
+    };
+    let is = |s: &mut Session, r: f64, keep: bool, what: &str| {
+        let (got, want) = (2400.0 - volume(s), 40.0 * section(r, keep));
+        assert!((got - want).abs() < 1e-6, "{what}: {got}, not {want}");
+        let result = s.model.results.iter().find(|x| x.name == "Fillet1").unwrap();
+        let said = format!("{:?}", result.warning);
+        assert_eq!(said.contains("still rolls past that edge"), !keep, "{what}: {said}");
+    };
+    let mut s = bar();
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 5}));
+    is(&mut s, 5.0, true, "new");
+    let saved = s.doc.to_json();
+    assert!(!saved.contains("keeps_alone"), "{saved}");
+    is(&mut reopened(&s), 5.0, true, "new, reopened");
+
+    let mut file: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    // as a build without this one change saved it
+    file["format_pending"].as_array_mut().unwrap().retain(|step| step != "fillet-keeps-alone");
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    is(&mut old, 5.0, false, "older");
+    is(&mut reopened(&old), 5.0, false, "older, saved again");
+    run(&mut old, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": "4 mm"}}));
+    is(&mut old, 4.0, false, "older, edited");
+    run(&mut old, "timeline.redefine", json!({"feature": "Fillet1", "command": "solid.fillet", "params": {"edges": edges, "radius": 5}}));
+    is(&mut old, 5.0, false, "older, redefined");
+    let script = run(&mut old, "timeline.export_script", json!({}));
+    let mut again = Session::default();
+    for step in script["script"]["commands"].as_array().unwrap() {
+        run(&mut again, step["command"].as_str().unwrap(), step["params"].clone());
+    }
+    is(&mut again, 5.0, false, "older, from its script");
+    for (command, params) in [
+        ("timeline.edit", json!({"feature": "Fillet1", "set": {"overflow": "keep_edges"}})),
+        (
+            "timeline.redefine",
+            json!({"feature": "Fillet1", "command": "solid.fillet", "params": {"edges": edges, "radius": 5, "overflow": "keep_edges"}}),
+        ),
+    ] {
+        let mut chosen = reopened(&old);
+        run(&mut chosen, command, params);
+        is(&mut chosen, 5.0, true, command);
+        assert!(!chosen.doc.to_json().contains("keeps_alone"), "{command}");
+    }
+}
+
+/// A chamfer keeps no far edge of the face beside it (decision 214 is about rounds): the bar's two edges
+/// chamfered 5 run past their 3 mm faces, keep edges or not, saved before that decision or not. Each takes
+/// the triangle's part on the face, `int_0^3 (5 - x)`.
+#[test]
+fn a_chamfer_wider_than_its_face_is_the_same_as_before() {
+    for overflow in ["keep_edges", "roll_past"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 20, "height": 40}));
+        let made = run(&mut s, "solid.chamfer", json!({"edges": [[0, 10, 40], [3, 10, 0]], "distance": 5, "overflow": overflow}));
+        assert!((2400.0 - volume(&mut s) - 40.0 * 10.5).abs() < 1e-6, "{overflow}: {} {made}", volume(&mut s));
+    }
+}
+
 /// The step's foot runs at a slant: the floor beside it falls 0.2 over the 10 mm of the edge. No one
 /// section ends on it, so a round or chamfer of 1 asked to keep it goes past it, and the feature
 /// says so in its own words; asked to go past, it builds the same and says nothing.

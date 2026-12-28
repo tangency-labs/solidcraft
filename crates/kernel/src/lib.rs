@@ -1018,7 +1018,7 @@ pub fn offset_cause(e: &KernelError) -> Option<OffsetCause> {
     }
 }
 
-/// What a lone constant round bigger than a face beside its edge does at that face's far edge
+/// What a constant round bigger than a face beside its edge does at that face's far edge
 /// (#30466): kernel-api's value, the Fillet feature's setting.
 pub use solidcraft_kernel_api::modelling::{
     BuiltEnds, ChamferCorner, ChamfersMeet, EndRule, EndRules, EndStyle, FilletOverflow, OfferedEnd, RoundEnd,

@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.fillet_keep_edges_as_saved": "This fillet is from before several edges could keep the far edge at once. With several edges it still rolls past, so its shape stays as it was saved. To keep the edge, turn this off and on again.",
+    "ui.fillet_keep_edges_not_here": "Not yet for variable, chord-width or curvature fillets or a reduced or tapered radius: those roll past the edge for now."
+  },
+  "de": {
+    "ui.fillet_keep_edges_as_saved": "Diese Verrundung stammt aus der Zeit, als mehrere Kanten zugleich die ferne Kante noch nicht halten konnten. Bei mehreren Kanten läuft sie weiter darüber hinaus, damit ihre Form wie gespeichert bleibt. Um die Kante zu halten, dies aus- und wieder einschalten.",
+    "ui.fillet_keep_edges_not_here": "Noch nicht für variable, Sehnen- oder Krümmungsverrundungen oder einen verkleinerten oder verjüngten Radius: Diese laufen vorerst über die Kante hinaus."
+  },
+  "ko": {
+    "ui.fillet_keep_edges_as_saved": "이 필렛은 여러 모서리가 동시에 먼 모서리를 유지할 수 있기 전에 만들어졌습니다. 여러 모서리에서는 저장된 모양을 지키기 위해 계속 모서리를 지나갑니다. 모서리를 유지하려면 이 옵션을 껐다가 다시 켜세요.",
+    "ui.fillet_keep_edges_not_here": "가변, 현 길이, 곡률 필렛과 줄이거나 테이퍼된 반지름에는 아직 지원되지 않습니다. 지금은 모서리를 지나 굴러갑니다."
+  },
+  "ar": {
+    "ui.fillet_keep_edges_as_saved": "أُنشئ هذا التقويس قبل أن تتمكن عدة حواف معًا من إبقاء الحافة البعيدة. مع عدة حواف يظل يتجاوزها، فيبقى شكله كما حُفظ. لإبقاء الحافة، أوقف هذا الخيار ثم شغّله من جديد.",
+    "ui.fillet_keep_edges_not_here": "ليس بعد للتقويسات المتغيرة أو بطول الوتر أو الانحنائية، أو لنصف قطر مُقلَّص أو متدرج: هذه تتجاوز الحافة حاليًا."
+  },
+  "he": {
+    "ui.fillet_keep_edges_as_saved": "עיגול זה נוצר לפני שכמה קצוות יחד יכלו לשמור על הקצה הרחוק. עם כמה קצוות הוא עדיין חולף מעבר לו, כך שצורתו נשארת כפי שנשמרה. כדי לשמור על הקצה, כבה אפשרות זו והפעל אותה שוב.",
+    "ui.fillet_keep_edges_not_here": "עדיין לא עבור עיגולים משתנים, לפי אורך מיתר או עקמומיות, או רדיוס מוקטן או משתפל: אלה חולפים מעבר לקצה בינתיים."
+  },
+  "ja": {
+    "ui.fillet_keep_edges_as_saved": "このフィレットは、複数のエッジで同時に反対側のエッジを残せるようになる前のものです。複数のエッジでは、保存時の形状を保つため引き続きエッジを越えます。エッジを残すには、このオプションをいったんオフにしてからオンに戻してください。",
+    "ui.fillet_keep_edges_not_here": "可変、弦長、曲率連続のフィレット、縮小またはテーパーした半径にはまだ対応していません。これらは当面エッジを越えて進みます。"
+  },
+  "vi": {
+    "ui.fillet_keep_edges_as_saved": "Bo tròn này có từ trước khi nhiều cạnh cùng lúc có thể giữ cạnh xa. Với nhiều cạnh, nó vẫn lăn qua cạnh để giữ nguyên hình dạng đã lưu. Để giữ cạnh, hãy tắt rồi bật lại tùy chọn này.",
+    "ui.fillet_keep_edges_not_here": "Chưa hỗ trợ bo tròn thay đổi, theo độ dài dây cung hoặc theo độ cong, hay bán kính giảm hoặc vuốt thon: những trường hợp này hiện vẫn lăn qua cạnh."
+  },
+  "zh": {
+    "ui.fillet_keep_edges_as_saved": "此圆角创建于多条边可同时保留远端边之前。选择多条边时它仍会越过该边，以保持保存时的形状。要保留该边，请将此选项关闭后再打开。",
+    "ui.fillet_keep_edges_not_here": "暂不支持可变、弦长或曲率圆角，或缩小或渐变的半径：这些情况目前仍会越过该边。"
+  }
+}

@@ -3695,6 +3695,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
+    // An overflow set here is the user's own, read as a new fillet's (behaviour decision 214).
+    if let FeatureKind::Fillet { keeps_alone, .. } = &mut nf.kind
+        && sets_path(set, "overflow")
+        && !sets_path(set, "keeps_alone")
+    {
+        *keeps_alone = false;
+    }
     let resized = !sets_path(set, "saved_radii") && keep_saved_radii_for_the_same_round(s, &f, &mut nf);
     let note = resized.then(|| saved_radii_dropped_note(&f.name));
     if !sets_path(set, "extent.to_snapped_face") {
@@ -3905,6 +3912,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             edge_radii,
             overflow: _,
             curved_end: _,
+            keeps_alone: _,
             ends,
             end_styles,
             saved_radii: _,
@@ -4024,6 +4032,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     edge_radii: Vec::new(),
                     overflow: FilletOverflow::NEW,
                     curved_end: solidcraft_doc::FilletEnd::NEW,
+                    keeps_alone: false,
                     // The ends it has stay where they are.
                     ends: *ends,
                     end_styles: end_styles.clone(),
@@ -6106,6 +6115,18 @@ fn keep_curved_end(before: &FeatureKind, after: &mut FeatureKind, params: &Value
     }
 }
 
+/// A fillet from before a round of several edges could keep a far edge (`keeps_alone`, behaviour
+/// decision 214) stays one through a redefine whose `params` say no `overflow`, and keeps its shape.
+fn keep_keeps_alone(before: &FeatureKind, after: &mut FeatureKind, params: &Value) {
+    if params.get("overflow").is_some_and(|v| !v.is_null()) {
+        return;
+    }
+    if let (FeatureKind::Fillet { overflow: held, keeps_alone: true, .. }, FeatureKind::Fillet { overflow, keeps_alone, .. }) = (before, after) {
+        *overflow = *held;
+        *keeps_alone = true;
+    }
+}
+
 /// How a fillet or chamfer ends (`ends`, `end_styles`, behaviour decision 206) stays as it is through a
 /// redefine whose `params` don't say it. A single end's rule sent back unchanged stays with its end.
 fn keep_blend_ends(before: &Feature, after: &mut Feature, params: &Value) {
@@ -7421,6 +7442,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_loft_marks(&old.kind, &mut new.kind, &params);
     keep_one_plane(&old.kind, &mut new.kind, &params);
     keep_curved_end(&old.kind, &mut new.kind, &params);
+    keep_keeps_alone(&old.kind, &mut new.kind, &params);
     keep_blend_ends(&old, &mut new, &params);
     keep_rebuild_directions(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);

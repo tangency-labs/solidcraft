@@ -41099,11 +41099,13 @@ fn eval_feature(
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
     // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
     let overflow_scope = match &f.kind {
-        FeatureKind::Fillet { overflow, fit, style, .. } => Some(kernel::fillet_overflow_scope(if fit.is_exact() && style.is_constant() {
-            overflow.kernel()
-        } else {
-            kernel::FilletOverflow::RollPast
-        })),
+        FeatureKind::Fillet { overflow, keeps_alone, fit, style, .. } => {
+            Some(kernel::fillet_overflow_scope(if fit.is_exact() && style.is_constant() {
+                overflow.kernel_of_fillet(*keeps_alone)
+            } else {
+                kernel::FilletOverflow::RollPast
+            }))
+        }
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
         _ => None,
     };
@@ -41139,7 +41141,7 @@ fn eval_feature(
         eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
     };
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
-    // blends kept edges (a round of several edges rolls past whatever is asked), the blends
+    // blends kept edges (no face was too narrow, or an older fillet rolled past), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
     // A Chamfer is always built again: the kernel counts what this thread kept, and a chamfer over
     // several bodies blends them on others.
@@ -47499,6 +47501,7 @@ mod chain_tests {
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                keeps_alone: false,
                 ends: crate::BlendEnd::NEW,
                 end_styles: Vec::new(),
                 saved_radii: Vec::new(),
@@ -47582,6 +47585,7 @@ mod chain_tests {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            keeps_alone: false,
             ends: crate::BlendEnd::NEW,
             end_styles: Vec::new(),
             saved_radii: Vec::new(),
@@ -48790,6 +48794,7 @@ mod named_face_lookup_tests {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            keeps_alone: false,
             ends: crate::BlendEnd::NEW,
             end_styles: Vec::new(),
             saved_radii: Vec::new(),

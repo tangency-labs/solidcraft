@@ -1740,6 +1740,12 @@ pub enum FeatureKind {
         /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
+        /// Whether `keep_edges` keeps an outside far edge only where the blend is of one edge, tangent
+        /// chains followed, as it did before scx PF7336 (behaviour decision 214): set on each fillet
+        /// saved with `keep_edges` before (`format/pending/fillet-keeps-alone.rs`), so it keeps its
+        /// shape. A new fillet, and one whose overflow someone sets, has none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keeps_alone: bool,
         /// Where a round's end stands on a curved face that stops at the wall under the round: whether
         /// it ends on that face's tangent plane there (`tangent`, what a new fillet gets) or on the
         /// face carried on (`follow`), scx PF6136, behaviour decision 182. Written wherever someone
@@ -5378,7 +5384,7 @@ pub enum FilletTurn {
     Auto,
 }
 
-/// What a lone constant round, or a lone chamfer of equal distances (#36390), bigger than a face
+/// What a constant round, or a lone chamfer of equal distances (#36390), bigger than a face
 /// beside its edge does at that face's far edge (#30466): keep it, or roll past it on the face
 /// continued and swallow it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5399,7 +5405,8 @@ impl FilletOverflow {
     /// What a fillet saved without the field reads as: roll past, so designs saved before the
     /// option rebuild as they were. Every save writes the field from 2026-12-10 on.
     /// TODO(2027-01-10): a missing field becomes `KeepEdges` and this legacy default goes
-    /// (tangency-labs/solidcraft#30576).
+    /// (tangency-labs/solidcraft#30576). Such a fillet is not marked `keeps_alone` (its file says no
+    /// `keep_edges`), so that change moves the shape of each one wider than its face.
     pub const MISSING: FilletOverflow = FilletOverflow::RollPast;
 
     /// [`Self::MISSING`], for serde.
@@ -5427,6 +5434,14 @@ impl FilletOverflow {
         match self {
             FilletOverflow::KeepEdges => "keep_edges",
             FilletOverflow::RollPast => "roll_past",
+        }
+    }
+
+    /// The kernel's overflow of a fillet with it; `keeps_alone`: as [`FeatureKind::Fillet`] says.
+    pub fn kernel_of_fillet(self, keeps_alone: bool) -> solidcraft_kernel::FilletOverflow {
+        match self {
+            FilletOverflow::KeepEdges if keeps_alone => solidcraft_kernel::FilletOverflow::KeepAlone,
+            _ => self.kernel(),
         }
     }
 

@@ -107,3 +107,31 @@ fn too_large_is_refused() {
         assert!(e.is_err(), "a 30 mm round on a 40 mm wide top cannot build");
     });
 }
+
+/// The same two rounds of 30 keeping the far edges of the sides, which are 25 high (behaviour decision 214,
+/// scx PF7336). Each ball touches the top `c = sqrt(30^2 - 5^2)` in from its side and passes through that
+/// side's floor edge, 5 in from tangency, so at `u` from the touching line it takes `30 - sqrt(30^2 - u^2)`
+/// off the top: nothing at `u = 0`, 25 at `u = c`. The two meet in a ridge over the middle, 20 in,
+/// so each takes `int_{c-20}^c`. Rolling past the sides, no radius over 20 fits: the refusal names 20.
+#[test]
+fn two_rounds_too_large_to_roll_past_build_keeping_the_sides_far_edges() {
+    use solidcraft_kernel::{FilletOverflow, fillet_overflow_scope};
+    let c = 875.0_f64.sqrt();
+    let under = |u: f64| 0.5 * (u * (900.0 - u * u).sqrt() + 900.0 * (u / 30.0).asin());
+    let taken = 20.0 * 30.0 - (under(c) - under(c - 20.0));
+    let truth = BOX - 2.0 * 60.0 * taken;
+    assert!((truth - 38_761.018_9).abs() < 1e-3, "{truth}");
+    held_kernel::with(Arc::new(ScxKernel), || {
+        let picks = [v(30.0, 0.0, 25.0), v(30.0, 40.0, 25.0)];
+        let rolled = {
+            let _past = fillet_overflow_scope(FilletOverflow::RollPast);
+            solidcraft_kernel::fillet(&block(), &picks, 30.0).unwrap_err().to_string()
+        };
+        assert!(rolled.contains("20"), "{rolled}");
+        let _keep = fillet_overflow_scope(FilletOverflow::KeepEdges);
+        let made = solidcraft_kernel::fillet(&block(), &picks, 30.0).unwrap();
+        assert!(made.validity().is_empty(), "{:?}", made.validity());
+        let vol = made.volume_at(1e-9).unwrap();
+        assert!((vol - truth).abs() < 1e-6 * truth, "{vol}, not {truth}");
+    });
+}
