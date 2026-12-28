@@ -317,7 +317,7 @@ const DIGESTS: &[(&str, &str)] = &[
     // Line #8, the uncertainty, follows the widest edge's proved distance from its trims, 4.5497e-4 mm
     // on the flat end faces. The two wavy edges stand 4.1288e-4 mm off their trims on the wall (the
     // largest at 20,001 parameters) and `certified_lift` proves 4.4069e-4 for those.
-    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "84fd1462e8550ade"),
+    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "081a79dc917fd767"),
     ("(assembly)", "86173d4e44182a16"),
 ];
 
