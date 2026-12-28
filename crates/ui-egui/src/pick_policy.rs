@@ -102,11 +102,28 @@ fn tool_takes_faces(app: &SolveApp, tool: &Tool) -> bool {
     }
 }
 
+/// Whether the running `tool` places points on the plane of an open 2D sketch. Its points snap to
+/// corners, woken snap points and the sketch's own geometry, never to a place along a body's edge
+/// or a profile's outline. In a 3D sketch model geometry gives a point its depth.
+fn places_flat_points(app: &SolveApp, tool: &Tool) -> bool {
+    tool.cmd.starts_with("sketch.")
+        && crate::sketch_tools::places_points(tool)
+        && app.session.active_sketch.is_some()
+        && !crate::sketch3d::active(app)
+}
+
 /// Whether the hovered `hit` is lit. A face under a sketch tool that takes no face is not: the
-/// tool does nothing with it, and lit whole it hides the sketch drawn on it. It stays the hover,
-/// so its snap points still wake and show ([`crate::snap_wake`]): those are what the tool takes.
+/// tool does nothing with it, and lit whole it hides the sketch drawn on it. Nor is a body's edge
+/// or a profile under a tool that places points on the sketch ([`places_flat_points`]). Each stays
+/// the hover, so its snap points still wake and show ([`crate::snap_wake`]): those are what the
+/// tool takes.
 pub(crate) fn lights(app: &SolveApp, hit: &Hit) -> bool {
-    !matches!(hit, Hit::Face { .. }) || app.tool.as_ref().is_none_or(|tool| tool_takes_faces(app, tool))
+    let Some(tool) = app.tool.as_ref() else { return true };
+    match hit {
+        Hit::Face { .. } => tool_takes_faces(app, tool),
+        Hit::Edge { .. } | Hit::Profile { .. } => !places_flat_points(app, tool),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
