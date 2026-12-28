@@ -788,6 +788,12 @@ mod weld_tests {
         let mut s = Session::new(doc);
         let again = converted(&mut s);
         assert!((grams(&mut s, &again[0]["body"]) - 2.826).abs() < 1e-6, "its bead as it is, the density as it is now");
+        // one that cannot take its parameters' values, here a size of nothing, keeps them all
+        delete(&mut s, &again);
+        s.doc_mut().welds[0].settings.expressions.insert("size.a".into(), "3 mm * 0".into());
+        s.doc_mut().welds[0].settings.density = Some(2700.0);
+        let again = converted(&mut s);
+        assert!((grams(&mut s, &again[0]["body"]) - 0.972).abs() < 1e-6);
         // and with no density on the weld, no material is given: the default one, as any new body
         delete(&mut s, &again);
         s.doc_mut().welds[0].settings.density = None;
@@ -913,7 +919,7 @@ mod weld_tests {
             s.execute("weld.create", &weld).unwrap();
             let mut file = serde_json::to_value(&s.doc).unwrap();
             file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
-            file["materials"] = json!({"Base0":"Steel","Web0":{"name":"Aluminum"}});
+            file["materials"] = json!({"Base0":"Steel","W1 fillet 1":"Steel","Web0":{"name":"Aluminum"}});
             let doc = solidcraft_doc::format::read(&file.to_string()).unwrap();
             assert!(doc.newer_file.is_some() && doc.materials.is_empty());
             let mut s = Session::new(doc);
@@ -926,6 +932,10 @@ mod weld_tests {
                 assert!(made.is_ok(), "{made:?}");
             }
             assert!(solidcraft_doc::newer_file::not_kept(&s.doc).is_empty());
+            // nor does the bead take a name they have
+            if let Ok(made) = made {
+                assert_eq!(made["converted"][0]["body"], "W1 fillet 1 (2)");
+            }
         }
     }
     /// The material made for a weld's density is shared only while it is that and nothing else, and

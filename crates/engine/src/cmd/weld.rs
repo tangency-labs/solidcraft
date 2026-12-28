@@ -818,8 +818,9 @@ fn weld_metal_name(k: usize) -> String {
 }
 /// Whether `name` is one [`weld_metal_name`] gives.
 fn is_weld_metal(name: &str) -> bool {
-    let k = name.strip_prefix("Weld metal (").and_then(|rest| rest.strip_suffix(')')).map_or(Some(1), |k| k.parse().ok());
-    k.is_some_and(|k| weld_metal_name(k) == name)
+    let k = name.strip_prefix("Weld metal (").and_then(|rest| rest.strip_suffix(')'));
+    let counts = |k: &str| k != "1" && !k.starts_with('0') && !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit());
+    name == "Weld metal" || k.is_some_and(counts)
 }
 /// The design materials converted welds are made of, looked up once for a conversion.
 struct WeldMetals {
@@ -896,12 +897,17 @@ fn names_in_design(s: &Session) -> serde_json::Result<std::collections::HashSet<
             _ => {}
         }
     }
+    if doc.newer_file.is_some() {
+        // with what a newer version saved in it that this one does not read
+        std::io::Write::write_all(&mut texts, doc.to_json().as_bytes()).map_err(serde_json::Error::io)?;
+    }
     serde_json::to_writer(&mut texts, &doc)?;
     // (a session holds its design's visibility itself)
     serde_json::to_writer(&mut texts, &s.visibility)?;
     // (the identification colours are saved by feature, not under the names they are kept by here)
     texts.held.extend(s.doc.identification.bodies.keys().cloned());
-    // (what Unisolate hides again is not saved)
+    // (nor are the names copies were made of, and what Unisolate hides again, saved)
+    texts.held.extend(s.doc.copied_bodies.values().flatten().cloned());
     texts.held.extend(s.visibility.before_isolate.iter().flat_map(|before| &before.hidden_bodies).cloned());
     Ok(texts.held)
 }
@@ -934,12 +940,26 @@ impl std::io::Write for SavedTexts {
         Ok(())
     }
 }
-/// The density of a weld with `settings`: its expression's value now, which a design just opened may
-/// not have taken yet; the one it keeps where that has none.
-fn density_now(s: &Session, settings: &WeldSettings) -> Option<f64> {
-    let kept = settings.density?;
-    let now = settings.expressions.get("density").and_then(|text| s.doc.eval(text, Kind::Unitless).ok());
-    Some(now.filter(|density| (1e-6..=1e5).contains(density)).unwrap_or(kept))
+/// The density of `weld` now: a design just opened may hold one its expression gave before its last
+/// change. A weld that cannot take its parameters' values keeps the one it has.
+fn density_now(doc: &solidcraft_doc::Document, weld: &solidcraft_doc::weld::WeldRecord) -> Option<f64> {
+    weld.settings.density?;
+    followed_weld(doc, weld).ok().flatten().map_or(weld.settings.density, |(settings, _)| settings.density)
+}
+/// Whether materials `made` beside those of `doc` would take the place of ones a newer SolidCraft
+/// saved there that this version cannot read: they are kept beside the design, and only as long as
+/// it has none of its own there.
+fn replaces_newer_materials(doc: &solidcraft_doc::Document, made: &solidcraft_doc::Document, bodies: &[WeldBodyMade]) -> bool {
+    if doc.newer_file.is_none() || bodies.iter().all(|b| b.material.is_none()) {
+        return false;
+    }
+    // (asked of a design with nothing else in it, so nothing else is written out for it)
+    let mut only = solidcraft_doc::Document::default();
+    (only.newer_file, only.materials, only.user_materials) = (doc.newer_file.clone(), doc.materials.clone(), doc.user_materials.clone());
+    let before = solidcraft_doc::newer_file::not_kept(&only);
+    only.user_materials = made.user_materials.clone();
+    only.materials.extend(bodies.iter().filter_map(|b| Some((b.body.clone(), b.material.clone()?))));
+    solidcraft_doc::newer_file::not_kept(&only) != before
 }
 /// W78: the beads of welds as ordinary bodies, a base feature each holding a copy; one undo step.
 /// The welds stay, their own beads not drawn while the bodies are there
@@ -973,7 +993,7 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
                 beads.iter().map(base).collect::<std::result::Result<Vec<_>, String>>()
             })
         };
-        let mut metal = || density_now(s, &weld.settings).map(|density| metals.of(scratch.doc_mut(), density)).transpose();
+        let mut metal = || density_now(&s.doc, weld).map(|density| metals.of(scratch.doc_mut(), density)).transpose();
         let (bases, metal) = match bases.and_then(|bases| Ok((bases, metal()?))) {
             Ok(made) => made,
             Err(why) => {
@@ -1001,6 +1021,10 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         let why: Vec<String> = skipped.iter().map(|w| format!("{}: {}", w.name, w.why)).collect();
         return Err(bad(CMD, why.join("; ")));
     }
+    if replaces_newer_materials(&s.doc, &scratch.doc, &made) {
+        let why = "a newer SolidCraft saved this design with materials this version cannot read, and the weld's density would replace them: update SolidCraft first";
+        return Err(bad(CMD, why));
+    }
     scratch.refresh();
     for body in &mut made {
         let result = scratch.model.result(body.feature);
@@ -1013,18 +1037,6 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(metal) = &body.material {
             scratch.doc_mut().materials.insert(body.body.clone(), metal.clone());
-        }
-    }
-    if s.doc.newer_file.is_some() {
-        // materials this version cannot read are kept beside the design, and only as long as it has
-        // none of its own in their place
-        let mut doc = (*s.doc).clone();
-        (doc.materials, doc.user_materials) = (scratch.doc.materials.clone(), scratch.doc.user_materials.clone());
-        if solidcraft_doc::newer_file::not_kept(&doc) != solidcraft_doc::newer_file::not_kept(&s.doc) {
-            return Err(bad(
-                CMD,
-                "a newer SolidCraft saved this design with materials this version cannot read, and the weld's density would replace them: update SolidCraft first",
-            ));
         }
     }
     s.accept_computed(scratch)?;
@@ -1202,34 +1214,12 @@ impl Session {
             .welds
             .iter()
             .enumerate()
-            .filter_map(|(index, record)| {
-                let settings = record.settings.followed(|text, kind| {
-                    let kind = match kind {
-                        solidcraft_doc::weld::ExpressedKind::Length => Kind::Length,
-                        solidcraft_doc::weld::ExpressedKind::Number => Kind::Unitless,
-                    };
-                    doc.eval(text, kind).map_err(|e| e.to_string())
-                });
-                let settings = match settings {
-                    Ok(settings) => settings?,
-                    Err(why) => {
-                        refused.insert(record.id, format!("it cannot take its parameters' values and keeps its last ones: {why}"));
-                        return None;
-                    }
-                };
-                let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
-                let symbol = match settings.symbol() {
-                    Ok(symbol) if built => Some(symbol),
-                    // Sizes no symbol can be made from are not taken either: the weld would lose
-                    // its symbol for good.
-                    Err(why) if built => {
-                        refused
-                            .insert(record.id, format!("it cannot take its parameters' values and keeps its last ones: no symbol shows them: {why}"));
-                        return None;
-                    }
-                    _ => record.symbol.clone(),
-                };
-                Some((index, settings, symbol))
+            .filter_map(|(index, record)| match followed_weld(doc, record) {
+                Ok(followed) => followed.map(|(settings, symbol)| (index, settings, symbol)),
+                Err(why) => {
+                    refused.insert(record.id, format!("it cannot take its parameters' values and keeps its last ones: {why}"));
+                    None
+                }
             })
             .collect();
         self.keep_welds_not_following(refused);
@@ -1242,6 +1232,30 @@ impl Session {
             doc.welds[index].symbol = symbol;
         }
     }
+}
+/// The settings of the weld `record` with its parameters' values in `doc` now, and its symbol with
+/// them; none where they change nothing. Why the weld cannot take them otherwise.
+fn followed_weld(
+    doc: &solidcraft_doc::Document,
+    record: &solidcraft_doc::weld::WeldRecord,
+) -> std::result::Result<Option<(WeldSettings, Option<Symbol>)>, String> {
+    let settings = record.settings.followed(|text, kind| {
+        let kind = match kind {
+            solidcraft_doc::weld::ExpressedKind::Length => Kind::Length,
+            solidcraft_doc::weld::ExpressedKind::Number => Kind::Unitless,
+        };
+        doc.eval(text, kind).map_err(|e| e.to_string())
+    })?;
+    let Some(settings) = settings else { return Ok(None) };
+    let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
+    let symbol = match settings.symbol() {
+        Ok(symbol) if built => Some(symbol),
+        // Sizes no symbol can be made from are not taken either: the weld would lose its symbol
+        // for good.
+        Err(why) if built => return Err(format!("no symbol shows them: {why}")),
+        _ => record.symbol.clone(),
+    };
+    Ok(Some((settings, symbol)))
 }
 /// Edit the manufacturing data of several welds at once (#24180 W65): every weld or none, in one
 /// undo step. Each weld's settings are checked as weld.create checks them. A symbol that was built
