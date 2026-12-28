@@ -352,9 +352,10 @@ mod imp {
         let Some(nearest) = exact_distance(body, i, p) else { return Ok(None) };
         let mut tied: Vec<(f64, usize)> =
             others.filter_map(|e| Some((exact_distance(body, e, p)?, e))).filter(|(d, _)| *d <= nearest + tie).collect();
-        // An edge that can't be told is taken as it is, and the blend says why.
+        // An edge that can't be told is taken as it is, and the blend says why. Stopped work
+        // (cancelled, or out of fuel) told nothing, and is passed on.
         let smooth = |e: usize| match crate::blend::nothing_to_blend(body, e) {
-            Err(stopped) if crate::blend::cancelled() => Err(stopped),
+            Err(e) if matches!(e, KernelError::Stopped(_)) || crate::blend::cancelled() => Err(e),
             told => Ok(told.unwrap_or(false)),
         };
         if tied.is_empty() || !smooth(i)? {
