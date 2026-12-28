@@ -710,7 +710,8 @@ fn side_met(
         // bends the way the edge moves: up to the cut, or all of it
         if passed == 0
             && along <= SMOOTH
-            && bends_along(k, u, before, to, (v, step), along, tol)? != Some(true) {
+            && bends_along(k, u, before, to, (v, step), along, tol)? != Some(true)
+        {
             return Err(unsupported(
                 "it runs on smoothly into the edge next to it, which never meets the moved edge",
             ));
