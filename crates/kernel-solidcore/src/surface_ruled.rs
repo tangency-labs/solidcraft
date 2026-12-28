@@ -340,7 +340,11 @@ fn rulings_on<'a>(bases: &'a [CurveN<4>], sides: &[Sides], surfaces: &'a [Option
         .collect()
 }
 
-/// How many rulings of each edge [`copies_a_face`] follows.
+/// How many rulings of each edge [`copies_a_face`] follows. Each is proved on the face over its
+/// whole length; what lies between two of them is not. Along a fixed direction one ruling settles
+/// a plane or a cylinder (the edge lies on it, and every parallel to a line of it from a point of
+/// it does). On another face, or at an angle, a bend that lies wholly between two rulings is passed
+/// over: the strip is refused as a copy, which it is but for that bend, never built on their word.
 const FOLLOWED: usize = 8;
 
 /// Whether the ruled surface of `r` is, on one of the edges `at` picks, a copy of a face beside

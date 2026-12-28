@@ -3358,16 +3358,25 @@ fn strip_piece(strip: &Body) -> Result<(brep::Brep, Vec<FaceProv>)> {
 
 /// Refuses strips that meet off the edges they share ([`meets_off_shared`], [`meet`]): sewn to one
 /// surface they would make a sheet that crosses or covers itself. Strips of different chains are
-/// always asked. Strips of one chain are asked `along` a fixed direction, where the chain may
-/// turn back beside itself as seen along it (at an angle each leaves its own edge, and corners
-/// that cut them away are refused as they are built). Bodies whose boxes are apart are not
-/// imprinted ([`crate::apart`]).
+/// always asked, and refused where they only touch too ([`corners_touch`]), sewn on or alone: the
+/// sheet would have a joint nobody picked. Strips of one chain are asked `along` a fixed
+/// direction, where the chain may turn back beside itself as seen along it (at an angle each
+/// leaves its own edge, and corners that cut them away are refused as they are built). Bodies
+/// whose boxes are apart are not imprinted ([`crate::apart`]).
 fn strips_apart(strips: &[Body], along: bool) -> Result<()> {
     for (i, a) in strips.iter().enumerate() {
         for b in strips.iter().skip(i + 1) {
-            if !crate::apart(a, b)? && meet(a, None, b, None)? {
+            if crate::apart(a, b)? {
+                continue;
+            }
+            if meet(a, None, b, None)? {
                 return Err(KernelError::Invalid(
                     "the strips off two of the chains would cross each other: use a shorter distance or another angle, or extend them in features of their own".into(),
+                ));
+            }
+            if corners_touch(a, b)? {
+                return Err(KernelError::Invalid(
+                    "the strips off two of the chains would touch each other: use another distance or another angle, or extend them in features of their own".into(),
                 ));
             }
         }
@@ -3376,6 +3385,21 @@ fn strips_apart(strips: &[Body], along: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a corner of `a` or `b` lies on the other, within [`on_tolerance`]. Strips that touch
+/// along any stretch of their sides have a corner at each end of it, and [`meet`] finds nothing
+/// there: its imprint makes no edge where both already have one.
+fn corners_touch(a: &Body, b: &Body) -> Result<bool> {
+    for (one, other) in [(a, b), (b, a)] {
+        let corners: Vec<[f64; 3]> = one.record().vertices.iter().map(|v| v.point).collect();
+        let faces: Vec<usize> = (0..other.face_count()).collect();
+        let tol = on_tolerance(one, other);
+        if other.closest_to_points(&faces, &corners)?.into_iter().flatten().any(|c| c.distance <= tol) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The faces of `body`, each as a body of its own.
@@ -3671,9 +3695,7 @@ fn sewn_to(body: &Body, strips: &[Body], count: usize) -> Result<Body> {
     let edges: usize = strips.iter().map(Body::edge_count).sum();
     if out.face_count() != body.face_count() + faces || out.edge_count() + count != body.edge_count() + edges {
         let why = if strips.len() > 1 {
-            // Strips of two chains are not refused where they only touch, edge to edge or edge to
-            // corner, which leaves the sheet a joint nobody picked.
-            "the strips off the picked chains can't be sewn to the surface along the picked edges alone (two of them may touch): use another distance, or extend them in features of their own"
+            "the strips off the picked chains can't be sewn to the surface along the picked edges alone: use another distance, or extend them in features of their own"
         } else {
             "the extension can't be sewn to the surface along the picked edges"
         };
@@ -6826,12 +6848,35 @@ mod tests {
         assert!(rel(area(&out), 100.0) < 1e-9, "{}", area(&out));
     }
 
-    /// The same sides at 0°, 1 mm long: the strips meet edge to edge on y = 5, which joins them to
-    /// each other and not only to the square: refused, saying that they may touch.
+    /// The same sides at 0°, 1 mm long: the strips meet edge to edge on y = 5, a joint nobody
+    /// picked: refused, sewn to the square or alone off the top (z = 10) of the prism on it. So are
+    /// they where the notch's upper side is 5 long, not 8, and only part of the lower strip's side
+    /// is met. 0.9 long they stay 0.2 apart and build: the strips are 0.9 · (8 + 8) = 14.4 and
+    /// 0.9 · (8 + 5) = 11.7 mm², the sheets 100 − 16 = 84 and 84 − 3 · 4 = 72. At 30° and 1 mm the
+    /// prism's strips end 1 − cos 30° short of y = 5: 8 + 8 = 16 and 8 + 5 = 13 mm².
     #[test]
     fn law_strips_of_two_chains_that_touch_refused() {
-        let e = extend_surface(&notch(), &[NOTCH[0], NOTCH[2]], &law(0.0, ExtendLimit::Distance(1.0))).unwrap_err();
-        assert!(e.to_string().contains("may touch"), "{e}");
+        let even = [[0.0, 0.0], [10.0, 0.0], [10.0, 4.0], [2.0, 4.0], [2.0, 6.0], [10.0, 6.0], [10.0, 10.0], [0.0, 10.0]];
+        let mut uneven = even;
+        (uneven[5][0], uneven[6][0]) = (7.0, 7.0);
+        for (outline, upper, sheet_area, strips, leaning) in [(even, 6.0, 84.0, 14.4, 16.0), (uneven, 4.5, 72.0, 11.7, 13.0)] {
+            let sheet = floor(&outline);
+            let region = Region2 { outer: Loop2::polygon(&outline.map(|[x, y]| Vec2::new(x, y))), holes: vec![] };
+            let prism = crate::extrude(&Plane::XY, &[region], 0.0, 10.0).unwrap().remove(0);
+            for (body, z, alone) in [(&sheet, 0.0, false), (&prism, 10.0, true)] {
+                let sides = [Vec3::new(6.0, 4.0, z), Vec3::new(upper, 6.0, z)];
+                let strip = |deg: f64, d: f64| extend_surface_noted(body, &sides, &law(deg, ExtendLimit::Distance(d)));
+                let e = strip(0.0, 1.0).map(|(out, _)| area(&out)).unwrap_err();
+                assert!(e.to_string().contains("would touch each other"), "{upper} {z}: {e}");
+                let want = if alone { strips } else { sheet_area + strips };
+                let (out, _) = strip(0.0, 0.9).unwrap();
+                assert!(rel(area(&out), want) < 1e-9, "{upper} {z}: {} vs {want}", area(&out));
+                if alone {
+                    let (out, _) = strip(30.0, 1.0).unwrap();
+                    assert!(out.face_count() == 2 && rel(area(&out), leaning) < 1e-9, "{upper}: {}", area(&out));
+                }
+            }
+        }
     }
 
     /// One chain's own strips along a direction may cover each other: a floor and a wall on its
