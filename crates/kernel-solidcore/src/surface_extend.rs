@@ -5738,6 +5738,59 @@ mod tests {
         assert!(rel(area(&one), area(&out)) < 1e-6, "{} vs {}", area(&one), area(&out));
     }
 
+    /// A wall that is an arc (radius 100, 1 rad, z 0..40) extended up to a block over the lower half
+    /// of its edge stops on the block's front y = 15 all along the edge, also above the block: 40 high,
+    /// 100 (1 + asin 0.15) long. The longest extension tried is just short of a full turn, its far
+    /// edge back beside the wall's start, and can't be cut there.
+    #[test]
+    fn an_arc_wall_up_to_a_block_over_part_of_its_edge_stops_on_its_front() {
+        let at = [Vec3::new(100.0, 0.0, 20.0)];
+        let block = crate::box_solid(Vec3::new(50.0, 15.0, -8.0), Vec3::new(300.0, 25.0, 20.0)).unwrap();
+        let out = extend_surface(&arc_wall(), &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&block), true)).unwrap();
+        let want = 40.0 * 100.0 * (1.0 + 0.15f64.asin());
+        assert!(rel(area(&out), want) < 1e-3, "{} vs {want}", area(&out)); // (measured on meshes)
+        let bb = measure(&out).unwrap().bbox;
+        assert!((bb.max.y - 15.0).abs() < 1e-6, "{bb:?}");
+        let face = crate::surfaces::nearest_face(&block, Vec3::new(98.87, 15.0, 10.0)).unwrap();
+        let front = SplitTool::Face { body: &block, face };
+        let one = extend_surface(&arc_wall(), &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&front), true)).unwrap();
+        assert!(rel(area(&one), area(&out)) < 1e-6, "{} vs {}", area(&one), area(&out));
+    }
+
+    /// The same block with a second one above it, set back to y = 60 over z 20..30: the wall runs on
+    /// there past y = 15 and meets it, so neither front stops all of the edge where it meets the
+    /// blocks. It is refused, and not stopped at y = 15 by an extension too short to reach y = 60.
+    #[test]
+    fn an_arc_wall_up_to_a_stepped_block_is_not_stopped_short_of_the_step() {
+        let at = [Vec3::new(100.0, 0.0, 20.0)];
+        let low = crate::box_solid(Vec3::new(50.0, 15.0, -8.0), Vec3::new(300.0, 90.0, 20.0)).unwrap();
+        let back = crate::box_solid(Vec3::new(50.0, 60.0, 10.0), Vec3::new(300.0, 90.0, 30.0)).unwrap();
+        let stepped = crate::boolean(&low, &back, crate::BoolOp::Union).unwrap().unwrap();
+        assert!(extend_surface(&arc_wall(), &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&stepped), true)).is_err());
+    }
+
+    /// The same wall up to a lying cylinder lower than its edge (radius 15 about z = 20): over
+    /// z 0..5 and 35..40 the extension passes the cylinder by, and so does the cylinder's surface,
+    /// so nothing stops it there. It is refused, never carried round behind the cylinder. So is a
+    /// cylinder that leaves 1.5 at each end of an edge 100 high.
+    #[test]
+    fn an_arc_wall_up_to_a_cylinder_lower_than_its_edge_is_refused() {
+        let at = [Vec3::new(100.0, 0.0, 20.0)];
+        let low = crate::cylinder(Vec3::new(-300.0, 30.0, 20.0), Vec3::new(1.0, 0.0, 0.0), 15.0, 600.0).unwrap();
+        assert!(extend_surface(&arc_wall(), &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&low), true)).is_err());
+
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 200.0, start: -1.0, sweep: 1.0 }];
+        let high = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 100.0).unwrap();
+        let at = [Vec3::new(200.0, 0.0, 50.0)];
+        let nearly = crate::cylinder(Vec3::new(-300.0, 92.5, 50.0), Vec3::new(1.0, 0.0, 0.0), 48.5, 600.0).unwrap();
+        assert!(extend_surface(&high, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&nearly), true)).is_err());
+    }
+
+    fn arc_wall() -> Body {
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 100.0, start: -1.0, sweep: 1.0 }];
+        crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 40.0).unwrap()
+    }
+
     /// A face met first whose surface, extended, cuts the surface itself is left out while
     /// another stops the extension (#31077): a wall sheet of two faces, x = 30 over y 5…11 and a
     /// side slanting from (30, 5) to (34, 4), whose plane runs back into the square (y = 7.5 at
