@@ -89,6 +89,16 @@
 //!
 //! Where either fails the curves are imprinted as before.
 //!
+//! **An edge that runs flush with G for a stretch is left to the rule**, whatever its faces are. No
+//! curve crosses the wall where the flush stretch ends, so a wall that leaves G there and dips
+//! through it by up to a few hundred body tolerances has an open intersection loop. The merge
+//! closes the loop by raising the tolerance of the wall's edge until the dip lies on G as well, and
+//! the wall from the flush stretch to the first crossing is then one face that coincides with G. A
+//! union that keeps the wall's copy of that face loses what the dip leaves out of the other
+//! operand. With the curves beside the edge imprinted, that face ends at the first crossing, and
+//! more unions came out so than with the rule. The rule stays until the end of the flush stretch is
+//! imprinted.
+//!
 //! **What it leaves alone.** An edge whose curve is a line or a conic is exact, not an
 //! approximation of where it should lie: a cut that takes a thin strip off a straight or a
 //! circular edge is imprinted as before. A closed edge is left to the run test's seam
@@ -223,12 +233,12 @@ type EdgePairs<O> = (O, Vec<(usize, bool)>);
 /// parameters on the edge its two ends drop onto.
 type Run = (usize, usize, usize, [f64; 2]);
 
-/// For each open B-spline edge of either operand that may be off by its own construction
-/// ([`is_fitted`]), whose grazing curves from the other operand's faces, all of them exact, lie
-/// within one certified distance of the edge, under [`LIMIT`] body tolerances, and which lies
-/// along those faces over its whole length ([`lies_along`]): raises the edge's tolerance to
-/// that distance and classifies those intervals as on the edge (module docs). Returns the number
-/// of intervals classified.
+/// For each open B-spline edge of either operand whose grazing curves from the other operand's
+/// faces, all of them exact, lie within one certified distance of the edge, under [`LIMIT`] body
+/// tolerances, and which either may be off by its own construction ([`is_fitted`]) and lies along
+/// those faces over its whole length ([`lies_along`]), or runs flush with one of them for a
+/// stretch: raises the edge's tolerance to that distance and classifies those intervals as on the
+/// edge (module docs). Returns the number of intervals classified.
 ///
 /// # Errors
 ///
@@ -301,9 +311,6 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         let Some((eb, id)) = edge_of(&*brep, e) else {
             continue;
         };
-        if !is_fitted(eb, id)? {
-            continue;
-        }
         let (edge_tol, body_tol) = (edge::tolerance(eb, id)?, eb.tolerance());
         let limit = LIMIT * body_tol;
 
@@ -329,24 +336,28 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         // is left as it is whatever the distances are, so none is measured: reading the
         // ends' classes costs nothing, a certified distance costs drops onto the edge.
         let mut may_return = false;
-        'scan: for &(pi, exact) in &pairs {
+        // whether the edge runs flush with one of those faces somewhere
+        let mut flush = false;
+        for &(pi, exact) in &pairs {
             let Some(pair) = intersections.get(pi).filter(|_| exact) else {
                 continue;
             };
             for cc in side_classes(pair, second) {
                 for ll in 0..cc.size() {
                     let ivl = cc.at(ll)?;
-                    if ivl.mid.point_class() == PointClassType::Face
-                        && on_edge(ivl.start.point_class(), ivl.start.object())
-                        && on_edge(ivl.end.point_class(), ivl.end.object())
-                    {
-                        may_return = true;
-                        break 'scan;
+                    let returns = on_edge(ivl.start.point_class(), ivl.start.object())
+                        && on_edge(ivl.end.point_class(), ivl.end.object());
+                    match ivl.mid.point_class() {
+                        PointClassType::Face => may_return |= returns,
+                        PointClassType::Edge => {
+                            flush |= on_edge(PointClassType::Edge, ivl.mid.object());
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        if !may_return {
+        if !may_return || !(flush || is_fitted(eb, id)?) {
             continue;
         }
         // every interval inside the edge's faces: the near ones parallel to the edge at both
@@ -410,7 +421,7 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                 cutting.extend(face::surface(ob, f)?);
             }
         }
-        if !lies_along(k, eb, id, &cutting, ALONG * body_tol)? {
+        if !flush && !lies_along(k, eb, id, &cutting, ALONG * body_tol)? {
             continue;
         }
 
