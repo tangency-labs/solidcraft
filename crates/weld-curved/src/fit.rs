@@ -111,6 +111,7 @@ pub(crate) fn ends(edge: &EdgeSpec) -> Option<(Vec3, Vec3)> {
     match edge {
         EdgeSpec::Line { a, b } | EdgeSpec::Arc { a, b, .. } => Some((*a, *b)),
         EdgeSpec::Chain { ctrl, .. } => Some((*ctrl.first()?, *ctrl.last()?)),
+        EdgeSpec::Rational(s) => Some((s.start(), s.end())),
     }
 }
 
@@ -121,6 +122,7 @@ pub(crate) fn points_of(edge: &EdgeSpec) -> Vec<Vec3> {
         EdgeSpec::Line { a, b } => vec![*a, *b],
         EdgeSpec::Arc { a, b, mid } => vec![*a, *mid, *b],
         EdgeSpec::Chain { ctrl, .. } => ctrl.to_vec(),
+        EdgeSpec::Rational(s) => (0..=8).filter_map(|k| s.point(f64::from(k) / 8.0)).collect(),
     }
 }
 
