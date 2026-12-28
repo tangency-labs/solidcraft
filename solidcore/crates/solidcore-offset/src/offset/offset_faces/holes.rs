@@ -78,6 +78,13 @@ impl Cylinder {
         parallel(self.axis, normal)
     }
 
+    /// Whether `other` is the same cylinder, whichever way its axis points.
+    pub(super) fn is_the_same(&self, other: &Self, tol: f64) -> bool {
+        self.is_square_to(other.axis)
+            && self.off_axis(other.origin) <= tol
+            && (self.radius - other.radius).abs() <= tol
+    }
+
     /// The frame of a drill that starts `along` the axis from the origin, its x axis the wall's
     /// own where it has one.
     pub(super) fn frame_at(&self, along: f64) -> Option<Axis2Placement> {

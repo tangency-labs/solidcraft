@@ -18,6 +18,11 @@
 //! ([`faces_across`]). Two leaning steps that meet at a point can have the same corner as a fold.
 //! There the caller's own move is made too, and it stands unless it fits neither reading.
 //!
+//! The strip goes round what goes on through it: holes in a wall moved out, posts on one moved in. A
+//! rib or a post on a wall moved out is only passed, also one that reaches the wall's edge. A wall
+//! whose corner slides into a rib or a post of its own needs the strip too, with no fold anywhere.
+//! In all of these the caller's own move is made first, and stands where it takes as much.
+//!
 //! It is taken only where every face the strip has is the wall, a face that meets the wall, one
 //! that such a face folds into, or the wall's new place. Anything else in its way (a face behind, a
 //! post, a floor), a neighbour that is not flat, one that touches the wall smoothly, or a step that
@@ -28,8 +33,10 @@
 use super::lumps::other_lumps_apart;
 use super::{face_across, holes};
 use crate::boolean::api_brep::{boolean_difference, boolean_intersection};
+use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::brep_volume_default;
@@ -128,6 +135,17 @@ struct Strip {
     past: BTreeSet<usize>,
 }
 
+/// What [`strip_to`] finds.
+enum Tried {
+    /// The solid to cut off or to add, and the volume it takes away or adds.
+    Made(Box<Brep>, f64),
+    /// Something is in the strip's way, or a face it would have to end at does not go that far: no
+    /// strip is made that way.
+    Blocked,
+    /// Its outline is not found.
+    Unknown,
+}
+
 /// The corners of a loop of the wall, in its old plane and in its new one.
 #[derive(Clone)]
 struct Outline {
@@ -142,12 +160,26 @@ struct Outlines {
     outer: Outline,
     standing: Vec<Outline>,
     rounds: Vec<(FaceId, holes::Cylinder)>,
+    /// Loops of straight and round sides, all square to the wall, that the strip goes round.
+    mixed: Vec<Vec<EdgeId>>,
+    /// The faces of ribs and slots at the wall's edge that the strip only passes.
+    passed: Vec<FaceId>,
+    /// Whether the caller's own move is made too, and stands where it takes as much: the strip goes
+    /// round something round, or the wall runs into a loop of its own.
+    asks: bool,
+}
+
+/// One side of a loop of straight and round ones.
+enum LoopSide {
+    Flat(Side),
+    /// On a cylinder, and whether the strip goes round it.
+    Round(FaceId, holes::Cylinder, bool),
 }
 
 /// A loop of the wall that lies on one cylinder: a round hole or post.
 enum RoundLoop {
     /// The strip takes what is there of it.
-    Passes,
+    Passes(FaceId, holes::Cylinder),
     /// It goes on through the strip, which goes round it.
     Stands(FaceId, holes::Cylinder),
 }
@@ -203,7 +235,12 @@ fn strip_move(
     general: impl FnOnce(&mut Kernel, &mut Brep) -> Result<()>,
 ) -> Result<Option<()>> {
     let tol = b.tolerance();
-    if !distance.is_finite() || distance.abs() <= tol || !crowded_corner(b, f)? {
+    if !distance.is_finite() || distance.abs() <= tol {
+        return Ok(None);
+    }
+    let crowded = crowded_corner(b, f)?;
+    // (nothing of a wall of one loop with plain corners can be in the way)
+    if !crowded && !has_more_than_corners(b, f)? {
         return Ok(None);
     }
     let Some(wall) = consumed::plane(b, f)? else {
@@ -212,10 +249,13 @@ fn strip_move(
     let Some(outlines) = outlines(k, b, f, wall.normal, distance)? else {
         return Ok(None);
     };
+    if !crowded && !outlines.asks {
+        return Ok(None);
+    }
     let Some(mut across) = faces_across(k, b, f)? else {
         return Ok(None);
     };
-    let Some((piece, taken)) = strip_to(k, b, f, &wall, &outlines, &across, distance)? else {
+    let Tried::Made(piece, taken) = strip_to(k, b, f, &wall, &outlines, &across, distance)? else {
         return Ok(None);
     };
     let before = brep_volume_default(k, &mut b.clone_standing_for_self()?, VOLUME_ACCURACY)?;
@@ -224,7 +264,7 @@ fn strip_move(
     let two_ways: Vec<usize> = (0..across.len())
         .filter(|&i| across.get(i).is_some_and(|a| a.or_with.is_some()))
         .collect();
-    if !two_ways.is_empty() {
+    if !two_ways.is_empty() || outlines.asks {
         if two_ways.len() > MOST_TWO_WAYS {
             return Ok(None);
         }
@@ -237,7 +277,13 @@ fn strip_move(
             Err(_) => None,
         };
         if let Some(made) = made {
-            if same(made, after(taken)) {
+            // (with one reading only, a move that is a little off does not stand)
+            let fits = if two_ways.is_empty() {
+                (made - after(taken)).abs() <= VOLUME_NOISE * before.abs()
+            } else {
+                same(made, after(taken))
+            };
+            if fits {
                 return Ok(None);
             }
             // every other way to read those corners; one that cannot be made says nothing
@@ -253,14 +299,14 @@ fn strip_move(
                 let other = strip_to(k, b, f, &wall, &outlines, &across, distance)?;
                 turn_over(&mut across);
                 match other {
-                    Some((_, taken)) if !same(made, after(taken)) => {}
+                    Tried::Made(_, taken) if !same(made, after(taken)) => {}
                     _ => return Ok(None),
                 }
             }
         }
     }
     let want = after(taken);
-    apply_tool(k, b, piece, distance > 0.0, |k, made| {
+    apply_tool(k, b, *piece, distance > 0.0, |k, made| {
         let is = brep_volume_default(k, &mut made.clone_standing_for_self()?, VOLUME_ACCURACY)?;
         if same(is, want) {
             Ok(())
@@ -274,8 +320,7 @@ fn strip_move(
     Ok(Some(()))
 }
 
-/// The solid to cut off or to add for the move of the wall `f`, its corners read as `across` says,
-/// and the volume it takes away or adds.
+/// The strip for the move of the wall `f`, its corners read as `across` says.
 fn strip_to(
     k: &mut Kernel,
     b: &mut Brep,
@@ -284,28 +329,33 @@ fn strip_to(
     outlines: &Outlines,
     across: &[Across],
     distance: f64,
-) -> Result<Option<(Brep, f64)>> {
+) -> Result<Tried> {
     // The first tool takes each face the strip ends at as flat, and is wide where the shape itself
     // ends. What it takes shows where that is not so: a face that folds at a corner of the wall, and
     // a side where the shape goes on after all, beside the face there. Then the tool is made again.
     let by = wall.normal * distance;
-    let standing = &outlines.standing;
     let mut outer = outlines.outer.clone();
     for _ in 0..MOST_TOOLS {
         let Some(found) = strip_of(k, b, f, (&outer, outlines), across, distance)? else {
-            return Ok(None);
+            return Ok(Tried::Unknown);
         };
         let sides = if found.past.is_empty() {
-            match folded_ends(b, f, &outer, standing, across, &found.taken, by)? {
+            match folded_ends(b, f, (&outer, outlines), across, &found.taken, by)? {
                 Ends::Folded(sides) => sides,
                 Ends::Good if found.clean => {
+                    // (a corner of four edges says what folds there, a plain one does not)
+                    if !crowded_corner(b, f)?
+                        && goes_past_a_fold(b, f, (&outer, outlines), &found.taken)?
+                    {
+                        return Ok(Tried::Unknown);
+                    }
                     let Strip {
                         piece, mut taken, ..
                     } = found;
                     let taken = brep_volume_default(k, &mut taken, VOLUME_ACCURACY)?;
-                    return Ok(Some((piece, taken)));
+                    return Ok(Tried::Made(Box::new(piece), taken));
                 }
-                _ => return Ok(None),
+                _ => return Ok(Tried::Blocked),
             }
         } else {
             let mut sides = outer.sides;
@@ -314,17 +364,17 @@ fn strip_to(
                     Some(side) if !side.ends && reaches(b, side.face, wall, distance)? => {
                         side.ends = true;
                     }
-                    _ => return Ok(None),
+                    _ => return Ok(Tried::Blocked),
                 }
             }
             sides
         };
         let Some(next) = corners(sides, wall.normal, distance, b.tolerance(), b)? else {
-            return Ok(None);
+            return Ok(Tried::Unknown);
         };
         outer = next;
     }
-    Ok(None)
+    Ok(Tried::Unknown)
 }
 
 /// Whether the flat face `g` beside `wall` has a corner as far as the wall goes in its move. If not,
@@ -340,8 +390,8 @@ fn reaches(b: &Brep, g: FaceId, wall: &consumed::Plane, distance: f64) -> Result
     Ok(false)
 }
 
-/// The strip that the tool of `outer` takes, round what `outlines` says stands in it. `None` where it takes
-/// nothing at the wall `f`.
+/// The strip that the tool of `outer` takes, round what `outlines` says stands in it. `None` where it
+/// takes nothing at the wall `f`.
 ///
 /// # Errors
 ///
@@ -358,6 +408,21 @@ fn strip_of(
     near.extend(across.iter().filter(|a| a.with.is_some()).map(|a| a.face));
 
     let all = faces(b, None)?;
+    if outlines.asks {
+        // (a cylinder is often two faces, and a rib or a hole can keep one of them off the wall)
+        let tol = b.tolerance();
+        let mut round = Vec::new();
+        for &g in &near {
+            round.extend(holes::cylinder_of(k, b, g, tol)?);
+        }
+        for &g in &all {
+            if let Some(c) = holes::cylinder_of(k, b, g, tol)? {
+                if round.iter().any(|d| d.is_the_same(&c, tol)) {
+                    near.insert(g);
+                }
+            }
+        }
+    }
     let number = |g: FaceId| {
         let at = all.iter().position(|&h| h == g);
         at.and_then(|i| i64::try_from(i + 1).ok())
@@ -380,6 +445,10 @@ fn strip_of(
         let Some(kept) = round_of(k, b, f, (*g, cylinder), distance, number(*g)?)? else {
             return Ok(None);
         };
+        tool = boolean_difference(k, tool, kept)?;
+    }
+    for edges in &outlines.mixed {
+        let kept = mixed_of(k, b, f, edges, distance, &number)?;
         tool = boolean_difference(k, tool, kept)?;
     }
     let mut marked = b.clone_standing_for_self()?;
@@ -768,15 +837,14 @@ enum Ends {
 fn folded_ends(
     b: &Brep,
     f: FaceId,
-    outer: &Outline,
-    standing: &[Outline],
+    (outer, outlines): (&Outline, &Outlines),
     across: &[Across],
     strip: &Brep,
     by: Vec3,
 ) -> Result<Ends> {
     let tol = b.tolerance();
     let all = faces(b, None)?;
-    let posts = standing.iter().flat_map(|o| &o.sides).cloned();
+    let posts = outlines.standing.iter().flat_map(|o| &o.sides).cloned();
     let count = outer.sides.len();
     let number = |g: FaceId| {
         let at = all.iter().position(|&h| h == g);
@@ -814,6 +882,7 @@ fn folded_ends(
                     };
                     let known = across.iter().find(|a| a.at == v && a.face == x);
                     if x == f
+                        || outlines.passed.contains(&x)
                         || match known {
                             Some(a) => a.with != Some(side.face),
                             None => !folds_into(b, f, side.face, x, v)?,
@@ -881,6 +950,8 @@ fn folded_ends(
 /// The accuracy the volumes are read to, and how far they may be apart, as a part of the body's.
 const VOLUME_ACCURACY: f64 = 1.0e-9;
 const VOLUME_SLACK: f64 = 1.0e-7;
+/// How far two of them may be apart by that accuracy alone.
+const VOLUME_NOISE: f64 = 4.0 * VOLUME_ACCURACY;
 
 /// Whether some corner of `f` has four edges or more.
 fn crowded_corner(b: &Brep, f: FaceId) -> Result<bool> {
@@ -921,11 +992,11 @@ fn outlines(
         loops.push(edges);
     }
     // the outer loop goes round the others, and the wall is on the left of each
-    let mut widest = 0.0_f64;
-    for edges in &loops {
+    let (mut widest, mut outermost) = (0.0_f64, 0);
+    for (i, edges) in loops.iter().enumerate() {
         let area = twice_area(&loop_corners(b, edges)?.unwrap_or_default(), normal);
         if area.abs() > widest.abs() {
-            widest = area;
+            (widest, outermost) = (area, i);
         }
     }
     if widest < 0.0 {
@@ -933,45 +1004,262 @@ fn outlines(
             edges.reverse();
         }
     }
-    for edges in loops {
+    let (mut mixed, mut passed, mut asks) = (Vec::new(), Vec::new(), false);
+    // the places on the wall that its inner loops reach, each with a radius about it
+    let mut inside: Vec<(Point3, f64)> = Vec::new();
+    for (i, edges) in loops.into_iter().enumerate() {
+        let is_outer = i == outermost;
+        if !is_outer {
+            for &e in &edges {
+                if let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? {
+                    inside.push((vertex::point(b, s)?, 0.0));
+                    inside.push((vertex::point(b, t)?, 0.0));
+                }
+            }
+        }
         match round_loop(k, b, f, &edges, distance, tol)? {
-            Some(RoundLoop::Passes) => continue,
-            Some(RoundLoop::Stands(g, cylinder)) => {
-                rounds.push((g, cylinder));
+            Some(found) if !is_outer => {
+                let (g, cylinder, stands) = match found {
+                    RoundLoop::Passes(g, cylinder) => (g, cylinder, false),
+                    RoundLoop::Stands(g, cylinder) => (g, cylinder, true),
+                };
+                let square = cylinder.axis.dot(normal);
+                if square.abs() >= STEEPEST_ROUND {
+                    let along = (first_point(b, f)? - cylinder.origin).dot(normal) / square;
+                    inside.push((cylinder.origin + cylinder.axis * along, cylinder.radius));
+                }
+                if stands {
+                    asks = true;
+                    rounds.push((g, cylinder));
+                }
                 continue;
             }
-            None => {}
+            _ => {}
         }
-        let Some(mut sides) = straight_sides(k, b, f, &edges, normal, distance)? else {
+        let Some(found) = loop_sides(k, b, f, &edges, normal, distance)? else {
             return Ok(None);
         };
-        let from: Vec<Point3> = sides.iter().map(|s| s.from).collect();
-        let is_outer = twice_area(&from, normal) > 0.0;
+        let round = found.iter().any(|s| matches!(s, LoopSide::Round(..)));
+        asks |= round;
         if !is_outer {
-            if sides.iter().all(|s| !s.ends) {
+            let stands = |s: &LoopSide| match s {
+                LoopSide::Flat(s) => s.ends,
+                &LoopSide::Round(.., stands) => stands,
+            };
+            if !found.iter().any(stands) {
                 continue;
             }
-            if !sides.iter().all(|s| s.ends) {
-                return Ok(None);
+            if round && distance > 0.0 {
+                // the holes go on; what stands beside them is met by the strip
+                for s in found {
+                    match s {
+                        LoopSide::Round(g, cylinder, true) => rounds.push((g, cylinder)),
+                        LoopSide::Flat(s) if s.ends => return Ok(None),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if round {
+                let wall = consumed::plane(b, f)?;
+                for s in &found {
+                    let (g, square) = match s {
+                        LoopSide::Flat(s) => (s.face, s.shift.abs() <= tol),
+                        LoopSide::Round(g, c, _) => (*g, c.is_square_to(normal)),
+                    };
+                    // (a hole beside a post has to go on as far as the wall does)
+                    let on = match &wall {
+                        Some(wall) => stands(s) || reaches(b, g, wall, distance)?,
+                        None => false,
+                    };
+                    if !square || !on {
+                        return Ok(None);
+                    }
+                }
+                mixed.push(edges);
+                continue;
             }
         }
-        joined(&mut sides, tol);
-        let Some(outline) = corners(sides, normal, distance, tol, b)? else {
+        let flat = |s: &LoopSide| match s {
+            LoopSide::Flat(s) => Some(s.clone()),
+            LoopSide::Round(..) => None,
+        };
+        let mut plain = found.iter().map(flat).collect::<Option<Vec<Side>>>();
+        if !is_outer && !plain.iter().flatten().all(|s| s.ends) {
+            return Ok(None);
+        }
+        let mut outline = None;
+        if let Some(sides) = &mut plain {
+            joined(sides, tol);
+            outline = corners(sides.clone(), normal, distance, tol, b)?;
+        }
+        if is_outer && outline.is_none() {
+            // a rib or a slot at the wall's edge is only passed: the edge goes on behind it, and so
+            // does a hole that runs into the rib
+            for s in &found {
+                match s {
+                    &LoopSide::Round(g, cylinder, true) => {
+                        if distance < 0.0 {
+                            return Ok(None);
+                        }
+                        rounds.push((g, cylinder));
+                    }
+                    &LoopSide::Round(g, ..) => passed.push(g),
+                    LoopSide::Flat(s) if !s.ends => passed.push(s.face),
+                    LoopSide::Flat(_) => {}
+                }
+            }
+            let Some(mut sides) = without_the_passed(&found, tol) else {
+                return Ok(None);
+            };
+            asks = true;
+            joined(&mut sides, tol);
+            outline = corners(sides, normal, distance, tol, b)?;
+        }
+        let Some(outline) = outline else {
             return Ok(None);
         };
         if is_outer {
-            if outer.replace(outline).is_some() {
-                return Ok(None);
-            }
+            outer = Some(outline);
         } else {
             standing.push(outline);
         }
     }
-    Ok(outer.map(|outer| Outlines {
+    let Some(outer) = outer else {
+        return Ok(None);
+    };
+    asks |= outer.sides.iter().any(|s| {
+        s.ends
+            && inside
+                .iter()
+                .any(|&(p, radius)| (p - s.from).dot(s.out) + radius > s.shift.min(0.0) + tol)
+    });
+    Ok(Some(Outlines {
         outer,
         standing,
         rounds,
+        mixed,
+        passed,
+        asks,
     }))
+}
+
+/// Whether the wall `f` has an inner loop, or an edge or a corner past a plain outline's: the only
+/// walls with plain corners that can run into a loop of their own.
+fn has_more_than_corners(b: &Brep, f: FaceId) -> Result<bool> {
+    let Some(fu) = face::p2::outer_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    let loops = eu::faceuse_loopuses(b, fu, false, None)?;
+    let Some(&first) = loops.first() else {
+        return Ok(false);
+    };
+    Ok(loops.len() > 1 || eu::loopuse_edgeuses(b, first)?.len() > 4)
+}
+
+/// Whether an end of `strip` on a face beside the wall `f` goes on past the end of that face, where it
+/// folds into another flat one away from the wall.
+fn goes_past_a_fold(
+    b: &Brep,
+    f: FaceId,
+    (outer, outlines): (&Outline, &Outlines),
+    strip: &Brep,
+) -> Result<bool> {
+    let tol = b.tolerance();
+    let all = faces(b, None)?;
+    for side in outer.sides.iter().filter(|s| s.ends) {
+        let own = all.iter().position(|&g| g == side.face);
+        let Some(own) = own.and_then(|i| i64::try_from(i + 1).ok()) else {
+            return Ok(true);
+        };
+        let mut end = Vec::new();
+        for g in faces(strip, None)? {
+            if marks(strip, g).contains(&own) {
+                for v in face::p4::vertices(strip, g, None, false, None)? {
+                    end.push(vertex::point(strip, v)?);
+                }
+            }
+        }
+        let mut wall = Vec::new();
+        for &e in &side.edges {
+            if let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? {
+                wall.extend([vertex::point(b, s)?, vertex::point(b, t)?]);
+            }
+        }
+        for e in face::p4::edges(b, side.face, None, false, None)? {
+            let Some(g) = face_across(b, e, side.face)? else {
+                continue;
+            };
+            if g == f || outlines.passed.contains(&g) || outer.sides.iter().any(|s| s.face == g) {
+                continue;
+            }
+            let Some(plane) = consumed::plane(b, g)? else {
+                continue;
+            };
+            let off = |p: &Point3| (*p - plane.origin).dot(plane.normal);
+            // the wall's edge on one side of that face, and the strip's end past it (where the edge
+            // itself has both sides, as one beside a valley can, the face says nothing)
+            let (low, high) = wall
+                .iter()
+                .map(off)
+                .fold((0.0_f64, 0.0_f64), |(l, h), d| (l.min(d), h.max(d)));
+            let past = |p: &Point3| {
+                (high > tol && low >= -tol && off(p) < -tol)
+                    || (low < -tol && high <= tol && off(p) > tol)
+            };
+            if end.iter().any(past) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A point of the flat face `f`.
+fn first_point(b: &Brep, f: FaceId) -> Result<Point3> {
+    consumed::plane(b, f)?
+        .map(|plane| plane.origin)
+        .ok_or_else(|| SolidError::invalid_input(OP, "the wall is not flat"))
+}
+
+/// The straight sides of an outer loop without the runs of sides that the strip only passes, where
+/// the edge before such a run goes on in one line after it. `None` where a round side stays.
+fn without_the_passed(found: &[LoopSide], tol: f64) -> Option<Vec<Side>> {
+    let ends = |s: &LoopSide| match s {
+        LoopSide::Flat(s) if s.ends => Some(s.clone()),
+        _ => None,
+    };
+    // start at a side the strip ends at, so that no run goes over the end of the list
+    let start = found.iter().position(|s| ends(s).is_some())?;
+    let mut out: Vec<Side> = Vec::new();
+    let mut run: Vec<&LoopSide> = Vec::new();
+    for s in found.iter().cycle().skip(start).take(found.len() + 1) {
+        let Some(next) = ends(s) else {
+            run.push(s);
+            continue;
+        };
+        if let (Some(last), false) = (out.last(), run.is_empty()) {
+            let gap = next.from - last.from;
+            let one = last.along.cross(next.along).length() <= SAME_DIRECTION
+                && last.along.dot(next.along) > 0.0
+                && gap.dot(last.out).abs() <= tol
+                && gap.dot(last.along) > tol
+                && (last.shift - next.shift).abs() <= tol;
+            if !one {
+                for s in &run {
+                    match s {
+                        LoopSide::Flat(s) => out.push(s.clone()),
+                        LoopSide::Round(..) => return None,
+                    }
+                }
+            }
+            run.clear();
+        }
+        out.push(next);
+    }
+    // (the first side came round again)
+    out.pop();
+    Some(out)
 }
 
 /// What the strip does with the loop `edges` of `f` where that is a round hole or post: a wall moved
@@ -1000,15 +1288,13 @@ fn round_loop(
         passes &= post == (distance > 0.0);
         match &found {
             Some((_, had)) => {
-                one &= had.is_square_to(c.axis)
-                    && had.off_axis(c.origin) <= tol
-                    && (had.radius - c.radius).abs() <= tol;
+                one &= had.is_the_same(&c, tol);
             }
             None => found = Some((g, c)),
         }
     }
     Ok(match found {
-        Some(_) if passes => Some(RoundLoop::Passes),
+        Some((g, c)) if passes => Some(RoundLoop::Passes(g, c)),
         Some((g, c)) if one => Some(RoundLoop::Stands(g, c)),
         _ => None,
     })
@@ -1037,26 +1323,23 @@ fn loop_corners(b: &Brep, edges: &[EdgeId]) -> Result<Option<Vec<Point3>>> {
 }
 
 /// The sides of the loop `edges` of `f`, in order, with `f` on their left. `None` where an edge is
-/// not straight or not between two faces, or where the face across it is not flat or touches `f`
-/// smoothly.
-fn straight_sides(
+/// not between two faces, or where the face across it is neither flat nor a cylinder that stands
+/// steep on `f`, or touches `f` smoothly.
+fn loop_sides(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
     edges: &[EdgeId],
     normal: Vec3,
     distance: f64,
-) -> Result<Option<Vec<Side>>> {
+) -> Result<Option<Vec<LoopSide>>> {
     let tol = b.tolerance();
     let count = edges.len();
     if !(3..=MOST_SIDES).contains(&count) {
         return Ok(None);
     }
     for &e in edges {
-        let Some(curve) = edge::curve(b, e)? else {
-            return Ok(None);
-        };
-        if !edge::is_manifold(b, e)? || !curve.is_linear(k, tol, false)?.linear {
+        if !edge::is_manifold(b, e)? {
             return Ok(None);
         }
     }
@@ -1073,8 +1356,24 @@ fn straight_sides(
             return Ok(None);
         };
         let Some(beside) = consumed::plane(b, g)? else {
+            let Some(c) = holes::cylinder_of(k, b, g, tol)? else {
+                return Ok(None);
+            };
+            let Some(post) = is_boss(k, b, g, (c.origin, c.axis, c.radius))? else {
+                return Ok(None);
+            };
+            if c.axis.dot(normal).abs() < STEEPEST_ROUND {
+                return Ok(None);
+            }
+            sides.push(LoopSide::Round(g, c, post != (distance > 0.0)));
+            continue;
+        };
+        let Some(curve) = edge::curve(b, e)? else {
             return Ok(None);
         };
+        if !curve.is_linear(k, tol, false)?.linear {
+            return Ok(None);
+        }
         let run = to - from;
         if run.length() <= tol {
             return Ok(None);
@@ -1086,7 +1385,7 @@ fn straight_sides(
         if across.abs() * MOST_LEAN <= up.abs() || across.abs() <= SAME_DIRECTION {
             return Ok(None);
         }
-        sides.push(Side {
+        sides.push(LoopSide::Flat(Side {
             from,
             along,
             out,
@@ -1097,7 +1396,7 @@ fn straight_sides(
             face: g,
             edges: vec![e],
             folds: Vec::new(),
-        });
+        }));
     }
     Ok(Some(sides))
 }
@@ -1386,6 +1685,67 @@ fn round_of(
         mark(&mut made, side, role)?;
     }
     Ok(Some(made))
+}
+
+/// The solid over the loop `edges` of the wall `f`, square to it and long enough to go through the
+/// strip, each side marked as the face of `b` it lies on and carrying what that carries.
+fn mixed_of(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    edges: &[EdgeId],
+    distance: f64,
+    number: &dyn Fn(FaceId) -> Result<i64>,
+) -> Result<Brep> {
+    let tol = b.tolerance();
+    let normal = consumed::plane(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP, "the wall is not flat"))?
+        .normal;
+    let reach = 2.0 * distance.abs();
+    let back = Axis2Placement::from_stored(normal * -reach, Vec3::X, Vec3::Y);
+    let mut beside = Vec::new();
+    let mut curves = Vec::new();
+    for &e in edges {
+        let mut curve = crate::blend::fillet_overflow::edge_curve(k, b, e)?;
+        curve.transform(k, &back, None)?;
+        curves.push(curve);
+        if let Some(g) = face_across(b, e, f)? {
+            beside.push((g, consumed::plane(b, g)?, holes::cylinder_of(k, b, g, tol)?));
+        }
+    }
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let mut made =
+        crate::sweep::api_brep::create_linear_sweep(k, &refs, normal, 2.0 * reach, true)?;
+    let mut roles = Vec::new();
+    let mut pairs = Vec::new();
+    for side in faces(&made, None)? {
+        let on = if let Some(p) = consumed::plane(&made, side)? {
+            beside.iter().find(|(_, q, _)| {
+                q.as_ref().is_some_and(|q| {
+                    p.normal.cross(q.normal).length() <= SAME_DIRECTION
+                        && (p.origin - q.origin).dot(q.normal).abs() <= tol
+                })
+            })
+        } else {
+            let c = holes::cylinder_of(k, &made, side, tol)?;
+            beside.iter().find(|(_, _, d)| match (&c, d) {
+                (Some(c), Some(d)) => d.is_the_same(c, tol),
+                _ => false,
+            })
+        };
+        match on {
+            Some(&(g, _, _)) => {
+                pairs.push((EntityRef::Face(g), EntityRef::Face(side)));
+                roles.push((side, number(g)?));
+            }
+            None => roles.push((side, OUTSIDE)),
+        }
+    }
+    copy_local_sweep_attributes(k, b, &pairs, &mut made)?;
+    for (side, role) in roles {
+        mark(&mut made, side, role)?;
+    }
+    Ok(made)
 }
 
 /// Marks face `f` of `b` with `what`; the mark goes with the face through a Boolean.
