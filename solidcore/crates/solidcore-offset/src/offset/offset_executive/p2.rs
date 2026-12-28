@@ -3072,6 +3072,11 @@ impl OffsetExecutive {
             // the edges that run past a step wall's corner or a gap segment's end (after
             // WR-531's caps below, in the fork's order)
             self.reconstruct_periodic_boundaries(kernel, original, notifications)?;
+            // (not upstream, solidcraft#40879) the ends of a flat's part that closed to no width
+            let mut offset = present(self.take_offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+            let status = self.squeeze_untrimmed_ends(kernel, original, &mut offset, notifications);
+            self.set_offset_brep(offset);
+            status?;
             let gap_ends = self.close_loop_gaps(kernel, original, notifications)?;
 
             // Not upstream (WR-531; the fork's tangency-labs/smlib@d5dadaa): a vertex where
@@ -3983,7 +3988,7 @@ impl OffsetExecutive {
         status
     }
 
-    fn squeeze_collapsed_end_edge_in(
+    pub(super) fn squeeze_collapsed_end_edge_in(
         &mut self,
         kernel: &mut Kernel,
         offset: &mut Brep,
@@ -5964,6 +5969,45 @@ pub fn offset_brep_simple(
     result
 }
 
+/// Whether [`offset_brep_simple`] by `distance`, its convex edges extended, leaves out a face of
+/// `original` whose surface has no offset there: a bend moved in by its radius or more. The
+/// sheet it makes no longer shows where that face was, so nothing built from it can bring
+/// the face back.
+///
+/// Reads the face use and the tolerance the offset itself reads; builds and changes nothing.
+///
+/// # Errors
+/// Those of the face-use lookup and the surface's collapse test, and a cancellation.
+pub fn offset_leaves_out_a_face(kernel: &Kernel, original: &Brep, distance: f64) -> Result<bool> {
+    let options = OffsetOptions {
+        distance,
+        extend_convex_edges: true,
+        merge_results: true,
+    };
+    let executive = configured_executive(original, options);
+    for id in bp1::faces(original, None)? {
+        kernel.check_cancelled(OP_OFFSET)?;
+        let faceuse = select_offset_faceuse(
+            original,
+            id,
+            options.extend_convex_edges,
+            executive.inset(),
+            OP_OFFSET,
+        )?;
+        let surface = face::surface(original, id)?
+            .ok_or_else(|| failed(OP_OFFSET, OffsetFailure::FaceHasNoSurface { face: id }))?;
+        let signed = if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
+            -executive.offset_distance()
+        } else {
+            executive.offset_distance()
+        };
+        if surface.offset_collapses(kernel, signed, executive.approximation_tol_3d() / 10.0)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// (not upstream) [`local_operation`](crate::topology::brep::local_operation::local_operation)
 /// with notification identities of its own, as [`offset_brep_simple`]: for a caller that
 /// keeps no notification stores (`SmBrep::LocalOperation` on a B-rep of the caller's).
@@ -6135,6 +6179,10 @@ pub struct SimpleShell {
 /// ball's zone was taken as only touching it is made again with that face cut
 /// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
 ///
+/// (not upstream, solidcraft#40879) An inward shell refused with a part of a flat's inset left in
+/// that has no width, between an open face and a side that moves up to it, is made again without
+/// that part ([`crate::kernel::ClosedLedges`]), and kept on the same two terms.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6147,6 +6195,27 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.closed_ledges.leave_out(false);
+    let first = shell_rounding_parted_edges(kernel, original, options, faces);
+    let met = kernel.closed_ledges.leave_out(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.closed_ledges.leave_out(true);
+    let again = shell_rounding_parted_edges(kernel, original, options, faces);
+    kernel.closed_ledges.leave_out(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the flats that close beside an open face
+/// taken as the kernel says: with sharp corners, then with the round along its parted edges.
+fn shell_rounding_parted_edges(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.parted_edges.set_rounded(false);
     let first = shell_cutting_zone_ends(kernel, original, options, faces);
     let met = kernel.parted_edges.set_rounded(false);
@@ -6832,6 +6901,13 @@ fn run_shell_offset_closing(
         let rim_triangles = triangles && !open.is_empty();
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
+        // (not upstream, solidcraft#41917) a hole that parts the opening's plane, whose wall
+        // the cavity lost where it came to the wall of the body's side
+        if let Some(cavity) =
+            super::lost_bores::cavity(kernel, &source, &open, options, rim_triangles, gaps)?
+        {
+            return super::isolated::adopt(cavity, notifications);
+        }
         (was_clipped || joined || sharpened || seams || triangles || again).then_some((
             source,
             open,

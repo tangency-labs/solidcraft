@@ -209,6 +209,24 @@ fn a_side_that_ends_on_its_neighbour_on_a_cylinder_is_cut_all_along_or_refused()
     assert_gained(&out, &sheet, 40.0 * 0.5_f64.det_asin());
 }
 
+/// The step's side slanted, z = 16 + `slope` x over x 0…10, extended down up to the plane z = 12: at one end
+/// it ends on the wall over x = 0, at the other the side over x = 10 is carried on, and the plane cuts it all
+/// along. It adds ∫ (4 + `slope` x) ds over x 0…10, and the plane takes 2 off the sheet over x −10…0. With
+/// x = 20 sin t and ds = 20 dt that is 40 · (π / 6) + `slope` · 400 (1 − cos(π / 6)).
+#[test]
+fn a_slanted_side_at_an_inside_corner_of_a_cylinder_extends_up_to_a_plane() {
+    for slope in [0.2, -0.2] {
+        let mut outline = stepped();
+        outline[2] = line([0.0, 16.0], [10.0, 16.0 + 10.0 * slope]);
+        outline[3] = line([10.0, 16.0 + 10.0 * slope], [10.0, 30.0]);
+        let sheet = cylinder(outline);
+        let pick = on_cylinder(5.0, 16.0 + 5.0 * slope);
+        let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpTo(&slanted(12.0, 0.0)));
+        assert_gained(&out, &sheet, 40.0 * PI / 6.0 + slope * 400.0 * (1.0 - (PI / 6.0).det_cos()));
+        assert!((measure(&out).unwrap().bbox.min.z - 12.0).abs() < 1e-6);
+    }
+}
+
 /// The point of the cylinder of radius 100 about z over (x, z).
 fn on_wide(x: f64, z: f64) -> Vec3 {
     Vec3::new(x, (1e4 - x * x).sqrt(), z)
