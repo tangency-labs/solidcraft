@@ -1040,7 +1040,7 @@ fn an_undrafted_notch_rim_keeps_its_volume_with_separable_joins() {
 
 /// An independent pocket, in mm: block `140*90*54`, pocket `54*36` from
 /// `(42,40,18)`, upright corner rounds `R=11.3`, all four walls drafted 4 degrees
-/// about z=0. The 30-degree chamfer has top width `d=13.5`; the rim round is
+/// about z=0. The 30-degree chamfer has top width `d=15`; the rim round is
 /// `r=2.85`. At the top the far wall is `y=76+54*t`, `t=tan(4deg)`, so the
 /// chamfer reaches past that rim by `e=d-(90-76-54*t)>r`. The chamfer's lower
 /// edge remains above the pocket floor. This has the review's proportions but
@@ -1093,7 +1093,7 @@ fn pocket_at_wide_chamfer() -> Body {
     chamfer_sides_facing(
         &b,
         &edge,
-        13.5,
+        15.0,
         ChamferSecond::Angle(30.0_f64.to_radians()),
         [0.0, 0.0, 1.0],
     )
@@ -1103,7 +1103,7 @@ fn pocket_at_wide_chamfer() -> Body {
 
 /// Hand-derived enclosing solids for the ENTIRE pocketed, chamfered, rounded block.
 /// Put `H=54`, `h=18`, `W=54`, `L=36`, `R=11.3`, `r=2.85`,
-/// `s=sin(4deg)`, `c=cos(4deg)`, `t=s/c`, `q=tan(30deg)`, `d=13.5`.
+/// `s=sin(4deg)`, `c=cos(4deg)`, `t=s/c`, `q=tan(30deg)`, `d=15`.
 /// At height z the four drafted wall planes enclose `(W+2*t*z)*(L+2*t*z)`.
 /// Each cylindrical corner restores
 /// `A=R²*(1-sqrt(1+2*t²)*acos(s²)/2)` (the horizontal ellipse sector between
@@ -1135,8 +1135,7 @@ fn pocket_at_wide_chamfer() -> Body {
 /// `B-C+Ihi-ell*r²/32`. These bounds are chosen before any kernel run.
 /// Reflection preserves the enclosing solids; reversing picks swaps solver order.
 /// Without the repair both variants fail the mandatory-pair assertion: tangent
-/// joins are incorrectly required on the first try. Build success for this own
-/// fixture is unmeasured; the review proves the regression on its supplied part.
+/// joins are incorrectly required on the first try.
 #[allow(clippy::disallowed_methods)] // independent analytic enclosure in a test
 fn check_pocket_rim_keeps_the_first_split(mirrored: bool) {
     use solidcore::blend::fillet_executive::session::FilletSession;
@@ -1146,7 +1145,7 @@ fn check_pocket_rim_keeps_the_first_split(mirrored: bool) {
     let b = pocket_at_wide_chamfer();
     let (s, c) = 4.0_f64.to_radians().sin_cos();
     let t = s / c;
-    let (h, floor, w, l, corner, r, d) = (54.0_f64, 18.0_f64, 54.0, 36.0, 11.3, 2.85, 13.5);
+    let (h, floor, w, l, corner, r, d) = (54.0_f64, 18.0_f64, 54.0, 36.0, 11.3, 2.85, 15.0);
     let q = 30.0_f64.to_radians().tan();
     let area = corner * corner * (1.0 - (1.0 + 2.0 * t * t).sqrt() * (s * s).acos() / 2.0);
     let base = 140.0 * 90.0 * h
