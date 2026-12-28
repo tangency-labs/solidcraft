@@ -106,10 +106,10 @@ pub(crate) fn joints_of(ir: &CadIr) -> AssemblyJoints {
     out
 }
 
-/// A joint that is left out: why, and the parts it ties when the file tells both.
+/// A joint that is left out: why, and the parts it ties when the file tells both sides.
 struct LeftOut {
     why: String,
-    parts: Option<[JointPart; 2]>,
+    parts: Option<Vec<JointPart>>,
 }
 
 /// Joint `joint` (feature `feature`, called `name`) with its sides where the file places them,
@@ -130,7 +130,7 @@ fn file_joint(
     let above = tree.placed_once(&root).ok_or_else(|| untold("the file places its assembly more than once"))?;
     let [first, second] = &joint.connectors;
     let (first, second) = (side(tree, &above, first).map_err(|why| untold(&why))?, side(tree, &above, second).map_err(|why| untold(&why))?);
-    let tied = |why: String| LeftOut { why, parts: Some([first.side.part.clone(), second.side.part.clone()]) };
+    let tied = |why: String| LeftOut { why, parts: Some([&first, &second].into_iter().flat_map(Side::parts).collect()) };
     let JointKind::Motion { motion, axes, limits, .. } = &joint.kind else {
         return Err(tied(format!("{} joints are not imported yet", kind_name(&joint.kind))));
     };
@@ -212,6 +212,16 @@ struct Side {
     side: JointSide,
     /// Whether the connector is on that part, not on a part inside it.
     direct: bool,
+    /// The parts inside that part down to the one the connector is on, when it is not direct.
+    inside: Vec<JointPart>,
+}
+
+impl Side {
+    /// Every part the side ties: the part the assembly places, and those inside it down to the
+    /// connector's.
+    fn parts(&self) -> impl Iterator<Item = JointPart> {
+        std::iter::once(&self.side.part).chain(&self.inside).cloned()
+    }
 }
 
 /// One side of a joint: the part connector `connector` is on and its frame, both in the file's
@@ -228,11 +238,11 @@ fn side(tree: &Tree<'_>, above: &M4, connector: &JointConnector) -> Result<Side,
     let o = local.origin.get();
     let local = [[x.x, x.y, x.z, 0.0], [y.x, y.y, y.z, 0.0], [z.x, z.y, z.z, 0.0], [o.x, o.y, o.z, 1.0]];
     let not_placed = "one of its parts is not placed in the assembly";
-    let on = tree.part(above, &path).ok_or(not_placed)?;
-    let frame = solidcraft_doc::mat_mul(&on.placement, &local);
-    let direct = path.len() == 1;
-    let part = if direct { on } else { tree.part(above, &path[..1]).ok_or(not_placed)? };
-    Ok(Side { side: JointSide { part, frame }, direct })
+    let mut down = (1..=path.len()).map(|steps| tree.part(above, &path[..steps])).collect::<Option<Vec<JointPart>>>().ok_or(not_placed)?;
+    let frame = solidcraft_doc::mat_mul(&down.last().ok_or(not_placed)?.placement, &local);
+    let inside = down.split_off(1);
+    let part = down.pop().ok_or(not_placed)?;
+    Ok(Side { side: JointSide { part, frame }, direct: inside.is_empty(), inside })
 }
 
 /// The occurrences from the joint's assembly down to the part `frame` is on: those its picks

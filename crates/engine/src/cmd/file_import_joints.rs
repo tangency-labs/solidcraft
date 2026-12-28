@@ -113,7 +113,8 @@ fn add(s: &mut Session, component: u64, top: Option<u64>, file: &AssemblyJoints,
     let worlds: HashMap<u64, Mat> = s.doc.occurrences.iter().map(|o| o.id).zip(before.iter().copied()).collect();
     let top_world = top.and_then(|occ| worlds.get(&occ).copied()).unwrap_or(IDENTITY);
     let Some(from_world) = mat_inverse(&top_world) else { return Ok(Vec::new()) };
-    let parents: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.parent).collect();
+    // The components that have parts placed in them.
+    let holding: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.parent).collect();
     let members: Vec<u64> = s.doc.rigid_group_of(component).map(|g| s.doc.rigid_group_members(g)).unwrap_or_default();
     let parts: Vec<Part> = members
         .iter()
@@ -121,7 +122,7 @@ fn add(s: &mut Session, component: u64, top: Option<u64>, file: &AssemblyJoints,
             let o = s.doc.occurrences.iter().find(|o| o.id == occurrence)?;
             let made = s.doc.components.iter().find(|c| c.id == o.component).map(|c| c.name.clone()).unwrap_or_default();
             let placement = mat_mul(&from_world, worlds.get(&occurrence)?);
-            Some(Part { occurrence, placement, names: [o.name.clone(), made], holds_parts: parents.contains(&occurrence) })
+            Some(Part { occurrence, placement, names: [o.name.clone(), made], holds_parts: holding.contains(&o.component) })
         })
         .collect();
 
