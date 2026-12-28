@@ -258,6 +258,12 @@ fn own_chain(
     if !bent || steady.iter().all(Option::is_some) {
         return Ok(None);
     }
+    // A closed chain is held station by station: a slot's round end between two sides with the
+    // same offsets needs others in its middle, where the face no longer bends across it.
+    let goes_on = |v| ends.iter().flatten().filter(|w| *w == v).count() > 1;
+    if ends.iter().flatten().all(goes_on) {
+        return Ok(None);
+    }
     // the edges of the chain at vertex `v` but the one at `here`
     let beside = |here: usize, v: Option<VertexId>| {
         ends.iter()

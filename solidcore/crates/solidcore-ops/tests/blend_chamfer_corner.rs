@@ -4106,3 +4106,80 @@ fn a_chamfer_beside_an_arched_top_has_its_size_where_the_rounded_end_has_the_sam
         }
     }
 }
+
+/// A slot with round ends (sides 2 long, 1 wide) cut 1 deep into a cylinder of radius 22 along its
+/// axis: chamfered round its rim or its floor, the chamfer has its size on the sides and in the
+/// middle of the round ends. The cylinder bends across the sides and not across the ends' middles,
+/// so the sides' offsets are too small there: taken all along the round ends they left it 3 to 6 %
+/// too small.
+#[test]
+fn a_chamfer_round_a_slot_in_a_cylinder_has_its_size_in_the_middle_of_the_round_ends() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (y, half, pi) = (15.0, 0.5, std::f64::consts::PI);
+    let line = |start, end| Curve::Line { start, end };
+    let end = |z: f64, start: f64| Curve::Arc {
+        center: [0.0, y, z],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: half,
+        start,
+        end: start + pi,
+    };
+    let outline = [
+        line([half, y, 6.0], [half, y, 8.0]),
+        end(8.0, 0.0),
+        line([-half, y, 8.0], [-half, y, 6.0]),
+        end(6.0, pi),
+    ];
+    let combine =
+        |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    let up = [0.0, 1.0, 0.0];
+    let tool = extrude(&outline, up, 15.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let core = solidcore_ops::make_cylinder([0.0, 0.0, -9.0], 21.0, 40.0).unwrap();
+    let tool = combine(tool, core, BooleanOp::Subtract);
+    let cylinder = solidcore_ops::make_cylinder([0.0; 3], 22.0, 20.0).unwrap();
+    let before = combine(cylinder, tool, BooleanOp::Subtract);
+    let within = |b: &Body, corner: [f64; 3], size: [f64; 3]| {
+        let slab = make_box(corner, size).unwrap();
+        combine(b.copy().unwrap(), slab, BooleanOp::Intersect)
+            .volume(1e-10)
+            .unwrap()
+    };
+    for (r, size) in [(22.0_f64, 0.2_f64), (22.0, 0.1), (21.0, 0.2), (21.0, 0.1)] {
+        let what = format!("{size} on the edge at radius {r}");
+        let after = before.copy().unwrap();
+        let picked = edge_at(&after, [-half, det::sqrt(r * r - half * half), 7.0]);
+        let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+        assert_eq!(chain.members.len(), 4, "{what}");
+        let second = ChamferSecond::Distance(size);
+        chamfer_sides_facing(&after, &chain.members, size, second, up)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+
+        // taken off at the rim, filled in at the floor; on a side the triangle of the two chords
+        // and, off or on, the piece between the cylinder's chord and its arc
+        let off = if r > 21.5 { 1.0 } else { -1.0 };
+        let (f, d) = (det::asin(half / r), det::asin(size / 2.0 / r));
+        let plain = size * size / 2.0;
+        let on_a_side =
+            plain * det::cos(f + off * d) + off * r * r / 2.0 * (2.0 * d - det::sin(2.0 * d));
+        let thin = 0.02;
+        for (want, at, slab, length, close) in [
+            (on_a_side, [-3.0, 20.0, 6.5], [3.0, 5.0, 1.0], 1.0, 6e-3),
+            (
+                plain,
+                [-thin / 2.0, 20.0, 8.2],
+                [thin, 5.0, 3.0],
+                thin,
+                2e-4,
+            ),
+        ] {
+            let taken = off * (within(&before, at, slab) - within(&after, at, slab)) / length;
+            assert!(
+                (taken / want - 1.0).abs() < close,
+                "{what}: {taken} by the mm, not {want}"
+            );
+        }
+    }
+}
