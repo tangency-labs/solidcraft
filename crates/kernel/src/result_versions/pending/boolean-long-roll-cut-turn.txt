@@ -1,1 +1,1 @@
-boolean: cuts near one end of a long roll no longer move the turn used to read a later cut at the other end; open cut chains use their angular extent before runs along older edges are removed
+boolean: cuts near one end of a long roll no longer move the turn used to read a later cut at the other end; open cut chains use their angular extent before runs along older edges are removed; a cut that carries on an older one's wall through the end of a roll is kept in the sheet
