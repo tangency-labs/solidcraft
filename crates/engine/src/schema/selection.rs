@@ -61,6 +61,8 @@ impl JsonSchema for SelectionItem {
             "edge",
             "face",
             "cut_face",
+            "cut_edge",
+            "cut_vertex",
             "feature",
             "sketch_curve",
             "sketch_point",
