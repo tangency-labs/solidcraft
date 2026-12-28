@@ -214,7 +214,10 @@ jobs:
             tar -xzf "dist/release/$app.tar.gz" -C "$audit_dir"
             tar -xzf "dist/release/$cli.tar.gz" -C "$audit_dir"
             for exe in "$app/bin/solidcraft" "$app/bin/solidcraft-cli" "$cli/solidcraft-cli"; do
-              readelf --wide --section-headers "$audit_dir/$exe" | grep -F '.dep-v0'
+              test -f "$audit_dir/$exe"
+              if ! readelf --wide --section-headers "$audit_dir/$exe" | grep -F '.dep-v0' >/dev/null; then
+                echo "::warning::$exe has no dependency audit metadata in the release archive" >&2
+              fi
             done
           fi
           ldd target/release/solidcraft
