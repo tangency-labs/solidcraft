@@ -4357,3 +4357,83 @@ fn a_cut_that_ends_with_a_bend_at_a_torn_relief_takes_the_bend() {
         }
     }
 }
+
+/// The plate of [`plate`], drawn as a base flange.
+fn base_plate() -> Session {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    s
+}
+
+/// #42939: a slot inside a frame was lost, without a message, when one cut took both: the piece
+/// inside the frame came back whole. So was everything inside the outer one of two frames, one in
+/// the other. Areas by hand: the frame 80 x 40 less 74 x 34, the one inside it 60 x 20 less
+/// 56 x 16, the slot 40 x 3, a notch 5 x 4 in the plate's edge.
+#[test]
+fn a_slot_inside_a_cut_frame_is_cut_with_it() {
+    type Rect = [[f64; 2]; 2];
+    let frame: [Rect; 2] = [[[10.0, 10.0], [90.0, 50.0]], [[13.0, 13.0], [87.0, 47.0]]];
+    let inner: [Rect; 2] = [[[20.0, 20.0], [80.0, 40.0]], [[22.0, 22.0], [78.0, 38.0]]];
+    let slot: Rect = [[30.0, 28.0], [70.0, 31.0]];
+    let notch: Rect = [[-5.0, 20.0], [5.0, 24.0]];
+    let cases: [(&str, Vec<Rect>, f64); 6] = [
+        ("a slot in a frame", vec![frame[0], frame[1], slot], 684.0 + 120.0),
+        ("the slot drawn first", vec![slot, frame[0], frame[1]], 684.0 + 120.0),
+        ("a slot in a frame in a frame", vec![frame[0], frame[1], inner[0], inner[1], slot], 684.0 + 304.0 + 120.0),
+        ("a slot in a frame, and a notch", vec![frame[0], frame[1], slot, notch], 684.0 + 120.0 + 20.0),
+        ("a frame alone", frame.to_vec(), 684.0),
+        ("a slot alone", vec![slot], 120.0),
+    ];
+    let cut = |s: &mut Session, rects: &[Rect]| {
+        run(s, "sketch.create", json!({"plane": "XY", "offset": -1, "name": "Cut"}));
+        for [p0, p1] in rects {
+            run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        }
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Cut", "distance": 4, "operation": "cut"}));
+    };
+    for (sheet, made) in [("converted", plate as fn() -> Session), ("a base flange", base_plate)] {
+        for (what, rects, area) in &cases {
+            let mut s = made();
+            cut(&mut s, rects);
+            let want = 12000.0 - area * T;
+            assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{sheet}, {what}: {} vs {want}", exact_volume(&s));
+            // Cut in the flat, and folded again.
+            let mut s = made();
+            run(&mut s, "sheet.flange", json!({"edges": [[100, 30, T]], "height": 20}));
+            let want = exact_volume(&s) - area * T;
+            run(&mut s, "sheet.unfold", json!({}));
+            cut(&mut s, rects);
+            run(&mut s, "sheet.refold", json!({}));
+            assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{sheet}, {what}, unfolded: {} vs {want}", exact_volume(&s));
+        }
+        // The frame and the slot as bodies that one Combine cuts with.
+        let mut s = made();
+        run(&mut s, "solid.box", json!({"corner": [10, 10, -1], "length": 80, "width": 40, "height": 4, "operation": "new", "body_name": "Frame"}));
+        run(&mut s, "solid.box", json!({"corner": [13, 13, -1], "length": 74, "width": 34, "height": 4, "operation": "cut", "targets": ["Frame"]}));
+        run(&mut s, "solid.box", json!({"corner": [30, 28, -1], "length": 40, "width": 3, "height": 4, "operation": "new", "body_name": "Slot"}));
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Frame", "Slot"], "operation": "cut"}));
+        let want = 12000.0 - (684.0 + 120.0) * T;
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{sheet}, combined: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// `sheet-slot-in-a-cut-frame-lost-0.76.0.sc` is the converted plate of
+/// [`a_slot_inside_a_cut_frame_is_cut_with_it`] with the frame and the slot in one cut, as the
+/// 0.76.0 release saved it, the slot's 240 mm³ still there: it opens as saved, says that it came
+/// out differently, and Undo shows it with the slot.
+#[test]
+fn a_design_saved_without_the_slot_in_its_frame_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-slot-in-a-cut-frame-lost-0.76.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    assert!((exact_volume(&old) - 10632.0).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 10392.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
+}

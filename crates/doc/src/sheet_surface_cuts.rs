@@ -1323,11 +1323,20 @@ fn inside_by_loops(a: &[Region2], b: &[Region2], tol: f64) -> bool {
     a.iter().all(|x| b.iter().any(|y| holds(x, y)) || x.outer.segs.first().is_some_and(|s| new_hole_at(s.start())))
 }
 
+/// The innermost of `loops` round `at`, none where no loop goes round it. The loops of what a cut
+/// took and left don't cross, so those round one point lie inside each other, and the innermost
+/// is the one with the least area.
+fn innermost(loops: &[Loop2], at: Vec2) -> Option<usize> {
+    let round = loops.iter().enumerate().filter(|(_, l)| holds(l, at));
+    round.map(|(k, l)| (k, l.signed_area().abs())).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k)
+}
+
 /// What `footprint` loses to `near` (`footprint` − `near`), read off their loops where `near` is
 /// `footprint` with holes cut in it and pieces left inside them: each new hole is a region gone,
-/// less the pieces inside it. None where the loops don't say so (a cut through an outline).
+/// less the pieces inside it, and so is each hole of such a piece (a slot inside a cut frame,
+/// #42939). None where the loops don't say so (a cut through an outline).
 fn gone_by_loops(footprint: &[Region2], near: &[Region2], tol: f64) -> Option<Vec<Region2>> {
-    let mut gone: Vec<Region2> = Vec::new();
+    let mut gone: Vec<Loop2> = Vec::new();
     let mut islands: Vec<&Region2> = Vec::new();
     let mut matched = vec![false; footprint.len()];
     for x in near {
@@ -1340,18 +1349,19 @@ fn gone_by_loops(footprint: &[Region2], near: &[Region2], tol: f64) -> Option<Ve
             return None;
         }
         matched[k] = true;
-        gone.extend(x.holes.iter().filter(|h| !y.holes.iter().any(|k| same_loop(h, k, tol))).map(|h| Region2 { outer: h.ccw(), holes: Vec::new() }));
+        gone.extend(x.holes.iter().filter(|h| !y.holes.iter().any(|k| same_loop(h, k, tol))).map(Loop2::ccw));
     }
     if !matched.iter().all(|m| *m) {
         return None;
     }
+    gone.extend(islands.iter().flat_map(|island| &island.holes).map(Loop2::ccw));
     // Each piece left inside a new hole is a hole of what is gone there.
+    let mut left: Vec<Vec<Loop2>> = vec![Vec::new(); gone.len()];
     for island in islands {
         let at = island.outer.segs.first()?.start();
-        let g = gone.iter_mut().find(|g| holds(&g.outer, at))?;
-        g.holes.push(island.outer.ccw().reversed());
+        left.get_mut(innermost(&gone, at)?)?.push(island.outer.ccw().reversed());
     }
-    Some(gone)
+    Some(gone.into_iter().zip(left).map(|(outer, holes)| Region2 { outer, holes }).collect())
 }
 
 /// Whether region `g` reaches within `near` of the outline of any of `of`.
@@ -2615,26 +2625,25 @@ fn left(
 ) -> std::result::Result<Left, String> {
     let outline = |t: &Region2| Region2 { outer: t.outer.clone(), holes: Vec::new() };
     if !through.is_empty() && through.iter().all(|t| holds_clear(region, &outline(t))) {
-        let mut out = region.clone();
-        out.holes.extend(through.iter().map(|t| t.outer.ccw().reversed()));
         // What a cut goes round (a letter's counter) is parted from the panel, with any other
-        // cut inside it a hole of it.
-        let parted = through
-            .iter()
-            .flat_map(|t| &t.holes)
-            .map(|h| {
-                let outer = h.ccw();
-                let holes = through
-                    .iter()
-                    .filter(|o| o.outer.segs.first().is_some_and(|g| holds(&outer, g.start())))
-                    .map(|o| o.outer.ccw().reversed())
-                    .collect();
-                Region2 { outer, holes }
-            })
-            .collect();
+        // cut inside it a hole of it, and no hole of the panel's.
+        let counters: Vec<Loop2> = through.iter().flat_map(|t| &t.holes).map(Loop2::ccw).collect();
+        let mut parted: Vec<Region2> = counters.iter().map(|h| Region2 { outer: h.clone(), holes: Vec::new() }).collect();
+        let mut out = region.clone();
+        let mut own = Vec::with_capacity(through.len());
+        for t in through {
+            let hole = t.outer.ccw().reversed();
+            let round = t.outer.segs.first().and_then(|g| innermost(&counters, g.start()));
+            if let Some(piece) = round.and_then(|k| parted.get_mut(k)) {
+                piece.holes.push(hole);
+            } else {
+                out.holes.push(hole);
+                own.push(t);
+            }
+        }
         let mut origins = origins;
         let mut history_work = crate::sheet::FlatWork::new();
-        for t in through {
+        for t in own {
             if history_work.charge_history(
                 t.outer
                     .segs
