@@ -1192,6 +1192,8 @@ impl Default for FairOptions {
 /// so where rounding leaves it a hair below zero the true value is zero: it is reported as zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FairReport {
+    /// Faces left unchanged because their boundary constraints hold every control point.
+    pub held_faces: usize,
     /// The fairness energy of the input, in the parameter units of the net's own knots.
     pub energy_before: f64,
     /// The fairness energy of the result: never more than `energy_before`, and equal to it only

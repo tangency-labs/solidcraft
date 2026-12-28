@@ -543,6 +543,277 @@ pub fn split_knots(knots: &[f64], degree: usize) -> Result<(), SpacingFault> {
     Ok(())
 }
 
+/// How often [`trim_support`] halves a piece of a trim between two of its own knots: enough that
+/// a trim right across a net of a hundred spans is followed span by span.
+const TRIM_HALVINGS: u32 = 8;
+
+/// The control points of a net (u fastest) that must stay for the given trim curves to stay on
+/// the surface. Every other control point may move, by up to `d`, and no trim leaves the
+/// surface by more than `drift * d`.
+///
+/// A trim is cut at its knots and halved until a piece lies between two neighbouring knots of
+/// the surface each way ([`TRIM_HALVINGS`] times at most). The piece lies in the box of its
+/// control points, and basis function `i` is zero outside `[knots[i], knots[i + degree + 1]]`
+/// (Piegl and Tiller, *The NURBS Book*, 2nd ed., section 2.2), so the control points whose
+/// functions reach the box are the ones the piece hangs on.
+///
+/// A side of a box within a hair of a knot is taken as on it. The outer sides of an untrimmed
+/// face then hold their own row only, also where their curves are a rounding off. The hair is
+/// `h * drift / (4 p)`, `h` the shortest span: the control points left free by it all have
+/// functions that vanish at the knot, and a spline of degree `p` whose coefficients are at most
+/// `d` changes by at most `2 p * d / h` per unit of its parameter, in each of the two
+/// directions. For a rational net the caller divides `drift` by its largest over its smallest
+/// weight.
+///
+/// # Errors
+/// A malformed knot vector or net, a control point not finite, or a weight not positive.
+pub fn trim_support<'a>(
+    degree: [usize; 2],
+    knots: [&[f64]; 2],
+    count: [usize; 2],
+    curves: impl Iterator<Item = &'a cad_values::brep::Curve2>,
+    drift: f64,
+) -> Result<Vec<bool>, crate::spline::SplineError> {
+    use crate::spline::{check_knots, invalid};
+    let [cu, cv] = count;
+    let total = cu
+        .checked_mul(cv)
+        .filter(|&n| n <= crate::spline::MAX_SURFACE_POINTS);
+    let Some(total) = total else {
+        return invalid("the trim's surface net is too large");
+    };
+    if !(drift.is_finite() && drift >= 0.0) {
+        return invalid("the trim's drift is not a number of at least zero");
+    }
+    let mut axes = Vec::new();
+    for ((&p, &c), &k) in degree.iter().zip(&count).zip(&knots) {
+        if !(1..=MAX_SPLINE_DEGREE).contains(&p) || c <= p || k.len().checked_sub(p + 1) != Some(c)
+        {
+            return invalid("the trim's surface knots do not fit its control net");
+        }
+        check_knots(k)?;
+        let (Some(&lo), Some(&hi)) = (k.get(p), k.get(c)) else {
+            return invalid("the trim's surface knots do not fit its control net");
+        };
+        if lo >= hi {
+            return invalid("the trim's surface parameter range is empty");
+        }
+        let shortest = k
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] if a < b => Some(b - a),
+                _ => None,
+            })
+            .fold(f64::INFINITY, f64::min);
+        #[allow(clippy::cast_precision_loss)] // at most MAX_SPLINE_DEGREE
+        let hair = shortest * drift.min(1.0) / (4.0 * p as f64);
+        axes.push(TrimAxis {
+            knots: k,
+            degree: p,
+            domain: [lo, hi],
+            hair: hair.max(16.0 * f64::EPSILON * lo.abs().max(hi.abs())),
+        });
+    }
+    let [along_u, along_v] = axes.as_slice() else {
+        return invalid("the trim's surface has two directions");
+    };
+    let mut held = vec![false; total];
+    for curve in curves {
+        let mut pieces: Vec<(Vec<[f64; 4]>, u32)> = trim_pieces(curve)?
+            .into_iter()
+            .map(|piece| (piece, TRIM_HALVINGS))
+            .collect();
+        while let Some((piece, left)) = pieces.pop() {
+            let [u, v] = trim_box(&piece)?;
+            let (u, v) = (along_u.on_knots(u), along_v.on_knots(v));
+            if left > 0 && (along_u.crosses_a_knot(u) || along_v.crosses_a_knot(v)) {
+                let [first, second] = halves(&piece);
+                pieces.push((first, left - 1));
+                pieces.push((second, left - 1));
+                continue;
+            }
+            let us = along_u.reaching(u);
+            for j in along_v.reaching(v) {
+                for &i in &us {
+                    if let Some(point) = held.get_mut(j * cu + i) {
+                        *point = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// One direction of the net [`trim_support`] reads.
+struct TrimAxis<'a> {
+    knots: &'a [f64],
+    degree: usize,
+    domain: [f64; 2],
+    /// How far off a knot still counts as on it.
+    hair: f64,
+}
+
+impl TrimAxis<'_> {
+    /// `range` inside the domain, each end on the nearest knot within a hair of it.
+    fn on_knots(&self, range: [f64; 2]) -> [f64; 2] {
+        let [lo, hi] = self.domain;
+        range.map(|x| {
+            let x = x.max(lo).min(hi);
+            self.knots
+                .iter()
+                .copied()
+                .filter(|k| (k - x).abs() <= self.hair)
+                .min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs()))
+                .unwrap_or(x)
+        })
+    }
+
+    /// Whether a knot lies inside `range`, not at its ends.
+    fn crosses_a_knot(&self, [a, b]: [f64; 2]) -> bool {
+        self.knots.iter().any(|&k| a < k && k < b)
+    }
+
+    /// The basis functions that are not zero everywhere on `range`.
+    fn reaching(&self, [a, b]: [f64; 2]) -> Vec<usize> {
+        use crate::spline::{local_basis, Side};
+        self.knots
+            .windows(self.degree + 2)
+            .enumerate()
+            .filter(|(_, local)| {
+                let at = |t: f64| {
+                    let side = if t >= self.domain[1] {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    };
+                    local_basis(local, t, side, 0)
+                        .first()
+                        .is_some_and(|&x| x != 0.0)
+                };
+                let overlaps = matches!(
+                    (local.first(), local.last()),
+                    (Some(lo), Some(hi)) if a < b && lo < &b && hi > &a && lo < hi
+                );
+                // at a repeated knot a function can start with a jump, right at an end
+                overlaps || at(a) || at(b)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+/// The Bezier pieces of a trim between its own knots, as homogeneous `[u w, v w, 0, w]`.
+fn trim_pieces(
+    curve: &cad_values::brep::Curve2,
+) -> Result<Vec<Vec<[f64; 4]>>, crate::spline::SplineError> {
+    use crate::spline::{invalid, SplineError};
+    use cad_values::brep::Curve2;
+    let (knots, row): (&[f64], Vec<[f64; 4]>) = match curve {
+        Curve2::Spline { knots, points } => (
+            knots,
+            points.iter().map(|&[u, v]| [u, v, 0.0, 1.0]).collect(),
+        ),
+        Curve2::RationalSpline { knots, homogeneous } => (
+            knots,
+            homogeneous
+                .iter()
+                .map(|&[u, v, w]| [u, v, 0.0, w])
+                .collect(),
+        ),
+    };
+    if row
+        .iter()
+        .any(|&[u, v, _, w]| !u.is_finite() || !v.is_finite() || !w.is_finite() || w <= 0.0)
+    {
+        return invalid("a trim needs finite control points and positive weights");
+    }
+    let degree = knots.len().checked_sub(row.len() + 1);
+    let Some(degree) = degree.filter(|p| (1..=MAX_SPLINE_DEGREE).contains(p)) else {
+        return invalid("a trim's knots do not fit its control points");
+    };
+    let Some(domain) = knots.get(degree..=row.len()) else {
+        return invalid("a trim's knots do not fit its control points");
+    };
+    let mut pieces = Vec::new();
+    for span in domain.windows(2) {
+        if let &[a, b] = span {
+            if a < b {
+                let (_, piece) = crate::parameter_line::restrict_row(degree, knots, &row, [a, b])
+                    .map_err(|e| {
+                    SplineError::Invalid(format!("a trim between its knots: {e}"))
+                })?;
+                pieces.push(piece);
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return invalid("a trim has no length in its parameter");
+    }
+    Ok(pieces)
+}
+
+/// The two halves of a Bezier piece (de Casteljau at the middle).
+fn halves(piece: &[[f64; 4]]) -> [Vec<[f64; 4]>; 2] {
+    let mut row = piece.to_vec();
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    while let (Some(&a), Some(&b)) = (row.first(), row.last()) {
+        first.push(a);
+        second.push(b);
+        row = row
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => Some([0, 1, 2, 3].map(|i| 0.5 * a[i] + 0.5 * b[i])),
+                _ => None,
+            })
+            .collect();
+    }
+    second.reverse();
+    [first, second]
+}
+
+/// The box of a piece's control points, `[u, v]` each from its least to its greatest. With
+/// positive weights the piece lies inside it.
+fn trim_box(piece: &[[f64; 4]]) -> Result<[[f64; 2]; 2], crate::spline::SplineError> {
+    let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+    for &[u, v, _, w] in piece {
+        for ([lo, hi], x) in bounds.iter_mut().zip([u / w, v / w]) {
+            *lo = lo.min(x);
+            *hi = hi.max(x);
+        }
+    }
+    if bounds.iter().flatten().any(|x| !x.is_finite()) {
+        return crate::spline::invalid("a trim's control points are out of range");
+    }
+    Ok(bounds)
+}
+
+/// The farthest a returned control point moved, measured on the two stored Cartesian nets.
+/// `None` when their shapes differ or a distance is not finite.
+#[must_use]
+pub fn control_movement<const N: usize>(
+    before: &crate::Grid<[f64; N]>,
+    after: &crate::Grid<[f64; N]>,
+) -> Option<f64> {
+    if before.count() != after.count() {
+        return None;
+    }
+    let mut movement = 0.0_f64;
+    for (a, b) in before.cells().iter().zip(after.cells()) {
+        let distance = a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| (b - a) * (b - a))
+            .sum::<f64>()
+            .sqrt();
+        if !distance.is_finite() {
+            return None;
+        }
+        movement = movement.max(distance);
+    }
+    Some(movement)
+}
+
 #[cfg(test)]
 #[path = "net_tests.rs"]
 mod tests;

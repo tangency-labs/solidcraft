@@ -1031,6 +1031,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 report.steps,
                 report.movement
             ));
+            if report.held_faces > 0 {
+                append_warning(warning, "Some faces stayed as they were: their edges hold every control point.".into());
+            }
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet, ..ModelBody::new(mb.name, faired, mb.feature) };
             }

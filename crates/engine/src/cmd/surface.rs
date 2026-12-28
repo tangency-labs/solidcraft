@@ -17936,6 +17936,81 @@ mod tests {
         assert!(moved.iter().all(|by| (by - moved[0]).abs() < 1e-9), "{moved:?}");
     }
 
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn fairing_the_wavy_sheet_keeps_its_round_hole_on_the_finished_surface() {
+        // The reported 30 x 30 sheet. A cubic point uses only the controls whose knot
+        // supports contain its parameters. Holding those along the trim makes its expected
+        // movement exactly zero; the finished body's own tolerance bounds its edge/face gap.
+        for holes in [vec![(15, 5)], vec![(15, 14)], vec![(8, 3), (22, 3)]] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "SS", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [5, 3], [10, -2], [15, 4], [20, -1], [25, 3], [30, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SS", "distance": 30, "body_name": "S", "curves": ["s1"]}));
+            run(
+                &mut s,
+                "surface.rebuild",
+                json!({"body": "S", "faces": [[0, 0, 15]], "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 6}, "tolerance": 0.5}),
+            );
+            run(&mut s, "sketch.create", json!({"name": "H", "plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            for &(x, radius) in &holes {
+                run(&mut s, "sketch.circle.center", json!({"center": [x, 15], "radius": radius}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.trim", json!({"body": "S", "curves": {"sketch": "H"}, "keep": [0, 0, 1]}));
+            let before = s.world_state().unwrap().body("S").unwrap().body.clone();
+            let reply = run(&mut s, "surface.fair", json!({"body": "S", "strength": 1, "iterations": 20, "tolerance": 1}));
+            let after = s.world_state().unwrap().body("S").unwrap().body.clone();
+            let check = |body: &kernel::Body| {
+                let face = kernel::face_geometry(body, 0).unwrap();
+                assert_eq!(face.loops.len(), 1 + holes.len(), "the outer boundary and round holes are retained");
+                let tolerance = body.record().tolerance;
+                for (li, edges) in face.loops.iter().enumerate() {
+                    for edge in edges {
+                        for k in 0..=24 {
+                            let (point, _) = edge.at(f64::from(k) / 24.0).unwrap();
+                            assert!(face.parameters(point, None, tolerance).is_ok(), "loop {li}, point {k}, tolerance {tolerance}");
+                        }
+                    }
+                }
+            };
+            check(&before);
+            check(&after);
+            let edge_points = |body: &kernel::Body| body.edges(0.01).unwrap().into_iter().map(|e| e.points).collect::<Vec<_>>();
+            assert_eq!(edge_points(&before), edge_points(&after));
+            assert!(reply["warning"].as_str().unwrap().contains("faired 1 face(s)"), "{reply}");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            check(&cold.world_state().unwrap().body("S").unwrap().body);
+        }
+    }
+
+    /// `fair-wavy-sheet-with-a-hole-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`)
+    /// from the first sheet above. The release moved the surface away under the hole's edge. It opens as
+    /// saved, says that the sheet came out differently, and Undo shows the hole's edge on its surface.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_faired_sheet_with_a_hole_saved_by_0_75_0_is_said_and_made_again() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fair-wavy-sheet-with-a-hole-0.75.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        // Of 25 points along each edge, how many the surface under them no longer reaches.
+        let off = |s: &Session| {
+            let body = s.world_state().unwrap().body("S").unwrap().body.clone();
+            let face = kernel::face_geometry(&body, 0).unwrap();
+            let tolerance = body.record().tolerance;
+            let points = face.loops.iter().flatten().flat_map(|e| (0..=24).map(|k| e.at(f64::from(k) / 24.0).unwrap().0));
+            points.filter(|&p| face.parameters(p, None, tolerance).is_err()).count()
+        };
+        assert!(off(&opened) > 0, "0.75.0 left the hole's edge off the surface");
+        let saved = area(&opened, "S");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("S came out differently"), "{said}");
+        assert_eq!(area(&opened, "S"), saved, "kept as 0.75.0 saved it");
+        run(&mut opened, "edit.undo", json!({}));
+        assert_eq!(off(&opened), 0, "every edge lies on the surface again");
+    }
+
     /// Surface Fair on the fitted B-spline face of a patch on a rim that is not planar (a box's
     /// top cut away by a sideways cylinder): the face is smoothed in place, its edges do not move
     /// at all, the reply carries the energy before and after, undo, redo and a cold reopen keep

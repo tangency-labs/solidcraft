@@ -1,5 +1,206 @@
 use super::*;
 
+#[test]
+fn trim_support_uses_the_complete_control_polygon_and_the_local_knot_spans() {
+    use cad_values::brep::Curve2;
+    // Cubics on [0, 8], eleven controls: support i is [k_i, k_{i+4}]. A trim
+    // confined to (3, 4) therefore holds exactly indices 3..=6 in that direction.
+    let knots = vec![0., 0., 0., 0., 1., 2., 3., 4., 5., 6., 7., 8., 8., 8., 8.];
+    let curve = Curve2::Spline {
+        knots: vec![0., 0., 0., 1., 1., 1.],
+        points: vec![[3.25, 3.25], [3.75, 3.75], [3.25, 3.25]],
+    };
+    let held = trim_support(
+        [3, 3],
+        [&knots, &knots],
+        [11, 11],
+        std::iter::once(&curve),
+        0.0,
+    )
+    .unwrap();
+    for j in 0..11 {
+        for i in 0..11 {
+            assert_eq!(
+                held[j * 11 + i],
+                (3..=6).contains(&i) && (3..=6).contains(&j)
+            );
+        }
+    }
+    // Weights 1, 2, 1 pull the middle to (3.25 + 2*12.5 + 3.25) / 4 over (1 + 4 + 1) / 4 = 5.25,
+    // the farthest the curve goes, while its middle control point lies at 6.25: span (5, 6) is
+    // reached and (6, 7) is not.
+    let bowed = Curve2::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous: vec![[3.25, 3.25, 1.], [12.5, 12.5, 2.], [3.25, 3.25, 1.]],
+    };
+    let held = trim_support(
+        [3, 3],
+        [&knots, &knots],
+        [11, 11],
+        std::iter::once(&bowed),
+        0.0,
+    )
+    .unwrap();
+    assert!(held[8 * 11 + 8]); // control 8 starts at 5
+    assert!(!held[9 * 11 + 9]); // control 9 starts at 6
+                                // At a fully repeated knot, the basis on its right can be non-zero exactly
+                                // at the upper endpoint of the box even without an open-span overlap.
+    let split = vec![0., 0., 0., 0., 1., 1., 1., 1., 2., 2., 2., 2.];
+    let end = Curve2::Spline {
+        knots: vec![0., 0., 1., 1.],
+        points: vec![[0.5, 0.5], [1., 1.]],
+    };
+    let held = trim_support([3, 3], [&split, &split], [8, 8], std::iter::once(&end), 0.0).unwrap();
+    assert!(held[4 * 8 + 4]);
+}
+
+#[test]
+fn trim_support_keeps_natural_sides_to_their_existing_rows() {
+    use cad_values::brep::Curve2;
+    let knots = vec![0., 0., 0., 0., 1., 2., 3., 4., 4., 4., 4.];
+    for (u, row) in [(0., 0), (4., 6)] {
+        let side = Curve2::Spline {
+            knots: vec![0., 0., 1., 1.],
+            points: vec![[u, 0.], [u, 4.]],
+        };
+        let held = trim_support(
+            [3, 3],
+            [&knots, &knots],
+            [7, 7],
+            std::iter::once(&side),
+            0.0,
+        )
+        .unwrap();
+        for j in 0..7 {
+            for i in 0..7 {
+                assert_eq!(held[j * 7 + i], i == row);
+            }
+        }
+    }
+    // A side inside the natural rectangle at u = 1.5 needs four entire rows,
+    // not the single row held at u = 0.
+    let side = Curve2::Spline {
+        knots: vec![0., 0., 1., 1.],
+        points: vec![[1.5, 0.], [1.5, 4.]],
+    };
+    let held = trim_support(
+        [3, 3],
+        [&knots, &knots],
+        [7, 7],
+        std::iter::once(&side),
+        0.0,
+    )
+    .unwrap();
+    for j in 0..7 {
+        for i in 0..7 {
+            assert_eq!(held[j * 7 + i], (1..=4).contains(&i));
+        }
+    }
+}
+
+/// A circle of radius 3.9 about (4, 4) in the net above, as four rational quarters. Control point
+/// (5, 5) works on [2, 6] x [2, 6], whose corners are 2 sqrt(2) = 2.83 from the middle: inside the
+/// circle, so it is free, though the circle's own box covers it. Control point (4, 4) works on
+/// [1, 5] x [1, 5], whose corner is 3 sqrt(2) = 4.24 away: the circle runs through it.
+#[test]
+fn trim_support_leaves_the_middle_of_a_large_hole_free() {
+    use cad_values::brep::Curve2;
+    let knots = vec![0., 0., 0., 0., 1., 2., 3., 4., 5., 6., 7., 8., 8., 8., 8.];
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let homogeneous = [
+        [1., 0.],
+        [1., 1.],
+        [0., 1.],
+        [-1., 1.],
+        [-1., 0.],
+        [-1., -1.],
+        [0., -1.],
+        [1., -1.],
+        [1., 0.],
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, [x, y])| {
+        let w = if i % 2 == 0 { 1.0 } else { half };
+        [(4.0 + 3.9 * x) * w, (4.0 + 3.9 * y) * w, w]
+    })
+    .collect();
+    let circle = Curve2::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+        homogeneous,
+    };
+    let held = trim_support(
+        [3, 3],
+        [&knots, &knots],
+        [11, 11],
+        std::iter::once(&circle),
+        1e-7,
+    )
+    .unwrap();
+    assert!(!held[5 * 11 + 5]);
+    assert!(held[4 * 11 + 4]);
+}
+
+/// A side a rounding off the net's own, and one as far off as a trim may drift: `drift` 1e-6 on
+/// spans of 1 and degree 3 is a hair of 1e-6 / 12 = 8.3e-8. Both hold their row alone. A side a
+/// millionth in, more than the hair, holds the four rows that reach it.
+#[test]
+fn trim_support_takes_a_side_a_hair_off_its_knot_as_on_it() {
+    use cad_values::brep::Curve2;
+    let knots = vec![0., 0., 0., 0., 1., 2., 3., 4., 4., 4., 4.];
+    for (u, rows) in [(1e-14, 1), (-1e-14, 1), (8e-8, 1), (1e-6, 4)] {
+        let side = Curve2::Spline {
+            knots: vec![0., 0., 1., 1.],
+            points: vec![[u, 0.], [u, 4.]],
+        };
+        let held = trim_support(
+            [3, 3],
+            [&knots, &knots],
+            [7, 7],
+            std::iter::once(&side),
+            1e-6,
+        )
+        .unwrap();
+        for j in 0..7 {
+            for i in 0..7 {
+                assert_eq!(
+                    held[j * 7 + i],
+                    i < rows,
+                    "side at {u}, control point {i}, {j}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn trim_support_refuses_hostile_bounds_and_dimensions() {
+    use cad_values::brep::Curve2;
+    let knots = [0., 0., 1., 1.];
+    for w in [0., -1., f64::NAN, f64::INFINITY] {
+        let curve = Curve2::RationalSpline {
+            knots: knots.to_vec(),
+            homogeneous: vec![[1., 1., w]; 2],
+        };
+        assert!(trim_support(
+            [1, 1],
+            [&knots, &knots],
+            [2, 2],
+            std::iter::once(&curve),
+            0.0
+        )
+        .is_err());
+    }
+    assert!(trim_support(
+        [1, 1],
+        [&knots, &knots],
+        [usize::MAX, 0],
+        std::iter::empty(),
+        0.0
+    )
+    .is_err());
+}
+
 fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|x| x.to_bits()).collect()
 }
