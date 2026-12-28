@@ -2889,7 +2889,7 @@ fn cut_ends(cut: &Body) -> Result<Vec<(usize, Vec<Vec3>)>> {
     let (ops, order) = &*form;
     let mut ends = Vec::new();
     for i in boundary_edges(cut).into_iter().filter(|i| made.contains(i)) {
-        let along = ops.edge_points(order, i, GROW_SAMPLES).map_err(|err| failed("stop", err.to_string()))?;
+        let along = ops.edge_points(order, i, GROW_SAMPLES).map_err(|err| crate::body::ops_failure("stop", err))?;
         ends.push((i, along.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect()));
     }
     Ok(ends)
@@ -2965,13 +2965,13 @@ fn places_between(out: &Body, edge: usize, target: &Body, border: &[usize], reac
                 }
             }
         }
-        let middle = target_ops.edge_points(target_order, b, 1).map_err(|err| failed("stop", err.to_string()))?;
+        let middle = target_ops.edge_points(target_order, b, 1).map_err(|err| crate::body::ops_failure("stop", err))?;
         for p in ends.chain(middle.into_iter().map(|[x, y, z]| Vec3::new(x, y, z))).chain(nearest.map(|c| c.from)) {
-            let near = ops.edge_closest_point(order, edge, [p.x, p.y, p.z]).map_err(|err| failed("stop", err.to_string()))?;
+            let near = ops.edge_closest_point(order, edge, [p.x, p.y, p.z]).map_err(|err| crate::body::ops_failure("stop", err))?;
             at.extend(near.map(|c| c.parameter));
         }
     }
-    let at = ops.edge_points_between(order, edge, &at).map_err(|err| failed("stop", err.to_string()))?;
+    let at = ops.edge_points_between(order, edge, &at).map_err(|err| crate::body::ops_failure("stop", err))?;
     Ok(Places { at: at.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect(), missing })
 }
 
@@ -3020,7 +3020,7 @@ impl FarEnd {
             else {
                 continue;
             };
-            let inside = ops.edge_points(order, i, GROW_SAMPLES).map_err(|err| failed("stop", err.to_string()))?;
+            let inside = ops.edge_points(order, i, GROW_SAMPLES).map_err(|err| crate::body::ops_failure("stop", err))?;
             let along = std::iter::once(a).chain(inside.into_iter().map(|[x, y, z]| Vec3::new(x, y, z))).chain([b]);
             let off: Vec<Vec3> = along.filter(|p| body.face_at(*p, tol).is_none()).collect();
             if !off.is_empty() {

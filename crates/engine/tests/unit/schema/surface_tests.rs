@@ -1110,8 +1110,13 @@ fn natural_extends_beside_a_rib_saved_by_0_73_0_rebuild_as_saved() {
         opened.execute("doc.open", &json!({"path": path})).unwrap();
         let shown = measure(&mut opened);
         assert!((shown - want).abs() < 1e-6, "{file}: shown as saved: {shown}");
+        assert!(opened.model.recomputed == 0 && opened.rechecking(), "{file}: shown as saved at once, and compared with a rebuild");
         let said = opened.settle_recheck(true).join(" ");
         assert!(said.is_empty(), "{file}: {said:?}");
+        assert!(
+            !opened.rechecking() && opened.model.results.iter().all(|r| r.result_tag().is_some()),
+            "{file}: the rebuild was not made, or not taken"
+        );
         let now = measure(&mut opened);
         assert!((now - want).abs() < 1e-6, "{file}: rebuilt: {now}");
         // Computed again from its own history, not taken from the file.
