@@ -4001,14 +4001,17 @@ mod tests {
         let small_volume = top_volume + 30.0 * small * small * (1.0 - PI / 4.0);
         for (mirrored, reversed, level) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
             let (from, to, low, high) = if mirrored { (-20.0, 0.0, -20.0, 6.099) } else { (0.0, 20.0, -6.099, 20.0) };
-            let (h0, h1) = if level { (18.2095, 18.2095) } else if reversed { (18.702, 17.717) } else { (17.717, 18.702) };
+            let (h0, h1) = if level {
+                (18.2095, 18.2095)
+            } else if reversed {
+                (18.702, 17.717)
+            } else {
+                (17.717, 18.702)
+            };
             let top_volume = if level { 12755.4 - 30.0 * radius * radius * (1.0 - PI / 4.0) } else { top_volume };
             let base = crate::box_solid(Vec3::new(low, 0.0, 0.0), Vec3::new(high, 30.0, 10.0)).unwrap();
             let outline = [Vec2::new(0.0, 10.0), Vec2::new(30.0, 10.0), Vec2::new(30.0, h1), Vec2::new(0.0, h0)];
-            let step = crate::extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], from, to)
-                .unwrap()
-                .pop()
-                .unwrap();
+            let step = crate::extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], from, to).unwrap().pop().unwrap();
             let raw = crate::boolean(&base, &step, crate::BoolOp::Union).unwrap().unwrap();
             assert!((crate::measure(&raw).unwrap().volume - 12755.4).abs() < 1e-6);
             let top = [Vec3::new(0.0, 5.0, h0 + (h1 - h0) / 6.0)];
@@ -4036,10 +4039,8 @@ mod tests {
             assert!(matches!(&direct, KernelError::TooLarge(_)), "{direct:?}");
             // Exercise the recovery itself as well as the full app route. Carrying the floor
             // on leaves the low wall in place, so it cannot repair the core's refusal either.
-            let recovered = concave_rolling_round(&part, foot[0], radius, |b| {
-                crate::blend_smlib::fillet(b, &foot, radius, FilletTurn::Auto)
-            })
-            .unwrap();
+            let recovered =
+                concave_rolling_round(&part, foot[0], radius, |b| crate::blend_smlib::fillet(b, &foot, radius, FilletTurn::Auto)).unwrap();
             assert!(recovered.is_none(), "a planar extension is not the requested rolling ball");
             let refused = fillet_removing(&part, &foot, radius, FilletTurn::Auto).err().unwrap();
             assert_eq!(refused.to_string(), direct.to_string(), "keep the core's reason and smaller fit");
