@@ -735,7 +735,7 @@ impl SolveApp {
                 if changed {
                     // The design changed meanwhile: computed again for the design as it is now.
                     let params = crate::joint_drag::params_now(self, job.serial, params);
-                    let r = crate::paste_job::run_waiting(self, &id, params, job.serial);
+                    let r = self.run_heavy_as(&id, params, job.serial);
                     if !self.heavy_waiting(job.serial) {
                         crate::joint_drag::hide_released(self);
                         self.heavy_finished(job.serial, &r);
@@ -782,7 +782,7 @@ impl SolveApp {
         {
             let (id, params, serial) = self.deferred_queue.remove(next);
             let param_changes = (id == "parameters.change").then(|| params.clone());
-            let r = crate::paste_job::run_waiting(self, &id, params, serial);
+            let r = self.run_heavy_as(&id, params, serial);
             if let Some(params) = param_changes
                 && self.deferred.is_none()
             {
@@ -791,6 +791,15 @@ impl SolveApp {
             if !self.heavy_waiting(serial) {
                 self.heavy_finished(serial, &r);
             }
+        }
+        // The queue goes on by itself, a command a frame, whether or not anything on screen moves
+        // (#42177 review).
+        if self.deferred.is_none() && (!self.whole_waits() || self.deferred_queue.iter().any(|(id, _, _)| !computes_whole(id))) {
+            if !self.deferred_queue.is_empty() {
+                ctx.request_repaint();
+            }
+        } else if self.deferred.is_some() || !self.deferred_queue.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.deferred.is_none()
             && !self.session.needs_sketch_finish_evaluation()

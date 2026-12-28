@@ -67,7 +67,9 @@ fn start(app: &mut SolveApp, id: &str, asked: Vec<(u64, Value)>, what: What, int
     let waiting = asked.iter().map(|(serial, _)| *serial).collect();
     app.pastes.push(Paste { waiting, what, into, made: Vec::new(), notices: Vec::new(), group: None });
     // The window waits a moment for the first copy alone. A small part is done within that moment, and
-    // waited for one after another, 240 of them held the window for 11 s.
+    // waited for one after another, 240 of them held the window for 11 s. Those that wait their turn
+    // are waited for as any command is, but each in a frame of its own, so the window draws and
+    // answers between them, and a small one is in at once instead of when it is next looked for.
     let wait = app.apply_off_thread;
     let mut whole = true;
     for (serial, params) in asked {
@@ -83,18 +85,6 @@ fn start(app: &mut SolveApp, id: &str, asked: Vec<(u64, Value)>, what: What, int
     }
     app.apply_off_thread = wait;
     whole
-}
-
-/// Runs a command that waited its turn, or runs again for a design changed meanwhile. The window
-/// waits for no copy of a paste then, as for those after the first in [`start`].
-pub(crate) fn run_waiting(app: &mut SolveApp, id: &str, params: Value, serial: u64) -> Result<Value, String> {
-    let wait = app.apply_off_thread;
-    if at(app, serial).is_some() {
-        app.apply_off_thread = wait.map(|_| std::time::Duration::ZERO);
-    }
-    let result = app.run_heavy_as(id, params, serial);
-    app.apply_off_thread = wait;
-    result
 }
 
 /// Which paste the operation `serial` belongs to.

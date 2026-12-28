@@ -4288,24 +4288,65 @@ fn many_small_copies_do_not_hold_the_window_one_after_another() {
     assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1".into(), false)));
 }
 
-/// The window waits for no later copy when its turn comes either (#42177 review): with a third copy
-/// asked for, there is a frame with two in and that one computing.
+/// Small copies that wait their turn go in by themselves, each in a frame of its own: the window draws
+/// between two of them, and the paste asks for the next frame, whether or not anything on screen moves
+/// (#42177 review). Looked at through a context of its own, which nothing else asks.
 #[test]
-fn a_copy_that_waited_its_turn_does_not_hold_the_window() {
+fn copies_that_wait_go_in_a_frame_each_and_ask_for_the_next() {
     let mut h = two_copied_parts();
     let before = component_names(&h).len();
     let again = h.app.copied_placements.first().cloned().unwrap();
-    h.app.copied_placements.push(again);
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 4));
     h.app.apply_off_thread = Some(Duration::from_secs(60));
     assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    while component_names(&h).len() < before + 2 && std::time::Instant::now() < until {
-        h.frames(1);
+    let mut in_now = component_names(&h).len();
+    assert_eq!(in_now, before + 1, "the window waits for the first alone");
+    for _ in 0..2000 {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = egui::Context::default();
+        let asks = asked.clone();
+        ctx.set_request_repaint_callback(move |info| asks.lock().unwrap().push(info.delay));
+        h.app.poll_deferred(&ctx);
+        let now = component_names(&h).len();
+        // (the second computes beside the window from the start, and may land with the third)
+        assert!(now <= in_now + 2 && (now <= in_now + 1 || in_now == before + 1), "{in_now} then {now}");
+        in_now = now;
+        if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() {
+            break;
+        }
+        let soonest = asked.lock().unwrap().iter().min().copied();
+        assert!(soonest.is_some_and(|delay| delay <= Duration::from_millis(100)), "{soonest:?} with {now} in");
+        assert!(h.app.deferred.is_some() || soonest == Some(Duration::ZERO), "{soonest:?}: the next one can start");
+        std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!((component_names(&h).len(), h.app.computing_since().is_some()), (before + 2, true));
-    assert_eq!(h.app.apply_off_thread, Some(Duration::from_secs(60)), "what is run next is waited for as before");
+    assert_eq!(component_names(&h).len(), before + 6);
+}
+
+/// A paste of many parts keeps the operations panel: the first few that wait have a row each and one
+/// row stands for the rest, whose Cancel leaves none of them waiting (#42177 review). A row each made
+/// the panel taller than the view, and then it is not drawn.
+#[test]
+fn many_waiting_copies_keep_the_panel_and_fold_into_one_row() {
+    use crate::operations::MAX_WAITING_SHOWN;
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let again = h.app.copied_placements.first().cloned().unwrap();
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 59));
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.frames(1);
+    assert_eq!(h.app.deferred_queue.len(), 60, "one computes, the rest wait");
+    assert!(h.app.operations.rect.is_some(), "the panel is drawn");
+    let shown = h.app.operations.rows(crate::operations::frame_ms(&h.ctx)).count();
+    assert_eq!(shown, 1 + MAX_WAITING_SHOWN + 1, "the computing one, the first that wait and the row for the rest");
+    crate::operations::cancel(&mut h.app, "history:more").unwrap();
+    assert_eq!(status(&h).map(|said| said.0).as_deref(), Some("56 waiting commands canceled"));
+    assert_eq!(h.app.deferred_queue.len(), MAX_WAITING_SHOWN, "only those with a row of their own wait still");
+    h.frames(1);
+    assert!(h.app.operations.rect.is_some());
+    drop(release);
     until_settled(&mut h);
-    assert_eq!(component_names(&h).len(), before + 3);
+    assert_eq!(component_names(&h).len(), before + 1 + MAX_WAITING_SHOWN);
 }
 
 /// A copy that fails after another is in leaves that one selected and says both: why it failed, and
