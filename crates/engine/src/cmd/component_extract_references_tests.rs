@@ -59,7 +59,7 @@ fn projected_where_it_was(b: &ModelBody, link: &solidcraft_sketch::Link, at: [f6
             kept.sort();
             assert_eq!((kept, 4), (round, link.curve_edges.len()), "{link:?}");
         }
-        (None, Some(edge), None) => assert_eq!([edge.clone()], edge_names_at(b, &[at])[..], "{link:?}"),
+        (None, Some(edge), None) => assert_eq!(std::slice::from_ref(edge), edge_names_at(b, &[at]), "{link:?}"),
         (None, None, Some(vertex)) => assert_eq!(*vertex, vertex_names(b)[vertex_index_at(b, at).unwrap()], "{link:?}"),
         _ => panic!("{link:?}"),
     }
