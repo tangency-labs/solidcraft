@@ -743,6 +743,13 @@ pub trait Modelling: Backend {
     fn shell_with_walls(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<(Self::Form, Vec<ThickWall>), Self::Error> {
         self.shell(body, open, thickness).map(|made| (made, Vec::new()))
     }
+    /// The body hollowed with walls of `thickness` grown out of its faces, open at the faces nearest
+    /// `open`. Its history is over the body twice: the walls' outside and what is left of the opened
+    /// faces from the first, the walls' inside, where the faces were, from the second. A kernel
+    /// without such a shell gives none.
+    fn shell_outward(&self, _body: &Self::Form, _open: &[Vec3], _thickness: f64) -> Result<Option<Self::Form>, Self::Error> {
+        Ok(None)
+    }
     /// A sheet thickened to `thickness`, to both sides when `symmetric`.
     fn thicken(&self, sheet: &Self::Form, thickness: f64, symmetric: bool) -> Result<Self::Form, Self::Error>;
     /// The faces nearest `at` moved `distance` along their normals.

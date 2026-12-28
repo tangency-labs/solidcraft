@@ -322,23 +322,21 @@ fn is_solid(s: &Session, points: &[[f64; 3]]) -> Vec<bool> {
 }
 
 /// #42230: the top of a block opened beside its rounded edge. The round keeps its wall, which was
-/// missing over more than half of it; where it still runs out thin toward the opening the Shell
-/// says so, and where it is whole it says nothing.
+/// missing over more than half of it. It ran out thin toward the opening on the larger rounds, and the
+/// Shell said so; since #42675 it is whole up to the edge beside the opening, and nothing is said.
 #[test]
-fn a_round_beside_an_opened_face_keeps_its_wall_or_says_where_it_is_thin() {
-    for (direction, radius, outer, thin) in
-        [("outside", 12.0, 2.0, true), ("both", 6.0, 1.0, true), ("outside", 4.0, 2.0, false), ("both", 1.2, 1.0, false)]
-    {
+fn a_round_beside_an_opened_face_keeps_its_whole_wall() {
+    for (direction, radius, outer) in [("outside", 12.0, 2.0), ("both", 6.0, 1.0), ("outside", 4.0, 2.0), ("both", 1.2, 1.0)] {
         let mut s = rounded_block(radius);
         run(&mut s, "solid.shell", json!({"faces": [[50, 40, 40]], "thickness": 2, "direction": direction}));
-        let wall: Vec<_> = [0.0, 15.0, 30.0, 45.0]
+        let wall: Vec<_> = [0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 88.0]
             .iter()
             .flat_map(|turn| [0.2, 0.8].map(|part| off_round(radius, *turn, part * outer)))
-            .filter(|p| p[2] < 40.0)
+            .filter(|p| radius > outer * 2.0 || p[2] < 40.0)
             .collect();
         assert!(is_solid(&s, &wall).iter().all(|solid| *solid), "{direction}, radius {radius}");
         let said: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
-        assert_eq!(said.iter().any(|w| w.contains("runs out thin toward the opening")), thin, "{direction}, radius {radius}: {said:?}");
+        assert!(!said.iter().any(|w| w.contains("runs out thin toward the opening")), "{direction}, radius {radius}: {said:?}");
     }
 }
 
@@ -362,17 +360,29 @@ fn a_pocket_wall_between_rounds_is_refused_for_the_smooth_join() {
 }
 
 /// #42230: a round opened by itself moves along with the faces it joins smoothly, so the walls
-/// closed the opening: refused. With the top opened too, the front keeps its whole wall and
-/// nothing stands over the upper half of the round.
+/// closed the opening, and it was refused. Since #42675 it is open, and the walls beside it end
+/// square to it where the round begins. By hand, in the section across the round, for walls `o`
+/// outside and `i` inside: the front up to 28, the bottom, the back and the top from the round on,
+/// over the whole length, and the two ends as large as the block's own section. The inner half of the
+/// front and of the top runs on until it meets the round. With the top opened too, the front keeps its
+/// whole wall and nothing stands over the upper half of the round.
 #[test]
-fn an_opened_round_is_open_or_refused() {
+fn an_opened_round_is_open() {
     let round = off_round(12.0, 45.0, 0.0);
-    for direction in ["outside", "both"] {
+    let quarter = std::f64::consts::PI / 4.0 * 12.0 * 12.0;
+    for (direction, o, i) in [("outside", 2.0_f64, 0.0_f64), ("both", 1.0, 1.0)] {
         let mut s = rounded_block(12.0);
-        let before = s.doc.to_json();
-        let error = s.execute("solid.shell", &json!({"faces": [round], "thickness": 2, "direction": direction})).unwrap_err().to_string();
-        assert!(error.contains("a wall would close the opening") && error.contains("Tangent Chain opens every face"), "{direction}: {error}");
-        assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+        run(&mut s, "solid.shell", json!({"faces": [round], "thickness": 2, "direction": direction}));
+        // the section with its closed sides `d` out: below the round, beside it, and the round's own
+        let section = |d: f64| (28.0 + d) * (75.0 + 2.0 * d) + (12.0 + d) * (63.0 + d) + quarter;
+        let along = (144.0 - (12.0 - i) * (12.0 - i)).sqrt();
+        let run_on = 144.0 * cad_geom::det::asin(along / 12.0) - (12.0 - i) * along;
+        let want = section(o) * (100.0 + 2.0 * o) - (section(-i) - run_on) * (100.0 - 2.0 * i);
+        let m = s.execute("inspect.measure", &json!({})).unwrap();
+        let got = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-6 * want, "{direction}: volume {got}, want {want}");
+        let over: Vec<_> = [30.0, 45.0, 60.0].iter().flat_map(|turn| [-4.0, -0.4, 0.4, 1.6].map(|out| off_round(12.0, *turn, out))).collect();
+        assert!(is_solid(&s, &over).iter().all(|solid| !solid), "{direction}: something stands in the opening");
     }
     let mut s = rounded_block(12.0);
     run(&mut s, "solid.shell", json!({"faces": [[50, 40, 40], round], "thickness": 2, "direction": "outside"}));
@@ -380,4 +390,53 @@ fn an_opened_round_is_open_or_refused() {
     assert!(is_solid(&s, &front).iter().all(|solid| *solid));
     let over: Vec<_> = [45.0, 60.0, 75.0].iter().flat_map(|turn| [0.4, 1.6, 4.0].map(|out| off_round(12.0, *turn, out))).collect();
     assert!(is_solid(&s, &over).iter().all(|solid| !solid));
+}
+
+/// A small part with a thin wall, 30 mm and 0.6 mm: the walls of the flats beside the round ran on straight
+/// over part of it. By hand as above: the grown section over the grown
+/// length, without the corner in front of the round, less the block.
+#[test]
+fn an_opened_round_on_a_small_part_is_open() {
+    let (l, w, h, r, t) = (30.0, 22.5, 12.0, 2.4_f64, 0.6);
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h}));
+    run(&mut s, "solid.fillet", json!({"edges": [[l / 2.0, 0, h]], "radius": r}));
+    let near = r * (1.0 - 0.5_f64.sqrt());
+    run(&mut s, "solid.shell", json!({"faces": [[l / 2.0, near, h - near]], "thickness": t, "direction": "outside"}));
+    let section = |o: f64| (w + 2.0 * o) * (h + 2.0 * o) - ((r + o) * (r + o) - std::f64::consts::PI / 4.0 * r * r);
+    let want = section(t) * (l + 2.0 * t) - section(0.0) * l;
+    let m = s.execute("inspect.measure", &json!({})).unwrap();
+    let got = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - want).abs() < 1e-6 * want, "volume {got}, want {want}");
+}
+
+/// A round boss on a plate, with a round at its foot, and the plate's top opened (#42675): the wall over
+/// the foot ends in a step where the plate's top begins, and nothing stands over the plate. It had run on
+/// over the opening before, without a word. By hand: the tray round the plate, up to its top, and the cap
+/// on the boss and its foot, grown by the wall, less the plate, the boss and the foot.
+#[test]
+fn an_opened_plate_round_a_boss_with_a_rounded_foot_is_clear() {
+    use std::f64::consts::PI;
+    let (l, w, plate, top, boss, r) = (30.0, 22.5, 6.0, 15.0, 5.25, 2.25);
+    let joint = boss + r;
+    // the ring under a hollow quarter round of radius `q` that ends level at the joint
+    let foot = |q: f64| PI * (joint * joint - (joint - q) * (joint - q)) * q - PI * PI / 2.0 * q * q * (joint - 4.0 * q / (3.0 * PI));
+    for t in [0.75, 1.5] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": l, "width": w, "height": plate}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [l / 2.0, w / 2.0, plate], "radius": boss, "height": top - plate, "axis": [0, 0, 1], "operation": "join"}),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[l / 2.0 + boss, w / 2.0, plate]], "radius": r}));
+        run(&mut s, "solid.shell", json!({"faces": [[2, 2, plate]], "thickness": t, "direction": "outside"}));
+        let tray = (l + 2.0 * t) * (w + 2.0 * t) * (plate + t) - l * w * plate;
+        let grown = boss + t;
+        let cap = PI * grown * grown * (top + t - plate) + PI * (joint * joint - grown * grown) * t + foot(r - t);
+        let want = tray + cap - PI * boss * boss * (top - plate) - foot(r);
+        let m = s.execute("inspect.measure", &json!({})).unwrap();
+        let got = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-6 * want, "{t} mm: volume {got}, want {want}");
+    }
 }

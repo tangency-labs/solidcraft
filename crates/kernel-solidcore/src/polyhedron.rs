@@ -229,6 +229,15 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     Ok((made.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open)?, walls))
 }
 
+/// Hollow a body with walls of `thickness` grown out of its faces, the faces where they were the
+/// walls' inside, open at the faces under `open` (SMLib's shell). The result's history is over
+/// `[b, b]`: the walls' outside and what is left of the opened faces come from the first, the
+/// walls' inside from the second.
+pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "shell_outward");
+    Ok(crate::offset_backend::shell_outward(b, open, thickness)?.inherit_split_lines(&[b]))
+}
+
 /// Grow the closed solid `b` by `distance` along its faces' outward normals (negative: shrink it),
 /// SMLib's offset of the whole body: the convex edges are extended until the moved faces meet, or
 /// with `round` rounded with `distance` as the radius, so every point of the result's surface is

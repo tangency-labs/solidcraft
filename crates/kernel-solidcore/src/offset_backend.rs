@@ -512,6 +512,54 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     Ok((r.with_checked_history(h, &record::counts(&[b])), walls))
 }
 
+/// `b` hollowed by SMLib's shell with its walls grown out of the faces by `thickness`, open at the
+/// faces under `open`. Its history is over `[b, b]`: a wall's outside is a face of the first, moved,
+/// as is what is left of an opened face; its inside, where the face was, is a face of the second.
+pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    if !(thickness.is_finite() && thickness > 1e-6 && thickness <= 1e6) {
+        return Err(KernelError::Invalid("shell thickness must be positive and at most 1000000 mm".into()));
+    }
+    b.require_brep("shell")?;
+    let (sb, order) = smlib_operand_ordered(b)?;
+    let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?;
+    let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
+    let (r, h) = crate::validation::validating(crate::Validation::EachStep, || {
+        let made = solidcore_ops::session::settling_narrow_gaps(
+            || {
+                let once = || tagged.shell_faces_with_walls(&opened.smlib, thickness, ShellRules::Usual);
+                solidcore_ops::session::settling_node_ends(once, std::result::Result::is_ok)
+            },
+            std::result::Result::is_ok,
+        );
+        let (result, _) = made.map_err(|e| refused("shell", Some(thickness), e))?;
+        finish_run("shell", b, &sb, order.clone(), result)
+    })
+    .0?;
+    let faces = h.and_then(|h| with_offsets(&r, b, h, thickness)).map(|h| {
+        h.faces
+            .into_iter()
+            .map(|mut f| {
+                let mut moved = false;
+                for origin in &mut f.origins {
+                    *origin = match *origin {
+                        FaceOrigin::Offset { face, .. } => {
+                            moved = true;
+                            FaceOrigin::Face { operand: 0, face }
+                        }
+                        FaceOrigin::Face { face, .. } if !opened.input.contains(&face) => FaceOrigin::Face { operand: 1, face },
+                        kept => kept,
+                    };
+                }
+                if moved && f.change == Change::Generated {
+                    f.change = Change::Modified;
+                }
+                f
+            })
+            .collect()
+    });
+    Ok(record::attach(r, &record::counts(&[b, b]), faces, &[]))
+}
+
 /// The largest wall a fold refusal names for a wall of `thickness`: the smallest radius the
 /// face curves at on the wall's side, where the kernel names one under the wall. `None` for
 /// any other refusal, or a fold without that bound.

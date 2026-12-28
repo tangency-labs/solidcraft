@@ -158,6 +158,8 @@ struct Joint {
     /// The opened face's normal at `at`.
     out: Vec3,
     across: Vec3,
+    /// For a smooth one, a point across the opened face from there.
+    into: Option<Vec3>,
 }
 
 /// The polyline `points` with each piece cut in four: a straight edge has only its two ends.
@@ -220,14 +222,26 @@ fn joints(b: &Body, open: &[usize], smooth: bool) -> std::result::Result<Vec<Joi
         let ends = |ps: &[Vec3]| ps.first().into_iter().chain(ps.last()).copied().collect::<Vec<_>>();
         let here = ends(points);
         let meets = |ps: &[Vec3]| ends(ps).iter().any(|p| here.iter().any(|q| (*p - *q).length() <= near));
-        let rest = || of_face.get(&closed).into_iter().flatten().filter(|o| **o != e).filter_map(|o| edges.get(*o)).map(|(_, ps)| ps);
-        let mut others: Vec<Vec3> = rest().filter(|ps| !meets(ps)).flat_map(|ps| quarters(ps)).collect();
-        if others.is_empty() {
-            others = rest().flat_map(|ps| quarters(ps)).collect();
-        }
+        let others = |face: usize| {
+            let rest = || of_face.get(&face).into_iter().flatten().filter(|o| **o != e).filter_map(|o| edges.get(*o)).map(|(_, ps)| ps);
+            let far: Vec<Vec3> = rest().filter(|ps| !meets(ps)).flat_map(|ps| quarters(ps)).collect();
+            if far.is_empty() { rest().flat_map(|ps| quarters(ps)).collect() } else { far }
+        };
+        let nearest = |of: &[Vec3], at: Vec3| of.iter().copied().min_by(|p, q| (*p - at).length().total_cmp(&(*q - at).length()));
+        let past = others(closed);
+        let within = if found.iter().any(|(.., smooth)| *smooth) { others(opened) } else { Vec::new() };
         for (at, out_there, smooth) in found {
-            let Some(across) = others.iter().copied().min_by(|p, q| (*p - at).length().total_cmp(&(*q - at).length())) else { continue };
-            out.push(Joint { closed, opened, smooth, at, out: out_there, across });
+            let Some(across) = nearest(&past, at) else { continue };
+            let into = match within.as_slice() {
+                _ if !smooth => None,
+                // (all its other edges start on this one: a ball's corner, whose middle is the way in)
+                ends if ends.iter().any(|p| here.iter().any(|q| (*p - *q).length() <= near)) => {
+                    let sum = ends.iter().fold(Vec3::ZERO, |sum, p| sum + *p);
+                    Some(sum * (1.0 / f64::from(u32::try_from(ends.len()).unwrap_or(u32::MAX))))
+                }
+                far => nearest(far, at),
+            };
+            out.push(Joint { closed, opened, smooth, at, out: out_there, across, into });
         }
     }
     Ok(out)
@@ -327,6 +341,61 @@ pub(crate) fn thin_beside(b: &Body, made: &Body, open: &[usize], out: f64, inn: 
     let joints = joints(b, open, false)?;
     let points = along(b, joints.iter().filter(|j| j.smooth), out + inn)?;
     Ok(bare(b, made, &points, &joints, (out, inn))?.map(|(_, p)| p))
+}
+
+/// Whether a closed face joins one of the faces `open` smoothly: only then can its wall run out thin
+/// toward the opening ([`thin_beside`]).
+///
+/// # Errors
+/// The kernel's, asked about a face.
+pub(crate) fn joins_smoothly(b: &Body, open: &[usize]) -> crate::Result<bool> {
+    Ok(!b.is_mesh() && !open.is_empty() && !joints(b, open, true)?.is_empty())
+}
+
+/// Whether the wall of a face that joins one of the faces `open` smoothly runs on over that opening in
+/// `made`, `b` shelled with walls `out` outward: there is material just outside the opened face, beside the
+/// joint.
+///
+/// # Errors
+/// The kernel's, asked about a face or a point.
+pub(crate) fn runs_over(b: &Body, made: &Body, open: &[usize], out: f64) -> crate::Result<bool> {
+    if b.is_mesh() || open.is_empty() {
+        return Ok(false);
+    }
+    let near = 10.0 * b.tolerance();
+    let mut over = Vec::new();
+    for j in joints(b, open, true)? {
+        let Some(way) = j.into.map(|p| p - j.at) else { continue };
+        let steps: Vec<[f64; 3]> =
+            [0.25, 0.5, 1.0].map(|s| j.at + way * (s * out / way.length())).into_iter().filter(|p| p.is_finite()).map(|p| [p.x, p.y, p.z]).collect();
+        for p in b.face_surface_points(j.opened, &steps)?.into_iter().flatten().map(Vec3::from) {
+            // (a narrow opened face ends before)
+            if b.point_lies_on_face(j.opened, p, near)?.is_some()
+                && let Some(n) = b.face_normal_at(j.opened, p)?
+            {
+                over.push(p + n * (0.4 * out));
+            }
+        }
+    }
+    let ours = b.classify_points(&over)?;
+    let there = made.classify_points(&over)?;
+    Ok(ours.into_iter().zip(there).any(|(ours, there)| ours == PointClass::Outside && there == PointClass::Inside))
+}
+
+/// Whether `made`, `b` shelled with walls `out` outward and `inn` inward, is closed solids with the
+/// whole wall at every point tried of every face but those opened, `open`.
+///
+/// # Errors
+/// The kernel's, asked about a face or a point.
+pub(crate) fn whole_walls(b: &Body, made: &Body, open: &[usize], (out, inn): (f64, f64)) -> crate::Result<bool> {
+    let samples = b.area_samples(out + inn, 1500)?;
+    if samples.unsampled.iter().any(|f| !open.contains(f)) {
+        return Ok(false);
+    }
+    let joints = joints(b, open, false)?;
+    let mut points = along(b, joints.iter(), out + inn)?;
+    points.extend(samples.points.iter().filter(|s| s.area > 0.0 && !open.contains(&s.face)).map(|s| (s.face, Vec3::from(s.point))));
+    Ok(bare(b, made, &points, &joints, (out, inn))?.is_none())
 }
 
 /// What a Shell says of a wall that runs out thin at `p` ([`thin_beside`]).
