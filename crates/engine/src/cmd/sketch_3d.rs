@@ -20,7 +20,7 @@ use solidcraft_sketch::{
 use super::sketch::edit;
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, vec3};
+use crate::params::{bad, string_list, vec3};
 use crate::schema::sketch::Constrained;
 use crate::schema::sketch_3d::{
     AlongAxisParams, AlongAxisResult, Arc3dParams, AxisName, BlendCurve3dParams, CURVE_END_MUST, ControlSpline3dParams, Create3dParams,
@@ -29,6 +29,7 @@ use crate::schema::sketch_3d::{
 };
 use crate::schema::sketch_dimension::DimensionResult;
 use crate::schema::sketch_modify::{FilletResult, TrimOutcome};
+use crate::schema::sketch_shapes::id_problem;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
@@ -56,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LINE3D_CONTRACT)
         .output(output_schema_for::<Curves3dResult>)
         .params(concat!(
-            "points: [[x,y,z]…] world points (2 or more; a coordinate may be an expression over the design's parameters, the point then held where it comes to and following them, in a sketch whose component is not moved): one 3D line per segment, joined end to end with a Coincident at each joint and to the drawn 3D ends it starts or ends on (needs 3D Sketch on); constraints lists the joints and placed points",
+            "points: [[x,y,z]…] world points (2 or more; a coordinate may be an expression over the design's parameters, the point then held where it comes to and following them, in a sketch whose component is not moved). ids?: unique names in segment order, automatic for omitted names. Draws one 3D line per segment, joined end to end with a Coincident at each joint and to the drawn 3D ends it starts or ends on (needs 3D Sketch on); constraints lists the joints and placed points",
             created_doc!()
         )),
     CommandSpec::new("sketch.spline3d", "3D Spline", crate::checked!("sketch.spline3d", spline3d))
@@ -80,7 +81,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ARC3D_CONTRACT)
         .output(output_schema_for::<Curves3dResult>)
         .params(concat!(
-            "start, through, end: [x,y,z] world points (coordinates numbers or expressions as for sketch.line3d): an exact circular arc through them, from start through through to end (needs 3D Sketch on). Stored exactly (centre, radius, angles), so path consumers can treat it as a true arc",
+            "start, through, end: [x,y,z] world points (coordinates numbers or expressions as for sketch.line3d). id?: unique name for the arc. Draws an exact circular arc from start to end through the middle point (needs 3D Sketch on). Stored exactly (centre, radius, angles), so path consumers can treat it as a true arc",
             created_doc!()
         )),
     CommandSpec::new("sketch.blend_curve3d", "3D Blend Curve", crate::checked!("sketch.blend_curve3d", blend_curve3d))
@@ -376,11 +377,22 @@ fn line3d(s: &mut Session, p: &Value) -> Result<Value> {
     let inverse = inverse_owner_frame(s, p, cmd)?;
     let target = sketch_store::target(s, p, cmd)?;
     let given = point_values(cmd, p, 2)?;
+    let names = string_list(cmd, p, "ids")?;
+    if names.len() >= given.len() {
+        return Err(bad(cmd, "give at most one id per segment"));
+    }
+    if let Some(why) = names.iter().find_map(|id| id_problem(id)) {
+        return Err(bad(cmd, why));
+    }
     let pts = points3(s, cmd, &given, &inverse)?;
     let ((ids, joints), info) = edit(s, p, cmd, false, |sk, doc| {
         needs_3d(sk, cmd)?;
         let at: Vec<Vec3> = pts.iter().map(|(at, _)| *at).collect();
-        let ids = at.windows(2).map(|w| sk.add_drawn_wire_in(w, WireSpace::Component).map_err(Into::into)).collect::<Result<Vec<String>>>()?;
+        let ids = at
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| sk.add_drawn_wire_in_with_id(w, WireSpace::Component, names.get(i).map(String::as_str)))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         // Joined end to end, and to the drawn ends they start or end on (#10608).
         let mut joints = join_in(sk, doc, target, &ids)?;
         // Point k is line k's start, and the last line's end.
@@ -439,6 +451,10 @@ fn drawn_spline(
 
 fn arc3d(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.arc3d";
+    let name = p.get("id").map(|v| v.as_str().ok_or_else(|| bad(cmd, "`id` must be text"))).transpose()?;
+    if let Some(why) = name.and_then(id_problem) {
+        return Err(bad(cmd, why));
+    }
     let inverse = inverse_owner_frame(s, p, cmd)?;
     let target = sketch_store::target(s, p, cmd)?;
     let given: Vec<(&Value, String)> = ["start", "through", "end"]
@@ -452,7 +468,7 @@ fn arc3d(s: &mut Session, p: &Value) -> Result<Value> {
     let ((id, placed), info) = edit(s, p, cmd, false, |sk, doc| {
         needs_3d(sk, cmd)?;
         let at: Vec<Vec3> = pts.iter().map(|(at, _)| *at).collect();
-        let id = sk.add_drawn_arc_in(&at, WireSpace::Component)?;
+        let id = sk.add_drawn_arc_in_with_id(&at, WireSpace::Component, name)?;
         let held: Vec<(WirePoint, Option<PointExprs3>)> =
             pts.iter().enumerate().map(|(index, (_, e))| (WirePoint { wire: id.clone(), index }, e.clone())).collect();
         let mut placed = join_in(sk, doc, target, std::slice::from_ref(&id))?;
