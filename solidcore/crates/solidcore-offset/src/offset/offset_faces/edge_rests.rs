@@ -776,7 +776,6 @@ fn rebuilt(
     if normal.dot(p - centre - axis * axis.dot(p - centre)) * raw_out < 0.0 {
         surface.reverse(k, SurfParamType::U)?;
     }
-    surface.set_allow_extension(true);
     Ok((
         surface,
         Contacts {
