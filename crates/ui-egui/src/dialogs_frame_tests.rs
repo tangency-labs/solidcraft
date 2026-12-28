@@ -4333,3 +4333,84 @@ fn a_profile_switch_keeps_a_dimension_typed_that_both_profiles_have() {
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["profile"], json!({"kind": "angle", "width": "60 mm", "height": "50 mm", "thickness": "5 mm"}), "{:?}", c[0].1);
 }
+
+/// Standard steel size picker: selecting Standard mode builds members by named size (`IPE 200`,
+/// `UPN 200`, `UA 100x50x8`), Edit Feature reopens in Standard mode on the same family and size,
+/// and switching back to Custom pre-fills the size's dimensions for custom edits.
+#[test]
+fn standard_size_picker_builds_reopens_and_copies_to_custom() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    // Default stays Custom so existing behavior is unchanged.
+    assert!(!member(&mut d).standard_size);
+    let m = member(&mut d);
+    m.standard_size = true;
+    assert_eq!(m.selected_standard_size().map(|s| s.name.as_str()), Some("IPE 200"));
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["profile"], json!({"size": "IPE 200"}), "{}", c[0].1);
+    run_all(&mut app, c);
+    assert_eq!(body_names(&app), ["IPE 200"]);
+
+    // Edit Feature restores Standard mode on IPE 200, then switches to UPN 200.
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let m = member(&mut e);
+    assert!(m.standard_size);
+    assert_eq!(m.selected_standard_size().map(|s| s.name.as_str()), Some("IPE 200"));
+    assert!(m.select_standard_size("UPN 200"));
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    assert_eq!(c[0].1["params"]["profile"], json!({"size": "UPN 200"}), "{}", c[0].1);
+    run_all(&mut app, c);
+
+    // Reopen on UPN 200, then verify aliases and Custom fallback.
+    let mut e2 = edit_dialog(&app, f, None).unwrap();
+    let m2 = member(&mut e2);
+    assert!(m2.standard_size);
+    assert_eq!(m2.selected_standard_size().map(|s| s.name.as_str()), Some("UPN 200"));
+    assert!(m2.select_standard_size("HE 200 A"));
+    assert_eq!(m2.selected_standard_size().map(|s| s.name.as_str()), Some("HEA 200"));
+    assert!(m2.select_standard_size("L 100x50x8"));
+    assert_eq!(m2.selected_standard_size().map(|s| s.name.as_str()), Some("UA 100x50x8"));
+    // Switching back to Custom keeps the loaded dimensions editable.
+    m2.load_dims_from_spec(&frame::ProfileSpec::of_size(m2.selected_standard_size().unwrap()));
+    m2.standard_size = false;
+    let c = apply_commands(&app, &e2).unwrap();
+    assert_eq!(c[0].1["params"]["profile"]["kind"], json!("angle"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["profile"]["height"], json!("100 mm"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["profile"]["width"], json!("50 mm"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["profile"]["thickness"], json!("8 mm"), "{}", c[0].1);
+}
+
+/// Interactive UI check: choosing Standard Size in Profile exposes Family and Size dropdowns,
+/// builds a European section (`UPN 320`), and switching back to Channel copies its dimensions for
+/// custom editing.
+#[test]
+fn standard_size_picker_switches_family_and_size_in_the_dialog() {
+    let mut h = crate::scenario::Harness::new();
+    for (id, p) in frame_commands() {
+        h.app.run(id, p).unwrap();
+    }
+    let lines = frame_lines(&h.app);
+    h.app.session.selection = lines[..1].iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.step(&json!({"start": "frame.member"})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:Profile"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Profile:Standard Size"}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:Family"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Family:UPN (Channel)"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:Size"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Size:UPN 320"}})).unwrap();
+    h.frames(3);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["profile"], json!({"size": "UPN 320"}), "{:?}", c[0].1);
+    h.step(&json!({"click": {"handle": "dialog:Profile"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Profile:Channel"}})).unwrap();
+    h.frames(4);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["profile"]["kind"], json!("channel"), "{:?}", c[0].1);
+    assert_eq!(c[0].1["profile"]["height"], json!("320 mm"), "{:?}", c[0].1);
+}
