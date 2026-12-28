@@ -674,6 +674,23 @@ fn chain(n: u64) -> String {
 }
 
 #[test]
+fn a_stopped_expansion_does_not_visit_the_remaining_descendants() {
+    let tree = structure(&chain(6));
+    let mut depths = Vec::new();
+    let result = tree.instances_with(|depth| {
+        depths.push(depth);
+        if depth == 2 {
+            Err("stopped".into())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(result, Err("stopped".into()));
+    assert_eq!(depths, [0, 1, 2]);
+    assert_eq!(tree.instances().map(|rows| rows.len()), Ok(7));
+}
+
+#[test]
 fn nesting_is_bounded() {
     let depth = MAX_ASSEMBLY_DEPTH as u64;
     let s = structure(&chain(depth));

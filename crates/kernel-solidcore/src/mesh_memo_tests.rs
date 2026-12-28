@@ -480,7 +480,7 @@ fn face_list_keeps_the_other_faces_when_one_trim_encloses_no_area() {
     for (i, edge) in edges.iter_mut().enumerate() {
         let [a, b] = record.edges[edge.edge as usize].interval;
         let points = if (i % 2 == 0) == edge.forward { vec![[u0, v], [u1, v]] } else { vec![[u1, v], [u0, v]] };
-        edge.pcurve = solidcore_record::brep::Curve2::Spline { knots: vec![a, a, b, b], points };
+        edge.pcurve = solidcore_record::brep::Curve2::Spline { knots: vec![a, a, b, b], points }.into();
     }
     let body = Body::from_record(record).unwrap().keeping_meshes();
     assert!(body.face_centroid(collapsed).unwrap().is_none());

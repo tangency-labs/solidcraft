@@ -646,9 +646,10 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
-        ("solid.rib", &["2", ""]),
-        ("solid.web", &["2", ""]),
+        // The last field is the Allowance, blank until the user gives one (#36051).
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3", ""]),
+        ("solid.rib", &["2", "", ""]),
+        ("solid.web", &["2", "", ""]),
         ("solid.emboss", &["1", "", ""]),
         ("solid.offset_face", &["2"]),
         ("solid.pattern.rectangular", &["20", "20", "100", "100"]),
@@ -1503,6 +1504,43 @@ fn a_sketch_point_places_the_box_sphere_and_torus() {
     let made = bounds(&mut h.app.session);
     assert_within(made[0].0, [2.0, -3.0, 10.0], 0.05);
     assert_within(made[0].1, [22.0, 17.0, 30.0], 0.05);
+}
+
+#[test]
+fn a_click_along_a_sketch_line_places_the_box_sphere_torus_and_wedge() {
+    // #37017: the place on the line or arc that is clicked, and its middle when the click is near
+    // it (here 20 mm up, on an offset plane).
+    let mut h = design("mm");
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Path"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 10], [40, 10]]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [20, 20], "start": [35, 20], "end": [5, 20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(3);
+    let place = |h: &Harness, key: &str| {
+        let sent = sent(h)[key].as_array().unwrap_or_else(|| panic!("nothing placed")).clone();
+        [0, 1, 2].map(|i: usize| sent[i].as_str().unwrap().trim_end_matches(" mm").parse::<f64>().unwrap())
+    };
+    for (cmd, key) in [("solid.sphere", "center"), ("solid.torus", "center"), ("solid.box", "corner"), ("solid.wedge", "corner")] {
+        h.app.start(cmd);
+        h.frames(3);
+        h.step(&json!({"click": {"world": [9, 10, 20]}})).unwrap();
+        h.frames(2);
+        assert_within(place(&h, key), [9.0, 10.0, 20.0], 0.5);
+        assert!((place(&h, key)[1] - 10.0).abs() < 1e-6 && (place(&h, key)[2] - 20.0).abs() < 1e-6, "{cmd}: on the line");
+        // Clicked again elsewhere, it moves; near the middle it takes the middle.
+        h.step(&json!({"click": {"world": [20, 10, 20]}})).unwrap();
+        h.frames(2);
+        assert_within(place(&h, key), [20.0, 10.0, 20.0], 1e-6);
+        // Along the arc, on the arc and not on the chords it is drawn with.
+        let (x, y) = (20.0 + 15.0 * 0.6, 20.0 + 15.0 * 0.8);
+        h.step(&json!({"click": {"world": [x, y, 20]}})).unwrap();
+        h.frames(2);
+        let at = place(&h, key);
+        assert_within(at, [x, y, 20.0], 0.5);
+        assert!(((at[0] - 20.0).det_hypot(at[1] - 20.0) - 15.0).abs() < 1e-5, "{cmd}: on the arc, {at:?}");
+        h.app.dialog = None;
+        h.frames(1);
+    }
 }
 
 #[test]
