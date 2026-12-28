@@ -2771,3 +2771,54 @@ fn a_tab_past_the_pick_fields_leaves_them_to_shift_tab() {
     draw(vec![back], false);
     assert_eq!(draw(vec![], false), (true, false));
 }
+
+struct Headed;
+impl SearchRowPainter for Headed {
+    fn paint_row(&mut self, _: &mut Ui, _: egui::Rect, _: &SearchOption<'_>, _: egui::Color32) -> SearchRowPaint {
+        SearchRowPaint::Fallback
+    }
+    fn heading(&self, option: &SearchOption<'_>) -> Option<&str> {
+        match option.value {
+            "none" => None,
+            "one" | "two" => Some("First"),
+            _ => Some("Second"),
+        }
+    }
+}
+
+/// A heading takes a row of its own above the first option listed under it, and a search that
+/// hides all its options hides it. Rows stay where they are clicked and the arrows step over it.
+#[test]
+fn searchable_dropdown_rows_come_under_their_headings() {
+    let options = ["none", "one", "two", "three"].map(|v| SearchOption { value: v, label: v, handle: Some(v) });
+    let y = |filter: &str| {
+        let ctx = crate::test_support::context();
+        let mut filter = filter.to_string();
+        let mut chosen = None;
+        let mut draw = |ui: &mut Ui| {
+            if let Some(v) = searchable_dropdown_fitting_with_painter(ui, "headed", "", &mut filter, &options, None, true, &mut Headed) {
+                chosen = Some(v);
+            }
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:").or_else(|| registry::handle_at("dialog:headed")).unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        for _ in 0..3 {
+            frame(&ctx, vec![], &mut draw);
+        }
+        let rows = options.iter().map(|o| registry::handle_at(o.value).map(|p| p.y)).collect::<Vec<_>>();
+        let last = registry::handle_at("three").unwrap();
+        frame(&ctx, pointer(last, true), &mut draw);
+        frame(&ctx, pointer(last, false), &mut draw);
+        assert_eq!(chosen.as_deref(), Some("three"));
+        rows
+    };
+    let all = y("");
+    let gap = |a: usize, b: usize| all[b].unwrap() - all[a].unwrap();
+    let step = gap(1, 2);
+    assert!(step > 0.0, "{all:?}");
+    assert!((gap(0, 1) - 2.0 * step).abs() < 0.5 && (gap(2, 3) - 2.0 * step).abs() < 0.5, "{all:?}");
+    let found = y("three");
+    assert!(found[1].is_none() && (found[3].unwrap() - all[0].unwrap() - step).abs() < 0.5, "only its own heading above it: {found:?} {all:?}");
+}

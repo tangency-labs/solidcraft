@@ -36,6 +36,10 @@ pub struct Editor {
     chosen_material: Option<String>,
     observed_index: Option<usize>,
     mixed_materials: bool,
+    /// The row that takes the bodies' own material off, when each has a frame, connector or
+    /// original to follow, and whether it is the one chosen: until the user picks, when they follow.
+    follow: Option<(String, bool)>,
+    follow_chosen: Option<bool>,
 }
 
 impl Editor {
@@ -50,6 +54,7 @@ impl Editor {
         if self.observed_index.is_some_and(|previous| previous != *index) {
             self.chosen_material = names.get(*index).cloned();
         }
+        self.follow = crate::material_picker::follow_row(doc, bodies);
         let materials: Vec<_> = bodies
             .iter()
             .map(|body| {
@@ -62,6 +67,11 @@ impl Editor {
         let selected = self.chosen_material.as_ref().or(common);
         *index = selected.and_then(|name| names.iter().position(|candidate| candidate == name)).unwrap_or(usize::MAX);
         self.observed_index = Some(*index);
+    }
+
+    /// Whether the bodies are to follow what they come from.
+    pub(crate) fn follows(&self) -> bool {
+        self.follow.as_ref().is_some_and(|(_, now)| self.follow_chosen.unwrap_or(*now && self.chosen_material.is_none()))
     }
 
     pub fn editing(&self) -> bool {
@@ -95,6 +105,7 @@ impl Editor {
         }
         *index = app.session.doc.material_names().iter().position(|n| n == &name).unwrap_or(*index);
         self.chosen_material = Some(name);
+        self.follow_chosen = Some(false);
         self.observed_index = Some(*index);
         self.draft = None;
         self.error = None;
@@ -599,19 +610,21 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
     let names = app.session.doc.material_names();
     if editor.draft.is_none() {
         let placeholder = if editor.mixed_materials { "material.selection.mixed" } else { "material.selection.choose" };
-        let current = names.get(*index).map_or("", String::as_str);
-        let items = names
-            .iter()
-            .map(|name| CatalogItem {
-                key: name.clone(),
-                label: name.clone(),
-                tip: String::new(),
-                removable: false,
-                image: None,
-                color: None,
-                target: format!("dialog:Material:{name}"),
-            })
-            .collect();
+        let follows = editor.follows();
+        // No material's name: a name has no line break.
+        let follow_key = format!("\n{}", crate::material_picker::FOLLOW);
+        let current = if follows { follow_key.as_str() } else { names.get(*index).map_or("", String::as_str) };
+        let item = |key: &str, label: &str, target: String| CatalogItem {
+            key: key.into(),
+            label: label.into(),
+            tip: String::new(),
+            removable: false,
+            image: None,
+            color: None,
+            target,
+        };
+        let follow = editor.follow.iter().map(|(label, _)| item(&follow_key, label, "dialog:Material follow".into()));
+        let items = follow.chain(names.iter().map(|name| item(name, name, format!("dialog:Material:{name}")))).collect();
         let mut chosen = None;
         render(
             ui,
@@ -628,14 +641,19 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
                 },
             )],
         );
-        if let Some(name) = chosen
+        if chosen.as_ref() == Some(&follow_key) {
+            editor.follow_chosen = Some(true);
+            editor.chosen_material = None;
+        } else if let Some(name) = chosen
             && let Some(i) = names.iter().position(|candidate| candidate == &name)
         {
             *index = i;
             editor.chosen_material = Some(name);
+            editor.follow_chosen = Some(false);
             editor.observed_index = Some(i);
         }
-        let selected = names.get(*index).map(String::as_str);
+        // Taken off by OK: the material the bodies still have is not the one chosen.
+        let selected = names.get(*index).map(String::as_str).filter(|_| editor.follow_chosen != Some(true));
         let mut new = false;
         let mut duplicate = false;
         let mut edit = false;

@@ -1350,6 +1350,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
+    } else if matches!(&d.kind, Kind::Frame(m) if m.put_back) {
+        // The edit, and the tubes' own materials taken off.
+        prepared.coalesce_undo("Edit Frame Member");
     } else if d.align_matches.is_some() {
         // Each selected occurrence gets its own placement in the same Align transaction.
         prepared.coalesce_undo("Align");
@@ -12121,6 +12124,12 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         if let Some(name) = rename {
             cmds.push(("timeline.rename".into(), json!({"feature": id, "name": name})));
         }
+        if let Kind::Frame(m) = &d.kind
+            && m.put_back
+        {
+            // First: the edit can take away a tube that has its own.
+            cmds.insert(0, ("material.assign".into(), json!({"bodies": m.own_material, "follow": true})));
+        }
         return Ok(cmds);
     }
     Ok(cmds)
@@ -12221,6 +12230,9 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
     // goes and how big it is, with its thread left cosmetic; OK cuts it.
     if let Kind::PartSize(k) = &d.kind {
         crate::dialogs_part_size::preview(k, &mut cmds);
+    }
+    if matches!(d.kind, Kind::Frame(_) | Kind::EndPlate(_)) {
+        crate::material_picker::strip(&mut cmds);
     }
     if let Kind::EndPlate(k) = &d.kind {
         crate::dialogs_end_plate::preview(app, k, &mut cmds);
@@ -13693,6 +13705,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let bodies = resolve_sel_body_names(&s.doc, &s.model.state(), sels(d, 0));
             if bodies.is_empty() {
                 return Err("select bodies first".into());
+            }
+            if editor.follows() && crate::material_picker::follow_row(&s.doc, &bodies).is_some() {
+                return Ok(vec![("material.assign".into(), json!({"bodies": bodies, "follow": true}))]);
             }
             let name = s.doc.material_names().get(*index).cloned().ok_or_else(|| tr!("material.selection.choose").to_string())?;
             ("material.assign", json!({"bodies": bodies, "material": name}))

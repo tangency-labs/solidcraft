@@ -693,6 +693,26 @@ A body's material is the first of these that is there:
 - A connector saved before this has no material and stays that way: its plates weigh what they did.
   Give it `"material": "member"` to have them follow their members.
 
+### In the dialogs
+
+Frame Member has a **Material** row under the section, and Endplate Connector one under its placed
+ends. The list is searched by typing. It has *Same as member* (Endplate Connector only), *Not set*, the
+materials in this design, those starred or used lately, and the library's, each with its density and,
+where its card has one, its yield strength.
+
+- A first frame starts as *Not set*; the next one starts with the last frame's material.
+- A new connector starts as *Same as member*. The line below says what that comes to, such as
+  "S355J2 on 3, S275JR on 1" when its members differ.
+- Editing a frame says how many members have a material of their own. *Use the frame's material for all*
+  takes those off on OK.
+- The preview doesn't show the material: a library material is copied into the design by OK, and one
+  Undo takes back the edit and the copy.
+- A saved material that is no longer in the design is named as missing, and doesn't stop other edits.
+
+Physical Material on a frame's or connector's body, or on a copy, starts its list with *From the
+frame*, *From the connector* or *From the original* and the material that gives. Choosing it takes
+the body's own material off.
+
 ## End caps
 
 **End Cap** (WELDMENTS › CREATE, `frame.end_cap`) closes open ends of members with plates, one

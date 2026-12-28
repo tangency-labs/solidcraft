@@ -5,6 +5,7 @@ pub(crate) mod adapter;
 mod catalog;
 pub(crate) mod draft_id;
 mod geometry_pick;
+mod grouped;
 pub(crate) mod groups;
 pub(crate) mod host;
 pub(crate) mod presets;
@@ -23,7 +24,7 @@ mod report;
 pub(crate) use report::filter_claimed_escape;
 pub(crate) mod shaft_figure;
 mod sketch_controls;
-pub(crate) use solidcraft_ui_intent::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};
+pub(crate) use solidcraft_ui_intent::form::{Accessory, CatalogItem, Content, Control, Element, Field, GroupedOption, Numeric, PaletteItem, Report, Swatch};
 
 use crate::ui_kit as kit;
 use solidcraft_ui_intent::form::ReferenceAttention;
