@@ -12799,6 +12799,44 @@ fn a_pasted_gusset_goes_between_the_pasted_supports() {
     paste_all_beside(&mut s);
 }
 
+/// A mirror across a face, and a plane offset from one, pasted with the body go by the pasted
+/// body's face: the mirrored half and the stud on the plane move with it.
+#[test]
+fn a_pasted_mirror_and_plane_on_a_face_follow_the_pasted_body() {
+    let boxed = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        s
+    };
+    // Moved across the mirror plane too, or the copy's plane could be the original's unseen.
+    let shift = [300.0, 500.0, 200.0];
+    let paste = |mut s: Session| {
+        let before = bodies(&mut s);
+        let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+        run(&mut s, "timeline.copy", json!({"features": features}));
+        let pasted = run(&mut s, "timeline.paste", json!({"translate": shift}));
+        assert!(pasted["errors"].as_array().unwrap().is_empty(), "{pasted}");
+        let after = bodies(&mut s);
+        assert_eq!(after.len(), 2 * before.len(), "{after:?}");
+        for b in &before {
+            let moved = |p: [f64; 3]| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
+            assert!(after.iter().any(|c| near3(c.2, moved(b.2)) && near3(c.3, moved(b.3))), "no copy of {b:?} in {after:?}");
+        }
+    };
+    let mut s = boxed();
+    let side = face_pick(&s, "Block", [40.0, 15.0, 5.0], [1.0, 0.0, 0.0]);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": side}));
+    paste(s);
+    let mut s = boxed();
+    let top = face_pick(&s, "Block", [20.0, 15.0, 10.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "construct.plane.offset", json!({"base": top, "offset": 20, "name": "Above"}));
+    run(&mut s, "sketch.create", json!({"plane": "Above"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new", "body_name": "Stud"}));
+    paste(s);
+}
+
 /// Pasted without its member and moved, an end plate would lie on the original's: it is refused, as
 /// a trim to a face left behind is. Pasted in place, it stays on that member.
 #[test]

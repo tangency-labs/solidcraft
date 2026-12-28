@@ -609,6 +609,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 anchors.apply(anchor, what, &mut notices)?;
             }
         }
+        // A mirror's plane and a construction plane on a face follow it when its body is pasted too.
+        // On a body the paste leaves behind they stay where they are.
+        if let FeatureKind::Mirror { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind
+            && let Some(anchor) = super::sketch::face::anchor_mut(plane)
+            && bodies.contains_key(&anchor.target.body)
+        {
+            anchors.apply(anchor, "plane", &mut notices)?;
+        }
         // So are a joint plate's faces, one per joint: the copy sits on the pasted members.
         if let FeatureKind::FrameJointPlate { joints, .. } = &mut kind {
             for joint in joints {
