@@ -4841,6 +4841,15 @@ impl<'target> FilletSession<'target> {
         })
     }
 
+    /// Whether a chamfer of this session, or a two-distance round, ends past the line through its
+    /// faces' centres of curvature, where its offsets meet a second time (#42464): a size that
+    /// reaches past the middle of a thin lens, for one.
+    #[must_use]
+    pub fn chamfer_past_the_middle(&self) -> bool {
+        let mut solvers = self.objects.solvers.iter().flatten();
+        solvers.any(|solver| solver.base().chamfer_section_feet.is_some())
+    }
+
     /// The chamfer's first distance (its setback along its first face) at which a chamfer
     /// refused as too large builds: the fit `fit` ([`Self::fit_size`], or a refusal's) read
     /// through the chamfer's definition on its edge ([`FilletSolver::chamfer`]). At the

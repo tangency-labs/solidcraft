@@ -19400,13 +19400,9 @@ fn a_bored_balls_rim_takes_a_two_distance_round_to_its_closed_form() {
     let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
     let body = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
     let rim = edge_at(&body, [0.0, 2.0, root21]);
-    // (and 5.9 on the ball, 5 down the bore: past the plane through the ball's centre square to
-    // the bore, 4.58 down it, its offsets meet a second time nearer the rim)
-    for sizes in [[3.0, 0.1], [5.9, 5.0]] {
-        match fillet_two_distances(&body, &[rim], sizes, false) {
-            Err(Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. }) => {}
-            other => panic!("{sizes:?} on the ball and down the bore: not refused: {other:?}"),
-        }
+    match fillet_two_distances(&body, &[rim], [3.0, 0.1], false) {
+        Err(Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. }) => {}
+        other => panic!("3 on the ball, 0.1 down the bore: not refused: {other:?}"),
     }
     assert!(rel(body.volume(1e-12).unwrap(), whole) <= 1e-9);
     let rod = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();

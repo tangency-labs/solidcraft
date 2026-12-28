@@ -855,8 +855,8 @@ impl SessionRefusal {
 ///   distance ([`FilletSession::chamfer_fit`]), or [`Error::NoRoom`]
 ///   where it cannot be read so.
 /// - Otherwise, a vertex no corner kind handles (noted by the corners step, `call.corner`, or
-///   by the failing step) is [`Error::CornerUnsupported`]; any other blend too large is
-///   [`Error::NoRoom`].
+///   by the failing step) is [`Error::CornerUnsupported`]; any other blend too large, or a chamfer
+///   past the middle ([`FilletSession::chamfer_past_the_middle`]), is [`Error::NoRoom`].
 ///
 /// # Errors
 /// `e` back, for a failure that is no refusal of the blend's size or corners: a kernel failure
@@ -946,7 +946,12 @@ fn session_refusal_in(
             });
         }
     }
-    blend_failure_unsized(info, e, call.corner).map(|refusal| SessionRefusal {
+    let refusal = match blend_failure_unsized(info, e, call.corner) {
+        // (#38856) past the middle of a thin lens a build often finds no way: the size is too large
+        Err(e) if !e.is_cancelled() && s.chamfer_past_the_middle() => Refusal::NoRoom,
+        read => read?,
+    };
+    Ok(SessionRefusal {
         refusal,
         edge: None,
     })
