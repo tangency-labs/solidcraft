@@ -5883,3 +5883,137 @@ fn a_typed_capture_is_refused_for_a_turned_parent_whatever_the_parameter_holds()
         assert_eq!(s.doc.features, features, "a refusal changes nothing");
     }
 }
+
+/// `Part`, a 20 mm cube at the origin of its component, in an inch design with `Gap` = 1 in. The
+/// component's placement; it is held by `parent` (0: the design).
+fn part_in_an_inch_design(s: &mut Session, parent: u64) -> u64 {
+    run(s, "document.units", json!({"units": "in"}));
+    run(s, "parameters.add", json!({"name": "Gap", "expression": "1 in"}));
+    let part = run(s, "component.create", json!({"name": "Part", "parent": parent, "activate": true, "grounded": false}));
+    let corner = json!(["0 mm", "0 mm", "0 mm"]);
+    run(s, "solid.box", json!({"length": "20 mm", "width": "20 mm", "height": "20 mm", "corner": corner, "body_name": "Peg"}));
+    run(s, "component.activate", json!({"component": 0}));
+    part["occurrence"].as_u64().unwrap()
+}
+
+/// Where the one body a placement shows starts along X, in mm, in this session and reopened.
+fn left_side(s: &Session, path: &[u64]) -> [f64; 2] {
+    let left = |s: &Session| {
+        let name = s.occurrence_bodies(path, true).unwrap().remove(0);
+        s.world_state().unwrap().body(&name).unwrap().body.exact_bounds().unwrap().min.x
+    };
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    [left(s), left(&reopened)]
+}
+
+fn assert_left_side(s: &Session, path: &[u64], want: f64, what: &str) {
+    let got = left_side(s, path);
+    assert!(got.iter().all(|x| (x - want).abs() < 1e-6), "{what}: {got:?} mm, not {want}");
+}
+
+/// #42919: a move reads the bare 1 of `Gap + 1` as a millimetre, the timeline in the design's
+/// unit. Capture Position leaves the part where it stands, and it keeps following its parameter. A
+/// move that can't be written alike for both (`max(Gap / 5, 6)`) is recorded as numbers.
+#[test]
+fn capture_position_leaves_a_part_in_place_in_an_inch_design() {
+    for (typed, stands, at_two_inches) in [
+        ("Gap + 1", 26.4, 51.8),
+        ("1 + 1", 2.0, 2.0),
+        ("Gap + 1 in", 50.8, 76.2),
+        ("2 * Gap", 50.8, 101.6),
+        ("1", 1.0, 1.0),
+        ("max(Gap / 5, 6)", 6.0, 6.0),
+    ] {
+        let mut s = Session::default();
+        let part = part_in_an_inch_design(&mut s, 0);
+        run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [typed, 0, 0], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        assert_left_side(&s, &[part], stands, typed);
+        run(&mut s, "parameters.change", json!({"name": "Gap", "expression": "2 in"}));
+        assert_left_side(&s, &[part], at_two_inches, &format!("{typed}, Gap = 2 in"));
+    }
+}
+
+/// #42919: a move that joins a step already in the timeline starts from where the timeline puts
+/// the part: `Gap + 1` is 50.8 mm there, and 10 mm on is 60.8.
+#[test]
+fn a_move_joined_to_a_captured_formula_starts_where_the_part_stands_in_an_inch_design() {
+    let mut s = Session::default();
+    let part = part_in_an_inch_design(&mut s, 0);
+    run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": part, "translate": ["Gap + 1", 0, 0]}]}));
+    assert_left_side(&s, &[part], 50.8, "captured");
+    let replayed = s.doc.replay_occurrence_transforms().unwrap().0[&part][3][0];
+    assert!((replayed - 50.8).abs() < 1e-6, "replayed: {replayed} mm");
+    let mut before = solidcraft_doc::IDENTITY;
+    for o in s.doc_mut().occurrences.iter_mut().filter(|o| o.id == part) {
+        before = o.transform;
+        o.transform[3][0] += 10.0;
+    }
+    crate::cmd::component::capture_now(&mut s, &[(part, before)], &[], &[]).unwrap();
+    s.refresh();
+    assert_left_side(&s, &[part], 60.8, "moved on");
+}
+
+/// #42919: a copied assembly keeps the part inside where the timeline put the original's. The step
+/// is the assembly's own, so it is copied with it.
+#[test]
+fn a_copied_assembly_keeps_a_captured_formula_move_in_an_inch_design() {
+    let mut s = Session::default();
+    let (assembly, _) = created(&mut s, "Assembly");
+    let part = part_in_an_inch_design(&mut s, assembly);
+    run(&mut s, "component.activate", json!({"component": assembly}));
+    run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": part, "translate": ["Gap + 1", 0, 0]}]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "component.paste_new", json!({"component": assembly}))["occurrence"].as_u64().unwrap();
+    let holder = s.doc.occurrences.iter().find(|o| o.id == copy).unwrap().component;
+    let inner = s.doc.occurrences.iter().find(|o| o.parent == holder).unwrap().id;
+    assert_left_side(&s, &[copy, inner], 50.8, "the copy");
+}
+
+/// #42919: a move given to Capture Position is placed where the timeline puts it. In a design with
+/// joints the reply said the joints had put the part back, though no joint holds it.
+#[test]
+fn a_captured_formula_is_not_said_to_be_put_back_by_joints_in_an_inch_design() {
+    let mut s = Session::default();
+    let part = part_in_an_inch_design(&mut s, 0);
+    let mut others = Vec::new();
+    for name in ["HoldA", "HoldB"] {
+        others.push(created(&mut s, name).1);
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    let side = |o: u64| json!({"occurrence": o, "frame": {"origin": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]}});
+    run(&mut s, "joint.create", json!({"type": "rigid", "a": side(others[0]), "b": side(others[1]), "flip": true}));
+    let r = run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": part, "translate": ["Gap + 1", 0, 0]}]}));
+    assert!(r.get("reverted").is_none() && r.get("warning").is_none(), "{r}");
+    assert_left_side(&s, &[part], 50.8, "captured");
+}
+
+/// #42919: a part whose captured move is a formula with bare numbers stays where it is when it goes
+/// into a turned or shifted component: `10 / 2` is 5 in there, 127 mm.
+#[test]
+fn a_captured_formula_stays_put_when_its_part_changes_parent_in_an_inch_design() {
+    let quarter = json!({"axis": [0, 0, 1], "angle": "90 deg"});
+    for (captured, parent_move) in [
+        (json!({"translate": ["10 / 2", 0, 0]}), quarter),
+        (json!({"origin": ["1 + 1", 0, 0], "rotate_axis": [0, 0, 1], "angle": "90 deg"}), json!({"translate": [0, 70, 0]})),
+    ] {
+        let mut s = Session::default();
+        let part = part_in_an_inch_design(&mut s, 0);
+        let mut step = captured.clone();
+        step["occurrence"] = json!(part);
+        run(&mut s, "component.capture_position", json!({"moves": [step]}));
+        let before = placed_at(&s, &[part]);
+        near(&json!(before[3][0]), if captured.get("origin").is_some() { 50.8 } else { 127.0 });
+        let (holder, holder_at) = created(&mut s, "Holder");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mut to = parent_move;
+        to["occurrence"] = json!(holder_at);
+        run(&mut s, "occurrence.move", to);
+        run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": holder}));
+        same_place(placed_at(&s, &[holder_at, part]), before, &format!("moved in, {captured}"));
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.refresh();
+        same_place(placed_at(&reopened, &[holder_at, part]), before, &format!("reopened, {captured}"));
+    }
+}

@@ -2675,7 +2675,7 @@ fn seed_cloned_capture_bases(
         targets.insert(new_id, target);
         bases.insert(new_id, seed);
     }
-    let (vals, _) = scratch.doc.param_values();
+    let vals = scratch.doc.evaluation_values();
     let marker = scratch.doc.marker.unwrap_or(usize::MAX);
     let mat_close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-10);
     let max_passes = (touched.len() + 1).clamp(8, solidcraft_doc::MAX_PLACEMENT_DEPTH);

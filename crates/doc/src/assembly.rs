@@ -2532,7 +2532,7 @@ impl Document {
     pub fn replay_occurrence_transforms(
         &self,
     ) -> Result<(std::collections::BTreeMap<u64, Mat>, std::collections::BTreeMap<u64, crate::CapturedJoint>)> {
-        let (vals, _) = self.param_values();
+        let vals = self.evaluation_values();
         let mut working = self.clone();
         for o in &mut working.occurrences {
             if let Some(base) = o.base_transform {
