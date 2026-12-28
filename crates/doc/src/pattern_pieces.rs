@@ -8,10 +8,15 @@
 //! After an edit each piece takes the name of a piece it shares a copy with, and no other. A name
 //! that has to make way is dropped: a later step can miss its body and say so, but never moves to
 //! another one.
+//!
+//! A name can end up on a copy that was not in the piece when the steps on it were made: the piece
+//! got another first copy. Which copies it was made on is kept (`Feature::pattern_name_origins`), and
+//! when the copies come apart the name goes back to one of them (#36866). A name no later step asks
+//! for yet has none: a step made on it from then on is made on the piece as it is.
 
 use solidcraft_kernel as kernel;
 
-use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, PatternAddress};
+use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, PatternAddress, PatternNameOrigin};
 
 /// The pieces a pattern's Join left, by the copies in them ([`pattern_pieces`]).
 #[derive(Clone, Debug)]
@@ -164,6 +169,24 @@ fn highest_number_asked(doc: &Document, id: u64, source: &str) -> u32 {
     later.filter_map(|step| serde_json::to_value(&step.kind).ok()).map(|kind| within(&kind, source)).max().unwrap_or_default()
 }
 
+/// Whether a feature after `id` asks for the body `name`.
+fn asked_for_later(doc: &Document, id: u64, name: &str) -> bool {
+    fn within(value: &serde_json::Value, name: &str) -> bool {
+        match value {
+            serde_json::Value::String(asked) => asked.trim() == name,
+            serde_json::Value::Array(all) => all.iter().any(|v| within(v, name)),
+            serde_json::Value::Object(all) => all.values().any(|v| within(v, name)),
+            _ => false,
+        }
+    }
+    let name = name.trim();
+    let mut later = doc.features.iter().skip_while(|f| f.id != id).skip(1);
+    !name.is_empty()
+        && later.any(|step| {
+            step.participants.iter().any(|asked| asked.trim() == name) || serde_json::to_value(&step.kind).is_ok_and(|kind| within(&kind, name))
+        })
+}
+
 /// Pattern `id` of `doc` with the names its pieces have after an edit: `old` is the pattern before
 /// it, with the pieces `was`, and it makes the pieces `now`. `None` when the names stay as they are.
 pub fn pattern_with_names_followed(doc: &Document, id: u64, old: &Feature, was: &PatternPieces, now: &PatternPieces) -> Option<Feature> {
@@ -191,14 +214,47 @@ pub fn pattern_with_names_followed(doc: &Document, id: u64, old: &Feature, was: 
         };
         let now_from: Vec<Vec<usize>> = now_pieces.iter().map(|piece| piece.iter().map(|place| from(*place)).collect()).collect();
         let first = |pieces: &[Vec<usize>], copy: usize| pieces.iter().any(|piece| piece.first() == Some(&copy));
-        // Pieces that share a copy, but not their first: the first copies, before and after.
+        // One after another, the pieces have the names they were built with.
+        let stored: Vec<String> = if old.pattern_names_by_place {
+            old.body_names.clone()
+        } else {
+            was.names.iter().chain(old.body_names.iter().skip(was.names.len())).cloned().collect()
+        };
+        let origins: &[PatternNameOrigin] = if old.pattern_names_by_place { &old.pattern_name_origins } else { &[] };
+        // Each old piece by its first copy, with the copies its name was made on.
+        let named: Vec<(usize, &[usize], &[usize])> = was_pieces
+            .iter()
+            .filter_map(|piece| {
+                let copy = *piece.first()?;
+                let made_on = origins.iter().find(|kept| kept.at == copy).map_or(piece.as_slice(), |kept| kept.made_on.as_slice());
+                Some((copy, piece.as_slice(), made_on))
+            })
+            .collect();
+        let shares = |a: &[usize], b: &[usize]| a.iter().any(|copy| b.contains(copy));
+        let starting = |copy: usize| now_from.iter().find(|piece| piece.first() == Some(&copy));
+        let own = own_names(&stored, old.pattern_names_by_place, was, was_pieces);
+        let unnamed = |copy: usize| own.get(copy).is_none_or(|name| name.trim().is_empty());
+        // Pieces that share a copy, but not their first: the first copies, before and after. The
+        // copies a name was made on go before the others of its piece.
         let mut follow: Vec<(usize, usize)> = Vec::new();
-        for piece in &now_from {
-            let Some(to) = piece.first().copied().filter(|to| !first(was_pieces, *to)) else { continue };
-            let shares = was_pieces.iter().filter(|old| old.iter().any(|copy| piece.contains(copy))).filter_map(|old| old.first().copied());
-            let mut free = shares.filter(|copy| !first(&now_from, *copy) && !follow.iter().any(|(x, _)| x == copy));
-            if let Some(copy) = free.next() {
-                follow.push((copy, to));
+        for by_made_on in [true, false] {
+            if !by_made_on && origins.is_empty() {
+                break;
+            }
+            for piece in &now_from {
+                let Some(to) = piece.first().copied().filter(|to| !first(was_pieces, *to) && !follow.iter().any(|(_, y)| y == to)) else {
+                    continue;
+                };
+                let name = named.iter().find(|&&(copy, all, made_on)| {
+                    shares(if by_made_on { made_on } else { all }, piece)
+                        && !follow.iter().any(|(x, _)| *x == copy)
+                        // A name whose copy still starts a piece stays there, unless that piece has none of
+                        // the copies it was made on; then it goes to one that has, if no name waits there.
+                        && starting(copy).is_none_or(|left| by_made_on && !shares(made_on, left) && unnamed(to))
+                });
+                if let Some((copy, ..)) = name {
+                    follow.push((*copy, to));
+                }
             }
         }
         let moved = |stored: &[String]| {
@@ -216,20 +272,39 @@ pub fn pattern_with_names_followed(doc: &Document, id: u64, old: &Feature, was: 
             }
             Feature::requests(&names)
         };
-        // One after another, the pieces have the names they were built with.
-        let stored: Vec<String> = if old.pattern_names_by_place {
-            old.body_names.clone()
-        } else {
-            was.names.iter().chain(old.body_names.iter().skip(was.names.len())).cloned().collect()
-        };
         highest_ever = highest_ever.max(highest(&stored));
         new.body_names = moved(&stored);
         new.requested_body_names = moved(&old.requested_body_names);
+        // Where each name on another copy than its own comes from, now.
+        let place = |copy: usize| if same { Some(copy) } else { (0..now.copies.len()).find(|place| from(*place) == copy) };
+        let origin = |at: usize, own: usize, made_on: &[usize]| -> Option<PatternNameOrigin> {
+            // Back on its own copy it is a name like the others.
+            if at == own {
+                return None;
+            }
+            // While its copy starts no piece the name waits, and no step can be made on it.
+            let left = made_on.iter().copied().filter(|copy| starting(at).is_none_or(|piece| piece.contains(copy)));
+            let made_on: Vec<usize> = left.filter_map(place).collect();
+            // On none of them any more, it stays where it is.
+            (!made_on.is_empty()).then_some(PatternNameOrigin { at: place(at)?, own: place(own)?, made_on })
+        };
+        // Without a later step on it, a name was made on no copies it could go back to.
+        let has_steps = |copy: usize| own.get(copy).is_some_and(|name| asked_for_later(doc, id, name));
+        let of_pieces = named.iter().filter_map(|&(copy, _, made_on)| {
+            let at = follow.iter().find(|(x, _)| *x == copy).map_or(copy, |(_, to)| *to);
+            origin(at, origins.iter().find(|kept| kept.at == copy).map_or(copy, |kept| kept.own), made_on).filter(|_| has_steps(copy))
+        });
+        let waiting = origins
+            .iter()
+            .filter(|kept| !first(was_pieces, kept.at) && !follow.iter().any(|(_, to)| *to == kept.at))
+            .filter_map(|kept| origin(kept.at, kept.own, &kept.made_on).filter(|_| has_steps(kept.at)));
+        new.pattern_name_origins = of_pieces.chain(waiting).collect();
     } else {
         // Which piece is which isn't certain, so none keeps a name a later step could ask for.
         highest_ever = highest_ever.max(highest(&was.names));
         new.body_names = Vec::new();
         new.requested_body_names = Vec::new();
+        new.pattern_name_origins = Vec::new();
     }
     // A piece without a name isn't given the number of one that had it, or that a step asks for.
     for place in read {
@@ -243,6 +318,7 @@ pub fn pattern_with_names_followed(doc: &Document, id: u64, old: &Feature, was: 
     let same = new.body_names == f.body_names
         && new.requested_body_names == f.requested_body_names
         && new.pattern_names_by_place == f.pattern_names_by_place
+        && new.pattern_name_origins == f.pattern_name_origins
         && new.pattern_names_in_order == f.pattern_names_in_order;
     (!same).then_some(new)
 }
