@@ -1223,7 +1223,6 @@ mod tests {
         for (weld, key) in [
             (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`"),
             (json!({"weld_type":"butt","groove":"x","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`"),
-            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"other_side":vee}), "`other_side`"),
             (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true}), "`both_sides`"),
             (json!({"weld_type":"fillet","size":{"z":5},"both_sides":true}), "`both_sides`"),
         ] {
@@ -1528,12 +1527,13 @@ pub struct WeldCreateParams {
     /// With path: the second leg, or the groove, below the sketch's plane. Default: false.
     #[serde(default)]
     pub flip_up: Option<bool>,
-    /// both sides. Refused with path, except for a groove x, k, uu or jj. Default: false.
+    /// both sides. Refused for a fillet, butt, edge, tack or surfacing weld with path, except a
+    /// groove x, k, uu or jj with no other_side. Default: false.
     #[serde(default)]
     pub both_sides: Option<bool>,
     /// With both_sides: the other side's own weld where it differs from the arrow side's (its
     /// type, groove, penetration, face and sizes). Omitted: the same weld on both sides. Refused
-    /// with path.
+    /// without both_sides, and for a fillet, butt, edge, tack or surfacing weld with path.
     #[serde(default)]
     pub other_side: Option<WeldOtherSideParams>,
     /// staggered. Default: false.
