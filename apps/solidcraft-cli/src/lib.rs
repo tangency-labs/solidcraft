@@ -3327,7 +3327,7 @@ mod tests {
         let s = super::load(&packed.0.to_string_lossy()).unwrap();
         let volume = solidcraft_engine::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
         assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
-        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpx", "holds STEP data as XML")] {
+        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpxZ", "holds STEP data as XML")] {
             let unread = file(ending);
             std::fs::write(&unread.0, &archive).unwrap();
             let said = super::load(&unread.0.to_string_lossy()).err().unwrap();
