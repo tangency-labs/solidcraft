@@ -1657,10 +1657,13 @@ fn replacing_a_base_face_changes_only_the_chosen_planes_even_when_two_coincide()
     change["dry_run"] = json!(false);
     let after = run(&mut s, REPLACE_PICK, change);
     assert_eq!(preview["uses"], after["uses"]);
+    let repaired = s.doc.to_json();
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before);
-    assert_eq!(reference_plane_heights(&mut s), [12.0, 15.0, 18.0]);
+    // Each section is an undoable view change. Measure on a copy to keep the repair redoable.
+    assert_eq!(reference_plane_heights(&mut s.scratch()), [12.0, 15.0, 18.0]);
     run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), repaired);
     let mut reopened = reopen_repaired(&s);
     assert_eq!(ids.map(|id| reopened.reference_inputs(id)[0].name.clone()), ["F2:+z", "F2:+z", "F1:+z"]);
     assert_eq!(reference_plane_heights(&mut reopened), [18.0, 21.0, 18.0]);
