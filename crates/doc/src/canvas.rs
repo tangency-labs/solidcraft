@@ -379,6 +379,21 @@ impl crate::Document {
         next.canvases.iter().filter(follows_lost).map(|c| c.name.clone()).collect()
     }
 
+    /// [`Self::canvases_losing_sketch`] for deleting `features` one after another, as
+    /// `timeline.delete` does: a sketch that only several of them use goes with the last one, so
+    /// the canvas that follows it shows in none of the checks of one feature.
+    pub fn canvases_lost_by_deleting(&self, features: &[u64]) -> Vec<String> {
+        if self.canvases.iter().all(|c| c.anchor.is_none()) {
+            return Vec::new();
+        }
+        let mut next = self.clone();
+        for id in features {
+            // One an earlier delete took with it is gone already.
+            let _ = next.delete_feature(*id);
+        }
+        self.canvases_losing_sketch(&next)
+    }
+
     /// The face canvas `c` is placed on (its plane is the face, turned over or not), with the
     /// map from that body's own coordinates into `c`'s component frame: the face found as the
     /// plane resolves it, by its exact attachment ([`Document::anchored_face_indices`], every

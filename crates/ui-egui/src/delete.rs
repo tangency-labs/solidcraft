@@ -196,8 +196,26 @@ pub fn request(app: &mut SolveApp, mut params: Value) {
     app.check_delete(vec![("selection.delete".to_string(), dry)], crate::deferred::AfterCheck::Selection(params));
 }
 
+/// What a delete's confirmation says about the images that lose the sketch they follow. It names
+/// only the first few, and only the start of a long name: the card doesn't scroll, and its buttons
+/// have to stay in the window.
+pub(crate) fn lost_canvases(names: &[String]) -> String {
+    const NAMED: usize = 6;
+    const LETTERS: usize = 40;
+    let short = |name: &String| match name.char_indices().nth(LETTERS) {
+        Some((end, _)) => format!("{}…", name.get(..end).unwrap_or(name)),
+        None => name.clone(),
+    };
+    let listed: Vec<String> = names.iter().take(NAMED).map(short).collect();
+    let said = tr!("delete.canvases_lose_sketch", names = &listed.join(", "));
+    match names.len().saturating_sub(NAMED) {
+        0 => said.to_string(),
+        more => format!("{said} {}", tr!("delete.and_more", count = &more.to_string())),
+    }
+}
+
 /// The names a delete's report lists under `key`.
-pub(crate) fn names(report: &Value, key: &str) -> Vec<String> {
+fn names(report: &Value, key: &str) -> Vec<String> {
     report[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
@@ -323,8 +341,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             let canvases = list("lost_canvases");
             if !canvases.is_empty() {
-                let lost = tr!("delete.canvases_lose_sketch", names = &canvases.join(", "));
-                ui_kit::text(ui, &lost, ui_kit::Text::Report("lost_canvases", true));
+                ui_kit::text(ui, &lost_canvases(&canvases), ui_kit::Text::Report("lost_canvases", true));
             }
         });
     match action {

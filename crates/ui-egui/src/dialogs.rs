@@ -9186,8 +9186,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     crate::ui_kit::text(ui, &format!("{}: {}", tr("Will fail"), fail.join(", ")), crate::ui_kit::Text::Report("will_fail", true));
                 }
                 if !canvases.is_empty() {
-                    let lost = tr!("delete.canvases_lose_sketch", names = &canvases.join(", "));
-                    crate::ui_kit::text(ui, &lost, crate::ui_kit::Text::Report("lost_canvases", true));
+                    crate::ui_kit::text(ui, &crate::delete::lost_canvases(canvases), crate::ui_kit::Text::Report("lost_canvases", true));
                 }
             });
         ok = action == crate::ui_kit::Action::Ok;
