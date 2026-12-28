@@ -711,7 +711,14 @@ fn binormal_guess_point(
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => false,
     };
-    let uv = if singular {
+    // Not the fork's: a side rolled onto another face: the binormal's UV point is in the
+    // parameters of the face the edge lies on, not in `base0`'s, so it is no guess there either
+    let rolled = ops
+        .solver()
+        .rolled_faces
+        .first()
+        .is_some_and(Option::is_some);
+    let uv = if singular || rolled {
         let domain = match within {
             Some(domain) => *domain,
             None => base0.natural_uv_domain_with_nurb(cx.k)?,
@@ -721,7 +728,7 @@ fn binormal_guess_point(
             b.point + bin_vec,
             &domain,
             &DropPointOptions {
-                guess_uv: Some(b.uv),
+                guess_uv: (!rolled).then_some(b.uv),
                 ..DropPointOptions::default()
             },
         )?;

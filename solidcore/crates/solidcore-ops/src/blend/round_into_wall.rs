@@ -67,8 +67,9 @@
 use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
-    any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
-    plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn, WallPiece,
+    any_on_an_edge, carried_round_edges, edge_samples, end_points, join_pieces, on_feet, on_picked,
+    picked_points, plan, plan_on_spheres, run_no_further, sphere_faces, turns, EarlierRound,
+    SphereWall, WallColumn, WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, EdgeId};
@@ -859,6 +860,85 @@ enum Built {
     },
 }
 
+/// The walls' material `over`, carried on through the face of `column`, with the rounds made
+/// earlier along those walls ([`WallColumn::rounds`]) carried on too where the blend ends on them
+/// ([`EarlierRound::ends_blend`]) and not on the wall behind. Past that it ends on the wall, and
+/// there the material stays sharp. Each round starts back on a block put against the material,
+/// as it did on the part; what it takes off there is cut from the material. `None` where such a
+/// round cannot be carried on.
+fn with_rounds_carried_on(
+    mut over: Body,
+    column: &WallColumn,
+    steps: Steps<'_>,
+) -> Result<Option<Body>> {
+    for earlier in &column.rounds {
+        if !earlier.ends_blend(steps.size, steps.kind == Blend::Round, column.tolerance) {
+            continue;
+        }
+        over = match carried_round(&over, earlier, column, steps) {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(Some(rounded)) => rounded,
+            Ok(None) | Err(_) => return Ok(None),
+        };
+    }
+    Ok(Some(over))
+}
+
+/// `over` with the round `earlier` carried on through it, as [`with_rounds_carried_on`] says.
+/// `None` where a step gives nothing.
+fn carried_round(
+    over: &Body,
+    earlier: &EarlierRound,
+    column: &WallColumn,
+    steps: Steps<'_>,
+) -> Result<Option<Body>> {
+    let [block, window] = earlier
+        .stock(column.up, steps.size, steps.kind == Blend::Round)
+        .map(|part| swept(&rectangle(part.corners), earlier.along, part.length));
+    let (block, window) = (block?, window?);
+    let Some(near) = crate::boolean::boolean(over.copy()?, window, BooleanOp::Intersect)? else {
+        return Ok(None);
+    };
+    let Some(sharp) = crate::boolean::boolean(near, block, BooleanOp::Union)? else {
+        return Ok(None);
+    };
+    let round = sharp.copy()?;
+    let edges = with_body("blend_into_walls", &round, |k, b| {
+        let chain = carried_round_edges(k, b, earlier, column.tolerance)?;
+        Ok(Ok::<_, Error>(
+            b.edge_list()
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| chain.contains(e))
+                .map(|(i, _)| i)
+                .collect::<Vec<usize>>(),
+        ))
+    })??;
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    blend_impl_in(
+        &round,
+        None,
+        Blend::Round,
+        &edges,
+        &vec![earlier.radius; edges.len()],
+        &[],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            judge: None,
+            ..steps.options
+        },
+        InTurn::Yes,
+        SplitEnds::No,
+    )?;
+    let Some(taken) = crate::boolean::boolean(sharp, round, BooleanOp::Subtract)? else {
+        return Ok(None);
+    };
+    crate::boolean::boolean(over.copy()?, taken, BooleanOp::Subtract)
+}
+
 /// The rectangle through `corners` as a sweep's profile.
 fn rectangle([c0, c1, c2, c3]: [Vec3; 4]) -> Vec<Curve> {
     [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
@@ -934,6 +1014,36 @@ fn build(
     first: &[Set],
     second: &Set,
     steps: Steps<'_>,
+) -> Result<Option<Built>> {
+    let built = build_once(snapshot, columns, spheres, first, second, steps, true)?;
+    // where the blend stays within no earlier round but only just reaches its end, the wall is
+    // there too, and a round that cannot be carried on leaves every column its sharp walls
+    let round = steps.kind == Blend::Round;
+    let mut carried = false;
+    for column in columns {
+        for earlier in &column.rounds {
+            if earlier.holds_blend(steps.size, round, column.tolerance) {
+                return Ok(built);
+            }
+            carried |= earlier.ends_blend(steps.size, round, column.tolerance);
+        }
+    }
+    if built.is_some() || !carried {
+        return Ok(built);
+    }
+    build_once(snapshot, columns, spheres, first, second, steps, false)
+}
+
+/// [`build`] with the rounds made earlier along the walls carried on ([`with_rounds_carried_on`])
+/// where `carry` says so, and with the walls sharp where not.
+fn build_once(
+    snapshot: &Body,
+    columns: &[WallColumn],
+    spheres: &[SphereWall],
+    first: &[Set],
+    second: &Set,
+    steps: Steps<'_>,
+    carry: bool,
 ) -> Result<Option<Built>> {
     let Steps {
         expect,
@@ -1055,6 +1165,14 @@ fn build(
         }
         if let Some(over) = crate::boolean::boolean(snapshot.copy()?, above, BooleanOp::Intersect)?
         {
+            let over = if carry {
+                let Some(rounded) = with_rounds_carried_on(over, column, steps)? else {
+                    return Ok(None);
+                };
+                rounded
+            } else {
+                over
+            };
             if square_only {
                 whole.push(over.copy()?);
             }
