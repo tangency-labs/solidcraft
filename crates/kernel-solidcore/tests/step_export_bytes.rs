@@ -205,6 +205,13 @@ const NO_READ_BACK: &[&str] = &[];
 /// `thin_plate_spline_round.step` 1.0166965944475413e-4 -> 1.0164963260401626e-4,
 /// `thread_crest_band.step` 7.33824834479552e-5 -> 7.332980942880122e-5 and
 /// `torus_ring_flat_one_loop.step` 2.5115022963742735e-4 -> 2.512526447711912e-4.
+/// The gap between an edge and its pcurve is now also measured in the middle of each of a spline's
+/// knot spans, where the kernel does not prove it (#42078). Measured as the exports' text just
+/// before and just after, three rows move, in line #8 alone, the uncertainty, which is the widest
+/// edge tolerance, three times a measured gap: `discord-2026-10-30-fillet.step` 0.03501656377241419 ->
+/// 0.035140351871938716 and both `rod_doubled_edge.step` exports 0.2140708595187045 ->
+/// 0.214283057298345. The new points show those edges 4.1e-5 mm and 7.1e-5 mm further off, so the
+/// tolerance that covers them is wider. Every point, curve, surface and face is the same text.
 /// Nineteen exports move with #42543: a body states what it needs to be read back sound, no longer
 /// its loosest edge or vertex tolerance. The exports' text with and without it differs only in the
 /// uncertainty (line #8).
