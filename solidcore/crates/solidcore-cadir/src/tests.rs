@@ -321,8 +321,8 @@ fn a_face_or_loop_used_twice_in_a_region_refuses_it() {
     );
 }
 
-/// A vertex 5 mm from its edges: the faces the refusals name, one at a time, are left out of an
-/// open surface of the others; only faces a refusal names, and never all of them.
+/// A vertex 5 mm from its edges: the three faces at that corner of the cube, which one refusal
+/// names, are left out of an open surface of the other three.
 #[test]
 fn a_vertex_far_from_its_edges_leaves_the_faces_at_it_out() {
     let mut ir = cube();
@@ -342,12 +342,14 @@ fn a_vertex_far_from_its_edges_leaves_the_faces_at_it_out() {
         .filter(|n| n.starts_with("left out: "))
         .collect();
     assert!(
-        s.sheet && !left_out.is_empty() && s.brep.faces.len() + left_out.len() == 6,
+        s.sheet && left_out.len() == 1 && s.brep.faces.len() == 3,
         "{} faces, {left_out:?}",
         s.brep.faces.len()
     );
     assert!(
-        left_out.iter().all(|n| n.contains("off its curve")),
+        left_out
+            .iter()
+            .all(|n| n.contains("off its curve") && n.contains("(3 faces that cannot be read: ")),
         "{left_out:?}"
     );
 }
@@ -1947,6 +1949,37 @@ fn many_faces_with_one_bound_on_a_cylinder_are_left_out_together() {
         .collect();
     assert_eq!(left.len(), 1, "one read left all ten out: {:?}", s.notes);
     assert!(left[0].contains("(10 such faces: "), "{left:?}");
+}
+
+/// A body with more faces that cannot be read (here their surfaces are missing) than there are
+/// reads: one refusal names them all, so one more read leaves them out together. Left out one at
+/// a time, they were more than the reads made and the whole body was refused.
+#[test]
+fn many_faces_that_cannot_be_read_are_left_out_together() {
+    let mut ir = cube();
+    let face = ir.geometry.faces.first().unwrap().clone();
+    for k in 0..10 {
+        ir.geometry.faces.push(Face {
+            id: tid("face", k),
+            surface: tid("surface", k),
+            loops: cadmpeg_ir::topology::FaceLoops::unspecified(Vec::new()),
+            ..face.clone()
+        });
+    }
+    let bodies = read_bodies(&ir, None);
+    assert!(bodies.failures.is_empty(), "{:?}", bodies.failures);
+    let s = &bodies.read[0].solid;
+    assert_eq!(s.brep.faces.len(), 6, "{:?}", s.notes);
+    let left: Vec<&String> = s
+        .notes
+        .iter()
+        .filter(|n| n.starts_with("left out: "))
+        .collect();
+    assert_eq!(left.len(), 1, "one read left all ten out: {:?}", s.notes);
+    assert!(
+        left[0].contains("(10 faces that cannot be read: "),
+        "{left:?}"
+    );
 }
 
 /// A refusal that names its face by the face's id in the model (as this reader names a face it

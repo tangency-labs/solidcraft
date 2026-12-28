@@ -63,6 +63,9 @@ use solidcore_step::topology::{
 /// makes of a refused solid.
 const MAX_LEFT_OUT_ROUNDS: usize = 8;
 
+/// Most faces one refusal names. Any others are named by the next read.
+const MAX_NAMED_FACES: usize = 64;
+
 use geometry::R;
 pub use write::WriteError;
 pub use write::Written;
@@ -413,7 +416,7 @@ impl<'a> Model<'a> {
     }
 
     /// A region refused with `refusal`, read again without the faces the refusal names (every
-    /// face whose pcurves failed, as the assembly names them), as an open surface of the faces
+    /// face that cannot be read, or whose pcurves failed), as an open surface of the faces
     /// that remain (the faces that do read, sharing the edges they do): what the STEP reader makes
     /// of a solid it cannot close. A refusal of that naming other faces of the region leaves them
     /// out too, up to [`MAX_LEFT_OUT_ROUNDS`] reads; a face is only ever left out where a refusal
@@ -727,6 +730,9 @@ impl<'a> Model<'a> {
         self.preflight(region_shells)?;
         b.join_collapsed(region_shells);
         let mut shells = Vec::new();
+        // The faces that cannot be read, with why: named together, so that a read without them
+        // leaves them all out.
+        let mut unread: Vec<(usize, String)> = Vec::new();
         let mut left_out = 0usize;
         let mut outer_left_out = false;
         for (k, s) in region_shells.iter().enumerate() {
@@ -757,7 +763,13 @@ impl<'a> Model<'a> {
                 *budget = budget
                     .checked_sub(1)
                     .ok_or_else(|| format!("more than {MAX_FILE_FACES} faces in one model"))?;
-                faces.push(b.face(f.as_str())?);
+                match b.face(f.as_str()) {
+                    Ok(face) => faces.push(face),
+                    Err(why) => match self.faces.get(f.as_str()) {
+                        Some((i, _)) => unread.push((*i, why)),
+                        None => return Err(why),
+                    },
+                }
             }
             // A shell all of whose faces a refusal left out is no shell of the open surface. Where
             // that is the outer shell, the shells left are all cavities, and stay voids.
@@ -766,6 +778,21 @@ impl<'a> Model<'a> {
             } else {
                 shells.push(faces);
             }
+        }
+        if let Some((_, first)) = unread.first() {
+            if unread.len() == 1 {
+                return Err(first.clone());
+            }
+            let named: Vec<String> = unread
+                .iter()
+                .take(MAX_NAMED_FACES)
+                .map(|(i, _)| format!("face #{i}"))
+                .collect();
+            return Err(format!(
+                "{first} ({} faces that cannot be read: {})",
+                unread.len(),
+                named.join(", ")
+            ));
         }
         let kind = match kind {
             Kind::Open { voids, .. } if outer_left_out => Kind::Open {
