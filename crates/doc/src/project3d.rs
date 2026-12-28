@@ -147,7 +147,7 @@ struct View {
     plane: Plane,
     chains: Vec<Vec<Seg2>>,
     pts: Vec<Vec3>,
-    /// One of the curves that is neither a line nor an arc, if any.
+    /// One of the curves that is not a line, an arc or a circle, if any.
     bent: Option<String>,
 }
 
@@ -181,7 +181,10 @@ fn view_of(st: &ModelState, sketch: u64, curves: &[String]) -> crate::Result<Vie
         view.pts.extend(pts);
     }
     if !one_chain(&ends) {
-        return Err(crate::DocError::Invalid(format!("the sketch curves {} do not form one chain: they must meet end to end", curves.join(", "))));
+        return Err(crate::DocError::Invalid(format!(
+            "the sketch curves {} do not form one chain: they must meet end to end, without a branch",
+            curves.join(", ")
+        )));
     }
     Ok(view)
 }
@@ -328,11 +331,13 @@ pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate:
     // The imprint leaves parts of a sheet out that cuts itself, as a spline's can on either side.
     let bent = [&sa, &sb].into_iter().find_map(|s| if let Side::Curves(v) = s { v.bent.as_ref() } else { None });
     if let (true, Some(curve)) = (listed, bent) {
-        return Err(crate::DocError::Invalid(format!("curves listed together only go with lines and arcs, on both sides, and {curve} is neither")));
+        return Err(crate::DocError::Invalid(format!(
+            "curves listed together only go with lines, arcs and circles, on both sides, and {curve} is none of these"
+        )));
     }
     if let (true, (Side::Curves(v), Side::Part(..)) | (Side::Part(..), Side::Curves(v))) = (listed, (&sa, &sb)) {
-        let part = if matches!(sa, Side::Part(..)) { pa[0] } else { pb[0] };
-        if v.end_along_an_edge(part, tol) {
+        let part = if matches!(sa, Side::Part(..)) { pa.first() } else { pb.first() };
+        if part.is_some_and(|part| v.end_along_an_edge(*part, tol)) {
             return Err(crate::DocError::Invalid("one of the curves listed together ends on an edge (or the seam of a round face) of the body that the extrusion runs along, and that part of the curve would be missing: end it beside the edge".into()));
         }
     }

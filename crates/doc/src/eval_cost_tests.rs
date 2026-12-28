@@ -10549,6 +10549,51 @@ fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
     assert_ne!(digest(&doc, unpinned), unpinned_before, "an offset of an unpinned foreign sketch must follow its component");
 }
 
+/// An intersection curve with several curves of another part's sketch on one side is rebuilt when
+/// that part moves, unless the sketch is pinned in `Link::sketch_placements`.
+#[test]
+fn listed_curves_of_a_foreign_sketch_follow_its_component_unless_pinned() {
+    use solidcraft_sketch::{LinkKind, LinkSource, SketchPlacement};
+
+    let mut doc = Document::new("two views in two parts");
+    let housing = doc.add_component(Some("Housing"), 0).unwrap();
+    let cap = doc.add_component(Some("Cap"), 0).unwrap();
+    let mut view = Sketch::new();
+    let [a, b, c] = [Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(20.0, 10.0)].map(|p| view.add_point(p, None).unwrap());
+    view.add_line_pts(a, b, Some("l1")).unwrap();
+    view.add_line_pts(b, c, Some("l2")).unwrap();
+    let top = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: view }, Some("Top")).unwrap();
+    doc.feature_mut(top).unwrap().component = cap;
+    let side = add_line_sketch(&mut doc, housing, PlaneRef::Origin { name: "XZ".into() }, Vec2::ZERO, Vec2::new(20.0, -20.0), "s");
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let source = LinkSource::Intersection {
+        a: Box::new(LinkSource::SketchCurves { sketch: top, curves: vec!["l1".into(), "l2".into()] }),
+        b: Box::new(LinkSource::SketchCurve { sketch: side, curve: "s".into() }),
+    };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &model.state(), &Plane::XY, LinkKind::Include, &source).unwrap();
+    let [pinned, unpinned] = [true, false].map(|pin| {
+        let mut sk = Sketch::new();
+        sk.add_link_with_wires(LinkKind::Include, source.clone(), &resolved.geom, &resolved.wires).unwrap();
+        if pin {
+            sk.links[0].sketch_placements.push(SketchPlacement { sketch: top, placement: IDENTITY });
+        }
+        let f = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.feature_mut(f).unwrap().component = housing;
+        f
+    });
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    let digest =
+        |doc: &Document, id: u64| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), &super::FeatureComponents::new(doc));
+    let before = [pinned, unpinned].map(|id| digest(&doc, id));
+    place(&mut doc, cap, rigid(Vec3::new(0.0, 5.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    assert_eq!(digest(&doc, pinned), before[0], "moving the pinned view's part must not rebuild the curve");
+    assert_ne!(digest(&doc, unpinned), before[1], "the curve must follow the part of a view that is not pinned");
+}
+
 /// Appending features to a growing multi-body timeline must not make `Model::release_left`
 /// rescan every historical state's bodies on each command; editing an earlier feature so a body
 /// actually leaves the model still scans and releases departed forms.

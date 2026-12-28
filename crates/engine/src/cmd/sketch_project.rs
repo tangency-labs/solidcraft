@@ -1992,7 +1992,7 @@ fn intersection_curve(s: &mut Session, p: &Value) -> Result<Value> {
 /// Refuse side `k` with a `path` that is not the placement `sketch` is read at: the sketch being
 /// edited's own for a sketch of its component, else the first of the other component.
 fn check_view_path(s: &Session, v: &Value, k: &str, sketch: u64, cmd: &str) -> Result<()> {
-    let Some(path) = v.get("path") else { return Ok(()) };
+    let Some(path) = v.get("path").filter(|p| !p.is_null()) else { return Ok(()) };
     let path = path_param(path, cmd)?;
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     let component = s.doc.sketch_component(sketch);
@@ -2008,7 +2008,7 @@ fn check_view_path(s: &Session, v: &Value, k: &str, sketch: u64, cmd: &str) -> R
     Err(bad(cmd, format!("`{k}.path` is {path:?}, but an intersection curve in this sketch reads `{name}` at the placement {read:?}")))
 }
 
-/// The most curves one side of `sketch.intersection_curve` lists, as many as Trim's `curves` takes.
+/// The most curves one side of `sketch.intersection_curve` lists: 100 against 100 take 5 to 6 s.
 pub(crate) const MAX_VIEW_CURVES: usize = 100;
 
 /// Whether `v`, a side of `sketch.intersection_curve`, lists several curves of a sketch, which no

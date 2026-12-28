@@ -3411,7 +3411,7 @@ fn a_sweep_along_the_curve_of_two_views_follows_an_edit() {
 /// as a shorter curve, nor as one of several, unsaid.
 #[test]
 fn a_list_that_is_not_one_curve_is_refused_or_lost() {
-    let gap = "do not form one chain: they must meet end to end";
+    let gap = "do not form one chain: they must meet end to end, without a branch";
     let apart = "the two sides meet in 2 separate curves";
     type Edit = fn(&mut Session, &str, &str);
     let trim: Edit = |s, line, _| {
@@ -3521,7 +3521,7 @@ fn a_list_that_meets_the_other_side_in_an_area_or_a_branch_is_refused() {
     let (joined, alone) = (json!({"sketch": "Wave", "curves": wave}), json!({"sketch": "Wave", "curve": wave[0]}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let (area, branch) = ("the two sides meet in an area", "the two sides meet in curves that branch");
-    let (block, kind) = (json!({"body": "Block"}), "curves listed together only go with lines and arcs, on both sides, and");
+    let (block, kind) = (json!({"body": "Block"}), "curves listed together only go with lines, arcs and circles, on both sides, and");
     let edge = "ends on an edge (or the seam of a round face) of the body";
     let cases = [
         (top, side.clone(), area),
@@ -3536,6 +3536,27 @@ fn a_list_that_meets_the_other_side_in_an_area_or_a_branch_is_refused() {
             let e = s.execute("sketch.intersection_curve", &json!({"a": a, "b": b})).unwrap_err().to_string();
             assert!(e.contains(why), "{a} {b}: {e}");
         }
+    }
+}
+
+/// A fillet or a chamfer between two listed lines joins the list, so the curve follows the new corner.
+#[test]
+fn a_rounded_or_cut_corner_of_a_listed_view_is_in_the_curve() {
+    // Along x the curve rises by a half: 30 on the plan are 33.541, and the quarter circle of radius
+    // 10 is 10 · ∫ √(1 + cos²t / 4) dt over 0…π/2 long.
+    let corners = [("sketch.fillet", "radius", 16.6479), ("sketch.chamfer.equal_distance", "distance", 15.)];
+    for (cmd, size, corner) in corners {
+        let mut s = Session::default();
+        let lines = [[[0, 0], [40, 0]], [[40, 0], [40, 40]]];
+        let [a, b] = drawn(&mut s, "XY", "Top", |s| lines.map(|p| draw(s, "sketch.line", json!({"points": p}))));
+        let side = side_view(&mut s, 60., 30.);
+        let (id, _) = edge_of_views(&mut s, json!({"sketch": "Top", "curves": [a, b]}), json!({"sketch": "Side", "curve": side}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Top"}));
+        run(&mut s, cmd, json!({"a": a, "b": b, size: 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        let lengths = only_curve(&s, id).lengths;
+        let near = lengths.iter().zip([33.5410, corner, 30.]).all(|(l, want)| (l - want).abs() < 1e-3);
+        assert!(lengths.len() == 3 && near, "{cmd}: {lengths:?}");
     }
 }
 
@@ -3867,14 +3888,15 @@ fn a_view_is_refused_at_a_placement_it_is_not_read_at() {
         run(&mut s, "component.activate", work_in);
         for view in [json!({"sketch": "Top", "curve": a}), json!({"sketch": "Top", "curves": [a, b]})] {
             run(&mut s, "sketch.create", json!({"plane": "XY"}));
-            let at = |occurrence: &Value| {
+            let at = |path: Value| {
                 let mut view = view.clone();
-                view["path"] = json!([occurrence]);
+                view["path"] = path;
                 json!({"a": view, "b": {"sketch": "Side", "curve": side}})
             };
-            let e = s.execute("sketch.intersection_curve", &at(other)).unwrap_err().to_string();
+            let e = s.execute("sketch.intersection_curve", &at(json!([other]))).unwrap_err().to_string();
             assert!(e.contains(&format!("`a.path` is [{other}], but")) && e.contains(&format!("at the placement [{read}]")), "{view}: {e}");
-            run(&mut s, "sketch.intersection_curve", at(read));
+            run(&mut s, "sketch.intersection_curve", at(json!([read])));
+            run(&mut s, "sketch.intersection_curve", at(Value::Null));
             run(&mut s, "sketch.finish", json!({}));
         }
     }
@@ -3917,7 +3939,7 @@ fn intersection_curve_refuses_views_it_cannot_take() {
     let side = json!({"sketch": "Side", "curve": rise});
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Edge"}));
     let id = s.active_sketch.unwrap();
-    let chain = "do not form one chain: they must meet end to end";
+    let chain = "do not form one chain: they must meet end to end, without a branch";
     for (a, b, why) in [
         (json!({"sketch": "Top"}), &side, "a sketch reference needs `curve` or `point`"),
         (json!({"sketch": "Top", "curves": []}), &side, "`a.curves` must list 1…100 curve ids"),

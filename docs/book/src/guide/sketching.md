@@ -395,11 +395,12 @@ them.
 a linked 3D curve. With an edge drawn from above in one sketch and from the side in another it
 gives the edge in space that fits both views, for a sweep or pipe to follow. The tool picks one
 curve from each sketch; scripts can list several lines and arcs that meet end to end, in any order:
-`sketch.intersection_curve {a: {sketch: "Top", curves: ["c1", "c2"]}, b: {sketch: "Side", curve: "l1"}}`.
+`sketch.intersection_curve {a: {sketch: "Top", curves: ["l1", "a1"]}, b: {sketch: "Side", curve: "l1"}}`.
 Each side is extruded along its sketch's normal. A list of several gives one curve, and takes only
-lines and arcs, on both sides: where its curves leave a gap or one ends exactly on an edge of the
-body that the extrusion runs along, or where the two sides meet in separate curves, in one that
-branches or in an area, the command says so and adds nothing. When an edit does that later, or
+lines and arcs; the other side can also be a circle, a face or a body, but no spline. Where the
+listed curves leave a gap or branch, or one ends exactly on an edge of the body that the extrusion
+runs along, or where the two sides meet in separate curves, in one that branches or in an area, the
+command says so and adds nothing. When an edit does that later, or
 deletes a listed curve or merges two of them, the link is lost and keeps its last geometry. A gap
 cut into a closed outline only opens it: the list is still one chain, and the link holds.
 Where one view ends before the other, the curve ends there, and the reply's `warning` names that
