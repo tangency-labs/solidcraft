@@ -419,7 +419,17 @@ pub fn find_infinite_region(
             // can end at such an edge. Then the clear rays are the next rays, as after a ray
             // that met a curved face at a glancing angle.
             let Some((hit, ray)) = hit else {
-                return region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
+                // A body pressed flat has no inside, and rays that cannot read its faces decide
+                // nothing: both stay refused.
+                let region = if encloses_nothing(k, b, &edges)? {
+                    None
+                } else {
+                    match region_by_clear_rays(k, query, b, &edges, &parameters, ray_start) {
+                        Err(SolidError::FaceTrimsUnavailable { .. }) => None,
+                        region => region?,
+                    }
+                };
+                return region
                     .map(Some)
                     .ok_or_else(|| failure(TopologyFailure::RayFoundNoRegion));
             };
@@ -542,6 +552,50 @@ fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
 
 fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
     crate::topology::brep::p1::edges(b, None)
+}
+
+/// Not upstream: whether `b` is closed (no edge of `edges`, all of its edges, ends a single face)
+/// with every face on a plane and every edge in one plane, within the tolerance: a box thinner than
+/// the tolerance, whose walls are gone and whose two ends lie on each other. It has no inside. A
+/// flat sheet has open edges and is none.
+///
+/// # Errors
+///
+/// Those of the topology queries, and of the evaluations with no upstream status.
+fn encloses_nothing(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<bool> {
+    let mut plane = None;
+    for &face in b.face_list() {
+        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+            return Ok(false);
+        };
+        let crate::surface::surface::SurfaceKind::Plane(p) = surface.kind() else {
+            return Ok(false);
+        };
+        if plane.is_none() {
+            let (point, normal, _) = p.is_planar();
+            plane = Some((point, normal));
+        }
+    }
+    let Some((point, normal)) = plane else {
+        return Ok(false);
+    };
+    for &e in edges {
+        let record = b.edge(e)?;
+        // (a face uses an edge from both its sides)
+        let Some(curve) = record.curve.as_ref().filter(|_| record.edgeuses.len() >= 4) else {
+            return Ok(false);
+        };
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let at = curve.evaluate_point(k, record.interval.evaluate(t));
+            let Some(at) = crate::error::native_failure(at)? else {
+                return Ok(false);
+            };
+            if (at - point).dot(normal).abs() > b.tolerance() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// How many more rays [`region_by_clear_rays`] fires.
@@ -4246,6 +4300,36 @@ mod tests {
             region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start).unwrap(),
             outside
         );
+    }
+
+    /// A box thinner than the tolerance is refused wherever it lies and whichever way it is thin, as
+    /// its two ends lie on each other and enclose nothing. One twice as thick as the tolerance is a
+    /// box, and neither it nor a flat sheet is taken for a body pressed flat. The first is the box of
+    /// the golden case gen0179, which came out as two faces on the same four edges.
+    #[test]
+    fn a_box_thinner_than_the_tolerance_is_refused_not_pressed_flat() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let far = Point3::new(
+            -35.220_659_334_439_15,
+            98.527_143_252_172_3,
+            79.151_566_265_085_96,
+        );
+        let (long, wide) = (39.223_312_263_493_18, 25.637_482_019_697_56);
+        for at in [far, Point3::ZERO] {
+            for thin in [1.483_033e-7, 2e-6, 5e-6, 9e-6, 2e-5] {
+                for [x, y, z] in [[thin, long, wide], [long, thin, wide], [long, wide, thin]] {
+                    let made = create_box(&mut k, at, x, y, z);
+                    if thin < 1e-5 {
+                        assert!(made.is_err(), "{x} by {y} by {z} at {at:?}");
+                        continue;
+                    }
+                    let b = made.unwrap();
+                    assert_eq!(b.face_list().len(), 6, "{x} by {y} by {z} at {at:?}");
+                    assert!(!encloses_nothing(&k, &b, &brep_edges(&b).unwrap()).unwrap());
+                }
+            }
+        }
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done

@@ -2830,6 +2830,7 @@ impl SolveApp {
                 }
                 r
             }
+            Some("sketch.line.segment_kind") => r.map(|v| sketch_line_arc::command_ran(self, v)),
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
             Some("view.set_compass") => r.and_then(|v| documents::set_compass(self, v)),
             Some(view) if view.starts_with("tab.view.") => r.and_then(|v| documents::view_command(self, view, v)),
@@ -3430,6 +3431,15 @@ impl SolveApp {
                     self.set_status(tr!(language, "sketch.delete_pattern_released"), false);
                     self.status_undo = true;
                 }
+                if matches!(id, "sketch.trim" | "sketch.trim.path" | "sketch.break")
+                    && v.get("dry_run").and_then(Value::as_bool) != Some(true)
+                    && v.get("released_patterns").and_then(Value::as_array).is_some_and(|patterns| !patterns.is_empty())
+                {
+                    // Cutting one curve of a sketch pattern leaves all its copies loose too.
+                    self.set_status(tr!(language, "sketch.pattern_released"), false);
+                    // A script can cut a model sketch beside an open drawing, where Undo is the drawing's.
+                    self.status_undo = self.session.history_part().is_none() || self.session.sheet_sketching();
+                }
                 if matches!(id, "parameters.change" | "sketch.pattern.rectangular" | "sketch.pattern.circular")
                     && let Some(lost) = v.get("lost_with_copies").and_then(Value::as_array).filter(|lost| !lost.is_empty())
                 {
@@ -3784,6 +3794,12 @@ impl SolveApp {
             }
             return;
         }
+        // From the command search, as the File menu and its key do: a design of its own, beside the
+        // one shown. Run as a command it takes that one's place, unsaved work and all.
+        if id == "file.new" {
+            documents::new_design(self);
+            return;
+        }
         // Before the folder pick is cleared: a clicked Browser folder is what Show/Hide acts on.
         // With a menu open, this runs that menu's Show/Hide on what the menu is for.
         // Show/Hide (`browser.visibility`) started with nothing to act on, from a 3D mouse button,
@@ -4109,6 +4125,7 @@ impl SolveApp {
                 | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
+                | "sketch.line.segment_kind"
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
                 | "tab.view.open"

@@ -10,7 +10,12 @@ fn volumes(s: &Session) -> Vec<(String, f64)> {
 }
 
 /// The bytes of `doc` saved with `saved` as its model cache, stamped as another day's build's.
-fn with_stale_model(dir: &std::path::Path, name: &str, doc: &solidcraft_doc::Document, saved: &solidcraft_doc::SavedModel) -> std::path::PathBuf {
+pub(super) fn with_stale_model(
+    dir: &std::path::Path,
+    name: &str,
+    doc: &solidcraft_doc::Document,
+    saved: &solidcraft_doc::SavedModel,
+) -> std::path::PathBuf {
     use std::io::{Read as _, Write as _};
     let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
@@ -305,7 +310,12 @@ fn block_saved_taller_with(dir: &std::path::Path, edit: impl Fn(&mut Vec<Value>)
             .unwrap();
         s
     };
-    let (this_build, older) = (design(30), design(40));
+    saved_with_bodies_of(dir, &design(30), &design(40), edit)
+}
+
+/// The design of `this_build` in a file another build saved with the bodies of `older`, the records
+/// of its saved features changed by `edit`.
+fn saved_with_bodies_of(dir: &std::path::Path, this_build: &Session, older: &Session, edit: impl Fn(&mut Vec<Value>)) -> std::path::PathBuf {
     let mut saved = this_build.model.saved(&this_build.doc).unwrap();
     saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
     // A build that makes other bodies of the same features numbers its results otherwise.
@@ -324,8 +334,87 @@ fn volume(s: &Session, body: &str) -> f64 {
     volumes(s).into_iter().find(|(name, _)| name == body).unwrap_or_else(|| panic!("no {body}")).1
 }
 
+/// Check the open's Remove, and the same definition added as a user's feature, before and after
+/// saving and opening. The caller has made at least one of its listed bodies disappear.
+pub(super) fn check_missing_remove_after_reopen(s: &mut Session, remove: u64, body: &str, want: f64, dir: &std::path::Path) {
+    let solidcraft_doc::FeatureKind::Remove { bodies, .. } = &s.doc.feature(remove).unwrap().kind else { panic!("Remove") };
+    let before = s.model.state_before(remove);
+    let missing = bodies.iter().find(|b| before.body(&b.0).is_none()).unwrap().clone();
+    let check = |s: &Session, id, by_open| {
+        let result = s.model.result(id).unwrap();
+        assert_eq!(result.error.is_none(), by_open, "{}: {:?}", result.name, result.error);
+        if by_open {
+            assert!(s.doc.feature(id).unwrap().added_by_open.is_some());
+            assert!(result.warning.is_none(), "{:?}", result.warning);
+        } else {
+            assert!(result.error.as_ref().unwrap().contains(&format!("body `{missing}`")), "{:?}", result.error);
+        }
+        assert_eq!(volumes(s).len(), 1, "{:?}", volumes(s));
+        assert!((volume(s, body) - want).abs() < 1e-6, "{:?}", volumes(s));
+    };
+    check(s, remove, true);
+    let path = dir.join("automatic.sc");
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+    let mut again = Session::default();
+    again.execute("doc.open", &json!({"path": path})).unwrap();
+    check(&again, remove, true);
+
+    // Replace the automatic feature in the same place with a new ordinary Remove. It must
+    // report the missing body, including when read back from a saved design.
+    let mut doc = (*s.doc).clone();
+    let at = doc.feature_index(remove).unwrap();
+    let kind = doc.features.remove(at).kind;
+    doc.marker = Some(at);
+    let own = doc.add_feature(kind, Some("User Remove")).unwrap();
+    doc.marker = None;
+    assert!(doc.feature(own).unwrap().added_by_open.is_none());
+    let mut user = Session::opened(doc, None);
+    check(&user, own, false);
+    let path = dir.join("user.sc");
+    user.execute("file.save_as", &json!({"path": path})).unwrap();
+    let mut again = Session::default();
+    again.execute("doc.open", &json!({"path": path})).unwrap();
+    check(&again, own, false);
+}
+
 fn warnings(reply: &Value) -> String {
     reply["warnings"].as_array().map(|w| json!(w).to_string()).unwrap_or_default()
+}
+
+/// `timeline.use_rebuilt` moves the sketches on a kept sheet to the rebuilt one: the sketch on the
+/// flange saves its bend's place, and the one on the plate saves none, which 0.71.0 can't read.
+#[test]
+fn use_rebuilt_leaves_a_plate_sketch_as_0_71_0_reads_it() {
+    let design = |height: u32| {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "P"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+            ("sketch.finish", json!({})),
+            ("sheet.flange", json!({"sketch": "P", "body_name": "U"})),
+            ("sheet.flange", json!({"edges": [[100, 30, 0]], "height": height})),
+            ("sketch.create", json!({"plane": {"face": [100, 30, -10]}, "name": "K"})),
+            ("sketch.finish", json!({})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        }
+        s
+    };
+    let held = |s: &Session, name: &str| {
+        let Some(solidcraft_doc::FeatureKind::Sketch { plane, .. }) = s.doc.find_feature(name).map(|f| &f.kind) else { panic!("no sketch {name}") };
+        solidcraft_doc::face_anchor::plane_face_anchor(plane).unwrap().held.is_some()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_bodies_of(dir.path(), &design(20), &design(25), |_| ());
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let kept = volume(&s, "U");
+    s.execute("sketch.create", &json!({"plane": {"face": [50, 30, 0]}, "name": "Q"})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert!(!held(&s, "Q"));
+    s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+    assert!(volume(&s, "U") < kept - 100.0, "the 20 mm flange, not the saved one of 25 mm");
+    assert!(held(&s, "K") && !held(&s, "Q"));
 }
 
 /// A body kept as it was saved ignores edits of the features before it, and an edit that it ignores
@@ -1087,6 +1176,95 @@ fn an_edit_made_before_the_rebuild_ends_stays_in_the_model_and_the_file() {
     crate::wait_for_kept_designs();
 }
 
+/// The Remove step an open added for a Combine's tool, while the Combine did not build (here:
+/// suppressed), has nothing to do once the Combine builds again and uses the tool up: no error,
+/// also in the design saved and opened again (#38071). With another body in its list that is
+/// there, it takes that one away. The same step made by the user is an error, and so is the
+/// open's own once the user changed its bodies. A is a 10 mm cube, and the tool B covers its half
+/// from x = 5: 1000 mm3 before the cut and 500 after it.
+#[test]
+fn a_remove_the_open_added_does_nothing_once_its_body_is_used_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let cube = |s: &mut Session, name: &str, x: f64| {
+        s.execute("solid.box", &json!({"body_name": name, "length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}))
+            .unwrap();
+    };
+    let only_a = |s: &Session, volume: f64| {
+        let now = volumes(s);
+        assert!(now.len() == 1 && now[0].0 == "A" && (now[0].1 - volume).abs() < 1e-6, "{now:?}");
+    };
+    for by_open in [true, false] {
+        let path = dir.path().join(format!("combine-{by_open}.sc"));
+        let mut s = Session::default();
+        cube(&mut s, "A", 0.0);
+        cube(&mut s, "B", 5.0);
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "cut"})).unwrap();
+        let combine = s.doc.features.last().unwrap().id;
+        s.doc_mut().feature_mut(combine).unwrap().suppressed = true;
+        let bodies = vec![solidcraft_doc::BodyName("B".into())];
+        let remove = if by_open {
+            s.doc_mut().add_remove_for_open(bodies, "Remove B").unwrap()
+        } else {
+            s.doc_mut().add_feature(solidcraft_doc::FeatureKind::Remove { bodies, body_features: Vec::new() }, Some("Remove B")).unwrap()
+        };
+        s.refresh();
+        assert!(s.model.result(remove).unwrap().error.is_none());
+        only_a(&s, 1000.0);
+
+        s.doc_mut().feature_mut(combine).unwrap().suppressed = false;
+        s.refresh();
+        only_a(&s, 500.0);
+        let error = s.model.result(remove).unwrap().error.clone();
+        assert_eq!(error.is_none(), by_open, "{error:?}");
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        let mut again = Session::default();
+        again.execute("doc.open", &json!({"path": path})).unwrap();
+        only_a(&again, 500.0);
+        assert_eq!(again.model.result(remove).unwrap().error.is_none(), by_open);
+        if !by_open {
+            continue;
+        }
+
+        // D is there beside the used-up B: D goes.
+        s.doc_mut().marker = s.doc.feature_index(remove);
+        s.refresh();
+        cube(&mut s, "D", 80.0);
+        s.doc_mut().marker = None;
+        if let Some(solidcraft_doc::FeatureKind::Remove { bodies, .. }) = s.doc_mut().feature_mut(remove).map(|f| &mut f.kind) {
+            bodies.push(solidcraft_doc::BodyName("D".into()));
+        }
+        s.refresh();
+        assert!(s.model.result(remove).unwrap().error.is_none());
+        only_a(&s, 500.0);
+
+        // The user's own list from here on.
+        s.execute("timeline.edit", &json!({"feature": "Remove B", "set": {"bodies": ["D"]}})).unwrap();
+        assert!(s.doc.feature(remove).unwrap().added_by_open.is_none());
+        only_a(&s, 500.0);
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The Remove step the open adds for a rebuilt body carries the mark, and one that lists a piece
+/// this version does not split off still takes the rebuilt body away: only the saved one is shown.
+#[test]
+fn the_remove_of_a_kept_body_takes_what_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/plate-chamfered-bore-0.67.0.sc")).unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let remove = s.kept_as_saved()[0].remove.unwrap();
+    assert!(s.doc.feature(remove).unwrap().added_by_open.is_some());
+    if let Some(solidcraft_doc::FeatureKind::Remove { bodies, .. }) = s.doc_mut().feature_mut(remove).map(|f| &mut f.kind) {
+        bodies.push(solidcraft_doc::BodyName("Body1 (2)".into()));
+    }
+    s.refresh();
+    assert!(s.model.result(remove).unwrap().error.is_none());
+    assert!(volumes(&s).len() == 1 && (volume(&s, "Body1") - 15087.726).abs() < 1e-2, "{:?}", volumes(&s));
+    crate::wait_for_kept_designs();
+}
+
 /// The base feature Remove History leaves is no body kept as saved, though it is built the same way.
 #[test]
 fn a_base_body_from_remove_history_is_not_a_kept_one() {
@@ -1228,6 +1406,36 @@ fn an_edit_of_a_tool_a_refused_cut_used_up_is_no_edit_of_the_kept_body() {
         assert!((volume(&s, "Block") - block).abs() < 1e-6, "{command}: {now:?} {said}");
         assert!(left.is_none_or(|left| (volume(&s, "Tool") - left).abs() < 1e-6), "{command}: {now:?} {said}");
         assert_eq!(s.kept_as_saved().len(), usize::from(block < 6000.0), "{command}: {said}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// A refused join leaves two automatic Removes: one for the rebuilt Block, one for the used-up
+/// Tool. Suppressing both boxes leaves neither Remove any work, but keeps the saved body.
+/// The boxes touch at x = 10: 10 x 20 x 30 + 5 x 5 x 5 = 6125 mm³, with no overlap.
+#[test]
+fn the_removes_of_a_refused_join_allow_both_original_bodies_to_disappear() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, original) = refused_combine(dir.path(), [10, 5, 5], "join");
+    let (block, tool) = (original.doc.features[0].id, original.doc.features[1].id);
+    for (mut s, said) in opened_both_ways(&path) {
+        let kept = s.kept_as_saved();
+        assert_eq!(kept.len(), 1, "{said}");
+        let kept_remove = kept[0].remove.unwrap();
+        let spent_remove = s.doc.features.iter().find(|f| f.name == "Remove Tool").unwrap().id;
+        assert_ne!(kept_remove, spent_remove);
+        for remove in [kept_remove, spent_remove] {
+            assert!(s.doc.feature(remove).unwrap().added_by_open.is_some());
+            assert!(s.model.result(remove).unwrap().error.is_none());
+        }
+        assert_eq!(volumes(&s).len(), 1, "{said}");
+        assert!((volume(&s, "Block") - 6125.0).abs() < 1e-6, "{said}");
+        for feature in [block, tool] {
+            s.execute("timeline.suppress", &json!({"feature": feature, "suppressed": true})).unwrap();
+        }
+        for remove in [kept_remove, spent_remove] {
+            check_missing_remove_after_reopen(&mut s, remove, "Block", 6125.0, dir.path());
+        }
     }
     crate::wait_for_kept_designs();
 }
@@ -1487,7 +1695,7 @@ fn saved_without_reading_the_last_feature(
 }
 
 /// The design opened by a script, and by a window once its rebuild ended, with what each says.
-fn opened_both_ways(path: &std::path::Path) -> [(Session, String); 2] {
+pub(super) fn opened_both_ways(path: &std::path::Path) -> [(Session, String); 2] {
     let mut script = Session::default();
     let said = warnings(&script.execute("doc.open", &json!({"path": path})).unwrap());
     let mut window = windowed();
@@ -1643,6 +1851,26 @@ fn a_body_an_older_version_kept_hides_one_that_came_out_differently() {
         assert!(s.undo.is_empty(), "part of opening the design: nothing to undo");
         s.execute("timeline.use_rebuilt", &json!({})).unwrap();
         assert!((volume(&s, "Block") - 8000.0).abs() < 1e-6 && volumes(&s).len() == 1);
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// An older version kept a 10 x 20 x 30 mm Block (6000 mm³) without a Remove because it could
+/// not read the box feature. Opening here builds it 40 mm tall, so adds the Remove to hide it.
+/// Suppressing that box again must leave the saved 6000 mm³ body and no error on the Remove.
+#[test]
+fn a_remove_added_when_an_unread_body_builds_again_allows_it_to_disappear() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 40.0, |_| {});
+    for (mut s, said) in opened_both_ways(&path) {
+        let remove = s.kept_as_saved()[0].remove.unwrap();
+        assert!(s.doc.feature(remove).unwrap().added_by_open.is_some(), "{said}");
+        assert!(s.model.result(remove).unwrap().error.is_none(), "{said}");
+        assert_eq!(volumes(&s).len(), 1, "{said}");
+        assert!((volume(&s, "Block") - 6000.0).abs() < 1e-6, "{said}");
+        let feature = s.doc.features[0].id;
+        s.execute("timeline.suppress", &json!({"feature": feature, "suppressed": true})).unwrap();
+        check_missing_remove_after_reopen(&mut s, remove, "Block", 6000.0, dir.path());
     }
     crate::wait_for_kept_designs();
 }
@@ -2451,4 +2679,45 @@ fn a_combine_0_73_0_refused_on_a_linked_block_opens_cut_without_its_tool() {
         "{said}"
     );
     crate::wait_for_kept_designs();
+}
+
+/// #41291: a file without room for every state leaves some out, and opening evaluates their features again.
+/// Where that takes long, a window is given the design as saved at once, view-only, then the design
+/// itself, ready to edit; this build's file and another build's alike. Not where it is quick.
+#[test]
+fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+    for (took, waits) in [(5000.0, true), (20.0, false)] {
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        saved.records["features"][0]["ms"] = json!(took);
+        let pieces: Vec<_> = (0..saved.bodies.len()).map(|i| vec![(i, 1)]).collect();
+        let (thinned, _, _) = saved.thinned(&pieces, 0).unwrap();
+        assert!(thinned.records["features"][0].get("state").is_none() && (thinned.left_out_ms() - took).abs() < 1e-9, "the box's state is left out");
+        let own = dir.path().join(format!("own-{waits}.sc"));
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&thinned)).unwrap();
+        std::fs::write(&own, bytes).unwrap();
+        let others = with_stale_model(dir.path(), &format!("other-{waits}.sc"), &s.doc, &thinned);
+        for (path, another) in [(own, false), (others, true)] {
+            let what = format!("took {took} ms, another build's: {another}");
+            let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = shown.clone();
+            let mut opened = Session { open_stale: Some(Box::new(move |design: Session| seen.lock().unwrap().push(design))), ..Session::default() };
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            let mut shown = std::mem::take(&mut *shown.lock().unwrap());
+            assert_eq!(shown.len(), usize::from(waits), "{what}: shown once, or not at all");
+            if let Some(design) = shown.first_mut() {
+                assert!(design.provisional && design.read_only && design.model.is_shown_only(), "{what}");
+                assert_eq!((volumes(design), design.model.recomputed), (volumes(&s), 0), "{what}: as saved, nothing evaluated for it");
+                assert!(design.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).is_err(), "{what}: view-only");
+            }
+            assert!(!opened.provisional && !opened.read_only && opened.model.recomputed > 0, "{what}: the design itself");
+            assert_eq!((volumes(&opened), opened.rechecking()), (volumes(&s), another), "{what}");
+            opened.settle_recheck(true);
+            assert!(!opened.is_dirty() && opened.undo.is_empty(), "{what}");
+            opened.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 1, "width": 1, "height": 1})).unwrap();
+        }
+    }
 }

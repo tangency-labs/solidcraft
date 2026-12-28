@@ -37,7 +37,8 @@ beside it): it stays where it is while the others move.
 
 **2. Join them.** On the **ASSEMBLE** tab, click **Joint**. Click the end of Leaf B's barrel, then
 the same end of Leaf A's: Leaf B moves so the two circles meet. Choose **Revolute** for a hinge. If
-the part lands the wrong way round, tick **Flip**. Click **OK**.
+the part lands the wrong way round, tick **Flip**. Click **Done**. To join several pairs in a row,
+click **Apply** instead: the joint is made, and the window stays open for the next pair.
 
 <video src="../media/assemblies/joint.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Creating a revolute joint between the barrel ends of Leaf B and Leaf A, flipping Leaf B so it lies beside Leaf A, then OK"></video>
 
@@ -499,7 +500,8 @@ those that leave both parts where they are go on toward the point.
 The solver places what it reaches from the root and from grounded components. A chain of joints
 that is joined to nothing grounded holds one of its own parts where the design has it and places
 the rest from that, so its parts sit on their joints either way; driving one of its joints still
-moves nothing.
+moves nothing. A part joined to the component it sits in never pushes that component away: the
+outer one is held.
 The drive says so: `joint.drive` answers `moved: false` with a `reason` and the `unconnected`
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under
