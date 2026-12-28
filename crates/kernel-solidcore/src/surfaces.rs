@@ -1828,7 +1828,7 @@ pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Bod
     if r.regions.iter().skip(1).any(|g| g.shells.len() > 1) {
         return Err(invalid("the body is a solid with a cavity: unstitch its faces first"));
     }
-    let (edges, _) = crate::blend_smlib::picked_edges(body, at)?;
+    let edges = crate::blend_smlib::nearest_edges(body, at)?;
     let all: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, false)).collect();
     let mut parts = Parts::of_body(body, r, &all)?;
     let mut uses = vec![0usize; parts.edges.len()];

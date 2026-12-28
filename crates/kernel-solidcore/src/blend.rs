@@ -3355,6 +3355,11 @@ pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     edges_within(body, &edges, TANGENT)?.into_iter().zip(&edges).map(|(proved, &e)| proved.map_or_else(|| blend_finds_smooth(body, e), Ok)).collect()
 }
 
+/// Whether edge `e` of `body` is smooth to a blend, with nothing to round, as [`smooth_picks`] tells it.
+pub(crate) fn nothing_to_blend(body: &Body, e: usize) -> Result<bool> {
+    edges_within(body, &[e], TANGENT)?.first().copied().flatten().map_or_else(|| blend_finds_smooth(body, e), Ok)
+}
+
 /// Whether a blend of edge `e` is refused as smooth, by solidcore's own test for a blend; an
 /// edge it cannot test is not, so the blend is tried and says why.
 fn blend_finds_smooth(body: &Body, e: usize) -> Result<bool> {
