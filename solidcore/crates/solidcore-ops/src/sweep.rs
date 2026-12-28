@@ -68,7 +68,7 @@ use solidcore::sweep::segments::{
     build_faces, line_placements, section_past_corner, segments_square_to, sweep_along_segments,
     sweep_round_closed_segments, turn_placements,
 };
-use solidcore::sweep::skin_ends::{SkinEnd, SkinStarts};
+use solidcore::sweep::skin_ends::{SectionMatch, SkinEnd, SkinStarts};
 use solidcore::sweep::skin_flat_walls::refuse_crossed_sections;
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 /// What becomes of a loft whose wall runs through itself, and the words such a loft is refused
@@ -2681,6 +2681,12 @@ pub struct LoftOptions {
     /// where the loft lies does not change its shape
     /// (the kernel's `sweep::skin_ends::SkinStarts`).
     pub homogeneous_spacing: bool,
+    /// The sections come matched ([`match_loft_section_runs`]), and one whose plane turns from the
+    /// one before keeps its start as given. `false` (the default and [`loft`]'s) compares its
+    /// starts with the section before, laid over it. Full circles, the sections after them, and
+    /// sections on parallel planes are started alike either way (the kernel's
+    /// `sweep::skin_ends::SectionMatch::Turns`).
+    pub turns_matched: bool,
     /// What becomes of a loft whose wall runs through itself: made again by default.
     pub walls: LoftWalls,
 }
@@ -2690,6 +2696,7 @@ impl Default for LoftOptions {
         Self {
             align_circle_seams: true,
             homogeneous_spacing: false,
+            turns_matched: false,
             walls: LoftWalls::MadeAgain,
         }
     }
@@ -2708,7 +2715,11 @@ pub fn loft_with(
     let starts = SkinStarts {
         align_circle_seams: options.align_circle_seams,
         homogeneous_spacing: options.homogeneous_spacing,
-        ..SkinStarts::default()
+        matched: if options.turns_matched {
+            SectionMatch::Turns
+        } else {
+            SectionMatch::Unmatched
+        },
     };
     let leaves = [LoftLeave::default(); 2];
     skinned_loft(sections, degree, cap, leaves, starts, options.walls)
@@ -2796,8 +2807,8 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
 /// without them (as built, its parameters across the sections included) and the skin is cubic
 /// across the sections; with both the default it is [`loft`]'s, except that a section whose
 /// plane turns from the one before keeps its start (the match's pairing) where [`loft`] moves
-/// it to the start nearest the section before. A conditioned loft whose walls are not proved
-/// regular is refused, in every mode.
+/// it to the nearest start with the section planes superposed. A conditioned loft whose walls
+/// are not proved regular is refused, in every mode.
 ///
 /// # Errors
 /// As [`loft`]; [`Error::Refused`] for a leave the kernel refuses (a strength or an angle out
@@ -3075,6 +3086,25 @@ pub fn loft_section_faces_back(
         v3(normal),
         v3(middle),
     )
+}
+
+/// `directions`, taken in the plane of a loft section with the unit normal `from`, as they lie in
+/// the plane of the next one with the unit normal `to`: turned by the least rotation between the
+/// two, as sections are compared when they are matched
+/// ([`solidcore::geom::plane_height::turned_between`]).
+#[must_use]
+pub fn loft_directions_turned(
+    directions: &[[f64; 3]],
+    from: [f64; 3],
+    to: [f64; 3],
+) -> Vec<[f64; 3]> {
+    directions
+        .iter()
+        .map(|&d| {
+            let d = solidcore::geom::plane_height::turned_between(v3(d), v3(from), v3(to));
+            [d.x, d.y, d.z]
+        })
+        .collect()
 }
 
 /// Where the polyline `points` leaves the plane through `origin` with unit normal `normal`
