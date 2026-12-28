@@ -136,5 +136,7 @@ addendum, dedendum, root fillet, profile shift and thinning, or the root round; 
 (open), **Tip corners** (straight-sided teeth and serrations; closed), **Chamfers** (when a shaft or
 a hub is cut or made; closed): each chamfer's size, its **Type** and the **Distance 2** or **Angle**
 its type needs, **Groove end** (a picked shaft; closed), **Master spline** (closed), **Hub** and
-**As made**. The dialog sends a chamfer's second distance or angle only with the chamfer, and only
+**As made**. **Groove end** and **Master spline** hold their check box (**Round the ends**, **Cut a
+master spline**) in the heading: unticked, the group stays closed and its title does not open it;
+ticking it opens the group. The dialog sends a chamfer's second distance or angle only with the chamfer, and only
 for the type that uses it.
