@@ -2706,18 +2706,68 @@ fn pick_largest(areas: &[f64], corners: &[Vec2], tol: f64) -> usize {
     left.first().map_or(0, |(i, _)| *i)
 }
 
-/// What is left of panel `p` of `sk` without `through` (in the panel's chart): the piece that
-/// holds its joints, and the pieces parted from it, as [`left`] reads them. Pieces that each hold
-/// some of its joints, or nothing left, are an error here: the body's cut keeps that panel whole
-/// (see [`Left::Apart`]).
+/// What a `cut` leaves of a panel, and what it took: `slotted`, the cut's own regions with the
+/// slots that go with them, or `own`, those alone. A slot can be all that joins the outline of a
+/// bend's band to the rest: parted there, the band would hold the panel's joints with no material
+/// of its own.
+fn joined_best(
+    own: Vec<Region2>,
+    slotted: Vec<Region2>,
+    cut: impl Fn(&[Region2]) -> std::result::Result<Left, String>,
+) -> std::result::Result<(Vec<Region2>, Left), String> {
+    let parts = |left: &Left| match left {
+        Left::Kept(_, _, parted) => parted.len(),
+        Left::Apart => usize::MAX,
+    };
+    let left = cut(&slotted)?;
+    if slotted == own {
+        return Ok((own, left));
+    }
+    Ok(match cut(&own)? {
+        joined if parts(&joined) < parts(&left) => (own, joined),
+        _ => (slotted, left),
+    })
+}
+
+/// `through` (in the chart of panel `p` of `sk`) with the slots of bends' reliefs that go with it
+/// (see [`Slots::gone_with`]), for a cut read straight into the outline, not off its body. `was` is
+/// the sheet before the cut, which may have taken other regions from the panel already: with all of
+/// them gone nothing may be left past a slot that each alone leaves something past.
+fn through_with_slots(was: &SurfaceSheet, sk: &SurfaceSheet, p: usize, through: &[Region2], tol: f64) -> std::result::Result<Vec<Region2>, String> {
+    let bent = was.sheet.joints.iter().any(|j| (j.a.panel == p || j.b.panel == p) && matches!(j.kind, JointKind::Bend(_)));
+    let (true, Some(before), Some(panel)) = (bent, was.sheet.panels.get(p), sk.sheet.panels.get(p)) else { return Ok(through.to_vec()) };
+    let dev = was.develop().map_err(|e| e.to_string())?;
+    let slots = slots(was, &dev, tol)?;
+    let place = dev.placements.get(p).copied().flatten().filter(|_| !slots.slots.is_empty());
+    let Some(place) = place else { return Ok(through.to_vec()) };
+    let without = |a: &Region2, b: &[Region2]| planar_regions_boolean(std::slice::from_ref(a), b, BoolOp::Cut, tol).map_err(|e| e.to_string());
+    let gone: Vec<Region2> = without(&before.region, &without(&panel.region, through)?)?.iter().map(|g| place.region(g)).collect();
+    let back = place.inverse();
+    let met: Vec<Region2> = slots.gone_with(&gone, Some(p), tol)?.into_iter().map(|slot| back.region(slot)).collect();
+    if met.is_empty() {
+        return Ok(through.to_vec());
+    }
+    union(through.iter().cloned().chain(met).collect(), tol).map_err(|e| e.to_string())
+}
+
+/// What is left of panel `p` of `sk` without `through` (in the panel's chart) and the slots of
+/// bends' reliefs that go with it: the piece that holds its joints, and the pieces parted from it,
+/// as [`left`] reads them. Pieces that each hold some of its joints, or nothing left, are an error
+/// here: the body's cut keeps that panel whole (see [`Left::Apart`]). `was` is the sheet before the
+/// cut, `sk` with what the cut took so far.
 pub(crate) fn left_of_panel(
+    was: &SurfaceSheet,
     sk: &SurfaceSheet,
     p: usize,
     through: &[Region2],
     tol: f64,
 ) -> std::result::Result<(Region2, crate::sheet_surface::RegionOrigins, Vec<Region2>), String> {
     let panel = sk.sheet.panels.get(p).ok_or_else(|| format!("the sheet has no panel {p}"))?;
-    match left(&panel.region, sk.panel_origins(p), through, &holders(sk, p), &|a, b| sk.joint_along(p, a, b, false).is_some(), tol)? {
+    let slotted = through_with_slots(was, sk, p, through, tol)?;
+    let holders = holders(sk, p);
+    let on_joint = |a, b| sk.joint_along(p, a, b, false).is_some();
+    let cut = |own: &[Region2]| left(&panel.region, sk.panel_origins(p), own, &holders, &on_joint, tol);
+    match joined_best(through.to_vec(), slotted, cut)?.1 {
         Left::Kept(kept, origins, parted) => Ok((kept, origins, parted)),
         Left::Apart => Err(format!("cuts {} apart into pieces that each hold a joint, or leaves nothing of it", panel.name)),
     }
@@ -3442,19 +3492,7 @@ fn onto_panels(
                 [] => Ok(Left::Kept(region.clone(), origins.clone(), Vec::new())),
                 own => left(&region, origins.clone(), own, &holders, &on_joint, tol),
             };
-            let parts = |left: &Left| match left {
-                Left::Kept(_, _, parted) => parted.len(),
-                Left::Apart => usize::MAX,
-            };
-            // A slot can be all that joins the outline of a bend's band to the rest: parted there,
-            // the band would hold the panel's joints with no material of its own.
-            let (own, left) = match cut(&slotted)? {
-                left if slotted == own => (own, left),
-                left => match cut(&own)? {
-                    joined if parts(&joined) < parts(&left) => (own, joined),
-                    _ => (slotted, left),
-                },
-            };
+            let (own, left) = joined_best(own, slotted, cut)?;
             match left {
                 Left::Kept(kept, origins, parted) => {
                     out.set_panel_region(p, kept, origins).map_err(|e| e.to_string())?;
