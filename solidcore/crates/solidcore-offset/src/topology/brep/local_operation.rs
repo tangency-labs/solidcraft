@@ -256,6 +256,244 @@ pub(crate) fn contract_complete_cone(
     Ok(Some(()))
 }
 
+/// An inward face offset of a complete conical wall with contained recesses removes its
+/// closed radial sweep. Build that volume before remating: a recess wall can otherwise
+/// continue below its floor, leaving no common interior for breakthrough detection.
+/// Cylindrical blind recesses selected with the cone remove their sweeps at the same time.
+/// All tools are chosen on the original topology; no failed construction is retried.
+pub(crate) fn contract_offset_cone(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    distance: f64,
+) -> Result<Option<()>> {
+    use crate::surface::cone::Cone;
+    k.check_cancelled(OP)?;
+    if !(distance < -b.tolerance() && distance.is_finite() && p2::is_manifold_solid(b)?) {
+        return Ok(None);
+    }
+    let mut wall = None;
+    for &f in faces {
+        let Some(s) = face_ops::surface(b, f)? else {
+            return Ok(None);
+        };
+        if let SurfaceKind::Cone(c) = s.kind() {
+            if !c.cylinder && wall.replace(f).is_some() {
+                return Ok(None);
+            }
+        }
+    }
+    let Some(f) = wall else { return Ok(None) };
+    let Some(old) = face_ops::surface(b, f)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(c) = old.kind() else {
+        return Ok(None);
+    };
+    let domain = old.natural_uv_domain_if_built();
+    if old.procedural_definition().is_some()
+        || c.inside_out()
+        || c.rev.swap_uv()
+        || c.rev.anal_uv_domain.u_interval().length() != 360.0
+        || c.bot_height() != 0.0
+        || domain.min().y != 0.0
+        || domain.max().y != c.top_height()
+        || radial_boss(b, f, c)? != Some(true)
+        || bp1::regions(b, None)?.len() != 2
+    {
+        return Ok(None);
+    }
+    let Some(side) = complete_cylinder_boundary(k, b, f, domain)? else {
+        return Ok(None);
+    };
+    let tol = b.tolerance();
+    if side.cuts.is_empty() || !recesses_inside(k, b, f, c, &side, tol)? {
+        return Ok(None);
+    }
+    // Use the cone's own normal offset, evaluated on the fixed end planes. Rebuilding
+    // its bounded support there keeps the sweep's caps on those planes, not on the
+    // axially shifted ends of S + d n. The semi-angle stays the defining angle.
+    let Some(offset) = c.create_offset_surface(k, distance, tol)? else {
+        return Ok(None);
+    };
+    let shift =
+        (c.rev.position.origin() - offset.rev.position.origin()).dot(c.rev.position.z_axis());
+    let [bottom, top] = [0.0, c.top_height()].map(|h| offset.radius(h + shift));
+    if [bottom, top].iter().any(|&r| !r.is_finite() || r <= tol) {
+        return Ok(None);
+    }
+    let new = Surface::from(Cone::create_canonical_with_semi_angle(
+        k,
+        &c.rev.position,
+        bottom,
+        c.semi_angle_deg(),
+        Some(c.top_height()),
+        false,
+        false,
+    )?);
+    let SurfaceKind::Cone(d) = new.kind() else {
+        return Ok(None);
+    };
+    let Some(slab) = coaxial_slab(c, d, tol)? else {
+        return Ok(None);
+    };
+    if slab.caps != [true, true] {
+        return Ok(None);
+    }
+    let mut bores = Vec::new();
+    for &g in faces.iter().filter(|&&g| g != f) {
+        k.check_cancelled(OP)?;
+        let Some(bore) = blind_bore_sweep(k, b, g, f, c, &side.ends, faces, distance)? else {
+            return Ok(None);
+        };
+        bores.push(bore);
+    }
+    let old = old.copy(k)?;
+    let (mut tool, inner, _) = radial_sweep(k, &old, &new, &slab, tol, None)?;
+    let axis = (c.rev.position, 0.5 * c.top_height());
+    let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(inner))];
+    for (from, onto) in
+        rims_by_end(b, f, axis, &side.cuts)?
+            .iter()
+            .zip(rims_by_end(&tool, inner, axis, &[])?)
+    {
+        for &e in from {
+            for &to in &onto {
+                pairs.push((EntityRef::Edge(e), EntityRef::Edge(to)));
+            }
+        }
+    }
+    crate::offset::offset_executive::p2::copy_local_sweep_attributes(k, b, &pairs, &mut tool)?;
+    let mut tools = vec![CylinderRing { tool, adds: false }];
+    tools.extend(bores);
+    apply_radial_sweeps(k, b, tools)?;
+    Ok(Some(()))
+}
+
+/// The physical radial side, proved on the stored net as for a cylindrical ring.
+fn radial_boss(b: &Brep, f: FaceId, c: &crate::surface::cone::Cone) -> Result<Option<bool>> {
+    let Some(fu) = face_ops::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let same =
+        b.faceuse(fu)?.orientation == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same;
+    Ok(crate::offset::draft::net_sense(
+        c.rev.base(),
+        c.rev.position.origin(),
+        c.rev.position.x_axis(),
+        c.rev.position.y_axis(),
+    )?
+    .map(|sign| (sign > 0.0) == same))
+}
+
+/// A selected cylindrical recess whose only neighbours are the cone, its end planes,
+/// other selected pieces of this cylinder, and one complete circular floor. The floor
+/// bounds the removal below; the cone's upper slab plane bounds it above. Thus the
+/// ring cannot remove material behind the floor or elsewhere in the body.
+#[allow(clippy::too_many_arguments)]
+fn blind_bore_sweep(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    wall: FaceId,
+    cone: &crate::surface::cone::Cone,
+    ends: &[FaceId],
+    selected: &[FaceId],
+    distance: f64,
+) -> Result<Option<CylinderRing>> {
+    let Some(old) = face_ops::surface(b, f)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(c) = old.kind() else {
+        return Ok(None);
+    };
+    let parallel = exact::cross(c.rev.position.z_axis(), cone.rev.position.z_axis())
+        .is_some_and(|v| v.iter().all(|x| exact::is_zero(x)));
+    if !c.cylinder
+        || old.procedural_definition().is_some()
+        || c.inside_out()
+        || c.rev.swap_uv()
+        || !parallel
+        || c.rev.position.z_axis().dot(cone.rev.position.z_axis()) <= 0.0
+        || radial_boss(b, f, c)? != Some(false)
+    {
+        return Ok(None);
+    }
+    let mut floor = None;
+    for e in face4::edges(b, f, None, false, None)? {
+        for g in crate::topology::edge::faces(b, e, None)? {
+            if g == f || g == wall || ends.contains(&g) {
+                continue;
+            }
+            let Some(s) = face_ops::surface(b, g)? else {
+                return Ok(None);
+            };
+            if selected.contains(&g) && AnalyticSupport::of(s) == AnalyticSupport::of(old) {
+                continue;
+            }
+            let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(s) else {
+                return Ok(None);
+            };
+            let centre = c.rev.position.origin() + c.bot_height() * c.rev.position.z_axis();
+            if s.procedural_definition().is_some()
+                || !fixed_rim_plane(&placement, c, centre)
+                || floor.is_some_and(|had| had != g)
+            {
+                return Ok(None);
+            }
+            floor = Some(g);
+        }
+    }
+    let Some(floor) = floor else { return Ok(None) };
+    // A complete floor has one loop made solely of the selected bore's bottom iso
+    // circle. This also rules out a second pocket or an island in the floor.
+    let Some(fu) = face_ops::outer_faceuse(b, floor)? else {
+        return Ok(None);
+    };
+    if crate::topology::edgeuse::p1::faceuse_loopuses(b, fu, false, None)?.len() != 1 {
+        return Ok(None);
+    }
+    for e in face4::edges(b, floor, None, false, None)? {
+        for g in crate::topology::edge::faces(b, e, None)?
+            .into_iter()
+            .filter(|&g| g != floor)
+        {
+            let Some(s) = face_ops::surface(b, g)? else {
+                return Ok(None);
+            };
+            if !selected.contains(&g) || AnalyticSupport::of(s) != AnalyticSupport::of(old) {
+                return Ok(None);
+            }
+        }
+    }
+    let hi = (cone.rev.position.origin() - c.rev.position.origin()).dot(c.rev.position.z_axis())
+        + cone.top_height();
+    let range = [c.bot_height(), hi];
+    if !(hi > c.bot_height() && c.top_height() >= hi) {
+        return Ok(None);
+    }
+    let tol = b.tolerance();
+    let Some(new) = old.create_offset_surface(k, -distance, tol)? else {
+        return Ok(None);
+    };
+    let slab = CoaxialSlab {
+        heights: range,
+        caps: [true, true],
+    };
+    let (mut tool, _, outer) = radial_sweep(k, &new, old, &slab, tol, Some(range))?;
+    let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(outer))];
+    for g in bp1::faces(&tool, None)? {
+        if matches!(
+            face_ops::surface(&tool, g)?.map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            pairs.push((EntityRef::Face(floor), EntityRef::Face(g)));
+        }
+    }
+    crate::offset::offset_executive::p2::copy_local_sweep_attributes(k, b, &pairs, &mut tool)?;
+    Ok(Some(CylinderRing { tool, adds: false }))
+}
+
 /// (#27064) A complete cylinder wall `f` between two planes square to its axis, moved
 /// `distance` along its outward normal (negative: into the body), by one Boolean with the ring
 /// between its old and new radii over the wall's height: added where the move adds material
@@ -808,11 +1046,20 @@ fn complete_cylinder_ring(
 /// Those of the Booleans and of the result's check.
 fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) -> Result<()> {
     let count = rings.len();
+    apply_radial_sweeps(k, b, rings)?;
+    for _ in 0..count {
+        k.work_counters.add_cylinder_ring();
+    }
+    Ok(())
+}
+
+fn apply_radial_sweeps(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) -> Result<()> {
     b.with_rollback_untouched(
         |b| {
             let mut input = InputStanding::of(b)?;
             let mut result = b.clone_standing_for_self()?;
             for ring in rings {
+                k.check_cancelled(OP)?;
                 result = if ring.adds {
                     crate::boolean::api_brep::boolean_union(k, result, ring.tool)?
                 } else {
@@ -829,10 +1076,6 @@ fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) 
         },
         Result::is_ok,
     )?;
-    // (counted here, and taken back by the caller's rollback where the call is not kept)
-    for _ in 0..count {
-        k.work_counters.add_cylinder_ring();
-    }
     Ok(())
 }
 
@@ -1482,8 +1725,8 @@ impl OldWall {
     /// reaches past (an edge that ends on the wall), the cone's equation peaks at its ends
     /// ([`Self::arc_peaks_at_its_ends`]) and they are inside. An end on the wall is a vertex
     /// of the wall (`wall_vertices`, the topology's, not a distance test), where `g` is 0; any
-    /// other end's `g` is enclosed at its point. Any other curve than a circular arc, or a
-    /// closed edge, is not proved: `false`.
+    /// other end's `g` is enclosed at its point. A whole circle square to the axis uses
+    /// its maximum radial reach, including its frame's rounding. Other curves are not proved.
     fn holds_edge(
         &self,
         k: &Kernel,
@@ -1504,6 +1747,37 @@ impl OldWall {
             Ok(_) => {}
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => return Ok(false),
+        }
+        // A whole circular floor can fit inside the cone although the corners of
+        // its Cartesian box do not. On a circle square to the axis, h is constant
+        // and max rho = distance(axis, centre) + radius, for the entire circle.
+        if let CurveKind::Ellipse(circle) = curve.kind() {
+            let frame = circle.position();
+            let square = [frame.x_axis(), frame.y_axis()].iter().all(|&axis| {
+                exact::dot(axis, self.frame.z_axis()).is_some_and(|v| exact::is_zero(&v))
+            });
+            if square && circle.x_radius() == circle.y_radius() {
+                if let Some((_, r)) = self.equation_at(frame.origin()) {
+                    let off = sub(point(frame.origin()), point(self.frame.origin()));
+                    let x = dot(off, vector(self.frame.x_axis()));
+                    let y = dot(off, vector(self.frame.y_axis()));
+                    // Bound the circle's radial frame stretch by the largest absolute
+                    // row sum of M M^T (Gershgorin), where M projects its two axes
+                    // into the cone's radial frame. This is 1 for exact square frames.
+                    let (u, v) = (vector(frame.x_axis()), vector(frame.y_axis()));
+                    let (cx, cy) = (vector(self.frame.x_axis()), vector(self.frame.y_axis()));
+                    let (a, b, c, d) = (dot(u, cx), dot(v, cx), dot(u, cy), dot(v, cy));
+                    let cross = a * c + b * d;
+                    let stretch2 = (a * a + b * b).hi.max((c * c + d * d).hi)
+                        + cross.lo.abs().max(cross.hi.abs());
+                    let reach = Ivl::from(circle.x_radius().abs()) * Ivl::from(stretch2).sqrt();
+                    let far = (x * x + y * y).sqrt() + reach;
+                    let g = far * far - r * r;
+                    if g.is_finite() && g.hi <= self.band(r) {
+                        return Ok(true);
+                    }
+                }
+            }
         }
         let (Some(start), Some(end)) = crate::topology::edge::start_end_vertices(b, e)? else {
             return Ok(false);

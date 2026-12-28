@@ -53,6 +53,63 @@ fn offset_cone_and_sphere_faces() {
     assert!((v - 4.0 / 3.0 * PI * 1728.0).abs() < 1e-3 * v, "{v} {r}");
 }
 
+/// Offset Face must clip a blind floor when the cone moves through it, also when
+/// both walls move. By hand, R(z)=24-.4z+d sqrt(1.16), r=4.5 (or 4.5-d
+/// when both walls move). Subtract the integral from floor to 20 of the two-disc
+/// overlap (two sectors less their triangles) from pi*20*(b²+bt+t²)/3.
+/// The resulting volumes below are rounded to 1e-8 mm³, independently of the kernel.
+/// The small inset and floor-down cases are neighbours which already build correctly.
+#[test]
+fn offset_face_clips_a_blind_floor_against_a_cone() {
+    for (turned, distance, both, floor_only, want) in [
+        (false, -1.0, false, false, 22_323.867_108_56),
+        (true, -1.0, false, false, 22_323.867_108_56),
+        (false, -1.0, true, false, 22_101.483_317_74),
+        (false, -0.05, false, false, 24_706.386_650_32),
+        (false, -1.0, false, true, 24_772.189_521_77),
+    ] {
+        let mut s = crate::session();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 24, "top_radius": 16, "height": 20, "operation": "new", "body_name": "B"}),
+        );
+        let base = if turned { [0.0, -17.0, 6.0] } else { [-17.0, 0.0, 6.0] };
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": [0, 0, 1], "radius": 4.5, "height": 30, "operation": "cut", "targets": ["B"]}));
+        let faces = if floor_only {
+            vec![[-17.0, 0.0, 6.0]]
+        } else if both {
+            vec![[20.0, 0.0, 10.0], [-12.5, 0.0, 10.0]]
+        } else if turned {
+            vec![[0.0, 20.0, 10.0]]
+        } else {
+            vec![[20.0, 0.0, 10.0]]
+        };
+        run(&mut s, "solid.offset_face", json!({"body": "B", "faces": faces, "distance": distance}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 2e-4, "turn={turned} d={distance} both={both} floor={floor_only}: {got} vs {want}");
+    }
+}
+
+/// `cone-inset-blind-hole-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`) from the
+/// first case above. The release left the floor a whole disc and the hole's wall running on below it:
+/// 22,327.9727 mm³, 4.1056 mm³ more than the part drawn at its final size. It opens as saved, says that
+/// it came out differently, and Undo shows the floor cut open.
+#[test]
+fn a_cone_inset_past_a_blind_floor_saved_by_0_75_0_is_said_and_made_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cone-inset-blind-hole-0.75.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..crate::session() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 22_327.972_705_2).abs() < 1e-3, "shown as 0.75.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.75.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 22_323.867_108_56).abs() < 2e-4, "{rebuilt}");
+}
+
 /// Offset Face on a torus changes its tube radius and keeps the major radius.
 #[test]
 fn offset_torus_face() {

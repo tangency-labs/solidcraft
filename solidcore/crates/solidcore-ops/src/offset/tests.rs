@@ -29,6 +29,141 @@ fn block() -> Body {
 
 const ABC: f64 = 6000.0;
 
+/// R(z) = base + (top-base) z/H. The frustum volume is
+/// pi H (base² + base top + top²)/3. Subtract integral_floor^H overlap(R(z), r, D) dz.
+/// This quadrature evaluates that hand-derived cross-section formula, not kernel output.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn bored_frustum_volume(base: f64, top: f64, height: f64, r: f64, d: f64, floor: f64) -> f64 {
+    let area = |z: f64| discs_overlap(base + (top - base) * z / height, r, d);
+    let steps = 16384_u16;
+    let h = (height - floor) / f64::from(steps);
+    let mut sum = area(floor) + area(height);
+    for i in 1..steps {
+        sum += (if i % 2 == 0 { 2.0 } else { 4.0 }) * area(floor + f64::from(i) * h);
+    }
+    PI * height * (base * base + base * top + top * top) / 3.0 - h * sum / 3.0
+}
+
+/// A cone inset by d has R(z) = 24 - .4z + d sqrt(1.16). At z=6 the
+/// radius-4.5 bore centred 17 from the axis first opens at d=-.1/sqrt(1.16).
+/// After that event the floor is a disc intersection, and no bore wall exists below it.
+/// A quarter turn gives the same cross-sections while moving every meeting off its old seam.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cone_inset_opens_a_blind_bores_floor() {
+    use solidcore::surface::surface::SurfaceKind;
+    all_fixes();
+    for turned in [false, true] {
+        for (distance, both) in [
+            (-0.05, false), // closed-floor neighbour: 21.6 - .05 sqrt(1.16) > 21.5
+            (-0.3, false),
+            (-0.5, false),
+            (-1.0, false),
+            (-0.5, true),
+            (-1.0, true),
+        ] {
+            let base = if turned {
+                [0.0, -17.0, 6.0]
+            } else {
+                [-17.0, 0.0, 6.0]
+            };
+            let cone = crate::make_cone([0.0; 3], 24.0, 16.0, 20.0).unwrap();
+            let hole = make_cylinder(base, 4.5, 30.0).unwrap();
+            let body = crate::boolean::boolean(cone, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let order = order(&body);
+            let picked: Vec<_> = {
+                let b = body.lock();
+                order
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &f)| {
+                        let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                        matches!(s.kind(), SurfaceKind::Cone(c) if !c.cylinder || both).then_some(i)
+                    })
+                    .collect()
+            };
+            offset_faces(&body, &order, &picked, distance).unwrap();
+            let shift = distance * 1.16_f64.sqrt();
+            let r = if both { 4.5 - distance } else { 4.5 };
+            let want = bored_frustum_volume(24.0 + shift, 16.0 + shift, 20.0, r, 17.0, 6.0);
+            let got = volume(&body);
+            assert!(
+                (got - want).abs() < 2e-4,
+                "turn={turned} d={distance} both={both}: {got} vs {want}"
+            );
+            let k = Kernel::default();
+            let mut b = body.lock();
+            let mut floor_area = 0.0;
+            for f in solidcore::topology::brep::p1::faces(&b, None).unwrap() {
+                let cylinder = matches!(
+                    b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Cone(c) if c.cylinder
+                );
+                let bounds = face_bounding_box(&k, &b, f, false).unwrap();
+                if cylinder {
+                    assert!(bounds.min().z >= 6.0 - 1e-3, "wall below floor: {bounds:?}");
+                }
+                if (bounds.min().z - 6.0).abs() < 1e-3 && (bounds.max().z - 6.0).abs() < 1e-3 {
+                    floor_area +=
+                        solidcore::mass::integrator::properties::face_area(&k, &mut b, f, 1e-8)
+                            .unwrap();
+                }
+            }
+            let want_floor = discs_overlap(21.6 + shift, r, 17.0);
+            assert!(
+                (floor_area - want_floor).abs() < 2e-4,
+                "{floor_area} vs {want_floor}"
+            );
+        }
+    }
+}
+
+/// Neighbours which already build: lowering the floor preserves the full radius-4.5
+/// disc, and enlarging an already open radius-6 bore clips its floor. In both cases
+/// the same sector integral above derives the volume independently of the operation.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cones_blind_bore_keeps_its_floor_depth_and_its_existing_opening() {
+    use solidcore::surface::surface::SurfaceKind;
+    all_fixes();
+    for open in [false, true] {
+        let r = if open { 6.0 } else { 4.5 };
+        let cone = crate::make_cone([0.0; 3], 24.0, 16.0, 20.0).unwrap();
+        let hole = make_cylinder([-17.0, 0.0, 6.0], r, 30.0).unwrap();
+        let body = crate::boolean::boolean(cone, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let order = order(&body);
+        let picked: Vec<_> = if open {
+            let b = body.lock();
+            order
+                .faces
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| {
+                    matches!(
+                        b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                        SurfaceKind::Cone(c) if c.cylinder
+                    )
+                    .then_some(i)
+                })
+                .collect()
+        } else {
+            vec![face(&body, &order, |b| {
+                (b.min().z - 6.0).abs() < 1e-3 && (b.max().z - 6.0).abs() < 1e-3
+            })]
+        };
+        offset_faces(&body, &order, &picked, -1.0).unwrap();
+        let (r, floor) = if open { (7.0, 6.0) } else { (4.5, 5.0) };
+        let want = bored_frustum_volume(24.0, 16.0, 20.0, r, 17.0, floor);
+        let got = volume(&body);
+        assert!((got - want).abs() < 2e-4, "open={open}: {got} vs {want}");
+    }
+}
+
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1.0)
 }
