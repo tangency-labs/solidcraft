@@ -54,6 +54,7 @@ mod shallow_bore;
 pub use shallow_bore::shallow_bore_creases;
 
 use crate::curve::curve::Curve;
+use crate::curve::from_parameters::b_spline_part;
 use crate::error::blend::{BlendFailure, CliffInput, OverflowDrop, OverflowInput};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
@@ -68,7 +69,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, BrepQuery, SideObject, SidedFaceServices};
-use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::implicit::{curve_off_bound, AnalyticSupport, Implicit};
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::TsectCurveType;
@@ -1043,6 +1044,11 @@ fn edge_run_on_through(
     blended: &[EdgeId],
     tol: f64,
 ) -> Result<Option<(EdgeId, VertexId)>> {
+    let surface = face::p2::surface(b, f)?;
+    let Some((origin, normal)) = surface.map(|s| plane_of(k, s)).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    let plane = Implicit::Plane { origin, normal };
     let own = face::p4::edges(b, f, None, false, None)?;
     let mut found = None;
     for v in face::p4::vertices(b, f, None, false, None)? {
@@ -1066,7 +1072,11 @@ fn edge_run_on_through(
             let Some(piece) = edge_piece(k, b, e, vertex::point(b, v)?, point, tol)? else {
                 continue;
             };
-            if !curve_on_surface(k, &piece, b, f, tol)? {
+            // the whole of it in the plane, not only points of it: it bounds the face laid open
+            let Some(net) = b_spline_part(k, &piece)? else {
+                continue;
+            };
+            if curve_off_bound(&net, &plane)?.is_none_or(|off| off > tol) {
                 continue;
             }
             if found.replace((e, v)).is_some() {

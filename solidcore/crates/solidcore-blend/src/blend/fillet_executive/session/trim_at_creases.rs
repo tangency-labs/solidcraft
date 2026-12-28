@@ -2783,7 +2783,9 @@ impl SessionObjects<'_> {
                     let fit_tol = smos_min(solver_tol, self.target.tolerance()) * SECTION_FIT;
                     let on_tol = 10.0 * approx.iter().fold(0.0, |tol, &a| smos_max(tol, a));
                     // not the fork's (#42145): a face that looks back at the end stops the blend
-                    // before the end face continued does
+                    // before the end face continued does. A search that fails is one that finds none: such
+                    // an end is cut by its end face, as before, and a blend that builds that way still
+                    // does
                     let ceiling = match ceiling_over_an_end(
                         k,
                         &mut *self.target,
