@@ -1020,24 +1020,13 @@ fn a_g2_round_crosses_by_its_order_and_fullness() {
 }
 
 /// `body` with its edge nearest `at` rounded by `radius` with sections of `order`, each as full as
-/// the ball's circle. The product asks for no order above G2, so solidcore is asked itself.
+/// the ball's circle. The product asks for no order above G2, so solidcore-ops has a call for
+/// such tests.
 fn smooth(body: &Body, at: Vec3, radius: f64, order: u32) -> Body {
-    use solidcore::blend::fillet_executive::api::fillet_edges;
-    use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
-    use solidcore::query::api_queries::edge_closest_point;
-    let (made, _) = solidcore_ops::Body::from_record(body.record(), true).unwrap();
-    solidcore_ops::session::with_body("a smooth round", &made, |k, b| {
-        let p = solidcore::math::Point3::new(at.x, at.y, at.z);
-        let mut nearest = (f64::INFINITY, None);
-        for &e in b.edge_list() {
-            let d = edge_closest_point(k, b, e, p)?.closest.distance;
-            if d < nearest.0 {
-                nearest = (d, Some(e));
-            }
-        }
-        fillet_edges(k, b, &[nearest.1.unwrap()], radius, 2, order, GN_THUMBWEIGHT_EQUAL_AREA)
-    })
-    .unwrap();
+    let (made, places) = solidcore_ops::Body::from_record(body.record(), true).unwrap();
+    let off = |e: usize| made.edge_closest_point(&places, e, [at.x, at.y, at.z]).unwrap().map_or(f64::INFINITY, |c| c.distance);
+    let nearest = (0..body.record().edges.len()).min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap();
+    solidcore_ops::blend::fillet_smooth_ordered(&made, &places, &[nearest], radius, order, None).unwrap();
     Body::from_record(made.to_record().unwrap().0).unwrap()
 }
 

@@ -74,6 +74,7 @@ use solidcore::blend::contact_crossings::{
     may_cross_seams, split_at_contact_crossings, split_at_junction_crossings, SeamSplit as Split,
 };
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
+use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
@@ -14326,6 +14327,46 @@ pub fn fillet_two_distances(
             })?
         })
     })
+}
+
+/// Record edges `edges` of `body`, taken through `order`, rounded by `radius` with sections that
+/// meet their faces to contact order `order_of_contact` (2, 3 or 4 for G2, G3 and G4). `fullness`
+/// is the section's thumbweight, below 1; `None` takes off at every station the area the ball's
+/// circle does.
+///
+/// An application offers its users no order above G2, by [`blend`] with [`Blend::Curvature`], and
+/// is not to offer one by this: it is here so that what reads and writes such rounds, which other
+/// systems make, can be tested on them.
+///
+/// # Errors
+/// [`Error::Argument`] for no edge, an index past the edges or given twice, a radius that is not a
+/// size, another order, or a fullness not finite or not below 1; the refusals of the kernel's
+/// fillet; those of the result contract ([`Contract::Closed`]). The body is then as it was.
+pub fn fillet_smooth_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    radius: f64,
+    order_of_contact: u32,
+    fullness: Option<f64>,
+) -> Result<()> {
+    let fuller = |w: f64| w.is_finite() && w < 1.0;
+    if edges.is_empty()
+        || !size_ok(radius)
+        || !(2..=4).contains(&order_of_contact)
+        || !fullness.is_none_or(fuller)
+    {
+        return Err(Error::Argument);
+    }
+    let picked = each_once(&order.edges, edges)?;
+    let contract = Contract::Closed;
+    with_body("fillet_smooth", body, |k, b| {
+        let expect = blend_expect(k, b, contract)?;
+        // the kernel's blend-curve section, and its equal-area thumbweight by name
+        let weight = fullness.unwrap_or(GN_THUMBWEIGHT_EQUAL_AREA);
+        fillet_edges(k, b, &picked, radius, 2, order_of_contact, weight)?;
+        done(k, b, expect, contract)
+    })?
 }
 
 /// The face each of `picked` has its first distance along, as `along` names it: by index

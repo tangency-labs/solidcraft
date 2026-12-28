@@ -11,7 +11,7 @@
 //! - [`off_ball`], [`edges_on_ball`]: a piece of a sphere, by the kernel's own certificate.
 
 use cad_geom::det::DetMath;
-use solidcore::eval::{self, sphere};
+use solidcore_ops::{eval_curve, eval_surface};
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
 use solidcore_record::brep::{Brep, Curve, Loop, Surface};
 
@@ -492,7 +492,7 @@ pub(super) fn off_curve(curve: &Curve, net: &Curve) -> Option<f64> {
 /// the rounding of working it out, so the arm is that much over `R W²` off the radius at most. It
 /// is no bound of 0: the rounding is taken at the size of the points and the centre.
 pub(super) fn off_ball(net: &Surface, centre: P3, radius: f64) -> Option<f64> {
-    let (u_knots, v_knots, homogeneous) = net_points(net)?;
+    let (_, _, homogeneous) = net_points(net)?;
     let (mut arm, mut size, mut most, mut least) = (0.0_f64, 0.0_f64, 0.0_f64, f64::INFINITY);
     for h in homogeneous.iter().flatten() {
         let at = [h[0], h[1], h[2]];
@@ -500,11 +500,11 @@ pub(super) fn off_ball(net: &Surface, centre: P3, radius: f64) -> Option<f64> {
         size = size.max(length(at) + length(centre) * h[3]);
         (most, least) = (most.max(h[3]), least.min(h[3]));
     }
-    let on = eval::Surface::RationalSpline { u_knots: u_knots.to_vec(), v_knots: v_knots.to_vec(), homogeneous };
-    sphere::surface_on_sphere(&on, centre, radius, sphere::ON_SPHERE_REL_TOL).ok()?;
+    // Each coefficient of the certificate is within this of 0, of the radius squared.
+    let within = eval_surface::on_sphere(net, centre, radius).ok()?;
     let arm = arm.max(radius * most);
     let rounding = 8.0 * ROUNDING * arm * (arm + size);
-    let bound = ((sphere::ON_SPHERE_REL_TOL * (radius * most) * (radius * most) + rounding) / (radius * least * least)).next_up();
+    let bound = ((within * (radius * most) * (radius * most) + rounding) / (radius * least * least)).next_up();
     bound.is_finite().then_some(bound)
 }
 
@@ -514,11 +514,7 @@ pub(super) fn edges_on_ball(record: &Brep, face: usize, centre: P3, radius: f64)
     let Some(f) = record.faces.get(face) else { return false };
     f.loops.iter().all(|l| match l {
         Loop::Edges { edges } => edges.iter().all(|u| {
-            let on = |e: &solidcore_record::brep::Edge| {
-                let (knots, homogeneous) = curve_points(e.nurbs.as_ref().unwrap_or(&e.curve))?;
-                let on = eval::Curve::RationalSpline { knots: knots.to_vec(), homogeneous };
-                sphere::curve_on_sphere(&on, centre, radius, sphere::ON_SPHERE_REL_TOL).ok()
-            };
+            let on = |e: &solidcore_record::brep::Edge| eval_curve::on_sphere(e.nurbs.as_ref().unwrap_or(&e.curve), centre, radius).ok();
             record.edges.get(u.edge as usize).and_then(on).is_some()
         }),
         _ => true,
