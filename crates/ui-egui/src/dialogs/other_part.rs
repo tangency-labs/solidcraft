@@ -10,7 +10,7 @@ use serde_json::json;
 /// The commands whose feature works on the bodies picked, or builds from the profiles picked. A
 /// feature that takes bodies of several components as a rule (Combine, Align, Move) and one that
 /// finds its component itself (a pattern or mirror) say nothing.
-const PART_FEATURES: [&str; 14] = [
+const PART_FEATURES: &[&str] = &[
     "solid.fillet",
     "solid.chamfer",
     "solid.hole",
