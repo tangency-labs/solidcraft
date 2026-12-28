@@ -120,6 +120,12 @@ pub enum Proof {
     /// (`blend::fillet_section::recertify`), for a blend that has no record yet
     /// ([`Self::ProceduralBlend`]): the offset of a round, made again by each try of a shell.
     BlendNet = 9,
+    /// A UV trim's image on its surface (or a curve in space) certified to clear a radius of
+    /// curvature or a speed over a range of the trim (`nurbs::b_spline_curve::trim_image`), with
+    /// the times its pieces polled the kernel's stop: the read's trims, the body check and the
+    /// heals ask it of the same trims again. Its value is `2 polls + verdict`, exact below
+    /// `2^52` polls.
+    TrimImage = 10,
 }
 
 /// The kernel's store of answers (see the module documentation).
