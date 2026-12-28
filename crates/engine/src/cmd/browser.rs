@@ -196,7 +196,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or joints?: [joint id or name | joint origin name | {origin: name}] (glyphs only. A joint takes precedence over a joint origin of the same name); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or every weld's beads: c0/welds, or one weld's: c0/welds/<weld id> (its symbol: weld.symbol.visibility)] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders or Sketches folders only, such as c0/g7, c0/bodies or o:4/sketches: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not). \
@@ -785,10 +785,11 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
             .iter()
             .map(|k| k.as_str().and_then(Kind::from_id))
             .collect::<Option<Vec<Kind>>>()
-            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas, feature and group".into()),
-        Some(_) => {
-            Err(format!("`kinds` must list at most {} of component, body, sketch, construction, joint, canvas, feature and group", Kind::ALL.len()))
-        }
+            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas, feature, group, weld and weld_symbol".into()),
+        Some(_) => Err(format!(
+            "`kinds` must list at most {} of component, body, sketch, construction, joint, canvas, feature, group, weld and weld_symbol",
+            Kind::ALL.len()
+        )),
     }
 }
 
@@ -799,7 +800,7 @@ pub(crate) const ANNOTATION_KINDS: [&str; 5] = ["dimensions", "frames", "datums"
 /// `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/origin` or `/g<group id>`; or `c<id>/annotations`,
 /// and one kind in it: `c<id>/annotations/dimensions`, `/frames`, `/datums` or `/notes`.
 pub(crate) fn tree_folder_key(k: &str) -> bool {
-    if crate::origins::folder_path(k).is_some() {
+    if crate::origins::folder_path(k).is_some() || k == Session::WELDS_FOLDER {
         return true;
     }
     // A component's Annotations folder (RFC 0025) belongs to the component, wherever it is placed;

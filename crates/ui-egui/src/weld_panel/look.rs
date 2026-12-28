@@ -248,6 +248,81 @@ pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     });
 }
 
+/// One own tolerance value as its box shows it.
+struct OwnValue {
+    key: &'static str,
+    name: &'static str,
+    unit: String,
+    /// The standard's value, greyed in the empty box; a word where that goes by the parts' sizes.
+    placeholder: String,
+    /// The row of the standard the empty box stands for.
+    help: String,
+    text: String,
+}
+
+/// The weld's own tolerance values (Q190, W645), a section closed until asked for: how far off the joint, or its face,
+/// may be before the weld tells, in place of its standard's.
+pub(super) fn tolerances(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    use solidcraft_engine::doc::weld_tolerance::Deviation;
+    let length = if state.unit.0 == "mm" { tr!("ui.weld.mm").to_owned() } else { state.unit.0.clone() };
+    let value = |(deviation, weld_type, groove): (Deviation, &'static str, &'static str)| {
+        let weld = solidcraft_engine::doc::weld::WeldSettings {
+            weld_type: weld_type.to_owned(),
+            groove: groove.to_owned(),
+            symbol_standard: state.symbol_standard.clone(),
+            quality: Some(state.quality.trim().to_owned()).filter(|quality| !quality.is_empty()),
+            ..Default::default()
+        };
+        let (silent, source) = weld.standard_band(deviation).unwrap_or((None, ""));
+        let tilt = deviation == Deviation::Tilt;
+        let shown = silent.map(|v| if tilt { format!("{v}") } else { state.shown(v) });
+        OwnValue {
+            key: deviation.key(),
+            name: tr(match deviation {
+                Deviation::Gap => "ui.weld.tolerances.gap",
+                Deviation::Overlap => "ui.weld.tolerances.overlap",
+                Deviation::Tilt => "ui.weld.tolerances.tilt",
+                Deviation::Drift => "ui.weld.tolerances.drift",
+                Deviation::Toe => "ui.weld.tolerances.toe",
+                Deviation::Misalignment => "ui.weld.tolerances.misalignment",
+                Deviation::Convexity => "ui.weld.tolerances.convexity",
+                Deviation::Concavity => "ui.weld.tolerances.concavity",
+            }),
+            unit: if tilt { "°".to_owned() } else { length.clone() },
+            placeholder: shown.unwrap_or_else(|| tr!("ui.weld.tolerances.empty").to_owned()),
+            help: tr!("ui.weld.tolerances.empty_is", source = source),
+            text: state.tolerances.get(deviation.key()).cloned().unwrap_or_default(),
+        }
+    };
+    let mut values: Vec<OwnValue> = state.tolerances_asked().into_iter().map(value).collect();
+    if values.is_empty() {
+        return;
+    }
+    let own: Vec<String> = values.iter().filter(|v| !v.text.trim().is_empty()).map(|v| format!("{} {} {}", v.name, v.text.trim(), v.unit)).collect();
+    let label =
+        if own.is_empty() { tr!("ui.weld.tolerances.by_standard").to_owned() } else { tr!("ui.weld.tolerances.own", values = &own.join(", ")) };
+    group(host, "tolerances", |sink| {
+        render(
+            sink,
+            [Field::accessory("tolerances_open", Accessory::Disclosure { label: &label, expanded: &mut state.tolerances_open })
+                .target("weld:tolerances")],
+        );
+        if !state.tolerances_open {
+            return;
+        }
+        render(sink, [Field::hint("tolerances_hint", tr!("ui.weld.tolerances.hint"))]);
+        for v in &mut values {
+            let id = format!("tolerance_{}", v.key);
+            let edited = Accessory::Dimension { label: Some(v.name), value: &mut v.text, placeholder: &v.placeholder, unit: &v.unit, focus: false };
+            render(sink, [Field::accessory(&id, edited).with_help(&v.help)]);
+            // (one emptied stays, empty: it takes a saved weld's value off)
+            if !v.text.is_empty() || state.tolerances.contains_key(v.key) {
+                state.tolerances.insert(v.key.to_owned(), v.text.clone());
+            }
+        }
+    });
+}
+
 /// What a resistance seam shows (T353): its marks, the nugget between its two sheets, or both, and
 /// how deep the nugget goes. English for now, as the rest of the panel's new rows.
 fn seam_look(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
@@ -261,6 +336,18 @@ fn seam_look(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     }
     if state.nugget_drawn() {
         render(sink, [Field::text("nugget_depth", "Nugget depth, % of each sheet", &mut state.nugget_depth, "50")]);
+    }
+}
+
+/// How a resistance seam is laid (Q110): one band, or single spots at a pitch.
+fn seam_laid(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let ways = [tr!("ui.weld.seam_row.band"), tr!("ui.weld.seam_row.spots")];
+    render(sink, [Field::choice("seam_row", tr!("ui.weld.seam_row"), &mut state.seam_row, &ways)]);
+    if state.seam_row == 1 {
+        let unit = if state.unit.0 == "mm" { tr!("ui.weld.mm").to_owned() } else { state.unit.0.clone() };
+        let pitch =
+            Accessory::Dimension { label: Some(tr!("ui.weld.seam_pitch")), value: &mut state.seam_pitch, placeholder: "", unit: &unit, focus: false };
+        render(sink, [Field::accessory("seam_pitch", pitch).with_help(tr!("ui.weld.seam_pitch.help"))]);
     }
 }
 
@@ -291,8 +378,19 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if !state.passes_shown_for() {
         state.passes_shown = false;
     }
-    if state.weld_type == WeldType::Seam && state.nugget_offered() {
-        group(host, "look", |sink| seam_look(sink, state));
+    let told = state.nugget_told();
+    if state.row_offered() || state.nugget_offered() || told.is_some() {
+        group(host, "look", |sink| {
+            if state.row_offered() {
+                seam_laid(sink, state);
+            }
+            if state.nugget_offered() {
+                seam_look(sink, state);
+            }
+            if let Some(told) = told {
+                render(sink, [Field::hint("seam_marks_only", told)]);
+            }
+        });
     }
     if state.melts_sheets() {
         group(host, "look", |sink| fusion_zone(sink, state));
@@ -370,7 +468,7 @@ pub(super) fn bead(host: &mut impl ToolBody, state: &mut WeldPanelState) {
 /// The 3D symbol's look (W79): colour, font (any installed one), font size (which scales the whole symbol) and line
 /// width, typed; what is not set takes the design's default look. English for now, as the rest of the panel's
 /// new rows.
-pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut crate::weld_panel::WeldPanelEvent) {
     use solidcraft_engine::doc::weld_symbol_place::{FONT_SIZES, Font, LINE_WIDTHS};
     const PROPORTIONAL: &str = "Proportional";
     const MONOSPACE: &str = "Monospace";
@@ -384,6 +482,11 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let own_selected = !items.iter().any(|swatch| swatch.selected);
     let mut chosen = None;
     let families = host.font_families();
+    // (a weld with no look of its own offers only to take the design's off again)
+    let for_all = symbol::look_for_all(state).map(|look| if look.is_default() { tr!("ui.weld.look_all_reset") } else { tr!("ui.weld.look_all_use") });
+    let mut use_for_all = false;
+    let (may_jog, was_jogged) = (symbol::may_jog(state), symbol::jogged(state));
+    let mut jogged = was_jogged;
     let look = &mut state.symbol_look;
     let font = match &look.font {
         None => "Default",
@@ -402,7 +505,7 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let shown = (size, line);
     let (own_size, own_line) = (look.font_size.is_some(), look.line_width.is_some());
     let (mut reset_size, mut reset_line) = (false, false);
-    let rows = vec![
+    let mut rows = vec![
         Field::accessory(
             "symbol_swatches",
             Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: "Other colour" },
@@ -423,7 +526,16 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         Field::numeric("symbol_font_size", Numeric::Resettable("Font size", &mut size, FONT_SIZES, 1.0, "pt", own_size, &mut reset_size)),
         Field::numeric("symbol_line_width", Numeric::Resettable("Line width", &mut line, LINE_WIDTHS, 0.1, "pt", own_line, &mut reset_line)),
     ];
+    if may_jog {
+        rows.push(Field::toggle("symbol_jogged", tr!("ui.weld.jogged"), &mut jogged));
+    }
+    if let Some(label) = for_all {
+        rows.push(Field::labeled_action("symbol_look_all", tr!("ui.weld.look_all"), label, true, &mut use_for_all));
+    }
     host.show([Field::section("symbol_look", "Symbol look", false, rows)]);
+    if use_for_all {
+        *event = crate::weld_panel::WeldPanelEvent::SymbolLookAll;
+    }
     take_colour(&mut state.symbol_colour, ID, chosen.as_deref(), before, rgb);
     // only what was changed is written back: the rest stays the design's default
     if let Some(name) = chosen_font {
@@ -446,5 +558,8 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     }
     if reset_line {
         look.line_width = None;
+    }
+    if jogged != was_jogged {
+        symbol::set_jogged(state, jogged);
     }
 }

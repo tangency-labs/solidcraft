@@ -2422,7 +2422,7 @@ impl Session {
     /// on its top sheet) takes the parts its beads' box touches.
     pub fn welds_carried_by(&self, world: &ModelState, moved: &[String]) -> Vec<CarriedWeld> {
         let Ok(held) = self.weld_beads.lock() else { return Vec::new() };
-        if held.folder_hidden {
+        if self.welds_folder_hidden() {
             return Vec::new();
         }
         let is_moved = |name: &str| moved.iter().any(|m| m == name);
@@ -2672,13 +2672,14 @@ impl Session {
 
     /// Whether the Welds folder's eye is closed.
     pub fn welds_folder_hidden(&self) -> bool {
-        self.weld_beads.lock().is_ok_and(|held| held.folder_hidden)
+        self.folder_hidden(Session::WELDS_FOLDER)
     }
 
-    /// Hide or show every weld's beads (the Welds folder's eye).
-    pub fn set_welds_folder_hidden(&self, hidden: bool) {
-        if let Ok(mut held) = self.weld_beads.lock() {
-            held.folder_hidden = hidden;
+    /// Hide or show every weld's beads as a part of another change (the folder's eye itself is a command, one undo step).
+    pub fn set_welds_folder_hidden(&mut self, hidden: bool) {
+        self.visibility.hidden_folders.retain(|k| k != Session::WELDS_FOLDER);
+        if hidden {
+            self.visibility.hidden_folders.push(Session::WELDS_FOLDER.into());
         }
     }
 }

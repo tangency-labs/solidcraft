@@ -61,6 +61,9 @@ pub struct SymbolByHand {
     /// The field weld flag, there or not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<bool>,
+    /// The lengths on one side opposite the spaces on the other, or not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staggered: Option<bool>,
     #[serde(deserialize_with = "said", skip_serializing_if = "Option::is_none")]
     pub tail: Option<Option<String>>,
 }
@@ -289,6 +292,7 @@ impl SymbolByHand {
             other_side: SideByHand::between(a.other_side.as_ref(), a.arrow_side.as_ref(), b.other_side.as_ref(), given.other_side.as_ref()),
             all_round: (own.all_round != given.all_round).then_some(given.all_round),
             field: (own.field != given.field).then_some(given.field),
+            staggered: (given.rows_on_both_sides() && own.is_staggered() != given.is_staggered()).then_some(given.is_staggered()),
             tail: (own.tail != given.tail).then(|| given.tail.clone()),
         }
     }
@@ -316,6 +320,15 @@ impl SymbolByHand {
             match by_hand.following(side.as_ref(), there.as_ref()).on(side.as_ref()) {
                 Ok(set) => *side = set,
                 Err(why) => refused.push(why),
+            }
+        }
+        if let Some(staggered) = self.staggered {
+            if out.rows_on_both_sides() {
+                for row in [&mut out.arrow_side, &mut out.other_side].into_iter().flatten().filter_map(|side| side.intermittent.as_mut()) {
+                    row.staggered = staggered;
+                }
+            } else if staggered {
+                refused.push(Invalid("staggered needs lengths with a pitch on both sides"));
             }
         }
         out.all_round = self.all_round.unwrap_or(out.all_round);
@@ -388,6 +401,7 @@ fn differences(built: &Weld, now: &Weld) -> Vec<String> {
     let yes = |on: bool| if on { "yes" } else { "no" };
     tell("all around".to_owned(), yes(now.all_round), yes(built.all_round));
     tell("field weld".to_owned(), yes(now.field), yes(built.field));
+    tell("staggered".to_owned(), yes(now.is_staggered()), yes(built.is_staggered()));
     tell("tail".to_owned(), now.tail.as_deref().unwrap_or_default(), built.tail.as_deref().unwrap_or_default());
     out
 }

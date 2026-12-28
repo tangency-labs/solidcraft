@@ -292,6 +292,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         };
         let help = tr(if can_pick { hint } else { "ui.weld.create.local_picks" });
         let prompt = tr(pick_label).to_owned();
+        let plate = tr!("ui.weld.pick.plate");
         let in_role: Vec<usize> = state.pick_roles.clone();
         let sketch_chain = state.sketch_chain;
         let selected = picks(state);
@@ -303,8 +304,9 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             let count = mine.len();
             let pick = solidcraft_ui_intent::form::GeometryPick {
                 label: solidcraft_ui_text::tr_label(name),
-                prompt: &prompt,
-                help,
+                // (the second box is a stud's plate)
+                prompt: if role == 1 { plate } else { &prompt },
+                help: if role == 1 && can_pick { plate } else { help },
                 active: false,
                 filled: count > 0,
                 available: can_pick,
@@ -682,7 +684,7 @@ static FINISHES: [(Face, bool, &str, &str); 5] = [
 /// A finish's icon: its contour mark (ISO 2553's supplementary symbol) drawn on the symbol of the
 /// weld it finishes, as it stands in the weld symbol. On a fillet the mark lies along the slanted
 /// side, on the others level above.
-fn finish_icon(weld_type: WeldType, mark: &str) -> &'static str {
+pub(super) fn finish_icon(weld_type: WeldType, mark: &str) -> &'static str {
     match (weld_type, mark) {
         (WeldType::Fillet, "flat") => "weld_contour_fillet_flat",
         (WeldType::Fillet, "convex") => "weld_contour_fillet_convex",
@@ -999,8 +1001,7 @@ fn intermittent(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         sink,
         [
             Field::text("span_length", &weld_label, &mut state.span_length, &length_hint),
-            Field::text(key, label, text, &gap_hint),
-            Field::text("span_count", "Count (empty: as many as fit)", &mut state.span_count, ""),
+            Field::text("span_count", "Count", &mut state.span_count, "as many as fit"),
         ],
     );
     // (under Count, so that its box stays where it is while 12 is typed)
@@ -1122,7 +1123,7 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     if !edited.is_empty() {
         let text = format!("Edited: section {edited}");
         let mut reset = false;
-        render(sink, [Field::labeled_action("section_reset", &text, "Reset all sections", true, &mut reset)]);
+        render(sink, [Field::hint("section_edited", &text), Field::action("section_reset", "Reset all sections", true, &mut reset)]);
         if reset {
             state.sections.clear();
         }
@@ -1148,16 +1149,20 @@ fn skip_row(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         (true, false) => "None",
     };
     let (mut pick, mut clear) = (false, false);
+    // (its name on a line of its own: as the box's label it takes the room of every box in the panel)
+    let name = tr!("ui.pattern_skip");
+    let tip = format!("{name}: click, then tick in the view the ones to leave out");
+    render(sink, [Field::hint("section_skip_label", name)]);
     render(
         sink,
         [Field::control(
             "section_skip",
             Control::Pick {
-                label: "Instances to skip",
+                label: "",
                 text,
                 active: state.skipping,
                 filled: !skipped.is_empty(),
-                tip: "Click, then tick in the view the ones to leave out",
+                tip: &tip,
                 clear_tip: "Skip none",
                 handles: ["weld:section skip", "weld:section skip clear"],
                 pick: &mut pick,
@@ -1394,7 +1399,7 @@ fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
 
 /// The weld symbol's editor in a window of its own, over the model, laid out as the symbol is:
 /// the marks, the two sides of the reference line, the tail, then the symbol and the section
-/// drawn large. The same record as the bead. Closed by its header's cross.
+/// drawn large. The same record as the bead. Closed by its header's cross or Esc.
 pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, found: &[String]) -> WeldPanelEvent {
     let t = Tokens::get();
     use crate::dialogs::tool_body::desktop_fields;
@@ -1576,12 +1581,13 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     of_side(state, |side| finish(host, side));
     advanced(host, state);
     look::passes(host, state);
+    look::tolerances(host, state);
     notices(host, state, &mut event);
     // how it looks and how it is made, last (the symbol has a window of its own)
     look::show(host, state);
     look::process(host, state);
     look::bead(host, state);
-    look::symbol(host, state);
+    look::symbol(host, state, &mut event);
     // a box asked for that this pass did not show is not waited for
     state.focus_dimension = None;
     event
@@ -1613,7 +1619,7 @@ fn measure_body(rects: &[(String, Rect)]) -> Measurements {
         ..Default::default()
     };
     // the sections in the order the panel shows them; a type has only the ones it uses
-    for key in ["type", "where", "size", "length", "face", "advanced", "passes", "notices", "look", "process", "symbol"] {
+    for key in ["type", "where", "size", "length", "face", "advanced", "passes", "tolerances", "notices", "look", "process", "symbol"] {
         if let Some(rect) = find(&format!("dialog:group:{key}")) {
             m.sections.push((key, rect));
         }

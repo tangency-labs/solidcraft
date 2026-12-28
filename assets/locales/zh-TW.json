@@ -5856,7 +5856,7 @@
   "ui.browser_search_kinds": "按類型篩選",
   "ui.browser_search_none": "沒有符合項",
   "ui.browser_search_nothing_named": "沒有名為“{text}”的項",
-  "ui.browser_search_tip": "按名稱查找組件、實體、草圖、關節以及構造平面、軸和點。* 代表任意文本，? 代表任意一個字符。Ctrl+F",
+  "ui.browser_search_tip": "按名稱查找組件、實體、草圖、關節以及構造平面、軸和點，按編號、標籤或類型查找焊縫。* 代表任意文本，? 代表任意一個字符。Ctrl+F",
   "ui.browser_search_wildcards": "用 * 或 ? 符合名稱的一部分，例如 *:1",
   "ui.browser_select_all": "全選 {count} 個",
   "ui.browser_select_all_tip": "選擇搜索找到的所有內容",

@@ -188,7 +188,8 @@ fn in_rows(thickness: f64, layers: usize) -> SurfacingStyle {
 #[test]
 fn bead_rows_run_round_a_shaft_and_a_bore_rowsround() {
     let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
-    let lay = |part: &Body, at: [f64; 3], layers: usize| surfacing(part, &[at], None, &in_rows(2.0, layers), &WeldSettings::default(), Level::C).unwrap();
+    let lay =
+        |part: &Body, at: [f64; 3], layers: usize| surfacing(part, &[at], None, &in_rows(2.0, layers), &WeldSettings::default(), Level::C).unwrap();
     let one = lay(&shaft, [10.0, 0.0, 7.0], 1);
     assert!(one.notices.is_empty(), "{:?}", one.notices);
     check(&one.layers[0], "rows round a shaft");
@@ -210,6 +211,40 @@ fn bead_rows_run_round_a_shaft_and_a_bore_rowsround() {
     let got = lay(&half, [-10.0, 0.0, 7.0], 1);
     check(&got.layers[0], "rows on half a shaft");
     close(volume(&got.layers[0]), rings(10.0, 1.0, [2.0, 10.0, 5.0], 2.0), 3e-3, "rows on half a shaft");
+}
+
+/// W567: a click on half a shaft or half a cone covers all of that side, whichever half it is: the kernel keeps
+/// one of the two in two faces, parted along the line the round closes on, and a click laid 125 of the shaft's 180
+/// degrees. The shaft, r 10 and 20 long: rows as [`rings`], half of four pitches; a smooth layer of 2, half of
+/// pi (12² - 10²) 20. The cone, r 10 to 16 over a height of 8, its side 10 long: a smooth layer of 2 is a
+/// rectangle of 20 mm² with its middle 13 + 0.8 off the axis, half way round 867.08 mm³ (Pappus), and rows are half
+/// of the whole cone's (a thousandth lower, where they are cut to the smooth layer).
+#[test]
+fn a_layer_on_half_a_shaft_or_cone_covers_the_side_clicked_w567() {
+    let lay = |part: &Body, at: [f64; 3], style: &SurfacingStyle| {
+        let got = surfacing(part, &[at], None, style, &WeldSettings::default(), Level::C).unwrap();
+        assert!(got.notices.is_empty(), "{:?}", got.notices);
+        check(&got.layers[0], "half");
+        volume(&got.layers[0])
+    };
+    let (rows, smooth) = (in_rows(2.0, 1), style(2.0, 1, LayerEdges::Square));
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+    let corners = [[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [16.0, 0.0, 8.0], [5.0, 0.0, 8.0]];
+    let outline: Vec<Curve> = (0..4).map(|k| Curve::Line { start: corners[k], end: corners[(k + 1) % 4] }).collect();
+    let cone = profiles::revolve_curves(&outline, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true, None).unwrap();
+    // a point on the cone's side, 45 degrees from the plane it is cut in
+    let r = 13.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let whole = lay(&cone, [r, r, 4.0], &rows);
+    for side in [1.0_f64, -1.0] {
+        let away = box_solid(Vec3::new((-20.0 * side).min(0.0), -20.0, -1.0), Vec3::new((-20.0 * side).max(0.0), 20.0, 21.0)).unwrap();
+        let half = |part: &Body| solidcraft_kernel::boolean(part, &away, BoolOp::Cut).unwrap().unwrap();
+        let (shaft, cone) = (half(&shaft), half(&cone));
+        let what = format!("the half with x {side}");
+        close(lay(&shaft, [10.0 * side, 0.0, 7.0], &rows), rings(10.0, 1.0, [2.0, 10.0, 5.0], 2.0), 3e-3, &what);
+        close(lay(&shaft, [10.0 * side, 0.0, 7.0], &smooth), PI * 44.0 * 10.0, 1e-6, &what);
+        close(lay(&cone, [r * side, r, 4.0], &rows), whole / 2.0, 3e-3, &what);
+        close(lay(&cone, [r * side, r, 4.0], &smooth), 20.0 * PI * 13.8, 1e-6, &what);
+    }
 }
 
 /// W684: the half shafts of W567, drawn 120 long and cut off at 20 by a plane: the end is small in that plane, so the kernel has

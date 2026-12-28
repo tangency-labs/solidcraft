@@ -1089,6 +1089,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     s.doc_mut().welds.retain(|w| !ids.contains(&w.id));
     // The deleted welds' ids leave the hidden list, as a deleted joint's does.
     s.visibility.hidden_weld_symbols.retain(|h| !ids.contains(h));
+    let beads: Vec<String> = ids.iter().map(|id| Session::weld_bead_key(*id)).collect();
+    s.visibility.hidden_folders.retain(|k| !beads.contains(k));
+    // Nor does the Welds folder stay hidden once it is empty: it has no row to show it again by.
+    if s.doc.welds.is_empty() {
+        s.set_welds_folder_hidden(false);
+    }
     let all = if ids.len() > 1 { ids.clone() } else { Vec::new() };
     serde_json::to_value(WeldDeleted { deleted: ids[0], all, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }

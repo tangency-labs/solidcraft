@@ -72,7 +72,12 @@ struct Level {
 
 /// The fillet `s` round a part in an opening. `None` for any other weld, and where a bead of it does not
 /// build so: the other builders take the parts as they are.
-pub(super) fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+pub(super) fn fillet(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    task: Option<&WeldTask>,
+    curved: bool,
+) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
     // (a plate between walls picked one by one: over its rounded corners)
     if !s.all_around
         && let Some((built, _)) = over_rounds(s, parts, curved)
@@ -414,20 +419,17 @@ fn rim(body: &Body, face: usize, root: P3) -> Option<Vec<(usize, Vec<P3>)>> {
 /// The points of `rim`, each once, in the plane of the face: out from the side of `at` and along it.
 fn outline(rim: &[(usize, Vec<P3>)], at: &Corner) -> Vec<[f64; 2]> {
     let along = cross(at.m, at.out);
-    rim.iter()
-        .flat_map(|(_, pts)| &pts[..pts.len() - 1])
-        .map(|&p| vsub(p, at.root))
-        .map(|off| [dot(off, at.out), dot(off, along)])
-        .collect()
+    rim.iter().flat_map(|(_, pts)| &pts[..pts.len() - 1]).map(|&p| vsub(p, at.root)).map(|off| [dot(off, at.out), dot(off, along)]).collect()
 }
 
 /// Whether the part with the side of `at` lies within `rim`, however open that is at a side. Else the rim is the
 /// outline of a plate between the part's walls.
 fn within(rim: &[(usize, Vec<P3>)], at: &Corner) -> bool {
     let points = outline(rim, at);
-    let ahead = points.iter().zip(points.iter().cycle().skip(1)).filter(|(p, q)| {
-        (p[1] > 0.0) != (q[1] > 0.0) && p[0] + (q[0] - p[0]) * p[1] / (p[1] - q[1]) > -PAST
-    });
+    let ahead = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .filter(|(p, q)| (p[1] > 0.0) != (q[1] > 0.0) && p[0] + (q[0] - p[0]) * p[1] / (p[1] - q[1]) > -PAST);
     ahead.count() % 2 == 1
 }
 
@@ -561,7 +563,7 @@ fn found_again(pick: &mut WeldPick, parts: &[(&str, &Body)], changed: [usize; 2]
     index.is_some()
 }
 
-fn face_pick(body: &str, index: usize, at: P3) -> WeldPick {
+pub(super) fn face_pick(body: &str, index: usize, at: P3) -> WeldPick {
     WeldPick { point: None, edge: None, face: Some(at), body: Some(body.to_owned()), index: Some(index), name: None, from_edges: None, source: None }
 }
 

@@ -10947,9 +10947,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     sel.retain(|x| !align_picks.iter().any(|(y, _)| crate::selection::same_item(x, y)));
     // A picked item whose dialog row is under the pointer shows as hovered, not as picked.
     let list_hover = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()).map(|(_, item)| item);
+    let mut row_lit = Vec::new();
     if let Some(item) = list_hover {
         let lit = displayed_selection(app, item);
-        sel.retain(|x| !lit.iter().any(|y| crate::selection::same_item(x, y)));
+        (row_lit, sel) = sel.into_iter().partition(|x| lit.iter().any(|y| crate::selection::same_item(x, y)));
     }
     // Component hover expands through the same occurrence selection as a Browser row.
     // Render's appearance drop target; a whole-object selection mode lights its pick below.
@@ -11898,13 +11899,16 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 let patch = m.surface_patch(*index);
                 let face_selected = |fi: usize| items.iter().any(|x| matches!(x, Sel::Face { body: b, index: i, .. } if b == body && *i == fi));
                 let selected = face_selected(*index);
+                // (a face whose dialog row is under the pointer lost its selection fill above: it takes the hover's)
+                let on_row = |fi: usize| row_lit.iter().any(|x| matches!(x, Sel::Face { body: b, index: i, .. } if b == body && *i == fi));
+                let filled = |fi: usize| face_selected(fi) && !on_row(fi);
                 // An imported mesh has one display face. Tint its existing instance using the
                 // face's palette slot so hovering can reuse its triangles.
                 let own = highlight_opaque(app, b, &active_bodies).then(|| body_slots.slots(&b.name)).flatten();
                 let draw_fill = !(outlines && has_pickable_outline(&m));
                 let reused = draw_fill
                     && *index == 0
-                    && !selected
+                    && !filled(*index)
                     && b.body.is_mesh()
                     && carry(b).is_none()
                     && gpu_lit(b)
@@ -11917,7 +11921,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
                     let resolved = resolve_appearance(app, doc, b);
                     let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
-                    for &f in patch.iter().filter(|f| !face_selected(**f)) {
+                    for &f in patch.iter().filter(|f| !filled(**f)) {
                         match own {
                             Some(slots) => {
                                 let slot = slots.face(f);

@@ -452,6 +452,12 @@ pub(super) fn on_curves(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
         // (or in several arcs: its tacks go all round it)
         foot.is_some_and(|foot| !s.all_around || foot.full())
             || joint_faces(pick, parts).is_some_and(|(pair, on)| super::tack_paths::arcs(pair, on, parts, 0.0).is_some())
+            // (or along a curved edge the clicked faces share: the tacks of half a cone clicked on its round side lay
+            // along its flat one, W567)
+            || (!s.all_around
+                && joint_faces(pick, parts)
+                    .and_then(|(pair, on)| super::tack_paths::shared_edge(pair, on, parts))
+                    .is_some_and(|(part, edge)| !matches!(parts[part].1.edge_curve_kind(edge), EdgeCurveKind::Line)))
     };
     !feet.is_empty() && feet.iter().all(on_foot)
 }
@@ -593,12 +599,7 @@ impl Round {
 
     /// The tacks of `placement` along the open arc `run`: one row, but a row each where a skin is in pieces
     /// (a half shell cut over its cylinder's seam), so that each tack has the faces of its own place.
-    fn along<'a>(
-        &self,
-        run: [f64; 2],
-        faces: &[Vec<(&'a Body, usize)>; 2],
-        placement: &TackPlacement,
-    ) -> std::result::Result<Laid<'a>, TackRefusal> {
+    fn along<'a>(&self, run: [f64; 2], faces: &[Vec<(&'a Body, usize)>; 2], placement: &TackPlacement) -> std::result::Result<Laid<'a>, TackRefusal> {
         let whole = self.row(run, faces);
         if matches!(placement, TackPlacement::Points { .. }) || faces.iter().all(|own| own.len() == 1) {
             return Ok((vec![whole], Vec::new()));

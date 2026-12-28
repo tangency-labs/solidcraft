@@ -6464,7 +6464,7 @@
   "ui.browser_search_kinds": "Filtrar por tipo",
   "ui.browser_search_none": "Nenhuma correspondência",
   "ui.browser_search_nothing_named": "Nada se chama “{text}”",
-  "ui.browser_search_tip": "Encontra componentes, corpos, esboços, juntas e planos, eixos e pontos de construção pelo nome. * representa qualquer texto e ? um único caractere qualquer. Ctrl+F",
+  "ui.browser_search_tip": "Encontra componentes, corpos, esboços, juntas e planos, eixos e pontos de construção pelo nome, e soldas pelo número, rótulo ou tipo. * representa qualquer texto e ? um único caractere qualquer. Ctrl+F",
   "ui.browser_search_wildcards": "Use * ou ? para parte de um nome, por exemplo *:1",
   "ui.browser_select_all": "Selecionar tudo ({count})",
   "ui.browser_select_all_tip": "Seleciona tudo o que a pesquisa encontrou",

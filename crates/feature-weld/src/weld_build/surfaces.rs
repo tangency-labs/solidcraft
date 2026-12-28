@@ -129,7 +129,7 @@ pub(super) fn fillet(
 }
 
 /// `more` beside `built`: each thing told once, and the weld as long as both.
-fn add(built: &mut BuiltWeld, more: BuiltWeld) {
+pub(super) fn add(built: &mut BuiltWeld, more: BuiltWeld) {
     built.bodies.extend(more.bodies);
     for notice in more.notices {
         let had = built.notices.iter().position(|own| matches!((own, &notice), (WeldNotice::PathLength { .. }, WeldNotice::PathLength { .. })));
@@ -141,6 +141,16 @@ fn add(built: &mut BuiltWeld, more: BuiltWeld) {
             built.notices.push(notice);
         }
     }
+}
+
+/// Why a butt or edge weld picked on a surface body is refused: it is as deep as the parts are thick.
+pub(super) fn no_thickness(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldBuildRefusal> {
+    let surface = |p: &WeldPick| parts.iter().any(|(name, body)| p.body.as_deref() == Some(*name) && body.is_surface());
+    (matches!(s.weld_type.as_str(), "butt" | "edge") && s.path.is_none() && s.picks.values().flatten().any(surface)).then_some(
+        WeldBuildRefusal::Picks(
+            "a surface has no thickness, and this weld is as deep as the parts are thick: thicken the surface into a solid, or weld a fillet",
+        ),
+    )
 }
 
 /// `ask` about the fillet `s` with its surfaces read as solids, the bead on the arrow side; `None` where it has none.
@@ -220,10 +230,7 @@ fn on_solids(mut solids: Solids, parts: &[(&str, &Body)], task: Option<&WeldTask
 }
 
 /// The side or sides `s` asks for, each laid by `one`: on the arrow side of the surfaces read for it, or on the far one.
-fn on_sides(
-    s: &WeldSettings,
-    one: impl Fn(&WeldSettings, bool) -> Result<(BuiltWeld, Option<WeldPick>)>,
-) -> Result<(BuiltWeld, Option<WeldPick>)> {
+fn on_sides(s: &WeldSettings, one: impl Fn(&WeldSettings, bool) -> Result<(BuiltWeld, Option<WeldPick>)>) -> Result<(BuiltWeld, Option<WeldPick>)> {
     if !s.both_sides {
         let far = s.side == "other";
         return one(&WeldSettings { side: "arrow".to_owned(), ..s.clone() }, far);
@@ -320,7 +327,14 @@ fn corner_picks(j: &Joint, s: &WeldSettings, parts: &[(&str, &Body)], far: bool)
     let [stand, base] = [j.stand, j.base].map(|i| parts[i].1);
     let [up, across] = [Vec3::from(j.up), Vec3::from(j.across)];
     let sides = sheet_side::beside_fold(j.foot.into(), across, up, OFF_JOINT)?.map(|q| on_face(base, j.base_face, arr(q), TOUCH));
-    let [Some((out, _)), None] = (if j.front == far { let [a, b] = sides; [b, a] } else { sides }) else { return None };
+    let [Some((out, _)), None] = (if j.front == far {
+        let [a, b] = sides;
+        [b, a]
+    } else {
+        sides
+    }) else {
+        return None;
+    };
     let [on, _] = sheet_side::beside_fold(j.foot.into(), up, across, OFF_JOINT)?;
     let own = stand.edge_faces_and_points();
     let (face, on) = own.get(j.edge)?.0.iter().find_map(|&f| Some((f as usize, on_face(stand, f as usize, arr(on), TOUCH)?.0)))?;

@@ -24,29 +24,29 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
             ui.painter().rect_filled(at, 0.0, egui::Color32::from_rgba_premultiplied(r, g, b, a));
         }
     };
+    // (the row lays the box out itself: a `horizontal` in it starts as high as a dense form's small
+    // controls, and hung the box too low, its bottom edge cut off by the row)
     kit::row(ui, pick.label, |ui| {
-        ui.horizontal(|ui| {
-            let chip = selection_chip(ui, pick.label, pick.prompt, kit::Selection { active: pick.active, filled: pick.filled }, pick.available)
-                .backing_on_hover_text(pick.help);
-            let chip_rect = chip.rect;
-            strip(ui, chip_rect);
-            out.activate = chip.clicked();
-            out.chip_hovered = chip.hovered();
-            if pick.clearable {
-                let square = egui::Vec2::splat(t.space_24);
-                let rect = egui::Rect::from_center_size(egui::pos2(chip_rect.right() - square.x / 2.0, chip_rect.center().y), square);
-                let clear = kit::icon_button_at(ui, rect, "close", "Clear the selection");
-                crate::scenario::publish_handle(&format!("dialog:clear:{}", pick.label), clear.rect.center());
-                out.clear = clear.clicked();
-                if let Some(open) = pick.expanded {
-                    let at = rect.translate(egui::vec2(-square.x, 0.0));
-                    let tip = solidcraft_ui_text::tr_label(if open { "Hide the picked items" } else { "Show the picked items" });
-                    let toggle = kit::disclosure_button_at(ui, at, open, tip);
-                    crate::scenario::publish_handle(&format!("dialog:list_toggle:{}", pick.label), toggle.rect.center());
-                    out.toggle = toggle.clicked();
-                }
+        let chip = selection_chip(ui, pick.label, pick.prompt, kit::Selection { active: pick.active, filled: pick.filled }, pick.available)
+            .backing_on_hover_text(pick.help);
+        let chip_rect = chip.rect;
+        strip(ui, chip_rect);
+        out.activate = chip.clicked();
+        out.chip_hovered = chip.hovered();
+        if pick.clearable {
+            let square = egui::Vec2::splat(t.space_24);
+            let rect = egui::Rect::from_center_size(egui::pos2(chip_rect.right() - square.x / 2.0, chip_rect.center().y), square);
+            let clear = kit::icon_button_at(ui, rect, "close", "Clear the selection");
+            crate::scenario::publish_handle(&format!("dialog:clear:{}", pick.label), clear.rect.center());
+            out.clear = clear.clicked();
+            if let Some(open) = pick.expanded {
+                let at = rect.translate(egui::vec2(-square.x, 0.0));
+                let tip = solidcraft_ui_text::tr_label(if open { "Hide the picked items" } else { "Show the picked items" });
+                let toggle = kit::disclosure_button_at(ui, at, open, tip);
+                crate::scenario::publish_handle(&format!("dialog:list_toggle:{}", pick.label), toggle.rect.center());
+                out.toggle = toggle.clicked();
             }
-        })
+        }
     });
     if let Some(before) = pick.chain {
         let mut ticked = before;
@@ -63,7 +63,14 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
         let step = row_height + spacing;
         // Ten rows (or the list's own number) before it scrolls, and half the next to show that it does.
         let most = f32::from(list.rows.unwrap_or(10)) + 0.5;
-        egui::ScrollArea::vertical().id_salt(id).max_height(step * most).show_rows(ui, row_height, list.count, |ui, visible| {
+        // Low in a long form no room is left under it: it shows four rows there too, and the form scrolls.
+        let least = most.min(4.5);
+        // The rows stand clear of their colour strip.
+        let clear = if pick.colour.is_some() { t.space_8 } else { 0.0 };
+        let mut margin = ui.spacing().scroll.content_margin;
+        margin.left = margin.left.saturating_add(clear as i8);
+        let area = egui::ScrollArea::vertical().id_salt(id).content_margin(margin).min_scrolled_height(step * least).max_height(step * most);
+        area.show_rows(ui, row_height, list.count, |ui, visible| {
             solidcraft_ui_registry::publish_rect(&format!("dialog:list_view:{}", pick.label), ui.clip_rect());
             // The row lit from the view is scrolled into sight (a row in sight stays put).
             if let Some(lit) = list.lit {
@@ -97,7 +104,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                         None => kit::list_row_inked(ui, &key, &(list.label)(index), ink),
                     },
                 };
-                strip(ui, row.rect);
+                strip(ui, row.rect.translate(egui::vec2(-clear, 0.0)));
                 if list.lit == Some(index) {
                     ui.painter().set(background, egui::Shape::rect_filled(row.rect, t.radius_sm, t.hover));
                     solidcraft_ui_registry::publish_rect(&format!("dialog:lit:{key}"), row.rect);

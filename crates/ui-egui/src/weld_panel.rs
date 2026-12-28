@@ -219,6 +219,7 @@ pub struct WeldTypeDraft {
     blend_toes: bool,
     process: String,
     overlap: String,
+    tolerances: std::collections::BTreeMap<String, String>,
 }
 
 /// A length of an intermittent row on its run (6d): `start` mm from the run's first end and
@@ -465,6 +466,8 @@ pub struct WeldPanelState {
     pub symbol_look: solidcraft_engine::doc::weld_symbol_place::Look,
     /// Whether the design's own look puts a tail's items below one another (W550), for a weld that says nothing.
     pub design_tail_lines: bool,
+    /// The design's own symbol look, which every weld takes where its own leaves a part unset.
+    pub design_look: solidcraft_engine::doc::weld_symbol_place::Look,
     /// The 3D symbol's own colour as typed, #RRGGBB; empty: the design's.
     pub symbol_colour: String,
     /// What is typed to find a font for the 3D symbol.
@@ -494,6 +497,11 @@ pub struct WeldPanelState {
     pub passes_open: bool,
     pub penetration_shown: bool,
     pub advanced_open: bool,
+    /// The weld's own tolerance values as typed, by the name each is saved under (lengths, a tilt in degrees); one
+    /// that is empty or not there: the standard's (W645).
+    pub tolerances: std::collections::BTreeMap<String, String>,
+    /// The Tolerances section's rows are shown.
+    pub tolerances_open: bool,
     pub density: String,
     pub overlap: String,
     pub reference_plane: usize,
@@ -509,6 +517,8 @@ pub struct WeldPanelState {
     pub projection: sections::projection::ProjectionDraft,
     /// A stud weld's stud is picked by its own part (its foot edge or side), which gives its size.
     pub stud_picked: bool,
+    /// Beside the stud picked more places are clicked, each a stud of the size typed.
+    pub stud_places: bool,
     /// A butt weld's picks are two cut faces touching on a mitre (B18): its toes' width `w` is
     /// asked for and Concave is not offered.
     pub mitre_joint: bool,
@@ -701,6 +711,7 @@ impl Default for WeldPanelState {
             spot_points: Vec::new(),
             symbol_look: Default::default(),
             design_tail_lines: false,
+            design_look: Default::default(),
             symbol_colour: String::new(),
             symbol_font_search: String::new(),
             standard_bead: None,
@@ -716,6 +727,8 @@ impl Default for WeldPanelState {
             passes_open: false,
             penetration_shown: false,
             advanced_open: false,
+            tolerances: std::collections::BTreeMap::new(),
+            tolerances_open: false,
             density: String::new(),
             overlap: String::new(),
             reference_plane: 0,
@@ -726,6 +739,7 @@ impl Default for WeldPanelState {
             tack_mode: 0,
             projection: Default::default(),
             stud_picked: false,
+            stud_places: false,
             mitre_joint: false,
             hollow_joint: false,
             symbol_open: false,
@@ -1235,6 +1249,63 @@ impl WeldPanelState {
         std::iter::once(self).chain(self.other.as_deref().filter(|_| both))
     }
 
+    /// The treatment as its boxes have it; none where nothing is asked for.
+    pub(crate) fn treatment(&self) -> Option<solidcraft_engine::doc::weld::WeldTreatment> {
+        let line = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+        let asked =
+            solidcraft_engine::doc::weld::WeldTreatment { preheat: line(&self.preheat), pwht: line(&self.pwht), low_hydrogen: self.low_hydrogen };
+        (asked != Default::default()).then_some(asked)
+    }
+
+    /// Whether a weld by `process` has a consumable, to be low in hydrogen: one by resistance or under pressure has
+    /// none (ISO 4063, groups 2 and 4).
+    pub(crate) fn has_consumable(process: &str) -> bool {
+        !process.starts_with(['2', '4'])
+    }
+
+    /// The boxes filled from a saved weld.
+    pub(crate) fn set_treatment(&mut self, saved: Option<&solidcraft_engine::doc::weld::WeldTreatment>) {
+        self.treatment_saved = saved.cloned();
+        let saved = saved.cloned().unwrap_or_default();
+        self.preheat = saved.preheat.unwrap_or_default();
+        self.pwht = saved.pwht.unwrap_or_default();
+        self.low_hydrogen = saved.low_hydrogen;
+    }
+
+    /// The own tolerance values that mean something on the weld shown, each with the type and the groove of the side
+    /// judged by it (W645): a face's by the face it has; none where no parts stand to each other (a sketch, a relief
+    /// filled), where the plates meet at an angle, or a stud's own fit where no stud is picked.
+    pub fn tolerances_asked(&self) -> Vec<(solidcraft_engine::doc::weld_tolerance::Deviation, &'static str, &'static str)> {
+        use solidcraft_engine::doc::weld_tolerance::Deviation as D;
+        if self.floating || self.fills_relief() {
+            return Vec::new();
+        }
+        let side_of = |deviation: D| {
+            self.sides().find_map(|side| {
+                let (kind, groove) = (side.weld_type.info().label.strip_prefix("ui.weld.type.")?, side.groove_name());
+                let has = |face: Face| side.face == face || (side.different_halves && side.face2 == face);
+                let means = match deviation {
+                    D::Convexity => has(Face::Convex),
+                    D::Concavity => has(Face::Concave),
+                    D::Tilt | D::Misalignment if side.weld_type == WeldType::Butt => !self.mitre_joint && !self.t_one_face,
+                    D::Gap | D::Overlap | D::Tilt if side.weld_type == WeldType::Stud => self.stud_picked,
+                    _ => true,
+                };
+                (means && D::judged(kind, groove).contains(&deviation)).then_some((deviation, kind, groove))
+            })
+        };
+        D::ALL.into_iter().filter_map(side_of).collect()
+    }
+
+    /// The own tolerance values weld.create gets: what is typed in the boxes shown, and what is kept of the others that
+    /// can be read (a text left in a box no longer shown must not stop OK).
+    pub fn tolerances_sent(&self) -> std::collections::BTreeMap<&String, &String> {
+        let asked = self.tolerances_asked();
+        let shown = |key: &str| asked.iter().any(|(deviation, ..)| deviation.key() == key);
+        let kept = |text: &str| self.mm(text).is_some_and(|v| v >= 0.0);
+        self.tolerances.iter().filter(|(key, text)| !text.trim().is_empty() && (shown(key) || kept(text))).collect()
+    }
+
     /// Whether a side is laid in intermittent lengths: the other one by its own weld's, where that is
     /// a type that has them, else both by the weld's.
     pub fn in_rows(&self, other: bool) -> bool {
@@ -1430,8 +1501,8 @@ impl WeldPanelState {
         let widest = widest - length;
         // in the panel's unit, to a tenth of a millimetre or a thousandth of an inch
         let unit = &self.unit.0;
-        let places = if self.unit.1 > 1.0 { 3 } else { 1 };
-        let at = |mm: f64| format!("{:.places$}", mm / self.unit.1);
+        let places = if self.unit.1 > 1.0 { 1000.0 } else { 10.0 };
+        let at = |mm: f64| format!("{}", (mm / self.unit.1 * places).round() / places);
         Some(if widest > 0.0 {
             let (what, most) = if self.span_by_gap == 1 { ("gap", widest) } else { ("pitch", widest + length) };
             format!("{count} do not fit in {} {unit}: the {what} can be at most {} {unit}.", at(room), at(most))
@@ -1573,7 +1644,7 @@ impl WeldPanelState {
             }
             WeldType::Spot | WeldType::Stud => {
                 // a stud picked by its own part has that part's size
-                if self.weld_type == WeldType::Spot || !self.stud_picked {
+                if self.weld_type == WeldType::Spot || !self.stud_picked || self.stud_places {
                     letters.push("d");
                 }
             }
@@ -1658,6 +1729,7 @@ impl WeldPanelState {
             blend_toes: std::mem::take(&mut self.blend_toes),
             process: std::mem::take(&mut self.process),
             overlap: std::mem::take(&mut self.overlap),
+            tolerances: std::mem::take(&mut self.tolerances),
         });
         // tacks and spots are numbered on their own, not as a row's lengths: no skip carries
         // over to or from them (pg2-4); nor to a layer's rows, whose lengths are not set one by one
@@ -1677,6 +1749,7 @@ impl WeldPanelState {
             self.blend_toes = draft.blend_toes;
             self.process = draft.process;
             self.overlap = draft.overlap;
+            self.tolerances = draft.tolerances;
             return;
         }
         self.size = self.opening_sizes();
@@ -1779,6 +1852,8 @@ pub enum WeldPanelEvent {
     EditMade(u64),
     /// The weld's 3D symbol back to its default place, as dragging left it (W17).
     SymbolPlaceReset,
+    /// The symbol's look made the design's, for every weld without its own (`symbol::look_for_all`).
+    SymbolLookAll,
     /// A row of the "Will create" list (its place) shown in the panel to be edited (#24180 W7).
     EditRow(usize),
 }

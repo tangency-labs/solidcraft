@@ -3033,6 +3033,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     app.open_meshing_next = true;
                     crate::frame_watch::step(app, "before the open");
                     let tabs = app.docs.count();
+                    let cut_off = crate::documents::cuts_off_ok(app);
                     let pending_edit = !request.insert() && app.edit_in_place.pending_matches(&request.path);
                     if request.insert() {
                         let before = app.session.doc.clone();
@@ -3164,7 +3165,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             } else {
                                 "file_load.opened"
                             };
-                            app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            // (an OK the new tab cut off was told, `switch`: that stays)
+                            if !cut_off || app.docs.count() == tabs {
+                                app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            }
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, true);
                             }

@@ -2,9 +2,6 @@
 //! size made smaller to fit, a foot not welded all the way round, lengths laid other than asked.
 //! Read from what the builder told of its beads; the weld's own settings keep what was asked.
 
-use crate::weld::{FLARE_GROOVES, WeldPick};
-use crate::weld_build::BuiltWeld;
-use crate::weld_build::sized::ON_SOME;
 use std::collections::BTreeMap;
 
 use crate::symbol_drawing::{Size, Weld, to_step};
@@ -12,15 +9,28 @@ use crate::weld::{FLARE_GROOVES, WeldOtherSide, WeldPick, WeldSettings, WeldSpan
 use crate::weld_build::sized::{NAMED, ON_SOME};
 use crate::weld_build::{BuiltWeld, FAR_SIDE_IS_ARROW_SIDE, ONE_BEAD, SizeFit, TOUCH, Told, WeldNotice};
 use crate::weld_fillet::{FilletNotice, PlacedSection};
+use crate::weld_stud::StudNotice;
 use crate::weld_symbol_by_hand::SymbolByHand;
 use crate::weld_tolerance::Family;
 
 /// What the user is told with a size made smaller (AlexanderMech, 22 Dec).
 const SYMBOL_SHOWS: &str = "The symbol shows the size drawn; you can change it in the symbol editor.";
+/// The same of a weld melted through its sheets, whose size is the one where they meet; said before
+/// [`SYMBOL_SHOWS`] or [`SYMBOL_KEEPS`], which are swapped for each other ([`SymbolByHand::note`]).
+const ON_THE_FACE: &str = "That is the width on the face; the size drawn for the symbol is the one where the sheets meet.";
 /// The same where the size on the symbol is set by hand.
 const SYMBOL_KEEPS: &str = "The symbol keeps the size set on it by hand.";
 /// The same of a weld whose runs are of several sizes, after those ([`WeldSettings::runs_in_words`]).
 const RUNS_SHOW: &str = " Each has a symbol of its own; while the weld is open in the Weld panel one symbol shows the smallest size.";
+
+/// A fillet's, a seam's or a spot's `size` as the user is told of it: "a 1.41 mm".
+fn size_words(by_leg: bool, size: &BTreeMap<String, f64>) -> Option<String> {
+    match (size.get("z1"), size.get("z2"), size.get(if by_leg { "z" } else { "a" })) {
+        (Some(z1), Some(z2), _) => Some(format!("legs {z1:.2} mm and {z2:.2} mm")),
+        (None, None, Some(value)) => Some(format!("{} {value:.2} mm", if by_leg { "z" } else { "a" })),
+        _ => ["w", "d"].into_iter().find_map(|key| size.get(key).map(|wide| format!("{key} {wide:.2} mm"))),
+    }
+}
 
 impl SymbolByHand {
     /// `note`, one of [`WeldSettings::notices_in_words`] told before these values were set or cleared, with
@@ -69,6 +79,18 @@ fn even(row: &[[f64; 2]]) -> Option<WeldSpans> {
     let pitch_mm = row.get(1).map_or(0.0, |second| second[0] - first[0]);
     let same = row.iter().all(|[a, b]| near(b - a, length_mm)) && row.windows(2).all(|w| matches!(w, [a, b] if near(b[0] - a[0], pitch_mm)));
     same.then_some(WeldSpans { count: u32::try_from(row.len()).ok()?, length_mm, pitch_mm })
+}
+
+/// [`even`], but for a last length that may be shorter, cut where the joint ends: how long that one is beside it.
+fn even_but_last(row: &[[f64; 2]]) -> Option<(WeldSpans, Option<f64>)> {
+    if let Some(all) = even(row) {
+        return Some((all, None));
+    }
+    let [rest @ .., last] = row else { return None };
+    let one = even(rest)?;
+    let (pitch_mm, cut) = (last[0] - rest.last()?[0], last[1] - last[0]);
+    let in_row = one.count < 2 || (pitch_mm - one.pitch_mm).abs() <= TOUCH;
+    (in_row && cut < one.length_mm).then(|| (WeldSpans { count: one.count + 1, pitch_mm, ..one }, Some(cut)))
 }
 
 /// Whether two rows are laid alike.
@@ -132,7 +154,9 @@ type Uneven = [(usize, f64); 2];
 
 impl WeldSettings {
     /// The rows of an intermittent weld as `notices` tell them, where no one count, length and pitch
-    /// says them all. (A staggered weld's symbol writes no lengths.)
+    /// says them all. A row that a hole or a notch cuts is told as asked, and stays so on the symbol (AlexanderMech, 24 Dec
+    /// 2026: "The row as you asked"); the notice and the weld list have the length laid. One that the joint's end cuts too
+    /// is no such row: what is laid of it.
     fn uneven_rows(&self, notices: &[WeldNotice]) -> Option<Uneven> {
         let rows = self.rows_laid(notices);
         if self.spans.is_some() && one_row(&rows) {
@@ -155,6 +179,35 @@ impl WeldSettings {
             (_, 0) => [arrow; 2],
             _ => [arrow, other],
         })
+    }
+
+    /// The arrow side's row and the other's of a staggered weld as built, where one count, length and pitch does
+    /// not say both: the other side starts half a pitch on, so its last length often does not fit or is cut, and
+    /// ISO 2553:2019 5.3.2.3 has the dimensions on both sides. Each with its cut last length, rounded as
+    /// [`Self::as_built`] does. `None` where a side has no one row.
+    fn staggered_rows(&self, notices: &[WeldNotice], mm_per_unit: f64) -> Option<[(WeldSpans, Option<f64>); 2]> {
+        let asked = self.spans.as_ref().filter(|_| self.staggered && self.both_sides && self.other_side.is_none())?;
+        let rows = self.rows_laid(notices);
+        let side = |second: bool| {
+            let mut own = rows.iter().filter(|(other, _)| *other == second).map(|(_, row)| even_but_last(row));
+            let (first, cut) = own.next()??;
+            let same = |row: Option<(WeldSpans, Option<f64>)>| {
+                row.is_some_and(|(row, last)| alike(&row, &first) && (last.unwrap_or(0.0) - cut.unwrap_or(0.0)).abs() <= TOUCH)
+            };
+            own.all(same).then_some((first, cut))
+        };
+        let [arrow, other] = [side(false)?, side(true)?];
+        if arrow.1.is_none() && other.1.is_none() && alike(&arrow.0, &other.0) {
+            return None;
+        }
+        let round = |v: f64| to_step(v, self.size_step(mm_per_unit));
+        // (as it was typed where it is built so)
+        let told = |built: f64, asked: f64| if (built - asked).abs() <= TOUCH { asked } else { round(built) };
+        Some([arrow, other].map(|(row, cut)| {
+            let length_mm = told(row.length_mm, asked.length_mm);
+            let pitch_mm = if row.count < 2 { asked.pitch_mm.max(length_mm) } else { told(row.pitch_mm, asked.pitch_mm) };
+            (WeldSpans { count: row.count, length_mm, pitch_mm }, cut.map(round))
+        }))
     }
 
     /// What a hole or a notch leaves of a From/To or of intermittent lengths, where the builder told that it takes some of
@@ -187,7 +240,7 @@ impl WeldSettings {
     /// Each row told, whether it is the other side's, and its lengths as built.
     fn rows_laid(&self, notices: &[WeldNotice]) -> Vec<(bool, Vec<[f64; 2]>)> {
         // (each side's own lengths: [`Self::own_rows_built`])
-        if self.spans.is_none() || self.staggered || self.other_row().is_some() {
+        if self.spans.is_none() || self.other_row().is_some() {
             return Vec::new();
         }
         let row = |n: &WeldNotice| match n {
@@ -276,6 +329,16 @@ impl WeldSettings {
             if let (Some(least), Some(w)) = (faying.reduce(f64::min), size.get_mut(key)) {
                 *w = round(least);
             }
+        }
+        // (a stud picked by its own part has that part's diameter; of several studs the thinnest)
+        let stud = notices.iter().filter_map(|n| match n {
+            WeldNotice::Stud(StudNotice::Size { diameter }) if self.weld_type == "stud" => Some(*diameter),
+            _ => None,
+        });
+        if let Some(d) = stud.reduce(f64::min)
+            && size.get("d").is_none_or(|asked| (asked - d).abs() > TOUCH)
+        {
+            size.insert("d".to_owned(), d);
         }
         if self.weld_type != "fillet" {
             return size;
@@ -628,7 +691,19 @@ impl WeldSettings {
                 s.extent = Some([start, round(laid)]);
             }
         }
-        if let Some([(n, all), (n2, _)]) = self.uneven_rows(notices) {
+        if let Some([(arrow, cut), (other, other_cut)]) = self.staggered_rows(notices, mm_per_unit) {
+            // each side its own row; a last length cut short is told in the tail
+            let cuts = [("arrow", cut), ("other", other_cut)].into_iter().filter_map(|(side, cut)| {
+                let written = (cut? / mm_per_unit * 1000.0).round() / 1000.0;
+                Some(format!("{side} side's last length {written}"))
+            });
+            let typed = s.tail_text.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
+            let tail: Vec<String> = typed.into_iter().chain(cuts).collect();
+            s.tail_text = (!tail.is_empty()).then(|| tail.join("/"));
+            s.spans = Some(arrow);
+            let behind = WeldOtherSide::of(&s);
+            s.other_side.get_or_insert(behind).spans = Some(Some(other));
+        } else if let Some([(n, all), (n2, _)]) = self.uneven_rows(notices) {
             // no n x l (e) says them: their length together, and in how many lengths in the tail
             let lengths = if n == n2 { format!("in {n} lengths") } else { format!("in {n} and {n2} lengths") };
             let start = if self.spans.is_none() { self.extent.map_or(0.0, |[start, _]| start) } else { 0.0 };
@@ -715,15 +790,73 @@ impl WeldSettings {
     /// welding symbol (ISO 2553:2019 4.5.2 c). None where its size, or its whole symbol (`saved`), is set by hand.
     pub fn runs_of_sizes(&self, saved: Option<&Weld>, notices: &[WeldNotice]) -> Vec<(WeldSettings, Vec<WeldNotice>)> {
         let by_hand = self.symbol_by_hand.as_ref().is_some_and(SymbolByHand::sets_size) || self.set_by_hand(saved);
-        let runs = notices.iter().find_map(|n| if let WeldNotice::RunSizes { runs } = n { Some(runs) } else { None });
-        let Some(runs) = runs.filter(|_| !by_hand && !self.both_sides) else { return Vec::new() };
-        let own = |(picks, share): &(Vec<WeldPick>, f64)| {
+        if by_hand { Vec::new() } else { self.runs_laid(notices) }
+    }
+
+    /// The runs of [`Self::runs_of_sizes`], whatever is set on the symbol: what the symbols, their row, the weld list and
+    /// the words to the user are all read from. A weld on both sides: its arrow side's runs, each with both its sizes.
+    /// shortcut: none where only the other side's runs differ, or where one side has more of them than the other (one
+    /// symbol, the smallest size); upgrade when the other side's runs name their joint from the arrow side.
+    pub fn runs_laid(&self, notices: &[WeldNotice]) -> Vec<(WeldSettings, Vec<WeldNotice>)> {
+        fn runs_in(told: &[WeldNotice]) -> Option<&Vec<(Vec<WeldPick>, f64)>> {
+            told.iter().find_map(|n| if let WeldNotice::RunSizes { runs } = n { Some(runs) } else { None })
+        }
+        fn those(told: &[WeldNotice], of: fn(&WeldNotice) -> bool) -> Vec<WeldNotice> {
+            told.iter().filter(|n| of(n)).cloned().collect()
+        }
+        let one_side =
+            !self.both_sides || (notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })) && self.sides_built(notices).is_some());
+        let sides = notices.iter().find_map(|n| if let WeldNotice::SideSizes { arrow, other } = n { Some((arrow, other)) } else { None });
+        let sides = sides.filter(|_| !one_side);
+        let runs = if one_side { runs_in(notices) } else { sides.and_then(|(arrow, _)| runs_in(arrow)) };
+        let Some(runs) = runs else { return Vec::new() };
+        let behind = sides.and_then(|(_, other)| runs_in(other));
+        if behind.is_some_and(|behind| behind.len() != runs.len()) {
+            return Vec::new();
+        }
+        let whole = those(notices, |n| !n.of_size() && !matches!(n, WeldNotice::SideSizes { .. } | WeldNotice::RunSizes { .. }));
+        let reduced = |share: f64| (share < 1.0).then_some(WeldNotice::SizeReduced { share });
+        let own = |(i, (picks, share)): (usize, &(Vec<WeldPick>, f64))| {
             let mut run = WeldSettings { all_around: false, ..self.clone() };
             run.picks.insert("line".to_owned(), picks.clone());
-            let size = (*share < 1.0).then_some(WeldNotice::SizeReduced { share: *share });
-            (run, notices.iter().filter(|n| !n.of_size()).cloned().chain(size).collect())
+            let mut told = whole.clone();
+            let near: Vec<WeldNotice> = reduced(*share).into_iter().collect();
+            if let Some((arrow, other)) = sides {
+                let far: Vec<WeldNotice> = match behind.and_then(|behind| behind.get(i)) {
+                    Some((_, share)) => reduced(*share).into_iter().collect(),
+                    None => those(other, WeldNotice::of_size),
+                };
+                told.extend(far.iter().cloned());
+                let faces = |side: &[WeldNotice]| those(side, WeldNotice::of_face);
+                told.push(WeldNotice::SideSizes { arrow: [near.clone(), faces(arrow)].concat(), other: [far, faces(other)].concat() });
+            }
+            told.extend(near);
+            (run, told)
         };
-        runs.iter().map(own).collect()
+        runs.iter().enumerate().map(own).collect()
+    }
+
+    /// The sizes the runs of this weld are drawn with, for the user, where they are several ([`Self::runs_laid`]).
+    pub fn runs_in_words(&self, notices: &[WeldNotice]) -> Option<String> {
+        let mut drawn: Vec<String> = Vec::new();
+        for (run, told) in self.runs_laid(notices) {
+            let is = run.sides_built(&told).unwrap_or(run);
+            let side = |other: bool| {
+                let own = is.other_side.as_ref().filter(|_| other);
+                size_words(own.map_or(is.size_by_leg, |own| own.size_by_leg), &is.side_built(other, &told, |v| v))
+            };
+            let arrow = side(false)?;
+            let one = match side(true).filter(|_| is.both_sides) {
+                Some(other) if other != arrow => format!("{arrow} ({other} on the other side)"),
+                _ => arrow,
+            };
+            if !drawn.contains(&one) {
+                drawn.push(one);
+            }
+        }
+        let last = drawn.pop().filter(|_| !drawn.is_empty())?;
+        let shows = if self.symbol_by_hand.as_ref().is_some_and(SymbolByHand::sets_size) { "" } else { RUNS_SHOW };
+        Some(format!("Its runs are drawn with {} and {last}.{shows}", drawn.join(", ")))
     }
 
     /// Whether `saved`, the symbol a weld's record holds, is another than these settings give.
@@ -806,19 +939,18 @@ impl WeldSettings {
     pub fn notices_in_words(&self, notices: &[WeldNotice]) -> Vec<String> {
         let laid = self.sides_built(notices);
         let is = laid.as_ref().unwrap_or(self);
-        let drawn = [false, true].map(|other| is.side_built(other, notices, |v| v));
+        // (told as typed, on the face: not the size where the sheets meet)
+        let on_face: Vec<WeldNotice> = notices.iter().filter(|n| !matches!(n, WeldNotice::FayingSize { .. })).cloned().collect();
+        let melted = on_face.len() < notices.len();
+        let drawn = [false, true].map(|other| is.side_built(other, &on_face, |v| v));
         let own = is.sides_apart();
         let one_side = laid.as_ref().is_some_and(|laid| !laid.both_sides);
         let set = self.symbol_by_hand.as_ref().is_some_and(SymbolByHand::sets_size);
         let shows = if set { SYMBOL_KEEPS } else { SYMBOL_SHOWS };
-        let words = |by_leg: bool, size: &BTreeMap<String, f64>| match (size.get("z1"), size.get("z2"), size.get(if by_leg { "z" } else { "a" })) {
-            (Some(z1), Some(z2), _) => Some(format!("legs {z1:.2} mm and {z2:.2} mm")),
-            (None, None, Some(value)) => Some(format!("{} {value:.2} mm", if by_leg { "z" } else { "a" })),
-            _ => ["w", "d"].into_iter().find_map(|key| size.get(key).map(|wide| format!("{key} {wide:.2} mm"))),
-        };
+        let shows = if melted { format!("{ON_THE_FACE} {shows}") } else { shows.to_owned() };
         // each side's size asked and drawn
         let asked = own.as_ref().map_or([is, is], |(arrow, other)| [arrow, other]);
-        let sizes = [0, 1].map(|i| [words(asked[i].size_by_leg, &asked[i].size), words(asked[i].size_by_leg, &drawn[i])]);
+        let sizes = [0, 1].map(|i| [size_words(asked[i].size_by_leg, &asked[i].size), size_words(asked[i].size_by_leg, &drawn[i])]);
         let aws = Family::of(&is.symbol_standard) == Family::Aws;
         let on_some = notices.iter().any(|n| matches!(n, WeldNotice::Curved(words) if words == ON_SOME));
         let mut out: Vec<String> = Vec::new();
@@ -867,13 +999,17 @@ impl WeldSettings {
                     (WeldNotice::PenetrationHeld { .. } | WeldNotice::FlareDepth { .. }, _) => format!("{text} {shows}"),
                     (_, [asked, now]) if asked == now => text,
                     (WeldNotice::SizeReduced { .. }, [Some(asked), Some(now)]) if alike && on_some => {
-                        format!("The size asked ({asked}) is too large for some of the weld's joints: they are drawn with {now}, the largest that fits. {shows}")
+                        format!(
+                            "The size asked ({asked}) is too large for some of the weld's joints: they are drawn with {now}, the largest that fits. {shows}"
+                        )
                     }
                     (WeldNotice::SizeReduced { .. }, [Some(asked), Some(now)]) if alike => {
                         format!("The size asked ({asked}) is too large here: the weld is drawn with {now}, the largest that fits. {shows}")
                     }
                     (WeldNotice::SizeReduced { .. }, [Some(asked), Some(now)]) => {
-                        format!("The size asked on the {side} ({asked}) is too large here: its bead is drawn with {now}, the largest that fits.{whole} {shows}")
+                        format!(
+                            "The size asked on the {side} ({asked}) is too large here: its bead is drawn with {now}, the largest that fits.{whole} {shows}"
+                        )
                     }
                     (WeldNotice::LegCapped { .. }, [Some(asked), Some(now)]) => format!("{text} Size asked: {asked}; drawn: {now}.{whole} {shows}"),
                     _ => text,
@@ -885,6 +1021,7 @@ impl WeldSettings {
             }
         }
         out.extend(corner);
+        out.extend(self.runs_in_words(notices));
         out
     }
 }

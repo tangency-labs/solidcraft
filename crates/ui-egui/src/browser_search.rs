@@ -125,6 +125,9 @@ pub(crate) struct Hits {
     joints: HashSet<u64>,
     joint_origins: HashSet<String>,
     canvases: HashSet<ObjectId>,
+    /// The welds found, and those whose symbols are, by weld id.
+    welds: HashSet<u64>,
+    weld_symbols: HashSet<u64>,
     features: HashMap<Vec<u64>, HashSet<u64>>,
     /// Matching browser group ids of each placement, in Bodies, Sketches and Construction.
     groups: HashMap<Vec<u64>, [HashSet<ObjectId>; 3]>,
@@ -155,6 +158,8 @@ impl Hits {
             joints: HashSet::new(),
             joint_origins: HashSet::new(),
             canvases: HashSet::new(),
+            welds: HashSet::new(),
+            weld_symbols: HashSet::new(),
             features: HashMap::new(),
             groups: HashMap::new(),
         };
@@ -182,6 +187,14 @@ impl Hits {
                 }
                 Kind::Canvas => {
                     hits.canvases.extend(canvas_key(&f.key));
+                    continue;
+                }
+                Kind::Weld => {
+                    hits.welds.extend(f.key.parse::<u64>().ok());
+                    continue;
+                }
+                Kind::WeldSymbol => {
+                    hits.weld_symbols.extend(f.key.parse::<u64>().ok());
                     continue;
                 }
                 Kind::Feature => {
@@ -287,6 +300,24 @@ impl Hits {
         self.canvases.contains(&id)
     }
 
+    pub(crate) fn weld(&self, id: u64) -> bool {
+        self.welds.contains(&id)
+    }
+
+    /// Is the symbol of weld `id` a match?
+    pub(crate) fn weld_symbol(&self, id: u64) -> bool {
+        self.weld_symbols.contains(&id)
+    }
+
+    /// How many of the listed matches Select all selects: welds are selected only by themselves
+    /// ([`crate::browser::selected_weld`]), so not beside anything else that was found; a weld and
+    /// its symbol are one weld.
+    pub(crate) fn selectable(&self) -> usize {
+        let is_weld = |k: Kind| matches!(k, Kind::Weld | Kind::WeldSymbol);
+        let others = self.search.found.iter().filter(|f| !is_weld(f.kind)).count();
+        if others > 0 { others } else { self.search.found.iter().map(|f| f.key.as_str()).collect::<HashSet<_>>().len() }
+    }
+
     /// Something Hide others can keep shown: a body, a placement (with its bodies), or a bodies
     /// group holding at least one body.
     fn shows_bodies(&self) -> bool {
@@ -343,6 +374,8 @@ fn kinds_present(app: &SolveApp) -> Vec<Kind> {
         Kind::Canvas => !doc.canvases.is_empty(),
         Kind::Feature => doc.features.iter().any(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction()),
         Kind::Group => doc.browser_groups.iter().any(|g| matches!(g.folder.as_str(), "bodies" | "sketches" | "construction")),
+        Kind::Weld => !doc.welds.is_empty(),
+        Kind::WeldSymbol => doc.welds.iter().any(|w| !w.symbol_deleted),
     };
     Kind::ALL.into_iter().filter(|k| has(*k) || app.tree.search.kinds.contains(k)).collect()
 }
@@ -357,6 +390,8 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::Canvas => tr!("ui.canvases"),
         Kind::Feature => tr!("ui.features"),
         Kind::Group => tr!("ui.browser_search_groups"),
+        Kind::Weld => tr!("ui.welds"),
+        Kind::WeldSymbol => tr!("ui.annotations_welds"),
     }
 }
 
@@ -494,7 +529,7 @@ pub(crate) fn results(app: &mut SolveApp, ui: &mut egui::Ui) {
     // This frame's typing and kinds.
     refresh(app);
     let Some(hits) = app.tree.search.hits() else { return };
-    let (total, listed, more) = (hits.total(), hits.search.found.len(), hits.search.incomplete);
+    let (total, listed, more) = (hits.total(), hits.selectable(), hits.search.incomplete);
     // Hide others would hide matches the list left out.
     let hide = hits.shows_bodies() && hits.search.complete();
     crate::scenario::publish_rect("browser:search:results", ui.max_rect());
@@ -528,7 +563,7 @@ pub(crate) fn results(app: &mut SolveApp, ui: &mut egui::Ui) {
             return;
         }
         crate::ui_kit::text(ui, &count, crate::ui_kit::Text::Note("browser_search_count"));
-        // What it selects: the listed matches.
+        // What it selects: the listed matches ([`Hits::selectable`]).
         let label = tr!("ui.browser_select_all", count = &listed.to_string());
         let r = crate::ui_kit::text_button(ui, &label, true);
         crate::scenario::publish_handle("browser:search:select-all", r.rect.center());
@@ -604,13 +639,16 @@ pub(crate) fn group_world_bodies_placed(session: &Session, state: &ModelState, i
 }
 
 /// Select all: everything the search found (joints and canvases are picked in the tree; a matched
-/// group selects the items inside it).
+/// group selects the items inside it), and the welds when it found nothing else.
 pub(crate) fn select_found(app: &mut SolveApp) {
     let Some(hits) = app.tree.search.hits() else { return };
     let mut items: Vec<Sel> = Vec::new();
     // A sketch or plane of a component is listed in every placement of it, as one item.
     let (mut bodies, mut features, mut planes) = (HashSet::new(), HashSet::new(), HashSet::new());
     let (mut joints, mut canvases) = (Vec::new(), Vec::new());
+    // A weld and its symbol are one weld.
+    let mut welds = BTreeSet::new();
+    let by_symbol = hits.search.found.iter().all(|f| f.kind == Kind::WeldSymbol);
     let state = app.session.model.state();
     let mut names = None;
     for f in &hits.search.found {
@@ -625,6 +663,7 @@ pub(crate) fn select_found(app: &mut SolveApp) {
             Some(item) => items.push(item.clone()),
             None if f.kind == Kind::Canvas => canvases.extend(canvas_key(&f.key)),
             None if f.kind == Kind::Joint => joints.extend(f.key.parse::<u64>().ok()),
+            None if matches!(f.kind, Kind::Weld | Kind::WeldSymbol) => welds.extend(f.key.parse::<u64>().ok()),
             None if f.kind == Kind::Group => {
                 if let Some(id) = group_key(&f.key) {
                     for name in group_world_bodies(&app.session, &state, &mut names, id, &f.path) {
@@ -655,10 +694,16 @@ pub(crate) fn select_found(app: &mut SolveApp) {
             None => {}
         }
     }
+    let only_welds = items.is_empty() && canvases.is_empty() && joints.is_empty();
     app.tree.picked_components.clear();
     let _ = if items.is_empty() { app.run("select.clear", json!({})) } else { app.run("select.set", json!({ "items": items })) };
     app.tree.picked_canvases = canvases;
     app.tree.picked_joints = joints;
+    if let Some(last) = welds.last().copied().filter(|_| only_welds) {
+        crate::browser::set_picked_welds(app, welds.into_iter().collect(), last);
+        // V then acts on the symbols, as after a click on one.
+        app.tree.weld_symbol_picked = by_symbol;
+    }
 }
 
 /// Hide others: only the bodies the search found, and the bodies of the placements and body groups

@@ -39,7 +39,9 @@ external notes or WPS references.
 Dimensions are finite mm in `1e-6..=100000`. Intermittent fillets require element length and
 a centre pitch exceeding it by at least `1e-6 mm`. An optional count is 2 to 65535 and never
 allocates repeated geometry. Each side has its own length, pitch and count, or none where it is
-continuous beside an intermittent one. Staggered patterns, all-round intermittent notes and
+continuous beside an intermittent one. Staggered lengths are marked `staggered` on both sides: ISO
+has its "Z" across the line between `n×length` and `(gap)` (ISO 2553:2019 5.3.2.3, Table 6 No. 2.6),
+AWS offsets the two signs (A2.4:2012 8.4.4, 13.7.4, Figure 33 (C)). All-round intermittent notes and
 intermittent butt welds are unsupported. These bounds
 are implementation limits, not universal manufacturing rules. Tails contain nonblank text of
 at most 512 UTF-8 bytes. Ordinary spaces are allowed, and controls, line separators,
@@ -193,8 +195,7 @@ clearance remain explicit original choices; no unverified normative ratios are a
 Font qualification, complete sheet composition and application-specific drafting acceptance
 remain caller/reviewer responsibilities. This is not certification to every ISO/AWS clause.
 
-Further work includes additional weld kinds, compound/multiple-reference symbols, unequal
-legs, joint-preparation/root dimensions, staggered patterns, finish methods, validated process
+Further work includes additional weld kinds, compound/multiple-reference symbols, finish methods, validated process
 catalogues and alternative intermittent notations. Edition identifiers do not imply those
 features are implemented. Unsupported cases return errors rather than partial drawings.
 

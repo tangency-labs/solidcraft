@@ -55,7 +55,9 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
                     WeldType::Edge => ("s", &state.size.s),
                     _ => ("w", &state.size.w),
                 };
-                if let Some(value) = state.mm(value) {
+                // (a stud picked by its own part: that part's, told with its bead; the box is hidden)
+                let of_part = state.weld_type == WeldType::Stud && state.stud_picked;
+                if let Some(value) = state.mm(value).filter(|_| !of_part) {
                     size.insert(key.into(), value);
                 }
             }
@@ -523,6 +525,14 @@ pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> 
 /// typed, #RRGGBB (empty: the design's).
 pub(crate) fn look(state: &WeldPanelState) -> Result<solidcraft_engine::doc::weld_symbol_place::Look, String> {
     Ok(solidcraft_engine::doc::weld_symbol_place::Look { colour: colour("symbol", &state.symbol_colour)?, ..state.symbol_look.clone() })
+}
+
+/// The look the design would take from this weld's: its own parts over the design's. A weld with none
+/// of its own gives back the view's look. None: the design has that look already.
+pub(crate) fn look_for_all(state: &WeldPanelState) -> Option<solidcraft_engine::doc::weld_symbol_place::Look> {
+    let own = look(state).ok()?;
+    let all = if own.is_default() { own } else { own.or(state.design_look.clone()) };
+    (all != state.design_look).then_some(all)
 }
 
 /// The beads' own colour as the panel has it (W68), #RRGGBB (empty: weld blue).

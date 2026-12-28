@@ -54,7 +54,8 @@ impl WeldPanelState {
     /// The shape as it is sent, with what is typed alone: weld.create takes the standard's for the rest, or asks for it.
     pub(crate) fn projection_sent(&self) -> serde_json::Value {
         let own = &self.projection;
-        let mut sent = serde_json::json!({"shape": (["round", "long", "ring"].get(own.shape).copied().unwrap_or("round"))});
+        let shape = ["round", "long", "ring"].get(own.shape).copied().unwrap_or("round");
+        let mut sent = serde_json::json!({ "shape": shape });
         let (key, text) = if own.shape == 1 { ("length", &own.length) } else { ("inner", &own.inner) };
         if own.shape != 0 && !text.trim().is_empty() {
             sent[key] = serde_json::json!(text.trim());
@@ -107,9 +108,9 @@ pub(super) fn rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     match state.projection.shape {
         1 => {
             let listed = listed_length(d).map(|lengths| lengths.map(|mm| state.shown(mm)));
-            let hint = listed.as_ref().map_or_else(unlisted, |[least, most]| {
-                tr!("ui.weld.projection.long.hint", least = least, most = most, unit = &unit).to_string()
-            });
+            let hint = listed
+                .as_ref()
+                .map_or_else(unlisted, |[least, most]| tr!("ui.weld.projection.long.hint", least = least, most = most, unit = &unit).to_string());
             let empty = listed.map(|[least, _]| least).unwrap_or_default();
             let label = tr!("ui.weld.projection.length", unit = &unit);
             render(
@@ -123,18 +124,10 @@ pub(super) fn rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         }
         2 => {
             let listed = listed_inner(d).map(|mm| state.shown(mm));
-            let hint = listed
-                .as_ref()
-                .map_or_else(unlisted, |inner| tr!("ui.weld.projection.ring.hint", inner = inner, unit = &unit).to_string());
+            let hint = listed.as_ref().map_or_else(unlisted, |inner| tr!("ui.weld.projection.ring.hint", inner = inner, unit = &unit).to_string());
             let empty = listed.unwrap_or_default();
             let label = tr!("ui.weld.projection.inner", unit = &unit);
-            render(
-                sink,
-                [
-                    Field::text("projection_inner", &label, &mut state.projection.inner, &empty),
-                    Field::hint("projection_inner_hint", &hint),
-                ],
-            );
+            render(sink, [Field::text("projection_inner", &label, &mut state.projection.inner, &empty), Field::hint("projection_inner_hint", &hint)]);
         }
         _ => {}
     }

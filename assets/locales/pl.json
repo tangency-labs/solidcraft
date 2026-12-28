@@ -6167,7 +6167,7 @@
   "ui.browser_search_kinds": "Filtruj według rodzaju",
   "ui.browser_search_none": "Brak wyników",
   "ui.browser_search_nothing_named": "Nic o nazwie „{text}”",
-  "ui.browser_search_tip": "Znajduje po nazwie komponenty, bryły, szkice, złącza oraz konstrukcyjne płaszczyzny, osie i punkty. * oznacza dowolny tekst, a ? dowolny jeden znak. Ctrl+F",
+  "ui.browser_search_tip": "Znajduje po nazwie komponenty, bryły, szkice, złącza oraz konstrukcyjne płaszczyzny, osie i punkty, a spoiny po numerze, etykiecie lub typie. * oznacza dowolny tekst, a ? dowolny jeden znak. Ctrl+F",
   "ui.browser_search_wildcards": "Użyj * lub ?, aby dopasować część nazwy, np. *:1",
   "ui.browser_select_all": "Zaznacz wszystkie ({count})",
   "ui.browser_select_all_tip": "Zaznacza wszystko, co znalazło wyszukiwanie",

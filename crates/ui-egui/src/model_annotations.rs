@@ -444,7 +444,7 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
 /// The Annotations folder of component `component` in the Browser, beside its Joints (RFC 0025,
 /// §5.2): shown only when the component has an annotation plane. Each plane is a row with its eye;
 /// under it, its datum features and feature control frames, each marked when what it references is
-/// lost. The folder's eye hides them all.
+/// lost. The folder's eye hides them all. A search lists only the weld symbols it found.
 /// A right-click on the folder's row asks for its menu (the type filter), and one on a plane,
 /// frame, datum or note row for that one's menu (#29110): where, and for what.
 pub(crate) fn browser_rows(
@@ -455,14 +455,18 @@ pub(crate) fn browser_rows(
     acts: &mut crate::browser::Actions,
 ) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
-    let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
+    let searching = app.tree.search.on();
+    let planes: Vec<AnnotationPlane> =
+        app.session.doc.annotations.planes.iter().filter(|p| !searching && p.component == component).cloned().collect();
     // Each note sits in its component's folder: under the plane it lies on, else in Notes.
-    let notes = notes_on(app, component, None);
+    let notes = if searching { Vec::new() } else { notes_on(app, component, None) };
     // Weld symbols are the root's: welds belong to the design.
     let welds = if component == 0 { crate::model_weld_symbols::worked(app) } else { std::sync::Arc::default() };
-    if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
+    let hits = app.tree.search.hits();
+    if planes.is_empty() && notes.is_empty() && !welds.iter().any(|w| hits.is_none_or(|h| h.weld_symbol(w.id))) {
         return None;
     }
+    let dim = app.session.folder_hidden(&folder_key(component)) || searching;
     let key = folder_key(component);
     let start_open = crate::browser::rows_start_open(app);
     let open = is_open(app, &key, start_open);
@@ -470,7 +474,7 @@ pub(crate) fn browser_rows(
     let r = node_row(
         rows,
         Spec { key: &key, ..Default::default() },
-        Row { depth, fold: Some(open), eye: Some(folder_shown), icon: "folder", label: "Annotations", dim: !folder_shown, ..Default::default() },
+        Row { depth, fold: Some(open), eye: Some(folder_shown), icon: "folder", label: "Annotations", dim, ..Default::default() },
     );
     let mut menu =
         r.secondary.map(|p| (p, crate::context_menu::Target::Folder { component, folder: "annotations".into(), scope: format!("c{component}") }));
@@ -596,7 +600,7 @@ fn weld_rows(
             eye: Some(shown),
             icon: "folder",
             label: tr!("ui.annotations_welds"),
-            dim: !shown || !folder_shown,
+            dim: !shown || !folder_shown || app.tree.search.on(),
             ..Default::default()
         },
     );
@@ -613,7 +617,8 @@ fn weld_rows(
     let picked = crate::browser::selected_welds(app);
     let font = egui::FontId::proportional(Tokens::get().font_body);
     let ctx = rows.ui().ctx().clone();
-    let ids: Vec<u64> = welds.iter().map(|w| w.id).collect();
+    let hits = app.tree.search.hits();
+    let ids: Vec<u64> = welds.iter().map(|w| w.id).filter(|id| hits.is_none_or(|h| h.weld_symbol(*id))).collect();
     let faded = !shown || !folder_shown;
     crate::browser::weld_tree(app, rows, "weld_symbols", &ids, depth + 1, faded, acts, &mut |app, rows, acts, id, place| {
         let Some(w) = welds.iter().find(|w| w.id == id) else { return };
@@ -625,6 +630,7 @@ fn weld_rows(
         let visible = !listed && !tree_hidden;
         let aside = app.session.weld_put_aside(id).is_some();
         let label = crate::model_weld_symbols::caption(w, |s| ctx.fonts_mut(|f| f.has_glyphs(&font, s)));
+        let emphasis = app.tree.search.hits().and_then(|h| h.span(&label));
         let r = crate::browser::weld_item_row(
             app,
             rows,
@@ -640,6 +646,7 @@ fn weld_rows(
                 // automation finds it by its weld's name, whatever its sizes say
                 handle: Some(&w.name),
                 name: true,
+                emphasis,
                 selected: picked.contains(&id),
                 dim: !visible || place.faded || w.suppressed || aside,
                 ..Default::default()

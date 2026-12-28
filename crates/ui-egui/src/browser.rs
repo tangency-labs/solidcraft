@@ -2579,9 +2579,9 @@ fn component_rows_inner(
         if !searching {
             point_clouds::rows(app, rows, d, acts);
             analysis_rows(app, rows, d, acts);
-            weld_rows(app, rows, d, acts);
-            light_hovered_weld(app, acts);
         }
+        weld_rows(app, rows, d, acts);
+        light_hovered_weld(app, acts);
     }
     for (slot, folder) in root.folders.iter_mut().zip(["bodies", "sketches", "construction"]) {
         if render && folder != "bodies" {
@@ -3587,11 +3587,15 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
 /// (display only, not saved), a double click opening it in the Weld panel, a right click its
 /// menu. A weld whose bead cannot be built shows why. The user's groups hold welds as any
 /// folder's groups hold items, or the folder lists them by type and size ([`weld_tree`], W41).
+/// A search keeps the welds it found.
 fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
     keep_weld_alone(app);
-    if app.session.doc.welds.is_empty() {
+    let hits = app.tree.search.hits();
+    let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).filter(|id| hits.is_none_or(|h| h.weld(*id))).collect();
+    if ids.is_empty() {
         return;
     }
+    let dim = app.session.welds_folder_hidden() || app.tree.search.on();
     let folder_hidden = app.session.welds_folder_hidden();
     let key = "welds";
     let start_open = rows_start_open(app);
@@ -3602,13 +3606,13 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
     let r = node_row(
         rows,
         Spec { key, drops: panel::Drops { before: false, into: true }, accept: Some(&accept), ..Default::default() },
-        Row { depth, fold: Some(open), eye: Some(!folder_hidden), icon: "folder", label: "Welds", dim: folder_hidden, ..Default::default() },
+        Row { depth, fold: Some(open), eye: Some(!folder_hidden), icon: "folder", label: "Welds", dim, ..Default::default() },
     );
     if r.fold || r.clicked {
         toggle(app, key, start_open);
     }
     if r.eye {
-        app.session.set_welds_folder_hidden(!folder_hidden);
+        let _ = app.run("browser.visibility", json!({ "tree_folders": [solidcraft_engine::Session::WELDS_FOLDER], "visible": folder_hidden }));
     }
     if let Some(p) = r.secondary {
         acts.menu = Some((p, Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() }));
@@ -3621,7 +3625,6 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
         return;
     }
     let picked = selected_welds(app);
-    let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
     let converted = app.session.converted_welds();
     weld_tree(app, rows, "welds", &ids, depth + 1, folder_hidden, acts, &mut |app, rows, acts, id, place| {
         let Some(w) = app.session.doc.welds.iter().find(|w| w.id == id) else { return };
@@ -3654,6 +3657,7 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
                 // suppressed reads faded, as a suppressed joint does
                 dim: !shown || folder_hidden || place.faded || suppressed || aside.is_some(),
                 selected: picked.contains(&id),
+                emphasis,
                 tip: problem.as_deref(),
                 status: lost.then_some(Status::Warning),
                 ..Default::default()
@@ -3813,6 +3817,10 @@ fn weld_level(
         let doc = &app.session.doc;
         let held = doc.browser_groups.iter().filter(|g| doc.group_within(g.id, id)).flat_map(|g| g.item_keys());
         let inside: Vec<u64> = held.filter_map(|k| k.parse().ok()).filter(|w| ids.contains(w)).collect();
+        let searching = app.tree.search.on();
+        if searching && inside.is_empty() {
+            continue;
+        }
         let gshown = inside.is_empty() || inside.iter().any(|w| weld_shown(app, folder, *w));
         let gopen = is_open(app, &gkey, true);
         let count = inside.len().to_string();
@@ -3843,7 +3851,7 @@ fn weld_level(
                 label: &name,
                 name: true,
                 rename: true,
-                dim: faded || !gshown,
+                dim: faded || !gshown || searching,
                 count: &count,
                 ..Default::default()
             },
@@ -3971,6 +3979,67 @@ pub(crate) fn select_weld(app: &mut SolveApp, id: u64) {
     app.tree.selected_weld = Some(id);
     app.tree.selected_weld_in = app.session.uid;
     app.tree.picked_welds = vec![id];
+    app.tree.weld_symbol_picked = false;
+}
+
+/// A right-click on weld `id`'s bead, or on its `symbol`, in the view or on its row: outside the
+/// picked welds it picks its weld alone, as on a joint.
+pub(crate) fn right_click_weld(app: &mut SolveApp, id: u64, symbol: bool) {
+    if !selected_welds(app).contains(&id) {
+        select_weld(app, id);
+    }
+    app.tree.weld_symbol_picked = symbol;
+}
+
+/// Next Weld and Previous Weld (`command`, W66): the weld after or before the selected one is
+/// selected, as by a click on its row, and its beads framed, or the faces picked for a failed one
+/// without a bead. One with neither on show (hidden, suppressed) is selected with the view left
+/// where it is.
+pub(crate) fn step_weld(app: &mut SolveApp, command: &str) {
+    // selecting a weld clears the selection, which an open tool or dialog has its picks in
+    if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
+        app.set_localized_status(tr!("ui.edit_in_place_busy").to_string(), true);
+        return;
+    }
+    let from = selected_weld(app);
+    let found = match app.run(command, json!({ "id": from })) {
+        Ok(found) => found,
+        Err(why) => return app.set_status(why, true),
+    };
+    let number = |key: &str| found.get(key).and_then(Value::as_u64).unwrap_or_default();
+    let id = number("id");
+    let Some(name) = app.session.doc.welds.iter().find(|w| w.id == id).map(|w| w.name()) else { return };
+    select_weld(app, id);
+    if let Some(bounds) = crate::viewport::weld_bounds(app, id) {
+        app.frame_bounds(bounds);
+    }
+    app.set_localized_status(tr!("ui.weld.step", weld = &name, place = &number("place").to_string(), count = &number("count").to_string()), false);
+}
+
+/// Convert Welds to Bodies and Weld Symbol Look (`command`) picked in the command search or by a
+/// key: on the selected welds, as from their menu; the look is set in the Weld panel. With none
+/// selected it says so: run with no values the first converts every weld and the second clears the
+/// design's look.
+pub(crate) fn start_on_welds(app: &mut SolveApp, command: &str) {
+    if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
+        app.set_localized_status(tr!("ui.edit_in_place_busy").to_string(), true);
+        return;
+    }
+    let ids = selected_welds(app);
+    let Some(id) = selected_weld(app) else {
+        app.set_localized_status(tr!("ui.weld.select_first").to_string(), true);
+        return;
+    };
+    if command == "weld.symbol.look" {
+        crate::dialogs_weld::edit(app, id);
+        return;
+    }
+    let item = weld_to_bodies_item(app, "", &ids);
+    if item.enabled {
+        crate::context_menu::run_item(app, &item, egui::Pos2::ZERO);
+    } else {
+        app.set_localized_status(tr!("ui.weld.none_to_convert").to_string(), true);
+    }
 }
 
 /// The Welds folder's row key of weld `id`.
@@ -4022,7 +4091,7 @@ pub(crate) fn let_go_of_welds(app: &mut SolveApp) {
 }
 
 /// Pick `picked` (the welds the clicks chose), `last` the selected one when among them.
-fn set_picked_welds(app: &mut SolveApp, picked: Vec<u64>, last: u64) {
+pub(crate) fn set_picked_welds(app: &mut SolveApp, picked: Vec<u64>, last: u64) {
     let Some(&end) = picked.last() else {
         app.tree.selected_weld = None;
         app.tree.picked_welds.clear();
@@ -4030,6 +4099,47 @@ fn set_picked_welds(app: &mut SolveApp, picked: Vec<u64>, last: u64) {
     };
     select_weld(app, if picked.contains(&last) { last } else { end });
     app.tree.picked_welds = picked;
+}
+
+/// What is picked in the Browser beside the view's selection, kept while the menu of a right-click
+/// that replaced it is open ([`browser_picks`], [`put_back_picks`]).
+pub(crate) struct BrowserPicks {
+    components: Vec<u64>,
+    canvases: Vec<ObjectId>,
+    joints: Vec<u64>,
+    links: Vec<usize>,
+    timeline_groups: Vec<ObjectId>,
+    timeline_anchor: Option<String>,
+    weld: Option<u64>,
+    welds: Vec<u64>,
+    weld_symbol: bool,
+}
+
+pub(crate) fn browser_picks(app: &SolveApp) -> BrowserPicks {
+    BrowserPicks {
+        components: app.tree.picked_components.clone(),
+        canvases: app.tree.picked_canvases.clone(),
+        joints: app.tree.picked_joints.clone(),
+        links: app.tree.picked_links.clone(),
+        timeline_groups: app.tree.picked_timeline_groups.clone(),
+        timeline_anchor: app.tree.timeline_anchor.clone(),
+        weld: selected_weld(app),
+        welds: selected_welds(app),
+        weld_symbol: app.tree.weld_symbol_picked,
+    }
+}
+
+pub(crate) fn put_back_picks(app: &mut SolveApp, picks: BrowserPicks) {
+    app.tree.picked_components = picks.components;
+    app.tree.picked_canvases = picks.canvases;
+    app.tree.picked_joints = picks.joints;
+    app.tree.picked_links = picks.links;
+    app.tree.picked_timeline_groups = picks.timeline_groups;
+    app.tree.timeline_anchor = picks.timeline_anchor;
+    app.tree.selected_weld = picks.weld;
+    app.tree.selected_weld_in = app.session.uid;
+    app.tree.picked_welds = picks.welds;
+    app.tree.weld_symbol_picked = picks.weld_symbol;
 }
 
 /// Every picked weld while the selected one is the selected thing ([`selected_weld`]), in the

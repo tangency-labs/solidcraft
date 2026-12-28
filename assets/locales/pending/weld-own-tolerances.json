@@ -1,0 +1,18 @@
+{
+  "en": {
+    "ui.weld.section.tolerances": "Tolerances",
+    "ui.weld.tolerances.by_standard": "By the standard",
+    "ui.weld.tolerances.concavity": "Concavity",
+    "ui.weld.tolerances.convexity": "Convexity",
+    "ui.weld.tolerances.drift": "Drift along the weld",
+    "ui.weld.tolerances.empty": "standard",
+    "ui.weld.tolerances.empty_is": "Left empty: {source}",
+    "ui.weld.tolerances.gap": "Gap",
+    "ui.weld.tolerances.hint": "How far off the joint may be before the weld tells you. Left empty, the standard's value counts.",
+    "ui.weld.tolerances.misalignment": "Uneven ends",
+    "ui.weld.tolerances.overlap": "Overlap",
+    "ui.weld.tolerances.own": "Own values: {values}",
+    "ui.weld.tolerances.tilt": "Tilt",
+    "ui.weld.tolerances.toe": "Collar past the edge"
+  }
+}

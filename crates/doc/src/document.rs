@@ -7766,7 +7766,8 @@ pub struct Visibility {
     /// Browser folders and groups hidden themselves, by tree key: `<scope>/<folder>` or
     /// `<scope>/g<group id>`, where the scope is `c0` (the design) or `o:<placement path>`
     /// (`o:4/9/bodies`). Their items keep their own state: they are drawn again, as they were,
-    /// once the folder is shown.
+    /// once the folder is shown. Every weld's beads go by `c0/welds`, one weld's by
+    /// `c0/welds/<weld id>`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_folders: Vec<String>,
     /// How opaque bodies and placements are drawn in the modelling view (`browser.opacity`),

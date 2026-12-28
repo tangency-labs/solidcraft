@@ -929,6 +929,12 @@ pub fn moved_index(i: usize, from: usize, to: usize) -> usize {
     }
 }
 
+/// Whether leaving the design shown for another tab cancels an OK not done yet: it goes with its dialog ([`take_work`]).
+pub(crate) fn cuts_off_ok(app: &SolveApp) -> bool {
+    let held = !app.preferences.keep_work_on_tab_switch && app.dialog.as_ref().is_some_and(crate::weld_wait::ok_held);
+    app.applying.is_some() || held
+}
+
 /// Make tab `i` the active design.
 pub fn switch(app: &mut SolveApp, i: usize) {
     if app.file_picker_busy() {
@@ -950,6 +956,7 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     let Some(incoming) = app.docs.slots.get_mut(i).and_then(Option::take) else {
         return;
     };
+    let cut_off = cuts_off_ok(app);
     let prev_tab = app.docs.active_tab();
     let incoming_tab = incoming.tab;
     crate::linked_source::note_unread(app);
@@ -964,6 +971,11 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // A network question pending for the old design is about its links; its answer must not act
     // on this one.
     app.network_prompt = None;
+    // Nor may a Delete asked in the old design run here, where its numbers name other features; the other cards of the
+    // menus are about the old design as well.
+    app.menu.confirm = None;
+    app.menu.link_copies = None;
+    app.menu.joint_move_warning = None;
     crate::open_meshing::resume_if_cold(app, false);
     if fit && !app.docs.restore_views {
         app.fit_view();
@@ -2834,7 +2846,8 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 /// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
 /// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab.
 pub(crate) fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
-    if !active_is_blank(app) {
+    // (its first feature is being computed: it is blank no longer, and leaving it says that the OK is cut off)
+    if !active_is_blank(app) || app.applying.is_some() {
         return false;
     }
     if app.agent_chat.following_document {
@@ -5335,6 +5348,11 @@ pub fn answer_prompt(app: &mut SolveApp, answer: Answer) {
         return;
     }
     let Some(i) = app.docs.closing else { return };
+    // A Delete of the design shown still asks: its question is answered first, nothing is saved or closed without it.
+    let shown = app.docs.active;
+    let saves_shown = app.docs.group.as_ref().map_or(i == shown, |g| g.rows.iter().any(|(row, ticked)| *ticked && *row == shown));
+    let asked = answer == Answer::Save && saves_shown && crate::weld_wait::delete_asked(app);
+    let answer = if asked { Answer::Cancel } else { answer };
     app.docs.choice = Answer::Save;
     if app.docs.group.is_some() {
         match answer {

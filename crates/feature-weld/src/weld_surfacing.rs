@@ -329,15 +329,7 @@ fn check_rows(rows: Rows) -> Result<()> {
 /// [`SurfacingRefusal::Invalid`] for a thickness, count, width or overlap out of range,
 /// [`SurfacingRefusal::Lengths`] for lengths that leave no gap; the errors of the kernel calls
 /// otherwise.
-pub fn float_rows(
-    plane: &Plane,
-    region: &Region2,
-    thickness: f64,
-    layers: usize,
-    rows: Rows,
-    below: bool,
-    row: Option<&Row>,
-) -> Result<Surfacing> {
+pub fn float_rows(plane: &Plane, region: &Region2, thickness: f64, layers: usize, rows: Rows, below: bool, row: Option<&Row>) -> Result<Surfacing> {
     if !positive(thickness) || layers == 0 {
         return bad("a layer thickness that is not finite and positive, or no layer");
     }
@@ -500,6 +492,32 @@ pub(crate) fn whole_face(part: &Body, face: usize) -> Vec<usize> {
 /// Whether face `other` of `part` is face `face` or a piece of its surface joined to it ([`whole_face`]).
 pub(crate) fn one_skin(part: &Body, face: usize, other: usize) -> bool {
     face == other || whole_face(part, face).contains(&other)
+}
+
+/// The way out of the whole of face `face` of `part` ([`whole_face`]) at `at`; `None` off it.
+pub(crate) fn skin_normal(part: &Body, face: usize, at: [f64; 3]) -> solidcraft_kernel::Result<Option<Vec3>> {
+    if let Some(out) = part.face_normal_at(face, at.into())? {
+        return Ok(Some(out));
+    }
+    for piece in whole_face(part, face).into_iter().filter(|piece| *piece != face) {
+        if let Some(out) = part.face_normal_at(piece, at.into())? {
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+/// A point on every piece of the face of `part` picked at `point` ([`whole_face`]), the pick itself first.
+fn pieces(part: &Body, point: [f64; 3]) -> Result<Vec<Vec3>> {
+    let mut at = vec![Vec3::from(point)];
+    // (a mesh body has none: refused where its faces are copied)
+    if let Some((_, face)) = part.nearest_face(point.into()) {
+        for piece in whole_face(part, face).into_iter().skip(1) {
+            let inside = crate::weld_plug::inner_point(part, piece);
+            at.push(inside.ok_or(SurfacingRefusal::Invalid("a part of the round face with no point the kernel can read"))?.into());
+        }
+    }
+    Ok(at)
 }
 
 /// The faces of `part` picked at `points`, each once, and how each takes bead rows.
@@ -682,16 +700,3 @@ fn translation(d: [f64; 3]) -> [[f64; 4]; 4] {
 #[path = "weld_surfacing_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
-
-/// A point on every piece of the face of `part` picked at `point` ([`whole_face`]), the pick itself first.
-fn pieces(part: &Body, point: [f64; 3]) -> Result<Vec<Vec3>> {
-    let mut at = vec![Vec3::from(point)];
-    // (a mesh body has none: refused where its faces are copied)
-    if let Some((_, face)) = part.nearest_face(point.into()) {
-        for piece in whole_face(part, face).into_iter().skip(1) {
-            let inside = crate::weld_plug::inner_point(part, piece);
-            at.push(inside.ok_or(SurfacingRefusal::Invalid("a part of the round face with no point the kernel can read"))?.into());
-        }
-    }
-    Ok(at)
-}

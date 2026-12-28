@@ -670,9 +670,20 @@ pub(in crate::weld_panel) fn symbol_only_side(host: &mut impl ToolBody, state: &
 
 /// The circle, the flag and the tail the symbol has whatever the weld is.
 pub(super) fn symbol_only_marks(host: &mut impl ToolBody, state: &mut WeldPanelState) {
-    let built = symbol::as_built(state).ok().and_then(|built| built.tail).unwrap_or_else(|| "-".to_owned());
+    let built = symbol::as_built(state).ok();
+    let staggers = state.by_hand.staggered.is_some() || built.as_ref().is_some_and(|built| state.by_hand.on(built).0.rows_on_both_sides());
+    let built = built.and_then(|built| built.tail).unwrap_or_else(|| "-".to_owned());
     group_titled(host, "symbol_only_marks", tr!("ui.weld.symbol_only.marks"), |sink| {
         let names = [tr!("ui.weld.symbol_only.as_built"), tr!("ui.weld.symbol_only.shown"), tr!("ui.weld.symbol_only.not_shown")];
+        // (lengths stand staggered only where both sides have them)
+        if staggers {
+            let before = state.by_hand.staggered.map_or(0, |on| if on { 1 } else { 2 });
+            let mut chosen = before;
+            render(sink, [Field::choice("symbol_only_staggered", tr!("ui.weld.staggered"), &mut chosen, &names)]);
+            if chosen != before {
+                state.by_hand.staggered = [None, Some(true), Some(false)].get(chosen).copied().flatten();
+            }
+        }
         for (id, label, mark) in [
             ("symbol_only_field", tr!("ui.weld.field"), &mut state.by_hand.field),
             ("symbol_only_all_around", tr!("ui.weld.all_around"), &mut state.by_hand.all_round),

@@ -1637,6 +1637,33 @@ impl WeldSettings {
         tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
+
+    /// The joint whose row the tilt of this butt weld's plates goes by: a beam weld's quality standard has one of its own.
+    pub(crate) fn butt_tilt_joint(&self) -> Joint {
+        let beam = Family::of(&self.symbol_standard) == Family::Iso && self.quality.as_deref().is_some_and(|q| q.starts_with("ISO 13919-1-"));
+        if beam { Joint::Fusion } else { Joint::Butt }
+    }
+
+    /// What an own value of this weld for `deviation` left empty stands for: its standard's silent band where that is
+    /// one number for parts of any size, and the row it comes from. `None` where its type is not judged by it.
+    pub fn standard_band(&self, deviation: Deviation) -> Option<(Option<f64>, &'static str)> {
+        let joint = match self.weld_type.as_str() {
+            "fillet" => Joint::Fillet,
+            "butt" if deviation == Deviation::Tilt => self.butt_tilt_joint(),
+            "butt" => Joint::Butt,
+            "edge" => Joint::Edge,
+            "stud" => Joint::Stud,
+            _ => return None,
+        };
+        let standard = Self { tolerances: BTreeMap::new(), ..self.clone() };
+        // (a small joint and a large one: the same band at both does not go by the parts)
+        let at = |t: f64, l: f64| {
+            let sizes = Sizes { t, a: Some(t), reach: Some(t), l: Some(l), tube: false, b: Some(t) };
+            standard.tolerance(joint, deviation, sizes, crate::weld_build::level(self))
+        };
+        let (small, large) = (at(1.0, 100.0)?, at(100.0, 2000.0)?);
+        Some(((small.silent == large.silent).then_some(small.silent), small.source))
+    }
 }
 /// `points` as a row, in any order: how many and how far apart, where there are two or more the same distance apart on
 /// one straight line.

@@ -602,6 +602,9 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             WeldType::Plug => {
                 render(sink, [Field::hint("size_hole", tr!("ui.weld.size.hole"))]);
             }
+            WeldType::Stud if state.stud_picked && state.stud_places => {
+                render(sink, [Field::hint("size_stud", tr!("ui.weld.size.stud_and_places"))]);
+            }
             WeldType::Spot if state.projects() => super::projection::rows(sink, state),
             WeldType::Stud if state.stud_picked => {
                 render(sink, [Field::hint("size_stud", "The stud's size comes from the stud part picked.")]);

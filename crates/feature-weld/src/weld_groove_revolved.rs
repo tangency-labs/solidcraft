@@ -29,15 +29,15 @@ use cad_geom::blended_curve;
 use cad_geom::fold::{Fold, way_off};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{
-    AxialPiece, Body, BoolOp, ChannelFill, CommonAxis, Contour, FaceSurface, FillOptions, KernelError, affine, boolean, common_axis, edge_circle, face_surface,
-    fill_channel, revolve, revolved_face_section, same_surface,
+    AxialPiece, Body, BoolOp, ChannelFill, CommonAxis, Contour, FaceSurface, FillOptions, KernelError, affine, boolean, common_axis, edge_circle,
+    face_surface, fill_channel, revolve, revolved_face_section, same_surface,
 };
 
+use crate::weld_build::{TOUCH, toe_runs};
 use crate::weld_groove::{
     ALLOWANCE, Chain, DRIFT, GroovePick, GrooveRefusal, JointPart, MARK_HEIGHT, Seam, TFillet, WeldNote, apart, chain, ends, fill_from_root, lowest,
     near, reversed, run_section, stem_first, walls_at_gap, wedge_fill, weld_note, zone_tolerance,
 };
-use crate::weld_build::{TOUCH, toe_runs};
 use crate::weld_groove_broken::{Axis, Broken, Cuts};
 use crate::weld_mitre::RUN_OUT_LIFT;
 use crate::weld_tolerance::butt_gap_past;
@@ -52,28 +52,26 @@ pub enum RevolvedRefusal {
     /// Face `face` of a part (a groove face or its outer face) is not turned about the axis the
     /// first of the faces' axes gives, within the zone tolerance, and no other face's axis holds
     /// them all ([`common_axis`]): tubes off one axis, or a face of another shape.
-    #[error("face {face} of the {part:?} part is not turned about the joint's axis")]
+    #[error("{part}: one of its faces at the groove is not round about the joint's axis")]
     NotAboutTheAxis { part: JointPart, face: usize },
     /// The faces give no axis: every one is a plane or a sphere.
     #[error("the faces give no axis for the joint")]
     AxisUndetermined,
     /// Face `face` of a part is no plane or analytic surface turned about an axis (a spline that
     /// may only follow one): it is not taken unproved.
-    #[error("face {face} of the {part:?} part cannot be proved turned about an axis")]
+    #[error("{part}: one of its faces at the groove could not be shown to be round about an axis")]
     FaceNotProved { part: JointPart, face: usize },
     /// Face `face` of a part does not run all the way round the axis: an edge of it is not closed.
     /// A groove part way round is not built yet.
-    #[error("face {face} of the {part:?} part does not run all the way round the joint: not built yet")]
+    #[error("{part}: one of its faces at the groove does not run all the way round the joint: not built yet")]
     NotAllRound { part: JointPart, face: usize },
     /// Groove face `face` of a part gives no one line or arc on the toe's side of the axis that
     /// starts where the wall before it ends ([`revolved_face_section`]): an edge held as the
     /// intersection of two surfaces, or faces that do not meet in the section.
-    #[error("face {face} of the {part:?} part gives no section through the joint's axis")]
+    #[error("{part}: one of its faces at the groove gives no section through the joint's axis")]
     NoSection { part: JointPart, face: usize },
     /// A square end standing on a plate or a flange with no gap: nothing to fill.
-    #[error(
-        "there is no groove to fill: the parts meet with no gap (a T joint). Weld the foot with a fillet, or cut a groove (bevel, V, J)"
-    )]
+    #[error("there is no groove to fill: the parts meet with no gap (a T joint). Weld the foot with a fillet, or cut a groove (bevel, V, J)")]
     ShutT,
 }
 
@@ -346,9 +344,7 @@ fn fill_round(
             let about = match common_axis(&rest)? {
                 // (square ends alone give a direction, no place: the toe's own circle does)
                 CommonAxis::Undetermined => match chains.first().and_then(|c| c.toe().first()).and_then(|&e| edge_circle(picks[0].part, e)) {
-                    Some(c) => {
-                        CommonAxis::About { origin: [c.center.x, c.center.y, c.center.z], axis: [c.axis.x, c.axis.y, c.axis.z], by: 0 }
-                    }
+                    Some(c) => CommonAxis::About { origin: [c.center.x, c.center.y, c.center.z], axis: [c.axis.x, c.axis.y, c.axis.z], by: 0 },
                     None => continue,
                 },
                 about => about,
@@ -501,9 +497,7 @@ fn fill_round(
                 let hole = rims.into_iter().filter(|&r| r > root.y + tol && r < toe.y - tol).fold(root.y, f64::max);
                 Seg2::Line { a: Vec2::new(x, toe.y), b: Vec2::new(x, hole) }
             }
-            Some(FaceSurface::Cylinder { radius, .. }) if stem_flat => {
-                Seg2::Line { a: Vec2::new(toe.x, radius), b: Vec2::new(root.x, radius) }
-            }
+            Some(FaceSurface::Cylinder { radius, .. }) if stem_flat => Seg2::Line { a: Vec2::new(toe.x, radius), b: Vec2::new(root.x, radius) },
             _ => return Err(GrooveRefusal::StemOffThroughPart { part: parts[0] }.into()),
         };
         walls[1] = vec![line];
@@ -940,10 +934,8 @@ fn wall_of(
             _ => None,
         };
         let between = || {
-            let straight = matches!(
-                face_surface(pick.part, face),
-                Some(FaceSurface::Plane { .. } | FaceSurface::Cone { .. } | FaceSurface::Cylinder { .. })
-            );
+            let straight =
+                matches!(face_surface(pick.part, face), Some(FaceSurface::Plane { .. } | FaceSurface::Cone { .. } | FaceSurface::Cylinder { .. }));
             match *circles.as_slice() {
                 [a, b] if straight && near(a, from, tol) => Some(Seg2::Line { a, b }),
                 [a, b] if straight && near(b, from, tol) => Some(Seg2::Line { a: b, b: a }),

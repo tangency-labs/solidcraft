@@ -187,6 +187,32 @@ fn the_other_rows_read_their_sizes_and_name_their_refusal_point() {
     assert!(close(b.silent, ACCURACY));
 }
 
+/// W645: what an own value left empty stands for. A fillet's gap goes by its throat and the parts' thickness (C: 0.3 +
+/// 0.1 a to 3 mm, 0.5 + 0.2 a above): no one number, only its row. Its overlap and its concavity are 0.1 mm at any
+/// size; a butt weld's tilt goes by its shorter leg (45' to 20'), but in a laser weld of level B it is 1 degree.
+#[test]
+fn an_empty_own_value_stands_for_the_standard_s_w645() {
+    let weld = |weld_type: &str, quality: Option<&str>| crate::weld::WeldSettings {
+        weld_type: weld_type.into(),
+        quality: quality.map(str::to_owned),
+        // (a value of the user's own is not the standard's)
+        tolerances: [("overlap".to_owned(), 5.0)].into(),
+        ..Default::default()
+    };
+    let fillet = weld("fillet", None);
+    let (gap, row) = fillet.standard_band(Deviation::Gap).unwrap();
+    assert!(gap.is_none() && row.contains("row 3.2"), "{gap:?} {row}");
+    assert_eq!([Deviation::Overlap, Deviation::Concavity].map(|d| fillet.standard_band(d).unwrap().0), [Some(ACCURACY); 2]);
+    assert_eq!(weld("butt", None).standard_band(Deviation::Tilt).unwrap().0, None);
+    assert_eq!(weld("butt", Some("ISO 13919-1-B")).standard_band(Deviation::Tilt).unwrap().0, Some(1.0));
+    // every value asked has a row to stand for
+    for (weld_type, count) in [("fillet", 4), ("butt", 2), ("edge", 5), ("stud", 4), ("spot", 0), ("surfacing", 0)] {
+        let asked = Deviation::judged(weld_type, "v");
+        assert_eq!(asked.len(), count, "{weld_type}");
+        assert!(asked.iter().all(|&d| weld(weld_type, None).standard_band(d).is_some()), "{weld_type}");
+    }
+}
+
 #[test]
 fn every_band_is_finite_with_a_source() {
     let sizes = Sizes { t: 4.0, a: Some(3.0), reach: Some(4.0), l: Some(300.0), tube: false, b: Some(8.0) };

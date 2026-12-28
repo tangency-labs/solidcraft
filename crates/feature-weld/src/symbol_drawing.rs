@@ -598,6 +598,11 @@ impl Weld {
         Ok(())
     }
 
+    /// Whether both sides have lengths with a pitch, which can then be staggered.
+    pub fn rows_on_both_sides(&self) -> bool {
+        [&self.arrow_side, &self.other_side].into_iter().all(|side| side.as_ref().is_some_and(|side| side.intermittent.is_some()))
+    }
+
     /// Whether the lengths on one side lie opposite the spaces on the other.
     pub(crate) fn is_staggered(&self) -> bool {
         let row = |side: &Option<WeldSide>| side.as_ref().and_then(|s| s.intermittent).is_some_and(|row| row.staggered);

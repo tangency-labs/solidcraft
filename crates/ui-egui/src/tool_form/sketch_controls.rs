@@ -222,8 +222,9 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
         }
         Control::Pick { label, text, active, filled, tip, clear_tip, handles, pick, clear } => {
             ui_kit::row(ui, label, |ui| {
+                let name = if label.is_empty() { tip } else { label };
                 let chip =
-                    super::geometry_pick::selection_chip(ui, label, text, ui_kit::Selection { active, filled }, true).backing_on_hover_text(tip);
+                    super::geometry_pick::selection_chip(ui, name, text, ui_kit::Selection { active, filled }, true).backing_on_hover_text(tip);
                 crate::scenario::publish_handle(handles[0], chip.rect.center());
                 *pick = chip.clicked();
                 if filled && !handles[1].is_empty() {

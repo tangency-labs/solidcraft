@@ -726,6 +726,7 @@ impl WeldNotice {
             Self::PenetrationTooSmall { throat } => Some(format!(
                 "No penetration is drawn: the throat with penetration (s) has to be larger than the weld's throat ({throat:.1} mm). It is the throat plus the depth fused past the corner."
             )),
+            Self::PicksSkipped { count: 1 } => Some("1 of the picks names no joint for this weld and was left out.".to_owned()),
             Self::PicksSkipped { count } => Some(format!("{count} of the picks name no joint for this weld and were left out.")),
             Self::JointsTooNarrow { count, fits: Some(fits) } if *fits <= 0.0 => {
                 let (joints, was) = if *count == 1 { ("joint", "was") } else { ("joints", "were") };
@@ -742,6 +743,9 @@ impl WeldNotice {
             Self::ClickCutOff { count } => Some(format!(
                 "{count} of the places clicked for this weld are no longer on their part, which was cut or has another shape now: the weld uses the nearest place on it. Check it."
             )),
+            Self::JointsLost { count: 1, why } => {
+                Some(format!("1 of the weld's joints is gone and was left out ({why}): the rest is built. It comes back with its part."))
+            }
             Self::JointsLost { count, why } => {
                 Some(format!("{count} of the weld's joints are gone and were left out ({why}): the rest is built. They come back with their part."))
             }
@@ -925,6 +929,8 @@ impl WeldNotice {
             }
             Self::Stud(StudNotice::Gap { by }) => Some(format!("The stud's foot stands {by:.2} mm off the face: the collar bridges the gap.")),
             Self::Stud(StudNotice::Sunk { by }) => Some(format!("The stud's foot is sunk {by:.2} mm into the face: the collar is built on the face.")),
+            // (for the symbol to give: no words of its own)
+            Self::Stud(StudNotice::Size { .. }) => None,
             Self::Edge(EdgeNotice::Step { by, outside }) => Some(match outside {
                 Some(source) => format!("The plates' ends lie {by:.2} mm apart, past {source}: the cap stands on the lowest and fills the step."),
                 None => format!("The plates' ends lie {by:.2} mm apart: the cap stands on the lowest and fills the step."),
@@ -1405,7 +1411,8 @@ pub enum WeldBuildRefusal {
     Passes(#[from] PassRefusal),
     #[error(transparent)]
     Spot(#[from] SpotRefusal),
-    /// A spot's or a seam's refusal that numbers a sheet of its stack: `said` with that part's name.
+    /// A spot's or a seam's refusal that numbers a sheet of its stack, or a groove's that tells one of its two parts: `said` with
+    /// that part's name.
     #[error("{said}")]
     OnSheets { why: Box<WeldBuildRefusal>, said: String },
     #[error(transparent)]
@@ -1631,8 +1638,17 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     }
     let one_side = arrow_side_only(settings, parts);
     let asked = one_side.as_ref().unwrap_or(settings);
-    let laid = folded::built_in_full(asked, parts, |s| lengths::build(s, parts, task, curved));
-    let (mut built, start) = one_foot::freed(asked, parts, laid)?;
+    let laid = folded::built_in_full(asked, parts, |s| lengths::build_told(s, parts, task, curved));
+    // (alike on both sides, the other one is laid all the same where only the arrow side does not fit)
+    let laid = other_side::or_behind(asked, parts, one_foot::freed(asked, parts, laid));
+    let (mut built, start) = laid.map_err(|why| surfaces::no_thickness(asked, parts).unwrap_or_else(|| why.on_plates(asked, parts)))?;
+    for told in &mut built.notices {
+        if let WeldNotice::Groove(note) = told
+            && let Some(said) = pressed::plate_named(&note.text, asked, parts)
+        {
+            note.text = said;
+        }
+    }
     one_foot::only_clicked(asked, parts, &mut built)?;
     contact::far_rim_told(asked, parts, &mut built);
     toe_openings::told(asked, parts, &mut built);
@@ -6733,7 +6749,11 @@ pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'stat
             if let Some(why) = through::no_other_side(s, parts) {
                 return why;
             }
-            if let Some(ends) = open_corner::by_outer_picks(s, parts) {
+            // (or pushed right through a part with no hole for it: where it comes out)
+            if sunk::comes_out(s, parts) {
+                return None;
+            }
+            if let Some(ends) = open_corner::by_outer_picks(s, parts).or_else(|| open_corner::by_end_edges(s, parts)) {
                 return no_other_side(&ends, parts);
             }
             // (a tube standing off its plate has the inside it has when it touches, a plate loose on a bar
@@ -8058,6 +8078,28 @@ fn other_kinds(s: &WeldSettings) -> usize {
 /// How many picks of the fillet `s` name no joint, those of other kinds among them.
 fn unread_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> usize {
     picked(s, "line", parts).map_or(0, |line| fillet_joints(&line, parts).1) + other_kinds(s)
+}
+
+/// The ways round ([`other_side::ways_round`]) of the arrow side's paths of the fillet `s`, a From/To alone on several rings:
+/// what it was told by, `near`, has the first ring's path only, so one length is laid on each, long enough that its two ends
+/// lie apart on the ring inside too, past a corner of a thick wall. `None` for any other.
+/// shortcut: one build more; tell each ring's path when tubes welded inside and outside with a From/To are slow.
+fn ways_from_to(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    level: Level,
+    around: Option<Vec<FilletPick>>,
+    near: &[WeldNotice],
+) -> Option<Vec<crate::weld_fillet::PathWay>> {
+    if s.extent.is_none() || s.spans.is_some() {
+        return None;
+    }
+    let paths = near.iter().find_map(|n| if let WeldNotice::JointPaths { lengths, .. } = n { Some(lengths) } else { None })?;
+    let short = 0.2 * paths.iter().copied().reduce(f64::min)?;
+    let spans = Some(crate::weld::WeldSpans { count: 1, length_mm: short, pitch_mm: 2.0 * short });
+    let row = WeldSettings { extent: None, spans, staggered: false, sections: Vec::new(), ..s.clone() };
+    let one = WeldSettings { ends: "square".into(), last_end: None, ..row };
+    other_side::ways_round(&fillet_side(&one, parts, level, false, around, 0.0, false).ok()?.0.notices)
 }
 
 /// One side of a fillet, and the `start` pick its intermittent lengths chose afresh; its lengths
@@ -17867,6 +17909,27 @@ fn rows_on_curves<'a>(s: &WeldSettings, parts: &[(&str, &'a Body)], placement: &
             along(run)
         } else {
             let (part, edge) = edge_of(pick).map(|p| (p.part, p.index)).or_else(|| tack_paths::shared_edge(pair, on, parts))?;
+            // the edge is one piece of the joint's: the tacks go along all of it (W567)
+            match tack_paths::run_rows((part, edge), on, parts, placement) {
+                Some(Ok((own, notices, apart))) => {
+                    // (picked by two pieces of it: its tacks once)
+                    let own: Vec<Row<'a>> = own.into_iter().filter(|row| !rows.iter().any(|one| tacks::same(&one.joint, &row.joint))).collect();
+                    if let Some(row) = own.first() {
+                        let open = !crate::weld_tack::runs_closed(&row.joint.path).unwrap_or(true);
+                        told.extend((s.all_around && open).then(tacks_not_around));
+                        told.extend(notices.into_iter().map(|notice| WeldNotice::Tack(notice.counted_on(rows.len()))));
+                        let further = "The tacks end where the joint goes on a hair off its edge: click the next edge for tacks there.";
+                        let further = WeldNotice::Curved(further.to_owned());
+                        if apart && !told.contains(&further) {
+                            told.push(further);
+                        }
+                    }
+                    rows.extend(own.into_iter().map(|row| Row { far: i >= arrows, ..row }));
+                    continue;
+                }
+                Some(Err(e)) => return Some(Err(e.into())),
+                None => {}
+            }
             let edge = parts[part].1.edge_exact(edge)?;
             let path = solidcraft_kernel::profiles::curve_pieces(edge.parameters(), edge.interval).ok()?;
             told.extend((s.all_around && !crate::weld_tack::runs_closed(&path).unwrap_or(true)).then(tacks_not_around));

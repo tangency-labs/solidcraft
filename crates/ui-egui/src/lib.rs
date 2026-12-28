@@ -3799,6 +3799,16 @@ impl SolveApp {
                 crate::view_windows::cycle_view(self);
                 return;
             }
+            // with no values they act on every weld of the design
+            "weld.to_bodies" | "weld.symbol.look" => {
+                browser::start_on_welds(self, id);
+                return;
+            }
+            "weld.next" | "weld.previous" => {
+                browser::step_weld(self, id);
+                return;
+            }
+            "browser.isolate" if browser::isolate_picked_welds(self) => return,
             _ => {}
         }
         // A display toggle leaves the current modelling tool and camera in place, and the ribbon

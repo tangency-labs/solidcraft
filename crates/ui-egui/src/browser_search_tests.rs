@@ -233,7 +233,7 @@ fn the_kind_list_narrows_a_search_to_the_kinds_ticked() {
     assert!(handle_at("browser:search:kinds:badge").is_some(), "the filter shows kinds are ticked");
     // Every kind is counted, ticked or not: the list's numbers.
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0, 10, 0]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0, 10, 0, 0, 0]));
     click(&mut h, "browser:search:kind:body");
     assert_eq!(kinds(&h), [Kind::Sketch]);
     search(&mut h, "bolt");
@@ -1189,7 +1189,7 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
         assert_eq!(count(gone), 0, "{gone} should be hidden when filtering by Canvases");
     }
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2, 10, 0]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2, 10, 0, 0, 0]));
     click(&mut h, "browser:search:kinds");
 
     // Combining text with the Canvases filter narrows further.
@@ -1203,6 +1203,38 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
     assert!(h.app.session.selection.is_empty());
     assert!(h.app.tree.picked_joints.is_empty());
     assert_eq!(h.app.tree.picked_canvases, [front, logo]);
+}
+
+/// Welds are found by number and by type, their rows in the Welds folder and their symbols' in Weld
+/// Symbols, with only the groups that hold one; Select all selects the welds, and the filter lists
+/// the two kinds apart.
+#[test]
+fn welds_and_their_symbols_are_found_by_number_and_type() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1300}));
+    let ids = [0, 1].map(|n| crate::dialogs_weld::tests::tee_weld(&mut h.app, n));
+    h.app.run("browser.group", json!({"folder": "welds", "name": "Frame", "items": [ids[0].to_string()]})).unwrap();
+    h.frames(3);
+    // A symbol's row goes by its weld's name alone, whatever its sizes and sign say.
+    let symbol = |weld: &str| handle_at(&format!("row:{weld}")).is_some();
+    search(&mut h, "w2");
+    assert_eq!((total(&h), handle_at("row:W2 Fillet").is_some(), symbol("W2"), symbol("W1")), (2, true, true, false));
+    assert_eq!((count("Welds"), count("Annotations"), count("Weld Symbols")), (1, 1, 1), "the rows they are in");
+    for gone in ["W1 Fillet", "Frame", "Bodies", "Base1", "Origin"] {
+        assert_eq!(count(gone), 0, "{gone} doesn't match `w2`");
+    }
+    let selectable = |h: &Harness| h.app.tree.search.hits().map(|hits| hits.selectable());
+    assert_eq!(selectable(&h), Some(1), "the weld and its symbol are one weld to select");
+    click(&mut h, "browser:search:select-all");
+    assert_eq!(crate::browser::selected_welds(&h.app), [ids[1]]);
+    search(&mut h, "w1");
+    assert_eq!((count("Frame"), handle_at("row:W1 Fillet").is_some(), count("W2 Fillet")), (1, true, 0), "in its group");
+    search(&mut h, "fillet");
+    assert_eq!((total(&h), handle_at("row:W1 Fillet").is_some(), handle_at("row:W2 Fillet").is_some()), (4, true, true));
+    assert_eq!(selectable(&h), Some(2));
+    pick_kind(&mut h, "weld_symbol");
+    assert_eq!((total(&h), count("Welds"), symbol("W1"), symbol("W2")), (2, 0, true, true));
 }
 
 #[test]

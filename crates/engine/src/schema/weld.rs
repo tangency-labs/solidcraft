@@ -1360,6 +1360,73 @@ mod tests {
         }
     }
 
+    /// W124: one weld's bead is hidden by its own key, its symbol and the other weld left alone: one
+    /// undo step, saved with the design, and gone from the hidden list with its weld.
+    #[test]
+    fn weld_bead_visibility() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let weld = |s: &mut Session, n: u32| {
+            let p = crate::tests::tee_weld(s, n, json!({}));
+            s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap()
+        };
+        let (a, b) = (weld(&mut s, 0), weld(&mut s, 1));
+        let drawn = |s: &Session| {
+            let beads = s.weld_beads();
+            [a, b].map(|id| s.weld_bead_names(&[id]).iter().any(|name| beads.iter().any(|bead| bead.name == *name)))
+        };
+        assert_eq!(drawn(&s), [true, true]);
+        let undo_depth = s.undo.len();
+        let hide = json!({"tree_folders":[Session::weld_bead_key(b)],"visible":false});
+        assert_eq!(s.execute("browser.visibility", &hide).unwrap()["changed"], json!(1));
+        assert_eq!(drawn(&s), [true, false], "only that weld's bead hides");
+        assert_eq!(s.visibility.hidden_weld_symbols, Vec::<u64>::new(), "its symbol stays");
+        assert!(crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json().contains(&Session::weld_bead_key(b)), "saved");
+        assert_eq!(s.undo.len(), undo_depth + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(drawn(&s), [true, true], "one undo step");
+        s.execute("browser.visibility", &hide).unwrap();
+        s.execute("weld.delete", &json!({"id":b})).unwrap();
+        assert!(s.visibility.hidden_folders.is_empty(), "a deleted weld leaves the hidden list");
+    }
+
+    /// W926: the Welds folder's own eye hides every bead, one undo step, saved with the design. A weld hidden by its own
+    /// eye stays hidden when the folder is shown; Show All shows both; the folder's key goes with the last weld.
+    #[test]
+    fn welds_folder_visibility_w926() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let weld = |s: &mut Session, n: u32| {
+            let p = crate::tests::tee_weld(s, n, json!({}));
+            s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap()
+        };
+        let (a, b) = (weld(&mut s, 0), weld(&mut s, 1));
+        let drawn = |s: &Session| {
+            let beads = s.weld_beads();
+            [a, b].map(|id| s.weld_bead_names(&[id]).iter().any(|name| beads.iter().any(|bead| bead.name == *name)))
+        };
+        let eye = |s: &mut Session, key: &str, visible: bool| {
+            s.execute("browser.visibility", &json!({"tree_folders":[key],"visible":visible})).unwrap();
+        };
+        assert_eq!(drawn(&s), [true, true]);
+        let steps = s.undo.len();
+        eye(&mut s, Session::WELDS_FOLDER, false);
+        assert_eq!((drawn(&s), s.undo.len()), ([false, false], steps + 1), "every bead hides in one step");
+        assert!(crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json().contains("\"c0/welds\""), "saved");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(drawn(&s), [true, true], "one undo step");
+        eye(&mut s, &Session::weld_bead_key(b), false);
+        eye(&mut s, Session::WELDS_FOLDER, false);
+        eye(&mut s, Session::WELDS_FOLDER, true);
+        assert_eq!(drawn(&s), [true, false], "the weld's own eye is left as it was");
+        eye(&mut s, Session::WELDS_FOLDER, false);
+        s.execute("browser.visibility", &json!({"folder":"all","visible":true})).unwrap();
+        assert_eq!(drawn(&s), [true, true], "Show All");
+        eye(&mut s, Session::WELDS_FOLDER, false);
+        s.execute("weld.delete", &json!({"id":a})).unwrap();
+        assert!(s.welds_folder_hidden(), "a weld is left");
+        s.execute("weld.delete", &json!({"id":b})).unwrap();
+        assert!(!s.welds_folder_hidden() && s.visibility.hidden_folders.is_empty(), "no folder is left to show");
+    }
+
     /// W18: one weld's symbol is hidden and shown again on its own, one undo step each; asking for
     /// what is already so adds none; hidden ids save in the design's visibility list only while it
     /// is not empty; bad lists are refused.
@@ -1968,6 +2035,8 @@ pub struct SymbolByHandParams {
     pub other_side: Option<SymbolSideByHand>,
     /// The all-around circle is there or not.
     pub all_round: Option<bool>,
+    /// The lengths on one side opposite the spaces on the other, or not; both sides need a pitch.
+    pub staggered: Option<bool>,
     /// The field weld flag is there or not.
     pub field: Option<bool>,
     /// The whole tail; null: none.
@@ -2049,6 +2118,9 @@ pub enum SymbolSize {
 pub struct Intermittent {
     pub count: Option<u16>,
     pub pitch_mm: f64,
+    /// Opposite the spaces on the other side; both sides say so. Default: false.
+    #[schemars(default)]
+    pub staggered: bool,
 }
 #[derive(JsonSchema)]
 #[schemars(rename_all = "snake_case")]

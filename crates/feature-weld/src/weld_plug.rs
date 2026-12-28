@@ -92,7 +92,7 @@ pub enum PlugRefusal {
     /// onto a planar face facing the part below: no hole's face, the hole's own top or bottom
     /// face, or a hole that reaches the part's sides (a top that is not flat and square to the weld
     /// included).
-    #[error("no hole at the pick (face {face}): click the hole's wall or rim, the plate round it, or the part below through it")]
+    #[error("no hole at the pick: click the hole's wall or rim, the plate round it, or the part below through it")]
     NotAHole {
         /// The picked face.
         face: usize,
@@ -106,15 +106,15 @@ pub enum PlugRefusal {
     FloorNotFlat { face: usize },
     /// The floor, record face `face` of the part below, does not hold the whole hole: one of its
     /// edges runs under the hole, or it has a hole of its own there.
-    #[error("the floor under the hole, face {face} of the part below, does not reach under the whole hole")]
+    #[error("the part below does not reach under the whole hole")]
     FloorShort { face: usize },
     /// The kernel found no closest points between the floor's edges, on record face `face` of the
     /// part below, and the hole's loop, so the floor could not be checked.
-    #[error("the floor under the hole, face {face} of the part below, could not be measured against the hole")]
+    #[error("the part below could not be measured against the hole")]
     FloorUnmeasured { face: usize },
     /// The line down from the hole starts inside the part below: the parts overlap there. Record
     /// face `face` of the part below is the first face it meets, facing down.
-    #[error("the part below reaches into the top part under the hole (face {face} of the part below)")]
+    #[error("the part below reaches into the top part under the hole")]
     PartsOverlap { face: usize },
     /// A partial depth reaches `max` or past it, or a concave face's leaves less than [`FLUSH_MARK`]
     /// of weld under it there.

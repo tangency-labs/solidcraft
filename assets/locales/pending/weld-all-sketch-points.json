@@ -1,0 +1,6 @@
+{
+  "en": {
+    "ui.weld.all_points.none": "All points of this sketch: the sketch shows no points of its own. The ends and centres of its curves do not count, nor do points hidden with the sketch or with Show Points off.",
+    "ui.weld.all_points.picked": "All points of this sketch: they are all picked already."
+  }
+}

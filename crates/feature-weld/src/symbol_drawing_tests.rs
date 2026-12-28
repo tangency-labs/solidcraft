@@ -193,6 +193,59 @@ fn one_sided_intermittent_notes_do_not_claim_a_chain() {
     }
 }
 
+/// w530: staggered lengths, 3 of 10 at 40 on both sides. ISO 2553:2019 5.3.2.3 and Table 6 No. 2.6:
+/// a "Z" across the line between "3×10" and "(30)". The lettering is 3.5 high and 2.1 a letter wide:
+/// "z5" is 4.2, so the sign stands from 10.5 + 4.2 = 14.7 to 18.2, "3×10" from 21.7 to 30.1, the Z's
+/// middle at 30.1 + 0.6 * 3.5 = 32.2, "(30)" at 34.3 to 42.7 and the line ends 10.5 - 3.5 past it, at
+/// 49.7. The Z reaches 1.7 * 3.5 = 5.95 and leans 0.45 * 3.5 = 1.575 either way. AWS A2.4:2012 8.4.4
+/// has no Z: "10-40" twice, the other side's sign and lettering offset by half a sign, 5 / 2 = 2.5.
+/// With only one side marked so, or none, there is neither.
+#[test]
+fn staggered_lengths_have_iso_s_z_and_aws_s_offset_signs_w530() {
+    let side = |staggered: bool| WeldSide {
+        length_mm: Some(10.0),
+        intermittent: Some(Intermittent { count: Some(3), pitch_mm: 40.0, staggered }),
+        ..fillet(5.0)
+    };
+    let n = |other: bool| Weld { arrow_side: Some(side(true)), other_side: Some(side(other)), all_round: false, field: false, tail: None };
+    let across = |d: &Drawing| lines(d).into_iter().filter(|(a, b)| a.y * b.y < 0.0).collect::<Vec<_>>();
+    let texts = |d: &Drawing, side: Side| -> Vec<(String, f64)> {
+        d.text.iter().filter(|t| t.role == TextRole::Length(side)).map(|t| (t.text.clone(), t.baseline.x)).collect()
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    for c in [a(IdentificationLine::Below), Convention::Iso2553_2019B] {
+        let d = draw(&n(true), c);
+        for side in [Side::Arrow, Side::Other] {
+            let told = texts(&d, side);
+            assert!(matches!(&told[..], [(row, x), (space, y)] if row == "3×10" && space == "(30)" && near(*x, 21.7) && near(*y, 34.3)), "{told:?}");
+        }
+        let zed = across(&d);
+        assert!(matches!(zed[..], [(p, q)] if near(p.x, 33.775) && near(p.y, 5.95) && near(q.x, 30.625) && near(q.y, -5.95)), "{zed:?}");
+        assert!(near(d.reference_length_mm, 49.7), "{}", d.reference_length_mm);
+        let chain = draw(&n(false), c);
+        assert!(across(&chain).is_empty() && texts(&chain, Side::Arrow)[0].0 == "3×10 (30)");
+    }
+    let aws = Convention::AwsA2_4_2020;
+    for (other, offset) in [(true, 2.5), (false, 0.0)] {
+        let d = draw(&n(other).shown(aws, 1.0), aws);
+        let (arrow, far) = (texts(&d, Side::Arrow), texts(&d, Side::Other));
+        assert!(arrow.len() == 1 && arrow[0].0 == "10-40" && far[0].0 == "10-40" && near(far[0].1 - arrow[0].1, offset), "{arrow:?} {far:?}");
+        let signs: Vec<f64> = d
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stroke { path, closed: true, .. } => path.first().map(|seg| seg.start().x),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(signs[..], [arrow, far] if near(far - arrow, offset)) && across(&d).is_empty(), "{signs:?}");
+    }
+    assert!(n(true).text().unwrap().contains("staggered count=3, staggered pitch=40 mm"));
+    let json = serde_json::to_string(&n(true)).unwrap();
+    assert_eq!(serde_json::from_str::<Weld>(&json).unwrap(), n(true));
+    assert!(!serde_json::to_string(&side(false)).unwrap().contains("staggered"), "left out of the file when not");
+}
+
 #[test]
 fn verified_iso_butt_penetration_is_unprefixed() {
     for c in [a(IdentificationLine::Above), a(IdentificationLine::Below), Convention::Iso2553_2019B] {

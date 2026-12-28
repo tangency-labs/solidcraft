@@ -3461,6 +3461,13 @@ impl Dialog {
     /// single picks and ordinary multi selections are left for the next Esc, as everywhere else.
     /// True when it emptied something, which is how the two callers above let the press stop here.
     pub(crate) fn cancel_pending_places(&mut self) -> bool {
+        // the Weld panel's Define weld window lies over the panel: it closes first, what is set in it stays
+        if let Kind::Weld(state) = &mut self.kind
+            && state.panel.symbol_open
+        {
+            state.panel.symbol_open = false;
+            return true;
+        }
         // the Weld panel's picked length or Instances to skip: back to the whole row (6d)
         if let Kind::Weld(state) = &mut self.kind
             && (state.panel.section_picked.is_some() || state.panel.skipping)
@@ -7828,7 +7835,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         !opacity_card && (!crate::viewport_status::enabled(app) || app.escape_owner.is_none_or(|owner| owner == crate::EscapeOwner::Dialog));
     // Editors can consume Escape while dropping focus. Keep the press for the command's
     // late cancellation handler; escape_routed_here still gives overlays first refusal.
-    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
+    let escape_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape_pressed = escape_key && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
     // A click in the view's corner is for the dialog open this frame, or for none.
     let corner = app.viewport.corner.take();
     app.viewport.corner_ok = false;
@@ -8034,7 +8042,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let panel = panel.height_bottom((!weld && !held_by_bar).then(|| crate::shell::bottom_readout_under(app, drag_bounds, column).bottom()));
     let reset_scroll = d.reset_scroll;
     let panel = panel.reset_scroll(
-        reset_scroll && matches!(d.kind, Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_)),
+        reset_scroll
+            && matches!(
+                d.kind,
+                Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_) | Kind::Weld(_)
+            ),
     );
     // A Press Pull's extrude shows the Press Pull command, not Extrude (#11705).
     let spec = if press_pull_extrude(&d) {
@@ -8105,7 +8117,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let seconds = ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0);
                     tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
                 });
-                crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
+                crate::ui_kit::ComputeStatus {
+                    text,
+                    busy: app.applying.is_some() || app.preview.busy || crate::dialogs_weld::building(d),
+                    applying: app.applying.is_some(),
+                }
             };
             let (closed, action) = if weld {
                 let dialog = std::cell::RefCell::new(&mut d);
@@ -8144,7 +8160,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         apply_again = false;
                     }
                     crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        // The key as the frame began: a list open in a window drawn after the form (Define
+                        // weld) has taken the press by now, and Esc read as a click on Cancel.
+                        if !escape_key || (escape_pressed && !app.esc_handled && escape_routed_here) {
                             cancel = true;
                         }
                     }
@@ -8303,9 +8321,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // While an apply computes, Escape belongs to that operation: this branch must not swallow
         // the press that ends it (#14205).
         let cleared = app.applying.is_none() && d.cancel_pending_places();
-        if !cleared {
-            cancel = true;
-        }
+        // (set, not only added: with the keyboard in a value box the form's own Cancel has taken this
+        // press above already)
+        cancel = !cleared;
     }
     // A plane picked for a new sketch starts it right away.
     let mut then_start = None;

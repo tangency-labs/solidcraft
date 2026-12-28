@@ -884,7 +884,15 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
-        Target::Weld { id } => crate::browser::weld_items(app, *id),
+        Target::Weld { id } => {
+            let mut v = crate::browser::weld_items(app, *id);
+            // Opened on its bead in the view: what lies behind the bead is picked as from the view's own menu.
+            if app.menu.opened.is_some_and(|(at, _)| app.viewport.context_menu == Some(at)) {
+                v.insert(0, act("ui.selectOther", "Select Other…", "select").key("Hold click"));
+                v.insert(1, Item::sep());
+            }
+            v
+        }
         Target::WeldSymbol { id } => crate::browser::weld_symbol_items(app, *id),
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
@@ -3799,19 +3807,19 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     open_for(app, at, Target::Viewport);
 }
 
+/// The strokes' picked paths in the design shown, kept with a selection a right-click replaces.
+fn picked_ink_paths(app: &SolveApp) -> crate::brush_3d::InkPickPaths {
+    let here = app.viewport.ink_selected_paths.iter().filter(|((uid, _, _), _)| *uid == app.session.uid);
+    here.map(|(key, path)| (key.clone(), path.clone())).collect()
+}
+
 /// A right-click on something not selected selects it first, so the menu is about what is under
 /// the cursor; something already in the selection keeps the whole selection.
 fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, sel: Sel) {
     if !in_selection(app, &sel) {
-        let ink_paths = app
-            .viewport
-            .ink_selected_paths
-            .iter()
-            .filter(|((uid, _, _), _)| *uid == app.session.uid)
-            .map(|(key, path)| (key.clone(), path.clone()))
-            .collect();
+        let (ink_paths, in_browser) = (picked_ink_paths(app), crate::browser::browser_picks(app));
         let _ = app.run("select.set", json!({ "items": [sel] }));
-        app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths });
+        app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths, in_browser });
     }
 }
 
@@ -3820,6 +3828,8 @@ struct MenuSelection {
     before: Vec<Sel>,
     made: Vec<Sel>,
     ink_paths: crate::brush_3d::InkPickPaths,
+    /// What was picked in the Browser, which the same right-click may let go.
+    in_browser: crate::browser::BrowserPicks,
 }
 
 /// [`open`] in the Drawing workspace: `under` is what the sheet page found under the pointer, or
@@ -3857,6 +3867,7 @@ pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
         && app.run("select.set", json!({ "items": picked.before })).is_ok()
     {
         app.viewport.ink_selected_paths.extend(picked.ink_paths);
+        crate::browser::put_back_picks(app, picked.in_browser);
     }
 }
 

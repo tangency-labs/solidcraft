@@ -72,8 +72,8 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
 use solidcraft_kernel::{
-    Body, BoolOp, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillSide, KernelError, PlanarPiece, Straight, boolean, extrude_planar_regions,
-    fill_channel, fill_margin, profiles, straight_direction,
+    Body, BoolOp, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillSide, KernelError, PlanarPiece, Straight, boolean,
+    extrude_planar_regions, fill_channel, fill_margin, profiles, straight_direction,
 };
 
 mod tapered;
@@ -94,6 +94,16 @@ pub enum JointPart {
     Right,
 }
 
+impl std::fmt::Display for JointPart {
+    /// As a refusal begins with it; the weld builder puts the part's name in its place.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Left => "the first part",
+            Self::Right => "the second part",
+        })
+    }
+}
+
 /// Why a groove joint is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum GrooveRefusal {
@@ -103,24 +113,24 @@ pub enum GrooveRefusal {
     /// The groove faces picked on a part do not form one chain of faces that share edges, from
     /// the toe to the root: record face `face` is off the chain (not joined to it, or a third
     /// neighbour of a face on it).
-    #[error("the {part:?} part's groove faces are not one chain: face {face} is off it")]
+    #[error("{part}: its groove faces do not join each other in one row: pick faces that share an edge")]
     PicksNotOneChain { part: JointPart, face: usize },
     /// A part's outer face `face` (on the arrow side) does not meet its groove faces at one end
     /// of their chain: there is no toe.
-    #[error("the {part:?} part's outer face {face} does not meet its groove faces at a toe")]
+    #[error("{part}: the face the weld is made from does not meet its groove faces at an edge")]
     ArrowFaceNotAtToe { part: JointPart, face: usize },
     /// A part's outer face is one of several groove faces picked on it: a T joint's through part
     /// has its outer face as its only groove face. [`chain`] refuses any outer face among the
     /// groove faces: a through part has no chain.
-    #[error("the {part:?} part's outer face is one of its groove faces (a T joint's through part picks its outer face alone)")]
+    #[error("{part}: its outer face is picked as a groove face too: on a T joint's through part pick the outer face alone")]
     TJoint { part: JointPart },
     /// A T joint whose stem (`part`) does not stand on the through part's outer face: the stem's
     /// outer face does not meet that face ahead of the stem's toe, or the stem's groove does not
     /// end on it nor, over a root gap, nearest to it ([`over_gap`]).
-    #[error("the {part:?} part's groove does not end on the through part's outer face")]
+    #[error("{part}: its groove does not end on the outer face of the part it stands on")]
     StemOffThroughPart { part: JointPart },
     /// A fillet's leg on `part` ends off that part's outer face: the face is shorter than the leg.
-    #[error("the fillet's leg on the {part:?} part runs past its outer face")]
+    #[error("{part}: the fillet's leg runs past its outer face")]
     LegPastFace { part: JointPart },
     /// A fillet over a T joint with no groove under it: the stem's toe lies on the through part's
     /// outer face (a square-ended stem), so the stem's side does not run down to C (brett19's
@@ -128,7 +138,7 @@ pub enum GrooveRefusal {
     #[error("there is no groove under the fillet: the stem's toe is on the through part's face")]
     NoGrooveUnderFillet,
     /// A part's outer face `face` is not a plane.
-    #[error("the {part:?} part's outer face {face} is not a plane")]
+    #[error("{part}: its outer face at the joint is not flat")]
     OuterFaceNotPlane { part: JointPart, face: usize },
     /// The second part's outer face `face` is not on the arrow side the first one's sets: facing
     /// within 45° of the first outer face's side (a butt) it does not run away from the first
@@ -136,9 +146,7 @@ pub enum GrooveRefusal {
     /// it faces neither way: turned back over the groove or into the joint by 45° or more, or by
     /// less than [`same_side`]'s margin short of it, too near 45° to tell (brett19's point A on
     /// #22033 review 6).
-    #[error(
-        "the {part:?} part's outer face {face} is not on the arrow side of the joint: turned back over the groove or into it, or too near 45° to tell"
-    )]
+    #[error("{part}: its outer face is not on the side the weld is made from: it is turned back over the groove or into it, or too near 45° to tell")]
     OuterFaceWrongSide { part: JointPart, face: usize },
     /// Face `face` of a part (a groove face or its outer face) strays across the joint's direction
     /// by more than the zone tolerance ([`Body::face_straying`]): it does not run straight along
@@ -146,22 +154,22 @@ pub enum GrooveRefusal {
     /// named is the first, in the order the faces are read (the left part's, then the right one's,
     /// each part's outer face last), that strays from the first direction tried. [`groove_weld`]
     /// also names a groove face with no length along the joint.
-    #[error("face {face} of the {part:?} part is not straight along the joint")]
+    #[error("{part}: one of its faces at the groove is not straight along the joint")]
     GrooveFaceNotStraight { part: JointPart, face: usize },
     /// Groove face `face` of a part is never whole across the joint: its runs along the joint
     /// ([`face_read`]) overlap by no more than the zone tolerance (a plate whose ends lean past
     /// each other), so no stretch has its whole section (brett19's point D on #22033 review 6).
-    #[error("face {face} of the {part:?} part has its whole section nowhere along the joint: its ends lean past each other")]
+    #[error("{part}: its ends lean past each other, so the groove is whole on no stretch of the joint")]
     GrooveFaceNeverWhole { part: JointPart, face: usize },
     /// Groove face `face` of a part is interrupted inside its span along the joint: a hole or
     /// cut-out inside it (a second loop), or a notch in one of its edges along the joint (a run
     /// with a gap, [`face_read`]), so its section is not whole all along (CodeRabbit on #22033).
-    #[error("face {face} of the {part:?} part has a hole, cut-out or notch: its section is not whole all along the joint")]
+    #[error("{part}: a hole, cut-out or notch interrupts one of its faces at the groove, so the groove is not whole all along the joint")]
     GrooveFaceInterrupted { part: JointPart, face: usize },
     /// Face `face` of a part (a groove face or its outer face) is a surface whose straightness
     /// along the joint the kernel cannot prove (no bound from [`Body::face_straying`]): it may be
     /// straight, but it is not taken unproved.
-    #[error("face {face} of the {part:?} part cannot be proved straight along the joint")]
+    #[error("{part}: one of its faces at the groove could not be shown to run straight along the joint")]
     GrooveFaceNotProved { part: JointPart, face: usize },
     /// The faces give no direction for the joint: no two of their planes are proved apart and none
     /// is a cylinder (a groove of other curved faces between plates whose outer faces are
@@ -205,7 +213,7 @@ pub enum GrooveRefusal {
     /// face `face`: a root off the face (at either end too, where a groove face drifts), the face
     /// not whole under the gap between the roots all along the joint (a strip too narrow or too
     /// short, a hole in it), a face facing away from the groove, or a face that is not flat.
-    #[error("the backing strip's face {face} is not under the groove's root all along the joint")]
+    #[error("the backing strip does not lie under the groove's root all along the joint")]
     BackingNotUnderRoot { face: usize },
     /// A kernel call failed.
     #[error(transparent)]
@@ -2113,9 +2121,9 @@ fn clear_under(pick: &GroovePick<'_>, seam: &Seam, piece: &Piece<'_>) -> Result<
     let (near, far) = if seam.normal.y > 0.0 { (y + gap, y + MARK_HEIGHT) } else { (y - gap, y - MARK_HEIGHT) };
     // a part whose box ends short of the mark's space is clear of it (a plain plate's underside)
     let b = pick.part.exact_bounds()?;
-    let mut levels = [b.min.x, b.max.x].into_iter().flat_map(|x| {
-        [b.min.y, b.max.y].into_iter().flat_map(move |y| [b.min.z, b.max.z].map(|z| [x, y, z])).map(|p| piece.in_frame(p).y)
-    });
+    let mut levels = [b.min.x, b.max.x]
+        .into_iter()
+        .flat_map(|x| [b.min.y, b.max.y].into_iter().flat_map(move |y| [b.min.z, b.max.z].map(|z| [x, y, z])).map(|p| piece.in_frame(p).y));
     if levels.all(|v| if seam.normal.y > 0.0 { v <= near } else { v >= near }) {
         return Ok(true);
     }
@@ -2720,7 +2728,8 @@ fn with_stem_root_face(stem: &GroovePick<'_>, walls: &[Vec<Seg2>; 2], piece: &Pi
         let further = if aside > 1.0 + tol { thickness_below(stem, Vec2::new(toe.x - aside, toe.y), piece)? } else { None };
         let thickness = further.unwrap_or(thickness);
         let under = lerp([(a.y, *a), (b.y, *b)], toe.y - thickness);
-        if cad_geom::section_points::drop_to(end, under) > tol && stem.part.nearest_face(piece.in_space(under).into()).is_some_and(|(d, _)| d <= tol) {
+        if cad_geom::section_points::drop_to(end, under) > tol && stem.part.nearest_face(piece.in_space(under).into()).is_some_and(|(d, _)| d <= tol)
+        {
             // (a hole in the plate under the root ends its wall already)
             if cad_geom::section_points::height_between(*b, end) <= tol {
                 *b = under;
@@ -3125,7 +3134,7 @@ fn stretches_text(stretches: &[Stretch]) -> String {
     let broken = if between.is_empty() {
         String::new()
     } else {
-        format!(" (a groove wall is interrupted, by a notch say, or changes from {})", between.join(" and from "))
+        format!(" (a groove wall is interrupted, by a notch say, or changes from {})", between.join(", "))
     };
     format!("the groove does not keep one section all along the joint{broken}: weld {} along it on their own", list.join(", "))
 }

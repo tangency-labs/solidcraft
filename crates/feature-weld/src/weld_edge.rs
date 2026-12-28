@@ -921,13 +921,7 @@ impl EndSite {
 /// What a tapered or rounded `end` cuts from a bead `height` high: all above its fall, over the
 /// length `need`, to the base at the bead's end `at`; `out` the unit way out of the bead there, `n`
 /// up from the base and `s` across, between the toes `lo` and `hi`, with `margin` more all round.
-pub(crate) fn end_tool(
-    end: EdgeEnd,
-    [need, height]: [f64; 2],
-    [at, out, s, n]: [[f64; 3]; 4],
-    [lo, hi]: [f64; 2],
-    margin: f64,
-) -> Result<Body> {
+pub(crate) fn end_tool(end: EdgeEnd, [need, height]: [f64; 2], [at, out, s, n]: [[f64; 3]; 4], [lo, hi]: [f64; 2], margin: f64) -> Result<Body> {
     // in the plane of `out` and n at offset o: u along `out` from the end, z along n
     let q = |o: f64, u: f64, z: f64| add(add(add(at, scale(s, o)), scale(out, u)), scale(n, z));
     let (from, wide) = (lo - margin, hi - lo + 2.0 * margin);
@@ -1321,7 +1315,12 @@ fn edge_weld_laid(
     let silent = |d: Deviation| band(d).map_or(tol, |b| b.silent.max(tol));
 
     let mut notices = notices_early;
-    if gap > silent(Deviation::Gap) {
+    // (a value of the user's own silences no gap or step the cap does not fill, nor a joint that moves over half the cap's
+    // width, out from under it: those are refused all the same, W645)
+    let own_to = |d: Deviation, most: f64| if band(d).is_some_and(|b| b.user) { silent(d).min(most.max(tol)) } else { silent(d) };
+    let filled = |d: Deviation| own_to(d, fills - tol);
+    let drifts = own_to(Deviation::Drift, width.unwrap_or(first[1] - first[0]) / 2.0);
+    if gap > filled(Deviation::Gap) {
         if gap >= fills {
             return Err(EdgeRefusal::GapTooWide { gap, fits: fills });
         }
@@ -1334,7 +1333,7 @@ fn edge_weld_laid(
         notices.push(EdgeNotice::Tilt { degrees: tilt });
     }
     let step = top - low;
-    let within = step <= silent(Deviation::Misalignment);
+    let within = step <= filled(Deviation::Misalignment);
     if !within {
         if step >= fills {
             return Err(EdgeRefusal::EndsApart { step });
@@ -1352,7 +1351,7 @@ fn edge_weld_laid(
         for (piece, ends) in caps.chunks(2).enumerate() {
             if let [a, b] = ends {
                 let by = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
-                if by > silent(Deviation::Drift) {
+                if by > drifts {
                     return Err(EdgeRefusal::JointMoves { width: w, by, piece });
                 }
             }
@@ -1363,7 +1362,7 @@ fn edge_weld_laid(
     for pair in caps.windows(2) {
         drift = drift.max((pair[1][0] - pair[0][0]).abs()).max((pair[1][1] - pair[0][1]).abs());
     }
-    if drift > silent(Deviation::Drift) {
+    if drift > drifts {
         notices.push(EdgeNotice::Drift { by: drift });
     }
 

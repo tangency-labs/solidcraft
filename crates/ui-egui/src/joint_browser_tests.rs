@@ -1693,6 +1693,57 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// W927b: a click on the Welds folder's eye hides the beads of every weld and dims the folder, one undo step, and leaves each
+/// weld's own eye; the next click brings back those that were shown.
+#[test]
+fn the_welds_folder_s_eye_is_clicked_in_the_browser_w927b() {
+    let mut h = Harness::new();
+    h.app.ui.show_browser = true;
+    let ids = plated_base(&mut h, 2, 60.0, false);
+    h.frames(3);
+    let drawn = |h: &Harness| {
+        let beads = h.app.session.weld_beads();
+        [ids[0], ids[1]].map(|id| h.app.session.weld_bead_names(&[id]).iter().any(|name| beads.iter().any(|bead| bead.name == *name)))
+    };
+    assert_eq!(drawn(&h), [true, true]);
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:Welds");
+    h.frames(2);
+    assert!(h.app.session.welds_folder_hidden(), "{:?}", crate::browser::drawn_rows());
+    assert_eq!((drawn(&h), h.app.session.undo.len()), ([false, false], steps + 1));
+    assert!(crate::scenario::handle_at("row:Welds").is_some(), "the folder stays listed");
+    click(&mut h, "eye:Welds");
+    h.frames(2);
+    assert!(!h.app.session.welds_folder_hidden());
+    assert_eq!(drawn(&h), [true, true]);
+    // one weld hidden on its own stays so
+    let key = solidcraft_engine::Session::weld_bead_key(ids[1]);
+    h.app.run("browser.visibility", json!({"tree_folders": [key], "visible": false})).unwrap();
+    for shown in [[false, false], [true, false]] {
+        click(&mut h, "eye:Welds");
+        h.frames(2);
+        assert_eq!(drawn(&h), shown);
+    }
+}
+
+/// W64: the Welds folder by review mark lists its groups as far as the review goes, not in the order of the welds.
+#[test]
+fn the_review_groups_stand_in_the_order_of_the_review_w979r() {
+    let mut h = Harness::new();
+    h.app.ui.show_browser = true;
+    h.app.preferences.browser_rows_start_closed = false;
+    let ids = plated_base(&mut h, 4, 40.0, false);
+    for (id, mark) in [(ids[0], "approved"), (ids[1], "checked"), (ids[3], "draft")] {
+        h.app.run("weld.review", json!({"ids": [id], "review": mark})).unwrap();
+    }
+    crate::browser::regroup_welds(&mut h.app, "welds", Some("review"));
+    h.app.tree.weld_kind_folders.insert("welds".into());
+    h.frames(3);
+    let marks = ["ui.weld.review_group.none", "ui.weld.review.draft", "ui.weld.review.checked", "ui.weld.review.approved"];
+    let marks = marks.map(crate::i18n::tr_dyn);
+    let drawn: Vec<String> = crate::browser::drawn_rows().into_iter().map(|row| row.0).filter(|label| marks.contains(label)).collect();
+    assert_eq!(drawn, marks);
+}
 
 /// W834: an a 3 at the two ends of a part, one 20 high and one 2 high, where legs of 2 fit (a 1.41): the symbol's row names
 /// both sizes, as the two symbols in the view do.
