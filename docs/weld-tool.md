@@ -1,5 +1,7 @@
 # Weld graphics
 
+How to use the tool is in the user guide, [Welds](book/src/guide/welds.md). This page is for scripts and developers.
+
 Open **WELDMENTS → CREATE → Weld**, next to Frame Member. The floating panel edits
 local settings. **OK** saves one graphic and closes the panel; **New weld bead**
 saves it and keeps the settings for the next number. **Cancel** or Esc discards
@@ -10,8 +12,8 @@ place it builds its bead after every feature, display only, for the Welds folder
 `W1 bead` (or the weld's label followed by `bead`; a weld built as several bodies
 adds `(2)`, `(3)`…), in a bronze colour. A bead is not a body: it is not listed
 under Bodies, does not count in mass properties and is not exported. Most welds
-need no real body. Beads become bodies only through "Convert welds to bodies",
-which is not built yet. A weld that does not build when the design is opened, or
+need no real body. `weld.to_bodies` (**Convert to Bodies**) makes a body of each bead: an
+ordinary one that follows neither the weld nor its parts. A weld that does not build when the design is opened, or
 that never built in this session, has no bead; `weld.status` says why. A weld that
 built earlier in the session and then stops building (its part or face is gone, or
 the size does not fit) keeps its last good shape: the bead it last built stays in
@@ -22,19 +24,15 @@ only when its settings or the parts its picks name change.
 For a weld that builds, `weld.status` lists the parts it joins as `members`: those
 picked, then with `found: true` those its bead lies on. The panel's "Joins" line
 names the same parts.
-The panel builds the symbol from the same settings for fillet and butt welds.
-Other types save a null symbol until #14654 supports more symbol kinds.
+The symbol is built from the same settings, for every weld type and groove shape.
 
-The first app integration leaves the panel's Where chips local: their strings
-are display labels, without stable selection identities. Picking and Define
-symbol report that they are not connected. They do not claim to attach a weld.
-Creation with no picks is supported. The symbol editor and viewport attachment
-are follow-up work; this adapter does not change the panel API.
+A weld needs picks, or a `path` for a floating weld: without either it is refused.
 
 Programmatic creation runs directly:
 
 ```json
-{"weld_type":"fillet","size":{"a":"3 mm"},"face":"convex","field_weld":true}
+{"weld_type":"fillet","size":{"a":"3 mm"},"face":"convex","field_weld":true,
+ "picks":{"line":[{"edge":[30,0,8],"body":"Web","index":4}]}}
 ```
 
 Pass that object to `weld.create`. It returns `{"id":42,"number":"W1"}`
@@ -91,8 +89,8 @@ them. Each entry is either `{"point":[x,y,z]}`, or
 Coordinates also accept `{"x":0,"y":0,"z":0}`. A bare
 `{"body":"Body1","index":0}` pair means a face in
 groove/area/backing groups and an edge in the other groups. References must
-identify existing exact topology; these are saved references, with no automatic
-reattachment after topology changes in this first step. The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
+identify existing exact topology; they are saved with their names and found again on the
+parts as those change (`weld.status`: `lost` or `ambiguous` where they are not). The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
 Butt keeps face, side and process even when penetration `s` is empty.
 A weld on both sides may give its other side a weld of its own in `other_side` (type, groove,
 penetration, face, blended toes and sizes; ISO 2553:2019 4.4.3 and 5.4.2): each side is built on its own, and
@@ -118,8 +116,7 @@ A second one from the other side builds where both together are no deeper than
 the sheet. A `full` weld saves its side as well. Where an open seam runs up from
 the corner between its walls the side clicked does not count: a `partial` weld
 fills the corner from the inside, its root, as it does the seam.
-Only square and V have supported symbols; other grooves save a null
-symbol and show a hint. `penetration` is `full` (default, omit `s`) or `partial`
+Every groove has its symbol. `penetration` is `full` (default, omit `s`) or `partial`
 (requires `s`). `root` is `as_welded` (default), `melt_through`, `backing_run`,
 `backing_permanent` (a backing strip left in place, ISO 2553 `M`) or
 `backing_removable` (taken off after welding, `MR`).
@@ -134,18 +131,15 @@ root reinforcement is asked: the symbol gives it (ISO 2553:2019 4.5.5).
 the root bead of a weld on one side), with its material and dimensions in `root_insert_note`: both stand in the
 symbol's tail, and neither is drawn in 3D. The symbol has their signs too: an empty box on the
 reference line for a spacer, an empty square on the side away from the groove for an insert. In the Weld panel the
-tick is under **Finish**, where the weld can have one; the weld list has both in `root_insert`. `root_gap` is optional, non-negative millimetres;
-`add_fillet` defaults to false. Those settings have no bead-solid effect yet.
+tick is under **Finish**, where the weld can have one; the weld list has both in `root_insert`. `root_gap` is optional, non-negative millimetres:
+the bead is built at that gap, and no part is moved. `add_fillet` (default false) lays a fillet over the groove of a T.
 
 Fillet equal-leg hints follow the plain numeric value: z = a × √2 or a = z / √2.
 Unequal legs use their own `z1` and `z2` fields. Deep throat `s` maps to the
-supported ISO deep-penetration callout. Unequal legs are both on the symbol; added fillets remain sketch/settings data because the symbol record
-cannot express them. AWS can
-draw leg sizes; throat conversion and counted intermittent AWS symbols are not
-supported by the geometry record. No automatic conversion is made.
+supported ISO deep-penetration callout. Unequal legs are both on the symbol. AWS gives a fillet's legs, not its throat.
 
 Tack `tack_mode` is `pitch` (default), `count` or `points`. Its sketch and size
-fields follow the mode. Geometry picks and tack bodies remain future work.
+fields follow the mode.
 Advanced belongs to Size, directly below its sketch/fields. Clicking a sketch
 dimension focuses its field and scrolls that field into view. The sketches are
 schematic: dimensions change their drawn lengths, and repeated elements are
@@ -155,10 +149,7 @@ Ends stays in Advanced for every line type. The sketch letter `w` for edge/seam
 width is the owner's chosen provisional letter; a plug's depth of filling is `s`
 (ISO 2553:2019 5.6, 5.7).
 
-Still open: number/spacing annotations for spot welds and number of plug/stud
-welds, surfacing layers, closed-path all-around detection, type-specific face
-icons, revised looks/icons and floating-weld reference planes. `penetration_shown`
-is a saved display flag; viewport penetration is a later job.
+`penetration_shown` draws the melted zone under the bead.
 
 `process` is optional ISO 4063 text: 1–3 ASCII digits (`"135"`, group `"13"`),
 an optional variant (`"131-D"`), several joined by `+` for a hybrid (`"522+15"`); it is
@@ -181,8 +172,8 @@ reaches into, over 0 and at most 1 (it melts through), half when left out, and
 symbol: it gives the size where the sheets meet (ISO 2553:2019 5.8, 5.9), read from the
 built weld, while `d` and `w` are the width on the face; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
 `concave`. Butt and plug open flat; the others open convex.
-`field_weld` and `all_around` remain saved settings for the future symbol editor
-and closed-path detection; they have no panel controls. Tack is a type.
+`field_weld` puts the flag on the symbol. `all_around` lays the weld round the whole foot; left out, it is set where the
+picks close on themselves. Tack is a type.
 
 `from` and `to` are what a weld runs from and to: `{face: [x,y,z], body, index}`, `{point: [x,y,z]}`
 (a corner of a part) or `{plane: "XZ"}` (or a construction plane's name), each with an `offset`,
@@ -198,9 +189,7 @@ touch; empty: half a row), or how far blended toes run out over the parts (empty
 a smooth surfacing layer ends at its edges: `square`, `run_out` (45°) or `rounded` (empty: rounded on a part, square
 on a sketch). Optional `spans` contains
 `count` (integer 1–10000), `length_mm` and `pitch_mm` (positive finite dimensions,
-accepting length expressions). Pitch is centre to centre. Supported chain fillets
-write spans into the symbol; single spans, staggered spans, butt spans and spans
-outside the geometry annotation bounds remain saved without symbol intermittency.
+accepting length expressions). Pitch is centre to centre. Chain and staggered lengths are on the symbol.
 Use the Pattern tool to repeat spot welds.
 
 Manufacturing data, all optional and saved only when set: `position` (ISO 6947
@@ -449,9 +438,8 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   `weld.status` does, which takes longer: `status` is weld.status's `status` (`built`,
   `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`, `converted`) and `status_reason` its `why`.
   `statuses: ["built"]` lists only the welds that build. Nothing is saved.
-- `execution_class` is reserved and always `null` / empty: no record holds an execution class.
-- Both sides of a two-sided weld list one set of settings today (size and spans); what is laid on
-  each can differ.
+- `execution_class` is the design's (`weld.execution_class`), `null` / empty where it has none.
+- An other side with a weld of its own lists its own type, size and spans.
 - `density_kg_m3` is the density saved with the weld, and `mass_kg` that density times the volume of
   its beads as they are built, both sides together: count it once per `id`. The penetration (`s`)
   of a fillet or an edge weld is left out: it is melted base metal, not deposited. Without a density, or

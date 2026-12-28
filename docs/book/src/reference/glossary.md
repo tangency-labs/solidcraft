@@ -1552,9 +1552,9 @@ Normal line type as "normal vector".
 
 ## Weld graphic
 
-A saved record of a weld's manufacturing settings and optional manual symbol.
-It is separate from timeline features and bodies; creating it does not add a
-solid bead or change mass properties.
+A saved weld: its settings, its picks and its symbol. It is separate from timeline features and bodies.
+Where its picks place it, its bead is built and drawn; the bead is not a body and does not change mass
+properties until it is converted to one. See [Welds](../guide/welds.md).
 
 ## Mounting plate
 

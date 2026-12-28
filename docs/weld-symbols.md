@@ -10,7 +10,7 @@ It does not implement the model-side weldment work in #4003 or symbol families #
 `Weld` has independent optional `arrow_side` and `other_side` records, all-round and field
 marks, and an optional single-line tail. Each `WeldSide` has a kind, an optional typed size,
 nominal length, optional intermittent centre-to-centre pitch and element count, and a contour.
-Supported elementary shapes are fillet, square butt and single-V butt.
+Every weld type and groove shape has its elementary sign.
 
 Fillet sizes distinguish leg, nominal throat and deep-penetration throat. A deep-penetration
 size stores **both** `total_mm` and `nominal_mm`, with total greater than nominal. Butt
