@@ -158,6 +158,12 @@ impl WeldSettings {
     /// 2026: "The row as you asked"); the notice and the weld list have the length laid. One that the joint's end cuts too
     /// is no such row: what is laid of it.
     fn uneven_rows(&self, notices: &[WeldNotice]) -> Option<Uneven> {
+        // (so do the lengths left where pieces of the path are left out: each side by itself, a notch in them too)
+        if self.other_row().is_none()
+            && let Some(laid) = crate::weld_build::pieces_laid(notices)
+        {
+            return Some(laid);
+        }
         let rows = self.rows_laid(notices);
         if self.spans.is_some() && one_row(&rows) {
             return None;
@@ -448,6 +454,15 @@ impl WeldSettings {
         };
         s.spans = built(false);
         let behind = built(true);
+        // (the side without lengths, pieces of its path left out)
+        if let Some(laid) = crate::weld_build::pieces_laid(notices) {
+            for (k, side) in ["arrow", "other"].into_iter().enumerate() {
+                let out = self.spans_of(k == 1).is_none() && self.sections.iter().any(|e| e.skip && e.other_side == (k == 1));
+                if out && laid[k].0 > 1 {
+                    tail.push(format!("{side} side in {} lengths", laid[k].0));
+                }
+            }
+        }
         if let Some(other) = &mut s.other_side {
             other.spans = Some(behind);
         }
@@ -764,6 +779,27 @@ impl WeldSettings {
             && let Some(other) = symbol.other_side.as_mut()
         {
             other.length_mm = Some(to_step(all, self.size_step(mm_per_unit)));
+        }
+        // (one side in lengths, pieces of the other's path left out: that side's own length)
+        if self.other_row().is_some()
+            && let Some(laid) = crate::weld_build::pieces_laid(notices)
+        {
+            for (k, side) in [&mut symbol.arrow_side, &mut symbol.other_side].into_iter().enumerate() {
+                if let Some(side) = side
+                    && self.spans_of(k == 1).is_none()
+                    && self.sections.iter().any(|e| e.skip && e.other_side == (k == 1))
+                {
+                    side.length_mm = Some(to_step(laid[k].1, self.size_step(mm_per_unit)));
+                }
+            }
+        }
+        if let Some(rows) = self.staggered_rows(notices, mm_per_unit) {
+            for (side, (row, _)) in [&mut symbol.arrow_side, &mut symbol.other_side].into_iter().zip(rows) {
+                let laid = WeldSettings { spans: Some(row), ..self.clone() }.own_symbol(mm_per_unit).ok().and_then(|own| own.arrow_side);
+                if let (Some(side), Some(laid)) = (side.as_mut(), laid) {
+                    (side.length_mm, side.intermittent) = (laid.length_mm, laid.intermittent);
+                }
+            }
         }
         for (side, saved) in
             [(&mut symbol.arrow_side, saved.and_then(|s| s.arrow_side.as_ref())), (&mut symbol.other_side, saved.and_then(|s| s.other_side.as_ref()))]

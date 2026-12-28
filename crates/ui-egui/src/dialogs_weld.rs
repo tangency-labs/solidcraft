@@ -976,6 +976,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             });
             state.panel.joint_paths = built.joint_paths;
             state.panel.section_runs = built.sections;
+            state.panel.pieces = built.pieces;
             state.panel.no_corners = !built.beads.is_empty() && built.corners.is_empty();
             state.panel.preview_corners = built.corners;
             (built.beads, built.course)
@@ -2347,7 +2348,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "to":p.limit_sent(true),
         // the row's lengths set on their own (6d), with the row they belong to; the tacks or
         // spots left out (pg2-4)
-        "sections":((p.in_rows(false) || p.in_rows(true) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p)),
+        "sections":p.with_pieces_off(((p.in_rows(false) || p.in_rows(true) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p))),
         "both_sides":both_sides,
         // staggered: a fillet's, an edge or a butt weld's intermittent lengths on both sides only (6b)
         "staggered":p.staggered_shown() && p.staggered,
@@ -3002,6 +3003,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
     p.sections = s.sections.clone();
     p.depths = s.depths.iter().map(|d| [d.at, d.depth].map(|mm| p.shown(mm))).collect();
+    p.take_pieces(s);
     if let Some(process) = &s.process {
         p.process = process.clone();
     }

@@ -34,7 +34,7 @@ pub fn laid_runs(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) ->
     let mut runs = Vec::new();
     for one in sides.iter().filter(|one| runs_along(one, parts)) {
         // (a run is read along a whole bead only, never along a row's lengths)
-        let found = if told || row_of(one, 0.0, false).is_none() {
+        let found = if told || (row_of(one, 0.0, false).is_none() && !one.pieces_left_out()) {
             paths(one, parts, &task, false, &built)
         } else {
             whole(&whole_of(one), parts, &task, false).map(|w| w.paths.clone()).unwrap_or_default()

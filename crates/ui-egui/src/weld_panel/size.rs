@@ -20,7 +20,7 @@ pub(in crate::weld_panel) fn leg_hint(state: &WeldPanelState) -> Option<String> 
 }
 
 /// A number as size text: three decimals at most, no trailing zeros.
-fn tidy(value: f64) -> String {
+pub(super) fn tidy(value: f64) -> String {
     let text = format!("{value:.3}");
     if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text }
 }

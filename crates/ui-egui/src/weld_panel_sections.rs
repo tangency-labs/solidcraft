@@ -12,6 +12,8 @@ use solidcraft_ui_intent::form::weld::{SizeRow, SizeSection};
 pub(super) mod chrome;
 #[path = "weld_panel/look.rs"]
 pub(super) mod look;
+#[path = "weld_panel/pieces.rs"]
+mod pieces;
 #[path = "weld_panel/projection.rs"]
 pub(super) mod projection;
 #[path = "weld_panel/size.rs"]
@@ -535,7 +537,7 @@ fn joins(sink: &mut FieldsSink<'_>, state: &WeldPanelState) {
 /// Whether the weld is laid in lengths, a From/To or intermittent ones: each has two ends, on a ring
 /// too.
 fn laid_in_lengths(state: &WeldPanelState) -> bool {
-    state.extent_built() && state.extent || state.in_rows(false) || state.in_rows(true)
+    state.extent_built() && (state.extent || !state.piece_off.is_empty()) || state.in_rows(false) || state.in_rows(true)
 }
 
 /// Whether a floating weld lies otherwise on the left of its path than on the right: a fillet's first
@@ -947,6 +949,8 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         intermittent(sink, state);
         let in_rows = state.in_rows(false) || state.in_rows(true);
         rows_edited(sink, state, in_rows);
+        let sides = pieces::sides(state);
+        pieces::rows(sink, state, &sides);
     });
 }
 
@@ -965,12 +969,14 @@ fn row_lengths(host: &mut impl ToolBody, state: &mut WeldPanelState) {
 /// The Length section of the other side's own weld: its intermittent lengths (W62 Q2; AWS A2.4:2012
 /// Figure 10(B)). From/To is both sides', under the arrow side.
 fn other_length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    let sides = pieces::sides(state);
     let Some(mut other) = state.other.take() else { return };
     if other.extent_built() {
         group_titled(host, "length", "Length", |sink| {
             intermittent(sink, &mut other);
             let in_rows = other.spans || state.in_rows(false);
             rows_edited(sink, state, in_rows);
+            pieces::rows(sink, state, &sides);
         });
     }
     state.other = Some(other);

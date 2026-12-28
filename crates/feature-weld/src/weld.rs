@@ -184,7 +184,8 @@ impl WeldSpans {
 }
 /// One length of a weld's intermittent row set on its own (6d), named by its number in the row
 /// (1: the first from the weld's start). What it leaves unset follows the row; an edit whose
-/// length the row no longer has is kept and told, not built.
+/// length the row no longer has is kept and told, not built. Of a weld that is not intermittent, a piece
+/// of its path left out ([`WeldSettings::pieces_left_out`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WeldSection {
@@ -955,6 +956,14 @@ impl WeldSettings {
         self.other_row().filter(|_| other).unwrap_or(self.spans.as_ref())
     }
 
+    /// Whether the weld leaves out pieces of its path (W33): a fillet, butt, edge or seam weld that is not
+    /// intermittent and has `sections`, each a flat or a bend of the path that is not welded, by its
+    /// number from the path's start.
+    pub fn pieces_left_out(&self) -> bool {
+        matches!(self.weld_type.as_str(), "fillet" | "butt" | "edge" | "seam")
+            && self.sections.iter().any(|section| section.skip && self.spans_of(section.other_side).is_none())
+    }
+
     /// A weld on both sides whose other side is a weld of its own (`other_side`), as two one-sided
     /// welds: the arrow side's and the other side's. All around is left to the symbol here (the
     /// builder keeps it where the other side is a hollow). None: one weld, the same on both sides.
@@ -1103,7 +1112,7 @@ impl WeldSettings {
     /// starts, not on one laid in lengths or From/To (ISO 2553:2019 4.5.2 a, 4.5.3). `all_around`
     /// still says which way those run.
     pub(crate) fn circled(&self) -> bool {
-        self.all_around && self.spans.is_none() && self.spans_of(true).is_none() && self.extent.is_none()
+        self.all_around && self.spans.is_none() && self.spans_of(true).is_none() && self.extent.is_none() && !self.pieces_left_out()
     }
 
     /// How long the weld is along its joint where that is one length and not all of it: its From/To's,
@@ -1639,9 +1648,15 @@ impl WeldSettings {
         if self.extent.is_some_and(|[from, length]| !(from.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&from) && dimension(length))) {
             return Err("a weld's From/To is a start of 0 or more and a positive length, finite".into());
         }
-        // (a tack's or a spot's are the tacks or spots left out, pg2-4)
-        if self.sections.iter().any(|section| self.spans_of(section.other_side).is_none()) && !matches!(self.weld_type.as_str(), "tack" | "spot") {
-            return Err("sections are lengths of an intermittent weld: give it spans".into());
+        // (a tack's or a spot's are the tacks or spots left out, pg2-4; without spans the pieces of the
+        // path left out, W33: nothing else is set on one)
+        let has_pieces = matches!(self.weld_type.as_str(), "fillet" | "butt" | "edge" | "seam") && self.path.is_none();
+        let piece =
+            |e: &WeldSection| has_pieces && *e == WeldSection { number: e.number, other_side: e.other_side, skip: true, ..WeldSection::default() };
+        if self.sections.iter().any(|section| self.spans_of(section.other_side).is_none() && !piece(section))
+            && !matches!(self.weld_type.as_str(), "tack" | "spot")
+        {
+            return Err("sections are lengths of an intermittent weld: give it spans; without spans each is a piece of the path (a flat or a bend) of a fillet, butt, edge or seam weld on parts, left out with skip alone".into());
         }
         for (k, section) in self.sections.iter().enumerate() {
             let shapes = [section.ends.as_deref(), section.last_end.as_deref()];

@@ -41,6 +41,12 @@ Pass that object to `weld.create`. It returns `{"id":42,"number":"W1"}`
 (the identity varies). `weld.delete` takes `{"id":42}`; both commands are
 undoable. They never open the form.
 
+A fillet, butt, edge or seam weld runs along its path in pieces: each flat and each bend
+from corner to corner, numbered from the path's start (a square post's foot has 4, a rounded
+box section's 8). `"sections":[{"number":2,"skip":true}]` without `spans` leaves piece 2 out:
+the weld stops square at its ends and that side stays bare. With `spans`, `sections` are the
+lengths of the intermittent row instead.
+
 Picks on joints that do not connect, or sketch curves that do not meet, make a
 weld each, as in the panel: all of them or none, in one undo step. The reply then
 has every id in `all`. An edit (`replace`) stays one weld.
@@ -254,7 +260,7 @@ carry the same `id`, and `side_count` says how many rows the weld has.
 - `deposited_length_mm` is the length laid. For an intermittent weld it is the sum of its lengths as
   they are laid on each side: those left out are not counted, those set on their own count as set,
   and one running past the joint's end counts up to it. For a From/To it is that stretch, no
-  further than the joint's end; for any other weld it is that side's joint length. It is not the
+  further than the joint's end; pieces of the path left out are not counted; for any other weld it is that side's joint length. It is not the
   travel summed over passes. In the CSV it is that row's side. In the JSON the weld's value is the
   sum of its sides when every side's length is known. It is `null` / empty where it is not known: a
   weld that does not build, a side that is not laid, lengths the builder could not lay as set, or

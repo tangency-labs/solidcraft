@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.weld.piece": "{number}  {length}",
+    "ui.weld.piece.bend": "{number}  {length} bend",
+    "ui.weld.piece.flat": "{number}  {length} flat",
+    "ui.weld.piece.gone": "{number}  no longer on this path",
+    "ui.weld.piece.off": "{piece}, not welded",
+    "ui.weld.pieces": "Pieces",
+    "ui.weld.pieces.other_side": "Pieces, other side"
+  },
+  "ar": {
+    "ui.weld.piece": "{number}  {length}",
+    "ui.weld.piece.bend": "{number}  {length} ثنية",
+    "ui.weld.piece.flat": "{number}  {length} مستوٍ",
+    "ui.weld.piece.gone": "{number}  لم يعد على هذا المسار",
+    "ui.weld.piece.off": "{piece}، غير ملحوم",
+    "ui.weld.pieces": "الأجزاء",
+    "ui.weld.pieces.other_side": "الأجزاء، الجانب الآخر"
+  },
+  "de": {
+    "ui.weld.piece": "{number}  {length}",
+    "ui.weld.piece.bend": "{number}  {length} Biegung",
+    "ui.weld.piece.flat": "{number}  {length} gerade",
+    "ui.weld.piece.gone": "{number}  nicht mehr auf diesem Pfad",
+    "ui.weld.piece.off": "{piece}, nicht geschweißt",
+    "ui.weld.pieces": "Teilstücke",
+    "ui.weld.pieces.other_side": "Teilstücke, Gegenseite"
+  },
+  "he": {
+    "ui.weld.piece": "{number}  {length}",
+    "ui.weld.piece.bend": "{number}  {length} כיפוף",
+    "ui.weld.piece.flat": "{number}  {length} ישר",
+    "ui.weld.piece.gone": "{number}  כבר לא במסלול הזה",
+    "ui.weld.piece.off": "{piece}, לא מרותך",
+    "ui.weld.pieces": "קטעים",
+    "ui.weld.pieces.other_side": "קטעים, הצד השני"
+  },
+  "ja": {
+    "ui.weld.piece": "{number}  {length}",
+    "ui.weld.piece.bend": "{number}  {length} 曲げ部",
+    "ui.weld.piece.flat": "{number}  {length} 平坦部",
+    "ui.weld.piece.gone": "{number}  この経路にはもうありません",
+    "ui.weld.piece.off": "{piece}、溶接なし",
+    "ui.weld.pieces": "区間",
+    "ui.weld.pieces.other_side": "区間、反対側"
+  },
+  "ko": {
+    "ui.weld.piece": "{number}  {length}",
+    "ui.weld.piece.bend": "{number}  {length} 굽힘부",
+    "ui.weld.piece.flat": "{number}  {length} 평탄부",
+    "ui.weld.piece.gone": "{number}  이 경로에 더 이상 없음",
+    "ui.weld.piece.off": "{piece}, 용접 안 함",
+    "ui.weld.pieces": "구간",
+    "ui.weld.pieces.other_side": "구간, 반대쪽"
+  },
+  "vi": {
+    "ui.weld.piece": "{number}  {length}",
+    "ui.weld.piece.bend": "{number}  {length} uốn",
+    "ui.weld.piece.flat": "{number}  {length} phẳng",
+    "ui.weld.piece.gone": "{number}  không còn trên đường này",
+    "ui.weld.piece.off": "{piece}, không hàn",
+    "ui.weld.pieces": "Các đoạn",
+    "ui.weld.pieces.other_side": "Các đoạn, mặt kia"
+  },
+  "zh": {
+    "ui.weld.piece": "{number}  {length}",
+    "ui.weld.piece.bend": "{number}  {length} 弯曲段",
+    "ui.weld.piece.flat": "{number}  {length} 平直段",
+    "ui.weld.piece.gone": "{number}  已不在此路径上",
+    "ui.weld.piece.off": "{piece}，不焊接",
+    "ui.weld.pieces": "分段",
+    "ui.weld.pieces.other_side": "分段，另一侧"
+  }
+}

@@ -346,6 +346,10 @@ pub struct WeldPanelState {
     pub section_runs: Vec<([[f64; 3]; 2], Vec<solidcraft_engine::doc::weld_fillet::PlacedSection>)>,
     /// The lengths set on their own (6d), saved with the weld.
     pub sections: Vec<solidcraft_engine::doc::weld::WeldSection>,
+    /// The pieces of the path, its flats and bends, as the preview's builder tells them (W33), and the ones
+    /// not welded, as (other side, number).
+    pub pieces: Vec<solidcraft_engine::doc::weld_build::JointPiece>,
+    pub piece_off: Vec<(bool, u32)>,
     /// The length picked in the view, as (other side, number): its drag arrows are shown.
     pub section_picked: Option<(bool, u32)>,
     /// The Instances to skip field is active: each length has a checkbox in the view.
@@ -668,6 +672,8 @@ impl Default for WeldPanelState {
             joint_paths: Vec::new(),
             section_runs: Vec::new(),
             sections: Vec::new(),
+            pieces: Vec::new(),
+            piece_off: Vec::new(),
             section_picked: None,
             skipping: false,
             both_sides: false,
@@ -1753,6 +1759,9 @@ impl WeldPanelState {
             self.skipping = false;
         }
         self.weld_type = weld_type;
+        // (another type's path may have other pieces)
+        self.pieces.clear();
+        self.piece_off.clear();
         // (set for the sign of the type before)
         self.clear_by_hand();
         self.focus_dimension = None;

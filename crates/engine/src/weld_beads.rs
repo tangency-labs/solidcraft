@@ -1164,6 +1164,9 @@ pub struct WeldPreview {
     /// The lengths of an intermittent row in space, one entry per side built, with the run they
     /// are laid along from the end they are measured from (6d, picked and dragged in the view).
     pub sections: Vec<([[f64; 3]; 2], Vec<solidcraft_doc::weld_fillet::PlacedSection>)>,
+    /// The pieces of the path of each side that has several, its flats and bends (W33), for the Weld panel to
+    /// list and leave out.
+    pub pieces: Vec<solidcraft_doc::weld_build::JointPiece>,
     /// The path's corners the Weld panel draws to be clicked (pg2 W2): each one's point, how it
     /// turns (one of [`solidcraft_doc::weld::CORNERS`]), whether it can turn another way, and
     /// whether rounded is one of its ways (W128).
@@ -1294,6 +1297,12 @@ fn preview_of(built: Result<BuiltWeld, WeldBuildRefusal>, settings: &WeldSetting
                     WeldNotice::Sections { run, sections } => Some((*run, sections.clone())),
                     _ => None,
                 })
+                .collect(),
+            pieces: built
+                .notices
+                .iter()
+                .filter_map(|n| if let WeldNotice::Pieces { pieces, .. } = n { Some(pieces.iter().copied()) } else { None })
+                .flatten()
                 .collect(),
             corners: built
                 .notices

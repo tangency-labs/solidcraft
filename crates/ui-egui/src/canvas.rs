@@ -703,6 +703,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Weld(state) if state.extent_grips.iter().any(|grip| grip.contains(p))))
         || weld_section_at(app, proj, p)
         || weld_corner_at(app, proj, p)
+        || weld_piece_at(app, proj, p)
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -959,6 +960,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     weld_extent_arrows(app, ui, painter, proj, &mut d);
     weld_sections_view(app, ui, painter, proj, &mut d);
     weld_corners_view(ui, painter, proj, &mut d);
+    weld_pieces_view(ui, painter, proj, &mut d);
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
@@ -3157,6 +3159,34 @@ fn weld_corner_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
     let corners = &state.panel.preview_corners;
     weld_corner_points(&state.panel, proj).iter().any(|&(k, at)| corners.get(k).is_some_and(|c| c.2) && corner_box(at).contains(p))
+}
+
+/// Is `p` on the number of a piece of the open Weld panel's path?
+fn weld_piece_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
+    let at = |q: [f64; 3]| proj.to_screen(Vec3::new(q[0], q[1], q[2]));
+    state.panel.pieces_in_view().into_iter().any(|(_, middle)| at(middle).is_some_and(|at| corner_box(at).contains(p)))
+}
+
+/// The pieces the Weld panel lists (W33), its path's flats and bends: each one's number on the middle of
+/// it, faint where it is not welded. A click on it is a click on its tick in the panel.
+fn weld_pieces_view(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    let t = Tokens::get();
+    for (key, middle) in state.panel.pieces_in_view() {
+        let Some(at) = proj.to_screen(Vec3::new(middle[0], middle[1], middle[2])) else { continue };
+        let on = !state.panel.piece_off.contains(&key);
+        let r = crate::motion::handle(ui, corner_box(at), egui::Id::unique("sc_weld_piece").with(key), egui::Sense::click());
+        if r.clicked() {
+            state.panel.weld_piece(key.0, key.1, !on);
+        }
+        if r.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let ink = if on { t.text } else { t.text.gamma_multiply(0.35) };
+        painter.circle(at, 8.0, t.panel, Stroke::new(1.5, if r.hovered() { t.accent } else { ink }));
+        painter.text(at, egui::Align2::CENTER_CENTER, key.1.to_string(), egui::FontId::proportional(t.font_small), ink);
+    }
 }
 
 /// The ghost corners of the Weld panel's preview (pg2 W2, decided 13 Dec): at each outside corner
