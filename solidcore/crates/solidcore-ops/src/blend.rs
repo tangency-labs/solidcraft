@@ -11988,6 +11988,7 @@ fn carried_face_indices(
 /// What stands up on a carried face (the kernel's [`solidcore::blend::carried_face::Raised`]):
 /// the edges of its feet by index, their outlines, and the bores that run down through it past the
 /// face, in the frame of the face's slab ([`CarriedFace::origin`], `along`, `across`).
+#[allow(clippy::struct_excessive_bools)] // independent findings about the face
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Raised {
     /// The face and the faces it runs on into in its own plane, by index, the face first. Empty
