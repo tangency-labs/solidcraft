@@ -3334,9 +3334,9 @@ fn diametral_taper_follows_the_run_and_reverses_after_reopening() {
         let length = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
         let taper = run(&mut s, "sketch.dimension", json!({"entities": entities, "type": kind, "value": "1:10", "text_at": [50, 30]}));
         assert_eq!(taper["expression"], "atan2((1) / 2; (10))");
-        let check = |s: &Session, x, y| {
+        let check = |s: &Session, x: f64, y: f64| {
             let end = pt(s, free);
-            assert!(end.dist(cad_values::Vec2::new(x, y)) < 1e-6, "{entities:?}: {end:?}");
+            assert!((end.x - x).abs() < 1e-6 && (end.y - y).abs() < 1e-6, "{entities:?}: {end:?}");
         };
         check(&s, 100.0, 5.0);
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
@@ -3359,13 +3359,15 @@ fn a_clockwise_taper_reports_the_signed_angle_and_can_replace_a_sector_angle() {
     run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
     run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
     let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "-1:10"}));
-    assert!((angle["measured"].as_f64().unwrap() + 0.05_f64.det_atan().to_degrees()).abs() < 1e-6);
+    // Clockwise atan(5 / 100), in degrees to the six places the command reports.
+    assert_eq!(angle["measured"], -2.862405);
     run(&mut s, "edit.undo", json!({}));
     let sector = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "text_at": [60, 30]}));
     assert!(sector["measured"].as_f64().unwrap() > 90.0);
     let name = sector["param"].as_str().unwrap();
     run(&mut s, "parameters.change", json!({"changes": {name: "1:10"}}));
-    assert!(pt(&s, "l1.end").dist(cad_values::Vec2::new(100.0, 5.0)) < 1e-6);
+    let end = pt(&s, "l1.end");
+    assert!((end.x - 100.0).abs() < 1e-6 && (end.y - 5.0).abs() < 1e-6);
 }
 
 #[test]
@@ -3378,7 +3380,13 @@ fn only_a_ratio_marks_an_angle_as_a_taper() {
     assert_eq!(angle["expression"], "slope");
     assert_eq!(sketch(&s).diametral_tapers.len(), 1);
     run(&mut s, "parameters.change", json!({"name": angle["param"], "expression": "slope = −1:10"}));
-    assert!(pt(&s, "l1.end").dist(cad_values::Vec2::new(100.0, -5.0)) < 1e-6);
+    let end = pt(&s, "l1.end");
+    assert!((end.x - 100.0).abs() < 1e-6 && (end.y + 5.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": "slope", "expression": "5 deg"}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
+    run(&mut s, "parameters.change", json!({"changes": {"slope": "1:10"}}));
+    assert_eq!(sketch(&s).diametral_tapers.len(), 1);
+    assert!((pt(&s, "l1.end").y - 5.0).abs() < 1e-6);
     run(&mut s, "parameters.change", json!({"name": angle["param"], "expression": "atan2((1) / 2; (10))"}));
     assert!(sketch(&s).diametral_tapers.is_empty());
 }
