@@ -690,6 +690,9 @@ impl Writer {
         if let Some(issue) = &b.repair_issue {
             r["repair_issue"] = serde_json::to_value(issue.as_ref()).ok()?;
         }
+        if let Some(inputs) = &b.mesh_inputs {
+            r["mesh_inputs"] = serde_json::to_value(inputs.as_ref()).ok()?;
+        }
         // The kernel body's own encoding keeps no colour names: the file's names for its paint.
         if let Some(paint) = b.body.paint() {
             let faces: Vec<Json> = paint.faces.iter().filter_map(|f| Some(json!([f.face, f.name.as_ref()?]))).collect();
@@ -1164,6 +1167,10 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
+            let own_distances = crate::pick_distances::kinds(&doc.features);
+            if !own_distances.is_empty() {
+                records["own_distances"] = json!(own_distances);
+            }
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
@@ -1421,6 +1428,10 @@ impl SavedModel {
                 let issue: kernel::ImportIssue = decode(issue).map_err(|_| bad("saved model: repair issue"))?;
                 b.repair_issue = Some(Arc::new(issue));
             }
+            if let Some(inputs) = r.get("mesh_inputs") {
+                let inputs: crate::lineage::MeshInputs = decode(inputs).map_err(|_| bad("saved model: mesh inputs"))?;
+                b.mesh_inputs = Some(Arc::new(inputs));
+            }
             if let Some(names) = r.get("paint_names")
                 && let Some(paint) = b.body.paint()
             {
@@ -1608,6 +1619,7 @@ impl SavedModel {
                     None => BTreeMap::new(),
                 },
                 first_box_pick: false,
+                exact_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
@@ -1844,6 +1856,15 @@ impl SavedModel {
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
     }
 
+    /// Whether the build that computed this model reads the distances `doc`'s features have beside
+    /// their one ([`crate::SavedWith`]) as this one does: it lists the kinds of features it read them
+    /// of. An older build keeps them in the file and builds by the one distance: its bodies are not
+    /// what the design says, and are neither adopted nor kept as saved.
+    pub fn reads_own_distances(&self, doc: &Document) -> bool {
+        let kinds = crate::pick_distances::kinds(&doc.features);
+        self.records.get("own_distances").map_or(kinds.is_empty(), |read| *read == json!(kinds))
+    }
+
     /// Whether this model was saved while the checks of its features or imports still ran
     /// ([`Model::saved_unchecked`]): a file writes it as another build's model, and an open never
     /// compares a rebuild with it.
@@ -1880,6 +1901,14 @@ impl SavedModel {
                 .ok_or_else(|| bad("saved model: state")),
             None => Ok(Arc::new(ModelState::default())),
         }
+    }
+
+    /// How long the features whose state the file left out took to evaluate (ms), one whose time is not
+    /// known as 100 ms: about what [`Model::adopt`] takes to evaluate them again.
+    pub fn left_out_ms(&self) -> f64 {
+        let features = self.records.get("features").and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
+        let left_out = features.iter().filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("state").is_none());
+        left_out.map(|f| f.get("ms").and_then(Json::as_f64).filter(|t| t.is_finite() && *t > 0.0).unwrap_or_else(|| crate::eval::cost_ms(0.0))).sum()
     }
 
     /// The state after each feature, by its place in the timeline: `None` for one the file has no
@@ -1942,6 +1971,18 @@ impl SavedModel {
     /// it is what the design shows and is kept whatever it costs, so there is nothing sound left
     /// to keep.
     pub fn thinned_without(&self, pieces: &[Vec<(usize, usize)>], budget: usize, unusable: &[bool]) -> Option<(SavedModel, Vec<usize>, usize)> {
+        self.thinned_within(pieces, usize::MAX, budget, unusable)
+    }
+
+    /// [`Self::thinned_without`] whose bodies also take at most `body_budget` of the `budget` bytes: a
+    /// file has a limit of its own for them (#41291).
+    pub fn thinned_within(
+        &self,
+        pieces: &[Vec<(usize, usize)>],
+        body_budget: usize,
+        budget: usize,
+        unusable: &[bool],
+    ) -> Option<(SavedModel, Vec<usize>, usize)> {
         let list = |key: &str| self.records.get(key).and_then(Json::as_array);
         let (features, states, model_bodies) = (list("features")?, list("states")?, list("model_bodies")?);
         let (names, sketches) = (list("names")?, list("sketches")?);
@@ -2013,6 +2054,8 @@ impl SavedModel {
         let named_faces = list("named_faces")?.clone();
         let mut used =
             [&surface_sheets, &threads, &key_sets, &named_faces].iter().flat_map(|l| bytes(l.as_slice())).fold(0usize, |t, b| t.saturating_add(b));
+        // Of those, what the bodies take.
+        let mut bodies_used = 0usize;
         // Per model body: whether it, or a body its rounds were made on, cannot be stored.
         let any_unusable = unusable.contains(&true);
         let bad: Vec<bool> =
@@ -2048,11 +2091,12 @@ impl SavedModel {
                     records = records.saturating_add(*sketch_bytes.get(k)?);
                 }
             }
-            let total = adds.values().fold(used.saturating_add(records), |t, b| t.saturating_add(*b));
-            if total > budget && s != last {
+            let added = adds.values().fold(0usize, |t, b| t.saturating_add(*b));
+            let (total, bodies) = (used.saturating_add(records).saturating_add(added), bodies_used.saturating_add(added));
+            if (total > budget || bodies > body_budget) && s != last {
                 continue;
             }
-            used = total;
+            (used, bodies_used) = (total, bodies);
             stored.extend(adds.into_keys());
             for &m in state_bodies.get(s)? {
                 *kept_bodies.get_mut(m)? = true;
@@ -2167,6 +2211,9 @@ impl SavedModel {
         }
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
+        }
+        if let Some(kinds) = self.records.get("own_distances") {
+            records["own_distances"] = kinds.clone();
         }
         if let Some(version) = self.records.get("move_records") {
             records["move_records"] = version.clone();
@@ -2294,6 +2341,9 @@ impl Model {
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));
+        }
+        if !saved.reads_own_distances(doc) {
+            return Err(bad("saved model: distances of their own need reevaluation"));
         }
         // A model saved before a modelled tapped hole kept its thread record lists none.
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
