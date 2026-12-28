@@ -540,7 +540,7 @@ crates/engine/src/cmd/face.rs:face_groups dot=1
 crates/engine/src/cmd/face.rs:face_is_planar dot=1
 crates/engine/src/cmd/face.rs:sketch_of_face dot=1
 crates/engine/src/cmd/face.rs:sketch_of_faces dot=1
-crates/engine/src/cmd/features.rs:Session::mirror_meets cross=2,dot=1,normalized=2
+crates/engine/src/cmd/features.rs:Session::mirror_contact cross=2,dot=1,normalized=2
 crates/engine/src/cmd/features.rs:auto_operation_in dot=2
 crates/engine/src/cmd/features.rs:axis_dir_form normalized=1
 crates/engine/src/cmd/features.rs:axis_line_exprs normalized=1

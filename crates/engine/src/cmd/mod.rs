@@ -203,6 +203,7 @@ pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub use features::HEAD_GAP_MM;
 pub(crate) use features::MAX_LOFT_CONNECTORS;
+pub use features::MirrorContact;
 pub(crate) use features::PLANE_FORMS;
 pub(crate) use features::active_ancestor_frame;
 pub(crate) use features::and_list;
