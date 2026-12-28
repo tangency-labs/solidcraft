@@ -486,6 +486,8 @@ mod tests {
         h.frames(6);
         let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
         let sheet = d.sheets[0].id;
+        // Drawn here: until the view is drawn beside the window, a point has no line to snap to.
+        assert!(drawing_scene::line_at(&mut h.app.session, sheet, Vec2::new(150.0, 145.0), 0.25).unwrap().is_some());
         let objects = solidcraft_engine::drawing_scene::build(&h.app.session, &d, sheet).unwrap().objects;
         (h, sheet, front, objects)
     }
