@@ -1,4 +1,5 @@
 use super::*;
+use cad_values::Vec3;
 use serde_json::json;
 
 #[test]
