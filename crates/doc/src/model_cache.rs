@@ -428,6 +428,7 @@ struct BodyKey {
     source_name: Option<String>,
     source_transform: [u64; 16],
     support_frame: Option<[[u64; 4]; 4]>,
+    origin: Option<crate::BodyOrigin>,
     split_from: Option<String>,
     separated_from: Option<(String, u64)>,
 }
@@ -457,6 +458,7 @@ impl BodyKey {
             source_name: b.source_name.clone(),
             source_transform,
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
+            origin: b.origin,
             split_from: b.split_from.clone(),
             separated_from: b.separated_from.clone(),
         }
@@ -683,6 +685,9 @@ impl Writer {
         }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
+        }
+        if let Some(origin) = &b.origin {
+            r["origin"] = json!(origin);
         }
         if b.transferred {
             r["transferred"] = json!(true);
@@ -1197,6 +1202,11 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
+            // Its bodies say which frame or connector they come from: not in a model taken from an
+            // older release's and never evaluated since.
+            if doc.features.iter().any(|f| crate::body_origin::gives_origins(&f.kind)) && self.results.iter().all(|r| r.state.origins_known()) {
+                records["body_origin_records"] = json!(1);
+            }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
                 records["rib_new_body_records"] = json!(1);
             }
@@ -1427,6 +1437,7 @@ impl SavedModel {
                 b.support_frame = Some(std::sync::Arc::new(m));
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
+            b.origin = r.get("origin").map(decode).transpose().map_err(|_| bad("saved model: origin"))?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
             b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
             // Older saved models keep none: their pieces read as bodies of their own until the
@@ -1687,6 +1698,7 @@ impl SavedModel {
                 named_faces.insert(*feature, points.clone());
             }
             let mut st = ModelState {
+                origins_unknown: self.records.get("body_origin_records").is_none(),
                 merged_mirror_pieces: match s.get("merged_mirror_pieces") {
                     Some(v) => {
                         let map: BTreeMap<String, String> = decode(v).map_err(invalid)?;
@@ -2326,6 +2338,9 @@ impl SavedModel {
         }
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
+        }
+        if let Some(version) = self.records.get("body_origin_records") {
+            records["body_origin_records"] = version.clone();
         }
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();

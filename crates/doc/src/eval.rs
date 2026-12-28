@@ -131,6 +131,9 @@ pub struct ModelBody {
     pub feature: u64,
     /// Sketch line that produced this frame member, independent of its current body name.
     pub(crate) frame_member_line: Option<Arc<str>>,
+    /// The Frame Member or Endplate Connector it comes from, also as a piece or a copy
+    /// ([`crate::body_origin`]).
+    pub(crate) origin: Option<crate::BodyOrigin>,
     // Timeline snapshots are cloned before meshes are requested. Share the cell itself so
     // meshing any snapshot also warms every unchanged copy of this body.
     /// The box of the body's display mesh ([`ModelBody::mesh_bounds`]), worked out once: framing
@@ -634,6 +637,7 @@ impl ModelBody {
             body,
             feature,
             frame_member_line: None,
+            origin: None,
             mesh: Arc::new(MeshCell::default()),
             bounds: Arc::new(OnceLock::new()),
             joint_faces: Arc::new(OnceLock::new()),
@@ -2781,6 +2785,9 @@ pub struct ModelState {
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
     pub(crate) mating: BTreeMap<u64, Arc<crate::end_plate_mating::MatingReport>>,
+    /// Read from, or built on, a model saved before its bodies' origins were
+    /// ([`ModelState::origins_known`]).
+    pub(crate) origins_unknown: bool,
     /// The output body names and piece selectors made by a plane trim preview, by feature id.
     pub plane_trim_pieces: BTreeMap<u64, Vec<(String, PlaneTrimPiece)>>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
@@ -3023,6 +3030,7 @@ impl ModelState {
             net_sheets,
             tab_slots,
             living_hinges,
+            origins_unknown,
             mating,
             plane_trim_pieces,
             grown,
@@ -3073,6 +3081,7 @@ impl ModelState {
             net_sheets: net_sheets.clone(),
             tab_slots: tab_slots.clone(),
             living_hinges: living_hinges.clone(),
+            origins_unknown: *origins_unknown,
             mating: mating.clone(),
             plane_trim_pieces: plane_trim_pieces.clone(),
             grown: grown.clone(),
@@ -3354,6 +3363,7 @@ impl ModelState {
                 }
             }
         }
+        crate::body_origin::note(self, before, doc, f);
         // Keep the target bodies of no-op or metadata-only modifying features (e.g. a Combine
         // whose dynamic `tool_features` resolved to 0 tools, an identity Move/Scale/Align, or a
         // SheetPerforate whose holes live in `surface_sheets`) associated with the feature so

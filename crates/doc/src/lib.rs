@@ -11,6 +11,8 @@ pub mod appearance_pack;
 mod assembly;
 pub mod bend_notes;
 pub mod blob;
+mod body_origin;
+pub use body_origin::BodyOrigin;
 mod body_transfer;
 mod body_transfer_sheet;
 pub mod bom;

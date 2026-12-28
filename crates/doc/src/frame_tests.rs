@@ -1349,3 +1349,231 @@ fn joint_plate_checks_name_a_member_without_holes() {
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
     assert!(!checks.iter().any(|c| c.text.starts_with("No holes fit")), "{checks:?}");
 }
+
+/// Each body's name with the step it came from and, for a plate, its end.
+type Origins = Vec<(String, Option<(u64, Option<usize>)>)>;
+
+fn origins(st: &crate::ModelState) -> Origins {
+    let mut out: Origins = st.bodies.iter().map(|b| (b.name.clone(), b.origin().map(|o| (o.step, o.end)))).collect();
+    out.sort();
+    out
+}
+
+fn wanted(rows: &[(&str, Option<(u64, Option<usize>)>)]) -> Origins {
+    let mut out: Origins = rows.iter().map(|(n, o)| (n.to_string(), *o)).collect();
+    out.sort();
+    out
+}
+
+fn add_step(doc: &mut crate::Document, step: serde_json::Value) -> u64 {
+    doc.add_feature(serde_json::from_value(step).unwrap(), None).unwrap()
+}
+
+/// A design with one 40 square tube `T`, 600 long along X, and its Frame Member's id.
+fn one_tube() -> (crate::Document, u64) {
+    let mut doc = crate::Document::new("origins");
+    let id = tube_along(&mut doc, "T", [[0.0, 0.0], [600.0, 0.0]], serde_json::json!({}));
+    (doc, id)
+}
+
+fn tube_along(doc: &mut crate::Document, name: &str, line: [[f64; 2]; 2], extra: serde_json::Value) -> u64 {
+    crate::end_plate::tests::add_member(doc, line, crate::end_plate::tests::tube(), name, extra)
+}
+
+/// An Endplate Connector with face plates on both ends of `T`.
+fn add_plates(doc: &mut crate::Document, direction: crate::end_cap::Direction) -> u64 {
+    use crate::end_plate::tests::{connector, e, end_at, rect};
+    let st = evaluated(doc).state();
+    let ends = vec![end_at(doc, &st, "T", cad_values::Vec3::X, 0.0, 1), end_at(doc, &st, "T", cad_values::Vec3::X, 600.0, 2)];
+    let face = crate::end_plate::FacePlate { plate: rect(-50.0, 50.0, -50.0, 50.0, 12.0), slot: e("0") };
+    let kind = connector(doc, &st, ends, rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], Some(face), direction);
+    doc.add_feature(kind, None).unwrap()
+}
+
+fn evaluated(doc: &crate::Document) -> crate::Model {
+    let mut model = crate::Model::new();
+    model.evaluate(doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    model
+}
+
+/// `doc`'s bodies come from `want`, evaluated and read back from its saved model, whole and with
+/// only its final state.
+fn check_origins(what: &str, doc: &crate::Document, want: &[(&str, Option<(u64, Option<usize>)>)]) {
+    let model = evaluated(doc);
+    let want = wanted(want);
+    assert_eq!(origins(&model.state()), want, "{what}");
+    let saved = model.saved(doc).unwrap_or_else(|| panic!("{what}: not saved"));
+    assert_eq!(origins(&crate::Model::adopt(doc, &saved).unwrap().state()), want, "{what}, reopened");
+    assert_eq!(origins(&crate::Model::adopt_final_only(doc, &saved).unwrap().state()), want, "{what}, final state only");
+}
+
+/// A box that cuts through everything from `x` to `x + 20`.
+fn cut_across(x: f64) -> serde_json::Value {
+    serde_json::json!({"type": "box", "corner": [x, -80, -80], "length": "20", "width": "160", "height": "160", "operation": "cut"})
+}
+
+fn copies_along_y(count: u32, spacing: u32) -> serde_json::Value {
+    serde_json::json!({"type": "rectangular", "dir1": [0, 1, 0], "count1": count.to_string(), "spacing1": spacing.to_string()})
+}
+
+#[test]
+fn each_body_knows_the_step_it_came_from() {
+    use crate::end_cap::Direction::{Inward, Outward};
+    use serde_json::json;
+    let plane = |name: &str, d: u32| json!({"type": "offset", "base": {"type": "origin", "name": name}, "distance": d.to_string()});
+    let (doc, id) = one_tube();
+    let own = Some((id, None));
+    check_origins("a tube", &doc, &[("T", own)]);
+
+    for direction in [Inward, Outward] {
+        let (mut doc, _) = one_tube();
+        let ep = add_plates(&mut doc, direction);
+        let (first, second) = (Some((ep, Some(0))), Some((ep, Some(1))));
+        let rows = [("T", own), ("EP-1.1", first), ("EP-1.1 FP", first), ("EP-1.2", second), ("EP-1.2 FP", second)];
+        check_origins("plates", &doc, &rows);
+        // A slot along X at the tube's middle height cuts the first end's two plates in two.
+        add_step(&mut doc, json!({"type": "box", "corner": [-40, -60, -5], "length": "65", "width": "120", "height": "10", "operation": "cut"}));
+        check_origins("plates cut in two", &doc, &[&rows[..], &[("EP-1.1 (1)", first), ("EP-1.1 FP (1)", first)]].concat());
+    }
+
+    let (mut doc, _) = one_tube();
+    add_step(&mut doc, cut_across(300.0));
+    check_origins("a cut tube", &doc, &[("T", own), ("T (1)", own)]);
+    add_step(&mut doc, cut_across(100.0));
+    let three = origins(&evaluated(&doc).state());
+    assert!(three.len() == 3 && three.iter().all(|(_, o)| *o == own), "a tube cut twice: {three:?}");
+
+    let (mut doc, _) = one_tube();
+    add_step(&mut doc, json!({"type": "split", "body": "T", "plane": plane("YZ", 200)}));
+    check_origins("Split Body", &doc, &[("T", own), ("T (1)", own)]);
+    add_step(&mut doc, cut_across(400.0));
+    check_origins("Split Body, then a cut", &doc, &[("T", own), ("T (1)", own), ("T (2)", own)]);
+
+    let tubes: [(&str, _); 3] = [("T", own), ("T (2)", own), ("T (3)", own)];
+    for join in [false, true] {
+        for of_step in [false, true] {
+            let what = format!("join {join}, of the step {of_step}");
+            let picked = |id: u64| if of_step { (json!([id]), json!([])) } else { (json!([]), json!(["T"])) };
+            let (mut doc, id) = one_tube();
+            let (features, bodies) = picked(id);
+            add_step(&mut doc, json!({"type": "pattern", "features": features, "bodies": bodies, "pattern": copies_along_y(3, 100), "join": join}));
+            check_origins(&format!("a pattern, {what}"), &doc, &tubes);
+            let (mut doc, id) = one_tube();
+            let (features, bodies) = picked(id);
+            add_step(&mut doc, json!({"type": "mirror", "features": features, "bodies": bodies, "plane": plane("XZ", 100), "combine": join}));
+            check_origins(&format!("a mirror, {what}"), &doc, &tubes[..2]);
+        }
+    }
+    for (copy, want) in [(false, &tubes[..1]), (true, &tubes[..2])] {
+        let (mut doc, _) = one_tube();
+        add_step(&mut doc, json!({"type": "move", "bodies": ["T"], "translate": ["0", "100", "0"], "copy": copy}));
+        check_origins("a move", &doc, want);
+    }
+
+    // A second frame's tube, coped onto the first's.
+    let (mut doc, _) = one_tube();
+    let second = tube_along(&mut doc, "B", [[300.0, 0.0], [300.0, 400.0]], json!({"fit_ends": true, "coped": true}));
+    let of_second = Some((second, None));
+    check_origins("coped", &doc, &[("T", own), ("B", of_second)]);
+    let row = json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": "2", "spacing1": "100"});
+    add_step(&mut doc, json!({"type": "pattern", "features": [second], "pattern": row}));
+    check_origins("the coped frame patterned", &doc, &[("T", own), ("B", of_second), ("B (2)", of_second)]);
+}
+
+/// A joined Pattern over tubes of two frames whose copies touch across them makes one body, with
+/// the first's name and step; the pieces past the first, made of both, can't say which.
+#[test]
+fn a_body_made_from_two_frames_has_no_origin() {
+    let (mut doc, id) = one_tube();
+    let second = tube_along(&mut doc, "B", [[700.0, 0.0], [900.0, 0.0]], serde_json::json!({}));
+    let row = serde_json::json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": "2", "spacing1": "350"});
+    add_step(&mut doc, serde_json::json!({"type": "pattern", "features": [], "bodies": ["T", "B"], "pattern": row, "join": true}));
+    let st = evaluated(&doc).state();
+    for (name, origin) in origins(&st) {
+        let want = match name.as_str() {
+            "T" => Some((id, None)),
+            "B" => Some((second, None)),
+            _ => None,
+        };
+        assert_eq!(origin, want, "{name}: {:?}", origins(&st));
+    }
+    // A cut takes the two in one: the piece comes off one body, but that body was made of both.
+    let joined = serde_json::json!({"type": "combine", "target": "T", "tools": ["B"], "operation": "join"});
+    let (mut doc, id) = one_tube();
+    tube_along(&mut doc, "B", [[500.0, 0.0], [900.0, 0.0]], serde_json::json!({"corner": "none"}));
+    add_step(&mut doc, joined);
+    check_origins("joined into the first", &doc, &[("T", Some((id, None)))]);
+}
+
+#[test]
+fn an_unrelated_body_has_no_origin() {
+    use serde_json::json;
+    for operation in ["join", "cut", "intersect"] {
+        let (mut doc, id) = one_tube();
+        let block = json!({"type": "box", "corner": [250, -50, -50], "length": "100", "width": "100", "height": "100", "operation": "new_body"});
+        let block = add_step(&mut doc, block);
+        doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+        check_origins("a box", &doc, &[("T", Some((id, None))), ("Block", None)]);
+        add_step(&mut doc, json!({"type": "combine", "target": "Block", "tools": ["T"], "operation": operation}));
+        let got = origins(&evaluated(&doc).state());
+        assert!(got.iter().all(|(_, origin)| origin.is_none()), "{operation} with a tube as the tool: {got:?}");
+    }
+    // The material a cut keeps is a new body, as for its material today.
+    let (mut doc, id) = one_tube();
+    let cut = add_step(&mut doc, cut_across(300.0));
+    doc.feature_mut(cut).unwrap().keep_removed = true;
+    check_origins("kept material", &doc, &[("T", Some((id, None))), ("T (1)", Some((id, None))), ("Body1", None)]);
+}
+
+/// `saved` as a release before origins were saved wrote it.
+fn without_origins(mut saved: crate::SavedModel) -> crate::SavedModel {
+    saved.records.as_object_mut().unwrap().remove("body_origin_records");
+    for body in saved.records["model_bodies"].as_array_mut().unwrap() {
+        body.as_object_mut().unwrap().remove("origin");
+    }
+    saved
+}
+
+#[test]
+fn an_older_saved_model_says_its_origins_are_unknown() {
+    let (mut doc, id) = one_tube();
+    let ep = add_plates(&mut doc, crate::end_cap::Direction::Outward);
+    let made = |doc: &crate::Document| -> Vec<String> {
+        evaluated(doc).state().bodies.iter().filter(|b| b.feature == ep).map(|b| b.name.clone()).collect()
+    };
+    let names = made(&doc);
+    doc.feature_mut(ep).unwrap().body_names = names;
+    add_step(&mut doc, cut_across(300.0));
+    let model = evaluated(&doc);
+    assert!(model.state().origins_known());
+    let saved = model.saved(&doc).unwrap();
+    assert!(crate::Model::adopt(&doc, &saved).unwrap().state().origins_known());
+
+    let old = crate::Model::adopt(&doc, &without_origins(saved)).unwrap();
+    assert_eq!(old.last_recomputed, 0, "an older model is taken as it is");
+    let st = old.state();
+    assert!(!st.origins_known());
+    // What a step made itself is told from the step; the piece the cut split off is not.
+    let got: Vec<(String, u64, Option<usize>)> = st.body_origins(&doc).into_iter().map(|(n, o)| (n, o.step, o.end)).collect();
+    let row = |n: &str, step, end| (n.to_string(), step, end);
+    assert_eq!(
+        got,
+        [row("EP-1.1", ep, Some(0)), row("EP-1.1 FP", ep, Some(0)), row("EP-1.2", ep, Some(1)), row("EP-1.2 FP", ep, Some(1)), row("T", id, None)]
+    );
+    // Saved again without an evaluation it still says so.
+    let again = old.saved(&doc).unwrap();
+    assert!(!crate::Model::adopt(&doc, &again).unwrap().state().origins_known());
+}
+
+/// A design without a frame, saved by an older release, knows the origins of a frame made in it now.
+#[test]
+fn a_first_frame_in_an_older_design_has_known_origins() {
+    let mut doc = crate::Document::new("older");
+    add_step(&mut doc, serde_json::json!({"type": "box", "corner": [0, 500, 0], "length": "10", "width": "10", "height": "10"}));
+    let saved = without_origins(evaluated(&doc).saved(&doc).unwrap());
+    let mut model = crate::Model::adopt(&doc, &saved).unwrap();
+    tube_along(&mut doc, "T", [[0.0, 0.0], [600.0, 0.0]], serde_json::json!({}));
+    model.evaluate(&doc);
+    assert!(model.state().origins_known());
+}
