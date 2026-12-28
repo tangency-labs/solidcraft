@@ -31,15 +31,16 @@
 //! # Not covered
 //!
 //! Planar faces and straight joints only (curved ones follow the foot blend, #22031, #22284).
-//! The throat for the ISO limit is read as at 90° (legs / √2). A gap that changes
+//! The throat for the ISO limit is read off the legs at the corner's own angle. A gap that changes
 //! along the joint gives one section, its legs grown by the largest gap (the notice names both
 //! ends); where it grows past the standard's limit the bead stops there, in an ISO document at the
 //! size asked. Along several joints, a corner is wrapped only where the part's corner edge lies square
 //! to both beads (a box's corner, a tab's); a slanted one is left open. Spans are not built here.
 
-use crate::weld_build::in_halves;
-use crate::weld_fillet::FilletFace;
+use crate::weld_build::{TOUCH, direct, fillet_size, grows, in_halves, thick_beside, throat_per_leg};
+use crate::weld_fillet::{FilletFace, FilletNotice as CrownNotice, FilletSize, crown_told};
 use cad_geom::det::DetMath;
+use cad_geom::plate_layout::seg_distance;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{
@@ -164,6 +165,9 @@ pub struct FilletBetween {
     pub legs: f64,
     /// What the user is told.
     pub notices: Vec<FilletNotice>,
+    /// What is told of a convex face as on parts that touch (W376), and of a throat the gap takes from (W641), each with the
+    /// place of its joint in the ones given.
+    pub crown: Vec<(usize, CrownNotice)>,
 }
 
 /// The fillet weld of `legs` (equal legs, mm) in `joint`, an inside corner found between `parts`
@@ -268,7 +272,7 @@ pub fn fillet_weld_between_joints_shaped(
     let mut silent = f64::INFINITY;
     let mut own = Vec::new();
     for j in joints {
-        let [gap, _] = bands(parts, j, even(legs), settings, level, zone)?;
+        let [gap, _] = bands(parts, j, even(legs), options, settings, level, zone)?;
         silent = silent.min(gap.silent);
         // (a bead reaches no further than the limit, [`within_limit`])
         let most = j.gap[0].max(j.gap[1]);
@@ -402,6 +406,8 @@ struct Bead {
     body: Body,
     legs: f64,
     notices: Vec<FilletNotice>,
+    /// What is told of its convex face ([`crown_told`]) and of its throat across the gap.
+    crown: Vec<CrownNotice>,
     /// The joint's faces: the face the edge lies against, then the rising face.
     faces: [PartFace; 2],
     /// The outward normals of `faces`.
@@ -505,12 +511,23 @@ fn root_line(joint: &FoundJoint, [n, m]: [[f64; 3]; 2], zone: f64) -> Result<([[
 
 /// The root gap's and the overlap's bands `settings`' standard gives `joint` at `level` for
 /// `legs`, read at the thinner of its parts there (the zone tolerance where it gives none).
-fn bands(parts: [&Body; 2], joint: &FoundJoint, legs: f64, settings: &WeldSettings, level: Level, zone: f64) -> Result<[Band; 2]> {
+fn bands(
+    parts: [&Body; 2],
+    joint: &FoundJoint,
+    legs: f64,
+    options: &FillOptions,
+    settings: &WeldSettings,
+    level: Level,
+    zone: f64,
+) -> Result<[Band; 2]> {
     let [n, m] = joint_normals(parts, joint)?;
     let [on, rising] = joint.faces;
-    let thickness = [thickness(parts[on.part], on.face, n, joint, zone)?, thickness(parts[rising.part], rising.face, m, joint, zone)?];
+    let thickness = [thickness(parts[on.part], on.face, [n, m], joint)?, thickness(parts[rising.part], rising.face, [m, n], joint)?];
     let t = thickness.into_iter().flatten().fold(f64::INFINITY, f64::min);
-    let sizes = Sizes { t, reach: Some(legs), ..Sizes::default() };
+    // (the throat of the legs laid, legs / √2 in a square corner only, less what the face dips)
+    let dip = if let Contour::Concave { depth } = options.face { depth } else { 0.0 };
+    let a = (legs * throat_per_leg(n, m) - dip).max(0.0);
+    let sizes = Sizes { t, a: Some(a), reach: Some(legs), ..Sizes::default() };
     let band = |d: Deviation| -> Band {
         settings.tolerance(Joint::Fillet, d, sizes, level).unwrap_or(Band {
             silent: zone,
@@ -589,7 +606,7 @@ fn bead(
     let o = [0.0; 3];
 
     // the root gap and an overlap, by the weld's standard
-    let [gap, overlap] = bands(parts, joint, even(legs), settings, level, zone)?;
+    let [gap, overlap] = bands(parts, joint, even(legs), options, settings, level, zone)?;
     let mut notices = Vec::new();
     let mut size = asked;
     // the standard's limit holds whatever silent band the user set, judged by the joint's own gap
@@ -742,7 +759,25 @@ fn bead(
         notices.extend(told.into_iter().map(FilletNotice::HalfLowered));
         region = laid.ok_or(FilletRefusal::Invalid("a face on each half that runs past the bead's toes: make them lower"))?;
     }
-    let mut body = if ends == [End::Square; 2] {
+    let family = Family::of_weld(&settings.symbol_standard, settings.quality.as_deref());
+    let mut crown = crown_told((family, level), faced, &face, angle);
+    // (blended toes run out along the parts)
+    crown.retain(|n| run <= 0.0 || !matches!(n, CrownNotice::ToeAngleUnderStandard { .. }));
+    // the throat left from the rising part's own edge, where the gap takes some of it: legs that do not grow, or grown in a
+    // corner that is not square. A crown is no throat: no farther than the line between the toes
+    if let Ok(FilletSize::Throat(asked)) = fillet_size(settings) {
+        let chord = Seg2::Line { a: on_base, b: on_web };
+        let laid = region.outer.segs.iter().filter(|seg| [corner, web_from].iter().all(|&p| seg_distance(seg, p) > zone));
+        let throat = |from: Vec2| laid.clone().chain([&chord]).map(|seg| seg_distance(seg, from)).fold(f64::INFINITY, f64::min);
+        let (closed, left) = (throat(corner), throat(web_from));
+        if closed - left > GAP_SLACK && asked - left > GAP_SLACK {
+            let at = joint.path[usize::from(g1 > g0)];
+            crown.push(CrownNotice::ThroatAcrossGap { joint: 1, throat: left, asked, gap: g0.max(g1), at });
+        }
+    }
+    let mut body = if let Some(followed) = follow {
+        followed
+    } else if ends == [End::Square; 2] {
         extrude_planar_regions(&frame, std::slice::from_ref(&region), 0.0, length)?
     } else {
         // the same section along the same line, its ends shaped as a floating fillet's
@@ -807,7 +842,11 @@ fn stretches(
     }
     notices.push(FilletNotice::CutAway { cut: cut_to - cut_from, kept });
     let (legs, faces, normals, ends, axes, section) = (first.legs, first.faces, first.normals, first.ends, first.axes, first.section.clone());
-    Ok(Bead { body, legs, notices, faces, normals, ends, axes, section })
+    let mut crown = first.crown.clone();
+    // (the gap may be wider under the other one)
+    let others = beads.iter().skip(1).flat_map(|b| &b.crown);
+    crown.extend(others.filter(|n| matches!(n, CrownNotice::ThroatAcrossGap { .. })).cloned());
+    Ok(Bead { body, legs, notices, crown, faces, normals, ends, axes, section })
 }
 
 /// The planes square to a leg's face (normal `n`) along its straight edges through the joint's
@@ -972,22 +1011,14 @@ fn up_face(along: [f64; 3], m: [f64; 3], n: [f64; 3], air: [f64; 3]) -> Result<[
     Ok(if sense >= 0.0 { up } else { affine::parallelogram_point(o, up, o, -1.0, 0.0) })
 }
 
-/// How thick `body` is under its planar face `face` (outward normal `n`) near the joint's
-/// middle: the first two faces a ray in along `-n` meets from 1 mm above the face. `None` where
-/// it cannot be read (the ray misses).
-fn thickness(body: &Body, face: usize, n: [f64; 3], joint: &FoundJoint, zone: f64) -> Result<Option<f64>> {
+/// How thick `body` is under its planar face `face` (outward normal `n`, the other face's `other`) near the joint's
+/// middle, clear of a foot cut at a slant there ([`thick_beside`]). `None` where it cannot be read.
+fn thickness(body: &Body, face: usize, [n, other]: [[f64; 3]; 2], joint: &FoundJoint) -> Result<Option<f64>> {
     let o = [0.0; 3];
     let mid = affine::parallelogram_point(o, joint.path[0], joint.path[1], 0.5, 0.5);
-    // onto the face's plane, then 1 mm out over it, a little into the air
+    // onto the face, a little into the air
     let foot = body.closest_to_point(&[face], &[], affine::parallelogram_point(mid, joint.air, o, 1.0, 0.0))?;
-    let Some(foot) = foot else { return Ok(None) };
-    let from = affine::parallelogram_point(foot.to, n, o, 1.0, 0.0);
-    let down = affine::parallelogram_point(o, n, o, -1.0, 0.0);
-    let hits = body.face_hits_by_ray(from, down)?;
-    Ok(match hits.as_slice() {
-        [top, under, ..] if top.face == face && under.distance - top.distance > zone => Some(under.distance - top.distance),
-        _ => None,
-    })
+    Ok(foot.and_then(|foot| thick_beside(body, face, foot.to, n, other)))
 }
 
 #[cfg(test)]

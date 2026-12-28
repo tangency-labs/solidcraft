@@ -3,20 +3,24 @@
 //! want a foot that lies on the other part all along, so for them alone the foot is carried on down to
 //! the other part, as over a gap ([`super::carried`]). The parts are only read and nothing moves. The
 //! bead lies where the wall carried on meets the other part, the root under it left open, both legs
-//! grown by the widest gap and the user told. Where the other part falls away further than a fillet may
-//! bridge, the foot is left without a bead and the user is told how much of it.
+//! grown by the widest gap and the user told. Where the other part falls away further than the document's
+//! standard lets a fillet bridge, the bead stops, in an ISO document at the size asked ([`grows`]), and the
+//! user is told how much of the foot has none ([`bare_told`]). The rest is a flare-bevel groove, which the
+//! notice does not say: no Butt weld is built there yet (`weld_flare` wants a straight wall over the round).
+//! So does the bead of a round foot that opens past that limit because it leans on a flat face, or was cut to fit
+//! a round part and stands wedged on it ([`to_the_limit`], W889).
 
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, BoolOp};
 
 use super::{
-    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, curved, distance_within,
-    distances, dot, edge_samples, fillet_leg, level, named, other_side_added, picked, plate_thickness, round_joint, run_length, vsub,
+    Asking, BuiltWeld, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, carried, curved, distance_within,
+    distances, dot, edge_samples, fillet_leg, named, other_side_added, picked, plate_thickness, round_joint, run_length, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
-use crate::weld_fillet_apart::FilletNotice;
 use crate::weld_joints::{GapLimit, max_gap};
-use crate::weld_tolerance::{Deviation, Joint, Sizes};
+use crate::weld_plug::inner_point;
+use crate::weld_tolerance::Family;
 
 const IN_LENGTHS: WeldBuildRefusal = WeldBuildRefusal::NotBuiltYet(
     "lengths, or a start and an end, on a fillet round a foot that stands partly off a rounded edge: weld it along its whole length",
@@ -167,8 +171,29 @@ fn roots(foot: &Foot, parts: &[(&str, &Body)], reached: &Body, walls: &[usize], 
     kept.iter().any(|r| r.gap > TOUCH).then_some(kept)
 }
 
+/// Whether the legs of `s` grow by the gap under them, as across every gap past the standard's silent band.
+/// Not where the bead `stops` at an ISO document's limit: it keeps the size asked there (AlexanderMech, 22 Dec
+/// 2026). AWS D1.1:2000 5.22.1 asks the larger leg for every opening past 1.6 mm.
+pub(crate) fn grows(s: &WeldSettings, stops: bool) -> bool {
+    !stops || Family::of(&s.symbol_standard) == Family::Aws
+}
+
+/// What the user is told where `bare` of the `whole` length round the foot of part `name` has no bead, part
+/// `floor` falling away there past `limit`. `None` for less than a millimetre.
+pub(super) fn bare_told(s: &WeldSettings, [bare, whole]: [f64; 2], [name, floor]: [&str; 2], limit: &GapLimit) -> Option<WeldNotice> {
+    let open = if s.all_around { format!("{}: ", curved::STAYS_OPEN) } else { String::new() };
+    let size = if grows(s, true) { "" } else { " The bead stops there and keeps the size asked." };
+    (bare > 1.0).then(|| {
+        WeldNotice::Curved(format!(
+            "{open}{bare:.0} mm of the {whole:.0} mm round the foot of {name} carries no bead: {floor} falls away there by more than the \
+             {:.2} mm {} allows.{size}",
+            limit.mm, limit.source
+        ))
+    })
+}
+
 /// The length of the line through `pts` as seen along `down`.
-fn seen_length(pts: &[Vec3], down: [f64; 3]) -> f64 {
+pub(super) fn seen_length(pts: &[Vec3], down: [f64; 3]) -> f64 {
     let step = |w: &[Vec3]| {
         let d = vsub(arr(w[1]), arr(w[0]));
         let along = dot(d, down);
@@ -211,38 +236,18 @@ fn laid(
     let mut asked = WeldSettings { all_around: false, both_sides: false, side: "arrow".into(), ..s.clone() };
     asked.picks.remove("start");
     asked.picks.insert("line".to_owned(), line);
-    let mut told = Vec::new();
-    let largest = roots.iter().map(|r| r.gap).fold(0.0, f64::max);
-    let leg = fillet_leg(s)?;
-    let sizes = Sizes { t: thickness.unwrap_or(f64::INFINITY), reach: Some(leg), ..Sizes::default() };
-    if let Some(band) = s.tolerance(Joint::Fillet, Deviation::Gap, sizes, level(s))
-        && largest > band.silent + GAP_SLACK
-    {
-        for (key, by) in [("a", largest / std::f64::consts::SQRT_2), ("z", largest), ("z1", largest), ("z2", largest)] {
-            if let Some(v) = asked.size.get_mut(key) {
-                *v += by;
-            }
-        }
-        told.push(WeldNotice::FilletApart(FilletNotice::Gap {
-            smallest: 0.0,
-            largest,
-            band: band.silent,
-            standard: band.source,
-            asked: leg,
-            legs: leg + largest,
-        }));
-    }
     let edges = parts[foot.part].1.edge_faces_and_points();
     let feet = super::open_foot::in_one_plane(parts[foot.part].1, &edges, foot.face as u32);
     let of_rim = |fs: &[u32]| fs.iter().any(|f| feet.contains(f)) && fs.iter().any(|&f| walls.contains(&(f as usize)));
     let whole: f64 = edges.iter().filter(|(fs, _)| of_rim(fs)).map(|(_, pts)| seen_length(pts, foot.down)).sum();
     let bare = whole - roots.iter().map(|r| r.length).sum::<f64>();
-    if bare > 1.0 {
-        told.push(WeldNotice::Curved(format!(
-            "{bare:.0} mm of the {whole:.0} mm round the foot of {name} carries no bead: {} falls away there by more than the {:.2} mm {} allows.",
-            parts[foot.floor].0, limit.mm, limit.source
-        )));
+    let stops = bare_told(s, [bare, whole], [name, parts[foot.floor].0], limit);
+    let mut told = Vec::new();
+    if grows(s, stops.is_some()) {
+        let largest = roots.iter().map(|r| r.gap).fold(0.0, f64::max);
+        told.extend(carried::grown(&mut asked, [0.0, largest], thickness.unwrap_or(f64::INFINITY), fillet_leg(s)?));
     }
+    told.extend(stops);
     let now: Vec<(&str, &Body)> = parts.iter().enumerate().map(|(i, &(name, body))| (name, if i == foot.part { reached } else { body })).collect();
     let _asking = Asking::start(&now);
     let joint = curved::joint(&asked, &now, None)?;

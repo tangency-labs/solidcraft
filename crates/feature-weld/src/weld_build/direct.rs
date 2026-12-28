@@ -4,11 +4,12 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::track::{self, Track};
+use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, PointClass, face_surface, levels_along_direction, revolve, transform};
 
-use super::{Ring, StraightCorner, TOUCH, arr, corner_with_openings, cross, dot, joint_faces, ring_foot, vadd, vscale, vsub, vunit};
+use super::{MARK_HEIGHT, Ring, StraightCorner, TOUCH, arr, corner_with_openings, cross, dot, joint_faces, ring_foot, vadd, vscale, vsub, vunit};
 use crate::weld::WeldSettings;
 use crate::weld_fillet::{FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, FootJoint, OutsideCorner, OutsideCorners, foot_told};
 use crate::weld_joints::DEFAULT_REACH_MM;
@@ -28,6 +29,9 @@ pub(super) const BESIDE: f64 = 2.0 * TOUCH;
 const LEAST: f64 = 0.1;
 /// The share of its leg at which a toe is asked whether it lies on its part.
 pub(crate) const TOE_ASKED: f64 = 0.98;
+/// A plate's side that goes no more than this along the joint for each mm out is square to it.
+const SQUARE_SIDE: f64 = 1e-3;
+
 /// The stretches of a straight joint between `ends` (along the unit `along` from `root`) that both
 /// `bodies` lie beside, each across its own way in `ways` ([`stretches`]).
 pub(super) fn straight_runs(bodies: [&Body; 2], root: [f64; 3], along: [f64; 3], ways: [[f64; 3]; 2], ends: [f64; 2]) -> Option<Vec<[f64; 2]>> {
@@ -127,6 +131,11 @@ pub(super) fn over(slits: &[[f64; 2]], angle: f64) -> bool {
 /// own) or bends away from it smoothly (a box section's rounded edge under a tube: no opening), or an
 /// edge cannot be read: the kernel's bead then.
 fn stretches(on: [(&Body, Track); 2], ends: Option<[f64; 2]>, least: f64) -> Option<Vec<[f64; 2]>> {
+    stretches_within(on, ends, least, TOUCH)
+}
+
+/// [`stretches`], a part lying beside the joint where a face of it is within `near` of the line there.
+fn stretches_within(on: [(&Body, Track); 2], ends: Option<[f64; 2]>, least: f64, near: f64) -> Option<Vec<[f64; 2]>> {
     let mut cuts = Vec::new();
     for (body, track) in &on {
         cuts.extend(crossings(body, track)?);
@@ -144,7 +153,7 @@ fn stretches(on: [(&Body, Track); 2], ends: Option<[f64; 2]>, least: f64) -> Opt
             [0.5 * (a + b), a + step, b - step].map(|t| Vec3::from(track.at(t)))
         };
         let asked: Vec<Vec3> = pieces.iter().flat_map(places).collect();
-        let found = body.points_within_faces(&asked, TOUCH).ok().filter(|found| found.len() == asked.len())?;
+        let found = body.points_within_faces(&asked, near).ok().filter(|found| found.len() == asked.len())?;
         for (held, (found, asked)) in held.iter_mut().zip(found.chunks(3).zip(asked.chunks(3))) {
             let (&[middle, start, end], Some(&p)) = (found, asked.first()) else { return None };
             if !middle && (start || end || !matches!(body.classify_point(p), Ok(PointClass::Outside))) {
@@ -202,6 +211,167 @@ pub(super) fn outline(body: &Body, face: usize, along: impl Fn([f64; 3]) -> f64)
     Some(farthest.into_iter().map(|(e, _)| e).collect())
 }
 
+/// The outline of face `face` of `body` ([`outline`]) as lines on the face: how far along the straight joint
+/// through `root` along the unit `along` each point lies, and how far out from it along the unit `way`.
+pub(super) fn outline_beside(body: &Body, face: usize, [root, along, way]: [[f64; 3]; 3]) -> Option<Vec<Vec<[f64; 2]>>> {
+    let line = Track::Straight { root, along, way, off: 0.0 };
+    let edges = body.edge_faces_and_points();
+    let on = |p: &Vec3| {
+        let [t, out, _] = line.place(arr(*p));
+        [t, out]
+    };
+    let of = outline(body, face, |p| line.place(p)[0])?;
+    Some(of.into_iter().filter_map(|e| edges.get(e as usize)).map(|(_, points)| points.iter().map(on).collect()).collect())
+}
+
+/// Whether face `face` of `body` is a wall standing on a floor of normal `m`, its foot along the straight joint
+/// through `root` along the unit `along`.
+pub(crate) fn stands(body: &Body, face: usize, m: [f64; 3], on: [[f64; 3]; 2]) -> bool {
+    foot_beside(body, face, on, |n| dot(n, m) < -0.999)
+}
+
+/// Whether an edge of face `face` of `body` lies on the straight joint through `root` along the unit `along`, beside a
+/// flat face whose normal `looks` as asked.
+fn foot_beside(body: &Body, face: usize, [root, along]: [[f64; 3]; 2], looks: impl Fn([f64; 3]) -> bool) -> bool {
+    let side = face as u32;
+    let on_joint = |p: &Vec3| {
+        let w = vsub(arr(*p), root);
+        let off = vsub(w, vscale(along, dot(w, along)));
+        dot(off, off) <= TOUCH * TOUCH
+    };
+    let beside = |f: &u32| matches!(face_surface(body, *f as usize), Some(FaceSurface::Plane { normal, .. }) if looks(arr(normal.vec())));
+    body.edge_faces_and_points()
+        .iter()
+        .any(|(faces, points)| faces.contains(&side) && points.iter().all(on_joint) && faces.iter().any(|f| *f != side && beside(f)))
+}
+
+/// How far out from its foot wall `face` of `body` (as [`stands`] has it, `None` for any other face) still
+/// reaches at an end of its joint that its outline falls to from more than `leg` out: a gusset's nose. That is
+/// the wall's own shape and no opening in it: the size that fits there is laid (W133). In one part with the other face
+/// only a point there, where no leg fits (W797): at a nose the leg follows the wall's edge ([`super::plate_edge`]).
+pub(crate) fn nose(body: &Body, face: usize, m: [f64; 3], [root, along, way]: [[f64; 3]; 3], ends: [f64; 2], leg: f64) -> Option<f64> {
+    let apart = stands(body, face, m, [root, along]);
+    if !apart && !foot_beside(body, face, [root, along], |n| dot(n, m) > 0.999) {
+        return None;
+    }
+    let edges = outline_beside(body, face, [root, along, way])?;
+    let low = track::falls_to_end(&edges, ends, leg, TOUCH)?;
+    // (a face that goes on past the joint is the plate: the bead is cut along its side, [`ended_by_sides`])
+    (apart || low <= TOUCH && edges.iter().flatten().all(|p| p[1] >= -TOUCH)).then_some(low)
+}
+
+/// How far out from the straight joint through `root` along the unit `along` face `face` of `body` reaches along the
+/// unit `way`, openings in it apart: to its own edge, one at a slant to its near end ([`track::ledge`]). Edges no
+/// more than `tol` out lie on the joint. `None` where the face has no outline to read.
+pub(crate) fn own_edge(body: &Body, face: usize, on: [[f64; 3]; 3], ends: [f64; 2], tol: f64) -> Option<f64> {
+    Some(track::ledge(&outline_beside(body, face, on)?, ends, tol))
+}
+
+/// Whether it is the shape of face `face` of `body` itself, and no opening in it, that takes the toe of a leg `leg`
+/// out from the joint off it: the one place that says so, for parts that touch and parts a gap apart. Then the size
+/// that fits is laid: at a wall that falls to a low end ([`nose`]). Along a plate's own edge the leg follows it
+/// ([`super::plate_edge`]); where it cannot, beside one that [`slants`]: [`super::plate_edge::narrows`]. `m`: the other
+/// face's normal; `on`, `ends`: the joint, as [`nose`] has it.
+pub(crate) fn runs_off(body: &Body, face: usize, m: [f64; 3], on: [[f64; 3]; 3], ends: [f64; 2], leg: f64) -> bool {
+    nose(body, face, m, on, ends, leg).is_some()
+}
+
+/// Whether the own outer edge of face `face` of `body` runs in under a toe `leg` out all along the joint: a plate 10
+/// wide beside it at one end and 50 at the other. The size that fits its narrow end is laid; a notch, or a corner
+/// cut off the plate, is an opening (AlexanderMech, 24 Dec). Not one that comes in to the joint itself (a round plate).
+pub(super) fn slants(body: &Body, face: usize, on: [[f64; 3]; 3], ends: [f64; 2], leg: f64) -> bool {
+    let edge = || track::ledge_along(&outline_beside(body, face, on)?, ends, TOUCH);
+    edge().is_some_and(|edge| edge > MARK_HEIGHT && edge + TOUCH < leg)
+}
+
+/// A straight side of a plate that a straight joint crosses at an angle: the joint ends at it, and the bead, whose toe
+/// would hang past it, is cut along it (AlexanderMech, 24 Dec).
+#[derive(Clone)]
+pub(super) struct PlateSide {
+    /// Which end of the joint it is, 0 the start.
+    end: usize,
+    /// How far along the joint it crosses, and how far along it goes for each mm out.
+    at: f64,
+    per: f64,
+    /// Through it, square to the plate, looking to the bead.
+    plane: Plane,
+}
+
+impl PlateSide {
+    /// Whether it is the joint's end `end`.
+    pub(super) fn is_at(&self, end: usize) -> bool {
+        self.end == end
+    }
+
+    /// Takes the stretches `runs` of the joint between `ends` up to it, where they stop only as the plate does so near the
+    /// joint as it is asked at ([`BESIDE`]).
+    pub(super) fn runs_up(&self, runs: &mut [[f64; 2]], ends: [f64; 2]) {
+        let near = (self.per * BESIDE).abs() + 2.0 * LEAST;
+        let run = if self.end == 0 { runs.first_mut() } else { runs.last_mut() };
+        if let (Some(run), Some(&own)) = (run.and_then(|run| run.get_mut(self.end)), ends.get(self.end))
+            && (*run - own).abs() <= near
+        {
+            *run = own;
+        }
+    }
+}
+
+/// `ends`, how far two parts reach along the straight joint through `root` along the unit `along`, only up to where it
+/// runs out over a straight side of one of the `faces` at an angle; and the sides that lean in over it, which
+/// the bead is cut along ([`cut_along`]). `ways`: the unit way out over each face.
+pub(super) fn ended_by_sides(
+    bodies: [&Body; 2],
+    faces: [usize; 2],
+    [root, along]: [[f64; 3]; 2],
+    ways: [[f64; 3]; 2],
+    mut ends: [f64; 2],
+) -> ([f64; 2], Vec<PlateSide>) {
+    let mut sides = Vec::new();
+    for ((body, face), way) in bodies.into_iter().zip(faces).zip(ways) {
+        let Some(edges) = outline_beside(body, face, [root, along, way]) else { continue };
+        for (end, (side, inward)) in track::sides_across(&edges, ends, TOUCH).into_iter().zip([1.0, -1.0]).enumerate() {
+            let (Some([at, per]), Some(own)) = (side.filter(|[_, per]| per.abs() > SQUARE_SIDE), ends.get_mut(end)) else { continue };
+            // (the joint may end short of it: then it is no more than a corner the toe runs past)
+            if inward * (at - *own) < -TOUCH {
+                continue;
+            }
+            if inward * (at - *own) > 0.0 {
+                *own = at;
+            }
+            let looking = vscale(vsub(along, vscale(way, per)), inward);
+            if inward * per > 0.0
+                && let Some(plane) = Plane::from_normal(Vec3::from(vadd(root, vscale(along, at))), looking)
+            {
+                sides.push(PlateSide { end, at, per, plane });
+            }
+        }
+    }
+    (ends, sides)
+}
+
+/// `bead` cut along `sides`; `None` where nothing is left of it.
+pub(super) fn cut_along(bead: Body, sides: &[PlateSide]) -> Option<Body> {
+    sides.iter().try_fold(bead, |bead, side| solidcraft_kernel::half_space(&bead, &side.plane, true).ok()?.0)
+}
+
+/// The stretch `[from, to]` of a joint without what of it lies beside `sides` nearer than [`BESIDE`] out.
+fn clear_of([mut from, mut to]: [f64; 2], sides: &[PlateSide]) -> [f64; 2] {
+    for side in sides {
+        let at = side.at + side.per * BESIDE;
+        if side.end == 0 { from = from.max(at + 2.0 * HAIR) } else { to = to.min(at - 2.0 * HAIR) }
+    }
+    [from, to]
+}
+
+/// Whether a side of the plate `face` of `body` that the joint runs out over leans in over it under a toe `leg` out: past
+/// it the toe hangs in the air, where the bead is not cut along it.
+pub(crate) fn leans_in(body: &Body, face: usize, on: [[f64; 3]; 3], ends: [f64; 2], leg: f64) -> bool {
+    let Some(edges) = outline_beside(body, face, on) else { return false };
+    // (the plate's own ends: at an opening the toe may run on over it)
+    let mut sides = track::sides_across(&edges, [f64::NEG_INFINITY, f64::INFINITY], TOUCH).into_iter().zip(ends).zip([1.0, -1.0]);
+    sides.any(|((side, end), inward)| side.is_some_and(|[at, per]| (at - end).abs() <= TOUCH && inward * per * leg > TOUCH))
+}
+
 /// Which of the `pieces` of `line` lie on `body`, or in its material where its face rises past the line (a web's
 /// root radius). `None` where the kernel gives no answer.
 fn lying(body: &Body, line: &Track, pieces: &[[f64; 2]]) -> Option<Vec<bool>> {
@@ -225,6 +395,17 @@ pub(crate) fn rests(body: &Body, [root, along, toe]: [[f64; 3]; 3], ends: [f64; 
     let (Some(first), Some(last)) = (held.first(), held.last()) else { return Some(false) };
     let to_ends = first[0] <= ends[0] && last[1] >= ends[1];
     Some(held.iter().any(over) && (to_ends || !off()))
+}
+
+/// Whether `body` lies all along beside the straight joint `length` long from `root` along the unit `along`, on
+/// its side `way`: no opening goes right through the joint.
+pub(super) fn lies_beside(body: &Body, [root, along, way]: [[f64; 3]; 3], length: f64) -> bool {
+    let line = Track::Straight { root, along, way, off: BESIDE };
+    let held = || {
+        let pieces = track::pieces(crossings(body, &line)?, Some([0.0, length]), LEAST);
+        lying(body, &line, &pieces)
+    };
+    held().is_some_and(|held| !held.is_empty() && held.iter().all(|held| *held))
 }
 
 /// [`rests`] of the toe that runs along the circle `line` of radius `radius`, over the arcs `runs`.
@@ -333,7 +514,8 @@ pub(crate) fn lengths_ended(
     let [(p, n), (q, m)] = [flat(on[0])?, flat(on[1])?];
     // (an opening beside the lines is no matter, one right through the joint under a line is: `leg_held`)
     let c = corner_with_openings([p, q], [(on[0].0, on[0].1, n), (on[1].0, on[1].1, m)], &named, size, face, None, false)?;
-    if !height_fits(&c, face) {
+    // (its leg follows the plate's edge somewhere: cut from the whole bead, [`super::lengths`])
+    if c.follow.is_some() || !height_fits(&c, face) {
         return None;
     }
     // each line as how far along the corner it runs
@@ -353,8 +535,9 @@ pub(crate) fn lengths_ended(
     if spans.windows(2).any(|w| w[1][0] - w[0][1] < TOUCH) {
         return None;
     }
+    let clear = |span: [f64; 2]| Some(clear_of(span, &c.sides)).filter(|[from, to]| to - from > LEAST);
     let held = |span: [f64; 2]| (0..2).all(|i| leg_held(parts[on[i].0], on[i].1, &c, c.toes[i], span));
-    if !spans.iter().all(|&span| span[1] - span[0] > LEAST && held(span)) {
+    if !spans.iter().all(|&span| clear(span).is_some_and(held)) {
         return None;
     }
     let turned = lines.first().is_some_and(|line| dot(vsub(line[1], line[0]), c.along) < 0.0);
@@ -373,7 +556,7 @@ pub(crate) fn lengths_ended(
         };
         pieces.push(piece);
     }
-    solidcraft_kernel::ops::join_pieces(pieces).ok()?
+    cut_along(solidcraft_kernel::ops::join_pieces(pieces).ok()??, &c.sides)
 }
 
 /// [`straight_lengths`] round the ring where a round part stands square on a flat face (`on`: the
@@ -571,6 +754,13 @@ pub(super) fn told(
             // (and whether both faces go on past the bead at an end: an opening there stops it)
             let mut past = [true; 2];
             for (part, face, n) in on {
+                // (over a plate's side that the joint crosses at an angle the plate ends, though it goes on beside the bead)
+                let sides =
+                    outline_beside(parts[part].1, face, [root, along, cross(n, along)]).map(|edges| track::sides_across(&edges, [lo, hi], TOUCH));
+                let ended = sides.map_or([false; 2], |[first, last]| {
+                    let at = |side: Option<[f64; 2]>, end: f64| side.is_some_and(|[at, per]| per.abs() > SQUARE_SIDE && (at - end).abs() <= TOUCH);
+                    [at(first, lo), at(last, hi)]
+                });
                 let across = cross(n, along);
                 let mut reach = [f64::INFINITY, f64::NEG_INFINITY];
                 for (faces, points) in parts[part].1.edge_faces_and_points() {
@@ -583,7 +773,7 @@ pub(super) fn told(
                         edges_along.push(at.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], p| [lo.min(p[0]), hi.max(p[0])]));
                     }
                 }
-                past = [past[0] && reach[0] < lo - TOUCH, past[1] && reach[1] > hi + TOUCH];
+                past = [past[0] && !ended[0] && reach[0] < lo - TOUCH, past[1] && !ended[1] && reach[1] > hi + TOUCH];
             }
             // (one edge as long as the joint: the joint is that edge, whatever runs on past it)
             let whole = edges_along.iter().any(|e| (e[0] - lo).abs() <= TOUCH && (e[1] - hi).abs() <= TOUCH);
@@ -639,6 +829,7 @@ pub(super) fn told(
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
         level,
         concavity: s.tolerances.get(Deviation::Concavity.key()).copied(),
+        convexity: s.tolerances.get(Deviation::Convexity.key()).copied(),
         second: None,
     };
     let foot = FootJoint { lean, at, bodies: [0, usize::from(!one_part)], faces: [on[0].1, on[1].1] };

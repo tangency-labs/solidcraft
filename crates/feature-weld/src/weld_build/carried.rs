@@ -40,6 +40,8 @@ const CLOSED: f64 = 2e-6;
 /// the user is told of the gap.
 pub(super) struct Closed {
     pub(super) asked: WeldSettings,
+    /// Each part closed up, with the one it was closed up to.
+    pairs: Vec<[usize; 2]>,
     bodies: Vec<Body>,
     told: Option<WeldNotice>,
     /// The other feet in the plane of the one carried on that were not, each told where no bead lies on it.
@@ -253,6 +255,7 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
         }
         on_round |= matches!(open.by, By::Seat(_));
         bodies[open.pair[0]] = body;
+        pairs.push(open.pair);
     }
     let ([smallest, largest], t) = widest?;
     // (All around is off for the whole weld then: the other feet picked are run round side by side as well, on the arrow side)
@@ -294,6 +297,79 @@ pub(super) fn grown(asked: &mut WeldSettings, [smallest, largest]: [f64; 2], t: 
         told = Some(WeldNotice::FilletApart(gap));
     }
     told
+}
+
+/// What is left of the throat of the fillet `s` across the gap between the parts `pair`, where that is less than asked (W641).
+/// The bead `built`, sized as `asked`, lies on the first of them closed up to the other one: its throat is read from that
+/// part's own edge. Where the parts open wider along the joint too, at the place told for that. `None` for a weld sized by
+/// its legs, made smaller to fit, or with a size of its own on each side.
+/// shortcut: along a straight edge the gap is read at three places, the outer two a twentieth in from its corners.
+pub(super) fn throat_told(
+    s: &WeldSettings,
+    asked: &WeldSettings,
+    parts: &[(&str, &Body)],
+    pair: [usize; 2],
+    built: &BuiltWeld,
+) -> Option<WeldNotice> {
+    let (Ok(FilletSize::Throat(own)), Ok(FilletSize::Throat(laid))) = (fillet_size(s), fillet_size(asked)) else { return None };
+    let smaller = |n: &WeldNotice| matches!(n, WeldNotice::SizeReduced { .. } | WeldNotice::LegCapped { .. });
+    if s.sides_apart().is_some() || built.notices.iter().any(smaller) {
+        return None;
+    }
+    let [body, other] = pair.map(|i| parts[i].1);
+    let wider = built.notices.iter().filter_map(|n| match n {
+        WeldNotice::Fillet(SizeNotice::ThroatThinner { throat, at, .. }) => Some((*throat, *at)),
+        _ => None,
+    });
+    let wider = wider.min_by(|a, b| a.0.total_cmp(&b.0));
+    let near_bead = |p: P3| built.bodies.iter().any(|bead| !box_beyond(bead, p, GAP_SLACK));
+    let on_bead = |p: P3| built.bodies.iter().any(|bead| distance_within(bead, p, GAP_SLACK) <= GAP_SLACK);
+    // (on each edge under the bead: the place, the gap there and what it takes)
+    let mut places: Vec<(P3, f64, f64)> = Vec::new();
+    for (e, (faces, points)) in body.edge_faces_and_points().into_iter().enumerate() {
+        let points: Vec<P3> = match (wider, points.as_slice()) {
+            (Some((_, near)), _) => body.closest_to_point(&[], &[e], near).ok().flatten().map(|c| c.to).into_iter().collect(),
+            (None, &[a, b]) => [0.05, 0.5, 0.95].map(|t| vadd(arr(a), vscale(vsub(arr(b), arr(a)), t))).to_vec(),
+            (None, [_, inner @ .., _]) => inner.iter().map(|&p| arr(p)).collect(),
+            _ => continue,
+        };
+        let points: Vec<Vec3> = points.into_iter().filter(|&p| near_bead(p)).map(Vec3::from).collect();
+        let gaps = distances(other, &points);
+        let mut open: Vec<(P3, f64)> =
+            points.iter().map(|&p| arr(p)).zip(gaps).filter(|(_, gap)| (GAP_SLACK..=DEFAULT_REACH_MM).contains(gap)).collect();
+        open.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let widest = open.into_iter().filter(|&(p, _)| on_bead(p)).find_map(|(p, gap)| Some((p, gap, taken(body, &faces, p, other)?)));
+        places.extend(widest);
+    }
+    let (closed, (at, gap, lost)) = match wider {
+        Some((throat, near)) => {
+            let off = |p: P3| to_segment(p, [near; 2]);
+            let place = places.into_iter().min_by(|a, b| off(a.0).total_cmp(&off(b.0)))?;
+            // (the root lies under that place, down the wall, which leans 45 degrees at most: farther off the parts touch there)
+            (off(place.0) <= 2.0 * place.1).then_some((throat, place))?
+        }
+        None => (laid, places.into_iter().max_by(|a, b| a.2.total_cmp(&b.2))?),
+    };
+    let throat = closed - lost;
+    (own - throat > GAP_SLACK).then_some(WeldNotice::Fillet(SizeNotice::ThroatAcrossGap { joint: 1, throat, asked: own, gap, at }))
+}
+
+/// How much less a bead's throat is from `p`, on an edge between `faces` of `body`, than from the corner that body makes closed
+/// up to `other`: the one face looks at `other`, and the bead's leg lies along the second one. `None` on any other edge.
+fn taken(body: &Body, faces: &[u32], p: P3, other: &Body) -> Option<f64> {
+    let &[f, g] = faces else { return None };
+    let normal = |face: u32| body.face_normal_at(face as usize, p.into()).ok().flatten();
+    let (f, g) = (normal(f)?, normal(g)?);
+    let to = Vec3::from(vunit(vsub(nearest_point(other, p)?.1, p))?);
+    let (foot, wall) = if lean(f, to) >= lean(g, to) { (f, g) } else { (g, f) };
+    if lean(foot, to) < 0.5 {
+        return None;
+    }
+    let down = less_along(to, wall, 1.0)?;
+    let hits = other.face_hits_by_ray(p, arr(down)).ok()?;
+    let root = hits.first()?;
+    let seat = other.face_normal_at(root.face, root.point.into()).ok().flatten()?;
+    Some(cad_geom::crowned_face::chord_nearer(wall, seat, root.distance))
 }
 
 /// Whether the bar in the hole of `open` comes out of its far mouth.

@@ -547,7 +547,8 @@ const ENDS_TOO_LONG: &str = "a span shorter than its two ends need";
 type LaidGroup = ([End; 2], Vec<[f64; 2]>, Stretches);
 
 /// Told where [`shaped_or_square`] shaped the ends of a length within what there is of it.
-const ENDS_SHORTENED: &str = "Lengths too short for whole tapered or rounded ends at this size: their ends are shorter and meet in the middle.";
+pub(crate) const ENDS_SHORTENED: &str =
+    "Lengths too short for whole tapered or rounded ends at this size: their ends are shorter and meet in the middle.";
 /// Told where it left them square.
 const ENDS_SQUARED: &str = "Lengths too short for their tapered or rounded ends are built with square ends.";
 
@@ -771,6 +772,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         let tee = range.iter().any(|a| outside(FILLET_T_DEGREES, a.to_degrees())) && run_is_tee(weld.part, run);
         let beta = run.faces.and_then(|[f, g]| tube_beta(weld.part, f, weld.part, g));
         angles.push(JointAngle { angle, range, joint, tee, beta });
+        notices.extend(run_thinner(weld.part, run, face, joint, [angle, range[1]]));
         if let Some((at, faces)) = run_sides(weld.part, run) {
             sides.push(JointSides { joint, angle, at, faces });
         }
@@ -2248,6 +2250,25 @@ pub(crate) fn aws_edge_leg(t: f64) -> f64 {
     if t < 6.0 { t } else { t - 1.6 }
 }
 
+/// What is told of joint `joint`, whose legs are a throat's where its faces are `angle` apart (radians), at the place
+/// they open widest, `most`: the legs stay, the throat is less there (W598). `None` for a weld sized by its legs.
+fn thinner_along(size: Size, face: BeadFace, joint: usize, angle: f64, (most, at): (f64, [f64; 3])) -> Option<FilletNotice> {
+    let Size::Throat(asked) = size else { return None };
+    let (legs, _) = bead::legs_and_throat(size, angle, face)?;
+    let (_, throat) = bead::legs_and_throat(Size::Legs(legs), most, face)?;
+    (asked - throat > crate::weld_build::GAP_SLACK).then_some(FilletNotice::ThroatThinner { joint, throat, asked, at })
+}
+
+/// [`thinner_along`] for the bead `run` of `part`, its faces `angle` apart at its middle and `widest` at most. Not past
+/// the angle a fillet runs to: the bead stops there, which is told.
+fn run_thinner(part: &Body, run: &Run, face: BeadFace, joint: usize, [angle, widest]: [f64; 2]) -> Option<FilletNotice> {
+    if !matches!(run.size, Size::Throat(_)) || widest <= angle || widest.to_degrees() > MAX_TUBE_FILLET_DEGREES + ANGLE_SLACK {
+        return None;
+    }
+    let range = bead::angle_range(part, run.edge, run.faces).ok()?;
+    thinner_along(run.size, face, joint, angle, range.most)
+}
+
 /// The size notices of each joint in `sides`, once per joint ([`FilletNotice::ThroatUnderMinimum`]
 /// in ISO documents, none for ISO 10042 (aluminium) welds, [`FilletNotice::LegUnderMinimum`] and [`FilletNotice::LegPastEdge`] in AWS
 /// ones), the legs and throat of `size` with the face `face` at the joint's angle, as the
@@ -2997,6 +3018,40 @@ mod tests {
         assert_eq!(got.notices, vec![FilletNotice::OtherSideIsAnotherEdge { joint: 1 }]);
     }
 
+    /// W27, 24 Dec: a notch 1 mm wide in the base's edge comes to 30 mm from the web's left foot, once between
+    /// two of the places the kernel reads a toe at (every 3.125 mm along the 100 mm joint) and once over the
+    /// one at 50. With legs of 35 on both feet both beads are built whole, 2 x 35 x 35 / 2 along 100 mm =
+    /// 122500 mm3, and the left one, the second picked, is told with a place in the notch. With legs of 29
+    /// nothing is told.
+    #[test]
+    fn a_toe_over_a_notch_keeps_its_legs_wherever_the_notch_lies_and_is_told_k027() {
+        for from in [51.0, 49.5] {
+            let notch = box_solid(Vec3::new(-1.0, from, -1.0), Vec3::new(15.0, from + 1.0, 11.0)).unwrap();
+            let part = solidcraft_kernel::boolean(&tee(), &notch, BoolOp::Cut).unwrap().unwrap();
+            let picks = vec![FilletPick::Edge([55.0, 60.0, 10.0]), FilletPick::Edge([45.0, 60.0, 10.0])];
+            let toes = |leg: f64| {
+                let got = fillet_weld(&weld(&part, picks.clone(), FilletSize::Legs([leg; 2]), FilletFace::Flat)).unwrap();
+                close(got.body.volume_at(1e-9).unwrap(), leg * leg * 100.0, &format!("a notch at {from}, legs of {leg}"));
+                got.notices.into_iter().filter(|n| matches!(n, FilletNotice::ToeNotProved { .. })).collect::<Vec<_>>()
+            };
+            let told = toes(35.0);
+            // (for the message: which of the two faces, the web's or the base's, a place not known is told for)
+            let by_legs = |legs: [f64; 2]| {
+                let got = fillet_weld(&weld(&part, picks.clone(), FilletSize::Legs(legs), FilletFace::Flat));
+                got.map(|got| got.notices)
+            };
+            let near = from - 1e-3..from + 1.001;
+            assert!(
+                matches!(told.as_slice(), [FilletNotice::ToeNotProved { joint: 2, at: Some([x, y, z]) }]
+                    if (10.0..15.001).contains(x) && near.contains(y) && (z - 10.0).abs() < 1e-3),
+                "a notch at {from}: {told:?}; legs of 35 and 20: {:?}, of 20 and 35: {:?}",
+                by_legs([35.0, 20.0]),
+                by_legs([20.0, 35.0])
+            );
+            assert_eq!(toes(29.0), []);
+        }
+    }
+
     /// W376 (22 Dec): the toe angle of ISO 5817 level B (110 degrees) and C (100) is told, never built to.
     /// 1 high on legs of 6 leaves the parts at 135 - 2 atan(1 / (3 √2)) = 108.475 degrees, on legs of 4 at
     /// 135 - 2 atan(1 / (2 √2)) = 96.058, over level D's 90. Nothing for aluminium or in an AWS document. A half
@@ -3701,6 +3756,18 @@ mod tests {
                 if (beta - 0.5).abs() < 1e-9 && *limit == MAX_FILLET_BETA && *source == TUBE_FILLET_BETA)),
             "{square:?}"
         );
+    }
+
+    /// W598: a throat of 3 has legs of 3 root 2 at a right angle; where the faces open to 110 degrees those leave
+    /// 3 root 2 cos 55 = 2.4335. Nothing is told where they close, nor of a weld sized by its legs.
+    #[test]
+    fn a_throat_is_less_where_the_legs_stay_in_a_wider_corner_w598() {
+        let right = std::f64::consts::FRAC_PI_2;
+        let told = |size: Size, degrees: f64| thinner_along(size, BeadFace::Arc(0.0), 2, right, (degrees.to_radians(), [1.0, 2.0, 3.0]));
+        let Some(FilletNotice::ThroatThinner { joint: 2, throat, asked, at }) = told(Size::Throat(3.0), 110.0) else { panic!("not told") };
+        assert!((throat - 2.4335).abs() < 1e-4 && asked == 3.0 && at == [1.0, 2.0, 3.0], "{throat}");
+        assert!(told(Size::Throat(3.0), 90.0).is_none() && told(Size::Throat(3.0), 70.0).is_none());
+        assert!(told(Size::Legs([3.0 * std::f64::consts::SQRT_2; 2]), 110.0).is_none());
     }
 
     /// A branch a quarter of the main's diameter leaning 50 degrees from it: the plane of the

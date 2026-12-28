@@ -239,8 +239,8 @@ fn laid(s: &WeldSettings, notices: &[WeldNotice]) -> bool {
 }
 
 /// Whether the bead of `s` is a builder's that lays no lengths, known before any are tried: curved
-/// beads, a foot's own bead all around (it tells its course), and passes swept round a foot. Else a
-/// length would be laid with another bead than the whole weld's.
+/// beads, a foot's own bead all around (it tells its course), passes swept round a foot, and a bead round
+/// a bend tighter than its leg. Else a length would be laid with another bead than the whole weld's.
 fn cut_first(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool) -> bool {
     if s.weld_type != "fillet" || s.stretch.is_some() {
         return false;
@@ -248,6 +248,9 @@ fn cut_first(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved:
     // (one rod or bend with shaped ends: its builder lays them, W378)
     if super::lying::lays_lengths(s, parts) {
         return false;
+    }
+    if super::tight_bends::cut_from_whole(s, parts) {
+        return true;
     }
     let one = whole_of(&WeldSettings { both_sides: false, ..s.clone() });
     if curved::chosen(&one, parts) || super::foot::leans(&one, parts) || (curved && curved::joint(&one, parts, Some(task)).is_some()) {
@@ -347,6 +350,16 @@ pub(super) fn along_curves(s: &WeldSettings, parts: &[(&str, &Body)], mut built:
     }
 }
 
+/// The closed courses `edges`, each its points in order, make end to end, as the Weld panel is told them;
+/// none where one of them does not close.
+pub(super) fn closed_courses(edges: &[Vec<[f64; 3]>]) -> Vec<WeldNotice> {
+    let piece = |points: &Vec<[f64; 3]>| Piece::through(points, points.windows(2).map(|w| far(w[0], w[1])).sum());
+    let paths = chained(edges.iter().filter_map(piece).collect());
+    if !paths.iter().all(|path| path.closed) {
+        return Vec::new();
+    }
+    paths.into_iter().map(|path| WeldNotice::PathCourse { points: path.points }).collect()
+}
 /// Whether the butt weld `s`, built whole as `bodies`, runs along a course that turns.
 pub(super) fn bends(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> bool {
     let round = |p: &Picked| parts.get(p.part).is_some_and(|(_, b)| (0..b.face_count()).any(|f| b.planar_face(f).is_none()));
@@ -1322,4 +1335,18 @@ fn lay(
         notices.push(WeldNotice::LengthToCorner);
     }
     Ok(BuiltWeld { bodies: kept, notices })
+}
+
+pub(super) fn paths_told(joints: &[FoundJoint], edges: &[(&Body, usize)]) -> Vec<WeldNotice> {
+    let edges = edges.iter().filter_map(|&(body, edge)| Piece::edge(body, edge));
+    lengths_told(&chained(joints.iter().filter_map(Piece::joint).chain(edges).collect()))
+}
+
+fn lengths_told(paths: &[Path]) -> Vec<WeldNotice> {
+    std::iter::once(WeldNotice::PathLength { length: paths.iter().map(Path::length).sum() }).chain(joint_paths(paths)).collect()
+}
+
+fn joint_paths(paths: &[Path]) -> Option<WeldNotice> {
+    let longest = paths.iter().max_by(|a, b| a.length().total_cmp(&b.length())).filter(|_| paths.len() > 1)?;
+    Some(WeldNotice::JointPaths { lengths: paths.iter().map(Path::length).collect(), closed: longest.closed })
 }

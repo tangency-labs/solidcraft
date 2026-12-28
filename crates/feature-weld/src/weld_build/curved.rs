@@ -654,7 +654,14 @@ fn sew_roots(
         let own = if by_throat { legs_along(&parents, r, ends, size.legs[0]) } else { None };
         let made = own.filter(|(_, fits)| *fits).and_then(|(legs, _)| fillet_sewn_ended(&joint, Size { legs, ..size }, ends).ok());
         let short = made.is_none() && own.is_some_and(|(legs, _)| legs[0] > size.legs[0]);
-        Some((made.map_or_else(|| fillet_sewn_ended(&joint, size, ends), Ok), short))
+        let mut sewn = made.map_or_else(|| fillet_sewn_ended(&joint, size, ends), Ok);
+        // (legs from the joint's own angle leave the throat asked; where those did not fit, `short` tells it)
+        if own.is_some()
+            && let Ok(sewn) = &mut sewn
+        {
+            sewn.bead.stats.throat = None;
+        }
+        Some((sewn, short))
     });
     if stopped(task) {
         return Err(superseded());

@@ -91,7 +91,7 @@ fn root_depth(legs: [f64; 2], angle: f64, face: FilletFace, deep: f64) -> Option
 /// from the joint along the other face's normal `other` where the part is cut at a slant there, as
 /// [`super::thinner_sheet`] reads it. A round bar or tube standing on the other part holds a root to its
 /// axis at most, where the root turned round it meets itself.
-fn thickness(body: &Body, face: usize, p: [f64; 3], n: [f64; 3], other: [f64; 3]) -> Option<f64> {
+pub(crate) fn thickness(body: &Body, face: usize, p: [f64; 3], n: [f64; 3], other: [f64; 3]) -> Option<f64> {
     const OFF: f64 = 0.05;
     let across = vunit(vsub(other, vscale(n, dot(other, n))))?;
     let (inside, back) = (vsub(p, vscale(n, OFF)), vscale(n, -1.0));

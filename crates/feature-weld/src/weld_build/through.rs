@@ -6,16 +6,18 @@
 //!
 //! And all around a plate inside a duct (a baffle): the bead runs along every wall round the face clicked.
 
-use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
-use solidcraft_kernel::{Body, BoolOp, boolean, extrude_planar_regions, half_space};
+use crate::weld_tolerance::{Deviation, Joint, Sizes};
+use solidcraft_kernel::api::{Plane, Vec3};
+use solidcraft_kernel::{Body, BoolOp, boolean, half_space};
 
 use super::{
-    Asking, BuiltWeld, FilletPick, GAP_SLACK, NO_FAR_CORNER, OFF_JOINT, Result, TOUCH, WeldBuildRefusal, WeldNotice, WeldTask, arr, build_touching,
-    carried, cross, distance, distances, dot, face_at, fillet_joints, fillet_leg, joint_faces, on_face, open_foot, other_side_added, picked,
-    plate_thickness, row_of, to_segment, vadd, vscale, vsub, vunit, walls,
+    Asking, BuiltWeld, FilletPick, GAP_SLACK, NO_FAR_CORNER, OFF_JOINT, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, WeldTask, arr,
+    build_touching, carried, cross, distance, distance_within, distances, dot, face_at, fillet_joints, fillet_leg, fillet_throat, joint_faces,
+    nearest_face_of, on_face, open_foot, other_side_added, picked, plate_thickness, rings, row_of, to_segment, vadd, vscale, vsub, vunit, walls,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_joints::{DEFAULT_REACH_MM, max_gap};
+use crate::weld_plug::open_room;
 
 type P3 = [f64; 3];
 
@@ -42,6 +44,9 @@ struct Corner {
     out: P3,
     /// Whether the side was picked before the face.
     first: bool,
+    /// Picked where the side stands on the face beside what goes through it (a sheet with a tab): `root` is at
+    /// the tab.
+    stands: bool,
 }
 
 /// What such a fillet is built on.
@@ -173,11 +178,22 @@ fn read(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Through> {
     if corners.iter().any(|c| c.side.0 != first.side.0 || c.face != first.face) {
         return None;
     }
-    let rim = rim(parts[first.face.0].1, first.face.1, first.root)?;
-    if within(&rim, first) {
+    // (a sheet standing on the face beside its tab has this face only: round it)
+    let stands = corners.iter().any(|c| c.stands);
+    if stands && (!s.all_around || s.both_sides || s.side == "other") {
+        return None;
+    }
+    let around = parts[first.face.0].1;
+    if room(first, around).is_some() {
         return Some(Through::Opening(corners));
     }
-    (s.all_around && walls_round(s, parts, first).is_some()).then_some(Through::Baffle(*first))
+    if !s.all_around || stands || within(&rim(around, first.face.1, first.root)?, first) {
+        return None;
+    }
+    if walls_round(s, parts, first).is_some() {
+        return Some(Through::Baffle(*first));
+    }
+    skirts(s, parts, first, &line).map(|(asked, apart)| Through::Skirts(Box::new(asked), apart))
 }
 
 /// The corner at `joint`, where the flat side of one part goes on through the flat face of the other.
@@ -194,12 +210,26 @@ fn corner(joint: &FilletPick, parts: &[(&str, &Body)]) -> Option<Corner> {
         let out = vunit(vsub(n, vscale(m, dot(m, n))))?;
         let high = dot(vsub(pair[i], pair[1 - i]), m);
         let root = vsub(pair[i], vscale(up, high / dot(up, m)));
-        let on_side = |by: f64| on_face(body, side, vadd(root, vscale(up, by)), GAP_SLACK).map(|(p, _)| p);
-        on_side(-PAST)?;
-        let above = on_side(PAST)?;
-        let above = if high > TOUCH { pair[i] } else { above };
-        Some(Corner { side: (part, side), face: (under, face), root, above, m, up, out, first: i == 0 })
+        let on_side = |root: P3, by: f64| on_face(body, side, vadd(root, vscale(up, by)), GAP_SLACK).map(|(p, _)| p);
+        let stands = on_side(root, -PAST).is_none();
+        let root = if stands { at_the_tab(body, side, root, m, out)? } else { root };
+        on_side(root, -PAST)?;
+        let above = on_side(root, PAST)?;
+        let above = if high > TOUCH && !stands { pair[i] } else { above };
+        Some(Corner { side: (part, side), face: (under, face), root, above, m, up, out, first: i == 0, stands })
     })
+}
+
+/// The middle of the stretch in which flat side `side` of `body` goes through the face it stands on at `root`,
+/// whose normal is `m`; `out` from the side along that face. `None` where it goes through nowhere.
+/// shortcut: one tab; upgrade when a sheet with several tabs is to be welded all around.
+fn at_the_tab(body: &Body, side: usize, root: P3, m: P3, out: P3) -> Option<P3> {
+    let along = cross(m, out);
+    let edges = body.edge_faces_and_points();
+    let own = edges.iter().filter(|(fs, _)| fs.contains(&(side as u32))).flat_map(|(_, pts)| pts);
+    let past = own.map(|&p| vsub(arr(p), root)).filter(|off| dot(*off, m) < -PAST).map(|off| dot(off, along));
+    let (lo, hi) = past.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(t), hi.max(t)));
+    (lo < hi).then(|| vadd(root, vscale(along, 0.5 * (lo + hi))))
 }
 
 /// The edges of the loop of face `face` of `body` nearest `root`, end to end: the other face each lies on
@@ -238,7 +268,7 @@ fn outline(rim: &[(usize, Vec<P3>)], at: &Corner) -> Vec<[f64; 2]> {
     rim.iter().flat_map(|(_, pts)| &pts[..pts.len() - 1]).map(|&p| vsub(p, at.root)).map(|off| [dot(off, at.out), dot(off, along)]).collect()
 }
 
-/// Whether the part with the side of `at` lies within `rim`: an opening round it. Else the rim is the
+/// Whether the part with the side of `at` lies within `rim`, however open that is at a side. Else the rim is the
 /// outline of a plate between the part's walls.
 fn within(rim: &[(usize, Vec<P3>)], at: &Corner) -> bool {
     let points = outline(rim, at);
@@ -249,21 +279,25 @@ fn within(rim: &[(usize, Vec<P3>)], at: &Corner) -> bool {
     ahead.count() % 2 == 1
 }
 
-/// How deep the opening with `rim` goes below its face, at its shallowest wall.
-fn depth(body: &Body, rim: &[(usize, Vec<P3>)], at: &Corner) -> f64 {
-    let edges = body.edge_faces_and_points();
-    let deep = |wall: usize| {
-        let points = edges.iter().filter(|(fs, _)| fs.contains(&(wall as u32))).flat_map(|(_, pts)| pts);
-        points.map(|&p| dot(vsub(at.root, arr(p)), at.m)).fold(0.0, f64::max)
-    };
-    rim.iter().map(|&(wall, _)| deep(wall)).fold(f64::INFINITY, f64::min)
+/// How thick the part `around` that of `at`, with the opening or a baffle, is under its face beside the side of `at`.
+/// `None` where the face does not go on there.
+fn depth(around: &Body, at: &Corner) -> Option<f64> {
+    let beside = vadd(at.root, vscale(at.out, rim_off(around, at)? + OFF_JOINT));
+    let hits = around.face_hits_by_ray(vadd(beside, vscale(at.m, OFF_JOINT)), vscale(at.m, -1.0)).ok()?;
+    let [top, under, ..] = &hits[..] else { return None };
+    ((top.distance - OFF_JOINT).abs() <= GAP_SLACK).then_some(under.distance - top.distance)
+}
+/// How far from the side of `at` the face of the part `around` it begins: past a chamfer at the opening's edge, which
+/// is nearer.
+fn rim_off(around: &Body, at: &Corner) -> Option<f64> {
+    around.closest_to_point(&[at.face.1], &[], at.root).ok().flatten().map(|on| on.distance)
 }
 
 /// The corner of the same side at the far face of the part with the opening, or of a baffle. `None` where
 /// the side ends before that.
 fn behind(at: &Corner, parts: &[(&str, &Body)]) -> Option<Corner> {
     let (body, holed) = (parts[at.side.0].1, parts[at.face.0].1);
-    let deep = depth(holed, &rim(holed, at.face.1, at.root)?, at);
+    let deep = depth(holed, at)?;
     let root = vsub(at.root, vscale(at.up, deep / dot(at.up, at.m)));
     let on_side = |by: f64| on_face(body, at.side.1, vadd(root, vscale(at.up, by)), GAP_SLACK).map(|(p, _)| p);
     on_side(PAST)?;
@@ -280,7 +314,7 @@ fn behind(at: &Corner, parts: &[(&str, &Body)]) -> Option<Corner> {
 /// a fillet may bridge.
 fn level(s: &WeldSettings, parts: &[(&str, &Body)], corners: &[Corner]) -> Option<Level> {
     let at = corners.first()?;
-    let ((part, _), (under, face)) = (at.side, at.face);
+    let ((part, _), (under, _)) = (at.side, at.face);
     let holed = parts[under].1;
     let plane = Plane { origin: at.root.into(), x: at.out.into(), y: cross(at.m, at.out).into() };
     let above = half_space(parts[part].1, &plane, true).ok()?.0?;
@@ -307,33 +341,21 @@ fn level(s: &WeldSettings, parts: &[(&str, &Body)], corners: &[Corner]) -> Optio
     let mut told = None;
     if most > TOUCH {
         let thickness = [part, under].into_iter().filter_map(|i| plate_thickness(parts[i].1)).reduce(f64::min);
-        if most > max_gap(s, thickness)?.mm + GAP_SLACK {
-            return None;
+        if at.stands {
+            // (over the play beside a tab the bead runs on as over any slit beside its joint, [`super::slits`])
+            let sizes = Sizes { t: thickness?, a: fillet_throat(s), ..Sizes::default() };
+            if most > s.tolerance(Joint::Fillet, Deviation::Gap, sizes, super::level(s))?.silent + GAP_SLACK {
+                return None;
+            }
+        } else {
+            if most > max_gap(s, thickness)?.mm + GAP_SLACK {
+                return None;
+            }
+            told = carried::grown(&mut asked, [least, most], thickness.unwrap_or(f64::INFINITY), fillet_leg(s)?);
         }
-        told = carried::grown(&mut asked, [least, most], thickness.unwrap_or(f64::INFINITY), fillet_leg(s)?);
     }
 
-    let rim = rim(holed, face, at.root)?;
-    let deep = depth(holed, &rim, at);
-    let mut points = outline(&rim, at);
-    if rim.iter().any(|(_, pts)| pts.len() > 2) {
-        // (rounded corners: the rectangle round them, the rest of which has to be the part's own metal)
-        let reach = |i: usize| points.iter().map(|p| p[i]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
-        let ((x0, x1), (y0, y1)) = (reach(0), reach(1));
-        points = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-        let along = cross(at.m, at.out);
-        let metal = |p: &[f64; 2]| on_face(holed, face, vadd(at.root, vadd(vscale(at.out, p[0]), vscale(along, p[1]))), GAP_SLACK).is_some();
-        if !points.iter().all(metal) {
-            return None;
-        }
-    }
-    let area: f64 = points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum();
-    if area < 0.0 {
-        points.reverse();
-    }
-    let points: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
-    let plug = extrude_planar_regions(&plane, &[Region2 { outer: Loop2::polygon(&points), holes: Vec::new() }], -deep, 0.0).ok()?;
-    let filled = boolean(holed, &plug, BoolOp::Union).ok()??;
+    let filled = boolean(holed, &room(at, holed)?, BoolOp::Union).ok()??;
 
     let mut sides: Vec<WeldPick> = Vec::new();
     for corner in corners {
@@ -342,7 +364,7 @@ fn level(s: &WeldSettings, parts: &[(&str, &Body)], corners: &[Corner]) -> Optio
             sides.push(face_pick(parts[part].0, index, corner.above));
         }
     }
-    let on = vadd(at.root, vscale(at.out, most + OFF_JOINT));
+    let on = vadd(at.root, vscale(at.out, most.max(rim_off(holed, at)?) + OFF_JOINT));
     let floor = face_pick(parts[under].0, filled.face_within(on.into(), GAP_SLACK).ok().flatten()?, on);
     // (z1 stays on the part picked first)
     sides.insert(usize::from(at.first), floor);

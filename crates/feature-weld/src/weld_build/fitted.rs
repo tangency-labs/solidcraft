@@ -6,7 +6,7 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    END_FIT, FilletFace, FilletPick, FilletSize, MARK_HEIGHT, TOUCH, direct, dot, joint_faces, leg_room, quick_fillet, ring_at, thinner_sheet,
+    END_FIT, FilletFace, FilletPick, FilletSize, MARK_HEIGHT, TOUCH, direct, dot, joint_faces, leg_room, lying, quick_fillet, ring_at, thinner_sheet,
     vscale, vsub,
 };
 
@@ -17,8 +17,6 @@ const ASKED_AT: f64 = direct::TOE_ASKED;
 /// a joint that does not take `size` itself. Between two flat faces the leg ends where the lower face does
 /// ([`leg_room`]); else, and on a round part, it is searched for, up from the thinner sheet's thickness.
 /// `None` where the size is not what stops the bead, or none fits.
-/// shortcut: an opening beyond the joint counts as its flat face's end; upgrade when a bead asked too large
-/// beside a hole is to pass it.
 pub(super) fn largest(
     pick: &FilletPick,
     parts: &[(&str, &Body)],
@@ -85,9 +83,11 @@ pub(super) fn largest(
     let room = leg_room(pick, parts, size, face).filter(|room| sheet.is_some() || !room.middle);
     let end = room.as_ref().map(|room| room.share);
     let mut starts: Vec<f64> = room.map(|room| room.share).into_iter().chain(sheet.map(share)).collect();
-    // (a ring on a ledge narrower than the sheet is thick)
-    if let (Some(sheet), Some(_)) = (sheet, &ring) {
-        let halves = std::iter::successors(Some(0.5 * sheet), |z| Some(0.5 * z)).take_while(|z| *z > MARK_HEIGHT);
+    // (a ring on a ledge narrower than the sheet is thick; a bar that only touches the face, which no other builder
+    // takes, on parts thicker than the leg too, W855)
+    let from = if lying::lies(pick, parts) { Some(sheet.unwrap_or(leg(1.0))) } else { sheet.filter(|_| ring.is_some()) };
+    if let Some(from) = from {
+        let halves = std::iter::successors(Some(0.5 * from), |z| Some(0.5 * z)).take_while(|z| *z > MARK_HEIGHT);
         starts.extend(halves.map(share));
     }
     let low = starts.into_iter().find(|&k| fits(k))?;

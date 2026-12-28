@@ -1,0 +1,353 @@
+//! A fillet whose toe would pass the plate's own edge: beside a round post, along an edge at a slant over part or all of
+//! the weld, past a corner cut off the plate. The leg on the plate is shorter there and follows the edge, the other leg and
+//! the rest of the weld keep the size asked, and the user is told (AlexanderMech, 24 Dec: "Same as the post", "like complex
+//! welds, always"). So `weld-curved` ends a leg at a sharp edge of its part; it lays these beads, on stand-ins of the
+//! two parts that have the plate's own edges and no openings: over a notch, a slot or a hole the bead keeps its size.
+//!
+//! An own edge is a side of the plate's outline that all of the outline lies to one side of, where the plate does end. Beside a
+//! straight joint it is also one that turns inwards, where the plate stays that narrow to an end of the joint (W884). A
+//! plate equally narrow all along takes the size that fits, as before, and the plate's side where a web runs out over
+//! it cuts the bead ([`super::direct::ended_by_sides`]).
+//! shortcut: straight joints, whole rings and curved roots; upgrade when a foot with corners, a tapered end, a face on each half or
+//! a bar lying on such a plate is asked for.
+
+use cad_geom::track::{self, Skin};
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcraft_kernel::bead::End;
+use solidcraft_kernel::{Body, FaceSurface, extrude_planar_regions, face_surface};
+use solidcraft_weld_curved::{Ends, Finish, Joint, Size, fillet_sewn_ended};
+
+use super::direct::{self, BESIDE};
+use super::{Ring, TOUCH, all_touch, arr, cross, curved, dot, toe_openings, vadd, vscale, vsub, vunit};
+use crate::weld_fillet::FilletFace;
+
+type P3 = [f64; 3];
+
+/// Places along a joint its room beside the plate's edges is read at.
+const PLACES: u32 = 256;
+/// How thick a stand-in is, and how far it goes on past a leg (mm).
+const STAND_IN: f64 = 10.0;
+
+/// A plate's own edge: a point of it, the unit way out over it.
+struct Side {
+    at: P3,
+    out: P3,
+}
+
+impl Side {
+    /// How far `p` is from it.
+    fn room(&self, p: P3) -> f64 {
+        dot(vsub(self.at, p), self.out)
+    }
+
+    /// How far from `p` along the unit `way` it is reached; infinite along or away from it.
+    fn ahead(&self, p: P3, way: P3) -> f64 {
+        let lean = dot(way, self.out);
+        if lean > 1e-9 { self.room(p) / lean } else { f64::INFINITY }
+    }
+}
+
+/// The own edges of flat face `face` of `plate`: the lines all of it lies to one side of.
+fn own_edges(plate: &Body, face: usize) -> Vec<Side> {
+    let Some((skin, rim)) = rim_of(plate, face) else { return Vec::new() };
+    let way = |out: [f64; 2]| vsub(skin.at(out), skin.at([0.0; 2]));
+    track::own_sides(&rim, 0.1 * TOUCH).into_iter().map(|(at, out)| Side { at: skin.at(at), out: way(out) }).collect()
+}
+
+/// Flat face `face` of `plate` and its outline on it, each edge as points.
+fn rim_of(plate: &Body, face: usize) -> Option<(Skin, Vec<Vec<[f64; 2]>>)> {
+    let skin @ Skin::Flat { .. } = toe_openings::skin(plate, face)? else { return None };
+    let outline = direct::outline(plate, face, |p| skin.place(p)[0])?;
+    let edges = plate.edge_faces_and_points();
+    let place = |p: &Vec3| {
+        let [u, v, _] = skin.place(arr(*p));
+        [u, v]
+    };
+    let rim: Vec<Vec<[f64; 2]>> =
+        outline.into_iter().filter_map(|e| edges.get(e as usize)).map(|(_, points)| points.iter().map(place).collect()).collect();
+    Some((skin, rim))
+}
+
+/// Those of `sides` the plate does end at: no part goes on level with it past them and none stands on them.
+fn ending(bodies: &[&Body], sides: Vec<Side>) -> Vec<Side> {
+    let past: Vec<P3> = sides.iter().map(|side| vadd(side.at, vscale(side.out, BESIDE))).collect();
+    let air = toe_openings::in_air(bodies, &past);
+    sides.into_iter().zip(air).filter(|(_, air)| *air).map(|(side, _)| side).collect()
+}
+
+/// Whether a leg `leg` long passes one of `sides` of `plate` from the places `along` a joint, each with its way out, and not
+/// by the same all along: a plate equally narrow there takes the size that fits (a post in the middle of a disc, whose
+/// rim is read in chords, to the share of its size [`Body::edge_faces_and_points`] reads it to).
+fn passes(plate: &Body, sides: &[Side], along: &[(P3, P3)], leg: f64) -> bool {
+    varies(plate, along.iter().map(|&(p, way)| sides.iter().map(|side| side.ahead(p, way)).fold(leg, f64::min)), leg)
+}
+
+/// Whether the room `rooms` a leg `leg` long has (no more than `leg`) is too little for it somewhere, and not the same all along.
+fn varies(plate: &Body, rooms: impl Iterator<Item = f64>, leg: f64) -> bool {
+    let [least, most] = rooms.fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], d| [lo.min(d), hi.max(d)]);
+    least < leg - TOUCH && (most >= leg || most - least > TOUCH.max(1e-3 * plate.size()))
+}
+
+/// The room beside the straight joint through `root` along the unit `along`, from `from` to `to`, out along the unit `out` on flat
+/// face `face` of `plate`, where the outline there turns inwards: nearer than its own edges `sides` leave it, for a plate that
+/// tapers and then stays narrow to its end, or is narrow first ([`track::room_along`]). `None` where a leg `leg` long does not pass
+/// it, and where the plate does not end at it.
+fn turning(
+    bodies: &[&Body],
+    (plate, face): (&Body, usize),
+    [root, along, out]: [P3; 3],
+    ends: [f64; 2],
+    leg: f64,
+    sides: &[Side],
+) -> Option<Vec<[f64; 2]>> {
+    let rim = direct::outline_beside(plate, face, [root, along, out])?;
+    let rooms = track::room_along(&rim, ends, leg + STAND_IN, 0.1 * TOUCH)?;
+    let own = |t: f64| sides.iter().map(|side| side.ahead(vadd(root, vscale(along, t)), out)).fold(leg, f64::min);
+    if !rooms.iter().any(|&[t, room]| room + TOUCH < own(t))
+        || rooms.iter().any(|&[_, room]| room <= 2.0 * BESIDE)
+        || !varies(plate, rooms.iter().map(|&[_, room]| room.min(leg)), leg)
+    {
+        return None;
+    }
+    let place = |[t, far]: [f64; 2]| vadd(root, vadd(vscale(along, t), vscale(out, far)));
+    let past: Vec<P3> = track::past_room(&rooms, leg, BESIDE).into_iter().map(place).collect();
+    toe_openings::in_air(bodies, &past).into_iter().all(|air| air).then_some(rooms)
+}
+
+/// `rooms` ([`turning`]) cut where the plate's width steps from or to less than `leg`: the leg jumps there too, so the bead is one
+/// on each side of the step (W884b).
+fn between_steps(rooms: Vec<[f64; 2]>, leg: f64) -> Vec<Vec<[f64; 2]>> {
+    let mut stretches: Vec<Vec<[f64; 2]>> = Vec::new();
+    for corner @ [at, room] in rooms {
+        let steps = |&[last, before]: &[f64; 2]| at - last <= TOUCH && (room - before).abs() > TOUCH && room.min(before) < leg + TOUCH;
+        match stretches.last_mut().filter(|stretch| !stretch.last().is_some_and(steps)) {
+            Some(stretch) => stretch.push(corner),
+            None => stretches.push(vec![corner]),
+        }
+    }
+    stretches
+}
+
+/// Whether the edge of flat face `face` of `plate` itself runs in under a toe `leg` out all along the joint ([`direct::slants`]) with
+/// nothing level beyond it. Asked where the leg does not follow the edge (shaped ends, a face on each
+/// half): the size that fits is laid there, or it hangs in the air for most of the weld.
+pub(crate) fn narrows(bodies: &[&Body], (plate, face): (&Body, usize), [root, along, way]: [P3; 3], [from, to]: [f64; 2], leg: f64) -> bool {
+    let toe = |k: u32| vadd(vadd(root, vscale(along, from + (to - from) * f64::from(k) / 16.0)), vscale(way, leg));
+    direct::slants(plate, face, [root, along, way], [from, to], leg)
+        && toe_openings::in_air(bodies, &(0..=16).map(toe).collect::<Vec<P3>>()).contains(&true)
+}
+
+/// A flat stand-in for a plate: its top through `o`, along the unit `x` and `y`, over the rectangle from `lo` to `hi` as far as
+/// `sides` leave it, the plate below (`n` its normal). With the top's place among its faces.
+fn floor([o, x, y, n]: [P3; 4], lo: [f64; 2], hi: [f64; 2], sides: &[Side]) -> Option<(Body, usize)> {
+    let mut rim = vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
+    for side in sides {
+        let w = vsub(side.at, o);
+        rim = track::clipped(&rim, [dot(w, x), dot(w, y)], [dot(side.out, x), dot(side.out, y)]);
+    }
+    slab([o, x, y, n], &rim)
+}
+
+/// [`floor`] with the outline `rim` along `x` and `y`.
+fn slab([o, x, y, n]: [P3; 4], rim: &[[f64; 2]]) -> Option<(Body, usize)> {
+    let corners: Vec<Vec2> = rim.iter().map(|&[u, v]| Vec2::new(u, v)).collect();
+    if corners.len() < 3 {
+        return None;
+    }
+    let frame = Plane { origin: o.into(), x: x.into(), y: y.into() };
+    let (from, to) = if dot(cross(x, y), n) > 0.0 { (-STAND_IN, 0.0) } else { (0.0, STAND_IN) };
+    let body = extrude_planar_regions(&frame, &[Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }], from, to).ok()?;
+    let top = facing(&body, n)?;
+    Some((body, top))
+}
+
+/// The flat face of `body` that looks along `n`.
+fn facing(body: &Body, n: P3) -> Option<usize> {
+    let looks = |f: usize| matches!(face_surface(body, f), Some(FaceSurface::Plane { normal, .. }) if dot(arr(normal.vec()), n) > 1.0 - 1e-9);
+    (0..body.face_count()).find(|&f| looks(f))
+}
+
+/// A joint as the curved builder lays it on the stand-ins: the wall, its face and the root edges, the plate and its top.
+pub(crate) struct Follow {
+    wall: Body,
+    wall_face: usize,
+    edges: Vec<usize>,
+    floor: Body,
+    top: usize,
+    /// Up the wall and out on the plate.
+    legs: [f64; 2],
+    face: FilletFace,
+    /// The rest of the bead, past the places where the plate's width steps.
+    more: Vec<Follow>,
+}
+
+impl Follow {
+    /// The bead, with a throat with penetration `deep` where one is asked.
+    pub(crate) fn bead(&self, deep: Option<f64>) -> Option<Body> {
+        let finish = match self.face {
+            FilletFace::Flat => Finish::Flat,
+            FilletFace::Convex { height } => Finish::Convex { height },
+            FilletFace::Concave { depth } => Finish::Concave { depth },
+        };
+        let ends = Ends { own_edges: true, deep, ..Ends::both(End::Square) };
+        let mut beads = self.more.iter().map(|more| more.bead(deep)).collect::<Option<Vec<Body>>>()?;
+        for &edge in &self.edges {
+            let joint = Joint { wall: &self.wall, wall_face: self.wall_face, edge, seat: &self.floor, seat_face: self.top, others: &[] };
+            let sewn = fillet_sewn_ended(&joint, Size { legs: self.legs, finish }, &ends).ok()?;
+            let stats = sewn.bead.stats;
+            // (all of it, but where the leg runs out to nothing at an end)
+            if stats.length - stats.covered > 4.0 * TOUCH {
+                return None;
+            }
+            beads.extend(sewn.bead.bodies);
+        }
+        let mut whole = curved::joined(beads);
+        whole.pop().filter(|_| whole.is_empty())
+    }
+}
+
+/// The own edges of flat face `plate_face` of `plate` a leg `leg` long out along the unit `out` may end at, beside the straight
+/// joint through `root` along the unit `along` from `from` to `to`, and [`turning`]'s room there.
+fn beside(
+    bodies: &[&Body],
+    (plate, plate_face): (&Body, usize),
+    [root, along, out]: [P3; 3],
+    [from, to]: [f64; 2],
+    leg: f64,
+) -> (Vec<Side>, Option<Vec<[f64; 2]>>) {
+    let at = |t: f64| vadd(root, vscale(along, t));
+    let mut sides = own_edges(plate, plate_face);
+    // (the plate's side at the joint's end: the bead is cut there)
+    let clear = |side: &Side| side.room(at(from)).min(side.room(at(to))) > TOUCH;
+    // (one at a slant there is no edge the leg follows, though the room falls to nothing at it)
+    let cut_at_end = sides.iter().any(|side| !clear(side) && dot(side.out, out) > 1e-6);
+    sides.retain(clear);
+    let turns = if cut_at_end { None } else { turning(bodies, (plate, plate_face), [root, along, out], [from, to], leg, &sides) };
+    (sides, turns)
+}
+
+/// The straight joint through `root` along the unit `along`, on the stretch `[from, to]`, its bead's legs `up` the wall and
+/// `out` on a flat face of `plate` (their unit ways, and `legs` long in that order), where the leg on the plate passes
+/// the plate's own edges. `None` where it does not, and at an edge the joint itself runs out over.
+pub(crate) fn straight(
+    bodies: &[&Body],
+    (plate, plate_face, n): (&Body, usize, P3),
+    [root, along, up, out]: [P3; 4],
+    [from, mut to]: [f64; 2],
+    legs: [f64; 2],
+    face: FilletFace,
+) -> Option<Follow> {
+    let at = |t: f64| vadd(root, vscale(along, t));
+    let long = legs[0].max(legs[1]) + STAND_IN;
+    let (sides, turns) = beside(bodies, (plate, plate_face), [root, along, out], [from, to], legs[1]);
+    let (floor, top, more) = if let Some(rooms) = turns {
+        let mut stretches = between_steps(rooms, legs[1]).into_iter();
+        let first = stretches.next()?;
+        let strip = |rooms: &[[f64; 2]]| slab([root, along, out, n], &track::strip_along(rooms, long)?);
+        let mut more = Vec::new();
+        for rooms in stretches {
+            let (&[start, _], &[end, _]) = (rooms.first()?, rooms.last()?);
+            let (floor, top) = strip(&rooms)?;
+            more.push(against([root, along, up, out], [start, end], legs, face, (floor, top), Vec::new())?);
+        }
+        if let (false, Some(&[end, _])) = (more.is_empty(), first.last()) {
+            to = end;
+        }
+        let (floor, top) = strip(&first)?;
+        (floor, top, more)
+    } else {
+        let places: Vec<(P3, P3)> = (0..=PLACES).map(|k| (at(from + (to - from) * f64::from(k) / f64::from(PLACES)), out)).collect();
+        if !passes(plate, &sides, &places, legs[1]) {
+            return None;
+        }
+        let sides = ending(bodies, sides);
+        if !passes(plate, &sides, &places, legs[1]) {
+            return None;
+        }
+        let (floor, top) = floor([root, along, out, n], [from - long, -long], [to + long, long], &sides)?;
+        (floor, top, Vec::new())
+    };
+    against([root, along, up, out], [from, to], legs, face, (floor, top), more)
+}
+
+/// The bead of [`straight`] from `from` to `to` on the stand-in `floor` with its top, `more` of it past that.
+fn against(
+    [root, along, up, out]: [P3; 4],
+    [from, to]: [f64; 2],
+    legs: [f64; 2],
+    face: FilletFace,
+    (floor, top): (Body, usize),
+    more: Vec<Follow>,
+) -> Option<Follow> {
+    let long = legs[0].max(legs[1]) + STAND_IN;
+    // the wall: a wedge behind its face, as long as the joint
+    let y = vunit(vsub(up, vscale(out, dot(up, out))))?;
+    let flat = |v: P3| Vec2::new(dot(v, out), dot(v, y));
+    let corners = [Vec2::new(0.0, 0.0), flat(vscale(up, long)), flat(vscale(vsub(up, out), long))];
+    let with = dot(cross(out, y), along) > 0.0;
+    let (start, end) = if with { (from, to) } else { (-to, -from) };
+    let frame = Plane { origin: root.into(), x: out.into(), y: y.into() };
+    let wall = extrude_planar_regions(&frame, &[Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }], start, end).ok()?;
+    let looks = vunit(vsub(out, vscale(up, dot(up, out))))?;
+    let wall_face = facing(&wall, looks)?;
+    let edge = root_edge(&wall, wall_face, |p| dot(vsub(p, root), up))?;
+    Some(Follow { wall, wall_face, edges: vec![edge], floor, top, legs, face, more })
+}
+
+/// The edge of face `face` of `wall` that lies at height 0.
+fn root_edge(wall: &Body, face: usize, height: impl Fn(P3) -> f64) -> Option<usize> {
+    let face = u32::try_from(face).ok()?;
+    let low = |points: &[Vec3]| points.iter().all(|p| height(arr(*p)).abs() < 1e-6);
+    wall.edge_faces_and_points().iter().position(|(faces, points)| faces.contains(&face) && low(points))
+}
+
+/// The whole `ring` outside a round post on the flat face `face` of `plate`, its bead's `legs` up the post and out on the
+/// plate, where the leg on the plate passes the plate's own edges. `None` where it does not, and where the post stands right at one: the ring stops there.
+pub(super) fn round(bodies: &[&Body], plate: &Body, plate_face: usize, ring: &Ring, legs: [f64; 2], face: FilletFace) -> Option<Follow> {
+    if ring.out < 0.0 {
+        return None;
+    }
+    let sides = own_edges(plate, plate_face);
+    let places: Vec<(P3, P3)> = (0..PLACES)
+        .map(|k| super::ring_foot(ring.centre, ring.radius, ring.y, ring.z, std::f64::consts::TAU * f64::from(k) / f64::from(PLACES)))
+        .collect();
+    if !passes(plate, &sides, &places, legs[1]) {
+        return None;
+    }
+    let sides = ending(bodies, sides);
+    let nearest = sides.iter().map(|side| side.room(ring.centre) - ring.radius).fold(f64::INFINITY, f64::min);
+    if nearest <= 2.0 * BESIDE || !passes(plate, &sides, &places, legs[1]) {
+        return None;
+    }
+    let long = legs[0].max(legs[1]) + STAND_IN;
+    let far = ring.radius + long;
+    let (floor, top) = floor([ring.centre, ring.y, ring.z, ring.n], [-far; 2], [far; 2], &sides)?;
+    let wall = solidcraft_kernel::cylinder(ring.centre.into(), ring.n.into(), ring.radius, long).ok()?;
+    let wall_face = (0..wall.face_count()).find(|&f| matches!(face_surface(&wall, f), Some(FaceSurface::Cylinder { .. })))?;
+    let side = u32::try_from(wall_face).ok()?;
+    let foot = |p: &Vec3| dot(vsub(arr(*p), ring.centre), ring.n).abs() < 1e-6;
+    let edges = wall.edge_faces_and_points();
+    let round = edges.iter().enumerate().filter(|(_, (faces, points))| faces.contains(&side) && points.iter().all(foot));
+    let edges: Vec<usize> = round.map(|(e, _)| e).collect();
+    (!edges.is_empty()).then_some(Follow { wall, wall_face, edges, floor, top, legs, face, more: Vec::new() })
+}
+
+/// The stand-in for the flat face `face` of part `below` under a curved root, `points` along it, whose leg of `leg` on it
+/// passes the plate's own edges. `None` where it does not, at an edge the root comes up to, and over an opening through the joint.
+pub(super) fn under_root(bodies: &[&Body], below: usize, face: usize, points: &[P3], leg: f64) -> Option<(Body, usize)> {
+    let plate = *bodies.get(below)?;
+    let skin @ Skin::Flat { origin, x, y } = toe_openings::skin(plate, face)? else { return None };
+    let nearest = |sides: &[Side]| points.iter().flat_map(|&p| sides.iter().map(move |side| side.room(p))).fold(f64::INFINITY, f64::min);
+    let sides = own_edges(plate, face);
+    if nearest(&sides) >= leg - TOUCH {
+        return None;
+    }
+    let sides = ending(bodies, sides);
+    let nearest = nearest(&sides);
+    if nearest >= leg - TOUCH || nearest <= 2.0 * BESIDE || !all_touch(plate, points) {
+        return None;
+    }
+    let spread = |i: usize| points.iter().map(|&p| skin.place(p)[i]).fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], v| [lo.min(v), hi.max(v)]);
+    let ([u0, u1], [v0, v1], long) = (spread(0), spread(1), 4.0 * leg + STAND_IN);
+    floor([origin, x, y, skin.off([0.0; 2])], [u0 - long, v0 - long], [u1 + long, v1 + long], &sides)
+}

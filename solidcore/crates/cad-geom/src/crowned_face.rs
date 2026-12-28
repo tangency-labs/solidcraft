@@ -1,7 +1,10 @@
 //! The face of a bead in a corner that bulges out over the straight line between its toes: how
 //! steeply it leaves the two sides of the corner.
 
+use cad_values::Vec3;
+
 use crate::det::DetMath;
+use crate::vec_geom::Vec3Geom;
 
 /// The angle (radians), through the open air, between each side of a corner and the face of a bead at
 /// its toe there. The sides meet at `angle` (radians) and the bead reaches `legs` along them. The face
@@ -22,6 +25,14 @@ pub fn toe_angles(legs: [f64; 2], angle: f64, height: f64, share: f64) -> Option
         (a * sin).det_atan2(b - a * cos),
     ];
     Some(leans.map(|lean| std::f64::consts::PI - lean - rise))
+}
+
+/// How much nearer the line between the ends of two equal legs, along two sides of a corner with
+/// the outward unit normals `n` and `m`, lies to the point `up` from the corner along one side than
+/// to the corner itself: `up` cos(angle / 2).
+#[must_use]
+pub fn chord_nearer(n: Vec3, m: Vec3, up: f64) -> f64 {
+    up * (0.5 * (1.0 - n.dot(m))).max(0.0).sqrt()
 }
 
 #[cfg(test)]
@@ -51,5 +62,17 @@ mod tests {
         near(at([6.0, 6.0], square, 1.0), [90.0, 90.0]);
         near(at([3.0, 4.0], 0.0, 1.0), [126.87, 143.13]);
         assert!(toe_angles([0.0, 0.0], right, 1.0, 1.0).is_none());
+    }
+
+    /// 0.5 square off a floor, along a wall that leans 60, 90 or 120° from it: the way up it is
+    /// 0.5 / sin(angle), and that times cos(angle / 2) is 0.5, 0.35355 and 0.28868.
+    #[test]
+    fn a_point_up_a_side_lies_nearer_the_chord_by_what_is_worked_out_by_hand() {
+        for (degrees, want) in [(60.0_f64, 0.5), (90.0, 0.353553), (120.0, 0.288675)] {
+            let (sin, cos) = degrees.to_radians().det_sin_cos();
+            let wall = Vec3::new(sin, 0.0, -cos);
+            let got = chord_nearer(wall, Vec3::new(0.0, 0.0, 1.0), 0.5 / sin);
+            assert!((got - want).abs() < 1e-6, "{degrees}: {got}");
+        }
     }
 }

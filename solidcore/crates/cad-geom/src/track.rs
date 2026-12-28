@@ -384,6 +384,107 @@ pub fn own_sides(edges: &[Vec<[f64; 2]>], tol: f64) -> Vec<([f64; 2], [f64; 2])>
     sides
 }
 
+/// Every side of a flat face's outline `edges` (as [`own_sides`] takes them) longer than `tol`, its notches'
+/// too: its middle, a unit way square to it and half its length, once for each of the two ways.
+#[must_use]
+pub fn rim_sides(edges: &[Vec<[f64; 2]>], tol: f64) -> Vec<([f64; 2], [f64; 2], f64)> {
+    let mut sides = Vec::new();
+    for s in edges.iter().flat_map(|edge| edge.windows(2)) {
+        let &[p, q] = s else { continue };
+        let long = length(s);
+        if long <= tol {
+            continue;
+        }
+        let at = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
+        let d = [(q[0] - p[0]) / long, (q[1] - p[1]) / long];
+        sides.push((at, [d[1], -d[0]], 0.5 * long));
+        sides.push((at, [-d[1], d[0]], 0.5 * long));
+    }
+    sides
+}
+
+/// How far out from a joint its face reaches all along it, `most` at most: corners `[how far along the
+/// joint, how far out]` from its one end to the other, two at one place where the face steps. `edges`, `ends`
+/// and `tol` as [`ledge`] takes them. A dip between two places that reach farther is filled to the nearer
+/// of the two, or along the edge at a slant that goes on past it: a notch and a waist are none, a face that
+/// stays narrow up to its end is. `None` where the joint does not lie on the face somewhere.
+#[must_use]
+pub fn room_along(
+    edges: &[Vec<[f64; 2]>],
+    [from, to]: [f64; 2],
+    most: f64,
+    tol: f64,
+) -> Option<Vec<[f64; 2]>> {
+    let sides = || edges.iter().flat_map(|edge| edge.windows(2));
+    // no side starts, ends or passes `most` between two of these, and none cross each other
+    let mut cuts: Vec<f64> = edges.iter().flatten().map(|p| p[0]).collect();
+    for s in sides() {
+        let &[p, q] = s else { continue };
+        if (p[1] < most) != (q[1] < most) {
+            cuts.push(p[0] + (q[0] - p[0]) * (most - p[1]) / (q[1] - p[1]));
+        }
+    }
+    cuts.retain(|t| *t > from && *t < to);
+    cuts.extend([from, to]);
+    cuts.sort_by(f64::total_cmp);
+    let mut rooms: Vec<[f64; 2]> = Vec::new();
+    for w in cuts.windows(2) {
+        let &[a, b] = w else { continue };
+        if b - a <= 1e-9 {
+            continue;
+        }
+        let middle = 0.5 * (a + b);
+        // the side that ends the face here, how far out it is at `a` and `b`; how many lie out there
+        let mut nearest: Option<(f64, [f64; 2])> = None;
+        let mut count = 0_usize;
+        for s in sides() {
+            let &[p, q] = s else { continue };
+            if middle <= p[0].min(q[0]) || middle >= p[0].max(q[0]) {
+                continue;
+            }
+            let out = |t: f64| p[1] + (q[1] - p[1]) * (t - p[0]) / (q[0] - p[0]);
+            let far = out(middle);
+            if far > tol {
+                count += 1;
+                if nearest.is_none_or(|(near, _)| far < near) {
+                    nearest = Some((far, [out(a), out(b)]));
+                }
+            }
+        }
+        if count.is_multiple_of(2) {
+            return None;
+        }
+        let (_, [at_a, at_b]) = nearest?;
+        rooms.extend([[a, at_a.min(most)], [b, at_b.min(most)]]);
+    }
+    // from each end up to the farthest place it never falls
+    let farthest = rooms
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1[1].total_cmp(&b.1[1]))?
+        .0;
+    let mut filled = raised(rooms.iter().take(farthest + 1).copied());
+    let mut back = raised(rooms.iter().skip(farthest).rev().copied());
+    back.reverse();
+    filled.extend(back);
+    let mut corners: Vec<[f64; 2]> = Vec::new();
+    for p in filled {
+        if corners
+            .last()
+            .is_some_and(|last| length(&[*last, p]) <= 1e-9)
+        {
+            continue;
+        }
+        while let &[.., a, b] = corners.as_slice()
+            && in_line(&[a, p], &[a, b], 1e-6)
+        {
+            corners.pop();
+        }
+        corners.push(p);
+    }
+    Some(corners)
+}
+
 /// The corner of the outline `edges` (as [`room_along`] takes them) that a joint ends at `at` = `[how far along it, how far out]`:
 /// of those within `tol` of there along the joint the nearest one out, and where there is none the first one past it, on the
 /// way `past` (1 on along the joint, -1 back, 0 neither).
@@ -414,6 +515,114 @@ pub fn corner_at(edges: &[Vec<[f64; 2]>], at: [f64; 2], past: f64, tol: f64) -> 
         })
         .copied()
 }
+
+/// The line `points`, its second measure never less than it was before; straight over a dip whose far side lies
+/// on the line it came on.
+fn raised(points: impl Iterator<Item = [f64; 2]>) -> Vec<[f64; 2]> {
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut high = f64::NEG_INFINITY;
+    let mut before: Option<[f64; 2]> = None;
+    // how many of `out` there were before the dip
+    let mut whole = 0;
+    let goes_on = |line: &[[f64; 2]], p: [f64; 2]| {
+        let Some((&b, rest)) = line.split_last() else {
+            return false;
+        };
+        rest.iter()
+            .rev()
+            .find(|a| length(&[**a, b]) > 1e-9)
+            .is_some_and(|&a| in_line(&[a, p], &[a, b], 1e-6))
+    };
+    for p in points {
+        if let Some(last) = before
+            && last[1] < high
+            && p[1] > high
+        {
+            if out.get(..whole).is_some_and(|line| goes_on(line, p)) {
+                out.truncate(whole);
+            } else {
+                out.push([
+                    last[0] + (p[0] - last[0]) * (high - last[1]) / (p[1] - last[1]),
+                    high,
+                ]);
+            }
+        }
+        high = high.max(p[1]);
+        out.push([p[0], high]);
+        if p[1] >= high {
+            whole = out.len();
+        }
+        before = Some(p);
+    }
+    out
+}
+
+/// The turn (its sine, 15 degrees) up to which two sides of an outline are taken for chords of one curve.
+const CHORDS: f64 = 0.258_819_045_102_520_8;
+
+/// Places `by` past the middle of each side of `rooms` ([`room_along`]) that lies less than `most` out
+/// somewhere, square to it. Where the side is a chord of a curve that bulges out, past the curve: it lies an
+/// eighth of the chord times the turn beside it out there.
+#[must_use]
+pub fn past_room(rooms: &[[f64; 2]], most: f64, by: f64) -> Vec<[f64; 2]> {
+    // how far the outline turns back towards the joint at the middle one of three corners
+    let back = |corners: Option<&[[f64; 2]]>| -> f64 {
+        let Some(&[a, b, c]) = corners else {
+            return 0.0;
+        };
+        let (d, e) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        let turn = (d[1] * e[0] - d[0] * e[1]) / (length(&[a, b]) * length(&[b, c])).max(1e-9);
+        if turn > 0.0 && turn <= CHORDS {
+            turn
+        } else {
+            0.0
+        }
+    };
+    let past = rooms.windows(2).enumerate().filter_map(|(at, s)| {
+        let &[p, q] = s else { return None };
+        let long = length(s);
+        if q[0] - p[0] <= 1e-9 || p[1].min(q[1]) >= most {
+            return None;
+        }
+        let turn = back(at.checked_sub(1).and_then(|k| rooms.get(k..k + 3)))
+            .max(back(rooms.get(at..at + 3)));
+        // (an eighth, and a fifth of it more)
+        let k = by / long + 0.15 * turn;
+        Some([
+            0.5 * (p[0] + q[0]) - k * (q[1] - p[1]),
+            0.5 * (p[1] + q[1]) + k * (q[0] - p[0]),
+        ])
+    });
+    past.collect()
+}
+
+/// The outline of a face that reaches as far out from a joint as `rooms` ([`room_along`]) say, `long` to
+/// its other side and `long` past both ends: there its edge goes on as it came until it is half as far out
+/// again or as near, and then along the joint. `None` for fewer than two corners.
+#[must_use]
+pub fn strip_along(rooms: &[[f64; 2]], long: f64) -> Option<Vec<[f64; 2]>> {
+    let (&[first, second, ..], &[.., before, last]) = (rooms, rooms) else {
+        return None;
+    };
+    // the corners past `end`, the nearer first; `inner`: the one before it
+    let past = |end: [f64; 2], inner: [f64; 2], way: f64| {
+        let rise = (end[1] - inner[1]) / (end[0] - inner[0]).abs().max(1e-9);
+        let on = long.min(0.5 * end[1] / rise.abs());
+        // (a step at the end itself does not go on)
+        let (on, rise) = if on < 1e-3 { (long, 0.0) } else { (on, rise) };
+        let near = [end[0] + way * on, end[1] + rise * on];
+        [
+            Some(near),
+            (on < long).then_some([end[0] + way * long, near[1]]),
+        ]
+    };
+    let mut outline = vec![[first[0] - long, -long], [last[0] + long, -long]];
+    outline.extend(past(last, before, 1.0).into_iter().flatten().rev());
+    outline.extend(rooms.iter().rev());
+    outline.extend(past(first, second, -1.0).into_iter().flatten());
+    Some(outline)
+}
+
 /// What the line through `at` square to the unit `out` leaves of the convex `shape` on its side away from
 /// `out`.
 #[must_use]
@@ -1073,6 +1282,125 @@ mod tests {
             left.len() == 5 && (0.5 * twice - 87.5).abs() < 1e-9,
             "{left:?}"
         );
+    }
+
+    /// W884: room beside a joint 100 long, 55 at most. A plate 50 wide tapering to 10 over 60 and then 10 wide: 50, 10 at
+    /// 60, 10; so with a notch in its narrow part. 10 wide for 50, then widening to 60, which passes 55 at 95. A notch
+    /// and a waist between wide places are filled; a step stays one. Off the face there is none. Its strip goes on past
+    /// its start up to 50 + 25 at 37.5 before it (it rises 2 in 3) and past its end 10 wide.
+    #[test]
+    fn a_plate_s_room_stays_narrow_to_its_end_w884() {
+        let room = |top: &[[f64; 2]], from: f64| {
+            let rim: Vec<[f64; 2]> = [[0.0, -20.0]]
+                .iter()
+                .chain(top)
+                .chain(&[[100.0, -20.0], [0.0, -20.0]])
+                .copied()
+                .collect();
+            let edges: Vec<Vec<[f64; 2]>> = rim.windows(2).map(<[_]>::to_vec).collect();
+            room_along(&edges, [from, 100.0], 55.0, 0.005)
+        };
+        let same = |got: Option<Vec<[f64; 2]>>, want: &[[f64; 2]]| {
+            let got = got.unwrap();
+            assert_eq!(got.len(), want.len(), "{got:?}, not {want:?}");
+            close(&got.concat(), &want.concat(), 1e-9);
+        };
+        let tapered = [[0.0, 50.0], [60.0, 10.0], [100.0, 10.0]];
+        same(room(&tapered, 0.0), &tapered);
+        same(
+            room(
+                &[
+                    [0.0, 50.0],
+                    [60.0, 10.0],
+                    [70.0, 10.0],
+                    [70.0, 5.0],
+                    [90.0, 5.0],
+                    [90.0, 10.0],
+                    [100.0, 10.0],
+                ],
+                0.0,
+            ),
+            &tapered,
+        );
+        same(
+            room(&[[0.0, 10.0], [50.0, 10.0], [100.0, 60.0]], 0.0),
+            &[[0.0, 10.0], [50.0, 10.0], [95.0, 55.0], [100.0, 55.0]],
+        );
+        // (a notch in an edge at a slant: the edge goes on over it)
+        same(
+            room(
+                &[
+                    [0.0, 10.0],
+                    [40.0, 26.0],
+                    [40.0, 5.0],
+                    [60.0, 5.0],
+                    [60.0, 34.0],
+                    [100.0, 50.0],
+                ],
+                0.0,
+            ),
+            &[[0.0, 10.0], [100.0, 50.0]],
+        );
+        same(
+            room(
+                &[
+                    [0.0, 40.0],
+                    [30.0, 40.0],
+                    [40.0, 10.0],
+                    [60.0, 10.0],
+                    [70.0, 40.0],
+                    [100.0, 40.0],
+                ],
+                0.0,
+            ),
+            &[[0.0, 40.0], [100.0, 40.0]],
+        );
+        same(
+            room(
+                &[[0.0, 40.0], [60.0, 40.0], [60.0, 10.0], [100.0, 10.0]],
+                0.0,
+            ),
+            &[[0.0, 40.0], [60.0, 40.0], [60.0, 10.0], [100.0, 10.0]],
+        );
+        assert_eq!(room(&tapered, -5.0), None);
+        // (the corners a weld beside a step ends at: the one on the narrow side, and past each end the outline's own)
+        let stepped = [
+            vec![[-5.0, 40.0], [60.0, 40.0]],
+            vec![[60.0, 40.0], [60.0, 10.0]],
+            vec![[60.0, 10.0], [100.0, 10.0]],
+        ];
+        assert_eq!(
+            corner_at(&stepped, [60.0, 10.0], 0.0, 0.05),
+            Some([60.0, 10.0])
+        );
+        assert_eq!(
+            corner_at(&stepped, [0.0, 40.0], -1.0, 0.05),
+            Some([-5.0, 40.0])
+        );
+        assert_eq!(
+            corner_at(&stepped, [100.0, 10.0], 1.0, 0.05),
+            Some([100.0, 10.0])
+        );
+        assert_eq!(corner_at(&stepped, [30.0, 40.0], 0.0, 0.05), None);
+        close(&past_room(&tapered, 45.0, 1.0)[1], &[80.0, 11.0], 1e-9);
+        // (W884b: two chords of a bulge, the sine of the turn between them 0.190617: the first, 10.04988 long, 0.28735 farther)
+        close(
+            &past_room(&[[0.0, 10.0], [10.0, 9.0], [20.0, 6.0]], 45.0, 1.0)[0],
+            &[5.128_096, 10.780_964],
+            1e-5,
+        );
+        let strip = [
+            [-60.0, -60.0],
+            [160.0, -60.0],
+            [160.0, 10.0],
+            [100.0, 10.0],
+            [60.0, 10.0],
+            [0.0, 50.0],
+            [-37.5, 75.0],
+            [-60.0, 75.0],
+        ];
+        same(strip_along(&tapered, 60.0), &strip);
+        assert_eq!(rim_sides(&[tapered.to_vec()], 1e-3).len(), 4);
     }
 
     /// A gusset 80 long with a nose 5 high at one end, its slope up to 85 at the other: a toe 7 up runs off it

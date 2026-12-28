@@ -5,7 +5,7 @@
 
 use super::{
     BuiltWeld, MOST_JOINTS_ALONE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, as_face_picks, boxes_beyond, build_any, corners, cross,
-    distance_within, dot, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, other_kinds, picked, vunit,
+    distance_within, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, openings, other_kinds, picked, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletRefusal};
@@ -26,6 +26,10 @@ pub(super) fn mended(
 ) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let done = |built: &BuiltWeld| !reduced(built) && skipped(built) == 0;
     if s.weld_type != "fillet" || s.all_around || s.stretch.is_some() || whole.as_ref().is_ok_and(|(built, _)| done(built)) {
+        return whole;
+    }
+    // (lengths that all lie over an opening of the joint: on a piece of it alone they would lie elsewhere)
+    if matches!(&whole, Err(WeldBuildRefusal::Fillet(why)) if openings::over_opening(why)) {
         return whole;
     }
     let Some((joints, unread)) = each(s, parts) else { return whole };

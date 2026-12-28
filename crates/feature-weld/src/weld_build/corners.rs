@@ -138,6 +138,8 @@ pub(super) fn number(notice: &mut FilletNotice, own: &[usize]) {
     | N::ToeNotProved { joint, .. }
     | N::RowPastJoint { joint, .. }
     | N::ThroatUnderMinimum { joint, .. }
+    | N::ThroatThinner { joint, .. }
+    | N::ThroatAcrossGap { joint, .. }
     | N::LegUnderMinimum { joint, .. }
     | N::LegPastEdge { joint, .. }
     | N::ConcavityPastStandard { joint, .. } = notice

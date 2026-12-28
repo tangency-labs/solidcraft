@@ -583,6 +583,36 @@ fn weld_panel_saves_the_bead_colour_and_the_texture_switch() {
     assert_eq!((state.panel.bead_colour.as_str(), state.panel.plain_texture), ("#C81E1E", true));
 }
 
+/// W131: a bead between the parts of two components stays solid while either is worked in, though the other's part fades; it
+/// fades with both, while a third one is.
+#[test]
+fn a_bead_between_two_components_stays_solid_while_either_is_active_w979r() {
+    let mut app = app();
+    let mut made = Vec::new();
+    for (name, size, corner) in [("Plate", [60, 40, 8], [-30, -20, -8]), ("Stem", [8, 40, 30], [-4, -20, 0])] {
+        app.run("component.activate", json!({"component": 0})).unwrap();
+        let part = app.run("component.create", json!({"name": format!("{name} part")})).unwrap()["component"].as_u64().unwrap();
+        app.run("component.activate", json!({"component": part})).unwrap();
+        app.run("solid.box", json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new","body_name":name})).unwrap();
+        made.push(part);
+    }
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    made.push(app.run("component.create", json!({"name": "Lid"})).unwrap()["component"].as_u64().unwrap());
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let pick = |name: &str, p: [f64; 3]| json!({"face": p, "body": name, "index": world.body(name).unwrap().body.nearest_face(p.into()).unwrap().1});
+    let line = [pick("Stem", [4.0, 0.0, 15.0]), pick("Plate", [15.0, 0.0, 0.0])];
+    let id = app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": 3}, "picks": {"line": line}})).unwrap()["id"].as_u64().unwrap();
+    for (active, want) in [(0, [false; 3]), (made[0], [false, false, true]), (made[1], [false, true, false]), (made[2], [true; 3])] {
+        app.run("component.activate", json!({"component": active})).unwrap();
+        let world = crate::open_meshing::shown_world(&app);
+        let bodies = crate::viewport::active_body_names(&app);
+        let bead = world.bodies.iter().find(|b| app.session.weld_of_body(&b.name) == Some(id)).expect("its bead");
+        let faded = [bead, world.body("Plate").unwrap(), world.body("Stem").unwrap()].map(|b| crate::viewport::body_faded(&app, b, &bodies));
+        assert_eq!(faded, want, "bead, plate, stem with component {active} worked in");
+    }
+}
+
 /// W120: an edit of a weld's look alone (its bead's colour, its symbol's tail) keeps the beads it has,
 /// in the preview and once placed, with its picks as saved; an edit of its size builds it again.
 #[test]

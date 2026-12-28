@@ -66,7 +66,7 @@ pub(super) fn current(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&W
     build_current(&legs, parts).map_err(|why| match why {
         // (told by the throat, which is what the user set)
         WeldBuildRefusal::TooLarge { key: "z", asked, fits } if asked > 0.0 => {
-            WeldBuildRefusal::TooLarge { key: "a", asked: throat, fits: (10.0 * throat * fits / asked).floor() / 10.0 }
+            WeldBuildRefusal::TooLarge { key: "a", asked: throat, fits: (100.0 * throat * fits / asked).floor() / 100.0 }
         }
         why => why,
     })

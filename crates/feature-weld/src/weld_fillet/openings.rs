@@ -134,6 +134,42 @@ fn groups(pieces: &[JointRead], joints: &[usize], reach: f64) -> Vec<Vec<(usize,
     out
 }
 
+/// Whether `pieces`, each between the two faces (part, face) `on` says, are one joint that a notch cuts in
+/// two, faces and all: a lap's edge, a web over a groove in its plate. They lie on one line, on flush faces of
+/// the same two parts, and one of the parts has a face that runs on past the notch beside them both (the
+/// lap's underside, the web's foot). Two feet with undersides of their own are two joints.
+pub(crate) fn notched(parts: &[&Body], on: [&[(usize, usize); 2]; 2], pieces: &[JointRead; 2]) -> bool {
+    let [&[a, b], second] = on;
+    let of = |part: usize| second.iter().find(|face| face.0 == part).copied();
+    let (Some(c), Some(d)) = (of(a.0), of(b.0)) else { return false };
+    let [one, two] = pieces;
+    if a.0 == b.0 || along(pieces, one.ends, TOUCH).len() != 2 {
+        return false;
+    }
+    let pairs = [(a, c), (b, d)].map(|((part, f), (_, g))| (parts.get(part).copied(), f, g));
+    let flush = |part: &Body, f: usize, g: usize| f == g || part.faces_flush_with(f, &[g]).is_ok_and(|on| !on.is_empty());
+    // the faces across the edge of face `face` that runs along all of `piece`
+    let across = |part: &Body, face: usize, piece: &JointRead| -> Vec<u32> {
+        let mut found = Vec::new();
+        for (faces, points) in part.edge_faces_and_points() {
+            let (Some(from), Some(to)) = (points.first(), points.last()) else { continue };
+            let [from, to] = [from, to].map(|p| [p.x, p.y, p.z]);
+            let holds = |p: [f64; 3]| far(from, p) + far(p, to) <= far(from, to) + TOUCH;
+            if faces.contains(&(face as u32)) && piece.ends.into_iter().all(holds) {
+                found.extend(faces.into_iter().filter(|&other| other != face as u32));
+            }
+        }
+        found
+    };
+    pairs.iter().all(|&(part, f, g)| part.is_some_and(|part| flush(part, f, g)))
+        && pairs.iter().any(|&(part, f, g)| {
+            part.is_some_and(|part| {
+                let first = across(part, f, one);
+                across(part, g, two).iter().any(|face| first.contains(face))
+            })
+        })
+}
+
 /// How long the openings between `pieces` of one joint are together.
 pub(super) fn open_length(pieces: &[JointRead], reach: f64) -> f64 {
     let open = |group: &Vec<(usize, bool)>| {

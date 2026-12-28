@@ -6,7 +6,8 @@
 //!
 //! The ends are those of a floating weld ([`crate::weld_float`]), and so of a fillet on parts that
 //! meet in a corner: tapered, a 45 degree ramp down to the joint's line as long as the bead is high;
-//! rounded, down to it within half an ellipsoid as large as the bead reaches from it.
+//! rounded, down to it within half an ellipsoid as large as the bead reaches from it. On a length too
+//! short for them they are shorter and meet at the bead's full height, told (W439).
 
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -15,14 +16,17 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, affine, boolean, face_surface
 
 use super::{
     BuiltWeld, LyingRun, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, end_shapes, far_pick, fillet_faces, fillet_joints,
-    fillet_size, joint_faces, lying_of, picked, round_corners, runs_meeting, sections_told, start_pick, vadd, vscale, vsub,
+    fillet_size, joint_faces, lying_of, over_round, picked, round_corners, runs_meeting, sections_told, sized, start_pick, vadd, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
-use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, Row, from_start, placed_sections, row_spans};
+use crate::weld_fillet::{ENDS_SHORTENED, FilletFace, FilletPick, FilletSize, Row, from_start, placed_sections, row_spans};
 
 const HALF_RUNS_IN: WeldBuildRefusal = WeldBuildRefusal::Picks(
     "a half of this face would run into a part, or bulge past half a circle: give it less height or depth, or the weld longer legs",
 );
+
+/// Told where a bead is laid with square ends in place of shaped ones.
+pub(super) const ENDS_SQUARE: &str = "The ends of this bead are square: tapered or rounded ends do not build at its size here.";
 
 /// Whether `pick` names a joint of a flat face and the outside of a cylinder that lies along it and
 /// touches it: read as [`super::lying_run`] reads one with no corner at its root.
@@ -130,7 +134,7 @@ pub(super) fn laid(
     order: &[usize],
     picks: &[FilletPick],
     sizes: &[FilletSize],
-    faces: (FilletFace, Option<FilletFace>),
+    faces: &[(FilletFace, Option<FilletFace>)],
     ends: [End; 2],
     row: Option<&Row>,
     start: Option<(&Body, usize)>,
@@ -138,10 +142,11 @@ pub(super) fn laid(
 ) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "lying_shaped");
     let among: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
-    let mut runs: Vec<Option<LyingRun>> =
-        picks.iter().zip(sizes).map(|(pick, &size)| lying_of(pick, parts, size, faces).map(Some)).collect::<Option<_>>().ok_or(HALF_RUNS_IN)?;
-    let mut notices = Vec::new();
-    let mut square = false;
+    let run = |((pick, &size), &face)| lying_of(pick, parts, size, face).map(Some);
+    let mut runs: Vec<Option<LyingRun>> = picks.iter().zip(sizes).zip(faces).map(run).collect::<Option<_>>().ok_or(HALF_RUNS_IN)?;
+    // (these beads have no root past the joint)
+    let mut notices = if s.size.contains_key("s") { vec![WeldNotice::PenetrationNotDrawn] } else { Vec::new() };
+    let mut words = Vec::new();
     if let (Some(row), [Some(run)]) = (row, &runs[..]) {
         let length = run.to - run.from;
         let mut told = Vec::new();
@@ -162,9 +167,9 @@ pub(super) fn laid(
         for l in laid.iter().filter(|l| !l.skip) {
             let [from, to] = l.span.map(|t| run.from + t * length);
             let own = [l.ends[0].unwrap_or(shapes[0]), l.ends[1].unwrap_or(shapes[1])];
-            bodies.push(LyingRun { from, to, ends: own, ..run.clone() }.built(&mut square).ok_or(HALF_RUNS_IN)?);
+            bodies.push(LyingRun { from, to, ends: own, ..run.clone() }.built(&mut words).ok_or(HALF_RUNS_IN)?);
         }
-        notices.extend(square.then(ends_square));
+        notices.extend(words.into_iter().map(in_words));
         return Ok((BuiltWeld { bodies, notices }, chosen.and_then(|st| start_pick(parts, order, st))));
     }
 
@@ -207,24 +212,30 @@ pub(super) fn laid(
     }
     let mut made = Vec::with_capacity(runs.len());
     for run in runs.iter().flatten() {
-        made.push(Some(run.built(&mut square).ok_or(HALF_RUNS_IN)?));
+        made.push(Some(run.built(&mut words).ok_or(HALF_RUNS_IN)?));
     }
     if closed && ends != [End::Square; 2] {
         notices.push(WeldNotice::Curved("This weld runs all the way round: it has no ends to taper or round.".to_owned()));
     }
-    notices.extend(square.then(ends_square));
-    let bodies = round_corners(&runs, made, corners);
+    notices.extend(words.into_iter().map(in_words));
+    let (bodies, turned) = round_corners(&runs, made, corners);
+    notices.extend(turned.told(false));
     Ok((BuiltWeld { bodies, notices }, chosen.and_then(|st| start_pick(parts, order, st))))
 }
 
-fn ends_square() -> WeldNotice {
-    WeldNotice::Curved("The ends of this bead are square: tapered or rounded ends do not build at its size here.".to_owned())
+fn in_words(words: &str) -> WeldNotice {
+    WeldNotice::Curved(words.to_owned())
 }
 
 /// The equal or own legs of a face of two halves `faces` for `size`, between legs at the angle
 /// `wedge`, as the kernel's bead has them on parts that meet in a corner: a throat's legs grow by a
 /// concave half's dip. `None` for a half past the kernel's bound.
 pub(super) fn legs_of_halves(size: FilletSize, wedge: f64, faces: [FilletFace; 2]) -> Option<[f64; 2]> {
+    halves_sized(size, wedge, faces).map(|(legs, _)| legs)
+}
+
+/// [`legs_of_halves`], and the throat.
+fn halves_sized(size: FilletSize, wedge: f64, faces: [FilletFace; 2]) -> Option<([f64; 2], f64)> {
     let halves = faces.map(|face| match face {
         FilletFace::Flat => 0.0,
         FilletFace::Convex { height } => height,
@@ -276,18 +287,22 @@ impl LyingRun {
         [self.end(0).0, self.end(1).0]
     }
 
-    /// Its bead with its shaped ends; with square ones, `square` set, where the kernel builds none.
-    fn built(&self, square: &mut bool) -> Option<Body> {
+    /// Its bead with its shaped ends; with square ones where the kernel builds none. `words`: what the
+    /// user is told of the ends, each once.
+    fn built(&self, words: &mut Vec<&'static str>) -> Option<Body> {
         if self.ends == [End::Square; 2] {
             return self.prism();
         }
-        self.shaped().or_else(|| {
-            *square = true;
-            self.prism()
-        })
+        let (bead, told) = match self.shaped() {
+            Some((bead, shortened)) => (bead, shortened.then_some(ENDS_SHORTENED)),
+            None => (self.prism()?, Some(ENDS_SQUARE)),
+        };
+        words.extend(told.filter(|told| !words.contains(told)));
+        Some(bead)
     }
 
-    fn shaped(&self) -> Option<Body> {
+    /// Its bead with its shaped ends, and whether they are shorter than they would be with room.
+    fn shaped(&self) -> Option<(Body, bool)> {
         // the arcs of a face read to a hundredth, added so none of it is missed (as `weld_float`)
         const SAGITTA: f64 = 0.01;
         let (x, y) = (arr(self.frame.x), arr(self.frame.y));
@@ -295,7 +310,10 @@ impl LyingRun {
         let place = |v: Vec2, t: f64| vadd(vadd(arr(self.frame.origin), vscale(along, t)), vadd(vscale(x, v.x), vscale(y, v.y)));
         let far = self.region.outer.segs.iter().flat_map(|seg| seg.polyline(SAGITTA)).map(|p| p.dist(self.root)).fold(0.0, f64::max);
         let reach = far + SAGITTA;
-        let round = |end: End| if end == End::Round { reach.min(0.5 * (self.to - self.from)) } else { 0.0 };
+        // (an end longer than there is room for beside the other one is shaped within that room, as
+        // `weld_float::prism_ended` has it)
+        let room = (self.to - self.from) / self.ends.iter().filter(|end| **end != End::Square).count().max(1) as f64;
+        let round = |end: End| if end == End::Round { reach.min(room) } else { 0.0 };
         let (from, to) = (self.from + round(self.ends[0]), self.to - round(self.ends[1]));
         let part = |from: f64, to: f64| LyingRun { from, to, ..self.clone() }.prism();
         let mut pieces = Vec::new();
@@ -323,15 +341,21 @@ impl LyingRun {
         // out of the joint, square to the line from toe to toe: how high the bead stands
         let [p, q] = self.toes;
         let out = cad_geom::section_points::off_root(p, q, self.root)?;
-        let (low, _) = affine::region_extent_along(&self.region, out, 1e-6)?;
+        let (low, high) = affine::region_extent_along(&self.region, out, 1e-6)?;
+        let (high, ramp) = (high - low, (high - low).min(room));
         let raised = vadd(vscale(x, out.x), vscale(y, out.y));
         for (end, tip, way) in [(self.ends[0], self.from, -1.0), (self.ends[1], self.to, 1.0)] {
             if end == End::Taper {
-                let steep = vscale(vadd(vscale(along, way), raised), -1.0);
+                let steep = vscale(vadd(vscale(along, way * high), vscale(raised, ramp)), -1.0);
                 let plane = Plane::from_normal(place(out * low, tip).into(), steep)?;
                 whole = half_space(&whole, &plane, true).ok()?.0?;
             }
         }
-        Some(whole)
+        let wanted = |end: &End| match end {
+            End::Square => 0.0,
+            End::Taper => high,
+            _ => reach,
+        };
+        Some((whole, self.ends.iter().any(|end| wanted(end) > room)))
     }
 }

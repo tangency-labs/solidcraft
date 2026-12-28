@@ -45,6 +45,8 @@ struct Closed<'p> {
     of: Vec<usize>,
     gaps: Vec<Gap>,
     m: P3,
+    /// The foot's edges the bead runs along, each its points: the picked wall's first.
+    runs: Vec<Vec<P3>>,
 }
 
 fn apart(a: P3, b: P3) -> f64 {
@@ -56,14 +58,15 @@ fn middle([a, b]: [P3; 2]) -> P3 {
 }
 
 /// The fillet `s` all around walls that close a box without joining. `None` for any other weld, and where
-/// the bead round the closed box does not build.
+/// the bead round the closed box does not build. Laid whole, its course told: its lengths are cut from it
+/// with the fillings ([`super::lengths`]), or it says that they are not shown.
 pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
     let closed = closed(s, parts)?;
     let now: Vec<(&str, &Body)> = std::iter::once((closed.name, &closed.body))
         .chain(parts.iter().enumerate().filter(|(i, _)| !closed.of.contains(i)).map(|(_, &part)| part))
         .collect();
     let _asking = Asking::start(&now);
-    let (mut built, _) = build_as_is(&closed.asked, &now, None, curved).ok()?;
+    let (mut built, _) = build_as_is(&super::lengths::whole_of(&closed.asked), &now, None, curved).ok()?;
     let share = built.notices.iter().filter_map(|n| if let WeldNotice::SizeReduced { share } = n { Some(*share) } else { None }).fold(1.0, f64::min);
     let leg = match fillet_size(s).ok()? {
         FilletSize::Legs([z1, z2]) => z1.min(z2),
@@ -76,6 +79,12 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
     {
         *bead = one;
     }
+    // (both sides have a course each: their lengths are cut one side at a time)
+    let told = |n: &WeldNotice| matches!(n, WeldNotice::PathCourse { .. } | WeldNotice::AroundNotBuilt { .. });
+    if !s.both_sides && !built.notices.iter().any(told) {
+        built.notices.extend(super::lengths::closed_courses(&closed.runs));
+    }
+    super::row_not_shown(s, &mut built.notices);
     Some(Ok((built, None)))
 }
 
@@ -150,6 +159,7 @@ fn close<'p>(
     let body = if fills.is_empty() { one } else { union_all(&std::iter::once(&one).chain(&fills).collect::<Vec<_>>()).ok()? };
     let edges = open_foot::level_edges(&body, m, floor);
     let mut line = Vec::new();
+    let mut runs: Vec<usize> = Vec::new();
     for joint in joints {
         let (pair, on) = joint_faces(joint, parts)?;
         let [wall, under] = standing_first(pair, on, parts);
@@ -178,12 +188,20 @@ fn close<'p>(
             }
         };
         line.extend([pick(0), pick(1)]);
+        // (the other side's bead runs along the foot's other loops)
+        let along: Vec<usize> = if s.side == "other" { foot.into_iter().filter(|k| !round.contains(k)).collect() } else { round };
+        for k in along {
+            if !runs.contains(&k) {
+                runs.push(k);
+            }
+        }
     }
     let mut asked = s.clone();
     asked.picks.insert("line".to_owned(), line);
     // (a bead all around has no start)
     asked.picks.remove("start");
-    Some(Closed { asked, name: parts[of[0]].0, body, of, gaps, m })
+    let runs = runs.iter().map(|&k| edges[k].4.clone()).collect();
+    Some(Closed { asked, name: parts[of[0]].0, body, of, gaps, m, runs })
 }
 
 /// The edges of a foot that meet end to end from edge `start`.

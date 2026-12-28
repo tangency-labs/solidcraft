@@ -4,7 +4,8 @@
 //! on, so for it alone the bar is carried on into that one and cut off at its skin; the parts are only
 //! read and nothing moves. The bead lies as round the coped bar, the root under it left open, and past
 //! the standard's silent band both legs grow by the widest gap, the user told, as between flat faces
-//! ([`crate::weld_fillet_apart`]).
+//! ([`crate::weld_fillet_apart`]). Where the gap at the bar's sides passes the standard's limit the bead
+//! stops, as round a foot that stands partly off ([`super::partly_off`]): the bar is carried on that far only.
 //!
 //! Not here: a bar wider than the round one, a flat bar or a box section, an end that touches at one
 //! point only, a round one that is no cylinder.
@@ -14,13 +15,13 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface};
 
 use super::crossing::{Bar, off_skin};
 use super::{
-    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, cross, dot, fillet_leg, level,
-    named, on_face, picked_as_saved, row_of, vadd, vscale, vsub,
+    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, carried, cross, dot, fillet_leg,
+    named, on_face, partly_off, picked_as_saved, plate_thickness, row_of, vadd, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
-use crate::weld_fillet_apart::{FilletNotice, FilletRefusal};
-use crate::weld_joints::{DEFAULT_REACH_MM, max_gap};
-use crate::weld_tolerance::{Deviation, Joint, Sizes};
+use crate::weld_fillet_apart::FilletRefusal;
+use crate::weld_joints::{DEFAULT_REACH_MM, GapLimit, max_gap};
+use crate::weld_plug::inner_point;
 
 type P3 = [f64; 3];
 
@@ -165,28 +166,52 @@ fn standing([a, b]: [usize; 2], end: u32, n: P3, clicked: Option<Bar>, edges: &[
 }
 
 impl Sawn {
-    /// `bar` carried on to the round part's skin.
-    fn closed(&self, bar: &Body) -> Option<Body> {
+    /// The thinner of the two parts' thickness, a round bar as thick as it is wide, and the widest gap the
+    /// fillet `s` may bridge between them.
+    fn limit(&self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(f64, GapLimit)> {
+        let round = 2.0 * self.wall.2.min(self.on.2);
+        let t = self.parts.iter().filter_map(|&i| plate_thickness(parts[i].1)).fold(round, f64::min);
+        Some((t, max_gap(s, Some(t))?))
+    }
+
+    /// Whether the gap grows past `limit` before the bar's sides.
+    fn past(&self, limit: &GapLimit) -> bool {
+        self.gap[1] > limit.mm + GAP_SLACK
+    }
+
+    /// `bar` carried on to the round part's skin, or by `reach` where that is less than its sides are off.
+    fn closed(&self, bar: &Body, reach: f64) -> Option<Body> {
         let (centre, axis, radius) = self.on;
         let [_, most] = self.gap;
         // (no farther than the bar's rim stays in the round part)
-        let past = most + PAST.min(dot(vsub(centre, self.foot), self.n) - most).max(0.0);
-        let on = solidcraft_kernel::offset_faces(bar, &[self.foot.into()], past).ok()?;
+        let past = if reach < most { reach } else { most + PAST.min(dot(vsub(centre, self.foot), self.n) - most).max(0.0) };
+        let on = solidcraft_kernel::offset_faces(bar, &[self.inside?.into()], past).ok()?;
         let [from, to] = [self.along[0] - PAST, self.along[1] + PAST];
         let round = solidcraft_kernel::cylinder(vadd(centre, vscale(axis, from)).into(), axis.into(), radius, to - from).ok()?;
         solidcraft_kernel::boolean(&on, &round, BoolOp::Cut).ok()?
     }
 
-    /// The edges of the carried bar `closed` along the round part, on its skin `wall`, with their middles.
-    fn roots(&self, closed: &Body, wall: &Bar) -> Vec<(usize, P3)> {
-        let edges = 0..closed.edge_faces_and_points().len();
-        let middles = edges.filter_map(|e| Some((e, arr(solidcraft_kernel::edge_middle(closed, e).ok().flatten()?))));
-        middles
-            .filter(|&(_, p)| {
-                let deep = dot(vsub(p, self.foot), self.n);
-                off_skin(wall, p).abs() <= TOUCH && off_skin(&self.on, p).abs() <= TOUCH && (-TOUCH..=self.gap[1] + TOUCH).contains(&deep)
-            })
-            .collect()
+    /// The edges on the skin `wall` of the bar `closed`, carried on by `reach`, that lie along the round
+    /// part, with their middles; and the length round the bar without one, where its flat end still stands
+    /// off the round part, and in all.
+    fn roots(&self, closed: &Body, wall: &Bar, reach: f64) -> (Vec<(usize, P3)>, [f64; 2]) {
+        let (mut roots, mut bare, mut whole) = (Vec::new(), 0.0, 0.0);
+        for (e, (fs, points)) in closed.edge_faces_and_points().iter().enumerate() {
+            let Some(p) = solidcraft_kernel::edge_middle(closed, e).ok().flatten().map(arr) else { continue };
+            let deep = dot(vsub(p, self.foot), self.n);
+            if off_skin(wall, p).abs() > TOUCH || !(-TOUCH..=reach + TOUCH).contains(&deep) {
+                continue;
+            }
+            let length = partly_off::seen_length(points, self.n);
+            if fs.iter().any(|&f| closed.planar_face(f as usize).is_some()) {
+                bare += length;
+                whole += length;
+            } else if off_skin(&self.on, p).abs() <= TOUCH {
+                roots.push((e, p));
+                whole += length;
+            }
+        }
+        (roots, [bare, whole])
     }
 }
 
@@ -235,7 +260,8 @@ pub(super) fn closed_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
         && row_of(s, 0.0, false).is_none()
         && picked_as_saved(s, "line", parts).is_ok_and(|line| {
             let (all, used) = found(&line, parts);
-            !all.is_empty() && used.iter().all(|used| *used)
+            let whole = |x: &Sawn| x.limit(s, parts).is_some_and(|(_, limit)| !x.past(&limit));
+            !all.is_empty() && used.iter().all(|used| *used) && all.iter().all(whole)
         })
 }
 
@@ -260,21 +286,21 @@ fn laid(
     let leg = fillet_leg(s).ok_or(WeldBuildRefusal::NoSize("a or z"))?;
     let mut bodies: Vec<Body> = parts.iter().map(|&(_, body)| body.clone()).collect();
     let (mut gap, mut thin): ([f64; 2], f64) = ([f64::INFINITY, 0.0], f64::INFINITY);
+    // how far each bar is carried on, and the limit it stops at
+    let mut reached: Vec<(f64, Option<GapLimit>)> = Vec::with_capacity(all.len());
     for x in all {
         let [least, most] = x.gap;
-        // a round bar is as thick as it is wide
-        let t = 2.0 * x.wall.2.min(x.on.2);
-        let limit = max_gap(s, Some(t)).ok_or(NOT_CLOSED)?;
-        // parts that touch cannot be moved closer: past the weld's own limit they are welded with the larger
-        // legs a wide gap is made up for with (ISO 5817:2023 Table 1 row 3.2), up to AWS's widest
-        let widest = (limit.mm.max(DEFAULT_REACH_MM), "AWS D1.1:2000 5.22.1, fillet weld assembly");
-        let (mm, standard) = if least <= GAP_SLACK { widest } else { (limit.mm, limit.source) };
-        if most > mm + GAP_SLACK {
-            return Err(FilletRefusal::GapPastStandard { gap: most, limit: mm, standard }.into());
+        let (t, limit) = x.limit(s, parts).ok_or(NOT_CLOSED)?;
+        let stops = x.past(&limit);
+        // (parts that touch cannot be moved closer: welded as far as the limit goes)
+        if stops && least > GAP_SLACK {
+            return Err(FilletRefusal::GapPastStandard { gap: most, limit: limit.mm, standard: limit.source }.into());
         }
+        let reach = if stops { limit.mm } else { most };
         let bar = x.parts[0];
-        bodies[bar] = x.closed(&bodies[bar]).ok_or(NOT_CLOSED)?;
-        (gap, thin) = ([gap[0].min(least.max(0.0)), gap[1].max(most)], thin.min(t));
+        bodies[bar] = x.closed(&bodies[bar], reach).ok_or(NOT_CLOSED)?;
+        reached.push((reach, stops.then_some(limit)));
+        (gap, thin) = ([gap[0].min(least.max(0.0)), gap[1].max(reach)], thin.min(t));
     }
     let now: Vec<(&str, &Body)> = parts.iter().zip(&bodies).map(|(&(name, _), body)| (name, body)).collect();
     let at = |part: usize, edge: bool, index: usize, q: P3| WeldPick {
@@ -288,9 +314,12 @@ fn laid(
         source: None,
     };
     let mut picks: Vec<WeldPick> = Vec::new();
-    for x in all {
+    let mut told: Vec<WeldNotice> = Vec::new();
+    for (x, (reach, limit)) in all.iter().zip(&reached) {
         let (bar, wall) = (x.parts[0], if behind { x.behind.unwrap_or(x.wall) } else { x.wall });
-        let roots = x.roots(&bodies[bar], &wall);
+        let (roots, length) = x.roots(&bodies[bar], &wall, *reach);
+        let names = x.parts.map(|part| parts[part].0);
+        told.extend(limit.as_ref().and_then(|limit| partly_off::bare_told(s, length, names, limit)));
         if roots.is_empty() {
             return Err(NOT_CLOSED);
         }
@@ -311,19 +340,11 @@ fn laid(
     let mut asked = s.clone();
     asked.picks.insert("line".to_owned(), picks);
     asked.picks.remove("start");
-    let [smallest, largest] = gap;
-    let mut told = None;
-    let sizes = Sizes { t: thin, reach: Some(leg), ..Sizes::default() };
-    if let Some(band) = s.tolerance(Joint::Fillet, Deviation::Gap, sizes, level(s))
-        && largest > band.silent + GAP_SLACK
-    {
-        for (key, by) in [("a", largest / std::f64::consts::SQRT_2), ("z", largest), ("z1", largest), ("z2", largest)] {
-            if let Some(v) = asked.size.get_mut(key) {
-                *v += by;
-            }
-        }
-        let notice = FilletNotice::Gap { smallest, largest, band: band.silent, standard: band.source, asked: leg, legs: leg + largest };
-        told = Some(WeldNotice::FilletApart(notice));
+    let stops = reached.iter().any(|(_, limit)| limit.is_some());
+    // (every edge that can carry a bead is picked: nothing to look for on round the bar)
+    asked.all_around &= !(stops && used.iter().all(|used| *used));
+    if partly_off::grows(s, stops) {
+        told.extend(carried::grown(&mut asked, gap, thin, leg));
     }
     let _asking = Asking::start(&now);
     super::build_parts(&asked, &now, None, curved).map(|(mut built, _)| {
