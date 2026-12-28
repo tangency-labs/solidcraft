@@ -2692,7 +2692,7 @@ fn parallel_body_preparation_reports_errors_in_place_and_preserves_placement() {
     // The second item is not in the file.
     let jobs: Vec<_> = [solid, 999_999_999, solid, solid]
         .into_iter()
-        .map(|item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true })
+        .map(|item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true, alone: false })
         .collect();
     let serial = parallel::bodies(&ex, &jobs, 1);
     let threaded = parallel::bodies(&ex, &jobs, 4);
@@ -2787,6 +2787,64 @@ fn an_imported_part_is_planned_once_for_its_check_and_its_display() {
     part.mesh_plan_shared(&crate::MeshTolerance::chord(t.chord * 3.0)).unwrap();
     part.unmeshed_faces();
     assert_eq!(kept(part), Some(1), "only the display plan is kept");
+}
+
+/// A part an assembly moves away from the origin is planned once as well, for its check, its
+/// display mesh and its display plan, however often it is placed (#2814). Each was planned at a
+/// coarse tolerance for the check, whose plan was thrown away, and again for its display. What is
+/// drawn is to the bit what a plan made afresh of the first instance gives.
+#[test]
+fn a_part_moved_by_its_assembly_is_planned_once_however_often_it_is_placed() {
+    use crate::step_out::{ExportBody, ExportProduct, StepHeader, step_export_products};
+    let block = |x: f64| fillet(&box_solid(Vec3::ZERO, Vec3::new(x, 20.0, 10.0)).unwrap(), &[Vec3::new(x / 2.0, 0.0, 10.0)], 3.0).unwrap();
+    let (often, moved, still) = (block(30.0), block(40.0), block(50.0));
+    let product = |name: &str, body, children| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.into(),
+        bodies: Option::<&Body>::into_iter(body).map(|body| ExportBody { name: name.into(), body, color: None }).collect(),
+        children,
+    };
+    let at = |x: f64| [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 7.0, 3.0, 1.0]];
+    let places = vec![
+        (1, at(100.0), "Often:1".into()),
+        (1, at(200.0), "Often:2".into()),
+        (1, at(300.0), "Often:3".into()),
+        (2, at(400.0), "Moved:1".into()),
+        (3, IDENTITY, "Still:1".into()),
+    ];
+    let products = [
+        product("Assembly", None, places),
+        product("Often", Some(&often), vec![]),
+        product("Moved", Some(&moved), vec![]),
+        product("Still", Some(&still), vec![]),
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    // The window asks for a part's plan before its mesh, the command line the other way round.
+    for mesh_first in [false, true] {
+        // On one thread, whose plans are counted.
+        let (imp, checked) = crate::body::plans_made(|| step_import_with_workers(&text, 1).unwrap());
+        assert_eq!(imp.bodies.len(), 5, "{:?}", imp.warnings);
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(checked, 3, "one plan for the check of each part");
+        let (meshes, again) = crate::body::plans_made(|| {
+            let shown = imp.bodies.iter().map(|b| {
+                let t = crate::display_tolerance(b.body.size());
+                let mesh = mesh_first.then(|| b.body.mesh(&t).unwrap());
+                b.body.mesh_plan_shared(&t).unwrap();
+                mesh.unwrap_or_else(|| b.body.mesh(&t).unwrap())
+            });
+            shown.collect::<Vec<_>>()
+        });
+        assert_eq!(again, 0, "the display takes the check's plans");
+        for i in [0, 3, 4] {
+            let (body, mesh) = (&imp.bodies[i].body, &meshes[i]);
+            let fresh = Body::from_record(body.record().clone()).unwrap().mesh(&crate::display_tolerance(body.size())).unwrap();
+            assert_eq!((&mesh.positions, &mesh.normals, &mesh.edges), (&fresh.positions, &fresh.normals, &fresh.edges), "instance {i}");
+            assert_eq!((&mesh.triangles, &mesh.tri_face), (&fresh.triangles, &fresh.tri_face), "instance {i}");
+        }
+        assert!(meshes[1..3].iter().all(|m| m.triangles == meshes[0].triangles), "later instances show the first one's");
+    }
 }
 
 #[test]
@@ -3256,6 +3314,117 @@ pub(super) fn lifted_bezier_block(lift: f64) -> String {
             _ => format!("{l}\n"),
         })
         .collect()
+}
+
+/// A cylinder of radius 5 mm, 10 mm high, in a file accurate to 1e-6 mm, whose wall is `off` mm
+/// wider than its two rims.
+fn cylinder_wider_than_its_rims(off: f64) -> String {
+    let mut s = String::from(HEAD);
+    s += "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=CARTESIAN_POINT('',(0.,0.,10.));\n#3=DIRECTION('',(0.,0.,1.));\n#4=DIRECTION('',(1.,0.,0.));\n";
+    s += "#5=DIRECTION('',(0.,0.,-1.));\n#6=AXIS2_PLACEMENT_3D('',#1,#3,#4);\n#7=AXIS2_PLACEMENT_3D('',#2,#3,#4);\n";
+    s += "#8=AXIS2_PLACEMENT_3D('',#1,#5,#4);\n#9=CIRCLE('',#6,5.);\n#10=CIRCLE('',#7,5.);\n#11=CARTESIAN_POINT('',(5.,0.,0.));\n";
+    s += "#12=CARTESIAN_POINT('',(5.,0.,10.));\n#13=VERTEX_POINT('',#11);\n#14=VERTEX_POINT('',#12);\n#15=EDGE_CURVE('',#13,#13,#9,.T.);\n";
+    s += "#16=EDGE_CURVE('',#14,#14,#10,.T.);\n#17=VECTOR('',#3,1.);\n#18=LINE('',#11,#17);\n#19=EDGE_CURVE('',#13,#14,#18,.T.);\n";
+    // The wall, round the bottom rim, up the seam, back round the top rim and down the seam.
+    s += "#30=ORIENTED_EDGE('',*,*,#15,.T.);\n#31=ORIENTED_EDGE('',*,*,#19,.T.);\n#32=ORIENTED_EDGE('',*,*,#16,.F.);\n";
+    s += "#33=ORIENTED_EDGE('',*,*,#19,.F.);\n#34=EDGE_LOOP('',(#30,#31,#32,#33));\n#35=FACE_OUTER_BOUND('',#34,.T.);\n";
+    s += &format!("#36=CYLINDRICAL_SURFACE('',#6,{:.17E});\n#37=ADVANCED_FACE('',(#35),#36,.T.);\n", 5.0 + off);
+    // The bottom and the top.
+    for (k, edge, sense, axes) in [(40, 15, ".F.", 8), (50, 16, ".T.", 7)] {
+        s += &format!("#{k}=ORIENTED_EDGE('',*,*,#{edge},{sense});\n#{}=EDGE_LOOP('',(#{k}));\n", k + 1);
+        s += &format!("#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=PLANE('',#{axes});\n", k + 2, k + 1, k + 3);
+        s += &format!("#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", k + 4, k + 2, k + 3);
+    }
+    s += "#60=CLOSED_SHELL('',(#37,#44,#54));\n#61=MANIFOLD_SOLID_BREP('part',#60);\n#62=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#61),#100);\n";
+    s += &context(100, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    s += TAIL;
+    s
+}
+
+/// [`bezier_block`] (split at 1 µm) with the top's edge from (0, 0, 10) to (20, 0, 10) bowed `off`
+/// mm above the flat top at its middle, its ends on it: a cubic whose control points stand
+/// (0, h, h, 0) above it is 3/4 h above it at its middle. The wall y = 0 holds the bowed edge.
+fn block_with_an_edge_bowed_off_its_top(off: f64) -> String {
+    let z = 10.0 + off * 4.0 / 3.0;
+    bezier_block("20.", 1e-3)
+        .lines()
+        .map(|l| match l.rsplit_once(',') {
+            Some((head, _)) if ["#1041=", "#1042="].iter().any(|p| l.starts_with(p)) => format!("{head},{z:.17E}));\n"),
+            _ => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// The one body of the STEP file `text`, which the import's check passes.
+fn accepted_part(text: &str) -> Body {
+    let mut imp = step_import(text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", imp.warnings);
+    imp.bodies.remove(0).body
+}
+
+/// #39712: a fillet or chamfer that fails on an edge the file leaves off its faces names that
+/// edge, how far apart it may be, and what to change. The import takes these parts, so nothing
+/// else said that the file is the reason.
+#[test]
+fn a_blend_that_fails_on_a_loose_imported_edge_names_the_edge_and_the_file() {
+    let rim = [Vec3::new(-5.0, 0.0, 0.0)];
+    let off = 2e-4;
+    let loose = accepted_part(&cylinder_wider_than_its_rims(off));
+    let start = "the edge at (-5.000, 0.000, 0.000) meets its faces only to within ";
+    for (what, made) in [("fillet", fillet(&loose, &rim, 0.5)), ("chamfer", crate::chamfer(&loose, &rim, 0.5))] {
+        let said = made.unwrap_err().to_string();
+        assert_eq!(said.matches("meets its faces only to within").count(), 1, "{what}: {said}");
+        let (_, rest) = said.split_once(start).unwrap_or_else(|| panic!("{what}: {said}"));
+        // The edge's tolerance holds the whole gap, and stays under the 1000 times 1e-6 mm the import's check takes.
+        let (within, rest) = rest.split_once(" mm, in a part accurate to 0.000001 mm").unwrap_or_else(|| panic!("{what}: {said}"));
+        let within: f64 = within.parse().unwrap();
+        assert!(within >= off && within < 1e-3, "{what}: {within}");
+        assert!(rest.contains("rebuild the faces at that edge in the program that made the file"), "{what}: {said}");
+    }
+    // A gap of ten times the file's accuracy stops neither.
+    let near = accepted_part(&cylinder_wider_than_its_rims(1e-5));
+    assert!(fillet(&near, &rim, 0.5).is_ok() && crate::chamfer(&near, &rim, 0.5).is_ok());
+    // Faces not known to come from a file are not put down to one.
+    let said = fillet(&loose.with_face_sources(None), &rim, 0.5).unwrap_err().to_string();
+    assert!(!said.contains("meets its faces"), "{said}");
+}
+
+/// #39712: a fillet on an exact edge that ends where a loose one does names the loose one.
+#[test]
+fn a_blend_that_fails_beside_a_loose_imported_edge_names_that_edge() {
+    let part = accepted_part(&block_with_an_edge_bowed_off_its_top(2e-4));
+    let said = fillet(&part, &[Vec3::new(0.0, 0.0, 5.0)], 1.0).unwrap_err().to_string();
+    assert!(said.contains("the edge at (10.000, 0.000, 10.000) meets its faces only to within "), "{said}");
+    // An edge that meets no loose one is rounded: 20 mm along, less the corner's 1 - pi/4 mm² outside the round.
+    let rounded = fillet(&part, &[Vec3::new(10.0, 30.0, 0.0)], 1.0).unwrap();
+    let want = 6000.0 - 20.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    // The bow adds at most its height over the 20 × 30 mm top.
+    assert!((measure(&rounded).unwrap().volume - want).abs() < 600.0 * 2e-4, "{want}");
+}
+
+/// #39712: the fillet of an edge 300 times the file's accuracy off its face is built, and the
+/// check of the feature's result refuses it for the edges' tolerances: that refusal names the edge
+/// too, whether the check runs at the feature's end or with the step. The part is as an import first
+/// shows it: once its own check has healed it, the fillet fails before there is a result to check.
+#[test]
+fn a_blend_refused_for_a_loose_edges_tolerance_names_the_edge() {
+    use crate::validation::{Validation, check_kept, validating};
+    let part = step_import_unchecked(&block_with_an_edge_bowed_off_its_top(3e-4)).unwrap().bodies.remove(0).body;
+    let edge = [Vec3::new(10.0, 0.0, 10.0)];
+    let (kept, deferred) = validating(Validation::EachFeature, || fillet(&part, &edge, 1.0));
+    assert!(deferred);
+    let at_the_end = check_kept(&kept.unwrap()).unwrap_err().to_string();
+    let with_the_step = validating(Validation::EachStep, || fillet(&part, &edge, 1.0)).0.unwrap_err().to_string();
+    for said in [at_the_end, with_the_step] {
+        assert!(said.contains("SmBrep::Test #59 Tolerance"), "{said}");
+        assert_eq!(said.matches("the edge at (10.000, 0.000, 10.000) meets its faces only to within ").count(), 1, "{said}");
+    }
+    // Faces not known to come from a file are not put down to one.
+    let made_here = part.with_face_sources(None);
+    let (kept, _) = validating(Validation::EachFeature, || fillet(&made_here, &edge, 1.0));
+    let said = check_kept(&kept.unwrap()).unwrap_err().to_string();
+    assert!(said.contains("SmBrep::Test #59 Tolerance") && !said.contains("meets its faces"), "{said}");
 }
 
 /// A tetrahedron whose spline face's control net steps back 0.5 µm along each of its sides
@@ -6007,6 +6176,57 @@ fn pin_with_cylinder(major: f64, minor: f64) -> (f64, f64) {
     (v + 2.0 * PI * outer * outer, a + 4.0 * PI * outer + PI * outer * outer)
 }
 
+/// #40001: a barrel 30 long between two flats of radius 9, its side a torus whose tube (radius
+/// sqrt 241) is wider than its ring (5), the torus's axis leaning by `lean` rad off the circles'. The
+/// circles lie within 5e-7 of it and the file states 1e-5. From a lean of about 5e-8 the trim of the
+/// lower circle ran across the seam's line at both its ends, was cut at neither, and the side was
+/// left out, in the directions here at 5e-8 and 1e-7. The side is read at every lean.
+///
+/// By hand, with w² = 241 − z²: the volume is π ∫ (5 + w)² dz from −15 to 15,
+/// π (750 + 10 (60 + 241 asin(15 / sqrt 241)) + 7230 − 2250).
+#[test]
+fn a_barrel_whose_torus_leans_a_hair_keeps_its_side() {
+    use std::f64::consts::PI;
+    let tube = 241.0_f64.sqrt();
+    let volume = PI * (5730.0 + 10.0 * (60.0 + 241.0 * (15.0 / tube).det_asin()));
+    for lean in [0.0, 1e-8, 5e-8, 1e-7, 2e-7] {
+        for towards in [18.4_f64, 200.0] {
+            let (c, s) = (towards.to_radians().det_cos(), towards.to_radians().det_sin());
+            let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+            let mut w = Entities::default();
+            let rims = [0.0, 30.0].map(|z| {
+                let v = w.vertex([9.0, 0.0, z]);
+                let a = w.axis([0.0, 0.0, z], up, x);
+                let circle = w.add(format!("CIRCLE('',#{a},9.0)"));
+                w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+            });
+            let a = w.axis([0.0, 0.0, 15.0], [lean * c, lean * s, 1.0], x);
+            let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},5.0,{tube:?})"));
+            let bounds = [(rims[0], "T"), (rims[1], "F")].map(|(e, way)| {
+                let o = w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{way}.)"));
+                let l = w.add(format!("EDGE_LOOP('',(#{o}))"));
+                w.add(format!("FACE_BOUND('',#{l},.T.)"))
+            });
+            let side = w.add(format!("ADVANCED_FACE('',(#{},#{}),#{torus},.T.)", bounds[0], bounds[1]));
+            let mut faces = vec![side];
+            for (z, normal, edge, way) in [(0.0, down, rims[0], false), (30.0, up, rims[1], true)] {
+                let a = w.axis([0.0, 0.0, z], normal, x);
+                let plane = w.add(format!("PLANE('',#{a})"));
+                faces.push(w.face(&[(edge, way)], plane));
+            }
+            let text = w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)");
+            let case = format!("a lean of {lean:e} towards {towards} degrees");
+            let imp = step_import(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
+            let body = &imp.bodies[0];
+            assert!(body.closed, "{case}: {:?}", imp.warnings);
+            assert_eq!(body.face_origin.len(), 3, "{case}: {:?}", imp.warnings);
+            let m = measure(&body.body).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(rel(m.volume, volume) < 1e-9, "{case}: volume {} for {volume}", m.volume);
+        }
+    }
+}
+
 /// A nearly round pin end as SolidWorks writes it: a spindle torus of major radius 0.005 and
 /// minor 0.345 on a cylinder of radius 0.35, its apple's part in two halves (u in [0, π] and
 /// [π, 2π]) between the meridians at u = 0 and π, which meet at an apex vertex written at the
@@ -6070,7 +6290,7 @@ fn nearly_round_spindle_torus_pin_end_in_halves_imports_whole() {
     for &e in &meridians {
         let edge = &rec.edges[e];
         for &f in &torus {
-            let b = sm.curve_face_gap_bound(edge.nurbs.as_ref().unwrap_or(&edge.curve), edge.interval, f, 1e-9).unwrap().unwrap();
+            let b = sm.curve_face_gap_bound(edge.nurbs.as_deref().unwrap_or(&edge.curve), edge.interval, f, 1e-9).unwrap().unwrap();
             assert!(b < 1e-8 && b < edge.tolerance, "edge {e} face {f}: {b}");
         }
     }
@@ -7967,7 +8187,7 @@ fn a_swept_tube_wall_with_its_seam_on_the_knots_start_reads_whole() {
         .faces
         .iter()
         .filter_map(|face| {
-            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap().domain();
             domain.period[0].map(|period| (domain.range[0], period))
         })
         .collect();
@@ -8013,7 +8233,7 @@ fn assert_periodic_trim_domains_and_seams(body: &Body) {
     let record = body.record();
     let mut seams = 0;
     for (fi, face) in record.faces.iter().enumerate() {
-        let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+        let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap().domain();
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
@@ -8101,7 +8321,7 @@ fn step_conformance_parts_read_into_smlib() {
         items.sort_unstable();
         let (mut v, mut n) = (0.0, 0);
         for item in items {
-            let (part, _) = parallel::smlib_part(&ex, item, units).unwrap_or_else(|f| panic!("{name}: {}", f.msg));
+            let (part, _) = parallel::smlib_part(&ex, item, units, false).unwrap_or_else(|f| panic!("{name}: {}", f.msg));
             assert_eq!(part.face_origin.len(), part.body.face_count(), "{name}");
             assert!(part.face_origin.iter().all(|f| ex.get(*f).is_some_and(|e| e.name() == "ADVANCED_FACE")), "{name}: {:?}", part.face_origin);
             let m = measure(&part.body).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -8824,7 +9044,7 @@ fn a_round_face_off_its_frames_quarter_lines_is_formed_within_one_turn() {
         let b = &imp.bodies[0];
         assert!(b.closed && b.refused.is_none(), "{start} {sweep}: {:?} {:?}", b.refused, imp.warnings);
         let wall = b.face_origin.iter().position(|f| *f == 53).unwrap();
-        let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = &b.body.record().faces[wall].nurbs else {
+        let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = b.body.record().faces[wall].nurbs.as_deref() else {
             panic!("the wall's form")
         };
         assert!(u_knots[u_knots.len() - 1] - u_knots[0] <= 4.0, "{start}: the wall's form spans {u_knots:?}");
@@ -8940,7 +9160,7 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
         let mesh = b.body.mesh(&crate::MeshTolerance::chord(0.005)).unwrap();
         for half in [56, 66] {
             let fi = b.face_origin.iter().position(|f| *f == half).unwrap();
-            let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = &b.body.record().faces[fi].nurbs else {
+            let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = b.body.record().faces[fi].nurbs.as_deref() else {
                 panic!("the half's form")
             };
             assert!(u_knots[u_knots.len() - 1] - u_knots[0] <= 4.0, "{lower_first}: face #{half}'s form spans {u_knots:?}");
@@ -9187,7 +9407,9 @@ fn a_torus_face_round_most_of_its_tube_is_formed_within_one_turn_of_it() {
         assert!(b.closed && b.refused.is_none(), "{tube:?}: {:?} {:?}", b.refused, imp.warnings);
         let face = b.face_origin.iter().position(|f| *f == 53).unwrap();
         let record = b.body.record();
-        let Some(solidcore_record::brep::Surface::RationalSpline { v_knots, .. }) = &record.faces[face].nurbs else { panic!("the tube's form") };
+        let Some(solidcore_record::brep::Surface::RationalSpline { v_knots, .. }) = record.faces[face].nurbs.as_deref() else {
+            panic!("the tube's form")
+        };
         assert!(v_knots[v_knots.len() - 1] - v_knots[0] <= 4.0, "{tube:?}: the tube's form spans {v_knots:?}");
         let m = measure(&b.body).unwrap();
         let (volume, area) = match tube {
@@ -10212,7 +10434,7 @@ fn polyhedron_record(corners: &[[f64; 3]], cycles: &[&[usize]], tol: f64) -> sol
             edges.push(OrientedEdge {
                 edge: e,
                 forward,
-                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(corners[s]), uv(corners[t])] },
+                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(corners[s]), uv(corners[t])] }.into(),
             });
         }
         faces.push(Face {
@@ -10340,7 +10562,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     assert_eq!(faces, 8);
     let origin: Vec<u64> = (100..100 + faces as u64).collect();
     let part = Part { body, closed: true, file_faces: faces, face_origin: origin.clone(), refused: None, split_edges: 0 };
-    let read = heal(&part, 7, None);
+    let read = heal(&part, 7, None, None);
     assert_eq!(part.body.record(), &source, "the part read stays as it was");
     let Healed::Kept(part, note, check, face_source) = read else { panic!("kept") };
     assert_eq!(part.body.face_count(), 7);
@@ -10380,7 +10602,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     let clean = hair_step_body(3e-3, 1e-3);
     assert_eq!(crate::validation::failing_check(&clean).unwrap(), crate::validation::Checked::Passed);
     let part = Part { body: clean, closed: true, file_faces: 8, face_origin: origin.clone(), refused: None, split_edges: 0 };
-    assert!(matches!(heal(&part, 7, None), Healed::NotKept));
+    assert!(matches!(heal(&part, 7, None, None), Healed::NotKept));
 }
 
 /// Repair heals a part's tolerance-scale defects first: the hair step's riser, its end edges
@@ -10492,7 +10714,7 @@ fn a_stopped_heal_changes_nothing() {
     stop.stop();
     assert_eq!(stop.within(|| crate::heal_tolerance_defects(&hair)).err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
     let part = Part { closed: true, file_faces: 8, face_origin: (0..8).collect(), refused: None, split_edges: 0, body: hair.clone() };
-    assert!(matches!(stop.within(|| heal(&part, 7, None)), Healed::Stopped));
+    assert!(matches!(stop.within(|| heal(&part, 7, None, None)), Healed::Stopped));
     assert_eq!(part.body.record(), &source);
     // In the import's checks: a stopped run heals nothing and says it was stopped.
     for m in [IDENTITY, translation([10.0, 0.0, 0.0])] {
@@ -10504,7 +10726,7 @@ fn a_stopped_heal_changes_nothing() {
     let repaired = stop.within(|| crate::repair(&hair, &crate::RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }));
     assert_eq!(repaired.err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
     // Not stopped, the same heal is kept.
-    let Healed::Kept(healed, ..) = heal(&part, 7, None) else { panic!("kept") };
+    let Healed::Kept(healed, ..) = heal(&part, 7, None, None) else { panic!("kept") };
     assert_eq!(healed.body.face_count(), 7);
 }
 
@@ -11807,7 +12029,7 @@ fn assert_face_domains_hold_their_trims(body: &Body) {
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
-                let points: Vec<[f64; 2]> = match &u.pcurve {
+                let points: Vec<[f64; 2]> = match &*u.pcurve {
                     Curve2::Spline { points, .. } => points.clone(),
                     Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
                 };
@@ -15103,7 +15325,7 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
     };
     for face in &mut record.faces {
         if matches!(face.surface, solidcore_record::brep::Surface::Cone { .. }) {
-            face.nurbs = Some(full.clone());
+            face.nurbs = Some(full.clone().into());
         }
     }
 
@@ -15115,13 +15337,13 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
             if face.nurbs.is_none() && !matches!(face.surface, solidcore_record::brep::Surface::RationalSpline { .. }) {
                 return None;
             }
-            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap().domain();
             let dir = domain.period.iter().position(Option::is_some)?;
             let seam = domain.range[dir].unwrap().1;
             face.loops.iter().enumerate().find_map(|(li, l)| {
                 let Loop::Edges { edges } = l else { return None };
                 edges.iter().enumerate().find_map(|(ui, u)| {
-                    let points = match &u.pcurve {
+                    let points = match &*u.pcurve {
                         Curve2::Spline { points, .. } => points.clone(),
                         Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|p| [p[0] / p[2], p[1] / p[2]]).collect(),
                     };
@@ -15137,7 +15359,7 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
     // their geometry, so the endpoint at issue is the ordinary double 2.
     let edge = &mut record.edges[ei as usize];
     let shift = 2.0 - edge.interval[0];
-    let curve = edge.nurbs.as_mut().expect("the circle's rational parameter form");
+    let curve = edge.nurbs.as_deref_mut().expect("the circle's rational parameter form");
     let knots = match curve {
         solidcore_record::brep::Curve::Spline { knots, .. } | solidcore_record::brep::Curve::RationalSpline { knots, .. } => knots,
         _ => panic!("a circular NURBS form"),
@@ -15156,7 +15378,7 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
         for l in &mut face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges.iter_mut().filter(|u| u.edge == ei) {
-                let knots = match &mut u.pcurve {
+                let knots = match &mut *u.pcurve {
                     Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
                 };
                 for k in knots {
@@ -15166,7 +15388,7 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
         }
     }
     let Loop::Edges { edges } = &mut record.faces[fi].loops[li] else { panic!("rim loop") };
-    let knots = match &mut edges[ui].pcurve {
+    let knots = match &mut *edges[ui].pcurve {
         Curve2::Spline { knots, points } => {
             for p in points {
                 p[dir] += delta;
@@ -15440,6 +15662,21 @@ fn benchmark_structure_read() {
     }
     solidcraft_profile::set_enabled(false);
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
+}
+
+/// A solid's read shares its own work out only for a file's one solid, with workers to spare,
+/// under a stop that does not count its polls: nothing is worked out ahead for a file of two
+/// solids (they share the workers out already), on one worker, or under a counted stop (whose
+/// polls on several threads would count in another order).
+#[test]
+fn only_a_files_one_solid_under_an_uncounted_stop_is_read_with_work_ahead() {
+    assert!(alone(4, 1));
+    assert!(!alone(4, 2));
+    assert!(!alone(1, 1));
+    assert!(!parallel::reads_beside(false));
+    let (counted, _) = solidcraft_smlib::stop::within_polls(u64::MAX, || parallel::reads_beside(true));
+    assert!(!counted);
+    assert_eq!(parallel::reads_beside(true), parallel::workers() >= 2);
 }
 
 /// `loose_step_part.step`: a 9 x 7.2 x 3.6 mm box with a hole of radius 1.5, two of its corners
