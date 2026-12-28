@@ -1208,6 +1208,48 @@ fn a_parted_foot_under_a_wall_that_leans_out_keeps_its_inset() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// #39522: thin walls of a block with a spline side, whose top edge there has a round that varies,
+/// found in its review: the round's last piece, a hundredth of a millimetre long, was carried on past
+/// the end of its curve ("parameter outside the natural domain"), and every wall from 0.288 to 0.48 mm
+/// was refused, though they built before.
+///
+/// Worked out without a volume of the kernel to compare with: moved in by `t`, a solid with the same
+/// faces and corners loses `A t - H t^2 + K t^3`, with `A` its area. So the volume over the wall is a
+/// parabola in `t`, and the one through these three walls reaches the block's own area at `t = 0`.
+#[test]
+fn thin_walls_of_a_block_with_a_varying_round_along_a_spline_build() {
+    let block = || {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [0, -42.75653], [0, 0]]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[40, 0], [26.66667, 1.51873], [13.33333, 1.07918], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Foot", "distance": 17.16287}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[26.66667, 1.51873, 17.16287]], "type": "variable", "smooth": false, "radius": 7.35336,
+                "start": [40, 0, 17.16287], "mid": [[0.5, 1.03516]], "radius2": 5.27402}),
+        );
+        s
+    };
+    let area = volume_and_area(&block()).1;
+    let [a, b, c] = [0.3, 0.4, 0.48];
+    let [at_a, at_b, at_c] = [a, b, c].map(|t| {
+        let mut s = block();
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": t}));
+        let st = s.model.state();
+        let body = &st.bodies[0].body;
+        assert_eq!((body.shell_count(), body.face_count()), (2, 16), "{t} mm: the outside and the hollow, eight faces each");
+        assert!(body.validity().is_empty(), "{t} mm: {:?}", body.validity());
+        volume(&s) / t
+    });
+    let first = (at_b - at_a) / (b - a);
+    let second = ((at_c - at_b) / (c - b) - first) / (c - a);
+    let reached = at_a - a * first + a * b * second;
+    assert!((reached - area).abs() < 1e-5 * area, "the walls reach an area of {reached}, the block has {area}");
+}
+
 /// What the prism of [`a_prism_with_a_widening_chamfer_on_a_flat_net_keeps_its_wall`] holds inside
 /// its planes moved in by `t`: the triangle `x, y >= t`, `x + y <= 60 - t sqrt(2)` (60 where the
 /// `side` is open), from the bottom `z = tilt u / 60`, moved in, up to `lid`, less the chamfer
