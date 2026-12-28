@@ -1,0 +1,1 @@
+offset: a round at a wall's foot taken off where the wall ends at the plate's side leaves no edge running up and back along the wall's end, so later holes, shells and rounds build (#41955)

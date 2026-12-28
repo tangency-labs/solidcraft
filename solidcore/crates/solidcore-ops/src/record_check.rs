@@ -177,7 +177,7 @@ pub fn edges_by_touching_part(
             return None;
         }
         groups
-            .entry(crate::prism::root(&mut parent, face))
+            .entry(cad_geom::disjoint::root(&mut parent, face))
             .or_default()
             .push(e);
     }
@@ -185,9 +185,9 @@ pub fn edges_by_touching_part(
 }
 
 /// [`parts_meeting_at_a_vertex`] of the faces `of` takes alone, with each face's part: a forest
-/// for [`crate::prism::root`].
+/// for [`cad_geom::disjoint::root`].
 fn parts_among(b: &Brep, of: impl Fn(usize) -> bool) -> (Option<u32>, Vec<usize>) {
-    use crate::prism::root;
+    use cad_geom::disjoint::root;
     let on = |e: &solidcore_record::brep::Edge| -> Vec<usize> {
         let faces = e.uses.iter().map(|u| u.face as usize);
         faces.filter(|&f| of(f)).collect()
@@ -237,7 +237,7 @@ pub fn sheet_doubled_by(
     min: [f64; 3],
     max: [f64; 3],
 ) -> crate::Result<Option<Vec<usize>>> {
-    use crate::prism::root;
+    use cad_geom::disjoint::{join_least, root};
     // The faces, then the patches, as one union-find whose roots are each piece's lowest index.
     let faces = b.faces.len();
     let mut parent: Vec<usize> = (0..faces + patches.len()).collect();
@@ -258,10 +258,7 @@ pub fn sheet_doubled_by(
             continue;
         };
         for side in sides {
-            let (x, y) = (root(&mut parent, first), root(&mut parent, side));
-            if let Some(slot) = parent.get_mut(x.max(y)) {
-                *slot = x.min(y);
-            }
+            join_least(&mut parent, first, side);
         }
     }
     let mut closed = std::collections::BTreeMap::new();
