@@ -36,6 +36,8 @@
 //!   #2506, not upstream).
 //! - `DoStitching`'s edge gluing glues the pairs the caller asks for first
 //!   ([`Stitch::join_first`], #38412, not upstream): none by default.
+//! - `DoStitching`'s edge gluing leaves apart a pair that would close a ring of sheets that turns
+//!   over ([`Stitch::keep_two_sided`], not upstream): off by default.
 //! - `DoStitching`'s region nesting sets the void flags by nesting
 //!   (`SM_VS_NESTEDSOLID`) where the faces came in loose (no region but the infinite
 //!   one), no lamina edge is left, every shell is closed and there are more than two
@@ -57,7 +59,7 @@
 use super::p1::{
     sort_by_param, AdvancedStitch, DefaultStitchCallback, EdgeGlues, SplitReason, Stitch,
 };
-use super::parted::{face_pair, parameter_at};
+use super::parted::{face_pair, parameter_at, Hanging};
 use crate::curve::curve::Curve;
 use crate::error::heal::HealFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure};
@@ -1295,6 +1297,11 @@ impl Stitch<'_> {
             };
             // (not upstream) all rounds in one run, as the vertices' (`EdgeGlues`): each glue
             // reads the B-rep as the one before left it, and the run ends whatever they return
+            let mut hanging = if self.keep_two_sided {
+                Some(Hanging::of(b)?)
+            } else {
+                None
+            };
             let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b));
             let mut glued = Ok(());
             'rounds: for &asked_only in rounds {
@@ -1315,6 +1322,7 @@ impl Stitch<'_> {
                         &mut cand_edges,
                         &mut modified_faces,
                         out,
+                        hanging.as_mut(),
                         run.as_mut(),
                     );
                     if glued.is_err() {
@@ -1418,6 +1426,7 @@ impl Stitch<'_> {
         cand_edges: &mut Vec<EdgeId>,
         modified_faces: &mut Vec<FaceId>,
         out: &mut Stitching,
+        mut hanging: Option<&mut Hanging>,
         mut run: Option<&mut EdgeGlues>,
     ) -> Result<()> {
         let tol_3d = self.stitch_tol_3d();
@@ -1623,6 +1632,18 @@ impl Stitch<'_> {
                         }
                     }
 
+                    // (not upstream) skip a pair whose faces hang together the other way up
+                    let hinge = if hanging.is_some() {
+                        Hanging::hinge(b, e, test_e, orientation)?
+                    } else {
+                        None
+                    };
+                    if let (Some(hanging), Some(hinge)) = (&hanging, hinge) {
+                        if hanging.turns_over(hinge) {
+                            continue;
+                        }
+                    }
+
                     // If make it here then we need to glue edges; save the maxEdgeGap
                     if dist_to_curve > out.max_edge_gap {
                         out.max_edge_gap = dist_to_curve;
@@ -1685,6 +1706,9 @@ impl Stitch<'_> {
                         run.as_deref_mut(),
                     ) {
                         Ok(()) => {
+                            if let (Some(hanging), Some(hinge)) = (hanging.as_deref_mut(), hinge) {
+                                hanging.join(hinge);
+                            }
                             if !choice.keep_first {
                                 *v_edges
                                     .get_mut(jj)

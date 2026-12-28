@@ -2117,6 +2117,16 @@ pub(crate) fn stitch_imported(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Imported, false, None)
 }
 
+/// [`stitch`] for sheets that may not all be joined and keep two sides each (a wall that the one
+/// half of its plate ends on along one stretch of their line and the other half along another): two
+/// edges that would close a ring of sheets that turns over stay open, one on the other
+/// (`solidcore_ops::stitch::stitch_two_sided`). With a `rank` the faces are numbered as
+/// [`stitch_ranked`] numbers them, and with `one_way` the sheets are joined as [`stitch_sheets`]
+/// joins them.
+pub fn stitch_two_sided(bodies: &[&Body], tol: f64, rank: Option<&[usize]>, one_way: bool) -> Result<Body> {
+    stitch_using(bodies, tol, Sew::TwoSided { one_way }, false, rank)
+}
+
 /// Which of the kernel's sewings a stitch runs.
 #[derive(Clone, Copy)]
 enum Sew {
@@ -2126,6 +2136,9 @@ enum Sew {
     Uncovered,
     /// Sheets a user sees each side of ([`stitch_sheets`]).
     Sheets,
+    /// Sheets kept two-sided, the seams joined as [`Sew::Sheets`] does with `one_way`
+    /// ([`stitch_two_sided`]).
+    TwoSided { one_way: bool },
     /// The Sew command's ([`stitch_at_requested_tolerance`]).
     Requested,
     /// The Sew command's, for sheets a user sees each side of
@@ -5987,6 +6000,7 @@ mod imp {
             Sew::Construction => tagged.stitch(tol),
             Sew::Uncovered => tagged.stitch_uncovered(tol),
             Sew::Sheets => tagged.stitch_sheets(tol),
+            Sew::TwoSided { one_way } => tagged.stitch_two_sided(tol, one_way),
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
             Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
             Sew::Imported => tagged.stitch_imported(tol),

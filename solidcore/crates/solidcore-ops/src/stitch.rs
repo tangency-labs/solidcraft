@@ -145,6 +145,23 @@ pub fn stitch_sheets(body: Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_with(body, how)
 }
 
+/// [`stitch`] (with `sheets`, [`stitch_sheets`]) for sheets that may not all be joined and keep two
+/// sides each: a wall on one plate, say, that the plate's one half ends on along one stretch of
+/// their line and its other half along another. Joined to both, the sheets hang in a ring that turns
+/// over, which [`stitch`] refuses. Here two edges that would close such a ring stay apart, lamina,
+/// one on the other. Where no two would, the result is [`stitch`]'s.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_two_sided(body: Body, tolerance: f64, sheets: bool) -> Result<(Body, bool)> {
+    let how = How {
+        two_sided: true,
+        sheets,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
+}
+
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
 /// ([`cover_widest_tolerance`]): the body keeps the tolerances SMLib's own stitch gives it, as
 /// Repair Part needs, which sews parts whose check already fails the tolerance-bound tests.
@@ -191,6 +208,9 @@ struct How {
     sheets: bool,
     /// The faces are a file's ([`stitch_imported`]), with very long edges among theirs.
     imported: bool,
+    /// Leave apart two edges that would close a ring of sheets that turns over
+    /// ([`stitch_two_sided`]).
+    two_sided: bool,
 }
 
 impl How {
@@ -202,6 +222,7 @@ impl How {
             requested: false,
             sheets: false,
             imported: false,
+            two_sided: false,
         }
     }
 }
@@ -271,10 +292,11 @@ fn sewn(
         cover,
         requested,
         imported,
+        two_sided,
         ..
     } = how;
-    let outcome = if !join_first.is_empty() {
-        stitch_faces_joining_first(k, &mut b, tolerance, requested, join_first)
+    let outcome = if two_sided || !join_first.is_empty() {
+        stitch_faces_joining_first(k, &mut b, tolerance, requested, join_first, two_sided)
     } else if requested {
         stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
     } else {

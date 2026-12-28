@@ -14,6 +14,7 @@
 //! | [`parted_seams`], [`PartedSeam`] | (none) |
 //! | [`joined_smoothly`] | (none) |
 //! | [`shared_edges`], [`SharedEdge`] | (none) |
+//! | [`Hanging`] | (none) |
 //!
 //! Everything here reads: each function that measures works on a copy, as measuring gives edge
 //! uses trims they lack, which can widen an edge. What to do with a parted seam is the caller's:
@@ -35,6 +36,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, PI};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::tangent_edge::{tangent_all_along, Tangency};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::brep_copy_mapped;
@@ -117,6 +119,90 @@ pub fn shared_edges(b: &Brep) -> Result<Vec<SharedEdge>> {
         }
     }
     Ok(shared)
+}
+
+/// Two faces an edge joins, and [`SharedEdge::agrees`] of it.
+type Hinge = ([FaceId; 2], bool);
+
+/// Which faces hang together by the edges two of them share, and which way up each is against the
+/// others ([`Stitch::keep_two_sided`](super::p1::Stitch)). Sheets joined two and two can come round
+/// to the first the other way up (a plate, and a wall on it joined to the one half of the plate
+/// along one stretch of their line and to the other half along another): a ring that turns over,
+/// whose faces cannot all agree. Kept up as edges are glued, each glue costs a walk to the group's
+/// first face.
+#[derive(Debug, Default)]
+pub(super) struct Hanging {
+    /// Each face joined to an earlier one of its group, and whether the two agree. A face not in
+    /// it is the first of its group.
+    to: BTreeMap<FaceId, (FaceId, bool)>,
+}
+
+impl Hanging {
+    /// The faces of `b` as its shared edges hold them now.
+    pub(super) fn of(b: &Brep) -> Result<Self> {
+        let mut hanging = Self::default();
+        for edge in shared_edges(b)? {
+            hanging.join((edge.faces, edge.agrees));
+        }
+        Ok(hanging)
+    }
+
+    /// The first face of `f`'s group, and whether `f` agrees with it.
+    fn first(&self, mut f: FaceId) -> (FaceId, bool) {
+        let mut agrees = true;
+        while let Some(&(next, same)) = self.to.get(&f) {
+            f = next;
+            agrees = agrees == same;
+        }
+        (f, agrees)
+    }
+
+    /// Whether joining the two faces of `hinge` closes a ring that turns over.
+    pub(super) fn turns_over(&self, ([x, y], agrees): Hinge) -> bool {
+        let ((first, with), (other, against)) = (self.first(x), self.first(y));
+        first == other && (with == against) != agrees
+    }
+
+    /// The two faces of `hinge` joined. Of two that hang together already nothing changes.
+    pub(super) fn join(&mut self, ([x, y], agrees): Hinge) {
+        let ((first, with), (other, against)) = (self.first(x), self.first(y));
+        if first != other {
+            self.to.insert(other, (first, (with == against) == agrees));
+        }
+    }
+
+    /// The hinge the lamina edges `e` and `other` would make glued, `other`'s curve running the
+    /// way of `e`'s or against it (`orientation`); `None` where either is not the edge of one face.
+    /// Two faces agree across an edge they run along opposite ways.
+    pub(super) fn hinge(
+        b: &Brep,
+        e: EdgeId,
+        other: EdgeId,
+        orientation: OrientType,
+    ) -> Result<Option<Hinge>> {
+        let (Some((x, along_x)), Some((y, along_y))) = (top_use(b, e)?, top_use(b, other)?) else {
+            return Ok(None);
+        };
+        let curves_agree = orientation == OrientType::Same;
+        Ok(Some(([x, y], (along_x == along_y) != curves_agree)))
+    }
+}
+
+/// The one face a lamina edge bounds, and whether its top runs along the edge the curve's way;
+/// `None` for an edge that is not lamina.
+fn top_use(b: &Brep, e: EdgeId) -> Result<Option<(FaceId, bool)>> {
+    if !edge::is_lamina(b, e)? {
+        return Ok(None);
+    }
+    for eu in edge::edgeuses(b, e, None, None)? {
+        let fu = eu1::faceuse(b, eu)?
+            .ok_or_else(|| SolidError::invalid_input(OP, "edge use without face use"))?;
+        if eu1::faceuse_orientation(b, fu)? == OrientType::Same {
+            let along = eu1::orientation(b, eu)? == OrientType::Same;
+            return Ok(eu1::faceuse_face(b, fu)?.map(|f| (f, along)));
+        }
+    }
+    Ok(None)
 }
 
 /// [`SharedEdge::agrees`] of an edge between two faces.

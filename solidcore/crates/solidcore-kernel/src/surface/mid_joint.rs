@@ -1025,7 +1025,8 @@ type Stretch = (f64, f64, Vec3);
 /// sheet can face one way round. Sewn first, the same two are joined at every piece.
 ///
 /// Read for each sheet `stood` marks and each line its sides lie on: of the other sheets that have
-/// a side along two or more of the pieces, the two that leave the line most nearly in opposite
+/// a side along two or more of the pieces (or along one, where each of the two also runs along the
+/// wall without the other: slots in both), the two that leave the line most nearly in opposite
 /// directions (the plate that runs on under the wall), then the next two so on the pieces left. One
 /// line can have several such pairs: two plates in line under one long wall, or a plate that another
 /// wall parts.
@@ -1072,22 +1073,31 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
                     beside.push((s, theirs));
                 }
             }
-            let mut pairs: Vec<(f64, [usize; 2], Vec<Stretch>)> = Vec::new();
+            let mut pairs: Vec<(f64, [usize; 2], Vec<Stretch>, usize)> = Vec::new();
+            let along = |on: &[Stretch]| on.iter().map(|(from, to, _)| to - from).sum::<f64>();
             for (at, (x, on_x)) in beside.iter().enumerate() {
                 for (y, on_y) in beside.iter().skip(at + 1) {
                     let pieces = shared(on_x, on_y, zone);
-                    if let (Some(p), Some(q), true) = (on_x.first(), on_y.first(), pieces.len() > 1)
+                    // Each runs along the wall somewhere the other does not: one piece is enough.
+                    let both = along(&pieces);
+                    let least = if along(on_x).min(along(on_y)) - both > zone {
+                        1
+                    } else {
+                        2
+                    };
+                    if let (Some(p), Some(q), true) =
+                        (on_x.first(), on_y.first(), pieces.len() >= least)
                     {
-                        pairs.push((p.2.dot(q.2), [*x, *y], pieces));
+                        pairs.push((p.2.dot(q.2), [*x, *y], pieces, least));
                     }
                 }
             }
             pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             // The pieces two sheets are to be sewn along already.
             let mut taken: Vec<Stretch> = Vec::new();
-            for (_, pair, mut pieces) in pairs {
+            for (_, pair, mut pieces, least) in pairs {
                 pieces.retain(|p| shared(std::slice::from_ref(p), &taken, zone).is_empty());
-                if pieces.len() > 1 {
+                if pieces.len() >= least {
                     taken.extend(pieces);
                     if !out.contains(&pair) {
                         out.push(pair);
@@ -2847,6 +2857,32 @@ mod tests {
         let none: [[usize; 2]; 0] = [];
         assert_eq!(first([(&near, false), (&wall, true), (&far, false)]), none);
         assert_eq!(first([(&low, false), (&high, false), (&over, false)]), none);
+        // A slot at the one end in the one half and at the other end in the other: the halves meet in
+        // one piece, and each also ends with the wall alone. Not with a slot in the one half only.
+        let end_low = flat(&[
+            (10.0, 30.0),
+            (90.0, 30.0),
+            (90.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 20.0),
+            (10.0, 20.0),
+        ]);
+        let end_high = flat(&[
+            (0.0, 30.0),
+            (80.0, 30.0),
+            (80.0, 40.0),
+            (90.0, 40.0),
+            (90.0, 90.0),
+            (0.0, 90.0),
+        ]);
+        assert_eq!(
+            first([(&end_low, false), (&wall, true), (&end_high, false)]),
+            [[0, 2]]
+        );
+        assert_eq!(
+            first([(&end_low, false), (&wall, true), (&far, false)]),
+            none
+        );
         assert!(sewn_first(&k, &[(low[..2].to_vec(), true)]).is_err());
         // Two such plates in line under one long wall: both pairs of halves.
         let along =

@@ -1070,6 +1070,11 @@ pub struct Stitch<'c> {
     /// other pair is, where more than two sheets end on one curve and the order the edges are
     /// stored in would choose; empty by default, and then the gluing is upstream's.
     pub join_first: Vec<JoinFirst>,
+    /// Not upstream: two lamina edges are not glued where the faces they bound hang together
+    /// already the other way up, by the edges faces share ([`super::parted::Hanging`]): the glue
+    /// would close a ring of sheets that turns over, which no orientation of the faces fits. The
+    /// two edges stay lamina, one on the other. Default `FALSE`.
+    pub keep_two_sided: bool,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1471,6 +1476,7 @@ impl<'c> Stitch<'c> {
             strict_tolerance: false,
             keep_edge_ends: false,
             join_first: Vec::new(),
+            keep_two_sided: false,
             report_gaps: None,
             pending_covers: Vec::new(),
         }

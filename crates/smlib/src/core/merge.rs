@@ -41,6 +41,16 @@ pub(crate) fn stitch_sheets_at_requested_tolerance(body: &Body, tolerance: f64) 
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets_at_requested_tolerance)
 }
 
+/// [`stitch`], or [`stitch_sheets`] with `sheets`, with two edges that would close a ring of sheets
+/// that turns over left apart ([`solidcore_ops::stitch::stitch_two_sided`]).
+pub(crate) fn stitch_two_sided(body: &Body, tolerance: f64, sheets: bool) -> Result<(Body, bool)> {
+    if sheets {
+        stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_two_sided(body, tolerance, true))
+    } else {
+        stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_two_sided(body, tolerance, false))
+    }
+}
+
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
 /// ([`solidcore_ops::stitch::stitch_uncovered`]): the tolerances stay SMLib's own.
 pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, bool)> {

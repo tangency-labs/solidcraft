@@ -238,6 +238,17 @@ pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body>
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_ranked(bodies, tol, rank))
 }
 
+/// [`stitch`] with two edges left open where sewn they would close a ring of sheets that turns over
+/// ([`adapter::surfaces::stitch_two_sided`]).
+///
+/// # Errors
+/// [`stitch`]'s.
+pub fn stitch_two_sided(bodies: &[&Body], tol: f64, rank: Option<&[usize]>, one_way: bool) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_two_sided(bodies, tol, rank, one_way))
+}
+
 /// The body each face of `bodies` sewn as [`stitch`] sews them comes from, in face order
 /// ([`adapter::surfaces::stitch_order`]).
 ///

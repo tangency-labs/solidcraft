@@ -706,6 +706,14 @@ pub fn stitch_ranked(_bodies: &[&Body], _tol: f64, _rank: &[usize]) -> Result<Bo
     refused("stitch")
 }
 
+/// [`stitch`] with two edges left open where sewn they would close a ring of sheets that turns over.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_two_sided(_bodies: &[&Body], _tol: f64, _rank: Option<&[usize]>, _one_way: bool) -> Result<Body> {
+    refused("stitch")
+}
+
 /// The body each face of `bodies`, sewn, comes from.
 ///
 /// # Errors

@@ -3,7 +3,7 @@
 
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::stitch::{
-    edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_sheets,
+    edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_sheets, stitch_two_sided,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -672,5 +672,127 @@ fn circular_rim_stitches_between_tubes_and_at_a_loft_end() {
         let sections = [vec![rim(angle, 0., 1.)], vec![rim(angle, 15., 1.)]];
         let (loft, _) = solidcore_ops::sweep::loft_sheet(&sections, 1).unwrap();
         check_rim(&disc, &loft, 1, angle);
+    }
+}
+
+/// The two halves of a 90 x 90 plate either side of y = 30, a slot 10 x 10 to that line in the near one
+/// from x = 10 and in the other from x = `far`, and the wall on the line, 20 high. With `far` none, the
+/// second slot is in the near half too, from x = 50.
+fn halves_and_wall(far: Option<f64>) -> [Body; 3] {
+    let near_slot = |x: f64| {
+        [
+            [x, 30.0, 0.0],
+            [x, 20.0, 0.0],
+            [x + 10.0, 20.0, 0.0],
+            [x + 10.0, 30.0, 0.0],
+        ]
+    };
+    let mut near = vec![[0.0, 0.0, 0.0], [0.0, 30.0, 0.0]];
+    near.extend(near_slot(10.0));
+    if far.is_none() {
+        near.extend(near_slot(50.0));
+    }
+    near.extend([[90.0, 30.0, 0.0], [90.0, 0.0, 0.0]]);
+    let mut other = vec![[0.0, 90.0, 0.0], [0.0, 30.0, 0.0]];
+    if let Some(x) = far {
+        other.extend([
+            [x, 30.0, 0.0],
+            [x, 40.0, 0.0],
+            [x + 10.0, 40.0, 0.0],
+            [x + 10.0, 30.0, 0.0],
+        ]);
+    }
+    other.extend([[90.0, 30.0, 0.0], [90.0, 90.0, 0.0]]);
+    let wall = [
+        [0.0, 30.0, 0.0],
+        [90.0, 30.0, 0.0],
+        [90.0, 30.0, 20.0],
+        [0.0, 30.0, 20.0],
+    ];
+    [sheet(&near), sheet(&other), sheet(&wall)]
+}
+
+/// The halves joined where both end on the line, the wall ends there with the far one over the near
+/// one's slot and with the near one over the far one's: joined at both, the three turn over, which a
+/// stitch refuses. Kept two-sided, the wall is joined at one of the two slots: of the 5 pieces of the
+/// line the halves share 3 edges, and beside them lie the wall's 5 and one of a half at each slot, less
+/// the one joined; with 6 more of each half and 3 of the wall 24 edges. With both slots in the near half
+/// nothing turns over: the wall is joined at both, as a stitch joins it.
+#[test]
+fn sheets_kept_two_sided_leave_the_joint_that_would_turn_them_over_open() {
+    all_fixes();
+    let sewn_first = |far: Option<f64>, wall_first: bool| {
+        let [near, other, wall] = halves_and_wall(far);
+        let halves = sew(&[&near, &other], 1e-6).unwrap().body;
+        let order = if wall_first {
+            [&wall, &halves]
+        } else {
+            [&halves, &wall]
+        };
+        gather(&order).unwrap()
+    };
+    let area = |b: &Body| b.area(1e-9).unwrap();
+    for wall_first in [false, true] {
+        let turned_over = stitch(sewn_first(Some(50.0), wall_first), 1e-6);
+        assert!(turned_over.is_err(), "wall first {wall_first}");
+        for sheets in [false, true] {
+            let what = format!("wall first {wall_first}, sheets {sheets}");
+            let (b, closed) =
+                stitch_two_sided(sewn_first(Some(50.0), wall_first), 1e-6, sheets).unwrap();
+            assert!(!closed, "{what}");
+            assert_eq!(b.counts().unwrap(), [3, 24, 16], "{what}");
+            assert!((area(&b) - 9_700.0).abs() < 1e-6, "{what}: {}", area(&b));
+            let (b, _) = stitch_two_sided(sewn_first(None, wall_first), 1e-6, sheets).unwrap();
+            let (as_ever, _) = stitch(sewn_first(None, wall_first), 1e-6).unwrap();
+            assert_eq!(b.counts().unwrap(), [3, 23, 16], "{what}");
+            assert_eq!(as_ever.counts().unwrap(), [3, 23, 16], "{what}");
+        }
+    }
+    // Sewn all at once, in every order the three come in: never refused.
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let sheets = halves_and_wall(Some(50.0));
+        let [a, b, c] = order.map(|i| &sheets[i]);
+        let (body, _) = stitch_two_sided(gather(&[a, b, c]).unwrap(), 1e-6, false).unwrap();
+        assert_eq!(body.counts().unwrap()[0], 3, "{order:?}");
+        assert!((area(&body) - 9_700.0).abs() < 1e-6, "{order:?}");
+    }
+}
+
+/// A box's six faces kept two-sided close, whichever of them are drawn the other way round.
+#[test]
+fn a_box_kept_two_sided_closes_whichever_way_its_faces_were_drawn() {
+    all_fixes();
+    let p = |x: f64, y: f64, z: f64| [x, y, z];
+    let faces = [
+        [p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)],
+        [p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)],
+        [p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)],
+        [p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.), p(1., 1., 0.)],
+        [p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.), p(0., 1., 0.)],
+        [p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
+    ];
+    for turned in 0..64_u32 {
+        let sheets: Vec<Body> = faces
+            .iter()
+            .enumerate()
+            .map(|(i, corners)| {
+                let mut corners = *corners;
+                if turned >> i & 1 == 1 {
+                    corners.reverse();
+                }
+                sheet(&corners)
+            })
+            .collect();
+        let refs: Vec<&Body> = sheets.iter().collect();
+        let (b, closed) = stitch_two_sided(gather(&refs).unwrap(), 1e-6, false).unwrap();
+        assert!(closed, "{turned:06b}");
+        assert_eq!(b.counts().unwrap(), [6, 12, 8], "{turned:06b}");
     }
 }

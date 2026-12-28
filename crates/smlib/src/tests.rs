@@ -267,6 +267,7 @@ const ANSWERING: &[&str] = &[
     "trim_faces_by_curves",
     "stitch",
     "stitch_sheets",
+    "stitch_two_sided",
     "stitch_at_requested_tolerance",
     "stitch_sheets_at_requested_tolerance",
     "stitch_uncovered",
@@ -498,6 +499,8 @@ fn every_entry_point_answers() {
     says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
     says("stitch_sheets", sheet.stitch_sheets(0.1));
+    says("stitch_two_sided", sheet.stitch_two_sided(0.1, false));
+    says("stitch_two_sided", sheet.stitch_two_sided(0.1, true));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_sheets_at_requested_tolerance", sheet.stitch_sheets_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));

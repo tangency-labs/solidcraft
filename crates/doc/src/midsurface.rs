@@ -41,6 +41,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
 use solidcraft_kernel::datum::edge_line;
+use solidcraft_kernel::history::FaceOrigin;
 pub use solidcraft_kernel::midsurface::WallsMeet;
 use solidcraft_kernel::midsurface::{
     self as ms, Along, CylinderFace, DraftedPlanes, EdgeMove, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder,
@@ -50,7 +51,8 @@ use solidcraft_kernel::midsurface::{
 };
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked, stitch_sheets,
+    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_distance, stitch_order, stitch_ranked, stitch_sheets,
+    stitch_two_sided,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -3811,17 +3813,23 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
 /// kernel refuses to sew them) are built uncut, and those are sewn: the cut never fails a build
 /// that does without it. Where that fails too, the first answer stands. Work that was stopped is
 /// not tried again. With `one_way`, the sheets sewn face one way ([`surface_body_facing_one_way`]).
+/// A sheet with edges left open on another's ([`left_open`]) says so in its notes.
 ///
 /// # Errors
 /// Those of [`sheets_with`].
 pub fn sheets_and_bodies(body: &Body, pairs: &[Pair], build: &Build, sew: bool, one_way: bool) -> Result<(Vec<Sheet>, Result<Vec<Body>>)> {
     let made = |cut: bool| -> Result<(Vec<Sheet>, bool, Result<Vec<Body>>)> {
         let (built, joining) = make_sheets(body, pairs, build, Run::Build(carry_ends), cut)?;
-        let sheets: Vec<Sheet> = built.into_iter().map(|(_, s)| s).collect();
-        let bodies = match (sew, one_way) {
-            (true, true) => surface_body_facing_one_way(&sheets).map(|b| vec![b]),
-            _ => surface_bodies(&sheets, sew),
-        };
+        let mut sheets: Vec<Sheet> = built.into_iter().map(|(_, s)| s).collect();
+        let how = if one_way { Sew::OneWay } else { Sew::InOrder };
+        let bodies = sewn_bodies(&sheets, sew.then_some(how)).map(|(bodies, open)| {
+            for (sheet, note) in open {
+                if let Some(sheet) = sheets.get_mut(sheet) {
+                    say(sheet, note);
+                }
+            }
+            bodies
+        });
         Ok((sheets, joining.cut, bodies))
     };
     let (sheets, cut, bodies) = made(true)?;
@@ -6318,7 +6326,7 @@ pub fn surface_body(sheets: &[Sheet]) -> Result<Body> {
 /// [`surface_body`] with no sheet facing the opposite way to the one it runs on into across a seam
 /// a wall's sheet stands on ([`stitch_sheets`]).
 pub fn surface_body_facing_one_way(sheets: &[Sheet]) -> Result<Body> {
-    only_body(sewn_bodies(sheets, Some(Sew::OneWay))?)
+    only_body(sewn_bodies(sheets, Some(Sew::OneWay))?.0)
 }
 
 /// The one body the sheets were sewn into.
@@ -6384,7 +6392,7 @@ fn sewn_places(patches: &[(usize, Body)], sheets: usize) -> Option<Vec<usize>> {
 /// sheet, joined to none. Sheets that close up when sewn (a sealed hollow box's six walls) give a
 /// solid, as every sewing does (`surface.stitch`): the same faces, with the side they bound.
 pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
-    sewn_bodies(sheets, sew.then_some(Sew::InOrder))
+    Ok(sewn_bodies(sheets, sew.then_some(Sew::InOrder))?.0)
 }
 
 /// How sheets are sewn.
@@ -6396,22 +6404,55 @@ enum Sew {
     OneWay,
 }
 
-/// `patches` (each with its faces' ranks) with those to be sewn before the rest sewn: where a wall
-/// that stands on others in parts ([`Sheet::stood`]) ends on a line with two of them in several
-/// pieces (a plate's two halves either side of a wall over a slot), those two, so that they are
-/// joined at every piece and the wall at none ([`ms::sewn_first`]). Left to one sewing, each piece
-/// joins the two it comes to first, and three sheets joined two and two in turn face no one way. The
-/// two made one take the place of the first, each face with its own rank (`ranked`). `outlines`
-/// holds the corners of each sheet that is one flat patch, by the patch's place.
-fn joined_first(patches: Vec<(Vec<usize>, Body)>, outlines: &[(usize, Vec<[f64; 3]>, bool)], ranked: bool) -> Result<Vec<(Vec<usize>, Body)>> {
+/// What is sewn: one sheet's patch, or some sewn already.
+struct Piece {
+    /// The sheet each face is of.
+    of: Vec<usize>,
+    /// The rank each face is numbered by, where they are ranked ([`stitch_ranked`]).
+    rank: Vec<usize>,
+    body: Body,
+}
+
+/// `pieces` sewn into one body, in the order they come: each face numbered by its rank when `ranked`.
+/// With `stood` (a sheet stands on others in parts, [`Sheet::stood`]) two edges stay open where sewn
+/// they would close a ring of sheets that turns over ([`stitch_two_sided`]).
+fn sewn_into_one(pieces: &[&Piece], ranked: bool, sew: Sew, stood: bool) -> std::result::Result<Piece, KernelError> {
+    let refs: Vec<&Body> = pieces.iter().map(|p| &p.body).collect();
+    let mut rank: Vec<usize> = pieces.iter().flat_map(|p| p.rank.iter().copied()).collect();
+    let body = match (ranked, sew) {
+        _ if stood => stitch_two_sided(&refs, 0.0, ranked.then_some(rank.as_slice()), matches!(sew, Sew::OneWay))?,
+        (true, _) => stitch_ranked(&refs, 0.0, &rank)?,
+        (false, Sew::InOrder) => stitch(&refs, 0.0)?,
+        (false, Sew::OneWay) => stitch_sheets(&refs, 0.0)?,
+    };
+    let from = |f: usize| {
+        body.history()?.faces.get(f)?.origins.iter().find_map(|o| match o {
+            FaceOrigin::Face { operand, face } => pieces.get(*operand)?.of.get(*face).copied(),
+            _ => None,
+        })
+    };
+    let of = (0..body.face_count()).map(|f| from(f).unwrap_or(usize::MAX)).collect();
+    // Sewn along a line, they are one shell: its faces came in the order of their ranks.
+    rank.sort_unstable();
+    Ok(Piece { of, rank, body })
+}
+
+/// `pieces` with those to be sewn before the rest sewn: where a wall that stands on others in parts
+/// ([`Sheet::stood`]) ends on a line with two of them in several pieces (a plate's two halves either
+/// side of a wall over a slot), those two, so that they are joined at every piece and the wall at none
+/// ([`ms::sewn_first`]). Left to one sewing, each piece joins the two it comes to first, and three
+/// sheets joined two and two in turn face no one way. The two made one take the place of the first,
+/// each face with its own rank. `outlines` holds the corners of each sheet that is one flat patch, by
+/// the patch's place.
+fn joined_first(pieces: Vec<Piece>, outlines: &[(usize, Vec<[f64; 3]>, bool)], ranked: bool) -> Result<Vec<Piece>> {
     if !outlines.iter().any(|(_, _, stood)| *stood) {
-        return Ok(patches);
+        return Ok(pieces);
     }
     let read: Vec<(&[[f64; 3]], bool)> = outlines.iter().map(|(_, corners, stood)| (corners.as_slice(), *stood)).collect();
     let pairs = ms::sewn_first(&read).map_err(ops_err("which sheets are sewn first"))?;
     // Where each patch is now, and what is there.
-    let mut place: Vec<usize> = (0..patches.len()).collect();
-    let mut held: Vec<Option<(Vec<usize>, Body)>> = patches.into_iter().map(Some).collect();
+    let mut place: Vec<usize> = (0..pieces.len()).collect();
+    let mut held: Vec<Option<Piece>> = pieces.into_iter().map(Some).collect();
     for [a, b] in pairs {
         let at = |n: usize| outlines.get(n).and_then(|(patch, ..)| place.get(*patch)).copied();
         let (Some(a), Some(b)) = (at(a), at(b)) else { continue };
@@ -6419,14 +6460,10 @@ fn joined_first(patches: Vec<(Vec<usize>, Body)>, outlines: &[(usize, Vec<[f64; 
         if first == second {
             continue;
         }
-        let Some((theirs, with)) = held.get_mut(second).and_then(Option::take) else { continue };
-        if let Some(Some((rank, body))) = held.get_mut(first) {
-            rank.extend(theirs);
-            let two = [&*body, &with];
-            let sewn = if ranked { stitch_ranked(&two, 0.0, rank) } else { stitch(&two, 0.0) };
-            *body = sewn.map_err(|e| stop_or(e, |e| DocError::Invalid(format!("midsurface: sewing the sheets either side of a wall: {e}"))))?;
-            // Sewn along a line, they are one shell: its faces came in the order of their ranks.
-            rank.sort_unstable();
+        let Some(with) = held.get_mut(second).and_then(Option::take) else { continue };
+        if let Some(Some(piece)) = held.get_mut(first) {
+            let sewn = sewn_into_one(&[piece, &with], ranked, Sew::InOrder, true);
+            *piece = sewn.map_err(|e| stop_or(e, |e| DocError::Invalid(format!("midsurface: sewing the sheets either side of a wall: {e}"))))?;
         }
         for p in place.iter_mut().filter(|p| **p == second) {
             *p = first;
@@ -6435,8 +6472,52 @@ fn joined_first(patches: Vec<(Vec<usize>, Body)>, outlines: &[(usize, Vec<[f64; 
     Ok(held.into_iter().flatten().collect())
 }
 
-/// [`surface_bodies`], sewn with `sew`; a body per sheet without.
-fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
+/// The notes on the `sheets` whose edges in `sewn` lie on another's and are not sewn to it, each with
+/// its sheet: where slots or openings lie on both sides of a wall, its sheet can be joined to the
+/// sheets on the one side of it only ([`stitch_two_sided`]). Said once of two sheets, on the one that
+/// stands on the other. `tol` is the distance the edges were sewn at.
+fn left_open(sewn: &Piece, sheets: &[Sheet], tol: f64) -> Vec<(usize, String)> {
+    let q = Query::of(&sewn.body);
+    // Each open edge: its face's sheet, its ends and its middle.
+    let mut open: Vec<(usize, [Vec3; 3])> = Vec::new();
+    for e in 0..sewn.body.edge_count() {
+        let (&[f], Some([t0, t1])) = (q.edge_faces(e).as_slice(), q.edge_interval(e)) else { continue };
+        let at = |t: f64| q.edge_at(e, t).map(|(p, _)| p);
+        if let (Some(a), Some(m), Some(b)) = (at(t0), at(0.5 * (t0 + t1)), at(t1)) {
+            open.push((sewn.of.get(f).copied().unwrap_or(usize::MAX), [a, m, b]));
+        }
+    }
+    let same = |[a, m, b]: [Vec3; 3], [c, n, d]: [Vec3; 3]| m.dist(n) <= tol && (a.dist(c).max(b.dist(d)) <= tol || a.dist(d).max(b.dist(c)) <= tol);
+    // In the order of their middles along x, only the few beside each are held against it.
+    open.sort_by(|(_, [_, m, _]), (_, [_, n, _])| m.x.total_cmp(&n.x));
+    let stood = |k: usize| sheets.get(k).is_some_and(|s| s.stood);
+    let mut pairs: Vec<[usize; 2]> = Vec::new();
+    for (i, (k, mine)) in open.iter().enumerate() {
+        for (l, theirs) in open.iter().skip(i + 1).take_while(|(_, [_, n, _])| n.x - mine[1].x <= tol) {
+            if same(*mine, *theirs) {
+                let pair = if stood(*l) && !stood(*k) { [*l, *k] } else { [*k, *l] };
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let first = sheets.iter().position(|s| s.stood).unwrap_or(0);
+    let note = |[k, l]: [usize; 2]| match (sheets.get(k), sheets.get(l)) {
+        (Some(_), Some(other)) => (k, format!("a joint with the sheet of faces {:?} {MADE_IN_PART}", other.faces)),
+        // (a sewing that kept no history of its faces)
+        _ => (first, format!("a joint of two sheets {MADE_IN_PART}")),
+    };
+    pairs.into_iter().map(note).collect()
+}
+
+/// What [`left_open`] says of a joint.
+const MADE_IN_PART: &str = "was made in part: sewn all along, the sheets would hang in a ring that turns over and face no one way (openings on both sides of a wall do that), so along part of their line the two edges lie on each other and are not sewn";
+
+/// [`surface_bodies`], sewn with `sew`, and what the sewing left open ([`left_open`]); a body per sheet
+/// without.
+fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<(Vec<Body>, Vec<(usize, String)>)> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     let mut patches: Vec<(usize, Body)> = Vec::with_capacity(sheets.len());
     // The patches as an earlier release had them, `None` where they do not build: every slit left in,
@@ -6483,7 +6564,7 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
     }
     match (patches.as_slice(), sew) {
         ([], _) => Err(bad("no sheets to make a body of".into())),
-        ([_], _) | (_, None) => Ok(patches.into_iter().map(|(_, b)| b).collect()),
+        ([_], _) | (_, None) => Ok((patches.into_iter().map(|(_, b)| b).collect(), Vec::new())),
         (_, Some(sew)) => {
             // Up to 0.71.0 a slit stayed in the sheet, sewn to its wall, and up to 0.75.0 a wall partly on
             // a plate was not sewn to it: the faces came in the order that gave. A saved design picks a
@@ -6494,18 +6575,14 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
                 _ => None,
             };
             let place = |k: usize| places.as_ref().and_then(|places| places.get(k)).copied().unwrap_or(usize::MAX);
-            let patches = patches.into_iter().map(|(k, b)| (vec![place(k); b.face_count()], b)).collect();
-            let many = joined_first(patches, &outlines, places.is_some())?;
-            let refs: Vec<&Body> = many.iter().map(|(_, b)| b).collect();
-            let sewn = match (&places, sew) {
-                (Some(_), _) => {
-                    let rank: Vec<usize> = many.iter().flat_map(|(rank, _)| rank.iter().copied()).collect();
-                    stitch_ranked(&refs, 0.0, &rank)
-                }
-                (None, Sew::InOrder) => stitch(&refs, 0.0),
-                (None, Sew::OneWay) => stitch_sheets(&refs, 0.0),
-            };
-            Ok(vec![sewn.map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
+            let pieces = patches.into_iter().map(|(k, body)| Piece { of: vec![k; body.face_count()], rank: vec![place(k); body.face_count()], body });
+            let many = joined_first(pieces.collect(), &outlines, places.is_some())?;
+            let refs: Vec<&Piece> = many.iter().collect();
+            let stood = outlines.iter().any(|(_, _, stood)| *stood);
+            let sewn = sewn_into_one(&refs, places.is_some(), sew, stood).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?;
+            let distance = stitch_distance(&refs.iter().map(|p| &p.body).collect::<Vec<_>>(), 0.0);
+            let open = if stood { left_open(&sewn, sheets, distance) } else { Vec::new() };
+            Ok((vec![sewn.body], open))
         }
     }
 }

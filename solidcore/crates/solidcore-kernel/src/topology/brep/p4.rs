@@ -2312,6 +2312,7 @@ pub fn stitch_faces_at_requested_tolerance(
         false,
         true,
         &[],
+        false,
     )
 }
 
@@ -2319,6 +2320,8 @@ pub fn stitch_faces_at_requested_tolerance(
 /// the pairs `join_first` before any other at their seams ([`Stitch::join_first`]). Not upstream:
 /// for a caller that sews its sheets again where the stored order joined others there
 /// ([`crate::heal::stitch::parted`]).
+/// With `keep_two_sided`, a pair of edges that would close a ring of sheets that turns over stays
+/// apart ([`Stitch::keep_two_sided`]).
 ///
 /// # Errors
 /// Those of [`stitch_faces`].
@@ -2328,6 +2331,7 @@ pub fn stitch_faces_joining_first(
     tolerance: f64,
     strict_tolerance: bool,
     join_first: &[JoinFirst],
+    keep_two_sided: bool,
 ) -> Result<StitchOutcome> {
     let mut callback = DefaultStitchCallback::new();
     stitch_faces_configured(
@@ -2343,6 +2347,7 @@ pub fn stitch_faces_joining_first(
         false,
         strict_tolerance,
         join_first,
+        keep_two_sided,
     )
 }
 
@@ -2371,6 +2376,7 @@ pub(crate) fn stitch_one_solid_with_identity(
         false,
         false,
         &[],
+        false,
     )
 }
 
@@ -2425,6 +2431,7 @@ pub fn stitch_faces_splitting_candidates_with_context<'a>(
         true,
         false,
         &[],
+        false,
     )
 }
 
@@ -2460,6 +2467,7 @@ pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
         false,
         false,
         &[],
+        false,
     )
 }
 
@@ -2479,6 +2487,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     per_entity_candidate_split: bool,
     strict_tolerance: bool,
     join_first: &[JoinFirst],
+    keep_two_sided: bool,
 ) -> Result<StitchOutcome> {
     // lock brep bounding box, until goes out of scope
     let mut lockit = LockBrepBox::new(k, b)?;
@@ -2499,6 +2508,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     stitch.per_entity_candidate_split = per_entity_candidate_split;
     stitch.strict_tolerance = strict_tolerance;
     stitch.join_first = join_first.to_vec();
+    stitch.keep_two_sided = keep_two_sided;
 
     let mut lists = None;
     if let Some(faces) = faces {
