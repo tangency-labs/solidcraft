@@ -1869,6 +1869,122 @@ fn a_cut_swept_back_onto_its_start_cuts_the_whole_curve() {
     }
 }
 
+/// A profile `x0 <= x <= x1`, 8 deep about y = 0, swept along `path` from the plane of its start.
+fn bar_swept(x0: f64, x1: f64, path: &[crate::PathSeg]) -> Result<Body, crate::KernelError> {
+    let start = path[0].start();
+    let bar = region(Loop2::polygon(&[Vec2::new(x0, -4.0), Vec2::new(x1, -4.0), Vec2::new(x1, 4.0), Vec2::new(x0, 4.0)]));
+    let plane = Plane { origin: Vec3::new(0.0, 0.0, start.z), x: Vec3::X, y: Vec3::Y };
+    smlib_sweeps::sweep(&plane, &pieces_of(&bar), path, false)
+}
+
+fn leg(a: [f64; 2], b: [f64; 2]) -> crate::PathSeg {
+    crate::PathSeg::Line { a: Vec3::new(a[0], 0.0, a[1]), b: Vec3::new(b[0], 0.0, b[1]) }
+}
+
+/// An arc of `angle` about the point `center` of y = 0, from the point `a`.
+fn bend(a: [f64; 2], center: [f64; 2], angle: f64) -> crate::PathSeg {
+    crate::PathSeg::Arc { a: Vec3::new(a[0], 0.0, a[1]), center: Vec3::new(center[0], 0.0, center[1]), axis: Vec3::Y, angle }
+}
+
+/// `b` passes the full check, has the volume and area of the closed form of its outline in y = 0
+/// (area `flat`, length round `round`, 8 deep) and its two caps, unless it has none.
+fn bounds_one_solid(what: &str, b: &Body, flat: f64, round: f64, caps: bool) {
+    assert_eq!(crate::validation::failing_check(b).unwrap(), crate::validation::Checked::Passed, "{what}");
+    let m = crate::measure_mass(b).unwrap();
+    close(m.volume, 8.0 * flat, 1e-7 * flat, what);
+    close(m.area, 2.0 * flat + 8.0 * round, 1e-7 * flat, what);
+    let o = origins(b);
+    assert_eq!(o.contains(&cap(false)) && o.contains(&cap(true)), caps, "{what}: {o:?}");
+    assert!(o.iter().all(|o| *o == cap(false) || *o == cap(true) || o.contains("Profile")), "{what}: {o:?}");
+}
+
+#[test]
+fn a_sweep_whose_legs_touch_bounds_one_solid() {
+    // Round a U of radius 18 a bar reaching from 12 outside the path to the bend's axis: its two
+    // legs meet along x = 0. In one piece the walls there lay back to back over the whole of
+    // them, and the next boolean refused the body (#6065).
+    let u = |down: f64, up: f64| [leg([-18.0, -down], [-18.0, 0.0]), bend([-18.0, 0.0], [0.0, 0.0], PI), leg([18.0, 0.0], [18.0, -up])];
+    let half_disc = 0.5 * PI * 30.0 * 30.0;
+    let even = bar_swept(-30.0, 0.0, &u(30.0, 30.0)).unwrap();
+    bounds_one_solid("legs of one length", &even, half_disc + 60.0 * 30.0, 30.0 * PI + 2.0 * 30.0 + 60.0, true);
+    // Legs of two lengths: what one has past the other keeps its wall on x = 0.
+    for (down, up) in [(30.0, 12.0), (12.0, 30.0)] {
+        let b = bar_swept(-30.0, 0.0, &u(down, up)).unwrap();
+        bounds_one_solid("legs of two lengths", &b, half_disc + 30.0 * 42.0, 30.0 * PI + 42.0 + 60.0 + 18.0, true);
+    }
+    // Three legs, each touching the next: a turn one way, then one the other way.
+    let s = [
+        leg([-18.0, -30.0], [-18.0, 0.0]),
+        bend([-18.0, 0.0], [0.0, 0.0], PI),
+        leg([18.0, 0.0], [18.0, -30.0]),
+        bend([18.0, -30.0], [36.0, -30.0], -PI),
+        leg([54.0, -30.0], [54.0, 0.0]),
+    ];
+    let b = bar_swept(-36.0, 0.0, &s).unwrap();
+    bounds_one_solid("three legs", &b, PI * 36.0 * 36.0 + 3.0 * 36.0 * 30.0, 2.0 * 36.0 * PI + 2.0 * 30.0 + 2.0 * 36.0, true);
+    // Round a closed path of two such bends the legs fill the middle.
+    let ring = [
+        leg([-18.0, -30.0], [-18.0, 0.0]),
+        bend([-18.0, 0.0], [0.0, 0.0], PI),
+        leg([18.0, 0.0], [18.0, -30.0]),
+        bend([18.0, -30.0], [0.0, -30.0], PI),
+    ];
+    let b = bar_swept(-30.0, 0.0, &ring).unwrap();
+    bounds_one_solid("a closed path", &b, PI * 30.0 * 30.0 + 60.0 * 30.0, 60.0 * PI + 60.0, false);
+}
+
+#[test]
+fn a_cut_swept_round_a_bend_on_its_axis_takes_what_it_sweeps() {
+    // The block 120 x 40 x 80 of #6065's report rebuilt: the bar's U reaches past its top by the
+    // part of the bend above z = 20.
+    let block = crate::extrude(
+        &Plane { origin: Vec3::new(0.0, 0.0, -60.0), x: Vec3::X, y: Vec3::Y },
+        &[region(Loop2::polygon(&[Vec2::new(-60.0, -20.0), Vec2::new(60.0, -20.0), Vec2::new(60.0, 20.0), Vec2::new(-60.0, 20.0)]))],
+        0.0,
+        80.0,
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    let u = [leg([-18.0, -30.0], [-18.0, 0.0]), bend([-18.0, 0.0], [0.0, 0.0], PI), leg([18.0, 0.0], [18.0, -30.0])];
+    let tool = bar_swept(-30.0, 0.0, &u).unwrap();
+    let past = 900.0 * (20.0f64 / 30.0).det_acos() - 20.0 * 500.0f64.sqrt();
+    let taken = 8.0 * (0.5 * PI * 900.0 + 1800.0 - past);
+    for (op, want) in [(crate::BoolOp::Cut, 384_000.0 - taken), (crate::BoolOp::Intersect, taken)] {
+        let b = crate::boolean(&block, &tool, op).unwrap().unwrap();
+        assert_eq!(crate::validation::failing_check(&b).unwrap(), crate::validation::Checked::Passed);
+        close(crate::measure_mass(&b).unwrap().volume, want, 1e-4, "the block and the bar round the bend");
+    }
+}
+
+#[test]
+fn a_sweep_whose_legs_stay_apart_is_swept_in_one_piece() {
+    // A hundredth between the legs, or a quarter turn: no walls lie back to back, and each
+    // segment of the path keeps its own four walls beside the two caps.
+    let u = [leg([-18.0, -30.0], [-18.0, 0.0]), bend([-18.0, 0.0], [0.0, 0.0], PI), leg([18.0, 0.0], [18.0, -30.0])];
+    assert_eq!(bar_swept(-30.0, -0.01, &u).unwrap().face_count(), 3 * 4 + 2);
+    let quarter = [leg([-18.0, -30.0], [-18.0, 0.0]), bend([-18.0, 0.0], [0.0, 0.0], 0.5 * PI), leg([0.0, 18.0], [30.0, 18.0])];
+    // The bend's side on its axis sweeps no wall.
+    assert_eq!(bar_swept(-30.0, 0.0, &quarter).unwrap().face_count(), 3 * 4 + 2 - 1);
+    // The bend in two quarters with a flat between, the bar's side on both axes: a slot 12 wide
+    // stays between the legs.
+    let flat = [
+        leg([-18.0, -30.0], [-18.0, 0.0]),
+        bend([-18.0, 0.0], [-6.0, 0.0], 0.5 * PI),
+        leg([-6.0, 12.0], [6.0, 12.0]),
+        bend([6.0, 12.0], [6.0, 0.0], 0.5 * PI),
+        leg([18.0, 0.0], [18.0, -30.0]),
+    ];
+    let b = bar_swept(-30.0, -6.0, &flat).unwrap();
+    bounds_one_solid(
+        "a flat between",
+        &b,
+        0.5 * PI * 24.0 * 24.0 + 12.0 * 24.0 + 2.0 * 24.0 * 30.0,
+        24.0 * PI + 2.0 * 12.0 + 4.0 * 30.0 + 2.0 * 24.0,
+        true,
+    );
+}
+
 /// A sweep of a profile whose top is one curve held as three Bézier spans (a line closing it)
 /// along a straight path: with whole sides one wall over the spans, named by all three, as the
 /// extrusion's (a wall per span without); the same volume either way.

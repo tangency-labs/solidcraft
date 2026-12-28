@@ -5204,6 +5204,41 @@ fn a_section_drawn_twice_in_one_plane_lies_back_to_back_where_the_two_share_area
     );
 }
 
+/// Two outlines of their own on planes of their own: a wall 30 by 8 and one 12 by 8, each drawn
+/// from the corner its sweep starts at, lie back to back while they share area, and not where
+/// they meet along an edge only, face opposite ways or lie apart.
+#[test]
+fn two_outlines_in_one_plane_lie_back_to_back_where_they_share_area() {
+    use super::profile::outlines_back_to_back;
+    let long = rectangle(p(0.0, 0.0), p(30.0, 8.0)).outer.segs;
+    let short = rectangle(p(0.0, 0.0), p(12.0, 8.0)).outer.segs;
+    let up = Frame {
+        origin: [0.0, -4.0, -30.0],
+        x_axis: [0.0, 0.0, 1.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    // down from `z`, `x` off the first plane, its y axis the way that faces it as the first
+    let down = |x: f64, z: f64| Frame {
+        origin: [x, 4.0, z],
+        x_axis: [0.0, 0.0, -1.0],
+        y_axis: [0.0, -1.0, 0.0],
+    };
+    let meet = |frame: Frame| outlines_back_to_back((&long, &up), (&short, &frame), ZONE);
+    assert_eq!(meet(down(0.0, 0.0)), Some(true));
+    assert_eq!(meet(down(0.0, 6.0)), Some(true));
+    assert_eq!(meet(down(0.0, 12.0)), Some(false));
+    assert_eq!(meet(down(1e-3, 0.0)), Some(false));
+    let facing = Frame {
+        y_axis: [0.0, 1.0, 0.0],
+        ..down(0.0, 0.0)
+    };
+    assert_eq!(meet(facing), Some(false));
+    assert_eq!(
+        outlines_back_to_back((&long, &up), (&short[..3], &down(0.0, 0.0)), ZONE),
+        None
+    );
+}
+
 /// A flat list of segments is its loops one after another: each closes where it comes back to
 /// its own start, the first is the outer loop, and a loop left open makes no region.
 #[test]

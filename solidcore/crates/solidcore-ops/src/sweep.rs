@@ -677,6 +677,27 @@ pub fn ends_back_to_back(
     ))
 }
 
+/// Whether two flat outlines, each its loops' segments one after another (the outer loop first)
+/// on a plane of its own, lie in one plane, the two planes facing the same way, and share area
+/// there ([`kp::outlines_back_to_back`], at the model's zone tolerance, as
+/// [`ends_back_to_back`]). `None` where the kernel leaves it undecided.
+///
+/// # Errors
+/// Those of the session.
+pub fn outlines_back_to_back(
+    first: (&[solidcore_record::Seg2], &solidcore_record::Plane),
+    second: (&[solidcore_record::Seg2], &solidcore_record::Plane),
+) -> Result<Option<bool>> {
+    let tol = zone_tolerance()?;
+    let segs =
+        |of: &[solidcore_record::Seg2]| -> Vec<kp::Seg2> { of.iter().map(convert::seg2).collect() };
+    Ok(kp::outlines_back_to_back(
+        (&segs(first.0), &convert::plane(first.1)),
+        (&segs(second.0), &convert::plane(second.1)),
+        tol,
+    ))
+}
+
 /// Whether two arcs of a curve list lie on one circle to `tol` (certified), and whether they
 /// share a frame; `None` when either is no arc.
 ///

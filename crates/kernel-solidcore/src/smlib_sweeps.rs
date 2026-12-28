@@ -138,6 +138,7 @@ mod imp {
     use solidcore_ops::sweep::Curve as SkinCurve;
     use solidcore_ops::sweep::LoftWalls;
     use solidcore_ops::sweep::railed::{RailFit as SkinFit, RailLoft, SpaceRailSection as SkinSection};
+    use solidcraft_geom::Aabb3;
     use solidcraft_smlib::Brep;
     use solidcraft_smlib::sweeps::{Affine, Curve, DraftCorner, Ends, SweepFrame};
 
@@ -711,16 +712,14 @@ mod imp {
                 continue;
             }
             // The curve's control points bound it.
-            let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+            let mut bounds = Aabb3::EMPTY;
             match e.parameters() {
                 RecordCurve::Line { .. } => [a, b].into_iter().for_each(|q| bounds.add(q)),
                 RecordCurve::Spline { points, .. } => points.iter().for_each(|q| bounds.add(crate::body::v3(*q))),
                 RecordCurve::RationalSpline { homogeneous, .. } if homogeneous.iter().all(|h| h[3] > 0.0) => {
                     homogeneous.iter().for_each(|h| bounds.add(Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])))
                 }
-                _ => {
-                    bounds = solidcraft_geom::Aabb3 { min: Vec3::new(-f64::MAX, -f64::MAX, -f64::MAX), max: Vec3::new(f64::MAX, f64::MAX, f64::MAX) }
-                }
+                _ => bounds = Aabb3 { min: Vec3::new(-f64::MAX, -f64::MAX, -f64::MAX), max: Vec3::new(f64::MAX, f64::MAX, f64::MAX) },
             }
             // A line by its ends; a curve searched from eight samples a knot span.
             let samples = match e.parameters() {
@@ -1335,6 +1334,11 @@ mod imp {
         // the path (SMLib makes a wall along each segment of a path of several).
         let mut inside = seeds(plane, pieces, |q| apply(&middle, q));
         inside.extend(segment_seeds(plane, pieces, path, 0..path.len(), translate));
+        // Of two walls back to back only what one has past the other is left, which need not hold
+        // the middle of its stretch: a wall is known where it meets the path's end too.
+        if !translate && doubled_at(plane, pieces, path)?.is_some() {
+            inside.extend(seeds(plane, pieces, |q| apply(&last, q)));
+        }
         let start = path.first().map(crate::PathSeg::start);
         let end = path.last().map(seg_ends).transpose()?.map(|(_, b)| b);
         let roles = match (start, end) {
@@ -1967,7 +1971,17 @@ mod imp {
     /// are swept as they are, and so is a profile only moved along the route (`translate`), which
     /// never comes back onto its plane (a smooth route that did would run along the plane
     /// somewhere between, which [`crate::sweep_path::crossing_check`] refuses).
+    ///
+    /// A route whose walls lie back to back ([`doubled_at`]) is swept in stretches for the same
+    /// reason, cut where the later wall begins; one that does not build so is swept as it was.
     fn swept_open(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
+        if !translate && let Some((head, tail)) = doubled_at(plane, pieces, route)?.and_then(|at| route.split_at_checked(at)) {
+            match swept_apart(plane, pieces, head, tail) {
+                Err(KernelError::Stopped(reason)) => return Err(KernelError::Stopped(reason)),
+                Err(e) => log::debug!(target: "smlib", "sweep: walls back to back, in stretches: {e}"),
+                done => return done,
+            }
+        }
         let closed = match (route.first(), route.last()) {
             (Some(f), Some(l)) => l.end().dist(f.start()) <= 1e-6,
             _ => false,
@@ -1993,10 +2007,107 @@ mod imp {
                 }
             }
         }
-        let (first, [_, middle, to_joint]) = swept_open(plane, pieces, head, translate)?;
-        let (second, [_, _, onward]) = swept_open(&placed(plane, &to_joint), pieces, tail, translate)?;
+        swept_apart(plane, pieces, head, tail)
+    }
+
+    /// The sweeps along `head` and along `tail`, where the route goes on, joined into one body.
+    fn swept_apart(plane: &Plane, pieces: &[Piece], head: &[crate::PathSeg], tail: &[crate::PathSeg]) -> Result<(Brep, [Affine; 3])> {
+        let (first, [_, middle, to_joint]) = swept_open(plane, pieces, head, false)?;
+        let (second, [_, _, onward]) = swept_open(&placed(plane, &to_joint), pieces, tail, false)?;
         let joined = combined(&first, &second, solidcraft_smlib::BooleanOp::Union, "sweep ends")?;
         Ok((joined, [IDENTITY, middle, affine_after(&onward, &to_joint)]))
+    }
+
+    /// The wall a straight side of the profile sweeps along a straight stretch of the route.
+    struct FlatWall {
+        /// In the wall's plane, whose x runs along the stretch.
+        plane: Plane,
+        outline: Vec<Seg2>,
+        /// The far corner from the plane's origin, for [`FlatWall::turned`] and the bounds.
+        corners: [Vec3; 4],
+    }
+
+    impl FlatWall {
+        /// The wall of the line from `a` to `b` moved by `along`, its plane facing `a -> b` across
+        /// `along`; seen from the other side, `turned`. None for a line along the stretch.
+        fn new([a, b]: [Vec3; 2], along: Vec3, turned: bool) -> Option<FlatWall> {
+            let x = along.normalized()?;
+            let n = (b - a).cross(along).normalized()?;
+            let n = if turned { -n } else { n };
+            let plane = Plane { origin: a, x, y: n.cross(x) };
+            let corners = [a, b, b + along, a + along];
+            let mut flat = corners.map(|q| plane.to_local(q));
+            if Loop2::polygon(&flat).signed_area() < 0.0 {
+                flat.reverse();
+            }
+            Some(FlatWall { plane, outline: Loop2::polygon(&flat).segs, corners })
+        }
+
+        fn bounds(&self) -> Aabb3 {
+            let mut out = Aabb3::EMPTY;
+            self.corners.iter().for_each(|q| out.add(*q));
+            out
+        }
+    }
+
+    /// The first segment of `route` along which a flat wall of the sweep lies back to back on the
+    /// flat wall of an earlier segment: the route turns back beside itself, and the profile is
+    /// exactly as wide as the two stretches are apart (a U whose bend the profile's side runs
+    /// along the axis of). Swept in one piece the two walls lie in one plane facing opposite ways,
+    /// and where they share area the solid goes on through both: faces that bound nothing, which
+    /// the next boolean refuses. Only straight sides along straight segments, while the motion to
+    /// them is the route's own ([`carried_along`]); whether two walls share area is the kernel's
+    /// answer ([`solidcore_ops::sweep::outlines_back_to_back`]), and one it leaves undecided is
+    /// taken as back to back, since the sweep in stretches is right either way.
+    fn doubled_at(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg]) -> Result<Option<usize>> {
+        let straight = |s: &crate::PathSeg| if let crate::PathSeg::Line { a, b } = *s { Some(b - a) } else { None };
+        // A route turns back beside itself only past a bend between two straight stretches.
+        if route.iter().filter(|s| straight(s).is_some()).count() < 2 || route.iter().all(|s| straight(s).is_some()) {
+            return Ok(None);
+        }
+        let sides: Vec<[Vec3; 2]> =
+            pieces.iter().filter_map(|x| if let Seg2::Line { a, b } = x.seg { Some([plane.to_world(a), plane.to_world(b)]) } else { None }).collect();
+        // Walls lie together within the tolerance the kernel compares them at, and so do their boxes.
+        let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("sweep: {e}")))?;
+        let meet = |a: &Aabb3, b: &Aabb3| a.inflated(tol).meets(b);
+        // Each straight segment so far: its direction, how each side stands along it, and the
+        // bounds of its walls.
+        let mut before: Vec<(Vec3, Vec<([Vec3; 2], Aabb3)>, Aabb3)> = Vec::new();
+        let mut length = 0.0;
+        for (j, s) in route.iter().enumerate() {
+            let from = length;
+            length += seg_len(s);
+            let Some(along) = straight(s) else { continue };
+            let Some(m) = carried_along(route, from) else { return Ok(None) };
+            let mut all = Aabb3::EMPTY;
+            let walls: Vec<([Vec3; 2], Aabb3)> = sides
+                .iter()
+                .filter_map(|side| {
+                    let side = side.map(|q| apply(&m, q));
+                    let bounds = FlatWall::new(side, along, false)?.bounds();
+                    all = all.union(&bounds);
+                    Some((side, bounds))
+                })
+                .collect();
+            for (other_along, others, other_all) in &before {
+                if !meet(&all, other_all) {
+                    continue;
+                }
+                for (other, other_bounds) in others.iter().filter(|(_, b)| meet(&all, b)) {
+                    let Some(first) = FlatWall::new(*other, *other_along, false) else { continue };
+                    for (side, _) in walls.iter().filter(|(_, b)| meet(other_bounds, b)) {
+                        let Some(second) = FlatWall::new(*side, along, true) else { continue };
+                        let shared = solidcore_ops::sweep::outlines_back_to_back((&first.outline, &first.plane), (&second.outline, &second.plane))
+                            .map_err(|e| KernelError::Failed(format!("sweep: {e}")))?;
+                        if shared != Some(false) {
+                            return Ok(Some(j));
+                        }
+                    }
+                }
+            }
+            before.push((along, walls, all));
+        }
+        Ok(None)
     }
 
     /// A sweep along a path with corners: each smooth run of it swept on its own, and the runs
